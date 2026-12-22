@@ -17,6 +17,7 @@ from rotkehlchen.chain.ethereum.modules.ens.constants import (
     ENS_REGISTRY_WITH_FALLBACK,
     ENS_V2_HCA_FACTORY,
     ENS_V2_UNLOCKED_MIGRATION_CONTROLLER,
+    EXPIRY_EXTENDED,
     NAME_RENEWED,
 )
 from rotkehlchen.chain.ethereum.modules.ens.decoder import (
@@ -39,6 +40,7 @@ from rotkehlchen.constants.assets import A_ENS, A_ETH
 from rotkehlchen.constants.misc import ZERO
 from rotkehlchen.constants.resolver import tokenid_to_collectible_id
 from rotkehlchen.fval import FVal
+from rotkehlchen.globaldb.cache import globaldb_set_unique_cache_value
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.history.events.structures.evm_swap import EvmSwapEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
@@ -2126,3 +2128,45 @@ def test_batch_renewal_two_identical_spends(
             extra_data={'name': 'beta.eth', 'expires': expires_beta},
         ),
     ]
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[ADDY]])
+def test_extend_expiry_to_max_uint64(
+        ethereum_inquirer: EthereumInquirer,
+        ethereum_accounts: list[ChecksumEvmAddress],
+        globaldb: GlobalDBHandler,
+) -> None:
+    """A subname of a wrapped DNS name can get the max uint64 expiry, which no date can show"""
+    decoder = _make_ens_decoder(ethereum_inquirer)
+    node = keccak(text='a subname of a wrapped DNS name')
+    with globaldb.conn.write_ctx() as write_cursor:
+        globaldb_set_unique_cache_value(
+            write_cursor=write_cursor,
+            key_parts=(CacheType.ENS_NAMEHASH, '0x' + node.hex()),
+            value='sub.example.com',
+        )
+    tx = _make_renewal_tx(
+        user_address=ethereum_accounts[0],
+        to_address=ENS_NAME_WRAPPER,
+        value=0,
+        timestamp=Timestamp(1700000000),
+    )
+    tx_log = EvmTxReceiptLog(
+        log_index=3,
+        address=ENS_NAME_WRAPPER,
+        topics=[EXPIRY_EXTENDED, node],
+        data=abi_encode(['uint64'], [2**64 - 1]),
+    )
+    output = decoder._decode_name_wrapper_event(DecoderContext(
+        tx_log=tx_log,
+        transaction=tx,
+        action_items=[],
+        all_logs=[tx_log],
+        decoded_events=[],
+    ))
+
+    assert output.events is not None
+    assert [(event.event_type, event.notes) for event in output.events] == [(
+        HistoryEventType.INFORMATIONAL,
+        'Extend expiry of ENS name sub.example.com so that it never expires',
+    )]

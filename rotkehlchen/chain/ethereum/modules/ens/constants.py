@@ -46,6 +46,9 @@ NAME_WRAPPER_FUSES: Final = (
     (1 << 17, 'IS_DOT_ETH'),
     (1 << 18, 'CAN_EXTEND_EXPIRY'),
 )
+# Names under a wrapped DNS name can expire at max uint64, which no date can show. An expiry from
+# year 3000 on is shown as no expiry, since later dates fail on some platforms.
+MAX_DATE_TIMESTAMP: Final = 32503680000
 
 # ENS v2 (https://docs.ens.domains/learn/deployments)
 ENS_V2_ETH_REGISTRY: Final = string_to_evm_address('0xf60aba43E1f7F3DAB1186Ff03B561401C9Df85E2')

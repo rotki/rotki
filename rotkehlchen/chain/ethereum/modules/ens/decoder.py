@@ -36,7 +36,14 @@ from rotkehlchen.globaldb.cache import (
 from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.logging import RotkehlchenLogsAdapter
-from rotkehlchen.types import CacheType, ChainID, ChecksumEvmAddress, EVMTxHash, TokenKind
+from rotkehlchen.types import (
+    CacheType,
+    ChainID,
+    ChecksumEvmAddress,
+    EVMTxHash,
+    Timestamp,
+    TokenKind,
+)
 from rotkehlchen.utils.misc import bytes_to_address, from_wei
 
 from .constants import (
@@ -61,6 +68,7 @@ from .constants import (
     HCA_DEPLOYED,
     LABEL_REGISTERED,
     LABEL_REGISTERED_ABI,
+    MAX_DATE_TIMESTAMP,
     NAME_REGISTERED_BASE_COST_AND_PREMIUM,
     NAME_REGISTERED_BASE_COST_AND_PREMIUM_ABI,
     NAME_REGISTERED_SINGLE_COST,
@@ -845,8 +853,10 @@ class EnsDecoder(GovernableDecoderInterface, EnsCommonDecoder):
         if context.tx_log.topics[0] == FUSES_SET:
             fuses = ', '.join(label for bit, label in NAME_WRAPPER_FUSES if value & bit) or 'none'
             notes = f'Set fuses of ENS name {name_str} to {fuses}'
+        elif value >= MAX_DATE_TIMESTAMP:
+            notes = f'Extend expiry of ENS name {name_str} so that it never expires'
         else:
-            notes = f'Extend expiry of ENS name {name_str} until {self.timestamp_to_date(value)}'  # type: ignore[arg-type]  # expiry is a timestamp
+            notes = f'Extend expiry of ENS name {name_str} until {self.timestamp_to_date(Timestamp(value))}'  # noqa: E501
 
         return EvmDecodingOutput(events=[self.base.make_event_from_transaction(
             transaction=context.transaction,
