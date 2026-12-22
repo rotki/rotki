@@ -112,6 +112,25 @@ def _cookie_sid(token: str) -> str:
     return claims.sid
 
 
+def _read_until_contains(websocket: WebSocket, expected: str, timeout: float = 10) -> str:
+    """Read websocket frames until one contains `expected`, skipping unrelated broadcasts."""
+    deadline = time.monotonic() + timeout
+    previous_timeout = websocket.gettimeout()
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise AssertionError(
+                    f'Timed out waiting for websocket message containing {expected!r}',
+                )
+            websocket.settimeout(remaining)
+            frame = websocket.recv()
+            if isinstance(frame, str) and expected in frame:
+                return frame
+    finally:
+        websocket.settimeout(previous_timeout)
+
+
 def _read_until_closed(websocket: WebSocket) -> None:
     """Read until the server's close frame lands. Messages already in flight may trail
     the close, so a single recv is not enough to see the disconnect."""
@@ -981,7 +1000,7 @@ def test_websocket_is_dropped_when_its_session_stops_being_active(
             'while the session is live',
             classification=(tag_problem := LocalDbProblem(entry=UserMessageEntry.TAG)),
         )
-        assert 'while the session is live' in websocket.recv()
+        _read_until_contains(websocket, 'while the session is live')
 
         store.login(f'{username}_next')  # a different user takes the session over
 
