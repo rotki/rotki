@@ -236,13 +236,10 @@ def test_fiat_pair_uses_older_rate_when_sources_fail(
 def test_historical_fiat_rate_falls_back_to_frankfurter(inquirer: Inquirer) -> None:
     """Test that if x-rates.com fails, the historical fiat rate comes from frankfurter
     and all the rates it returns are cached at the UTC day start"""
-    with (
-        patch.object(inquirer._ecb, 'query', return_value=None),
-        patch(
-            'rotkehlchen.externalapis.xratescom._scrape_xratescom_exchange_rates',
-            side_effect=RemoteError('x-rates.com is down', cause=FailureCause.NETWORK),
-        ) as xratescom_mock,
-    ):
+    with patch(
+        'rotkehlchen.externalapis.xratescom._scrape_xratescom_exchange_rates',
+        side_effect=RemoteError('x-rates.com is down', cause=FailureCause.NETWORK),
+    ) as xratescom_mock:
         assert inquirer.query_historical_fiat_exchange_rates(
             from_fiat_currency=(eur := A_EUR.resolve_to_fiat_asset()),
             to_fiat_currency=A_USD.resolve_to_fiat_asset(),

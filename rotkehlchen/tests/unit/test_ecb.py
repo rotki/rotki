@@ -25,6 +25,12 @@ FIRST: Final = '1999-01-04,1.1,0.9,129,\n'
 LAST: Final = '1999-01-08,1.2,0.8,N/A,\n'
 
 
+@pytest.fixture(autouse=True)
+def _disable_ecb_rates() -> None:
+    """Override the conftest-level ECB bypass so these tests exercise real ECBRates."""
+    return
+
+
 def archive(rows: str = LAST + FIRST) -> bytes:
     with ZipFile(buffer := BytesIO(), 'w') as source:
         source.writestr('eurofxref-hist.csv', HEADER + rows)

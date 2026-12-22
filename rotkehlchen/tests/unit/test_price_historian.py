@@ -1999,7 +1999,6 @@ def test_fiat_rate_sources_outage_is_flagged(
     a later retry may find it, instead of filing the day as having no rate."""
     eur = A_EUR.resolve_to_fiat_asset()
     with (
-        patch.object(inquirer._ecb, 'query', return_value=None),
         patch('rotkehlchen.inquirer.get_historical_xratescom_exchange_rates', side_effect=error) as xratescom,  # noqa: E501
         patch('rotkehlchen.inquirer.get_historical_frankfurter_exchange_rates', side_effect=error) as frankfurter,  # noqa: E501
         # no rate cached by an earlier test, so that the sources are queried
@@ -2035,7 +2034,6 @@ def test_fiat_rate_source_outage_is_flagged_when_other_lacks_rate(
     refused for good leaves a plain miss."""
     eur = A_EUR.resolve_to_fiat_asset()
     with (
-        patch.object(inquirer._ecb, 'query', return_value=None),
         patch(
             'rotkehlchen.inquirer.get_historical_xratescom_exchange_rates',
             side_effect=error if failing_source == 'xratescom' else None,
