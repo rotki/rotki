@@ -52,7 +52,7 @@ def build_suggested_actions(
             _make_action(
                 action='set_manual_price',
                 params={
-                    'from_asset': issue.asset,
+                    'from_asset': issue.price_asset or issue.asset,
                     'to_asset': payload.get('to_asset'),
                     'timestamp': timestamp_s,
                     'source_type': 'manual',
@@ -60,12 +60,13 @@ def build_suggested_actions(
                 endpoint='PUT /api/1/assets/prices/historical',
                 requires_input=['price'],
             ),
-            _make_action(
+        ]
+        if issue.price_asset is None:  # Ignoring the entire bucket could also hide other assets.
+            actions.append(_make_action(
                 action='ignore_asset',
                 params={'assets': [issue.asset]},
                 endpoint='PUT /api/1/assets/ignored',
-            ),
-        ]
+            ))
         if group_id is not None:
             actions.append(_make_action(
                 action='ignore_action',

@@ -16990,6 +16990,12 @@ Data Issues
     Lists issues from the data issues inbox. By default only non-terminal states are returned
     (``open``, ``auto_remediating`` and ``unresolved``).
 
+    With ``pnl_report_scope=true`` and ``kind=missing_price``, the issues linked to the most
+    PnL events come first, before pagination. Ties and all other queries use the latest
+    ``ts_start`` first, then descending issue ID. The links describe the current calculation.
+    Correcting a price can change which lots a disposal uses. An unknown impact can still
+    be material.
+
     **Example Request**:
 
     .. sourcecode:: http
@@ -17065,6 +17071,9 @@ Data Issues
     :resjson object missing_cost_basis_summary: Present only when the kind filter selects just ``missing_cost_basis`` and all requested states are active.
     :resjson int missing_cost_basis_summary.groups_count: Number of distinct matching buckets before pagination and the group limit.
     :resjson list missing_cost_basis_summary.groups: Up to 100 buckets ordered by descending ``matching_issues_count``, then earliest ``first_shortfall.timestamp``, then bucket key. Each group has string fields ``location`` and ``asset``, nullable strings ``location_label`` and ``protocol``, and an integer ``matching_issues_count`` counting issues that pass the filters before pagination. It also has the same full-history ``first_shortfall``, ``balance_stop`` and ``balance_mismatch`` fields as the issue context.
+    :resjson string entries.price_asset: Only for missing prices where the requested price belongs to a different asset from the balance bucket. Use this identifier for manual prices when present. A migrated token can still need its original price, and ETH2 uses the ETH price.
+    :resjson int num_unpriced_events: Only for PnL report scope. Number of distinct events excluded from that period's realized PnL because their value is unknown. Inbox filters and pagination do not change this count.
+    :resjson object entries.missing_price_impact: Only for scoped missing prices with a known link to a PnL event. ``direct`` is true if the issue's own event was excluded. ``affected_events_count`` counts distinct events in the period, including that direct event and any dependent events linked through lot basis or pricing inputs. ``affected_event_ids`` contains up to 100 of their history event IDs, direct event first. One issue can affect several events and an event can depend on multiple prices. A missing field means no exact link is known.
     :resjson int entries_found: Total matching entries before pagination.
     :resjson int entries_limit: The number of entries the user is allowed to query. Always ``-1`` because this endpoint is unlimited.
     :statuscode 200: Query was successful.
@@ -17132,6 +17141,7 @@ Data Issues
 
     Returns a single data issue with parsed ``payload``, expanded ``auto_remediation_attempts``,
     and computed ``suggested_actions``. Active ``missing_cost_basis`` issues also include ``missing_cost_basis_context``.
+    For missing prices, ``price_asset`` identifies the asset to price when it differs from ``asset``.
 
     Deleting a history event or replacing it during transaction redecoding removes all issues
     whose ``event_identifier`` points to that event, including dismissed and resolved issues.
@@ -17509,7 +17519,7 @@ All of them require the accounting update feature and return 404 when it is disa
           "status": "blocked",
           "feature_enabled": true,
           "settings": {"treat_eth2_as_eth": false, "auto_create_profit_events": true, "bridge_match_time_range_s": 14400, "bridge_match_amount_tolerance": "0.01", "reconciliation_tolerance": "0.000001"},
-          "processing": {"last_processing_ts_s": 1710000100, "stale_from_ts_ms": null, "revision": "1710000100:0", "observed_at_ts_s": 1710000200, "has_unprocessed_events": false, "last_remediation_ts_s": null, "last_current_balance_detection_ts_s": null},
+          "processing": {"last_processing_ts_s": 1710000100, "stale_from_ts_ms": null, "revision": "1710000100:0", "observed_at_ts_s": 1710000200, "has_unprocessed_events": false, "cost_basis_pending": true, "last_remediation_ts_s": null, "last_current_balance_detection_ts_s": null},
           "comparison_coverage": {"buckets_total": 3, "counts": {"blocked": 1, "not_compared": 0, "pending": 2, "reconciled": 0, "mismatch": 0}, "mismatch_breakdown": {"with_history": 0, "observed_only": 0, "observed_only_with_asset_signals": 0}, "reason_counts": {"pending": {"never_compared": 2}}},
           "stops": {"count": 1, "truncated": false, "entries": [{
             "bucket": {"location": "ethereum", "location_label": "0x443E1f9b1c866E54e914822B7d3d7165EdB6e9Ea", "protocol": null, "asset": "ETH"},
@@ -17526,6 +17536,10 @@ All of them require the accounting update feature and return 404 when it is disa
         },
         "message": ""
       }
+
+    ``processing.cost_basis_pending`` indicates whether cost basis still needs processing.
+    It remains visible when balances are current but the overall status reports a blocked
+    or mismatched balance.
 
     ``capabilities.archive_nodes_by_chain`` counts the active RPC nodes of each chain by their
     saved archive probe (``unknown`` when not probed yet). Rebasing token reconciliation and the

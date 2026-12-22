@@ -95,6 +95,15 @@ describe('dataIssueDetailHeader', () => {
     expect(label.props('marked')).toBe(false);
   });
 
+  it('should identify the accounting asset when it differs from the price source', async () => {
+    const wrapper = createWrapper();
+    expect(wrapper.text()).not.toContain('data_issues.price_impact.grouped_as');
+    await wrapper.setProps({ issue: { ...createIssue(), asset: 'ETH2', kind: IssueKind.MISSING_PRICE, priceAsset: 'ETH' } });
+
+    expect(wrapper.text()).toContain('data_issues.price_impact.grouped_as');
+    expect(wrapper.getComponent(AssetDetailsStub).props('asset')).toBe('ETH2');
+  });
+
   it('should ring the asset red and label it spam when it is already marked, whatever the model says', () => {
     markedAssets.add(TOKEN);
     const wrapper = createWrapper(unflagged);

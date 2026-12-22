@@ -1,12 +1,13 @@
 import type { LocationQuery } from 'vue-router';
 import type { SpamPrediction, SpamPredictionResponse, SpamPredictionToken } from '@/modules/assets/api/use-asset-spam-prediction-api';
 import type { ParamSource } from '@/modules/core/table/param-sources';
-import type { DataIssue } from '@/modules/history/data-issues/schemas';
+import type { DataIssue, MissingCostBasisSummary } from '@/modules/history/data-issues/schemas';
 import type { DataIssueError } from '@/modules/history/data-issues/types';
 import type { UseDataIssueRemediationActionsOptions } from '@/modules/history/data-issues/use-data-issue-remediation-actions';
 import type { DetectionResult } from '@/modules/history/data-issues/use-data-issues-detection';
 import type { DataIssuesProcessingSnapshot } from '@/modules/history/data-issues/use-data-issues-health';
 import type { NamedFailure } from '@/modules/shell/components/named-failure';
+import { makePnlSummary } from '@test/fixtures/pnl-report';
 import { RuiAlertStub } from '@test/stubs/RuiAlert';
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
 import { get, set } from '@vueuse/shared';
@@ -17,6 +18,7 @@ import { nextTick, type Ref, ref, shallowRef } from 'vue';
 import { RequestFailed, type RequestFailure } from '@/modules/core/api/request-result';
 import { beginSession, endSession } from '@/modules/core/session/session-lifecycle';
 import DataIssueDetailDrawer from '@/modules/history/data-issues/components/DataIssueDetailDrawer.vue';
+import DataIssueRemediationModals from '@/modules/history/data-issues/components/DataIssueRemediationModals.vue';
 import DataIssuesProcessingState from '@/modules/history/data-issues/components/DataIssuesProcessingState.vue';
 import DataIssuesTable from '@/modules/history/data-issues/components/DataIssuesTable.vue';
 import DataIssueSummaryBar from '@/modules/history/data-issues/components/DataIssueSummaryBar.vue';
@@ -24,6 +26,8 @@ import { IssueKind, IssueSeverity, IssueState } from '@/modules/history/data-iss
 import { DataIssuesPnlScopeKeys } from '@/modules/history/data-issues/data-issue-filter-keys';
 import DataIssuesView from '@/modules/history/data-issues/DataIssuesView.vue';
 import { formatUtcRangeLabel } from '@/modules/history/pnl/pnl-period';
+import { usePnlReviewStore } from '@/modules/history/pnl/use-pnl-review-store';
+import { Quarter } from '@/modules/settings/types/frontend-settings';
 import NoDataScreen from '@/modules/shell/components/NoDataScreen.vue';
 
 /**
@@ -43,6 +47,7 @@ interface MockState {
   isHealthCurrent: boolean;
   isLoading: boolean;
   isWaitingForProcessing: boolean;
+  profileOpen?: number;
   processingStatus: DataIssuesProcessingSnapshot;
   rows: DataIssue[];
   summaryFailed: boolean;
@@ -98,6 +103,8 @@ interface Collection {
   data: DataIssue[];
   found: number;
   limit: number;
+  missingCostBasisSummary?: MissingCostBasisSummary;
+  numUnpricedEvents?: number;
   total: number;
 }
 
@@ -157,6 +164,7 @@ const spies = vi.hoisted(() => ({
   predictSpam: vi.fn<(tokens: SpamPredictionToken[]) => Promise<SpamPredictionResponse>>(),
   processNow: vi.fn<() => Promise<void>>(),
   refreshHealth: vi.fn<() => Promise<void>>(),
+  runRemediation: vi.fn<() => Promise<void>>(),
 }));
 
 vi.mock(import('@/modules/assets/api/use-asset-spam-prediction-api'), async importOriginal => ({
@@ -201,7 +209,7 @@ vi.mock('@/modules/history/data-issues/use-data-issue-remediation-actions', () =
       modelMatchingOpen: ref(false),
       modelPriceUpdate: ref(undefined),
       modelSubModalOpen: ref(false),
-      runRemediation: vi.fn(),
+      runRemediation: spies.runRemediation,
       succeededRequest: ref(undefined),
     };
   },
@@ -222,7 +230,7 @@ vi.mock('@/modules/history/data-issues/use-data-issues-summary', () => ({
       actionableCount: ref(0),
       baselineTotal: ref(state.baselineTotal),
       confirmedCount: ref(0),
-      counts: ref({}),
+      counts: ref({ open: state.profileOpen }),
       dismissInlinePanels: table.dismissInlinePanels,
       refreshSummary: vi.fn().mockResolvedValue(undefined),
       summaryFailed: ref(state.summaryFailed),
@@ -795,6 +803,7 @@ describe('data-issues view PnL report scope banner', () => {
     state.isHealthCurrent = true;
     state.isLoading = false;
     state.isWaitingForProcessing = false;
+    state.profileOpen = 424;
     state.processingStatus = defaultProcessingStatus();
     state.rows = [createIssue(1, IssueState.OPEN)];
     state.summaryFailed = false;
@@ -802,7 +811,26 @@ describe('data-issues view PnL report scope banner', () => {
     spies.predictSpam.mockResolvedValue({});
   });
 
-  it('should show the scoped period banner and hide it when Show all issues is clicked', async () => {
+  it('should show cost basis groups and their shared history in the report banner', async () => {
+    state.filters = { kind: [IssueKind.MISSING_COST_BASIS] };
+    set(currentRoute, { query: { pnlReportScope: 'true' } });
+    const wrapper = await createWrapper();
+    set(mounted(table.collection), {
+      ...collectionOf(state.rows),
+      found: 4,
+      missingCostBasisSummary: { groups: [], groupsCount: 2 },
+      total: 4,
+    });
+    await nextTick();
+
+    const banner = wrapper.get('[data-testid="data-issues-pnl-scope-banner"]');
+    expect(banner.text()).toContain('data_issues.pnl_scope.cost_basis::4');
+    expect(banner.text()).toContain('data_issues.pnl_scope.cost_basis_across::2');
+    expect(banner.text()).toContain('data_issues.pnl_scope.cost_basis_relationship');
+  });
+
+  it('should lead with matches across all pages, distinguish excluded events and profile counts and restore the inbox on clearing scope', async () => {
+    state.filters = { kind: [IssueKind.MISSING_PRICE] };
     set(currentRoute, {
       query: {
         kind: IssueKind.MISSING_PRICE,
@@ -812,16 +840,109 @@ describe('data-issues view PnL report scope banner', () => {
       },
     });
     const wrapper = await createWrapper();
+    set(mounted(table.collection), { ...collectionOf(state.rows), found: 14, numUnpricedEvents: 9, total: 14 });
+    await nextTick();
 
     const banner = wrapper.get('[data-testid="data-issues-pnl-scope-banner"]');
-    expect(banner.text()).toContain('data_issues.pnl_scope.title');
+    expect(banner.get('[data-testid="data-issues-matching-count"]').text()).toBe('data_issues.pnl_scope.prices::14');
+    expect(banner.text()).toContain('data_issues.pnl_scope.unpriced::9');
+    expect(banner.text()).toContain('data_issues.pnl_scope.profile_open::424');
     expect(banner.text()).toContain('data_issues.pnl_scope.description_range');
     expect(banner.text()).toContain(formatUtcRangeLabel(1672531200, 1704067199, 'en'));
+    expect(wrapper.findComponent(DataIssueSummaryBar).exists()).toBe(false);
+    expect(wrapper.getComponent(DataIssuesTable).props()).toMatchObject({ report: { pricesOnly: true } });
 
     await wrapper.get('[data-testid="data-issues-clear-pnl-scope"]').trigger('click');
     await flushPromises();
 
     expect(wrapper.find('[data-testid="data-issues-pnl-scope-banner"]').exists()).toBe(false);
+    expect(wrapper.findComponent(DataIssueSummaryBar).exists()).toBe(true);
+    expect(wrapper.getComponent(DataIssuesTable).props('report')).toBeUndefined();
+  });
+
+  it('should allow correcting the selected price, refresh issues and processing, and return to the same quarter even after the last issue clears', async () => {
+    const price = { ...createIssue(4, IssueState.OPEN), kind: IssueKind.MISSING_PRICE };
+    state.filters = { kind: [IssueKind.MISSING_PRICE] };
+    state.rows = [price];
+    state.baselineTotal = 0;
+    state.profileOpen = 0;
+    set(currentRoute, { query: { pnlFromTimestamp: '1640995200', pnlReportScope: 'true', pnlToTimestamp: '1648771199' } });
+    const wrapper = await createWrapper();
+    const refetch = mounted(table.refetch);
+    refetch.mockClear();
+    spies.refreshHealth.mockClear();
+    wrapper.getComponent(DataIssuesTable).vm.$emit('set-price', price);
+    expect(spies.runRemediation).toHaveBeenCalledExactlyOnceWith({ action: 'set_manual_price', issue: price });
+    expect(refetch).not.toHaveBeenCalled();
+
+    wrapper.getComponent(DataIssueRemediationModals).vm.$emit('saved');
+    await flushPromises();
+    expect(refetch).toHaveBeenCalledOnce();
+    expect(spies.refreshHealth).toHaveBeenCalledOnce();
+    set(mounted(table.collection), { ...collectionOf([]), numUnpricedEvents: 0 });
+    await nextTick();
+
+    expect(wrapper.text()).toContain('data_issues.pnl_scope.prices::0');
+    expect(wrapper.text()).toContain('data_issues.pnl_scope.unpriced::0');
+    await wrapper.get('[data-testid="data-issues-back-to-report"]').trigger('click');
+    expect(pushRoute).toHaveBeenCalledExactlyOnceWith({ name: '/history/pnl/', query: { quarter: 'Q1', year: '2022' } });
+  });
+
+  it('should keep a failed review from claiming no matches or a healthy profile', async () => {
+    state.filters = { kind: IssueKind.MISSING_PRICE };
+    state.error = RequestFailed({ cause: undefined, message: 'unavailable' });
+    state.summaryFailed = true;
+    state.rows = [];
+    set(currentRoute, { query: { pnlReportScope: 'true' } });
+    const wrapper = await createWrapper();
+    const banner = wrapper.get('[data-testid="data-issues-pnl-scope-banner"]');
+    expect(banner.get('[data-testid="data-issues-matching-count"]').text()).toBe('data_issues.pnl_scope.title');
+    expect(banner.text()).not.toContain('data_issues.pnl_scope.unpriced');
+    expect(banner.text()).not.toContain('data_issues.pnl_scope.profile_open');
+    expect(wrapper.getComponent(DataIssuesTable).props('report')?.pricesOnly).toBe(true);
+  });
+
+  it('should reveal processing after saving from the drawer and preserve a custom selection even when its dates match a quarter', async () => {
+    const price = { ...createIssue(4, IssueState.OPEN), kind: IssueKind.MISSING_PRICE };
+    state.filters = { kind: [IssueKind.MISSING_PRICE] };
+    state.rows = [price];
+    state.isWaitingForProcessing = true;
+    state.processingStatus = { ...defaultProcessingStatus(), costBasisPending: true };
+    set(currentRoute, { query: { pnlFromTimestamp: '1640995200', pnlReportScope: 'true', pnlToTimestamp: '1648771199' } });
+    const wrapper = await createWrapper();
+    usePnlReviewStore().startReview(makePnlSummary(), {
+      customEnd: 1648771199,
+      customStart: 1640995200,
+      quarter: Quarter.ALL,
+      year: 'custom',
+    }, false);
+    wrapper.getComponent(DataIssuesTable).vm.$emit('open', price);
+    const modals = wrapper.getComponent(DataIssueRemediationModals);
+    modals.vm.$emit('update:priceUpdate', { asset: 'ETH', timestamp: price.tsEnd });
+    await nextTick();
+    expect(wrapper.getComponent(DataIssueDetailDrawer).props('modelValue')).toBe(true);
+
+    modals.vm.$emit('saved');
+    await flushPromises();
+    expect(wrapper.getComponent(DataIssueDetailDrawer).props('modelValue')).toBe(false);
+    wrapper.getComponent(DataIssuesProcessingState).vm.$emit('process');
+    expect(spies.processNow).toHaveBeenCalledOnce();
+    await wrapper.get('[data-testid="data-issues-back-to-report"]').trigger('click');
+    expect(pushRoute).toHaveBeenCalledExactlyOnceWith({ name: '/history/pnl/', query: { from: '1640995200', to: '1648771199', year: 'custom' } });
+  });
+
+  it.each([
+    [{}, { year: 'all-time' }],
+    [{ pnlFromTimestamp: '1672531200', pnlToTimestamp: '1704067199' }, { year: '2023' }],
+    [{ pnlFromTimestamp: '1640995201', pnlToTimestamp: '1648771198' }, { from: '1640995201', to: '1648771198', year: 'custom' }],
+    [{ pnlToTimestamp: '1648771199' }, { to: '1648771199', year: 'custom' }],
+  ])('should restore the matching period from a saved review link with bounds %o', async (bounds, expected) => {
+    set(currentRoute, { query: { ...bounds, pnlReportScope: 'true' } });
+    const wrapper = await createWrapper();
+    expect(wrapper.text()).toContain('data_issues.pnl_scope.issues::1');
+    expect(wrapper.text()).not.toContain('data_issues.pnl_scope.unpriced');
+    await wrapper.get('[data-testid="data-issues-back-to-report"]').trigger('click');
+    expect(pushRoute).toHaveBeenCalledExactlyOnceWith({ name: '/history/pnl/', query: expected });
   });
 
   it('should show the all-time description when scoped without timestamp bounds and hide when unscoped', async () => {

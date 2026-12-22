@@ -254,6 +254,38 @@ describe('useDataIssueSurfaceActions', () => {
     expect(get(surface.modelDrawerOpen)).toBe(true);
   });
 
+  it('should preserve missingPriceImpact when refreshing a PnL-scoped issue via the unscoped single-issue endpoint', async () => {
+    const impact = {
+      affectedEventIds: [42, 43],
+      affectedEventsCount: 4,
+      direct: true,
+    };
+    const issue = createIssue({
+      groupIdentifier: 'grp-1',
+      id: 14,
+      kind: IssueKind.MISSING_PRICE,
+      missingPriceImpact: impact,
+      payload: {},
+    });
+    const refreshed = createIssue({
+      groupIdentifier: 'grp-1',
+      id: 14,
+      kind: IssueKind.MISSING_PRICE,
+      payload: {},
+      state: IssueState.AUTO_REMEDIATING,
+    });
+    spies.ignoreActions.mockResolvedValue(true);
+    spies.getIssue.mockResolvedValue(ok(refreshed));
+    const surface = useDataIssueSurfaceActions(vi.fn().mockResolvedValue(undefined), () => [], vi.fn());
+    surface.openDetail(issue);
+
+    await surface.runRemediation({ action: 'ignore_group', issue });
+
+    expect(spies.getIssue).toHaveBeenCalledExactlyOnceWith(14);
+    expect(get(surface.modelSelectedIssue)).toStrictEqual({ ...refreshed, missingPriceImpact: impact });
+    expect(get(surface.modelDrawerOpen)).toBe(true);
+  });
+
   it('should close the drawer when resolve_as_external resolves the selected issue', async () => {
     const issue = createIssue({ eventIdentifier: 77, id: 13, kind: IssueKind.UNMATCHED_EXCHANGE_TRANSFER, payload: {} });
     const resolved = createIssue({ eventIdentifier: 77, id: 13, kind: IssueKind.UNMATCHED_EXCHANGE_TRANSFER, payload: {}, state: IssueState.RESOLVED });

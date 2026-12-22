@@ -43,6 +43,7 @@ interface UseEventPriceUpdateDialogReturn {
   priceErrors: ComputedRef<string[]>;
   /** True when the typed price parses and is above zero. */
   priceValid: ComputedRef<boolean>;
+  quoteCurrency: ComputedRef<string>;
   /**
    * Writes the price, then closes.
    *
@@ -84,10 +85,12 @@ export function useEventPriceUpdateDialog(
   const currencySymbol = useSetting('currencySymbol');
   const { fetchExistingEntry, updatePrice } = useEventPriceUpdate();
 
+  const quoteCurrency = computed<string>(() => get(modelValue)?.toAsset ?? get(currencySymbol));
   const open = computed<boolean>(() => get(modelValue) !== undefined);
 
   function close(): void {
-    set(modelValue, undefined);
+    if (!get(saving))
+      set(modelValue, undefined);
   }
 
   const existingIsManual = computed<boolean>(() => get(existingEntry)?.sourceType === PriceOracle.MANUAL);
@@ -96,6 +99,7 @@ export function useEventPriceUpdateDialog(
   const parsedPrice = computed<BigNumber | undefined>(() => parseNumericInput(get(modelPrice).trim()));
 
   const priceValid = computed<boolean>(() => get(parsedPrice)?.isGreaterThan(0) ?? false);
+  const saveBlocked = computed<boolean>(() => get(loading) || !!get(loadError) || get(saving));
 
   const priceErrors = computed<string[]>(() => {
     const value = get(modelPrice).trim();
@@ -104,77 +108,106 @@ export function useEventPriceUpdateDialog(
     return [t('event_asset_price_update.price_error')];
   });
 
-  async function load(payload: EventPriceUpdatePayload): Promise<void> {
+  /** A lookup for a previously closed row may settle after the next price dialog opens. */
+  let latestLoad = 0;
+
+  async function load(
+    payload: EventPriceUpdatePayload,
+    loadOptions?: { preserveSaveError?: boolean },
+  ): Promise<void> {
+    const request = ++latestLoad;
     set(loading, true);
     set(loadError, undefined);
-    set(saveError, undefined);
+    if (!loadOptions?.preserveSaveError)
+      set(saveError, undefined);
     set(existingEntry, undefined);
     set(modelPrice, '');
     try {
-      const entry = await fetchExistingEntry(payload.asset, get(currencySymbol), payload.timestamp);
+      const entry = await fetchExistingEntry(payload.asset, get(quoteCurrency), payload.timestamp);
+      if (request !== latestLoad)
+        return;
       set(existingEntry, entry);
       if (entry) {
         set(modelPrice, entry.price.toFixed());
-        set(modelMode, entry.sourceType === PriceOracle.MANUAL ? 'manual' : 'oracle');
+        set(modelMode, payload.preferManual || entry.sourceType === PriceOracle.MANUAL ? 'manual' : 'oracle');
       }
       else {
         set(modelMode, 'manual');
       }
     }
     catch (error: unknown) {
+      if (request !== latestLoad)
+        return;
       logger.error('Failed to load existing oracle price entry:', error);
       set(loadError, error);
     }
     finally {
-      set(loading, false);
+      if (request === latestLoad)
+        set(loading, false);
     }
   }
 
-  async function save(): Promise<void> {
-    const payload = get(modelValue);
-    if (!payload)
-      return;
+  function isUnchanged(entry: OraclePriceEntry | undefined, price: BigNumber, mode: EventPriceUpdateMode): boolean {
+    return !!entry && price.isEqualTo(entry.price) && (mode === 'oracle' || entry.sourceType === PriceOracle.MANUAL);
+  }
 
-    const parsed = get(parsedPrice);
-    if (!parsed)
-      return;
-
-    const entry = get(existingEntry);
-    const nextPrice = get(modelPrice).trim();
-    const selectedMode = get(modelMode);
-    const unchanged = entry
-      && parsed.isEqualTo(entry.price)
-      && (selectedMode === 'oracle' || entry.sourceType === PriceOracle.MANUAL);
-    if (unchanged) {
-      close();
-      return;
-    }
-
+  async function persistPrice(
+    payload: EventPriceUpdatePayload,
+    entry: OraclePriceEntry | undefined,
+    mode: EventPriceUpdateMode,
+    price: string,
+    toAsset: string,
+  ): Promise<boolean> {
     set(saving, true);
     set(saveError, undefined);
     try {
       await updatePrice({
         existingEntry: entry,
         fromAsset: payload.asset,
-        mode: selectedMode,
-        price: nextPrice,
+        mode,
+        price,
         timestampMs: payload.timestamp,
-        toAsset: get(currencySymbol),
+        toAsset,
       });
       notifyInfo(
         t('event_asset_price_update.success.title'),
         t('event_asset_price_update.success.description'),
       );
       options?.onSaved?.();
-      close();
+      if (get(modelValue) === payload)
+        set(modelValue, undefined);
+      return true;
     }
     catch (error: unknown) {
       logger.error('Failed to update event price:', error);
       set(saveError, error);
+      return false;
     }
     finally {
       set(saving, false);
     }
+  }
+
+  async function save(): Promise<void> {
+    const payload = get(modelValue);
+    if (!payload || get(saveBlocked))
+      return;
+
+    const parsed = get(parsedPrice);
+    if (!parsed?.isGreaterThan(0))
+      return;
+
+    const entry = get(existingEntry);
+    const selectedMode = get(modelMode);
+    if (isUnchanged(entry, parsed, selectedMode)) {
+      close();
+      return;
+    }
+
+    const savedCurrency = get(quoteCurrency);
+    const saved = await persistPrice(payload, entry, selectedMode, get(modelPrice).trim(), savedCurrency);
+    if (!saved && get(modelValue) === payload && get(quoteCurrency) !== savedCurrency)
+      await load(payload, { preserveSaveError: true });
   }
 
   async function retryLoad(): Promise<void> {
@@ -183,9 +216,15 @@ export function useEventPriceUpdateDialog(
       await load(payload);
   }
 
-  watch(modelValue, (payload) => {
-    if (payload)
+  watch([modelValue, quoteCurrency], ([payload], [previousPayload]) => {
+    if (payload) {
+      if (payload === previousPayload && get(saving))
+        return;
       startPromise(load(payload));
+    }
+    else {
+      latestLoad++;
+    }
   }, { immediate: true });
 
   return {
@@ -199,6 +238,7 @@ export function useEventPriceUpdateDialog(
     open,
     priceErrors,
     priceValid,
+    quoteCurrency,
     retryLoad,
     save,
     saveError: shallowReadonly(saveError),

@@ -4,7 +4,12 @@ export { default as EventAssetPriceUpdateDialog } from './EventAssetPriceUpdateD
 
 export interface EventPriceUpdatePayload {
   asset: string;
+  /** A price issue can have a cached entry from an oracle that accounting does not use. */
+  preferManual?: boolean;
+  /** Event timestamp in milliseconds. */
   timestamp: number;
+  /** The currency requested by a price issue, which can differ from the current display setting. */
+  toAsset?: string;
 }
 
 export interface EventPriceUpdateTrigger {

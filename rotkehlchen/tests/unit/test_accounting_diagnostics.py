@@ -184,6 +184,7 @@ def test_trace_and_explain_decimal_residue_stop(database: DBHandler) -> None:
 
         health = get_accounting_health(database)
         assert health['status'] == 'blocked'
+        assert health['processing']['cost_basis_pending'] is True
         assert health['stops']['count'] == 1
         assert health['stops']['entries'][0]['negative_amount'] == '-0.000000000000000001'
         assert health['stops']['entries'][0]['issue_kind'] == IssueKind.NEGATIVE_BALANCE.value
@@ -319,6 +320,12 @@ def test_health_keeps_observed_only_holdings_apart(database: DBHandler) -> None:
     with_history = health([*buckets, _mismatch_bucket(A_ETH.identifier, 1_000)])
     assert with_history['status'] == 'mismatch'
     assert with_history['comparison_coverage']['mismatch_breakdown']['with_history'] == 1
+    assert with_history['processing']['has_unprocessed_events'] is False
+    assert with_history['processing']['cost_basis_pending'] is True
+    process_cost_basis(database=database, msg_aggregator=database.msg_aggregator)
+    refreshed = health([*buckets, _mismatch_bucket(A_ETH.identifier, 1_000)])
+    assert refreshed['status'] == 'mismatch'
+    assert refreshed['processing']['cost_basis_pending'] is False
 
 
 def test_list_data_issues_marks_observed_only_mismatches(database: DBHandler) -> None:

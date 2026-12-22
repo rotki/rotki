@@ -13,6 +13,7 @@ import { useHistoryIgnoringApi } from '@/modules/history/api/use-history-ignorin
 import {
   type DataIssue,
   IncompleteSwapPayload,
+  MissingPricePayload,
   UnmatchedExchangeTransferPayload,
 } from '@/modules/history/data-issues/schemas';
 import { issueGroupIdentifier, relatedEventRoute } from '@/modules/history/data-issues/transforms';
@@ -267,9 +268,16 @@ export function useDataIssueRemediationActions(
       );
     },
     set_manual_price: async ({ issue }) => {
-      if (!issue.asset)
+      const asset = issue.priceAsset ?? issue.asset;
+      if (!asset)
         return;
-      set(modelPriceUpdate, { asset: issue.asset, timestamp: issue.tsEnd || issue.tsStart });
+      const price = MissingPricePayload.safeParse(issue.payload);
+      set(modelPriceUpdate, {
+        asset,
+        preferManual: true,
+        timestamp: issue.tsEnd || issue.tsStart,
+        ...(price.success && price.data.toAsset ? { toAsset: price.data.toAsset } : {}),
+      });
     },
     unignore_asset: async (request) => {
       const assets = excludedSwapAssets(request.issue);

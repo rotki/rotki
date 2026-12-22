@@ -139,6 +139,26 @@ describe('useDataIssuesHealth', () => {
     expect(get(result.isHealthCurrent)).toBe(false);
   });
 
+  it('should offer processing after price edits even when an unrelated balance mismatch takes precedence', async () => {
+    const { result } = withSetup(() => useDataIssuesHealth());
+    const processing = { active: false, hasUnprocessedEvents: false, lastProcessingTsS: 1710000000, staleFromTsMs: null };
+    const status = AccountingHealthStatus.MISMATCH;
+    getAccountingHealth.mockResolvedValueOnce(ok(healthSnapshot({ processing: { ...processing, costBasisPending: true }, status })));
+    await result.refreshHealth();
+
+    expect(get(result.isWaitingForProcessing)).toBe(true);
+    expect(get(result.processingStatus).costBasisPending).toBe(true);
+    await result.processNow();
+    expect(triggerHistoricalBalancesProcessing).toHaveBeenCalledOnce();
+    useHistoricalBalanceProcessingStore().notifyHistoricalBalanceProcessingCompleted();
+    await nextTick();
+    getAccountingHealth.mockResolvedValueOnce(ok(healthSnapshot({ processing: { ...processing, costBasisPending: false }, status })));
+    await result.refreshHealth();
+
+    expect(get(result.isWaitingForProcessing)).toBe(false);
+    expect(get(result.isHealthCurrent)).toBe(false);
+  });
+
   it.each([
     AccountingHealthStatus.UNVERIFIED,
     AccountingHealthStatus.BLOCKED,
