@@ -42,6 +42,7 @@
     "test:e2e:coverage:report": "pnpm run --filter rotki test:e2e:coverage:report",
     "typecheck": "pnpm run --filter rotki typecheck",
     "dev:web": "tsx scripts/start-dev.ts --web",
+    "live-check": "tsx scripts/live-check.ts",
     "setup:hooks": "cd .. && husky frontend/.husky",
     "lint-staged": "lint-staged",
     "copy": "tsx scripts/copy-data.ts",

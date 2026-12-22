@@ -30,7 +30,7 @@ and the composables that feed them before forming opinions.
    `file:line`, the rule, and the visible effect. Skip sections that cannot apply and say so.
 3. **Check it live.** Code reading misses spacing, contrast, overflow and shift. Start an isolated
    instance as `.agents/skills/rotki-live-check/SKILL.md` describes
-   (`pnpm run dev:web --instance <name> --no-seed`), walk each
+   (`pnpm run live-check start`), walk each
    state from step 1, and measure with the snippets in
    [references/measure.md](references/measure.md). Check light and dark, privacy mode on, and at
    least two widths (a narrow window around 1024px and a wide one around 1600px). Throttle the

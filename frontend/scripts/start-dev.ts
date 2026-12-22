@@ -39,6 +39,7 @@ interface DevCliOptions {
   seed?: boolean;
   acceptManagedEnv?: boolean;
   includeBackups?: boolean;
+  managedEnvFile?: string;
 
   // dev-proxy gate
   proxy?: boolean;
@@ -158,6 +159,19 @@ function readSlotHint(resolvedName: string): number | undefined {
   return slot;
 }
 
+/**
+ * The file an instance run writes its managed block to.
+ *
+ * @remarks
+ * By default that is the checkout's own `.env.development.local`, so the next plain `pnpm dev`
+ * finds the instance. A run that must leave the checkout's env file alone, such as one started by
+ * the live-check CLI for an agent, names a file of its own: the block only has to reach
+ * `process.env`, which Vite and Electron read before any env file.
+ */
+function managedEnvFile(options: DevCliOptions): string {
+  return options.managedEnvFile ?? ENV_FILE_RELATIVE;
+}
+
 async function resolveInstance(options: DevCliOptions, useProxy: boolean): Promise<InstanceRuntime | null> {
   if (options.instance === false) {
     // `runDevAction` already stripped the managed block, so this only signals default mode.
@@ -171,7 +185,7 @@ async function resolveInstance(options: DevCliOptions, useProxy: boolean): Promi
     slotHint: readSlotHint(name),
     seed: options.seed !== false,
     acceptManagedEnv: options.acceptManagedEnv === true,
-    envFile: ENV_FILE_RELATIVE,
+    envFile: managedEnvFile(options),
     useProxy,
     includeBackups: options.includeBackups === true,
   });
@@ -246,8 +260,8 @@ function useDefaultDevEnv(): void {
  * instance's backend. Electron reads ENABLE_DEV_TOOLS / ROTKI_* from process.env;
  * vite the VITE_* ones.
  */
-function propagateInstanceEnv(): void {
-  for (const [key, value] of Object.entries(readManagedBlockEnv(ENV_FILE_RELATIVE)))
+function propagateInstanceEnv(envFile: string): void {
+  for (const [key, value] of Object.entries(readManagedBlockEnv(envFile)))
     process.env[key] = value;
 }
 
@@ -288,7 +302,7 @@ async function runDevAction(options: DevCliOptions): Promise<void> {
       + `colibri=${formatPort(instance.ports.colibri)} dev=${formatPort(instance.ports.dev)} `
       + `starling=${formatPort(instance.ports.starlingProxy)} mcp=${formatPort(instance.ports.mcp)}`,
     );
-    propagateInstanceEnv();
+    propagateInstanceEnv(managedEnvFile(options));
   }
 
   registerShutdownHandlers();
@@ -324,6 +338,7 @@ cli.command('', 'Start the development environment')
   .option('--instance [name]', 'Run with an isolated data dir / port slot; --no-instance forces default mode even if INSTANCE_NAME is set')
   .option('--seed', 'Seed the instance data dir from the prod rotki data dir on first run (default: true); pass --no-seed to skip', { default: true })
   .option('--include-backups', 'Include `*.backup` files when seeding (default: skipped to keep the seed lean)')
+  .option('--managed-env-file <path>', 'Write the instance\'s managed env block to this file instead of app/.env.development.local, leaving the checkout\'s env file untouched')
   .option('--accept-managed-env', 'Consent to dev:web managing INSTANCE_*, VITE_BACKEND_URL, DEV_PORT in .env.development.local')
   .option('--proxy', 'Force the dev-proxy on (default: auto, on iff PREMIUM_COMPONENT_DIR is set or async-mock.json exists)')
   .option('--list', 'List dev instances and exit')

@@ -99,10 +99,12 @@ in the browser or in Electron, by following `.agents/skills/rotki-live-check/SKI
 or UI review pass, follow `.agents/skills/rotki-ui-polish/SKILL.md`. Both are linked from
 `.claude/skills/`; on a Windows checkout without symlinks, read them from `.agents/` directly.
 
-- Always start the app with `--instance <name>` (`pnpm run dev:web --instance <name> --no-seed`).
-  Without it the stack uses the shared default data dir, which holds real profiles.
-- Stop only the stack you started, by its pid. Never `pkill` a script or process name: other
-  agents run their own stacks on the same machine.
+- Start the app for a check with `pnpm run live-check start` and stop it with
+  `pnpm run live-check stop <session>` (from `frontend/`). It gives each check a fresh instance and
+  leaves the checkout's `.env.development.local` alone. A plain `pnpm dev` or `dev:web` uses the
+  shared default data dir, which holds real profiles.
+- Never stop or reuse a stack you did not start, and never `pkill` a script or process name:
+  other agents run their own stacks on the same machine.
 - `ROTKI_ACCOUNTING_UPDATE=True` gates the accounting-update backend endpoints, the Vite flag, and
   the backend tests (skipped without it).
 

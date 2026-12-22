@@ -1,0 +1,151 @@
+import fs from 'node:fs';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { isSessionName, ownershipProblem } from '../../app/shared/live-check';
+import { cleanInstance } from '../dev-instance/lifecycle';
+import { resolveInstanceDir } from '../dev-instance/paths';
+import { pidForPort } from '../dev-instance/port-probe';
+import { portsForSlot } from '../dev-instance/port-registry';
+import { readMetadata } from '../dev-instance/sidecar';
+import { isAlive, isPortFree, processArgs, signalTree } from './processes';
+import { managedEnvFile, readSession, removeSessionFiles, type SessionRecord } from './store';
+
+/** How long the launcher gets to shut its tree down after SIGINT. */
+const GRACEFUL_MS = 60_000;
+
+/** How long a leftover listener of this checkout gets after its own SIGINT. */
+const LISTENER_MS = 20_000;
+
+const KILL_MS = 10_000;
+
+const POLL_MS = 500;
+
+export interface StopOptions {
+  dryRun?: boolean;
+  keepInstance?: boolean;
+}
+
+export interface StopResult {
+  session: string;
+  dryRun: boolean;
+  /** What was (or, in a dry run, would be) signalled and removed. */
+  launcherPid: number;
+  ports: number[];
+  removed: string[];
+  forced: boolean;
+}
+
+async function heldPorts(slot: number | undefined): Promise<number[]> {
+  if (slot === undefined)
+    return [];
+  const held: number[] = [];
+  for (const port of Object.values(portsForSlot(slot))) {
+    if (!(await isPortFree(port)))
+      held.push(port);
+  }
+  return held;
+}
+
+async function waitUntil(condition: () => Promise<boolean>, timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await condition())
+      return true;
+    await sleep(POLL_MS);
+  }
+  return condition();
+}
+
+/**
+ * The pids holding `ports` whose command line names this checkout or the session's instance dir
+ * (core, colibri and starling get it as their data directory). Anything else is left alone.
+ */
+function ownListeners(ports: number[], markers: string[]): number[] {
+  const pids = new Set<number>();
+  for (const port of ports) {
+    const pid = pidForPort(port);
+    const args = pid === undefined ? undefined : processArgs(pid);
+    if (pid !== undefined && args && markers.some(marker => args.includes(marker)))
+      pids.add(pid);
+  }
+  return [...pids];
+}
+
+async function stopProcesses(record: SessionRecord, slot: number | undefined, markers: string[]): Promise<boolean> {
+  const stopped = async (): Promise<boolean> => !isAlive(record.pid) && (await heldPorts(slot)).length === 0;
+  if (isAlive(record.pid))
+    signalTree(record.pid, 'SIGINT');
+  if (await waitUntil(stopped, GRACEFUL_MS))
+    return false;
+
+  // Electron, starling and vite can run in sessions of their own, out of the launcher's reach.
+  const listeners = ownListeners(await heldPorts(slot), markers);
+  for (const pid of listeners)
+    signalTree(pid, 'SIGINT');
+  if (await waitUntil(stopped, LISTENER_MS))
+    return false;
+
+  for (const pid of [record.pid, ...listeners]) {
+    if (isAlive(pid))
+      signalTree(pid, 'SIGKILL');
+  }
+  if (await waitUntil(stopped, KILL_MS))
+    return true;
+  const held = await heldPorts(slot);
+  throw new Error(
+    `ports ${held.join(', ')} are still held after SIGKILL; left the session files in place. `
+    + 'Find their owners (see the platform table in the live-check skill) before removing anything.',
+  );
+}
+
+/**
+ * Stops a session this checkout started, then removes what that session created: the instance,
+ * its port slot, the session's env block and its record. The launcher log is kept as evidence.
+ */
+/** The session's record, once it is clear this checkout may stop it. */
+function ownedSession(session: string, checkout: string): SessionRecord {
+  if (!isSessionName(session))
+    throw new Error(`"${session}" is not a live-check session name; only sessions this CLI started can be stopped with it`);
+  const record = readSession(session);
+  if (!record)
+    throw new Error(`no live-check session "${session}"; run \`pnpm run live-check list\``);
+  const problem = ownershipProblem({ session, checkout: record.checkout, launcherArgs: processArgs(record.pid) }, checkout);
+  if (problem)
+    throw new Error(`refusing to stop "${session}": ${problem}`);
+  return record;
+}
+
+function plannedRemovals(record: SessionRecord, instanceDir: string, keepInstance: boolean): string[] {
+  return [
+    ...(keepInstance ? [] : [instanceDir]),
+    ...(record.isolatedUserData ? [record.isolatedUserData] : []),
+  ];
+}
+
+async function removeCreated(record: SessionRecord, instanceDir: string, keepInstance: boolean): Promise<string[]> {
+  const removed: string[] = [];
+  if (!keepInstance && fs.existsSync(instanceDir)) {
+    await cleanInstance(record.session, { yes: true, envFile: managedEnvFile(record.session) });
+    if (fs.existsSync(instanceDir))
+      throw new Error(`could not remove ${instanceDir}; the session files were kept`);
+    removed.push(instanceDir);
+  }
+  if (record.isolatedUserData && fs.existsSync(record.isolatedUserData)) {
+    fs.rmSync(record.isolatedUserData, { recursive: true, force: true });
+    removed.push(record.isolatedUserData);
+  }
+  return [...removed, ...removeSessionFiles(record.session)];
+}
+
+export async function stopSession(session: string, checkout: string, opts: StopOptions = {}): Promise<StopResult> {
+  const record = ownedSession(session, checkout);
+  const instanceDir = resolveInstanceDir(session);
+  const keepInstance = opts.keepInstance === true;
+  const slot = record.slot ?? readMetadata(instanceDir)?.portSlot;
+  const ports = await heldPorts(slot);
+  const result = { session, launcherPid: record.pid, ports };
+  if (opts.dryRun)
+    return { ...result, dryRun: true, removed: plannedRemovals(record, instanceDir, keepInstance), forced: false };
+
+  const forced = await stopProcesses(record, slot, [checkout, instanceDir]);
+  return { ...result, dryRun: false, removed: await removeCreated(record, instanceDir, keepInstance), forced };
+}
