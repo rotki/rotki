@@ -717,9 +717,10 @@ class DataIssuesManager:
                 bindings,
             ).fetchone()[0]
 
-    def get_issue(self, issue_id: int) -> DataIssue:
-        with self.db.conn.read_ctx() as cursor:
-            return self._get_issue_with_cursor(cursor, issue_id)
+    def get_issue(self, issue_id: int, cursor: DBCursor | None = None) -> DataIssue:
+        cursor_ctx = nullcontext(cursor) if cursor is not None else self.db.conn.read_ctx()
+        with cursor_ctx as read_cursor:
+            return self._get_issue_with_cursor(read_cursor, issue_id)
 
     @staticmethod
     def _get_issue_with_cursor(cursor: DBCursor, issue_id: int) -> DataIssue:

@@ -4340,7 +4340,7 @@ class RestAPI:
         manager = DataIssuesManager(database)
         try:
             with database.conn.read_snapshot_ctx() as cursor:
-                issue = manager._get_issue_with_cursor(cursor, issue_id)
+                issue = manager.get_issue(issue_id, cursor=cursor)
                 cost_basis_context = get_missing_cost_basis_contexts_for_issues(
                     cursor=cursor,
                     issues=(issue,),

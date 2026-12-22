@@ -91,7 +91,8 @@ def get_missing_cost_basis_contexts(
 
     buckets_json = json.dumps([list(key) for key in unique_keys], separators=(',', ':'))
 
-    first_positions: dict[BucketKey, tuple[str, int, int]] = {}
+    # Match the historical balance pass: timestamp, sequence index, then event identifier.
+    first_positions: dict[BucketKey, tuple[int, int]] = {}
     shortfalls: dict[BucketKey, tuple[CostBasisShortfallSummary, int]] = {}
     for (
         location,
@@ -103,7 +104,6 @@ def get_missing_cost_basis_contexts(
         ts_start,
         payload_json,
         open_count,
-        group_identifier,
         sequence_index,
     ) in cursor.execute(
         f'{_TARGET_BUCKETS_CTE}, '
@@ -111,10 +111,10 @@ def get_missing_cost_basis_contexts(
         '    SELECT '
         '        d.location, d.location_label, d.protocol, d.asset, '
         '        d.id, d.event_identifier, d.ts_start, d.payload_json, '
-        '        he.group_identifier, he.sequence_index, '
+        '        he.sequence_index, '
         '        ROW_NUMBER() OVER ('
         '            PARTITION BY d.location, d.location_label, d.protocol, d.asset '
-        '            ORDER BY d.ts_start, he.group_identifier, he.sequence_index, '
+        '            ORDER BY d.ts_start, he.sequence_index, '
         '                     he.identifier, d.id'
         '        ) AS rn, '
         '        COUNT(*) OVER ('
@@ -131,13 +131,13 @@ def get_missing_cost_basis_contexts(
         ') '
         'SELECT location, location_label, protocol, asset, '
         'id, event_identifier, ts_start, payload_json, open_count, '
-        'group_identifier, sequence_index '
+        'sequence_index '
         'FROM ranked WHERE rn = 1',
         (buckets_json, IssueKind.MISSING_COST_BASIS.value, *_OPEN_STATE_VALUES),
     ):
         key = make_bucket_key(location, location_label, protocol, asset)
-        if group_identifier is not None:
-            first_positions[key] = (group_identifier, sequence_index, event_identifier)
+        if sequence_index is not None:
+            first_positions[key] = (sequence_index, event_identifier)
         shortfalls[key] = (
             CostBasisShortfallSummary(
                 issue_id=issue_id,
@@ -203,9 +203,9 @@ def get_missing_cost_basis_contexts(
         applies = event_timestamp < first['timestamp'] or (
             event_timestamp == first['timestamp'] and (
                 event_identifier == first['event_identifier'] or (
-                    group_identifier is not None and
+                    sequence_index is not None and
                     (position := first_positions.get(key)) is not None and
-                    (group_identifier, sequence_index, event_identifier) <= position
+                    (sequence_index, event_identifier) <= position
                 )
             )
         )
@@ -304,30 +304,31 @@ def get_missing_cost_basis_summary(
     computed bucket contexts so page-row serialization can reuse them without extra queries.
     """
     filterstr, bindings = query.prepare(with_pagination=False, with_order=False)
-    bucket_counts: dict[BucketKey, int] = {
-        make_bucket_key(location, location_label, protocol, asset): count
-        for location, location_label, protocol, asset, count in cursor.execute(
-            'SELECT location, location_label, protocol, asset, COUNT(*) '
-            f'FROM data_issues {filterstr} '
-            'GROUP BY location, location_label, protocol, asset',
-            bindings,
-        )
-    }
-    if len(bucket_counts) == 0:
-        return MissingCostBasisSummary(groups_count=0, groups=[]), {}
+    groups_count = 0
+    bucket_counts: dict[BucketKey, int] = {}
+    # Filters determine the counts, but ties depend on the earliest active issue across history.
+    for location, label, protocol, asset, count, total in cursor.execute(
+        'WITH matching AS ('
+        '  SELECT location, location_label, protocol, asset, COUNT(*) AS issue_count '
+        f' FROM data_issues {filterstr} '
+        '  GROUP BY location, location_label, protocol, asset'
+        ') '
+        'SELECT m.*, COUNT(*) OVER () FROM matching m '
+        'ORDER BY m.issue_count DESC, ('
+        '  SELECT MIN(d.ts_start) FROM data_issues d '
+        '  INDEXED BY idx_data_issues_location_label_asset '
+        '  WHERE d.location = m.location AND d.location_label = m.location_label '
+        '  AND d.protocol = m.protocol AND d.asset = m.asset '
+        f' AND d.kind = ? AND d.state IN ({_OPEN_STATE_PLACEHOLDERS})'
+        '), m.location, m.location_label, m.protocol, m.asset LIMIT ?',
+        (*bindings, IssueKind.MISSING_COST_BASIS, *_OPEN_STATE_VALUES, MAX_COST_BASIS_GROUPS),
+    ):
+        groups_count = total
+        bucket_counts[make_bucket_key(location, label, protocol, asset)] = count
 
     contexts = get_missing_cost_basis_contexts(cursor, bucket_counts.keys())
-    ordered_keys = sorted(
-        (key for key in bucket_counts if key in contexts),
-        key=lambda key: (
-            -bucket_counts[key],
-            contexts[key]['first_shortfall']['timestamp'],
-            key,
-        ),
-    )
-
     groups: list[MissingCostBasisGroup] = []
-    for key in ordered_keys[:MAX_COST_BASIS_GROUPS]:
+    for key, matching_count in bucket_counts.items():
         location, location_label, protocol, asset = key
         ctx = contexts[key]
         groups.append(MissingCostBasisGroup(
@@ -335,7 +336,7 @@ def get_missing_cost_basis_summary(
             location_label=location_label or None,
             protocol=protocol or None,
             asset=asset,
-            matching_issues_count=bucket_counts[key],
+            matching_issues_count=matching_count,
             first_shortfall=ctx['first_shortfall'],
             balance_stop=ctx['balance_stop'],
             balance_mismatch=ctx['balance_mismatch'],
@@ -343,7 +344,7 @@ def get_missing_cost_basis_summary(
 
     return (
         MissingCostBasisSummary(
-            groups_count=len(ordered_keys),
+            groups_count=groups_count,
             groups=groups,
         ),
         contexts,

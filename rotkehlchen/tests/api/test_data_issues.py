@@ -18,6 +18,7 @@ from rotkehlchen.history.data_issues.bucket_state import (
     replace_bucket_stops,
 )
 from rotkehlchen.history.data_issues.constants import IssueKind, IssueState
+from rotkehlchen.history.data_issues.cost_basis_context import get_missing_cost_basis_summary
 from rotkehlchen.history.data_issues.manager import DataIssuesManager
 from rotkehlchen.history.events.structures.base import HistoryEvent
 from rotkehlchen.history.events.structures.eth2 import EthWithdrawalEvent
@@ -1786,8 +1787,39 @@ def test_missing_cost_basis_context_and_summary(rotkehlchen_api_server: APIServe
     )
 
 
+def test_cost_basis_group_limit(rotkehlchen_api_server: APIServer) -> None:
+    """Rank by full-history shortfall, but only load contexts for top groups and page rows."""
+    server = rotkehlchen_api_server
+    write = partial(_write_issue, server, kind=IssueKind.MISSING_COST_BASIS)
+    first = write(location_label=TEST_ADDR1, ts_start=1000)
+    write(location_label=TEST_ADDR2, ts_start=2000)
+    page_issue = write(location_label=TEST_ADDR2, ts_start=3000)
+    write(location_label=TEST_ADDR1, ts_start=4000)
+    query = DataIssuesFilterQuery.make(
+        from_ts=Timestamp(2), kinds=[IssueKind.MISSING_COST_BASIS], states=[IssueState.OPEN],
+    )
+    with patch('rotkehlchen.history.data_issues.cost_basis_context.MAX_COST_BASIS_GROUPS', 1):
+        with server.rest_api.rotkehlchen.data.db.conn.read_ctx() as cursor:
+            summary, contexts = get_missing_cost_basis_summary(cursor, query)
+        assert summary['groups_count'] == 2
+        assert len(contexts) == len(summary['groups']) == 1
+        assert summary['groups'][0]['matching_issues_count'] == 2
+        assert summary['groups'][0]['location_label'] == TEST_ADDR2
+
+        paged = assert_proper_sync_response_with_result(requests.get(
+            api_url_for(server, 'dataissuesresource'),
+            params={
+                'kind': IssueKind.MISSING_COST_BASIS.value, 'limit': '1', 'offset': '1',
+                'from_timestamp': '3',
+            },
+        ))
+    assert paged['missing_cost_basis_summary']['groups'][0]['first_shortfall']['issue_id'] == first
+    assert paged['entries'][0]['id'] == page_issue
+    assert paged['entries'][0]['missing_cost_basis_context']['open_issues_count'] == 2
+
+
 def test_same_timestamp_shortfall_order(rotkehlchen_api_server: APIServer) -> None:
-    """Group order precedes sequence index, even when the later issue was written first."""
+    """Historical balances process lower sequence indices first, regardless of group name."""
     server = rotkehlchen_api_server
     later, first = [
         _write_issue(
@@ -1797,7 +1829,7 @@ def test_same_timestamp_shortfall_order(rotkehlchen_api_server: APIServer) -> No
             ),
             kind=IssueKind.MISSING_COST_BASIS,
         )
-        for group, seq in (('b', 0), ('a', 5))
+        for group, seq in (('a', 5), ('b', 0))
     ]
     issue = assert_proper_sync_response_with_result(requests.get(
         api_url_for(server, 'dataissueresource', issue_id=later),
@@ -1821,9 +1853,9 @@ def test_cost_basis_stop_event_order(rotkehlchen_api_server: APIServer) -> None:
     )
     for group, sequence, applies in (
         ('order', 0, True), ('order', 1, True), ('order', 2, False),
-        ('before', 2, True), ('past', 0, False),
+        ('before', 2, False), ('past', 0, True), ('another', 1, False),
     ):
-        event = first if sequence == 1 else _add_history_event(
+        event = first if group == 'order' and sequence == 1 else _add_history_event(
             server, group, location_label=TEST_ADDR1, sequence_index=sequence,
         )
         manager.write_issue(
