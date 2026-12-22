@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import Mock, patch
 
 import pytest
+import requests
 
 from rotkehlchen.assets.asset import Asset, EvmToken
 from rotkehlchen.assets.utils import get_or_create_evm_token
@@ -26,11 +27,13 @@ from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.externalapis.coingecko import NftFloorPrice
 from rotkehlchen.fval import FVal
 from rotkehlchen.oracles.structures import CurrentPriceOracle
+from rotkehlchen.tests.utils.api import api_url_for, assert_proper_sync_response_with_result
 from rotkehlchen.tests.utils.factories import make_evm_address
 from rotkehlchen.tests.utils.nfts import hold_nfts_on_chain
 from rotkehlchen.types import SPAM_PROTOCOL, ChainID, ChecksumEvmAddress, Price, TokenKind
 
 if TYPE_CHECKING:
+    from rotkehlchen.api.server import APIServer
     from rotkehlchen.chain.aggregator import ChainsAggregator
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.externalapis.coingecko import Coingecko
@@ -222,12 +225,37 @@ def test_floor_prices_of_held_nfts(
             nfts.query_balances([TEST_ACC1])
         assert prices()[_nft_id(ape)] == expected
 
-    # a floor price goes when the collection is no longer listed
+    # a manual price replaces the floor price, which is back as soon as it is deleted
     with database.user_write() as write_cursor:
         write_cursor.execute(
             "UPDATE nfts SET last_price='0', price_source=NULL WHERE identifier=?",
             (_nft_id(ape),),
         )
+    nfts.add_nft_with_price(from_asset=Asset(_nft_id(ape)), to_asset=A_ETH, price=Price(FVal(10)))
+    freezer.tick(DAY_IN_SECONDS)
+    coingecko.asked.clear()
+    nfts.update_floor_prices(coingecko)  # type: ignore[arg-type]
+    assert coingecko.asked == []  # the ape has a manual price, and unlisted ones wait a week
+    assert prices()[_nft_id(ape)] == (FVal(10), False)
+    nfts.delete_price_for_nft(Asset(_nft_id(ape)))
+    assert prices()[_nft_id(ape)] == (FVal('5.97'), True)
+
+    # without CoinGecko as an oracle it is not asked, and the floor prices go
+    coingecko.asked.clear()
+    with database.user_write() as write_cursor:
+        database.set_settings(write_cursor, ModifiableDBSettings(
+            current_price_oracles=[CurrentPriceOracle.DEFILLAMA],
+        ))
+    freezer.tick(WEEK_IN_SECONDS)
+    nfts.update_floor_prices(coingecko)  # type: ignore[arg-type]
+    assert coingecko.asked == []
+    assert prices()[_nft_id(ape)] == (ZERO, False)
+    with database.user_write() as write_cursor:
+        database.set_settings(write_cursor, ModifiableDBSettings(
+            current_price_oracles=[CurrentPriceOracle.COINGECKO],
+        ))
+
+    # a floor price goes when the collection is no longer listed
     freezer.tick(DAY_IN_SECONDS)
     nfts.update_floor_prices(coingecko)  # type: ignore[arg-type]
     assert prices()[_nft_id(ape)] == (FVal('5.97'), True)
@@ -236,12 +264,36 @@ def test_floor_prices_of_held_nfts(
     nfts.update_floor_prices(coingecko)  # type: ignore[arg-type]
     assert prices()[_nft_id(ape)] == (ZERO, False)
 
-    # without CoinGecko as an oracle it is not asked
-    coingecko.asked.clear()
-    freezer.tick(WEEK_IN_SECONDS)
-    with database.user_write() as write_cursor:
-        database.set_settings(write_cursor, ModifiableDBSettings(
-            current_price_oracles=[CurrentPriceOracle.DEFILLAMA],
-        ))
+
+@pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1]])
+@pytest.mark.parametrize('ethereum_modules', [['nfts']])
+@pytest.mark.parametrize('mocked_current_prices', [{A_ETH: 2000}])
+def test_floor_price_back_after_token_price_is_deleted(
+        rotkehlchen_api_server: APIServer,
+        inquirer: Any,  # pylint: disable=unused-argument
+) -> None:
+    """Test that deleting the manual price of an NFT's token, which replaced the one of the NFT,
+    gives the NFT the saved floor price of its collection again"""
+    rotki = rotkehlchen_api_server.rest_api.rotkehlchen
+    ape = _create_token(rotki.data.db)
+    hold_nfts_on_chain(rotki.data.db, {_nft_id(ape): TEST_ACC1})
+    nfts = rotki.chains_aggregator.get_module('nfts')
+    assert nfts is not None
+    coingecko = FakeCoingecko({ape.evm_address: NftFloorPrice(price=FVal(2), asset=A_ETH)})
     nfts.update_floor_prices(coingecko)  # type: ignore[arg-type]
-    assert coingecko.asked == []
+    nfts.add_nft_with_price(from_asset=Asset(_nft_id(ape)), to_asset=A_ETH, price=Price(ONE))
+
+    for method, body in (
+        ('put', {'from_asset': ape.identifier, 'to_asset': 'ETH', 'price': '3'}),
+        ('delete', {'asset': ape.identifier}),
+    ):
+        response = getattr(requests, method)(
+            api_url_for(rotkehlchen_api_server, 'latestassetspriceresource'),
+            json=body,
+        )
+        assert_proper_sync_response_with_result(response)
+
+    entries = nfts.get_db_nft_balances(NFTFilterQuery.make())['entries']
+    assert [(x['price_in_asset'], x['is_floor_price'], x['manually_input']) for x in entries] == [
+        (FVal(2), True, False),
+    ]

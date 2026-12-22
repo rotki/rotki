@@ -398,13 +398,40 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
         which collections the user holds. Nor for the NFTs that have a price already, that are
         spam, ignored or excluded from the valuation, or of accounts that the user left out of the
         module. ERC1155 tokens get no floor price, since the tokens of one contract can be worth
-        very different amounts.
+        very different amounts. Without CoinGecko as an oracle, the floor prices are removed.
         """
+        with self.db.conn.read_ctx() as cursor:
+            uses_coingecko = CurrentPriceOracle.COINGECKO in self.db.get_settings(cursor).current_price_oracles  # noqa: E501
+
+        if not uses_coingecko:
+            with self._floor_price_lock:
+                self._write_floor_prices({})
+            return
+
+        self._save_held_nfts()
+        contracts = self._floor_price_contracts()
+        with self._floor_price_lock:  # else two calls would ask for the same ones
+            update_floor_prices(
+                coingecko=coingecko,
+                contracts=set(contracts.values()),
+                limit=NFT_FLOOR_PRICE_BATCH_SIZE,
+            )
+            self._write_floor_prices(contracts)
+
+    def apply_saved_floor_prices(self) -> None:
+        """Give the floor prices that are saved to the NFTs that should have one, without asking
+        CoinGecko. For when an NFT loses its manual price."""
         with self.db.conn.read_ctx() as cursor:
             if CurrentPriceOracle.COINGECKO not in self.db.get_settings(cursor).current_price_oracles:  # noqa: E501
                 return
 
-        self._save_held_nfts()
+        contracts = self._floor_price_contracts()
+        with self._floor_price_lock:
+            self._write_floor_prices(contracts)
+
+    def _floor_price_contracts(self) -> dict[str, ChecksumEvmAddress]:
+        """Returns the NFTs that can get the floor price of their collection (identifier in the
+        nfts table -> contract). See update_floor_prices."""
         with self.db.conn.read_ctx() as cursor:
             held_nfts = self._get_held_nfts(cursor, holders=self._get_queried_addresses(cursor))
             left_out = (
@@ -426,13 +453,7 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
             ):
                 contracts[identifier] = token.evm_address
 
-        with self._floor_price_lock:  # else two calls would ask for the same ones
-            update_floor_prices(
-                coingecko=coingecko,
-                contracts=set(contracts.values()),
-                limit=NFT_FLOOR_PRICE_BATCH_SIZE,
-            )
-            self._write_floor_prices(contracts)
+        return contracts
 
     def _write_floor_prices(self, contracts: dict[str, ChecksumEvmAddress]) -> None:
         """Give the saved floor prices of their collections to the given NFTs (identifier ->
@@ -955,6 +976,7 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
         if not self._delete_own_price_of_token(asset) and not deleted_from_module:
             raise InputError(f'Not found manual current price to delete for asset {asset.identifier}')  # noqa: E501
 
+        self.apply_saved_floor_prices()
         return True
 
     # -- Methods following the EthereumModule interface -- #
