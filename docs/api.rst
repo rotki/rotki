@@ -5995,8 +5995,12 @@ Uploading custom asset icons
 .. http:put:: /api/(version)/assets/icon/modify
 .. http:post:: /api/(version)/assets/icon/modify
 
-   Doing either a PUT or a POST on the asset icon endpoint with appropriate arguments will upload a custom icon for an asset. That icon will take precedence over what rotki already knows for the asset if anything.
-
+   PUT imports a local file and POST uploads one. A custom icon takes precedence over the default asset icon.
+   Files must be at most 2 MiB and match their extension. PNG, JPEG and WebP images must be static and
+   no larger than 2048 pixels on either side. Validation checks headers and declared dimensions without
+   decoding raster pixels. SVG files must have an SVG root and cannot include a DTD, processing instructions,
+   scripts, event handlers, foreign objects, animation elements, XML base URLs or external href references.
+   Failed validation leaves the current icon unchanged.
 
    **Example Request**:
 
@@ -6022,7 +6026,7 @@ Uploading custom asset icons
 
    :resjson string identifier: The identifier of the asset for which the icon was uploaded.
    :statuscode 200: Icon successfully uploaded
-   :statuscode 400: The icon file is empty or the request is invalid.
+   :statuscode 400: The icon is invalid, exceeds a size limit or the request is malformed.
    :statuscode 401: No user is logged in.
    :statuscode 500: Internal rotki error
 
