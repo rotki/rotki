@@ -13,8 +13,10 @@ from rotkehlchen.constants import DAY_IN_SECONDS
 from rotkehlchen.constants.assets import A_EUR, A_USD
 from rotkehlchen.externalapis.ecb import ECBRates
 from rotkehlchen.fval import FVal
+from rotkehlchen.globaldb.handler import GlobalDBHandler
+from rotkehlchen.history.types import HistoricalPrice, HistoricalPriceOracle
 from rotkehlchen.inquirer import Inquirer
-from rotkehlchen.types import Timestamp
+from rotkehlchen.types import Price, Timestamp
 
 FRIDAY: Final = Timestamp(915753600)  # 1999-01-08 UTC
 DOWNLOAD: Final = 'rotkehlchen.externalapis.ecb._download'
@@ -31,7 +33,8 @@ def archive(rows: str = LAST + FIRST) -> bytes:
 
 def test_daily_cross_rates(tmp_path: Path) -> None:
     ecb = ECBRates(tmp_path)
-    with patch(DOWNLOAD, return_value=archive()) as download:
+    data = archive('1999-01-15,1.3,0.7,130,\n' + LAST + FIRST)
+    with patch(DOWNLOAD, return_value=data) as download:
         assert ecb.query('EUR', 'USD', FRIDAY) == FVal('1.2')
         assert ecb.query('USD', 'EUR', FRIDAY) == 1 / FVal('1.2')
         assert ecb.query('GBP', 'USD', Timestamp(FRIDAY + 2 * DAY_IN_SECONDS)) == FVal('1.5')
@@ -83,23 +86,75 @@ def test_concurrent_queries(tmp_path: Path) -> None:
         download.assert_called_once()
 
 
+@pytest.mark.parametrize('use_clean_caching_directory', [True])
 def test_historical_fiat_lookup(inquirer: Inquirer, tmp_path: Path) -> None:
+    """Cache Friday's rate under the requested Sunday, keeping Monday's rate separate."""
     eur, usd = A_EUR.resolve_to_fiat_asset(), A_USD.resolve_to_fiat_asset()
+    sunday = Timestamp(FRIDAY + 2 * DAY_IN_SECONDS)
     with (
         patch.object(inquirer, '_ecb', ECBRates(tmp_path)),
-        patch(DOWNLOAD, return_value=archive()) as download,
-        patch.object(Inquirer, '_query_fiat_rates_sources', return_value=FVal(2)) as fallback,
-        patch('rotkehlchen.inquirer.GlobalDBHandler.get_historical_price') as cached,
+        patch(DOWNLOAD, return_value=archive('1999-01-11,1.3,0.7,130,\n' + LAST + FIRST)),
+        patch.object(Inquirer, '_query_fiat_rates_sources') as fallback,
     ):
-        cached.return_value.price = FVal(3)
-        assert inquirer.query_historical_fiat_exchange_rates(eur, usd, FRIDAY) == FVal(3)
-        download.assert_not_called()
-        cached.return_value = None
-        assert inquirer.query_historical_fiat_exchange_rates(eur, usd, FRIDAY) == FVal('1.2')
+        assert inquirer.query_historical_fiat_exchange_rates(
+            eur, usd, Timestamp(sunday + 3600),
+        ) == (rate := Price(FVal('1.2')))
+        assert GlobalDBHandler.get_historical_price(eur, usd, sunday, 0) == HistoricalPrice(
+            from_asset=eur,
+            to_asset=usd,
+            source=HistoricalPriceOracle.XRATESCOM,
+            timestamp=sunday,
+            price=rate,
+        )
+        assert GlobalDBHandler.get_historical_price(usd, eur, sunday, 0) is None
+        assert GlobalDBHandler.get_historical_price(eur, usd, FRIDAY, 0) is None
+        assert inquirer.query_historical_fiat_exchange_rates(
+            eur, usd, Timestamp(sunday + DAY_IN_SECONDS),
+        ) == FVal('1.3')
+        with patch.object(inquirer._ecb, 'query') as query:
+            assert inquirer.query_historical_fiat_exchange_rates(
+                eur, usd, Timestamp(sunday + DAY_IN_SECONDS - 1),
+            ) == rate
+            query.assert_not_called()
         fallback.assert_not_called()
-        with (
-            patch.object(inquirer, '_ecb', ECBRates(tmp_path / 'offline')),
-            patch(DOWNLOAD, side_effect=requests.Timeout()),
-        ):
-            assert inquirer.query_historical_fiat_exchange_rates(eur, usd, FRIDAY) == FVal(2)
-        fallback.assert_called_once()
+
+
+@pytest.mark.parametrize('use_clean_caching_directory', [True])
+def test_intraday_fiat_price_precedes_ecb(inquirer: Inquirer) -> None:
+    eur, usd = A_EUR.resolve_to_fiat_asset(), A_USD.resolve_to_fiat_asset()
+    GlobalDBHandler.add_single_historical_price(HistoricalPrice(
+        from_asset=eur,
+        to_asset=usd,
+        source=HistoricalPriceOracle.MANUAL,
+        timestamp=Timestamp(FRIDAY + 3600),
+        price=(rate := Price(FVal('1.23'))),
+    ))
+    with patch.object(inquirer._ecb, 'query') as query:
+        assert inquirer.query_historical_fiat_exchange_rates(eur, usd, FRIDAY) == rate
+        query.assert_not_called()
+
+
+@pytest.mark.parametrize('use_clean_caching_directory', [True])
+@pytest.mark.parametrize('offline', [False, True])
+def test_unavailable_ecb_rate_falls_back_to_xrates(
+        inquirer: Inquirer,
+        tmp_path: Path,
+        offline: bool,
+) -> None:
+    """A fresh archive ending on Friday cannot supply Monday's rate."""
+    eur, usd = A_EUR.resolve_to_fiat_asset(), A_USD.resolve_to_fiat_asset()
+    monday = Timestamp(FRIDAY + 3 * DAY_IN_SECONDS)
+    ecb = ECBRates(tmp_path)
+    if not offline:
+        ecb.path.write_bytes(archive())
+
+    with (
+        patch.object(inquirer, '_ecb', ecb),
+        patch(DOWNLOAD, side_effect=requests.Timeout()) as download,
+        patch('rotkehlchen.inquirer.get_historical_xratescom_exchange_rates', return_value={
+            usd: Price(FVal('1.4')),
+        }) as xrates,
+    ):
+        assert inquirer.query_historical_fiat_exchange_rates(eur, usd, monday) == FVal('1.4')
+        xrates.assert_called_once_with(eur, monday)
+        assert download.call_count == int(offline)

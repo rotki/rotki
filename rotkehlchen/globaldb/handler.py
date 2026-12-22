@@ -1469,16 +1469,23 @@ class GlobalDBHandler:
             timestamp: Timestamp,
             max_seconds_distance: int,
             sources: tuple[HistoricalPriceOracle, ...] | None = None,
+            same_day: bool = False,
     ) -> HistoricalPrice | None:
         """Gets the price around a particular timestamp
 
+        With same_day, limit the search window to the UTC day containing timestamp.
         If no price can be found returns None
         """
         querystr = (
             'SELECT from_asset, to_asset, source_type, timestamp, price FROM price_history '
             'WHERE from_asset=? AND to_asset=? AND timestamp between ? AND ?'
         )
-        querylist = [from_asset.identifier, to_asset.identifier, timestamp - max_seconds_distance, timestamp + max_seconds_distance]  # noqa: E501
+        start, end = timestamp - max_seconds_distance, timestamp + max_seconds_distance
+        if same_day:
+            daystart = timestamp - timestamp % DAY_IN_SECONDS
+            start, end = max(start, daystart), min(end, daystart + DAY_IN_SECONDS - 1)
+
+        querylist = [from_asset.identifier, to_asset.identifier, start, end]
         if sources is not None:
             if (amount := len(sources)) == 0:
                 return None

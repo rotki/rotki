@@ -102,6 +102,7 @@ class ECBRates:
     def __init__(self, data_dir: Path) -> None:
         self.path = data_dir / 'eurofxref-hist.zip'
         self._rates: Rates = {}
+        self._latest_day = 0
         self._refresh_at = 0
         self._lock = Lock()
 
@@ -114,7 +115,7 @@ class ECBRates:
                     self._refresh_at = expires
                     return
             except ARCHIVE_ERRORS as e:
-                log.warning(f'Failed to read cached ECB rates: {e}')
+                log.warning('Failed to read cached ECB rates: %s', e)
 
         try:
             rates = _parse_archive(data := _download())
@@ -131,10 +132,10 @@ class ECBRates:
             self._rates = rates
             self._refresh_at = now + DAY_IN_SECONDS
         except ARCHIVE_ERRORS as e:
-            log.warning(f'Failed to refresh ECB rates: {e}')
+            log.warning('Failed to refresh ECB rates: %s', e)
 
     def query(self, base: str, quote: str, timestamp: Timestamp) -> Price | None:
-        """Use both legs from one publication, never a later date or a suspended rate."""
+        """Only bridge gaps between publications, using both legs from the same day."""
         day = timestamp // DAY_IN_SECONDS
         if day < FIRST_DAY or timestamp > (now := ts_now()):
             return None
@@ -142,6 +143,9 @@ class ECBRates:
         with self._lock:
             if now >= self._refresh_at:
                 self._refresh(now)
+                self._latest_day = max(self._rates, default=0)
+            if day > self._latest_day:
+                return None
             rates = self._rates
 
         for offset in range(MAX_LOOKBACK + 1):

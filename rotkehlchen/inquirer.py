@@ -1866,6 +1866,7 @@ class Inquirer:
             to_asset=to_fiat_currency,
             timestamp=timestamp,
             max_seconds_distance=DAY_IN_SECONDS,
+            same_day=True,
         )
         if price_cache_entry:
             return price_cache_entry.price
@@ -1875,6 +1876,13 @@ class Inquirer:
             quote=to_fiat_currency.identifier,
             timestamp=timestamp,
         )) is not None:
+            GlobalDBHandler.add_historical_prices([HistoricalPrice(
+                from_asset=from_fiat_currency,
+                to_asset=to_fiat_currency,
+                source=HistoricalPriceOracle.XRATESCOM,
+                timestamp=timestamp_to_daystart_timestamp(timestamp),
+                price=rate,
+            )])
             return rate
 
         if (rate := Inquirer._query_fiat_rates_sources(
