@@ -7,6 +7,7 @@ import { isErr } from 'plainfp/result';
 import { computed, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { noSubmit, useForm } from '@/modules/core/form/use-form';
+import { captureSession } from '@/modules/core/session/session-lifecycle';
 import { dataIssueDivergenceKey, type RepullState, useDataIssueDivergenceStore } from '@/modules/history/data-issues/use-data-issue-divergence-store';
 import { type RepullingBlockchainFormState, repullingBlockchainSchema } from '@/modules/history/events/tx/repulling-forms';
 import { useHistoryTransactionDecoding } from '@/modules/history/events/tx/use-history-transaction-decoding';
@@ -24,7 +25,7 @@ const { t } = useI18n({ useScope: 'global' });
 const editing = ref<boolean>(false);
 const store = useDataIssueDivergenceStore();
 const { repullingTransactions } = useHistoryTransactions();
-const { decodeTransactionsTask } = useHistoryTransactionDecoding();
+const { decodeAfterRefetch } = useHistoryTransactionDecoding();
 
 const key = computed<string>(() => dataIssueDivergenceKey(issue));
 const state = computed<RepullState | undefined>(() => store.repulls.get(get(key)));
@@ -71,6 +72,20 @@ function repullPayload(): Required<RepullingTransactionPayload> | undefined {
   return { address: issue.locationLabel, chain, fromTimestamp, toTimestamp };
 }
 
+async function refetchAndDecode(
+  payload: Required<RepullingTransactionPayload>,
+  sameSession: () => boolean,
+): Promise<RepullState> {
+  const result = await repullingTransactions(payload);
+  if (!sameSession() || !result)
+    return 'failed';
+
+  if (result.newTransactionsCount > 0 || result.needsDecoding)
+    return isErr(await decodeAfterRefetch(payload.chain)) ? 'failed' : 'updated';
+
+  return result.newHistoryEventsCount ? 'updated' : 'empty';
+}
+
 async function repull(): Promise<void> {
   if (get(disabled))
     return;
@@ -78,30 +93,21 @@ async function repull(): Promise<void> {
   if (!payload)
     return;
 
+  const sameSession = captureSession();
   const requestKey = get(key);
   store.setRepull(requestKey, 'repulling');
+  let outcome: RepullState;
   try {
-    const result = await repullingTransactions(payload);
-    if (!result) {
-      store.setRepull(requestKey, 'failed');
-      return;
-    }
-    const needsDecoding = result.newTransactionsCount > 0 || result.needsDecoding;
-    if (!needsDecoding && !result.newHistoryEventsCount) {
-      store.setRepull(requestKey, 'empty');
-      return;
-    }
-
-    if (needsDecoding && isErr(await decodeTransactionsTask(payload.chain))) {
-      store.setRepull(requestKey, 'failed');
-      return;
-    }
-    store.setResult(requestKey, undefined);
-    store.setRepull(requestKey, 'updated');
+    outcome = await refetchAndDecode(payload, sameSession);
   }
   catch {
-    store.setRepull(requestKey, 'failed');
+    outcome = 'failed';
   }
+  if (!sameSession())
+    return;
+  if (outcome === 'updated')
+    store.setResult(requestKey, undefined);
+  store.setRepull(requestKey, outcome);
 }
 
 watch(() => store.results.get(get(key)), () => {

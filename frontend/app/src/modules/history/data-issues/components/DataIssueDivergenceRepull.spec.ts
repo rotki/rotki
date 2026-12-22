@@ -1,32 +1,57 @@
+import type { useHistoryEventsApi } from '@/modules/history/api/events/use-history-events-api';
 import type { DataIssue } from '@/modules/history/data-issues/schemas';
-import type { useHistoryTransactionDecoding } from '@/modules/history/events/tx/use-history-transaction-decoding';
 import type { useHistoryTransactions } from '@/modules/history/events/tx/use-history-transactions';
 import { createMock } from '@test/utils/create-mock';
 import { flushPromises, mount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
-import { err, ok } from 'plainfp/result';
+import { err, ok, type Result } from 'plainfp/result';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { TaskFailed } from '@/modules/core/tasks/task-result';
+import { beginSession, endSession } from '@/modules/core/session/session-lifecycle';
+import { type TaskError, TaskFailed } from '@/modules/core/tasks/task-result';
 import { HistoricalBalanceDivergenceResponse } from '@/modules/history/balances/types';
 import { dataIssueDivergenceKey, useDataIssueDivergenceStore } from '@/modules/history/data-issues/use-data-issue-divergence-store';
+import { useHistoryTransactionDecoding } from '@/modules/history/events/tx/use-history-transaction-decoding';
 import DataIssueDivergenceRepull from './DataIssueDivergenceRepull.vue';
 
-const { decode, repull } = vi.hoisted(() => ({
-  decode: vi.fn<ReturnType<typeof useHistoryTransactionDecoding>['decodeTransactionsTask']>(),
+const { decode, decodeTransactions, repull } = vi.hoisted(() => ({
+  decode: vi.fn<() => Promise<Result<boolean, TaskError>>>(),
+  decodeTransactions: vi.fn<ReturnType<typeof useHistoryEventsApi>['decodeTransactions']>(),
   repull: vi.fn<ReturnType<typeof useHistoryTransactions>['repullingTransactions']>(),
 }));
 
 vi.mock('@/modules/history/events/tx/use-history-transactions', () => ({
   useHistoryTransactions: (): object => ({ repullingTransactions: repull }),
 }));
-vi.mock('@/modules/history/events/tx/use-history-transaction-decoding', () => ({
-  useHistoryTransactionDecoding: (): object => ({ decodeTransactionsTask: decode }),
+
+vi.mock('@/modules/history/api/events/use-history-events-api', () => ({
+  useHistoryEventsApi: (): object => ({ decodeTransactions }),
+}));
+
+vi.mock('@/modules/core/tasks/use-task-handler', () => ({
+  useTaskHandler: (): object => ({
+    async runTask(task: () => Promise<unknown>): Promise<Result<boolean, TaskError>> {
+      await task();
+      return decode();
+    },
+  }),
+}));
+
+vi.mock('@/modules/core/common/use-supported-chains', () => ({
+  useSupportedChains: (): object => ({ getChainName: (chain: string): string => chain }),
 }));
 
 const address = '0x0000000000000000000000000000000000000001';
 const empty = { newHistoryEventsCount: 0, newTransactions: {}, newTransactionsCount: 0 };
 const submit = '[data-testid="divergence-repull"]';
 const adjust = '[data-testid="divergence-adjust-range"]';
+
+function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((resolveFn) => {
+    resolve = resolveFn;
+  });
+  return { promise, resolve };
+}
 
 function mountRepull(start?: number, busy = false): ReturnType<typeof mount> {
   const chain = start === undefined ? 'arbitrum_one' : 'optimism';
@@ -60,7 +85,8 @@ describe('divergence transaction re-pull', () => {
     setActivePinia(createPinia());
     vi.resetAllMocks();
     repull.mockResolvedValue(empty);
-    decode.mockResolvedValue(ok(undefined));
+    decodeTransactions.mockResolvedValue({ taskId: 1 });
+    decode.mockResolvedValue(ok(true));
   });
 
   it.each([
@@ -93,7 +119,7 @@ describe('divergence transaction re-pull', () => {
     const wrapper = mountRepull(1699999954);
     await wrapper.get(submit).trigger('click');
     await flushPromises();
-    expect(decode).toHaveBeenCalledWith('optimism');
+    expect(decodeTransactions).toHaveBeenCalledExactlyOnceWith('optimism', false);
     expect(wrapper.find(submit).exists()).toBe(false);
     expect(wrapper.text()).toContain('data_issues.detail.divergence_repull.updated');
   });
@@ -108,9 +134,55 @@ describe('divergence transaction re-pull', () => {
     expect(wrapper.text()).toContain('data_issues.detail.divergence_repull.failed');
     await wrapper.get(submit).trigger('click');
     await flushPromises();
-    expect(decode).toHaveBeenNthCalledWith(2, 'optimism');
+    expect(decode).toHaveBeenCalledTimes(2);
     expect(wrapper.text()).toContain('data_issues.detail.divergence_repull.updated');
     expect(wrapper.find(submit).exists()).toBe(false);
+  });
+
+  it.each([
+    { newTransactionsCount: 1 },
+    { needsDecoding: true, newTransactionsCount: 0 },
+  ])('should wait for a fresh decode before clearing the comparison with %o', async (changes) => {
+    const previous = deferred<Result<boolean, TaskError>>();
+    const fresh = deferred<Result<boolean, TaskError>>();
+    decode.mockReturnValueOnce(previous.promise).mockReturnValueOnce(fresh.promise);
+    repull.mockResolvedValue({ ...empty, ...changes });
+    const wrapper = mountRepull(1699999954);
+    const pending = useHistoryTransactionDecoding().decodeTransactionsTask('optimism');
+    await flushPromises();
+    expect(decode).toHaveBeenCalledOnce();
+
+    await wrapper.get(submit).trigger('click');
+    await flushPromises();
+    expect(decode).toHaveBeenCalledOnce();
+    previous.resolve(ok(true));
+    await pending;
+    await flushPromises();
+    expect(decode).toHaveBeenCalledTimes(2);
+    expect(wrapper.get(submit).attributes('disabled')).toBeDefined();
+    expect(useDataIssueDivergenceStore().results.size).toBe(1);
+
+    fresh.resolve(ok(true));
+    await flushPromises();
+    expect(useDataIssueDivergenceStore().results.size).toBe(0);
+    expect(wrapper.text()).toContain('data_issues.detail.divergence_repull.updated');
+  });
+
+  it('should discard a pending decode when the session changes', async () => {
+    const previous = deferred<Result<boolean, TaskError>>();
+    decode.mockReturnValueOnce(previous.promise);
+    repull.mockResolvedValue({ ...empty, needsDecoding: true });
+    const wrapper = mountRepull(1699999954);
+    const pending = useHistoryTransactionDecoding().decodeTransactionsTask('optimism');
+    await wrapper.get(submit).trigger('click');
+    await flushPromises();
+    endSession();
+    beginSession();
+    previous.resolve(ok(true));
+    await pending;
+    await flushPromises();
+    expect(decode).toHaveBeenCalledOnce();
+    expect(useDataIssueDivergenceStore().results.size).toBe(1);
   });
 
   it('should prevent overlapping submissions and keep a failed range available for retry', async () => {
