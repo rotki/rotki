@@ -219,6 +219,7 @@ class Birdeye(
                 cause=FailureCause.BAD_DATA,
             )
 
+        self._rate_limiter.note_success()
         return data
 
     @staticmethod

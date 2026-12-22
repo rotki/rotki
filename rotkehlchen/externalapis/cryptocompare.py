@@ -427,7 +427,7 @@ class Cryptocompare(
                 # backoff and retry 3 times =  1 + 1.5 + 3 = at most 5.5 secs
                 # Failing is also fine, since all calls have secondary data sources
                 # for example coingecko
-                if json_ret.get('Message', None) == RATE_LIMIT_MSG:
+                if (rate_limited := json_ret.get('Message') == RATE_LIMIT_MSG):
                     self.last_rate_limit = ts_now()
                     self._rate_limiter.shrink_after_429()
                     if tries >= 1:
@@ -460,6 +460,8 @@ class Cryptocompare(
                     )
                     raise RemoteError(error_message, cause=FailureCause.REMOTE_REJECTED)
 
+                if response.status_code == 200 and not rate_limited:
+                    self._rate_limiter.note_success()
                 return json_ret.get('Data', json_ret)
             except KeyError as e:
                 raise RemoteError(

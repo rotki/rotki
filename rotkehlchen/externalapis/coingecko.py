@@ -700,14 +700,13 @@ class Coingecko(
             )
             raise RemoteError(msg, cause=cause_for_status(response.status_code))
 
-        self._rate_limiter.note_success()
-
         try:
             decoded_json = json.loads(response.text)
         except json.decoder.JSONDecodeError as e:
             msg = f'Invalid JSON in Coingecko response. {e}'
             raise RemoteError(msg, cause=FailureCause.BAD_DATA) from e
 
+        self._rate_limiter.note_success()
         return decoded_json
 
     def asset_data(self, asset_coingecko_id: str) -> CoingeckoAssetData:

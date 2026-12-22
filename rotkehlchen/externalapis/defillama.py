@@ -190,6 +190,7 @@ class Defillama(
             msg = f'Invalid JSON in Defillama response. {e}'
             raise RemoteError(msg, cause=FailureCause.BAD_DATA) from e
 
+        self._rate_limiter.note_success()
         return decoded_json
 
     def _get_asset_id(self, asset: AssetWithOracles) -> str:
