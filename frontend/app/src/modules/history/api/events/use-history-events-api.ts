@@ -76,6 +76,7 @@ interface UseHistoryEventsApiReturn {
   getEventDetails: (identifier: number) => Promise<HistoryEventDetail>;
   getHistoryEventGroupPosition: (groupIdentifier: string, payload?: Partial<HistoryEventRequestPayload>) => Promise<number>;
   addTransactionHash: (payload: AddTransactionHashPayload) => Promise<boolean>;
+  hasPendingTransactions: (payload: RepullingTransactionPayload) => Promise<boolean>;
   repullingTransactions: (payload: RepullingTransactionPayload) => Promise<PendingTask>;
   repullingEthStakingEvents: (payload: RepullingEthStakingPayload) => Promise<PendingTask>;
   repullingExchangeEvents: (payload: RepullingExchangeEventsPayload) => Promise<PendingTask>;
@@ -196,6 +197,11 @@ export function useHistoryEventsApi(): UseHistoryEventsApiReturn {
       validStatuses: VALID_TASK_STATUS,
     },
   );
+
+  const hasPendingTransactions = async (payload: RepullingTransactionPayload): Promise<boolean> => {
+    const response = await api.get<unknown>('/blockchains/transactions/refetch', { query: { ...payload } });
+    return z.object({ needsDecoding: z.boolean() }).parse(response).needsDecoding;
+  };
 
   const repullingTransactions = async (payload: RepullingTransactionPayload): Promise<PendingTask> => {
     const response = await api.post<PendingTask>(
@@ -378,6 +384,7 @@ export function useHistoryEventsApi(): UseHistoryEventsApiReturn {
     queryOnlineHistoryEvents,
     repullingEthStakingEvents,
     repullingExchangeEvents,
+    hasPendingTransactions,
     repullingTransactions,
   };
 }

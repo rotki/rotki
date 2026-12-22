@@ -5315,6 +5315,20 @@ class RestAPI:
             'failed_prices_timestamps': failed_prices_ts,
         })
 
+    def get_refetch_status(
+            self,
+            chain: SupportedBlockchain,
+            address: ChecksumEvmAddress,
+            from_timestamp: Timestamp,
+            to_timestamp: Timestamp,
+    ) -> Response:
+        return api_response(self.transactions_service.get_refetch_status(
+            chain=chain,
+            address=address,
+            from_timestamp=from_timestamp,
+            to_timestamp=to_timestamp,
+        ))
+
     @async_api_call()
     def force_refetch_transactions(
             self,

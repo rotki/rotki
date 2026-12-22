@@ -106,6 +106,13 @@ describe('history/events/tx/RepullingBlockchainForm.vue', () => {
     return value.map(String);
   }
 
+  it.each([1700000000, 1700000001])('should reject a start at or beyond the end (%s)', async (fromTimestamp) => {
+    harness = createWrapper({ ...basePayload(), fromTimestamp });
+    await vi.advanceTimersToNextTimerAsync();
+    expect(await harness.validate()).toBe(false);
+    expect(messages('DateTimeRangePicker', 'endErrorMessages')).toContain('generate.validation.end_after_start');
+  });
+
   it('should accept a fully filled payload', async () => {
     harness = createWrapper();
     await vi.advanceTimersToNextTimerAsync();

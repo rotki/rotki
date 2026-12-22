@@ -18715,6 +18715,20 @@ Historical Balance Queries
 Refetch transactions for a specific time period
 ===================================================
 
+.. http:get:: /api/(version)/blockchains/transactions/refetch
+
+   Check the local database after decoding a refetched EVM account window. This does not query indexers.
+   A successful decode task can leave transactions pending, for example when a receipt is still unavailable.
+
+   :query string chain: Required EVM chain identifier.
+   :query string address: Required EVM account.
+   :query int from_timestamp: Inclusive start in seconds, defaulting to zero.
+   :query int to_timestamp: Inclusive end in seconds, defaulting to the current time.
+   :resjson bool needs_decoding: True if any transaction in this window still lacks a decoded marker.
+   :statuscode 200: The local check completed.
+   :statuscode 400: Invalid chain, address or interval.
+   :statuscode 401: User is not logged in.
+
 .. http:post:: /api/(version)/blockchains/transactions/refetch
 
    Doing a POST on the transactions refetch endpoint will force a re-query of transactions for the
@@ -18767,10 +18781,12 @@ Refetch transactions for a specific time period
           "message": ""
       }
 
+   :resjson bool needs_decoding: Present and true when a refetch for one EVM chain and address inserted no new hashes but the requested interval still contains undecoded transactions for that address, including transactions without receipts.
    :resjson int new_transactions_count: The number of new transactions found and added to the database.
    :resjson dict new_transactions: Mapping of chain to list of new transaction hashes.
    :resjson list new_transactions[chain]: New transaction hashes for the chain (Solana uses the transaction signature).
-   :statuscode 200: Transactions successfully refetched.
+   :statuscode 200: Transactions successfully refetched. Bulk requests can skip failed addresses.
+   :statuscode 502: The indexer failed or returned invalid data for a request specifying both chain and address.
    :statuscode 401: User is not logged in.
    :statuscode 400: Invalid parameters such as from_timestamp > to_timestamp. Address not tracked by rotki.
    :statuscode 500: Internal rotki error

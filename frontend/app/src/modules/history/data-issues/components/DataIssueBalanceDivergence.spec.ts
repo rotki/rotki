@@ -49,6 +49,7 @@ const { state, diagnostic, boundary } = await vi.hoisted(async () => {
       error: ref<string>(),
       loading: computed<boolean>(() => get(state.loading)),
       missingArchive: computed<boolean>(() => get(state.missingArchive)),
+      repullState: computed<undefined>(() => undefined),
       search: vi.fn<() => Promise<void>>(),
       searchTimestamp: computed<number>(() => get(state.searchTimestamp)),
       status: computed<HistoricalBalanceDivergenceResponse['status'] | undefined>(() => get(state.status)),
@@ -68,6 +69,7 @@ function mountDiagnostic(busy = false): ReturnType<typeof mount> {
   return mount(DataIssueBalanceDivergence, {
     global: {
       stubs: {
+        DataIssueDivergenceRepull: true,
         DateDisplay: { name: 'DateDisplay', props: { timestamp: Number, milliseconds: Boolean }, template: '<span>{{ timestamp }}</span>' },
         DivergenceComparison: {
           emits: ['view'],

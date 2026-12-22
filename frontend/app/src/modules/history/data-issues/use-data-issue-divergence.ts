@@ -9,7 +9,7 @@ import { useArchiveNodes } from '@/modules/history/balances/use-archive-nodes';
 import { type DivergenceBoundaryEvent, useBalanceDivergence } from '@/modules/history/balances/use-balance-divergence';
 import { IssueKind } from '@/modules/history/data-issues/constants';
 import { costBasisDivergenceTimestamp } from '@/modules/history/data-issues/use-data-issue-cost-basis-context';
-import { dataIssueDivergenceKey, useDataIssueDivergenceStore } from '@/modules/history/data-issues/use-data-issue-divergence-store';
+import { dataIssueDivergenceKey, type RepullState, useDataIssueDivergenceStore } from '@/modules/history/data-issues/use-data-issue-divergence-store';
 import { PinnedNames } from '@/modules/session/types';
 import { usePinnedPanel } from '@/modules/shell/pinned/use-pinned-panel';
 
@@ -23,6 +23,7 @@ interface UseDataIssueDivergenceReturn {
   error: Readonly<Ref<string | undefined>>;
   loading: ComputedRef<boolean>;
   missingArchive: ComputedRef<boolean>;
+  repullState: ComputedRef<RepullState | undefined>;
   search: () => Promise<void>;
   /** Effective inclusive upper bound (ms) queried on-chain and shown in the scope tooltip. */
   searchTimestamp: ComputedRef<number>;
@@ -82,8 +83,10 @@ export function useDataIssueDivergence(issue: MaybeRefOrGetter<DataIssue>): UseD
   const hasArchive = hasArchiveNode(chain);
   const loading = computed<boolean>(() => get(divergence.loading) || get(running).has(get(key)));
   const missingArchive = computed<boolean>(() => get(available) && !get(checkingArchive) && !get(hasArchive));
+  const repullState = computed<RepullState | undefined>(() => store.repulls.get(get(key)));
   const canSearch = computed<boolean>(() => get(available) && !get(checkingArchive)
-    && get(hasArchive) && !get(loading));
+    && get(hasArchive) && !get(loading)
+    && get(repullState) !== 'repulling');
   const status = computed<HistoricalBalanceDivergenceResponse['status'] | undefined>(() => get(divergence.result)?.status);
   const error = computed<string | undefined>(() => get(errors).get(get(key)));
 
@@ -93,6 +96,7 @@ export function useDataIssueDivergence(issue: MaybeRefOrGetter<DataIssue>): UseD
       return;
 
     const searchKey = get(key);
+    store.setRepull(searchKey);
     store.setRunning(searchKey, true);
     try {
       await divergence.find(scope);
@@ -122,6 +126,7 @@ export function useDataIssueDivergence(issue: MaybeRefOrGetter<DataIssue>): UseD
     error,
     loading,
     missingArchive,
+    repullState,
     search,
     searchTimestamp,
     status,

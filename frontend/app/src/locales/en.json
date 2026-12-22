@@ -941,8 +941,10 @@
       }
     },
     "repulling_transaction": {
+      "pending": "Some transactions in this range are still waiting to be decoded. Try again later.",
       "success": {
         "action": "See pulled transactions",
+        "decoded": "Previously pending transactions were decoded.",
         "description": "{length} transaction re-pulled | {length} transactions re-pulled",
         "events_description": "{length} event re-pulled | {length} events re-pulled",
         "no_tx_description": "No transactions re-pulled"
@@ -951,7 +953,8 @@
         "description": "Re-pulling transactions for {address} ({chain}) {dateRange}.",
         "no_address_or_chain_transaction": "Re-pulling transactions {dateRange}",
         "title": "Re-pulling transactions"
-      }
+      },
+      "unverified": "Could not verify whether decoding finished. Try again later."
     },
     "session": {
       "add_queriable_address": {
@@ -3351,6 +3354,17 @@
       "divergence_from_start": "The balance already differs at the first tracked event. An earlier event may be missing, or the first event's amount may be wrong.",
       "divergence_next_step": "Check the first diverged event for a wrong amount, or look for a missing event between the last matching and first diverged events.",
       "divergence_no_mismatch": "The cause is probably not a missing or wrong event in this wallet. Look for an ignored event, or an event recorded under another account or protocol.",
+      "divergence_repull": {
+        "adjust": "Adjust range",
+        "custom": "Re-pull transactions",
+        "earlier": "Re-pull through the first event",
+        "empty": "No new transactions were returned. Try a wider range or review the first diverged event.",
+        "failed": "The re-pull did not finish. Check the task center for details.",
+        "reset": "Use suggested range",
+        "scope": "Check indexers for this account on {chain} from the start of the chain through the first tracked event.",
+        "updated": "History updated. Search again to check the balance.",
+        "window": "Re-pull this window"
+      },
       "divergence_scope": "Compares the tracked wallet balance with the on-chain balance up to {date}.",
       "event_date": "Affected event:",
       "match_in_history": "Match in history",
@@ -8791,6 +8805,7 @@
       "no_accounts": "You don't have any blockchain accounts registered. Please {link} first.",
       "no_exchanges": "You don't have any exchanges connected. Please {link} first.",
       "validation": {
+        "before_epoch": "The date cannot be before 1 January 1970 UTC.",
         "date_non_empty": "The date cannot be empty",
         "entry_type_non_empty": "Please select an event type",
         "exchange_non_empty": "Please select an exchange"

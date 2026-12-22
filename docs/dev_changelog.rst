@@ -29,6 +29,12 @@ Asset icons
 * ``POST``, ``PUT`` and ``PATCH`` on ``/api/(version)/assets/icon/modify`` now require a logged-in user and return ``401`` otherwise.
 * ``POST`` and ``PUT`` on ``/api/(version)/assets/icon/modify`` validate the file contents and reject invalid icons with ``400`` while preserving the previous icon. The file limit is 2 MiB. Raster icons must be static and at most 2048 × 2048 pixels.
 
+Transaction refetch
+-------------------
+
+* **New Endpoint**: ``GET /api/(version)/blockchains/transactions/refetch`` checks whether an EVM account still has pending transactions in the requested interval after decoding.
+* **Changed Endpoint**: ``POST /api/(version)/blockchains/transactions/refetch`` reports indexer failures for a specific chain and address. The optional ``needs_decoding`` flag signals pending EVM transactions in that window even when no new hashes were inserted.
+
 Google Calendar
 ---------------
 

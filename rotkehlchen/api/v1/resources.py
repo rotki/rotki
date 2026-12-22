@@ -192,6 +192,7 @@ from rotkehlchen.api.v1.schemas import (
     QueryCalendarSchema,
     RealizedPnlSchema,
     RefetchStakingEventsSchema,
+    RefetchStatusSchema,
     RefetchTransactionsSchema,
     RefreshProtocolDataSchema,
     RemediationPlanApplySchema,
@@ -4647,6 +4648,22 @@ class HistoricalPricesPerAssetResource(BaseMethodView):
 
 
 class RefetchTransactionsResource(BaseMethodView):
+
+    @require_loggedin_user()
+    @use_kwargs(RefetchStatusSchema(), location='json_and_query')
+    def get(
+            self,
+            chain: SupportedBlockchain,
+            address: ChecksumEvmAddress,
+            from_timestamp: Timestamp,
+            to_timestamp: Timestamp,
+    ) -> Response:
+        return self.rest_api.get_refetch_status(
+            chain=chain,
+            address=address,
+            from_timestamp=from_timestamp,
+            to_timestamp=to_timestamp,
+        )
 
     def make_post_schema(self) -> RefetchTransactionsSchema:
         return RefetchTransactionsSchema(db=self.rest_api.rotkehlchen.data.db)
