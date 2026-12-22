@@ -32,6 +32,7 @@ from rotkehlchen.locations.chains import (
 from rotkehlchen.locations.constants import (
     LOCATION_ETHEREUM,
 )
+from rotkehlchen.tasks.assets import MULTISEND_SPAM_THRESHOLD
 from rotkehlchen.tests.utils.constants import A_OPTIMISM_USDT
 from rotkehlchen.tests.utils.ethereum import INFURA_ETH_NODE, get_decoded_events_of_transaction
 from rotkehlchen.tests.utils.factories import (
@@ -41,10 +42,12 @@ from rotkehlchen.tests.utils.factories import (
 )
 from rotkehlchen.tests.utils.messages import consume_errors, consume_warnings
 from rotkehlchen.types import (
+    SPAM_PROTOCOL,
     ChainID,
     EvmTransaction,
     Timestamp,
     TimestampMS,
+    TokenKind,
     deserialize_evm_tx_hash,
 )
 from rotkehlchen.utils.hexbytes import hexstring_to_bytes
@@ -566,6 +569,7 @@ def test_erc721_batch_only_detects_tracked_transfers(
 
     Many ERC721 contracts also log an Approval for each id they mint, as the smartdiving.game mints
     to 150 accounts at once on Polygon do. Those of untracked owners must not create tokens either.
+    The batch goes to 3000 wallets in a transaction the user did not send, so it is spam.
     """
     user = gnosis_accounts[0]
     decoder = gnosis_manager.transactions_decoder
@@ -633,6 +637,7 @@ def test_erc721_batch_only_detects_tracked_transfers(
             (WSMessageType.NEW_TOKEN_DETECTED, {
                 'token_identifier': identifier,
                 'token_kind': 'evm',
+                'is_ignored': True,
                 'seen_tx_reference': str(transaction.tx_hash),
             }),
         ]
@@ -641,6 +646,158 @@ def test_erc721_batch_only_detects_tracked_transfers(
         ) == events
         assert database.msg_aggregator.consume_held() == ([], 0)
         query.assert_called_once_with(collection)
+
+
+def _decode_erc721_mint(
+        database: DBHandler,
+        gnosis_manager: GnosisManager,
+        collection: ChecksumEvmAddress,
+        user: ChecksumEvmAddress,
+        recipients: int,
+        from_address: ChecksumEvmAddress | None = None,
+) -> None:
+    """Decode a mint of one id to each recipient, the user getting id 3"""
+    transaction = EvmTransaction(
+        tx_hash=make_evm_tx_hash(),
+        chain_id=ChainID.GNOSIS,
+        timestamp=Timestamp(1700000000),
+        block_number=31000000,
+        from_address=from_address or make_evm_address(),
+        to_address=collection,
+        value=0,
+        gas=20000000,
+        gas_price=1,
+        gas_used=15000000,
+        input_data=b'',
+        nonce=0,
+    )
+    with database.user_write() as cursor:
+        DBEvmTx(database).add_transactions(cursor, [transaction], relevant_address=user)
+
+    receipt = EvmTxReceipt(
+        tx_hash=transaction.tx_hash,
+        chain_id=ChainID.GNOSIS,
+        contract_address=None,
+        status=True,
+        tx_type=0,
+        logs=[EvmTxReceiptLog(
+            log_index=i,
+            data=b'',
+            address=collection,
+            topics=[
+                ERC20_OR_ERC721_TRANSFER,
+                address_to_bytes32(ZERO_ADDRESS),
+                address_to_bytes32(user if i == 3 else make_evm_address()),
+                i.to_bytes(32),
+            ],
+        ) for i in range(recipients)],
+    )
+    with patch.object(
+        gnosis_manager.transactions_decoder.evm_inquirer,
+        'get_erc721_contract_info',
+        return_value={'name': 'NFT Mining', 'symbol': 'NFTM'},
+    ):
+        gnosis_manager.transactions_decoder.decode_transaction_without_persistence(
+            transaction, receipt, reload=False,
+        )
+
+
+def _is_hidden_erc721(database: DBHandler, collection: ChecksumEvmAddress, token_id: int) -> bool:
+    """Check if the ERC721 token is marked as spam and ignored. Fails if only one of them is."""
+    token = get_evm_token(
+        evm_address=collection,
+        chain_id=ChainID.GNOSIS,
+        token_kind=TokenKind.ERC721,
+        collectible_id=str(token_id),
+    )
+    assert token is not None
+    with database.conn.read_ctx() as cursor:
+        is_ignored = token.identifier in database.get_ignored_asset_ids(cursor)
+
+    assert is_ignored is (token.protocol == SPAM_PROTOCOL)
+    return is_ignored
+
+
+@pytest.mark.parametrize('gnosis_accounts', [[make_evm_address(), make_evm_address()]])
+@pytest.mark.parametrize(('recipients', 'sent_by_user', 'expected_hidden'), [
+    (MULTISEND_SPAM_THRESHOLD + 1, False, True),
+    (MULTISEND_SPAM_THRESHOLD, False, False),
+    (MULTISEND_SPAM_THRESHOLD + 1, True, False),
+])
+def test_erc721_mass_mint_is_hidden(
+        database: DBHandler,
+        gnosis_accounts: list[ChecksumEvmAddress],
+        gnosis_manager: GnosisManager,
+        recipients: int,
+        sent_by_user: bool,
+        expected_hidden: bool,
+) -> None:
+    """An ERC721 collection minted to many wallets starts hidden, unless the user sent the
+    transaction. Seen on Polygon with `NFT Mining`, minted to 300 wallets in one transaction."""
+    collection, user = make_evm_address(), gnosis_accounts[0]
+    _decode_erc721_mint(
+        database=database,
+        gnosis_manager=gnosis_manager,
+        collection=collection,
+        user=user,
+        recipients=recipients,
+        from_address=gnosis_accounts[1] if sent_by_user else None,
+    )
+    assert _is_hidden_erc721(database, collection, token_id=3) is expected_hidden
+
+
+@pytest.mark.parametrize('gnosis_accounts', [[make_evm_address()]])
+def test_erc721_mass_mint_of_a_used_collection(
+        database: DBHandler,
+        gnosis_accounts: list[ChecksumEvmAddress],
+        gnosis_manager: GnosisManager,
+) -> None:
+    """A mass mint of a collection the user has used in an own transaction is kept"""
+    collection, user = make_evm_address(), gnosis_accounts[0]
+    transaction = EvmTransaction(
+        tx_hash=make_evm_tx_hash(),
+        chain_id=ChainID.GNOSIS,
+        timestamp=Timestamp(1690000000),
+        block_number=30000000,
+        from_address=user,
+        to_address=collection,
+        value=0,
+        gas=100000,
+        gas_price=1,
+        gas_used=90000,
+        input_data=b'',
+        nonce=0,
+    )
+    with database.user_write() as write_cursor:
+        DBEvmTx(database).add_transactions(write_cursor, [transaction], relevant_address=user)
+        tx_id = transaction.get_or_query_db_id(write_cursor)
+        write_cursor.execute(
+            'INSERT INTO evmtx_receipts(tx_id, contract_address, status, type) VALUES(?, ?, ?, ?)',
+            (tx_id, None, 1, 0),
+        )
+        log_id = write_cursor.execute(
+            'INSERT INTO evmtx_receipt_logs(tx_id, log_index, data, address) '
+            'VALUES(?, ?, ?, ?) RETURNING identifier',
+            (tx_id, 0, b'', collection),
+        ).fetchone()[0]
+        write_cursor.executemany(
+            'INSERT INTO evmtx_receipt_log_topics(log, topic, topic_index) VALUES(?, ?, ?)',
+            [(log_id, topic, index) for index, topic in enumerate((
+                ERC20_OR_ERC721_TRANSFER,
+                address_to_bytes32(ZERO_ADDRESS),
+                address_to_bytes32(user),
+                (1000).to_bytes(32),
+            ))],
+        )
+
+    _decode_erc721_mint(
+        database=database,
+        gnosis_manager=gnosis_manager,
+        collection=collection,
+        user=user,
+        recipients=MULTISEND_SPAM_THRESHOLD + 1,
+    )
+    assert _is_hidden_erc721(database, collection, token_id=3) is False
 
 
 @pytest.mark.parametrize('ethereum_accounts', [['0x4bBa290826C253BD854121346c370a9886d1bC26']])
