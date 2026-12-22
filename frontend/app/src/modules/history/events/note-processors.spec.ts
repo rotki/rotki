@@ -53,6 +53,17 @@ describe('note word processors', () => {
       expect(() => processor(createContext('09/09/2026', { shouldFormatAllAmount: true }))).not.toThrow();
   });
 
+  it('should not treat the id of an NFT as an amount', () => {
+    const processedWords = ['Receive', '1', 'Apes', 'with', 'id', '1', 'from', '0xabc'];
+    const amountArr = [bigNumberify(1)];
+    const formatted = (index: number): unknown[] => WORD_PROCESSORS
+      .map(processor => processor(createContext(processedWords[index], { amountArr, index, processedWords })))
+      .filter(Boolean);
+
+    expect(formatted(1)).toHaveLength(1);
+    expect(formatted(5)).toHaveLength(0);
+  });
+
   it('should still recognise a genuine amount', () => {
     const results = WORD_PROCESSORS.map(processor => processor(createContext('100'))).filter(Boolean);
 
