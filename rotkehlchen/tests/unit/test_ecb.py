@@ -3,20 +3,21 @@ from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from pathlib import Path
 from typing import Final
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from zipfile import ZipFile
 
 import pytest
 import requests
 
-from rotkehlchen.constants import DAY_IN_SECONDS
+from rotkehlchen.constants import APPDIR_NAME, DAY_IN_SECONDS
 from rotkehlchen.constants.assets import A_EUR, A_USD
-from rotkehlchen.externalapis.ecb import ECBRates
+from rotkehlchen.externalapis.ecb import ECBRates, _download
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.types import HistoricalPrice, HistoricalPriceOracle
 from rotkehlchen.inquirer import Inquirer
 from rotkehlchen.types import Price, Timestamp
+from rotkehlchen.utils.misc import ts_now
 
 FRIDAY: Final = Timestamp(915753600)  # 1999-01-08 UTC
 DOWNLOAD: Final = 'rotkehlchen.externalapis.ecb._download'
@@ -37,8 +38,14 @@ def archive(rows: str = LAST + FIRST) -> bytes:
     return buffer.getvalue()
 
 
+def _write_cached_archive(ecb: ECBRates, data: bytes) -> None:
+    ecb.path.parent.mkdir(parents=True, exist_ok=True)
+    ecb.path.write_bytes(data)
+
+
 def test_daily_cross_rates(tmp_path: Path) -> None:
     ecb = ECBRates(tmp_path)
+    assert ecb.path == tmp_path / APPDIR_NAME / 'eurofxref-hist.zip'
     data = archive('1999-01-15,1.3,0.7,130,\n' + LAST + FIRST)
     with patch(DOWNLOAD, return_value=data) as download:
         assert ecb.query('EUR', 'USD', FRIDAY) == FVal('1.2')
@@ -55,12 +62,13 @@ def test_daily_cross_rates(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize('bad_data', [
     b'broken zip', archive(FIRST), archive(LAST), archive(FIRST + FIRST),
+    archive('1999-01-07,1.2,0.8,129,\n' + FIRST),
     archive(LAST.replace('1.2', 'NaN') + FIRST), archive(LAST.replace('1.2', '0') + FIRST),
-    archive(LAST.replace('0.8', 'N/A') + FIRST), archive('1999-01-09,3,\n' + FIRST),
+    archive('1999-01-09,3,\n' + FIRST),
 ])
 def test_keep_valid_archive(tmp_path: Path, bad_data: bytes) -> None:
     ecb = ECBRates(tmp_path)
-    ecb.path.write_bytes(previous := archive())
+    _write_cached_archive(ecb, previous := archive())
     os.utime(ecb.path, (0, 0))
     with patch(DOWNLOAD, return_value=bad_data) as download:
         for _ in range(2):
@@ -69,9 +77,48 @@ def test_keep_valid_archive(tmp_path: Path, bad_data: bytes) -> None:
     assert ecb.path.read_bytes() == previous
 
 
+def test_refresh_allows_currency_revision_and_future_mtime(tmp_path: Path) -> None:
+    """A newer archive that drops a currency cell or replaces a future-dated file refreshes."""
+    ecb = ECBRates(tmp_path)
+    _write_cached_archive(ecb, archive())
+    future_mtime = ts_now() + 10 * DAY_IN_SECONDS
+    os.utime(ecb.path, (future_mtime, future_mtime))
+    revised = archive('1999-01-11,1.3,0.7,130,\n' + LAST.replace('0.8', 'N/A') + FIRST)
+    with patch(DOWNLOAD, return_value=revised) as download:
+        assert ecb.query('EUR', 'USD', Timestamp(FRIDAY + 3 * DAY_IN_SECONDS)) == FVal('1.3')
+        assert ecb.query('EUR', 'GBP', FRIDAY) is None
+        download.assert_called_once()
+    assert ecb.path.read_bytes() == revised
+
+
+def test_download_streams_and_enforces_limits() -> None:
+    payload = archive()
+    response = MagicMock()
+    response.__enter__.return_value = response
+    response.iter_content.return_value = [payload[:16], payload[16:]]
+    with patch('rotkehlchen.externalapis.ecb.requests.get', return_value=response):
+        assert _download() == payload
+    response.raise_for_status.assert_called_once()
+
+    response.iter_content.return_value = [b'x' * 32]
+    with (
+        patch('rotkehlchen.externalapis.ecb.MAX_SIZE', 16),
+        patch('rotkehlchen.externalapis.ecb.requests.get', return_value=response),
+        pytest.raises(ValueError, match='Oversized ECB response'),
+    ):
+        _download()
+
+    response.raise_for_status.side_effect = requests.HTTPError('503')
+    with (
+        patch('rotkehlchen.externalapis.ecb.requests.get', return_value=response),
+        pytest.raises(requests.HTTPError),
+    ):
+        _download()
+
+
 def test_atomic_refresh(tmp_path: Path) -> None:
     ecb = ECBRates(tmp_path)
-    ecb.path.write_bytes(previous := archive())
+    _write_cached_archive(ecb, previous := archive())
     os.utime(ecb.path, (0, 0))
     updated = archive(LAST.replace('1.2', '1.3') + FIRST)
     with patch(DOWNLOAD, return_value=updated):
@@ -79,7 +126,7 @@ def test_atomic_refresh(tmp_path: Path) -> None:
             assert ecb.query('EUR', 'USD', FRIDAY) == FVal('1.2')
             replace.assert_called_once_with(ecb.path)
         assert ecb.path.read_bytes() == previous
-        assert list(tmp_path.iterdir()) == [ecb.path]
+        assert list(ecb.path.parent.iterdir()) == [ecb.path]
         assert ECBRates(tmp_path).query('EUR', 'USD', FRIDAY) == FVal('1.3')
         assert ecb.path.read_bytes() == updated
 
@@ -152,7 +199,7 @@ def test_unavailable_ecb_rate_falls_back_to_xrates(
     monday = Timestamp(FRIDAY + 3 * DAY_IN_SECONDS)
     ecb = ECBRates(tmp_path)
     if not offline:
-        ecb.path.write_bytes(archive())
+        _write_cached_archive(ecb, archive())
 
     with (
         patch.object(inquirer, '_ecb', ecb),

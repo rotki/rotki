@@ -17,7 +17,7 @@ from zipfile import BadZipFile, ZipFile
 
 import requests
 
-from rotkehlchen.constants import DAY_IN_SECONDS, HOUR_IN_SECONDS
+from rotkehlchen.constants import APPDIR_NAME, DAY_IN_SECONDS, HOUR_IN_SECONDS
 from rotkehlchen.db.settings import CachedSettings
 from rotkehlchen.fval import FVal
 from rotkehlchen.logging import RotkehlchenLogsAdapter
@@ -48,7 +48,11 @@ def _parse_archive(data: bytes) -> Rates:
             info.file_size > MAX_SIZE
         ):
             raise ValueError('Unexpected ECB archive contents')
-        with archive.open(info) as raw, TextIOWrapper(raw, encoding='utf-8-sig') as stream:
+        with archive.open(info) as raw:
+            csv_bytes = raw.read(MAX_SIZE + 1)
+        if len(csv_bytes) > MAX_SIZE:
+            raise ValueError('Oversized ECB archive contents')
+        with TextIOWrapper(BytesIO(csv_bytes), encoding='utf-8-sig', newline='') as stream:
             reader = csv.reader(stream, strict=True)
             header = next(reader, [])
             if header[-1:] == ['']:  # ECB ends each line with a comma
@@ -100,7 +104,7 @@ class ECBRates:
     """Share one lazy archive download across all historical fiat pairs."""
 
     def __init__(self, data_dir: Path) -> None:
-        self.path = data_dir / 'eurofxref-hist.zip'
+        self.path = data_dir / APPDIR_NAME / 'eurofxref-hist.zip'
         self._rates: Rates = {}
         self._latest_day = 0
         self._refresh_at = 0
@@ -110,21 +114,25 @@ class ECBRates:
         self._refresh_at = now + HOUR_IN_SECONDS
         if len(self._rates) == 0 and self.path.is_file():
             try:
+                if (stat := self.path.stat()).st_size > MAX_SIZE:
+                    raise ValueError('Oversized cached ECB archive')
                 self._rates = _parse_archive(self.path.read_bytes())
-                if (expires := int(self.path.stat().st_mtime) + DAY_IN_SECONDS) > now:
+                mtime = int(stat.st_mtime)
+                if mtime <= now < (expires := mtime + DAY_IN_SECONDS):
                     self._refresh_at = expires
                     return
             except ARCHIVE_ERRORS as e:
-                log.warning('Failed to read cached ECB rates: %s', e)
+                log.warning('Failed to read cached ECB rates', error=repr(e))
 
         try:
             rates = _parse_archive(data := _download())
-            if any(
-                day not in rates or not values.keys() <= rates[day].keys()
-                for day, values in self._rates.items()
+            if len(self._rates) > 0 and (
+                len(rates) < len(self._rates) or
+                max(rates) < max(self._rates)
             ):
-                raise ValueError('ECB update would lose existing observations')
+                raise ValueError('ECB update is older or shorter than cached archive')
 
+            self.path.parent.mkdir(parents=True, exist_ok=True)
             with NamedTemporaryFile(dir=self.path.parent, delete_on_close=False) as tmp:
                 tmp.write(data)
                 tmp.close()
@@ -132,7 +140,7 @@ class ECBRates:
             self._rates = rates
             self._refresh_at = now + DAY_IN_SECONDS
         except ARCHIVE_ERRORS as e:
-            log.warning('Failed to refresh ECB rates: %s', e)
+            log.warning('Failed to refresh ECB rates', error=repr(e))
 
     def query(self, base: str, quote: str, timestamp: Timestamp) -> Price | None:
         """Only bridge gaps between publications, using both legs from the same day."""
