@@ -3,14 +3,12 @@ import type { DataIssue } from '@/modules/history/data-issues/schemas';
 import type { RepullingTransactionPayload } from '@/modules/history/events/event-payloads';
 import { RuiAlert, RuiButton } from '@rotki/ui-library';
 import { get, set } from '@vueuse/shared';
-import { isErr } from 'plainfp/result';
 import { computed, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { noSubmit, useForm } from '@/modules/core/form/use-form';
 import { captureSession } from '@/modules/core/session/session-lifecycle';
 import { dataIssueDivergenceKey, type RepullState, useDataIssueDivergenceStore } from '@/modules/history/data-issues/use-data-issue-divergence-store';
 import { type RepullingBlockchainFormState, repullingBlockchainSchema } from '@/modules/history/events/tx/repulling-forms';
-import { useHistoryTransactionDecoding } from '@/modules/history/events/tx/use-history-transaction-decoding';
 import { useHistoryTransactions } from '@/modules/history/events/tx/use-history-transactions';
 import DateTimeRangePicker from '@/modules/shell/components/inputs/DateTimeRangePicker.vue';
 
@@ -25,7 +23,6 @@ const { t } = useI18n({ useScope: 'global' });
 const editing = ref<boolean>(false);
 const store = useDataIssueDivergenceStore();
 const { repullingTransactions } = useHistoryTransactions();
-const { decodeAfterRefetch } = useHistoryTransactionDecoding();
 
 const key = computed<string>(() => dataIssueDivergenceKey(issue));
 const state = computed<RepullState | undefined>(() => store.repulls.get(get(key)));
@@ -55,6 +52,8 @@ const feedback = computed<string | undefined>(() => {
   switch (get(state)) {
     case 'empty': return t('data_issues.detail.divergence_repull.empty');
     case 'failed': return t('data_issues.detail.divergence_repull.failed');
+    case 'pending': return t('actions.repulling_transaction.pending');
+    case 'unverified': return t('actions.repulling_transaction.unverified');
     case 'updated': return t('data_issues.detail.divergence_repull.updated');
     default: return undefined;
   }
@@ -80,10 +79,10 @@ async function refetchAndDecode(
   if (!sameSession() || !result)
     return 'failed';
 
-  if (result.newTransactionsCount > 0 || result.needsDecoding)
-    return isErr(await decodeAfterRefetch(payload.chain)) ? 'failed' : 'updated';
+  if (result.decoding === 'pending' || result.decoding === 'unverified')
+    return result.decoding;
 
-  return result.newHistoryEventsCount ? 'updated' : 'empty';
+  return result.decoding === 'complete' || result.newHistoryEventsCount ? 'updated' : 'empty';
 }
 
 async function repull(): Promise<void> {

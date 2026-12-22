@@ -941,8 +941,10 @@
       }
     },
     "repulling_transaction": {
+      "pending": "Some transactions in this range are still waiting to be decoded. Try again later.",
       "success": {
         "action": "See pulled transactions",
+        "decoded": "Previously pending transactions were decoded.",
         "description": "{length} transaction re-pulled | {length} transactions re-pulled",
         "events_description": "{length} event re-pulled | {length} events re-pulled",
         "no_tx_description": "No transactions re-pulled"
@@ -951,7 +953,8 @@
         "description": "Re-pulling transactions for {address} ({chain}) {dateRange}.",
         "no_address_or_chain_transaction": "Re-pulling transactions {dateRange}",
         "title": "Re-pulling transactions"
-      }
+      },
+      "unverified": "Could not verify whether decoding finished. Try again later."
     },
     "session": {
       "add_queriable_address": {

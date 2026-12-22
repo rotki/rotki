@@ -205,6 +205,17 @@ describe('useHistoryEventsActions', () => {
       return { newHistoryEventsCount, newTransactions, newTransactionsCount };
     }
 
+    it.each([
+      ['complete', 'actions.repulling_transaction.success.decoded', Severity.INFO],
+      ['pending', 'actions.repulling_transaction.pending', Severity.WARNING],
+      ['unverified', 'actions.repulling_transaction.unverified', Severity.WARNING],
+    ] as const)('should report a targeted retry as %s without a second decode or an empty hash link', async (decoding, message, severity) => {
+      const { dialogHandlers } = useHistoryEventsActions(createOptions());
+      await dialogHandlers.onRepullTransactions?.({ ...createResult(0), decoding, needsDecoding: true });
+      expect(mockCheckMissingEventsAndRedecode).not.toHaveBeenCalled();
+      expect(mockNotify).toHaveBeenCalledWith(expect.objectContaining({ action: undefined, message, severity }));
+    });
+
     it('should call checkMissingEventsAndRedecode', async () => {
       const options = createOptions();
       const { dialogHandlers } = useHistoryEventsActions(options);

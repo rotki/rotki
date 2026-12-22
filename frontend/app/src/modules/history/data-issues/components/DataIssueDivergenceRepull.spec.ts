@@ -1,6 +1,6 @@
 import type { useHistoryEventsApi } from '@/modules/history/api/events/use-history-events-api';
 import type { DataIssue } from '@/modules/history/data-issues/schemas';
-import type { useHistoryTransactions } from '@/modules/history/events/tx/use-history-transactions';
+import type { RepullingTransactionResponse } from '@/modules/history/events/event-payloads';
 import { createMock } from '@test/utils/create-mock';
 import { flushPromises, mount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
@@ -13,25 +13,29 @@ import { dataIssueDivergenceKey, useDataIssueDivergenceStore } from '@/modules/h
 import { useHistoryTransactionDecoding } from '@/modules/history/events/tx/use-history-transaction-decoding';
 import DataIssueDivergenceRepull from './DataIssueDivergenceRepull.vue';
 
-const { decode, decodeTransactions, repull } = vi.hoisted(() => ({
+const { decode, decodeTransactions, hasPendingTransactions, refetch, repull } = vi.hoisted(() => ({
   decode: vi.fn<() => Promise<Result<boolean, TaskError>>>(),
   decodeTransactions: vi.fn<ReturnType<typeof useHistoryEventsApi>['decodeTransactions']>(),
-  repull: vi.fn<ReturnType<typeof useHistoryTransactions>['repullingTransactions']>(),
+  hasPendingTransactions: vi.fn<ReturnType<typeof useHistoryEventsApi>['hasPendingTransactions']>(),
+  refetch: vi.fn<ReturnType<typeof useHistoryEventsApi>['repullingTransactions']>(),
+  repull: vi.fn<() => Promise<RepullingTransactionResponse | undefined>>(),
 }));
 
-vi.mock('@/modules/history/events/tx/use-history-transactions', () => ({
-  useHistoryTransactions: (): object => ({ repullingTransactions: repull }),
+vi.mock('@/modules/history/events/tx/use-refresh-transactions', () => ({
+  useRefreshTransactions: (): object => ({ refreshTransactions: vi.fn() }),
 }));
 
 vi.mock('@/modules/history/api/events/use-history-events-api', () => ({
-  useHistoryEventsApi: (): object => ({ decodeTransactions }),
+  useHistoryEventsApi: (): object => ({ decodeTransactions, hasPendingTransactions, repullingTransactions: refetch }),
 }));
 
 vi.mock('@/modules/core/tasks/use-task-handler', () => ({
   useTaskHandler: (): object => ({
-    async runTask(task: () => Promise<unknown>): Promise<Result<boolean, TaskError>> {
-      await task();
-      return decode();
+    async runTask(task: () => Promise<{ taskId: number }>): Promise<Result<boolean | RepullingTransactionResponse, TaskError>> {
+      if ((await task()).taskId === 1)
+        return decode();
+      const result = await repull();
+      return result ? ok(result) : err(TaskFailed({ message: 'refetch failed' }));
     },
   }),
 }));
@@ -85,6 +89,8 @@ describe('divergence transaction re-pull', () => {
     setActivePinia(createPinia());
     vi.resetAllMocks();
     repull.mockResolvedValue(empty);
+    refetch.mockResolvedValue({ taskId: 2 });
+    hasPendingTransactions.mockResolvedValue(false);
     decodeTransactions.mockResolvedValue({ taskId: 1 });
     decode.mockResolvedValue(ok(true));
   });
@@ -97,7 +103,7 @@ describe('divergence transaction re-pull', () => {
     const wrapper = mountRepull(start);
     await wrapper.get(submit).trigger('click');
     await flushPromises();
-    expect(repull).toHaveBeenCalledWith({ address, chain, fromTimestamp, toTimestamp: 1700000000 });
+    expect(refetch).toHaveBeenCalledWith({ address, chain, fromTimestamp, toTimestamp: 1700000000 });
     expect(decode).not.toHaveBeenCalled();
     expect(wrapper.text()).toContain('data_issues.detail.divergence_repull.empty');
   });
@@ -108,10 +114,35 @@ describe('divergence transaction re-pull', () => {
     await wrapper.get('[data-testid="edit-start"]').trigger('click');
     await wrapper.get(submit).trigger('click');
     await flushPromises();
-    expect(repull).toHaveBeenLastCalledWith({ address, chain: 'optimism', fromTimestamp: 1699900000, toTimestamp: 1700000000 });
+    expect(refetch).toHaveBeenLastCalledWith({ address, chain: 'optimism', fromTimestamp: 1699900000, toTimestamp: 1700000000 });
     await wrapper.get(adjust).trigger('click');
     await wrapper.get(submit).trigger('click');
-    expect(repull).toHaveBeenLastCalledWith({ address, chain: 'optimism', fromTimestamp: 1699999954, toTimestamp: 1700000000 });
+    expect(refetch).toHaveBeenLastCalledWith({ address, chain: 'optimism', fromTimestamp: 1699999954, toTimestamp: 1700000000 });
+  });
+
+  it('should keep the comparison when the local status check fails', async () => {
+    repull.mockResolvedValue({ ...empty, needsDecoding: true });
+    hasPendingTransactions.mockRejectedValueOnce(new Error('status unavailable'));
+    const wrapper = mountRepull(1699999954);
+    await wrapper.get(submit).trigger('click');
+    await flushPromises();
+    expect(wrapper.text()).toContain('actions.repulling_transaction.unverified');
+    expect(useDataIssueDivergenceStore().results.size).toBe(1);
+  });
+
+  it('should keep the comparison and allow a retry when a receipt is still missing', async () => {
+    repull.mockResolvedValue({ ...empty, needsDecoding: true });
+    hasPendingTransactions.mockResolvedValueOnce(true);
+    const wrapper = mountRepull(1699999954);
+    await wrapper.get(submit).trigger('click');
+    await flushPromises();
+    expect(decodeTransactions).toHaveBeenCalledExactlyOnceWith('optimism', false);
+    expect(hasPendingTransactions).toHaveBeenCalledExactlyOnceWith({ address, chain: 'optimism', fromTimestamp: 1699999954, toTimestamp: 1700000000 });
+    expect(wrapper.text()).toContain('actions.repulling_transaction.pending');
+    expect(useDataIssueDivergenceStore().results.size).toBe(1);
+    await wrapper.get(submit).trigger('click');
+    await flushPromises();
+    expect(wrapper.text()).toContain('data_issues.detail.divergence_repull.updated');
   });
 
   it('should process pending transactions on the selected chain and invalidate the old comparison', async () => {
@@ -192,6 +223,7 @@ describe('divergence transaction re-pull', () => {
     }));
     const wrapper = mountRepull();
     await wrapper.get(submit).trigger('click');
+    await flushPromises();
     expect(wrapper.get(submit).attributes('disabled')).toBeDefined();
     expect(wrapper.get(adjust).attributes('disabled')).toBeDefined();
     finish();

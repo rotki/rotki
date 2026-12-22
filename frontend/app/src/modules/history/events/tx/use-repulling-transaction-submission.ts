@@ -27,7 +27,7 @@ interface UseRepullingTransactionSubmissionOptions {
   open: Ref<boolean>;
   /** Called with the exchange that turned out to have new events. */
   onExchangeEvents?: (exchanges: Exchange[]) => void;
-  /** Called with the repull result when new transactions were found. */
+  /** Called when the re-pull finishes, including retries with no new hashes. */
   onTransactions?: (result: RepullingTransactionResult) => void;
 }
 
@@ -126,10 +126,8 @@ export function useRepullingTransactionSubmission(
 
     resetUndecodedTransactionsStatus();
     const result = await repullingTransactions(blockchainPayload);
-    if (result) {
+    if (result)
       onTransactions?.(result);
-      logger.debug(`New transactions detected${chain ? ` for chain ${chain}` : ' for all chains'}`);
-    }
   }
 
   async function performSubmission(): Promise<void> {

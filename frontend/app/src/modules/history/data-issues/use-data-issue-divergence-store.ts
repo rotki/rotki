@@ -5,7 +5,7 @@ import { defineStore } from 'pinia';
 import { shallowRef } from 'vue';
 import { costBasisDivergenceTimestamp } from '@/modules/history/data-issues/use-data-issue-cost-basis-context';
 
-export type RepullState = 'repulling' | 'empty' | 'updated' | 'failed';
+export type RepullState = 'repulling' | 'empty' | 'updated' | 'failed' | 'pending' | 'unverified';
 
 /**
  * Divergence searches started from a data issue, keyed by {@link dataIssueDivergenceKey}.
