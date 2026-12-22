@@ -112,6 +112,7 @@ class NFT(NamedTuple):
     price_in_asset: FVal
     price: FVal
     collection: Collection | None
+    is_floor_price: bool = False  # the floor of the collection is above the last sale
 
     def serialize(self) -> dict[str, Any]:
         return {
@@ -327,7 +328,7 @@ class Opensea(ExternalServiceWithRecommendedApiKey):
             last_price_in_usd = last_price_in_eth * eth_usd_price
             floor_price_in_usd = floor_price * Inquirer.find_usd_price(asset=floor_price_asset) if floor_price != ZERO else ZERO  # noqa: E501
 
-            if floor_price_in_usd > last_price_in_usd:
+            if is_floor_price := floor_price_in_usd > last_price_in_usd:
                 price_in_asset = floor_price
                 price_asset = floor_price_asset
                 price_in_usd = floor_price_in_usd
@@ -357,6 +358,7 @@ class Opensea(ExternalServiceWithRecommendedApiKey):
                 price_asset=price_asset,
                 price=price_in_usd * Inquirer.find_main_currency_price(A_USD),
                 collection=collection,
+                is_floor_price=is_floor_price,
             )
         except KeyError as e:
             raise DeserializationError(f'Could not find key {e!s} when processing Opensea NFT data') from e  # noqa: E501

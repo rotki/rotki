@@ -657,6 +657,28 @@ def test_opensea_values_kept_apart(
     assert shown() == ('Sea Ape', 'https://opensea.example/7.png')
 
 
+@pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1]])
+@pytest.mark.parametrize('ethereum_modules', [['nfts']])
+@pytest.mark.parametrize('updated', [0, 1])
+def test_gallery_rereads_the_nfts_only_after_new_metadata(
+        blockchain: ChainsAggregator,
+        updated: int,
+) -> None:
+    """Test that showing the gallery reads the held NFTs again after fetching the metadata only
+    if some of it changed, since each time reads all of them"""
+    database = blockchain.database
+    hold_nfts_on_chain(database, {_nft_id(_create_token(database, '7')): TEST_ACC1})
+    nfts = blockchain.get_module('nfts')
+    assert nfts is not None
+    with (
+        patch('rotkehlchen.chain.ethereum.modules.nft.nfts.update_nft_metadata', return_value=updated),  # noqa: E501
+        patch.object(nfts, '_save_held_nfts', wraps=nfts._save_held_nfts) as save,
+    ):
+        nfts.get_all_info([TEST_ACC1], ignore_cache=False)
+
+    assert save.call_count == 2 + updated
+
+
 @pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1, TEST_ACC2]])
 @pytest.mark.parametrize('ethereum_modules', [['nfts']])
 @pytest.mark.parametrize('mocked_current_prices', [{A_ETH: 2000}])

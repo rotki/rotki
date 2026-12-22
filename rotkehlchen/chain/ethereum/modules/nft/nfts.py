@@ -106,7 +106,15 @@ class NftRow(NamedTuple):
     collection_name: str | None
 
 
-_PRICE_SOURCES: dict[str, NftPriceSource] = {'O': 'opensea', 'F': 'floor'}
+# 'O' is a price of OpenSea saved before it was known whether it was the last sale of the NFT
+# or the floor of its collection there. 'F' is the floor of the collection on CoinGecko.
+_PRICE_SOURCES: dict[str, NftPriceSource] = {
+    'O': 'opensea',
+    'S': 'opensea_last_sale',
+    'C': 'opensea_floor',
+    'F': 'floor',
+}
+_OPENSEA_SOURCES = ('O', 'S', 'C')
 
 
 class HeldNft(NamedTuple):
@@ -406,14 +414,15 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
             token_ids &= set(only_tokens)
 
         with self._metadata_lock:  # else two calls would fetch the same ones
-            update_nft_metadata(
+            updated = update_nft_metadata(
                 evm_inquirer=self.ethereum,
                 tokens=[x for token_id in token_ids if (x := _get_shown_token(token_id)) is not None],  # noqa: E501
                 images_dir=GlobalDBHandler.get_nft_images_dir(),
                 limit=NFT_METADATA_BATCH_SIZE,
                 retry_now=retry_now,
             )
-        self._save_held_nfts()  # a name or image that the metadata no longer has gives way
+        if updated != 0:  # a name or image that the metadata no longer has gives way
+            self._save_held_nfts()
 
     def update_floor_prices(self, coingecko: Coingecko) -> None:
         """Ask CoinGecko for the floor prices of the collections of the held ERC721 NFTs, a
@@ -465,7 +474,7 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
                 self.db.get_valuation_excluded_asset_ids(cursor) |
                 {row[0] for row in cursor.execute(  # those that have a price already
                     'SELECT identifier FROM nfts WHERE manual_price=1 OR '
-                    "(price_source='O' AND CAST(last_price AS REAL) != 0)",
+                    "(price_source IN ('O', 'S', 'C') AND CAST(last_price AS REAL) != 0)",
                 )}
             )
 
@@ -506,7 +515,7 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
         to_set, to_remove = [], []
         for identifier, last_price, last_price_asset, source in rows:
             price = deserialize_fval_or_zero(last_price, 'last_price', 'nfts')
-            if source == 'O' and price != ZERO:
+            if source in _OPENSEA_SOURCES and price != ZERO:
                 continue  # the price of OpenSea is the one of this NFT
 
             if (
@@ -593,7 +602,6 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
 
         token_ids = {held_nfts[x].token_id for x in shown_ids}
         self.update_metadata(retry_now=ignore_cache, only_tokens=token_ids)
-        self._save_held_nfts()
         metadata = get_nft_metadata(token_ids)
         rows: dict[str, NftRow] = {}
         with self.db.conn.read_ctx() as cursor:  # again, for the metadata that was just updated
@@ -713,7 +721,12 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
                 )
             else:
                 quote = token_price.quote or (token_price.price, main_currency)
-                result[identifier] = NftRowPrice(*quote, token_price.price, is_manual, None)
+                result[identifier] = NftRowPrice(
+                    *quote,
+                    token_price.price,
+                    is_manual,
+                    None if is_manual or token_price.source is None else _PRICE_SOURCES.get(token_price.source),  # noqa: E501
+                )
 
         return result
 
@@ -823,12 +836,14 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
             return
 
         db_data: list[NFT_DB_WRITE_TUPLE] = []
+        sources: dict[str, str] = {}  # identifier -> which price of OpenSea it has
         for address, nfts in nft_results.items():
             for nft in nfts:
                 collection_name = nft.collection.name if nft.collection is not None else None
                 if collection_name == 'Uniswap V3 Positions':  # skip all uniswap v3 positions - they are handled by UniswapV3Balances now.  # noqa: E501
                     continue
                 db_data.append((nft.token_identifier, nft.name, str(nft.price_in_asset), nft.price_asset.identifier, False, address, False, nft.image_url, collection_name))  # noqa: E501
+                sources[nft.token_identifier] = 'C' if nft.is_floor_price else 'S'
 
         # Update DB cache
         fresh_nfts_identifiers = [x[0] for x in db_data]
@@ -879,13 +894,15 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
             )
             # Then, update price where it was not manually input.
             # To preserve user manually input price
-            priced: list[tuple[str | None, str | None, str]] = []
+            priced: list[tuple[str | None, str | None, str, str]] = []
             unpriced: list[tuple[str | None, str | None, str]] = []
             for entry in db_data:
-                price = deserialize_fval_or_zero(entry[2], 'price', 'opensea')
-                (priced if price != ZERO else unpriced).append((entry[2], entry[3], entry[0]))
+                if deserialize_fval_or_zero(entry[2], 'price', 'opensea') != ZERO:
+                    priced.append((entry[2], entry[3], sources[entry[0]], entry[0]))
+                else:
+                    unpriced.append((entry[2], entry[3], entry[0]))
             write_cursor.executemany(
-                "UPDATE nfts SET last_price=?, last_price_asset=?, price_source='O' "
+                'UPDATE nfts SET last_price=?, last_price_asset=?, price_source=? '
                 'WHERE identifier=? AND manual_price=0',
                 priced,
             )

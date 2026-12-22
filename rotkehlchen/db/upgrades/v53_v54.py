@@ -1329,10 +1329,12 @@ CREATE TABLE IF NOT EXISTS cost_basis_checkpoints (
 
     @progress_step(description='Record where the prices of NFTs come from.')
     def _add_nft_price_source(write_cursor: DBCursor) -> None:
-        """A price that is not manual can be of OpenSea (O) or the floor of its collection (F).
-        Before there were floor prices, all of them were of OpenSea."""
+        """A price that is not manual can be of OpenSea, either the last sale of the NFT (S) or
+        the floor of its collection there (C), or the floor of its collection on CoinGecko (F).
+        Before there were floor prices, all of them were of OpenSea, without knowing which (O)."""
         write_cursor.execute(
-            "ALTER TABLE nfts ADD COLUMN price_source TEXT CHECK (price_source IN ('O', 'F'))",
+            'ALTER TABLE nfts ADD COLUMN price_source TEXT '
+            "CHECK (price_source IN ('O', 'S', 'C', 'F'))",
         )
         write_cursor.execute(
             "UPDATE nfts SET price_source='O' "

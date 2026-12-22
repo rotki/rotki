@@ -134,7 +134,7 @@ def test_nft_query(rotkehlchen_api_server: APIServer, start_with_valid_premium: 
         'external_link': None,
         'permalink': 'https://etherscan.io/nft/0xc3f733ca98E0daD0386979Eb96fb1722A1A05E69/129',
         'price_asset': 'ETH',
-        'price_source': 'opensea',
+        'price_source': 'opensea_floor',
         'amount': '1',
         'collection': {'address': moon_cat_id.split('_')[2], 'name': 'MoonCats'},
         'blocked_domain': None,

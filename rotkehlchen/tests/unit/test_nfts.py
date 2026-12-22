@@ -650,7 +650,9 @@ def test_hiding_the_token_hides_its_nft(
 
     with db.user_write() as write_cursor:
         db.remove_valuation_excluded_assets(write_cursor, [token_id])
-    assert find_nft_token_prices(db, [token_id], to_asset=A_USD) == {token_id: (FVal(25), False)}
+    assert find_nft_token_prices(db, [token_id], to_asset=A_USD) == {
+        token_id: (FVal(25), False, None),
+    }
     with db.user_write() as write_cursor:
         db.add_to_ignored_assets(write_cursor, Asset(token_id))
 
@@ -761,16 +763,16 @@ def test_find_nft_token_prices(
         frozenset({f'_nft_{storefront}_4_{owner}'}),
     ):
         assert find_nft_token_prices(db, token_ids, to_asset=A_USD) == {
-            first: (FVal(2), False),
-            second: (FVal(12), True),
-            manual_zero: (ZERO, True),
+            first: (FVal(2), False, None),
+            second: (FVal(12), True, None),
+            manual_zero: (ZERO, True, None),
         }
         with db.user_write() as write_cursor:
             db.set_settings(write_cursor, ModifiableDBSettings(active_modules=[]))
 
         assert find_nft_token_prices(db, token_ids, to_asset=A_USD) == {
-            second: (FVal(12), True),
-            manual_zero: (ZERO, True),
+            second: (FVal(12), True, None),
+            manual_zero: (ZERO, True, None),
         }
 
 

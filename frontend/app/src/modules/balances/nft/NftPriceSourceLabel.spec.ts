@@ -7,6 +7,8 @@ describe('modules/balances/nft/NftPriceSourceLabel', () => {
   it.each<[NftPriceSource, string]>([
     ['floor', 'floor'],
     ['opensea', 'opensea'],
+    ['opensea_floor', 'opensea_floor'],
+    ['opensea_last_sale', 'opensea_last_sale'],
   ])('should name a price of %s and explain where it comes from', (source, key) => {
     const wrapper = mount(NftPriceSourceLabel, {
       props: { source },

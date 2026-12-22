@@ -6406,7 +6406,11 @@
       "floor": "Collection floor",
       "floor_hint": "Neither you nor OpenSea set a price for this NFT, so it is valued at the floor price of its collection on CoinGecko: the lowest price an NFT of the collection is listed for.",
       "opensea": "OpenSea",
-      "opensea_hint": "The last price that OpenSea has for this NFT. Set a manual price if you value it differently."
+      "opensea_floor": "OpenSea floor",
+      "opensea_floor_hint": "The floor price of this NFT's collection on OpenSea: the lowest price an NFT of the collection is listed for. It is used because it is above the price this NFT last sold for. Set a manual price if you value it differently.",
+      "opensea_hint": "The price that OpenSea had for this NFT: the higher of its last sale and the floor price of its collection. Which one it is shows after the next update of the prices. Set a manual price if you value it differently.",
+      "opensea_last_sale": "OpenSea last sale",
+      "opensea_last_sale_hint": "The price this NFT last sold for on OpenSea. It is used because it is above the floor price of its collection there. Set a manual price if you value it differently."
     },
     "title": "NFT Balances",
     "token_id": "Token ID"

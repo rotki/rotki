@@ -11,7 +11,7 @@ if TYPE_CHECKING:
 
 # Where a price that the user did not set comes from: OpenSea, or the floor of the collection on
 # CoinGecko. None for a manual price or no price.
-NftPriceSource = Literal['opensea', 'floor']
+NftPriceSource = Literal['opensea', 'opensea_last_sale', 'opensea_floor', 'floor']
 
 
 class NftLpHandling(SerializableEnumNameMixin):

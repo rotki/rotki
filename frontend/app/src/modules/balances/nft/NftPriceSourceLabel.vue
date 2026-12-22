@@ -11,16 +11,28 @@ const { source } = defineProps<{
 const { t } = useI18n({ useScope: 'global' });
 
 const label = computed<{ name: string; hint: string }>(() => {
-  if (source === 'floor') {
-    return {
-      hint: t('nft_balance_table.price_source.floor_hint'),
-      name: t('nft_balance_table.price_source.floor'),
-    };
+  switch (source) {
+    case 'floor':
+      return {
+        hint: t('nft_balance_table.price_source.floor_hint'),
+        name: t('nft_balance_table.price_source.floor'),
+      };
+    case 'opensea_floor':
+      return {
+        hint: t('nft_balance_table.price_source.opensea_floor_hint'),
+        name: t('nft_balance_table.price_source.opensea_floor'),
+      };
+    case 'opensea_last_sale':
+      return {
+        hint: t('nft_balance_table.price_source.opensea_last_sale_hint'),
+        name: t('nft_balance_table.price_source.opensea_last_sale'),
+      };
+    default:
+      return {
+        hint: t('nft_balance_table.price_source.opensea_hint'),
+        name: t('nft_balance_table.price_source.opensea'),
+      };
   }
-  return {
-    hint: t('nft_balance_table.price_source.opensea_hint'),
-    name: t('nft_balance_table.price_source.opensea'),
-  };
 });
 </script>
 
