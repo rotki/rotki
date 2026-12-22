@@ -58,6 +58,13 @@ const {
   source,
 } = defineProps<Props & /* @vue-ignore */ ForwardedProps<typeof RuiAutoComplete, Props>>();
 
+/**
+ * The rendered height of an option: the 24px account line, its `py-1`, and the list button's
+ * `py-2`. The menu's virtual list reserves this much per row, so a smaller value cuts the last
+ * option off behind a scrollbar.
+ */
+const OPTION_HEIGHT = 48;
+
 const { t } = useI18n({ useScope: 'global' });
 
 const { accounts: accountsPerChain } = storeToRefs(useBlockchainAccountsStore());
@@ -156,7 +163,7 @@ function getAccount(account: AddressAccount): Account {
       :details="details"
       hide-selected
       :hide-no-data="!hideOnEmptyUsable"
-      :item-height="40"
+      :item-height="OPTION_HEIGHT"
       :required="required"
       :clearable="!required"
       :dense="dense"
