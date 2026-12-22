@@ -271,12 +271,12 @@ async def _serve_websocket(
             if isinstance(text := message.get('text'), str):
                 subscriber.enqueue(text)  # echo, as the gevent app does
     finally:
-        closing = True
         subscriber.closed = True
         notifier.unsubscribe(subscriber)
         if close_task is not None:
             with suppress(BaseException):
                 await close_task
+        closing = True
         if sender_task is not None:
             sender_task.cancel()
             with suppress(BaseException):  # swallow CancelledError and any send failure
