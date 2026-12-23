@@ -2,6 +2,7 @@ import heapq
 import logging
 from abc import ABC, abstractmethod
 from collections import defaultdict
+from copy import copy
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, overload
 
@@ -132,6 +133,15 @@ class BaseCostBasisMethod(ABC):
     """The base class in which every other cost basis method inherits from."""
     def __init__(self) -> None:
         self._acquisitions_heap: list[AssetAcquisitionHeapElement] = []
+
+    def clone(self) -> BaseCostBasisMethod:
+        """Keep exact heap order and ACB totals, but isolate each mutable remaining amount."""
+        result = copy(self)
+        result._acquisitions_heap = [
+            entry._replace(acquisition_event=copy(entry.acquisition_event))
+            for entry in self._acquisitions_heap
+        ]
+        return result
 
     @abstractmethod
     def add_in_event(self, acquisition: AssetAcquisitionEvent, order: int | None = None) -> None:

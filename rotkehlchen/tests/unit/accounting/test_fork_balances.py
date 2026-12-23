@@ -4,10 +4,12 @@ from unittest.mock import patch
 
 import pytest
 
+from rotkehlchen.accounting.cost_basis.lots import BucketLots
 from rotkehlchen.balances.historical import HistoricalBalancesManager
 from rotkehlchen.constants.assets import A_BCH, A_BSV, A_BTC, A_ETC, A_ETH
 from rotkehlchen.constants.timing import BCH_BSV_FORK_TS, BTC_BCH_FORK_TS, ETH_DAO_FORK_TS
 from rotkehlchen.db.filtering import HistoricalBalancesFilterQuery
+from rotkehlchen.db.settings import DBSettings
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.data_issues.diagnostics import trace_bucket
 from rotkehlchen.history.events.structures.types import HistoryEventType
@@ -152,15 +154,18 @@ def test_fork_without_later_activity(database: DBHandler) -> None:
             state = json.loads(cursor.execute(
                 'SELECT state FROM cost_basis_checkpoints ORDER BY timestamp DESC LIMIT 1',
             ).fetchone()[0])
+        lots = BucketLots[Bucket](DBSettings())
+        lots.restore_state(state['next_order'], [
+            (Bucket(*bucket), data) for bucket, data in state['buckets']
+        ])
         for child, fork in ((A_BCH, BTC_BCH_FORK_TS), (A_BSV, BCH_BSV_FORK_TS)):
             held = event_type == HistoryEventType.RECEIVE
             assert manager.get_balances(HistoricalBalancesFilterQuery.make(
                 timestamp=Timestamp(fork), asset=child,
             )) == (False, {child: FVal(1)} if held else None)
-            assert [
-                lot[1:6] for bucket, data in state['buckets'] if bucket[3] == child.identifier
-                for lot in data['lots']
-            ] == ([[buy, 0, '1', '1', '200']] if held else [])
+            bucket = Bucket(LOCATION_BITCOIN_CASH, None, None, child.identifier)
+            assert lots.amount_remaining(bucket) == (1 if held else 0)
+            assert lots.basis_remaining(bucket) == (200 if held else 0)
 
 
 def test_ignore_without_child_events(database: DBHandler) -> None:
@@ -189,3 +194,29 @@ def test_ignore_without_child_events(database: DBHandler) -> None:
                 ).fetchone()
                 buckets = json.loads(row[0])['buckets'] if row else []
                 assert [b[3] for b, _ in buckets if b[3] == 'ETC'] == ([] if ignored else ['ETC'])
+
+
+@pytest.mark.parametrize('method', list(CostBasisMethod))
+def test_shared_fork_checkpoint(method: CostBasisMethod) -> None:
+    """A fork snapshot stays independent through partial spends, transfers and restores."""
+    lots = BucketLots[str](DBSettings(cost_basis_method=method))
+    buy = Timestamp(BTC_BCH_FORK_TS - 1)
+    after = Timestamp(BCH_BSV_FORK_TS + 1)
+    lots.obtain('BTC', '1', FVal(10), FVal(12), buy)
+    lots.spend('BTC', A_BTC, FVal(2), buy)
+    assert lots.inherit_lots('BTC', 'BCH', buy)
+    assert lots.inherit_lots('BCH', 'BSV', buy)
+    order, state = lots.serialize_state()
+    assert sum('lots' in data for _, data in state) == 1
+    lots.restore_state(order, state)
+    lots.transfer('BCH', 'other', A_BCH, FVal(3))
+    order, state = lots.serialize_state()
+    lots.restore_state(order, state)
+    lots.obtain('BTC', '2', FVal(4), FVal(5), after)
+    consumed = lots.spend('BSV', A_BSV, FVal(1), after).consumed
+    assert [(entry.lot.timestamp, entry.basis_per_unit) for entry in consumed] == [(buy, 12)]
+    lots.restore_state(*lots.serialize_state())
+    assert {
+        bucket: (lots.amount_remaining(bucket), lots.basis_remaining(bucket))
+        for bucket in lots.buckets()
+    } == {'BTC': (12, 116), 'BCH': (5, 60), 'BSV': (7, 84), 'other': (3, 36)}
