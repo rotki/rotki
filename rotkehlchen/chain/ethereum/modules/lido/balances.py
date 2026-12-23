@@ -10,7 +10,7 @@ from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.assets import A_ETH, A_STETH
 from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.errors.serialization import DeserializationError
-from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
+from rotkehlchen.history.events.structures.types import HistoryEventType
 from rotkehlchen.inquirer import Inquirer
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.types import Timestamp
@@ -72,7 +72,7 @@ class LidoBalances(ProtocolWithBalance):
             evm_inquirer=evm_inquirer,
             tx_decoder=tx_decoder,
             counterparty=CPT_LIDO,
-            deposit_event_types={(HistoryEventType.SPEND, HistoryEventSubType.RETURN_WRAPPED)},
+            deposit_event_types=set(),
         )
         self.queue = EvmContract(
             address=WITHDRAWAL_QUEUE,
@@ -192,9 +192,23 @@ class LidoBalances(ProtocolWithBalance):
 
         return claims
 
+    def _request_owners(self, addresses: list[ChecksumEvmAddress]) -> list[ChecksumEvmAddress]:
+        """Secondary transfers have no Lido counterparty. Match the queue NFT itself, including
+        the recipient of a transfer between tracked accounts. The queue checks current ownership.
+        """
+        with self.event_db.db.conn.read_ctx() as cursor:
+            candidates = {owner for row in cursor.execute(
+                'SELECT DISTINCT H.location_label, CASE WHEN H.type=? THEN C.address END '
+                'FROM history_events H JOIN chain_events_info C ON H.identifier=C.identifier '
+                'WHERE H.asset GLOB ?',
+                (HistoryEventType.TRANSFER.serialize(), f'eip155:1/erc721:{WITHDRAWAL_QUEUE}/*'),
+            ) for owner in row}
+
+        return [address for address in addresses if address in candidates]
+
     def query_balances(self, addresses: list[ChecksumEvmAddress]) -> BalancesSheetType:
         balances: BalancesSheetType = defaultdict(BalanceSheet)
-        if len(owners := list(self.addresses_with_deposits(location_labels=addresses))) == 0:
+        if len(owners := self._request_owners(addresses)) == 0:
             return balances
 
         try:
