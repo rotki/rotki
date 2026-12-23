@@ -95,18 +95,43 @@ def test_mint(
     )]
 
 
+def _transfer_log(
+        log_index: int,
+        operator: ChecksumEvmAddress,
+        receiver: ChecksumEvmAddress,
+        token_id: int,
+        amount: int,
+) -> EvmTxReceiptLog:
+    return EvmTxReceiptLog(
+        log_index=log_index,
+        address=COLLECTION,
+        topics=[
+            ERC1155_TRANSFER_SINGLE,
+            address_to_bytes32(operator),
+            address_to_bytes32(ZERO_ADDRESS),
+            address_to_bytes32(receiver),
+        ],
+        data=token_id.to_bytes(32) + amount.to_bytes(32),
+    )
+
+
 def _decode_mints(
         optimism_manager: OptimismManager,
         payer: ChecksumEvmAddress,
         mints: list[tuple[ChecksumEvmAddress, int, int]],
         value: int,
         internal_payers: Sequence[ChecksumEvmAddress] = (),
+        other_mints: Sequence[tuple[ChecksumEvmAddress, int, int]] = (),
 ) -> list[tuple]:
     """Decode a transaction of the payer with the given (receiver, token id, amount) mints and
     return what matters of its events, apart from the gas one. Each of the internal payers pays
-    for a single unit in an internal transaction, as the smart wallets of a bundle do."""
+    for a single unit in an internal transaction, as the smart wallets of a bundle do. The
+    other mints are of the same collection, but not made by Zora, and are logged first."""
     database = optimism_manager.node_inquirer.database
-    logs: list[EvmTxReceiptLog] = []
+    logs = [
+        _transfer_log(index, make_evm_address(), receiver, token_id, amount)
+        for index, (receiver, token_id, amount) in enumerate(other_mints)
+    ]
     for receiver, token_id, amount in mints:
         get_or_create_evm_token(  # with a name, so that the contract is not asked for it
             userdb=database,
@@ -121,16 +146,12 @@ def _decode_mints(
             address_to_bytes32(make_evm_address()) + (reward * amount).to_bytes(32)
             for reward in (55500000000000, 11100000000000, 22200000000000, 11100000000000, 11100000000000)  # noqa: E501
         )
-        logs += [EvmTxReceiptLog(
+        logs += [_transfer_log(
             log_index=len(logs),
-            address=COLLECTION,
-            topics=[
-                ERC1155_TRANSFER_SINGLE,
-                address_to_bytes32(ZORA_TIMED_SALE_STRATEGY),
-                address_to_bytes32(ZERO_ADDRESS),
-                address_to_bytes32(receiver),
-            ],
-            data=token_id.to_bytes(32) + amount.to_bytes(32),
+            operator=ZORA_TIMED_SALE_STRATEGY,
+            receiver=receiver,
+            token_id=token_id,
+            amount=amount,
         ), EvmTxReceiptLog(
             log_index=len(logs) + 1,
             address=ZORA_TIMED_SALE_STRATEGY,
@@ -295,4 +316,48 @@ def test_mint_paid_by_others_in_a_bundle(
         (HistoryEventType.MINT, HistoryEventSubType.NFT, gifted),
         (HistoryEventType.TRADE, HistoryEventSubType.SPEND, buyer),
         (HistoryEventType.TRADE, HistoryEventSubType.RECEIVE, buyer),
+    }
+
+
+@pytest.mark.parametrize('optimism_accounts', [[make_evm_address()]])
+@pytest.mark.parametrize('other_amount', [1, 3])
+def test_unrelated_mint_of_the_same_token(
+        optimism_manager: OptimismManager,
+        optimism_accounts: list[ChecksumEvmAddress],
+        other_amount: int,
+) -> None:
+    """Paying for the mint of an untracked account is not linked to a mint of the same token
+    that the payer got from elsewhere in the same transaction."""
+    user = optimism_accounts[0]
+    events = _decode_mints(
+        optimism_manager=optimism_manager,
+        payer=user,
+        mints=[(make_evm_address(), 7, 1)],
+        value=MINT_PRICE,
+        other_mints=[(user, 7, other_amount)],
+    )
+    assert [(x[0], x[1], x[2], x[4]) for x in events] == [
+        (HistoryEventType.SPEND, HistoryEventSubType.NONE, FVal('0.000111'), CPT_ZORA),
+        (HistoryEventType.RECEIVE, HistoryEventSubType.NONE, FVal(other_amount), None),
+    ]
+
+
+@pytest.mark.parametrize('optimism_accounts', [[make_evm_address()]])
+def test_zora_mint_after_another_mint_of_the_same_token(
+        optimism_manager: OptimismManager,
+        optimism_accounts: list[ChecksumEvmAddress],
+) -> None:
+    """Only the units that Zora minted are linked to the payment"""
+    user = optimism_accounts[0]
+    events = _decode_mints(
+        optimism_manager=optimism_manager,
+        payer=user,
+        mints=[(user, 7, 1)],
+        value=MINT_PRICE,
+        other_mints=[(user, 7, 3)],
+    )
+    assert {(x[0], x[1], x[2], x[4]) for x in events} == {
+        (HistoryEventType.RECEIVE, HistoryEventSubType.NONE, FVal(3), None),
+        (HistoryEventType.TRADE, HistoryEventSubType.SPEND, FVal('0.000111'), CPT_ZORA),
+        (HistoryEventType.TRADE, HistoryEventSubType.RECEIVE, ONE, CPT_ZORA),
     }

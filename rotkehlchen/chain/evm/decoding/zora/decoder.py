@@ -1,8 +1,10 @@
+import logging
 from typing import TYPE_CHECKING, Any
 
 from rotkehlchen.chain.decoding.types import CounterpartyDetails
 from rotkehlchen.chain.decoding.utils import maybe_reshuffle_events
 from rotkehlchen.chain.evm.constants import ZERO_ADDRESS
+from rotkehlchen.chain.evm.decoding.constants import ERC1155_TRANSFER_SINGLE
 from rotkehlchen.chain.evm.decoding.interfaces import EvmDecoderInterface
 from rotkehlchen.chain.evm.decoding.structures import (
     DEFAULT_EVM_DECODING_OUTPUT,
@@ -11,6 +13,7 @@ from rotkehlchen.chain.evm.decoding.structures import (
 )
 from rotkehlchen.constants.resolver import evm_address_to_identifier
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
+from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.types import TokenKind
 from rotkehlchen.utils.misc import bytes_to_address, from_wei
 
@@ -19,14 +22,18 @@ from .constants import CPT_ZORA, ZORA_TIMED_SALE_REWARDS, ZORA_TIMED_SALE_STRATE
 if TYPE_CHECKING:
     from rotkehlchen.types import ChecksumEvmAddress
 
+logger = logging.getLogger(__name__)
+log = RotkehlchenLogsAdapter(logger)
+
 
 class ZoraCommonDecoder(EvmDecoderInterface):
 
     def _decode_timed_sale_mint(self, context: DecoderContext) -> EvmDecodingOutput:
         """Decode the mint of an ERC1155 token that is paid in the native token.
 
-        The log has neither the buyer nor the receiver, which can be different. But its rewards
-        add up to the price, which the contract requires to be sent exactly.
+        The log has neither the buyer nor the receiver, which can be different. The receiver is
+        in the transfer that Zora makes right before it. The buyer is found by the price, which
+        the rewards add up to and the contract requires to be sent exactly.
         """
         if context.tx_log.topics[0] != ZORA_TIMED_SALE_REWARDS:
             return DEFAULT_EVM_DECODING_OUTPUT
@@ -34,11 +41,29 @@ class ZoraCommonDecoder(EvmDecoderInterface):
         price = from_wei(sum(  # the data is 5 pairs of a recipient and its reward
             int.from_bytes(context.tx_log.data[i:i + 32]) for i in range(32, 320, 64)
         ))
+        token_id = int.from_bytes(context.tx_log.topics[2])
+        collection = bytes_to_address(context.tx_log.topics[1])
+        for tx_log in reversed(context.all_logs):  # find the last transfer before the rewards
+            if (
+                tx_log.log_index < context.tx_log.log_index and
+                tx_log.address == collection and
+                len(tx_log.topics) == 4 and
+                tx_log.topics[0] == ERC1155_TRANSFER_SINGLE and
+                bytes_to_address(tx_log.topics[1]) == ZORA_TIMED_SALE_STRATEGY and
+                int.from_bytes(tx_log.data[:32]) == token_id
+            ):
+                receiver = bytes_to_address(tx_log.topics[3])
+                amount = int.from_bytes(tx_log.data[32:64])
+                break
+        else:
+            log.error('Could not find the transfer of a Zora mint in %s', context.transaction)
+            return DEFAULT_EVM_DECODING_OUTPUT
+
         token_identifier = evm_address_to_identifier(
-            address=bytes_to_address(context.tx_log.topics[1]),
+            address=collection,
             chain_id=self.node_inquirer.chain_id,
             token_type=TokenKind.ERC1155,
-            collectible_id=str(token_id := int.from_bytes(context.tx_log.topics[2])),
+            collectible_id=str(token_id),
         )
         receive_event, payments = None, []
         for event in context.decoded_events:
@@ -55,16 +80,15 @@ class ZoraCommonDecoder(EvmDecoderInterface):
             elif (
                 event.event_type == HistoryEventType.RECEIVE and
                 event.asset.identifier == token_identifier and
-                event.address == ZERO_ADDRESS
+                event.address == ZERO_ADDRESS and
+                event.location_label == receiver and
+                event.amount == amount
             ):
                 receive_event = event
 
         # Accounts that mint in the same bundle pay the same price, so prefer the payment of the
         # receiver. Another account's is only taken if there is no other mint it could be for.
-        spend_event = next((
-            x for x in payments
-            if receive_event is not None and x.location_label == receive_event.location_label
-        ), None)
+        spend_event = next((x for x in payments if x.location_label == receiver), None)
         if (
             spend_event is None and
             len(payments) != 0 and
@@ -86,7 +110,7 @@ class ZoraCommonDecoder(EvmDecoderInterface):
         if (
             spend_event is None or
             receive_event is None or
-            spend_event.location_label != receive_event.location_label
+            spend_event.location_label != receiver
         ):  # minted for, or by, another account
             if receive_event is not None:
                 receive_event.event_type = HistoryEventType.MINT
