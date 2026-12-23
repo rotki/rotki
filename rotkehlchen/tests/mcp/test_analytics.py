@@ -1168,6 +1168,26 @@ def test_price_lookup_radius_should_cover_a_full_hour_around_every_bucketed_even
 
 
 def test_strict_analytics_omits_chain_identifiers_and_numeric_companions() -> None:
-    row = _flatten({'extra_data': {'block_number': '238195', 'log_index': 17, 'trace_id': 3}})
+    row = _flatten({
+        'sequence_index': 17,
+        'extra_data': {
+            'block_number': '238195', 'log_index': 17, 'trace_id': 3, 'sequence_index': '17',
+        },
+    })
     assert _sanitize_row(row, 'strict') == {}
     assert _sanitize_row(row, 'balanced')['extra_data_block_number_float'] == 238195
+
+
+def test_strict_sequence_order_spans_pages(monkeypatch: pytest.MonkeyPatch) -> None:
+    configure_backend(base_url='http://backend/api/1', timeout=5, privacy_mode='strict')
+    monkeypatch.setattr(analytics, 'PAGE_SIZE', 2)
+    _mock_history_pages(monkeypatch, [
+        {'identifier': 1, 'group_identifier': 'a', 'sequence_index': 206},
+        {'identifier': 2, 'group_identifier': 'b', 'sequence_index': 19},
+        {'identifier': 3, 'group_identifier': 'a', 'sequence_index': 111},
+    ])
+    session = AnalyticsSession()
+    session.refresh(tables=None, from_timestamp=0, to_timestamp=0, include_ignored_assets=False)
+    assert session.query_sql(
+        'SELECT sequence_index FROM history_events ORDER BY identifier', max_rows=3,
+    )['rows'] == [{'sequence_index': 1}, {'sequence_index': 0}, {'sequence_index': 0}]

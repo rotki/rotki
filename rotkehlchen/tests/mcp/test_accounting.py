@@ -8,7 +8,7 @@ from mcp import types
 from mcp.shared.memory import create_connected_server_and_client_session
 
 from rotkehlchen.mcp import accounting, analytics, server
-from rotkehlchen.mcp.backend import BackendOutcome
+from rotkehlchen.mcp.backend import BackendOutcome, BackendQueryError
 from rotkehlchen.mcp.constants import PrivacyMode
 from rotkehlchen.mcp.references import (
     UnknownReferenceError,
@@ -765,6 +765,7 @@ def test_strict_transaction_to_archive_comparison(monkeypatch: pytest.MonkeyPatc
         if endpoint == 'data_issues/diagnostics/transaction':
             return BackendOutcome(ok=True, result={
                 'location': 'ethereum',
+                'events': [{'sequence_index': 123, 'event_identifier': 7}],
                 'transaction_metadata': {
                     'block_number': 238195,
                     'from_address': TEST_ADDR1,
@@ -784,6 +785,7 @@ def test_strict_transaction_to_archive_comparison(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(accounting, 'query_backend', query_backend)
     inspected = accounting.inspect_transaction(tx)
     assert inspected['privacy_mode'] == 'strict'
+    assert inspected['result']['events'] == [{'event_identifier': 7}]
     for hidden in ('block_number', '238195', 'log_index', 'trace_id', TEST_ADDR1, TX_HASH):
         assert hidden not in str(inspected)
     ref = inspected['result']['transaction_metadata']['block_ref']
@@ -847,3 +849,93 @@ def test_error_message_scrubs_entire_transaction_hash() -> None:
     assert message['message'] == (
         f'Failed {registry.reference(TX_HASH)} for {registry.reference(TEST_ADDR1)}'
     )
+
+
+def test_delayed_wallet_response_cannot_restore_previous_user_references(
+        monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(analytics, 'query_logged_in_user', lambda: 'alice')
+    monkeypatch.setattr(analytics, 'query_settings', lambda: {'mcp_privacy_mode': 'strict'})
+    analytics.sync_privacy_mode()
+    registry = get_reference_registry()
+    bucket = registry.bucket_reference(DIAGNOSIS['bucket'])
+    tx = registry.reference(TX_HASH)
+
+    def query_backend(**kwargs: Any) -> BackendOutcome:
+        monkeypatch.setattr(analytics, 'query_logged_in_user', lambda: 'bob')
+        analytics.sync_privacy_mode()
+        return BackendOutcome(ok=True, result=DIAGNOSIS, message='', status_code=HTTPStatus.OK)
+
+    monkeypatch.setattr(accounting, 'query_backend', query_backend)
+    response = accounting.find_balance_divergence(bucket_ref=bucket)
+    assert response['error']['type'] == 'session_changed'
+    assert 'result' not in response
+    with pytest.raises(UnknownReferenceError):
+        registry.resolve_bucket(bucket)
+    with pytest.raises(UnknownReferenceError):
+        registry.resolve(tx, 'strict')
+    assert registry.bucket_reference(DIAGNOSIS['bucket']) != bucket
+    assert registry.reference(TX_HASH) != tx
+
+
+@pytest.mark.parametrize('change', [None, 'user', 'mode'])
+def test_completed_task_survives_only_same_session_retry(
+        monkeypatch: pytest.MonkeyPatch,
+        change: str | None,
+) -> None:
+    monkeypatch.setattr(analytics, 'query_logged_in_user', lambda: 'alice')
+    monkeypatch.setattr(analytics, 'query_settings', lambda: {'mcp_privacy_mode': 'strict'})
+    monkeypatch.setattr(accounting, 'run_backend_task', lambda **kwargs: BackendOutcome(
+        ok=False, result=None, message='', status_code=HTTPStatus.ACCEPTED, pending_task_id=42,
+    ))
+    assert accounting.apply_remediation_plan(PLAN_ID, 1)['error']['task_id'] == 42
+
+    def unavailable() -> dict[str, Any]:
+        raise BackendQueryError('settings timeout')
+
+    def complete(task_id: int) -> BackendOutcome:
+        assert task_id == 42
+        monkeypatch.setattr(analytics, 'query_settings', unavailable)
+        return BackendOutcome(ok=True, result=DIAGNOSIS, message='', status_code=HTTPStatus.OK)
+
+    monkeypatch.setattr(accounting, 'poll_backend_task', complete)
+    failed = accounting.get_remediation_task(42)
+    assert failed['error']['type'] == 'backend_unavailable'
+    assert 'result' not in failed
+    monkeypatch.setattr(accounting, 'poll_backend_task', lambda _: pytest.fail('polled twice'))
+    monkeypatch.setattr(analytics, 'query_settings', lambda: {
+        'mcp_privacy_mode': 'raw' if change == 'mode' else 'strict',
+    })
+    if change == 'user':
+        monkeypatch.setattr(analytics, 'query_logged_in_user', lambda: 'bob')
+    if change is None:
+        assert accounting.cancel_remediation_task(42)['error']['type'] == 'task_completed'
+        retried = accounting.get_remediation_task(42)
+        assert retried['result']['event_identifier'] == 5
+        assert TEST_ADDR1 not in str(retried)
+    assert accounting.get_remediation_task(42)['error']['type'] == 'unknown_task'
+
+
+def test_nft_checks_require_token_specific_balances(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(accounting, '_privacy_mode', lambda: 'balanced')
+    registry = get_reference_registry()
+    nft = registry.bucket_reference(DIAGNOSIS['bucket'] | {
+        'asset': f'eip155:1/erc721:{TEST_ADDR1}/182',
+    })
+    multi = registry.bucket_reference(DIAGNOSIS['bucket'] | {
+        'asset': f'eip155:1/erc1155:{TEST_ADDR1}/7',
+    })
+    monkeypatch.setattr(accounting, 'query_backend', lambda **kwargs: pytest.fail('invalid query'))
+    assert accounting.find_balance_divergence(bucket_ref=nft)['error']['type'] == (
+        'unsupported_bucket'
+    )
+    assert accounting.compare_onchain_balance_changes(multi, 42)['error']['type'] == (
+        'unsupported_bucket'
+    )
+    monkeypatch.setattr(accounting, 'query_backend', lambda **kwargs: BackendOutcome(
+        ok=True, result={'first_diverged': {'block_number': 42}},
+        message='', status_code=HTTPStatus.OK,
+    ))
+    result = accounting.find_balance_divergence(bucket_ref=multi)['result']
+    assert result['first_diverged']['block_number'] == 42
+    assert 'next_actions' not in result

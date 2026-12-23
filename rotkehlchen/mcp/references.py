@@ -30,7 +30,6 @@ from rotkehlchen.mcp.analytics import (
     READABLE_LOCATION_LABELS,
     _hash_identifier,
     _scrub_identifiers,
-    _session_seed,
     on_session_change,
     resolve_hashed_value,
 )
@@ -90,7 +89,7 @@ class ReferenceRegistry:
         self._lock = threading.Lock()
         self._values: dict[str, Any] = {}
         self._blocks: dict[str, tuple[str, int]] = {}
-        self._block_seed = secrets.token_bytes(32)
+        self._seed = secrets.token_bytes(32)
         self.generation = 0
 
     def clear(self) -> None:
@@ -98,13 +97,13 @@ class ReferenceRegistry:
             self._values.clear()
             self._blocks.clear()
             self.generation += 1
-            self._block_seed = secrets.token_bytes(32)
+            self._seed = secrets.token_bytes(32)
 
     def block_reference(self, location: str, number: int) -> str:
         """Bind a block to its chain and the current user and privacy session."""
         with self._lock:
             digest = hmac.new(
-                self._block_seed, f'{location}:{number}'.encode(), sha256,
+                self._seed, f'{location}:{number}'.encode(), sha256,
             ).hexdigest()[:16]
             reference = f'block_{digest}'
             self._blocks[reference] = (location, number)
@@ -125,13 +124,13 @@ class ReferenceRegistry:
 
     def bucket_reference(self, bucket: dict[str, Any]) -> str:
         canonical = {key: bucket.get(key) for key in sorted(BUCKET_KEYS)}
-        digest = hmac.new(
-            _session_seed,
-            json.dumps(canonical, sort_keys=True).encode(),
-            sha256,
-        ).hexdigest()[:16]
-        reference = f'bucket_{digest}'
         with self._lock:
+            digest = hmac.new(
+                self._seed,
+                json.dumps(canonical, sort_keys=True).encode(),
+                sha256,
+            ).hexdigest()[:16]
+            reference = f'bucket_{digest}'
             self._values[reference] = canonical
         return reference
 

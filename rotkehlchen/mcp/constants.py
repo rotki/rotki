@@ -8,7 +8,7 @@ LogLevel = Literal['DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL']
 # - ``raw``:      no filtering. Must be opted into explicitly at server start.
 PrivacyMode = Literal['balanced', 'strict', 'raw']
 
-STRICT_CHAIN_FIELDS: Final = frozenset({'block_number', 'log_index', 'trace_id'})
+STRICT_CHAIN_FIELDS: Final = frozenset({'block_number', 'log_index', 'sequence_index', 'trace_id'})
 
 SERVICE_NAME: Final = 'rotki MCP'
 
@@ -23,7 +23,8 @@ discard previous results and references and repeat the diagnosis. Never ask for 
 In balanced and strict modes, identifiers are opaque session references. Pass them unchanged
 to rotki MCP tools only. Never infer identities or look up masked data elsewhere. Strict mode
 also hides log and trace indexes and replaces block numbers with chain-specific block_ref
-values. Use block_ref for comparison in strict mode and block_number in balanced or raw.
+values. Strict analytics sequence_index gives relative order within each loaded group.
+Use block_ref for comparison in strict mode and block_number in balanced or raw.
 Missing, masked or unavailable evidence is unknown. Never substitute zero, guess a block or
 claim verification without a successful on-chain check. Explain what remains uncertain.
 

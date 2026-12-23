@@ -185,6 +185,7 @@ async def find_balance_divergence(
     anywhere between them. diverged_from_start means the first checkpoint already differs.
     no_checkpoints means there was nothing to check. no_divergence cannot exclude transient
     errors or events after processing stopped. Check the suspect block directly in those cases.
+    Supports native assets, ERC20 and individual ERC1155 tokens. ERC721 is unsupported.
     On archive_node_required, tell the user which chain needs an archive RPC in Settings.
     """
     return await asyncio.to_thread(accounting.find_balance_divergence, issue_id, bucket_ref)
@@ -223,7 +224,7 @@ async def inspect_transaction(group_identifier: str) -> dict[str, Any]:
     wrapping, rebasing, fee-on-transfer and spam tokens differ legitimately. Read-only: the
     saved receipt is used, nothing is queried. transaction_metadata includes the locally
     recorded block, type, value in wei, selector, receipt status, logs and internal transfers.
-    Strict mode returns block_ref and omits log and trace indexes. In both masked modes
+    Strict mode returns block_ref and omits log, trace and sequence indexes. In both masked modes
     topic0 is an opaque reference. Even agreement can reflect faulty indexer
     data. Verify wallet changes with compare_onchain_balance_changes.
     """
@@ -367,7 +368,8 @@ async def get_remediation_task(task_id: int) -> dict[str, Any]:
     Those tools return a ``still_running`` error with a ``task_id`` when the backend needs
     longer than they wait. Call this with it: while the task runs the same error comes back,
     and once it finished you get the result the original tool would have returned. Only tasks
-    these tools started can be checked.
+    these tools started can be checked. If settings verification fails, retry the same task
+    after reconnecting. Changing users or privacy modes clears previous tasks.
     """
     return await asyncio.to_thread(accounting.get_remediation_task, task_id=task_id)
 
