@@ -88,6 +88,7 @@ def test_summary_counts_and_scoped_detail(rotkehlchen_api_server: APIServer) -> 
     assert result['stale'] is False
     assert result['processing'] is False
     assert result['buckets_total'] == 6
+    assert 'never_compared' in result['pending_reasons']
     assert result['totals'] == {
         'reconciled': 1,
         'mismatch': 1,
@@ -764,10 +765,12 @@ def test_reconciliation_reports_processing_while_detection_is_blocked(
     monkeypatch.setattr(task_manager, 'is_current_balance_detection_blocked', lambda: False)
     idle_report = _report(rotkehlchen_api_server)
     assert idle_report['processing'] is False
+    assert idle_report['check_blocker'] == 'never_processed'
 
     monkeypatch.setattr(task_manager, 'is_current_balance_detection_blocked', lambda: True)
     busy_report = _report(rotkehlchen_api_server)
     assert busy_report['processing'] is True
+    assert busy_report['check_blocker'] == 'busy'
 
 
 def test_feature_gate(rotkehlchen_api_server: APIServer, monkeypatch: pytest.MonkeyPatch) -> None:

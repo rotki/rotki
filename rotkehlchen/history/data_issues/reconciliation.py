@@ -45,6 +45,7 @@ from rotkehlchen.history.data_issues.bucket_checks import (
     BucketStatus,
     DerivedSnapshot,
     classify_bucket,
+    detection_blocker,
     get_balance_checks,
 )
 from rotkehlchen.history.data_issues.bucket_state import (
@@ -147,6 +148,8 @@ class ReconciliationReport:
     """The reconciliation summary and, when an account is scoped, its paginated bucket rows."""
     stale: bool
     processing: bool
+    check_blocker: str | None
+    pending_reasons: tuple[BucketReason, ...]
     totals: Mapping[BucketStatus, int]
     accounts: tuple[ReconciliationAccount, ...]
     entries: tuple[ReconciliationBucket, ...] = ()  # only for a scoped account
@@ -508,10 +511,14 @@ def get_reconciliation_report(  # one branch per scope rule
 
     with database.conn.read_ctx() as cursor:
         ignored_assets = database.get_ignored_asset_ids(cursor)
-        stale = database.get_static_cache(
+        stale_from_ts, last_processing_ts = database.get_static_caches(
             cursor=cursor,
-            name=DBCacheStatic.STALE_BALANCES_FROM_TS,
-        ) is not None
+            names=(
+                DBCacheStatic.STALE_BALANCES_FROM_TS,
+                DBCacheStatic.LAST_HISTORICAL_BALANCE_PROCESSING_TS,
+            ),
+        )
+        stale = stale_from_ts is not None
         tracked_accounts = _read_tracked_accounts(cursor)
         metrics = _read_latest_metrics(
             cursor=cursor,
@@ -676,8 +683,17 @@ def get_reconciliation_report(  # one branch per scope rule
         )
     ]
 
+    blocker = 'busy' if processing_active else detection_blocker(stale_from_ts, last_processing_ts)
+    if blocker is None and processing:
+        blocker = 'unprocessed'
+    pending_reasons = tuple(sorted({
+        reason for bucket in accounted.values() if bucket.status == BucketStatus.PENDING
+        for reason in bucket.reasons
+    }))
     if scoped is False:
         return ReconciliationReport(
+            check_blocker=blocker,
+            pending_reasons=pending_reasons,
             stale=stale,
             processing=processing,
             totals=totals,
@@ -686,6 +702,8 @@ def get_reconciliation_report(  # one branch per scope rule
         )
 
     return ReconciliationReport(
+        check_blocker=blocker,
+        pending_reasons=pending_reasons,
         stale=stale,
         processing=processing,
         totals=totals,

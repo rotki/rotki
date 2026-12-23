@@ -45,13 +45,13 @@ describe('useDataIssuesDetection', () => {
     expect(detecting.value).toBe(false);
   });
 
-  it('should return a success result after a successful check', async () => {
-    runTaskMock.mockResolvedValue(ok(true));
+  it('should return the number compared in this run', async () => {
+    runTaskMock.mockResolvedValue(ok({ compared: 4 }));
     const { detect } = useDataIssuesDetection(reload);
 
     const result = await detect();
 
-    expect(result).toEqual({ cancelled: false, conflict: false, success: true });
+    expect(result).toEqual({ cancelled: false, compared: 4, conflict: false, success: true });
   });
 
   it('should show the backend message and skip the reload when the detection could not run', async () => {

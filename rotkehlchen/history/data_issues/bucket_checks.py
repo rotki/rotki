@@ -17,6 +17,19 @@ BALANCE_CHECK_MAX_AGE: Final = 2 * DAY_IN_SECONDS
 check stops counting as current. It is twice the daily cadence of the full comparison, so a
 single missed run is tolerated and two are not."""
 
+
+def detection_blocker(
+        stale_from_ts: Timestamp | str | None,
+        last_processing_ts: Timestamp | str | None,
+) -> str | None:
+    """The historical processing prerequisite shared by the report and task admission."""
+    if stale_from_ts is not None:
+        return 'stale'
+    if last_processing_ts is None:
+        return 'never_processed'
+    return None
+
+
 type CheckKey = tuple[str, str, str]
 """Location, address and asset of the wallet bucket a check belongs to."""
 

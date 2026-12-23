@@ -94,13 +94,12 @@ async function goToRelatedEvent(): Promise<void> {
   const link = get(relatedEventLink);
   if (!link)
     return;
-  emit('close');
-  await router.push(link);
+  await openEventRoute(link);
 }
 
 async function openEventRoute(route: RouteLocationRaw): Promise<void> {
-  emit('close');
-  await router.push(route);
+  if (!await router.push(route))
+    emit('close');
 }
 </script>
 
@@ -163,6 +162,16 @@ async function openEventRoute(route: RouteLocationRaw): Promise<void> {
     >
       <span data-testid="data-issue-event-date">
         {{ t('data_issues.detail.event_date') }}
+        <DateDisplay
+          :timestamp="issue.kind === IssueKind.CURRENT_BALANCE_MISMATCH ? issue.tsStart : issue.tsEnd"
+          milliseconds
+        />
+      </span>
+      <span
+        v-if="issue.kind === IssueKind.CURRENT_BALANCE_MISMATCH"
+        data-testid="data-issue-observation-date"
+      >
+        {{ t('data_issues.detail.observation_date') }}
         <DateDisplay
           :timestamp="issue.tsEnd"
           milliseconds

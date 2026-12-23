@@ -15,6 +15,13 @@ Ethereum to Arbitrum. Migrations recognize rewards above known principal and ski
 debit when the delegation is unknown. The PnL summary and CSV exports attribute inferred delegation rewards
 to the applicable ``receive/reward`` rule.
 
+Balance reconciliation
+----------------------
+
+Reconciliation reports include ``check_blocker`` and ``pending_reasons``. The
+``current_balance_detection`` task now returns an object with the integer ``compared``
+instead of a boolean. Balance mismatch issues include the linked event group when available.
+
 NFT price sources
 -----------------
 

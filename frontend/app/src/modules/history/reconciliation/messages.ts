@@ -13,13 +13,15 @@ export const STATUS_LABEL: Record<DisplayStatus, MessageKey> = {
   matches: msg.$t('data_issues.reconciliation.status.matches'),
   mismatch: msg.$t('data_issues.reconciliation.status.mismatch'),
   not_checked: msg.$t('data_issues.reconciliation.status.not_checked'),
+  unsupported: msg.$t('data_issues.reconciliation.status.unsupported'),
 };
 
-export const ACCOUNT_SUMMARY_LABEL: Record<'blocked' | 'hidden' | 'mismatch' | 'not_checked' | 'reconciled', MessageKey> = {
+export const ACCOUNT_SUMMARY_LABEL: Record<'blocked' | 'hidden' | 'mismatch' | 'not_checked' | 'unsupported' | 'reconciled', MessageKey> = {
   blocked: msg.$t('data_issues.reconciliation.account_summary.blocked'),
   hidden: msg.$t('data_issues.reconciliation.account_summary.hidden'),
   mismatch: msg.$t('data_issues.reconciliation.account_summary.mismatch'),
   not_checked: msg.$t('data_issues.reconciliation.account_summary.not_checked'),
+  unsupported: msg.$t('data_issues.reconciliation.account_summary.unsupported'),
   reconciled: msg.$t('data_issues.reconciliation.account_summary.reconciled'),
 };
 
@@ -32,10 +34,11 @@ export const HEADLINE_LABEL: Record<HeadlineKind, MessageKey> = {
   partial: msg.$t('data_issues.reconciliation.headline.partial'),
 };
 
-export const SUBLINE_LABEL: Record<'blocked' | 'matches' | 'not_checked', MessageKey> = {
+export const SUBLINE_LABEL: Record<'blocked' | 'matches' | 'not_checked' | 'unsupported', MessageKey> = {
   blocked: msg.$t('data_issues.reconciliation.subline.blocked'),
   matches: msg.$t('data_issues.reconciliation.subline.matches'),
   not_checked: msg.$t('data_issues.reconciliation.subline.not_checked'),
+  unsupported: msg.$t('data_issues.reconciliation.subline.unsupported'),
 };
 
 const BLOCKED_REASON_LABEL = {

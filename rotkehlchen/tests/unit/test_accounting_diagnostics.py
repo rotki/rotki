@@ -301,6 +301,8 @@ def test_health_keeps_observed_only_holdings_apart(database: DBHandler) -> None:
         with patch(
             'rotkehlchen.history.data_issues.diagnostics.get_reconciliation_report',
             return_value=ReconciliationReport(
+                check_blocker=None,
+                pending_reasons=(),
                 stale=False,
                 processing=False,
                 totals={BucketStatus.MISMATCH: len(buckets)},

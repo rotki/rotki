@@ -7,7 +7,7 @@ import { useI18n } from 'vue-i18n';
 import { useCountFormatter } from '@/modules/assets/amount-display/use-count-formatter';
 import ReconciliationCheckButton from '@/modules/history/reconciliation/components/ReconciliationCheckButton.vue';
 import { HEADLINE_LABEL, SUBLINE_LABEL } from '@/modules/history/reconciliation/messages';
-import { type Headline, headlineFor, notCheckedCount } from '@/modules/history/reconciliation/use-reconciliation-rows';
+import { type Headline, headlineFor } from '@/modules/history/reconciliation/use-reconciliation-rows';
 import TimeAgoDisplay from '@/modules/shell/components/display/TimeAgoDisplay.vue';
 
 const {
@@ -17,8 +17,8 @@ const {
   disabled = false,
   stale = false,
   processing = false,
-  checkError,
-  checkNotice,
+  checkLabel,
+  feedback,
 } = defineProps<{
   totals: StatusCounts;
   lastComparedAt: number | null;
@@ -26,10 +26,8 @@ const {
   disabled?: boolean;
   stale?: boolean;
   processing?: boolean;
-  /** A refusal from the check request, such as history still processing (409). */
-  checkError?: string;
-  /** Informational outcome when a check completed without comparing any balances. */
-  checkNotice?: string;
+  checkLabel?: string;
+  feedback?: { error?: string; notice?: string };
 }>();
 
 const emit = defineEmits<{
@@ -61,7 +59,8 @@ function countsParts(counts: StatusCounts): string[] {
   const parts: { count: number; key: keyof typeof SUBLINE_LABEL }[] = [
     { count: counts.reconciled, key: 'matches' },
     { count: counts.blocked, key: 'blocked' },
-    { count: notCheckedCount(counts), key: 'not_checked' },
+    { count: counts.pending, key: 'not_checked' },
+    { count: counts.notCompared, key: 'unsupported' },
   ];
   return parts
     .filter(({ count, key }) => count > 0 && key !== get(headline).kind)
@@ -112,7 +111,8 @@ const disabledReason = computed<string | undefined>(() => {
         <ReconciliationCheckButton
           :detecting="detecting"
           :disabled="disabled"
-          :disabled-reason="disabledReason"
+          :disabled-reason="disabled ? disabledReason : undefined"
+          :label="checkLabel"
           @check="emit('check')"
         />
         <span
@@ -144,19 +144,19 @@ const disabledReason = computed<string | undefined>(() => {
     </RuiAlert>
 
     <RuiAlert
-      v-if="checkNotice"
+      v-if="feedback?.notice"
       type="info"
       data-testid="reconciliation-check-notice"
     >
-      {{ checkNotice }}
+      {{ feedback?.notice }}
     </RuiAlert>
 
     <RuiAlert
-      v-if="checkError"
+      v-if="feedback?.error"
       type="error"
       data-testid="reconciliation-check-error"
     >
-      {{ checkError }}
+      {{ feedback?.error }}
     </RuiAlert>
   </div>
 </template>

@@ -207,7 +207,7 @@ describe('reconciliation status cell', () => {
     expect(wrapper.text()).toContain('data_issues.reconciliation.reason.blocked_without_stop');
   });
 
-  it('should show only the comparison time for a row with a saved comparison', () => {
+  it('should show the observation and comparison times for a row with a saved comparison', () => {
     const wrapper = mountCell(bucket({
       check: {
         comparedAt: 1_700_000_100,
@@ -221,7 +221,7 @@ describe('reconciliation status cell', () => {
 
     const keypaths = wrapper.findAll('i18n-t-stub').map(element => element.attributes('keypath'));
     expect(keypaths).toContain('data_issues.reconciliation.compared_at');
-    expect(keypaths).not.toContain('data_issues.reconciliation.observed_at');
+    expect(keypaths).toContain('data_issues.reconciliation.observed_at');
   });
 
   it('should show the observation time for a row without a saved comparison', () => {

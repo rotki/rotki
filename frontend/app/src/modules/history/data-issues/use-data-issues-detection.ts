@@ -16,6 +16,7 @@ import { useNativeTask } from '@/modules/task-center/use-native-task';
 export interface DetectionResult {
   /** The check was cancelled by the user or preempted by the backend before finishing. */
   cancelled: boolean;
+  compared?: number;
   /** The backend refused because history work is running (HTTP 409). */
   conflict: boolean;
   message?: string;
@@ -49,12 +50,14 @@ export function useDataIssuesDetection(reload: () => Promise<void>): UseDataIssu
   const { triggerTask } = useTaskApi();
   const { submitTask } = useNativeTask();
 
-  async function runDetection(): Promise<Result<boolean, TaskError>> {
-    return submitTask<boolean>({
+  interface Comparison { compared: number }
+
+  async function runDetection(): Promise<Result<Comparison, TaskError>> {
+    return submitTask<Comparison>({
       id: currentBalanceDetectionActivity.id(),
       kind: currentBalanceDetectionActivity.kind,
       rerunnable: false,
-      run: async ({ runTask }): Promise<Result<boolean, TaskError>> => runTask<boolean>(
+      run: async ({ runTask }): Promise<Result<Comparison, TaskError>> => runTask<Comparison>(
         async () => triggerTask('current_balance_detection'),
       ),
       subtitle: activityLabelFor(msg.$t('task_center.activity.historical_balances.detection')),
@@ -82,6 +85,9 @@ export function useDataIssuesDetection(reload: () => Promise<void>): UseDataIssu
           return err(message);
         }
         result = { cancelled: isCancellation(outcome.error), conflict: false, success: true };
+      }
+      else {
+        result.compared = outcome.value.compared;
       }
 
       try {

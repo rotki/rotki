@@ -7,7 +7,7 @@ import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useCountFormatter } from '@/modules/assets/amount-display/use-count-formatter';
 import { STATUS_LABEL } from '@/modules/history/reconciliation/messages';
-import { notCheckedCount, totalBuckets } from '@/modules/history/reconciliation/use-reconciliation-rows';
+import { totalBuckets } from '@/modules/history/reconciliation/use-reconciliation-rows';
 
 const { totals } = defineProps<{
   totals: StatusCounts;
@@ -17,7 +17,7 @@ const { t } = useI18n({ useScope: 'global' });
 const { formatCount } = useCountFormatter();
 
 interface Segment {
-  key: 'mismatch' | 'blocked' | 'matches' | 'not_checked';
+  key: 'mismatch' | 'blocked' | 'matches' | 'not_checked' | 'unsupported';
   label: MessageKey;
   count: number;
   barClass: string;
@@ -53,8 +53,16 @@ const segments = computed<Segment[]>(() => [
   },
   {
     barClass: 'bg-rui-grey-300 dark:bg-rui-grey-600',
-    count: notCheckedCount(totals),
+    count: totals.notCompared,
     icon: 'lu-circle-minus',
+    iconClass: 'text-rui-text-secondary',
+    key: 'unsupported',
+    label: STATUS_LABEL.unsupported,
+  },
+  {
+    barClass: 'bg-rui-grey-500',
+    count: totals.pending,
+    icon: 'lu-clock',
     iconClass: 'text-rui-text-secondary',
     key: 'not_checked',
     label: STATUS_LABEL.not_checked,

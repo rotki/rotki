@@ -282,6 +282,32 @@ describe('dataIssueDetailDrawer', () => {
     expect(wrapper.emitted('update:modelValue')?.at(-1)).toEqual([false]);
   });
 
+  it('should navigate to the mismatch group before closing and label both dates', async () => {
+    const wrapper = createWrapper(createIssue({
+      eventIdentifier: null,
+      groupIdentifier: 'later-page',
+      kind: IssueKind.CURRENT_BALANCE_MISMATCH,
+      payload: { delta: '1', derivedBalance: '2', latestEventIdentifier: 174, observedBalance: '3', queriedAtTs: 1798015111 },
+      tsEnd: 1798015111000,
+      tsStart: 1774742400000,
+    }));
+    let completeNavigation!: () => void;
+    const navigation = new Promise<void>((resolve) => {
+      completeNavigation = resolve;
+    });
+    push.mockReturnValueOnce(navigation);
+    await wrapper.get('[data-testid="data-issue-related-event"]').trigger('click');
+    expect(push).toHaveBeenCalledWith(expect.objectContaining({
+      query: expect.objectContaining({ highlightedGroupIdentifier: 'later-page', targetGroupIdentifier: 'later-page' }),
+    }));
+    expect(wrapper.emitted('update:modelValue')).toBeUndefined();
+    completeNavigation();
+    await flushPromises();
+    expect(wrapper.emitted('update:modelValue')?.at(-1)).toEqual([false]);
+    expect(wrapper.get('[data-testid="data-issue-event-date"]').getComponent({ name: 'DateDisplay' }).props('timestamp')).toBe(1774742400000);
+    expect(wrapper.get('[data-testid="data-issue-observation-date"]').getComponent({ name: 'DateDisplay' }).props('timestamp')).toBe(1798015111000);
+  });
+
   it('should show the affected event time separately from detection time', () => {
     const wrapper = createWrapper(createIssue({ createdAt: 1710000100, tsEnd: 1710000000000 }));
     const date = wrapper.get('[data-testid="data-issue-event-date"]').findComponent({ name: 'DateDisplay' });
