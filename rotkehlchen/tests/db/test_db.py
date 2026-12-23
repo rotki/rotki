@@ -2749,13 +2749,11 @@ def test_invalidate_outdated_historical_balances_skips_fresh_db(database: DBHand
 
 @pytest.mark.accounting_update
 @pytest.mark.parametrize('via_backup', [False, True])
-def test_invalidate_outdated_cost_basis_rebuilds_version_1(
+def test_invalidate_outdated_cost_basis_rebuilds_once(
         database: DBHandler,
         via_backup: bool,
 ) -> None:
-    """Profiles materialized under `COST_BASIS_CALCULATION_VERSION == 1` are wiped and marked
-    stale from 0 once bumped to version >= 2, and subsequent logins leave them intact."""
-    assert COST_BASIS_CALCULATION_VERSION >= 2
+    """Invalidate outdated rows on login or restore and preserve current rows on later logins."""
     dbevents = DBHistoryEvents(database)
     with database.user_write() as write_cursor:
         event_id = dbevents.add_history_event(
@@ -2785,7 +2783,7 @@ def test_invalidate_outdated_cost_basis_rebuilds_version_1(
         database.set_static_cache(
             write_cursor=write_cursor,
             name=DBCacheStatic.COST_BASIS_CALCULATION_VERSION,
-            value='1',
+            value=str(COST_BASIS_CALCULATION_VERSION - 1),
         )
 
     last_write_ts_before = Timestamp(1_000)

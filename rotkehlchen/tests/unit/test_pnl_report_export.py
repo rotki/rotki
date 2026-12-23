@@ -1981,11 +1981,10 @@ def test_outdated_cost_basis_version_invalidates_legacy_eth2_rows_before_export(
 ) -> None:
     """Profiles materialized before `COST_BASIS_CALCULATION_VERSION` are wiped on invalidation,
     rejected as stale by export, and produce exact ETH2 breakdown once rematerialized."""
-    assert COST_BASIS_CALCULATION_VERSION >= 3
     _, _, exit_id = _run_eth2_exit(
         database, deposit_amount='32', exit_amount='33', exit_price='2000',
     )
-    # Simulate a v2 DB whose ETH2 receive row lacked the persisted principal/reward breakdown
+    # Simulate an outdated ETH2 receive row missing the persisted principal/reward breakdown
     with database.conn.write_ctx() as write_cursor:
         write_cursor.execute(
             "UPDATE event_cost_basis SET lots_consumed_json = NULL "
