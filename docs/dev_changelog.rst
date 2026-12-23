@@ -7,6 +7,13 @@ This changelog documents API changes, schema modifications, and other developer-
 Unreleased
 ==========
 
+The Graph delegation accounting
+-------------------------------
+
+Historical balance diagnostics now report ``delegation_migration`` for GRT transferred from
+Ethereum to Arbitrum. The PnL summary and CSV exports attribute inferred delegation rewards
+to the applicable ``receive/reward`` rule.
+
 NFT price sources
 -----------------
 

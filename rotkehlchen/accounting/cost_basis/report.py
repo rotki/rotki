@@ -45,6 +45,7 @@ from rotkehlchen.accounting.cost_basis.swap_lookahead import event_buckets
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.chain.ethereum.modules.eth2.constants import CPT_ETH2
 from rotkehlchen.chain.evm.accounting.structures import TxAccountingTreatment
+from rotkehlchen.chain.evm.decoding.thegraph.constants import CPT_THEGRAPH
 from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.assets import A_KFEE
 from rotkehlchen.db.constants import COST_BASIS_SETTINGS
@@ -1306,9 +1307,18 @@ def resolve_cost_basis_row_rule(
         event_type: HistoryEventType,
         event_subtype: HistoryEventSubType,
         counterparty: str | None,
+        basis_source: str | None,
         position_disposal_amount: FVal | None = None,
 ) -> RuleInformation | None:
-    """Resolve the rule applied to a cost-basis row, matching `_pool_rule` for position exits."""
+    """Resolve the rule used to price this row, including inferred delegation rewards."""
+    if (
+        counterparty == CPT_THEGRAPH and
+        event_type == HistoryEventType.STAKING and
+        event_subtype == HistoryEventSubType.REMOVE_ASSET and
+        basis_source in (BasisSource.PRICE_ORACLE.value, BasisSource.ZERO_COST.value)
+    ):
+        event_type, event_subtype = HistoryEventType.RECEIVE, HistoryEventSubType.REWARD
+
     rule_info = rules.resolve_info(
         event_identifier=event_identifier,
         event_type=event_type,
@@ -1958,6 +1968,7 @@ class _SummaryAggregator:
                 event_type=row.event_type,
                 event_subtype=row.event_subtype,
                 counterparty=row.counterparty,
+                basis_source=row.basis_source,
                 position_disposal_amount=position_disposal_amount,
             )
         )

@@ -45,9 +45,10 @@ from rotkehlchen.chain.ethereum.modules.eth2.constants import CPT_ETH2
 from rotkehlchen.chain.ethereum.modules.eth2.structures import ValidatorDetails, ValidatorType
 from rotkehlchen.chain.evm.accounting.structures import TxAccountingTreatment
 from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V2
+from rotkehlchen.chain.evm.decoding.thegraph.constants import CPT_THEGRAPH
 from rotkehlchen.chain.solana.rpc import Signature
 from rotkehlchen.constants import ZERO
-from rotkehlchen.constants.assets import A_BTC, A_ETH, A_EUR, A_KFEE, A_USD, A_USDC
+from rotkehlchen.constants.assets import A_BTC, A_ETH, A_EUR, A_GRT, A_KFEE, A_USD, A_USDC
 from rotkehlchen.constants.timing import DAY_IN_SECONDS as DAY
 from rotkehlchen.db.addressbook import DBAddressbook
 from rotkehlchen.db.cache import DBCacheStatic
@@ -3315,3 +3316,40 @@ def test_borrowing_expense_export(database: DBHandler, tmp_path: Path) -> None:
         'expense_usd': '1200',
         'taxable_pnl_usd': '-1200',
     })
+
+
+@pytest.mark.parametrize('taxable', [True, False])
+def test_thegraph_withdrawal_reward_rule(
+        database: DBHandler,
+        tmp_path: Path,
+        taxable: bool,
+) -> None:
+    """Match the reward rule for both the mixed withdrawal and the subsequent pure reward."""
+    rule_id = add_accounting_rule(
+        database, HistoryEventType.RECEIVE, HistoryEventSubType.REWARD,
+        counterparty=CPT_THEGRAPH, taxable=taxable,
+    )
+    _run_usd_cost_basis(database, [
+        make_evm_event(JAN_10_2024, HistoryEventType.RECEIVE, '100', asset=A_GRT),
+        make_evm_event(FEB_15_2024, HistoryEventType.STAKING, '100',
+                       HistoryEventSubType.DEPOSIT_ASSET, A_GRT, counterparty=CPT_THEGRAPH),
+        make_evm_event(MAR_20_2024, HistoryEventType.STAKING, '105',
+                       HistoryEventSubType.REMOVE_ASSET, A_GRT, counterparty=CPT_THEGRAPH),
+        make_evm_event(JUN_01_2024, HistoryEventType.STAKING, '3',
+                       HistoryEventSubType.REMOVE_ASSET, A_GRT, counterparty=CPT_THEGRAPH),
+    ], {(A_GRT, JAN_10_2024): 1, (A_GRT, MAR_20_2024): 2, (A_GRT, JUN_01_2024): 3})
+    summary = query_pnl_report_summary(
+        database=database, filter_query=HistoryEventFilterQuery.make(),
+    )
+    assert [(rule['identifier'], rule['matched_events'], rule['pnl_impact'])
+            for rule in summary['applied_rules']] == [(rule_id, 2, '19' if taxable else '0')]
+    events_file = (
+        PnlExportFile.PNL_EVENTS if taxable else PnlExportFile.ACQUISITIONS_AND_TRANSFERS
+    )
+    parsed = _export_and_parse(database, tmp_path, {events_file, PnlExportFile.RULES_AND_SETTINGS})
+    reward_label = f'receive/reward ({CPT_THEGRAPH})'
+    assert [
+        row['amount'] for row in parsed[events_file][1] if row['rule_applied'] == reward_label
+    ] == ['5', '3']
+    rule_rows = parsed[PnlExportFile.RULES_AND_SETTINGS][1]
+    assert [row['key'] for row in rule_rows if row['section'] == 'rule'] == [reward_label]
