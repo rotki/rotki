@@ -1,4 +1,5 @@
 import random
+from http import HTTPStatus
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
@@ -6,7 +7,10 @@ import pytest
 import requests
 
 from rotkehlchen.chain.solana.constants import SOLANA_V1_ACTIVATION_SLOT
-from rotkehlchen.chain.solana.transactions import MAX_BACKFILL_FAILED_ATTEMPTS
+from rotkehlchen.chain.solana.transactions import (
+    MAX_BACKFILL_FAILED_ATTEMPTS,
+    MAX_SIGNATURE_FAILED_ATTEMPTS,
+)
 from rotkehlchen.chain.solana.types import SolanaTransaction
 from rotkehlchen.db.cache import DBCacheDynamic
 from rotkehlchen.db.filtering import SolanaEventFilterQuery, SolanaTransactionsFilterQuery
@@ -249,6 +253,88 @@ def test_query_associated_token_account_transactions(
         (jl_usdc_ata, jlusdc_ata_signature),
         (user_address, main_account_signature),
     }
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[]])
+@pytest.mark.parametrize('solana_accounts', [[make_solana_address()]])
+@pytest.mark.parametrize(('helius_result', 'cause'), [
+    (MissingAPIKey('No key'), FailureCause.NETWORK),
+    ([], FailureCause.RATE_LIMITED),
+])
+def test_retry_missing_solana_transaction(
+        helius_result: MissingAPIKey | list[Signature],
+        cause: FailureCause,
+        rotkehlchen_api_server: APIServer,
+        solana_accounts: list[SolanaAddress],
+) -> None:
+    """Transient failures must not exhaust retries for a gap behind a newer transaction."""
+    rotki = rotkehlchen_api_server.rest_api.rotkehlchen
+    transactions = rotki.chains_aggregator.solana.transactions
+    address = solana_accounts[0]
+    newest, missing, oldest = txs = [SolanaTransaction(
+        fee=0,
+        slot=slot,
+        success=True,
+        signature=make_solana_signature(),
+        block_time=Timestamp(slot),
+        account_keys=[],
+        instructions=[],
+    ) for slot in (3, 2, 1)]
+    signatures = [tx.signature for tx in txs]
+    url = api_url_for(rotkehlchen_api_server, 'blockchaintransactionsresource')
+    payload = {'accounts': [{'address': address, 'blockchain': 'solana'}]}
+    with (
+        patch.object(transactions.node_inquirer, 'query_token_accounts_by_owner', return_value=[]),
+        patch.object(
+            transactions.node_inquirer,
+            'query_tx_signatures_for_address',
+            return_value=signatures,
+        ) as discover,
+        patch.object(
+            transactions.helius,
+            'get_transactions',
+            side_effect=[helius_result or [] for _ in range(MAX_SIGNATURE_FAILED_ATTEMPTS + 2)],
+        ),
+        patch.object(
+            transactions.node_inquirer,
+            'get_transaction_for_signature',
+            side_effect=[
+                (newest, {}),
+                RemoteError('empty transaction', cause=FailureCause.BAD_DATA),
+                (oldest, {}),
+                *[RemoteError('RPC unavailable', cause=cause)] * MAX_SIGNATURE_FAILED_ATTEMPTS,
+                (missing, {}),
+            ],
+        ) as fetch,
+    ):
+        for _ in range(MAX_SIGNATURE_FAILED_ATTEMPTS + 1):
+            response = requests.post(url, json=payload)
+            assert response.status_code == HTTPStatus.SERVICE_UNAVAILABLE
+            assert f'Solana transaction history is incomplete for {address}' in response.json()['message']  # noqa: E501
+            discover.return_value = []
+            with transactions.database.conn.read_ctx() as cursor:
+                assert transactions.database.get_dynamic_cache(
+                    cursor=cursor,
+                    name=DBCacheDynamic.SOLANA_PENDING_SIGNATURES,
+                    address=address,
+                ) == f'{missing.signature}:1'
+                assert transactions.dbtx.get_existing_signatures(cursor, signatures) == {
+                    newest.signature, oldest.signature,
+                }
+
+        assert assert_proper_sync_response_with_result(requests.post(url, json=payload))
+        discover.assert_called_with(address=address, until=newest.signature)
+        fetch.assert_called_with(missing.signature)
+        with transactions.database.conn.read_ctx() as cursor:
+            assert transactions.dbtx.get_existing_signatures(cursor, signatures) == set(signatures)
+            assert transactions.database.get_dynamic_cache(
+                cursor=cursor,
+                name=DBCacheDynamic.SOLANA_PENDING_SIGNATURES,
+                address=address,
+            ) is None
+
+        assert assert_proper_sync_response_with_result(requests.post(url, json=payload))
+        assert fetch.call_count == 4 + MAX_SIGNATURE_FAILED_ATTEMPTS
 
 
 @pytest.mark.parametrize('ethereum_accounts', [[]])

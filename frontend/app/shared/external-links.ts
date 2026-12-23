@@ -8,6 +8,7 @@ const GITHUB_BASE_URL = 'https://github.com/rotki/rotki/';
 const UTM_PARAMS = '?utm_source=rotki_app&utm_medium=desktop&utm_campaign=upgrade';
 const MCP_UTM_PARAMS = '?utm_source=rotki_app&utm_medium=mcp&utm_campaign=mcp_settings';
 const PREMIUM_SETTINGS_UTM_PARAMS = '?utm_source=rotki_app&utm_medium=desktop&utm_campaign=premium_settings';
+const SPONSOR_PLACEHOLDER_UTM_PARAMS = '?utm_source=rotki_app&utm_medium=desktop&utm_campaign=sponsor_placeholder';
 
 /**
  * Excluded from the link checker because automated requests are rejected.
@@ -34,6 +35,8 @@ export const externalLinks = {
   premiumSettings: `${BASE_URL}products${PREMIUM_SETTINGS_UTM_PARAMS}`,
   premiumDevices: `${DOCS_BASE_URL}premium/devices`,
   sponsor: `${BASE_URL}sponsor/mint`,
+  /** The logo in the app is a perk of the gold tier. */
+  sponsorPlaceholder: `${BASE_URL}sponsor/mint${SPONSOR_PLACEHOLDER_UTM_PARAMS}&tier=gold`,
   manageSubscriptions: `${BASE_URL}home/subscription${UTM_PARAMS}`,
   usageGuide: USAGE_GUIDE_URL,
   usageGuideSection: {

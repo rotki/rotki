@@ -220,8 +220,8 @@ catalogs:
       specifier: 1.10.1
       version: 1.10.1
     '@rotki/ui-library':
-      specifier: 3.6.0
-      version: 3.6.0
+      specifier: 3.7.0
+      version: 3.7.0
     '@scure/base':
       specifier: 2.5.1
       version: 2.5.1
@@ -562,7 +562,7 @@ importers:
         version: link:../common
       '@rotki/ui-library':
         specifier: 'catalog:'
-        version: 3.6.0(dayjs@1.11.23)(vue-router@5.7.0(@vue/compiler-sfc@3.5.43)(esbuild@0.28.1)(pinia@4.1.0(@vue/devtools-api@8.2.1)(typescript@6.0.3)(vue@3.5.47(typescript@6.0.3)))(rolldown@1.4.0)(vite@8.4.2(@types/node@24.19.5)(esbuild@0.28.1)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))(vue@3.5.47(typescript@6.0.3)))(vue@3.5.47(typescript@6.0.3))
+        version: 3.7.0(dayjs@1.11.23)(vue-router@5.7.0(@vue/compiler-sfc@3.5.43)(esbuild@0.28.1)(pinia@4.1.0(@vue/devtools-api@8.2.1)(typescript@6.0.3)(vue@3.5.47(typescript@6.0.3)))(rolldown@1.4.0)(vite@8.4.2(@types/node@24.19.5)(esbuild@0.28.1)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))(vue@3.5.47(typescript@6.0.3)))(vue@3.5.47(typescript@6.0.3))
       '@scure/base':
         specifier: 'catalog:'
         version: 2.5.1
@@ -2291,8 +2291,8 @@ packages:
     peerDependencies:
       eslint: ^9.20.0 || ^10.0.0
 
-  '@rotki/ui-library@3.6.0':
-    resolution: {integrity: sha512-Tl243TUk3vs18UVtBx+gK/3B77Q2k1fVmxoXupJfKLC3Q9EL8Hzmu2lQSOIewL9W2R53PrlRqo1ga0ULS6Y7gw==}
+  '@rotki/ui-library@3.7.0':
+    resolution: {integrity: sha512-8itIH3llg4LsOIZLvUAPBxVruh711l/p+6EPwzho6dniNOUUAmBpgAnTSkwIptE8Y3TUaeK14QYpAU9WfEAWrA==}
     engines: {node: '>=24 <25', pnpm: '>=11 <13'}
     peerDependencies:
       dayjs: '>=1.11.13 <12'
@@ -7894,7 +7894,7 @@ snapshots:
       - supports-color
       - typescript
 
-  '@rotki/ui-library@3.6.0(dayjs@1.11.23)(vue-router@5.7.0(@vue/compiler-sfc@3.5.43)(esbuild@0.28.1)(pinia@4.1.0(@vue/devtools-api@8.2.1)(typescript@6.0.3)(vue@3.5.47(typescript@6.0.3)))(rolldown@1.4.0)(vite@8.4.2(@types/node@24.19.5)(esbuild@0.28.1)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))(vue@3.5.47(typescript@6.0.3)))(vue@3.5.47(typescript@6.0.3))':
+  '@rotki/ui-library@3.7.0(dayjs@1.11.23)(vue-router@5.7.0(@vue/compiler-sfc@3.5.43)(esbuild@0.28.1)(pinia@4.1.0(@vue/devtools-api@8.2.1)(typescript@6.0.3)(vue@3.5.47(typescript@6.0.3)))(rolldown@1.4.0)(vite@8.4.2(@types/node@24.19.5)(esbuild@0.28.1)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))(vue@3.5.47(typescript@6.0.3)))(vue@3.5.47(typescript@6.0.3))':
     dependencies:
       '@floating-ui/dom': 1.8.0
       dayjs: 1.11.23

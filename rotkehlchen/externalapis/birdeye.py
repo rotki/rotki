@@ -112,6 +112,8 @@ class Birdeye(
 
     def on_api_key_changed(self) -> None:
         """A new key may be on a different package, so forget what the old one taught us"""
+        self.api_key = None
+        self.last_rate_limit = 0
         self._rate_limiter.reset(
             rps=BIRDEYE_STANDARD_RATE_LIMIT_RPS,
             capacity=BIRDEYE_STANDARD_RATE_LIMIT_BURST,
@@ -219,6 +221,7 @@ class Birdeye(
                 cause=FailureCause.BAD_DATA,
             )
 
+        self._rate_limiter.note_success()
         return data
 
     @staticmethod

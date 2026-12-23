@@ -117,6 +117,19 @@ describe('modules/amount-display/composables/use-amount-formatter', () => {
       expect(get(formatter.comparisonSymbol)).toBe('>');
     });
 
+    it.each([
+      { value: '0.00123', mode: BigNumber.ROUND_UP, symbol: '<', rendered: '0.01' },
+      { value: '-0.00123', mode: BigNumber.ROUND_UP, symbol: '>', rendered: '-0.01' },
+      { value: '0.00123', mode: BigNumber.ROUND_DOWN, symbol: '>', rendered: '0.00' },
+      { value: '-0.00123', mode: BigNumber.ROUND_DOWN, symbol: '<', rendered: '-0.00' },
+    ])('should show $symbol $rendered for $value with rounding mode $mode', ({ value, mode, symbol, rendered }) => {
+      useSettingsRepo().updateFrontend({ amountRoundingMode: mode });
+      const formatter = useAmountFormatter({ rounding: 'amount', value: bigNumberify(value) });
+
+      expect(get(formatter.renderedValue)).toBe(rendered);
+      expect(get(formatter.comparisonSymbol)).toBe(symbol);
+    });
+
     it('should leave out the mark when asked, and keep the exact value in the tooltip', () => {
       const value = ref(bigNumberify(0.123456));
       const formatter = useAmountFormatter({ noRoundingMark: true, value });

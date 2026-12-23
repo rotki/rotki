@@ -136,6 +136,28 @@ const PnlAppliedRuleSchema = z.object({
 
 export type PnlAppliedRule = z.infer<typeof PnlAppliedRuleSchema>;
 
+const PnlUnruledEventSchema = z.object({
+  amount: NumericString,
+  asset: z.string(),
+  eventIdentifier: z.number(),
+  location: z.string(),
+  /** History event time in milliseconds. */
+  timestamp: z.number(),
+});
+
+export type PnlUnruledEvent = z.infer<typeof PnlUnruledEventSchema>;
+
+const PnlUnruledEventGroupSchema = z.object({
+  counterparty: z.string().nullable(),
+  count: z.number(),
+  defaultRuleCount: z.number().optional(),
+  events: z.array(PnlUnruledEventSchema),
+  eventSubtype: z.string(),
+  eventType: z.string(),
+});
+
+export type PnlUnruledEventGroup = z.infer<typeof PnlUnruledEventGroupSchema>;
+
 const PnlOpenDataIssuesSchema = z.object({
   byKind: z.record(z.string(), z.number()),
   total: z.number(),
@@ -171,6 +193,7 @@ export const PnlReportSummarySchema = z.object({
   rulesAttributionComplete: z.boolean(),
   settings: PnlCostBasisSettingsSchema,
   totals: PnlTotalsSchema,
+  unruledEventGroups: z.array(PnlUnruledEventGroupSchema).default([]),
   unruledEventsCount: z.number(),
 });
 

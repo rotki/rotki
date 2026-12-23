@@ -47,7 +47,7 @@ function createWrapper(editMode: boolean): VueWrapper<InstanceType<typeof Accoun
         BigDialog: {
           emits: ['confirm', 'cancel'],
           props: ['display', 'failure', 'failureTitle', 'loading', 'title'],
-          template: '<div v-if="display"><slot /></div>',
+          template: '<div v-if="display"><slot name="subtitle" /><slot /></div>',
         },
       },
     },
@@ -76,6 +76,30 @@ describe('accountingRuleFormDialog', () => {
     expect(spies.editAccountingRule).toHaveBeenCalledOnce();
     expect(wrapper.emitted('update:modelValue')).toEqual([[undefined]]);
     expect(wrapper.emitted('refresh')).toHaveLength(1);
+  });
+
+  it('should preserve the default scope explanation and include only the selected event ids', async () => {
+    const wrapper = createWrapper(false);
+    await wrapper.setProps({ eventIds: [17] });
+    expect(wrapper.text()).toContain('accounting_settings.rule.custom_events_info::1');
+
+    await save(wrapper);
+
+    expect(spies.addAccountingRule).toHaveBeenCalledWith(expect.objectContaining({ eventIds: [17] }));
+  });
+
+  it('should reject a form submission until the scope is ready', async () => {
+    const wrapper = createWrapper(false);
+    await wrapper.setProps({ loading: true });
+
+    await save(wrapper);
+
+    expect(spies.addAccountingRule).not.toHaveBeenCalled();
+    expect(wrapper.emitted('refresh')).toBeUndefined();
+    await wrapper.setProps({ loading: false });
+    await save(wrapper);
+    expect(spies.addAccountingRule).toHaveBeenCalledOnce();
+    expect(wrapper.emitted('refresh')).toEqual([[]]);
   });
 
   it('should hand field errors back to the form and name no failure', async () => {

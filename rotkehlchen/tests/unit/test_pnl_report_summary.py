@@ -10,6 +10,8 @@ from rotkehlchen.accounting.cost_basis.pnl import RealizedPnlGroupBy, query_real
 from rotkehlchen.accounting.cost_basis.price_impact import PnlPriceDependencies
 from rotkehlchen.accounting.cost_basis.report import (
     DEFAULT_PNL_EXPORT_FILES,
+    MAX_UNRULED_EVENT_GROUPS,
+    MAX_UNRULED_EVENTS_PER_GROUP,
     RULES_AND_SETTINGS_STATIC_ROWS,
     UNKNOWN_MONTH_KEY,
     PnlEventCategory,
@@ -30,7 +32,17 @@ from rotkehlchen.chain.accounts import BlockchainAccountData
 from rotkehlchen.chain.ethereum.modules.eth2.constants import CPT_ETH2
 from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAccountingTreatment
 from rotkehlchen.constants import ZERO
-from rotkehlchen.constants.assets import A_BTC, A_DAI, A_ETH, A_EUR, A_KFEE, A_USD, A_USDC, A_WETH
+from rotkehlchen.constants.assets import (
+    A_BTC,
+    A_DAI,
+    A_ETH,
+    A_ETH2,
+    A_EUR,
+    A_KFEE,
+    A_USD,
+    A_USDC,
+    A_WETH,
+)
 from rotkehlchen.constants.timing import YEAR_IN_SECONDS
 from rotkehlchen.db.accounting_rules import DBAccountingRules
 from rotkehlchen.db.cache import DBCacheStatic
@@ -1780,6 +1792,85 @@ def test_summary_unruled_events_eth2_non_taxable_rewards_and_blocks(database: DB
     assert summary['export_counts']['pnl_events'] == 2
     assert summary['export_counts']['acquisitions_and_transfers'] == 1
     assert summary['applied_rules'] == []
+
+
+def test_summary_unruled_events_use_history_asset(database: DBHandler) -> None:
+    """A rule review must identify the original event, even when its lot uses another asset."""
+    event_id, = run_cost_basis(
+        database=database,
+        events=[make_evm_event(TS_2025_JAN, HistoryEventType.RECEIVE, asset=A_ETH2)],
+        price_map={(A_ETH, TS_2025_JAN): 100, (A_ETH2, TS_2025_JAN): 100},
+        treat_eth2_as_eth=True,
+    )
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT asset FROM event_cost_basis WHERE event_identifier = ?',
+            (event_id,),
+        ).fetchone() == (A_ETH.identifier,)
+
+    summary = query_pnl_report_summary(database, filter_query := HistoryEventFilterQuery.make())
+    assert_preloaded_parity(database, filter_query, summary)
+    assert summary['unruled_event_groups'] == [{
+        'event_type': 'receive',
+        'event_subtype': 'none',
+        'counterparty': None,
+        'count': 1,
+        'default_rule_count': 1,
+        'events': [{
+            'event_identifier': event_id,
+            'asset': A_ETH2.identifier,
+            'amount': '1',
+            'timestamp': TS_2025_JAN * 1000,
+            'location': LOCATION_ETHEREUM,
+        }],
+    }]
+
+
+def test_summary_unruled_event_groups_are_bounded(database: DBHandler) -> None:
+    """Summary caps unruled groups and per-group sample events while keeping exact counts."""
+    large_group_total = MAX_UNRULED_EVENTS_PER_GROUP + 5
+    events = [
+        make_evm_event(
+            Timestamp(TS_2025_JAN + i),
+            HistoryEventType.RECEIVE,
+            event_subtype=HistoryEventSubType.AIRDROP,
+            counterparty='uniswap-v3',
+        )
+        for i in range(large_group_total)
+    ]
+    price_map = {(A_ETH, Timestamp(TS_2025_JAN + i)): 100 for i in range(large_group_total)}
+    events.extend(
+        make_evm_event(
+            TS_2025_JAN,
+            HistoryEventType.RECEIVE,
+            event_subtype=HistoryEventSubType.AIRDROP,
+            counterparty=f'proto-{idx:03d}',
+        )
+        for idx in range(MAX_UNRULED_EVENT_GROUPS - 1)
+        for _ in range(2)
+    )
+    events.append(make_evm_event(
+        TS_2025_JAN,
+        HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.AIRDROP,
+        counterparty='proto-tail',
+    ))
+
+    inserted_ids = run_cost_basis(database=database, events=events, price_map=price_map)
+    expected_total = len(events)
+    start = large_group_total - MAX_UNRULED_EVENTS_PER_GROUP
+    expected_newest_ids = list(reversed(inserted_ids[start:large_group_total]))
+
+    summary = query_pnl_report_summary(database, filter_query := HistoryEventFilterQuery.make())
+    assert_preloaded_parity(database, filter_query, summary)
+    assert summary['unruled_events_count'] == expected_total
+    groups = summary['unruled_event_groups']
+    assert len(groups) == MAX_UNRULED_EVENT_GROUPS
+    assert groups[0]['counterparty'] == 'uniswap-v3'
+    assert groups[0]['count'] == large_group_total
+    assert all(group['default_rule_count'] == expected_total for group in groups)
+    assert [e['event_identifier'] for e in groups[0]['events']] == expected_newest_ids
+    assert all(group['counterparty'] != 'proto-tail' for group in groups)
 
 
 def test_summary_unruled_events_group_companion_resolution(database: DBHandler) -> None:

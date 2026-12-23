@@ -23,6 +23,8 @@ interface Props {
   symbol?: string;
   /** Format options (integer, decimals, isFiatValue) */
   format?: FormatOptions;
+  /** Show a leading plus on positive changes, after any rounding mark. */
+  signed?: boolean;
   /** Apply PnL coloring (green for positive, red for negative) */
   pnl?: boolean;
   /** Loading state */
@@ -104,6 +106,7 @@ const ZERO_WIDTH_SPACE = '\u{200B}';
         data-testid="display-amount"
         :value="copyValue"
       >
+        <span v-if="signed && shouldShowAmount && value.gt(0)">+</span>
         <FormattedNumber :number-parts="numberParts" />
         <template #tooltip>
           <slot name="tooltip" />

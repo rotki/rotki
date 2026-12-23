@@ -293,6 +293,53 @@ describe('useDynamicMessages', () => {
   });
 });
 
+describe('useDynamicMessages in demo mode', () => {
+  beforeEach(() => {
+    vi.resetModules();
+    setActivePinia(createPinia());
+    sessionStorage.clear();
+    vi.setSystemTime(dayjs('2023/10/12').toDate());
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    sessionStorage.clear();
+  });
+
+  it.each([
+    { demoMode: undefined, expected: 1, title: 'should show cached and fetched messages outside demo mode' },
+    { demoMode: 'minor', expected: 0, title: 'should neither show cached messages nor fetch new ones in demo mode' },
+  ])('$title', async ({ demoMode, expected }) => {
+    vi.stubEnv('VITE_DEMO_MODE', demoMode);
+    sessionStorage.setItem('rotki.messages.dashboard', serializer.write([testDash]));
+    sessionStorage.setItem('rotki.messages.welcome', serializer.write({ header: 'h', messages: [testWelcome], text: 't' }));
+
+    const requested = vi.fn<(url: string) => void>();
+    server.use(
+      http.get('https://raw.githubusercontent.com/rotki/data/develop/messages/:file', ({ request }) => {
+        requested(request.url);
+        return request.url.endsWith('dashboard.json')
+          ? HttpResponse.json([testDash])
+          : HttpResponse.json({ header: 'h', messages: [testWelcome], text: 't' });
+      }),
+    );
+
+    const { useDynamicMessages } = await import('@/modules/core/messaging/use-dynamic-messages');
+    const { activeDashboardMessages, activeWelcomeMessages, fetchMessages, welcomeHeader } = useDynamicMessages();
+
+    const expectMessages = (): void => {
+      expect(get(activeDashboardMessages)).toHaveLength(expected);
+      expect(get(activeWelcomeMessages)).toHaveLength(expected);
+      expect(get(welcomeHeader) !== null).toBe(expected > 0);
+    };
+
+    expectMessages();
+    await fetchMessages();
+    expectMessages();
+    expect(requested).toHaveBeenCalledTimes(expected * 2);
+  });
+});
+
 describe('serializer', () => {
   it('should serialize and deserializes correctly', () => {
     const data = { key: 'value', number: 42 };

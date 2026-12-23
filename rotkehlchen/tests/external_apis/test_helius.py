@@ -67,11 +67,11 @@ def test_get_transactions(mock_helius: Helius) -> None:
 
     # Check that requests are properly batched
     assert post_mock.call_args_list == [call(
-        url=f'{HELIUS_API_URL}/transactions/?api-key=xyz',
+        url=f'{HELIUS_API_URL}/transactions?api-key=xyz',
         json={'transactions': [swap_tx_signature, other_tx_sig_1]},
         timeout=(timeout := CachedSettings().get_timeout_tuple()),
     ), call(
-        url=f'{HELIUS_API_URL}/transactions/?api-key=xyz',
+        url=f'{HELIUS_API_URL}/transactions?api-key=xyz',
         json={'transactions': [other_tx_sig_2]},
         timeout=timeout,
     )]

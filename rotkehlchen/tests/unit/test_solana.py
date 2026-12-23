@@ -25,6 +25,7 @@ from rotkehlchen.chain.solana.rpc import (
     SolanaRpcException,
     TokenAccountOpts,
 )
+from rotkehlchen.chain.solana.transactions import MAX_SIGNATURE_FAILED_ATTEMPTS
 from rotkehlchen.chain.solana.types import SolanaTransaction
 from rotkehlchen.chain.solana.utils import (
     STAKE_ACCOUNT_DELEGATED_SIZE,
@@ -41,7 +42,7 @@ from rotkehlchen.constants.misc import ONE, ZERO
 from rotkehlchen.db.cache import DBCacheDynamic
 from rotkehlchen.db.solanatx import DBSolanaTx
 from rotkehlchen.errors.cause import FailureCause
-from rotkehlchen.errors.misc import InputError, RemoteError
+from rotkehlchen.errors.misc import IncompleteTransactionsQuery, InputError, RemoteError
 from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.externalapis.helius import HELIUS_RPC_NODE_NAME
 from rotkehlchen.fval import FVal
@@ -60,6 +61,87 @@ if TYPE_CHECKING:
 def identifier_to_address(identifier: str) -> SolanaAddress:
     """Extract the address from a solana token identifier."""
     return SolanaAddress(identifier.split(':')[1])
+
+
+@pytest.mark.parametrize('error', [
+    RemoteError('empty transaction', cause=FailureCause.BAD_DATA),
+    DeserializationError('invalid transaction'),
+])
+def test_pending_signature_retry_limit(
+        solana_manager: SolanaManager,
+        error: RemoteError | DeserializationError,
+        caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A missing newest transaction keeps appearing in discovery until the cursor advances."""
+    transactions = solana_manager.transactions
+    address = SolanaAddress('updtkJ8HAhh3rSkBCd3p9Z1Q74yJW4rMhSbScRskDPM')
+    missing, newer = Signature.new_unique(), Signature.new_unique()
+    with (
+        patch.object(transactions.node_inquirer, 'query_token_accounts_by_owner', return_value=[]),
+        patch.object(
+            transactions.node_inquirer,
+            'query_tx_signatures_for_address',
+            return_value=[missing],
+        ) as discover,
+        patch.object(transactions.helius, 'get_transactions', return_value=[]),
+        patch.object(
+            transactions.node_inquirer,
+            'get_transaction_for_signature',
+            side_effect=error,
+        ) as fetch,
+    ):
+        for _ in range(MAX_SIGNATURE_FAILED_ATTEMPTS - 1):
+            with pytest.raises(IncompleteTransactionsQuery):
+                transactions.query_transactions_for_address(address)
+
+        give_up_message = f'Giving up on solana transaction {missing} for {address}'
+        assert give_up_message not in caplog.text
+        transactions.query_transactions_for_address(address)
+        transactions.query_transactions_for_address(address)
+        assert fetch.call_count == MAX_SIGNATURE_FAILED_ATTEMPTS
+        assert caplog.text.count(give_up_message) == 1
+
+        discover.return_value = [newer, missing]
+        with pytest.raises(IncompleteTransactionsQuery):
+            transactions.query_transactions_for_address(address)
+
+        fetch.assert_called_with(newer)
+        assert caplog.text.count(give_up_message) == 1
+
+
+def test_solana_sync_address_lock(solana_manager: SolanaManager) -> None:
+    """Hold the wallet lock across discovery and queue updates, releasing it on failure."""
+    transactions = solana_manager.transactions
+    address = SolanaAddress('updtkJ8HAhh3rSkBCd3p9Z1Q74yJW4rMhSbScRskDPM')
+    other = SolanaAddress(str(Pubkey.new_unique()))
+
+    def discover(address: SolanaAddress, until: Signature | None) -> list[Signature]:
+        assert transactions.address_tx_locks[address].locked()
+        if address == other:
+            return []
+
+        transactions.query_transactions_for_address(other)
+        return [Signature.new_unique()]
+
+    def check_lock(*args: object, **kwargs: object) -> None:
+        assert transactions.address_tx_locks[address].locked()
+        assert not transactions.address_tx_locks[other].locked()
+
+    with (
+        patch.object(transactions.node_inquirer, 'query_token_accounts_by_owner', return_value=[]),
+        patch.object(
+            transactions.node_inquirer,
+            'query_tx_signatures_for_address',
+            side_effect=discover,
+        ),
+        patch.object(transactions, 'query_transactions_for_signatures', return_value=([], set())),
+        patch.object(transactions, '_save_pending_signatures', side_effect=check_lock) as save,
+        pytest.raises(IncompleteTransactionsQuery),
+    ):
+        transactions.query_transactions_for_address(address)
+
+    assert save.call_count == 2
+    assert not transactions.address_tx_locks[address].locked()
 
 
 @pytest.mark.parametrize('failure_source', ['address', 'range', 'backfill'])
@@ -145,7 +227,7 @@ def test_transaction_query_continues_after_address_failure(
         solana_manager.transactions,
         'query_transactions_for_address',
         side_effect=[RemoteError('RPC unavailable', cause=FailureCause.NETWORK), None],
-    ) as query_address:
+    ) as query_address, pytest.raises(IncompleteTransactionsQuery, match='Solana'):
         solana_manager.query_transactions(
             addresses=addresses,
             from_timestamp=Timestamp(0),
@@ -1070,6 +1152,33 @@ def test_archive_queries_prefer_helius(
         call_order=call_order,
         only_archive_nodes=True,
     ) == HELIUS_RPC_NODE_NAME
+
+    signature = Signature.new_unique()
+    helius_client.get_transaction.return_value = SimpleNamespace(value=None)
+    public_client.get_transaction.return_value = SimpleNamespace(value=(raw_tx := object()))
+    with (
+        patch.object(solana_inquirer, 'default_call_order', return_value=call_order),
+        patch.object(solana_inquirer, 'deserialize_solana_tx_from_rpc') as deserialize,
+    ):
+        solana_inquirer.get_transaction_for_signature(signature)
+        deserialize.assert_called_once_with(raw_tx=raw_tx)
+        helius_client.get_transaction.assert_called_once()
+        public_client.get_transaction.return_value = SimpleNamespace(value=None)
+        with pytest.raises(RemoteError) as exc:
+            solana_inquirer.get_transaction_for_signature(signature)
+        assert str(exc.value) == f'Empty response from the RPC for solana tx {signature!s}'
+        assert exc.value.cause == FailureCause.BAD_DATA
+
+        public_client.get_transaction.side_effect = SolanaRpcException('offline')
+        with pytest.raises(RemoteError) as exc:
+            solana_inquirer.get_transaction_for_signature(signature)
+        assert exc.value.cause == FailureCause.BAD_DATA
+
+        helius_client.get_transaction.side_effect = SolanaRpcException('offline')
+        with pytest.raises(RemoteError) as exc:
+            solana_inquirer.get_transaction_for_signature(signature)
+        assert exc.value.cause == FailureCause.NETWORK
+        assert deserialize.call_count == 1
 
 
 def test_stake_query_skips_unsupported_nodes(

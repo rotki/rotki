@@ -5174,7 +5174,7 @@
         "title": "Breakdown"
       },
       "empty": {
-        "description": "No taxable disposals, income, or deductible fees occurred in the selected period. Try choosing a different time range or reviewing your accounting rules.",
+        "description": "Under the current accounting rules, this report shows no taxable disposals, income, or deductible fees. Review your rules or choose another period.",
         "inspect_events": "Inspect events",
         "processing_description": "Cost basis is being calculated from your oldest event forward. The figures for this period appear once the calculation finishes.",
         "processing_title": "This period is not calculated yet",
@@ -5357,6 +5357,28 @@
         "review_events": "Review these events",
         "spends": "{count} send | {count} sends",
         "title": "Plain receives and sends affect this report"
+      },
+      "unruled": {
+        "add_general": "Add general rule",
+        "add_specific": "Add rule for this event only",
+        "add_specific_label": "Add rule for event #{id} only",
+        "collapse": "Hide unmatched events",
+        "confirm_untaxed": "Keep this rule non-taxable with all accounting options off",
+        "count": "1 event | {count} events",
+        "event_changed": "This event is no longer listed as unmatched. Close the editor to review the updated report.",
+        "event_details": "Event details",
+        "latest_events": "Showing latest {shown} of {total} events",
+        "more_events": "Show more events ({shown} of {total} shown)",
+        "more_groups": "Show more groups ({shown} of {total} shown)",
+        "no_counterparty": "No counterparty",
+        "no_matches": "No unmatched events in this report fit this rule. Check the action and counterparty before saving.",
+        "only_event": "This rule applies only to event #{id}.",
+        "preview": "This rule would apply to 1 unmatched event in this report. | This rule would apply to {count} unmatched events in this report.",
+        "review": "Review unmatched events",
+        "review_count": "Review 1 unmatched event | Review {count} unmatched events",
+        "scope_default": "Leaving the counterparty blank sets a default for this action across all periods and counterparties. More specific rules take precedence.",
+        "scope_protocol": "It also applies to this action for this counterparty in other periods, including future events. Event-specific rules take precedence.",
+        "treatment": "These events affect cost basis but contribute no gain or loss to this report. Open an event to check its details before adding a rule."
       },
       "updating": "Updating PnL report"
     }
@@ -7689,6 +7711,7 @@
     "unsupported_hint": "No estimate was produced: this asset does not have enough metadata or is not supported by the local spam model."
   },
   "sponsorship": {
+    "placeholder": "Your logo and name here",
     "sponsor": "Sponsor our next release!",
     "sponsored_by": "Sponsored by:",
     "version": "Version {version}"

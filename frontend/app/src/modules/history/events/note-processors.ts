@@ -103,6 +103,29 @@ const processBlockNumber: WordProcessor = ({ word, blockNumber }) => {
   };
 };
 
+/**
+ * The id of an NFT, as in "Receive Apes with id 1", can equal the amount without being one.
+ */
+function isTokenId(processedWords: string[], index: number, getCleanWord: (word: string) => string): boolean {
+  return index > 0 && getCleanWord(processedWords[index - 1]).toLowerCase() === 'id';
+}
+
+/**
+ * Returns the number of a word that can be an amount: numeric end to end and not the id of an NFT.
+ */
+function parseCandidate(
+  word: string,
+  processedWords: string[],
+  index: number,
+  getCleanWord: (word: string) => string,
+): BigNumber | undefined {
+  if (!NUMERIC_WORD.test(word) || isTokenId(processedWords, index, getCleanWord))
+    return undefined;
+
+  const bigNumber = bigNumberify(word, NOT_A_NUMBER);
+  return bigNumber.isNaN() ? undefined : bigNumber;
+}
+
 const processAmount: WordProcessor = ({
   word,
   index,
@@ -118,12 +141,8 @@ const processAmount: WordProcessor = ({
   if (amountArr.length === 0 && !shouldFormatAllAmount)
     return undefined;
 
-  if (!NUMERIC_WORD.test(wordUsed))
-    return undefined;
-
-  const bigNumber = bigNumberify(wordUsed, NOT_A_NUMBER);
-
-  if (bigNumber.isNaN())
+  const bigNumber = parseCandidate(wordUsed, processedWords, index, getCleanWord);
+  if (!bigNumber)
     return undefined;
   const isIncluded = amountArr.some(item => item.eq(bigNumber)) || shouldFormatAllAmount;
 

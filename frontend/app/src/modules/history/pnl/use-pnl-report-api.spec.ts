@@ -110,7 +110,21 @@ const summaryWireResponse = {
     taxfree_pnl: '0',
     total_pnl: '315.25',
   },
-  unruled_events_count: 0,
+  unruled_event_groups: [{
+    counterparty: null,
+    count: 1,
+    default_rule_count: 1,
+    event_subtype: 'reward',
+    event_type: 'receive',
+    events: [{
+      amount: '0.750000000000000001',
+      asset: 'ETH',
+      event_identifier: 409,
+      location: 'ethereum',
+      timestamp: 1747440000000,
+    }],
+  }],
+  unruled_events_count: 1,
 };
 
 vi.mock('@/modules/core/common/file/download', () => ({
@@ -179,6 +193,20 @@ describe('usePnlReportApi', () => {
     expect(result.method).toBe(CostBasisMethod.FIFO);
     expect(result.rulesAttributionComplete).toBe(true);
     expect(result.appliedRules[0].pnlImpact.toString()).toBe('320.567890123456789');
+    expect(result.unruledEventGroups).toMatchObject([{
+      counterparty: null,
+      count: 1,
+      defaultRuleCount: 1,
+      eventSubtype: 'reward',
+      eventType: 'receive',
+      events: [{
+        asset: 'ETH',
+        eventIdentifier: 409,
+        location: 'ethereum',
+        timestamp: 1747440000000,
+      }],
+    }]);
+    expect(result.unruledEventGroups[0].events[0].amount.toFixed()).toBe('0.750000000000000001');
     expect(result.appliedRules[1].accountingTreatment).toBe(AccountingTreatment.LIQUIDITY_POOL);
     expect(result.settings.lpProfitCalculationMethod).toBe(LiquidityPoolProfitCalculationMethod.HYBRID);
     expect(result.settings.negativeBalanceDustThreshold.toString()).toBe('0.0001');
