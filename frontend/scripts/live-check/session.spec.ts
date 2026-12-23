@@ -101,6 +101,16 @@ describe('live-check lifecycle', () => {
       expect(spawnLauncher).toHaveBeenCalledOnce();
     });
 
+    it('should admit only one concurrent Electron start per checkout', async () => {
+      vi.mocked(isAlive).mockImplementation(pid => pid === process.pid || pid === 123);
+      const results = await Promise.allSettled([startSession(dir, dir, electron), startSession(dir, dir, electron)]);
+
+      expect(results.filter(result => result.status === 'fulfilled')).toHaveLength(1);
+      expect(results.find(result => result.status === 'rejected')?.reason.message).toContain('already runs');
+      expect(spawnLauncher).toHaveBeenCalledOnce();
+      expect(fs.existsSync(portLockFile(9301))).toBe(false);
+    });
+
     it('should give a second session the next port while the first holds its reservation', async () => {
       expect(reservePort(9300, 'lc-20261223-000000-aaaaaa')).toEqual({ reserved: true });
 

@@ -15,7 +15,7 @@ import {
 import { CHILDREN_FILE_ENV } from '../../app/shared/process-identity';
 import { errorMessage } from '../dev-instance/format';
 import { resolveInstanceDir } from '../dev-instance/paths';
-import { MAX_PORT, portsForSlot } from '../dev-instance/port-registry';
+import { MAX_PORT, portsForSlot, withRegistryLock } from '../dev-instance/port-registry';
 import { readMetadata } from '../dev-instance/sidecar';
 import { releasePort, reservePort } from './port-lock';
 import { isAlive, isPortFree, spawnLauncher } from './processes';
@@ -160,6 +160,10 @@ async function reserveFreePort(session: string): Promise<number> {
   throw new Error(`no free debugger port in ${from}-${to}; pass --debugger-port`);
 }
 
+async function reserveDebuggerPort(opts: StartOptions, session: string): Promise<number> {
+  return opts.debuggerPort === undefined ? reserveFreePort(session) : reserveRequestedPort(opts.debuggerPort, session);
+}
+
 /**
  * Refuses a second Electron session from one checkout.
  *
@@ -220,7 +224,7 @@ interface Launched {
   userData: string | undefined;
 }
 
-/** Spawns the launcher. If that fails nothing runs, so only the reservation and userData go. */
+/** Spawns the launcher. Removes throwaway userData if spawning fails. */
 function launch(frontendDir: string, session: string, opts: StartOptions, debuggerPort: number | undefined): Launched {
   let userData: string | undefined;
   try {
@@ -237,8 +241,6 @@ function launch(frontendDir: string, session: string, opts: StartOptions, debugg
     return { pid, launcherLog, userData };
   }
   catch (error) {
-    if (debuggerPort !== undefined)
-      releasePort(debuggerPort, session);
     if (userData)
       fs.rmSync(userData, { recursive: true, force: true });
     throw error;
@@ -252,28 +254,45 @@ function launch(frontendDir: string, session: string, opts: StartOptions, debugg
  * A failed start is torn down before the error is raised, so it leaves nothing running.
  */
 export async function startSession(frontendDir: string, checkout: string, opts: StartOptions): Promise<StartResult> {
-  if (opts.mode === 'electron')
-    refuseSecondElectron(checkout);
   const session = freshSessionName();
-  const debuggerPort = opts.mode === 'electron' ? await (opts.debuggerPort === undefined ? reserveFreePort(session) : reserveRequestedPort(opts.debuggerPort, session)) : undefined;
-  const { pid, launcherLog, userData } = launch(frontendDir, session, opts, debuggerPort);
-  const record: SessionRecord = {
-    version: 1,
-    session,
-    mode: opts.mode,
-    checkout,
-    pid,
-    startedAt: new Date().toISOString(),
-    launcherLog,
-    debuggerPort,
-    isolatedUserData: userData,
-  };
+  const debuggerPort = opts.mode === 'electron' ? await reserveDebuggerPort(opts, session) : undefined;
+  let launched: SessionRecord | undefined;
+
+  /** Publish the launcher under the registry lock before another Electron start can check for it. */
+  function launchAndRecord(): SessionRecord {
+    if (opts.mode === 'electron')
+      refuseSecondElectron(checkout);
+    const { pid, launcherLog, userData } = launch(frontendDir, session, opts, debuggerPort);
+    launched = {
+      version: 1,
+      session,
+      mode: opts.mode,
+      checkout,
+      pid,
+      startedAt: new Date().toISOString(),
+      launcherLog,
+      debuggerPort,
+      isolatedUserData: userData,
+    };
+    writeSession(launched);
+    return launched;
+  }
+
+  async function cleanup(recorded: boolean): Promise<void> {
+    if (recorded)
+      await stopSession(session, checkout);
+    else if (launched)
+      await stopRecordedSession(launched);
+    else if (debuggerPort !== undefined)
+      releasePort(debuggerPort, session);
+  }
 
   let recorded = false;
   const deadline = Date.now() + opts.timeoutMinutes * 60_000;
   try {
-    writeSession(record);
+    const record = opts.mode === 'electron' ? await withRegistryLock(launchAndRecord) : launchAndRecord();
     recorded = true;
+    const { pid, launcherLog, isolatedUserData: userData } = record;
     const slot = await waitForSlot(record, deadline);
     writeSession({ ...record, slot });
     const urls = serviceUrls(portsForSlot(slot), debuggerPort);
@@ -292,10 +311,7 @@ export async function startSession(frontendDir: string, checkout: string, opts: 
   }
   catch (error) {
     try {
-      if (recorded)
-        await stopSession(session, checkout);
-      else
-        await stopRecordedSession(record);
+      await cleanup(recorded);
     }
     catch (cleanupError) {
       throw new Error(`${errorMessage(error)}\ncleanup also failed: ${errorMessage(cleanupError)}`);
