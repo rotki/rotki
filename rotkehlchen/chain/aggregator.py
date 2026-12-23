@@ -37,6 +37,7 @@ from rotkehlchen.chain.bitcoin.bch.utils import force_address_to_legacy_address
 from rotkehlchen.chain.bitcoin.xpub import XpubManager
 from rotkehlchen.chain.ethereum.modules import MODULE_NAME_TO_PATH
 from rotkehlchen.chain.ethereum.modules.aave.balances import AaveBalances
+from rotkehlchen.chain.ethereum.modules.aave.v4.balances import AaveV4Balances
 from rotkehlchen.chain.ethereum.modules.across.balances import AcrossBalances
 from rotkehlchen.chain.ethereum.modules.aztec.balances import AztecBalances
 from rotkehlchen.chain.ethereum.modules.blur.balances import BlurBalances
@@ -234,6 +235,7 @@ CHAIN_TO_BALANCE_PROTOCOLS = {
         GearboxBalances,
         SafeBalances,
         AaveBalances,
+        AaveV4Balances,
         CurveLendBalances,
         PendleBalances,
         CurveCrvusdBalances,
