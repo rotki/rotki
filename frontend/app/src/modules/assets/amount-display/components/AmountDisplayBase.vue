@@ -23,6 +23,8 @@ interface Props {
   symbol?: string;
   /** Format options (integer, decimals, isFiatValue) */
   format?: FormatOptions;
+  /** Show a leading plus for positive changes when there is no rounding mark. */
+  signed?: boolean;
   /** Apply PnL coloring (green for positive, red for negative) */
   pnl?: boolean;
   /** Loading state */
@@ -90,6 +92,9 @@ const ZERO_WIDTH_SPACE = '\u{200B}';
     <template v-if="!loading">
       <template v-if="comparisonSymbol">
         {{ comparisonSymbol }}
+      </template>
+      <template v-else-if="signed && shouldShowAmount && value.gt(0)">
+        +
       </template>
 
       <AmountCurrencySymbol

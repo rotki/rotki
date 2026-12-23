@@ -1,36 +1,27 @@
-import { type BigNumber, bigNumberify } from '@rotki/common';
+import { BigNumber, bigNumberify } from '@rotki/common';
+import { updateGeneralSettings } from '@test/utils/general-settings';
 import { mount, type VueWrapper } from '@vue/test-utils';
-import { createPinia, setActivePinia } from 'pinia';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { computed } from 'vue';
+import { createPinia, type Pinia, setActivePinia } from 'pinia';
+import { beforeEach, describe, expect, it } from 'vitest';
 import ReconciliationAmount from '@/modules/history/reconciliation/components/ReconciliationAmount.vue';
+import { useSettingsRepo } from '@/modules/settings/settings-repo';
+import CopyTooltip from '@/modules/shell/components/CopyTooltip.vue';
 
-vi.mock('@/modules/assets/amount-display', async (importOriginal) => {
-  const actual = await importOriginal<Record<string, unknown>>();
-  return {
-    ...actual,
-    useAmountDisplaySettings: (): Record<string, unknown> => ({ shouldShowAmount: computed(() => true) }),
-  };
-});
+let pinia: Pinia;
 
 function mountAmount(props: { amount: BigNumber | null; signed?: boolean }): VueWrapper {
   return mount(ReconciliationAmount, {
-    global: {
-      plugins: [createPinia()],
-      stubs: {
-        AssetAmountDisplay: {
-          props: ['amount'],
-          template: '<span data-testid="amount">{{ amount.toFixed() }}</span>',
-        },
-      },
-    },
+    global: { plugins: [pinia] },
     props,
   });
 }
 
 describe('reconciliation amount', () => {
   beforeEach(() => {
-    setActivePinia(createPinia());
+    pinia = createPinia();
+    setActivePinia(pinia);
+    updateGeneralSettings({ uiFloatingPrecision: 2 });
+    useSettingsRepo().updateFrontend({ amountRoundingMode: BigNumber.ROUND_UP, subscriptDecimals: false });
   });
 
   it('should show an unavailable mark for a null amount instead of a zero', () => {
@@ -51,5 +42,25 @@ describe('reconciliation amount', () => {
 
     expect(wrapper.text()).not.toContain('+');
     expect(wrapper.text()).toContain('-1.88');
+  });
+
+  it.each([
+    ['-0.00123', '>-0.01'],
+    ['0.00123', '<0.01'],
+    ['-0.001234567891234567', '>-0.01'],
+    ['0.001234567891234567', '<0.01'],
+  ])('should show a single comparison for %s and keep the exact change available', (value, expected) => {
+    const wrapper = mountAmount({ amount: bigNumberify(value), signed: true });
+
+    expect(wrapper.text()).toBe(expected);
+    expect(wrapper.getComponent(CopyTooltip).props()).toMatchObject({ tooltip: value, value });
+  });
+
+  it('should choose the comparison after scrambling the change', () => {
+    useSettingsRepo().updateFrontend({ scrambleData: true, scrambleMultiplier: 1.02 });
+    const wrapper = mountAmount({ amount: bigNumberify('0.01'), signed: true });
+
+    expect(wrapper.text()).toBe('<0.02');
+    expect(wrapper.getComponent(CopyTooltip).props('value')).toBe('0.0102');
   });
 });
