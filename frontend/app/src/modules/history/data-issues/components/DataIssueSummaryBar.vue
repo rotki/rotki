@@ -5,6 +5,7 @@ import { get } from '@vueuse/shared';
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useCountFormatter } from '@/modules/assets/amount-display/use-count-formatter';
+import AccountingAssistant from '@/modules/history/data-issues/components/AccountingAssistant.vue';
 import { IssueState, STATE_META } from '@/modules/history/data-issues/constants';
 import { useDataIssuesFormat } from '@/modules/history/data-issues/use-data-issues-format';
 
@@ -49,7 +50,8 @@ const cards = computed(() => SUMMARY_STATES.map((state) => {
   };
 }));
 
-const allClear = computed<boolean>(() => ready && !failed && SUMMARY_STATES.every(state => counts[state] === 0));
+const hasIssues = computed<boolean>(() => SUMMARY_STATES.some(state => counts[state] > 0));
+const allClear = computed<boolean>(() => ready && !failed && !get(hasIssues));
 
 /** A zero left by a failed count is unknown, so it shows as a dash rather than as "none". */
 function countLabel(count: number): string {
@@ -116,5 +118,10 @@ function countLabel(count: number): string {
       />
       {{ t('data_issues.summary.all_clear') }}
     </div>
+    <AccountingAssistant
+      v-if="hasIssues"
+      class="col-span-full"
+      context="triage"
+    />
   </div>
 </template>

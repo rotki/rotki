@@ -203,6 +203,8 @@ describe('mcpServerSetting', () => {
     await flushPromises();
 
     expect(wrapper.find('code').text()).toBe(stoppedStatus.endpoint);
+    expect(wrapper.text()).toContain(`codex mcp add rotki --url ${stoppedStatus.endpoint}`);
+    expect(wrapper.text()).toContain(`claude mcp add --transport http rotki ${stoppedStatus.endpoint}`);
     expect(wrapper.find('.copy-tooltip').attributes('data-value')).toBe(stoppedStatus.endpoint);
     expect(wrapper.text()).toContain('backend_settings.settings.mcp_server.status.stopped');
   });
@@ -321,6 +323,7 @@ describe('mcpServerSetting', () => {
     await lifecycleButton.trigger('click');
     await flushPromises();
     expect(control.setServiceRunning).toHaveBeenLastCalledWith('mcp', true);
+    expect(wrapper.find('[data-testid="accounting-assistant-toggle"]').exists()).toBe(false);
     expect(lifecycleButton.attributes('color')).toBe('error');
 
     await lifecycleButton.trigger('click');
@@ -469,6 +472,8 @@ describe('mcpServerSetting', () => {
     await flushPromises();
 
     expect(mcpApi.generateMcpToken).toHaveBeenCalledOnce();
+    expect(wrapper.text()).toContain('ai_assistant.docker');
+    expect(wrapper.text()).not.toContain('codex mcp add');
     expect(wrapper.find('[data-testid="mcp-token"]').text()).toBe('••••••••••••••••');
     expect(wrapper.text()).toContain('backend_settings.settings.mcp_server.token_expiry_hint');
 

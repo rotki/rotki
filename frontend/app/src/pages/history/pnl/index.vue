@@ -5,6 +5,7 @@ import { useI18n } from 'vue-i18n';
 import { definePage } from 'vue-router/experimental';
 import { msg } from '@/message-key';
 import { NoteLocation } from '@/modules/core/common/notes';
+import AccountingAssistant from '@/modules/history/data-issues/components/AccountingAssistant.vue';
 import PnlBreakdownSection from '@/modules/history/pnl/components/PnlBreakdownSection.vue';
 import PnlEmptyState from '@/modules/history/pnl/components/PnlEmptyState.vue';
 import PnlHealthAlerts from '@/modules/history/pnl/components/PnlHealthAlerts.vue';
@@ -16,7 +17,6 @@ import PnlReportSkeleton from '@/modules/history/pnl/components/PnlReportSkeleto
 import PnlReviewChanges from '@/modules/history/pnl/components/PnlReviewChanges.vue';
 import PnlRulesAndSettingsSection from '@/modules/history/pnl/components/PnlRulesAndSettingsSection.vue';
 import PnlTransfersNote from '@/modules/history/pnl/components/PnlTransfersNote.vue';
-import { usePnlReport } from '@/modules/history/pnl/use-pnl-report';
 import { usePnlReportActions } from '@/modules/history/pnl/use-pnl-report-actions';
 import TablePageLayout from '@/modules/shell/layout/TablePageLayout.vue';
 
@@ -37,7 +37,22 @@ definePage({
 const { t } = useI18n({ useScope: 'global' });
 
 const healthAlerts = useTemplateRef<InstanceType<typeof PnlHealthAlerts>>('healthAlerts');
-const report = usePnlReport();
+
+const {
+  confirmRecalculate,
+  hideReportContent,
+  isEmptyPeriod,
+  isPendingEmptyPeriod,
+  isStaleEmptyPeriod,
+  isStaleInPeriod,
+  loadedPeriodKey,
+  onRuleSaved,
+  report,
+  reportPending,
+  showReadiness,
+  showReportSections,
+  startReview,
+} = usePnlReportActions();
 
 const {
   customRangeError,
@@ -61,19 +76,6 @@ const {
   summary,
   utcRangeLabel,
 } = report;
-
-const {
-  confirmRecalculate,
-  hideReportContent,
-  isEmptyPeriod,
-  isPendingEmptyPeriod,
-  isStaleEmptyPeriod,
-  isStaleInPeriod,
-  loadedPeriodKey,
-  onRuleSaved,
-  showReportSections,
-  startReview,
-} = usePnlReportActions(report);
 </script>
 
 <template>
@@ -151,7 +153,7 @@ const {
           v-if="summary && loadedFilter && !hideReportContent"
           :filter="loadedFilter"
           :summary="summary"
-          :pending="isSnapshotUpdating || isProcessing || isStaleInPeriod || hasProcessedSinceLoad"
+          :pending="reportPending || isStaleInPeriod"
         />
 
         <PnlHealthAlerts
@@ -164,6 +166,12 @@ const {
           @process-now="processNow()"
           @review-issues="startReview(false)"
           @rule-saved="onRuleSaved()"
+        />
+
+        <AccountingAssistant
+          v-if="loadedFilter && showReadiness"
+          :busy="reportPending"
+          :context="{ report: 'readiness', filter: loadedFilter }"
         />
 
         <div
@@ -208,6 +216,12 @@ const {
               :from-timestamp="loadedFilter?.fromTimestamp"
               :to-timestamp="loadedFilter?.toTimestamp"
               @select-year="selectYear($event)"
+            />
+
+            <AccountingAssistant
+              v-if="loadedFilter"
+              :busy="reportPending && !isSnapshotUpdating"
+              :context="{ report: 'drivers', filter: loadedFilter }"
             />
 
             <PnlBreakdownSection

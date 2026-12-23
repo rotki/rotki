@@ -1,7 +1,7 @@
-import type { usePnlReport } from '@/modules/history/pnl/use-pnl-report';
 import { get } from '@vueuse/shared';
 import { computed, type ComputedRef } from 'vue';
 import { isStaleAfterPeriod } from '@/modules/history/pnl/pnl-period';
+import { usePnlReport } from '@/modules/history/pnl/use-pnl-report';
 import { usePnlReviewStore } from '@/modules/history/pnl/use-pnl-review-store';
 
 interface PnlReportActions {
@@ -13,11 +13,15 @@ interface PnlReportActions {
   isStaleInPeriod: ComputedRef<boolean>;
   loadedPeriodKey: ComputedRef<string>;
   onRuleSaved: () => Promise<void>;
+  report: ReturnType<typeof usePnlReport>;
+  reportPending: ComputedRef<boolean>;
+  showReadiness: ComputedRef<boolean>;
   showReportSections: ComputedRef<boolean>;
   startReview: (ruleSaved: boolean) => void;
 }
 
-export function usePnlReportActions(report: ReturnType<typeof usePnlReport>): PnlReportActions {
+export function usePnlReportActions(): PnlReportActions {
+  const report = usePnlReport();
   const reviewStore = usePnlReviewStore();
 
   const hideReportContent = computed<boolean>(() => Boolean(get(report.error)) || get(report.isInvalidCustomRange));
@@ -25,6 +29,19 @@ export function usePnlReportActions(report: ReturnType<typeof usePnlReport>): Pn
   const isStaleInPeriod = computed<boolean>(() => {
     const current = get(report.summary);
     return Boolean(current?.health.stale) && !isStaleAfterPeriod(current?.health.unprocessedFromTs, get(report.loadedFilter)?.toTimestamp);
+  });
+
+  const reportPending = computed<boolean>(() =>
+    get(report.isSnapshotUpdating) || get(report.isProcessing) || get(report.hasProcessedSinceLoad));
+
+  const showReadiness = computed<boolean>(() => {
+    const current = get(report.summary);
+    return !!current && !get(hideReportContent) && (
+      get(isStaleInPeriod)
+      || current.health.openDataIssues.total > 0
+      || current.totals.numUnpricedEvents > 0
+      || current.unruledEventsCount > 0
+    );
   });
 
   const isEmptyPeriod = computed<boolean>(() => {
@@ -88,6 +105,9 @@ export function usePnlReportActions(report: ReturnType<typeof usePnlReport>): Pn
     isStaleInPeriod,
     loadedPeriodKey,
     onRuleSaved,
+    report,
+    reportPending,
+    showReadiness,
     showReportSections,
     startReview,
   };

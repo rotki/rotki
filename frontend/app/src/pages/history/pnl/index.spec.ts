@@ -9,6 +9,7 @@ import { get, set } from '@vueuse/shared';
 import { createPinia, setActivePinia } from 'pinia';
 import { assert, beforeEach, describe, expect, it, vi } from 'vitest';
 import { computed, defineComponent, h, nextTick, readonly, type VNodeChild } from 'vue';
+import AccountingAssistant from '@/modules/history/data-issues/components/AccountingAssistant.vue';
 import { CustomRangeError } from '@/modules/history/pnl/pnl-period';
 import { usePnlReviewStore } from '@/modules/history/pnl/use-pnl-review-store';
 import { Quarter } from '@/modules/settings/types/frontend-settings';
@@ -250,6 +251,53 @@ describe('history pnl report page', () => {
   function mountPage(): VueWrapper {
     return mount(PnlReportPage, { global: { stubs: PAGE_STUBS } });
   }
+
+  it('should offer readiness help only for problems affecting the loaded period', async () => {
+    set(summaryRef, makePnlSummary({
+      health: { openDataIssues: { byKind: {}, total: 0 }, stale: true, unprocessedFromTs: Date.UTC(2026, 0, 15) },
+    }));
+    const wrapper = mountPage();
+    expect(wrapper.text()).not.toContain('ai_assistant.pnl_readiness');
+    expect(wrapper.text()).toContain('ai_assistant.pnl_drivers');
+    set(loadedFilterRef, { toTimestamp: 1798761599 });
+    await nextTick();
+    expect(wrapper.text()).toContain('ai_assistant.pnl_readiness');
+    set(summaryRef, makePnlSummary({ totals: makePnlTotals({ numEvents: 0 }) }));
+    await nextTick();
+    expect(wrapper.findComponent(AccountingAssistant).exists()).toBe(false);
+  });
+
+  it('should preserve expanded prompts but prevent interaction during processing and reloads', async () => {
+    set(summaryRef, makePnlSummary({
+      health: { openDataIssues: { byKind: { missing_price: 1 }, total: 1 }, stale: false, unprocessedFromTs: null },
+    }));
+    const wrapper = mountPage();
+    const cards = wrapper.findAllComponents(AccountingAssistant);
+    expect(cards).toHaveLength(2);
+    for (const card of cards)
+      await card.get('[data-testid=accounting-assistant-toggle]').trigger('click');
+
+    set(processingStateRef, ProcessingState.RUNNING);
+    await nextTick();
+    for (const card of cards)
+      expect(card.element.closest('[inert]')).not.toBeNull();
+
+    set(processingStateRef, ProcessingState.DONE);
+    set(hasProcessedSinceLoadRef, true);
+    set(loadingRef, true);
+    await nextTick();
+    expect(wrapper.findAll('[data-testid=accounting-assistant-preview]')).toHaveLength(2);
+    set(hasProcessedSinceLoadRef, false);
+    await nextTick();
+    for (const card of cards)
+      expect(card.element.closest('[inert]')).not.toBeNull();
+
+    set(loadingRef, false);
+    await nextTick();
+    expect(wrapper.findAll('[data-testid=accounting-assistant-preview]')).toHaveLength(2);
+    for (const card of cards)
+      expect(card.element.closest('[inert]')).toBeNull();
+  });
 
   it('should render report sections, forward props and processNow, and handle year drill-down', async () => {
     const summary = makePnlSummary({

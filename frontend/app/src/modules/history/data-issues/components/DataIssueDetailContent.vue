@@ -5,6 +5,7 @@ import type { InlineRemediationAction, RemediationRequest } from '@/modules/hist
 import { RuiButton, RuiIcon } from '@rotki/ui-library';
 import { computed, onWatcherCleanup, useTemplateRef, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
+import AccountingAssistant from '@/modules/history/data-issues/components/AccountingAssistant.vue';
 import DataIssueAuditSection from '@/modules/history/data-issues/components/DataIssueAuditSection.vue';
 import DataIssueBalanceDivergence from '@/modules/history/data-issues/components/DataIssueBalanceDivergence.vue';
 import DataIssueDetailFooter from '@/modules/history/data-issues/components/DataIssueDetailFooter.vue';
@@ -117,6 +118,8 @@ watch([content, () => focusOnOpen], ([element, focus]) => {
         @open-issue="emit('open-issue', $event)"
         @remediate="emit('remediate', $event)"
       />
+
+      <AccountingAssistant :context="{ id: issue.id, kind: issue.kind }" />
 
       <DataIssuePriceEvents
         v-if="issue.missingPriceImpact"

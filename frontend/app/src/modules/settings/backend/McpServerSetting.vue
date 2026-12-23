@@ -16,6 +16,7 @@ import SettingsItem from '@/modules/settings/controls/SettingsItem.vue';
 import { useInterop } from '@/modules/shell/app/use-electron-interop';
 import CopyTooltip from '@/modules/shell/components/CopyTooltip.vue';
 import GetPremiumPlaceholder from '@/modules/shell/components/GetPremiumPlaceholder.vue';
+import McpAssistantSetup from './McpAssistantSetup.vue';
 import McpPrivacyModeSetting from './McpPrivacyModeSetting.vue';
 import { useMcpServerState } from './use-mcp-server-state';
 
@@ -313,6 +314,12 @@ onBeforeMount(() => {
             : t('backend_settings.settings.mcp_server.actions.start') }}
         </RuiButton>
       </div>
+
+      <McpAssistantSetup
+        v-if="endpoint && mcpAllowed"
+        :docker="isDocker"
+        :endpoint="endpoint"
+      />
 
       <McpPrivacyModeSetting />
 
