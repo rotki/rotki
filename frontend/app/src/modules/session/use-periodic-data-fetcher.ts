@@ -1,3 +1,4 @@
+import type { PremiumBackupFailure } from '@/modules/session/types';
 import { backoff } from '@shared/utils';
 import { get, set } from '@vueuse/shared';
 import { storeToRefs } from 'pinia';
@@ -11,6 +12,11 @@ import { useSessionApi } from '@/modules/session/api/use-session-api';
 import { useSessionMetadataStore } from '@/modules/session/use-session-metadata-store';
 import { useBackgroundTasks } from '@/modules/task-center/background/use-background-tasks';
 
+/** Whether two reports describe the same failure streak, so polling sets nothing when none changed. */
+function isSameBackupFailure(current?: PremiumBackupFailure, next?: PremiumBackupFailure): boolean {
+  return current?.since === next?.since && current?.reason === next?.reason;
+}
+
 interface UsePeriodicDataFetcherReturn {
   check: () => Promise<void>;
 }
@@ -21,7 +27,14 @@ export function usePeriodicDataFetcher(): UsePeriodicDataFetcherReturn {
   const { t } = useI18n({ useScope: 'global' });
 
   const store = useSessionMetadataStore();
-  const { connectedNodes, coolingDownNodes, failedToConnect, lastBalanceSave, lastDataUpload } = storeToRefs(store);
+  const {
+    backupFailure,
+    connectedNodes,
+    coolingDownNodes,
+    failedToConnect,
+    lastBalanceSave,
+    lastDataUpload,
+  } = storeToRefs(store);
 
   const { notifyFailure } = useNotifications();
   const { fetchPeriodicData } = useSessionApi();
@@ -48,6 +61,7 @@ export function usePeriodicDataFetcher(): UsePeriodicDataFetcherReturn {
         failedToConnect: failed,
         lastBalanceSave: balance,
         lastDataUploadTs: upload,
+        premiumBackupFailure,
         runningTasks,
       } = result;
 
@@ -59,6 +73,9 @@ export function usePeriodicDataFetcher(): UsePeriodicDataFetcherReturn {
 
       if (get(lastDataUpload) !== upload)
         set(lastDataUpload, upload);
+
+      if (!isSameBackupFailure(get(backupFailure), premiumBackupFailure))
+        set(backupFailure, premiumBackupFailure);
 
       set(connectedNodes, connected);
       set(coolingDownNodes, cooling ?? {});

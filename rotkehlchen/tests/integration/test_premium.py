@@ -20,6 +20,7 @@ from rotkehlchen.api.websockets.typedefs import DBUploadStatusStep, WSMessageTyp
 from rotkehlchen.concurrency import spawn, wait
 from rotkehlchen.constants.assets import A_EUR
 from rotkehlchen.constants.misc import USERSDIR_NAME
+from rotkehlchen.data_handler import RemoteBackup
 from rotkehlchen.db.cache import DBCacheStatic
 from rotkehlchen.db.settings import ModifiableDBSettings
 from rotkehlchen.errors.api import (
@@ -52,6 +53,7 @@ from rotkehlchen.premium.premium import (
     get_or_create_fallback_container_id,
     is_running_in_rotki_docker_image,
 )
+from rotkehlchen.premium.sync import PremiumSyncManager
 from rotkehlchen.tests.utils.constants import A_GBP, DEFAULT_TESTS_MAIN_CURRENCY
 from rotkehlchen.tests.utils.database import mock_db_schema_sanity_check
 from rotkehlchen.tests.utils.decoders import patch_decoder_reload_data
@@ -1282,6 +1284,355 @@ def test_upload_data_error(rotkehlchen_instance: Rotkehlchen) -> None:
             message_type=WSMessageType.DATABASE_UPLOAD_RESULT,
             data={'uploaded': False, 'actionable': False, 'message': error_msg},
         )
+
+
+def _upload_failure_cache(db: DBHandler) -> tuple[Timestamp | str | None, ...]:
+    with db.conn.read_ctx() as cursor:
+        return db.get_static_caches(cursor=cursor, names=(
+            DBCacheStatic.LAST_DATA_UPLOAD_FAILURE_TS,
+            DBCacheStatic.LAST_DATA_UPLOAD_FAILURE_REASON,
+        ))
+
+
+def _set_backup_state(
+        db: DBHandler,
+        last_write_ts: int,
+        last_upload_ts: int = 0,
+        last_sync_ts: int | None = None,
+        failure: tuple[int, str] | None = None,
+) -> None:
+    """Sets when the DB was last written and backed up, and optionally a failure streak"""
+    with db.conn.write_ctx() as write_cursor:
+        db.set_setting(write_cursor, name='last_write_ts', value=Timestamp(last_write_ts))
+        db.set_static_cache(
+            write_cursor=write_cursor,
+            name=DBCacheStatic.LAST_DATA_UPLOAD_TS,
+            value=Timestamp(last_upload_ts),
+        )
+        if last_sync_ts is not None:
+            db.set_static_cache(
+                write_cursor=write_cursor,
+                name=DBCacheStatic.LAST_PREMIUM_BACKUP_V1_SYNC_TS,
+                value=Timestamp(last_sync_ts),
+            )
+        if failure is not None:
+            db.set_static_cache(
+                write_cursor=write_cursor,
+                name=DBCacheStatic.LAST_DATA_UPLOAD_FAILURE_TS,
+                value=Timestamp(failure[0]),
+            )
+            db.set_static_cache(
+                write_cursor=write_cursor,
+                name=DBCacheStatic.LAST_DATA_UPLOAD_FAILURE_REASON,
+                value=failure[1],
+            )
+
+
+@pytest.mark.parametrize('start_with_valid_premium', [True])
+@pytest.mark.parametrize('db_settings', [{'premium_should_sync': True}])
+def test_upload_failure_streak(rotkehlchen_instance: Rotkehlchen) -> None:
+    """A failed upload with local writes that no backup holds starts a failure streak.
+    Later failures keep its start and update its reason, the streak survives a new session
+    but is reported only after that session attempts an upload, and it ends once the remote
+    backup holds all local writes."""
+    db, sync_manager = rotkehlchen_instance.data.db, rotkehlchen_instance.premium_sync_manager
+    assert rotkehlchen_instance.premium is not None
+    _set_backup_state(db, last_write_ts=2000, last_upload_ts=1000)
+    assert sync_manager.get_upload_failure() is None
+
+    for now, error, reason in (
+        (3000, RemoteError('server down', cause=FailureCause.NETWORK), 'server_error'),
+        (4000, PremiumAuthenticationError('key rejected'), 'authentication_failed'),
+    ):
+        with (
+            patch.object(sync_manager, '_query_last_data_metadata', side_effect=error),
+            patch('rotkehlchen.premium.sync.ts_now', return_value=Timestamp(now)),
+        ):
+            assert sync_manager.maybe_upload_data_to_server() == (False, 'Fetching metadata error')
+        assert sync_manager.get_upload_failure() == {'since': 3000, 'reason': reason}
+
+    new_sync_manager = PremiumSyncManager(
+        migration_manager=sync_manager.migration_manager,
+        data=rotkehlchen_instance.data,
+    )
+    new_sync_manager.premium = rotkehlchen_instance.premium
+    assert new_sync_manager.get_upload_failure() is None
+    assert _upload_failure_cache(db) == (3000, 'authentication_failed')
+
+    with create_patched_requests_get_for_premium(
+        session=rotkehlchen_instance.premium.session,
+        metadata_last_modify_ts=2000,
+        metadata_data_hash='remote_hash',
+        metadata_data_size=2,
+        saved_data=b'foo',
+    ):
+        assert new_sync_manager.maybe_upload_data_to_server() == (
+            False, 'Remote database is more recent than local',
+        )
+    assert new_sync_manager.upload_attempted is True
+    assert new_sync_manager.get_upload_failure() is None
+    assert _upload_failure_cache(db) == (None, None)
+
+
+@pytest.mark.parametrize('start_with_valid_premium', [True])
+@pytest.mark.parametrize('db_settings', [{'premium_should_sync': True}])
+@pytest.mark.parametrize('restored', [False, True])
+def test_upload_failure_with_nothing_at_risk_ends_the_streak(
+        rotkehlchen_instance: Rotkehlchen,
+        restored: bool,
+) -> None:
+    """A failed upload is no streak when every local write is already in a backup, whether
+    this device uploaded it or restored it from the server"""
+    db, sync_manager = rotkehlchen_instance.data.db, rotkehlchen_instance.premium_sync_manager
+    _set_backup_state(
+        db,
+        last_write_ts=2000,
+        last_upload_ts=0 if restored else 2000,
+        last_sync_ts=2000 if restored else None,
+        failure=(500, 'server_error'),
+    )
+    with patch.object(
+        sync_manager,
+        '_query_last_data_metadata',
+        side_effect=RemoteError('server down', cause=FailureCause.NETWORK),
+    ):
+        assert sync_manager.maybe_upload_data_to_server() == (False, 'Fetching metadata error')
+
+    assert _upload_failure_cache(db) == (None, None)
+    assert sync_manager.get_upload_failure() is None
+
+
+@pytest.mark.parametrize('start_with_valid_premium', [True])
+@pytest.mark.parametrize('db_settings', [{'premium_should_sync': True}])
+def test_remote_holding_all_writes_becomes_the_baseline(rotkehlchen_instance: Rotkehlchen) -> None:
+    """When the remote backup already holds every local write, that write becomes the backed
+    up baseline, so a failure without a new write starts no streak but one after it does"""
+    db, sync_manager = rotkehlchen_instance.data.db, rotkehlchen_instance.premium_sync_manager
+    assert rotkehlchen_instance.premium is not None
+    _set_backup_state(db, last_write_ts=2000, last_upload_ts=1000, failure=(500, 'server_error'))
+    with create_patched_requests_get_for_premium(
+        session=rotkehlchen_instance.premium.session,
+        metadata_last_modify_ts=2000,
+        metadata_data_hash='remote_hash',
+        metadata_data_size=2,
+        saved_data=b'foo',
+    ):
+        assert sync_manager.maybe_upload_data_to_server() == (
+            False, 'Remote database is more recent than local',
+        )
+    assert _upload_failure_cache(db) == (None, None)
+    with db.conn.read_ctx() as cursor:
+        assert db.get_static_cache(cursor=cursor, name=DBCacheStatic.LAST_BACKED_UP_WRITE_TS) == 2000  # noqa: E501
+
+    for last_write_ts, expected in ((2000, (None, None)), (2001, (3000, 'server_error'))):
+        with db.conn.write_ctx() as write_cursor:
+            db.set_setting(write_cursor, name='last_write_ts', value=Timestamp(last_write_ts))
+        with (
+            patch.object(
+                sync_manager,
+                '_query_last_data_metadata',
+                side_effect=RemoteError('server down', cause=FailureCause.NETWORK),
+            ),
+            patch('rotkehlchen.premium.sync.ts_now', return_value=Timestamp(3000)),
+        ):
+            assert sync_manager.maybe_upload_data_to_server(force_upload=True)[0] is False
+        assert _upload_failure_cache(db) == expected
+
+
+@pytest.mark.parametrize('start_with_valid_premium', [True])
+@pytest.mark.parametrize('db_settings', [{'premium_should_sync': False}])
+def test_failure_streak_counts_only_automatic_backups(rotkehlchen_instance: Rotkehlchen) -> None:
+    """A manual upload failing while automatic backup is off starts no streak, so turning
+    automatic backup on reports nothing old. Turning it off ends a running streak, from the
+    settings or from deleting the server backup."""
+    db, sync_manager = rotkehlchen_instance.data.db, rotkehlchen_instance.premium_sync_manager
+    assert rotkehlchen_instance.premium is not None
+    _set_backup_state(db, last_write_ts=2000, last_upload_ts=1000)
+    with patch.object(
+        rotkehlchen_instance.premium,
+        'get_capabilities',
+        side_effect=RemoteError('server down', cause=FailureCause.NETWORK),
+    ):
+        assert sync_manager.check_if_should_sync(force_upload=True)[0] is False
+    assert _upload_failure_cache(db) == (None, None)
+
+    assert rotkehlchen_instance.set_settings(ModifiableDBSettings(premium_should_sync=True)) == (True, '')  # noqa: E501
+    assert sync_manager.get_upload_failure() is None
+
+    for turn_off in (
+        lambda: rotkehlchen_instance.set_settings(ModifiableDBSettings(premium_should_sync=False)),
+        lambda: sync_manager._set_premium_should_sync(False),
+    ):
+        with db.user_write() as write_cursor:
+            db.set_setting(write_cursor, name='premium_should_sync', value=True)
+        _set_backup_state(db, last_write_ts=2000, last_upload_ts=1000, failure=(500, 'server_error'))  # noqa: E501
+        turn_off()
+        assert _upload_failure_cache(db) == (None, None)
+
+
+@pytest.mark.parametrize('start_with_valid_premium', [True])
+@pytest.mark.parametrize('db_settings', [{'premium_should_sync': True}])
+def test_successful_upload_ends_the_failure_streak(rotkehlchen_instance: Rotkehlchen) -> None:
+    db, sync_manager = rotkehlchen_instance.data.db, rotkehlchen_instance.premium_sync_manager
+    assert rotkehlchen_instance.premium is not None
+    session = rotkehlchen_instance.premium.session
+    with db.user_write() as write_cursor:
+        db.set_settings(write_cursor, ModifiableDBSettings(main_currency=A_EUR.resolve_to_fiat_asset()))  # noqa: E501
+    with db.conn.read_ctx() as cursor:
+        exported_write_ts = db.get_setting(cursor, name='last_write_ts')
+    with db.conn.write_ctx() as write_cursor:
+        db.set_static_cache(
+            write_cursor=write_cursor,
+            name=DBCacheStatic.LAST_DATA_UPLOAD_FAILURE_TS,
+            value=Timestamp(500),
+        )
+        db.set_static_cache(
+            write_cursor=write_cursor,
+            name=DBCacheStatic.LAST_DATA_UPLOAD_FAILURE_REASON,
+            value='server_error',
+        )
+
+    with (
+        create_patched_requests_get_for_premium(
+            session=session,
+            metadata_last_modify_ts=0,
+            metadata_data_hash='remote_hash',
+            metadata_data_size=2,
+            saved_data=b'foo',
+        ),
+        patch.object(
+            session,
+            'post',
+            return_value=MockResponse(HTTPStatus.OK, '{"success": true}'),
+        ),
+        # the upload finishes well after the snapshot's last write
+        patch('rotkehlchen.premium.sync.ts_now', return_value=Timestamp(exported_write_ts + 50)),
+    ):
+        assert sync_manager.maybe_upload_data_to_server() == (True, None)
+
+    assert _upload_failure_cache(db) == (None, None)
+    assert sync_manager.get_upload_failure() is None
+    with db.conn.read_ctx() as cursor:
+        assert db.get_static_cache(cursor=cursor, name=DBCacheStatic.LAST_BACKED_UP_WRITE_TS) == exported_write_ts  # noqa: E501
+
+    # A write made while the upload ran is newer than the snapshot but older than the time
+    # the upload finished. It is in no backup, so a failed upload starts a streak.
+    with db.conn.write_ctx() as write_cursor:
+        db.set_setting(write_cursor, name='last_write_ts', value=Timestamp(exported_write_ts + 1))
+    with patch.object(
+        sync_manager,
+        '_query_last_data_metadata',
+        side_effect=RemoteError('server down', cause=FailureCause.NETWORK),
+    ):
+        assert sync_manager.maybe_upload_data_to_server() == (False, 'Fetching metadata error')
+    assert _upload_failure_cache(db)[1] == 'server_error'
+
+
+@pytest.mark.parametrize('start_with_valid_premium', [True])
+@pytest.mark.parametrize('db_settings', [{'premium_should_sync': True}])
+@pytest.mark.parametrize('perform_migrations', [True, False])
+def test_restored_db_migrations_are_not_at_risk(
+        rotkehlchen_instance: Rotkehlchen,
+        perform_migrations: bool,
+) -> None:
+    """The data migrations after a restore write to the DB, at least `last_data_migration`.
+    Those writes are no change a backup lacks, so a failed upload after them starts no streak,
+    whether the restore migrated (an API sync) or the unlock migrated later (a login)."""
+    db, sync_manager = rotkehlchen_instance.data.db, rotkehlchen_instance.premium_sync_manager
+    assert rotkehlchen_instance.premium is not None
+    _set_backup_state(db, last_write_ts=1000, last_upload_ts=0, failure=(500, 'server_error'))
+    with (
+        patch.object(sync_manager, '_query_last_data_metadata'),
+        patch.object(rotkehlchen_instance.premium, 'pull_data', return_value=b'backup'),
+        patch.object(
+            sync_manager.data,
+            'decrypt_db',
+            return_value=RemoteBackup(legacy=True, last_modify_ts=None, user_db=b''),
+        ),
+        patch.object(sync_manager.data, 'restore_db'),
+    ):
+        assert sync_manager._sync_data_from_server_and_replace_local(
+            perform_migrations=perform_migrations,
+            remote_metadata=None,
+        )[0] is True
+
+    if not perform_migrations:  # what unlock does after the login's restore
+        rotkehlchen_instance.migration_manager.maybe_migrate_data()
+        sync_manager.finish_restore_after_migrations()
+
+    with db.conn.read_ctx() as cursor:
+        assert db.get_setting(cursor, name='last_write_ts') > 1000, 'the migrations wrote'
+    with patch.object(
+        sync_manager,
+        '_query_last_data_metadata',
+        side_effect=RemoteError('server down', cause=FailureCause.NETWORK),
+    ):
+        assert sync_manager.maybe_upload_data_to_server(force_upload=True)[0] is False
+    assert _upload_failure_cache(db) == (None, None)
+
+
+@pytest.mark.parametrize('start_with_valid_premium', [True])
+@pytest.mark.parametrize('db_settings', [{'premium_should_sync': True}])
+def test_deleted_remote_backup_puts_every_write_at_risk(rotkehlchen_instance: Rotkehlchen) -> None:
+    """Once the server backup is deleted no write is in a backup, so a failed upload starts a
+    streak even though this device uploaded after its last write"""
+    db, sync_manager = rotkehlchen_instance.data.db, rotkehlchen_instance.premium_sync_manager
+    assert rotkehlchen_instance.premium is not None
+    _set_backup_state(db, last_write_ts=2000, last_upload_ts=3000)
+    with db.conn.write_ctx() as write_cursor:
+        db.set_static_cache(write_cursor, DBCacheStatic.LAST_BACKED_UP_WRITE_TS, Timestamp(2000))
+
+    with patch.object(rotkehlchen_instance.premium, 'delete_backup'):
+        assert sync_manager.delete_remote_backup(data_hash='abc', disable_sync=False) is True
+
+    with patch.object(
+        sync_manager,
+        '_query_last_data_metadata',
+        side_effect=RemoteError('server down', cause=FailureCause.NETWORK),
+    ):
+        assert sync_manager.maybe_upload_data_to_server() == (False, 'Fetching metadata error')
+    assert _upload_failure_cache(db)[1] == 'server_error'
+    assert sync_manager.get_upload_failure() is not None
+
+
+@pytest.mark.parametrize('start_with_valid_premium', [True])
+@pytest.mark.parametrize('db_settings', [{'premium_should_sync': True}])
+def test_sync_check_reports_premium_server_errors_once_per_hour(
+        rotkehlchen_instance: Rotkehlchen,
+) -> None:
+    """An error querying the premium plan in the sync check is a failed attempt. It is
+    reported to the user for an automatic upload, and the server is not asked again until
+    the next hourly attempt. A manual upload reports it through its API response instead."""
+    db, sync_manager = rotkehlchen_instance.data.db, rotkehlchen_instance.premium_sync_manager
+    assert rotkehlchen_instance.premium is not None
+    _set_backup_state(db, last_write_ts=2000, last_upload_ts=1000)
+    sync_manager.last_upload_attempt_ts = Timestamp(0)
+    message = 'Could not query your premium plan due to: server down'
+    with (
+        patch.object(
+            rotkehlchen_instance.premium,
+            'get_capabilities',
+            side_effect=RemoteError('server down', cause=FailureCause.NETWORK),
+        ) as capabilities_mock,
+        patch.object(rotkehlchen_instance.msg_aggregator, 'add_message') as ws_mock,
+        patch('rotkehlchen.premium.sync.ts_now', return_value=Timestamp(5000)),
+    ):
+        assert sync_manager.check_if_should_sync(force_upload=False) == (False, message)
+        assert sync_manager.check_if_should_sync(force_upload=False) == (False, None)
+        assert sync_manager.check_if_should_sync(force_upload=True) == (False, message)
+
+    assert capabilities_mock.call_count == 2
+    assert _upload_messages(ws_mock) == [call(
+        message_type=WSMessageType.DATABASE_UPLOAD_RESULT,
+        data={'uploaded': False, 'actionable': False, 'message': message},
+    )]
+    assert sync_manager.last_upload_attempt_ts == 5000
+    assert sync_manager.get_upload_failure() == {'since': 5000, 'reason': 'server_error'}
+
+    # with automatic backup off the streak is not reported
+    with db.user_write() as write_cursor:
+        db.set_settings(write_cursor, ModifiableDBSettings(premium_should_sync=False))
+    assert sync_manager.get_upload_failure() is None
 
 
 @pytest.mark.parametrize('start_with_valid_premium', [True])

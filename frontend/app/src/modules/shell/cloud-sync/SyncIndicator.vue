@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { RuiBadge, RuiIcon, RuiMenu, RuiProgress } from '@rotki/ui-library';
 import { startPromise } from '@shared/utils';
-import { set } from '@vueuse/shared';
+import { get, set } from '@vueuse/shared';
 import { storeToRefs } from 'pinia';
-import { defineAsyncComponent, ref, watch } from 'vue';
+import { computed, defineAsyncComponent, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { usePremiumStore } from '@/modules/premium/use-premium-store';
 import { useSessionMetadataStore } from '@/modules/session/use-session-metadata-store';
@@ -24,6 +24,8 @@ const { lastDataUpload } = storeToRefs(useSessionMetadataStore());
 const { href, onLinkClick } = useLinks();
 
 const {
+  backupCritical,
+  backupCriticalMessage,
   cancelSync,
   cloudBackupAllowed,
   confirmChecked,
@@ -42,6 +44,12 @@ const {
   uploadStatus,
   waitingForBalances,
 } = useSyncIndicator();
+
+/**
+ * Failing backups outrank the locked look: capabilities that never loaded read as no cloud
+ * backup, and an outage is exactly when that happens.
+ */
+const showsLock = computed<boolean>(() => !get(cloudBackupAllowed) && !get(backupCritical));
 
 /** Rarely opened, so it loads only when the user opens it. */
 const DeleteRemoteBackupPanel = defineAsyncComponent(async () => import('@/modules/shell/cloud-sync/DeleteRemoteBackupPanel.vue'));
@@ -86,17 +94,17 @@ watch(showDeleteRemoteBackup, (shown) => {
           v-bind="attrs"
         >
           <RuiBadge
-            :model-value="!!uploadStatus || !cloudBackupAllowed"
-            :color="!cloudBackupAllowed ? undefined : 'warning'"
-            :dot="cloudBackupAllowed"
+            :model-value="backupCritical || !!uploadStatus || showsLock"
+            :color="showsLock ? undefined : (backupCritical ? 'error' : 'warning')"
+            :dot="!showsLock"
             placement="top"
-            :offset-y="cloudBackupAllowed ? 4 : 12"
-            :offset-x="cloudBackupAllowed ? undefined : -6"
-            :size="cloudBackupAllowed ? 'lg' : 'sm'"
+            :offset-y="showsLock ? 12 : 4"
+            :offset-x="showsLock ? -6 : undefined"
+            :size="showsLock ? 'sm' : 'lg'"
             class="flex items-center"
           >
             <template
-              v-if="!cloudBackupAllowed"
+              v-if="showsLock"
               #icon
             >
               <RuiIcon
@@ -105,7 +113,12 @@ watch(showDeleteRemoteBackup, (shown) => {
               />
             </template>
             <RuiIcon
-              v-if="uploadStatus"
+              v-if="backupCritical"
+              name="lu-cloud-off"
+              color="error"
+            />
+            <RuiIcon
+              v-else-if="uploadStatus"
               name="lu-cloud-off"
               color="warning"
             />
@@ -154,7 +167,7 @@ watch(showDeleteRemoteBackup, (shown) => {
           />
         </div>
         <div
-          v-if="!cloudBackupAllowed"
+          v-if="showsLock"
           class="text-sm text-rui-text-secondary"
           data-testid="sync-unavailable"
         >
@@ -180,6 +193,21 @@ watch(showDeleteRemoteBackup, (shown) => {
             color="primary"
           />
           {{ t('sync_indicator.status.running') }}
+        </div>
+        <div
+          v-else-if="backupCritical"
+          class="flex items-start gap-2 text-sm text-rui-error"
+          data-testid="sync-backup-failing"
+        >
+          <RuiIcon
+            name="lu-circle-alert"
+            size="14"
+            class="shrink-0 mt-0.5"
+          />
+          <div class="flex flex-col gap-0.5">
+            <span class="font-medium">{{ t('sync_indicator.backup_failing.title') }}</span>
+            <span>{{ backupCriticalMessage }}</span>
+          </div>
         </div>
         <div
           v-else-if="uploadStatus"

@@ -489,6 +489,8 @@ Whenever the backend attempts to upload a premium user DB there can be various r
   that means it failed to upload for something like remote database being more recent than local or bigger than local etc. If false it's a bad error like "could not contact the server" in which case force pushing won't help.
 - ``message``: If ``uploaded`` is false, then this is a user facing message to explain why. IF ``uploaded`` is true this will be ``null``.
 
+An automatic upload that cannot start because the premium plan could not be queried from the rotki server is reported too, with ``actionable`` false. Such an attempt is retried hourly, like any other.
+
 
 New accounting rule conflict
 ============================

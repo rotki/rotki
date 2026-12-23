@@ -750,6 +750,7 @@ class Rotkehlchen:
         )
 
         self.migration_manager.maybe_migrate_data()
+        self.premium_sync_manager.finish_restore_after_migrations()
         self.task_supervisor.spawn_and_track(
             after_seconds=None,
             task_name='Check data updates',
@@ -1657,6 +1658,8 @@ class Rotkehlchen:
 
         with self.data.db.user_write() as cursor:
             self.data.db.set_settings(cursor, settings)
+            if settings.premium_should_sync is False:
+                PremiumSyncManager.delete_failure_streak(write_cursor=cursor)
             if settings.disabled_chain_queries is not None:
                 self.data.db.delete_balances_query_ts_for_disabled_chains(
                     write_cursor=cursor,
@@ -1783,6 +1786,8 @@ class Rotkehlchen:
             result['cooling_down_nodes'] = cooling_down_nodes
 
         result[DBCacheStatic.LAST_DATA_UPLOAD_TS.value] = Timestamp(self.premium_sync_manager.last_remote_data_upload_ts)  # noqa: E501
+        if (upload_failure := self.premium_sync_manager.get_upload_failure()) is not None:
+            result['premium_backup_failure'] = upload_failure
         return result
 
     def shutdown(self) -> None:
