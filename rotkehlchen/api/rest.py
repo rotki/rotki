@@ -4764,6 +4764,12 @@ class RestAPI:
             'processing': report.processing,
             'check_blocker': report.check_blocker,
             'pending_reasons': [reason.value for reason in report.pending_reasons],
+            'recovery': [{
+                'chain': target.chain,
+                'decode': target.decode,
+                'refresh': target.refresh,
+                'detect_addresses': list(target.detect_addresses),
+            } for target in report.recovery],
             'totals': {status.value: count for status, count in report.totals.items()},
             'buckets_total': sum(report.totals.values()),
             'accounts': accounts,

@@ -18,7 +18,8 @@ to the applicable ``receive/reward`` rule.
 Balance reconciliation
 ----------------------
 
-Reconciliation reports include ``check_blocker`` and ``pending_reasons``. The
+Reconciliation reports include ``check_blocker``, ``pending_reasons`` and per-chain
+``recovery`` instructions for decoding, balance refresh and token detection. The
 ``current_balance_detection`` task now returns an object with the integer ``compared``
 instead of a boolean. Balance mismatch issues include the linked event group when available.
 

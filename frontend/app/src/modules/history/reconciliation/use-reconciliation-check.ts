@@ -7,6 +7,7 @@ import { RefreshMode } from '@/modules/balances/types/refresh-mode';
 import { useBlockchainBalances } from '@/modules/balances/use-blockchain-balances';
 import { getErrorMessage } from '@/modules/core/common/logging/error-handling';
 import { captureSession } from '@/modules/core/session/session-lifecycle';
+import { combineSettled, isActionable } from '@/modules/core/tasks/task-result';
 import { useHistoricalBalances } from '@/modules/history/balances/use-historical-balances';
 import { useDataIssuesDetection } from '@/modules/history/data-issues/use-data-issues-detection';
 import { useHistoryTransactionDecoding } from '@/modules/history/events/tx/use-history-transaction-decoding';
@@ -14,20 +15,17 @@ import { useRefreshTransactions } from '@/modules/history/events/tx/use-refresh-
 
 type Recovery = 'decode' | 'sync' | 'refresh' | 'process';
 
-function needsObservation(reasons: string[]): boolean {
-  return reasons.some(reason => ['observation_missing', 'observation_stale', 'asset_coverage_missing'].includes(reason))
-    || (reasons.includes('result_expired') && !reasons.includes('observation_superseded'));
-}
-
 function recoveryFor(report?: ReconciliationResponse): Recovery | undefined {
-  const reasons = report?.pendingReasons ?? [];
-  if (reasons.includes('history_pending_decoding'))
+  if (!report)
+    return undefined;
+  const targets = report.recovery ?? [];
+  if (targets.some(target => target.decode))
     return 'decode';
-  if (reasons.includes('history_not_synced'))
+  if (report.pendingReasons?.includes('history_not_synced'))
     return 'sync';
-  if (needsObservation(reasons))
+  if (targets.some(target => target.refresh))
     return 'refresh';
-  if (report?.checkBlocker && report.checkBlocker !== 'busy')
+  if (report.checkBlocker && report.checkBlocker !== 'busy')
     return 'process';
 }
 
@@ -50,14 +48,9 @@ export function useReconciliationCheck(
   onScopeDispose(() => set(disposed, true));
   const { detect, detecting } = useDataIssuesDetection(refresh);
   const { refreshTransactions } = useRefreshTransactions();
-  const { checkMissingEventsAndRedecode } = useHistoryTransactionDecoding();
+  const { decodeTransactionsTask } = useHistoryTransactionDecoding();
   const { refreshBlockchainBalances } = useBlockchainBalances();
   const { triggerHistoricalBalancesProcessing } = useHistoricalBalances();
-  const recover = {
-    decode: checkMissingEventsAndRedecode,
-    refresh: async (): Promise<void> => refreshBlockchainBalances({}, RefreshMode.USER),
-    sync: async (): Promise<void> => refreshTransactions({ userInitiated: true }),
-  };
   const recovery = computed<Recovery | undefined>(() => recoveryFor(get(summary)));
   const checkLabel = computed<string>(() => {
     switch (get(recovery)) {
@@ -81,11 +74,35 @@ export function useReconciliationCheck(
     return active() && get(failure) === undefined;
   }
 
+  async function recover(action: Exclude<Recovery, 'process'>): Promise<boolean> {
+    const targets = get(summary)?.recovery ?? [];
+    if (action === 'decode') {
+      const result = await combineSettled(targets
+        .filter(target => target.decode)
+        .map(async target => decodeTransactionsTask(target.chain)));
+      if (!result.ok && isActionable(result.error))
+        set(checkError, result.error.message);
+      return result.ok;
+    }
+    if (action === 'sync') {
+      await refreshTransactions({ userInitiated: true });
+      return true;
+    }
+
+    await Promise.all(targets.filter(target => target.refresh).map(async ({ chain, detectAddresses }) => {
+      if (detectAddresses.length > 0)
+        await refreshBlockchainBalances({ blockchain: chain }, RefreshMode.USER, { detect: true, detectAddresses });
+      else
+        await refreshBlockchainBalances({ blockchain: chain }, RefreshMode.USER);
+    }));
+    return true;
+  }
+
   async function prepare(action: Recovery): Promise<boolean> {
     const sameSession = captureSession();
     const active = (): boolean => !get(disposed) && sameSession();
-    if (action !== 'process')
-      await recover[action]();
+    if (action !== 'process' && !await recover(action))
+      return false;
 
     if (!active())
       return false;

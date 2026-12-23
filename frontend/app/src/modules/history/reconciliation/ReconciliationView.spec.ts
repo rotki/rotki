@@ -1,5 +1,6 @@
 import type { useAddressNameResolution } from '@/modules/accounts/address-book/use-address-name-resolution';
 import type { DetectionResult, UseDataIssuesDetectionReturn } from '@/modules/history/data-issues/use-data-issues-detection';
+import type { useHistoryTransactionDecoding } from '@/modules/history/events/tx/use-history-transaction-decoding';
 import type { AccountReport, UseBucketReconciliationApiReturn } from '@/modules/history/reconciliation/api/use-bucket-reconciliation-api';
 import type { InspectedBucket, ReconciliationAccount, ReconciliationResponse, StatusCounts } from '@/modules/history/reconciliation/schemas';
 import type { NamedFailure } from '@/modules/shell/components/named-failure';
@@ -8,12 +9,14 @@ import { createMock } from '@test/utils/create-mock';
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
 import { FetchError } from 'ofetch';
 import { createPinia, setActivePinia } from 'pinia';
+import { err, ok } from 'plainfp/result';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { useRouter } from 'vue-router';
 import { RequestCancelledError } from '@/modules/core/api/request-queue/errors';
 import { createStatusError } from '@/modules/core/api/response-handlers';
 import { HistoricalBalanceProcessingPhase } from '@/modules/core/messaging/types/status-types';
 import { beginSession } from '@/modules/core/session/session-lifecycle';
+import { TaskFailed } from '@/modules/core/tasks/task-result';
 import { useHistoricalBalanceProcessingStore } from '@/modules/history/balances/use-historical-balance-processing-store';
 import { useDataIssuesAutoReload } from '@/modules/history/data-issues/use-data-issues-auto-reload';
 import ReconciliationView from '@/modules/history/reconciliation/ReconciliationView.vue';
@@ -22,7 +25,7 @@ import { reconciliationAccountKey } from '@/modules/history/reconciliation/use-r
 import { createRuiPlugin } from '@/plugins/rui';
 
 const recovery = vi.hoisted(() => ({
-  decode: vi.fn<() => Promise<void>>(),
+  decode: vi.fn<ReturnType<typeof useHistoryTransactionDecoding>['decodeTransactionsTask']>(async () => ok(undefined)),
   process: vi.fn<() => Promise<boolean>>(async () => true),
   refresh: vi.fn<() => Promise<void>>(),
   sync: vi.fn<() => Promise<void>>(),
@@ -33,7 +36,7 @@ vi.mock('@/modules/history/events/tx/use-refresh-transactions', () => ({
 }));
 
 vi.mock('@/modules/history/events/tx/use-history-transaction-decoding', () => ({
-  useHistoryTransactionDecoding: (): { checkMissingEventsAndRedecode: typeof recovery.decode } => ({ checkMissingEventsAndRedecode: recovery.decode }),
+  useHistoryTransactionDecoding: (): { decodeTransactionsTask: typeof recovery.decode } => ({ decodeTransactionsTask: recovery.decode }),
 }));
 
 vi.mock('@/modules/balances/use-blockchain-balances', () => ({
@@ -621,6 +624,7 @@ describe('reconciliationView', () => {
       accounts: [account({ counts: totals, lastComparedAt: null })],
       checkBlocker: 'never_processed',
       pendingReasons: [reason],
+      recovery: [{ chain: 'eth', decode: action === 'decode', detectAddresses: [], refresh: action === 'refresh' }],
       totals,
     }));
     const wrapper = mountView();
@@ -639,6 +643,50 @@ describe('reconciliationView', () => {
     useBucketReconciliationStore().setSummary(ready);
     await flushPromises();
     expect(detectMock).toHaveBeenCalledOnce();
+  });
+
+  it('should decode the affected chain even when no receipts are available', async () => {
+    beginSession();
+    fetchSummary.mockResolvedValue(report(false, {
+      pendingReasons: ['history_pending_decoding'],
+      recovery: [{ chain: 'eth', decode: true, detectAddresses: [], refresh: false }],
+    }));
+    const wrapper = mountView();
+    await flushPromises();
+    await wrapper.get('[data-testid="reconciliation-check-now"]').trigger('click');
+    await flushPromises();
+    expect(recovery.decode).toHaveBeenCalledWith('eth');
+  });
+
+  it('should show a decode failure without starting comparison', async () => {
+    beginSession();
+    fetchSummary.mockResolvedValue(report(false, {
+      recovery: [{ chain: 'eth', decode: true, detectAddresses: [], refresh: false }],
+    }));
+    recovery.decode.mockResolvedValueOnce(err(TaskFailed({ message: 'Receipt retrieval failed' })));
+    const wrapper = mountView();
+    await flushPromises();
+    await wrapper.get('[data-testid="reconciliation-check-now"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.get('[data-testid="reconciliation-check-error"]').text()).toContain('Receipt retrieval failed');
+    expect(detectMock).not.toHaveBeenCalled();
+  });
+
+  it('should detect missing tokens only on affected accounts and refresh expired observations independently', async () => {
+    beginSession();
+    fetchSummary.mockResolvedValue(report(false, {
+      pendingReasons: ['asset_coverage_missing', 'observation_superseded', 'result_expired'],
+      recovery: [
+        { chain: 'eth', decode: false, detectAddresses: ['0xabc'], refresh: true },
+        { chain: 'base', decode: false, detectAddresses: [], refresh: true },
+      ],
+    }));
+    const wrapper = mountView();
+    await flushPromises();
+    await wrapper.get('[data-testid="reconciliation-check-now"]').trigger('click');
+    await flushPromises();
+    expect(recovery.refresh).toHaveBeenCalledWith({ blockchain: 'eth' }, 'user', { detect: true, detectAddresses: ['0xabc'] });
+    expect(recovery.refresh).toHaveBeenCalledWith({ blockchain: 'base' }, 'user');
   });
 
   it('should show the run count even when the latest comparison timestamp did not change', async () => {

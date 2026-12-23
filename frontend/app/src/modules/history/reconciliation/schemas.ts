@@ -122,6 +122,12 @@ export type ReconciliationAccount = z.infer<typeof ReconciliationAccount>;
 export const ReconciliationResponse = z.object({
   checkBlocker: z.enum(['busy', 'never_processed', 'stale', 'unprocessed']).nullish(),
   pendingReasons: z.array(BucketReason).optional(),
+  recovery: z.array(z.object({
+    chain: z.string(),
+    decode: z.boolean(),
+    detectAddresses: z.array(z.string()),
+    refresh: z.boolean(),
+  })).optional(),
   /** STALE_BALANCES_FROM_TS is set. */
   stale: z.boolean(),
   /** Historical balance processing is running. */
