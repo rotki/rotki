@@ -68,7 +68,7 @@ For **advanced features**, check out the [Pro Version](https://rotki.com/product
 ✅ **Transaction Decoding**: Readable breakdown of blockchain transactions, exchange events and other history.  
 ✅ **Data Customization**: Personalize UI, main currency, language, and more.  
 ✅ **PnL Reports**: Perform detailed profit/loss analysis using customizable accounting settings.  
-✅ **MCP Server**: Give compatible AI assistants read-only, privacy-filtered access to your local financial data.
+✅ **MCP Server**: Give compatible AI assistants privacy-filtered access to your local financial data.
 
 ---
 
@@ -107,7 +107,7 @@ Follow the [build-from-source guide](https://docs.rotki.com/requirement-and-inst
 
 ## 🤖 **Use rotki with AI assistants**
 
-rotki's local MCP server lets compatible AI assistants analyze your balances and history, look up asset details and cached prices, and understand rotki's event taxonomy. Its tools are read-only, and sensitive identifiers are filtered according to your selected privacy level. Follow the [MCP setup guide](https://docs.rotki.com/usage-guides/mcp.html?utm_source=github&utm_medium=readme&utm_campaign=build_on_rotki) to connect an assistant.
+rotki's local MCP server lets compatible AI assistants analyze your balances and history, look up asset details and cached prices, and understand rotki's event taxonomy. It can also investigate accounting issues and preview transaction re-decoding and bridge links. Applying a preview requires your approval in a compatible client. Your privacy level controls which identifiers reach the assistant. Follow the [MCP setup guide](https://docs.rotki.com/usage-guides/mcp.html?utm_source=github&utm_medium=readme&utm_campaign=build_on_rotki) to connect an assistant.
 
 MCP tools require a **Basic plan or higher**. See the [available plans](https://rotki.com/products/?utm_source=github&utm_medium=readme&utm_campaign=build_on_rotki) for details.
 
@@ -119,7 +119,7 @@ MCP tools require a **Basic plan or higher**. See the [available plans](https://
 
 Use rotki as the local data layer for your own finance tooling:
 
-- **MCP** at `/mcp` gives AI agents a read-only, privacy-filtered interface to rotki data.
+- **MCP** at `/mcp` gives AI agents a privacy-filtered interface to rotki data.
 - **REST API** at `/api/1` gives scripts and applications JSON access to the backend. See the [API reference](docs/api.rst).
 - **AI-readable docs** are published as [`llms.txt`](https://docs.rotki.com/llms.txt?utm_source=github&utm_medium=readme&utm_campaign=build_on_rotki).
 

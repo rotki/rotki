@@ -1434,6 +1434,8 @@ Session authentication
    :statuscode 401: There is no valid session cookie, or session authentication is off.
    :statuscode 500: Internal rotki error.
 
+The MCP initialization response includes accounting troubleshooting instructions. Agents should use only rotki MCP tools and never access database files directly. The server requires client approval for applying a previewed transaction re-decoding or bridge link. These instructions cannot restrict an independent agent's filesystem access.
+
 .. http:post:: /api/(version)/mcp/token
 
    Doing a POST on this endpoint returns a bearer token with which an MCP client can read the data of the active session. It needs the session cookie, so it only works with session authentication.

@@ -14,7 +14,7 @@ from pydantic import AnyHttpUrl
 
 from rotkehlchen.mcp.auth import MCP_SCOPE, SessionTokenVerifier
 from rotkehlchen.mcp.backend import configure_backend
-from rotkehlchen.mcp.constants import SERVICE_NAME, LogLevel, PrivacyMode
+from rotkehlchen.mcp.constants import SERVER_INSTRUCTIONS, SERVICE_NAME, LogLevel, PrivacyMode
 from rotkehlchen.mcp.premium import premium_gate
 from rotkehlchen.mcp.registry import discover_tools
 from rotkehlchen.mcp.usage_analytics import (
@@ -124,6 +124,7 @@ def setup_server(
     http_host = _format_http_host(host=host, port=port)
     server = FastMCP(
         name=SERVICE_NAME,
+        instructions=SERVER_INSTRUCTIONS,
         log_level=log_level,
         host=host,
         port=port,

@@ -7,6 +7,11 @@ This changelog documents API changes, schema modifications, and other developer-
 Unreleased
 ==========
 
+MCP accounting guidance
+-----------------------
+
+* MCP initialization now guides assistants through accounting diagnostics, supported repairs and verification using only rotki MCP tools.
+
 Historical price sources
 ------------------------
 

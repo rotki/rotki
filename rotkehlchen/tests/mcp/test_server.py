@@ -28,6 +28,7 @@ def test_setup_server_should_register_discovered_tools(monkeypatch) -> None:
         def __init__(
                 self,
                 name: str,
+                instructions: str,
                 log_level: str,
                 host: str,
                 port: int,
@@ -180,6 +181,9 @@ def test_streamable_http_should_authenticate_before_protocol_handling(
             )
             assert authorized.status_code == 200
             assert f'"name":"{SERVICE_NAME}"' in authorized.text
+            assert 'Never open or edit the rotki database' in authorized.text
+            assert 'explain_data_issue' in authorized.text
+            assert 'verify_remediation' in authorized.text
 
             authorized_headers['mcp-session-id'] = authorized.headers['mcp-session-id']
             initialized = client.post(
@@ -213,6 +217,7 @@ def test_setup_server_should_gate_premium_tools(monkeypatch) -> None:
         def __init__(
                 self,
                 name: str,
+                instructions: str,
                 log_level: str,
                 host: str,
                 port: int,
