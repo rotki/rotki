@@ -30,11 +30,7 @@ from rotkehlchen.exchanges.exchange import (
     ExchangeQueryBalances,
     HistoryEventQueue,
 )
-from rotkehlchen.exchanges.margin import (
-    MARGIN_GROUP_PREFIX,
-    margin_events,
-    margin_group_identifier,
-)
+from rotkehlchen.exchanges.margin import margin_events, margin_group_identifier
 from rotkehlchen.exchanges.utils import SignatureGeneratorMixin
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.deserialization import deserialize_price
@@ -630,17 +626,16 @@ class Bitget(ExchangeInterface, SignatureGeneratorMixin):
         positions = self.query_online_margin_history(start_ts, end_ts)
         with self.db.conn.read_ctx() as cursor:
             for position in positions:
-                # Legacy rows have no account id. Reuse an unclaimed group on the first
-                # matching sync, keeping independent connections distinct thereafter.
-                group = margin_group_identifier(position)
+                # The position hash is stable across reconnects. A connection UUID only
+                # disambiguates new groups. Renames update the stored location label.
+                prefix = margin_group_identifier(position)
                 row = cursor.execute(
-                    'SELECT location_label FROM history_events WHERE group_identifier=?',
-                    (group,),
+                    'SELECT group_identifier FROM history_events WHERE group_identifier GLOB ? '
+                    'AND (location_label=? OR location_label IS NULL) '
+                    'ORDER BY location_label IS NULL LIMIT 1',
+                    (f'{prefix}*', self.name),
                 ).fetchone()
-                if row is None or row[0] not in (None, self.name):
-                    group = MARGIN_GROUP_PREFIX + create_group_identifier_from_unique_id(
-                        self.location, f'{self.connection_identifier}:{position.identifier}',
-                    )
+                group = row[0] if row else f'{prefix}:{self.connection_identifier}'
                 queue.events.extend(margin_events(position, self.name, group))
 
         queue.flush(queried_until_ts=end_ts if save_progress else None, update_existing=True)

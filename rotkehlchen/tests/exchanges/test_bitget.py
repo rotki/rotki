@@ -601,7 +601,9 @@ def test_query_margin_history(bitget_exchange: Bitget, migrated: bool) -> None:
         patch.object(ExchangeInterface, 'query_history_events'),
         patch.object(bitget_exchange, 'query_online_margin_history', return_value=positions),
     ):
-        for account in (bitget_exchange.name, 'second'):
+        # Removing a connection leaves its history behind. Re-adding either account
+        # assigns a fresh UUID and must reuse the original position and fee.
+        for account in (bitget_exchange.name, 'second') * 2:
             bitget_exchange.name = account
             bitget_exchange.connection_identifier = new_connection_identifier()
             bitget_exchange.query_history_events()
