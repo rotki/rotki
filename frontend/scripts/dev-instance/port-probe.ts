@@ -29,7 +29,7 @@ function runPidProbe(cmd: string, args: string[], pattern: RegExp): number | und
   }
 }
 
-function pidForPort(port: number): number | undefined {
+export function pidForPort(port: number): number | undefined {
   if (!Number.isInteger(port) || port <= 0 || port > MAX_PORT) {
     return undefined;
   }
