@@ -2168,11 +2168,35 @@ class DBHandler:
         """A child can have an opening balance without a single history event of its own."""
         from rotkehlchen.history.forks import ASSET_FORKS
 
-        if (start := min((
-            fork.genesis * 1000 if fork.parent in assets else fork.timestamp
-            for fork in ASSET_FORKS if fork.parent in assets or fork.child in assets
-        ), default=None)) is not None:
-            mark_stale_from_ts(write_cursor, from_ts=start)
+        if is_accounting_update_enabled() is False:
+            return
+
+        # A parent may itself be inherited (BTC -> BCH -> BSV), with no direct receipt.
+        relevant = set(assets)
+        for fork in reversed(ASSET_FORKS):
+            if fork.child in relevant:
+                relevant.add(fork.parent)
+
+        inherited: set[str] = set()
+        starts: list[int] = []
+        for fork in ASSET_FORKS:
+            if fork.parent not in relevant or (
+                fork.parent not in inherited and write_cursor.execute(
+                    'SELECT 1 FROM history_events WHERE asset=? AND timestamp>=? AND timestamp<? '
+                    'LIMIT 1',
+                    (fork.parent, fork.genesis * 1000, fork.timestamp),
+                ).fetchone() is None
+            ):
+                continue
+
+            inherited.add(fork.child)
+            if fork.parent in assets:
+                starts.append(fork.genesis * 1000)
+            elif fork.child in assets:
+                starts.append(fork.timestamp)
+
+        if starts:
+            mark_stale_from_ts(write_cursor, from_ts=min(starts))
 
     def add_to_ignored_assets(self, write_cursor: DBCursor, asset: Asset) -> int:
         """Add a new asset to the set of ignored assets. If the asset was already marked as

@@ -8,6 +8,7 @@ from rotkehlchen.accounting.cost_basis.lots import BucketLots
 from rotkehlchen.balances.historical import HistoricalBalancesManager
 from rotkehlchen.constants.assets import A_BCH, A_BSV, A_BTC, A_ETC, A_ETH
 from rotkehlchen.constants.timing import BCH_BSV_FORK_TS, BTC_BCH_FORK_TS, ETH_DAO_FORK_TS
+from rotkehlchen.db.cache import DBCacheStatic
 from rotkehlchen.db.filtering import HistoricalBalancesFilterQuery
 from rotkehlchen.db.settings import DBSettings
 from rotkehlchen.fval import FVal
@@ -166,6 +167,21 @@ def test_fork_without_later_activity(database: DBHandler) -> None:
             bucket = Bucket(LOCATION_BITCOIN_CASH, None, None, child.identifier)
             assert lots.amount_remaining(bucket) == (1 if held else 0)
             assert lots.basis_remaining(bucket) == (200 if held else 0)
+
+
+def test_ignore_inherited_bsv(database: DBHandler) -> None:
+    """A BTC receipt can produce BSV without any BCH events."""
+    buy = Timestamp(BTC_BCH_FORK_TS - 1)
+    run_cost_basis(database, [
+        history_event(buy, LOCATION_BITCOIN, HistoryEventType.RECEIVE, asset=A_BTC, amount=1),
+    ], {(A_BTC, buy): 200})
+    assert process_historical_balances(database, database.msg_aggregator)
+    with database.user_write() as cursor:
+        assert database.get_static_cache(cursor, DBCacheStatic.STALE_BALANCES_FROM_TS) is None
+        database.add_to_ignored_assets(cursor, A_BSV)
+        assert database.get_static_cache(
+            cursor, DBCacheStatic.STALE_BALANCES_FROM_TS,
+        ) == str(BCH_BSV_FORK_TS * 1000)
 
 
 def test_ignore_without_child_events(database: DBHandler) -> None:
