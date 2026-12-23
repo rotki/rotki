@@ -329,3 +329,30 @@ def test_current_quotes_do_not_mask_ecb(
             usd, eur, HistoricalPriceOracle.MANUAL, FRIDAY, Price(FVal('0.9')),
         ))
         assert query(usd, eur, FRIDAY) == FVal('0.9')
+
+
+@pytest.mark.parametrize('use_clean_caching_directory', [True])
+@pytest.mark.parametrize('stale_archive', [False, True])
+def test_offline_refresh_uses_persisted_rate(
+        inquirer: Inquirer,
+        tmp_path: Path,
+        stale_archive: bool,
+) -> None:
+    ecb = ECBRates(tmp_path, persist=True)
+    if stale_archive:
+        _write_cached_archive(ecb, archive(FIRST))  # too old to supply Friday's rate
+        os.utime(ecb.path, (0, 0))
+
+    eur, usd = A_EUR.resolve_to_fiat_asset(), A_USD.resolve_to_fiat_asset()
+    GlobalDBHandler.add_single_historical_price(HistoricalPrice(
+        eur, usd, HistoricalPriceOracle.ECB, FRIDAY, Price(FVal('1.2')),
+    ))
+    with (
+        patch.object(inquirer, '_ecb', ecb),
+        patch(DOWNLOAD, side_effect=requests.Timeout()) as download,
+        patch.object(Inquirer, '_query_fiat_rates_sources') as fallback,
+    ):
+        for _ in range(2):
+            assert inquirer.query_historical_fiat_exchange_rates(eur, usd, FRIDAY) == FVal('1.2')
+        download.assert_called_once()
+        fallback.assert_not_called()

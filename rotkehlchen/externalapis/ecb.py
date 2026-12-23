@@ -142,7 +142,8 @@ class ECBRates:
         if changed:
             GlobalDBHandler.invalidate_ecb_prices(changed)
 
-    def _refresh(self, now: Timestamp) -> None:
+    def _refresh(self, now: Timestamp) -> bool:
+        """Return whether a fresh archive was loaded, locally or remotely."""
         self._failure = None
         self._refresh_at = now + HOUR_IN_SECONDS
         if len(self._rates) == 0 and self.path.is_file():
@@ -154,7 +155,7 @@ class ECBRates:
                 mtime = int(stat.st_mtime)
                 if mtime <= now < (expires := mtime + DAY_IN_SECONDS):
                     self._refresh_at = expires
-                    return
+                    return True
             except ARCHIVE_ERRORS as e:
                 log.warning('Failed to read cached ECB rates', error=repr(e))
 
@@ -182,6 +183,9 @@ class ECBRates:
                 if cause in TRANSIENT_FAILURE_CAUSES:
                     self._failure = cause
             log.warning('Failed to refresh ECB rates', error=repr(e))
+            return False
+
+        return True
 
     def _rate(self, base: str, quote: str, day: int) -> Price | None:
         """Only bridge gaps between publications, using both legs from the same day."""
@@ -202,10 +206,21 @@ class ECBRates:
             return None
 
         with self._lock:
-            if now >= self._refresh_at:
-                self._refresh(now)
-
+            refresh_failed = now >= self._refresh_at and not self._refresh(now)
             if (rate := self._rate(base, quote, day)) is None:
+                # A failed refresh can leave the database as our only copy. A
+                # successful refresh is authoritative, even if a rate became N/A.
+                if (
+                    refresh_failed and self._persist and
+                    (cached := GlobalDBHandler.get_historical_price(
+                        from_asset=Asset(base),
+                        to_asset=Asset(quote),
+                        timestamp=Timestamp(day * DAY_IN_SECONDS),
+                        max_seconds_distance=0,
+                        sources=(HistoricalPriceOracle.ECB,),
+                    )) is not None
+                ):
+                    return cached.price
                 if self._failure is not None:
                     raise RemoteError('Failed to refresh ECB rates', cause=self._failure)
                 return None
