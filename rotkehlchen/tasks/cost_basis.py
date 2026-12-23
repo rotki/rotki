@@ -1968,7 +1968,8 @@ class _CostBasisPass:
         )
         expense_amount = event.amount
         if interest > ZERO and swap_proceeds is None and not (
-            counts_cost_basis or count_entire_amount_spend
+            counts_cost_basis or count_entire_amount_spend or
+            self.rules.has_event_override(event.identifier)
         ):
             expense_amount = interest
             count_entire_amount_spend = True
@@ -3192,7 +3193,7 @@ def _detect_incomplete_swaps(
     )
     for group_events in groups.values():
         if len(group_events) > 1:
-            cost_basis_pass.borrowing.index_interest(group_events)
+            cost_basis_pass.borrowing.index_interest(group_events, rules)
             confirmed_standalone_ids.update(_debt_repayment_burn_ids(group_events))
 
     for idx, operation in pool_legs.items():

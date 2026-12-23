@@ -1,3 +1,4 @@
+from collections import Counter
 from typing import TYPE_CHECKING, NamedTuple
 
 from rotkehlchen.assets.asset import Asset
@@ -14,6 +15,7 @@ from rotkehlchen.types import CHAINID_TO_SUPPORTED_BLOCKCHAIN
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from rotkehlchen.accounting.cost_basis.rules import CostBasisRules
     from rotkehlchen.assets.asset import EvmToken
     from rotkehlchen.fval import FVal
     from rotkehlchen.history.events.structures.base import HistoryBaseEntry
@@ -78,9 +80,9 @@ class Borrowing:
 
     def __init__(self) -> None:
         self.principal: dict[Loan, FVal] = {}
-        self.explicit_interest: set[tuple[str, Loan]] = set()
+        self.explicit_interest: Counter[tuple[str, Loan, FVal]] = Counter()
 
-    def index_interest(self, group: Sequence[HistoryBaseEntry]) -> None:
+    def index_interest(self, group: Sequence[HistoryBaseEntry], rules: CostBasisRules) -> None:
         for event in group:
             if (
                 event.event_type == HistoryEventType.SPEND and
@@ -88,9 +90,11 @@ class Borrowing:
                     HistoryEventSubType.INTEREST, HistoryEventSubType.INTEREST_PAYMENT,
                     HistoryEventSubType.FEE,
                 ) and event.amount > ZERO and isinstance(event, EvmEvent) and
-                (loan := _loan(event)) is not None
+                (loan := _loan(event)) is not None and
+                (rule := rules.get(event)) is not None and rule.taxable and
+                rule.count_entire_amount_spend
             ):
-                self.explicit_interest.add((event.group_identifier, loan))
+                self.explicit_interest[event.group_identifier, loan, event.amount] += 1
 
     def apply(self, event: HistoryBaseEntry) -> FVal:
         """Return only the excess paid beyond observed principal. An unmatched payment
@@ -124,7 +128,7 @@ class Borrowing:
                 return ZERO
             matches = [
                 key for key in self.principal
-                if key == loan._replace(asset=key.asset) and
+                if self.principal[key] > ZERO and key == loan._replace(asset=key.asset) and
                 is_debt_underlying(debt, Asset(key.asset))
             ]
             if len(matches) != 1:
@@ -136,7 +140,14 @@ class Borrowing:
             self.principal[loan] = principal - event.amount
             return ZERO
 
-        del self.principal[loan]
-        if liquidated or (event.group_identifier, loan) in self.explicit_interest:
+        if liquidated:
+            del self.principal[loan]
             return ZERO
-        return event.amount - principal
+
+        # Zero distinguishes interest-only installments from repayments with no observed draw.
+        self.principal[loan] = ZERO
+        interest = event.amount - principal
+        if self.explicit_interest[key := (event.group_identifier, loan, interest)] > 0:
+            self.explicit_interest[key] -= 1
+            return ZERO
+        return interest

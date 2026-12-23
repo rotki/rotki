@@ -33,6 +33,9 @@ class CostBasisRules:
             elif rule_info.event_ids is not None:
                 self._by_event.update(dict.fromkeys(rule_info.event_ids, rule_info))
 
+    def has_event_override(self, event_identifier: int) -> bool:
+        return event_identifier in self._by_event
+
     def has_swap_rules(self) -> bool:
         return any(
             info.rule.accounting_treatment == TxAccountingTreatment.SWAP
