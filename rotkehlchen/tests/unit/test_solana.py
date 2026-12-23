@@ -25,6 +25,7 @@ from rotkehlchen.chain.solana.rpc import (
     SolanaRpcException,
     TokenAccountOpts,
 )
+from rotkehlchen.chain.solana.transactions import MAX_SIGNATURE_FAILED_ATTEMPTS
 from rotkehlchen.chain.solana.types import SolanaTransaction
 from rotkehlchen.chain.solana.utils import (
     STAKE_ACCOUNT_DELEGATED_SIZE,
@@ -60,6 +61,75 @@ if TYPE_CHECKING:
 def identifier_to_address(identifier: str) -> SolanaAddress:
     """Extract the address from a solana token identifier."""
     return SolanaAddress(identifier.split(':')[1])
+
+
+def test_pending_signature_retry_limit(solana_manager: SolanaManager) -> None:
+    """A missing newest transaction keeps appearing in discovery until the cursor advances."""
+    transactions = solana_manager.transactions
+    address = SolanaAddress('updtkJ8HAhh3rSkBCd3p9Z1Q74yJW4rMhSbScRskDPM')
+    missing, newer = Signature.new_unique(), Signature.new_unique()
+    with (
+        patch.object(transactions.node_inquirer, 'query_token_accounts_by_owner', return_value=[]),
+        patch.object(
+            transactions.node_inquirer,
+            'query_tx_signatures_for_address',
+            return_value=[missing],
+        ) as discover,
+        patch.object(transactions, 'query_transactions_for_signatures') as fetch,
+        patch('rotkehlchen.chain.solana.transactions.log.error') as log_error,
+    ):
+        for _ in range(MAX_SIGNATURE_FAILED_ATTEMPTS - 1):
+            with pytest.raises(IncompleteTransactionsQuery):
+                transactions.query_transactions_for_address(address)
+
+        log_error.assert_not_called()
+        transactions.query_transactions_for_address(address)
+        transactions.query_transactions_for_address(address)
+        assert fetch.call_count == MAX_SIGNATURE_FAILED_ATTEMPTS
+        log_error.assert_called_once()
+        assert missing in log_error.call_args.args
+
+        discover.return_value = [newer, missing]
+        with pytest.raises(IncompleteTransactionsQuery):
+            transactions.query_transactions_for_address(address)
+
+        fetch.assert_called_with(signatures=[newer], relevant_address=address)
+        log_error.assert_called_once()
+
+
+def test_solana_sync_address_lock(solana_manager: SolanaManager) -> None:
+    """Hold the wallet lock across discovery and queue updates, releasing it on failure."""
+    transactions = solana_manager.transactions
+    address = SolanaAddress('updtkJ8HAhh3rSkBCd3p9Z1Q74yJW4rMhSbScRskDPM')
+    other = SolanaAddress(str(Pubkey.new_unique()))
+
+    def discover(address: SolanaAddress, until: Signature | None) -> list[Signature]:
+        assert transactions.address_tx_locks[address].locked()
+        if address == other:
+            return []
+
+        transactions.query_transactions_for_address(other)
+        return [Signature.new_unique()]
+
+    def check_lock(*args: object, **kwargs: object) -> None:
+        assert transactions.address_tx_locks[address].locked()
+        assert not transactions.address_tx_locks[other].locked()
+
+    with (
+        patch.object(transactions.node_inquirer, 'query_token_accounts_by_owner', return_value=[]),
+        patch.object(
+            transactions.node_inquirer,
+            'query_tx_signatures_for_address',
+            side_effect=discover,
+        ),
+        patch.object(transactions, 'query_transactions_for_signatures'),
+        patch.object(transactions, '_save_pending_signatures', side_effect=check_lock) as save,
+        pytest.raises(IncompleteTransactionsQuery),
+    ):
+        transactions.query_transactions_for_address(address)
+
+    assert save.call_count == 2
+    assert not transactions.address_tx_locks[address].locked()
 
 
 @pytest.mark.parametrize('failure_source', ['address', 'range', 'backfill'])

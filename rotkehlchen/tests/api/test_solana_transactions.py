@@ -303,7 +303,7 @@ def test_retry_missing_solana_transaction(
                 cursor=cursor,
                 name=DBCacheDynamic.SOLANA_PENDING_SIGNATURES,
                 address=address,
-            ) == str(missing.signature)
+            ) == f'{missing.signature}:1'
             assert transactions.dbtx.get_existing_signatures(cursor, signatures) == {
                 newest.signature, oldest.signature,
             }

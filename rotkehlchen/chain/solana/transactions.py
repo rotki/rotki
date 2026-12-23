@@ -1,5 +1,6 @@
 import logging
 from collections import defaultdict
+from threading import Lock
 from typing import TYPE_CHECKING, Final, Literal, overload
 
 from rotkehlchen.api.websockets.typedefs import (
@@ -34,6 +35,7 @@ RPC_TX_BATCH_SIZE: Final = 10
 # The number of consecutive backfill runs allowed to recover nothing before giving up, so that a
 # transaction which can never be queried does not repeat the backfill on every sync.
 MAX_BACKFILL_FAILED_ATTEMPTS: Final = 5
+MAX_SIGNATURE_FAILED_ATTEMPTS: Final = 5
 
 
 class SolanaTransactions:
@@ -48,6 +50,7 @@ class SolanaTransactions:
         self.database = database
         self.dbtx = DBSolanaTx(database=database)
         self.helius = helius
+        self.address_tx_locks: dict[SolanaAddress, Lock] = {}
 
     def get_or_create_transaction(
             self,
@@ -105,6 +108,10 @@ class SolanaTransactions:
         Retry outstanding signatures even when discovery returns no new transactions.
         May raise RemoteError if there is a problem with querying the external service.
         """
+        with self.address_tx_locks.setdefault(address, Lock()):
+            self._query_transactions_for_address(address)
+
+    def _query_transactions_for_address(self, address: SolanaAddress) -> None:
         ata_accounts = self.node_inquirer.query_token_accounts_by_owner(account=address)
         with self.database.conn.write_ctx() as write_cursor:
             write_cursor.executemany(
@@ -175,23 +182,13 @@ class SolanaTransactions:
                     address,
                     len(signatures),
                 )
-                with self.database.conn.read_ctx() as cursor:
-                    saved = self.database.get_dynamic_cache(
-                        cursor=cursor,
-                        name=DBCacheDynamic.SOLANA_PENDING_SIGNATURES,
-                        address=ata_or_account,
-                    )
-                if saved is not None:
-                    signatures = list(dict.fromkeys([
-                        *signatures, *(Signature.from_string(sig) for sig in saved.split()),
-                    ]))
-
-                if signatures:
-                    # A batch can advance the cursor before the rest of the transactions arrive.
-                    self._save_pending_signatures(ata_or_account, signatures)
-                    pending[ata_or_account] = signatures
+                attempts = self._prepare_pending_signatures(ata_or_account, signatures)
+                if to_query := [
+                    sig for sig, count in attempts.items() if count < MAX_SIGNATURE_FAILED_ATTEMPTS
+                ]:
+                    pending[ata_or_account] = attempts
                     self.query_transactions_for_signatures(
-                        signatures=signatures,
+                        signatures=to_query,
                         relevant_address=ata_or_account,
                     )
                 log.debug(
@@ -209,12 +206,26 @@ class SolanaTransactions:
 
             # Another ATA or the backfill may have recovered a missing transaction.
             missing = set()
-            for account, requested in pending.items():
+            for account, attempts in pending.items():
                 with self.database.conn.read_ctx() as cursor:
-                    existing = self.dbtx.get_existing_signatures(cursor, requested)
-                remaining = [sig for sig in requested if sig not in existing]
-                self._save_pending_signatures(account, remaining)
-                missing.update(remaining)
+                    existing = self.dbtx.get_existing_signatures(cursor, list(attempts))
+                for sig in existing:
+                    del attempts[sig]
+
+                for sig, count in attempts.items():
+                    if count >= MAX_SIGNATURE_FAILED_ATTEMPTS:
+                        continue
+
+                    attempts[sig] = count + 1
+                    if attempts[sig] == MAX_SIGNATURE_FAILED_ATTEMPTS:
+                        log.error(
+                            'Giving up on solana transaction %s for %s after %s failed attempts.',
+                            sig, account, attempts[sig],
+                        )
+                    else:
+                        missing.add(sig)
+
+                self._save_pending_signatures(account, attempts)
 
             if missing:
                 raise IncompleteTransactionsQuery(
@@ -227,18 +238,48 @@ class SolanaTransactions:
                 status=TransactionStatusStep.QUERYING_TRANSACTIONS_FINISHED,
             )
 
+    def _prepare_pending_signatures(
+            self,
+            address: SolanaAddress,
+            discovered: list[Signature],
+    ) -> dict[Signature, int]:
+        """Save new signatures before a partial batch can advance the sync cursor.
+        Keep exhausted signatures only while discovery still returns them above the cursor.
+        """
+        attempts = dict.fromkeys(discovered, 0)
+        with self.database.conn.read_ctx() as cursor:
+            saved = self.database.get_dynamic_cache(
+                cursor=cursor,
+                name=DBCacheDynamic.SOLANA_PENDING_SIGNATURES,
+                address=address,
+            )
+        dropped_exhausted = False
+        if saved is not None:
+            for entry in saved.split():
+                raw_sig, _, failures = entry.partition(':')
+                sig, count = Signature.from_string(raw_sig), int(failures or 0)
+                if count < MAX_SIGNATURE_FAILED_ATTEMPTS or sig in attempts:
+                    attempts[sig] = count
+                else:
+                    dropped_exhausted = True
+
+        if dropped_exhausted or 0 in attempts.values():
+            self._save_pending_signatures(address, attempts)
+
+        return attempts
+
     def _save_pending_signatures(
             self,
             address: SolanaAddress,
-            signatures: list[Signature],
+            attempts: dict[Signature, int],
     ) -> None:
         with self.database.conn.write_ctx() as write_cursor:
-            if signatures:
+            if attempts:
                 self.database.set_dynamic_cache(
                     write_cursor=write_cursor,
                     name=DBCacheDynamic.SOLANA_PENDING_SIGNATURES,
                     address=address,
-                    value=' '.join(map(str, signatures)),
+                    value=' '.join(f'{sig}:{count}' for sig, count in attempts.items()),
                 )
             else:
                 self.database.delete_dynamic_cache(

@@ -10,7 +10,7 @@ Unreleased
 Solana transaction sync
 -----------------------
 
-* ``POST /api/(version)/blockchains/transactions`` now reports incomplete Solana queries through the existing HTTP 503 failure response. Subsequent syncs retry missing signatures.
+* ``POST /api/(version)/blockchains/transactions`` now reports incomplete Solana queries through the existing HTTP 503 failure response. Sync logs and skips missing signatures after five failed attempts per account.
 
 Liquidity Pool Accounting
 -------------------------
