@@ -293,7 +293,7 @@ Query oracle prices
 
    :query string[optional] from_asset: Filter by ``price_history.from_asset``
    :query string[optional] to_asset: Filter by ``price_history.to_asset``
-   :query string[optional] source_type: Price oracle/source filter. Accepted values are db chars ``A``..``I`` (case-insensitive) or oracle names ``manual``, ``coingecko``, ``cryptocompare``, ``fiat`` (preferred), ``xratescom`` (legacy alias), ``manualcurrent``/``manual_current``, ``defillama``, ``uniswap2``/``uniswapv2``, ``uniswap3``/``uniswapv3``, ``alchemy``. ``blockchain`` is rejected because it is not stored in ``price_history``.
+   :query string[optional] source_type: Price oracle/source filter. Accepted values are db chars ``A``..``I`` and ``M`` (case-insensitive) or oracle names ``manual``, ``coingecko``, ``cryptocompare``, ``fiat`` (preferred), ``xratescom`` (legacy alias), ``manualcurrent``/``manual_current``, ``defillama``, ``uniswap2``/``uniswapv2``, ``uniswap3``/``uniswapv3``, ``alchemy``, ``ecb``. ``blockchain`` is rejected because it is not stored in ``price_history``.
    :query integer[optional] from_timestamp: Inclusive lower bound for ``timestamp``
    :query integer[optional] to_timestamp: Inclusive upper bound for ``timestamp``
    :query integer[optional] limit: Number of rows to return. Defaults to ``100``.
@@ -302,7 +302,7 @@ Query oracle prices
    :resjson list result.entries: A list of matching ``price_history`` rows.
    :resjson string from_asset: The source asset identifier.
    :resjson string to_asset: The quote asset identifier.
-   :resjson string source_type: Oracle source name (``manual``, ``coingecko``, ``cryptocompare``, ``fiat``, ``manualcurrent``, ``defillama``, ``uniswapv2``, ``uniswapv3``, ``alchemy``).
+   :resjson string source_type: Oracle source name (``manual``, ``coingecko``, ``cryptocompare``, ``fiat``, ``manualcurrent``, ``defillama``, ``uniswapv2``, ``uniswapv3``, ``alchemy``, ``ecb``).
    :resjson integer timestamp: UNIX timestamp in seconds.
    :resjson string price: Price stored as string.
    :resjson int result.entries_found: The number of entries matching the requested supplied filters.
