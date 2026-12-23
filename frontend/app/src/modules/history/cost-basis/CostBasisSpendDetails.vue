@@ -12,6 +12,7 @@ import { OverlayMode } from '@/modules/history/balances/use-accounting-overlay';
 import { COST_BASIS_FIAT_FORMAT } from '@/modules/history/cost-basis/cost-basis-helpers';
 import CostBasisBucketLabel from '@/modules/history/cost-basis/CostBasisBucketLabel.vue';
 import { AVERAGE_COST_BASIS_METHOD, type CostBasisLot, type CostBasisSpend } from '@/modules/history/cost-basis/types';
+import { useSetting } from '@/modules/settings/use-setting';
 import DateDisplay from '@/modules/shell/components/display/DateDisplay.vue';
 import LocationIcon from '@/modules/shell/components/display/LocationIcon.vue';
 
@@ -28,6 +29,7 @@ const { entry, amount } = defineProps<{
 
 const { t } = useI18n({ useScope: 'global' });
 const { getChainName } = useSupportedChains();
+const shouldShowAmount = useSetting('shouldShowAmount');
 
 const isAverage = computed<boolean>(() => entry.method === AVERAGE_COST_BASIS_METHOD);
 
@@ -249,7 +251,13 @@ const lots = computed<{ lot: CostBasisLot; route?: RouteLocationRaw }[]>(() => e
               size="12px"
               class="shrink-0"
             />
-            <span class="truncate">{{ getChainName(lot.acquisition.location) }}</span>
+            <span
+              class="truncate"
+              :class="{ blur: !shouldShowAmount }"
+              data-testid="cost-basis-lot-location"
+            >
+              {{ getChainName(lot.acquisition.location) }}
+            </span>
             <BucketAccount
               v-if="lot.acquisition.locationLabel"
               :account="lot.acquisition.locationLabel"

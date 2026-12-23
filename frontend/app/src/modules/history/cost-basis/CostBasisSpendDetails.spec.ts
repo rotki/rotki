@@ -1,12 +1,17 @@
 import { bigNumberify } from '@rotki/common';
 import { mount, type VueWrapper } from '@vue/test-utils';
-import { describe, expect, it, vi } from 'vitest';
+import { set } from '@vueuse/shared';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { nextTick, ref } from 'vue';
 import CostBasisSpendDetails from '@/modules/history/cost-basis/CostBasisSpendDetails.vue';
 import { CostBasisDirection, type CostBasisLot, type CostBasisSpend } from '@/modules/history/cost-basis/types';
 
 vi.mock('@/modules/core/common/use-supported-chains', () => ({
   useSupportedChains: vi.fn(() => ({ getChainName: (location: string): string => `name of ${location}` })),
 }));
+
+const shouldShowAmount = ref<boolean>(true);
+vi.mock('@/modules/settings/use-setting', () => ({ useSetting: vi.fn(() => shouldShowAmount) }));
 
 const stubs = {
   AssetAmountDisplay: { props: ['amount'], template: '<span class="amount">{{ amount.toString() }}</span>' },
@@ -55,6 +60,10 @@ function figure(wrapper: VueWrapper, key: string): string | undefined {
 }
 
 describe('costBasisSpendDetails.vue', () => {
+  beforeEach(() => {
+    set(shouldShowAmount, true);
+  });
+
   it('should show the proceeds, cost value, cost basis per unit and taxable gain of a disposal', () => {
     const wrapper = mountDetails();
     expect(figure(wrapper, 'proceeds')).toBe('900');
@@ -111,6 +120,16 @@ describe('costBasisSpendDetails.vue', () => {
     expect(links).toHaveLength(1);
     expect(links[0].attributes()).toMatchObject({ 'data-group': '0xgroup', 'data-overlay': 'cost_basis' });
     expect(links[0].attributes('data-accounting-event')).toBeUndefined();
+  });
+
+  it('should blur the name of the acquisition location in privacy mode', async () => {
+    const wrapper = mountDetails();
+    const name = wrapper.get('[data-testid=cost-basis-lot-location]');
+    expect(name.text()).toBe('name of ethereum');
+    expect(name.classes()).not.toContain('blur');
+    set(shouldShowAmount, false);
+    await nextTick();
+    expect(name.classes()).toContain('blur');
   });
 
   it('should show where each lot was acquired rather than where it was spent', () => {
