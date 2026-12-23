@@ -941,8 +941,10 @@
       }
     },
     "repulling_transaction": {
+      "pending": "Some transactions in this range are still waiting to be decoded. Try again later.",
       "success": {
         "action": "See pulled transactions",
+        "decoded": "Previously pending transactions were decoded.",
         "description": "{length} transaction re-pulled | {length} transactions re-pulled",
         "events_description": "{length} event re-pulled | {length} events re-pulled",
         "no_tx_description": "No transactions re-pulled"
@@ -951,7 +953,8 @@
         "description": "Re-pulling transactions for {address} ({chain}) {dateRange}.",
         "no_address_or_chain_transaction": "Re-pulling transactions {dateRange}",
         "title": "Re-pulling transactions"
-      }
+      },
+      "unverified": "Could not verify whether decoding finished. Try again later."
     },
     "session": {
       "add_queriable_address": {
@@ -3236,6 +3239,37 @@
         "label": "Retry auto-remediation"
       }
     },
+    "cost_basis": {
+      "back_to_issue": "Back to issue #{id}",
+      "balance_mismatch_badge": "Balance mismatch",
+      "balance_mismatch_callout": "The recorded balance differs from the on-chain balance for this account and asset. Reviewing the discrepancy may help explain the missing cost basis.",
+      "balance_mismatch_group": "Balance mismatch detected · {date}",
+      "balance_stop_badge": "Earlier balance stop",
+      "balance_stop_callout": "Balance processing stopped on {date} at {amount}.",
+      "balance_stop_deleted": "The stopping event is no longer in history. Process history again to refresh this balance.",
+      "balance_stop_group": "Balance processing stopped · {date} · {amount}",
+      "balance_stop_title": "Review an earlier balance problem",
+      "earlier_shortfall_badge": "Earlier shortfall",
+      "earlier_shortfall_callout": "The earliest open shortfall for this account and asset was on {date}. Review incoming transfers, acquisitions, and accounting rules before this event.",
+      "earlier_shortfall_title": "Earlier cost basis shortfall",
+      "earliest_self": "This is the earliest open cost basis shortfall for this account and asset ({count} open issue total). Check how the asset entered this account before this spend. | This is the earliest open cost basis shortfall for this account and asset ({count} open issues total). Check how the asset entered this account before this spend.",
+      "first_shortfall_badge": "First shortfall",
+      "first_shortfall_group": "First uncovered spend · {date}",
+      "groups_capped": "Showing the {shown} largest accounts and assets out of {total}.",
+      "groups_hide": "Hide",
+      "groups_more": "Show more ({shown} of {total})",
+      "groups_show": "Show ({count})",
+      "groups_subtitle": "Review the earliest problem in each account and asset first.",
+      "groups_title": "Start here",
+      "issues_count": "{count} issue | {count} issues",
+      "no_divergence_hint": "Recorded balances matched through the last available checkpoint. Check incoming transfers between that checkpoint and the uncovered spend, as well as acquisitions and accounting rules.",
+      "other_corrections": "Other corrections for this event",
+      "outside_report": "Outside report period",
+      "review_balance_mismatch": "Review balance mismatch",
+      "review_first_shortfall": "Review first shortfall",
+      "review_negative_balance": "Review negative balance",
+      "shared_count": "{count} open missing cost basis issue affects this account and asset. Correcting earlier history may resolve it. | {count} open missing cost basis issues affect this account and asset. Correcting earlier history may resolve several of them."
+    },
     "deep_link": {
       "invalid": "\"{id}\" is not a valid issue id.",
       "missing": "Issue #{id} could not be opened. {error}"
@@ -3248,7 +3282,7 @@
       "invalid_event_amount": "An event has a negative {asset} amount ({amount}) that rotki cannot process. Review and correct or re-decode the event.",
       "missing_cost_basis": "Spent {requested} {asset}, but only {covered} had tracked cost basis lots; the remaining {uncovered} fell back to zero cost basis. Add the missing acquisition, match a transfer, or confirm zero cost basis.",
       "missing_cost_basis_none_covered": "Spent {requested} {asset} with no tracked cost basis lots, so the full amount fell back to zero cost basis. Add the missing acquisition, match a transfer, or confirm zero cost basis.",
-      "missing_price": "No historical {toAsset} price was found for {amount} {asset} at this timestamp, so realized PnL could not be calculated. Set a manual price, ignore the asset, or ignore the event.",
+      "missing_price": "To price {amount} {asset}, enter the {toAsset} price of one unit at the time of this event. Then process history to update your report.",
       "negative_balance": "An event spent more {asset} than rotki had tracked, so your balance went negative to {amount} (it was {before} just before). This usually means an earlier {asset} transaction is missing or was recorded incorrectly.",
       "negative_balance_untracked_exchange": "This event was decoded as a withdrawal from an exchange that you are not tracking in rotki, causing your {asset} balance to go negative to {amount} (it was {before} just before). Track the exchange and sync its history so rotki can match the withdrawal, or change this event to Receive / Payment if you want to record it as a received payment.",
       "rebasing_token_archive_node_unavailable": "rotki could not verify the historical balance of rebasing token {asset} because no archive node is available for this network. Configure an archive node and retry auto-remediation.",
@@ -3320,6 +3354,17 @@
       "divergence_from_start": "The balance already differs at the first tracked event. An earlier event may be missing, or the first event's amount may be wrong.",
       "divergence_next_step": "Check the first diverged event for a wrong amount, or look for a missing event between the last matching and first diverged events.",
       "divergence_no_mismatch": "The cause is probably not a missing or wrong event in this wallet. Look for an ignored event, or an event recorded under another account or protocol.",
+      "divergence_repull": {
+        "adjust": "Adjust range",
+        "custom": "Re-pull transactions",
+        "earlier": "Re-pull through the first event",
+        "empty": "No new transactions were returned. Try a wider range or review the first diverged event.",
+        "failed": "The re-pull did not finish. Check the task center for details.",
+        "reset": "Use suggested range",
+        "scope": "Check indexers for this account on {chain} from the start of the chain through the first tracked event.",
+        "updated": "History updated. Search again to check the balance.",
+        "window": "Re-pull this window"
+      },
       "divergence_scope": "Compares the tracked wallet balance with the on-chain balance up to {date}.",
       "event_date": "Affected event:",
       "match_in_history": "Match in history",
@@ -3327,6 +3372,7 @@
       "negative_balance_cause": "An earlier {asset} transaction is probably missing or recorded incorrectly.",
       "no_attempts": "No automatic checks or fixes have been attempted yet.",
       "open_event": "Open event #{id}",
+      "open_related_error": "Could not open related issue #{id}",
       "redecoding_failed": "rotki could not compare the customized transactions with the current decoder. Your saved events were left unchanged.",
       "redecoding_would_change_balance": "Current decoding differs from your saved events for this account and asset. Your saved events are unchanged. Whether these differences resolve the negative balance has not been verified.",
       "redecoding_would_not_change_balance": "Current decoding has the same effect on this account and asset balance as your saved events. Your saved events are unchanged.",
@@ -3363,7 +3409,11 @@
       "state": "State"
     },
     "headers": {
+      "account_state": "Account and state",
+      "context": "Context",
       "detected": "Detected",
+      "event_date": "Event date",
+      "impact": "Effect on PnL",
       "kind": "Kind",
       "state": "State"
     },
@@ -3421,13 +3471,35 @@
       "view_all": "View all"
     },
     "pnl_scope": {
-      "clear": "Show all issues",
-      "description_all_time": "Showing open issues affecting your all-time Realized PnL report, including earlier acquisitions tied to its lots.",
-      "description_range": "Showing open issues affecting the Realized PnL report for {range}, including earlier acquisitions tied to its lots.",
-      "title": "Scoped to Realized PnL report"
+      "clear": "Remove report scope",
+      "cost_basis": "{count} matching cost basis issue | {count} matching cost basis issues",
+      "cost_basis_across": "across {count} account and asset | across {count} accounts and assets",
+      "cost_basis_relationship": "Several issues in the same account and asset may share the same missing history.",
+      "description_all_time": "Realized PnL · All time",
+      "description_range": "Realized PnL · {range}",
+      "issues": "{count} matching report issue | {count} matching report issues",
+      "prices": "{count} matching price issue | {count} matching price issues",
+      "profile_open": "{count} open issue across this profile | {count} open issues across this profile",
+      "relationship": "An event can need several prices, including those of earlier acquisitions. Prices linked to the most report events appear first.",
+      "return": "Back to report",
+      "title": "Report issues",
+      "unpriced": "The report excludes {count} unpriced event. | The report excludes {count} unpriced events."
+    },
+    "price_impact": {
+      "affected": "{count} linked event | {count} linked events",
+      "dependents": "This price affects the cost basis or proceeds of {count} related event in the current report. | This price affects the cost basis or proceeds of {count} related events in the current report.",
+      "direct": "Event excluded",
+      "excluded": "The report excludes this event from PnL until it can be priced.",
+      "grouped_as": "Grouped as",
+      "load_error": "Could not load affected events",
+      "partial": "Showing {shown} of {total} related events.",
+      "related": "Related acquisition or fee",
+      "set_price": "Set price for issue #{id}",
+      "unknown": "Impact unknown"
     },
     "processing": {
       "action": "Process now",
+      "cost_basis_pending": "Process history to recalculate cost basis and update Realized PnL.",
       "failed": "History processing failed: {message}",
       "failed_generic": "History processing failed. Try processing again.",
       "not_started": "History processing could not start right now. Another history task may be running.",
@@ -5102,7 +5174,7 @@
         "title": "Breakdown"
       },
       "empty": {
-        "description": "No taxable disposals, income, or deductible fees occurred in the selected period. Try choosing a different time range or reviewing your accounting rules.",
+        "description": "Under the current accounting rules, this report shows no taxable disposals, income, or deductible fees. Review your rules or choose another period.",
         "inspect_events": "Inspect events",
         "processing_description": "Cost basis is being calculated from your oldest event forward. The figures for this period appear once the calculation finishes.",
         "processing_title": "This period is not calculated yet",
@@ -5230,6 +5302,20 @@
         "quarter_label": "Quarter",
         "start_in_future": "Start date cannot be in the future."
       },
+      "review": {
+        "incompatible": "The currency or cost basis method changed. Return to the previous settings to compare results.",
+        "issues": "Since you opened the issues",
+        "issues_count": "Missing price issues {before} → {after}",
+        "now": "now",
+        "open_issues": "Open report issues {before} → {after}",
+        "partial": "The earlier report was still waiting for processing.",
+        "pending": "The comparison will be available when this period has finished processing.",
+        "related": "Pricing an earlier acquisition can change cost basis while the same events remain unpriced.",
+        "rule_saved": "Rule saved · Changes since your review",
+        "scope": "This comparison includes all changes to the period during your review.",
+        "unpriced": "Unpriced events {before} → {after}",
+        "unruled": "Events without a rule {before} → {after}"
+      },
       "rules": {
         "attribution_incomplete_note": "(incomplete while cost basis awaits reprocessing)",
         "columns": {
@@ -5271,6 +5357,28 @@
         "review_events": "Review these events",
         "spends": "{count} send | {count} sends",
         "title": "Plain receives and sends affect this report"
+      },
+      "unruled": {
+        "add_general": "Add general rule",
+        "add_specific": "Add rule for this event only",
+        "add_specific_label": "Add rule for event #{id} only",
+        "collapse": "Hide unmatched events",
+        "confirm_untaxed": "Keep this rule non-taxable with all accounting options off",
+        "count": "1 event | {count} events",
+        "event_changed": "This event is no longer listed as unmatched. Close the editor to review the updated report.",
+        "event_details": "Event details",
+        "latest_events": "Showing latest {shown} of {total} events",
+        "more_events": "Show more events ({shown} of {total} shown)",
+        "more_groups": "Show more groups ({shown} of {total} shown)",
+        "no_counterparty": "No counterparty",
+        "no_matches": "No unmatched events in this report fit this rule. Check the action and counterparty before saving.",
+        "only_event": "This rule applies only to event #{id}.",
+        "preview": "This rule would apply to 1 unmatched event in this report. | This rule would apply to {count} unmatched events in this report.",
+        "review": "Review unmatched events",
+        "review_count": "Review 1 unmatched event | Review {count} unmatched events",
+        "scope_default": "Leaving the counterparty blank sets a default for this action across all periods and counterparties. More specific rules take precedence.",
+        "scope_protocol": "It also applies to this action for this counterparty in other periods, including future events. Event-specific rules take precedence.",
+        "treatment": "These events affect cost basis but contribute no gain or loss to this report. Open an event to check its details before adding a rule."
       },
       "updating": "Updating PnL report"
     }
@@ -6298,17 +6406,51 @@
   },
   "nft_gallery": {
     "allow_domain": "Click this button to trust images and details from domain: ",
+    "amount": "{amount} held",
+    "amount_badge": "×{amount}",
+    "collection": {
+      "accounts": "{count} account | {count} accounts",
+      "back": "All collections",
+      "held": "{nfts} · {accounts}",
+      "nfts": "{count} NFT | {count} NFTs",
+      "open": "Open the collection {name}",
+      "percent": "{share}%",
+      "share": "{share}% of the value of your NFTs",
+      "shown": "{shown} of {total} shown"
+    },
+    "each": "each",
+    "empty_actions": {
+      "accounts": "Go to EVM accounts",
+      "history": "Go to history"
+    },
     "empty_filter": "No NFTs matching the filter parameters",
-    "empty_subtitle": "No NFTs have been detected",
+    "empty_subtitle": "rotki finds NFTs in the transaction history of your EVM accounts, so load the history first. For NFTs that others sent you, such as airdrops, use Re-detect tokens on the EVM accounts page.",
     "empty_title": "No NFTs detected",
     "error_title": "Error while loading NFTs",
+    "grid": "NFTs",
     "loading": "Loading NFTs",
+    "locked": {
+      "more": "{count} more NFT | {count} more NFTs",
+      "worth": "worth {value}"
+    },
+    "media": {
+      "blocked": "Waiting for you to allow {domain}"
+    },
+    "no_price": "No price",
+    "per_page": "NFTs per page",
     "refresh_tooltip": "Reload NFTs",
     "select_account": "Select account",
-    "select_collection": "Select collection",
     "sort": {
       "by": "Sort by",
       "collection": "Collection"
+    },
+    "summary": {
+      "collections": "in {count} collection | in {count} collections",
+      "nfts": "{count} NFT | {count} NFTs"
+    },
+    "view": {
+      "collections": "Collections",
+      "nfts": "All NFTs"
     }
   },
   "nft_settings": {
@@ -6329,7 +6471,7 @@
       "price_in_asset": "Price in asset"
     },
     "empty": {
-      "description": "rotki lists the NFTs your EVM accounts hold. Refresh after adding an account to look for them.",
+      "description": "rotki finds NFTs in the transaction history of your EVM accounts, so load the history first. For NFTs that others sent you, such as airdrops, use Re-detect tokens on the EVM accounts page.",
       "filtered_description": "No NFT has that ignored status. Show all to see the rest.",
       "filtered_title": "Nothing matches this filter",
       "show_all": "Show all",
@@ -7605,6 +7747,7 @@
     "unsupported_hint": "No estimate was produced: this asset does not have enough metadata or is not supported by the local spam model."
   },
   "sponsorship": {
+    "placeholder": "Your logo and name here",
     "sponsor": "Sponsor our next release!",
     "sponsored_by": "Sponsored by:",
     "version": "Version {version}"
@@ -8641,7 +8784,7 @@
       },
       "show_accounting_divergence": "Highlighting accounting divergence event",
       "show_accounting_divergence_tooltip": "This row is one of the events around the detected balance mismatch.",
-      "show_data_issue": "Highlighting the event of a data issue: {kind}",
+      "show_data_issue": "Event linked to {kind}",
       "show_missing_acquisition": "Showing event for missing acquisition",
       "show_negative_balance": "Highlighting the event where the balance went negative",
       "showing_ignored_assets": "Showing all events including those with ignored assets. Click to hide.",
@@ -8757,6 +8900,7 @@
       "no_accounts": "You don't have any blockchain accounts registered. Please {link} first.",
       "no_exchanges": "You don't have any exchanges connected. Please {link} first.",
       "validation": {
+        "before_epoch": "The date cannot be before 1 January 1970 UTC.",
         "date_non_empty": "The date cannot be empty",
         "entry_type_non_empty": "Please select an event type",
         "exchange_non_empty": "Please select an exchange"

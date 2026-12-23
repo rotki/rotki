@@ -3641,6 +3641,7 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
     failure. The stale marker is kept so the next pass redoes the affected range. The
     ``skip_if_running`` decorator returns None instead when another pass is running.
     """
+    DBHistoryEvents(database).apply_manual_price_changes()
     collections_revision = get_global_collections_revision()
     with database.conn.read_ctx() as cursor:
         unprocessed_from_ts = get_unprocessed_from_ts(

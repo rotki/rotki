@@ -293,7 +293,7 @@ Query oracle prices
 
    :query string[optional] from_asset: Filter by ``price_history.from_asset``
    :query string[optional] to_asset: Filter by ``price_history.to_asset``
-   :query string[optional] source_type: Price oracle/source filter. Accepted values are db chars ``A``..``I`` (case-insensitive) or oracle names ``manual``, ``coingecko``, ``cryptocompare``, ``fiat`` (preferred), ``xratescom`` (legacy alias), ``manualcurrent``/``manual_current``, ``defillama``, ``uniswap2``/``uniswapv2``, ``uniswap3``/``uniswapv3``, ``alchemy``. ``blockchain`` is rejected because it is not stored in ``price_history``.
+   :query string[optional] source_type: Price oracle/source filter. Accepted values are db chars ``A``..``I`` and ``M`` (case-insensitive) or oracle names ``manual``, ``coingecko``, ``cryptocompare``, ``fiat`` (preferred), ``xratescom`` (legacy alias), ``manualcurrent``/``manual_current``, ``defillama``, ``uniswap2``/``uniswapv2``, ``uniswap3``/``uniswapv3``, ``alchemy``, ``ecb``. ``blockchain`` is rejected because it is not stored in ``price_history``.
    :query integer[optional] from_timestamp: Inclusive lower bound for ``timestamp``
    :query integer[optional] to_timestamp: Inclusive upper bound for ``timestamp``
    :query integer[optional] limit: Number of rows to return. Defaults to ``100``.
@@ -302,7 +302,7 @@ Query oracle prices
    :resjson list result.entries: A list of matching ``price_history`` rows.
    :resjson string from_asset: The source asset identifier.
    :resjson string to_asset: The quote asset identifier.
-   :resjson string source_type: Oracle source name (``manual``, ``coingecko``, ``cryptocompare``, ``fiat``, ``manualcurrent``, ``defillama``, ``uniswapv2``, ``uniswapv3``, ``alchemy``).
+   :resjson string source_type: Oracle source name (``manual``, ``coingecko``, ``cryptocompare``, ``fiat``, ``manualcurrent``, ``defillama``, ``uniswapv2``, ``uniswapv3``, ``alchemy``, ``ecb``).
    :resjson integer timestamp: UNIX timestamp in seconds.
    :resjson string price: Price stored as string.
    :resjson int result.entries_found: The number of entries matching the requested supplied filters.
@@ -1844,7 +1844,7 @@ Getting or modifying settings
    :reqjson bool[optional] submit_usage_analytics: A boolean denoting whether or not to submit anonymous usage analytics to the rotki server.
    :reqjson list active_module: A list of strings denoting the active modules with which rotki should run.
    :reqjson list current_price_oracles: A list of strings denoting the price oracles rotki should query in specific order for requesting current prices.
-   :reqjson list historical_price_oracles: A list of strings denoting the price oracles rotki should query in specific order for requesting historical prices.
+   :reqjson list historical_price_oracles: A list of strings denoting the price oracles rotki should query in specific order for requesting historical prices. Internal fiat sources ``ecb`` and ``xratescom`` are selected automatically and cannot be configured.
    :reqjson object[optional] evm_indexers_order: Mapping of EVM chain names to the ordered list of indexers to query per chain. Each list must contain the available indexers without duplicates.
    :resjson list[optional] default_evm_indexer_order: Default order to use for chains where no specific indexer order has been given.
    :reqjson list non_syncing_exchanges: A list of exchange connection identifiers. These connections will be ignored when querying the history. Example: ``["0b6f5c1e-3f2a-4a4e-8d1c-5e7a9b2c4d6f"]``.
@@ -2936,7 +2936,7 @@ Query the historical price of assets
 .. http:post:: /api/(version)/assets/prices/historical
 
    Querying this endpoint with a list of lists of asset and timestamp, and a target asset will return an object with the price of the assets at the given timestamp in the target asset currency. Providing an empty list or no target asset is an error. Timestamps for which no price is found will be omitted from the response.
-   If ``only_cache_period`` is provided, the endpoint will only return prices found in cache within the specified time period around each timestamp. This is useful for scenarios requiring immediate responses, such as graph rendering.
+   With ``only_cache_period``, the endpoint uses cached prices within the specified number of seconds of each timestamp. If a direct price is missing, it can combine a cached USD quote with a cached exchange rate. Both prices must be within the requested window, and the exchange rate must be from the requested UTC day.
 
    .. note::
       This endpoint can also be queried asynchronously by using ``"async_query": true``.
@@ -4015,6 +4015,13 @@ Get latest raw blockchain transaction timestamps
 .. http:post:: /api/(version)/blockchains/transactions
 
    Doing a POST on the blockchain transactions endpoint will refresh/query blockchain transactions for the specified accounts within the given time range.
+
+   If a Solana account query fails or discovered transactions are still missing, the sync reports
+   incomplete history (HTTP 503 for synchronous requests). Stored transactions are retained.
+   Sync retries outstanding signatures even if no new signatures are discovered. After five
+   null RPC responses or deserialization failures for a signature on an account, sync logs the
+   gap and stops reporting it as a failure. The transaction may still be missing from history.
+   Network errors and rate limits do not count toward this limit.
 
    .. note::
       This endpoint can also be queried asynchronously by using ``"async_query": true``.
@@ -5995,8 +6002,12 @@ Uploading custom asset icons
 .. http:put:: /api/(version)/assets/icon/modify
 .. http:post:: /api/(version)/assets/icon/modify
 
-   Doing either a PUT or a POST on the asset icon endpoint with appropriate arguments will upload a custom icon for an asset. That icon will take precedence over what rotki already knows for the asset if anything.
-
+   PUT imports a local file and POST uploads one. A custom icon takes precedence over the default asset icon.
+   Files must be at most 2 MiB and match their extension. PNG, JPEG and WebP images must be static and
+   no larger than 2048 pixels on either side. Validation checks headers and declared dimensions without
+   decoding raster pixels. SVG files must have an SVG root and cannot include a DTD, processing instructions,
+   scripts, event handlers, foreign objects, animation elements, XML base URLs or external href references.
+   Failed validation leaves the current icon unchanged.
 
    **Example Request**:
 
@@ -6022,7 +6033,7 @@ Uploading custom asset icons
 
    :resjson string identifier: The identifier of the asset for which the icon was uploaded.
    :statuscode 200: Icon successfully uploaded
-   :statuscode 400: The icon file is empty or the request is invalid.
+   :statuscode 400: The icon is invalid, exceeds a size limit or the request is malformed.
    :statuscode 401: No user is logged in.
    :statuscode 500: Internal rotki error
 
@@ -12731,16 +12742,25 @@ Querying  NFTs
                 "price_asset": "ETH",
                 "price": "250",
                 "is_floor_price": false,
+                "amount": "1",
                 "collection": {
-                  "name": "BASTARD GAN PUNKS V2",
-                  "banner_image": null,
-                  "description": null,
-                  "large_image": null
+                  "address": "0x31385d3520bCED94f77AaE104b406994D8F2168C",
+                  "name": "BASTARD GAN PUNKS V2"
                 },
                 "blocked_domain": null
               }
             ]
           },
+          "collections": [
+            {
+              "address": "0x31385d3520bCED94f77AaE104b406994D8F2168C",
+              "name": "BASTARD GAN PUNKS V2",
+              "owner": "0xeE3766e4F996DC0e0F8c929954EAAFef3441de87",
+              "nfts": 3,
+              "shown": 1,
+              "value": "750"
+            }
+          ],
           "entries_found": 95,
           "entries_limit": 500
         },
@@ -12748,7 +12768,13 @@ Querying  NFTs
       }
 
 
-   :resjson object addresses: A mapping of ethereum addresses to list of owned NFTs.
+   :resjson object addresses: A mapping of ethereum addresses to list of owned NFTs. Without premium these are the ``entries_limit`` most valuable ones.
+   :resjson list collections: What each address holds of each collection, counting also the NFTs that are not in ``addresses`` without premium. A collection is the contract of its NFTs.
+   :resjson string address: The contract of the collection, for an entry of ``collections``.
+   :resjson string owner: The address that holds the NFTs, for an entry of ``collections``.
+   :resjson int nfts: How many NFTs of the collection the owner holds. An ERC1155 token counts once, whatever its amount.
+   :resjson int shown: How many of those NFTs are in ``addresses``.
+   :resjson string value: The price times the amount of all those NFTs, in the user's preferred currency.
    :resjson int entries_found: The number of NFTs that the addresses hold. Without premium it can be more than the ones in ``addresses``, which are up to ``entries_limit``.
    :resjson int entries_limit: The free limit for NFTs.
    :resjson string token_identifier: The identifier of the NFT, which for an ERC1155 token also has its owner.
@@ -12762,6 +12788,8 @@ Querying  NFTs
    :resjson string price_asset: The identifier of the asset used for `price_in_asset`.
    :resjson string price: The last known price of the NFT in the user's preferred currency. Can be zero.
    :resjson bool is_floor_price: True if the price is the floor price of the NFT's collection on CoinGecko, which an ERC721 NFT gets if it has no manual price and OpenSea has none for it.
+   :resjson string amount: How many of the NFT the address holds. More than one only for an ERC1155 token. The prices are of one.
+   :resjson object collection: The ``address`` of the contract of the NFT and its ``name``, which can be null.
    :statuscode 200: NFTs successfully queried
    :statuscode 400: Provided JSON is in some way malformed
    :statuscode 401: User is not logged in.
@@ -14981,6 +15009,7 @@ PnL report summary of history events
               }],
               "rules_attribution_complete": true,
               "unruled_events_count": 0,
+              "unruled_event_groups": [],
               "health": {
                   "stale": false,
                   "unprocessed_from_ts": null,
@@ -15004,8 +15033,9 @@ PnL report summary of history events
    :resjson object breakdowns: The totals split ``by_category``, ``by_asset``, ``by_location`` and ``by_month``. ``key`` is one of ``"disposal"``, ``"staking_reward"``, ``"income"`` and ``"fee"``, an asset identifier, a location, or a UTC month such as ``"2023-05"``. ``realized_pnl`` is the taxable PnL. Assets and locations are ordered by the size of their total PnL, whether profit or loss, and months by date.
    :resjson object settings: The current value of each setting that the cost basis depends on. ``taxfree_after_period`` is in seconds, or null if disabled.
    :resjson list applied_rules: The accounting rules that the matching events resolved to, those with the most events first. ``scope`` is ``"default"``, ``"protocol"`` for a rule of a specific counterparty, or ``"event_override"`` for a rule set on specific events, in which case ``event_ids`` lists those that matched. ``matched_events`` is how many events the rule applied to and ``pnl_impact`` their total PnL.
-   :resjson bool rules_attribution_complete: False if part of the requested period is waiting to be processed, in which case ``applied_rules`` and ``unruled_events_count`` only cover the events before it.
+   :resjson bool rules_attribution_complete: False if part of the requested period is waiting to be processed, in which case ``applied_rules``, ``unruled_event_groups`` and ``unruled_events_count`` only cover the events before it.
    :resjson int unruled_events_count: The number of matching events that affect lots and have no accounting rule.
+   :resjson list unruled_event_groups: Up to 100 largest ``(event_type, event_subtype, counterparty)`` groups behind ``unruled_events_count``, largest first. Each group has ``event_type``, ``event_subtype``, nullable ``counterparty``, exact ``count``, ``default_rule_count`` (the total for the type and subtype across all unmatched counterparties before truncation), and up to 20 newest ``events`` with ``event_identifier``, ``timestamp`` in milliseconds, ``location``, original ``asset``, and ``amount`` as a decimal string. These events affect lots without realizing PnL. A rule for a type and subtype without a counterparty also applies to other counterparties without more specific rules, including events outside the report.
    :resjson object health: ``stale`` is true if any of the cost basis is waiting to be processed, even if that is outside the requested period. ``unprocessed_from_ts`` is the timestamp in milliseconds from which it has to be processed, or null if it is up to date. ``open_data_issues`` counts the open data issues that affect the report, in total and by kind.
    :resjson object export_counts: The number of rows, without the header, that each file of the export endpoint would have for the same filter.
 
@@ -16990,6 +17020,12 @@ Data Issues
     Lists issues from the data issues inbox. By default only non-terminal states are returned
     (``open``, ``auto_remediating`` and ``unresolved``).
 
+    With ``pnl_report_scope=true`` and ``kind=missing_price``, the issues linked to the most
+    PnL events come first, before pagination. Ties and all other queries use the latest
+    ``ts_start`` first, then descending issue ID. The links describe the current calculation.
+    Correcting a price can change which lots a disposal uses. An unknown impact can still
+    be material.
+
     **Example Request**:
 
     .. sourcecode:: http
@@ -17057,16 +17093,85 @@ Data Issues
     :resjson int entries.ts_start: Start of the issue time range as a Unix timestamp in milliseconds.
     :resjson int entries.ts_end: End of the issue time range as a Unix timestamp in milliseconds.
     :resjson list entries.suggested_actions: Ordered list of machine-readable remediation hints (``action``, ``params``, ``endpoint``, ``requires_input``). Empty for ``resolved`` and ``dismissed`` issues.
+    :resjson object entries.missing_cost_basis_context: Present only on active ``missing_cost_basis`` issues. Covers the full history of the same account, protocol and asset at this location, even when the query restricts the report period or events.
+    :resjson int entries.missing_cost_basis_context.open_issues_count: Number of active shortfalls in the bucket across all history.
+    :resjson object entries.missing_cost_basis_context.first_shortfall: Earliest active shortfall, with integer ``issue_id``, nullable integer ``event_identifier``, Unix ``timestamp`` in milliseconds and nullable decimal string ``uncovered_amount``.
+    :resjson object entries.missing_cost_basis_context.balance_stop: The bucket's negative-balance processing stop, or ``null``. Contains integer ``event_identifier``, Unix ``timestamp`` in milliseconds, decimal string ``negative_amount``, nullable integer ``issue_id`` (no active issue), nullable string ``group_identifier`` (event deleted) and boolean ``applies_to_first_shortfall``. The flag is true when the stop occurred at or before the first shortfall in historical balance order (timestamp, sequence index, event identifier). A deleted event at the same timestamp cannot establish that order.
+    :resjson object entries.missing_cost_basis_context.balance_mismatch: The active current balance mismatch, or ``null``. Contains integer ``issue_id`` and ``observed_at`` (Unix milliseconds).
+    :resjson object missing_cost_basis_summary: Present only when the kind filter selects just ``missing_cost_basis`` and all requested states are active.
+    :resjson int missing_cost_basis_summary.groups_count: Number of distinct matching buckets before pagination and the group limit.
+    :resjson list missing_cost_basis_summary.groups: Up to 100 buckets ordered by descending ``matching_issues_count``, then earliest ``first_shortfall.timestamp``, then bucket key. Each group has string fields ``location`` and ``asset``, nullable strings ``location_label`` and ``protocol``, and an integer ``matching_issues_count`` counting issues that pass the filters before pagination. It also has the same full-history ``first_shortfall``, ``balance_stop`` and ``balance_mismatch`` fields as the issue context.
+    :resjson string entries.price_asset: Only for missing prices where the requested price belongs to a different asset from the balance bucket. Use this identifier for manual prices when present. A migrated token can still need its original price, and ETH2 uses the ETH price.
+    :resjson int num_unpriced_events: Only for PnL report scope. Number of distinct events excluded from that period's realized PnL because their value is unknown. Inbox filters and pagination do not change this count.
+    :resjson object entries.missing_price_impact: Only for scoped missing prices with a known link to a PnL event. ``direct`` is true if the issue's own event was excluded. ``affected_events_count`` counts distinct events in the period, including that direct event and any dependent events linked through lot basis or pricing inputs. ``affected_event_ids`` contains up to 100 of their history event IDs, direct event first. One issue can affect several events and an event can depend on multiple prices. A missing field means no exact link is known.
     :resjson int entries_found: Total matching entries before pagination.
     :resjson int entries_limit: The number of entries the user is allowed to query. Always ``-1`` because this endpoint is unlimited.
     :statuscode 200: Query was successful.
     :statuscode 400: Validation error.
     :statuscode 401: No user is currently logged in.
 
+    For an active shortfall, ``suggested_actions`` starts with at most one related issue
+    to review, in this priority order. Each uses ``params.issue_id``, an empty
+    ``requires_input`` list and the endpoint ``GET /api/1/data_issues/{issue_id}``.
+
+    * ``review_negative_balance`` when the stop applies and has an active issue.
+    * ``review_first_shortfall`` when an earlier shortfall exists.
+    * ``review_balance_mismatch`` when viewing the first shortfall with an active mismatch.
+
+    **Example cost-basis response** for
+    ``GET /api/1/data_issues?kind=missing_cost_basis&asset=ETH&limit=1&offset=0``
+    (only the first action and relevant entry fields are shown). The stop event was deleted,
+    so issue 2 points to the first shortfall on another page.
+
+    .. sourcecode:: json
+
+      {
+        "result": {
+          "entries": [{
+            "id": 2,
+            "kind": "missing_cost_basis",
+            "missing_cost_basis_context": {
+              "open_issues_count": 2,
+              "first_shortfall": {
+                "issue_id": 1, "event_identifier": 1, "timestamp": 1700000000000, "uncovered_amount": "1"
+              },
+              "balance_stop": {
+                "issue_id": null, "event_identifier": 99, "group_identifier": null,
+                "timestamp": 1690000000000, "negative_amount": "-1", "applies_to_first_shortfall": true
+              },
+              "balance_mismatch": null
+            },
+            "suggested_actions": [{
+              "action": "review_first_shortfall", "params": {"issue_id": 1},
+              "endpoint": "GET /api/1/data_issues/1", "requires_input": []
+            }]
+          }],
+          "entries_found": 2,
+          "entries_limit": -1,
+          "missing_cost_basis_summary": {
+            "groups_count": 1,
+            "groups": [{
+              "location": "ethereum", "location_label": "0x0000000000000000000000000000000000000001",
+              "protocol": null, "asset": "ETH", "matching_issues_count": 2,
+              "first_shortfall": {
+                "issue_id": 1, "event_identifier": 1, "timestamp": 1700000000000, "uncovered_amount": "1"
+              },
+              "balance_stop": {
+                "issue_id": null, "event_identifier": 99, "group_identifier": null,
+                "timestamp": 1690000000000, "negative_amount": "-1", "applies_to_first_shortfall": true
+              },
+              "balance_mismatch": null
+            }]
+          }
+        },
+        "message": ""
+      }
+
   .. http:get:: /api/(version)/data_issues/(issue_id)
 
     Returns a single data issue with parsed ``payload``, expanded ``auto_remediation_attempts``,
-    and computed ``suggested_actions``.
+    and computed ``suggested_actions``. Active ``missing_cost_basis`` issues also include ``missing_cost_basis_context``.
+    For missing prices, ``price_asset`` identifies the asset to price when it differs from ``asset``.
 
     Deleting a history event or replacing it during transaction redecoding removes all issues
     whose ``event_identifier`` points to that event, including dismissed and resolved issues.
@@ -17239,6 +17344,8 @@ Data Issues
     ``open``, clearing ``payload.resolution``, and resetting ``resolved_at`` to ``null``. Marks
     cost basis stale from ``ts_start`` when reopening an auto-resolved or dismissed cost-basis
     issue or an ``incomplete_swap`` issue resolved with ``dismiss_as_standalone``.
+    A reopened ``missing_cost_basis`` issue includes the same ``missing_cost_basis_context``
+    and suggested review action, when applicable, as the single-issue GET response.
 
     **Example Request**:
 
@@ -17442,7 +17549,7 @@ All of them require the accounting update feature and return 404 when it is disa
           "status": "blocked",
           "feature_enabled": true,
           "settings": {"treat_eth2_as_eth": false, "auto_create_profit_events": true, "bridge_match_time_range_s": 14400, "bridge_match_amount_tolerance": "0.01", "reconciliation_tolerance": "0.000001"},
-          "processing": {"last_processing_ts_s": 1710000100, "stale_from_ts_ms": null, "revision": "1710000100:0", "observed_at_ts_s": 1710000200, "has_unprocessed_events": false, "last_remediation_ts_s": null, "last_current_balance_detection_ts_s": null},
+          "processing": {"last_processing_ts_s": 1710000100, "stale_from_ts_ms": null, "revision": "1710000100:0", "observed_at_ts_s": 1710000200, "has_unprocessed_events": false, "cost_basis_pending": true, "last_remediation_ts_s": null, "last_current_balance_detection_ts_s": null},
           "comparison_coverage": {"buckets_total": 3, "counts": {"blocked": 1, "not_compared": 0, "pending": 2, "reconciled": 0, "mismatch": 0}, "mismatch_breakdown": {"with_history": 0, "observed_only": 0, "observed_only_with_asset_signals": 0}, "reason_counts": {"pending": {"never_compared": 2}}},
           "stops": {"count": 1, "truncated": false, "entries": [{
             "bucket": {"location": "ethereum", "location_label": "0x443E1f9b1c866E54e914822B7d3d7165EdB6e9Ea", "protocol": null, "asset": "ETH"},
@@ -17459,6 +17566,10 @@ All of them require the accounting update feature and return 404 when it is disa
         },
         "message": ""
       }
+
+    ``processing.cost_basis_pending`` indicates whether cost basis still needs processing.
+    It remains visible when balances are current but the overall status reports a blocked
+    or mismatched balance.
 
     ``capabilities.archive_nodes_by_chain`` counts the active RPC nodes of each chain by their
     saved archive probe (``unknown`` when not probed yet). Rebasing token reconciliation and the
@@ -17500,6 +17611,9 @@ All of them require the accounting update feature and return 404 when it is disa
     example ``closed_issue_but_bucket_still_stopped``), plus ``trigger_event``,
     ``same_transaction_effects_on_bucket``, ``affected_later_history``,
     ``missing_prerequisites``, ``remediation_history``, ``suggested_actions`` and ``next_actions``.
+
+    For active ``missing_cost_basis`` issues, ``facts.missing_cost_basis_context`` has the
+    same fields as ``entries.missing_cost_basis_context`` in the list response.
 
     :statuscode 200: Explanation returned.
     :statuscode 401: No user is currently logged in.
@@ -18405,7 +18519,7 @@ Historical Balance Queries
     Gets historical price data for a specific asset within a given time range at specified intervals.
     Returns both the available prices and timestamps where price data is missing.
 
-    If ``only_cache_period`` is provided, the endpoint will only return prices found in cache within the specified time period around each timestamp. This is useful for scenarios requiring immediate responses, such as graph rendering.
+    With ``only_cache_period``, the endpoint uses cached prices within the specified number of seconds of each timestamp. If a direct price is missing, it can combine a cached USD quote with a cached exchange rate. Both prices must be within the requested window, and the exchange rate must be from the requested UTC day.
 
     .. note::
       This endpoint can also be queried asynchronously by using ``"async_query": true``.
@@ -18645,6 +18759,20 @@ Historical Balance Queries
 Refetch transactions for a specific time period
 ===================================================
 
+.. http:get:: /api/(version)/blockchains/transactions/refetch
+
+   Check the local database after decoding a refetched EVM account window. This does not query indexers.
+   A successful decode task can leave transactions pending, for example when a receipt is still unavailable.
+
+   :query string chain: Required EVM chain identifier.
+   :query string address: Required EVM account.
+   :query int from_timestamp: Inclusive start in seconds, defaulting to zero.
+   :query int to_timestamp: Inclusive end in seconds, defaulting to the current time.
+   :resjson bool needs_decoding: True if any transaction in this window still lacks a decoded marker.
+   :statuscode 200: The local check completed.
+   :statuscode 400: Invalid chain, address or interval.
+   :statuscode 401: User is not logged in.
+
 .. http:post:: /api/(version)/blockchains/transactions/refetch
 
    Doing a POST on the transactions refetch endpoint will force a re-query of transactions for the
@@ -18697,10 +18825,12 @@ Refetch transactions for a specific time period
           "message": ""
       }
 
+   :resjson bool needs_decoding: Present and true when a refetch for one EVM chain and address inserted no new hashes but the requested interval still contains undecoded transactions for that address, including transactions without receipts.
    :resjson int new_transactions_count: The number of new transactions found and added to the database.
    :resjson dict new_transactions: Mapping of chain to list of new transaction hashes.
    :resjson list new_transactions[chain]: New transaction hashes for the chain (Solana uses the transaction signature).
-   :statuscode 200: Transactions successfully refetched.
+   :statuscode 200: Transactions successfully refetched. Bulk requests can skip failed addresses.
+   :statuscode 502: The indexer failed or returned invalid data for a request specifying both chain and address.
    :statuscode 401: User is not logged in.
    :statuscode 400: Invalid parameters such as from_timestamp > to_timestamp. Address not tracked by rotki.
    :statuscode 500: Internal rotki error

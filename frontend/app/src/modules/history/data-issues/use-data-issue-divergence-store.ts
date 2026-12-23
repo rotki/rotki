@@ -3,6 +3,9 @@ import type { DataIssue } from '@/modules/history/data-issues/schemas';
 import { get, set } from '@vueuse/shared';
 import { defineStore } from 'pinia';
 import { shallowRef } from 'vue';
+import { costBasisDivergenceTimestamp } from '@/modules/history/data-issues/use-data-issue-cost-basis-context';
+
+export type RepullState = 'repulling' | 'empty' | 'updated' | 'failed' | 'pending' | 'unverified';
 
 /**
  * Divergence searches started from a data issue, keyed by {@link dataIssueDivergenceKey}.
@@ -13,9 +16,19 @@ import { shallowRef } from 'vue';
  * the same search rather than starting over.
  */
 export const useDataIssueDivergenceStore = defineStore('history/data-issue-divergence', () => {
+  const repulls = shallowRef<Map<string, RepullState>>(new Map());
   const results = shallowRef<Map<string, HistoricalBalanceDivergenceResponse>>(new Map());
   const errors = shallowRef<Map<string, string>>(new Map());
   const running = shallowRef<Set<string>>(new Set());
+
+  function setRepull(key: string, action?: RepullState): void {
+    const next = new Map(get(repulls));
+    if (action)
+      next.set(key, action);
+    else
+      next.delete(key);
+    set(repulls, next);
+  }
 
   function setResult(key: string, result: HistoricalBalanceDivergenceResponse | undefined): void {
     const next = new Map(get(results));
@@ -44,10 +57,18 @@ export const useDataIssueDivergenceStore = defineStore('history/data-issue-diver
     set(errors, next);
   }
 
-  return { errors, results, running, setError, setResult, setRunning };
+  return { errors, repulls, results, running, setError, setRepull, setResult, setRunning };
 });
 
-/** A search is bounded by the issue's end time, so a moved end time is a different search. */
-export function dataIssueDivergenceKey(issue: Pick<DataIssue, 'id' | 'tsEnd'>): string {
-  return `${issue.id}:${issue.tsEnd}`;
+/**
+ * Keep the search and its mounted component specific to this issue, even when reprocessing
+ * creates a new issue for the same wallet, asset and time bound.
+ */
+export function dataIssueDivergenceKey(
+  issue: Pick<DataIssue, 'asset' | 'id' | 'kind' | 'location' | 'locationLabel' | 'missingCostBasisContext' | 'tsEnd'>,
+): string {
+  const effectiveTs = costBasisDivergenceTimestamp(issue);
+  if (issue.locationLabel && issue.asset)
+    return JSON.stringify([issue.id, issue.location, issue.locationLabel, issue.asset, Math.floor(effectiveTs / 1000)]);
+  return `${issue.id}:${effectiveTs}`;
 }

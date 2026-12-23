@@ -13,6 +13,8 @@ import { useDataIssuesAutoReload } from '@/modules/history/data-issues/use-data-
 import { useDataIssuesSummary } from '@/modules/history/data-issues/use-data-issues-summary';
 import { useBucketReconciliation } from '@/modules/history/reconciliation/use-bucket-reconciliation';
 
+const { reportScoped = false } = defineProps<{ reportScoped?: boolean }>();
+
 const PROGRESS_BADGE_REFRESH_THROTTLE_MS = 3_000;
 
 const { t } = useI18n({ useScope: 'global' });
@@ -80,7 +82,7 @@ onMounted(() => {
       <span class="flex items-center gap-1.5">
         {{ t('data_issues.tabs.issues') }}
         <span
-          v-if="actionableCount > 0"
+          v-if="!reportScoped && actionableCount > 0"
           class="rounded-full bg-rui-error/10 px-1.5 text-xs font-medium text-rui-error-darker dark:text-rui-error tabular-nums"
           data-testid="data-issues-tab-issues-count"
         >

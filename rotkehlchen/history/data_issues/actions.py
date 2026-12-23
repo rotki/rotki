@@ -14,7 +14,7 @@ from rotkehlchen.types import TimestampMS
 from rotkehlchen.utils.misc import ts_ms_to_sec
 
 if TYPE_CHECKING:
-    from rotkehlchen.history.data_issues.types import DataIssue
+    from rotkehlchen.history.data_issues.types import DataIssue, MissingCostBasisContext
 
 
 def _make_action(
@@ -31,7 +31,10 @@ def _make_action(
     )
 
 
-def build_suggested_actions(issue: DataIssue) -> list[SuggestedAction]:
+def build_suggested_actions(
+        issue: DataIssue,
+        cost_basis_context: MissingCostBasisContext | None = None,
+) -> list[SuggestedAction]:
     """Return the ordered list of actionable remediation hints for ``issue``.
 
     Terminal issues (``resolved`` or ``dismissed``) return an empty list.
@@ -49,7 +52,7 @@ def build_suggested_actions(issue: DataIssue) -> list[SuggestedAction]:
             _make_action(
                 action='set_manual_price',
                 params={
-                    'from_asset': issue.asset,
+                    'from_asset': issue.price_asset or issue.asset,
                     'to_asset': payload.get('to_asset'),
                     'timestamp': timestamp_s,
                     'source_type': 'manual',
@@ -57,12 +60,13 @@ def build_suggested_actions(issue: DataIssue) -> list[SuggestedAction]:
                 endpoint='PUT /api/1/assets/prices/historical',
                 requires_input=['price'],
             ),
-            _make_action(
+        ]
+        if issue.price_asset is None:  # Ignoring the entire bucket could also hide other assets.
+            actions.append(_make_action(
                 action='ignore_asset',
                 params={'assets': [issue.asset]},
                 endpoint='PUT /api/1/assets/ignored',
-            ),
-        ]
+            ))
         if group_id is not None:
             actions.append(_make_action(
                 action='ignore_action',
@@ -72,7 +76,34 @@ def build_suggested_actions(issue: DataIssue) -> list[SuggestedAction]:
         return actions
 
     if issue.kind == IssueKind.MISSING_COST_BASIS:
-        return [
+        basis_actions: list[SuggestedAction] = []
+        if cost_basis_context is not None:
+            first_shortfall = cost_basis_context['first_shortfall']
+            balance_stop = cost_basis_context['balance_stop']
+            balance_mismatch = cost_basis_context['balance_mismatch']
+            if (
+                balance_stop is not None and
+                balance_stop['issue_id'] is not None and
+                balance_stop['applies_to_first_shortfall']
+            ):
+                basis_actions.append(_make_action(
+                    action='review_negative_balance',
+                    params={'issue_id': balance_stop['issue_id']},
+                    endpoint=f'GET /api/1/data_issues/{balance_stop["issue_id"]}',
+                ))
+            elif first_shortfall['issue_id'] != issue.id:
+                basis_actions.append(_make_action(
+                    action='review_first_shortfall',
+                    params={'issue_id': first_shortfall['issue_id']},
+                    endpoint=f'GET /api/1/data_issues/{first_shortfall["issue_id"]}',
+                ))
+            elif balance_mismatch is not None:
+                basis_actions.append(_make_action(
+                    action='review_balance_mismatch',
+                    params={'issue_id': balance_mismatch['issue_id']},
+                    endpoint=f'GET /api/1/data_issues/{balance_mismatch["issue_id"]}',
+                ))
+        basis_actions.extend([
             _make_action(
                 action='add_acquisition',
                 params={
@@ -103,7 +134,8 @@ def build_suggested_actions(issue: DataIssue) -> list[SuggestedAction]:
                 params={'disposition': 'confirm_zero_basis'},
                 endpoint=f'PATCH /api/1/data_issues/{issue.id}/resolve_manually',
             ),
-        ]
+        ])
+        return basis_actions
 
     if issue.kind == IssueKind.INCOMPLETE_SWAP:
         actions = []

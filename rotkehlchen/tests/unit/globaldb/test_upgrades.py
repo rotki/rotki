@@ -1925,13 +1925,13 @@ def test_upgrade_v18_v19(
         globaldb: GlobalDBHandler,
         messages_aggregator: MessagesAggregator,
 ) -> None:
-    """Test the global DB upgrade from v18 to v19 that adds Birdeye to the
+    """Test the global DB upgrade from v18 to v19 that adds Birdeye and ECB to the
     historical price sources table and the asset lookup indexes, and keys exchange asset
     mappings and binance pairs by connector identifier. It also adds the ERC1155 token kind."""
     assert globaldb.get_setting_value('version', 0) == 18
     with globaldb.conn.write_ctx() as write_cursor:
         assert write_cursor.execute(
-            "SELECT COUNT(*) FROM price_history_source_types WHERE type='L'",
+            "SELECT COUNT(*) FROM price_history_source_types WHERE type IN ('L', 'M')",
         ).fetchone()[0] == 0
         assert not table_exists(write_cursor, 'historical_price_misses')
         assert not table_exists(write_cursor, 'nft_metadata')
@@ -1963,8 +1963,8 @@ def test_upgrade_v18_v19(
     assert globaldb.get_setting_value('version', 0) == 19
     with globaldb.conn.read_ctx() as cursor:
         assert cursor.execute(
-            "SELECT seq FROM price_history_source_types WHERE type='L'",
-        ).fetchone() == (12,)
+            "SELECT seq FROM price_history_source_types WHERE type IN ('L', 'M') ORDER BY seq",
+        ).fetchall() == [(12,), (13,)]
         assert cursor.execute(
             "SELECT seq FROM token_kinds WHERE token_kind='F'",
         ).fetchone() == (6,)

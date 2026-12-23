@@ -127,13 +127,13 @@ function seedFromSource(name: string, dir: string, source: string, includeBackup
   logger.success(`Seed complete for "${name}"`);
 }
 
-function ensureInstanceData(name: string, dir: string, wantSeed: boolean, includeBackups: boolean): void {
+function ensureInstanceData(name: string, dir: string, wantSeed: boolean, includeBackups: boolean): boolean {
   const needsSeed = !fs.existsSync(dir) || fs.readdirSync(dir).length === 0;
   if (!needsSeed)
-    return;
+    return false;
   if (!wantSeed) {
     fs.mkdirSync(dir, { recursive: true });
-    return;
+    return false;
   }
   const source = resolveSeedSource();
   if (!source) {
@@ -142,9 +142,10 @@ function ensureInstanceData(name: string, dir: string, wantSeed: boolean, includ
       + 'Creating an empty instance data dir. Backend will start with no preloaded assets/users.',
     );
     fs.mkdirSync(dir, { recursive: true });
-    return;
+    return false;
   }
   seedFromSource(name, dir, source, includeBackups);
+  return true;
 }
 
 function buildMeta(
@@ -198,10 +199,12 @@ export async function prepareInstance(opts: PrepareInstanceOptions): Promise<Ins
     refuseOnEnvDivergence({ name, slot, ports }, opts.envFile, divergingKeys, envBefore, desiredEnv);
   }
 
-  ensureInstanceData(name, dir, opts.seed, opts.includeBackups === true);
+  const seeded = ensureInstanceData(name, dir, opts.seed, opts.includeBackups === true);
   writeManagedEnv(opts.envFile, desiredEnv);
 
   const meta = buildMeta(name, slot, existingMeta, alreadyConsented || opts.acceptManagedEnv || divergingKeys.length === 0);
+  if (seeded)
+    meta.seeded = true;
   writeMetadata(dir, meta);
 
   return { name, slot, dir, ports, meta };

@@ -94,9 +94,24 @@ describe('useDataIssueRemediationActions', () => {
 
     await runRemediation({ action: 'set_manual_price', issue: createIssue({ asset: 'ETH', tsEnd: 1710000000000 }) });
 
-    expect(get(modelPriceUpdate)).toStrictEqual({ asset: 'ETH', timestamp: 1710000000000 });
+    expect(get(modelPriceUpdate)).toStrictEqual({ asset: 'ETH', preferManual: true, timestamp: 1710000000000 });
     expect(get(hasModalOpen)).toBe(true);
     expect(reload).not.toHaveBeenCalled();
+  });
+
+  it('should price the original token in the requested currency at the event timestamp in milliseconds', async () => {
+    const { modelPriceUpdate, runRemediation } = useDataIssueRemediationActions(vi.fn());
+    const issue = createIssue({
+      asset: 'GLM',
+      payload: { amount: '0.1', direction: 'spend', eventIdentifier: 42, groupIdentifier: 'grp-1', toAsset: 'EUR' },
+      priceAsset: 'GNT',
+      tsEnd: 1640995200999,
+      tsStart: 1640995200999,
+    });
+
+    await runRemediation({ action: 'set_manual_price', issue });
+
+    expect(get(modelPriceUpdate)).toStrictEqual({ asset: 'GNT', preferManual: true, timestamp: 1640995200999, toAsset: 'EUR' });
   });
 
   it('should confirm zero basis with disposition confirm_zero_basis, report the resolved issue, keep its success, and reload', async () => {

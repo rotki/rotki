@@ -5,6 +5,7 @@ import process from 'node:process';
 import { cac } from 'cac';
 import consola from 'consola';
 import { build, createLogger, createServer, type Plugin, type ViteDevServer } from 'vite';
+import { recordChild } from '../shared/process-identity';
 import { type BuildOutput, LOG_LEVEL, sharedConfig } from './setup';
 
 /** Messages on stderr that match any of the contained patterns will be stripped from output */
@@ -43,7 +44,9 @@ let childProcesses: ChildProcessWithoutNullStreams[] = [];
  *
  * @remarks
  * The dev server's url is assembled here and exported as `VITE_DEV_SERVER_URL`, which is how the
- * spawned main process learns where to load the renderer from.
+ * spawned main process learns where to load the renderer from. Main reads it from its environment
+ * at runtime (`getDevServerUrl`), never from the bundle: every instance of a checkout builds into
+ * the same `dist/`, so a url baked in at build time belongs to whichever instance built last.
  */
 async function setupMainPackageWatcher({ config: { server } }: ViteDevServer, mode: string, electronPath: string, remoteDebuggingPort?: number): Promise<BuildOutput> {
   const protocol = server.https ? 'https:' : 'http:';
@@ -76,6 +79,8 @@ async function setupMainPackageWatcher({ config: { server } }: ViteDevServer, mo
 
       spawnProcess = spawn(electronPath, args);
       childProcesses.push(spawnProcess);
+      if (spawnProcess.pid !== undefined)
+        recordChild(spawnProcess.pid, 'electron');
 
       spawnProcess.stdout.on('data', (d) => {
         const data = d.toString().trim();
@@ -171,6 +176,8 @@ async function resolveElectronPath(): Promise<string> {
 
 async function serve(options: ServeOptions): Promise<void> {
   const { web, remoteDebuggingPort, mode, port, open } = options;
+  // This process hosts Vite. pnpm starts it in a process group of its own, out of the pool's reach.
+  recordChild(process.pid, 'serve');
 
   try {
     const electronPath = web ? undefined : await resolveElectronPath();

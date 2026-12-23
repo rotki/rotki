@@ -19,18 +19,18 @@ def migrate_to_v19(
         connection: DBConnection,
         progress_handler: DBUpgradeProgressHandler,
 ) -> None:
-    """Add Birdeye as a historical price source, indexes for asset lookups, historical price
+    """Add Birdeye and ECB as historical price sources, indexes for asset lookups, historical price
     misses caching table, table for the metadata of NFTs, and key exchange asset mappings and
     binance pairs by connector identifier instead of a location character.
 
     This upgrade takes place in v1.45
     """
 
-    @progress_step('Adding Birdeye to price_history_source_types')
-    def _add_birdeye_price_source(write_cursor: DBCursor) -> None:
-        write_cursor.execute(
+    @progress_step('Adding Birdeye and ECB to price_history_source_types')
+    def _add_price_sources(write_cursor: DBCursor) -> None:
+        write_cursor.executemany(
             'INSERT OR IGNORE INTO price_history_source_types(type, seq) VALUES (?, ?)',
-            ('L', 12),
+            [('L', 12), ('M', 13)],
         )
 
     @progress_step('Adding the ERC1155 token kind')

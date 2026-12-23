@@ -29,6 +29,7 @@ from rotkehlchen.accounting.cost_basis.pnl import (
     query_events_cost_basis,
     query_realized_pnl,
 )
+from rotkehlchen.accounting.cost_basis.price_impact import PnlPriceDependencies
 from rotkehlchen.accounting.cost_basis.report import (
     PnlExportFile,
     query_pnl_report_open_issue_ids,
@@ -199,7 +200,11 @@ from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.asset_updates.manager import ASSETS_VERSION_KEY
 from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.data_issues.actions import build_suggested_actions
-from rotkehlchen.history.data_issues.constants import IssueState
+from rotkehlchen.history.data_issues.constants import OPEN_ISSUE_STATES, IssueKind, IssueState
+from rotkehlchen.history.data_issues.cost_basis_context import (
+    get_missing_cost_basis_contexts_for_issues,
+    get_missing_cost_basis_summary,
+)
 from rotkehlchen.history.data_issues.diagnostics import (
     explain_data_issue,
     get_accounting_health,
@@ -333,6 +338,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Mapping, Sequence
     from types import EllipsisType
 
+    from rotkehlchen.accounting.cost_basis.price_impact import MissingPriceImpact
     from rotkehlchen.assets.asset import CryptoAsset
     from rotkehlchen.balances.manual import ManuallyTrackedBalance
     from rotkehlchen.banks.manifest import BankConnectorType
@@ -351,7 +357,11 @@ if TYPE_CHECKING:
     from rotkehlchen.exchanges.kraken import KrakenAccountType
     from rotkehlchen.exchanges.regions import ExchangeRegion, RawExchangeRegion
     from rotkehlchen.history.data_issues.bucket_checks import BucketStatus
-    from rotkehlchen.history.data_issues.types import DataIssue
+    from rotkehlchen.history.data_issues.types import (
+        DataIssue,
+        MissingCostBasisContext,
+        MissingCostBasisSummary,
+    )
     from rotkehlchen.history.events.structures.base import HistoryBaseEntry
     from rotkehlchen.history.types import HistoricalPriceOracle
     from rotkehlchen.rotkehlchen import Rotkehlchen
@@ -4249,8 +4259,12 @@ class RestAPI:
         return api_response(OkResult(stats))
 
     @staticmethod
-    def _serialize_data_issue(issue: DataIssue) -> dict[str, Any]:
-        return {
+    def _serialize_data_issue(
+            issue: DataIssue,
+            cost_basis_context: MissingCostBasisContext | None = None,
+            price_impact: MissingPriceImpact | None = None,
+    ) -> dict[str, Any]:
+        result: dict[str, Any] = {
             'id': issue.id,
             'kind': issue.kind,
             'location': LocationIdentifier(issue.location),
@@ -4265,10 +4279,20 @@ class RestAPI:
             'state': issue.state,
             'auto_remediation_attempts': issue.auto_remediation_attempts,
             'payload': issue.payload,
-            'suggested_actions': build_suggested_actions(issue),
+            'suggested_actions': build_suggested_actions(
+                issue=issue,
+                cost_basis_context=cost_basis_context,
+            ),
             'created_at': issue.created_at,
             'resolved_at': issue.resolved_at,
         }
+        if cost_basis_context is not None:
+            result['missing_cost_basis_context'] = cost_basis_context
+        if issue.price_asset is not None:
+            result['price_asset'] = issue.price_asset
+        if price_impact is not None:
+            result['missing_price_impact'] = price_impact
+        return result
 
     @accounting_update_required('Data issues are disabled', response=True)
     def get_data_issues(
@@ -4278,34 +4302,77 @@ class RestAPI:
     ) -> Response:
         database = self.rotkehlchen.data.db
         manager = DataIssuesManager(database)
-        if pnl_report_filter is not None:
-            with database.conn.read_snapshot_ctx() as cursor:
-                scoped_query = filter_query.with_issue_ids(query_pnl_report_open_issue_ids(
+        result: dict[str, Any] = {'entries_limit': -1}
+        impacts: dict[int, MissingPriceImpact] = {}
+        cost_basis_contexts: dict[int, MissingCostBasisContext] = {}
+        cost_basis_summary: MissingCostBasisSummary | None = None
+        wants_cost_basis_summary = (
+            filter_query.filters_only_kind(IssueKind.MISSING_COST_BASIS) and
+            filter_query.filters_only_states(OPEN_ISSUE_STATES)
+        )
+        with database.conn.read_snapshot_ctx() as cursor:
+            if pnl_report_filter is not None:
+                dependencies = PnlPriceDependencies()
+                effective_query = filter_query.with_issue_ids(query_pnl_report_open_issue_ids(
                     database=database,
                     filter_query=pnl_report_filter,
                     cursor=cursor,
+                    price_dependencies=dependencies,
+                    trace_price_impact=filter_query.allows_kind(IssueKind.MISSING_PRICE),
                 ))
-                entries = manager.list_issues(scoped_query, cursor=cursor)
-                entries_found = manager.count_issues(scoped_query, cursor=cursor)
-        else:
-            entries = manager.list_issues(filter_query)
-            entries_found = manager.count_issues(filter_query)
-        return api_response(OkResult({
-            'entries': [self._serialize_data_issue(issue) for issue in entries],
-            'entries_found': entries_found,
-            'entries_limit': -1,
-        }))
+                entries, entries_found, impacts = manager.list_report_issues(
+                    dependencies=dependencies,
+                    cursor=cursor,
+                    query=effective_query,
+                )
+                result['num_unpriced_events'] = len(dependencies.unpriced_event_ids)
+            else:
+                effective_query = filter_query
+                entries = manager.list_issues(effective_query, cursor=cursor)
+                entries_found = manager.count_issues(effective_query, cursor=cursor)
+
+            precomputed_bucket_contexts = None
+            if wants_cost_basis_summary:
+                cost_basis_summary, precomputed_bucket_contexts = get_missing_cost_basis_summary(
+                    cursor=cursor,
+                    query=effective_query,
+                )
+            cost_basis_contexts = get_missing_cost_basis_contexts_for_issues(
+                cursor=cursor,
+                issues=entries,
+                precomputed=precomputed_bucket_contexts,
+            )
+
+        result['entries_found'] = entries_found
+        if cost_basis_summary is not None:
+            result['missing_cost_basis_summary'] = cost_basis_summary
+        result['entries'] = [
+            self._serialize_data_issue(
+                issue=issue,
+                price_impact=impacts.get(issue.id),
+                cost_basis_context=cost_basis_contexts.get(issue.id),
+            ) for issue in entries
+        ]
+        return api_response(OkResult(result))
 
     @accounting_update_required('Data issues are disabled', response=True)
     def get_data_issue(self, issue_id: int) -> Response:
+        database = self.rotkehlchen.data.db
+        manager = DataIssuesManager(database)
         try:
-            result = self._serialize_data_issue(DataIssuesManager(
-                self.rotkehlchen.data.db,
-            ).get_issue(issue_id))
+            with database.conn.read_snapshot_ctx() as cursor:
+                issue = manager.get_issue(issue_id, cursor=cursor)
+                cost_basis_context = get_missing_cost_basis_contexts_for_issues(
+                    cursor=cursor,
+                    issues=(issue,),
+                ).get(issue.id)
         except NotFoundError as e:
             return api_response(FailResult(str(e), HTTPStatus.NOT_FOUND, FailureCause.NOT_FOUND))
 
-        return api_response(OkResult(result))
+        return api_response(OkResult(self._serialize_data_issue(
+            issue=issue,
+            cost_basis_context=cost_basis_context,
+        )))
 
     @accounting_update_required('Data issues are disabled', response=True)
     def dismiss_data_issue(self, issue_id: int) -> Response:
@@ -4342,10 +4409,9 @@ class RestAPI:
 
     @accounting_update_required('Data issues are disabled', response=True)
     def reopen_data_issue(self, issue_id: int) -> Response:
+        database = self.rotkehlchen.data.db
         try:
-            result = self._serialize_data_issue(DataIssuesManager(
-                self.rotkehlchen.data.db,
-            ).reopen(issue_id))
+            issue = DataIssuesManager(database).reopen(issue_id)
         except NotFoundError as e:
             return api_response(FailResult(str(e), HTTPStatus.NOT_FOUND, FailureCause.NOT_FOUND))
         except InputError as e:
@@ -4355,7 +4421,15 @@ class RestAPI:
                 FailureCause.INVALID_INPUT,
             ))
 
-        return api_response(OkResult(result))
+        with database.conn.read_ctx() as cursor:
+            cost_basis_context = get_missing_cost_basis_contexts_for_issues(
+                cursor=cursor,
+                issues=(issue,),
+            ).get(issue.id)
+        return api_response(OkResult(self._serialize_data_issue(
+            issue=issue,
+            cost_basis_context=cost_basis_context,
+        )))
 
     @accounting_update_required('Data issues are disabled', response=True)
     def retry_data_issue_auto_remediation(self, issue_id: int) -> Response:
@@ -5210,8 +5284,9 @@ class RestAPI:
                     prices[ts] = str(special_asset_price)
 
             if (missing_timestamps := [ts for ts in timestamps if ts not in prices]):
-                for price_result in GlobalDBHandler.get_historical_prices(
-                    query_data=[(asset, main_currency, ts) for ts in missing_timestamps],
+                for price_result in PriceHistorian.get_cached_prices(
+                    assets_timestamp=[(asset, ts) for ts in missing_timestamps],
+                    target_asset=main_currency,
                     max_seconds_distance=only_cache_period,
                 ):
                     if price_result is not None:
@@ -5258,6 +5333,20 @@ class RestAPI:
             'rate_limited_prices_timestamps': rate_limited_prices_ts,
             'failed_prices_timestamps': failed_prices_ts,
         })
+
+    def get_refetch_status(
+            self,
+            chain: SupportedBlockchain,
+            address: ChecksumEvmAddress,
+            from_timestamp: Timestamp,
+            to_timestamp: Timestamp,
+    ) -> Response:
+        return api_response(self.transactions_service.get_refetch_status(
+            chain=chain,
+            address=address,
+            from_timestamp=from_timestamp,
+            to_timestamp=to_timestamp,
+        ))
 
     @async_api_call()
     def force_refetch_transactions(

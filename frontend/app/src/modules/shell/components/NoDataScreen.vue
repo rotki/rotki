@@ -9,7 +9,7 @@ const { full = false, icon, variant = 'default' } = defineProps<{
   full?: boolean;
   /** When set (and no `logo` slot is provided), renders this icon instead of the rotki logo. */
   icon?: RuiIcons;
-  /** Tints the circle + icon. `success` signals a healthy/all-clear state. */
+  /** Tints the badge and icon. `success` signals a healthy/all-clear state. */
   variant?: 'default' | 'success';
 }>();
 
@@ -17,59 +17,65 @@ defineSlots<{
   logo: () => any;
   title: () => any;
   default: () => any;
+  /** Buttons that take the user to where the screen can be filled. */
+  actions: () => any;
 }>();
 
 const { isMdAndUp } = useBreakpoint();
 
-const circleClasses = computed<string>(() => {
+/**
+ * An icon sits in a small tinted badge, so that the title leads the screen. Only the rotki logo,
+ * used without an icon, keeps the large circle.
+ */
+const badgeClasses = computed<string>(() => {
   if (icon) {
-    const tint = variant === 'success'
-      ? 'bg-rui-success/10 dark:bg-rui-success/15'
-      : 'bg-rui-grey-200 dark:bg-rui-grey-900';
-    return `${tint} ${get(isMdAndUp) ? 'size-40' : 'size-32'}`;
+    return variant === 'success'
+      ? 'size-14 bg-rui-success/10 text-rui-success dark:bg-rui-success/15'
+      : 'size-14 bg-rui-primary/10 text-rui-primary dark:bg-rui-primary/15 dark:text-rui-primary-lighter';
   }
   return `bg-rui-grey-200 dark:bg-rui-grey-900 ${get(isMdAndUp) ? 'size-64 p-16' : 'size-48 p-8'}`;
 });
-
-const iconColor = computed<'secondary' | 'success'>(() => variant === 'success' ? 'success' : 'secondary');
 </script>
 
 <template>
   <FullSizeContent
-    class="gap-4"
-    :class="{ 'h-auto! mt-20!': !full }"
+    class="px-4"
+    :class="{ 'h-auto! py-16!': !full }"
   >
-    <div class="flex items-center justify-center mb-8">
-      <div
-        class="rounded-full flex items-center justify-center"
-        :class="circleClasses"
-      >
-        <slot name="logo">
-          <RuiIcon
-            v-if="icon"
-            :name="icon"
-            :size="isMdAndUp ? 64 : 48"
-            :color="iconColor"
-          />
-          <RotkiLogo
-            v-else
-            :size="isMdAndUp ? 8 : 4"
-            unique-key="3"
-          />
-        </slot>
-      </div>
-    </div>
     <div
+      class="mb-5 flex shrink-0 items-center justify-center rounded-full"
+      :class="badgeClasses"
+    >
+      <slot name="logo">
+        <RuiIcon
+          v-if="icon"
+          :name="icon"
+          size="28"
+        />
+        <RotkiLogo
+          v-else
+          :size="isMdAndUp ? 8 : 4"
+          unique-key="3"
+        />
+      </slot>
+    </div>
+    <h2
       v-if="$slots.title"
-      class="text-h5"
+      class="text-h6 font-medium text-rui-text"
     >
       <slot name="title" />
-    </div>
+    </h2>
     <div
       v-if="$slots.default"
-      class="text-subtitle-2 text-rui-text-secondary max-w-md mx-auto"
+      class="mt-2 max-w-md text-body-2 text-rui-text-secondary"
     >
       <slot />
+    </div>
+    <div
+      v-if="$slots.actions"
+      class="mt-6 flex flex-wrap justify-center gap-3"
+    >
+      <slot name="actions" />
     </div>
   </FullSizeContent>
 </template>

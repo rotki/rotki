@@ -13,7 +13,15 @@ export const serializer = {
   write: (v: any): string => JSON.stringify(v),
 };
 
+/**
+ * Shows the announcements rotki publishes remotely on the login screen and the dashboard.
+ *
+ * @remarks
+ * Demo mode has none, not even those cached earlier in the session: they are time-limited and
+ * would end up in documentation screenshots.
+ */
 export const useDynamicMessages = createSharedComposable(() => {
+  const isDemoMode = import.meta.env.VITE_DEMO_MODE !== undefined;
   const branch = checkIfDevelopment() ? 'develop' : 'main';
   const welcomeMessages = useSessionStorage<WelcomeSchema | null>('rotki.messages.welcome', null, {
     serializer,
@@ -21,6 +29,11 @@ export const useDynamicMessages = createSharedComposable(() => {
   const dashboardMessages = useSessionStorage<DashboardSchema | null>('rotki.messages.dashboard', null, {
     serializer,
   });
+
+  if (isDemoMode) {
+    set(welcomeMessages, null);
+    set(dashboardMessages, null);
+  }
 
   const premium = usePremium();
 
@@ -112,6 +125,9 @@ export const useDynamicMessages = createSharedComposable(() => {
   };
 
   const fetchMessages = async (): Promise<void> => {
+    if (isDemoMode)
+      return;
+
     set(welcomeMessages, await getWelcomeData());
     set(dashboardMessages, await getDashboardData());
   };

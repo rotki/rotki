@@ -1370,7 +1370,10 @@ class DBHandler:
     def get_dynamic_cache(
             self,
             cursor: DBCursor,
-            name: Literal[DBCacheDynamic.LINEA_AIRDROP_ALLOCATION],
+            name: Literal[
+                DBCacheDynamic.LINEA_AIRDROP_ALLOCATION,
+                DBCacheDynamic.SOLANA_PENDING_SIGNATURES,
+            ],
             **kwargs: Unpack[AddressArgType],
     ) -> str | None:
         ...
@@ -1600,7 +1603,10 @@ class DBHandler:
     def set_dynamic_cache(
             self,
             write_cursor: DBCursor,
-            name: Literal[DBCacheDynamic.LINEA_AIRDROP_ALLOCATION],
+            name: Literal[
+                DBCacheDynamic.LINEA_AIRDROP_ALLOCATION,
+                DBCacheDynamic.SOLANA_PENDING_SIGNATURES,
+            ],
             value: str,
             **kwargs: Unpack[AddressArgType],
     ) -> None:

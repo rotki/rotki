@@ -1,5 +1,8 @@
 from dataclasses import dataclass
-from typing import Any, Literal, NotRequired, TypedDict
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict
+
+if TYPE_CHECKING:
+    from rotkehlchen.locations.types import LocationIdentifier
 
 type RebasingQueryFailure = Literal[
     'archive_node_unavailable',
@@ -111,6 +114,56 @@ class MissingCostBasisIssuePayload(EventIssuePayload):
     fallback_basis: Literal['0']
 
 
+class CostBasisShortfallSummary(TypedDict):
+    """Earliest active missing_cost_basis shortfall in an accounting bucket."""
+    issue_id: int
+    event_identifier: int | None
+    timestamp: int
+    uncovered_amount: str | None
+
+
+class CostBasisBalanceStop(TypedDict):
+    """Authoritative active negative_balance processing stop on a bucket."""
+    issue_id: int | None
+    event_identifier: int
+    group_identifier: str | None
+    timestamp: int
+    negative_amount: str
+    applies_to_first_shortfall: bool
+
+
+class CostBasisBalanceMismatch(TypedDict):
+    """Active current_balance_mismatch issue on a bucket."""
+    issue_id: int
+    observed_at: int
+
+
+class MissingCostBasisContext(TypedDict):
+    """Bucket-level root-cause context attached to an active missing_cost_basis issue."""
+    first_shortfall: CostBasisShortfallSummary
+    open_issues_count: int
+    balance_stop: CostBasisBalanceStop | None
+    balance_mismatch: CostBasisBalanceMismatch | None
+
+
+class MissingCostBasisGroup(TypedDict):
+    """One bucket group in the filtered missing_cost_basis summary."""
+    location: LocationIdentifier
+    location_label: str | None
+    protocol: str | None
+    asset: str
+    matching_issues_count: int
+    first_shortfall: CostBasisShortfallSummary
+    balance_stop: CostBasisBalanceStop | None
+    balance_mismatch: CostBasisBalanceMismatch | None
+
+
+class MissingCostBasisSummary(TypedDict):
+    """Bucket-level summary across all active missing_cost_basis issues matching a query."""
+    groups_count: int
+    groups: list[MissingCostBasisGroup]
+
+
 class SwapLegSummary(TypedDict):
     """Compact factual summary of one leg present in an incomplete swap group."""
     event_identifier: int
@@ -178,6 +231,7 @@ class DataIssue:
     created_at: int
     resolved_at: int | None
     event_identifier: int | None = None
+    price_asset: str | None = None  # Manual price source when different from the bucket asset.
 
 
 @dataclass(frozen=True)

@@ -455,6 +455,26 @@ class DBEvmTx(DBCommonTx[ChecksumEvmAddress, EvmTransaction, EVMTxHash, EvmTrans
 
         write_cursor.execute(delete_query, delete_bindings)  # finally delete transactions
 
+    def has_pending_transactions(
+            self,
+            chain_id: ChainID,
+            address: ChecksumEvmAddress,
+            from_timestamp: Timestamp,
+            to_timestamp: Timestamp,
+    ) -> bool:
+        """Include transactions without receipts and those invalidated by a new address mapping.
+        A successful decode task can leave either pending, so check the same window after it runs.
+        """
+        with self.db.conn.read_ctx() as cursor:
+            return cursor.execute(
+                'SELECT 1 FROM evm_transactions t '
+                'JOIN evmtx_address_mappings m ON m.tx_id=t.identifier '
+                'WHERE t.chain_id=? AND m.address=? AND t.timestamp BETWEEN ? AND ? '
+                'AND NOT EXISTS (SELECT 1 FROM evm_tx_mappings d '
+                'WHERE d.tx_id=t.identifier AND d.value=?) LIMIT 1',
+                (chain_id.serialize_for_db(), address, from_timestamp, to_timestamp, TX_DECODED),
+            ).fetchone() is not None
+
     def get_transaction_hashes_no_receipt(
             self,
             tx_filter_query: EvmTransactionsFilterQuery | None,

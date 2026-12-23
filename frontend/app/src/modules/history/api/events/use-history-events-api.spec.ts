@@ -40,6 +40,17 @@ describe('composables/api/history/events/index', () => {
     vi.clearAllMocks();
   });
 
+  it('should check the exact refetched window for pending transactions without querying the indexer again', async () => {
+    let params: Record<string, string> = {};
+    server.use(http.get(`${backendUrl}/api/1/blockchains/transactions/refetch`, ({ request }) => {
+      params = Object.fromEntries(new URL(request.url).searchParams);
+      return HttpResponse.json({ result: { needs_decoding: true }, message: '' });
+    }));
+
+    expect(await useHistoryEventsApi().hasPendingTransactions({ address: '0x123', chain: 'eth', fromTimestamp: 0, toTimestamp: 200 })).toBe(true);
+    expect(params).toEqual({ address: '0x123', chain: 'eth', from_timestamp: '0', to_timestamp: '200' });
+  });
+
   describe('fetchTransactionsTask', () => {
     it('should fetch transactions as async task', async () => {
       let capturedBody: DefaultBodyType = null;

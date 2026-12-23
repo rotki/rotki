@@ -22,6 +22,23 @@ def guess_icon_extension(filepath: Path) -> str | None:
     if len(header) < 4:
         return None
 
+    if (extension := raster_icon_extension(header)) is not None:
+        return extension
+
+    # SVG: text-based (try decoding the header as utf-8)
+    try:
+        text_header = header.decode('utf-8').lstrip()
+    except UnicodeDecodeError:
+        return None
+
+    if text_header.startswith(('<?xml', '<svg')):
+        return '.svg'
+
+    return None
+
+
+def raster_icon_extension(header: bytes) -> str | None:
+    """Identify a raster container by signature, without decoding its pixels."""
     # PNG: \x89PNG\r\n\x1a\n
     if header[:8] == b'\x89PNG\r\n\x1a\n':
         return '.png'
@@ -33,14 +50,4 @@ def guess_icon_extension(filepath: Path) -> str | None:
     # WebP: RIFF .... WEBP
     if header[:4] == b'RIFF' and len(header) >= 12 and header[8:12] == b'WEBP':
         return '.webp'
-
-    # SVG: text-based (try decoding the header as utf-8)
-    try:
-        text_header = header.decode('utf-8').lstrip()
-    except UnicodeDecodeError:
-        return None
-
-    if text_header.startswith(('<?xml', '<svg')):
-        return '.svg'
-
     return None

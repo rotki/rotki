@@ -271,8 +271,12 @@ def test_refetch_proprietary_history_staking_failure_keeps_refetched_core_histor
     assert _stored_group_identifiers(database) == ['page1']
 
 
-def test_force_refetch_transactions_also_refetches_hyperliquid_core_history() -> None:
-    service = TransactionsService(rotkehlchen=MagicMock())
+def test_force_refetch_transactions_also_refetches_hyperliquid_core_history(
+        database: DBHandler,
+) -> None:
+    rotki = MagicMock()
+    rotki.data.db = database
+    service = TransactionsService(rotkehlchen=rotki)
     address = string_to_evm_address('0x000000000000000000000000000000000000dEaD')
 
     with (
@@ -296,6 +300,7 @@ def test_force_refetch_transactions_also_refetches_hyperliquid_core_history() ->
 
     refetch_evm.assert_called_once()
     refetch_core.assert_called_once_with(
+        targeted=True,
         from_timestamp=Timestamp(0),
         to_timestamp=Timestamp(100),
         address=address,

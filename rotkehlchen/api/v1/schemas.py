@@ -164,7 +164,7 @@ from rotkehlchen.history.events.structures.types import HistoryEventSubType, His
 from rotkehlchen.history.events.utils import (
     create_group_identifier_from_swap,
 )
-from rotkehlchen.history.types import HistoricalPriceOracle
+from rotkehlchen.history.types import NOT_EXPOSED_SOURCES, HistoricalPriceOracle
 from rotkehlchen.icons import ALLOWED_ICON_EXTENSIONS
 from rotkehlchen.locations.chains import (
     BITCOIN_LOCATIONS,
@@ -1749,10 +1749,15 @@ def _validate_current_price_oracles(
 def _validate_historical_price_oracles(
         historical_price_oracles: list[HistoricalPriceOracle],
 ) -> None:
-    """Prevents repeated oracle names and empty list"""
-    if not _settings_list_is_valid(historical_price_oracles):
+    """Only configurable oracles can appear in the user's query order."""
+    if (
+        not _settings_list_is_valid(historical_price_oracles) or
+        any(oracle in NOT_EXPOSED_SOURCES for oracle in historical_price_oracles)
+    ):
         oracle_names = [str(oracle) for oracle in historical_price_oracles]
-        supported_oracle_names = [str(oracle) for oracle in HistoricalPriceOracle]
+        supported_oracle_names = [
+            str(oracle) for oracle in HistoricalPriceOracle if oracle not in NOT_EXPOSED_SOURCES
+        ]
         raise ValidationError(
             f'Invalid historical price oracles in: {", ".join(oracle_names)}. '
             f'Supported oracles are: {", ".join(supported_oracle_names)}. '
@@ -5619,6 +5624,11 @@ class RefreshProtocolDataSchema(AsyncQueryArgumentSchema):
         enum_class=ProtocolsWithCache,
         required=True,
     )
+
+
+class RefetchStatusSchema(TimestampRangeSchema):
+    address = EvmAddressField(required=True)
+    chain = BlockchainField(required=True, allow_only=EVM_CHAINS_WITH_TRANSACTIONS)
 
 
 class RefetchTransactionsSchema(AsyncQueryArgumentSchema, TimestampRangeSchema):

@@ -1,6 +1,7 @@
 import type { Buffer } from 'node:buffer';
 import { type ChildProcess, spawn, spawnSync } from 'node:child_process';
 import process from 'node:process';
+import { recordChild } from '../../app/shared/process-identity';
 import { errorCode, errorMessage } from '../dev-instance/format';
 import { createDevLogger, formatDevLine, useColor } from './logger';
 
@@ -103,6 +104,8 @@ export function startProcess(cmd: string, tag: string, name: string, args: strin
   child.stdout?.on('data', listeners.out);
   child.stderr?.on('data', listeners.err);
   tracked.push({ child, name, listeners, windowed: opts.windowed ?? false });
+  if (child.pid !== undefined)
+    recordChild(child.pid, name);
   return child;
 }
 

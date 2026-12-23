@@ -48,6 +48,20 @@ describe('pnl data-issues transforms', () => {
     expect(result?.eventIdentifier).toBe(10);
   });
 
+  it('should describe the requested price and find the event even when its bucket uses another asset', () => {
+    const issue = createIssue({
+      asset: 'GLM',
+      payload: { amount: '2.5', direction: 'spend', eventIdentifier: 42, groupIdentifier: 'grp-1', toAsset: 'USD' },
+      priceAsset: 'GNT',
+    });
+
+    expect(describeMissingPrice(issue)?.asset).toBe('GNT');
+    expect(relatedEventRoute(issue)).toStrictEqual({
+      name: '/history/events/',
+      query: { highlightedIssueKind: 'missing_price', highlightedNegativeBalanceEvent: '42', targetGroupIdentifier: 'grp-1' },
+    });
+  });
+
   it('should describe a missing cost basis issue with covered, requested, and uncovered amounts', () => {
     const result = describeMissingCostBasis(createIssue({
       asset: 'BTC',

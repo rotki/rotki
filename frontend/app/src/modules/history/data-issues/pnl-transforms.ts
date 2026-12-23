@@ -18,7 +18,7 @@ export function describeMissingPrice(issue: DataIssue): IssueDescription | undef
   const payload = parsed.data;
   return {
     amounts: { amount: payload.amount },
-    asset: issue.asset ?? undefined,
+    asset: issue.priceAsset ?? issue.asset ?? undefined,
     eventIdentifier: payload.eventIdentifier,
     messageKey: msg.$t('data_issues.description.missing_price'),
     shortMessageKey: msg.$t('data_issues.description_short.missing_price'),

@@ -98,6 +98,11 @@ if TYPE_CHECKING:
     from rotkehlchen.user_messages import MessagesAggregator
 
 MANUAL_SERIALIZED: Final = HistoricalPriceOracle.MANUAL.serialize_for_db()
+# At the same timestamp prefer a manual price, then ECB, then other sources.
+DEFAULT_PRICE_ORDER: Final = (
+    f"CASE WHEN source_type='{MANUAL_SERIALIZED}' THEN 0 "
+    f"WHEN source_type='{HistoricalPriceOracle.ECB.serialize_for_db()}' THEN 1 ELSE 2 END"
+)
 HISTORICAL_PRICE_MISS_TTL_SECONDS: Final = MONTH_IN_SECONDS
 # How often expired price misses are deleted. A deletion scans the whole table, since
 # nothing indexes checked_at, so it runs at most this often instead of with every write.
@@ -152,13 +157,14 @@ def _prioritize_manual_balances_query(
     Priority is:
       1. row with timestamp closest to ``timestamp``
       2. for equally-close rows, manual prices first
-      3. then explicit source order (if provided)
+      3. then explicit source order, or ECB first by default
       4. any non-listed sources last
     """
-    bindings: list = [MANUAL_SERIALIZED]
     if sources is None:
-        source_priority_case = 'CASE WHEN source_type=? THEN 0 ELSE 1 END'
+        source_priority_case = DEFAULT_PRICE_ORDER
+        bindings: list = []
     else:
+        bindings = [MANUAL_SERIALIZED]
         # assign a numerical priority to the rows based on the oracle priority order
         # so then the SQL query sorts by it
         case_parts, priority = ['CASE WHEN source_type=? THEN 0'], 1
@@ -1469,16 +1475,23 @@ class GlobalDBHandler:
             timestamp: Timestamp,
             max_seconds_distance: int,
             sources: tuple[HistoricalPriceOracle, ...] | None = None,
+            same_day: bool = False,
     ) -> HistoricalPrice | None:
         """Gets the price around a particular timestamp
 
+        With same_day, limit the search window to the UTC day containing timestamp.
         If no price can be found returns None
         """
         querystr = (
             'SELECT from_asset, to_asset, source_type, timestamp, price FROM price_history '
             'WHERE from_asset=? AND to_asset=? AND timestamp between ? AND ?'
         )
-        querylist = [from_asset.identifier, to_asset.identifier, timestamp - max_seconds_distance, timestamp + max_seconds_distance]  # noqa: E501
+        start, end = timestamp - max_seconds_distance, timestamp + max_seconds_distance
+        if same_day:
+            daystart = timestamp - timestamp % DAY_IN_SECONDS
+            start, end = max(start, daystart), min(end, daystart + DAY_IN_SECONDS - 1)
+
+        querylist = [from_asset.identifier, to_asset.identifier, start, end]
         if sources is not None:
             if (amount := len(sources)) == 0:
                 return None
@@ -1516,6 +1529,7 @@ class GlobalDBHandler:
             query_data: list[tuple[Asset, Asset, Timestamp]],
             max_seconds_distance: int,
             source: HistoricalPriceOracle | None = None,
+            same_day: bool = False,
     ) -> list[HistoricalPrice | None]:
         """Given a list of from/to/timestamp data to query returns all values
         that could be found in the DB and None for those that could not be found.
@@ -1531,13 +1545,16 @@ class GlobalDBHandler:
 
         serialized_source = source.serialize_for_db() if source is not None else None
         if serialized_source is None:
-            # MANUAL serializes to 'A' (smallest source_type via DBCharEnumMixIn), so
-            # ORDER BY source_type ASC picks MANUAL first at any matched timestamp.
+            daily_sources = (
+                f"'{HistoricalPriceOracle.XRATESCOM.serialize_for_db()}',"
+                f"'{HistoricalPriceOracle.ECB.serialize_for_db()}'"
+            )
             right_query = (
                 'SELECT from_asset, to_asset, source_type, timestamp, price '
                 'FROM price_history '
                 'WHERE from_asset=? AND to_asset=? AND timestamp BETWEEN ? AND ? '
-                'ORDER BY timestamp ASC, source_type ASC LIMIT 1'
+                f'AND (timestamp < ? OR source_type NOT IN ({daily_sources})) '
+                f'ORDER BY timestamp ASC, {DEFAULT_PRICE_ORDER}, source_type ASC LIMIT 1'
             )
             left_query = (
                 'SELECT from_asset, to_asset, source_type, timestamp, price '
@@ -1545,8 +1562,10 @@ class GlobalDBHandler:
                 'WHERE from_asset=? AND to_asset=? AND timestamp = ('
                 '    SELECT timestamp FROM price_history '
                 '    WHERE from_asset=? AND to_asset=? AND timestamp BETWEEN ? AND ? '
+                f'    AND (timestamp >= ? OR source_type NOT IN ({daily_sources})) '
                 '    ORDER BY timestamp DESC LIMIT 1'
-                ') ORDER BY source_type ASC LIMIT 1'
+                f') AND (timestamp >= ? OR source_type NOT IN ({daily_sources})) '
+                f'ORDER BY {DEFAULT_PRICE_ORDER}, source_type ASC LIMIT 1'
             )
         else:
             right_query = (
@@ -1575,11 +1594,19 @@ class GlobalDBHandler:
                     prices_results.append(query_cache[cache_key])
                     continue
 
+                daystart = queried_timestamp - queried_timestamp % DAY_IN_SECONDS
+                dayend = daystart + DAY_IN_SECONDS
                 hi = queried_timestamp + max_seconds_distance
+                left_lo = queried_timestamp - max_seconds_distance
+                if same_day or source in (
+                    HistoricalPriceOracle.XRATESCOM, HistoricalPriceOracle.ECB,
+                ):
+                    hi = min(hi, dayend - 1)
+                    left_lo = max(left_lo, daystart)
                 if serialized_source is None:
                     right_row = cursor.execute(
                         right_query,
-                        (from_key, to_key, queried_timestamp, hi),
+                        (from_key, to_key, queried_timestamp, hi, dayend),
                     ).fetchone()
                 else:
                     right_row = cursor.execute(
@@ -1589,7 +1616,6 @@ class GlobalDBHandler:
 
                 best_row = right_row
                 if right_row is None or right_row[3] != queried_timestamp:
-                    left_lo = queried_timestamp - max_seconds_distance
                     left_hi = queried_timestamp - 1
                     if right_row is not None:
                         left_lo = max(left_lo, queried_timestamp - (right_row[3] - queried_timestamp))  # noqa: E501
@@ -1598,7 +1624,8 @@ class GlobalDBHandler:
                         if serialized_source is None:
                             left_row = cursor.execute(
                                 left_query,
-                                (from_key, to_key, from_key, to_key, left_lo, left_hi),
+                                (from_key, to_key, from_key, to_key, left_lo, left_hi,
+                                 daystart, daystart),
                             ).fetchone()
                         else:
                             left_row = cursor.execute(
@@ -1637,6 +1664,29 @@ class GlobalDBHandler:
                 prices_results.append(result)
 
         return prices_results
+
+    @staticmethod
+    def invalidate_ecb_prices(days: list[int] | None) -> None:
+        """Remove prices for the given UTC days, or all ECB prices if the archive was lost."""
+        query = 'DELETE FROM price_history WHERE source_type=?'
+        bindings = [HistoricalPriceOracle.ECB.serialize_for_db()]
+        if days is not None:
+            query += ' AND timestamp IN (SELECT value FROM json_each(?))'
+            bindings.append(json.dumps([day * DAY_IN_SECONDS for day in days]))
+
+        with GlobalDBHandler().conn.write_ctx() as cursor:
+            # One fiat change rewinds every potentially converted asset. Record
+            # only the earliest day actually used, in the same transaction.
+            earliest = min(cursor.execute(
+                query + ' RETURNING timestamp, from_asset, to_asset', bindings,
+            ), default=None)
+            if earliest is not None:
+                GlobalDBHandler._record_price_change(
+                    write_cursor=cursor,
+                    from_asset=Asset(earliest[1]),
+                    to_asset=Asset(earliest[2]),
+                    timestamp=Timestamp(earliest[0]),
+                )
 
     @staticmethod
     def add_historical_prices(entries: list[HistoricalPrice]) -> None:
@@ -1691,7 +1741,7 @@ class GlobalDBHandler:
                     """,
                     serialized,
                 )
-                GlobalDBHandler._record_manual_price_change(
+                GlobalDBHandler._record_price_change(
                     write_cursor=write_cursor,
                     from_asset=entry.from_asset,
                     to_asset=entry.to_asset,
@@ -1706,15 +1756,15 @@ class GlobalDBHandler:
         return True
 
     @staticmethod
-    def _record_manual_price_change(
+    def _record_price_change(
             write_cursor: DBCursor,
             from_asset: Asset,
             to_asset: Asset,
             timestamp: Timestamp,
     ) -> None:
-        """Record that a manual historical price changed, for every profile to pick up.
+        """Record that a historical price changed, for every profile to pick up.
 
-        Manual prices are shared by all profiles of the data directory, while the cost basis
+        All profiles share manual and ECB prices, while the cost basis
         computed with them is stored per profile, which may not be logged in. Each change gets
         an id that is strictly greater than every earlier one, even within the same millisecond,
         so a profile that has seen every change up to an id never misses a later one.
@@ -1749,7 +1799,7 @@ class GlobalDBHandler:
 
     @staticmethod
     def get_manual_price_changes(after_id: int) -> ManualPriceChanges:
-        """The manual price changes recorded with an id greater than `after_id`, and the id up
+        """The price changes recorded with an id greater than `after_id`, and the id up
         to which older changes were removed (-1 if none were). See ManualPriceChanges."""
         changes = []
         with GlobalDBHandler().conn.read_ctx() as cursor:
@@ -1792,7 +1842,7 @@ class GlobalDBHandler:
                     continue
 
                 if write_cursor.rowcount == 1:
-                    GlobalDBHandler._record_manual_price_change(
+                    GlobalDBHandler._record_price_change(
                         write_cursor=write_cursor,
                         from_asset=entry.from_asset,
                         to_asset=entry.to_asset,
@@ -1840,7 +1890,7 @@ class GlobalDBHandler:
                     f'at {timestamp_to_date(ts=timestamp)}',
                 ) from e
             for demoted_to_asset, demoted_timestamp in demoted_prices:
-                GlobalDBHandler._record_manual_price_change(
+                GlobalDBHandler._record_price_change(
                     write_cursor=write_cursor,
                     from_asset=from_asset,
                     to_asset=Asset(demoted_to_asset),
@@ -2034,7 +2084,7 @@ class GlobalDBHandler:
                 if write_cursor.rowcount == 0:
                     return False
 
-                GlobalDBHandler._record_manual_price_change(
+                GlobalDBHandler._record_price_change(
                     write_cursor=write_cursor,
                     from_asset=entry.from_asset,
                     to_asset=entry.to_asset,
@@ -2088,7 +2138,7 @@ class GlobalDBHandler:
                 (from_asset.identifier, *affected_timestamps),
             )
             GlobalDBHandler.bump_price_misses_generation((from_asset.identifier,))
-            GlobalDBHandler._record_manual_price_change(
+            GlobalDBHandler._record_price_change(
                 write_cursor=write_cursor,
                 from_asset=from_asset,
                 to_asset=to_asset,

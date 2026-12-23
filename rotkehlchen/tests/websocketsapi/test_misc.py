@@ -2,9 +2,10 @@ import asyncio
 import json
 import logging
 import platform
+import threading
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any
-from unittest.mock import ANY, Mock, patch
+from unittest.mock import ANY, AsyncMock, Mock, call, patch
 
 import pytest
 
@@ -13,7 +14,9 @@ from rotkehlchen.api.asgi import (
     WS_CLOSE_TRY_AGAIN_LATER,
     WS_QUEUE_MAXSIZE,
     AsgiWebsocketSubscriber,
+    _serve_websocket,
 )
+from rotkehlchen.api.session_token import SessionClaims
 from rotkehlchen.api.websockets.notifier import RotkiNotifier
 from rotkehlchen.api.websockets.typedefs import (
     DeliveryPolicy,
@@ -52,6 +55,12 @@ from rotkehlchen.user_messages import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from a2wsgi.asgi_typing import (
+        SendEvent,
+        WebSocketConnectEvent,
+        WebSocketDisconnectEvent,
+    )
 
     from rotkehlchen.locations.types import LocationIdentifier
 
@@ -645,3 +654,161 @@ def test_revoked_websocket_gives_back_no_undelivered_messages() -> None:
         assert lagging.take_undelivered() == ['undelivered']
     finally:
         loop.close()
+
+
+def test_websocket_subscribes_before_accept_delivers_immediate_broadcast() -> None:
+    """Subscribing before websocket.accept guarantees that a broadcast triggered the
+    instant the client receives 101 Switching Protocols is queued and sent after accept,
+    never lost between accept and subscribe."""
+    async def run() -> None:
+        notifier = RotkiNotifier()
+        sent_events: list[SendEvent] = []
+        message_sent = asyncio.Event()
+        connected = False
+
+        async def receive() -> WebSocketConnectEvent | WebSocketDisconnectEvent:
+            nonlocal connected
+            if not connected:
+                connected = True
+                return {'type': 'websocket.connect'}
+            await message_sent.wait()
+            return {'type': 'websocket.disconnect', 'code': 1000}
+
+        async def send(event: SendEvent) -> None:
+            sent_events.append(event)
+            if event['type'] == 'websocket.accept':
+                assert len(notifier.subscribers) == 1
+                notifier.broadcast(
+                    message_type=WSMessageType.USER_MESSAGE,
+                    to_send_data={'value': 'immediate'},
+                )
+            elif event['type'] == 'websocket.send':
+                message_sent.set()
+            await asyncio.sleep(0)
+
+        await _serve_websocket(notifier=notifier, receive=receive, send=send)
+        assert [event['type'] for event in sent_events] == ['websocket.accept', 'websocket.send']
+        ws_send = sent_events[1]
+        assert ws_send['type'] == 'websocket.send'
+        assert isinstance(ws_send['text'], str)
+        assert json.loads(ws_send['text'])['data'] == {'value': 'immediate'}
+        assert notifier.subscribers == []
+
+    asyncio.run(run())
+
+
+def _connect_then_disconnect() -> AsyncMock:
+    """Fail fast if a rejected connection unexpectedly enters the receive loop."""
+    return AsyncMock(side_effect=[
+        {'type': 'websocket.connect'},
+        {'type': 'websocket.disconnect', 'code': 1000},
+    ])
+
+
+def test_websocket_rejects_session_revoked_before_subscribe() -> None:
+    """If a session is revoked after the handshake gate runs but before subscribe(),
+    the post-subscribe active check rejects the upgrade before websocket.accept."""
+    notifier = RotkiNotifier()
+
+    def is_session_active(claims: SessionClaims) -> bool:
+        assert [subscriber.sid for subscriber in notifier.subscribers] == [claims.sid]
+        return False
+
+    asyncio.run(_serve_websocket(
+        notifier=notifier,
+        receive=(receive := _connect_then_disconnect()),
+        send=(send := AsyncMock()),
+        claims=SessionClaims(username='alice', exp=2, sid='revoked-sid'),
+        is_session_active=is_session_active,
+    ))
+    receive.assert_awaited_once()
+    send.assert_awaited_once_with({'type': 'websocket.close'})
+    assert notifier.subscribers == []
+
+
+def test_websocket_revoked_during_accept_closes_without_sending() -> None:
+    """If the session is revoked while websocket.accept is in flight, the connection
+    closes with WS_CLOSE_POLICY_VIOLATION immediately after accept without starting
+    the sender loop or requeuing undelivered messages."""
+    async def run() -> None:
+        notifier = RotkiNotifier()
+        requeued: list[str] = []
+        notifier.undelivered_callback = requeued.append
+        sent_events: list[SendEvent] = []
+
+        async def send(event: SendEvent) -> None:
+            sent_events.append(event)
+            if event['type'] == 'websocket.accept':
+                notifier.broadcast(
+                    message_type=WSMessageType.USER_MESSAGE,
+                    to_send_data={'value': 'stale-before-revocation'},
+                )
+                notifier.disconnect_deauthorized(lambda _user, _sid: False)
+            await asyncio.sleep(0)
+
+        await _serve_websocket(
+            notifier=notifier,
+            receive=(receive := _connect_then_disconnect()),
+            send=send,
+            claims=SessionClaims(username='alice', exp=2, sid='live-sid'),
+        )
+        receive.assert_awaited_once()
+        assert sent_events == [
+            {'type': 'websocket.accept'},
+            {'type': 'websocket.close', 'code': WS_CLOSE_POLICY_VIOLATION},
+        ]
+        assert requeued == []
+        assert notifier.subscribers == []
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('code', [WS_CLOSE_POLICY_VIOLATION, WS_CLOSE_TRY_AGAIN_LATER])
+def test_websocket_disconnected_from_thread_during_accept(code: int) -> None:
+    """Accept returns before the loop can run the close callback. Use the code
+    recorded by the disconnecting thread, even when it differs from the default."""
+    notifier = RotkiNotifier()
+    sent_events: list[SendEvent] = []
+
+    async def send(event: SendEvent) -> None:  # noqa: RUF029  -- accept must not yield
+        sent_events.append(event)
+        if event['type'] == 'websocket.accept':
+            subscriber, = notifier.subscribers
+            thread = threading.Thread(target=subscriber.disconnect, args=(code,))
+            thread.start()
+            thread.join()
+
+    asyncio.run(_serve_websocket(
+        notifier=notifier,
+        receive=(receive := _connect_then_disconnect()),
+        send=send,
+    ))
+    receive.assert_awaited_once()
+    assert sent_events == [
+        {'type': 'websocket.accept'},
+        {'type': 'websocket.close', 'code': code},
+    ]
+    assert notifier.subscribers == []
+
+
+def test_websocket_receive_failure_preserves_scheduled_close() -> None:
+    """A receive failure after scheduling the close must not suppress the close frame."""
+    notifier = RotkiNotifier()
+
+    async def receive() -> WebSocketConnectEvent:
+        if len(notifier.subscribers) == 0:
+            return {'type': 'websocket.connect'}
+
+        notifier.subscribers[0].disconnect()
+        await asyncio.sleep(0)  # schedule the close task without running it yet
+        raise ConnectionError('receive failed')
+
+    send = AsyncMock()
+    with pytest.raises(ConnectionError, match='receive failed'):
+        asyncio.run(_serve_websocket(notifier=notifier, receive=receive, send=send))
+
+    assert send.await_args_list == [
+        call({'type': 'websocket.accept'}),
+        call({'type': 'websocket.close', 'code': WS_CLOSE_POLICY_VIOLATION}),
+    ]
+    assert notifier.subscribers == []

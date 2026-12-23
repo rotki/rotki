@@ -619,6 +619,8 @@ class Coingecko(
 
     def on_api_key_changed(self) -> None:
         """Called from the External Services save/delete hook on key change."""
+        self.api_key = None
+        self.last_rate_limit = 0
         self._rate_limiter.reset(
             rps=COINGECKO_PUBLIC_RATE_LIMIT_RPS,
             capacity=COINGECKO_PUBLIC_RATE_LIMIT_BURST,
@@ -720,14 +722,13 @@ class Coingecko(
                 cause=cause_for_status(response.status_code),
             )
 
-        self._rate_limiter.note_success()
-
         try:
             decoded_json = json.loads(response.text)
         except json.decoder.JSONDecodeError as e:
             msg = f'Invalid JSON in Coingecko response. {e}'
             raise RemoteError(msg, cause=FailureCause.BAD_DATA) from e
 
+        self._rate_limiter.note_success()
         return decoded_json
 
     def nft_floor_price(self, contract_address: ChecksumEvmAddress) -> NftFloorPrice | None:

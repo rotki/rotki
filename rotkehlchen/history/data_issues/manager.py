@@ -5,9 +5,12 @@ from typing import TYPE_CHECKING, Any, Final, cast
 
 from sqlcipher3 import dbapi2 as sqlcipher
 
+from rotkehlchen.assets.asset import Asset
+from rotkehlchen.constants.assets import A_ETH, A_ETH2
 from rotkehlchen.db.cache import mark_stale_from_ts
 from rotkehlchen.db.filtering import DataIssuesFilterQuery
 from rotkehlchen.db.utils import get_query_chunks
+from rotkehlchen.errors.asset import UnknownAsset
 from rotkehlchen.errors.misc import InputError, NotFoundError, StaleHistoryError
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.data_issues.constants import (
@@ -33,6 +36,10 @@ from rotkehlchen.utils.misc import ts_now
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
+    from rotkehlchen.accounting.cost_basis.price_impact import (
+        MissingPriceImpact,
+        PnlPriceDependencies,
+    )
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.drivers.sqlite import DBCursor
 
@@ -59,7 +66,9 @@ DATA_ISSUE_COLUMN_NAMES = (
 DATA_ISSUE_COLUMNS = ', '.join(DATA_ISSUE_COLUMN_NAMES)
 DATA_ISSUE_SELECT_QUERY = (
     f'SELECT {", ".join(f"data_issues.{column}" for column in DATA_ISSUE_COLUMN_NAMES)}, '
-    'history_events.group_identifier FROM data_issues LEFT JOIN history_events ON '
+    'history_events.group_identifier, history_events.asset AS event_asset, '
+    'history_events.timestamp AS event_timestamp '
+    'FROM data_issues LEFT JOIN history_events ON '
     'data_issues.event_identifier = history_events.identifier'
 )
 
@@ -155,12 +164,44 @@ def _with_remediation_attempt(
     ][-MAX_REMEDIATION_ATTEMPTS:]
 
 
+def _price_asset_override(event_asset: str, bucket_asset: str) -> str | None:
+    """PriceHistorian uses ETH for ETH2 and the original token for migrated assets.
+
+    Only follow a confirmed migration. Re-decoding can reuse the same event ID for a
+    different asset in the same transaction before the next cost basis pass.
+    """
+    if event_asset == A_ETH2.identifier:
+        return A_ETH.identifier if bucket_asset == A_ETH2.identifier else None
+    if event_asset == bucket_asset:
+        return None
+
+    try:
+        if Asset(event_asset).resolve_swapped_for().identifier == bucket_asset:
+            return event_asset
+    except UnknownAsset as e:
+        log.debug('Could not verify price source for missing asset: %s', e)
+    return None
+
+
 def _row_to_data_issue(
         row: tuple[Any, ...],
-        group_identifier: str | None = None,
+        previous: DataIssue | None = None,
 ) -> DataIssue:
     payload = json.loads(row[12])
-    joined_group = row[15] if len(row) > 15 else group_identifier
+    if previous is not None:  # UPDATE ... RETURNING omits the joined history event.
+        joined_group, price_asset = previous.group_identifier, previous.price_asset
+    else:
+        joined_group, event_asset, event_timestamp = row[15], row[16], row[17]
+        price_asset = None
+        if row[1] == IssueKind.MISSING_PRICE and event_asset is not None:
+            payload_group = payload.get('group_identifier')
+            if (
+                event_timestamp != row[7] or
+                (payload_group is not None and joined_group != payload_group)
+            ):
+                joined_group = None  # The history ID may have been reused before reprocessing.
+            else:
+                price_asset = _price_asset_override(event_asset, row[5])
     resolved_group = joined_group if joined_group is not None else payload.get('group_identifier')
     event_identifier = row[6] if row[6] is not None else payload.get('event_identifier')
     return DataIssue(
@@ -170,6 +211,7 @@ def _row_to_data_issue(
         location_label=row[3],
         protocol=row[4],
         asset=row[5],
+        price_asset=price_asset,
         event_identifier=event_identifier,
         group_identifier=resolved_group,
         ts_start=row[7],
@@ -704,6 +746,44 @@ class DataIssuesManager:
             read_cursor.execute(query, bindings)
             return [_row_to_data_issue(row) for row in read_cursor]
 
+    def list_report_issues(
+            self,
+            dependencies: PnlPriceDependencies,
+            cursor: DBCursor,
+            query: DataIssuesFilterQuery,
+    ) -> tuple[list[DataIssue], int, dict[int, MissingPriceImpact]]:
+        """Prioritize price-only results before pagination. Keep mixed inboxes chronological."""
+        if not query.filters_only_kind(IssueKind.MISSING_PRICE):
+            entries = self.list_issues(query, cursor=cursor)
+            return entries, self.count_issues(query, cursor=cursor), {
+                entry.id: impact for entry in entries
+                if entry.kind == IssueKind.MISSING_PRICE and
+                (impact := dependencies.impact(entry.event_identifier)) is not None
+            }
+
+        # Fetch only IDs for ranking. The stable sort preserves newest-first order on ties.
+        filters, bindings = query.prepare(with_pagination=False)
+        impacts: dict[int, MissingPriceImpact] = {}
+        counts: dict[int, int] = {}
+        for issue_id, event_id in cursor.execute(
+            f'SELECT id, event_identifier FROM data_issues {filters}', bindings,
+        ):
+            if (impact := dependencies.impact(event_id)) is not None:
+                impacts[issue_id] = impact
+                counts[issue_id] = impact['affected_events_count']
+            else:
+                counts[issue_id] = 0
+
+        ids = sorted(counts, key=counts.__getitem__, reverse=True)
+        if (page := query.pagination) is not None:
+            start = max(page.offset or 0, 0)
+            ids = ids[start:start + page.limit if page.limit and page.limit > 0 else None]
+
+        # Fetch only the requested page's payloads in the same read snapshot.
+        entries = self.list_issues(DataIssuesFilterQuery.make(issue_ids=ids), cursor=cursor)
+        entries.sort(key=lambda entry: counts[entry.id], reverse=True)
+        return entries, len(counts), impacts
+
     def count_issues(
             self,
             filter_query: DataIssuesFilterQuery,
@@ -717,9 +797,10 @@ class DataIssuesManager:
                 bindings,
             ).fetchone()[0]
 
-    def get_issue(self, issue_id: int) -> DataIssue:
-        with self.db.conn.read_ctx() as cursor:
-            return self._get_issue_with_cursor(cursor, issue_id)
+    def get_issue(self, issue_id: int, cursor: DBCursor | None = None) -> DataIssue:
+        cursor_ctx = nullcontext(cursor) if cursor is not None else self.db.conn.read_ctx()
+        with cursor_ctx as read_cursor:
+            return self._get_issue_with_cursor(read_cursor, issue_id)
 
     @staticmethod
     def _get_issue_with_cursor(cursor: DBCursor, issue_id: int) -> DataIssue:
@@ -780,7 +861,7 @@ class DataIssuesManager:
                     issue_id,
                 ),
             ).fetchone()
-        return _row_to_data_issue(row, group_identifier=issue.group_identifier)
+        return _row_to_data_issue(row, previous=issue)
 
     def append_auto_remediation_attempt(
             self,
@@ -818,7 +899,7 @@ class DataIssuesManager:
                     issue_id,
                 ),
             ).fetchone()
-        return _row_to_data_issue(row, group_identifier=issue.group_identifier)
+        return _row_to_data_issue(row, previous=issue)
 
     def dismiss(self, issue_id: int) -> DataIssue:
         with self.db.user_write() as write_cursor:
@@ -841,7 +922,7 @@ class DataIssuesManager:
             ).fetchone()
             if _is_standalone_swap_disposition(issue, _resolution_disposition(issue.payload)):
                 _mark_cost_basis_stale_for_issue(write_cursor, issue)
-        return _row_to_data_issue(row, group_identifier=issue.group_identifier)
+        return _row_to_data_issue(row, previous=issue)
 
     def resolve_manually(
             self,
@@ -887,7 +968,7 @@ class DataIssuesManager:
             ).fetchone()
             if _is_standalone_swap_disposition(issue, disposition):
                 _mark_cost_basis_stale_for_issue(write_cursor, issue)
-        return _row_to_data_issue(row, group_identifier=issue.group_identifier)
+        return _row_to_data_issue(row, previous=issue)
 
     def reopen(self, issue_id: int) -> DataIssue:
         """Reopen a previously resolved or dismissed issue, clearing its resolution metadata.
@@ -922,7 +1003,7 @@ class DataIssuesManager:
                 (issue.kind in COST_BASIS_ISSUE_KINDS and not _is_manual_resolution(issue.payload))
             ):
                 _mark_cost_basis_stale_for_issue(write_cursor, issue)
-        return _row_to_data_issue(row, group_identifier=issue.group_identifier)
+        return _row_to_data_issue(row, previous=issue)
 
     def retry_auto_remediation(self, issue_id: int) -> tuple[DataIssue, bool]:
         issue = self.get_issue(issue_id)

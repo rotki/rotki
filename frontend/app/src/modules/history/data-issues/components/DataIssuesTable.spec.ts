@@ -4,10 +4,13 @@ import { mount, type VueWrapper } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { defineComponent } from 'vue';
+import ValueDisplay from '@/modules/assets/amount-display/components/ValueDisplay.vue';
 import SpamLabel from '@/modules/assets/spam/SpamLabel.vue';
 import DataIssuesTable from '@/modules/history/data-issues/components/DataIssuesTable.vue';
 import { IssueKind, IssueSeverity, IssueState } from '@/modules/history/data-issues/constants';
 import CounterpartyDisplay from '@/modules/shell/components/display/CounterpartyDisplay.vue';
+import DateDisplay from '@/modules/shell/components/display/DateDisplay.vue';
+import TimeAgoDisplay from '@/modules/shell/components/display/TimeAgoDisplay.vue';
 import { createRuiPlugin } from '@/plugins/rui';
 
 const { markedAssets } = vi.hoisted(() => ({ markedAssets: new Set<string>() }));
@@ -76,6 +79,8 @@ function createWrapper(
         LocationDisplay: true,
         RuiMenu,
         SpamLabel: true,
+        TimeAgoDisplay: true,
+        ValueDisplay: true,
       },
     },
     props: {
@@ -92,6 +97,39 @@ describe('data-issues table', () => {
   beforeEach(() => {
     setActivePinia(createPinia());
     markedAssets.clear();
+  });
+
+  it('should open the earliest shortfall from a downstream cost basis row', async () => {
+    const wrapper = createWrapper([createIssue({
+      kind: IssueKind.MISSING_COST_BASIS,
+      missingCostBasisContext: {
+        balanceMismatch: null,
+        balanceStop: null,
+        firstShortfall: { eventIdentifier: 45, issueId: 7, timestamp: 1710000000000, uncoveredAmount: null },
+        openIssuesCount: 2,
+      },
+    })]);
+
+    await wrapper.get('[data-testid="data-issue-cost-basis-context-link"]').trigger('click');
+    expect(wrapper.emitted('open-issue')).toEqual([[{ issueId: 7, sourceId: 1 }]]);
+  });
+
+  it('should use the kind filter for the header and chips even when every row has context', async () => {
+    const wrapper = createWrapper([createIssue({
+      kind: IssueKind.MISSING_COST_BASIS,
+      missingCostBasisContext: {
+        balanceMismatch: null,
+        balanceStop: null,
+        firstShortfall: { eventIdentifier: 45, issueId: 1, timestamp: 1710000000000, uncoveredAmount: null },
+        openIssuesCount: 1,
+      },
+    })]);
+
+    expect(wrapper.text()).toContain('data_issues.headers.kind');
+    expect(wrapper.findComponent({ name: 'DataIssueKindChip' }).exists()).toBe(true);
+    await wrapper.setProps({ costBasisOnly: true });
+    expect(wrapper.text()).toContain('data_issues.headers.context');
+    expect(wrapper.findComponent({ name: 'DataIssueKindChip' }).exists()).toBe(false);
   });
 
   it('should name the protocol under the account of a row that has one', () => {
@@ -207,5 +245,71 @@ describe('data-issues table', () => {
     await wrapper.find('[data-testid="data-issues-view-details"]').trigger('click');
 
     expect(wrapper.emitted('open')?.[0]?.[0]).toStrictEqual(issue);
+  });
+
+  it('should show each price’s effect, event amount and date separately from detection and target the right row', async () => {
+    const price = createIssue({
+      eventIdentifier: 16,
+      id: 81,
+      kind: IssueKind.MISSING_PRICE,
+      missingPriceImpact: { affectedEventIds: [22, 23], affectedEventsCount: 6, direct: false },
+      payload: { amount: '0.002', direction: 'receive', eventIdentifier: 16, groupIdentifier: 'g-16', toAsset: 'EUR' },
+      tsEnd: 1640995200123,
+      tsStart: 1640995200123,
+    });
+    const direct = createIssue({
+      eventIdentifier: 22,
+      id: 82,
+      kind: IssueKind.MISSING_PRICE,
+      missingPriceImpact: { affectedEventIds: [22], affectedEventsCount: 1, direct: true },
+    });
+    const wrapper = createWrapper([price, direct, createIssue({ id: 83, kind: IssueKind.MISSING_PRICE })]);
+    await wrapper.setProps({ report: { pricesOnly: true } });
+
+    const effects = wrapper.findAll('[data-testid="data-issue-price-impact"]').map(row => row.text());
+    expect(effects[0]).toContain('data_issues.price_impact.related');
+    expect(effects[0]).toContain('data_issues.price_impact.affected::6');
+    expect(effects[1]).toContain('data_issues.price_impact.direct');
+    expect(effects[1]).toContain('data_issues.price_impact.affected::1');
+    expect(effects[2]).toBe('data_issues.price_impact.unknown');
+    expect(wrapper.getComponent(ValueDisplay).props('value').toString()).toBe('0.002');
+    expect(wrapper.getComponent(DateDisplay).props()).toMatchObject({ milliseconds: true, timestamp: price.tsEnd });
+    expect(wrapper.getComponent(TimeAgoDisplay).props('timestamp')).toBe(price.createdAt);
+    await wrapper.get('[data-testid="data-issue-affected-events"]').trigger('click');
+    expect(wrapper.emitted('open')).toStrictEqual([[price]]);
+
+    const second = wrapper.findAll('[data-testid="data-issue-set-price"]')[1];
+    expect(second.attributes('aria-label')).toBe('data_issues.price_impact.set_price::82');
+    await second.trigger('click');
+    expect(wrapper.emitted('set-price')).toStrictEqual([[direct]]);
+    expect(wrapper.emitted('open')).toHaveLength(1);
+  });
+
+  it('should limit price corrections to active price issues that have an asset in the report', async () => {
+    const wrapper = createWrapper([
+      createIssue({ id: 1, kind: IssueKind.MISSING_PRICE }),
+      createIssue({ asset: null, id: 2, kind: IssueKind.MISSING_PRICE }),
+      createIssue({ id: 3, kind: IssueKind.MISSING_PRICE, state: IssueState.RESOLVED }),
+      createIssue({ id: 4, kind: IssueKind.MISSING_COST_BASIS }),
+    ]);
+
+    expect(wrapper.find('[data-testid="data-issue-set-price"]').exists()).toBe(false);
+    await wrapper.setProps({ report: { pricesOnly: false } });
+    expect(wrapper.findAll('[data-testid="data-issue-set-price"]')).toHaveLength(1);
+    expect(wrapper.get('[data-testid="data-issue-set-price"]').attributes('aria-label')).toBe('data_issues.price_impact.set_price::1');
+  });
+
+  it('should pair the amount with the original token when the report groups it under its replacement', async () => {
+    const wrapper = createWrapper([createIssue({
+      asset: 'GLM',
+      kind: IssueKind.MISSING_PRICE,
+      payload: { amount: '15', direction: 'spend', eventIdentifier: 2, groupIdentifier: 'g-2', toAsset: 'EUR' },
+      priceAsset: 'GNT',
+    })]);
+    await wrapper.setProps({ report: { pricesOnly: true } });
+
+    expect(wrapper.text()).toContain('data_issues.price_impact.grouped_as');
+    expect(wrapper.findAllComponents(AssetDetails).map(asset => asset.props('asset'))).toEqual(['GLM', 'GNT']);
+    expect(wrapper.getComponent(ValueDisplay).props('value').toString()).toBe('15');
   });
 });

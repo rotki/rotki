@@ -7,8 +7,11 @@ import pytest
 
 from rotkehlchen.accounting.cost_basis.lots import CostBasisDirection
 from rotkehlchen.accounting.cost_basis.pnl import RealizedPnlGroupBy, query_realized_pnl
+from rotkehlchen.accounting.cost_basis.price_impact import PnlPriceDependencies
 from rotkehlchen.accounting.cost_basis.report import (
     DEFAULT_PNL_EXPORT_FILES,
+    MAX_UNRULED_EVENT_GROUPS,
+    MAX_UNRULED_EVENTS_PER_GROUP,
     RULES_AND_SETTINGS_STATIC_ROWS,
     UNKNOWN_MONTH_KEY,
     PnlEventCategory,
@@ -21,6 +24,7 @@ from rotkehlchen.accounting.cost_basis.report import (
     is_acquisition_or_transfer_row,
     is_pnl_event_row,
     load_cost_basis_event_rows,
+    query_pnl_report_open_issue_ids,
     query_pnl_report_summary,
 )
 from rotkehlchen.accounting.cost_basis.rules import CostBasisRules
@@ -28,7 +32,17 @@ from rotkehlchen.chain.accounts import BlockchainAccountData
 from rotkehlchen.chain.ethereum.modules.eth2.constants import CPT_ETH2
 from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAccountingTreatment
 from rotkehlchen.constants import ZERO
-from rotkehlchen.constants.assets import A_BTC, A_DAI, A_ETH, A_EUR, A_KFEE, A_USD, A_USDC, A_WETH
+from rotkehlchen.constants.assets import (
+    A_BTC,
+    A_DAI,
+    A_ETH,
+    A_ETH2,
+    A_EUR,
+    A_KFEE,
+    A_USD,
+    A_USDC,
+    A_WETH,
+)
 from rotkehlchen.constants.timing import YEAR_IN_SECONDS
 from rotkehlchen.db.accounting_rules import DBAccountingRules
 from rotkehlchen.db.cache import DBCacheStatic
@@ -1780,6 +1794,85 @@ def test_summary_unruled_events_eth2_non_taxable_rewards_and_blocks(database: DB
     assert summary['applied_rules'] == []
 
 
+def test_summary_unruled_events_use_history_asset(database: DBHandler) -> None:
+    """A rule review must identify the original event, even when its lot uses another asset."""
+    event_id, = run_cost_basis(
+        database=database,
+        events=[make_evm_event(TS_2025_JAN, HistoryEventType.RECEIVE, asset=A_ETH2)],
+        price_map={(A_ETH, TS_2025_JAN): 100, (A_ETH2, TS_2025_JAN): 100},
+        treat_eth2_as_eth=True,
+    )
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT asset FROM event_cost_basis WHERE event_identifier = ?',
+            (event_id,),
+        ).fetchone() == (A_ETH.identifier,)
+
+    summary = query_pnl_report_summary(database, filter_query := HistoryEventFilterQuery.make())
+    assert_preloaded_parity(database, filter_query, summary)
+    assert summary['unruled_event_groups'] == [{
+        'event_type': 'receive',
+        'event_subtype': 'none',
+        'counterparty': None,
+        'count': 1,
+        'default_rule_count': 1,
+        'events': [{
+            'event_identifier': event_id,
+            'asset': A_ETH2.identifier,
+            'amount': '1',
+            'timestamp': TS_2025_JAN * 1000,
+            'location': LOCATION_ETHEREUM,
+        }],
+    }]
+
+
+def test_summary_unruled_event_groups_are_bounded(database: DBHandler) -> None:
+    """Summary caps unruled groups and per-group sample events while keeping exact counts."""
+    large_group_total = MAX_UNRULED_EVENTS_PER_GROUP + 5
+    events = [
+        make_evm_event(
+            Timestamp(TS_2025_JAN + i),
+            HistoryEventType.RECEIVE,
+            event_subtype=HistoryEventSubType.AIRDROP,
+            counterparty='uniswap-v3',
+        )
+        for i in range(large_group_total)
+    ]
+    price_map = {(A_ETH, Timestamp(TS_2025_JAN + i)): 100 for i in range(large_group_total)}
+    events.extend(
+        make_evm_event(
+            TS_2025_JAN,
+            HistoryEventType.RECEIVE,
+            event_subtype=HistoryEventSubType.AIRDROP,
+            counterparty=f'proto-{idx:03d}',
+        )
+        for idx in range(MAX_UNRULED_EVENT_GROUPS - 1)
+        for _ in range(2)
+    )
+    events.append(make_evm_event(
+        TS_2025_JAN,
+        HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.AIRDROP,
+        counterparty='proto-tail',
+    ))
+
+    inserted_ids = run_cost_basis(database=database, events=events, price_map=price_map)
+    expected_total = len(events)
+    start = large_group_total - MAX_UNRULED_EVENTS_PER_GROUP
+    expected_newest_ids = list(reversed(inserted_ids[start:large_group_total]))
+
+    summary = query_pnl_report_summary(database, filter_query := HistoryEventFilterQuery.make())
+    assert_preloaded_parity(database, filter_query, summary)
+    assert summary['unruled_events_count'] == expected_total
+    groups = summary['unruled_event_groups']
+    assert len(groups) == MAX_UNRULED_EVENT_GROUPS
+    assert groups[0]['counterparty'] == 'uniswap-v3'
+    assert groups[0]['count'] == large_group_total
+    assert all(group['default_rule_count'] == expected_total for group in groups)
+    assert [e['event_identifier'] for e in groups[0]['events']] == expected_newest_ids
+    assert all(group['counterparty'] != 'proto-tail' for group in groups)
+
+
 def test_summary_unruled_events_group_companion_resolution(database: DBHandler) -> None:
     """Group-based companion resolution covers non-TRADE swaps (even when filtered to the received
     asset), counts standalone unpaired TRADE/RECEIVE as unruled, and never lets a swap mask an
@@ -3285,6 +3378,130 @@ def test_summary_matched_movement_issues_follow_the_uncovered_receipt(
     )
 
 
+@pytest.mark.parametrize('method', [CostBasisMethod.FIFO, CostBasisMethod.ACB])
+@pytest.mark.parametrize('exit_amount', ['30', '33'])
+def test_price_impact_separates_validator_principal_from_realized_pnl(
+        database: DBHandler,
+        method: CostBasisMethod,
+        exit_amount: str,
+) -> None:
+    """The first priced 2 ETH cover the loss under FIFO. The remaining 30 ETH are moved
+    principal. Neither slice sets the price of an exit reward, which shares the event ID."""
+    add_nontaxable_receive_rule(database)
+    add_eth2_validators(database)
+    add_accounting_rule(database, _T.SPEND)
+    _, unpriced, _, withdrawal, sold = run_cost_basis(
+        database=database,
+        events=[
+            make_evm_event(TS_2023_JUN, _T.RECEIVE, amount='2'),
+            make_evm_event(Timestamp(TS_2023_JUN + 60), _T.RECEIVE, amount='30'),
+            _eth_deposit(TS_2024_JUN, '32'),
+            _eth_withdrawal(TS_2025_JAN, exit_amount, is_exit=True),
+            make_evm_event(TS_2025_FEB, _T.SPEND, amount='5'),
+        ],
+        price_map={
+            (A_ETH, TS_2023_JUN): 1000,
+            (A_ETH, TS_2024_JUN): 1200,
+            (A_ETH, TS_2025_FEB): 1500,
+        },
+        method=method,
+        eth_staking_taxable_after_withdrawal_enabled=True,
+    )
+    dependencies = PnlPriceDependencies()
+    assert len(query_pnl_report_open_issue_ids(
+        database, HistoryEventFilterQuery.make(from_ts=TS_2025_JAN),
+        price_dependencies=dependencies,
+    )) == 2
+    expected = (
+        [withdrawal, sold] if exit_amount == '30' and method == CostBasisMethod.ACB else [sold]
+    )
+    assert dependencies.impact(unpriced) == {
+        'direct': False,
+        'affected_event_ids': expected,
+        'affected_events_count': len(expected),
+    }
+    # The reward's own price affects the later sale under ACB. A slashing price never does.
+    expected = (
+        [withdrawal, sold]
+        if exit_amount == '33' and method == CostBasisMethod.ACB else [withdrawal]
+    )
+    assert dependencies.impact(withdrawal) == {
+        'direct': True,
+        'affected_event_ids': expected,
+        'affected_events_count': len(expected),
+    }
+
+
+@pytest.mark.parametrize('method', [CostBasisMethod.FIFO, CostBasisMethod.ACB])
+def test_price_impact_stops_at_independently_priced_swap(
+        database: DBHandler,
+        method: CostBasisMethod,
+) -> None:
+    """The earlier swap sets ETH basis. An expense-only fee ignores that basis and the second
+    swap prices its DAI independently. Only the ETH disposal is affected in this period."""
+    _add_swap_rule(database)
+    _add_expense_fee_rule(database, _T.SPEND)
+    add_accounting_rule(database, _T.SPEND)
+    missing, _, _, sale, _, _ = run_cost_basis(
+        database=database,
+        method=method,
+        events=[
+            *make_swap_events(TS_2023_JUN, spend=(A_USD, '2000'), receive=(A_ETH, '2')),
+            make_evm_event(TS_2024_JUN, _T.SPEND, event_subtype=_S.FEE),
+            *make_swap_events(TS_2025_JAN, spend=(A_ETH, '1'), receive=(A_DAI, '1000')),
+            make_evm_event(TS_2025_FEB, _T.SPEND, amount='1000', asset=A_DAI),
+        ],
+        price_map={
+            (A_ETH, TS_2024_JUN): 1500,
+            (A_ETH, TS_2025_JAN): 1000,
+            (A_DAI, TS_2025_FEB): 1,
+        },
+    )
+    dependencies = PnlPriceDependencies()
+    assert len(query_pnl_report_open_issue_ids(
+        database, HistoryEventFilterQuery.make(from_ts=TS_2024_JUN),
+        price_dependencies=dependencies,
+    )) == 1
+    assert dependencies.impact(missing) == {
+        'direct': False,
+        'affected_event_ids': [sale],
+        'affected_events_count': 1,
+    }
+
+
+def test_price_impact_acb_preview_and_pool_drain(database: DBHandler) -> None:
+    """Each ACB input affects only later spends through the drain, with a bounded ID preview."""
+    add_accounting_rule(database, _T.RECEIVE)
+    add_accounting_rule(database, _T.SPEND)
+    spends = [Timestamp(TS_2024_JUN + i * 60) for i in range(102)]
+    first, second, *sales = run_cost_basis(
+        database=database,
+        method=CostBasisMethod.ACB,
+        events=[
+            make_evm_event(TS_2023_JUN, _T.RECEIVE, amount='101'),
+            make_evm_event(Timestamp(spends[3] + 30), _T.RECEIVE),
+            *(make_evm_event(ts, _T.SPEND) for ts in spends),
+            make_evm_event(TS_2025_JAN, _T.RECEIVE),
+            make_evm_event(TS_2025_FEB, _T.SPEND),
+        ],
+        price_map={(A_ETH, ts): 100 for ts in (*spends, TS_2025_JAN, TS_2025_FEB)},
+    )
+    dependencies = PnlPriceDependencies()
+    assert len(query_pnl_report_open_issue_ids(
+        database, HistoryEventFilterQuery.make(), price_dependencies=dependencies,
+    )) == 2
+    assert dependencies.impact(first) == {
+        'direct': True,
+        'affected_event_ids': [first, *sales[:99]],
+        'affected_events_count': 103,
+    }
+    assert dependencies.impact(second) == {
+        'direct': True,
+        'affected_event_ids': [second, *sales[4:102]],
+        'affected_events_count': 99,
+    }
+
+
 @pytest.mark.parametrize('incremental', [False, True])
 @pytest.mark.parametrize('exit_kind', ['plain', 'consolidated', 'slashed'])
 def test_summary_acb_pool_lineage_survives_validator_exit(
@@ -3653,7 +3870,7 @@ def test_summary_acb_pool_lineage_surfaces_unpriced_swap_issues(
             return Price(FVal('150'))
         raise NoPriceForGivenTimestamp(from_asset=asset, to_asset=A_EUR, time=ts)
 
-    run_cost_basis(
+    event_ids = run_cost_basis(
         database=database,
         method=CostBasisMethod.ACB,
         events=events,
@@ -3667,6 +3884,13 @@ def test_summary_acb_pool_lineage_surfaces_unpriced_swap_issues(
     assert summary['health']['open_data_issues'] == {
         'total': 1,
         'by_kind': {IssueKind.MISSING_PRICE.value: 1},
+    }
+    dependencies = PnlPriceDependencies()
+    query_pnl_report_open_issue_ids(database, report_filter, price_dependencies=dependencies)
+    assert dependencies.impact(event_ids[1]) == {
+        'direct': False,
+        'affected_events_count': 1,
+        'affected_event_ids': [event_ids[-1]],
     }
 
 
@@ -4381,7 +4605,7 @@ def test_summary_fiat_sale_with_unpriced_capitalized_fee_keeps_issue_under_asset
             return Price(FVal('2000'))
         return Price(FVal('1'))
 
-    run_cost_basis(
+    *_, sale_id, _, fee_id = run_cost_basis(
         database=database,
         include_fees_in_cost_basis=True,
         events=[
@@ -4418,6 +4642,13 @@ def test_summary_fiat_sale_with_unpriced_capitalized_fee_keeps_issue_under_asset
         assert summary['totals']['taxable_pnl'] == expected_pnl
         assert summary['totals']['lots_consumed_count'] == expected_lots_consumed
         assert summary['export_counts']['lot_disposals'] == 1
+        dependencies = PnlPriceDependencies()
+        query_pnl_report_open_issue_ids(database, filter_query, price_dependencies=dependencies)
+        assert dependencies.impact(fee_id) == {
+            'direct': False,
+            'affected_events_count': 1,
+            'affected_event_ids': [sale_id],
+        }
 
 
 def test_summary_open_data_issues_follows_in_scope_acquisition_basis_dependencies(
@@ -5389,7 +5620,7 @@ def test_summary_post_cutoff_dependency_lookup_uses_single_json_each_pass(
             raise NoPriceForGivenTimestamp(from_asset=asset, to_asset=to_asset, time=ts)
         return Price(FVal('100'))
 
-    run_cost_basis(
+    sale_id, *acquisition_ids = run_cost_basis(
         database=database,
         events=[
             make_evm_event(ts_spend, _T.SPEND, amount='2', asset=A_DAI, location_label=TEST_ADDR2),
@@ -5431,6 +5662,14 @@ def test_summary_post_cutoff_dependency_lookup_uses_single_json_each_pass(
     }
     assert len(executed_post_cutoff_sql) == 1
     assert 'json_each(?)' in executed_post_cutoff_sql[0]
+    dependencies = PnlPriceDependencies()
+    query_pnl_report_open_issue_ids(database, jan_filter, price_dependencies=dependencies)
+    for event_id in acquisition_ids:
+        assert dependencies.impact(event_id) == {
+            'direct': False,
+            'affected_events_count': 1,
+            'affected_event_ids': [sale_id],
+        }
 
 
 @pytest.mark.parametrize('method', [CostBasisMethod.FIFO, CostBasisMethod.ACB])

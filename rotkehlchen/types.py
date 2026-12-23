@@ -1241,7 +1241,8 @@ class CacheType(Enum):
     SUPERFLUID_SUPER_TOKENS = auto()
     # evm tokens whose contract did not return decimals. See mark_token_without_decimals
     TOKEN_WITHOUT_DECIMALS = auto()
-    # manual historical prices that changed, for every profile to invalidate its cost basis
+    CURRENT_FIAT_RATE = auto()
+    # historical prices that changed, for every profile to invalidate its cost basis
     MANUAL_PRICE_CHANGES = auto()
     # the greatest id of the MANUAL_PRICE_CHANGES entries removed for being too old
     MANUAL_PRICE_CHANGES_PRUNED_THROUGH = auto()
@@ -1314,6 +1315,7 @@ UniqueCacheType = Literal[
     CacheType.CURVE_CRVUSD_AMM,
     CacheType.MERKL_REWARD_PROTOCOLS,
     CacheType.SUPERFLUID_TOKEN_LIST_VERSION,
+    CacheType.CURRENT_FIAT_RATE,
     CacheType.MANUAL_PRICE_CHANGES_PRUNED_THROUGH,
     CacheType.NFT_FLOOR_PRICE,
 ]

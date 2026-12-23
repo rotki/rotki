@@ -1,10 +1,11 @@
-import type { PnlHealth, PnlSummaryFilter } from '@/modules/history/pnl/types';
+import type { PnlHealth, PnlSummaryFilter, PnlUnruledEventGroup } from '@/modules/history/pnl/types';
+import { makePnlSummary, makePnlTotals, makePnlUnruledEvent, makePnlUnruledEventGroup } from '@test/fixtures/pnl-report';
 import { RuiAlertStub } from '@test/stubs/RuiAlert';
 import { mount, RouterLinkStub, type VueWrapper } from '@vue/test-utils';
 import { set } from '@vueuse/shared';
 import { createPinia, setActivePinia } from 'pinia';
 import { assert, beforeEach, describe, expect, it, vi } from 'vitest';
-import { defineComponent } from 'vue';
+import { defineComponent, nextTick } from 'vue';
 import { IssueKind } from '@/modules/history/data-issues/constants';
 import PnlHealthAlerts from '@/modules/history/pnl/components/PnlHealthAlerts.vue';
 import { formatUtcDate } from '@/modules/history/pnl/pnl-period';
@@ -53,27 +54,47 @@ function mountAlerts(props: {
   processingDetails?: { failure?: string; progress?: { current: number; total: number } };
   processingState?: ProcessingState;
   toTimestamp?: number;
+  unruledEventGroups?: PnlUnruledEventGroup[];
   unruledEventsCount?: number;
   updating?: boolean;
 } = {}): VueWrapper {
-  const { filter, fromTimestamp, toTimestamp, ...rest } = props;
-  const resolvedFilter = filter ?? (
-    fromTimestamp !== undefined || toTimestamp !== undefined
-      ? { fromTimestamp, toTimestamp }
-      : undefined
-  );
+  const {
+    filter,
+    fromTimestamp,
+    hasRealizedEvents = true,
+    health = makeHealth(),
+    numUnpricedEvents = 0,
+    toTimestamp,
+    unruledEventGroups = [],
+    unruledEventsCount = unruledEventGroups.reduce((sum, group) => sum + group.count, 0),
+    ...rest
+  } = props;
   return mount(PnlHealthAlerts, {
     global: {
       stubs: {
+        PnlUnruledEvents: defineComponent({
+          emits: ['dialog-open', 'saved'],
+          name: 'PnlUnruledEvents',
+          props: {
+            disabled: Boolean,
+            groups: { required: true, type: Array },
+            totalCount: { default: 0, type: Number },
+          },
+          template: '<button data-testid="unruled-save" :disabled="disabled" @click="$emit(\'saved\')">{{ totalCount }}</button>',
+        }),
         RouterLink: RouterLinkStub,
         RuiAlert: RuiAlertStub,
         RuiButton: RuiButtonStub,
       },
     },
     props: {
-      filter: resolvedFilter,
-      health: makeHealth(),
-      numUnpricedEvents: 0,
+      filter: filter ?? { fromTimestamp, toTimestamp },
+      summary: makePnlSummary({
+        health,
+        totals: makePnlTotals({ numEvents: hasRealizedEvents ? 10 : 0, numUnpricedEvents }),
+        unruledEventGroups,
+        unruledEventsCount,
+      }),
       processingState: ProcessingState.IDLE,
       ...rest,
     },
@@ -469,7 +490,45 @@ describe('pnl health alerts', () => {
     expect(getLink(wrapper, 'pnl-missing-prices-link').props('to')).toMatchObject({ query: { kind: IssueKind.MISSING_PRICE } });
   });
 
-  it('should surface unruled events inside incomplete inputs alert only on non-empty periods', () => {
+  it('should link upstream price issues even when no events were directly excluded', async () => {
+    const wrapper = mountAlerts({
+      health: makeHealth({ openDataIssues: { byKind: { missing_price: 14 }, total: 14 } }),
+    });
+    expect(wrapper.find('[data-testid="pnl-unpriced-row"]').exists()).toBe(false);
+    expect(wrapper.get('[data-testid="pnl-missing-prices-row"]').text()).toMatch(/^14.*missing_prices/);
+    await getLink(wrapper, 'pnl-missing-prices-link').trigger('click');
+    expect(wrapper.emitted('review-issues')).toHaveLength(1);
+    expect(wrapper.find('[data-testid="pnl-data-issues-link"]').exists()).toBe(false);
+  });
+
+  it('should let a user review events even when none realized PnL and forward a saved rule', async () => {
+    const wrapper = mountAlerts({
+      hasRealizedEvents: false,
+      unruledEventGroups: [makePnlUnruledEventGroup({ events: [makePnlUnruledEvent({ eventIdentifier: 91 })] })],
+    });
+    const save = wrapper.get('[data-testid="unruled-save"]');
+    expect(save.text()).toBe('1');
+    await save.trigger('click');
+    expect(wrapper.emitted('rule-saved')).toHaveLength(1);
+    await wrapper.setProps({ processingState: ProcessingState.RUNNING });
+    expect(save.attributes('disabled')).toBeDefined();
+  });
+
+  it('should keep the unruled editor mounted while its dialog is open even if the last unmatched event disappears', async () => {
+    const wrapper = mountAlerts({
+      hasRealizedEvents: false,
+      unruledEventGroups: [makePnlUnruledEventGroup({ events: [makePnlUnruledEvent({ eventIdentifier: 91 })] })],
+    });
+    wrapper.getComponent({ name: 'PnlUnruledEvents' }).vm.$emit('dialog-open', true);
+    await wrapper.setProps({ summary: makePnlSummary({ totals: makePnlTotals({ numEvents: 0 }), unruledEventGroups: [], unruledEventsCount: 0 }) });
+    expect(wrapper.find('[data-testid="unruled-save"]').exists()).toBe(true);
+
+    wrapper.getComponent({ name: 'PnlUnruledEvents' }).vm.$emit('dialog-open', false);
+    await nextTick();
+    expect(wrapper.find('[data-testid="unruled-save"]').exists()).toBe(false);
+  });
+
+  it('should fall back to the settings link for non-empty legacy reports without event details', () => {
     const nonEmpty = mountAlerts({ hasRealizedEvents: true, unruledEventsCount: 4 });
     expect(nonEmpty.find('[data-testid="pnl-incomplete-alert"]').exists()).toBe(true);
     expect(nonEmpty.get('[data-testid="pnl-unruled-row"]').text()).toMatch(/4.*history\.pnl\.health\.unruled_events/);

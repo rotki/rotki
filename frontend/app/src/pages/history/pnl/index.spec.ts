@@ -1,6 +1,8 @@
 import type { PnlReportSummary, PnlSummaryFilter } from '@/modules/history/pnl/types';
 import type { usePnlReport } from '@/modules/history/pnl/use-pnl-report';
-import { makePnlSummary, makePnlTotals } from '@test/fixtures/pnl-report';
+import { BigNumber } from '@rotki/common';
+import { makePnlSummary, makePnlTotals, makePnlUnruledEvent, makePnlUnruledEventGroup } from '@test/fixtures/pnl-report';
+import { FiatDisplayStub } from '@test/stubs/FiatDisplay';
 import { RuiAlertStub } from '@test/stubs/RuiAlert';
 import { mount, type VueWrapper } from '@vue/test-utils';
 import { get, set } from '@vueuse/shared';
@@ -8,6 +10,7 @@ import { createPinia, setActivePinia } from 'pinia';
 import { assert, beforeEach, describe, expect, it, vi } from 'vitest';
 import { computed, defineComponent, h, nextTick, readonly, type VNodeChild } from 'vue';
 import { CustomRangeError } from '@/modules/history/pnl/pnl-period';
+import { usePnlReviewStore } from '@/modules/history/pnl/use-pnl-review-store';
 import { Quarter } from '@/modules/settings/types/frontend-settings';
 import { ProcessingState } from '@/modules/statistics/historical-balances/use-historical-balances-processing';
 import PnlReportPage from '@/pages/history/pnl/index.vue';
@@ -129,16 +132,18 @@ const PnlBreakdownSectionStub = defineComponent({
 });
 
 const PnlHealthAlertsStub = defineComponent({
-  emits: ['process-now'],
+  emits: ['process-now', 'review-issues', 'rule-saved'],
   inheritAttrs: false,
   props: {
     filter: { default: undefined, type: Object },
-    hasRealizedEvents: { default: true, type: Boolean },
-    health: { default: undefined, type: Object },
-    unruledEventsCount: { default: 0, type: Number },
+    summary: { default: undefined, type: Object },
     updating: { default: false, type: Boolean },
   },
-  template: '<button data-testid="pnl-health-stub" @click="$emit(\'process-now\')" />',
+  template: `
+    <button data-testid="pnl-health-stub" @click="$emit('process-now')" />
+    <button data-testid="pnl-price-stub" @click="$emit('review-issues')" />
+    <button data-testid="pnl-rule-stub" @click="$emit('rule-saved')" />
+  `,
 });
 
 const PnlInsightsRowStub = defineComponent({
@@ -164,7 +169,6 @@ const PnlExportActionStub = defineComponent({
   inheritAttrs: false,
   props: {
     filter: { default: undefined, type: Object },
-    periodLabel: { required: true, type: String },
     processing: { default: false, type: Boolean },
     summary: { default: undefined, type: Object },
     updating: { default: false, type: Boolean },
@@ -175,6 +179,8 @@ const PnlExportActionStub = defineComponent({
 const PnlRulesAndSettingsSectionStub = defineComponent({
   inheritAttrs: false,
   props: {
+    canReviewUnruled: { default: false, type: Boolean },
+    disabled: { default: false, type: Boolean },
     hasRealizedEvents: { default: true, type: Boolean },
     periodKey: { required: true, type: String },
     rulesAttributionComplete: { required: true, type: Boolean },
@@ -201,6 +207,7 @@ const RuiMenuStub = defineComponent({
 });
 
 const PAGE_STUBS = {
+  FiatDisplay: FiatDisplayStub,
   PnlBreakdownSection: PnlBreakdownSectionStub,
   PnlExportAction: PnlExportActionStub,
   PnlHealthAlerts: PnlHealthAlertsStub,
@@ -268,8 +275,7 @@ describe('history pnl report page', () => {
     });
     expect(wrapper.getComponent(PnlHealthAlertsStub).props()).toMatchObject({
       filter: { fromTimestamp: 1735689600, toTimestamp: 1767225599 },
-      hasRealizedEvents: true,
-      unruledEventsCount: 3,
+      summary,
     });
     expect(wrapper.get('[data-testid="pnl-rules-stub"]').attributes('data-attribution-complete')).toBe('false');
     expect(wrapper.getComponent(PnlRulesAndSettingsSectionStub).props()).toMatchObject({
@@ -285,6 +291,197 @@ describe('history pnl report page', () => {
 
     await wrapper.get('[data-testid="pnl-health-stub"]').trigger('click');
     expect(processNow).toHaveBeenCalledTimes(1);
+  });
+
+  it('should compare price issues and excluded events separately when returning to the same quarter', async () => {
+    const filter = { fromTimestamp: 1640995200, toTimestamp: 1648771199 };
+    set(loadedFilterRef, filter);
+    set(modelYear, '2022');
+    set(modelQuarter, Quarter.Q1);
+    set(summaryRef, makePnlSummary({
+      health: { openDataIssues: { byKind: { missing_price: 14 }, total: 33 }, stale: false, unprocessedFromTs: null },
+      totals: makePnlTotals({ numUnpricedEvents: 9 }),
+    }));
+    const wrapper = mountPage();
+    await wrapper.get('[data-testid="pnl-price-stub"]').trigger('click');
+    const review = usePnlReviewStore();
+    expect(review.getReturnQuery(filter)).toEqual({ quarter: Quarter.Q1, year: '2022' });
+    expect(review.getReturnQuery({})).toBeUndefined();
+    wrapper.unmount();
+
+    set(summaryRef, makePnlSummary({
+      health: { openDataIssues: { byKind: { missing_price: 13 }, total: 32 }, stale: false, unprocessedFromTs: null },
+      totals: makePnlTotals({ numUnpricedEvents: 7, totalPnl: BigNumber('51.25') }),
+    }));
+    const returned = mountPage();
+    const changes = returned.get('[data-testid="pnl-review-changes"]');
+    expect(changes.text()).toContain('history.pnl.review.open_issues::32, 33');
+    expect(changes.text()).toContain('history.pnl.review.unpriced::7, 9');
+    expect(changes.text()).toContain('history.pnl.review.issues_count::13, 14');
+    expect(changes.findAll('[data-testid="fiat-display"]').map(el => el.text())).toEqual(['50', '51.25']);
+
+    set(loadedFilterRef, {});
+    await nextTick();
+    expect(returned.find('[data-testid="pnl-review-changes"]').exists()).toBe(false);
+    set(loadedFilterRef, filter);
+    set(summaryRef, makePnlSummary({ profitCurrency: 'EUR' }));
+    await nextTick();
+    expect(returned.text()).toContain('history.pnl.review.incompatible');
+    expect(returned.find('[data-testid="fiat-display"]').exists()).toBe(false);
+    await returned.get('[data-testid="pnl-review-dismiss"]').trigger('click');
+    expect(returned.find('[data-testid="pnl-review-changes"]').exists()).toBe(false);
+  });
+
+  it('should explain why fixing a related price can leave the excluded count unchanged', async () => {
+    set(summaryRef, makePnlSummary({
+      health: { openDataIssues: { byKind: { missing_price: 13 }, total: 13 }, stale: false, unprocessedFromTs: null },
+      totals: makePnlTotals({ numUnpricedEvents: 8 }),
+    }));
+    const wrapper = mountPage();
+    await wrapper.get('[data-testid="pnl-price-stub"]').trigger('click');
+    set(summaryRef, makePnlSummary({
+      health: { openDataIssues: { byKind: { missing_price: 12 }, total: 12 }, stale: false, unprocessedFromTs: null },
+      totals: makePnlTotals({ numUnpricedEvents: 8, totalPnl: BigNumber('-1950') }),
+    }));
+    await nextTick();
+    const changes = wrapper.get('[data-testid="pnl-review-changes"]');
+    expect(changes.text()).toContain('history.pnl.review.related');
+    expect(changes.text()).toContain('history.pnl.review.unpriced::8, 8');
+    expect(changes.text()).toContain('history.pnl.review.issues_count::12, 13');
+    expect(changes.findAll('[data-testid="fiat-display"]').map(el => el.text())).toEqual(['50', '-1950']);
+  });
+
+  it('should label a partial baseline and show other report issues when there were no price issues', async () => {
+    set(summaryRef, makePnlSummary({
+      health: { openDataIssues: { byKind: { missing_cost_basis: 3 }, total: 3 }, stale: true, unprocessedFromTs: 0 },
+      rulesAttributionComplete: false,
+    }));
+    const wrapper = mountPage();
+    await wrapper.get('[data-testid="pnl-price-stub"]').trigger('click');
+    expect(wrapper.text()).toContain('history.pnl.review.pending');
+    set(summaryRef, makePnlSummary());
+    await nextTick();
+    const changes = wrapper.get('[data-testid="pnl-review-changes"]');
+    expect(changes.text()).toContain('history.pnl.review.open_issues::0, 3');
+    expect(changes.text()).toContain('history.pnl.review.partial');
+    expect(changes.text()).not.toContain('history.pnl.review.issues_count');
+  });
+
+  it('should fetch the updated stale marker after a failed processing start', async () => {
+    processNow.mockImplementationOnce(async () => set(processingStateRef, ProcessingState.FAILED));
+    const wrapper = mountPage();
+    await wrapper.get('[data-testid="pnl-rule-stub"]').trigger('click');
+    expect(refresh).toHaveBeenCalledOnce();
+    expect(processNow).toHaveBeenCalledOnce();
+  });
+
+  it('should process a saved rule incrementally and wait for complete attribution before comparing', async () => {
+    set(summaryRef, makePnlSummary({
+      totals: makePnlTotals({ numEvents: 0 }),
+      unruledEventGroups: [makePnlUnruledEventGroup({ events: [makePnlUnruledEvent({ eventIdentifier: 123 })] })],
+      unruledEventsCount: 1,
+    }));
+    const wrapper = mountPage();
+    expect(wrapper.find('[data-testid="pnl-empty-unruled-note"]').exists()).toBe(false);
+    expect(wrapper.getComponent(PnlRulesAndSettingsSectionStub).props('canReviewUnruled')).toBe(true);
+    set(hasProcessedSinceLoadRef, true);
+    await nextTick();
+    expect(wrapper.getComponent(PnlRulesAndSettingsSectionStub).props('canReviewUnruled')).toBe(false);
+    set(hasProcessedSinceLoadRef, false);
+    await nextTick();
+    processNow.mockImplementationOnce(async () => set(processingStateRef, ProcessingState.RUNNING));
+    await wrapper.get('[data-testid="pnl-rule-stub"]').trigger('click');
+    expect(processNow).toHaveBeenCalledOnce();
+    expect(reprocessCostBasis).not.toHaveBeenCalled();
+    const changes = wrapper.get('[data-testid="pnl-review-changes"]');
+    expect(changes.text()).toContain('history.pnl.review.rule_saved');
+    expect(changes.text()).toContain('history.pnl.review.pending');
+    set(processingStateRef, ProcessingState.DONE);
+    set(summaryRef, makePnlSummary({ rulesAttributionComplete: false }));
+    await nextTick();
+    expect(changes.text()).toContain('history.pnl.review.pending');
+    expect(changes.find('[data-testid="fiat-display"]').exists()).toBe(false);
+    set(summaryRef, makePnlSummary());
+    await nextTick();
+    expect(changes.text()).toContain('history.pnl.review.unruled::0, 1');
+  });
+
+  it('should compare successive saves with the first report until dismissal or a save in a different period', async () => {
+    function report(unruledEventsCount: number, total: string): PnlReportSummary {
+      return makePnlSummary({ totals: makePnlTotals({ totalPnl: BigNumber(total) }), unruledEventsCount });
+    }
+
+    set(summaryRef, report(44, '5000'));
+    const wrapper = mountPage();
+    const save = wrapper.get('[data-testid="pnl-rule-stub"]');
+    await save.trigger('click');
+    set(summaryRef, report(38, '5550.75'));
+    await nextTick();
+    await save.trigger('click');
+    set(summaryRef, report(37, '5630'));
+    await nextTick();
+
+    const changes = wrapper.get('[data-testid="pnl-review-changes"]');
+    expect(changes.text()).toContain('history.pnl.review.unruled::37, 44');
+    expect(changes.findAll('[data-testid="fiat-display"]').map(item => item.text())).toEqual(['5000', '5630']);
+    expect(processNow).toHaveBeenCalledTimes(2);
+
+    await wrapper.get('[data-testid="pnl-review-dismiss"]').trigger('click');
+    await save.trigger('click');
+    expect(wrapper.get('[data-testid="pnl-review-changes"]').text()).toContain('history.pnl.review.unruled::37, 37');
+
+    set(modelYear, '2023');
+    set(loadedFilterRef, { fromTimestamp: 1672531200, toTimestamp: 1704067199 });
+    set(summaryRef, report(8, '730'));
+    await nextTick();
+    expect(wrapper.find('[data-testid="pnl-review-changes"]').exists()).toBe(false);
+    await save.trigger('click');
+    expect(wrapper.get('[data-testid="pnl-review-changes"]').text()).toContain('history.pnl.review.unruled::8, 8');
+  });
+
+  it('should include earlier price fixes when saving a rule during the same review', async () => {
+    set(summaryRef, makePnlSummary({
+      health: { openDataIssues: { byKind: { missing_price: 1 }, total: 1 }, stale: false, unprocessedFromTs: null },
+      unruledEventsCount: 2,
+    }));
+    const wrapper = mountPage();
+    await wrapper.get('[data-testid="pnl-price-stub"]').trigger('click');
+    set(summaryRef, makePnlSummary());
+    await nextTick();
+    const changes = wrapper.get('[data-testid="pnl-review-changes"]');
+    expect(changes.get('h2').text()).toBe('history.pnl.review.issues');
+    await wrapper.get('[data-testid="pnl-rule-stub"]').trigger('click');
+    expect(changes.text()).toContain('history.pnl.review.rule_saved');
+    expect(changes.text()).toContain('history.pnl.review.issues_count::0, 1');
+    expect(changes.text()).toContain('history.pnl.review.related');
+    expect(changes.text()).toContain('history.pnl.review.unruled::0, 2');
+  });
+
+  it.each([
+    { processed: true, reason: 'the summary is refreshing' },
+    { processed: false, reason: 'attribution is incomplete' },
+  ])('should keep the review expanded for the same period when $reason', async ({ processed }) => {
+    const group = makePnlUnruledEventGroup();
+    const initial = makePnlSummary({ unruledEventGroups: [group], unruledEventsCount: 2 });
+    set(summaryRef, initial);
+    const wrapper = mount(PnlReportPage, {
+      global: { stubs: { ...PAGE_STUBS, AccountingRuleFormDialog: true, PnlHealthAlerts: false, PnlUnruledGroup: true } },
+    });
+    await wrapper.get('[data-testid="pnl-unruled-toggle"]').trigger('click');
+    set(hasProcessedSinceLoadRef, processed);
+    set(loadingRef, processed);
+    set(summaryRef, processed ? initial : makePnlSummary({ rulesAttributionComplete: false }));
+    await nextTick();
+    expect(wrapper.find('[data-testid="pnl-unruled-toggle"]').exists()).toBe(false);
+
+    set(hasProcessedSinceLoadRef, false);
+    set(loadingRef, false);
+    set(summaryRef, makePnlSummary({ unruledEventGroups: [group], unruledEventsCount: 1 }));
+    await nextTick();
+    expect(wrapper.get('[data-testid="pnl-unruled-toggle"]').attributes('aria-expanded')).toBe('true');
+    set(loadedFilterRef, { fromTimestamp: 1672531200, toTimestamp: 1704067199 });
+    await nextTick();
+    expect(wrapper.get('[data-testid="pnl-unruled-toggle"]').attributes('aria-expanded')).toBe('false');
   });
 
   it('should confirm in a popover before recalculating and disable recalculate while processing', async () => {
@@ -329,7 +526,7 @@ describe('history pnl report page', () => {
     expect(emptyWrapper.get('[data-testid="pnl-empty-unruled-note"]').text()).toContain('history.pnl.empty.unruled_note');
     expect(emptyWrapper.find('[data-testid="pnl-rules-stub"]').exists()).toBe(true);
     expect(emptyWrapper.getComponent(PnlRulesAndSettingsSectionStub).props('hasRealizedEvents')).toBe(false);
-    expect(emptyWrapper.getComponent(PnlHealthAlertsStub).props('hasRealizedEvents')).toBe(false);
+    expect(emptyWrapper.getComponent(PnlHealthAlertsStub).props('summary')).toMatchObject({ totals: { numEvents: 0 } });
 
     const inspectLink = emptyWrapper.findAllComponents(RouterLinkStub)
       .find(link => link.attributes('data-testid') === 'pnl-empty-inspect-events');
@@ -370,7 +567,7 @@ describe('history pnl report page', () => {
     expect(staleCard.text()).toContain('history.pnl.empty.stale_description');
     expect(staleEmptyWrapper.find('[data-testid="pnl-rules-stub"]').exists()).toBe(true);
     expect(staleEmptyWrapper.getComponent(PnlRulesAndSettingsSectionStub).props('hasRealizedEvents')).toBe(false);
-    expect(staleEmptyWrapper.getComponent(PnlHealthAlertsStub).props('hasRealizedEvents')).toBe(false);
+    expect(staleEmptyWrapper.getComponent(PnlHealthAlertsStub).props('summary')).toMatchObject({ totals: { numEvents: 0 } });
   });
 
   it('should hide stale sections, health, and calculation badge on invalid custom range', () => {
@@ -381,7 +578,7 @@ describe('history pnl report page', () => {
     expect(wrapper.find('[data-testid="pnl-invalid-range-alert"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="pnl-kpi-stub"]').exists()).toBe(false);
     expect(wrapper.find('[data-testid="pnl-breakdown-stub"]').exists()).toBe(false);
-    expect(wrapper.getComponent(PnlHealthAlertsStub).props('health')).toBeUndefined();
+    expect(wrapper.getComponent(PnlHealthAlertsStub).props('summary')).toBeUndefined();
     expect(wrapper.getComponent(PnlPeriodBarStub).props()).toEqual({
       customRangeError: CustomRangeError.INVERTED,
       method: undefined,

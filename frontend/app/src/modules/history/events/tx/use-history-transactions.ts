@@ -8,15 +8,17 @@ import type {
   RepullingTransactionPayload,
   RepullingTransactionResponse,
 } from '@/modules/history/events/event-payloads';
-import { toHumanReadable } from '@rotki/common';
+import { Blockchain, toHumanReadable } from '@rotki/common';
 import { createSharedComposable } from '@vueuse/core';
 import { get } from '@vueuse/shared';
 import { isErr, map as mapResult, type Result } from 'plainfp/result';
 import { useI18n } from 'vue-i18n';
+import { isRequestCancellation } from '@/modules/core/api/request-queue/is-request-cancellation';
 import { ApiValidationError, type ValidationErrors } from '@/modules/core/api/types/errors';
 import { displayDateFormatter } from '@/modules/core/common/date-formatter';
 import { logger } from '@/modules/core/common/logging/logging';
 import { getErrorMessage, useNotifications } from '@/modules/core/notifications/use-notifications';
+import { captureSession } from '@/modules/core/session/session-lifecycle';
 import { isActionable, type TaskError } from '@/modules/core/tasks/task-result';
 import { useHistoryEventsApi } from '@/modules/history/api/events/use-history-events-api';
 import {
@@ -24,14 +26,14 @@ import {
   repullExchangeEventsActivity,
   repullTransactionsActivity,
 } from '@/modules/history/events/tx/repulling.activity';
+import { useHistoryTransactionDecoding } from '@/modules/history/events/tx/use-history-transaction-decoding';
 import { useRefreshTransactions } from '@/modules/history/events/tx/use-refresh-transactions';
 import { useSetting } from '@/modules/settings/use-setting';
 import { useNativeTask } from '@/modules/task-center/use-native-task';
 
-export interface RepullingTransactionResult {
-  newHistoryEventsCount: number;
-  newTransactionsCount: number;
-  newTransactions: Record<string, string[]>;
+export interface RepullingTransactionResult extends RepullingTransactionResponse {
+  /** Targeted re-pulls handle decoding here. Bulk re-pulls use the chain breakdown. */
+  decoding?: 'complete' | 'pending' | 'unverified';
 }
 
 export const useHistoryTransactions = createSharedComposable(() => {
@@ -39,6 +41,7 @@ export const useHistoryTransactions = createSharedComposable(() => {
   const { notifyInfo } = useNotifications();
   const {
     addTransactionHash: addTransactionHashCaller,
+    hasPendingTransactions,
     repullingEthStakingEvents: repullingEthStakingEventsCaller,
     repullingExchangeEvents: repullingExchangeEventsCaller,
     repullingTransactions: repullingTransactionsCaller,
@@ -46,6 +49,7 @@ export const useHistoryTransactions = createSharedComposable(() => {
 
   const { submitTask } = useNativeTask();
   const dateDisplayFormat = useSetting('dateDisplayFormat');
+  const { decodeAfterRefetch } = useHistoryTransactionDecoding();
   const { refreshTransactions } = useRefreshTransactions();
 
   const formatTimestamp = (seconds: number | undefined): string | undefined => {
@@ -88,7 +92,20 @@ export const useHistoryTransactions = createSharedComposable(() => {
     return t('actions.date_range', { from, to }, choice);
   };
 
+  async function verifyDecoding(payload: RepullingTransactionPayload): Promise<RepullingTransactionResult['decoding']> {
+    try {
+      return await hasPendingTransactions(payload) ? 'pending' : 'complete';
+    }
+    catch (error: unknown) {
+      if (isRequestCancellation(error))
+        return undefined;
+      logger.error(error);
+      return 'unverified';
+    }
+  }
+
   const repullingTransactions = async (payload: RepullingTransactionPayload): Promise<RepullingTransactionResult | undefined> => {
+    const sameSession = captureSession();
     const dateRange = buildDateRange(payload.fromTimestamp, payload.toTimestamp);
     const messagePayload = {
       address: payload.address,
@@ -102,28 +119,45 @@ export const useHistoryTransactions = createSharedComposable(() => {
       ? t('actions.repulling_transaction.task.description', messagePayload)
       : t('actions.repulling_transaction.task.no_address_or_chain_transaction', messagePayload);
 
-    const outcome = await submitTask<RepullingTransactionResponse | undefined>({
+    const outcome = await submitTask<RepullingTransactionResponse>({
       id: repullTransactionsActivity.id(payload),
       kind: repullTransactionsActivity.kind,
       rerunnable: false,
       userStarted: true,
-      run: async ({ runTask }): Promise<Result<RepullingTransactionResponse | undefined, TaskError>> => mapResult(
-        await runTask<RepullingTransactionResponse>(
-          async () => repullingTransactionsCaller(payload),
-        ),
-        value => value,
-      ),
+      run: async ({ runTask }): Promise<Result<RepullingTransactionResponse, TaskError>> =>
+        runTask<RepullingTransactionResponse>(async () => repullingTransactionsCaller(payload)),
       subtitle,
       title: t('task_center.group.repulling'),
     });
 
-    if (!isErr(outcome)) {
-      return outcome.value;
+    if (isErr(outcome)) {
+      if (isActionable(outcome.error))
+        logger.error(outcome.error.message);
+      return undefined;
     }
-    if (isActionable(outcome.error))
-      logger.error(outcome.error.message);
-    return undefined;
+
+    if (!sameSession())
+      return undefined;
+    return finishRepull(payload, outcome.value, sameSession);
   };
+
+  async function finishRepull(
+    payload: RepullingTransactionPayload,
+    result: RepullingTransactionResponse,
+    sameSession: () => boolean,
+  ): Promise<RepullingTransactionResult | undefined> {
+    if (!payload.chain || !payload.address || !(result.needsDecoding || result.newTransactionsCount > 0))
+      return result;
+
+    if (isErr(await decodeAfterRefetch(payload.chain)) || !sameSession())
+      return undefined;
+
+    if (payload.chain === Blockchain.SOLANA)
+      return { ...result, decoding: 'complete' };
+
+    const decoding = await verifyDecoding(payload);
+    return decoding && sameSession() ? { ...result, decoding } : undefined;
+  }
 
   const repullingExchangeEvents = async (payload: RepullingExchangeEventsPayload): Promise<boolean> => {
     const dateRange = buildDateRange(payload.fromTimestamp, payload.toTimestamp);

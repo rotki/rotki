@@ -19,7 +19,7 @@ from rotkehlchen.constants import DEFAULT_BALANCE_LABEL
 from rotkehlchen.constants.assets import A_SOL
 from rotkehlchen.constants.misc import ZERO
 from rotkehlchen.constants.prices import ZERO_PRICE
-from rotkehlchen.errors.misc import NotSPLConformant, RemoteError
+from rotkehlchen.errors.misc import IncompleteTransactionsQuery, NotSPLConformant, RemoteError
 from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.inquirer import Inquirer
 from rotkehlchen.logging import RotkehlchenLogsAdapter
@@ -242,10 +242,18 @@ class SolanaManager(ChainManagerWithTransactions[SolanaAddress], ChainManagerWit
             to_timestamp: Timestamp,
     ) -> None:
         """Query the transactions for the given addresses and save them to the DB.
-        Only queries new transactions if there are already transactions in the DB.
+        Raise IncompleteTransactionsQuery after attempting every address if any failed.
         """
+        failed_addresses = []
         for address in addresses:
             try:
                 self.transactions.query_transactions_for_address(address=address)
             except RemoteError as e:
                 log.error('Failed to query solana transactions for %s due to %s', address, e)
+                failed_addresses.append(address)
+
+        if failed_addresses:
+            raise IncompleteTransactionsQuery(
+                f'Solana transaction history is incomplete for {", ".join(failed_addresses)}. '
+                'Sync again to retry missing transactions.',
+            )

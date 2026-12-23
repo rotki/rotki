@@ -30,6 +30,21 @@ export function useHistoryEventsDialogHandlers(deps: UseHistoryEventsDialogHandl
     await forceRedecodeEvmEvents({ transactions: [txRef] });
   };
 
+  function transactionAction({ newTransactions, newTransactionsCount }: RepullingTransactionResult): NotificationAction | undefined {
+    if (newTransactionsCount === 0)
+      return undefined;
+
+    return {
+      action: async (): Promise<void> => {
+        await router.push({
+          name: '/history/events/',
+          query: { txRefs: Object.values(newTransactions).flat() },
+        });
+      },
+      label: t('actions.repulling_transaction.success.action'),
+    };
+  }
+
   return {
     onHistoryEventSaved: fetchDataAndLocations,
     onRedecodeTransaction: handleTransactionRedecode,
@@ -43,23 +58,10 @@ export function useHistoryEventsDialogHandlers(deps: UseHistoryEventsDialogHandl
       });
     },
     onRepullTransactions: async (result: RepullingTransactionResult): Promise<void> => {
-      await checkMissingEventsAndRedecode();
+      if (!result.decoding)
+        await checkMissingEventsAndRedecode();
 
-      const { newHistoryEventsCount, newTransactions, newTransactionsCount } = result;
-
-      let action: NotificationAction | undefined;
-      if (newTransactionsCount > 0) {
-        const allTxHashes = Object.values(newTransactions).flat();
-        action = {
-          action: async (): Promise<void> => {
-            await router.push({
-              name: '/history/events/',
-              query: { txRefs: allTxHashes },
-            });
-          },
-          label: t('actions.repulling_transaction.success.action'),
-        };
-      }
+      const { newHistoryEventsCount, newTransactionsCount } = result;
 
       // Hyperliquid core events have no tx hash, so they are only reported through the events count.
       const messages: string[] = [];
@@ -68,11 +70,18 @@ export function useHistoryEventsDialogHandlers(deps: UseHistoryEventsDialogHandl
       if (newHistoryEventsCount > 0)
         messages.push(t('actions.repulling_transaction.success.events_description', { length: newHistoryEventsCount }, newHistoryEventsCount));
 
+      if (result.decoding === 'pending')
+        messages.push(t('actions.repulling_transaction.pending'));
+      else if (result.decoding === 'unverified')
+        messages.push(t('actions.repulling_transaction.unverified'));
+      else if (result.needsDecoding)
+        messages.push(t('actions.repulling_transaction.success.decoded'));
+
       notify({
-        action,
+        action: transactionAction(result),
         message: messages.length > 0 ? messages.join('\n') : t('actions.repulling_transaction.success.no_tx_description'),
         kind: NotificationKind.RESULT,
-        severity: Severity.INFO,
+        severity: result.decoding === 'pending' || result.decoding === 'unverified' ? Severity.WARNING : Severity.INFO,
         title: t('actions.repulling_transaction.task.title'),
       });
     },

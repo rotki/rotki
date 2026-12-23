@@ -65,6 +65,13 @@ describe('dataIssuesProcessingState', () => {
     expect(wrapper.text()).toContain('task_center.cost_basis_stalled.rate_limited');
   });
 
+  it('should explain how to update the report when only cost basis needs processing', async () => {
+    const wrapper = createWrapper({ costBasisPending: true, hasCompletedFirstPass: true }, 'banner');
+    expect(wrapper.text()).toContain('data_issues.processing.cost_basis_pending');
+    await wrapper.get('[data-testid=data-issues-process-now]').trigger('click');
+    expect(wrapper.emitted('process')).toHaveLength(1);
+  });
+
   it('should show pending decoding copy when transactions await decoding', () => {
     const wrapper = createWrapper({
       active: false,

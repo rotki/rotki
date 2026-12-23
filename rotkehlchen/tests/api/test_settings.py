@@ -920,6 +920,19 @@ def test_excluded_exchanges_settings(rotkehlchen_api_server: APIServer) -> None:
     assert response.status_code == 400
 
 
+def test_internal_fiat_oracles_rejected(rotkehlchen_api_server: APIServer) -> None:
+    url = api_url_for(rotkehlchen_api_server, 'settingsresource')
+    setting = 'historical_price_oracles'
+    original = assert_proper_sync_response_with_result(requests.get(url))[setting]
+    for source in ('ecb', 'xratescom'):
+        assert_error_response(
+            response=requests.put(url, json={'settings': {setting: [source]}}),
+            contained_in_msg=f'Invalid historical price oracles in: {source}',
+            status_code=HTTPStatus.BAD_REQUEST,
+        )
+        assert assert_proper_sync_response_with_result(requests.get(url))[setting] == original
+
+
 def test_update_oracles_order_settings(rotkehlchen_api_server: APIServer) -> None:
     for oracles_setting in ('historical_price_oracles', 'current_price_oracles'):
         response = requests.put(

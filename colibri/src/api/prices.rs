@@ -150,6 +150,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_get_oracle_prices_includes_and_filters_ecb() {
+        let (state, _tmp_dirs) = create_test_state().await;
+        {
+            let conn = state.globaldb.conn.lock().await;
+            conn.execute(
+                "INSERT INTO price_history(from_asset, to_asset, source_type, timestamp, price)
+                 VALUES ('EUR', 'USD', 'M', 4102444800, '1.2'), ('ETH', 'USD', 'B', 4102444801, '120')",
+                [],
+            )
+            .unwrap();
+        }
+
+        for source in [None, Some("ecb")] {
+            let (status, body) = call_oracle_prices(
+                state.clone(),
+                OraclePricesQuery {
+                    from_asset: None,
+                    to_asset: Some("USD".to_string()),
+                    source_type: source.map(str::to_string),
+                    from_timestamp: Some(4102444800),
+                    to_timestamp: Some(4102444801),
+                    limit: Some(10),
+                    offset: Some(0),
+                },
+            )
+            .await;
+
+            assert_eq!(status, StatusCode::OK);
+            let entries = body["result"]["entries"].as_array().unwrap();
+            if source.is_none() {
+                assert_eq!(entries.len(), 2);
+                assert_eq!(entries[0]["source_type"], "coingecko");
+            } else {
+                assert_eq!(entries.len(), 1);
+            }
+            assert_eq!(entries.last().unwrap()["source_type"], "ecb");
+        }
+    }
+
+    #[tokio::test]
     async fn test_get_oracle_prices_filters_and_paginates() {
         let (state, _tmp_dirs) = create_test_state().await;
         {

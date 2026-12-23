@@ -7,6 +7,8 @@ import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import DivergenceComparison from '@/modules/history/balances/DivergenceComparison.vue';
 import DivergenceOutcome from '@/modules/history/balances/DivergenceOutcome.vue';
+import DataIssueDivergenceRepull from '@/modules/history/data-issues/components/DataIssueDivergenceRepull.vue';
+import { IssueKind } from '@/modules/history/data-issues/constants';
 import { useDataIssueDivergence } from '@/modules/history/data-issues/use-data-issue-divergence';
 import DateDisplay from '@/modules/shell/components/display/DateDisplay.vue';
 import InternalLink from '@/modules/shell/components/InternalLink.vue';
@@ -31,7 +33,9 @@ const {
   error,
   loading,
   missingArchive,
+  repullState,
   search,
+  searchTimestamp,
   status,
   summary,
   summaryInFooter,
@@ -44,7 +48,9 @@ const nextStep = computed<string | undefined>(() => {
     case 'diverged_from_start':
       return t('data_issues.detail.divergence_from_start');
     case 'no_divergence':
-      return t('data_issues.detail.divergence_no_mismatch');
+      return issue.kind === IssueKind.MISSING_COST_BASIS
+        ? t('data_issues.cost_basis.no_divergence_hint')
+        : t('data_issues.detail.divergence_no_mismatch');
     default:
       return undefined;
   }
@@ -86,7 +92,7 @@ function viewBoundary(boundary: DivergenceBoundaryEvent): void {
           >
             <template #date>
               <DateDisplay
-                :timestamp="issue.tsEnd"
+                :timestamp="searchTimestamp"
                 milliseconds
               />
             </template>
@@ -151,6 +157,13 @@ function viewBoundary(boundary: DivergenceBoundaryEvent): void {
         {{ summary }}
       </template>
     </DivergenceComparison>
+    <DataIssueDivergenceRepull
+      v-if="chain && issue.locationLabel && (status === 'diverged' || status === 'diverged_from_start' || repullState)"
+      :issue="issue"
+      :chain="chain"
+      :chain-name="chainName"
+      :busy="busy || loading"
+    />
     <RuiAlert
       v-if="error"
       type="error"

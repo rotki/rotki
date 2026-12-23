@@ -1,7 +1,12 @@
 import type { SpamAssessment } from '@/modules/assets/spam/use-spam-assessments';
+import type { useHistoryEventsApi } from '@/modules/history/api/events/use-history-events-api';
 import type { DataIssue } from '@/modules/history/data-issues/schemas';
+import type { useHistoryEventMappings } from '@/modules/history/events/mapping/use-history-event-mappings';
+import type { HistoryEventEntryWithMeta } from '@/modules/history/events/schemas';
+import { bigNumberify } from '@rotki/common';
 import { createDecodingComparison } from '@test/fixtures/decoding-comparison';
-import { mount, type VueWrapper } from '@vue/test-utils';
+import { createMock } from '@test/utils/create-mock';
+import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import { afterEach, assert, beforeEach, describe, expect, it, vi } from 'vitest';
 import { defineComponent, h, nextTick, type VNode } from 'vue';
@@ -11,9 +16,21 @@ import { IssueKind, IssueSeverity, IssueState } from '@/modules/history/data-iss
 import { createRuiPlugin } from '@/plugins/rui';
 
 const push = vi.fn();
+const fetchHistoryEvents = vi.fn<ReturnType<typeof useHistoryEventsApi>['fetchHistoryEvents']>();
 
 vi.mock('vue-router', () => ({
   useRouter: (): Record<string, unknown> => ({ push }),
+}));
+
+vi.mock('@/modules/history/api/events/use-history-events-api', () => ({
+  useHistoryEventsApi: (): Pick<ReturnType<typeof useHistoryEventsApi>, 'fetchHistoryEvents'> => ({ fetchHistoryEvents }),
+}));
+
+vi.mock('@/modules/history/events/mapping/use-history-event-mappings', () => ({
+  useHistoryEventMappings: (): Pick<ReturnType<typeof useHistoryEventMappings>, 'getHistoryEventTypeName' | 'getHistoryEventSubTypeName'> => ({
+    getHistoryEventSubTypeName: type => type,
+    getHistoryEventTypeName: type => type,
+  }),
 }));
 
 vi.mock('@/modules/assets/spam/use-spam-token-trust', () => ({
@@ -59,8 +76,10 @@ function createIssue(overrides: Partial<DataIssue> = {}): DataIssue {
 function createWrapper(
   issue?: DataIssue,
   spamAssessment?: SpamAssessment,
+  attachTo?: HTMLElement,
 ): VueWrapper<InstanceType<typeof DataIssueDetailDrawer>> {
   return mount(DataIssueDetailDrawer, {
+    attachTo,
     global: {
       plugins: [createPinia(), createRuiPlugin({})],
       stubs: {
@@ -79,6 +98,7 @@ function createWrapper(
         LocationDisplay: true,
         RuiNavigationDrawer: DrawerStub,
         SpamAssessmentHint: true,
+        ValueDisplay: true,
       },
     },
     props: {
@@ -96,6 +116,32 @@ describe('dataIssueDetailDrawer', () => {
   });
 
   afterEach(() => vi.useRealTimers());
+
+  it('should focus a price review and return to its opener on Escape without closing a child editor', async () => {
+    const opener = document.createElement('button');
+    document.body.append(opener);
+    try {
+      opener.focus();
+      const wrapper = createWrapper(createIssue({
+        kind: IssueKind.MISSING_PRICE,
+        missingPriceImpact: { affectedEventIds: [123], affectedEventsCount: 1, direct: true },
+      }), undefined, document.body);
+      await nextTick();
+      const drawer = wrapper.get('[data-testid="data-issue-detail-content"]');
+      expect(drawer.element.contains(document.activeElement)).toBe(true);
+      await wrapper.setProps({ modalOpen: true });
+      await drawer.trigger('keydown', { key: 'Escape' });
+      expect(wrapper.emitted('update:modelValue')).toBeUndefined();
+      await wrapper.setProps({ modalOpen: false });
+      await drawer.trigger('keydown', { key: 'Escape' });
+      expect(wrapper.emitted('update:modelValue')).toEqual([[false]]);
+      await wrapper.setProps({ modelValue: false });
+      expect(document.activeElement).toBe(opener);
+    }
+    finally {
+      opener.remove();
+    }
+  });
 
   it('should pass the issue to the divergence section and close when navigating to a checkpoint', async () => {
     const issue = createIssue();
@@ -240,6 +286,108 @@ describe('dataIssueDetailDrawer', () => {
     const wrapper = createWrapper(createIssue({ createdAt: 1710000100, tsEnd: 1710000000000 }));
     const date = wrapper.get('[data-testid="data-issue-event-date"]').findComponent({ name: 'DateDisplay' });
     expect(date.props()).toMatchObject({ milliseconds: true, timestamp: 1710000000000 });
+  });
+
+  it('should explain a directly excluded price without fetching the same event twice', () => {
+    const wrapper = createWrapper(createIssue({
+      kind: IssueKind.MISSING_PRICE,
+      missingPriceImpact: { affectedEventIds: [123], affectedEventsCount: 1, direct: true },
+    }));
+
+    expect(wrapper.get('[data-testid="data-issue-price-events"]').text()).toContain('data_issues.price_impact.excluded');
+    expect(fetchHistoryEvents).not.toHaveBeenCalled();
+  });
+
+  it('should open the cost basis of an exact dependent event, skipping other legs in the same group', async () => {
+    const event = (identifier: number): HistoryEventEntryWithMeta => createMock<HistoryEventEntryWithMeta>({
+      entry: { amount: bigNumberify('0.4'), asset: 'ETH', eventType: 'trade', groupIdentifier: 'g-32', identifier, timestamp: 1710000000000 },
+    });
+    fetchHistoryEvents.mockResolvedValueOnce({
+      entries: [[event(32), event(33)]],
+      entriesFound: 1,
+      entriesLimit: -1,
+      entriesTotal: 1,
+    });
+    const wrapper = createWrapper(createIssue({
+      kind: IssueKind.MISSING_PRICE,
+      missingPriceImpact: { affectedEventIds: [123, 32, 34], affectedEventsCount: 5, direct: true },
+    }));
+    await flushPromises();
+
+    expect(fetchHistoryEvents).toHaveBeenCalledExactlyOnceWith({
+      aggregateByGroupIds: false,
+      identifiers: ['32', '34'],
+      limit: -1,
+      offset: 0,
+    });
+    const section = wrapper.get('[data-testid="data-issue-price-events"]');
+    expect(section.text()).toContain('data_issues.price_impact.excluded');
+    expect(section.text()).toContain('data_issues.price_impact.dependents::4');
+    expect(section.text()).toContain('data_issues.price_impact.partial::1, 4');
+    const links = section.findAll('[data-testid="data-issue-open-dependent"]');
+    expect(links).toHaveLength(1);
+    expect(links[0].text()).toBe('data_issues.detail.open_event::32');
+    await links[0].trigger('click');
+    expect(push).toHaveBeenCalledExactlyOnceWith({
+      name: '/history/events/',
+      query: {
+        highlightedIssueKind: IssueKind.MISSING_PRICE,
+        highlightedNegativeBalanceEvent: '32',
+        overlay: 'cost_basis',
+        targetGroupIdentifier: 'g-32',
+      },
+    });
+    expect(wrapper.emitted('update:modelValue')?.at(-1)).toEqual([false]);
+  });
+
+  it('should retain the correction action when fetching related events fails and recover on retry', async () => {
+    fetchHistoryEvents.mockRejectedValueOnce(new Error('history unavailable'));
+    const wrapper = createWrapper(createIssue({
+      kind: IssueKind.MISSING_PRICE,
+      missingPriceImpact: { affectedEventIds: [17], affectedEventsCount: 1, direct: false },
+    }));
+    await flushPromises();
+
+    const section = wrapper.get('[data-testid="data-issue-price-events"]');
+    expect(section.text()).toContain('data_issues.price_impact.dependents::1');
+    expect(section.text()).not.toContain('data_issues.price_impact.excluded');
+    expect(section.text()).toContain('data_issues.price_impact.load_error');
+    expect(section.text()).toContain('history unavailable');
+    expect(wrapper.get('[data-testid="data-issue-inline-set_manual_price"]').attributes('disabled')).toBeUndefined();
+    fetchHistoryEvents.mockResolvedValueOnce({ entries: [], entriesFound: 0, entriesLimit: -1, entriesTotal: 0 });
+    await section.get('[data-testid="failure-strip-retry"]').trigger('click');
+    await flushPromises();
+
+    expect(fetchHistoryEvents).toHaveBeenCalledTimes(2);
+    expect(section.text()).not.toContain('history unavailable');
+    expect(section.text()).toContain('data_issues.price_impact.partial::0, 1');
+  });
+
+  it('should offer a retry instead of a zero-of-N partial message when loading related events is cancelled', async () => {
+    const abortError = new DOMException('Aborted', 'AbortError');
+    fetchHistoryEvents.mockRejectedValueOnce(abortError);
+    const wrapper = createWrapper(createIssue({
+      kind: IssueKind.MISSING_PRICE,
+      missingPriceImpact: { affectedEventIds: [17], affectedEventsCount: 1, direct: false },
+    }));
+    await flushPromises();
+
+    const section = wrapper.get('[data-testid="data-issue-price-events"]');
+    expect(section.text()).not.toContain('data_issues.price_impact.partial');
+    const retry = section.get('[data-testid="data-issue-retry-dependents"]');
+    fetchHistoryEvents.mockResolvedValueOnce({
+      entries: [[createMock<HistoryEventEntryWithMeta>({
+        entry: { amount: bigNumberify('1'), asset: 'ETH', eventType: 'spend', groupIdentifier: 'g-17', identifier: 17, timestamp: 1700000000000 },
+      })]],
+      entriesFound: 1,
+      entriesLimit: -1,
+      entriesTotal: 1,
+    });
+    await retry.trigger('click');
+    await flushPromises();
+
+    expect(fetchHistoryEvents).toHaveBeenCalledTimes(2);
+    expect(section.find('[data-testid="data-issue-open-dependent"]').exists()).toBe(true);
   });
 
   it('should show the resolution note when the payload carries a string note', () => {

@@ -5,7 +5,9 @@ import type { RemediationTimelineItem } from '@/modules/history/data-issues/type
 import type { InlineRemediationAction, RemediationRequest } from '@/modules/history/data-issues/use-data-issue-remediation-actions';
 import type { NamedFailure } from '@/modules/shell/components/named-failure';
 import { RuiNavigationDrawer } from '@rotki/ui-library';
+import { get, set } from '@vueuse/shared';
 import { ref } from 'vue';
+import { useI18n } from 'vue-i18n';
 import DataIssueDecodingReview from '@/modules/history/data-issues/components/DataIssueDecodingReview.vue';
 import DataIssueDetailContent from '@/modules/history/data-issues/components/DataIssueDetailContent.vue';
 
@@ -18,7 +20,7 @@ import DataIssueDetailContent from '@/modules/history/data-issues/components/Dat
  */
 const open = defineModel<boolean>({ required: true });
 
-const { activeAction, busy = false, failure, issue, modalOpen = false, spamAssessment, succeededAction } = defineProps<{
+const { activeAction, busy = false, failure, issue, modalOpen = false, reviewContext, spamAssessment, succeededAction } = defineProps<{
   activeAction?: InlineRemediationAction;
   /** The inline action that last succeeded on this issue, said beside its buttons. */
   succeededAction?: InlineRemediationAction;
@@ -28,18 +30,31 @@ const { activeAction, busy = false, failure, issue, modalOpen = false, spamAsses
   modalOpen?: boolean;
   /** The last failed dismiss or retry on this issue, named in its detail. */
   failure?: NamedFailure;
+  /** Related-issue return target and PnL period start carried by the enclosing review surface. */
+  reviewContext?: { previousIssueId?: number; reportFromTimestamp?: number };
   /** Local spam model estimate for the issue's ERC-20 asset. */
   spamAssessment?: SpamAssessment;
 }>();
 
 const emit = defineEmits<{
-  dismiss: [id: number];
-  remediate: [request: RemediationRequest];
-  reopen: [id: number];
-  retry: [id: number];
-  resolve: [id: number];
+  'dismiss': [id: number];
+  'open-issue': [issueId: number];
+  'remediate': [request: RemediationRequest];
+  'reopen': [id: number];
+  'retry': [id: number];
+  'resolve': [id: number];
+  'return-previous': [];
 }>();
+
+const { t } = useI18n({ useScope: 'global' });
 const review = ref<RemediationTimelineItem>();
+
+function onEscape(event: KeyboardEvent): void {
+  if (event.defaultPrevented || modalOpen || get(review))
+    return;
+  event.stopPropagation();
+  set(open, false);
+}
 </script>
 
 <template>
@@ -48,6 +63,7 @@ const review = ref<RemediationTimelineItem>();
     below-app-bar
     width="570px"
     temporary
+    :aria-label="t('data_issues.detail.title')"
     :stateless="!!review || modalOpen"
     position="right"
     class="flex flex-col"
@@ -56,17 +72,22 @@ const review = ref<RemediationTimelineItem>();
   >
     <DataIssueDetailContent
       :issue="issue"
+      :focus-on-open="open"
       :active-action="activeAction"
       :succeeded-action="succeededAction"
       :busy="busy"
       :failure="failure"
+      :review-context="reviewContext"
       :spam-assessment="spamAssessment"
       @close="open = false"
+      @escape="onEscape($event)"
       @dismiss="emit('dismiss', $event)"
+      @open-issue="emit('open-issue', $event)"
       @remediate="emit('remediate', $event)"
       @reopen="emit('reopen', $event)"
       @retry="emit('retry', $event)"
       @resolve="emit('resolve', $event)"
+      @return-previous="emit('return-previous')"
       @review="review = $event"
     />
   </RuiNavigationDrawer>

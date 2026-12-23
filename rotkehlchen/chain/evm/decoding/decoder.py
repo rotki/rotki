@@ -5,7 +5,7 @@ from abc import ABC, abstractmethod
 from collections import defaultdict
 from contextlib import suppress
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, Protocol
 
 from eth_abi import decode as decode_abi
 from eth_abi.exceptions import DecodingError
@@ -151,7 +151,7 @@ from rotkehlchen.types import (
     TokenKind,
 )
 from rotkehlchen.user_messages import Internal, NetworkFailure
-from rotkehlchen.utils.misc import bytes_to_address, from_wei, ts_now
+from rotkehlchen.utils.misc import address_to_bytes32, bytes_to_address, from_wei, ts_now
 
 from .constants import (
     CPT_ACCOUNT_DELEGATION,
@@ -192,6 +192,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
+ZERO_ADDRESS_TOPIC: Final = address_to_bytes32(ZERO_ADDRESS)
 
 
 class EventDecoderFunction(Protocol):
@@ -293,8 +294,8 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
         self.monerium = monerium
         self.dbevents = DBHistoryEvents(database)
         self.addresses_exceptions = addresses_exceptions or {}
-        # Result of _is_spam_erc1155_transfer per contract, for the transaction being decoded
-        self._erc1155_spam_verdicts: dict[ChecksumEvmAddress, bool | None] = {}
+        # Result of _is_spam_nft_transfer per contract, for the transaction being decoded
+        self._nft_spam_verdicts: dict[tuple[ChecksumEvmAddress, TokenKind], bool | None] = {}
         TransactionDecoder.__init__(
             self=self,
             database=database,
@@ -821,7 +822,7 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
 
         self._maybe_import_balancer_snapshot(tx_receipt)
         self.base.reset_sequence_counter(tx_receipt)
-        self._erc1155_spam_verdicts.clear()
+        self._nft_spam_verdicts.clear()
         # check if any eth transfer happened in the transaction, including in internal transactions
         events = self._maybe_decode_simple_transactions(transaction, tx_receipt, tx_id=tx_id)
         action_items: list[ActionItem] = []
@@ -1231,7 +1232,7 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
             transaction: EvmTransaction,
             decoded_events: list[EvmEvent],  # pylint: disable=unused-argument
             action_items: list[ActionItem],  # pylint: disable=unused-argument
-            all_logs: list[EvmTxReceiptLog],  # pylint: disable=unused-argument
+            all_logs: list[EvmTxReceiptLog],
             strict: bool = False,  # pylint: disable=unused-argument
     ) -> EvmDecodingOutput:
         if (
@@ -1256,7 +1257,22 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
             )
             return DEFAULT_EVM_DECODING_OUTPUT
 
-        if token is None:
+        # Checked before the token is created, since many ERC721 contracts log an Approval for
+        # each id they mint, which would create an asset per id sent to someone else.
+        if not self.base.any_tracked([owner_address, spender_address]):
+            return DEFAULT_EVM_DECODING_OUTPUT
+
+        if token_kind == TokenKind.ERC721:
+            try:
+                token = self._get_or_create_erc721_token(
+                    tx_log=tx_log,
+                    collectible_id=collectible_id,
+                    transaction=transaction,
+                    all_logs=all_logs,
+                )
+            except NotERC721Conformant:
+                return DEFAULT_EVM_DECODING_OUTPUT
+        elif token is None:
             try:
                 token = get_or_create_evm_token(
                     userdb=self.database,
@@ -1269,9 +1285,6 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
                 )
             except (NotERC20Conformant, NotERC721Conformant):
                 return DEFAULT_EVM_DECODING_OUTPUT  # ignore non token transfers for now
-
-        if not self.base.any_tracked([owner_address, spender_address]):
-            return DEFAULT_EVM_DECODING_OUTPUT
 
         event = self.base.make_event_from_transaction(  # notes are generated, see EvmEvent.auto_notes  # noqa: E501
             transaction=transaction,
@@ -1405,7 +1418,7 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
             transaction: EvmTransaction,
             decoded_events: list[EvmEvent],  # pylint: disable=unused-argument
             action_items: list[ActionItem],
-            all_logs: list[EvmTxReceiptLog],  # pylint: disable=unused-argument
+            all_logs: list[EvmTxReceiptLog],
             strict: bool = False,
     ) -> EvmDecodingOutput:
         if (
@@ -1425,7 +1438,17 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
         )):
             return DEFAULT_EVM_DECODING_OUTPUT
 
-        if token is None:
+        if token_kind == TokenKind.ERC721:
+            try:
+                found_token = self._get_or_create_erc721_token(
+                    tx_log=tx_log,
+                    collectible_id=collectible_id,
+                    transaction=transaction,
+                    all_logs=all_logs,
+                )
+            except NotERC721Conformant:
+                return DEFAULT_EVM_DECODING_OUTPUT
+        elif token is None:
             try:
                 found_token = get_or_create_evm_token(
                     userdb=self.database,
@@ -1543,18 +1566,20 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
             process_swaps=enrichment_output.process_swaps,
         )
 
-    def _is_spam_erc1155_transfer(
+    def _is_spam_nft_transfer(
             self,
             address: ChecksumEvmAddress,
+            token_kind: Literal[TokenKind.ERC721, TokenKind.ERC1155],
             transaction: EvmTransaction,
             all_logs: list[EvmTxReceiptLog],
     ) -> bool | None:
-        """Check if an ERC1155 token seen for the first time in the transaction is spam.
+        """Check if an ERC721 or ERC1155 token seen for the first time in the transaction is spam.
 
         Returns False if a tracked account made the transaction, also through a tracked smart
-        account, or if the user marked a token of the contract as not being spam. Its name does
-        not matter then, since real collections can also have a domain in it. See
-        DBEvmTx._own_transaction_condition for when an account made a transaction.
+        account, or if the user marked a token of the contract as not being spam. The name of an
+        ERC1155 token does not matter then, since real collections can also have a domain in it.
+        ERC721 tokens keep the name check. See DBEvmTx._own_transaction_condition for when an
+        account made a transaction.
 
         Returns True if all known tokens of the contract are spam, or if the contract sent tokens
         to many recipients at once. A contract that the user has used in an own transaction is
@@ -1572,16 +1597,23 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
         if (is_spam := is_spam_contract(
             address=address,
             chain_id=self.evm_inquirer.chain_id,
-            token_kind=TokenKind.ERC1155,
+            token_kind=token_kind,
         )) is not None:
             return is_spam
 
+        # the recipient is the third indexed argument of an ERC1155 transfer and the second of
+        # an ERC721 one, which also indexes the id and so has four topics like ERC1155. Burns
+        # send to the zero address, which is not a recipient.
+        recipient_topic, transfer_topics = (
+            (2, (ERC20_OR_ERC721_TRANSFER,)) if token_kind == TokenKind.ERC721 else
+            (3, (ERC1155_TRANSFER_SINGLE, ERC1155_TRANSFER_BATCH))
+        )
         if len({
-            tx_log.topics[3] for tx_log in all_logs
+            tx_log.topics[recipient_topic] for tx_log in all_logs
             if tx_log.address == address and
             len(tx_log.topics) == 4 and
-            tx_log.topics[0] in (ERC1155_TRANSFER_SINGLE, ERC1155_TRANSFER_BATCH)
-        }) <= MULTISEND_SPAM_THRESHOLD:
+            tx_log.topics[0] in transfer_topics
+        } - {ZERO_ADDRESS_TOPIC}) <= MULTISEND_SPAM_THRESHOLD:
             return None
 
         with self.database.conn.read_ctx() as cursor:
@@ -1590,6 +1622,66 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
                 address=address,
                 chain_id=self.evm_inquirer.chain_id,
             ) else True
+
+    def _nft_spam_verdict(
+            self,
+            address: ChecksumEvmAddress,
+            token_kind: Literal[TokenKind.ERC721, TokenKind.ERC1155],
+            transaction: EvmTransaction,
+            all_logs: list[EvmTxReceiptLog],
+    ) -> bool | None:
+        """Return _is_spam_nft_transfer for the contract, computed once per transaction"""
+        if (key := (address, token_kind)) not in self._nft_spam_verdicts:
+            self._nft_spam_verdicts[key] = self._is_spam_nft_transfer(
+                address=address,
+                token_kind=token_kind,
+                transaction=transaction,
+                all_logs=all_logs,
+            )
+        return self._nft_spam_verdicts[key]
+
+    def _get_or_create_erc721_token(
+            self,
+            tx_log: EvmTxReceiptLog,
+            collectible_id: str | None,
+            transaction: EvmTransaction,
+            all_logs: list[EvmTxReceiptLog],
+    ) -> EvmToken:
+        """Return the ERC721 token of a transfer or approval log, creating it if it is new.
+
+        The decoding loop looks the log's token up as an ERC20, so it can't tell whether this id
+        is known. A known id is returned as it is, since giving get_or_create_evm_token a
+        protocol edits an existing token without ignoring it. A new one is marked as spam when
+        _is_spam_nft_transfer says so, whichever of its logs comes first in the transaction.
+
+        May raise:
+        - NotERC721Conformant if the contract is not an ERC721 one
+        """
+        if (token := get_evm_token(
+            evm_address=tx_log.address,
+            chain_id=self.evm_inquirer.chain_id,
+            token_kind=TokenKind.ERC721,
+            collectible_id=collectible_id,
+        )) is not None:
+            return token
+
+        is_spam = self._nft_spam_verdict(
+            address=tx_log.address,
+            token_kind=TokenKind.ERC721,
+            transaction=transaction,
+            all_logs=all_logs,
+        )
+        return get_or_create_evm_token(
+            userdb=self.database,
+            evm_address=tx_log.address,
+            chain_id=self.evm_inquirer.chain_id,
+            token_kind=TokenKind.ERC721,
+            collectible_id=collectible_id,
+            # the name check of the token creation still applies when this is not True
+            protocol=SPAM_PROTOCOL if is_spam is True else None,
+            evm_inquirer=self.evm_inquirer,
+            encounter=TokenEncounterInfo(tx_ref=transaction.tx_hash),
+        )
 
     def _maybe_decode_erc1155_transfer(
             self,
@@ -1640,13 +1732,12 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
                 token_kind=TokenKind.ERC1155,
                 collectible_id=str(token_id),
             )) is None:
-                if tx_log.address not in self._erc1155_spam_verdicts:
-                    self._erc1155_spam_verdicts[tx_log.address] = self._is_spam_erc1155_transfer(
-                        address=tx_log.address,
-                        transaction=transaction,
-                        all_logs=all_logs,
-                    )
-                is_spam = self._erc1155_spam_verdicts[tx_log.address]
+                is_spam = self._nft_spam_verdict(
+                    address=tx_log.address,
+                    token_kind=TokenKind.ERC1155,
+                    transaction=transaction,
+                    all_logs=all_logs,
+                )
                 found_token = get_or_create_evm_token(
                     userdb=self.database,
                     evm_address=tx_log.address,

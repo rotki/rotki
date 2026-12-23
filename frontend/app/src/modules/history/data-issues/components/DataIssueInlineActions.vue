@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import type { InlineRemediationAction, RemediationRequest } from '@/modules/history/data-issues/use-data-issue-remediation-actions';
 import { RuiButton, RuiIcon, type RuiIcons, RuiTooltip } from '@rotki/ui-library';
-import { get } from '@vueuse/shared';
-import { computed } from 'vue';
+import { get, set } from '@vueuse/shared';
+import { computed, ref, useId, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { canResolveManually, canRetry, IssueKind } from '@/modules/history/data-issues/constants';
 import { type DataIssue, IncompleteSwapPayload } from '@/modules/history/data-issues/schemas';
 import { issueEventIdentifier, issueGroupIdentifier } from '@/modules/history/data-issues/transforms';
+import { isDownstreamCostBasisIssue } from '@/modules/history/data-issues/use-data-issue-cost-basis-context';
 import { useAssetMovementMatchingAccess } from '@/modules/history/data-issues/use-issue-retry-state';
 
 const { activeAction, busy = false, compact = false, issue, succeededAction } = defineProps<{
@@ -34,6 +35,14 @@ interface ActionButtonSpec {
 
 const { t } = useI18n({ useScope: 'global' });
 const { allowed: matchingAllowed } = useAssetMovementMatchingAccess();
+const correctionsId = useId();
+const showDownstreamCorrections = ref<boolean>(false);
+
+const downstreamCostBasis = computed<boolean>(() => isDownstreamCostBasisIssue(issue));
+
+watch(() => issue.id, () => {
+  set(showDownstreamCorrections, false);
+});
 
 function matchTransferButton(primary = false): ActionButtonSpec {
   const matchingDisabled = !get(matchingAllowed);
@@ -48,20 +57,19 @@ function matchTransferButton(primary = false): ActionButtonSpec {
 }
 
 function missingPriceButtons(target: DataIssue): ActionButtonSpec[] {
-  const list: ActionButtonSpec[] = target.asset
-    ? [
-        { action: 'set_manual_price', icon: 'lu-dollar-sign', label: t('data_issues.inline_actions.set_price'), primary: true },
-        { action: 'ignore_asset', icon: 'lu-eye-off', label: t('data_issues.inline_actions.ignore_asset') },
-      ]
-    : [];
+  const list: ActionButtonSpec[] = [];
+  if (target.asset || target.priceAsset)
+    list.push({ action: 'set_manual_price', icon: 'lu-dollar-sign', label: t('data_issues.inline_actions.set_price'), primary: true });
+  if (target.asset && !target.priceAsset)
+    list.push({ action: 'ignore_asset', icon: 'lu-eye-off', label: t('data_issues.inline_actions.ignore_asset') });
   if (issueGroupIdentifier(target))
     list.push({ action: 'ignore_group', icon: 'lu-archive', label: t('data_issues.inline_actions.ignore_event') });
   return list;
 }
 
-function missingCostBasisButtons(): ActionButtonSpec[] {
+function missingCostBasisButtons(downstream: boolean): ActionButtonSpec[] {
   return [
-    { action: 'add_acquisition', icon: 'lu-plus', label: t('data_issues.inline_actions.add_acquisition'), primary: true },
+    { action: 'add_acquisition', icon: 'lu-plus', label: t('data_issues.inline_actions.add_acquisition'), primary: !downstream },
     matchTransferButton(false),
     { action: 'confirm_zero_basis', icon: 'lu-check', label: t('data_issues.inline_actions.confirm_zero_basis') },
   ];
@@ -141,7 +149,7 @@ const buttons = computed<ActionButtonSpec[]>(() => {
     case IssueKind.MISSING_PRICE:
       return missingPriceButtons(issue);
     case IssueKind.MISSING_COST_BASIS:
-      return missingCostBasisButtons();
+      return missingCostBasisButtons(get(downstreamCostBasis));
     case IssueKind.INCOMPLETE_SWAP:
       return incompleteSwapButtons(issue);
     case IssueKind.UNMATCHED_EXCHANGE_TRANSFER:
@@ -155,40 +163,61 @@ const buttons = computed<ActionButtonSpec[]>(() => {
 <template>
   <div
     v-if="buttons.length > 0"
-    class="flex flex-wrap items-center gap-1.5"
+    class="flex flex-col gap-1.5"
     data-testid="data-issue-inline-actions"
   >
-    <RuiTooltip
-      v-for="item in buttons"
-      :key="item.action"
-      :disabled="!item.tooltip"
-      :open-delay="300"
+    <button
+      v-if="downstreamCostBasis && !compact"
+      type="button"
+      class="inline-flex min-h-6 w-fit cursor-pointer items-center gap-1 rounded-sm text-xs font-medium text-rui-text-secondary hover:text-rui-text focus-visible:focus-ring"
+      :aria-expanded="showDownstreamCorrections"
+      :aria-controls="correctionsId"
+      data-testid="data-issue-downstream-corrections-toggle"
+      @click="showDownstreamCorrections = !showDownstreamCorrections"
     >
-      <template #activator>
-        <RuiButton
-          :size="compact ? 'xs' : 'sm'"
-          :variant="item.primary ? undefined : 'outlined'"
-          :color="item.primary ? 'primary' : undefined"
-          :loading="activeAction === item.action"
-          :disabled="busy || item.disabled"
-          :data-testid="`data-issue-inline-${item.action}`"
-          @click.stop="emit('action', { action: item.action, issue })"
-        >
-          <template #prepend>
-            <RuiIcon
-              :name="item.icon"
-              size="14"
-            />
-          </template>
-          {{ item.label }}
-        </RuiButton>
-      </template>
-      {{ item.tooltip }}
-    </RuiTooltip>
+      {{ t('data_issues.cost_basis.other_corrections') }}
+      <RuiIcon
+        :name="showDownstreamCorrections ? 'lu-chevron-up' : 'lu-chevron-down'"
+        size="14"
+      />
+    </button>
+    <div
+      v-if="!downstreamCostBasis || compact || showDownstreamCorrections"
+      :id="downstreamCostBasis && !compact ? correctionsId : undefined"
+      class="flex flex-wrap items-center gap-1.5"
+    >
+      <RuiTooltip
+        v-for="item in buttons"
+        :key="item.action"
+        :disabled="!item.tooltip"
+        :open-delay="300"
+      >
+        <template #activator>
+          <RuiButton
+            :size="compact ? 'xs' : 'sm'"
+            :variant="item.primary ? undefined : 'outlined'"
+            :color="item.primary ? 'primary' : undefined"
+            :loading="activeAction === item.action"
+            :disabled="busy || item.disabled"
+            :data-testid="`data-issue-inline-${item.action}`"
+            @click.stop="emit('action', { action: item.action, issue })"
+          >
+            <template #prepend>
+              <RuiIcon
+                :name="item.icon"
+                size="14"
+              />
+            </template>
+            {{ item.label }}
+          </RuiButton>
+        </template>
+        {{ item.tooltip }}
+      </RuiTooltip>
+    </div>
     <p
       v-if="successMessage"
       role="status"
-      class="basis-full flex items-center gap-1 text-xs text-rui-success m-0"
+      class="flex items-center gap-1 text-xs text-rui-success m-0"
       data-testid="data-issue-inline-success"
     >
       <RuiIcon

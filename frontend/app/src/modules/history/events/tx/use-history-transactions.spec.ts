@@ -15,6 +15,10 @@ import { useHistoryTransactionDecoding } from '@/modules/history/events/tx/use-h
 import { useHistoryTransactions } from '@/modules/history/events/tx/use-history-transactions';
 import { useHistoryEvents } from '@/modules/history/events/use-history-events';
 
+vi.mock('@/modules/session/use-scheduler-state', () => ({
+  useSchedulerState: vi.fn(() => ({ onHistoryFinished: vi.fn(), onHistoryStarted: vi.fn() })),
+}));
+
 vi.mock('@/modules/core/tasks/use-task-handler', async importOriginal => ({
   ...(await importOriginal<Record<string, unknown>>()),
   useTaskHandler: vi.fn().mockReturnValue({
@@ -110,6 +114,7 @@ vi.mock('@/modules/history/api/events/use-history-events-api', async () => {
       repullingEthStakingEvents,
       repullingExchangeEvents,
       repullingTransactions,
+      hasPendingTransactions: vi.fn<ReturnType<typeof useHistoryEventsApi>['hasPendingTransactions']>(),
       fetchTransactionsTask: vi.fn().mockResolvedValue({}),
       deleteHistoryEvent: vi.fn().mockResolvedValue(true),
       decodeTransactions: vi.fn().mockResolvedValue({}),
@@ -322,6 +327,19 @@ describe('useHistoryTransactions', () => {
       outcome.value = ok(found);
 
       expect(await useHistoryTransactions().repullingTransactions({})).toEqual(found);
+    });
+
+    it('should decode a targeted History retry with no new hashes before reporting completion', async () => {
+      const api = useHistoryEventsApi();
+      const payload = { address: '0xabc', chain: 'eth', fromTimestamp: 0, toTimestamp: 200 };
+      const retry = { needsDecoding: true, newHistoryEventsCount: 0, newTransactions: {}, newTransactionsCount: 0 };
+      outcome.value = ok(retry);
+      vi.mocked(api.hasPendingTransactions).mockResolvedValueOnce(false);
+
+      expect(await useHistoryTransactions().repullingTransactions(payload)).toEqual({ ...retry, decoding: 'complete' });
+      expect(api.decodeTransactions).toHaveBeenCalledExactlyOnceWith('eth', false);
+      expect(api.hasPendingTransactions).toHaveBeenCalledExactlyOnceWith(payload);
+      expect(api.decodeTransactions).toHaveBeenCalledBefore(vi.mocked(api.hasPendingTransactions));
     });
 
     it('should tell two bounded ranges apart', async () => {

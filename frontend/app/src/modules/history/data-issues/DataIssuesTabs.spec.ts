@@ -76,4 +76,15 @@ describe('dataIssuesTabs', () => {
 
     expect(refreshIssuesSummary).toHaveBeenCalledTimes(1);
   });
+
+  it('should suppress the profile-wide badge while reviewing issues in one report', async () => {
+    const wrapper = mount(DataIssuesTabs, {
+      global: { plugins: [createPinia(), createRuiPlugin({})] },
+      props: { reportScoped: true },
+    });
+
+    expect(wrapper.find('[data-testid="data-issues-tab-issues-count"]').exists()).toBe(false);
+    await wrapper.setProps({ reportScoped: false });
+    expect(wrapper.get('[data-testid="data-issues-tab-issues-count"]').text()).toBe('12');
+  });
 });

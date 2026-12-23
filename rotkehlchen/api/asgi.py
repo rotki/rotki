@@ -98,6 +98,7 @@ class AsgiWebsocketSubscriber:
         self.closed = False
         # closed because the session it was accepted under ended, see take_undelivered
         self.revoked = False
+        self.close_code: int | None = None
         # set by _serve_websocket; invoked on the event-loop thread with a close code,
         # to tear this connection down
         self.close_callback: Callable[[int], None] | None = None
@@ -119,6 +120,7 @@ class AsgiWebsocketSubscriber:
             self.queue.put_nowait(message)
         except asyncio.QueueFull:
             self._overflowed.append(message)
+            self.close_code = WS_CLOSE_TRY_AGAIN_LATER
             self.closed = True
             if self.close_callback is not None:
                 self.close_callback(WS_CLOSE_TRY_AGAIN_LATER)
@@ -131,6 +133,7 @@ class AsgiWebsocketSubscriber:
         moment the caller returns.
         """
         self.revoked = code == WS_CLOSE_POLICY_VIOLATION
+        self.close_code = code
         self.closed = True
         if self.close_callback is None:
             return
@@ -184,6 +187,7 @@ async def _serve_websocket(
         receive: Receive,
         send: Send,
         claims: SessionClaims | None = None,
+        is_session_active: Callable[[SessionClaims], bool] | None = None,
 ) -> None:
     """Serve one websocket connection: subscribe it to the notifier, drain its
     queue into the socket and echo back any client messages (parity with the
@@ -191,35 +195,75 @@ async def _serve_websocket(
     message = await receive()
     if message['type'] != 'websocket.connect':
         return
-    await send({'type': 'websocket.accept'})
+
+    loop = asyncio.get_running_loop()
     subscriber = AsgiWebsocketSubscriber(
-        loop=asyncio.get_running_loop(),
+        loop=loop,
         username=claims.username if claims is not None else None,
         sid=claims.sid if claims is not None else None,
     )
+    sender_task: asyncio.Task[None] | None = None
+    close_task: asyncio.Task[None] | None = None
+    accepted = False
+    closing = False
+    pending_close_code: int | None = None
 
     async def drain_queue() -> None:
         while True:
             text = await subscriber.queue.get()
             await send({'type': 'websocket.send', 'text': text})
 
-    sender_task = asyncio.create_task(drain_queue())
-
     async def close_connection(code: int) -> None:
-        sender_task.cancel()
-        with suppress(BaseException):  # swallow CancelledError and any send failure
-            await sender_task
+        nonlocal closing
+        if closing:
+            return
+        closing = True
+        if sender_task is not None:
+            sender_task.cancel()
+            with suppress(BaseException):  # swallow CancelledError and any send failure
+                await sender_task
         with suppress(Exception):  # the client may be gone already
             await send({'type': 'websocket.close', 'code': code})
 
     def on_close_requested(code: int) -> None:  # runs on the event-loop thread
+        nonlocal close_task, pending_close_code
+        if closing or close_task is not None:
+            return
         if code == WS_CLOSE_TRY_AGAIN_LATER:
             log.warning('Disconnecting a websocket client that stopped consuming messages')
-        asyncio.get_running_loop().create_task(close_connection(code))
+        if not accepted:
+            if pending_close_code is None:
+                pending_close_code = code
+            return
+        close_task = loop.create_task(close_connection(code))
 
     subscriber.close_callback = on_close_requested
+    # Subscribe before accepting the handshake so broadcasts and session revocations
+    # cannot race with the client receiving 101 Switching Protocols.
     notifier.subscribe(subscriber)
     try:
+        # Re-check after subscribing so a session revoked between the handshake gate
+        # and subscribe() cannot slip through with a live subscription.
+        if claims is not None and is_session_active is not None and not is_session_active(claims):
+            subscriber.revoked = True
+            subscriber.closed = True
+            with suppress(Exception):
+                await send({'type': 'websocket.close'})
+            return
+
+        if subscriber.closed:
+            with suppress(Exception):
+                await send({'type': 'websocket.close'})
+            return
+
+        await send({'type': 'websocket.accept'})
+        accepted = True
+        if pending_close_code is not None or subscriber.closed:
+            close_code = pending_close_code or subscriber.close_code or WS_CLOSE_POLICY_VIOLATION
+            await close_connection(close_code)
+            return
+
+        sender_task = asyncio.create_task(drain_queue())
         while True:
             message = await receive()
             if message['type'] == 'websocket.disconnect':
@@ -229,9 +273,14 @@ async def _serve_websocket(
     finally:
         subscriber.closed = True
         notifier.unsubscribe(subscriber)
-        sender_task.cancel()
-        with suppress(BaseException):  # swallow CancelledError and any send failure
-            await sender_task
+        if close_task is not None:
+            with suppress(BaseException):
+                await close_task
+        closing = True
+        if sender_task is not None:
+            sender_task.cancel()
+            with suppress(BaseException):  # swallow CancelledError and any send failure
+                await sender_task
         # give messages the client never received back to the notifier, so they
         # reach the /messages polling fallback instead of vanishing with the queue
         notifier.requeue_undelivered(subscriber.take_undelivered())
@@ -325,6 +374,15 @@ def create_asgi_app(
                 receive=receive,
                 send=send,
                 claims=claims,
+                is_session_active=(
+                    (
+                        lambda current: (
+                            rest_api.session_store is not None and
+                            rest_api.session_store.is_active(current.username, current.sid)
+                        )
+                    )
+                    if claims is not None else None
+                ),
             )
         elif LIVENESS_LANE_PATHS.fullmatch(scope['path']) is not None:
             await liveness_wsgi_app(scope, receive, send)

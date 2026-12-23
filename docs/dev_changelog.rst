@@ -7,6 +7,17 @@ This changelog documents API changes, schema modifications, and other developer-
 Unreleased
 ==========
 
+Historical price sources
+------------------------
+
+* ``PUT /api/(version)/settings`` rejects internal fiat sources ``ecb`` and ``xratescom`` in ``historical_price_oracles``. Colibri's ``GET /prices/oracle`` returns and accepts ``ecb`` as a source filter.
+* The historical asset and balance price endpoints can now use a cached USD price and a same-day exchange rate for ``only_cache_period`` requests. Current exchange rates are cached separately from historical prices.
+
+Solana transaction sync
+-----------------------
+
+* ``POST /api/(version)/blockchains/transactions`` now reports incomplete Solana queries through the existing HTTP 503 failure response. Sync logs and skips a signature after five null RPC responses or deserialization failures per account. Network errors and rate limits do not count toward this limit.
+
 Liquidity Pool Accounting
 -------------------------
 
@@ -27,7 +38,13 @@ Asset icons
 -----------
 
 * ``POST``, ``PUT`` and ``PATCH`` on ``/api/(version)/assets/icon/modify`` now require a logged-in user and return ``401`` otherwise.
-* ``POST`` and ``PUT`` on ``/api/(version)/assets/icon/modify`` now reject empty files with ``400`` and preserve the previous icon.
+* ``POST`` and ``PUT`` on ``/api/(version)/assets/icon/modify`` validate the file contents and reject invalid icons with ``400`` while preserving the previous icon. The file limit is 2 MiB. Raster icons must be static and at most 2048 × 2048 pixels.
+
+Transaction refetch
+-------------------
+
+* **New Endpoint**: ``GET /api/(version)/blockchains/transactions/refetch`` checks whether an EVM account still has pending transactions in the requested interval after decoding.
+* **Changed Endpoint**: ``POST /api/(version)/blockchains/transactions/refetch`` reports indexer failures for a specific chain and address. The optional ``needs_decoding`` flag signals pending EVM transactions in that window even when no new hashes were inserted.
 
 Google Calendar
 ---------------
@@ -181,7 +198,7 @@ Realized PnL and Historical Balances
 These endpoints are only available when the experimental accounting update is enabled.
 
 * **New Endpoint**: ``POST /api/(version)/history/events/pnl`` returns the realized PnL of the events matching a filter.
-* **New Endpoint**: ``POST /api/(version)/history/events/pnl/summary`` returns the totals, breakdowns, settings, rules and readiness shown in the PnL report.
+* **New Endpoint**: ``POST /api/(version)/history/events/pnl/summary`` returns the totals, breakdowns, settings, rules and readiness shown in the PnL report. The ``unruled_event_groups`` list groups the events behind ``unruled_events_count`` by type, subtype and counterparty (up to 100 largest groups with up to 20 newest events each) and includes ``default_rule_count`` for the full type and subtype across counterparties before truncation.
 * **New Endpoint**: ``POST /api/(version)/history/events/pnl/export`` exports the PnL report.
 * **New Endpoint**: ``POST /api/(version)/history/events/cost_basis`` returns the cost basis saved for the given events.
 * **New Endpoint**: ``POST /api/(version)/balances/historical/assets`` lists every asset an account ever had a positive balance in.
@@ -196,10 +213,14 @@ Data Issue Diagnostics and Repairs
 These endpoints are only available when the experimental accounting update is enabled.
 
 * **New Endpoints**: ``/api/(version)/data_issues/diagnostics/``: ``GET health`` and ``issues``, ``POST bucket_trace``, ``transaction``, ``bridge_match`` and ``exchange_transfer_match``.
+  The health response includes ``processing.cost_basis_pending`` even when the overall status reports a blocked or mismatched balance.
 * **New Endpoint**: ``GET /api/(version)/data_issues/(issue_id)/explanation`` explains one issue.
 * **New Endpoint**: ``PATCH /api/(version)/data_issues/(issue_id)/reopen`` reopens a resolved or dismissed issue.
 * **New Endpoints**: ``POST /api/(version)/data_issues/remediation_plans`` previews a repair, ``GET .../(plan_id)`` returns it, ``POST .../(plan_id)/apply`` applies it, ``PATCH .../(plan_id)/reject`` declines it and ``GET .../(plan_id)/verification`` reports whether it worked.
 * **Changed Endpoint**: ``GET /api/(version)/data_issues`` accepts ``event_identifiers``, ``manual_only``, and ``pnl_report_scope`` with ``pnl_from_timestamp`` and ``pnl_to_timestamp`` to list the open issues affecting a PnL report.
+  Active ``missing_cost_basis`` issues include ``missing_cost_basis_context`` with the bucket's earliest shortfall, profile-wide open count, authoritative ``bucket_processing_stops`` negative-balance stop, and active ``current_balance_mismatch``. Filtering exclusively to active ``missing_cost_basis`` issues also returns ``missing_cost_basis_summary`` grouped by bucket before pagination. The stop's ``applies_to_first_shortfall`` flag indicates whether it occurred at or before the first shortfall in historical balance order (timestamp, sequence index, event identifier). The context is also returned on reopen and in explanation ``facts``. Suggested actions may start with ``review_negative_balance``, ``review_first_shortfall`` or ``review_balance_mismatch``.
+  Missing price entries and issue details include ``price_asset`` when the manual price belongs to a different asset from the bucket. In this case the suggested price action uses that asset and omits the option to ignore the bucket asset. Changes to ETH prices also invalidate ETH2 cost basis.
+  Scoped results include ``num_unpriced_events`` for the whole report and ``missing_price_impact`` on price issues with identifiable PnL dependencies. Filtering to ``kind=missing_price`` in this scope prioritizes issues by the number of affected events before pagination.
 * **Changed Endpoint** ``GET /api/(version)/data_issues/(issue_id)`` now returns ``404`` for issues removed when a history event is deleted or replaced during redecoding. This includes dismissed and resolved issues. Bucket-scoped issues are kept.
 * **Changed Endpoint**: ``PATCH /api/(version)/data_issues/(issue_id)/resolve_manually`` accepts ``disposition``.
 

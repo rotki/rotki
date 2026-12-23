@@ -63,6 +63,14 @@ log = RotkehlchenLogsAdapter(logger)
 # or not-yet-indexed tokens can be re-queried once indexers catch up.
 PRICE_MISS_MIN_AGE_SECONDS: Final = DAY_IN_SECONDS
 
+# These providers always quote in USD and convert other fiat currencies locally.
+USD_PRICE_ORACLES: Final = {
+    HistoricalPriceOracle.DEFILLAMA,
+    HistoricalPriceOracle.ALCHEMY,
+    HistoricalPriceOracle.MORALIS,
+    HistoricalPriceOracle.BIRDEYE,
+}
+
 
 def _outage_flags(error: RemoteError) -> tuple[bool, bool]:
     """The rate_limited and remote_error flags for a price query that failed with `error`.
@@ -257,6 +265,7 @@ class PriceHistorian:
                 to_asset=to_asset,
                 timestamp=timestamp,
                 max_seconds_distance=max_seconds_distance,
+                same_day=from_asset.is_fiat() and to_asset.is_fiat(),
             )
             # we return None here by design to avoid making remote queries in cache-only mode
             return cached_price_entry.price if cached_price_entry is not None else None
@@ -475,9 +484,8 @@ class PriceHistorian:
         from_is_fiat = False
         to_is_fiat = False
         with suppress(UnknownAsset):
-            if from_asset.is_fiat():
-                from_is_fiat = True
-                to_is_fiat = to_asset.is_fiat()
+            from_is_fiat = from_asset.is_fiat()
+            to_is_fiat = to_asset == A_USD or to_asset.is_fiat()
 
         rate_limited = False
         remote_error = False
@@ -520,6 +528,7 @@ class PriceHistorian:
             timestamp=timestamp,
             max_seconds_distance=HOUR_IN_SECONDS,
             sources=sources,
+            same_day=from_is_fiat and to_is_fiat,
         )) is not None:
             return cached_price_entry.price
 
@@ -547,11 +556,24 @@ class PriceHistorian:
         # else cryptocompare also has historical fiat to fiat data
         for oracle, oracle_instance in zip(oracles, oracle_instances, strict=True):
             is_daily = oracle in DAILY_GRANULARITY_ORACLES
-            miss_ts = daystart_ts if is_daily else timestamp
-            if (oracle, miss_ts) in cached_misses:
+            oracle_ts = daystart_ts if is_daily else timestamp
+            if (oracle, oracle_ts) in cached_misses:
                 continue
 
-            if not oracle_instance.can_query_history(
+            # Keep the native quote and the fiat leg separate. An ECB correction
+            # can then change the conversion without refetching the crypto price.
+            convert_usd = (
+                not from_is_fiat and to_is_fiat and to_asset != A_USD and
+                oracle in USD_PRICE_ORACLES
+            )
+            cached_usd = GlobalDBHandler.get_historical_price(
+                from_asset=from_asset,
+                to_asset=A_USD,
+                timestamp=timestamp,
+                max_seconds_distance=HOUR_IN_SECONDS,
+                sources=(oracle,),
+            ) if convert_usd else None
+            if cached_usd is None and not oracle_instance.can_query_history(
                 from_asset=from_asset,
                 to_asset=to_asset,
                 timestamp=timestamp,
@@ -575,11 +597,30 @@ class PriceHistorian:
                 continue
 
             try:
-                price = oracle_instance.query_historical_price(
-                    from_asset=from_asset,
-                    to_asset=to_asset,
-                    timestamp=timestamp,
-                )
+                if cached_usd is not None:
+                    price = cached_usd.price
+                else:
+                    quote_asset = A_USD if convert_usd else to_asset
+                    price = oracle_instance.query_historical_price(
+                        from_asset=from_asset,
+                        to_asset=quote_asset,
+                        timestamp=timestamp,
+                    )
+                    # Coinbase selects and caches its own native trading pair.
+                    if oracle != HistoricalPriceOracle.COINBASE:
+                        GlobalDBHandler.add_historical_prices([HistoricalPrice(
+                            from_asset=from_asset,
+                            to_asset=quote_asset,
+                            source=oracle,
+                            timestamp=oracle_ts,
+                            price=price,
+                        )])
+                if convert_usd:
+                    price = Price(price * instance.query_historical_price(
+                        from_asset=A_USD,
+                        to_asset=to_asset,
+                        timestamp=timestamp,
+                    ))
             except NoPriceForGivenTimestamp as e:
                 if (
                     e.rate_limited is False and
@@ -590,7 +631,7 @@ class PriceHistorian:
                         else timestamp <= now - PRICE_MISS_MIN_AGE_SECONDS
                     )
                 ):
-                    candidate_misses.append((oracle, miss_ts))
+                    candidate_misses.append((oracle, oracle_ts))
                 else:
                     rate_limited = rate_limited or e.rate_limited
                     remote_error = remote_error or e.remote_error
@@ -614,15 +655,6 @@ class PriceHistorian:
                 to_asset=to_asset,
                 timestamp=timestamp,
             )
-            GlobalDBHandler.add_historical_prices([HistoricalPrice(
-                from_asset=from_asset,
-                to_asset=to_asset,
-                source=oracle,
-                # daily-granularity sources return the same price for the whole UTC
-                # day, so cache at day start to make it reusable by same-day queries
-                timestamp=daystart_ts if is_daily else timestamp,
-                price=price,
-            )])
             # Persist daily-granularity misses even when a later point-in-time oracle
             # succeeds so later same-day queries don't keep hitting the daily oracle
             if len(daily_misses := [
@@ -661,6 +693,48 @@ class PriceHistorian:
             rate_limited=rate_limited,
             remote_error=remote_error,
         )
+
+    @staticmethod
+    def get_cached_prices(
+            assets_timestamp: list[tuple[Asset, Timestamp]],
+            target_asset: Asset,
+            max_seconds_distance: int,
+    ) -> list[HistoricalPrice | None]:
+        """Read direct prices first, then reconstruct USD conversions entirely from cache."""
+        prices = GlobalDBHandler.get_historical_prices(
+            query_data=[(asset, target_asset, ts) for asset, ts in assets_timestamp],
+            max_seconds_distance=max_seconds_distance,
+        )
+        if target_asset == A_USD or not target_asset.is_fiat():
+            return prices
+
+        missing = [
+            (idx, asset, ts) for idx, (asset, ts) in enumerate(assets_timestamp)
+            if prices[idx] is None and not asset.is_fiat()
+        ]
+        usd_prices = GlobalDBHandler.get_historical_prices(
+            query_data=[(asset, A_USD, ts) for _, asset, ts in missing],
+            max_seconds_distance=max_seconds_distance,
+        )
+        conversions = [
+            (idx, native) for (idx, _, _), native in zip(missing, usd_prices, strict=True)
+            if native is not None and (
+                native.source in USD_PRICE_ORACLES or
+                native.source == HistoricalPriceOracle.COINBASE
+            )
+        ]
+        rates = GlobalDBHandler.get_historical_prices(
+            query_data=[(A_USD, target_asset, native.timestamp) for _, native in conversions],
+            max_seconds_distance=max_seconds_distance,
+            same_day=True,
+        )
+        for (idx, native), rate in zip(conversions, rates, strict=True):
+            if rate is not None:
+                prices[idx] = native._replace(
+                    to_asset=target_asset,
+                    price=Price(native.price * rate.price),
+                )
+        return prices
 
     @staticmethod
     def query_multiple_prices(

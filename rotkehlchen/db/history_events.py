@@ -24,6 +24,7 @@ from rotkehlchen.chain.bitcoin.validation import is_valid_btc_address
 from rotkehlchen.chain.evm.decoding.monerium.constants import CPT_MONERIUM
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.constants import HOUR_IN_SECONDS, ZERO
+from rotkehlchen.constants.assets import A_ETH, A_ETH2
 from rotkehlchen.db.cache import (
     IGNORED_CUSTOMIZED_EVENT_DUPLICATE_PREFIX,
     DBCacheDynamic,
@@ -576,25 +577,35 @@ class DBHistoryEvents:
             )
 
     def apply_manual_price_changes(self) -> None:
-        """Mark the cost basis stale for the manual historical prices that changed since
+        """Mark cost basis stale for manual edits and ECB revisions since
         this profile last looked, whichever profile changed them.
 
-        Manual prices live in the global DB, which all profiles of the data directory share,
-        so this runs both right after a change and at login. Only the recent changes are kept
+        All profiles share the global DB. Check for changes at login, after manual edits
+        and before scheduling or starting a cost basis pass. Only the recent changes are kept
         there, so a profile that missed some that were removed since marks its whole cost
         basis stale instead.
         """
         if is_accounting_update_enabled() is False:
             return  # keep the changes pending, to apply them once cost basis is computed
 
-        with self.db.user_write() as write_cursor:
-            last_change_id = write_cursor.execute(
+        def last_applied_id(cursor: DBCursor) -> int:
+            row = cursor.execute(
                 'SELECT value FROM key_value_cache WHERE name=?',
                 (DBCacheStatic.LAST_MANUAL_PRICE_CHANGE_ID.value,),
             ).fetchone()
-            changes, pruned_through = GlobalDBHandler.get_manual_price_changes(
-                after_id=(after_id := -1 if last_change_id is None else int(last_change_id[0])),
-            )
+            return -1 if row is None else int(row[0])
+
+        with self.db.conn.read_ctx() as cursor:
+            after_id = last_applied_id(cursor)
+        changes, pruned_through = GlobalDBHandler.get_manual_price_changes(after_id)
+        if not changes and after_id >= pruned_through:
+            return  # the scheduler usually has nothing to apply
+
+        with self.db.user_write() as write_cursor:
+            # Another caller may have advanced the profile while we read the global DB.
+            if (current_id := last_applied_id(write_cursor)) > after_id:
+                after_id = current_id
+                changes = [change for change in changes if change[0] > after_id]
             if after_id < pruned_through:  # changes this profile did not apply were removed
                 if (first_event := write_cursor.execute(
                     'SELECT MIN(timestamp) FROM history_events',
@@ -616,7 +627,7 @@ class DBHistoryEvents:
                             timestamp=timestamp,
                         )
                     except UnknownAsset as e:  # the asset was deleted along with its prices
-                        log.debug('Skipping manual price change of a deleted asset: %s', e)
+                        log.debug('Skipping price change of a deleted asset: %s', e)
 
             write_cursor.execute(
                 'INSERT OR REPLACE INTO key_value_cache(name, value) VALUES (?, ?)',
@@ -648,6 +659,8 @@ class DBHistoryEvents:
             assets = [from_asset.identifier]
             if to_asset != from_asset and not to_asset.is_fiat():
                 assets.append(to_asset.identifier)
+            if A_ETH.identifier in assets:  # PriceHistorian also uses ETH prices for ETH2 events.
+                assets.append(A_ETH2.identifier)
             placeholders = ','.join('?' * len(assets))
             row = write_cursor.execute(
                 f'SELECT MIN(timestamp) FROM history_events '

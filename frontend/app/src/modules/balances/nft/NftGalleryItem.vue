@@ -1,125 +1,71 @@
 <script setup lang="ts">
 import type { GalleryNft } from '@/modules/assets/nfts';
-import { RuiButton, RuiCard, RuiIcon, RuiTooltip } from '@rotki/ui-library';
+import { BigNumber } from '@rotki/common';
+import { RuiCard, RuiTooltip } from '@rotki/ui-library';
 import { get } from '@vueuse/shared';
-import { computed, type StyleValue } from 'vue';
+import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
+import { useAmountDisplaySettings, useScrambledValue } from '@/modules/assets/amount-display';
 import { AssetAmountDisplay, FiatDisplay } from '@/modules/assets/amount-display/components';
 import NftFloorPriceLabel from '@/modules/balances/nft/NftFloorPriceLabel.vue';
-import { useNftDomainWhitelist } from '@/modules/balances/nft/use-nft-domain-whitelist';
-import { useNftImage } from '@/modules/balances/nft/use-nft-image';
-import { useNftMediaSource } from '@/modules/balances/nft/use-nft-media';
-import AppImage from '@/modules/shell/components/AppImage.vue';
-import ConfirmPopover from '@/modules/shell/components/ConfirmPopover.vue';
+import NftMedia from '@/modules/balances/nft/NftMedia.vue';
 import ExternalLink from '@/modules/shell/components/ExternalLink.vue';
 import IconLink from '@/modules/shell/components/IconLink.vue';
 
-const { item } = defineProps<{
+const { hideCollection = false, item } = defineProps<{
   item: GalleryNft;
+  /** Inside an open collection, which already names it above the cards. */
+  hideCollection?: boolean;
 }>();
-
-const imageUrlSource = computed<string | null>(() => item.imageUrl);
-
-const { isVideo, onMediaError, renderedMedia, shouldRender } = useNftImage(imageUrlSource);
-
-/** The server of the metadata, which has to be allowed before the image is even known. */
-const metadataServer = computed<string | null>(() => (item.blockedDomain ? `https://${item.blockedDomain}` : null));
-const { source: allowedMetadataServer } = useNftMediaSource(metadataServer);
-
-const isMetadataBlocked = computed<boolean>(() => !!get(metadataServer) && !get(allowedMetadataServer));
-const isBlocked = computed<boolean>(() => get(isMetadataBlocked) || !get(shouldRender));
-
-const { allowDomain, domain, question } = useNftDomainWhitelist(
-  () => (get(isMetadataBlocked) ? get(metadataServer) : get(imageUrlSource)),
-);
-
-const name = computed(() => (item.name ? item.name : item.collection?.name));
 
 const { t } = useI18n({ useScope: 'global' });
 
-const mediaStyle = computed<StyleValue>(() => {
-  const backgroundColor = item.backgroundColor;
-  if (!get(shouldRender) || !backgroundColor)
-    return {};
+const name = computed<string | null>(() => item.name || item.collection.name);
 
-  return { backgroundColor };
-});
+/** More than one is only possible for an ERC1155 token, whose prices are of one. */
+const isMany = computed<boolean>(() => item.amount.gt(1));
+
+const { shouldShowAmount } = useAmountDisplaySettings();
+
+const { scrambledValue } = useScrambledValue({ value: () => item.amount });
+
+/** Hidden and scrambled as the other amounts are, and whole, since a part of an NFT would give the scrambling away. */
+const amount = computed<string>(() => BigNumber.max(get(scrambledValue).integerValue(), 2).toFormat());
+
+const hasPrice = computed<boolean>(() => !item.price.isZero() || !item.priceInAsset.isZero());
 </script>
 
 <template>
   <RuiCard
     no-padding
-    class="mx-auto overflow-hidden"
+    class="h-full overflow-hidden"
+    :class-names="{ content: 'h-full flex flex-col' }"
   >
-    <div class="relative flex">
-      <RuiTooltip
-        :options="{ placement: 'top' }"
-        :disabled="!isBlocked"
-        :open-delay="400"
-        class="w-full"
-        :class-names="{ tooltip: 'max-w-40' }"
+    <!-- The link lies over the media instead of around it, so the media's button to allow a domain is no part of it. -->
+    <div class="relative">
+      <NftMedia
+        :item="item"
+        allow-approval
+      />
+      <ExternalLink
+        v-if="item.externalLink"
+        :url="item.externalLink"
+        class="absolute inset-0"
+        :aria-label="name ?? undefined"
+        custom
+        data-testid="nft-external-link"
+      />
+      <span
+        v-if="isMany"
+        class="absolute top-2 right-2 rounded-full bg-black/70 px-2 text-caption font-medium text-white"
+        :class="{ blur: !shouldShowAmount }"
+        :aria-label="t('nft_gallery.amount', { amount })"
+        data-testid="nft-amount"
       >
-        <template #activator>
-          <ExternalLink
-            :url="item.externalLink"
-            class="w-full"
-            custom
-          >
-            <video
-              v-if="isVideo"
-              controls
-              width="auto"
-              :src="renderedMedia"
-              :style="mediaStyle"
-              class="w-full max-w-full h-auto object-contain aspect-square"
-              @error="onMediaError()"
-            />
-            <AppImage
-              v-else
-              :src="renderedMedia"
-              fit="contain"
-              :style="mediaStyle"
-              width="100%"
-              class="object-contain aspect-square"
-              @error="onMediaError()"
-            />
-          </ExternalLink>
-        </template>
-
-        {{ t('nft_balance_table.hidden_hint') }}
-      </RuiTooltip>
-
-      <ConfirmPopover
-        v-if="isBlocked"
-        class="absolute right-2 bottom-2"
-        :question="question"
-        @confirm="allowDomain()"
-      >
-        <template #activator="{ attrs }">
-          <RuiTooltip
-            :options="{ placement: 'top' }"
-            :open-delay="400"
-          >
-            <template #activator>
-              <RuiButton
-                class="p-2!"
-                icon
-                data-testid="nft-allow-domain"
-                v-bind="attrs"
-              >
-                <RuiIcon
-                  name="lu-lock-keyhole-open"
-                  size="16"
-                />
-              </RuiButton>
-            </template>
-            {{ t('nft_gallery.allow_domain') }}
-            <strong class="text-rui-warning-lighter">{{ domain }}</strong>
-          </RuiTooltip>
-        </template>
-      </ConfirmPopover>
+        {{ t('nft_gallery.amount_badge', { amount }) }}
+      </span>
     </div>
-    <div class="p-4 flex flex-col min-w-0">
+    <div class="p-4 flex flex-col flex-1 min-w-0">
       <RuiTooltip
         :options="{ placement: 'top' }"
         :open-delay="400"
@@ -131,34 +77,38 @@ const mediaStyle = computed<StyleValue>(() => {
         </template>
         {{ name }}
       </RuiTooltip>
-      <RuiTooltip
-        v-if="item.collection"
-        :options="{ placement: 'top' }"
-        :open-delay="400"
-        :disabled="!item.collection.description"
-        :class-names="{ tooltip: 'max-w-80' }"
-        class="block truncate text-body-2 text-rui-text-secondary"
+      <div
+        v-if="!hideCollection"
+        class="truncate text-body-2 text-rui-text-secondary min-h-5"
+        data-testid="nft-card-collection"
       >
-        <template #activator>
-          {{ item.collection.name }}
-        </template>
-        {{ item.collection.description }}
-      </RuiTooltip>
-      <div class="mt-4 flex items-end justify-between gap-2">
-        <div class="flex flex-col min-w-0">
-          <AssetAmountDisplay
-            class="font-medium"
-            :amount="item.priceInAsset"
-            :asset="item.priceAsset"
-          />
+        {{ item.collection.name }}
+      </div>
+      <div class="mt-auto pt-4 flex items-end justify-between gap-2">
+        <div
+          v-if="hasPrice"
+          class="flex flex-col min-w-0"
+        >
           <FiatDisplay
-            class="text-body-2 text-rui-text-secondary"
-            :value="item.price"
-            no-scramble
-            symbol="ticker"
+            class="font-medium"
+            :value="item.value"
           />
+          <div class="flex flex-wrap items-center gap-x-1 text-body-2 text-rui-text-secondary">
+            <AssetAmountDisplay
+              :amount="item.priceInAsset"
+              :asset="item.priceAsset"
+            />
+            <span v-if="isMany">{{ t('nft_gallery.each') }}</span>
+          </div>
           <NftFloorPriceLabel v-if="item.isFloorPrice" />
         </div>
+        <span
+          v-else
+          class="text-body-2 text-rui-text-secondary"
+          data-testid="nft-no-price"
+        >
+          {{ t('nft_gallery.no_price') }}
+        </span>
         <IconLink
           v-if="item.permalink"
           :url="item.permalink"

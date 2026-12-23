@@ -1,4 +1,4 @@
-import { type AssetInfoWithId, NumericString } from '@rotki/common';
+import { type AssetInfoWithId, type BigNumber, NumericString } from '@rotki/common';
 import { z } from 'zod';
 
 /**
@@ -12,9 +12,8 @@ export interface NftAsset extends AssetInfoWithId {
 }
 
 const NftCollectionInfo = z.object({
-  bannerImage: z.string().nullable(),
-  description: z.string().nullable(),
-  largeImage: z.string().nullable(),
+  /** The contract, which is what makes a collection. */
+  address: z.string(),
   name: z.string().nullable(),
 });
 
@@ -22,8 +21,9 @@ const Nft = z.object({
   backgroundColor: z.string().nullable(),
   /** The server that has the name and the image, while the user does not allow to contact it. */
   blockedDomain: z.string().nullable(),
-  // The backend sends null for an NFT that belongs to no collection.
-  collection: NftCollectionInfo.nullable(),
+  /** How many the account holds, more than one only for an ERC1155 token. The prices are of one. */
+  amount: NumericString,
+  collection: NftCollectionInfo,
   externalLink: z
     .string()
     .nullable()
@@ -43,14 +43,30 @@ export type Nft = z.infer<typeof Nft>;
 
 export interface GalleryNft extends Nft {
   address: string;
+  /** The price times the amount, in the main currency. */
+  value: BigNumber;
 }
 
 const Nfts = z.record(z.string(), z.array(Nft));
 
 export type Nfts = z.infer<typeof Nfts>;
 
+/** What one account holds of a collection, counting also the NFTs past the plan limit. */
+const NftCollectionHolding = z.object({
+  address: z.string(),
+  name: z.string().nullable(),
+  nfts: z.number(),
+  owner: z.string(),
+  /** How many of the NFTs the plan shows. */
+  shown: z.number(),
+  value: NumericString,
+});
+
+export type NftCollectionHolding = z.infer<typeof NftCollectionHolding>;
+
 export const NftResponse = z.object({
   addresses: Nfts,
+  collections: z.array(NftCollectionHolding),
   entriesFound: z.number(),
   entriesLimit: z.number(),
 });

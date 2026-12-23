@@ -259,6 +259,8 @@ INSERT OR IGNORE INTO price_history_source_types(type, seq) VALUES ('J', 10);
 INSERT OR IGNORE INTO price_history_source_types(type, seq) VALUES ('K', 11);
 /* BIRDEYE */
 INSERT OR IGNORE INTO price_history_source_types(type, seq) VALUES ('L', 12);
+/* ECB */
+INSERT OR IGNORE INTO price_history_source_types(type, seq) VALUES ('M', 13);
 """
 
 DB_CREATE_PRICE_HISTORY = """

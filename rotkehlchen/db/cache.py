@@ -231,6 +231,7 @@ class DBCacheDynamic(Enum):
     ZKSYNC_LITE_HISTORY_SYNCED: Final = 'zksync_lite_history_synced_{address}', _deserialize_int_from_str  # noqa: E501
     SOLANA_TOKEN_ACCOUNT: Final = 'solana_token_account_{address}', _deserialize_solana_token_account_from_str  # noqa: E501
     SOLANA_TX_PRE_WSOL_BALANCES: Final = 'solana_tx_pre_wsol_balances_{signature}', _deserialize_solana_pre_wsol_balances_from_str  # noqa: E501
+    SOLANA_PENDING_SIGNATURES: Final = 'solana_pending_signatures_{address}', lambda x: x
     SOLANA_TX_BACKFILL_FROM_SLOT: Final = 'solana_tx_backfill_from_slot_{address}', _deserialize_int_from_str  # noqa: E501
     SOLANA_TX_BACKFILL_FAILED_ATTEMPTS: Final = 'solana_tx_backfill_failed_attempts_{address}', _deserialize_int_from_str  # noqa: E501
     CUSTOMIZED_EVENT_ORIGINAL_SEQ_IDX: Final = 'customized_event_original_{group_identifier}_{sequence_index}', _deserialize_int_from_str  # noqa: E501

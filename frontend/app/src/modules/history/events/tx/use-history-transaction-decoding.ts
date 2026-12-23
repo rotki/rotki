@@ -1,11 +1,12 @@
 import { createSharedComposable } from '@vueuse/core';
 import { get } from '@vueuse/shared';
-import { map as mapResult, ok, type Result } from 'plainfp/result';
+import { err, map as mapResult, ok, type Result } from 'plainfp/result';
 import { useI18n } from 'vue-i18n';
 import { msg } from '@/message-key';
 import { logger } from '@/modules/core/common/logging/logging';
 import { useSupportedChains } from '@/modules/core/common/use-supported-chains';
-import { combineSettled, onActionableError, type TaskError } from '@/modules/core/tasks/task-result';
+import { captureSession } from '@/modules/core/session/session-lifecycle';
+import { Cancelled, combineSettled, onActionableError, type TaskError } from '@/modules/core/tasks/task-result';
 import { useHistoryEventsApi } from '@/modules/history/api/events/use-history-events-api';
 import { decodeActivity } from '@/modules/history/events/tx/decode.activity';
 import { redecodeFlow } from '@/modules/history/events/tx/redecode.flow';
@@ -38,7 +39,7 @@ export const useHistoryTransactionDecoding = createSharedComposable(() => {
   const { t } = useI18n({ useScope: 'global' });
 
   const { decodeTransactions } = useHistoryEventsApi();
-  const { cancelByKind, submitTask } = useNativeTask();
+  const { cancelByKind, statusOf, submitTask } = useNativeTask();
   const { getUndecodedTransactionStatus, resetUndecodedTransactionsStatus } = useDecodingStatusStore();
   const { allTxChainsInfo, getChainName } = useSupportedChains();
   const { fetchUndecodedTransactionsBreakdown } = useUndecodedTransactionsStatus();
@@ -81,6 +82,22 @@ export const useHistoryTransactionDecoding = createSharedComposable(() => {
     onActionableError(outcome, error => logger.error(error.message));
     return outcome;
   };
+
+  /**
+   * A decode awaiting polling may have finished before the refetch inserted transactions.
+   * Wait for that activity to settle so concurrent refetches can share a fresh pass.
+   */
+  async function decodeAfterRefetch(chain: string): Promise<Result<void, TaskError>> {
+    if (statusOf(decodeActivity.kind, ...decodeActivity.partsOf({ chain, ignoreCache: false })).active) {
+      const sameSession = captureSession();
+      const previous = await decodeTransactionsTask(chain);
+      if (!sameSession())
+        return err(Cancelled({ message: 'session ended' }));
+      if (!previous.ok)
+        return previous;
+    }
+    return decodeTransactionsTask(chain);
+  }
 
   /**
    * Decodes what is pending on every chain the backend reports undecoded transactions for.
@@ -158,6 +175,7 @@ export const useHistoryTransactionDecoding = createSharedComposable(() => {
   return {
     cancelDecoding,
     checkMissingEventsAndRedecode,
+    decodeAfterRefetch,
     decodeTransactionsTask,
     // Re-exported because a decode is always preceded by a read of what is left to decode.
     fetchUndecodedTransactionsBreakdown,
