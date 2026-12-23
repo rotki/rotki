@@ -9,6 +9,8 @@ from zipfile import ZipFile
 import pytest
 import requests
 
+from rotkehlchen.api.result import OkResult
+from rotkehlchen.api.services.assets import AssetsService
 from rotkehlchen.constants import APPDIR_NAME, DAY_IN_SECONDS, HOUR_IN_SECONDS
 from rotkehlchen.constants.assets import A_ETH, A_ETH_EURE, A_EUR, A_KFEE, A_USD
 from rotkehlchen.externalapis.ecb import ECBRates, _download
@@ -406,6 +408,15 @@ def test_crypto_conversion_tracks_ecb_revision(
 ) -> None:
     ecb = ECBRates(tmp_path, persist=True)
     query = price_historian.query_historical_price
+    service = AssetsService(MagicMock())
+
+    def cached_price(timestamp: Timestamp, period: int) -> FVal | None:
+        result = service.get_historical_assets_price([(A_ETH, timestamp)], A_EUR, period)
+        assert isinstance(result, OkResult)
+        if (value := result.result['assets'].get('ETH', {}).get(timestamp)) is None:
+            return None
+        return FVal(value)
+
     direct = HistoricalPrice(
         A_ETH, A_GBP, HistoricalPriceOracle.COINGECKO, FRIDAY, Price(FVal(99)),
     )
@@ -418,8 +429,17 @@ def test_crypto_conversion_tracks_ecb_revision(
         }) as oracle,
     ):
         assert query(A_ETH, A_EUR, FRIDAY) == 120 * (1 / FVal('1.2'))
+        assert cached_price(FRIDAY, DAY_IN_SECONDS) == 120 * (1 / FVal('1.2'))
+        assert cached_price(Timestamp(FRIDAY - 1), DAY_IN_SECONDS) is None
+        later = Timestamp(FRIDAY + HOUR_IN_SECONDS + 1)
+        GlobalDBHandler.add_historical_prices([HistoricalPrice(
+            A_ETH, A_USD, HistoricalPriceOracle.DEFILLAMA, later, Price(FVal(144)),
+        )])
+        assert cached_price(later, HOUR_IN_SECONDS) is None
+        assert cached_price(later, DAY_IN_SECONDS) == 144 * (1 / FVal('1.2'))
         ecb._refresh_at = 0
         assert query(A_USD, A_EUR, FRIDAY) == 1 / FVal('1.4')
+        assert cached_price(FRIDAY, DAY_IN_SECONDS) == 120 * (1 / FVal('1.4'))
         assert query(A_ETH, A_EUR, FRIDAY) == 120 * (1 / FVal('1.4'))
         assert query(A_ETH, A_USD, FRIDAY) == 120
         oracle.assert_called_once()

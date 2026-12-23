@@ -1529,6 +1529,7 @@ class GlobalDBHandler:
             query_data: list[tuple[Asset, Asset, Timestamp]],
             max_seconds_distance: int,
             source: HistoricalPriceOracle | None = None,
+            same_day: bool = False,
     ) -> list[HistoricalPrice | None]:
         """Given a list of from/to/timestamp data to query returns all values
         that could be found in the DB and None for those that could not be found.
@@ -1597,7 +1598,9 @@ class GlobalDBHandler:
                 dayend = daystart + DAY_IN_SECONDS
                 hi = queried_timestamp + max_seconds_distance
                 left_lo = queried_timestamp - max_seconds_distance
-                if source in (HistoricalPriceOracle.XRATESCOM, HistoricalPriceOracle.ECB):
+                if same_day or source in (
+                    HistoricalPriceOracle.XRATESCOM, HistoricalPriceOracle.ECB,
+                ):
                     hi = min(hi, dayend - 1)
                     left_lo = max(left_lo, daystart)
                 if serialized_source is None:

@@ -695,6 +695,48 @@ class PriceHistorian:
         )
 
     @staticmethod
+    def get_cached_prices(
+            assets_timestamp: list[tuple[Asset, Timestamp]],
+            target_asset: Asset,
+            max_seconds_distance: int,
+    ) -> list[HistoricalPrice | None]:
+        """Read direct prices first, then reconstruct USD conversions entirely from cache."""
+        prices = GlobalDBHandler.get_historical_prices(
+            query_data=[(asset, target_asset, ts) for asset, ts in assets_timestamp],
+            max_seconds_distance=max_seconds_distance,
+        )
+        if target_asset == A_USD or not target_asset.is_fiat():
+            return prices
+
+        missing = [
+            (idx, asset, ts) for idx, (asset, ts) in enumerate(assets_timestamp)
+            if prices[idx] is None and not asset.is_fiat()
+        ]
+        usd_prices = GlobalDBHandler.get_historical_prices(
+            query_data=[(asset, A_USD, ts) for _, asset, ts in missing],
+            max_seconds_distance=max_seconds_distance,
+        )
+        conversions = [
+            (idx, native) for (idx, _, _), native in zip(missing, usd_prices, strict=True)
+            if native is not None and (
+                native.source in USD_PRICE_ORACLES or
+                native.source == HistoricalPriceOracle.COINBASE
+            )
+        ]
+        rates = GlobalDBHandler.get_historical_prices(
+            query_data=[(A_USD, target_asset, native.timestamp) for _, native in conversions],
+            max_seconds_distance=max_seconds_distance,
+            same_day=True,
+        )
+        for (idx, native), rate in zip(conversions, rates, strict=True):
+            if rate is not None:
+                prices[idx] = native._replace(
+                    to_asset=target_asset,
+                    price=Price(native.price * rate.price),
+                )
+        return prices
+
+    @staticmethod
     def query_multiple_prices(
             assets_timestamp: list[tuple[Asset, Timestamp]],
             target_asset: Asset,

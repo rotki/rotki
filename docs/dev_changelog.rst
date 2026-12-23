@@ -11,6 +11,7 @@ Historical price sources
 ------------------------
 
 * ``PUT /api/(version)/settings`` rejects internal fiat sources ``ecb`` and ``xratescom`` in ``historical_price_oracles``. Colibri's ``GET /prices/oracle`` returns and accepts ``ecb`` as a source filter.
+* The historical asset and balance price endpoints can now use a cached USD price and a same-day exchange rate for ``only_cache_period`` requests. Current exchange rates are cached separately from historical prices.
 
 Liquidity Pool Accounting
 -------------------------
