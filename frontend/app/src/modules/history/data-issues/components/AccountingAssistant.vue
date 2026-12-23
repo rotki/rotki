@@ -8,7 +8,8 @@ import { IssueKind } from '@/modules/history/data-issues/constants';
 import { PremiumFeature, useFeatureAccess } from '@/modules/premium/use-feature-access';
 import InternalLink from '@/modules/shell/components/InternalLink.vue';
 
-const { context } = defineProps<{
+const { busy = false, context } = defineProps<{
+  busy?: boolean;
   context: 'triage' | { id: number; kind: string } | { report: 'readiness' | 'drivers'; filter: PnlSummaryFilter };
 }>();
 
@@ -85,7 +86,12 @@ watch([prompt, expanded], () => set(feedback, ''));
 </script>
 
 <template>
-  <div class="flex flex-col items-start gap-2 text-sm">
+  <div
+    class="flex flex-col items-start gap-2 text-sm"
+    :class="{ 'opacity-60': busy }"
+    :aria-busy="busy"
+    :inert="busy"
+  >
     <button
       type="button"
       class="assistant-wash flex w-full max-w-3xl items-center justify-between gap-3 p-3 text-left hover:bg-rui-hover"

@@ -6,7 +6,6 @@ import { get } from '@vueuse/shared';
 import { computed, useTemplateRef } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useCountFormatter } from '@/modules/assets/amount-display/use-count-formatter';
-import AccountingAssistant from '@/modules/history/data-issues/components/AccountingAssistant.vue';
 import PnlIncompleteInputsAlert from '@/modules/history/pnl/components/PnlIncompleteInputsAlert.vue';
 import { formatUtcDate, isStaleAfterPeriod } from '@/modules/history/pnl/pnl-period';
 import { ProcessingState } from '@/modules/statistics/historical-balances/use-historical-balances-processing';
@@ -49,13 +48,6 @@ const unprocessedFromDate = computed<string | null>(() => {
 
 const staleAfterPeriod = computed<boolean>(() =>
   get(isStale) && isStaleAfterPeriod(summary?.health.unprocessedFromTs, filter?.toTimestamp));
-
-const showReadiness = computed<boolean>(() => Boolean(summary && (
-  (get(isStale) && !get(staleAfterPeriod))
-  || summary.health.openDataIssues.total > 0
-  || summary.totals.numUnpricedEvents > 0
-  || summary.unruledEventsCount > 0
-)));
 
 const staleAlertType = computed<'info' | 'warning'>(() => (get(staleAfterPeriod) ? 'info' : 'warning'));
 
@@ -219,9 +211,5 @@ defineExpose({ reviewUnruled });
     :updating="updating"
     @review-issues="emit('review-issues')"
     @rule-saved="emit('rule-saved')"
-  />
-  <AccountingAssistant
-    v-if="filter && showReadiness && !updating && !isProcessing"
-    :context="{ report: 'readiness', filter }"
   />
 </template>

@@ -8,7 +8,6 @@ import { useAmountDisplaySettings } from '@/modules/assets/amount-display';
 import { FiatDisplay } from '@/modules/assets/amount-display/components';
 import { NO_COLLECTION_RESOLVE, useAssetInfoRetrieval } from '@/modules/assets/use-asset-info-retrieval';
 import { useSupportedChains } from '@/modules/core/common/use-supported-chains';
-import AccountingAssistant from '@/modules/history/data-issues/components/AccountingAssistant.vue';
 import PnlMonthlyChart from '@/modules/history/pnl/components/PnlMonthlyChart.vue';
 import { computeTaxableSplit, type TaxableSplit } from '@/modules/history/pnl/pnl-chart';
 
@@ -31,7 +30,6 @@ const {
   fromTimestamp,
   insights,
   profitCurrency,
-  showAssistant = false,
   toTimestamp,
   totals,
 } = defineProps<{
@@ -39,7 +37,6 @@ const {
   fromTimestamp?: number;
   insights: PnlInsights;
   profitCurrency: string;
-  showAssistant?: boolean;
   toTimestamp?: number;
   totals: PnlTotals;
 }>();
@@ -263,8 +260,4 @@ const assetHighlights = computed<AssetHighlightRow[]>(() => {
       </div>
     </section>
   </div>
-  <AccountingAssistant
-    v-if="showAssistant"
-    :context="{ report: 'drivers', filter: { fromTimestamp, toTimestamp } }"
-  />
 </template>

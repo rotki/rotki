@@ -114,16 +114,6 @@ describe('pnl health alerts', () => {
     set(mockLocale, '');
   });
 
-  it('should offer the readiness prompt only for problems affecting the loaded period', async () => {
-    const wrapper = mountAlerts({ health: makeHealth({ stale: true, unprocessedFromTs: JAN_15_2026_MS }), toTimestamp: END_OF_2025 });
-    expect(wrapper.text()).not.toContain('ai_assistant.pnl_readiness');
-    await wrapper.setProps({ filter: { toTimestamp: END_OF_2026 } });
-    expect(wrapper.text()).toContain('ai_assistant.pnl_readiness');
-    await wrapper.setProps({ updating: true });
-    expect(wrapper.text()).not.toContain('ai_assistant.pnl_readiness');
-    expect(mountAlerts({ health: makeHealth({ openDataIssues: { byKind: { missing_price: 1 }, total: 1 } }) }).text()).toContain('ai_assistant.pnl_readiness');
-  });
-
   it('should render nothing when cost basis is fresh and inputs are complete', () => {
     const wrapper = mountAlerts();
 
