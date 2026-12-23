@@ -548,18 +548,32 @@ class SolanaInquirer(SolanaRPCMixin):
         - RemoteError if there is a problem with querying the external service.
         - DeserializationError if there is a problem deserializing the transaction data.
         """
+        received_null = False
+
         def get_transaction(client: Client) -> EncodedConfirmedTransactionWithStatusMeta:
+            nonlocal received_null
+
             if (response := client.get_transaction(
                 tx_sig=signature,
                 max_supported_transaction_version=1,  # include v0 and v1 transactions
             ).value) is None:
+                received_null = True
                 raise RPCException(f'Empty response for solana tx {signature!s}')
 
             return response
 
-        return self.deserialize_solana_tx_from_rpc(
-            raw_tx=self.query(method=get_transaction, only_archive_nodes=True),
-        )
+        try:
+            raw_tx = self.query(method=get_transaction, only_archive_nodes=True)
+        except RemoteError as e:
+            if not received_null:
+                raise
+
+            raise RemoteError(
+                f'Empty response from the RPC for solana tx {signature!s}',
+                cause=FailureCause.BAD_DATA,
+            ) from e
+
+        return self.deserialize_solana_tx_from_rpc(raw_tx=raw_tx)
 
     def _query_address_lookup_table(
             self,

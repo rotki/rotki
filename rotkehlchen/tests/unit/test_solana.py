@@ -1082,8 +1082,20 @@ def test_archive_queries_prefer_helius(
         deserialize.assert_called_once_with(raw_tx=raw_tx)
         helius_client.get_transaction.assert_called_once()
         public_client.get_transaction.return_value = SimpleNamespace(value=None)
-        with pytest.raises(RemoteError):
+        with pytest.raises(RemoteError) as exc:
             solana_inquirer.get_transaction_for_signature(signature)
+        assert str(exc.value) == f'Empty response from the RPC for solana tx {signature!s}'
+        assert exc.value.cause == FailureCause.BAD_DATA
+
+        public_client.get_transaction.side_effect = SolanaRpcException('offline')
+        with pytest.raises(RemoteError) as exc:
+            solana_inquirer.get_transaction_for_signature(signature)
+        assert exc.value.cause == FailureCause.BAD_DATA
+
+        helius_client.get_transaction.side_effect = SolanaRpcException('offline')
+        with pytest.raises(RemoteError) as exc:
+            solana_inquirer.get_transaction_for_signature(signature)
+        assert exc.value.cause == FailureCause.NETWORK
         assert deserialize.call_count == 1
 
 
