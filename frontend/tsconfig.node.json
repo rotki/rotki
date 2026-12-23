@@ -13,6 +13,7 @@
     "scripts/**/*",
     "app/shared/cargo-env.ts",
     "app/shared/live-check.ts",
+    "app/shared/process-identity.ts",
     "app/shared/port-utils.ts",
     "app/shared/uv.ts",
     "app/shared/starling/**/*"

@@ -6,8 +6,10 @@ launch path, native dialogs, tray, auto-update, or anything gated on `isPackaged
 
 ## Start and attach
 
-`pnpm run live-check start --mode electron` picks a free CDP port in 9300-9399 (or
-`--debugger-port <port>`) and returns it as `urls.cdp`.
+`pnpm run live-check start --mode electron` reserves a free CDP port in 9300-9399 (or
+`--debugger-port <port>`) and returns it as `urls.cdp`. It refuses a second Electron session from
+the same checkout: the dev main build in `app/dist` is shared per checkout and bakes in the Vite
+URL, so both windows would load one app. Electron sessions from different checkouts are fine.
 
 - Attach with a DevTools MCP server started with `--browserUrl <urls.cdp>`. MCP servers read their
   arguments when the agent session starts, so either pass `--debugger-port` with the port the

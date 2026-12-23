@@ -39,6 +39,11 @@ export function managedEnvFile(session: string): string {
   return path.join(resolveInstanceParent(), `${FILE_PREFIX}${session}.env`);
 }
 
+/** Where the session's process pool records the children it starts. */
+export function childrenFile(session: string): string {
+  return path.join(resolveInstanceParent(), `${FILE_PREFIX}${session}.children.jsonl`);
+}
+
 export function writeSession(record: SessionRecord): void {
   fs.mkdirSync(resolveInstanceParent(), { recursive: true });
   atomicWriteJson(sessionFile(record.session), record);
@@ -65,7 +70,7 @@ export function listSessionNames(): string[] {
 /** Removes the session's own files. The instance dir is removed separately, by `cleanInstance`. */
 export function removeSessionFiles(session: string): string[] {
   const removed: string[] = [];
-  for (const file of [managedEnvFile(session), sessionFile(session)]) {
+  for (const file of [managedEnvFile(session), childrenFile(session), sessionFile(session)]) {
     if (fs.existsSync(file)) {
       fs.rmSync(file, { force: true });
       removed.push(file);

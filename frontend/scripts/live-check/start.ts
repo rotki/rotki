@@ -12,13 +12,15 @@ import {
   pickFreshName,
   serviceUrls,
 } from '../../app/shared/live-check';
+import { CHILDREN_FILE_ENV } from '../../app/shared/process-identity';
 import { errorMessage } from '../dev-instance/format';
 import { resolveInstanceDir } from '../dev-instance/paths';
 import { MAX_PORT, portsForSlot } from '../dev-instance/port-registry';
 import { readMetadata } from '../dev-instance/sidecar';
-import { findFreePort, isAlive, isPortFree, spawnLauncher } from './processes';
+import { releasePort, reservePort } from './port-lock';
+import { isAlive, isPortFree, spawnLauncher } from './processes';
 import { stopRecordedSession, stopSession } from './stop';
-import { managedEnvFile, sessionFile, type SessionRecord, writeSession } from './store';
+import { childrenFile, listSessionNames, managedEnvFile, readSession, sessionFile, type SessionRecord, writeSession } from './store';
 
 /** Electron's CDP port is picked here: below the instance block at 13000 and away from 9229. */
 const DEBUGGER_PORT_RANGE = [9300, 9399] as const;
@@ -47,6 +49,26 @@ export interface StartResult {
   logs: { launcher: string; services: string };
   userData: string;
   stop: string;
+}
+
+/**
+ * Whether the CDP endpoint is this session's Electron: one of its pages is this session's app.
+ * Any Electron answers `/json/version`, so that alone could hand the caller another session.
+ */
+async function cdpServesApp(cdpUrl: string, appUrl: string): Promise<boolean> {
+  try {
+    const response = await fetch(`${cdpUrl}/json/list`, { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+    if (!response.ok)
+      return false;
+    const targets: unknown = await response.json();
+    return Array.isArray(targets) && targets.some((target: unknown) => {
+      const url = typeof target === 'object' && target !== null ? Reflect.get(target, 'url') : undefined;
+      return typeof url === 'string' && url.startsWith(appUrl);
+    });
+  }
+  catch {
+    return false;
+  }
 }
 
 async function answers(url: string): Promise<boolean> {
@@ -79,11 +101,15 @@ async function waitForSlot(record: SessionRecord, deadline: number): Promise<num
 
 async function waitForServices(record: SessionRecord, urls: LiveCheckUrls, deadline: number): Promise<void> {
   const checks = [`${urls.core}/api/1/ping`, `${urls.starling}/api/1/ping`, `${urls.colibri}/health`, urls.app];
-  if (urls.cdp)
-    checks.push(`${urls.cdp}/json/version`);
+  const cdpCheck = urls.cdp ? `${urls.cdp}/json/list` : undefined;
+  if (cdpCheck)
+    checks.push(cdpCheck);
+  const probe = async (url: string): Promise<boolean> => url === cdpCheck && urls.cdp
+    ? cdpServesApp(urls.cdp, urls.app)
+    : answers(url);
   let pending = checks;
   while (Date.now() < deadline) {
-    const results = await Promise.all(pending.map(answers));
+    const results = await Promise.all(pending.map(probe));
     pending = pending.filter((_, index) => !results[index]);
     if (pending.length === 0)
       return;
@@ -104,18 +130,54 @@ function freshSessionName(): string {
   return name;
 }
 
-async function pickDebuggerPort(requested: number | undefined): Promise<number> {
-  if (requested !== undefined) {
-    if (!Number.isInteger(requested) || requested < 1 || requested > MAX_PORT)
-      throw new Error(`--debugger-port must be between 1 and ${MAX_PORT}`);
-    if (!(await isPortFree(requested)))
-      throw new Error(`debugger port ${requested} is already in use`);
-    return requested;
+/**
+ * Picks and reserves the session's CDP port. The reservation is what keeps two sessions, from
+ * this checkout or another, off the same port while their Electron has not bound it yet.
+ */
+async function reserveRequestedPort(port: number, session: string): Promise<number> {
+  if (!Number.isInteger(port) || port < 1 || port > MAX_PORT)
+    throw new Error(`--debugger-port must be between 1 and ${MAX_PORT}`);
+  const reservation = reservePort(port, session);
+  if (!reservation.reserved)
+    throw new Error(`debugger port ${port} is reserved by live-check session ${reservation.holder}`);
+  if (!(await isPortFree(port))) {
+    releasePort(port, session);
+    throw new Error(`debugger port ${port} is already in use`);
   }
-  const port = await findFreePort(...DEBUGGER_PORT_RANGE);
-  if (port === undefined)
-    throw new Error(`no free debugger port in ${DEBUGGER_PORT_RANGE.join('-')}; pass --debugger-port`);
   return port;
+}
+
+async function reserveFreePort(session: string): Promise<number> {
+  const [from, to] = DEBUGGER_PORT_RANGE;
+  for (let port = from; port <= to; port++) {
+    if (!(await isPortFree(port)) || !reservePort(port, session).reserved)
+      continue;
+    // Re-checked after reserving: something outside live-check may have bound it meanwhile.
+    if (await isPortFree(port))
+      return port;
+    releasePort(port, session);
+  }
+  throw new Error(`no free debugger port in ${from}-${to}; pass --debugger-port`);
+}
+
+/**
+ * Refuses a second Electron session from one checkout.
+ *
+ * @remarks
+ * The dev build bakes the Vite URL into the main process bundle under `app/dist`, one per
+ * checkout, so two Electron sessions from the same checkout both load whichever app built last.
+ * Sessions from other checkouts have their own `app/dist` and are fine.
+ */
+function refuseSecondElectron(checkout: string): void {
+  for (const name of listSessionNames()) {
+    const other = readSession(name);
+    if (other?.mode === 'electron' && other.checkout === checkout && isAlive(other.pid)) {
+      throw new Error(
+        `electron session ${name} already runs from this checkout, and both would load the same app `
+        + '(the dev main build in app/dist is shared). Stop it first, or use --mode web.',
+      );
+    }
+  }
 }
 
 /**
@@ -130,8 +192,8 @@ function isolatedUserDataDir(session: string, wanted: boolean): string | undefin
   return dir;
 }
 
-function launcherEnv(debuggerPort: number | undefined, userData: string | undefined): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env };
+function launcherEnv(session: string, debuggerPort: number | undefined, userData: string | undefined): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, [CHILDREN_FILE_ENV]: childrenFile(session) };
   for (const key of INHERITED_INSTANCE_KEYS)
     delete env[key];
   if (debuggerPort !== undefined)
@@ -152,6 +214,37 @@ function launcherArgs(session: string, opts: StartOptions): string[] {
   ];
 }
 
+interface Launched {
+  pid: number;
+  launcherLog: string;
+  userData: string | undefined;
+}
+
+/** Spawns the launcher. If that fails nothing runs, so only the reservation and userData go. */
+function launch(frontendDir: string, session: string, opts: StartOptions, debuggerPort: number | undefined): Launched {
+  let userData: string | undefined;
+  try {
+    userData = opts.mode === 'electron' ? isolatedUserDataDir(session, opts.isolateUserData) : undefined;
+    const logDir = path.join(frontendDir, 'logs', 'live-check');
+    fs.mkdirSync(logDir, { recursive: true });
+    const launcherLog = path.join(logDir, `${session}.log`);
+    const pid = spawnLauncher({
+      frontendDir,
+      args: launcherArgs(session, opts),
+      env: launcherEnv(session, debuggerPort, userData),
+      logFile: launcherLog,
+    });
+    return { pid, launcherLog, userData };
+  }
+  catch (error) {
+    if (debuggerPort !== undefined)
+      releasePort(debuggerPort, session);
+    if (userData)
+      fs.rmSync(userData, { recursive: true, force: true });
+    throw error;
+  }
+}
+
 /**
  * Starts a fresh, isolated instance and returns once every service answers.
  *
@@ -159,19 +252,11 @@ function launcherArgs(session: string, opts: StartOptions): string[] {
  * A failed start is torn down before the error is raised, so it leaves nothing running.
  */
 export async function startSession(frontendDir: string, checkout: string, opts: StartOptions): Promise<StartResult> {
+  if (opts.mode === 'electron')
+    refuseSecondElectron(checkout);
   const session = freshSessionName();
-  const debuggerPort = opts.mode === 'electron' ? await pickDebuggerPort(opts.debuggerPort) : undefined;
-  const userData = opts.mode === 'electron' ? isolatedUserDataDir(session, opts.isolateUserData) : undefined;
-  const logDir = path.join(frontendDir, 'logs', 'live-check');
-  fs.mkdirSync(logDir, { recursive: true });
-  const launcherLog = path.join(logDir, `${session}.log`);
-
-  const pid = spawnLauncher({
-    frontendDir,
-    args: launcherArgs(session, opts),
-    env: launcherEnv(debuggerPort, userData),
-    logFile: launcherLog,
-  });
+  const debuggerPort = opts.mode === 'electron' ? await (opts.debuggerPort === undefined ? reserveFreePort(session) : reserveRequestedPort(opts.debuggerPort, session)) : undefined;
+  const { pid, launcherLog, userData } = launch(frontendDir, session, opts, debuggerPort);
   const record: SessionRecord = {
     version: 1,
     session,

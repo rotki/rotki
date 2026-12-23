@@ -5,6 +5,7 @@ import process from 'node:process';
 import { cac } from 'cac';
 import consola from 'consola';
 import { build, createLogger, createServer, type Plugin, type ViteDevServer } from 'vite';
+import { recordChild } from '../shared/process-identity';
 import { type BuildOutput, LOG_LEVEL, sharedConfig } from './setup';
 
 /** Messages on stderr that match any of the contained patterns will be stripped from output */
@@ -76,6 +77,8 @@ async function setupMainPackageWatcher({ config: { server } }: ViteDevServer, mo
 
       spawnProcess = spawn(electronPath, args);
       childProcesses.push(spawnProcess);
+      if (spawnProcess.pid !== undefined)
+        recordChild(spawnProcess.pid, 'electron');
 
       spawnProcess.stdout.on('data', (d) => {
         const data = d.toString().trim();
@@ -171,6 +174,8 @@ async function resolveElectronPath(): Promise<string> {
 
 async function serve(options: ServeOptions): Promise<void> {
   const { web, remoteDebuggingPort, mode, port, open } = options;
+  // This process hosts Vite. pnpm starts it in a process group of its own, out of the pool's reach.
+  recordChild(process.pid, 'serve');
 
   try {
     const electronPath = web ? undefined : await resolveElectronPath();

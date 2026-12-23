@@ -2,18 +2,20 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { isSessionName, ownershipProblem } from '../../app/shared/live-check';
+import { isSameProcess, readChildren } from '../../app/shared/process-identity';
 import { cleanInstance } from '../dev-instance/lifecycle';
 import { resolveInstanceDir } from '../dev-instance/paths';
 import { pidForPort } from '../dev-instance/port-probe';
 import { portsForSlot } from '../dev-instance/port-registry';
 import { readMetadata } from '../dev-instance/sidecar';
+import { releasePort } from './port-lock';
 import { isAlive, isPortFree, processArgs, signalTree } from './processes';
-import { managedEnvFile, readSession, removeSessionFiles, type SessionRecord } from './store';
+import { childrenFile, managedEnvFile, readSession, removeSessionFiles, type SessionRecord } from './store';
 
 /** How long the launcher gets to shut its tree down after SIGINT. */
 const GRACEFUL_MS = 60_000;
 
-/** How long a leftover listener of this checkout gets after its own SIGINT. */
+/** How long the session's leftover processes get after their own SIGINT. */
 const LISTENER_MS = 20_000;
 
 const KILL_MS = 10_000;
@@ -77,21 +79,42 @@ function ownListeners(ports: number[], instanceDir: string): number[] {
   return [...pids];
 }
 
+/**
+ * The children the session's process pool recorded that are still those same processes.
+ *
+ * @remarks
+ * The pool starts each child in a process group of its own, so a signal to the launcher's group
+ * never reaches them; the launcher forwards it. When the launcher died, these records are how
+ * Vite and Electron, whose command lines name neither the instance nor the session, are found.
+ */
+function recordedChildren(session: string): number[] {
+  return readChildren(childrenFile(session))
+    .filter(child => isAlive(child.pid) && isSameProcess(child))
+    .map(child => child.pid);
+}
+
 async function stopProcesses(record: SessionRecord, ports: number[], instanceDir: string): Promise<boolean> {
   const stopped = async (): Promise<boolean> => !isAlive(record.pid) && (await heldPorts(ports)).length === 0;
-  if (isAlive(record.pid))
+  if (isAlive(record.pid)) {
     signalTree(record.pid, 'SIGINT');
-  if (await waitUntil(stopped, GRACEFUL_MS))
+    if (await waitUntil(stopped, GRACEFUL_MS))
+      return false;
+  }
+  else if (await stopped()) {
     return false;
+  }
 
-  // Electron, starling and vite can run in sessions of their own, out of the launcher's reach.
-  const listeners = ownListeners(await heldPorts(ports), instanceDir);
-  for (const pid of listeners)
+  // No launcher left to forward the signal: stop its recorded children and own listeners directly.
+  const leftovers = [...new Set([
+    ...recordedChildren(record.session),
+    ...ownListeners(await heldPorts(ports), instanceDir),
+  ])];
+  for (const pid of leftovers)
     signalTree(pid, 'SIGINT');
   if (await waitUntil(stopped, LISTENER_MS))
     return false;
 
-  for (const pid of [record.pid, ...listeners]) {
+  for (const pid of [record.pid, ...leftovers]) {
     if (isAlive(pid))
       signalTree(pid, 'SIGKILL');
   }
@@ -150,7 +173,8 @@ async function removeCreated(record: SessionRecord, instanceDir: string, keepIns
     removed.push(record.isolatedUserData);
     removeIfEmpty(path.dirname(record.isolatedUserData));
   }
-  return [...removed, ...removeSessionFiles(record.session)];
+  const lock = record.debuggerPort === undefined ? undefined : releasePort(record.debuggerPort, record.session);
+  return [...removed, ...(lock ? [lock] : []), ...removeSessionFiles(record.session)];
 }
 
 /**

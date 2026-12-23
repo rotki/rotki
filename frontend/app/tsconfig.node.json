@@ -22,6 +22,7 @@
     "shared/dev-web-log.ts",
     "shared/log-level.ts",
     "shared/port-utils.ts",
+    "shared/process-identity.ts",
     "shared/uv.ts",
     "shared/external-links.ts",
     "shared/starling/**/*",
