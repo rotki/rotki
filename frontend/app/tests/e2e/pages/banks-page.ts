@@ -117,7 +117,7 @@ export class BanksPage {
   }
 
   async visitHistory(): Promise<void> {
-    await RotkiApp.navigateTo(this.page, 'history');
+    await RotkiApp.navigateTo(this.page, 'history', 'history-events');
   }
 
   /**
