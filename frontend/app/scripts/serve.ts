@@ -43,7 +43,9 @@ let childProcesses: ChildProcessWithoutNullStreams[] = [];
  *
  * @remarks
  * The dev server's url is assembled here and exported as `VITE_DEV_SERVER_URL`, which is how the
- * spawned main process learns where to load the renderer from.
+ * spawned main process learns where to load the renderer from. Main reads it from its environment
+ * at runtime (`getDevServerUrl`), never from the bundle: every instance of a checkout builds into
+ * the same `dist/`, so a url baked in at build time belongs to whichever instance built last.
  */
 async function setupMainPackageWatcher({ config: { server } }: ViteDevServer, mode: string, electronPath: string, remoteDebuggingPort?: number): Promise<BuildOutput> {
   const protocol = server.https ? 'https:' : 'http:';

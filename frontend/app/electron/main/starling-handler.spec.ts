@@ -43,6 +43,11 @@ vi.mock('@shared/port-utils', () => ({
   selectPort: selectPortMock,
 }));
 
+// The real lookup asks electron whether the app is packaged, and electron is not there under test.
+vi.mock('@electron/main/dev-server-url', () => ({
+  getDevServerUrl: (): undefined => undefined,
+}));
+
 // The real check stats the packaged install, which is not there under test; healthy by default.
 const { findUnusableBinaryMock, refusedStarlingMock } = vi.hoisted(() => ({
   findUnusableBinaryMock: vi.fn<() => UnusableBinary | undefined>(),

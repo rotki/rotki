@@ -7,6 +7,7 @@ import process from 'node:process';
 import { IpcCommands } from '@electron/ipc-commands';
 import { ContextMenuHandler } from '@electron/main/context-menu-handler';
 import { createProtocol } from '@electron/main/create-protocol';
+import { getDevServerUrl } from '@electron/main/dev-server-url';
 import { NavigationHandler } from '@electron/main/navigation-handler';
 import { parseToken } from '@electron/main/oauth-utils';
 import { StartupErrorChannel } from '@electron/main/startup-error';
@@ -105,7 +106,7 @@ export class WindowManager {
   };
 
   private async loadContent(window: BrowserWindow): Promise<void> {
-    const devServerUrl = import.meta.env.VITE_DEV_SERVER_URL;
+    const devServerUrl = getDevServerUrl();
     if (devServerUrl) {
       // Load extensions before the page to avoid interfering with dynamic imports
       await this.loadDevExtensions(window);

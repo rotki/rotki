@@ -4,6 +4,7 @@ import type { StarlingErrorListener } from '@electron/main/starling-handler-type
 import type { ChildProcess } from 'node:child_process';
 import path from 'node:path';
 import process from 'node:process';
+import { getDevServerUrl } from '@electron/main/dev-server-url';
 import { resolveLogLevel } from '@electron/main/resolve-log-level';
 import { BackendFailureReport } from '@electron/main/starling-binary-report';
 import { forwardStarlingLine } from '@electron/main/starling-log';
@@ -144,7 +145,7 @@ export class StarlingHandler {
         apiHost: API_HOST,
         logsDir,
         options,
-        devServerUrl: import.meta.env.VITE_DEV_SERVER_URL,
+        devServerUrl: getDevServerUrl(),
       });
       this.failures.launched(invocation.args);
       if (this.failures.binaryLost(listener))
