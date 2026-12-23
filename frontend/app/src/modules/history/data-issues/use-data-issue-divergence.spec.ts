@@ -22,8 +22,7 @@ import { useDataIssueRemediationStore } from '@/modules/history/data-issues/use-
 import { useBalanceInvestigationRecovery } from '@/modules/history/data-issues/use-data-issues-auto-reload';
 import { usePremiumStore } from '@/modules/premium/use-premium-store';
 
-const { enabled, nodes, fetchNodes, findDivergence, runTask, pin, requestNavigation, setHighlightTarget } = vi.hoisted(() => ({
-  enabled: { value: true },
+const { nodes, fetchNodes, findDivergence, runTask, pin, requestNavigation, setHighlightTarget } = vi.hoisted(() => ({
   fetchNodes: vi.fn<(chain: string) => void>(),
   findDivergence: vi.fn<ReturnType<typeof useHistoricalBalancesApi>['findHistoricalBalanceDivergence']>(),
   nodes: { archive: true },
@@ -51,10 +50,6 @@ vi.mock('@/modules/history/events/use-history-event-navigation', () => ({
 
 vi.mock('@/modules/shell/pinned/use-pinned-panel', () => ({
   usePinnedPanel: (): object => ({ pin }),
-}));
-
-vi.mock('@/modules/core/common/feature-flags', () => ({
-  isAccountingUpdateEnabled: (): boolean => enabled.value,
 }));
 
 vi.mock('@/modules/core/common/use-supported-chains', () => ({
@@ -129,7 +124,6 @@ describe('useDataIssueDivergence bounded wallet search with independent view ins
     findDivergence.mockResolvedValue({ taskId: 1 });
     runTask.mockReset();
     runTask.mockResolvedValue(ok(makeResult()));
-    enabled.value = true;
     nodes.archive = true;
   });
 
@@ -164,15 +158,6 @@ describe('useDataIssueDivergence bounded wallet search with independent view ins
     await diagnostic.search();
     expect(findDivergence).not.toHaveBeenCalled();
     expect(fetchNodes).not.toHaveBeenCalled();
-  });
-
-  it('should hide the diagnostic when the accounting update is disabled', async () => {
-    enabled.value = false;
-    const diagnostic = useDiagnostic(makeIssue());
-    await flushPromises();
-    expect(get(diagnostic.available)).toBe(false);
-    await diagnostic.search();
-    expect(findDivergence).not.toHaveBeenCalled();
   });
 
   it('should restore persisted boundaries without issuing another search', async () => {

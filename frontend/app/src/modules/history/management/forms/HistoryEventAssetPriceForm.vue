@@ -137,7 +137,7 @@ watchImmediate(pendingPriceIntent, (intent) => {
                 icon
                 size="sm"
                 variant="text"
-                :aria-label="t('profit_loss_events.edit_historic_price')"
+                :aria-label="t('price_form.edit_historic_price')"
                 @click="showPriceFields = !showPriceFields"
               >
                 <RuiIcon
@@ -148,7 +148,7 @@ watchImmediate(pendingPriceIntent, (intent) => {
                 />
               </RuiButton>
             </template>
-            {{ t('profit_loss_events.edit_historic_price') }}
+            {{ t('price_form.edit_historic_price') }}
           </RuiTooltip>
         </div>
       </div>

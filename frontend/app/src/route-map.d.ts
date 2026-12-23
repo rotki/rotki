@@ -386,27 +386,6 @@ declare module 'vue-router/auto-routes' {
       { tab?: ParamValueZeroOrOne<false> },
       | never
     >,
-    '/reports/': RouteRecordInfo<
-      '/reports/',
-      '/reports',
-      Record<never, never>,
-      Record<never, never>,
-      | never
-    >,
-    '/reports/[id]': RouteRecordInfo<
-      '/reports/[id]',
-      '/reports/:id',
-      { id: ParamValue<true> },
-      { id: ParamValue<false> },
-      | never
-    >,
-    '/reports/wrapper': RouteRecordInfo<
-      '/reports/wrapper',
-      '/reports/wrapper',
-      Record<never, never>,
-      Record<never, never>,
-      | never
-    >,
     '/settings': RouteRecordInfo<
       '/settings',
       '/settings',
@@ -1002,30 +981,6 @@ declare module 'vue-router/auto-routes' {
         | never
       pathParamNames:
         | 'tab'
-    }
-    'src/pages/reports/index.vue': {
-      routes:
-        | '/reports/'
-      views:
-        | never
-      pathParamNames:
-        | never
-    }
-    'src/pages/reports/[id].vue': {
-      routes:
-        | '/reports/[id]'
-      views:
-        | never
-      pathParamNames:
-        | 'id'
-    }
-    'src/pages/reports/wrapper.vue': {
-      routes:
-        | '/reports/wrapper'
-      views:
-        | never
-      pathParamNames:
-        | never
     }
     'src/pages/settings.vue': {
       routes:

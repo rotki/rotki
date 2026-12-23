@@ -2,7 +2,6 @@ import type { RuiIcons } from '@rotki/ui-library';
 import type { RouteName } from '@/types/router';
 import { computed, type ComputedRef } from 'vue';
 import { type RouteRecordNameGeneric, type RouteRecordNormalized, useRouter } from 'vue-router';
-import { ACCOUNTING_UPDATE_ROUTES, isAccountingUpdateEnabled } from '@/modules/core/common/feature-flags';
 
 export interface RouteSearchEntry {
   /** Resolved path used as the navigation target. */
@@ -36,9 +35,6 @@ interface UseRouteSearchReturn {
 export function useRouteSearch(): UseRouteSearchReturn {
   const router = useRouter();
 
-  /** The same gate the drawer applies in `useNavigationMenu`, so search hides what it hides. */
-  const dataIssuesEnabled = isAccountingUpdateEnabled();
-
   const isRouteName = (name: RouteRecordNameGeneric): name is RouteName =>
     name !== undefined && router.hasRoute(name);
 
@@ -54,10 +50,7 @@ export function useRouteSearch(): UseRouteSearchReturn {
 
   function isSearchable(route: RouteRecordNormalized): route is RouteRecordNormalized & { name: RouteName } {
     const nav = route.meta.nav;
-    if (!nav || nav.searchable === false || !isRouteName(route.name))
-      return false;
-
-    return !ACCOUNTING_UPDATE_ROUTES.has(route.name) || dataIssuesEnabled;
+    return !!nav && nav.searchable !== false && isRouteName(route.name);
   }
 
   const searchEntries = computed<RouteSearchEntry[]>(() => {

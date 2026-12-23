@@ -23,7 +23,6 @@ interface OverlayParams {
 }
 
 const {
-  accountingUpdateEnabled,
   provideCostBasis,
   provideOverlay,
   refresh,
@@ -33,7 +32,6 @@ const {
   useCostBasis,
   useOverlay,
 } = vi.hoisted(() => ({
-  accountingUpdateEnabled: vi.fn<() => boolean>(),
   provideCostBasis: vi.fn<(context: CostBasisOverlayContext) => void>(),
   provideOverlay: vi.fn<(context: AccountingOverlayContext) => void>(),
   refresh: vi.fn<() => Promise<void>>(),
@@ -49,10 +47,6 @@ const mockOverlay = createMock<UseAccountingOverlayReturn>({ refresh });
 const mockSeries = createMock<UseAccountingOverlaySeriesReturn>({ reset });
 const mockCostBasis = createMock<UseCostBasisOverlayReturn>({ refresh: refreshCostBasis, refreshProcessing });
 
-vi.mock('@/modules/core/common/feature-flags', async importOriginal => ({
-  ...await importOriginal<Record<string, unknown>>(),
-  isAccountingUpdateEnabled: accountingUpdateEnabled,
-}));
 vi.mock('@/modules/history/balances/use-accounting-overlay', async importOriginal => ({
   ...await importOriginal<Record<string, unknown>>(),
   useAccountingOverlay: useOverlay,
@@ -79,13 +73,12 @@ function event(identifier: number, locationLabel: string | null): HistoryEventEn
 
 let scope: EffectScope;
 
-function setup(mode: Ref<OverlayMode>, rows: HistoryEventRow[] = []): { available: boolean; params: OverlayParams } {
+function setup(mode: Ref<OverlayMode>, rows: HistoryEventRow[] = []): { params: OverlayParams } {
   const groups = createMock<Collection<HistoryEventRow>>({ data: rows });
-  const result = scope.run(() => useHistoryEventsOverlay(mode, (): Collection<HistoryEventRow> => groups));
-  assert(result);
+  scope.run(() => useHistoryEventsOverlay(mode, (): Collection<HistoryEventRow> => groups));
   const call = useOverlay.mock.calls.at(-1);
   assert(call);
-  return { available: result.available, params: call[0] };
+  return { params: call[0] };
 }
 
 describe('useHistoryEventsOverlay', () => {
@@ -93,7 +86,6 @@ describe('useHistoryEventsOverlay', () => {
     setActivePinia(createPinia());
     scope = effectScope();
     set(mockSyncCompleted, 0);
-    accountingUpdateEnabled.mockReset().mockReturnValue(true);
     refresh.mockReset().mockResolvedValue(undefined);
     reset.mockReset();
     provideOverlay.mockReset();
@@ -119,18 +111,12 @@ describe('useHistoryEventsOverlay', () => {
     expect(toValue(params.eventIdentifiers)).toEqual([1, 3]);
   });
 
-  it('should enable the overlay only in balance mode on a build that serves it', () => {
+  it('should enable the overlay only in balance mode', () => {
     const mode = ref<OverlayMode>(OverlayMode.NONE);
-    const { available, params } = setup(mode);
-    expect(available).toBe(true);
+    const { params } = setup(mode);
     expect(toValue(params.enabled)).toBe(false);
     set(mode, OverlayMode.BALANCE);
     expect(toValue(params.enabled)).toBe(true);
-
-    accountingUpdateEnabled.mockReturnValue(false);
-    const unavailable = setup(ref<OverlayMode>(OverlayMode.BALANCE));
-    expect(unavailable.available).toBe(false);
-    expect(toValue(unavailable.params.enabled)).toBe(false);
   });
 
   it('should provide the overlay and the shared breakdown series to the rows', () => {
@@ -197,10 +183,6 @@ describe('useHistoryEventsOverlay', () => {
       set(mode, OverlayMode.COST_BASIS);
       expect(toValue(costBasisParams().enabled)).toBe(true);
       expect(toValue(params.enabled)).toBe(false);
-
-      accountingUpdateEnabled.mockReturnValue(false);
-      setup(ref<OverlayMode>(OverlayMode.COST_BASIS));
-      expect(toValue(costBasisParams().enabled)).toBe(false);
     });
 
     it('should provide itself to the rows', () => {

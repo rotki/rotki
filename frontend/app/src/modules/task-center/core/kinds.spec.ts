@@ -39,7 +39,7 @@ describe('task-center kinds', () => {
     for (const kind of [Kind.BLOCKCHAIN_BALANCES, Kind.HISTORY_SYNC, Kind.PROTOCOL_CACHE, Kind.HISTORICAL_BALANCES])
       expect(isSafeToStop(kind), kind).toBe(true);
 
-    for (const kind of [Kind.REDECODE, Kind.ASSETS, Kind.CSV_IMPORT, Kind.ACCOUNTS, Kind.PURGE, Kind.DB_UPGRADE, Kind.DATA_MIGRATION, Kind.PRICES, Kind.PNL_REPORT, Kind.STAKING, Kind.MANUAL_BALANCES, Kind.MODULE_TOGGLE])
+    for (const kind of [Kind.REDECODE, Kind.ASSETS, Kind.CSV_IMPORT, Kind.ACCOUNTS, Kind.PURGE, Kind.DB_UPGRADE, Kind.DATA_MIGRATION, Kind.PRICES, Kind.STAKING, Kind.MANUAL_BALANCES, Kind.MODULE_TOGGLE])
       expect(isSafeToStop(kind), kind).toBe(false);
   });
 });

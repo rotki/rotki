@@ -27,8 +27,6 @@ const limits = computed<PlanLimit[]>(() => {
     ['devices', t('premium_settings.limits.devices'), caps.limitOfDevices === undefined ? undefined : formatCount(caps.limitOfDevices)],
     ['backup', t('premium_settings.limits.backup'), caps.maxBackupSizeMb === undefined ? undefined : t('premium_settings.limits.backup_value', { size: formatCount(caps.maxBackupSizeMb) })],
     ['history', t('premium_settings.limits.history_events'), caps.historyEventsLimit === undefined ? undefined : formatCount(caps.historyEventsLimit)],
-    ['pnl', t('premium_settings.limits.pnl_events'), caps.pnlEventsLimit === undefined ? undefined : formatCount(caps.pnlEventsLimit)],
-    ['reports', t('premium_settings.limits.reports'), caps.reportsLookupLimit === undefined ? undefined : formatCount(caps.reportsLookupLimit)],
     ['staking', t('premium_settings.limits.eth_staked'), caps.ethStakedLimit === undefined ? undefined : t('premium_settings.limits.eth_staked_value', { amount: formatCount(caps.ethStakedLimit) })],
   ];
 

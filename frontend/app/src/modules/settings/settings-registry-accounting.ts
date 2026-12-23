@@ -1,5 +1,4 @@
 import { msg } from '@/message-key';
-import { isAccountingUpdateEnabled } from '@/modules/core/common/feature-flags';
 import { SettingsCategoryIds, SettingsHighlightIds } from '@/modules/settings/setting-highlight-ids';
 import { accounting, type RegistryEntry } from '@/modules/settings/settings-channels';
 
@@ -9,14 +8,6 @@ import { accounting, type RegistryEntry } from '@/modules/settings/settings-chan
  * short name and found by its longer switch label too.
  */
 export const accountingRegistry = {
-  calculatePastCostBasis: accounting('calculatePastCostBasis', {
-    anchor: SettingsHighlightIds.PAST_COST_BASIS,
-    search: {
-      category: SettingsCategoryIds.COST_BASIS,
-      keywords: [msg.$t('accounting_settings.trade.labels.calculate_past_cost_basis')],
-      titleKey: msg.$t('accounting_settings.trade.titles.calculate_past_cost_basis'),
-    },
-  }),
   costBasisMethod: accounting('costBasisMethod', {
     anchor: SettingsHighlightIds.COST_BASIS_METHOD,
     search: {
@@ -72,22 +63,6 @@ export const accountingRegistry = {
       titleKey: msg.$t('accounting_settings.trade.titles.negative_balance_dust_threshold'),
     },
   }),
-  pnlCsvHaveSummary: accounting('pnlCsvHaveSummary', {
-    anchor: SettingsHighlightIds.PNL_CSV_SUMMARY,
-    search: {
-      category: SettingsCategoryIds.PNL_CSV,
-      keywords: [msg.$t('account_settings.csv_export_settings.labels.have_csv_summary')],
-      titleKey: msg.$t('account_settings.csv_export_settings.titles.have_csv_summary'),
-    },
-  }),
-  pnlCsvWithFormulas: accounting('pnlCsvWithFormulas', {
-    anchor: SettingsHighlightIds.PNL_CSV_FORMULAS,
-    search: {
-      category: SettingsCategoryIds.PNL_CSV,
-      keywords: [msg.$t('account_settings.csv_export_settings.labels.export_csv_formulas')],
-      titleKey: msg.$t('account_settings.csv_export_settings.titles.export_csv_formulas'),
-    },
-  }),
   taxfreeAfterPeriod: accounting('taxfreeAfterPeriod', {
     anchor: SettingsHighlightIds.TAX_FREE_PERIOD,
     search: {
@@ -96,22 +71,12 @@ export const accountingRegistry = {
       titleKey: msg.$t('accounting_settings.trade.titles.tax_free'),
     },
   }),
-  useAssetCollectionsInCostBasis: accounting('useAssetCollectionsInCostBasis', {
-    anchor: SettingsHighlightIds.ASSET_COLLECTIONS,
-    search: {
-      category: SettingsCategoryIds.COST_BASIS,
-      keywords: [msg.$t('accounting_settings.trade.labels.use_asset_collections_in_cost_basis')],
-      titleKey: msg.$t('accounting_settings.trade.titles.use_asset_collections_in_cost_basis'),
-    },
-  }),
   walletBasedCostTracking: accounting('walletBasedCostTracking', {
     anchor: SettingsHighlightIds.WALLET_BASED_COST_TRACKING,
-    search: isAccountingUpdateEnabled()
-      ? {
-          category: SettingsCategoryIds.COST_BASIS,
-          keywords: [msg.$t('accounting_settings.trade.labels.wallet_based_cost_tracking')],
-          titleKey: msg.$t('accounting_settings.trade.titles.wallet_based_cost_tracking'),
-        }
-      : undefined,
+    search: {
+      category: SettingsCategoryIds.COST_BASIS,
+      keywords: [msg.$t('accounting_settings.trade.labels.wallet_based_cost_tracking')],
+      titleKey: msg.$t('accounting_settings.trade.titles.wallet_based_cost_tracking'),
+    },
   }),
 } satisfies Record<string, RegistryEntry>;

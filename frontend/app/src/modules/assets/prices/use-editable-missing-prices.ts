@@ -1,6 +1,6 @@
 import type { BigNumber } from '@rotki/common';
+import type { EditableMissingPrice, MissingPrice } from '@/modules/assets/prices/missing-price';
 import type { HistoricalPrice, HistoricalPriceDeletePayload, HistoricalPriceFormPayload } from '@/modules/assets/prices/price-types';
-import type { EditableMissingPrice, MissingPrice } from '@/modules/reports/report-types';
 import { get, set } from '@vueuse/shared';
 import { computed, type ComputedRef, type MaybeRefOrGetter, readonly, type Ref, ref, shallowRef, toValue } from 'vue';
 import { useI18n } from 'vue-i18n';
@@ -12,16 +12,8 @@ import { getErrorMessage } from '@/modules/core/common/logging/error-handling';
 import { PriceOracle } from '@/modules/settings/types/price-oracle';
 
 interface UseEditableMissingPricesOptions {
-  /** The prices the report or the dialog could not resolve. */
+  /** The daily prices the dialog could not resolve. */
   items: MaybeRefOrGetter<MissingPrice[]>;
-  /**
-   * Identifies a row in the error and refreshed-price maps.
-   *
-   * @remarks
-   * The two callers key differently: a report holds several assets at once and needs the whole
-   * triple, while a single-asset dialog only needs the timestamp.
-   */
-  keyOf: (item: MissingPrice) => string;
   /** Called after a price is saved for a row, for bookkeeping the caller owns. Not called when nothing was saved or the save failed. */
   onPriceUpdated?: (item: EditableMissingPrice) => void;
   /** Called after a row's saved price is deleted, so the caller can undo what it did on save. */
@@ -31,7 +23,7 @@ interface UseEditableMissingPricesOptions {
 interface UseEditableMissingPricesReturn {
   /** Forgets the failure shown on a row, once the user starts correcting it. */
   clearError: (item: MissingPrice) => void;
-  /** Validation and lookup failures, keyed by {@link UseEditableMissingPricesOptions.keyOf}. */
+  /** Validation and lookup failures, keyed by timestamp. */
   errorMessages: Readonly<Ref<Record<string, string>>>;
   /** The rows, each carrying whatever price is already known for it. */
   formattedItems: ComputedRef<EditableMissingPrice[]>;
@@ -40,7 +32,7 @@ interface UseEditableMissingPricesReturn {
   /** Whether an oracle lookup is in flight. */
   refreshing: Readonly<Ref<boolean>>;
   /**
-   * Asks the oracles for a rate the report could not find.
+   * Retries a missing price with the configured oracles.
    *
    * @remarks
    * A rate of zero counts as not found, and is reported on the row rather than saved.
@@ -57,13 +49,12 @@ interface UseEditableMissingPricesReturn {
 }
 
 /**
- * Drives an editable table of prices rotki could not resolve, shared by the profit and loss
- * report's missing-prices pane and the failed-daily-prices dialog.
+ * Edits missing daily prices for a single asset pair.
  *
  * @returns the rows and the two things a user can do to one
  */
 export function useEditableMissingPrices(options: UseEditableMissingPricesOptions): UseEditableMissingPricesReturn {
-  const { items, keyOf, onPriceDeleted, onPriceUpdated } = options;
+  const { items, onPriceDeleted, onPriceUpdated } = options;
 
   const { t } = useI18n({ useScope: 'global' });
 
@@ -83,7 +74,7 @@ export function useEditableMissingPrices(options: UseEditableMissingPricesOption
       );
 
       const savedPrice = savedHistoricalPrice?.price;
-      const refreshedHistoricalPrice = get(refreshedHistoricalPrices)[keyOf(item)];
+      const refreshedHistoricalPrice = get(refreshedHistoricalPrices)[item.time];
 
       const useRefreshedHistoricalPrice = !savedPrice && !!refreshedHistoricalPrice;
 
@@ -105,12 +96,12 @@ export function useEditableMissingPrices(options: UseEditableMissingPricesOption
   function reportOn(item: MissingPrice, message: string): void {
     set(errorMessages, {
       ...get(errorMessages),
-      [keyOf(item)]: message,
+      [item.time]: message,
     });
   }
 
   function clearError(item: MissingPrice): void {
-    const { [keyOf(item)]: cleared, ...rest } = get(errorMessages);
+    const { [item.time]: cleared, ...rest } = get(errorMessages);
     if (cleared !== undefined)
       set(errorMessages, rest);
   }
@@ -179,11 +170,11 @@ export function useEditableMissingPrices(options: UseEditableMissingPricesOption
     if (rateFromHistoricPrice?.gt(0)) {
       set(refreshedHistoricalPrices, {
         ...get(refreshedHistoricalPrices),
-        [keyOf(item)]: rateFromHistoricPrice,
+        [item.time]: rateFromHistoricPrice,
       });
     }
     else {
-      reportOn(item, t('profit_loss_report.actionable.missing_prices.price_not_found'));
+      reportOn(item, t('price_form.price_not_found'));
     }
     set(refreshing, false);
   }

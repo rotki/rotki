@@ -8,7 +8,6 @@ import { useI18n } from 'vue-i18n';
 import BalanceViewPanel from '@/modules/balances/components/BalanceViewPanel.vue';
 import { useHistoricalSnapshotStore } from '@/modules/balances/use-historical-snapshot-store';
 import { useBalanceView } from '@/modules/balances/view/use-balance-view';
-import { isAccountingUpdateEnabled } from '@/modules/core/common/feature-flags';
 import { useBucketReconciliation } from '@/modules/history/reconciliation/use-bucket-reconciliation';
 
 const { asset, isCollectionParent = false } = defineProps<{
@@ -21,15 +20,15 @@ const { t } = useI18n({ useScope: 'global' });
 
 const { available, isHistory } = useBalanceView();
 const { error, processingRequired, stale } = storeToRefs(useHistoricalSnapshotStore());
-const reconciliation = isAccountingUpdateEnabled() ? useBucketReconciliation() : undefined;
+const reconciliation = useBucketReconciliation();
 
 /** History disagrees with the queried balances somewhere, or is behind recent event edits. */
 const needsAttention = computed<boolean>(() =>
-  (reconciliation ? get(reconciliation.attention) > 0 : false) || get(processingRequired) || get(stale));
+  get(reconciliation.attention) > 0 || get(processingRequired) || get(stale));
 
 /** The reconciliation summary feeds the attention dot, so it loads once the picker is offered. */
 function loadSummaryWhenAvailable(isAvailable: boolean): void {
-  if (isAvailable && reconciliation)
+  if (isAvailable)
     startPromise(reconciliation.ensureSummary());
 }
 

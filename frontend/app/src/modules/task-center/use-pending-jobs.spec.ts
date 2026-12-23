@@ -64,11 +64,11 @@ describe('usePendingJobs', () => {
   it('should list a fully queued job that a rule or a dependency holds back', () => {
     set(activities, [
       activity('balances', Status.PENDING, { kind: Kind.BLOCKCHAIN_BALANCES, waiting: { reason: WaitingReason.HISTORY_SYNC } }),
-      activity('report', Status.PENDING, { kind: Kind.PNL_REPORT, waiting: { reason: WaitingReason.DEPENDENCY } }),
+      activity('csv-import', Status.PENDING, { kind: Kind.CSV_IMPORT, waiting: { reason: WaitingReason.DEPENDENCY } }),
     ]);
     const { jobs } = usePendingJobs();
 
-    expect(get(jobs).map(job => job.activity.kind)).toEqual(expect.arrayContaining([Kind.BLOCKCHAIN_BALANCES, Kind.PNL_REPORT]));
+    expect(get(jobs).map(job => job.activity.kind)).toEqual(expect.arrayContaining([Kind.BLOCKCHAIN_BALANCES, Kind.CSV_IMPORT]));
     expect(get(jobs)).toHaveLength(2);
   });
 

@@ -1,5 +1,5 @@
+import type { EditableMissingPrice, MissingPrice } from '@/modules/assets/prices/missing-price';
 import type { HistoricalPrice } from '@/modules/assets/prices/price-types';
-import type { EditableMissingPrice, MissingPrice } from '@/modules/reports/report-types';
 import { bigNumberify } from '@rotki/common';
 import { get, set } from '@vueuse/shared';
 import { createPinia, setActivePinia } from 'pinia';
@@ -44,10 +44,6 @@ vi.mock('@/modules/assets/prices/use-price-task-manager', () => ({
 
 const ETH_AT_NOON: MissingPrice = { fromAsset: 'ETH', time: 1_700_000_000, toAsset: 'USD' };
 
-function keyOf(item: MissingPrice): string {
-  return item.fromAsset + item.toAsset + item.time;
-}
-
 function savedPrice(price: string, overrides: Partial<HistoricalPrice> = {}): HistoricalPrice {
   return {
     fromAsset: 'ETH',
@@ -64,7 +60,7 @@ let scope: ReturnType<typeof effectScope>;
 
 function table(): ReturnType<typeof useEditableMissingPrices> {
   scope = effectScope();
-  return scope.run(() => useEditableMissingPrices({ items, keyOf, onPriceUpdated }))!;
+  return scope.run(() => useEditableMissingPrices({ items, onPriceUpdated }))!;
 }
 
 /** The row as the table renders it, after the saved prices have been read. */
@@ -186,7 +182,7 @@ describe('modules/assets/prices/useEditableMissingPrices', () => {
     it('should report a row whose saved price was deleted, and not as priced', async () => {
       scope = effectScope();
       const onPriceDeleted = vi.fn<(item: EditableMissingPrice) => void>();
-      const api = scope.run(() => useEditableMissingPrices({ items, keyOf, onPriceDeleted, onPriceUpdated }))!;
+      const api = scope.run(() => useEditableMissingPrices({ items, onPriceDeleted, onPriceUpdated }))!;
       await api.getHistoricalPrices();
       await api.updatePrice({ ...get(api.formattedItems)[0], price: '', saved: true });
 
@@ -230,7 +226,7 @@ describe('modules/assets/prices/useEditableMissingPrices', () => {
 
     it('should write a price for a caller that wants no notification', async () => {
       scope = effectScope();
-      const api = scope.run(() => useEditableMissingPrices({ items, keyOf }))!;
+      const api = scope.run(() => useEditableMissingPrices({ items }))!;
       await api.getHistoricalPrices();
 
       await api.updatePrice({ ...get(api.formattedItems)[0], price: '1500' });
@@ -246,7 +242,7 @@ describe('modules/assets/prices/useEditableMissingPrices', () => {
       const { api, row } = await firstRow();
       await api.updatePrice({ ...row, price: '1500' });
 
-      expect(get(api.errorMessages)[keyOf(ETH_AT_NOON)]).toBe('backend is down');
+      expect(get(api.errorMessages)[ETH_AT_NOON.time]).toBe('backend is down');
     });
 
     it('should unwrap a validation error down to the price field', async () => {
@@ -257,7 +253,7 @@ describe('modules/assets/prices/useEditableMissingPrices', () => {
       const { api, row } = await firstRow();
       await api.updatePrice({ ...row, price: 'abc' });
 
-      expect(get(api.errorMessages)[keyOf(ETH_AT_NOON)]).toBe('must be a number');
+      expect(get(api.errorMessages)[ETH_AT_NOON.time]).toBe('must be a number');
     });
 
     it('should fall back to the raw message when the validation error names another field', async () => {
@@ -267,7 +263,7 @@ describe('modules/assets/prices/useEditableMissingPrices', () => {
       const { api, row } = await firstRow();
       await api.updatePrice({ ...row, price: '1500' });
 
-      expect(get(api.errorMessages)[keyOf(ETH_AT_NOON)]).toBe(raw);
+      expect(get(api.errorMessages)[ETH_AT_NOON.time]).toBe(raw);
     });
 
     it('should still invalidate the cache and re-read the prices', async () => {
@@ -294,8 +290,8 @@ describe('modules/assets/prices/useEditableMissingPrices', () => {
 
       api.clearError(ETH_AT_NOON);
 
-      expect(get(api.errorMessages)[keyOf(ETH_AT_NOON)]).toBeUndefined();
-      expect(get(api.errorMessages)[keyOf(later)]).toBe('backend is down');
+      expect(get(api.errorMessages)[ETH_AT_NOON.time]).toBeUndefined();
+      expect(get(api.errorMessages)[later.time]).toBe('backend is down');
     });
 
     it('should leave the failures alone for a row that has none', async () => {
@@ -306,7 +302,7 @@ describe('modules/assets/prices/useEditableMissingPrices', () => {
 
       api.clearError({ ...ETH_AT_NOON, time: 999 });
 
-      expect(get(api.errorMessages)[keyOf(ETH_AT_NOON)]).toBe('backend is down');
+      expect(get(api.errorMessages)[ETH_AT_NOON.time]).toBe('backend is down');
     });
   });
 
@@ -341,8 +337,8 @@ describe('modules/assets/prices/useEditableMissingPrices', () => {
       const { api, row } = await firstRow();
       await api.refreshHistoricalPrice(row);
 
-      expect(get(api.errorMessages)[keyOf(ETH_AT_NOON)])
-        .toBe('profit_loss_report.actionable.missing_prices.price_not_found');
+      expect(get(api.errorMessages)[ETH_AT_NOON.time])
+        .toBe('price_form.price_not_found');
       expect(get(api.formattedItems)[0].price).toBe('');
     });
   });
@@ -356,8 +352,8 @@ describe('modules/assets/prices/useEditableMissingPrices', () => {
       const { api } = await firstRow();
       await api.updatePrice({ ...get(api.formattedItems)[1], price: '1500' });
 
-      expect(get(api.errorMessages)[keyOf(later)]).toBe('backend is down');
-      expect(get(api.errorMessages)[keyOf(ETH_AT_NOON)]).toBeUndefined();
+      expect(get(api.errorMessages)[later.time]).toBe('backend is down');
+      expect(get(api.errorMessages)[ETH_AT_NOON.time]).toBeUndefined();
     });
   });
 });
