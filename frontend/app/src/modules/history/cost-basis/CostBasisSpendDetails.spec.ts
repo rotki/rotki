@@ -1,14 +1,20 @@
 import { bigNumberify } from '@rotki/common';
 import { mount, type VueWrapper } from '@vue/test-utils';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import CostBasisSpendDetails from '@/modules/history/cost-basis/CostBasisSpendDetails.vue';
 import { CostBasisDirection, type CostBasisLot, type CostBasisSpend } from '@/modules/history/cost-basis/types';
 
+vi.mock('@/modules/core/common/use-supported-chains', () => ({
+  useSupportedChains: vi.fn(() => ({ getChainName: (location: string): string => `name of ${location}` })),
+}));
+
 const stubs = {
   AssetAmountDisplay: { props: ['amount'], template: '<span class="amount">{{ amount.toString() }}</span>' },
+  BucketAccount: { props: ['account', 'location'], template: '<span class="account" :data-location="location">{{ account }}</span>' },
   CostBasisBucketLabel: { template: '<div class="bucket" />' },
   DateDisplay: { props: ['timestamp'], template: '<span class="date">{{ timestamp }}</span>' },
   FiatDisplay: { props: ['value', 'pnl', 'format'], template: '<span class="fiat" :data-pnl="pnl" :data-decimals="format?.decimals" :data-no-mark="format?.noRoundingMark">{{ value.toString() }}</span>' },
+  LocationIcon: { props: ['item'], template: '<span class="location">{{ item }}</span>' },
   RouterLink: { props: ['to'], template: '<a :data-group="to.query.targetGroupIdentifier" :data-accounting-event="to.query.highlightedAccountingEvent" :data-overlay="to.query.overlay"><slot /></a>' },
   RuiChip: { template: '<span><slot /></span>' },
   RuiDivider: true,
@@ -105,6 +111,26 @@ describe('costBasisSpendDetails.vue', () => {
     expect(links).toHaveLength(1);
     expect(links[0].attributes()).toMatchObject({ 'data-group': '0xgroup', 'data-overlay': 'cost_basis' });
     expect(links[0].attributes('data-accounting-event')).toBeUndefined();
+  });
+
+  it('should show where each lot was acquired rather than where it was spent', () => {
+    const wrapper = mountDetails({
+      lots: [lot, { ...lot, acquisition: { groupIdentifier: 'kraken-1', identifier: 13, location: 'kraken', locationLabel: null, timestamp: 2_000_000 }, lotId: '13' }],
+      location: 'optimism',
+      locationLabel: '0xB',
+    });
+    const origins = wrapper.findAll('[data-testid=cost-basis-lot-origin]');
+    expect(origins.map(origin => origin.get('.location').text())).toEqual(['ethereum', 'kraken']);
+    expect(origins.map(origin => origin.text())).toEqual([expect.stringContaining('name of ethereum'), expect.stringContaining('name of kraken')]);
+    expect(origins[0].get('.account').text()).toBe('0xA');
+    expect(origins[0].get('.account').attributes('data-location')).toBe('ethereum');
+    expect(origins[1].find('.account').exists()).toBe(false);
+  });
+
+  it('should show no origin for a lot whose acquiring event is gone', () => {
+    const wrapper = mountDetails({ lots: [{ ...lot, acquisition: null }] });
+    expect(wrapper.findAll('[data-testid=cost-basis-lot]')).toHaveLength(1);
+    expect(wrapper.find('[data-testid=cost-basis-lot-origin]').exists()).toBe(false);
   });
 
   it('should mark only the lots held past the tax free period', () => {

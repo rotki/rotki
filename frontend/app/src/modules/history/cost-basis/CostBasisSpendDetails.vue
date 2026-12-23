@@ -6,11 +6,14 @@ import { get } from '@vueuse/shared';
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { AssetAmountDisplay, FiatDisplay } from '@/modules/assets/amount-display/components';
+import { useSupportedChains } from '@/modules/core/common/use-supported-chains';
+import BucketAccount from '@/modules/history/balances/BucketAccount.vue';
 import { OverlayMode } from '@/modules/history/balances/use-accounting-overlay';
 import { COST_BASIS_FIAT_FORMAT } from '@/modules/history/cost-basis/cost-basis-helpers';
 import CostBasisBucketLabel from '@/modules/history/cost-basis/CostBasisBucketLabel.vue';
 import { AVERAGE_COST_BASIS_METHOD, type CostBasisLot, type CostBasisSpend } from '@/modules/history/cost-basis/types';
 import DateDisplay from '@/modules/shell/components/display/DateDisplay.vue';
+import LocationIcon from '@/modules/shell/components/display/LocationIcon.vue';
 
 interface FigureRow {
   key: string;
@@ -24,6 +27,7 @@ const { entry, amount } = defineProps<{
 }>();
 
 const { t } = useI18n({ useScope: 'global' });
+const { getChainName } = useSupportedChains();
 
 const isAverage = computed<boolean>(() => entry.method === AVERAGE_COST_BASIS_METHOD);
 
@@ -232,6 +236,24 @@ const lots = computed<{ lot: CostBasisLot; route?: RouteLocationRaw }[]>(() => e
             <FiatDisplay
               :value="lot.basisPerUnit"
               :format="COST_BASIS_FIAT_FORMAT"
+            />
+          </div>
+          <div
+            v-if="lot.acquisition"
+            class="col-span-3 flex items-center gap-1.5 min-w-0 text-rui-text-secondary"
+            data-testid="cost-basis-lot-origin"
+          >
+            <LocationIcon
+              :item="lot.acquisition.location"
+              icon
+              size="12px"
+              class="shrink-0"
+            />
+            <span class="truncate">{{ getChainName(lot.acquisition.location) }}</span>
+            <BucketAccount
+              v-if="lot.acquisition.locationLabel"
+              :account="lot.acquisition.locationLabel"
+              :location="lot.acquisition.location"
             />
           </div>
         </div>
