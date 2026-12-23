@@ -7,6 +7,12 @@ This changelog documents API changes, schema modifications, and other developer-
 Unreleased
 ==========
 
+Failing premium backups
+-----------------------
+
+* **Changed endpoint**: ``GET /api/(version)/periodic`` returns an optional ``premium_backup_failure`` object while automatic premium backups keep failing and the local database has writes that no backup holds. It has ``since``, when the streak of failures began, and ``reason``: ``server_error``, ``authentication_failed``, ``local_db_corrupt``, ``export_failed``, ``backup_too_large`` or ``size_discrepancy``. It is reported only after this session attempted an upload, and only while ``premium_should_sync`` is on.
+* **WebSocket**: ``database_upload_result`` is also sent, with ``uploaded`` and ``actionable`` both false, when an automatic upload can't start because the premium plan could not be queried from the rotki server.
+
 Historical price sources
 ------------------------
 
