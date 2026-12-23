@@ -53,6 +53,7 @@ from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.settings import serialize_db_setting
 from rotkehlchen.db.utils import get_query_chunks
 from rotkehlchen.errors.asset import UnknownAsset
+from rotkehlchen.exchanges.margin import MARGIN_GROUP_PREFIX
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.data_issues.constants import OPEN_ISSUE_STATES, IssueKind
 from rotkehlchen.history.events.structures.base import HistoryBaseEntryType
@@ -191,7 +192,8 @@ _SUMMARY_COST_BASIS_COLUMNS: Final = (
     'cost_basis.lots_consumed_json, cost_basis.proceeds, cost_basis.realized_pnl, '
     'cost_basis.taxfree_pnl, cost_basis.basis_removed, cost_basis.is_taxable, '
     'history_events.entry_type, history_events.type, history_events.subtype, '
-    'history_events.amount, chain_events_info.counterparty, history_events.asset, cost_basis.id'
+    'history_events.amount, chain_events_info.counterparty, history_events.asset, cost_basis.id, '
+    'history_events.group_identifier'
 )
 _ISSUE_SCOPE_COST_BASIS_COLUMNS: Final = (
     'cost_basis.id, cost_basis.event_identifier, cost_basis.location, '
@@ -898,6 +900,7 @@ class _SummaryRow(NamedTuple):
     has_eth2_principal_spend: bool = False
     has_eth2_cleanup_spend: bool = False
     position_disposal_amount: FVal | None = None
+    group_identifier: str = ''
 
 
 class _OpenIssueRow(NamedTuple):
@@ -1163,7 +1166,7 @@ def _iter_summary_rows(
                 r.eth2_receive_breakdown is not None,
                 r.eth2_principal is not None,
                 r.eth2_cleanup is not None and r.eth2_cleanup.amount > ZERO,
-                r.position_disposal_amount,
+                r.position_disposal_amount, r.group_identifier,
             )
         return
 
@@ -1180,7 +1183,7 @@ def _iter_summary_rows(
             HistoryBaseEntryType.deserialize_from_db(raw[15]),
             HistoryEventType.deserialize(raw[16]),
             HistoryEventSubType.deserialize(raw[17]),
-            raw[18], raw[19], raw[20], row_id=raw[21],
+            raw[18], raw[19], raw[20], row_id=raw[21], group_identifier=raw[22],
         )
 
 
@@ -1227,11 +1230,13 @@ def is_builtin_cost_basis_event(
         entry_type: HistoryBaseEntryType,
         event_type: HistoryEventType,
         asset_id: str,
+        group_identifier: str,
 ) -> bool:
     """Whether an event without a matching rule is handled by built-in cost-basis mechanics."""
     return (
         entry_type in BUILTIN_RULE_FREE_ENTRY_TYPES or
         event_type in BUILTIN_RULE_FREE_EVENT_TYPES or
+        (event_type == HistoryEventType.MARGIN and group_identifier.startswith(MARGIN_GROUP_PREFIX)) or  # noqa: E501
         asset_id == A_KFEE.identifier
     )
 
@@ -1241,6 +1246,7 @@ def _is_builtin_cost_basis_event(row: _SummaryRow) -> bool:
         entry_type=row.entry_type,
         event_type=row.event_type,
         asset_id=row.asset,
+        group_identifier=row.group_identifier,
     )
 
 
@@ -1379,6 +1385,7 @@ def resolve_effective_rule_label(
         entry_type=row.entry_type,
         event_type=row.event_type,
         asset_id=row.asset_id,
+        group_identifier=row.group_identifier,
     ):
         return BUILTIN_RULE_LABEL
     return 'none'

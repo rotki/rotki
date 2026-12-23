@@ -220,6 +220,7 @@ def _count_unruled_events(
         except ValueError:
             continue
         rule = rules.get_for_fields(
+            group_identifier=group_id,
             event_identifier=event_id,
             event_type=event_type,
             event_subtype=event_subtype,

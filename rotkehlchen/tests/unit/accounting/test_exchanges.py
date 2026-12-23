@@ -12,6 +12,7 @@ from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.constants.assets import A_BTC, A_ETH, A_EUR, A_KSM, A_LINK, A_USDT
 from rotkehlchen.db.accounting_rules import DBAccountingRules
 from rotkehlchen.db.history_events import DBHistoryEvents
+from rotkehlchen.db.upgrades.v53_v54 import _convert_margin_positions
 from rotkehlchen.errors.misc import InputError
 from rotkehlchen.exchanges.data_structures import MarginPosition
 from rotkehlchen.fval import FVal
@@ -119,18 +120,20 @@ def test_exchanges_removed_api_keys(rotkehlchen_api_server_with_exchanges: APISe
             link='no link',
             notes='no notes',
         )])
+        _convert_margin_positions(rotki.data.db, write_cursor)
 
     rotki.exchange_manager.delete_exchange(rotki.exchange_manager.connected_exchanges[LOCATION_COINBASE][0].connection_identifier)
     _, events = accounting_create_and_process_history(rotki=rotki, start_ts=Timestamp(0), end_ts=Timestamp(1611426233))  # noqa: E501
     assert len(events) == 6
-    event1 = events[0]
-    assert event1.event_type == AccountingEventType.MARGIN_POSITION
+    event1, event2 = sorted(
+        events[:2], key=lambda event: event.event_type != AccountingEventType.TRANSACTION_EVENT,
+    )
+    assert event1.event_type == AccountingEventType.TRANSACTION_EVENT
     assert event1.location == LOCATION_COINBASE
     assert event1.free_amount == ZERO
     assert event1.taxable_amount == ONE
     assert event1.asset == A_BTC
 
-    event2 = events[1]
     assert event2.event_type == AccountingEventType.ASSET_MOVEMENT
     assert event2.location == LOCATION_COINBASE
     assert event2.free_amount == ZERO

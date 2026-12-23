@@ -12,6 +12,7 @@ from rotkehlchen.data_import.utils import (
 from rotkehlchen.errors.misc import InputError
 from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.exchanges.data_structures import MarginPosition
+from rotkehlchen.exchanges.margin import margin_events
 from rotkehlchen.exchanges.utils import deserialize_asset_movement_address, get_key_if_has_val
 from rotkehlchen.history.events.structures.asset_movement import (
     AssetMovement,
@@ -64,7 +65,7 @@ class BitMEXImporter(BaseExchangeImporter):
             timezone_name=timezone,
         )
         realised_pnl = satoshis_to_btc(deserialize_fval(csv_row['amount']))
-        fee = deserialize_fval(csv_row['fee']) if csv_row['fee'] != 'null' else ZERO
+        fee = ZERO if csv_row['fee'] == 'null' else satoshis_to_btc(deserialize_fval(csv_row['fee']))  # noqa: E501
         notes = f"PnL from trade on {csv_row['address']}"
         log.debug(
             'Processing Bitmex Realised PnL',
@@ -141,8 +142,10 @@ class BitMEXImporter(BaseExchangeImporter):
                 try:
                     self.total_entries += 1
                     if row['transactType'] == 'RealisedPNL':
-                        margin_position = self._consume_realised_pnl(row, **kwargs)
-                        self.add_margin_trade(write_cursor, margin_position)
+                        if row['transactStatus'] == 'Completed':
+                            self.add_history_events(
+                                write_cursor, margin_events(self._consume_realised_pnl(row, **kwargs)),  # noqa: E501
+                            )
                     elif row['transactType'] in {'Deposit', 'Withdrawal'}:
                         if row['transactStatus'] == 'Completed':
                             self.add_history_events(
