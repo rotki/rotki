@@ -616,7 +616,7 @@ class PremiumCredentials:
         self.api_key = given_api_key
         try:
             self.api_secret = b64decode(given_api_secret)
-        except BinasciiError as e:
+        except ValueError as e:  # BinasciiError, or a non-ASCII secret
             raise IncorrectApiKeyFormat(
                 'rotki api secret is not in the correct format',
             ) from e

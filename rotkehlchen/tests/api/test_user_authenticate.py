@@ -810,6 +810,77 @@ def test_failed_create_revokes_the_minted_session(
         _disable_session(rotkehlchen_api_server)
 
 
+@pytest.mark.parametrize('start_with_logged_in_user', [False])
+def test_failed_create_revokes_the_session_when_it_raises(
+        rotkehlchen_api_server: APIServer,
+) -> None:
+    """A create that raises instead of returning a FailResult still revokes its session."""
+    store = _enable_session(rotkehlchen_api_server)
+    try:
+        with patch.object(
+            rotkehlchen_api_server.rest_api.rotkehlchen,
+            'unlock_user',
+            side_effect=RuntimeError('unlock blew up'),
+        ):
+            response = requests.put(
+                api_url_for(rotkehlchen_api_server, 'usersresource'),
+                json={'name': 'ghost', 'password': '123'},
+            )
+        assert response.status_code == HTTPStatus.INTERNAL_SERVER_ERROR
+        assert SESSION_COOKIE_NAME not in response.cookies
+        assert store.active_sid('ghost') is None
+    finally:
+        _disable_session(rotkehlchen_api_server)
+
+
+@pytest.mark.parametrize('start_with_logged_in_user', [False])
+def test_create_with_a_non_ascii_premium_secret_is_a_format_error(
+        rotkehlchen_api_server: APIServer,
+) -> None:
+    """A premium secret that is not ASCII is refused as badly formatted, like any other
+    secret that is not base64, and leaves no session behind."""
+    store = _enable_session(rotkehlchen_api_server)
+    try:
+        response = requests.put(
+            api_url_for(rotkehlchen_api_server, 'usersresource'),
+            json={
+                'name': 'ghost',
+                'password': '123',
+                'premium_api_key': 'key',
+                'premium_api_secret': '\u00e9',
+            },
+        )
+        assert_error_response(
+            response=response,
+            contained_in_msg='Provided API/Key secret format is invalid',
+            status_code=HTTPStatus.BAD_REQUEST,
+        )
+        assert store.active_sid('ghost') is None
+    finally:
+        _disable_session(rotkehlchen_api_server)
+
+
+def test_create_for_an_existing_name_mints_no_session(
+        rotkehlchen_api_server: APIServer,
+        username: str,
+) -> None:
+    """Creating an account under a name that already exists cannot succeed, so it must not
+    hand out a cookie: until the create failed, that cookie would be a live session for
+    the existing account."""
+    _logout(rotkehlchen_api_server, username)  # before the gate, which needs a cookie for it
+    store = _enable_session(rotkehlchen_api_server)
+    try:
+        response = requests.put(
+            api_url_for(rotkehlchen_api_server, 'usersresource'),
+            json={'name': username, 'password': '123', 'async_query': True},
+        )
+        assert_ok_async_response(response)
+        assert SESSION_COOKIE_NAME not in response.cookies
+        assert store.active_sid(username) is None
+    finally:
+        _disable_session(rotkehlchen_api_server)
+
+
 _STORED_KEY = 'stored-etherscan-key'
 
 
@@ -873,6 +944,37 @@ def test_request_whose_body_arrives_after_a_login_is_refused(
         assert assert_proper_sync_response_with_result(stored)['etherscan'] == {
             'api_key': _STORED_KEY,
         }
+    finally:
+        _disable_session(rotkehlchen_api_server)
+
+
+@pytest.mark.parametrize('start_with_logged_in_user', [False])
+def test_async_create_with_a_non_ascii_premium_secret_leaves_no_session(
+        rotkehlchen_api_server: APIServer,
+) -> None:
+    """In async mode the cookie ships on the ack, before the create has run. When the
+    create then fails on a non-ASCII premium secret, that session has to be revoked."""
+    store = _enable_session(rotkehlchen_api_server)
+    try:
+        response = requests.put(
+            api_url_for(rotkehlchen_api_server, 'usersresource'),
+            json={
+                'name': 'ghost',
+                'password': '123',
+                'premium_api_key': 'key',
+                'premium_api_secret': '\u00e9',
+                'async_query': True,
+            },
+        )
+        assert_ok_async_response(response)
+        deadline = time.monotonic() + 10
+        while store.active_sid('ghost') is not None:
+            assert time.monotonic() < deadline, 'the failed create left its session live'
+            time.sleep(0.05)
+        assert requests.get(
+            api_url_for(rotkehlchen_api_server, 'settingsresource'),
+            cookies={SESSION_COOKIE_NAME: response.cookies[SESSION_COOKIE_NAME]},
+        ).status_code == HTTPStatus.UNAUTHORIZED
     finally:
         _disable_session(rotkehlchen_api_server)
 
