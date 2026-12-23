@@ -21,7 +21,7 @@ function accountSummary(extra: Record<string, unknown> = {}): Record<string, unk
   };
 }
 
-function summaryBody(accounts: Record<string, unknown>[] = [accountSummary()]): Record<string, unknown> {
+function summaryBody(accounts: Record<string, unknown>[] = [accountSummary()]): { result: Record<string, unknown> } {
   return {
     result: {
       accounts,
@@ -93,7 +93,7 @@ describe('useBucketReconciliationApi', () => {
       return HttpResponse.json(summaryBody());
     }));
 
-    const account = await useBucketReconciliationApi().fetchAccount({
+    const { account } = await useBucketReconciliationApi().fetchAccount({
       limit: 50,
       location: 'ethereum',
       locationLabel: '0xA',
@@ -119,7 +119,7 @@ describe('useBucketReconciliationApi', () => {
       ]));
     }));
 
-    const account = await useBucketReconciliationApi().fetchAccount({
+    const { account } = await useBucketReconciliationApi().fetchAccount({
       location: 'aave',
       locationLabel: '',
     });
@@ -129,6 +129,15 @@ describe('useBucketReconciliationApi', () => {
     expect(sent?.get('location_label')).toBe('');
     assert(account);
     expect(account.locationLabel).toBeNull();
+  });
+
+  it('should preserve processing and stale flags even when the requested account is missing', async () => {
+    server.use(http.get(ENDPOINT, () => HttpResponse.json({
+      result: { ...summaryBody([]).result, processing: true, stale: true },
+    })));
+
+    const report = await useBucketReconciliationApi().fetchAccount({ location: 'ethereum', locationLabel: '0xA' });
+    expect(report).toEqual({ account: undefined, processing: true, stale: true });
   });
 
   it('should forward the asset query filter for both summary and account requests', async () => {

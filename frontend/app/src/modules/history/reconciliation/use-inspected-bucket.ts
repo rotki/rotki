@@ -3,7 +3,7 @@ import { computed, type ComputedRef, onWatcherCleanup, readonly, type Ref, shall
 import { useI18n } from 'vue-i18n';
 import { isRequestCancellation } from '@/modules/core/api/request-queue/is-request-cancellation';
 import { ACCOUNT_PAGE_SIZE, useBucketReconciliationApi } from '@/modules/history/reconciliation/api/use-bucket-reconciliation-api';
-import { type InspectedBucket, namedReconciliationFailure, type ReconciliationBucket } from '@/modules/history/reconciliation/schemas';
+import { type InspectedBucket, namedReconciliationFailure, type ReconciliationBucket, type ReconciliationPagination } from '@/modules/history/reconciliation/schemas';
 import { useBucketReconciliationStore } from '@/modules/history/reconciliation/use-bucket-reconciliation-store';
 import { accountKeyOf } from '@/modules/history/reconciliation/use-reconciliation-rows';
 
@@ -28,6 +28,11 @@ function matches(selection: Selection, bucket: ReconciliationBucket): boolean {
   return bucket.asset === selection.asset && bucket.protocol === selection.protocol;
 }
 
+function nextOffset(pagination: ReconciliationPagination | undefined, offset: number, count: number): number | undefined {
+  const next = offset + count;
+  return pagination && count > 0 && next < pagination.total ? next : undefined;
+}
+
 export function useInspectedBucket(): UseInspectedBucketReturn {
   const { t } = useI18n({ useScope: 'global' });
   const selection = shallowRef<Selection>();
@@ -50,27 +55,27 @@ export function useInspectedBucket(): UseInspectedBucketReturn {
     set(modelTraceOpen, true);
   }
 
-  /** A resolved mismatch can leave the attention filter, or move beyond the loaded pages. */
-  async function findHiddenBucket(key: Selection, active: () => boolean): Promise<InspectedBucket | undefined> {
-    let offset = 0;
-    while (active()) {
-      const account = await fetchAccount({
+  /** A rebuild can temporarily omit a bucket from any page until its metrics are rewritten. */
+  async function findHiddenBucket(key: Selection, active: () => boolean): Promise<InspectedBucket | 'pending' | undefined> {
+    let offset: number | undefined = 0;
+    let incomplete = false;
+    while (active() && offset !== undefined) {
+      const { account, processing, stale } = await fetchAccount({
         asset: key.asset,
         limit: ACCOUNT_PAGE_SIZE,
         location: key.location,
         locationLabel: key.locationLabel ?? '',
         offset,
       });
-      if (!account?.buckets?.length)
+      incomplete ||= processing || stale;
+      if (!account?.buckets)
         break;
       const bucket = account.buckets.find(row => matches(key, row));
       if (bucket)
         return { account, bucket };
-      offset += account.buckets.length;
-      if (!account.pagination || offset >= account.pagination.total)
-        break;
+      offset = nextOffset(account.pagination, offset, account.buckets.length);
     }
-    return undefined;
+    return incomplete ? 'pending' : undefined;
   }
 
   function applyTarget(current: InspectedBucket | undefined): void {
@@ -129,17 +134,16 @@ export function useInspectedBucket(): UseInspectedBucketReturn {
     });
     try {
       const current = visibleTarget(key) ?? await findHiddenBucket(key, () => active);
-      if (active)
-        applyTarget(current);
+      if (!active || current === 'pending')
+        return;
+      applyTarget(current);
     }
     catch (error: unknown) {
-      if (active)
-        handleFailure(error);
+      if (!active)
+        return;
+      handleFailure(error);
     }
-    finally {
-      if (active)
-        set(refreshing, false);
-    }
+    set(refreshing, false);
   });
 
   return {

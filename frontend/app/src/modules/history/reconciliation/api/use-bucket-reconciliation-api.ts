@@ -25,9 +25,15 @@ function queryFor(request: ReconciliationRequest): Record<string, unknown> {
   };
 }
 
+export interface AccountReport {
+  account: ReconciliationAccount | undefined;
+  processing: boolean;
+  stale: boolean;
+}
+
 export interface UseBucketReconciliationApiReturn {
   fetchSummary: (asset?: string) => Promise<ReconciliationResponse>;
-  fetchAccount: (request: Required<Pick<ReconciliationRequest, 'location'>> & ReconciliationRequest) => Promise<ReconciliationAccount | undefined>;
+  fetchAccount: (request: Required<Pick<ReconciliationRequest, 'location'>> & ReconciliationRequest) => Promise<AccountReport>;
 }
 
 /**
@@ -46,12 +52,13 @@ export function useBucketReconciliationApi(): UseBucketReconciliationApiReturn {
 
   const fetchAccount = async (
     request: Required<Pick<ReconciliationRequest, 'location'>> & ReconciliationRequest,
-  ): Promise<ReconciliationAccount | undefined> => {
+  ): Promise<AccountReport> => {
     const response = ReconciliationResponseSchema.parse(await api.get<unknown>(BASE, { query: queryFor(request) }));
     // The empty label is the explicit scope for a null-keyed account; the response reports null.
     const requestedLabel = request.locationLabel?.length ? request.locationLabel : null;
-    return response.accounts.find(account => account.location === request.location
-      && (account.locationLabel ?? null) === requestedLabel);
+    const account = response.accounts.find(row => row.location === request.location
+      && (row.locationLabel ?? null) === requestedLabel);
+    return { account, processing: response.processing, stale: response.stale };
   };
 
   return {

@@ -17,7 +17,11 @@ vi.mock('@/modules/history/reconciliation/api/use-bucket-reconciliation-api', ()
   ACCOUNT_PAGE_SIZE: 50,
   MAX_ACCOUNT_BUCKETS: 500,
   useBucketReconciliationApi: (): Record<string, unknown> => ({
-    fetchAccount,
+    fetchAccount: async (request: Record<string, unknown>) => ({
+      account: await fetchAccount(request),
+      processing: false,
+      stale: false,
+    }),
     fetchSummary,
   }),
 }));
