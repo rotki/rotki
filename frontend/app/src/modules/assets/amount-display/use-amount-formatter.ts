@@ -163,17 +163,15 @@ export function useAmountFormatter(options: AmountFormatterOptions): AmountForma
     }
 
     const val = get(displayValue);
-    const floatingPrecisionUsed = get(effectivePrecision);
-    const hiddenDecimals = get(decimalPlaces) > floatingPrecisionUsed;
-
-    if (hiddenDecimals && get(roundingMode) === BigNumber.ROUND_UP) {
-      return '<';
-    }
-    else if (val.abs().lt(1) && hiddenDecimals && get(roundingMode) === BigNumber.ROUND_DOWN) {
-      return '>';
+    const precision = get(effectivePrecision);
+    const mode = get(roundingMode);
+    const showMark = mode === BigNumber.ROUND_UP || (mode === BigNumber.ROUND_DOWN && val.abs().lt(1));
+    if (!showMark || get(decimalPlaces) <= precision) {
+      return '';
     }
 
-    return '';
+    const rounded = val.decimalPlaces(precision, mode);
+    return val.lt(rounded) ? '<' : '>';
   });
 
   /**
