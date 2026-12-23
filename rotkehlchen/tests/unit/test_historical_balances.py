@@ -6280,3 +6280,83 @@ def test_incremental_bucket_replay(database: DBHandler) -> None:
     assert process_historical_balances(database, database.msg_aggregator) is True
     _, rebuilt = manager.get_balances(query, group_by_account=True)
     assert rebuilt == incremental
+
+
+@pytest.mark.parametrize('db_settings', [{'auto_create_profit_events': True}])
+@pytest.mark.parametrize('interleaved', [False, True])
+def test_profit_split_replay_order(database: DBHandler, interleaved: bool) -> None:
+    """The first pass must already follow the order of the rewritten history."""
+    from rotkehlchen.tasks import historical_balances
+
+    history = DBHistoryEvents(database)
+    with database.user_write() as cursor:
+        history.add_history_events(cursor, [
+            _make_balance_event(1000), _liquity_event(2000, '5', deposit=True),
+        ])
+    assert process_historical_balances(database, database.msg_aggregator)
+    withdrawal = _liquity_event(3000, '6')
+    with database.user_write() as cursor:
+        history.add_history_event(cursor, withdrawal)
+        if interleaved:
+            history.add_history_event(cursor, _make_balance_event(3000, '2'))
+            following = _make_balance_event(3000, '3')
+            following.group_identifier = withdrawal.group_identifier
+            following.sequence_index = 1
+            history.add_history_event(cursor, following)
+
+    manager = HistoricalBalancesManager(database)
+    query = HistoricalBalancesFilterQuery.make(timestamp=Timestamp(3))
+    with patch.object(historical_balances, 'METRICS_BATCH_SIZE', 1):
+        for start in (TimestampMS(3000), None):
+            assert process_historical_balances(database, database.msg_aggregator, from_ts=start)
+            assert manager.get_balances(query) == (False, {A_ETH: FVal(16 if interleaved else 11)})
+            with database.conn.read_ctx() as cursor:
+                assert cursor.execute(
+                    'SELECT he.sequence_index, em.sequence_index, em.metric_value '
+                    'FROM event_metrics em JOIN history_events he '
+                    'ON he.identifier=em.event_identifier '
+                    'WHERE em.timestamp=3000 AND em.protocol IS NULL '
+                    'ORDER BY he.sequence_index, he.identifier',
+                ).fetchall() == (
+                    [(0, 0, '7'), (0, 0, '8'), (1, 1, '13'), (2, 2, '16')] if interleaved else
+                    [(0, 0, '6'), (1, 1, '11')]
+                )
+
+
+@pytest.mark.parametrize('db_settings', [{'auto_create_profit_events': True}])
+def test_profit_split_moves_rebasing_checkpoint(database: DBHandler) -> None:
+    """A shifted transfer must still reconcile only after all same-time token activity."""
+    withdrawal = _liquity_event(3000, '6')
+    shifted = _make_balance_event(3000, '2')
+    shifted.tx_ref = withdrawal.tx_ref
+    shifted.group_identifier = withdrawal.group_identifier
+    shifted.sequence_index = 1
+    shifted.asset = A_DAI
+    spend = _make_balance_event(3000, '5')
+    spend.sequence_index = 1
+    spend.asset = A_DAI
+    spend.event_type = HistoryEventType.SPEND
+    with database.user_write() as cursor:
+        _add_test_evm_transactions(database, cursor, [
+            (withdrawal.tx_ref, Timestamp(3), 101), (spend.tx_ref, Timestamp(3), 100),
+        ])
+        DBHistoryEvents(database).add_history_events(cursor, [
+            _make_balance_event(1000), _liquity_event(2000, '5', deposit=True),
+            withdrawal, shifted, spend,
+        ])
+
+    with (
+        patch.object(GlobalDBHandler, 'get_asset_ids_with_flag', return_value={A_DAI.identifier}),
+        patch(
+            'rotkehlchen.tasks.historical_balances._query_rebasing_balance',
+            return_value=(FVal(3), None),
+        ) as query,
+    ):
+        assert process_historical_balances(database, database.msg_aggregator)
+    query.assert_called_once()
+    assert query.call_args.kwargs['event'].tx_ref == withdrawal.tx_ref
+    assert query.call_args.kwargs['block_number'] == 101
+    _, balances = HistoricalBalancesManager(database).get_balances(
+        HistoricalBalancesFilterQuery.make(timestamp=Timestamp(3), asset=A_DAI),
+    )
+    assert balances == {A_DAI: FVal(3)}
