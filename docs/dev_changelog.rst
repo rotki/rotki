@@ -7,6 +7,11 @@ This changelog documents API changes, schema modifications, and other developer-
 Unreleased
 ==========
 
+Solana transaction sync
+-----------------------
+
+* ``POST /api/(version)/blockchains/transactions`` now reports incomplete Solana queries through the existing HTTP 503 failure response. Subsequent syncs retry missing signatures.
+
 Liquidity Pool Accounting
 -------------------------
 

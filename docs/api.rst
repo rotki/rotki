@@ -4016,6 +4016,10 @@ Get latest raw blockchain transaction timestamps
 
    Doing a POST on the blockchain transactions endpoint will refresh/query blockchain transactions for the specified accounts within the given time range.
 
+   If a Solana account query fails or discovered transactions are still missing, the sync reports
+   incomplete history (HTTP 503 for synchronous requests). Stored transactions are retained.
+   The next sync retries outstanding signatures even if no new signatures are discovered.
+
    .. note::
       This endpoint can also be queried asynchronously by using ``"async_query": true``.
 

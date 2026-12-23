@@ -310,6 +310,16 @@ class DBSolanaTx(DBCommonTx[SolanaAddress, SolanaTransaction, Signature, SolanaT
                 address=address,
             )
 
+        for (account,) in write_cursor.execute(
+            'SELECT ? UNION SELECT ata_address FROM solana_ata_address_mappings WHERE account=?',
+            (address, address),
+        ).fetchall():
+            self.db.delete_dynamic_cache(
+                write_cursor=write_cursor,
+                name=DBCacheDynamic.SOLANA_PENDING_SIGNATURES,
+                address=account,
+            )
+
         where_str = """
         WHERE (M.address = ? OR
         M.address IN (SELECT ata_address FROM solana_ata_address_mappings WHERE account = ?))

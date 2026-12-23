@@ -41,7 +41,7 @@ from rotkehlchen.constants.misc import ONE, ZERO
 from rotkehlchen.db.cache import DBCacheDynamic
 from rotkehlchen.db.solanatx import DBSolanaTx
 from rotkehlchen.errors.cause import FailureCause
-from rotkehlchen.errors.misc import InputError, RemoteError
+from rotkehlchen.errors.misc import IncompleteTransactionsQuery, InputError, RemoteError
 from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.externalapis.helius import HELIUS_RPC_NODE_NAME
 from rotkehlchen.fval import FVal
@@ -145,7 +145,7 @@ def test_transaction_query_continues_after_address_failure(
         solana_manager.transactions,
         'query_transactions_for_address',
         side_effect=[RemoteError('RPC unavailable', cause=FailureCause.NETWORK), None],
-    ) as query_address:
+    ) as query_address, pytest.raises(IncompleteTransactionsQuery, match='Solana'):
         solana_manager.query_transactions(
             addresses=addresses,
             from_timestamp=Timestamp(0),
@@ -1070,6 +1070,21 @@ def test_archive_queries_prefer_helius(
         call_order=call_order,
         only_archive_nodes=True,
     ) == HELIUS_RPC_NODE_NAME
+
+    signature = Signature.new_unique()
+    helius_client.get_transaction.return_value = SimpleNamespace(value=None)
+    public_client.get_transaction.return_value = SimpleNamespace(value=(raw_tx := object()))
+    with (
+        patch.object(solana_inquirer, 'default_call_order', return_value=call_order),
+        patch.object(solana_inquirer, 'deserialize_solana_tx_from_rpc') as deserialize,
+    ):
+        solana_inquirer.get_transaction_for_signature(signature)
+        deserialize.assert_called_once_with(raw_tx=raw_tx)
+        helius_client.get_transaction.assert_called_once()
+        public_client.get_transaction.return_value = SimpleNamespace(value=None)
+        with pytest.raises(RemoteError):
+            solana_inquirer.get_transaction_for_signature(signature)
+        assert deserialize.call_count == 1
 
 
 def test_stake_query_skips_unsupported_nodes(

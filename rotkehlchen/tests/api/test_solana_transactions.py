@@ -1,4 +1,5 @@
 import random
+from http import HTTPStatus
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
@@ -249,6 +250,77 @@ def test_query_associated_token_account_transactions(
         (jl_usdc_ata, jlusdc_ata_signature),
         (user_address, main_account_signature),
     }
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[]])
+@pytest.mark.parametrize('solana_accounts', [[make_solana_address()]])
+@pytest.mark.parametrize('helius_result', [MissingAPIKey('No key'), []])
+def test_retry_missing_solana_transaction(
+        helius_result: MissingAPIKey | list[Signature],
+        rotkehlchen_api_server: APIServer,
+        solana_accounts: list[SolanaAddress],
+) -> None:
+    """A newer stored transaction must not hide a gap on a subsequent incremental sync."""
+    rotki = rotkehlchen_api_server.rest_api.rotkehlchen
+    transactions = rotki.chains_aggregator.solana.transactions
+    address = solana_accounts[0]
+    newest, missing, oldest = txs = [SolanaTransaction(
+        fee=0,
+        slot=slot,
+        success=True,
+        signature=make_solana_signature(),
+        block_time=Timestamp(slot),
+        account_keys=[],
+        instructions=[],
+    ) for slot in (3, 2, 1)]
+    signatures = [tx.signature for tx in txs]
+    url = api_url_for(rotkehlchen_api_server, 'blockchaintransactionsresource')
+    payload = {'accounts': [{'address': address, 'blockchain': 'solana'}]}
+    with (
+        patch.object(transactions.node_inquirer, 'query_token_accounts_by_owner', return_value=[]),
+        patch.object(
+            transactions.node_inquirer,
+            'query_tx_signatures_for_address',
+            side_effect=[signatures, [], []],
+        ) as discover,
+        patch.object(transactions.helius, 'get_transactions', side_effect=[helius_result] * 2),
+        patch.object(
+            transactions.node_inquirer,
+            'get_transaction_for_signature',
+            side_effect=[
+                (newest, {}),
+                RemoteError('empty transaction', cause=FailureCause.BAD_DATA),
+                (oldest, {}),
+                (missing, {}),
+            ],
+        ) as fetch,
+    ):
+        response = requests.post(url, json=payload)
+        assert response.status_code == HTTPStatus.SERVICE_UNAVAILABLE
+        assert f'Solana transaction history is incomplete for {address}' in response.json()['message']  # noqa: E501
+        with transactions.database.conn.read_ctx() as cursor:
+            assert transactions.database.get_dynamic_cache(
+                cursor=cursor,
+                name=DBCacheDynamic.SOLANA_PENDING_SIGNATURES,
+                address=address,
+            ) == str(missing.signature)
+            assert transactions.dbtx.get_existing_signatures(cursor, signatures) == {
+                newest.signature, oldest.signature,
+            }
+
+        assert assert_proper_sync_response_with_result(requests.post(url, json=payload))
+        discover.assert_called_with(address=address, until=newest.signature)
+        fetch.assert_called_with(missing.signature)
+        with transactions.database.conn.read_ctx() as cursor:
+            assert transactions.dbtx.get_existing_signatures(cursor, signatures) == set(signatures)
+            assert transactions.database.get_dynamic_cache(
+                cursor=cursor,
+                name=DBCacheDynamic.SOLANA_PENDING_SIGNATURES,
+                address=address,
+            ) is None
+
+        assert assert_proper_sync_response_with_result(requests.post(url, json=payload))
+        assert fetch.call_count == 4
 
 
 @pytest.mark.parametrize('ethereum_accounts', [[]])
