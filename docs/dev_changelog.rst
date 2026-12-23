@@ -7,6 +7,11 @@ This changelog documents API changes, schema modifications, and other developer-
 Unreleased
 ==========
 
+Historical price sources
+------------------------
+
+* ``PUT /api/(version)/settings`` rejects internal fiat sources ``ecb`` and ``xratescom`` in ``historical_price_oracles``. Colibri's ``GET /prices/oracle`` returns and accepts ``ecb`` as a source filter.
+
 Liquidity Pool Accounting
 -------------------------
 
