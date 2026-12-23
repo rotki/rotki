@@ -27,6 +27,14 @@ class DBCacheStatic(Enum):
     # When the user password was last changed, while the server backup still uses the old
     # password. Reset to zero after a successful premium backup upload.
     PREMIUM_BACKUP_PASSWORD_CHANGE_TS: Final = 'premium_backup_password_change_ts'
+    # When the current streak of failed premium backup uploads began, while the local DB holds
+    # writes that no backup has. Absent once an upload succeeds or nothing is at risk.
+    LAST_DATA_UPLOAD_FAILURE_TS: Final = 'last_data_upload_failure_ts'
+    # The `UploadFailureReason` of the latest failure in that streak.
+    LAST_DATA_UPLOAD_FAILURE_REASON: Final = 'last_data_upload_failure_reason'
+    # The `last_write_ts` of the DB the server backup holds, set when this device uploads or
+    # restores it and zeroed when the backup is deleted. Writes after it are in no backup.
+    LAST_BACKED_UP_WRITE_TS: Final = 'last_backed_up_write_ts'
     LAST_DATA_UPDATES_TS: Final = 'last_data_updates_ts'
     LAST_DATA_UPDATES_FAILED_TS: Final = 'last_data_updates_failed_ts'
     LAST_OWNED_ASSETS_UPDATE: Final = 'last_owned_assets_update'

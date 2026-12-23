@@ -2879,7 +2879,9 @@ def test_check_if_should_sync_survives_premium_errors() -> None:
         cause=FailureCause.NETWORK,
     ), PremiumAuthenticationError('key rejected')):
         sync_manager.premium.get_capabilities.side_effect = error
-        should_sync, reason = sync_manager.check_if_should_sync(force_upload=False)
+        # forced, so the check skips the setting and the hourly throttle, which need the DB
+        with patch.object(sync_manager, '_record_upload_failure'):
+            should_sync, reason = sync_manager.check_if_should_sync(force_upload=True)
         assert should_sync is False
         assert reason == f'Could not query your premium plan due to: {error!s}'
 

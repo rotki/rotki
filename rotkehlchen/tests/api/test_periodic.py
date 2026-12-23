@@ -99,3 +99,22 @@ def test_query_periodic(rotkehlchen_api_server_with_exchanges: APIServer) -> Non
         'since': stalled_since,
         'retry_at': start_ts + COST_BASIS_RATE_LIMIT_RETRY,
     }
+
+
+@pytest.mark.parametrize('start_with_valid_premium', [True])
+@pytest.mark.parametrize('db_settings', [{'premium_should_sync': True}])
+def test_query_periodic_premium_backup_failure(rotkehlchen_api_server: APIServer) -> None:
+    """The failure streak of automatic backups is reported once this session attempted one"""
+    rotki = rotkehlchen_api_server.rest_api.rotkehlchen
+    periodic_url = api_url_for(rotkehlchen_api_server, 'periodicdataresource')
+    with rotki.data.db.conn.write_ctx() as write_cursor:
+        rotki.data.db.set_static_cache(write_cursor, DBCacheStatic.LAST_DATA_UPLOAD_FAILURE_TS, Timestamp(1000))  # noqa: E501
+        rotki.data.db.set_static_cache(write_cursor, DBCacheStatic.LAST_DATA_UPLOAD_FAILURE_REASON, 'backup_too_large')  # noqa: E501
+
+    rotki.premium_sync_manager.upload_attempted = False
+    result = assert_proper_sync_response_with_result(requests.get(periodic_url))
+    assert 'premium_backup_failure' not in result
+
+    rotki.premium_sync_manager.upload_attempted = True
+    result = assert_proper_sync_response_with_result(requests.get(periodic_url))
+    assert result['premium_backup_failure'] == {'since': 1000, 'reason': 'backup_too_large'}

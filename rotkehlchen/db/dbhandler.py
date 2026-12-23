@@ -1087,6 +1087,7 @@ class DBHandler:
             DBCacheStatic.COST_BASIS_SINGLE_EXCHANGE_LABELS,
             DBCacheStatic.BEACONCHAIN_VALIDATOR_QUERY_LIMIT,
             DBCacheStatic.CURRENT_BALANCE_DETECTION_CURSOR,
+            DBCacheStatic.LAST_DATA_UPLOAD_FAILURE_REASON,
         ):
             return value
 
@@ -1117,6 +1118,7 @@ class DBHandler:
                 DBCacheStatic.COST_BASIS_COLLECTIONS_REVISION,
                 DBCacheStatic.COST_BASIS_CALCULATION_VERSION,
                 DBCacheStatic.COST_BASIS_SINGLE_EXCHANGE_LABELS,
+                DBCacheStatic.LAST_DATA_UPLOAD_FAILURE_REASON,
             ],
     ) -> str | None:
         ...
@@ -1130,6 +1132,8 @@ class DBHandler:
                 DBCacheStatic.LAST_DATA_UPLOAD_TS,
                 DBCacheStatic.LAST_PREMIUM_BACKUP_V1_SYNC_TS,
                 DBCacheStatic.PREMIUM_BACKUP_PASSWORD_CHANGE_TS,
+                DBCacheStatic.LAST_DATA_UPLOAD_FAILURE_TS,
+                DBCacheStatic.LAST_BACKED_UP_WRITE_TS,
                 DBCacheStatic.LAST_DATA_UPDATES_TS,
                 DBCacheStatic.LAST_DATA_UPDATES_FAILED_TS,
                 DBCacheStatic.LAST_OWNED_ASSETS_UPDATE,

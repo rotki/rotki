@@ -7,6 +7,7 @@ from unittest.mock import patch
 from rotkehlchen.constants import ROTKEHLCHEN_SERVER_TIMEOUT
 from rotkehlchen.constants.misc import USERDB_NAME, USERSDIR_NAME
 from rotkehlchen.crypto import decrypt_legacy, encrypt_backup
+from rotkehlchen.db.cache import DBCacheStatic
 from rotkehlchen.db.utils import update_table_schema
 from rotkehlchen.premium.backup_container import COMPRESSION_ZLIB, build_container
 from rotkehlchen.premium.premium import BACKUP_FORMAT_HEADERS, Premium, PremiumCredentials
@@ -276,8 +277,15 @@ def assert_db_got_replaced(rotkehlchen_instance: Rotkehlchen, username: str):
     # At this point pulling data from rotkehlchen server should have worked
     # and our database should have been replaced. The new data have different
     # main currency
-    with rotkehlchen_instance.data.db.conn.read_ctx() as cursor:
-        assert rotkehlchen_instance.data.db.get_setting(cursor, name='main_currency') == A_GBP
+    db = rotkehlchen_instance.data.db
+    with db.conn.read_ctx() as cursor:
+        assert db.get_setting(cursor, name='main_currency') == A_GBP
+        # every write of the restored DB is in the backup it came from
+        assert db.get_static_cache(
+            cursor=cursor,
+            name=DBCacheStatic.LAST_BACKED_UP_WRITE_TS,
+        ) == db.get_setting(cursor, name='last_write_ts')
+        assert db.get_static_cache(cursor=cursor, name=DBCacheStatic.LAST_DATA_UPLOAD_FAILURE_TS) is None  # noqa: E501
     # Also check a copy of our old DB is kept around.
     directory = rotkehlchen_instance.data.data_directory / USERSDIR_NAME / username
     files = [

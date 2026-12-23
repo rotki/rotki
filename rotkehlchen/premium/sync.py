@@ -2,7 +2,7 @@ import logging
 import shutil
 import tempfile
 import threading
-from enum import Enum
+from enum import Enum, StrEnum
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple
 
@@ -46,6 +46,7 @@ from rotkehlchen.utils.misc import ts_now
 if TYPE_CHECKING:
     from rotkehlchen.data_handler import DataHandler
     from rotkehlchen.data_migrations.manager import DataMigrationManager
+    from rotkehlchen.db.drivers.sqlite import DBCursor
     from rotkehlchen.db.settings import ModifiableDBSettings
 
 logger = logging.getLogger(__name__)
@@ -61,6 +62,24 @@ class CanSync(Enum):
     YES = 0
     NO = 1
     ASK_USER = 2
+
+
+class UploadFailureReason(StrEnum):
+    """Why the latest premium backup upload failed, so the user can be told what to do"""
+    SERVER_ERROR = 'server_error'
+    AUTHENTICATION_FAILED = 'authentication_failed'
+    LOCAL_DB_CORRUPT = 'local_db_corrupt'
+    EXPORT_FAILED = 'export_failed'
+    BACKUP_TOO_LARGE = 'backup_too_large'
+    SIZE_DISCREPANCY = 'size_discrepancy'
+
+
+def _remote_failure_reason(
+        error: RemoteError | PremiumAuthenticationError,
+) -> UploadFailureReason:
+    if isinstance(error, PremiumAuthenticationError):
+        return UploadFailureReason.AUTHENTICATION_FAILED
+    return UploadFailureReason.SERVER_ERROR
 
 
 class SyncCheckResult(NamedTuple):
@@ -94,6 +113,10 @@ class PremiumSyncManager:
             )
         # This contains the last known successful DB upload timestamp in the remote.
         self.last_remote_data_upload_ts = 0  # gets populated only after the first API call
+        # Whether this session attempted an upload, which gates reporting the failure streak
+        self.upload_attempted = False
+        # Whether a DB restored during login waits for the unlock's data migrations
+        self.restored_db_pending_migrations = False
         self.data = data
         self.migration_manager = migration_manager
         self.premium: Premium | None = None
@@ -247,6 +270,12 @@ class PremiumSyncManager:
                 log.error('sync from server -- downloaded db integrity check failed', error=str(e))
                 return False, str(e), None
 
+            # The restored DB is the server's backup, failure streak of the device that
+            # uploaded it included, so every write it has is backed up and no streak runs
+            self._mark_restored_db_backed_up()
+            if not perform_migrations:  # unlock migrates later, then marks it again
+                self.restored_db_pending_migrations = True
+
             if backup.legacy is False:  # after the restore, since it replaced the whole DB
                 with self.data.db.conn.write_ctx() as write_cursor:  # don't bump last_write_ts
                     self.data.db.set_static_cache(
@@ -267,8 +296,32 @@ class PremiumSyncManager:
             # migrations are run later down the line of the unlock process
             if perform_migrations:
                 self.migration_manager.maybe_migrate_data()
+                self._mark_restored_db_backed_up()
 
         return True, '', backup.last_modify_ts
+
+    def _mark_restored_db_backed_up(self) -> None:
+        """Records that every write of the just restored DB is in the server backup.
+
+        Called again once the data migrations ran, since they write to the DB (at least
+        `last_data_migration`, which bumps `last_write_ts`) and their writes are no change of
+        the user that a backup lacks.
+        """
+        with self.data.db.conn.write_ctx() as write_cursor:  # don't bump last_write_ts
+            self.data.db.set_static_cache(
+                write_cursor=write_cursor,
+                name=DBCacheStatic.LAST_BACKED_UP_WRITE_TS,
+                value=self.data.db.get_setting(write_cursor, name='last_write_ts'),
+            )
+            self._delete_failure_streak(write_cursor=write_cursor)
+
+    def finish_restore_after_migrations(self) -> None:
+        """Marks a DB restored during login as backed up, now that unlock ran the migrations"""
+        if self.restored_db_pending_migrations is False:
+            return
+
+        self.restored_db_pending_migrations = False
+        self._mark_restored_db_backed_up()
 
     def check_if_should_sync(self, force_upload: bool) -> tuple[bool, str | None]:
         """Returns whether the DB should be uploaded now and, if it can't be uploaded at all,
@@ -277,20 +330,33 @@ class PremiumSyncManager:
         if self.premium is None:
             return False, 'User does not have active premium.'
 
+        if not force_upload:
+            with self.data.db.conn.read_ctx() as cursor:
+                if not self.data.db.get_setting(cursor, 'premium_should_sync'):
+                    return False, None
+
+            # Try an automatic upload only once per hour. This comes before the capabilities
+            # query, which hits the server on every call while the server can't be reached.
+            if ts_now() - self.last_upload_attempt_ts <= 3600:
+                return False, None
+
         try:
             if self.premium.get_capabilities()['max_backup_size_mb'] == 0:
                 log.debug('Skipping premium db backup because max size is zero')
                 return False, 'Your premium plan does not include database backups.'
         except (RemoteError, PremiumAuthenticationError) as e:
             log.error('Could not query premium capabilities during sync check due to %s', e)
-            return False, f'Could not query your premium plan due to: {e!s}'
+            message = f'Could not query your premium plan due to: {e!s}'
+            self.last_upload_attempt_ts = ts_now()
+            self._record_upload_failure(reason=_remote_failure_reason(e))
+            if not force_upload:  # a manual upload reports this through its API response
+                self.data.msg_aggregator.add_message(
+                    message_type=WSMessageType.DATABASE_UPLOAD_RESULT,
+                    data={'uploaded': False, 'actionable': False, 'message': message},
+                )
+            return False, message
 
-        with self.data.db.conn.read_ctx() as cursor:
-            if not self.data.db.get_setting(cursor, 'premium_should_sync') and not force_upload:
-                return False, None
-
-        # try an automatic upload only once per hour
-        return ts_now() - self.last_upload_attempt_ts > 3600 or force_upload, None
+        return True, None
 
     def maybe_upload_data_to_server(
             self,
@@ -346,24 +412,22 @@ class PremiumSyncManager:
         if not ok:
             message = f'Local database failed the integrity check: {integrity_error}'
             log.error('upload to server aborted -- %s', message)
-            self.data.msg_aggregator.add_message(
-                message_type=WSMessageType.DATABASE_UPLOAD_RESULT,
-                data={'uploaded': False, 'actionable': True, 'message': message},
+            return self._upload_failed(
+                message=message,
+                actionable=True,
+                reason=UploadFailureReason.LOCAL_DB_CORRUPT,
             )
-            self.last_upload_attempt_ts = ts_now()
-            return False, message
 
         try:
             metadata = self._query_last_data_metadata()
         except (RemoteError, PremiumAuthenticationError) as e:
             message = 'Fetching metadata error'
             log.debug(f'upload to server -- {message}', error=str(e))
-            self.data.msg_aggregator.add_message(
-                message_type=WSMessageType.DATABASE_UPLOAD_RESULT,
-                data={'uploaded': False, 'actionable': False, 'message': message},
+            return self._upload_failed(
+                message=message,
+                actionable=False,
+                reason=_remote_failure_reason(e),
             )
-            self.last_upload_attempt_ts = ts_now()
-            return False, message
 
         with self.data.db.conn.read_ctx() as cursor:
             our_last_write_ts = self.data.db.get_setting(cursor=cursor, name='last_write_ts')
@@ -378,6 +442,8 @@ class PremiumSyncManager:
                 data={'uploaded': False, 'actionable': True, 'message': message},
             )
             self.last_upload_attempt_ts = ts_now()
+            # The remote backup holds everything we have, so nothing is at risk
+            self._clear_upload_failure()
             return False, message
 
         try:
@@ -395,22 +461,20 @@ class PremiumSyncManager:
             except sqlcipher.OperationalError as e:  # pylint: disable=no-member
                 message = f'Could not export the database: {e!s}'
                 log.error('upload to server aborted -- %s', message)
-                self.data.msg_aggregator.add_message(
-                    message_type=WSMessageType.DATABASE_UPLOAD_RESULT,
-                    data={'uploaded': False, 'actionable': True, 'message': message},
+                return self._upload_failed(
+                    message=message,
+                    actionable=True,
+                    reason=UploadFailureReason.EXPORT_FAILED,
                 )
-                self.last_upload_attempt_ts = ts_now()
-                return False, message
             exported_ok, exported_error = plaintext_db_integrity_check(tempdbpath)
             if not exported_ok:
                 message = f'Exported database failed the integrity check: {exported_error}'
                 log.error('upload to server aborted -- %s', message)
-                self.data.msg_aggregator.add_message(
-                    message_type=WSMessageType.DATABASE_UPLOAD_RESULT,
-                    data={'uploaded': False, 'actionable': True, 'message': message},
+                return self._upload_failed(
+                    message=message,
+                    actionable=True,
+                    reason=UploadFailureReason.EXPORT_FAILED,
                 )
-                self.last_upload_attempt_ts = ts_now()
-                return False, message
             try:
                 data, our_hash = self.data.compress_and_encrypt_db(
                     tempdbpath=tempdbpath,
@@ -445,12 +509,11 @@ class PremiumSyncManager:
                     f'upload to server stopped -- remote db({metadata.data_size}) '
                     f'bigger than local({data_bytes_size})',
                 )
-                self.data.msg_aggregator.add_message(
-                    message_type=WSMessageType.DATABASE_UPLOAD_RESULT,
-                    data={'uploaded': False, 'actionable': True, 'message': message},
+                return self._upload_failed(
+                    message=message,
+                    actionable=True,
+                    reason=UploadFailureReason.SIZE_DISCREPANCY,
                 )
-                self.last_upload_attempt_ts = ts_now()
-                return False, message
 
         try:
             self.premium.upload_data(
@@ -464,12 +527,11 @@ class PremiumSyncManager:
         except (RemoteError, PremiumAuthenticationError) as e:
             message = str(e)
             log.debug('upload to server -- upload error', error=message)
-            self.data.msg_aggregator.add_message(
-                message_type=WSMessageType.DATABASE_UPLOAD_RESULT,
-                data={'uploaded': False, 'actionable': False, 'message': message},
+            return self._upload_failed(
+                message=message,
+                actionable=False,
+                reason=_remote_failure_reason(e),
             )
-            self.last_upload_attempt_ts = ts_now()
-            return False, message
 
         # update the last data upload value
         self.last_data_upload_ts = ts_now()
@@ -503,6 +565,14 @@ class PremiumSyncManager:
                 )
                 pending_password_change_ts = Timestamp(0)
 
+            # The snapshot was exported at this write. Writes made while it uploaded are newer.
+            self.data.db.set_static_cache(
+                write_cursor=cursor,
+                name=DBCacheStatic.LAST_BACKED_UP_WRITE_TS,
+                value=our_last_write_ts,
+            )
+            self.upload_attempted = True
+            self._delete_failure_streak(write_cursor=cursor)
             # Keep a replacement upload immediately due when the password changed after the
             # snapshot was encrypted. Do this while holding the DB write lock so a concurrent
             # password change either appears above or resets the gate after acquiring the lock.
@@ -521,11 +591,113 @@ class PremiumSyncManager:
 
     def _notify_backup_too_large(self, error: BackupTooLargeError) -> None:
         log.error('upload to server aborted -- %s', error)
+        self._upload_failed(
+            message=str(error),
+            actionable=False,
+            reason=UploadFailureReason.BACKUP_TOO_LARGE,
+        )
+
+    def _upload_failed(
+            self,
+            message: str,
+            actionable: bool,
+            reason: UploadFailureReason,
+    ) -> tuple[Literal[False], str]:
+        """Reports a failed upload attempt to the user and records it in the failure streak"""
         self.data.msg_aggregator.add_message(
             message_type=WSMessageType.DATABASE_UPLOAD_RESULT,
-            data={'uploaded': False, 'actionable': False, 'message': str(error)},
+            data={'uploaded': False, 'actionable': actionable, 'message': message},
         )
         self.last_upload_attempt_ts = ts_now()
+        self._record_upload_failure(reason=reason)
+        return False, message
+
+    def _record_upload_failure(self, reason: UploadFailureReason) -> None:
+        """Starts the failure streak, or keeps the time it began, when the local DB has writes
+        that no backup holds. Without such writes nothing is at risk and the streak ends."""
+        self.upload_attempted = True
+        try:
+            with self.data.db.conn.write_ctx() as write_cursor:  # don't bump last_write_ts
+                last_write_ts = self.data.db.get_setting(write_cursor, name='last_write_ts')
+                backed_up_write_ts, last_upload_ts, last_sync_ts, failure_since = (
+                    self.data.db.get_static_caches(
+                        cursor=write_cursor,
+                        names=(
+                            DBCacheStatic.LAST_BACKED_UP_WRITE_TS,
+                            DBCacheStatic.LAST_DATA_UPLOAD_TS,
+                            DBCacheStatic.LAST_PREMIUM_BACKUP_V1_SYNC_TS,
+                            DBCacheStatic.LAST_DATA_UPLOAD_FAILURE_TS,
+                        ),
+                    )
+                )
+                # Not recorded before this was introduced. The time of the last upload or
+                # restore is the closest stand-in, which misses writes made during it.
+                backed_up_until = (
+                    max(int(last_upload_ts or 0), int(last_sync_ts or 0))
+                    if backed_up_write_ts is None
+                    else int(backed_up_write_ts)
+                )
+                if last_write_ts <= backed_up_until:
+                    self._delete_failure_streak(write_cursor=write_cursor)
+                    return
+
+                if failure_since is None:
+                    self.data.db.set_static_cache(
+                        write_cursor=write_cursor,
+                        name=DBCacheStatic.LAST_DATA_UPLOAD_FAILURE_TS,
+                        value=ts_now(),
+                    )
+                self.data.db.set_static_cache(
+                    write_cursor=write_cursor,
+                    name=DBCacheStatic.LAST_DATA_UPLOAD_FAILURE_REASON,
+                    value=reason.value,
+                )
+        except sqlcipher.DatabaseError as e:  # pylint: disable=no-member
+            # The failure may be the local DB itself, and the upload result was already sent
+            log.error('Could not record the failed premium backup upload due to %s', e)
+
+    def _clear_upload_failure(self) -> None:
+        """Ends the failure streak after an upload attempt found the remote backup holds all
+        local writes"""
+        self.upload_attempted = True
+        with self.data.db.conn.write_ctx() as write_cursor:  # don't bump last_write_ts
+            self._delete_failure_streak(write_cursor=write_cursor)
+
+    @staticmethod
+    def _delete_failure_streak(write_cursor: DBCursor) -> None:
+        write_cursor.execute(
+            'DELETE FROM key_value_cache WHERE name IN (?, ?)',
+            (
+                DBCacheStatic.LAST_DATA_UPLOAD_FAILURE_TS.value,
+                DBCacheStatic.LAST_DATA_UPLOAD_FAILURE_REASON.value,
+            ),
+        )
+
+    def get_upload_failure(self) -> dict[str, Any] | None:
+        """Returns when the current streak of failed automatic backups began and the reason of
+        the latest failure, or None if there is no streak to report.
+
+        A streak is reported only once this session attempted an upload. The streak is kept
+        across restarts, and at login the first attempt may well succeed.
+        """
+        if self.premium is None or self.upload_attempted is False:
+            return None
+
+        with self.data.db.conn.read_ctx() as cursor:
+            if not self.data.db.get_setting(cursor, 'premium_should_sync'):
+                return None
+            since, reason = self.data.db.get_static_caches(
+                cursor=cursor,
+                names=(
+                    DBCacheStatic.LAST_DATA_UPLOAD_FAILURE_TS,
+                    DBCacheStatic.LAST_DATA_UPLOAD_FAILURE_REASON,
+                ),
+            )
+
+        if since is None or reason is None:
+            return None
+
+        return {'since': since, 'reason': reason}
 
     def query_remote_backup(self) -> RemoteMetadata | None:
         """Returns the metadata of the backup stored on the rotki server, or None if there
@@ -577,6 +749,13 @@ class PremiumSyncManager:
 
             # Under the lock, like an upload's own update, and before anything else can fail
             self.last_remote_data_upload_ts = 0
+            # The server holds no backup now, so any write is at risk when an upload fails
+            with self.data.db.conn.write_ctx() as write_cursor:  # don't bump last_write_ts
+                self.data.db.set_static_cache(
+                    write_cursor=write_cursor,
+                    name=DBCacheStatic.LAST_BACKED_UP_WRITE_TS,
+                    value=Timestamp(0),
+                )
             with self.data.db.conn.read_ctx() as cursor:
                 should_sync = self.data.db.get_setting(cursor, name='premium_should_sync')
             if disable_sync and should_sync:
