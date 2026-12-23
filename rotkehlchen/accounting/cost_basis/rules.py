@@ -1,13 +1,13 @@
 """Accounting rule lookup shared by cost basis processing and realized PnL reads."""
 from typing import TYPE_CHECKING
 
-from rotkehlchen.chain.evm.accounting.structures import TxAccountingTreatment
+from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAccountingTreatment
 from rotkehlchen.db.accounting_rules import DBAccountingRules
 from rotkehlchen.db.filtering import AccountingRulesFilterQuery
+from rotkehlchen.exchanges.margin import margin_position_rule
 from rotkehlchen.history.events.structures.onchain_event import OnchainEvent
 
 if TYPE_CHECKING:
-    from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings
     from rotkehlchen.db.accounting_rules import RuleInformation
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.drivers.sqlite import DBCursor
@@ -47,6 +47,7 @@ class CostBasisRules:
         """The rule of the event itself, else of its type and counterparty, else of its type."""
         return self.get_for_fields(
             event_identifier=event.identifier,
+            group_identifier=event.group_identifier,
             event_type=event.event_type,
             event_subtype=event.event_subtype,
             counterparty=event.counterparty if isinstance(event, OnchainEvent) else None,
@@ -79,6 +80,7 @@ class CostBasisRules:
             event_type: HistoryEventType,
             event_subtype: HistoryEventSubType,
             counterparty: str | None = None,
+            group_identifier: str = '',
     ) -> BaseEventSettings | None:
         """Resolve the rule directly from DB columns without deserializing an event."""
         rule_info = self.resolve_info(
@@ -87,4 +89,7 @@ class CostBasisRules:
             event_subtype=event_subtype,
             counterparty=counterparty,
         )
-        return None if rule_info is None else rule_info.rule
+        if rule_info is not None:
+            return rule_info.rule
+
+        return margin_position_rule(event_type, event_subtype, group_identifier)

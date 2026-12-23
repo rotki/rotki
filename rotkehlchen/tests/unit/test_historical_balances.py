@@ -51,6 +51,7 @@ from rotkehlchen.db.settings import (
     CachedSettings,
     ModifiableDBSettings,
 )
+from rotkehlchen.errors.misc import InputError
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.data_issues.bucket_state import (
@@ -59,6 +60,7 @@ from rotkehlchen.history.data_issues.bucket_state import (
     invalidate_swapped_asset_identities,
 )
 from rotkehlchen.history.data_issues.constants import IssueKind, IssueState
+from rotkehlchen.history.data_issues.diagnostics import explain_data_issue
 from rotkehlchen.history.data_issues.manager import DataIssuesManager
 from rotkehlchen.history.events.structures.asset_movement import AssetMovement
 from rotkehlchen.history.events.structures.base import (
@@ -167,7 +169,12 @@ def test_divergence_without_checkpoints_after_first_spend(
         )])
     process_historical_balances(database=database, msg_aggregator=database.msg_aggregator)
 
-    with patch.object(ethereum_manager.node_inquirer, 'get_historical_token_balance') as query:
+    issue, = DataIssuesManager(database).list_issues()
+    actions = explain_data_issue(database, issue.id)['next_actions']
+    assert any(action['tool'] == 'find_balance_divergence' for action in actions) == (
+        token_kind == TokenKind.ERC20
+    )
+    with patch.object(ethereum_manager.node_inquirer, 'query_archive_balance') as query:
         result = HistoricalBalancesManager(database).find_onchain_balance_divergence(
             evm_manager=ethereum_manager,
             evm_chain=ChainID.ETHEREUM,
@@ -180,6 +187,33 @@ def test_divergence_without_checkpoints_after_first_spend(
     assert result.first_diverged is None
     assert result.last_matching is None
     assert result.probes == []
+    query.assert_not_called()
+
+
+@pytest.mark.parametrize('use_clean_caching_directory', [True])
+def test_divergence_never_compares_an_nft_to_its_collection(
+        database: DBHandler,
+        ethereum_manager: EthereumManager,
+) -> None:
+    event = _make_balance_event(1700000000000, amount='1')
+    event.asset = get_or_create_evm_token(
+        userdb=database, evm_address=TEST_ADDR2, chain_id=ChainID.ETHEREUM,
+        token_kind=TokenKind.ERC721, name='Test token', symbol='TEST',
+        decimals=0, collectible_id='182',
+    )
+    with database.user_write() as cursor:
+        DBHistoryEvents(database).add_history_events(cursor, [event])
+    process_historical_balances(database=database, msg_aggregator=database.msg_aggregator)
+    with (
+        patch.object(ethereum_manager.node_inquirer, 'query_archive_balance') as query,
+        pytest.raises(InputError, match='ERC721 balanceOf counts the collection'),
+    ):
+        HistoricalBalancesManager(database).find_onchain_balance_divergence(
+            evm_manager=ethereum_manager,
+            evm_chain=ChainID.ETHEREUM,
+            address=TEST_ADDR1,
+            asset=event.asset,
+        )
     query.assert_not_called()
 
 

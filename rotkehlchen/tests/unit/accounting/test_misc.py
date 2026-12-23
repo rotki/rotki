@@ -10,6 +10,7 @@ from rotkehlchen.accounting.types import MissingPrice
 from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.constants.assets import A_ETH, A_ETH2, A_EUR, A_KFEE, A_USD, A_USDT
 from rotkehlchen.db.history_events import DBHistoryEvents
+from rotkehlchen.db.upgrades.v53_v54 import _convert_margin_positions
 from rotkehlchen.errors.price import NoPriceForGivenTimestamp
 from rotkehlchen.exchanges.data_structures import MarginPosition
 from rotkehlchen.fval import FVal
@@ -262,7 +263,6 @@ def test_process_events_with_duplicate_timestamps(
             write_cursor=write_cursor,
             history=history,
         )
-        # Also add a non-HistoryBaseEntry event to confirm it's also properly handled.
         rotki.data.db.add_margin_positions(
             write_cursor=write_cursor,
             margin_positions=[MarginPosition(
@@ -276,6 +276,7 @@ def test_process_events_with_duplicate_timestamps(
                 link='',
             )],
         )
+        _convert_margin_positions(rotki.data.db, write_cursor)
 
     _, events = accounting_create_and_process_history(
         rotki=rotki,
@@ -283,8 +284,8 @@ def test_process_events_with_duplicate_timestamps(
         end_ts=Timestamp(1624791600),
     )
     assert len(events) == 5  # margin position and the spend/receive from both swaps
-    assert events[0].event_type == AccountingEventType.MARGIN_POSITION
-    for i in range(1, 5):
+    assert events[4].event_type == AccountingEventType.TRANSACTION_EVENT
+    for i in range(4):
         assert events[i].event_type == AccountingEventType.TRADE
 
 

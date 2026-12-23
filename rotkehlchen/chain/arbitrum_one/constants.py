@@ -1,3 +1,5 @@
+from typing import Final
+
 from rotkehlchen.chain.decoding.types import CounterpartyDetails
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.fval import FVal
@@ -17,3 +19,5 @@ ARBITRUM_ONE_CPT_DETAILS = CounterpartyDetails(
     label='Arbitrum One',
     image='arbitrum_one.svg',
 )
+ARB_RETRYABLE_TX: Final = string_to_evm_address('0x000000000000000000000000000000000000006E')
+TICKET_CREATED: Final = b'|y<\xce\xd5t=\xc5\xf51\xbb\xe2\xbf\xb5\xa9\xfa?@\xad\xef)#\x1ej\xb1e\xc0\x8a)\xe3\xdd\x89'  # noqa: E501

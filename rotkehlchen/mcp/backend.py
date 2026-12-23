@@ -40,6 +40,10 @@ class BackendQueryError(Exception):
     """Raised when the local rotki backend cannot be queried."""
 
 
+class BackendTimeoutError(BackendQueryError):
+    """The backend did not respond within the request timeout."""
+
+
 def configure_backend(
         base_url: str,
         timeout: int,
@@ -147,6 +151,8 @@ def _request_api_with_status(
             timeout=timeout,
             headers=headers,
         )
+    except requests.exceptions.Timeout as e:
+        raise BackendTimeoutError(f'Timed out querying {url}') from e
     except requests.exceptions.RequestException as e:
         raise BackendQueryError(f'Could not connect to rotki backend at {url}: {e!s}') from e
 
@@ -171,13 +177,15 @@ class BackendOutcome:
 
     ``ok`` is False for the endpoint's own error responses (``message`` says why and
     ``result`` may carry a machine readable ``code``). ``pending_task_id`` is set when an
-    asynchronous task had not finished within the wait.
+    asynchronous task had not finished within the wait. When it finishes during the wait,
+    ``completed_task_id`` lets the caller retain its one-time result until delivery.
     """
     ok: bool
     result: Any
     message: str
     status_code: int
     pending_task_id: int | None = None
+    completed_task_id: int | None = None
 
 
 def query_backend(
@@ -225,7 +233,7 @@ def run_backend_task(
     deadline = time.monotonic() + wait_seconds
     while True:
         if (polled := poll_backend_task(task_id)).pending_task_id is None:
-            return polled
+            return replace(polled, completed_task_id=task_id)
         if time.monotonic() >= deadline:
             return polled
         time.sleep(poll_interval)

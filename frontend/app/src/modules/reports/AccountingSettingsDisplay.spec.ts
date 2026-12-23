@@ -3,7 +3,7 @@ import { RuiIconStub } from '@test/stubs/RuiIcon';
 import { mount, type VueWrapper } from '@vue/test-utils';
 import { describe, expect, it } from 'vitest';
 import AccountingSettingsDisplay, { type DisplayableAccountingSettings } from '@/modules/reports/AccountingSettingsDisplay.vue';
-import { CostBasisMethod } from '@/modules/settings/types/user-settings';
+import { CostBasisMethod, LiquidityPoolProfitCalculationMethod } from '@/modules/settings/types/user-settings';
 
 function makeDisplaySettings(overrides: Partial<DisplayableAccountingSettings> = {}): DisplayableAccountingSettings {
   return {
@@ -82,6 +82,19 @@ describe('accountingSettingsDisplay', () => {
     expect(wrapper.get('[data-testid="pnl-setting-taxfree_after_period"]').text()).toContain('account_settings_display.no');
     expect(wrapper.find('[data-testid="pnl-setting-calculate_past_cost_basis"]').exists()).toBe(false);
     expect(wrapper.get('[data-testid="pnl-setting-treat_eth2_as_eth"]').text()).toContain('account_settings_display.yes');
+  });
+
+  it.each(Object.values(LiquidityPoolProfitCalculationMethod))('should name the %s liquidity pool profit method', (method) => {
+    const wrapper = mountDisplay({
+      accountingSettings: makeDisplaySettings({ lpProfitCalculationMethod: method }),
+      testIdPrefix: 'pnl-setting',
+    });
+    expect(wrapper.get('[data-testid="pnl-setting-lp_profit_calculation_method"]').text()).toContain(`account_settings.lp_profit_method_settings.labels.${method}`);
+  });
+
+  it('should leave the liquidity pool profit method out when the report has none', () => {
+    const wrapper = mountDisplay({ testIdPrefix: 'pnl-setting' });
+    expect(wrapper.find('[data-testid="pnl-setting-lp_profit_calculation_method"]').exists()).toBe(false);
   });
 
   it('should render negativeBalanceDustThreshold for BigNumber, string, scientific notation, and disabled zero values', () => {

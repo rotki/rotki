@@ -55,6 +55,14 @@ export const accountingRegistry = {
       titleKey: msg.$t('accounting_settings.trade.titles.include_gas_costs'),
     },
   }),
+  lpProfitCalculationMethod: accounting('lpProfitCalculationMethod', {
+    anchor: SettingsHighlightIds.LP_PROFIT_METHOD,
+    search: {
+      category: SettingsCategoryIds.COST_BASIS,
+      keywords: [msg.$t('accounting_settings.trade.labels.lp_profit_calculation_method')],
+      titleKey: msg.$t('accounting_settings.trade.titles.lp_profit_calculation_method'),
+    },
+  }),
   negativeBalanceDustThreshold: accounting('negativeBalanceDustThreshold', {
     anchor: SettingsHighlightIds.NEGATIVE_BALANCE_DUST_THRESHOLD,
     search: {

@@ -31,6 +31,7 @@ from rotkehlchen.constants.misc import (
     USERDB_NAME,
 )
 from rotkehlchen.data_handler import DataHandler
+from rotkehlchen.data_import.importers.bitmex import BitMEXImporter
 from rotkehlchen.data_import.importers.constants import ROTKI_EVENT_PREFIX
 from rotkehlchen.db.cache import DBCacheDynamic, DBCacheStatic
 from rotkehlchen.db.checks import sanity_check_impl
@@ -57,11 +58,13 @@ from rotkehlchen.errors.api import RotkehlchenPermissionError
 from rotkehlchen.errors.misc import DBUpgradeError
 from rotkehlchen.exchanges.coinbase import CB_EVENTS_PREFIX
 from rotkehlchen.externalapis.google_calendar import ROTKI_EVENT_ID_PROPERTY, GoogleCalendarAPI
+from rotkehlchen.feature_flags import ROTKI_ACCOUNTING_UPDATE
 from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.events.structures.base import HistoryBaseEntryType
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.locations.constants import (
     LOCATION_BASE,
+    LOCATION_BITMEX,
     LOCATION_BITSTAMP,
     LOCATION_BITTREX,
     LOCATION_BYBIT,
@@ -5650,6 +5653,17 @@ def test_upgrade_db_53_to_54_locations(user_data_dir, messages_aggregator, legac
     }
     with db.conn.read_ctx() as cursor:
         after = {table: table_rows(cursor, table) for table in tables}
+        generated = dict(cursor.execute(
+            "SELECT group_identifier, location FROM history_events WHERE type='margin' "
+            "AND group_identifier GLOB 'margin_position_*'",
+        ))
+        assert generated == {
+            f'margin_position_{row[0]}': mapping[location]
+            for row, location in before['margin_positions']
+        }
+        after['history_events'] = {
+            (row, loc) for row, loc in after['history_events'] if row[2] not in generated
+        }
         for table, rows in before.items():  # all rows and columns kept, locations mapped
             assert after[table] == {(row, mapping[location]) for row, location in rows}, table
 
@@ -5862,6 +5876,87 @@ def test_upgrade_db_53_to_54_unknown_location_restores_backup(user_data_dir, mes
             "SELECT COUNT(*) FROM history_events WHERE group_identifier='loc_group_1'",
         ).fetchone()[0] == 1
     db.logout()
+
+
+@pytest.mark.parametrize('accounting_update_enabled', [False, True])
+def test_upgrade_db_53_to_54_margin_positions(
+        user_data_dir, messages_aggregator, tmp_path, monkeypatch, accounting_update_enabled,
+):
+    """Preserve distinct v53 rows and deduplicate subsequent BitMEX CSV imports."""
+    monkeypatch.setenv(ROTKI_ACCOUNTING_UPDATE, str(accounting_update_enabled))
+    _use_prepared_db(user_data_dir, 'v50_rotkehlchen.db')
+    db_v53 = _init_db_with_target_version(
+        target_version=53,
+        user_data_dir=user_data_dir,
+        msg_aggregator=messages_aggregator,
+        resume_from_backup=False,
+    )
+    kraken = location_to_v53_char(LOCATION_KRAKEN)
+    with db_v53.conn.write_ctx() as cursor:
+        cursor.executemany(
+            'INSERT OR IGNORE INTO assets(identifier) VALUES (?)', [('BTC',), ('ETH',)],
+        )
+        cursor.executemany(
+            'INSERT INTO margin_positions(id, location, close_time, profit_loss, pl_currency) '
+            "VALUES (?, ?, 40, '1', 'ETH')",
+            [('old-1', kraken), ('old-2', kraken)],
+        )
+        cursor.executemany(
+            'INSERT INTO margin_positions(id, location, open_time, close_time, profit_loss, '
+            'pl_currency, fee, fee_currency, link, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            [
+                ('csv', location_to_v53_char(LOCATION_BITMEX), 0, 1577257200, '0.00085517',
+                 'BTC', '100', 'BTC', 'Imported from BitMEX CSV file. Transact Type: RealisedPNL',
+                 'PnL from trade on XBTUSD'),
+                ('loss', kraken, 10, 20, '-2', 'ETH', '0.1', 'BTC', 'loss', ''),
+                ('fee-only', kraken, 0, 30, '0', 'ETH', '0.2', 'BTC', 'fee-only', ''),
+            ],
+        )
+    db_v53.logout()
+    database = _init_db_with_target_version(
+        target_version=54,
+        user_data_dir=user_data_dir,
+        msg_aggregator=messages_aggregator,
+        resume_from_backup=False,
+    )
+    with database.conn.read_ctx() as cursor:
+        if accounting_update_enabled:
+            for key in (
+                DBCacheStatic.STALE_BALANCES_FROM_TS, DBCacheStatic.STALE_COST_BASIS_FROM_TS,
+            ):
+                stale_from = database.get_static_cache(cursor, key)
+                assert stale_from is not None and int(stale_from) <= 20000
+        assert cursor.execute(
+            "SELECT timestamp, subtype, asset, amount FROM history_events WHERE type='margin' "
+            'ORDER BY timestamp, sequence_index',
+        ).fetchall() == [
+            (20000, 'loss', 'ETH', '2'),
+            (20000, 'fee', 'BTC', '0.1'),
+            (30000, 'fee', 'BTC', '0.2'),
+            (40000, 'profit', 'ETH', '1'),
+            (40000, 'profit', 'ETH', '1'),
+            (1577257200000, 'profit', 'BTC', '0.00085517'),
+            (1577257200000, 'fee', 'BTC', '0.000001'),
+        ]
+
+    csv_path = tmp_path / 'margin.csv'
+    csv_path.write_text(
+        'transactTime,transactType,amount,fee,address,transactStatus\n'
+        '"12/25/2019, 7:00:00 AM",RealisedPNL,85517,100,XBTUSD,Completed\n'
+        '"12/25/2019, 7:00:00 AM",RealisedPNL,-200,null,ETHUSD,Completed\n'
+        '"12/25/2019, 7:00:00 AM",RealisedPNL,100,null,ETHUSD,Canceled\n',
+    )
+    for _ in range(2):
+        assert BitMEXImporter(database).import_csv(csv_path) == (True, '')
+        with database.conn.read_ctx() as cursor:
+            assert cursor.execute(
+                "SELECT COUNT(*) FROM history_events WHERE type='margin'",
+            ).fetchone() == (8,)
+            assert cursor.execute(
+                "SELECT amount FROM history_events WHERE location=? AND subtype='loss'",
+                (LOCATION_BITMEX,),
+            ).fetchone() == ('0.000002',)
+    database.logout()
 
 
 def test_upgrade_db_53_to_54_converts_hyperliquid_perp_trades(user_data_dir, messages_aggregator):

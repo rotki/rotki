@@ -333,10 +333,8 @@ def test_thegraph_delegation_reward(
 ) -> None:
     """Delegate 995 GRT (+5 GRT tax), undelegate 1005 GRT (+10 GRT reward).
 
-    Without `run_balance_pass`: KNOWN_GAP because legacy `ThegraphAccountant._process_withdraw`
-    emits +10 GRT reward while new pipeline lacks protocol callbacks (old=1005, new=995).
-    With `run_balance_pass=True`: PARITY (both=1005) because `process_historical_balances`
-    synthesizes the +10 GRT `RECEIVE/REWARD` and adjusts `REMOVE_ASSET` from 1005 to 995.
+    Both the accounting-only split and an explicitly generated reward must preserve
+    legacy income without acquiring the returned principal a second time.
     """
     delegate_tx = make_evm_tx_hash()
     events: list[HistoryBaseEntry] = [
@@ -390,29 +388,18 @@ def test_thegraph_delegation_reward(
         run_balance_pass=run_balance_pass,
     )
     diff = run_parity_scenario(database, scenario)
-    if run_balance_pass:
-        diff.assert_parity(
-            expected_taxable=FVal('1005'),
-            expected_free=ZERO,
-            check_remaining_lots=False,
-            remaining_lots_reason=(
-                'Legacy double-counts 995 GRT acquisition on STAKING/REMOVE_ASSET '
-                '(old qty=2000 vs new qty=1005); new remaining lot matches true 1005 GRT balance'
-            ),
-        )
-        grt_remaining = diff.remaining_lots[A_GRT.identifier]
-        assert grt_remaining.new_qty == FVal('1005')
-        assert grt_remaining.new_basis == FVal('1005')
-    else:
-        diff.assert_expected_divergence(
-            reason=(
-                'KNOWN_GAP: ThegraphAccountant._process_withdraw emits synthetic +10 GRT '
-                'delegation reward without balance pass; unported in new cost_basis pipeline'
-            ),
-            old_taxable=FVal('1005'),
-            new_taxable=FVal('995'),
-            per_asset={A_GRT.identifier: (FVal('1005'), ZERO, FVal('995'), ZERO)},
-        )
+    diff.assert_parity(
+        expected_taxable=FVal('1005'),
+        expected_free=ZERO,
+        check_remaining_lots=False,
+        remaining_lots_reason=(
+            'Legacy acquired the withdrawal again (1005 GRT unsplit or 995 GRT split). '
+            'Only the reward increases the remaining quantity and basis.'
+        ),
+    )
+    grt_remaining = diff.remaining_lots[A_GRT.identifier]
+    assert grt_remaining.new_qty == FVal('1005')
+    assert grt_remaining.new_basis == FVal('1005')
 
 
 @pytest.mark.parametrize(

@@ -3,6 +3,7 @@ from typing import TYPE_CHECKING
 from rotkehlchen.db.accounting_rules import DBAccountingRules
 from rotkehlchen.db.filtering import AccountingRulesFilterQuery
 from rotkehlchen.db.settings import CachedSettings
+from rotkehlchen.exchanges.margin import margin_position_rule
 from rotkehlchen.history.events.structures.base import HistoryBaseEntry, get_event_type_identifier
 from rotkehlchen.history.events.structures.onchain_event import OnchainEvent
 
@@ -74,6 +75,10 @@ class AccountingRulesManager:
         else:
             callback = None
 
+        if rule is None:
+            rule = margin_position_rule(
+                event.event_type, event.event_subtype, event.group_identifier,
+            )
         if isinstance(event, OnchainEvent) is False or rule is not None:
             return rule, callback
 

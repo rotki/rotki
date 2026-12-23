@@ -238,6 +238,18 @@
         "have_csv_summary": "Summary"
       }
     },
+    "lp_profit_method_settings": {
+      "descriptions": {
+        "hybrid": "Compares token amounts when the same tokens come back in proportions within 5% of each other, and values otherwise. Pools with rebasing tokens always compare values.",
+        "token": "Compares the amount of each token you withdraw with the amount you deposited. Rebasing tokens, and tokens you only deposited or only withdrew, are left out of the PnL.",
+        "value": "Compares what you withdraw with what you deposited, both valued in your main currency."
+      },
+      "labels": {
+        "hybrid": "Hybrid",
+        "token": "Token amounts",
+        "value": "Value"
+      }
+    },
     "messages": {
       "cost_basis": {
         "disabled": "Successfully disabled past cost basis calculation",
@@ -261,6 +273,10 @@
         "disabled": "Successfully disabled cost basis fees setting",
         "enabled": "Successfully enabled cost basis fees setting",
         "error": "Failed to change cost basis fees settings: {message}"
+      },
+      "lp_profit_calculation_method": {
+        "error": "Failed to change the liquidity pool profit method",
+        "success": "Liquidity pool profit method changed"
       },
       "negative_balance_dust_threshold": {
         "error": "Failed to change negative balance dust threshold",
@@ -287,6 +303,7 @@
     "disabled": "Disabled",
     "eth_staking_taxable_after_withdrawal_enabled": "ETH staking deferred to withdrawals",
     "gas_costs": "Gas costs",
+    "lp_profit_calculation_method": "Liquidity pool profit",
     "negative_balance_dust_threshold": "Negative balance dust threshold",
     "no": "No",
     "past_cost_basis": "Past cost basis calculated",
@@ -449,6 +466,7 @@
         "include_crypto2crypto": "Count swaps between two crypto assets as taxable trades. Turn this off where only sales to fiat are taxed.",
         "include_fees_in_cost_basis": "Fees paid on a trade raise the asset's cost basis instead of counting as a separate expense.",
         "include_gas_costs": "Count Ethereum transaction fees as expenses in the PnL.",
+        "lp_profit_calculation_method": "Decides how the profit or loss of withdrawing from a liquidity pool is calculated, which changes the realized PnL.",
         "negative_balance_dust_threshold": "Tiny negative balances up to this amount, caused by rounding, are treated as zero instead of stopping balance processing.",
         "tax_free": "Sales of assets held longer than this are not taxed, as some jurisdictions allow.",
         "use_asset_collections_in_cost_basis": "Assets rotki groups into one collection, like a token and its bridged versions, share one cost basis."
@@ -463,6 +481,7 @@
         "include_crypto2crypto": "Include crypto-to-crypto trades in the PnL",
         "include_fees_in_cost_basis": "Add fees to the cost basis",
         "include_gas_costs": "Include Ethereum gas costs in the PnL",
+        "lp_profit_calculation_method": "LP profit method",
         "negative_balance_dust_threshold": "Maximum dust amount",
         "tax_free": "Apply a tax-free holding period",
         "taxfree_after_period": "Tax-free after (days)",
@@ -475,6 +494,7 @@
         "include_crypto2crypto": "Crypto-to-crypto trades",
         "include_fees_in_cost_basis": "Fees in cost basis",
         "include_gas_costs": "Gas costs",
+        "lp_profit_calculation_method": "Liquidity pool profit",
         "negative_balance_dust_threshold": "Negative balance dust threshold",
         "tax_free": "Tax-free period",
         "use_asset_collections_in_cost_basis": "Asset collections"

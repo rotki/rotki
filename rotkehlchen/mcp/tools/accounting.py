@@ -172,6 +172,46 @@ async def trace_bucket(
     )
 
 
+@register_tool(name='find_balance_divergence')
+async def find_balance_divergence(
+        issue_id: int | None = None,
+        bucket_ref: str | None = None,
+) -> dict[str, Any]:
+    """Locate a persistent EVM wallet mismatch using the configured archive node.
+
+    Give exactly one of issue_id (through the issue or earlier cost-basis cause) or bucket_ref
+    (all processed checkpoints). Inspect last_matching and first_diverged, including their
+    blocks, timestamps in seconds, group references and balances. A missing event may lie
+    anywhere between them. diverged_from_start means the first checkpoint already differs.
+    no_checkpoints means there was nothing to check. no_divergence cannot exclude transient
+    errors or events after processing stopped. Check the suspect block directly in those cases.
+    Supports native assets, ERC20 and individual ERC1155 tokens. ERC721 is unsupported.
+    On archive_node_required, tell the user which chain needs an archive RPC in Settings.
+    """
+    return await asyncio.to_thread(accounting.find_balance_divergence, issue_id, bucket_ref)
+
+
+@register_tool(name='compare_onchain_balance_changes')
+async def compare_onchain_balance_changes(
+        bucket_ref: str,
+        block_number: int | None = None,
+        block_ref: str | None = None,
+) -> dict[str, Any]:
+    """Verify one EVM wallet bucket against archive balances at block N-1 and N (N >= 1).
+
+    Use bucket_ref and exactly one block argument from find_balance_divergence or
+    inspect_transaction on the same chain. Strict mode requires block_ref. Balanced and raw
+    require block_number. Compares native or ERC20 movement to all locally recorded wallet
+    effects for that block, including gas. A discrepancy confirms a block-level difference.
+    Local history can be incomplete, and rebases or transfer fees can affect balances. Never
+    attribute the difference to one transaction from this result alone. Report unavailable
+    archive data explicitly and suggest Settings > RPC Nodes for archive_node_required.
+    """
+    return await asyncio.to_thread(
+        accounting.compare_onchain_balance_changes, bucket_ref, block_number, block_ref,
+    )
+
+
 @register_tool(name='inspect_transaction')
 async def inspect_transaction(group_identifier: str) -> dict[str, Any]:
     """Inspect all events of one transaction and compare them with its saved receipt.
@@ -182,7 +222,11 @@ async def inspect_transaction(group_identifier: str) -> dict[str, Any]:
     ``receipt_comparison``: the net per account and asset that the receipt's transfers show
     against what the decoded events record. A discrepancy is evidence, not a verdict:
     wrapping, rebasing, fee-on-transfer and spam tokens differ legitimately. Read-only: the
-    saved receipt is used, nothing is queried.
+    saved receipt is used, nothing is queried. transaction_metadata includes the locally
+    recorded block, type, value in wei, selector, receipt status, logs and internal transfers.
+    Strict mode returns block_ref and omits log, trace and sequence indexes. In both masked modes
+    topic0 is an opaque reference. Even agreement can reflect faulty indexer
+    data. Verify wallet changes with compare_onchain_balance_changes.
     """
     return await asyncio.to_thread(
         accounting.inspect_transaction,
@@ -324,7 +368,8 @@ async def get_remediation_task(task_id: int) -> dict[str, Any]:
     Those tools return a ``still_running`` error with a ``task_id`` when the backend needs
     longer than they wait. Call this with it: while the task runs the same error comes back,
     and once it finished you get the result the original tool would have returned. Only tasks
-    these tools started can be checked.
+    these tools started can be checked. If settings verification fails, retry the same task
+    after reconnecting. Changing users or privacy modes clears previous tasks.
     """
     return await asyncio.to_thread(accounting.get_remediation_task, task_id=task_id)
 

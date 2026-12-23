@@ -2,6 +2,7 @@ import json
 import logging
 import re
 import uuid
+from dataclasses import replace
 from decimal import DecimalException
 from itertools import groupby
 from operator import itemgetter
@@ -10,18 +11,20 @@ from typing import TYPE_CHECKING, Final
 from rotkehlchen.constants.misc import ZERO
 from rotkehlchen.db.cache import DBCacheStatic
 from rotkehlchen.db.constants import HISTORY_MAPPING_KEY_STATE, HistoryMappingState
+from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.locations import DBLocations
 from rotkehlchen.errors.misc import DBUpgradeError
+from rotkehlchen.exchanges.margin import margin_events
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import GlobalDBHandler
-from rotkehlchen.locations.constants import LOCATION_HYPERLIQUID
+from rotkehlchen.locations.constants import LOCATION_BITMEX, LOCATION_HYPERLIQUID
 from rotkehlchen.locations.legacy_chars import (
     V53_LEGACY_LOCATION_CHARS,
     V53_LOCATION_CHAR_TO_IDENTIFIER,
 )
 from rotkehlchen.locations.types import LocationTreeError
 from rotkehlchen.logging import RotkehlchenLogsAdapter, enter_exit_debug_log
-from rotkehlchen.utils.misc import ts_now_in_ms
+from rotkehlchen.utils.misc import satoshis_to_btc, ts_now_in_ms
 from rotkehlchen.utils.progress import perform_userdb_upgrade_steps, progress_step
 
 if TYPE_CHECKING:
@@ -549,6 +552,36 @@ def _snapshot_total_with_nfts(
     ):
         return full
     return None
+
+
+def _convert_margin_positions(db: DBHandler, write_cursor: DBCursor) -> None:
+    """Keep the original rows for recovery. Only history events feed accounting."""
+    history = DBHistoryEvents(db)
+    # Standalone positions predate account labels. Never guess between accounts.
+    labels = dict(write_cursor.execute(
+        'SELECT location_identifier, MIN(name) FROM integration_connections '
+        'GROUP BY location_identifier HAVING COUNT(*)=1',
+    ))
+    for position in db.get_margin_positions(write_cursor):
+        imported = (
+            position.location == LOCATION_BITMEX and
+            position.link == 'Imported from BitMEX CSV file. Transact Type: RealisedPNL'
+        )
+        # The old importer converted PnL to BTC but left the CSV fee in satoshis.
+        for event in margin_events(
+            position=(
+                replace(position, fee=satoshis_to_btc(position.fee))
+                if imported else position
+            ),
+            location_label=None if imported else labels.get(position.location),
+        ):
+            history.add_history_event(
+                write_cursor=write_cursor,
+                event=event,
+                mapping_values={
+                    HISTORY_MAPPING_KEY_STATE: HistoryMappingState.IMPORTED_FROM_CSV,
+                } if imported else None,
+            )
 
 
 @enter_exit_debug_log(name='UserDB v53->v54 upgrade')
@@ -1348,5 +1381,9 @@ CREATE TABLE IF NOT EXISTS cost_basis_checkpoints (
         write_cursor.execute('ALTER TABLE nfts ADD COLUMN opensea_name TEXT')
         write_cursor.execute('ALTER TABLE nfts ADD COLUMN opensea_image_url TEXT')
         write_cursor.execute('UPDATE nfts SET opensea_name=name, opensea_image_url=image_url')
+
+    @progress_step(description='Converting closed margin positions to history events')
+    def _add_margin_events(write_cursor: DBCursor) -> None:
+        _convert_margin_positions(db, write_cursor)
 
     perform_userdb_upgrade_steps(db=db, progress_handler=progress_handler, should_vacuum=True)

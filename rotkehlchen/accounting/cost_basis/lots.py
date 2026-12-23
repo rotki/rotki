@@ -465,6 +465,10 @@ class BucketLots[K: Hashable]:
         matched exchange transfers), so the extracted lots travel in transit until the
         destination leg is reached and calls `deposit_lots`.
         """
+        # An uncovered withdrawal must not turn an unknown delegation into a known zero.
+        if source not in self._buckets:
+            return []
+
         average_basis = self._average_basis(manager := self._for_write(source))
         is_acb = isinstance(manager, AverageCostBasisMethod)
         remaining, moved = amount, []

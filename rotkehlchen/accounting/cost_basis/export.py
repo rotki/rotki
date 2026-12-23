@@ -534,6 +534,7 @@ class _ExportContext:
                     event_type=row.event_type,
                     event_subtype=row.event_subtype,
                     counterparty=row.counterparty,
+                    basis_source=row.basis_source,
                     position_disposal_amount=row.position_disposal_amount,
                 ),
                 False,
@@ -1297,6 +1298,7 @@ def _iter_acquisitions_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
                 lot_ids=bd.principal_lot_ids,
                 basis_source=BasisSource.TRANSFER_IN.value,
             )
+            rule_info, rule_ignored = ctx.resolve_rule(row)
             leading, middle, trailing = ctx.common_event_parts(row, amount=bd.reward_amount)
             yield (
                 *leading,
@@ -1306,7 +1308,7 @@ def _iter_acquisitions_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
                 str(bd.reward_amount * bd.reward_basis_per_unit),
                 row.basis_source or '',
                 str(row.event_identifier),
-                BUILTIN_RULE_LABEL,
+                resolve_effective_rule_label(row, rule_info, rule_ignored=rule_ignored),
                 *trailing,
             )
             continue

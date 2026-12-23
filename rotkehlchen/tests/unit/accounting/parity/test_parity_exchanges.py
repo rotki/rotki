@@ -1,11 +1,14 @@
 """Old-vs-new PnL parity tests for exchange special cases and matched asset movements."""
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import pytest
 
+from rotkehlchen.accounting.cost_basis.report import query_pnl_report_summary
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.chain.accounts import BlockchainAccountData
 from rotkehlchen.chain.ethereum.constants import SHAPPELA_TIMESTAMP
+from rotkehlchen.connections.types import ConnectorIdentifier
 from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.constants.assets import (
     A_BTC,
@@ -21,7 +24,10 @@ from rotkehlchen.constants.assets import (
     A_USDT,
     A_WETH,
 )
+from rotkehlchen.db.connections import DBConnections
+from rotkehlchen.db.filtering import HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
+from rotkehlchen.db.upgrades.v53_v54 import _convert_margin_positions
 from rotkehlchen.exchanges.data_structures import MarginPosition
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.events.structures.asset_movement import AssetMovement
@@ -57,6 +63,7 @@ from rotkehlchen.tests.unit.accounting.parity.harness import (
 )
 from rotkehlchen.tests.utils.constants import A_GBP
 from rotkehlchen.types import (
+    ApiKey,
     CostBasisMethod,
     Price,
     SupportedBlockchain,
@@ -479,7 +486,7 @@ def test_kraken_staking_and_ledger_events(
 
 
 def test_kraken_margin_positions(database: DBHandler) -> None:
-    """MarginPosition profit & loss passed in extra_legacy_events alongside spot trades."""
+    """Upgraded margin profits and losses share the Kraken spot inventory."""
     events: list[HistoryBaseEntry] = [
         *swap_group(
             at=100,
@@ -522,10 +529,20 @@ def test_kraken_margin_positions(database: DBHandler) -> None:
             notes='Losing ETH margin position',
         ),
     ]
+    with database.user_write() as cursor:
+        DBConnections.add(
+            write_cursor=cursor,
+            name='kraken',
+            connector=ConnectorIdentifier(LOCATION_KRAKEN),
+            location=LOCATION_KRAKEN,
+            api_key=ApiKey('test'),
+            api_secret=None,
+        )
+        database.add_margin_positions(cursor, margin_positions)
+        _convert_margin_positions(database, cursor)
     scenario = ParityScenario(
         id='kraken_margin_positions',
         events=events,
-        extra_legacy_events=margin_positions,
         prices={
             (A_ETH, ts(100)): Price(FVal('2000')),
             (A_ETH, ts(200)): Price(FVal('2400')),
@@ -533,17 +550,28 @@ def test_kraken_margin_positions(database: DBHandler) -> None:
             (A_ETH, ts(400)): Price(FVal('2500')),
         },
         use_default_rules=True,
+        run_balance_pass=True,
     )
     diff = run_parity_scenario(database, scenario)
-    diff.assert_expected_divergence(
-        reason=(
-            'KNOWN_GAP: MarginPosition records are not yet ingested by process_cost_basis '
-            '(only legacy Accountant processes margin_positions)'
-        ),
-        old_taxable=FVal('1172'),
-        new_taxable=FVal('500'),
-        per_asset={A_ETH.identifier: (FVal('1172'), ZERO, FVal('500'), ZERO)},
-    )
+    diff.assert_parity(expected_taxable='1172')
+    with database.user_write() as cursor:
+        DBHistoryEvents(database).mark_events_stale_by_query(
+            write_cursor=cursor,
+            query="SELECT timestamp FROM history_events WHERE type='margin'",
+            bindings=(),
+        )
+    replay = run_parity_scenario(database, replace(scenario, events=[], use_default_rules=False))
+    replay.assert_parity(expected_taxable='1172')
+    assert replay.new_cost_basis_rows == diff.new_cost_basis_rows
+    summary = query_pnl_report_summary(database, HistoryEventFilterQuery.make())
+    assert summary['totals']['total_pnl'] == '1172'
+    assert summary['unruled_events_count'] == 0
+    assert diff.remaining_lots[A_ETH.identifier].new_qty == FVal('0.28')
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            "SELECT metric_value FROM event_metrics WHERE asset='ETH' ORDER BY timestamp DESC, "
+            'sequence_index DESC LIMIT 1',
+        ).fetchone() == ('0.28',)
 
 
 @pytest.mark.parametrize(
