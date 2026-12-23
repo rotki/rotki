@@ -21,7 +21,7 @@ from rotkehlchen.constants.assets import A_ETH, A_USD
 from rotkehlchen.constants.resolver import tokenid_to_collectible_id
 from rotkehlchen.constants.timing import DAY_IN_SECONDS, HOUR_IN_SECONDS, WEEK_IN_SECONDS
 from rotkehlchen.db.filtering import NFTFilterQuery
-from rotkehlchen.db.settings import ModifiableDBSettings
+from rotkehlchen.db.settings import CachedSettings, ModifiableDBSettings
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.externalapis.coingecko import NftFloorPrice
@@ -281,15 +281,23 @@ def test_floor_prices_of_held_nfts(
 @pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1, TEST_ACC2]])
 @pytest.mark.parametrize('ethereum_modules', [['nfts']])
 @pytest.mark.parametrize('mocked_current_prices', [{A_ETH: 2000}])
-@pytest.mark.parametrize('balance_query_priced_it', [False, True])
+@pytest.mark.parametrize(('cached_price', 'expected'), [
+    (None, (FVal(6000), 'opensea_last_sale')),  # the last sale on OpenSea
+    (FVal(7000), (FVal(7000), None)),  # an oracle priced the token in the balance query
+])
 def test_shared_erc1155_price_keeps_its_source(
         blockchain: ChainsAggregator,
         inquirer: Any,  # pylint: disable=unused-argument
-        balance_query_priced_it: bool,
+        cached_price: FVal | None,
+        expected: tuple[FVal, str | None],
 ) -> None:
     """Test that both owners of an ERC1155 token that OpenSea priced for only one of them show
-    where the price comes from, also when it is the one that the last balance query found"""
+    where the price comes from, and that a price of an oracle is not said to be of OpenSea"""
     database = blockchain.database
+    with database.user_write() as write_cursor:
+        database.set_settings(write_cursor, ModifiableDBSettings(
+            main_currency=A_USD.resolve_to_asset_with_oracles(),
+        ))
     shared = _create_token(database, TokenKind.ERC1155)
     hold_nfts_on_chain(database, {
         _nft_id(shared, TEST_ACC1): TEST_ACC1,
@@ -300,27 +308,24 @@ def test_shared_erc1155_price_keeps_its_source(
     nfts._save_held_nfts()
     with database.user_write() as write_cursor:
         write_cursor.execute(
-            "UPDATE nfts SET last_price='3', last_price_asset='ETH', price_source='S' "
+            "UPDATE nfts SET last_price='6000', last_price_asset='USD', price_source='S' "
             'WHERE identifier=?',
             (_nft_id(shared, TEST_ACC1),),
         )
-    if balance_query_priced_it:
+    if cached_price is not None:
         Inquirer.set_cached_price(
-            cache_key=(Asset(shared.identifier), A_USD),
+            cache_key=(Asset(shared.identifier), CachedSettings().main_currency),
             cached_price=CachedPriceEntry(
-                price=Price(FVal(6000)),
+                price=Price(cached_price),
                 time=ts_now(),
                 oracle=CurrentPriceOracle.BLOCKCHAIN,
             ),
         )
 
     entries = nfts.get_db_nft_balances(NFTFilterQuery.make())['entries']
-    assert {x['id'] for x in entries} == {_nft_id(shared, TEST_ACC1), _nft_id(shared, TEST_ACC2)}
-    assert len({x['price'] for x in entries}) == 1
-    assert all(x['price'] > ZERO for x in entries)
-    assert [(x['price_source'], x['manually_input']) for x in entries] == [
-        ('opensea_last_sale', False),
-    ] * 2
+    assert {x['id']: (x['price'], x['price_source'], x['manually_input']) for x in entries} == {
+        _nft_id(shared, owner): (*expected, False) for owner in (TEST_ACC1, TEST_ACC2)
+    }
 
 
 @pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1]])

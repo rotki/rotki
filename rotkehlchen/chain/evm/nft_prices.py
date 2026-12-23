@@ -170,8 +170,8 @@ def find_held_nft_prices(
 
     A token's own price comes first. Only its manual price and the price that the last balance
     query found are used, so that showing the NFTs does not ask the oracles for each of them.
-    The balance query priced the token with the price of the module, so the source of that one
-    is also the source of the price that it found.
+    The price that the last balance query found is of an oracle, since the price of the module
+    is only used when there is none and is not cached, so it has no source in the nfts table.
     """
     prices: dict[str, HeldNftPrice] = {}
     for asset, (price_asset, price) in GlobalDBHandler.get_manual_current_prices(
@@ -187,30 +187,24 @@ def find_held_nft_prices(
             quote=(price, price_asset),
         )
 
-    module_prices = find_nft_token_prices(
-        db=db,
-        token_ids=[token_id for token_id in token_ids if token_id not in prices],
-        to_asset=to_asset,
-    )
     for token_id in token_ids:
-        if token_id in prices:
-            continue
-
-        module_price = module_prices.get(token_id)
         if (
+            token_id not in prices and
             (entry := Inquirer.get_cached_current_price_entry((Asset(token_id), to_asset))) is not None and  # noqa: E501
             entry.price != ZERO
         ):
-            prices[token_id] = HeldNftPrice(
-                price=entry.price,
-                is_manual=False,
-                source=module_price.source if module_price is not None else None,
-            )
-        elif module_price is not None:
-            prices[token_id] = HeldNftPrice(
-                price=module_price.price,
-                is_manual=module_price.is_manual,
-                source=module_price.source,
-            )
+            prices[token_id] = HeldNftPrice(price=entry.price, is_manual=False)
 
+    prices.update({
+        token_id: HeldNftPrice(
+            price=nft_price.price,
+            is_manual=nft_price.is_manual,
+            source=nft_price.source,
+        )
+        for token_id, nft_price in find_nft_token_prices(
+            db=db,
+            token_ids=[token_id for token_id in token_ids if token_id not in prices],
+            to_asset=to_asset,
+        ).items()
+    })
     return prices

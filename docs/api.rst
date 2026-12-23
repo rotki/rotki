@@ -12788,7 +12788,7 @@ Querying  NFTs
    :resjson string price_in_asset: The last known price of the NFT in `price_asset`. Can be zero.
    :resjson string price_asset: The identifier of the asset used for `price_in_asset`.
    :resjson string price: The last known price of the NFT in the user's preferred currency. Can be zero.
-   :resjson string price_source: Where a price that the user did not set comes from: ``"opensea_last_sale"`` for the last sale of the NFT on OpenSea, ``"opensea_floor"`` for the floor price of its collection on OpenSea, which is used when it is above the last sale, ``"opensea"`` for a price of OpenSea saved before rotki knew which of the two it was, or ``"floor"`` for the floor price of the NFT's collection on CoinGecko, which an ERC721 NFT gets if it has no manual price and OpenSea has none for it. Null for a manual price or no price.
+   :resjson string price_source: Where a price that the user did not set comes from: ``"opensea_last_sale"`` for the last sale of the NFT on OpenSea, ``"opensea_floor"`` for the floor price of its collection on OpenSea (the higher of the two is used when OpenSea has both), ``"opensea"`` for a price of OpenSea saved before rotki knew which of the two it was, or ``"floor"`` for the floor price of the NFT's collection on CoinGecko, which an ERC721 NFT gets if it has no manual price and OpenSea has none for it. Null for a manual price or no price.
    :resjson string amount: How many of the NFT the address holds. More than one only for an ERC1155 token. The prices are of one.
    :resjson object collection: The ``address`` of the contract of the NFT and its ``name``, which can be null.
    :statuscode 200: NFTs successfully queried
