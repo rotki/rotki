@@ -2,23 +2,27 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from pathlib import Path
-from typing import Final
+from typing import TYPE_CHECKING, Final
 from unittest.mock import MagicMock, patch
 from zipfile import ZipFile
 
 import pytest
 import requests
 
-from rotkehlchen.constants import APPDIR_NAME, DAY_IN_SECONDS
-from rotkehlchen.constants.assets import A_EUR, A_USD
+from rotkehlchen.constants import APPDIR_NAME, DAY_IN_SECONDS, HOUR_IN_SECONDS
+from rotkehlchen.constants.assets import A_ETH_EURE, A_EUR, A_KFEE, A_USD
 from rotkehlchen.externalapis.ecb import ECBRates, _download
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import GlobalDBHandler
+from rotkehlchen.history.price import PriceHistorian
 from rotkehlchen.history.types import HistoricalPrice, HistoricalPriceOracle
 from rotkehlchen.inquirer import Inquirer
 from rotkehlchen.tests.utils.constants import A_GBP, A_JPY
 from rotkehlchen.types import Price, Timestamp
 from rotkehlchen.utils.misc import ts_now
+
+if TYPE_CHECKING:
+    from rotkehlchen.assets.asset import Asset
 
 FRIDAY: Final = Timestamp(915753600)  # 1999-01-08 UTC
 DOWNLOAD: Final = 'rotkehlchen.externalapis.ecb._download'
@@ -356,3 +360,27 @@ def test_offline_refresh_uses_persisted_rate(
             assert inquirer.query_historical_fiat_exchange_rates(eur, usd, FRIDAY) == FVal('1.2')
         download.assert_called_once()
         fallback.assert_not_called()
+
+
+@pytest.mark.parametrize('use_clean_caching_directory', [True])
+@pytest.mark.parametrize(('asset', 'base', 'quote', 'factor'), [
+    (A_KFEE, A_USD, A_EUR, FVal('0.01')),
+    (A_ETH_EURE, A_EUR, A_USD, FVal(1)),
+])
+def test_special_asset_cached_fiat_day(
+        inquirer: Inquirer,  # pylint: disable=unused-argument
+        asset: Asset,
+        base: Asset,
+        quote: Asset,
+        factor: FVal,
+) -> None:
+    monday = Timestamp(FRIDAY + 3 * DAY_IN_SECONDS)
+    sunday = Timestamp(monday - DAY_IN_SECONDS)
+    GlobalDBHandler.add_historical_prices([
+        HistoricalPrice(base, quote, HistoricalPriceOracle.ECB, sunday, Price(FVal('1.2'))),
+        HistoricalPrice(base, quote, HistoricalPriceOracle.ECB, monday, Price(FVal('1.3'))),
+    ])
+    query = PriceHistorian.get_price_for_special_asset
+    timestamp = Timestamp(monday - 1800)
+    assert query(asset, quote, timestamp, HOUR_IN_SECONDS) is None
+    assert query(asset, quote, timestamp, DAY_IN_SECONDS) == factor * FVal('1.2')

@@ -257,6 +257,7 @@ class PriceHistorian:
                 to_asset=to_asset,
                 timestamp=timestamp,
                 max_seconds_distance=max_seconds_distance,
+                same_day=from_asset.is_fiat() and to_asset.is_fiat(),
             )
             # we return None here by design to avoid making remote queries in cache-only mode
             return cached_price_entry.price if cached_price_entry is not None else None
