@@ -1,32 +1,40 @@
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
 
+import pytest
 from eth_utils.abi import get_abi_output_types
 
 from rotkehlchen.accounting.structures.balance import ClaimEntry
+from rotkehlchen.assets.utils import get_or_create_evm_token
 from rotkehlchen.chain.ethereum.modules.lido.balances import LidoBalances
-from rotkehlchen.chain.ethereum.modules.lido.constants import CPT_LIDO
+from rotkehlchen.chain.ethereum.modules.lido.constants import CPT_LIDO, WITHDRAWAL_QUEUE
 from rotkehlchen.chain.evm.contracts import WEB3
+from rotkehlchen.constants import ONE
 from rotkehlchen.constants.assets import A_ETH
+from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.fval import FVal
+from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.inquirer import Inquirer
-from rotkehlchen.tests.utils.factories import make_evm_address
-from rotkehlchen.types import Timestamp
+from rotkehlchen.tests.utils.factories import make_ethereum_event, make_evm_address
+from rotkehlchen.types import ChainID, ChecksumEvmAddress, Timestamp, TokenKind
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from rotkehlchen.chain.ethereum.decoding.decoder import EthereumTransactionDecoder
+    from rotkehlchen.chain.ethereum.node_inquirer import EthereumInquirer
+
 
 def make_balances(
-        owners: list[str],
+        owners: list[ChecksumEvmAddress],
         handlers: dict[str, Callable[..., tuple[Any, ...]]],
 ) -> tuple[LidoBalances, MagicMock]:
     """LidoBalances whose multicall decodes each call, runs the handler registered for its
     method and encodes the returned outputs, so the real encode/decode paths are exercised."""
     balances = LidoBalances(evm_inquirer=MagicMock(), tx_decoder=MagicMock())
-    balances.addresses_with_deposits = lambda **_: {owner: [] for owner in owners}  # type: ignore[method-assign]
+    balances._request_owners = MagicMock(return_value=owners)  # type: ignore[method-assign]
 
     def multicall(calls: list[tuple[str, str]], **_kwargs: Any) -> list[bytes]:
         results = []
@@ -104,3 +112,56 @@ def test_lido_withdrawals_skip_rpc_without_request_events():
     balances, multicall = make_balances([], {})
     assert len(balances.query_balances([make_evm_address()])) == 0
     multicall.assert_not_called()
+
+
+@pytest.mark.parametrize(('event_type', 'subtype', 'counterparty'), [
+    (HistoryEventType.RECEIVE, HistoryEventSubType.RECEIVE_WRAPPED, CPT_LIDO),
+    (HistoryEventType.RECEIVE, HistoryEventSubType.NONE, None),
+    (HistoryEventType.TRANSFER, HistoryEventSubType.NONE, None),
+    (HistoryEventType.SPEND, HistoryEventSubType.RETURN_WRAPPED, CPT_LIDO),
+])
+def test_lido_request_discovery(
+        ethereum_inquirer: EthereumInquirer,
+        ethereum_transaction_decoder: EthereumTransactionDecoder,
+        event_type: HistoryEventType,
+        subtype: HistoryEventSubType,
+        counterparty: str | None,
+) -> None:
+    """Discover the current owner from issuance, transfer or earlier redemption activity."""
+    balances = LidoBalances(
+        evm_inquirer=ethereum_inquirer,
+        tx_decoder=ethereum_transaction_decoder,
+    )
+    token = get_or_create_evm_token(
+        userdb=ethereum_inquirer.database,
+        evm_address=WITHDRAWAL_QUEUE,
+        chain_id=ChainID.ETHEREUM,
+        token_kind=TokenKind.ERC721,
+        collectible_id='6' if event_type == HistoryEventType.SPEND else '7',
+        name='Receipt',
+        symbol='Receipt',
+        decimals=0,
+    )
+    owner = make_evm_address()
+    transfer = event_type == HistoryEventType.TRANSFER
+    with ethereum_inquirer.database.user_write() as cursor:
+        DBHistoryEvents(ethereum_inquirer.database).add_history_event(cursor, make_ethereum_event(
+            index=1,
+            location_label=make_evm_address() if transfer else owner,
+            address=owner if transfer else make_evm_address(),
+            event_type=event_type,
+            event_subtype=subtype,
+            asset=token,
+            counterparty=counterparty,
+        ))
+
+    with (
+        patch.object(balances, '_withdrawal_claims', return_value={
+            owner: [ClaimEntry(amount=ONE, request_id='7', requested_at=Timestamp(1))],
+        }) as query,
+        patch.object(Inquirer, 'find_main_currency_price', return_value=ONE),
+    ):
+        result = balances.query_balances([owner, make_evm_address()])
+
+    query.assert_called_once_with([owner])
+    assert result[owner].assets[A_ETH][CPT_LIDO].awaiting_claim == ONE
