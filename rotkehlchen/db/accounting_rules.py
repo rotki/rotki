@@ -27,6 +27,7 @@ from rotkehlchen.db.settings import DEFAULT_INCLUDE_CRYPTO2CRYPTO, DEFAULT_INCLU
 from rotkehlchen.db.utils import get_query_chunks
 from rotkehlchen.errors.misc import InputError
 from rotkehlchen.errors.serialization import DeserializationError
+from rotkehlchen.exchanges.margin import margin_position_rule
 from rotkehlchen.feature_flags import is_accounting_update_enabled
 from rotkehlchen.history.events.structures.eth2 import EthStakingEvent
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
@@ -725,6 +726,14 @@ def _events_to_consume(
     return ids_processed
 
 
+def _status_without_stored_rule(event: HistoryBaseEntry) -> EventAccountingRuleStatus:
+    if margin_position_rule(
+        event.event_type, event.event_subtype, event.group_identifier,
+    ) is not None:
+        return EventAccountingRuleStatus.PROCESSED
+    return EventAccountingRuleStatus.NOT_PROCESSED
+
+
 def _resolve_accounting_treatment(
         cursor: DBCursor,
         event: HistoryBaseEntry,
@@ -768,7 +777,9 @@ def _resolve_accounting_treatment(
                 if prefetched_treatment is not missing:
                     accounting_outcome = EventAccountingRuleStatus.HAS_RULE
 
-        if prefetched_treatment is missing or prefetched_treatment is None:
+        if prefetched_treatment is missing:
+            return cache_identifier, _status_without_stored_rule(event), None
+        if prefetched_treatment is None:
             return cache_identifier, accounting_outcome, None
 
         assert isinstance(prefetched_treatment, str)
@@ -808,7 +819,9 @@ def _resolve_accounting_treatment(
                 accounting_outcome = EventAccountingRuleStatus.HAS_RULE
                 break
 
-    if raw_treatment_row is None or raw_treatment_row[0] is None:
+    if raw_treatment_row is None:
+        return cache_identifier, _status_without_stored_rule(event), None
+    if raw_treatment_row[0] is None:
         return cache_identifier, accounting_outcome, None
 
     return (

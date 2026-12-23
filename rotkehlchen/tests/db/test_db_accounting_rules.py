@@ -17,9 +17,12 @@ from rotkehlchen.db.constants import NO_ACCOUNTING_COUNTERPARTY
 from rotkehlchen.db.filtering import AccountingRulesFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.errors.misc import InputError
+from rotkehlchen.exchanges.margin import MARGIN_GROUP_PREFIX
+from rotkehlchen.history.events.structures.base import HistoryEvent
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.locations.constants import (
+    LOCATION_BITGET,
     LOCATION_ETHEREUM,
     LOCATION_GNOSIS,
 )
@@ -440,6 +443,57 @@ def test_correct_accounting_treatment_is_selected(
         events=events,
         accountant=accountant,
     ) == [EventAccountingRuleStatus.HAS_RULE, EventAccountingRuleStatus.PROCESSED]
+
+
+@pytest.mark.parametrize('accountant_without_rules', [True])
+@pytest.mark.parametrize('use_dummy_pot', [True])
+@pytest.mark.parametrize('subtype', [
+    HistoryEventSubType.PROFIT, HistoryEventSubType.LOSS, HistoryEventSubType.FEE,
+])
+def test_margin_position_rule_status(
+        database: DBHandler,
+        accountant: Accountant,
+        subtype: HistoryEventSubType,
+) -> None:
+    events = [
+        store_and_retrieve_events([HistoryEvent(
+            group_identifier=group,
+            sequence_index=0,
+            timestamp=TimestampMS(16433333000),
+            location=LOCATION_BITGET,
+            event_type=HistoryEventType.MARGIN,
+            event_subtype=subtype,
+            asset=A_ETH,
+            amount=ONE,
+        )], database)[0]
+        for group in (f'{MARGIN_GROUP_PREFIX}closed', 'native', f'{MARGIN_GROUP_PREFIX}override')
+    ]
+    assert (override_id := events[2].identifier) is not None
+    DBAccountingRules(database).add_accounting_rule(
+        event_type=HistoryEventType.MARGIN,
+        event_subtype=subtype,
+        counterparty=None,
+        rule=BaseEventSettings(
+            taxable=False,
+            count_entire_amount_spend=False,
+            count_cost_basis_pnl=False,
+        ),
+        links={},
+        event_ids=[override_id],
+    )
+    expected = [
+        EventAccountingRuleStatus.PROCESSED,
+        EventAccountingRuleStatus.NOT_PROCESSED,
+        EventAccountingRuleStatus.HAS_RULE,
+    ]
+    assert query_missing_accounting_rules(
+        db=database,
+        pot_factory=lambda: accountant.pots[0],
+        events=events,
+        accountant=accountant,
+    ) == expected
+    with database.conn.read_ctx() as cursor:
+        assert [_resolve_accounting_treatment(cursor, event)[1] for event in events] == expected
 
 
 def test_resolve_accounting_treatment_prefers_event_specific_rule(database: DBHandler) -> None:
