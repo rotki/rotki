@@ -22,6 +22,7 @@ from decimal import getcontext, localcontext
 from itertools import batched, starmap
 from typing import TYPE_CHECKING, Any, Final, NamedTuple
 
+from rotkehlchen.accounting.cost_basis.borrowing import Borrowing, Loan, is_debt_underlying
 from rotkehlchen.accounting.cost_basis.eth2 import Eth2StakingCostBasis, validator_eth2_bucket
 from rotkehlchen.accounting.cost_basis.liquidity_pools import (
     LiquidityPoolOperation,
@@ -85,7 +86,6 @@ from rotkehlchen.api.websockets.typedefs import (
     WSMessageType,
 )
 from rotkehlchen.assets.asset import Asset
-from rotkehlchen.assets.utils import CHAIN_TO_WRAPPED_TOKEN
 from rotkehlchen.balances.dust import is_dust_shortfall
 from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.chain.ethereum.constants import SHAPPELA_TIMESTAMP
@@ -169,7 +169,6 @@ from rotkehlchen.tasks.liquidity_pool_profit import (
     process_liquidity_pool_profits,
 )
 from rotkehlchen.types import (
-    CHAINID_TO_SUPPORTED_BLOCKCHAIN,
     CostBasisMethod,
     Price,
     Timestamp,
@@ -183,7 +182,6 @@ if TYPE_CHECKING:
     from collections.abc import Generator, Mapping, Sequence
 
     from rotkehlchen.accounting.cost_basis.lots import SpendResult
-    from rotkehlchen.assets.asset import EvmToken
     from rotkehlchen.chain.aggregator import ChainsAggregator
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.drivers.sqlite import DBCursor
@@ -496,6 +494,7 @@ class _CostBasisPass:
         )
         self.method = settings.cost_basis_method.serialize()
         self.profit_currency = settings.main_currency.resolve_to_asset_with_oracles()
+        self.borrowing = Borrowing()
         self.lots = BucketLots[Bucket](settings)
         self.rows: list[CostBasisRow] = []
         self.blocked_buckets: set[Bucket] = set()
@@ -1941,6 +1940,7 @@ class _CostBasisPass:
         the rule counts the entire amount as spent. The lots are consumed in any case.
         """
         assert event.identifier is not None
+        interest = self.borrowing.apply(event)
         swap_proceeds = self._swap_proceeds.pop(event.identifier, None)
         result = self.lots.spend(
             bucket=bucket,
@@ -1966,6 +1966,16 @@ class _CostBasisPass:
             rule=rule,
             swap_proceeds=swap_proceeds,
         )
+        expense_amount = event.amount
+        if interest > ZERO and swap_proceeds is None and not (
+            counts_cost_basis or count_entire_amount_spend or
+            self.rules.has_event_override(event.identifier)
+        ):
+            expense_amount = interest
+            count_entire_amount_spend = True
+            if rule is None:
+                rate = self.get_price(asset=event.asset, timestamp=timestamp)
+
         if (
             swap_proceeds is None and
             rate is None and
@@ -1977,7 +1987,7 @@ class _CostBasisPass:
                 direction='fee' if event.event_subtype == HistoryEventSubType.FEE else 'spend',
             )
         proceeds, realized_pnl, taxfree_pnl = self.compute_spend_pnl(
-            amount=event.amount,
+            amount=expense_amount,
             rate=rate,
             counts_cost_basis=counts_cost_basis,
             count_entire_amount_spend=count_entire_amount_spend,
@@ -1990,6 +2000,7 @@ class _CostBasisPass:
             bucket=bucket,
             direction=CostBasisDirection.SPEND,
             lots_consumed=[entry.serialize() for entry in result.consumed],
+            position_disposal_amount=expense_amount if expense_amount != event.amount else None,
             proceeds=proceeds,
             realized_pnl=realized_pnl,
             taxfree_pnl=taxfree_pnl,
@@ -2282,6 +2293,7 @@ class _CostBasisPass:
             next_order, buckets = self.lots.serialize_state()
         return json.dumps({
             'method': self.method,
+            'principal': [[key, str(value)] for key, value in self.borrowing.principal.items()],
             'next_order': next_order,
             'buckets': [[list(bucket), state] for bucket, state in buckets],
             'blocked_buckets': [list(bucket) for bucket in self.blocked_buckets],
@@ -2305,6 +2317,9 @@ class _CostBasisPass:
         )
         self.blocked_buckets = set(starmap(Bucket, state['blocked_buckets']))
         self.invalid_amount_event_ids = set(state['invalid_amount_event_ids'])
+        self.borrowing.principal = {
+            Loan(*key): FVal(value) for key, value in state.get('principal', ())
+        }
         self.eth2.restore_state(state)
         return int(state.get('events_since_interval', 0))
 
@@ -2588,6 +2603,7 @@ class _CostBasisPass:
                         rule=rule,
                     )
                 else:
+                    self.borrowing.apply(event)
                     self.receive(event, bucket, timestamp, is_stale, rule)
             else:
                 self.spend(event, bucket, timestamp, is_stale, rule)
@@ -2833,30 +2849,6 @@ def _matches_standalone_swap_resolution(
 AAVE_LIKE_DEBT_COUNTERPARTIES: Final = frozenset({CPT_AAVE_V2, CPT_AAVE_V3, CPT_SPARK})
 
 
-def _is_debt_underlying(debt: EvmToken, asset: Asset) -> bool:
-    """Prefer the reserve identifier. Newly discovered debt tokens may only have a symbol."""
-    if (chain := CHAINID_TO_SUPPORTED_BLOCKCHAIN.get(debt.chain_id)) is None:
-        return False
-    if asset.identifier == chain.get_native_token_id():
-        asset = CHAIN_TO_WRAPPED_TOKEN.get(chain, asset)
-
-    if debt.underlying_tokens:
-        return (
-            len(debt.underlying_tokens) == 1 and
-            debt.underlying_tokens[0].get_identifier(debt.chain_id) == asset.identifier
-        )
-
-    try:
-        token = asset.resolve_to_evm_token()
-    except (UnknownAsset, WrongAssetType):
-        return False
-    return (
-        token.chain_id == debt.chain_id and
-        bool(token.symbol) and
-        debt.symbol.endswith(token.symbol)
-    )
-
-
 def _debt_repayment_burn_ids(group_events: Sequence[HistoryBaseEntry]) -> set[int]:
     """Match one debt burn per repayment. Accrued interest can make the amounts differ."""
     repayments = [
@@ -2894,7 +2886,7 @@ def _debt_repayment_burn_ids(group_events: Sequence[HistoryBaseEntry]) -> set[in
             if (
                 payment.location_label == burn.location_label and
                 payment.counterparty == burn.counterparty and
-                _is_debt_underlying(debt, payment.asset)
+                is_debt_underlying(debt, payment.asset)
             ):
                 matched.add(burn.identifier)
                 repayments.pop(idx)
@@ -3201,6 +3193,7 @@ def _detect_incomplete_swaps(
     )
     for group_events in groups.values():
         if len(group_events) > 1:
+            cost_basis_pass.borrowing.index_interest(group_events, rules)
             confirmed_standalone_ids.update(_debt_repayment_burn_ids(group_events))
 
     for idx, operation in pool_legs.items():

@@ -21,6 +21,7 @@ from rotkehlchen.chain.arbitrum_one.modules.hyperliquid.constants import (
 )
 from rotkehlchen.chain.bitcoin.bch.validation import is_valid_bitcoin_cash_address
 from rotkehlchen.chain.bitcoin.validation import is_valid_btc_address
+from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V2
 from rotkehlchen.chain.evm.decoding.monerium.constants import CPT_MONERIUM
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.constants import HOUR_IN_SECONDS, ZERO
@@ -1873,7 +1874,7 @@ class DBHistoryEvents:
         Marks the event with the specified mapping state if provided.
         Only tracks modification for balance/cost-basis cache invalidation if fields
         consumed by balance or cost-basis processing change (including on-chain
-        counterparty/address details and Bitcoin/BCH notes).
+        counterparty/address details, Bitcoin/BCH notes and Aave V2 delegation notes).
 
         May raise:
             - InputError if an error occurred.
@@ -1984,6 +1985,9 @@ class DBHistoryEvents:
                 new_address,
             ) and
             old_btc_notes == new_btc_notes and
+            (old_data[12] != CPT_AAVE_V2 or old_data[10] == event.notes) and
+            old_extra.get('cdp_id') == new_extra.get('cdp_id') and
+            old_extra.get('is_liquidation') == new_extra.get('is_liquidation') and
             old_extra.get('liquidity_pool') == new_extra.get('liquidity_pool') and
             old_extra.get('lp_operation') == new_extra.get('lp_operation') and
             old_extra.get(LP_PROFIT_EXTRA_DATA_KEY) == new_extra.get(LP_PROFIT_EXTRA_DATA_KEY) and
