@@ -6,11 +6,13 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { defineComponent, nextTick, ref } from 'vue';
 import NftGalleryItem from '@/modules/balances/nft/NftGalleryItem.vue';
 
-const { write, whitelisted } = await vi.hoisted(async () => {
+const { write, whitelisted, scrambleData, shouldShowAmount } = await vi.hoisted(async () => {
   const { ref } = await import('vue');
   return {
     write: vi.fn<(key: string, value: string[]) => Promise<{ success: boolean }>>(async () => Promise.resolve({ success: true })),
     whitelisted: ref<string[]>([]),
+    scrambleData: ref<boolean>(false),
+    shouldShowAmount: ref<boolean>(true),
   };
 });
 
@@ -26,7 +28,15 @@ vi.mock('@/modules/balances/nft/use-nft-image', async () => {
 });
 
 vi.mock('@/modules/settings/use-setting', () => ({
-  useSetting: (key: string): object => (key === 'nftMediaWhitelist' ? whitelisted : ref<string>('')),
+  useSetting: (key: string): object => {
+    const settings: Record<string, object> = {
+      nftMediaWhitelist: whitelisted,
+      scrambleData,
+      scrambleMultiplier: ref<number>(2),
+      shouldShowAmount,
+    };
+    return settings[key] ?? ref<string>('');
+  },
 }));
 
 vi.mock('@/modules/settings/settings-writer', () => ({
@@ -82,6 +92,8 @@ describe('modules/balances/nft/NftGalleryItem', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     set(whitelisted, []);
+    set(scrambleData, false);
+    set(shouldShowAmount, true);
   });
 
   it('should ask beside the unlock button before allowing the media domain', async () => {
@@ -139,6 +151,25 @@ describe('modules/balances/nft/NftGalleryItem', () => {
 
     expect(wrapper.find('[data-testid=nft-amount]').text()).toBe('nft_gallery.amount_badge::12');
     expect(wrapper.text()).toContain('nft_gallery.each');
+  });
+
+  it('should hide and scramble the amount in privacy mode', () => {
+    set(shouldShowAmount, false);
+    const wrapper = createWrapper(null, { amount: bigNumberify(37), value: bigNumberify(370) });
+    const badge = wrapper.find('[data-testid=nft-amount]');
+
+    expect(badge.classes()).toContain('blur');
+    expect(badge.text()).toBe('nft_gallery.amount_badge::74');
+    expect(badge.attributes('aria-label')).toBe('nft_gallery.amount::74');
+  });
+
+  it('should scramble the amount when the data is scrambled', () => {
+    set(scrambleData, true);
+    const wrapper = createWrapper(null, { amount: bigNumberify(37), value: bigNumberify(370) });
+    const badge = wrapper.find('[data-testid=nft-amount]');
+
+    expect(badge.classes()).not.toContain('blur');
+    expect(badge.text()).toBe('nft_gallery.amount_badge::74');
   });
 
   it('should not badge a single NFT', () => {

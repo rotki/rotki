@@ -1,8 +1,11 @@
 <script setup lang="ts">
 import type { GalleryNft } from '@/modules/assets/nfts';
+import { BigNumber } from '@rotki/common';
 import { RuiCard, RuiTooltip } from '@rotki/ui-library';
+import { get } from '@vueuse/shared';
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
+import { useAmountDisplaySettings, useScrambledValue } from '@/modules/assets/amount-display';
 import { AssetAmountDisplay, FiatDisplay } from '@/modules/assets/amount-display/components';
 import NftMedia from '@/modules/balances/nft/NftMedia.vue';
 import ExternalLink from '@/modules/shell/components/ExternalLink.vue';
@@ -20,6 +23,13 @@ const name = computed<string | null>(() => item.name || item.collection.name);
 
 /** More than one is only possible for an ERC1155 token, whose prices are of one. */
 const isMany = computed<boolean>(() => item.amount.gt(1));
+
+const { shouldShowAmount } = useAmountDisplaySettings();
+
+const { scrambledValue } = useScrambledValue({ value: () => item.amount });
+
+/** Hidden and scrambled as the other amounts are, and whole, since a part of an NFT would give the scrambling away. */
+const amount = computed<string>(() => BigNumber.max(get(scrambledValue).integerValue(), 2).toFormat());
 
 const hasPrice = computed<boolean>(() => !item.price.isZero() || !item.priceInAsset.isZero());
 </script>
@@ -47,10 +57,11 @@ const hasPrice = computed<boolean>(() => !item.price.isZero() || !item.priceInAs
       <span
         v-if="isMany"
         class="absolute top-2 right-2 rounded-full bg-black/70 px-2 text-caption font-medium text-white"
-        :aria-label="t('nft_gallery.amount', { amount: item.amount.toFormat() })"
+        :class="{ blur: !shouldShowAmount }"
+        :aria-label="t('nft_gallery.amount', { amount })"
         data-testid="nft-amount"
       >
-        {{ t('nft_gallery.amount_badge', { amount: item.amount.toFormat() }) }}
+        {{ t('nft_gallery.amount_badge', { amount }) }}
       </span>
     </div>
     <div class="p-4 flex flex-col flex-1 min-w-0">
