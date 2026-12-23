@@ -240,8 +240,8 @@
     },
     "lp_profit_method_settings": {
       "descriptions": {
-        "hybrid": "Compares token amounts when the same tokens come back in similar proportions, and values otherwise.",
-        "token": "Compares the amount of each token you withdraw with the amount you deposited.",
+        "hybrid": "Compares token amounts when the same tokens come back in proportions within 5% of each other, and values otherwise. Pools with rebasing tokens always compare values.",
+        "token": "Compares the amount of each token you withdraw with the amount you deposited. Rebasing tokens, and tokens you only deposited or only withdrew, are left out of the PnL.",
         "value": "Compares what you withdraw with what you deposited, both valued in your main currency."
       },
       "labels": {
