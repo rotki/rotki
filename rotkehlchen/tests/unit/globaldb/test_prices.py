@@ -1,9 +1,22 @@
+from contextlib import closing
+
+import rsqlite
+
 from rotkehlchen.constants import DAY_IN_SECONDS
 from rotkehlchen.constants.assets import A_BAL, A_BTC, A_ETH, A_USD
 from rotkehlchen.fval import FVal
+from rotkehlchen.globaldb.schema import DB_SCRIPT_CREATE_TABLES
 from rotkehlchen.history.types import HistoricalPrice, HistoricalPriceOracle
 from rotkehlchen.tests.utils.constants import A_EUR
 from rotkehlchen.types import Price, Timestamp
+
+
+def test_create_globaldb_from_scratch() -> None:
+    with closing(rsqlite.connect(':memory:')) as conn:
+        conn.executescript(DB_SCRIPT_CREATE_TABLES)
+        assert conn.execute(
+            "SELECT seq FROM price_history_source_types WHERE type='M'",
+        ).fetchone() == (HistoricalPriceOracle.ECB.value,)
 
 
 def test_get_historical_price_range(globaldb, historical_price_test_data):  # pylint: disable=unused-argument
