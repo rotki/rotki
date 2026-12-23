@@ -21,6 +21,7 @@ from rotkehlchen.mcp.analytics import (
 from rotkehlchen.mcp.backend import (
     BackendOutcome,
     BackendQueryError,
+    BackendTimeoutError,
     get_backend_config,
     poll_backend_task,
     query_backend,
@@ -79,7 +80,6 @@ def _outcome(
         group_by: str | None = None,
 ) -> dict[str, Any]:
     if outcome.pending_task_id is not None:
-        _pending_tasks.setdefault(outcome.pending_task_id, _PendingTask())
         return error_result(
             'still_running',
             'The backend is still working on it. Check it with get_remediation_task, or stop '
@@ -111,20 +111,38 @@ def _call(
     structured errors. A plan id goes into the endpoint path, so its format is checked."""
     if plan_id is not None and PLAN_ID_RE.fullmatch(plan_id) is None:
         return error_result('unknown_plan', 'Not a remediation plan id')
+    task_id = None
     try:
         with PRIVACY_MODE_LOCK:
             mode = _privacy_mode()
-            generation = get_reference_registry().generation
+            registry = get_reference_registry()
+            generation = registry.generation
         try:
             response = fn(mode)
         except UnknownReferenceError as e:
             return error_result('unknown_reference', str(e)) | {'privacy_mode': mode}
+        except BackendTimeoutError:
+            return error_result(
+                'backend_timeout', 'Request timed out. Check its status before retrying.',
+            ) | {'privacy_mode': mode}
+        except BackendQueryError:
+            return error_result(
+                'backend_request_failed', 'The backend request failed. Check the connection.',
+            ) | {'privacy_mode': mode}
 
         # Sanitization registers references. Publish them only after rechecking the
         # session, under the same lock that clears them on a user or mode change.
         with PRIVACY_MODE_LOCK:
+            # The backend forgets completed results on read. Retain them alongside running
+            # tasks if the settings recheck fails, but never restore a previous session's task.
+            if isinstance(response, BackendOutcome) and generation == registry.generation:
+                if (task_id := response.pending_task_id) is not None:
+                    _pending_tasks.setdefault(task_id, _PendingTask())
+                elif (task_id := response.completed_task_id) is not None:
+                    _pending_tasks.setdefault(task_id, _PendingTask(completed=response))
+
             current = _privacy_mode()
-            if current != mode or generation != get_reference_registry().generation:
+            if current != mode or generation != registry.generation:
                 return error_result(
                     'session_changed',
                     'The user or privacy mode changed. Discard old results and repeat diagnosis. '
@@ -134,10 +152,19 @@ def _call(
                 result = _wallet_response(response, mode)
             elif isinstance(response, BackendOutcome):
                 result = _outcome(response, mode, group_by=group_by)
+                if response.completed_task_id is not None:
+                    _pending_tasks.pop(response.completed_task_id, None)
             else:
                 result = response
             return result | {'privacy_mode': mode}
     except BackendQueryError:
+        if task_id is not None:
+            return error_result(
+                'backend_unavailable',
+                'Cannot verify settings. Once reconnected, use get_remediation_task to recover '
+                'the result before starting another repair.',
+                task_id=task_id,
+            ) | {'privacy_mode': None}
         return error_result(
             'backend_unavailable',
             'Cannot verify settings or reach rotki. Check the connection and retry.',

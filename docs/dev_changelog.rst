@@ -36,7 +36,9 @@ MCP accounting guidance
 * Transaction diagnostics now include unverified local EVM metadata. Eligible issue explanations suggest an archive check.
 * MCP ``info`` reports the active ``privacy_mode``, or null when unavailable. Accounting responses are withheld when the session changes during a request.
 * In strict mode, use ``block_ref`` from transaction inspection or divergence search for block comparisons. Block references expire on user or mode changes. Diagnostics omit log, trace and sequence indexes. Strict analytics reports relative sequence order within each loaded group.
-* A completed remediation task can be polled again after a temporary privacy settings failure. Changing users or privacy modes discards pending and completed tasks from the previous session.
+* Block comparisons include wallet events without a transaction reference, such as validator withdrawals, at the block timestamp.
+* MCP accounting requests that time out return ``backend_timeout`` with the verified privacy mode.
+* Running and completed remediation tasks can be retrieved by ID after a temporary privacy settings failure. Changing users or privacy modes discards pending and completed tasks from the previous session.
 
 Solana transaction sync
 -----------------------

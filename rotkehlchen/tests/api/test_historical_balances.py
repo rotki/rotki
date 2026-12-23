@@ -33,6 +33,7 @@ from rotkehlchen.history.data_issues.types import (
 )
 from rotkehlchen.history.events.structures.asset_movement import AssetMovement
 from rotkehlchen.history.events.structures.base import HistoryEvent
+from rotkehlchen.history.events.structures.eth2 import EthWithdrawalEvent
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.history.events.structures.swap import create_swap_events
 from rotkehlchen.history.events.structures.types import (
@@ -2573,6 +2574,7 @@ def test_divergence_rejects_erc721(rotkehlchen_api_server: APIServer) -> None:
 
 @pytest.mark.parametrize('start_with_valid_premium', [True])
 @pytest.mark.parametrize('have_decoders', [True])
+@pytest.mark.parametrize('ethereum_manager_connect_at_start', [()])
 def test_compare_onchain_balance_changes(rotkehlchen_api_server: APIServer) -> None:
     rotki = rotkehlchen_api_server.rest_api.rotkehlchen
     db = rotki.data.db
@@ -2648,6 +2650,7 @@ def test_compare_onchain_balance_changes(rotkehlchen_api_server: APIServer) -> N
 
     with (
         patch.object(node, 'has_archive_node', return_value=True),
+        patch.object(node, 'get_block_timestamp', return_value=START_TS + 2),
         patch.object(node, 'get_archive_call_order', return_value=[object()]),
         patch.object(node, '_query', side_effect=[0, 19_999_885_012_506_812]) as query,
     ):
@@ -2662,6 +2665,7 @@ def test_compare_onchain_balance_changes(rotkehlchen_api_server: APIServer) -> N
 
     with (
         patch.object(node, 'has_archive_node', return_value=True),
+        patch.object(node, 'get_block_timestamp', return_value=START_TS + 2),
         patch.object(node, 'get_archive_call_order', return_value=[object()]),
         patch.object(node, 'call_contract', return_value=2_000_000) as contract,
     ):
@@ -2683,3 +2687,44 @@ def test_compare_onchain_balance_changes(rotkehlchen_api_server: APIServer) -> N
         response = requests.post(url, json=payload)
         assert response.status_code == HTTPStatus.CONFLICT
         assert response.json()['result']['code'] == 'archive_data_unavailable'
+
+
+@pytest.mark.parametrize('start_with_valid_premium', [True])
+@pytest.mark.parametrize('have_decoders', [True])
+@pytest.mark.parametrize('ethereum_manager_connect_at_start', [()])
+def test_compare_onchain_validator_withdrawal(rotkehlchen_api_server: APIServer) -> None:
+    rotki = rotkehlchen_api_server.rest_api.rotkehlchen
+    db = rotki.data.db
+    node = rotki.chains_aggregator.ethereum.node_inquirer
+    address = make_evm_address()
+    track_blockchain_account(db, address)
+    withdrawal = EthWithdrawalEvent(
+        validator_index=42, timestamp=ts_sec_to_ms(START_TS), amount=FVal('0.017348384'),
+        withdrawal_address=address, is_exit=False,
+    )
+    with db.user_write() as cursor:
+        DBHistoryEvents(db).add_history_events(write_cursor=cursor, history=[
+            withdrawal,
+            EthWithdrawalEvent(
+                validator_index=43, timestamp=ts_sec_to_ms(DAY_AFTER_START_TS), amount=ONE,
+                withdrawal_address=address, is_exit=False,
+            ),
+        ])
+
+    with (
+        patch.object(node, 'has_archive_node', return_value=True),
+        patch.object(node, 'get_block_timestamp', return_value=START_TS),
+        patch.object(node, 'query_archive_balance', side_effect=[ONE, ONE + withdrawal.amount]),
+    ):
+        result = assert_proper_sync_response_with_result(requests.post(
+            api_url_for(rotkehlchen_api_server, 'onchainbalancechangesresource'),
+            json={
+                'evm_chain': 'ethereum', 'address': address, 'asset': 'ETH',
+                'block_number': 18573000,
+            },
+        ))
+    assert result['status'] == 'match'
+    assert result['decoded_change'] == result['onchain_change'] == '0.017348384'
+    assert result['transactions'] == [
+        {'group_identifier': withdrawal.group_identifier, 'net_amount': '0.017348384'},
+    ]

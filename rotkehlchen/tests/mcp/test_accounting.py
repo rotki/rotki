@@ -4,10 +4,11 @@ from http import HTTPStatus
 from typing import Any, get_args
 
 import pytest
+import requests
 from mcp import types
 from mcp.shared.memory import create_connected_server_and_client_session
 
-from rotkehlchen.mcp import accounting, analytics, server
+from rotkehlchen.mcp import accounting, analytics, backend, server
 from rotkehlchen.mcp.backend import BackendOutcome, BackendQueryError
 from rotkehlchen.mcp.constants import PrivacyMode
 from rotkehlchen.mcp.references import (
@@ -228,10 +229,10 @@ def test_long_running_task_can_be_checked_and_cancelled(monkeypatch: pytest.Monk
     assert TEST_ADDR1 not in str(finished)
     assert accounting.get_remediation_task(task_id)['error']['type'] == 'unknown_task'
 
-    requests: list[str] = []
+    calls: list[str] = []
 
     def query_backend(endpoint: str, method: str) -> BackendOutcome:
-        requests.append(f'{method} {endpoint}')
+        calls.append(f'{method} {endpoint}')
         return BackendOutcome(ok=True, result=True, message='', status_code=HTTPStatus.OK)
 
     monkeypatch.setattr(accounting, 'query_backend', query_backend)
@@ -240,7 +241,7 @@ def test_long_running_task_can_be_checked_and_cancelled(monkeypatch: pytest.Monk
     assert accounting.cancel_remediation_task(task_id)['result'] == {
         'cancellation_requested': True,
     }
-    assert requests == [f'DELETE tasks/{task_id}']
+    assert calls == [f'DELETE tasks/{task_id}']
     assert accounting.cancel_remediation_task(task_id)['error']['type'] == 'unknown_task'
 
 
@@ -832,6 +833,65 @@ def test_privacy_change_discards_inflight_result_and_block_refs(
     analytics.sync_privacy_mode()
     with pytest.raises(UnknownReferenceError):
         registry.resolve_block(new_ref, 'ethereum')
+
+
+def test_archive_timeout_preserves_verified_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(accounting, '_privacy_mode', lambda: 'strict')
+    bucket_ref = sanitize(DIAGNOSIS, privacy_mode='strict')['bucket']['bucket_ref']
+
+    def timeout(**kwargs: Any) -> None:
+        assert kwargs['timeout'] == accounting.DIAGNOSIS_TIMEOUT_SECONDS
+        raise requests.exceptions.ReadTimeout(TEST_ADDR1)
+
+    monkeypatch.setattr(requests, 'post', timeout)
+    response = accounting.find_balance_divergence(bucket_ref=bucket_ref)
+    assert response['privacy_mode'] == 'strict'
+    assert response['error']['type'] == 'backend_timeout'
+    assert 'timed out' in response['error']['message']
+    assert TEST_ADDR1 not in str(response)
+
+
+@pytest.mark.parametrize('completed', [False, True])
+def test_apply_survives_failed_settings_recheck(
+        monkeypatch: pytest.MonkeyPatch,
+        completed: bool,
+) -> None:
+    def unavailable() -> None:
+        raise BackendQueryError('settings timeout')
+
+    def query(endpoint: str, **kwargs: Any) -> BackendOutcome:
+        if endpoint.endswith('/apply'):
+            result: dict[str, Any] = {'task_id': 42}
+        else:
+            assert endpoint == 'tasks/42'
+            monkeypatch.setattr(accounting, '_privacy_mode', unavailable)
+            result = (
+                {'status': 'completed', 'outcome': {'result': DIAGNOSIS}} if completed else
+                {'status': 'pending'}
+            )
+        return BackendOutcome(ok=True, result=result, message='', status_code=HTTPStatus.OK)
+
+    monkeypatch.setattr(accounting, '_privacy_mode', lambda: 'balanced')
+    monkeypatch.setattr(accounting, 'APPLY_WAIT_SECONDS', 0)
+    monkeypatch.setattr(backend, 'query_backend', query)
+    failed = accounting.apply_remediation_plan(PLAN_ID, 1)
+    assert failed['privacy_mode'] is None
+    assert failed['error']['type'] == 'backend_unavailable'
+    assert failed['error']['task_id'] == 42
+    assert 'get_remediation_task' in failed['error']['message']
+    assert 'result' not in failed
+    monkeypatch.setattr(accounting, '_privacy_mode', lambda: 'balanced')
+    if completed:
+        monkeypatch.setattr(accounting, 'poll_backend_task', lambda _: pytest.fail('polled twice'))
+        retried = accounting.get_remediation_task(42)
+        assert retried['result']['event_identifier'] == 5
+        assert TEST_ADDR1 not in str(retried)
+    else:
+        monkeypatch.setattr(accounting, 'query_backend', lambda **kwargs: BackendOutcome(
+            ok=True, result=None, message='', status_code=HTTPStatus.OK,
+        ))
+        assert accounting.cancel_remediation_task(42)['result']['cancellation_requested'] is True
+    assert accounting.get_remediation_task(42)['error']['type'] == 'unknown_task'
 
 
 def test_no_diagnosis_without_verified_privacy_mode(monkeypatch: pytest.MonkeyPatch) -> None:

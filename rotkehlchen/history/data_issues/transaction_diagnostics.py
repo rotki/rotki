@@ -26,6 +26,9 @@ from rotkehlchen.db.filtering import (
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.settings import CachedSettings
 from rotkehlchen.errors.asset import UnknownAsset, WrongAssetType
+from rotkehlchen.errors.cause import FailureCause
+from rotkehlchen.errors.misc import RemoteError
+from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.data_issues.diagnostics import (
@@ -71,7 +74,7 @@ from rotkehlchen.tasks.events import (
 )
 from rotkehlchen.tasks.historical_balances import Bucket, get_single_exchange_labels
 from rotkehlchen.types import ChainID
-from rotkehlchen.utils.misc import bytes_to_address
+from rotkehlchen.utils.misc import bytes_to_address, ts_sec_to_ms
 
 if TYPE_CHECKING:
     from rotkehlchen.chain.evm.manager import EvmManager
@@ -243,7 +246,7 @@ def compare_onchain_balance_changes(
 
     Archive state establishes the balance change. Local transaction coverage and block
     assignments can be incomplete, so even one recorded transaction cannot prove attribution.
-    May raise RemoteError if either archive read fails.
+    May raise RemoteError if the balances or block timestamp cannot be read.
     """
     node = evm_manager.node_inquirer
     location = EVM_CHAIN_ID_TO_LOCATION[node.chain_id]
@@ -253,13 +256,30 @@ def compare_onchain_balance_changes(
         address=address, block_number=block_number - 1, token=token,
     )
     after = node.query_archive_balance(address=address, block_number=block_number, token=token)
+    try:
+        timestamp = node.get_block_timestamp(block_number=block_number, full_transactions=False)
+    except (DeserializationError, KeyError) as e:
+        raise RemoteError(
+            f'Invalid timestamp for {node.chain_id} block {block_number}: {e}',
+            cause=FailureCause.BAD_DATA,
+        ) from e
+
+    # Validator withdrawals and block rewards have no transaction reference. Keep events
+    # with a transaction reference tied to its block even if their timestamps coincide.
     with database.conn.read_snapshot_ctx() as cursor:
         identifiers = [row[0] for row in cursor.execute(
             """SELECT he.identifier FROM evm_transactions et
             JOIN chain_events_info cei ON cei.tx_ref = et.tx_hash
             JOIN history_events he ON he.identifier = cei.identifier
-            WHERE et.chain_id = ? AND et.block_number = ? AND he.location = ?""",
-            (node.chain_id.serialize_for_db(), block_number, location),
+            WHERE et.chain_id = ? AND et.block_number = ? AND he.location = ?
+            UNION ALL
+            SELECT he.identifier FROM history_events he
+            WHERE he.location = ? AND he.location_label = ? AND he.timestamp = ?
+            AND NOT EXISTS (SELECT 1 FROM chain_events_info WHERE identifier = he.identifier)""",
+            (
+                node.chain_id.serialize_for_db(), block_number, location,
+                location, address, ts_sec_to_ms(timestamp),
+            ),
         )]
         events = DBHistoryEvents(database).get_history_events_internal(
             cursor=cursor,

@@ -18658,7 +18658,9 @@ Historical Balance Queries
     Compares the wallet balance change from the end of the preceding block to the end of the
     requested block with the sum of locally decoded wallet effects, including gas. As in
     historical balance processing, ignored assets are excluded and groups ignored for PnL
-    still affect balances. Both reads bypass the balance cache.
+    still affect balances. Wallet events without a transaction reference, including validator
+    withdrawals, count when their timestamp matches the block timestamp. Both archive balance
+    reads bypass the balance cache.
     Requires premium, ``ROTKI_ACCOUNTING_UPDATE=True`` and an archive node.
     Local history may be incomplete. Rebases and transfer fees can affect the comparison.
 
