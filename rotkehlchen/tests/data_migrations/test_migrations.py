@@ -219,6 +219,7 @@ def detect_accounts_migration_check(
     assert_add_addresses_migration_ws_messages(websocket_connection, migration_version, migration_steps, chain_to_added_address)  # noqa: E501
 
 
+@pytest.mark.parametrize('ethereum_accounts', [[]])
 @pytest.mark.parametrize('use_custom_database', ['data_migration_v0.db'])
 @pytest.mark.parametrize('data_migration_version', [0])
 @pytest.mark.parametrize('perform_upgrades_at_unlock', [False])
@@ -295,6 +296,7 @@ def test_migration_1(database: DBHandler) -> None:
         assert rotki.data.db.get_settings(cursor).last_data_migration == LAST_USERDB_DATA_MIGRATION
 
 
+@pytest.mark.parametrize('ethereum_accounts', [[]])
 @pytest.mark.parametrize('use_custom_database', ['data_migration_v0.db'])
 @pytest.mark.parametrize('perform_upgrades_at_unlock', [False])
 @pytest.mark.parametrize('skip_sync_globaldb_assets', [True])

@@ -648,6 +648,8 @@ def test_upgrade_v6_v7(globaldb: GlobalDBHandler, messages_aggregator):
 @pytest.mark.parametrize('target_globaldb_version', [7])
 @pytest.mark.parametrize('reload_user_assets', [False])
 @pytest.mark.parametrize('use_in_memory_globaldb', [False])
+# Resolving the fixture's currency needs asset tables that v7 predates.
+@pytest.mark.parametrize('db_settings', [{'main_currency': None}])
 def test_upgrade_v7_v8(globaldb: GlobalDBHandler, messages_aggregator, database):
     """Test the global DB upgrade from v7 to v8"""
     # Check the state before upgrading
