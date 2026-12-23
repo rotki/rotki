@@ -1313,8 +1313,10 @@ def resolve_cost_basis_row_rule(
     """Resolve the rule used to price this row, including inferred delegation rewards."""
     if (
         counterparty == CPT_THEGRAPH and
-        event_type == HistoryEventType.STAKING and
-        event_subtype == HistoryEventSubType.REMOVE_ASSET and
+        (event_type, event_subtype) in (
+            (HistoryEventType.STAKING, HistoryEventSubType.REMOVE_ASSET),
+            (HistoryEventType.INFORMATIONAL, HistoryEventSubType.NONE),
+        ) and
         basis_source in (BasisSource.PRICE_ORACLE.value, BasisSource.ZERO_COST.value)
     ):
         event_type, event_subtype = HistoryEventType.RECEIVE, HistoryEventSubType.REWARD

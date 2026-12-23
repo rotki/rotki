@@ -56,6 +56,7 @@ from rotkehlchen.locations.types import LocationIdentifier
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.tasks.historical_balances import (
     Bucket,
+    BucketEffectRule,
     delegation_reward,
     get_single_exchange_labels,
 )
@@ -555,7 +556,10 @@ def _trace_rows(
             single_exchange_labels=single_exchange_labels,
         )
         for effect_bucket, direction in effects:
-            if effect_bucket != bucket:
+            if effect_bucket != bucket or (
+                rule == BucketEffectRule.DELEGATION_MIGRATION and
+                direction == EventDirection.OUT and not has_balance
+            ):
                 continue
 
             signed = event.amount if direction == EventDirection.IN else -event.amount

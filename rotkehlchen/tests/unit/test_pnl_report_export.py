@@ -3319,22 +3319,33 @@ def test_borrowing_expense_export(database: DBHandler, tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize('taxable', [True, False])
+@pytest.mark.parametrize('migration', [False, True])
 def test_thegraph_withdrawal_reward_rule(
         database: DBHandler,
         tmp_path: Path,
         taxable: bool,
+        migration: bool,
 ) -> None:
     """Match the reward rule for both the mixed withdrawal and the subsequent pure reward."""
     rule_id = add_accounting_rule(
         database, HistoryEventType.RECEIVE, HistoryEventSubType.REWARD,
         counterparty=CPT_THEGRAPH, taxable=taxable,
     )
+    if migration:
+        payout = make_evm_event(
+            MAR_20_2024, HistoryEventType.INFORMATIONAL, '105', asset=A_GRT, counterparty=CPT_THEGRAPH,  # noqa: E501
+        )
+        payout.extra_data = {'delegator_l2': TEST_ADDR2}
+    else:
+        payout = make_evm_event(
+            MAR_20_2024, HistoryEventType.STAKING, '105',
+            HistoryEventSubType.REMOVE_ASSET, A_GRT, counterparty=CPT_THEGRAPH,
+        )
     _run_usd_cost_basis(database, [
         make_evm_event(JAN_10_2024, HistoryEventType.RECEIVE, '100', asset=A_GRT),
         make_evm_event(FEB_15_2024, HistoryEventType.STAKING, '100',
                        HistoryEventSubType.DEPOSIT_ASSET, A_GRT, counterparty=CPT_THEGRAPH),
-        make_evm_event(MAR_20_2024, HistoryEventType.STAKING, '105',
-                       HistoryEventSubType.REMOVE_ASSET, A_GRT, counterparty=CPT_THEGRAPH),
+        payout,
         make_evm_event(JUN_01_2024, HistoryEventType.STAKING, '3',
                        HistoryEventSubType.REMOVE_ASSET, A_GRT, counterparty=CPT_THEGRAPH),
     ], {(A_GRT, JAN_10_2024): 1, (A_GRT, MAR_20_2024): 2, (A_GRT, JUN_01_2024): 3})

@@ -17517,8 +17517,9 @@ the rules that produce no effect such as ``no_balance_direction``, ``ignored_cow
 ``ignored_exchange_transfer`` and ``ignored_exchange_internal_staking``.
 
 For The Graph, ``delegation_migration`` moves delegated GRT from Ethereum to the Arbitrum
-delegator. When a withdrawal includes a reward, the protocol trace debits only the returned
-principal. The wallet receives the full withdrawal.
+delegator. Withdrawals and migrations debit only the known principal and count any excess
+as a reward. When there is no recorded Ethereum delegation, a migration credits the full
+amount on Arbitrum without an Ethereum debit or inferred reward.
 
 The issue explanation, bucket trace, transaction and bridge match diagnoses include
 ``asset_signals``: for each involved asset whose metadata looks deceptive, a list of flags out

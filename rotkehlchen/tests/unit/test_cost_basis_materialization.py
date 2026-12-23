@@ -12639,17 +12639,27 @@ def test_thegraph_partial_withdrawal(database: DBHandler, auto_create: bool) -> 
 
 
 @pytest.mark.parametrize('auto_create', [False, True])
-def test_thegraph_migrated_principal(database: DBHandler, auto_create: bool) -> None:
+@pytest.mark.parametrize(('principal', 'expected_basis'), [
+    ('1000', 2055), ('900', 2255), (None, 55),
+])
+def test_thegraph_migrated_principal(
+        database: DBHandler,
+        auto_create: bool,
+        principal: str | None,
+        expected_basis: int,
+) -> None:
     """L1 principal and its original basis travel to the L2 delegator, even across accounts."""
     _add_rule(database, HistoryEventType.RECEIVE, HistoryEventSubType.REWARD)
     migration = _event(
         3, '1000', HistoryEventType.INFORMATIONAL, asset=A_GRT, counterparty=CPT_THEGRAPH,
     )
     migration.extra_data = {'delegator_l2': TEST_ADDR2}
-    events = [
-        _event(1, '1000', HistoryEventType.RECEIVE, asset=A_GRT),
-        _event(2, '1000', HistoryEventType.STAKING, HistoryEventSubType.DEPOSIT_ASSET,
+    events = [] if principal is None else [
+        _event(1, principal, HistoryEventType.RECEIVE, asset=A_GRT),
+        _event(2, principal, HistoryEventType.STAKING, HistoryEventSubType.DEPOSIT_ASSET,
                asset=A_GRT, counterparty=CPT_THEGRAPH),
+    ]
+    events += [
         migration,
         make_evm_event(_ts(4), HistoryEventType.RECEIVE, '10', asset=A_GRT_ARB,
                        location=LOCATION_ARBITRUM_ONE, location_label=TEST_ADDR2),
@@ -12665,18 +12675,37 @@ def test_thegraph_migrated_principal(database: DBHandler, auto_create: bool) -> 
         ids = [DBHistoryEvents(database).add_history_event(cursor, event) for event in events]
 
     def price(from_asset: Asset, to_asset: Asset, timestamp: Timestamp) -> Price:
-        return Price(FVal({_ts(1): 2, _ts(4): 3, _ts(6): 5}[timestamp]))
+        return Price(FVal({_ts(1): 2, _ts(3): 4, _ts(4): 3, _ts(6): 5}[timestamp]))
 
     with patch('rotkehlchen.tasks.cost_basis.PriceHistorian') as historian:
         historian.return_value.query_historical_price = price
         assert process_balances_and_cost_basis(database, database.msg_aggregator)
     with database.conn.read_ctx() as cursor:
         assert cursor.execute(
-            'SELECT realized_pnl FROM event_cost_basis WHERE is_taxable=1',
-        ).fetchall() == [('25',)]
-    assert _spend_row(database, str(ids[-1]))[2] == FVal(2055)
+            'SELECT realized_pnl FROM event_cost_basis WHERE is_taxable=1 ORDER BY timestamp',
+        ).fetchall() == ([('400',), ('25',)] if principal == '900' else [('25',)])
+        assert cursor.execute(
+            'SELECT kind FROM data_issues WHERE kind IN (?, ?)',
+            (IssueKind.NEGATIVE_BALANCE.value, IssueKind.MISSING_COST_BASIS.value),
+        ).fetchall() == []
+        if principal is None:
+            assert cursor.execute(
+                'SELECT basis_per_unit FROM event_cost_basis WHERE event_identifier=?', (ids[0],),
+            ).fetchall() == [('0',)]
+    assert _spend_row(database, str(ids[-1]))[2] == FVal(expected_basis)
+    if principal == '900':
+        _add_rule(
+            database, HistoryEventType.RECEIVE, HistoryEventSubType.REWARD,
+            counterparty=CPT_THEGRAPH, taxable=False,
+        )
+        with patch('rotkehlchen.tasks.cost_basis.PriceHistorian') as historian:
+            historian.return_value.query_historical_price = price
+            assert process_cost_basis(database, database.msg_aggregator)
+        assert all(taxable == 0 for taxable, in _rows(database, 'is_taxable'))
+
     for bucket, expected in (
-        (Bucket(LOCATION_ETHEREUM, TEST_ADDR1, CPT_THEGRAPH, A_GRT.identifier), ['1000', '0']),
+        (Bucket(LOCATION_ETHEREUM, TEST_ADDR1, CPT_THEGRAPH, A_GRT.identifier),
+         [] if principal is None else [principal, '0']),
         (Bucket(LOCATION_ARBITRUM_ONE, TEST_ADDR2, CPT_THEGRAPH, A_GRT_ARB.identifier),
          ['1000', '1010', '0']),
     ):

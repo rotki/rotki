@@ -2712,6 +2712,22 @@ class _CostBasisPass:
             destination not in self.blocked_buckets
         ):
             if (
+                source.protocol == CPT_THEGRAPH and
+                event.event_type == HistoryEventType.INFORMATIONAL and
+                not self.lots.has_bucket(source)
+            ):
+                # A vesting contract's untracked principal arrives with unknown basis.
+                self._deposit_moved_lots(destination, [], event.amount, event.amount, event)
+                if is_stale:
+                    self.add_row(
+                        event=event,
+                        bucket=destination,
+                        direction=CostBasisDirection.RECEIVE,
+                        lot_created_id=str(event.identifier),
+                        basis_per_unit=ZERO,
+                        basis_source=BasisSource.TRANSFER_IN,
+                    )
+            elif (
                 source.protocol == CPT_THEGRAPH and self.lots.has_bucket(source) and
                 (reward := delegation_reward(
                     event, source, self.lots.amount_remaining(source),

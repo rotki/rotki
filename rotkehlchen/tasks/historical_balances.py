@@ -1389,8 +1389,10 @@ def delegation_reward(
     if (
         source.protocol == CPT_THEGRAPH and
         source.location_label is not None and
-        event.event_type == HistoryEventType.STAKING and
-        event.event_subtype == HistoryEventSubType.REMOVE_ASSET and
+        (event.event_type, event.event_subtype) in (
+            (HistoryEventType.STAKING, HistoryEventSubType.REMOVE_ASSET),
+            (HistoryEventType.INFORMATIONAL, HistoryEventSubType.NONE),
+        ) and
         isinstance(event, EvmEvent) and
         event.asset in (A_GRT, A_GRT_ARB) and
         principal is not None and ZERO <= principal < event.amount and
@@ -1431,6 +1433,12 @@ def _apply_to_buckets(
         return
 
     for bucket_idx, (bucket, direction) in enumerate(bucket_directions):
+        if (
+            direction == EventDirection.OUT and bucket.protocol == CPT_THEGRAPH and
+            event.event_type == HistoryEventType.INFORMATIONAL and bucket not in bucket_balances
+        ):
+            continue  # Vesting migrations can have no recorded Ethereum delegation.
+
         if (
             (current_balance := bucket_balances.get(bucket, ZERO)) < ZERO and
             not run_state.is_awaiting_reconciliation(bucket)

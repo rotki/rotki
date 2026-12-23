@@ -106,14 +106,16 @@ class DBAccountingRules:
                 ).fetchone()) is not None
             ]
             if (HistoryEventType.RECEIVE, HistoryEventSubType.REWARD) in event_keys:
-                # A mixed delegation withdrawal uses the reward rule without a reward event.
+                # A delegation withdrawal or migration uses the reward rule without a reward event.
                 timestamps.append(write_cursor.execute(
                     'SELECT MIN(H.timestamp) FROM chain_events_info C '
                     'JOIN history_events H ON H.identifier=C.identifier '
-                    'WHERE C.counterparty=? AND H.type=? AND H.subtype=?',
+                    'WHERE C.counterparty=? AND ((H.type=? AND H.subtype=?) OR '
+                    '(H.type=? AND H.subtype=?))',
                     (
                         CPT_THEGRAPH, HistoryEventType.STAKING.serialize(),
                         HistoryEventSubType.REMOVE_ASSET.serialize(),
+                        HistoryEventType.INFORMATIONAL.serialize(), HistoryEventSubType.NONE.serialize(),  # noqa: E501
                     ),
                 ).fetchone()[0])
             if (min_ts := min((ts for ts in timestamps if ts is not None), default=None)) is None:
