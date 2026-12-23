@@ -9,6 +9,7 @@ import { defineComponent } from 'vue';
 import PnlRulesAndSettingsSection from '@/modules/history/pnl/components/PnlRulesAndSettingsSection.vue';
 import { type PnlAppliedRule, PnlRuleScope } from '@/modules/history/pnl/types';
 import { AccountingTreatment } from '@/modules/settings/types/accounting';
+import { LiquidityPoolProfitCalculationMethod } from '@/modules/settings/types/user-settings';
 import { createRuiPlugin } from '@/plugins/rui';
 
 const AccountingSettingsDisplayStub = defineComponent({
@@ -98,6 +99,7 @@ function mountSection(props: Partial<InstanceType<typeof PnlRulesAndSettingsSect
       settings: makePnlSettings({
         ethStakingTaxableAfterWithdrawalEnabled: true,
         includeFeesInCostBasis: false,
+        lpProfitCalculationMethod: LiquidityPoolProfitCalculationMethod.HYBRID,
         mainCurrency: 'EUR',
         taxfreeAfterPeriod: 365 * 86400,
       }),
@@ -122,6 +124,7 @@ describe('pnlRulesAndSettingsSection', () => {
       includeCrypto2crypto: true,
       includeFeesInCostBasis: false,
       includeGasCosts: true,
+      lpProfitCalculationMethod: 'hybrid',
       negativeBalanceDustThreshold: new BigNumber('0.0001'),
       profitCurrency: 'EUR',
       taxfreeAfterPeriod: 365 * 86400,

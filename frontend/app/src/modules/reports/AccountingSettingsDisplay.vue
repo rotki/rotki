@@ -6,7 +6,7 @@ import { get, set } from '@vueuse/shared';
 import { computed, ref, useId } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { SECONDS_PER_DAY } from '@/modules/core/common/constraints';
-import { useCostBasisMethod } from '@/modules/reports/use-reports';
+import { useCostBasisMethod, useLiquidityPoolProfitMethod } from '@/modules/reports/use-reports';
 
 export type DisplayableAccountingSettings = Omit<BaseAccountingSettings, 'calculatePastCostBasis'> & {
   calculatePastCostBasis?: boolean;
@@ -33,6 +33,7 @@ const {
 
 const { t } = useI18n({ useScope: 'global' });
 const { costBasisMethodData } = useCostBasisMethod();
+const { liquidityPoolProfitMethodData } = useLiquidityPoolProfitMethod();
 
 const detailsId = useId();
 const expanded = ref<boolean>(false);
@@ -63,6 +64,9 @@ const costBasisMethodLabel = computed<string | null>(() => {
   const match = get(costBasisMethodData).find(item => item.identifier === method);
   return match ? `${match.identifier.toUpperCase()} (${match.label})` : null;
 });
+
+const liquidityPoolProfitMethodLabel = computed<string | undefined>(() =>
+  get(liquidityPoolProfitMethodData).find(item => item.identifier === accountingSettings.lpProfitCalculationMethod)?.label);
 
 const items = computed<SettingDisplayItem[]>(() => {
   const settings = accountingSettings;
@@ -114,6 +118,15 @@ const items = computed<SettingDisplayItem[]>(() => {
       label: t('account_settings_display.gas_costs'),
     },
   );
+
+  const poolMethodLabel = get(liquidityPoolProfitMethodLabel);
+  if (poolMethodLabel) {
+    entries.push({
+      data: poolMethodLabel,
+      key: 'lp_profit_calculation_method',
+      label: t('account_settings_display.lp_profit_calculation_method'),
+    });
+  }
 
   if (settings.ethStakingTaxableAfterWithdrawalEnabled !== undefined) {
     entries.push({
