@@ -40,6 +40,7 @@ from rotkehlchen.db.constants import (
     LP_PROFIT_EXTRA_DATA_KEY,
     HistoryMappingState,
 )
+from rotkehlchen.db.event_metrics import latest_balance_metrics
 from rotkehlchen.db.filtering import HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents, get_bitcoin_counterparty_addresses
 from rotkehlchen.db.settings import CachedSettings
@@ -597,25 +598,11 @@ def _load_bucket_balances_before_ts(
         from_ts: TimestampMS,
         anchors: ModifiedBuckets,
 ) -> dict[Bucket, FVal]:
-    """Load the latest balance per bucket before from_ts.
-
-    We use MAX(sort_key) to identify the most recent row per bucket,
-    relying on SQLite's bare column behavior to return non-aggregated columns from
-    that row. See https://www.sqlite.org/lang_select.html#bareagg
-    """
+    """Load the latest balance per bucket before from_ts."""
     bucket_balances: dict[Bucket, FVal] = {}
     with database.conn.read_ctx() as cursor:
         treat_eth2_as_eth = CachedSettings().get_entry('treat_eth2_as_eth') is True
-        cursor.execute(
-            """
-            SELECT location, location_label, protocol, asset, metric_value, timestamp,
-                event_identifier, MAX(sort_key)
-            FROM event_metrics WHERE metric_key = ? AND timestamp < ?
-            GROUP BY location, location_label, protocol, asset
-            """,
-            (EventMetricKey.BALANCE.serialize(), from_ts),
-        )
-        for row in cursor:
+        for row in latest_balance_metrics(cursor, 'AND timestamp < ?', (from_ts,)):
             asset = (
                 A_ETH.identifier if treat_eth2_as_eth is True and row[3] == A_ETH2.identifier else
                 row[3]
@@ -623,7 +610,7 @@ def _load_bucket_balances_before_ts(
             bucket = Bucket.from_db((row[0], row[1], row[2], asset))
             bucket_balances[bucket] = bucket_balances.get(bucket, ZERO) + FVal(row[4])
             if from_ts <= ASSET_FORKS[-1].timestamp:
-                anchors[bucket] = (row[5], row[6])
+                anchors[bucket] = (row[6], row[5])
 
     log.debug('Loaded %s bucket balances before ts=%s', len(bucket_balances), from_ts)
     return bucket_balances

@@ -34,6 +34,7 @@ from rotkehlchen.assets.resolver import AssetResolver
 from rotkehlchen.balances.historical import HistoricalBalancesManager
 from rotkehlchen.constants.assets import A_ETH, A_ETH2
 from rotkehlchen.db.cache import DBCacheStatic
+from rotkehlchen.db.event_metrics import latest_balance_metrics
 from rotkehlchen.db.settings import CachedSettings
 from rotkehlchen.errors.asset import UnknownAsset, WrongAssetType
 from rotkehlchen.exchanges.constants import ALL_SUPPORTED_EXCHANGES
@@ -63,7 +64,6 @@ from rotkehlchen.locations.chains import (
 )
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.types import (
-    EventMetricKey,
     SupportedBlockchain,
     Timestamp,
     TimestampMS,
@@ -169,13 +169,12 @@ def _read_latest_metrics(
 
     Unlike HistoricalBalancesManager.get_balances this keeps zero balances and does not filter
     on a history timestamp, because the report must list buckets whose latest derived balance is
-    exactly zero. Bare columns take their values from the row holding MAX(sort_key), see
-    https://www.sqlite.org/lang_select.html#bareagg.
+    exactly zero.
 
     The account filters are pushed into the largest table of the report. They never change the
     result, because the same filters are applied to the merged bucket identities afterwards.
     """
-    filters, bindings = '', [EventMetricKey.BALANCE.serialize(), 'ignored_asset']
+    filters, bindings = '', ['ignored_asset']
     if location_filter is not None:
         filters += ' AND location = ?'
         bindings.append(location_filter)
@@ -186,11 +185,9 @@ def _read_latest_metrics(
         bindings.append(label_filter)
 
     metrics: dict[BucketKey, DerivedSnapshot] = {}
-    for location, label, protocol, asset, value, event_identifier, timestamp, _sort_key in cursor.execute(  # noqa: E501
-        'SELECT location, location_label, protocol, asset, metric_value, event_identifier, '
-        'timestamp, MAX(sort_key) FROM event_metrics WHERE metric_key = ? AND asset NOT IN ('
-        'SELECT value FROM multisettings WHERE name = ?) '
-        f'{filters} GROUP BY location, location_label, protocol, asset',
+    for location, label, protocol, asset, value, event_identifier, timestamp in latest_balance_metrics(  # noqa: E501
+        cursor,
+        f'AND asset NOT IN (SELECT value FROM multisettings WHERE name = ?) {filters}',
         bindings,
     ):
         key: BucketKey = (location, label, protocol, asset)

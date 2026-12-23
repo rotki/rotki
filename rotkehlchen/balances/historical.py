@@ -9,6 +9,7 @@ from rotkehlchen.assets.asset import Asset
 from rotkehlchen.balances.dust import clamp_dust_negative_balance
 from rotkehlchen.constants import DAY_IN_MILLISECONDS, ZERO
 from rotkehlchen.db.cache import DBCacheStatic
+from rotkehlchen.db.event_metrics import latest_balance_metrics
 from rotkehlchen.db.filtering import (
     HistoricalBalancesFilterQuery,
     HistoryEventFilterQuery,
@@ -141,10 +142,6 @@ class HistoricalBalancesManager:
     ) -> tuple[bool, dict[Asset, FVal] | list[HistoricalBalanceEntry] | None]:
         """Get historical balances for all assets at a given timestamp.
 
-        The inner query gets the latest balance per bucket via MAX(sort_key),
-        relying on SQLite's bare column behavior to return non-aggregated columns from that row.
-        See https://www.sqlite.org/lang_select.html#bareagg
-
         Returns a tuple of (processing_required, balances):
         - processing_required: True if events exist but haven't been processed yet
         - balances: When group_by_account is False, a dict of asset to total amount.
@@ -155,16 +152,11 @@ class HistoricalBalancesManager:
         entries: list[HistoricalBalanceEntry] = []
         totals: dict[Asset, FVal] = {}
         with self.db.conn.read_ctx() as cursor:
-            for location, label, protocol, asset_id, value, _ in cursor.execute(
-                f"""SELECT location, location_label, protocol, asset, metric_value, MAX(sort_key)
-                    FROM event_metrics em
-                    WHERE metric_key = ? {filter_str}
-                    AND asset NOT IN (
-                        SELECT value FROM multisettings WHERE name='ignored_asset'
-                    )
-                    GROUP BY location, location_label, protocol, asset
-                """,
-                [EventMetricKey.BALANCE.serialize(), *filter_bindings],
+            for location, label, protocol, asset_id, value, _, _ in latest_balance_metrics(
+                cursor,
+                f"{filter_str} AND asset NOT IN ("
+                "SELECT value FROM multisettings WHERE name='ignored_asset')",
+                filter_bindings,
             ):
                 amount = FVal(value)
                 asset = Asset(asset_id)
@@ -211,7 +203,8 @@ class HistoricalBalancesManager:
                 FROM event_metrics em
                 WHERE metric_key = ? {filter_str}
                 AND asset NOT IN (SELECT value FROM multisettings WHERE name='ignored_asset')
-                ORDER BY location, location_label, protocol, asset, timestamp, sort_key
+                ORDER BY location, location_label, protocol, asset, timestamp,
+                         sequence_index, event_identifier
                 """,
                 query_bindings,
             )
@@ -756,7 +749,7 @@ class HistoricalBalancesManager:
         from_ts_ms, to_ts_ms = ts_sec_to_ms(from_ts), ts_sec_to_ms(to_ts)
         metric_key = EventMetricKey.BALANCE.serialize()
         asset_ids = [asset.resolve_swapped_for().identifier for asset in assets]
-        rows: list[tuple[int, int, str, str | None]] = []
+        rows: list[tuple[int, int, int, str, str | None]] = []
         chunk_count = 0
         with self.db.conn.read_ctx() as cursor:
             for chunk, placeholders in get_query_chunks(data=asset_ids):
@@ -766,7 +759,7 @@ class HistoricalBalancesManager:
                         SELECT
                             timestamp,
                             metric_value AS balance,
-                            sort_key,
+                            sequence_index, event_identifier,
                             location,
                             location_label,
                             protocol,
@@ -780,18 +773,18 @@ class HistoricalBalancesManager:
                     with_prev AS (
                         SELECT
                             timestamp,
-                            sort_key,
+                            sequence_index, event_identifier,
                             balance,
                             LAG(balance) OVER (
                                 PARTITION BY location, location_label, protocol, asset
-                                ORDER BY sort_key
+                                ORDER BY timestamp, sequence_index, event_identifier
                             ) AS prev_balance
                         FROM all_events
                     )
-                    SELECT sort_key, timestamp, balance, prev_balance
+                    SELECT timestamp, sequence_index, event_identifier, balance, prev_balance
                     FROM with_prev
                     WHERE timestamp >= ? AND timestamp <= ?
-                    ORDER BY sort_key
+                    ORDER BY timestamp, sequence_index, event_identifier
                     """,
                     (metric_key, *chunk, from_ts_ms, to_ts_ms),
                 ).fetchall()
@@ -802,10 +795,10 @@ class HistoricalBalancesManager:
         data: dict[Timestamp, FVal] | None = None
         if rows:
             if chunk_count > 1:
-                rows.sort(key=itemgetter(0))
+                rows.sort(key=itemgetter(0, 1, 2))
             running = ZERO
             data = {}
-            for _, ts, balance_str, prev_balance_str in rows:
+            for ts, _, _, balance_str, prev_balance_str in rows:
                 delta = FVal(balance_str) - (
                     FVal(prev_balance_str) if prev_balance_str is not None else ZERO
                 )
@@ -963,7 +956,7 @@ class HistoricalBalancesManager:
                     WHERE em.metric_key = ? AND em.location = ? AND em.location_label = ?
                     AND em.protocol IS NULL AND em.asset = ?
                     AND (? IS NULL OR em.timestamp <= ?)
-                    ORDER BY em.sort_key
+                    ORDER BY em.timestamp, em.sequence_index, em.event_identifier
                     """,
                     (
                         evm_chain.serialize_for_db(),

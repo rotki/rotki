@@ -6132,6 +6132,30 @@ def test_lp_events_cannot_generate_legacy_profit(database: DBHandler, key: str) 
         write.assert_not_called()
 
 
+def test_balance_canonical_order(database: DBHandler) -> None:
+    """Large sequence indexes cannot cross timestamps. Ties follow insertion identifiers."""
+    history = DBHistoryEvents(database)
+    first = _make_balance_event(1000, '10')
+    first.sequence_index = 1500
+    with database.user_write() as cursor:
+        history.add_history_events(write_cursor=cursor, history=[
+            first, _make_balance_event(2000, '2'), _make_balance_event(2000, '3'),
+        ])
+    manager = HistoricalBalancesManager(database)
+    process_historical_balances(database=database, msg_aggregator=database.msg_aggregator)
+    query = HistoricalBalancesFilterQuery.make(timestamp=Timestamp(3))
+    assert manager.get_balances(query) == (False, {A_ETH: FVal(15)})
+    assert manager.get_assets_amounts_event_metrics((A_ETH,), Timestamp(0), Timestamp(3)) == (
+        False, {Timestamp(1): FVal(10), Timestamp(2): FVal(15)},
+    )
+    with database.user_write() as cursor:
+        history.add_history_event(write_cursor=cursor, event=_make_balance_event(3000, '1'))
+    process_historical_balances(
+        database=database, msg_aggregator=database.msg_aggregator, from_ts=TimestampMS(3000),
+    )
+    assert manager.get_balances(query) == (False, {A_ETH: FVal(16)})
+
+
 def test_exact_bucket_totals(database: DBHandler) -> None:
     other = _make_balance_event(2000, '0.000000000000000001')
     other.location_label = TEST_ADDR2
