@@ -50,7 +50,8 @@ const cards = computed(() => SUMMARY_STATES.map((state) => {
   };
 }));
 
-const allClear = computed<boolean>(() => ready && !failed && SUMMARY_STATES.every(state => counts[state] === 0));
+const hasIssues = computed<boolean>(() => SUMMARY_STATES.some(state => counts[state] > 0));
+const allClear = computed<boolean>(() => ready && !failed && !get(hasIssues));
 
 /** A zero left by a failed count is unknown, so it shows as a dash rather than as "none". */
 function countLabel(count: number): string {
@@ -118,7 +119,7 @@ function countLabel(count: number): string {
       {{ t('data_issues.summary.all_clear') }}
     </div>
     <AccountingAssistant
-      v-if="!allClear"
+      v-if="hasIssues"
       class="col-span-full"
       context="triage"
     />

@@ -82,6 +82,19 @@ describe('dataIssueSummaryBar', () => {
     expect(wrapper.emitted('select')?.[0]).toStrictEqual([IssueState.UNRESOLVED]);
   });
 
+  it('should offer triage only when at least one issue count is positive', async () => {
+    const wrapper = createWrapper({ activeStates: [], confirmedCount: 2, counts: counts() });
+    expect(wrapper.text()).not.toContain('ai_assistant.triage');
+    await wrapper.setProps({ failed: true, ready: true });
+    expect(wrapper.text()).not.toContain('ai_assistant.triage');
+    expect(wrapper.text()).not.toContain('data_issues.summary.all_clear');
+
+    for (const state of [IssueState.OPEN, IssueState.AUTO_REMEDIATING, IssueState.UNRESOLVED]) {
+      await wrapper.setProps({ counts: counts({ [state]: 1 }) });
+      expect(wrapper.text()).toContain('ai_assistant.triage');
+    }
+  });
+
   it('should show the all-clear hint only when ready and every summary count is zero', async () => {
     const wrapper = createWrapper({ activeStates: [], counts: counts(), ready: true });
     expect(wrapper.text()).toContain('data_issues.summary.all_clear');
