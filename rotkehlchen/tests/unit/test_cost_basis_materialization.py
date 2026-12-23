@@ -3544,6 +3544,112 @@ def test_split_borrowing_expense(
 
 
 @pytest.mark.usefixtures('queried_prices')
+@pytest.mark.parametrize(('protocol', 'delegated_draw'), [
+    (CPT_VAULT, False), (CPT_AAVE_V2, False), (CPT_AAVE_V2, True),
+])
+def test_borrowing_across_wallets(
+        database: DBHandler,
+        protocol: str,
+        delegated_draw: bool,
+) -> None:
+    """The debt follows the vault or borrower, while wallet lots follow the transfers."""
+    vault = protocol == CPT_VAULT
+    draw_type = HistoryEventType.WITHDRAWAL if vault else HistoryEventType.RECEIVE
+    draw = _event(
+        at=2, amount='500', asset=A_DAI, counterparty=protocol,
+        event_type=draw_type, event_subtype=HistoryEventSubType.GENERATE_DEBT,
+        location_label=TEST_ADDR2 if delegated_draw else TEST_ADDR1,
+    )
+    payment = _event(
+        at=3, amount='525', asset=A_DAI, counterparty=protocol,
+        event_type=HistoryEventType.SPEND, event_subtype=HistoryEventSubType.PAYBACK_DEBT,
+        location_label=TEST_ADDR1 if delegated_draw else TEST_ADDR2,
+    )
+    redraw = _event(
+        at=4, amount='100', asset=A_DAI, counterparty=protocol,
+        event_type=draw_type, event_subtype=HistoryEventSubType.GENERATE_DEBT,
+    )
+    final = _event(
+        at=5, amount='110', asset=A_DAI, counterparty=protocol,
+        event_type=HistoryEventType.SPEND, event_subtype=HistoryEventSubType.PAYBACK_DEBT,
+    )
+    if vault:
+        for event in (draw, payment, redraw, final):
+            event.extra_data = {'cdp_id': 1}
+    elif delegated_draw:
+        draw.notes = (
+            f'Borrow 500 DAI from AAVE v2 with variable APY 2.00% on behalf of {TEST_ADDR1}'
+        )
+    else:
+        payment.notes = f'Repay 525 DAI on AAVE v2 for {TEST_ADDR1}'
+
+    ids = _process(database=database, method=CostBasisMethod.FIFO, events=[
+        _event(
+            at=1, amount='540', asset=A_DAI, event_type=HistoryEventType.RECEIVE,
+            location_label=TEST_ADDR1 if delegated_draw else TEST_ADDR2,
+        ),
+        draw, payment, redraw, final,
+    ])
+    assert _spend_row(database, ids[2])[1:] == (FVal(-25), FVal(525), FVal(15))
+    assert _spend_row(database, ids[4])[1:] == (
+        FVal(-10), FVal(110), FVal(5 if delegated_draw else 490),
+    )
+
+
+@pytest.mark.usefixtures('queried_prices')
+def test_borrowing_invalid_delegation(database: DBHandler) -> None:
+    """An unreadable debt owner must not consume the payer's own principal."""
+    payment = _event(
+        at=2, amount='50', asset=A_DAI, event_type=HistoryEventType.SPEND,
+        event_subtype=HistoryEventSubType.PAYBACK_DEBT, counterparty=CPT_AAVE_V2,
+    )
+    payment.notes = 'Repay 50 DAI on AAVE v2 for 0xinvalid'
+    ids = _process(database=database, method=CostBasisMethod.FIFO, events=[
+        _event(
+            at=1, amount='100', asset=A_DAI, event_type=HistoryEventType.RECEIVE,
+            event_subtype=HistoryEventSubType.GENERATE_DEBT, counterparty=CPT_AAVE_V2,
+        ),
+        payment,
+        _event(at=3, amount='55', asset=A_DAI, event_type=HistoryEventType.RECEIVE),
+        _event(
+            at=4, amount='105', asset=A_DAI, event_type=HistoryEventType.SPEND,
+            event_subtype=HistoryEventSubType.PAYBACK_DEBT, counterparty=CPT_AAVE_V2,
+        ),
+    ])
+    assert _spend_row(database, ids[3])[1] == FVal(-5)
+
+
+@pytest.mark.usefixtures('queried_prices')
+def test_borrowing_interest_after_liquidation(database: DBHandler) -> None:
+    """Liquidating the remaining principal leaves later interest payments recognizable."""
+    debt = Asset('eip155:1/erc20:0xF63B34710400CAd3e044cFfDcAb00a0f32E33eCf')
+    liquidation = _event(
+        at=5, amount='15', asset=debt, event_type=HistoryEventType.SPEND,
+        event_subtype=HistoryEventSubType.PAYBACK_DEBT, counterparty=CPT_AAVE_V2,
+    )
+    liquidation.extra_data = {'is_liquidation': True}
+    ids = _process(database=database, method=CostBasisMethod.FIFO, events=[
+        _event(at=1, amount='15', asset=debt, event_type=HistoryEventType.RECEIVE),
+        _event(at=2, amount='5', event_type=HistoryEventType.RECEIVE),
+        _event(
+            at=3, amount='100', event_type=HistoryEventType.RECEIVE,
+            event_subtype=HistoryEventSubType.GENERATE_DEBT, counterparty=CPT_AAVE_V2,
+        ), _event(
+            at=4, amount='90', event_type=HistoryEventType.SPEND,
+            event_subtype=HistoryEventSubType.PAYBACK_DEBT, counterparty=CPT_AAVE_V2,
+        ),
+        liquidation,
+        _event(
+            at=6, amount='15', event_type=HistoryEventType.SPEND,
+            event_subtype=HistoryEventSubType.PAYBACK_DEBT, counterparty=CPT_AAVE_V2,
+        ),
+    ])
+    assert [_spend_row(database, identifier)[1] for identifier in ids[3:]] == [
+        ZERO, ZERO, FVal(-18000),
+    ]
+
+
+@pytest.mark.usefixtures('queried_prices')
 def test_borrowing_debt_tokens(database: DBHandler) -> None:
     """The reserve payment alone realizes expense, even with another open reserve."""
     debt = Asset('eip155:1/erc20:0xF63B34710400CAd3e044cFfDcAb00a0f32E33eCf')

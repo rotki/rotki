@@ -8,8 +8,10 @@ from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V2
 from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.assets import A_DAI
 from rotkehlchen.errors.asset import UnknownAsset, WrongAssetType
+from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
+from rotkehlchen.serialization.deserialize import deserialize_evm_address
 from rotkehlchen.types import CHAINID_TO_SUPPORTED_BLOCKCHAIN
 
 if TYPE_CHECKING:
@@ -54,25 +56,28 @@ class Loan(NamedTuple):
 
 
 def _loan(event: EvmEvent) -> Loan | None:
-    if not event.location_label:
-        return None
-
-    vault = ''
     if event.counterparty == CPT_VAULT:
         vault = str((event.extra_data or {}).get('cdp_id')).lstrip('0')
         if event.asset != A_DAI or not vault.isascii() or not vault.isdecimal():
             return None
-    elif event.counterparty == CPT_AAVE_V2:
-        # The decoder labels delegated transfers with the recipient or payer, not the
-        # debt owner. These notes are the only indication in previously decoded history.
-        if event.notes and (' on behalf of 0x' in event.notes or ' for 0x' in event.notes):
-            return None
-    else:
+        return Loan(event.location, '', event.asset.identifier, CPT_VAULT, vault)
+
+    if event.counterparty != CPT_AAVE_V2 or not (account := event.location_label):
         return None
 
-    return Loan(
-        event.location, event.location_label, event.asset.identifier, event.counterparty, vault,
-    )
+    # Aave labels the wallet transfer with the recipient or payer. Only the decoder's
+    # notes identify the debt owner for delegated draws and repayments.
+    if event.notes:
+        for marker in (' on behalf of ', ' for '):
+            _, separator, owner = event.notes.rpartition(marker)
+            if separator and owner.startswith('0x'):
+                try:
+                    account = deserialize_evm_address(owner)
+                except DeserializationError:
+                    return None  # An edited delegation must not affect the payer's own debt.
+                break
+
+    return Loan(event.location, account, event.asset.identifier, CPT_AAVE_V2, '')
 
 
 class Borrowing:
@@ -140,12 +145,11 @@ class Borrowing:
             self.principal[loan] = principal - event.amount
             return ZERO
 
-        if liquidated:
-            del self.principal[loan]
-            return ZERO
-
         # Zero distinguishes interest-only installments from repayments with no observed draw.
         self.principal[loan] = ZERO
+        if liquidated:
+            return ZERO
+
         interest = event.amount - principal
         if self.explicit_interest[key := (event.group_identifier, loan, interest)] > 0:
             self.explicit_interest[key] -= 1
