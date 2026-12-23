@@ -273,8 +273,12 @@ def test_ecb_revisions_invalidate_cached_cross_rates(inquirer: Inquirer, tmp_pat
         ecb._refresh_at = 0
         assert query(gbp, eur, FRIDAY) == 1 / FVal('0.7')
         assert query(eur, gbp, FRIDAY) == query(eur, gbp, sunday) == FVal('0.7')
+        GlobalDBHandler.add_single_historical_price(HistoricalPrice(
+            eur, gbp, HistoricalPriceOracle.XRATESCOM, sunday, Price(FVal('0.6')),
+        ))
         ecb._refresh_at = 0
-        assert query(eur, gbp, sunday) is None
+        for _ in range(2):
+            assert query(eur, gbp, Timestamp(sunday + 50000)) == FVal('0.6')
         assert query(gbp, eur, FRIDAY) is None
         assert query(eur, gbp, FRIDAY) is None
         assert GlobalDBHandler.get_historical_price(eur, gbp, next_day, 0) == HistoricalPrice(
@@ -420,3 +424,19 @@ def test_crypto_conversion_tracks_ecb_revision(
         assert query(A_ETH, A_USD, FRIDAY) == 120
         oracle.assert_called_once()
         assert GlobalDBHandler.get_historical_price(A_ETH, A_GBP, FRIDAY, 0) == direct
+
+
+@pytest.mark.parametrize('use_clean_caching_directory', [True])
+def test_refresh_preserves_edited_ecb_rate(inquirer: Inquirer, tmp_path: Path) -> None:
+    eur, usd = A_EUR.resolve_to_fiat_asset(), A_USD.resolve_to_fiat_asset()
+    query = inquirer.query_historical_fiat_exchange_rates
+    with patch.object(inquirer, '_ecb', ECBRates(tmp_path, persist=True)), patch(
+        DOWNLOAD, return_value=archive(),
+    ):
+        assert query(eur, usd, FRIDAY) == FVal('1.2')
+    assert GlobalDBHandler.edit_manual_price(HistoricalPrice(
+        eur, usd, HistoricalPriceOracle.ECB, FRIDAY, Price(FVal('1.6')),
+    ))
+    with patch.object(inquirer, '_ecb', ECBRates(tmp_path, persist=True)):
+        for _ in range(2):
+            assert query(eur, usd, FRIDAY) == FVal('1.6')

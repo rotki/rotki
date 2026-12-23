@@ -1865,37 +1865,41 @@ class Inquirer:
         if from_fiat_currency == to_fiat_currency:
             return Price(ONE)
 
-        # Check cache
-        price_cache_entry = GlobalDBHandler.get_historical_price(
-            from_asset=from_fiat_currency,
-            to_asset=to_fiat_currency,
-            timestamp=timestamp,
-            max_seconds_distance=DAY_IN_SECONDS,
-            same_day=True,
-        )
+        def cached_rate() -> HistoricalPrice | None:
+            return GlobalDBHandler.get_historical_price(
+                from_asset=from_fiat_currency,
+                to_asset=to_fiat_currency,
+                timestamp=timestamp,
+                max_seconds_distance=DAY_IN_SECONDS,
+                same_day=True,
+            )
+
         ecb = Inquirer()._ecb
-        # Current lookups cache the whole X-Rates table. Even a cached fallback
-        # must give ECB a chance to supply the historical rate for this day.
-        fallback = None
-        if price_cache_entry is not None:
-            if price_cache_entry.source == HistoricalPriceOracle.XRATESCOM:
-                fallback = price_cache_entry.price
-            elif price_cache_entry.source != HistoricalPriceOracle.ECB or not ecb.refresh_due:
-                return price_cache_entry.price
+        cached = cached_rate()
+        if (
+            cached is not None and
+            cached.source != HistoricalPriceOracle.XRATESCOM and
+            (cached.source != HistoricalPriceOracle.ECB or not ecb.refresh_due)
+        ):
+            return cached.price
 
         ecb_error = None
         try:
-            if (rate := ecb.query(
+            rate = ecb.query(
                 base=from_fiat_currency.identifier,
                 quote=to_fiat_currency.identifier,
                 timestamp=timestamp,
-            )) is not None:
-                return rate
+            )
         except RemoteError as e:
             ecb_error = e
+            rate = None
 
-        if fallback is not None:
-            return fallback
+        # A refresh can remove the selected row, expose a fallback, or leave
+        # an edited ECB price intact when the archive price is inserted.
+        if cached is not None and (surviving := cached_rate()) is not None:
+            return surviving.price
+        if rate is not None:
+            return rate
 
         if (rate := Inquirer._query_fiat_rates_sources(
             queries=(
