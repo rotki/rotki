@@ -601,7 +601,7 @@ def _add_usdc_transfer(
                 gas=21_000,
                 gas_price=0,
                 gas_used=0,
-                input_data=b'',
+                input_data=bytes.fromhex('a9059cbb00'),
                 nonce=0,
             )],
             relevant_address=TEST_ADDR1,
@@ -644,6 +644,20 @@ def test_inspect_transaction_compares_receipt_transfers(database: DBHandler) -> 
     assert result is not None
     assert result['customized'] is True
     assert result['events'][0]['rule'] == BucketEffectRule.WALLET
+    metadata = result['transaction_metadata']
+    assert metadata['source'] == 'local_unverified'
+    assert metadata['block_number'] == 1
+    assert metadata['receipt_status'] is True
+    assert metadata['transaction_type'] == 0
+    assert metadata['native_value_wei'] == '0'
+    assert metadata['method_selector'] == '0xa9059cbb'
+    assert metadata['logs'] == [{
+        'log_index': 0,
+        'address': A_USDC.resolve_to_evm_token().evm_address,
+        'topic0': '0x' + ERC20_OR_ERC721_TRANSFER.hex(),
+        'event_signature': 'Transfer',
+        'system_contract': None,
+    }]
     assert result['receipt_comparison']['discrepancies'] == [{
         'account': TEST_ADDR1,
         'asset': A_USDC.identifier,
@@ -1372,7 +1386,12 @@ def test_explain_data_issue_next_actions_gating_and_arguments(database: DBHandle
 
     evm_explanation = explain_data_issue(database, by_location[LOCATION_ETHEREUM])
     evm_actions = {action['tool']: action for action in evm_explanation['next_actions']}
-    assert list(evm_actions) == ['trace_bucket', 'inspect_transaction', 'preview_remediation']
+    assert list(evm_actions) == [
+        'find_balance_divergence', 'trace_bucket', 'inspect_transaction', 'preview_remediation',
+    ]
+    assert evm_actions['find_balance_divergence']['arguments'] == {
+        'issue_id': by_location[LOCATION_ETHEREUM],
+    }
     assert 'receipt' in evm_actions['inspect_transaction']['why'].lower()
     assert evm_actions['preview_remediation']['arguments'] == {
         'kind': 'redecode',

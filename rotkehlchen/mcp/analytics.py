@@ -26,6 +26,7 @@ from rotkehlchen.mcp.backend import (
     query_settings,
     set_privacy_mode,
 )
+from rotkehlchen.mcp.constants import STRICT_CHAIN_FIELDS
 from rotkehlchen.mcp.taxonomy import resolve_direction, resolve_group
 
 if TYPE_CHECKING:
@@ -157,8 +158,7 @@ SQL_ERROR_HINT: Final = (
 # top of the column allowlist; catches e.g. an address inside a counterparty product url).
 SENSITIVE_IDENTIFIER_RE: Final = re.compile(
     r'(?:'
-    r'0x[a-fA-F0-9]{40}|'           # EVM address
-    r'0x[a-fA-F0-9]{64}|'           # EVM tx/hash
+    r'0[xX](?:[a-fA-F0-9]{64}|[a-fA-F0-9]{40})|'  # match a full hash before an address
     r'(?:bc1|tb1)[ac-hj-np-z02-9]{20,90}|'  # bech32 BTC
     r'[13][a-km-zA-HJ-NP-Z1-9]{25,34}|'     # base58 BTC
     r'[1-9A-HJ-NP-Za-km-z]{32,44}'  # base58 (Solana etc.)
@@ -222,7 +222,8 @@ def _scrub_identifiers(value: str) -> str:
 
 
 _KNOWN_COLUMN_NAMES: Final = tuple(sorted(
-    TEXT_COLUMN_NAMES | STRICT_IDENTIFIER_COLUMN_NAMES | SAFE_PASSTHROUGH_COLUMN_NAMES,
+    TEXT_COLUMN_NAMES | STRICT_IDENTIFIER_COLUMN_NAMES | SAFE_PASSTHROUGH_COLUMN_NAMES |
+    STRICT_CHAIN_FIELDS,
     key=len,
     reverse=True,
 ))
@@ -288,6 +289,11 @@ def _sanitize_row(row: dict[str, Any], privacy_mode: PrivacyMode) -> dict[str, A
     )
     sanitized: dict[str, Any] = {}
     for column, value in row.items():
+        if (
+            privacy_mode == 'strict' and
+            _base_column_name(column.removesuffix('_float')) in STRICT_CHAIN_FIELDS
+        ):
+            continue
         base = _base_column_name(column)
         if base in TEXT_COLUMN_NAMES:
             has_value = value not in (None, '')

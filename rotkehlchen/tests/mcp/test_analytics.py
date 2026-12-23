@@ -1165,3 +1165,9 @@ def test_price_lookup_radius_should_cover_a_full_hour_around_every_bucketed_even
     assert window_end >= latest_offset + analytics.PRICE_TOLERANCE_SECONDS
     # and the equal radius the fix replaced could not cover that
     assert latest_offset + analytics.PRICE_TOLERANCE_SECONDS > analytics.PRICE_TOLERANCE_SECONDS
+
+
+def test_strict_analytics_omits_chain_identifiers_and_numeric_companions() -> None:
+    row = _flatten({'extra_data': {'block_number': '238195', 'log_index': 17, 'trace_id': 3}})
+    assert _sanitize_row(row, 'strict') == {}
+    assert _sanitize_row(row, 'balanced')['extra_data_block_number_float'] == 238195

@@ -20,7 +20,7 @@ from rotkehlchen.tests.utils.ethereum import TEST_ADDR1
 USDC = 'eip155:1/erc20:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48'
 TX_HASH = '0x' + 'ab' * 32
 PLAN_ID = 'f' * 32
-DIAGNOSIS = {
+DIAGNOSIS: dict[str, Any] = {
     'bucket': {
         'location': 'ethereum',
         'location_label': TEST_ADDR1,
@@ -91,6 +91,7 @@ def test_trace_bucket_resolves_the_reference(monkeypatch: pytest.MonkeyPatch) ->
     }
     assert TEST_ADDR1 not in str(result)
     assert accounting.trace_bucket(bucket_ref='bucket_nope', from_timestamp=None, limit=10, offset=None) == {  # noqa: E501
+        'privacy_mode': 'balanced',
         'error': {
             'type': 'unknown_reference',
             'message': 'Unknown or expired bucket reference. Get a fresh one from a diagnosis tool',  # noqa: E501
@@ -148,6 +149,7 @@ def test_apply_remediation_requires_user_approval(
     monkeypatch.setattr(accounting, 'run_backend_task', run_backend_task)
     monkeypatch.setattr(accounting, '_privacy_mode', lambda: 'balanced')
     monkeypatch.setattr(server, 'premium_gate', lambda: None)
+    monkeypatch.setattr(server.McpUsageAnalyticsTracker, 'track', lambda *args, **kwargs: None)
     prompts: list[str] = []
 
     async def elicitation_callback(  # noqa: RUF029  # the client session awaits it
@@ -492,8 +494,17 @@ def test_explain_data_issue_next_actions_match_registered_mcp_tool_schemas(
     input schema and resolves references cleanly in both balanced and raw modes."""
     explanations: dict[int, dict[str, Any]] = {
         1: {
-            'issue': {'id': 1, 'kind': 'negative_balance', 'state': 'open'},
+            'issue': {
+                'id': 1, 'kind': 'negative_balance', 'state': 'open',
+                'bucket': DIAGNOSIS['bucket'], 'ts_end_ms': 1000,
+            },
+            'facts': {},
             'next_actions': [
+                {
+                    'tool': 'find_balance_divergence',
+                    'arguments': {'issue_id': 1},
+                    'why': 'Check processed wallet balances against an archive node',
+                },
                 {
                     'tool': 'trace_bucket',
                     'arguments': {'bucket': DIAGNOSIS['bucket']},
@@ -558,6 +569,7 @@ def test_explain_data_issue_next_actions_match_registered_mcp_tool_schemas(
     )
     monkeypatch.setattr(accounting, '_privacy_mode', lambda: privacy_mode)
     monkeypatch.setattr(server, 'premium_gate', lambda: None)
+    monkeypatch.setattr(server.McpUsageAnalyticsTracker, 'track', lambda *args, **kwargs: None)
 
     async def exercise() -> None:
         mcp_server = server.setup_server(
@@ -653,3 +665,185 @@ def test_explain_exchange_transfer_match_sanitizes_metadata_and_candidates(
     assert result['candidates'][0]['asset'] == USDC
     assert result['candidates'][0]['tx_ref'].startswith('anon_')
     assert get_reference_registry().resolve(result['metadata']['tx_ref'], 'balanced') == TX_HASH
+
+
+@pytest.mark.parametrize('mode', ['balanced', 'strict', 'raw'])
+def test_onchain_investigation(monkeypatch: pytest.MonkeyPatch, mode: PrivacyMode) -> None:
+    calls: list[dict[str, Any]] = []
+    bucket = DIAGNOSIS['bucket'] | {'location': 'arbitrum one', 'asset': 'ETH'}
+
+    def query_backend(endpoint: str, **kwargs: Any) -> BackendOutcome:
+        if endpoint == 'data_issues/7/explanation':
+            result: dict[str, Any] = {
+                'issue': {'bucket': bucket, 'ts_end_ms': 12345}, 'facts': {},
+            }
+        else:
+            body = kwargs['json_data']
+            calls.append(body)
+            assert body['address'] == TEST_ADDR1
+            assert body['evm_chain'] == 'arbitrum_one'
+            assert body['asset'] == 'ETH'
+            if endpoint == 'balances/historical/onchain/divergence':
+                result = {
+                    'status': 'diverged_from_start',
+                    'first_diverged': {'group_identifier': TX_HASH, 'block_number': 42},
+                    'address': TEST_ADDR1,
+                }
+            else:
+                assert endpoint == 'balances/historical/onchain/changes'
+                result = {'address': TEST_ADDR1, 'transactions': [{'group_identifier': TX_HASH}]}
+        return BackendOutcome(ok=True, result=result, message='', status_code=HTTPStatus.OK)
+
+    monkeypatch.setattr(accounting, '_privacy_mode', lambda: mode)
+    monkeypatch.setattr(accounting, 'query_backend', query_backend)
+    boundary = accounting.find_balance_divergence(issue_id=7)['result']
+    assert calls[0]['to_timestamp'] == 12
+    assert boundary['status'] == 'diverged_from_start'
+    ref = boundary['bucket_ref']
+    assert accounting.find_balance_divergence(bucket_ref=ref)['result'] == boundary
+    assert calls[1]['to_timestamp'] is None
+    action, = boundary['next_actions']
+    assert action['tool'] == 'compare_onchain_balance_changes'
+    if mode == 'strict':
+        assert 'block_number' not in str(boundary)
+        assert action['arguments']['block_ref'] == boundary['first_diverged']['block_ref']
+    else:
+        assert action['arguments']['block_number'] == 42
+    comparison = accounting.compare_onchain_balance_changes(**action['arguments'])['result']
+    assert calls[2]['block_number'] == 42
+    assert comparison['transactions'][0]['group_identifier'] == (
+        boundary['first_diverged']['group_identifier']
+    )
+    log = sanitize({'address': TEST_ADDR1, 'topic0': TX_HASH}, privacy_mode=mode)
+    for payload in (boundary, comparison, log):
+        assert (TEST_ADDR1 in str(payload)) == (mode == 'raw')
+        assert (TX_HASH in str(payload)) == (mode == 'raw')
+
+
+def test_archive_node_guidance(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(accounting, '_privacy_mode', lambda: 'strict')
+    monkeypatch.setattr(accounting, 'query_backend', lambda **kwargs: BackendOutcome(
+        ok=False,
+        result={'code': 'archive_node_required'},
+        message='Connect an archive RPC node for this chain in rotki Settings > RPC Nodes',
+        status_code=HTTPStatus.CONFLICT,
+    ))
+    registry = get_reference_registry()
+    ref = registry.bucket_reference(DIAGNOSIS['bucket'])
+    for response in (
+        accounting.find_balance_divergence(bucket_ref=ref),
+        accounting.compare_onchain_balance_changes(
+            ref, block_ref=registry.block_reference('ethereum', 42),
+        ),
+    ):
+        error = response['error']
+        assert error['type'] == 'archive_node_required'
+        assert error['chain'] == 'ethereum'
+        assert error['settings_route'] == '/settings/rpc/'
+        assert 'Connect an archive RPC node' in error['message']
+
+    protocol = registry.bucket_reference(DIAGNOSIS['bucket'] | {'protocol': 'aave'})
+    assert accounting.find_balance_divergence(bucket_ref=protocol)['error']['type'] == (
+        'unsupported_bucket'
+    )
+    assert accounting.find_balance_divergence(7, ref)['error']['type'] == 'invalid_input'
+    assert accounting.find_balance_divergence()['error']['type'] == 'invalid_input'
+    assert accounting.compare_onchain_balance_changes('expired', 42)['error']['type'] == (
+        'unknown_reference'
+    )
+
+
+def test_strict_transaction_to_archive_comparison(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(accounting, '_privacy_mode', lambda: 'strict')
+    registry = get_reference_registry()
+    bucket = registry.bucket_reference(DIAGNOSIS['bucket'])
+    tx = registry.reference(TX_HASH)
+    calls = []
+
+    def query_backend(endpoint: str, **kwargs: Any) -> BackendOutcome:
+        calls.append(endpoint)
+        if endpoint == 'data_issues/diagnostics/transaction':
+            return BackendOutcome(ok=True, result={
+                'location': 'ethereum',
+                'transaction_metadata': {
+                    'block_number': 238195,
+                    'from_address': TEST_ADDR1,
+                    'logs': [{'log_index': 123, 'topic0': TX_HASH, 'address': TEST_ADDR1}],
+                    'internal_transfers': [{'trace_id': 123, 'to_address': TEST_ADDR1}],
+                },
+                'receipt_comparison': {'unvalued_token_transfers': [{'log_index': 123}]},
+            }, message='', status_code=HTTPStatus.OK)
+        assert kwargs['json_data']['block_number'] == 238195
+        return BackendOutcome(
+            ok=False,
+            result={'code': 'archive_data_unavailable'},
+            message=f'Failed at block 238195 for {TEST_ADDR1} {TX_HASH}',
+            status_code=HTTPStatus.CONFLICT,
+        )
+
+    monkeypatch.setattr(accounting, 'query_backend', query_backend)
+    inspected = accounting.inspect_transaction(tx)
+    assert inspected['privacy_mode'] == 'strict'
+    for hidden in ('block_number', '238195', 'log_index', 'trace_id', TEST_ADDR1, TX_HASH):
+        assert hidden not in str(inspected)
+    ref = inspected['result']['transaction_metadata']['block_ref']
+    assert ref.startswith('block_')
+    compare = accounting.compare_onchain_balance_changes
+    assert compare(bucket, 238195)['error']['type'] == 'invalid_input'
+    assert compare(bucket, 238195, ref)['error']['type'] == 'invalid_input'
+    assert compare(bucket, block_ref='block_unknown')['error']['type'] == 'unknown_reference'
+    other = registry.bucket_reference(DIAGNOSIS['bucket'] | {'location': 'arbitrum one'})
+    assert compare(other, block_ref=ref)['error']['type'] == 'unknown_reference'
+    assert len(calls) == 1
+    unavailable = compare(bucket, block_ref=ref)
+    assert unavailable['privacy_mode'] == 'strict'
+    assert unavailable['error']['type'] == 'archive_data_unavailable'
+    assert '238195' not in str(unavailable)
+    assert 'ethereum' in unavailable['error']['message']
+    assert len(calls) == 2
+
+
+def test_privacy_change_discards_inflight_result_and_block_refs(
+        monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = {'mcp_privacy_mode': 'raw'}
+    monkeypatch.setattr(analytics, 'query_settings', lambda: settings)
+    monkeypatch.setattr(analytics, 'query_logged_in_user', lambda: 'alice')
+    analytics.sync_privacy_mode()
+    registry = get_reference_registry()
+    ref = registry.block_reference('ethereum', 42)
+
+    def query_backend(**kwargs: Any) -> BackendOutcome:
+        settings['mcp_privacy_mode'] = 'strict'
+        return BackendOutcome(ok=True, result=DIAGNOSIS, message='', status_code=HTTPStatus.OK)
+
+    monkeypatch.setattr(accounting, 'query_backend', query_backend)
+    response = accounting.inspect_transaction(TX_HASH)
+    assert response['privacy_mode'] == 'strict'
+    assert response['error']['type'] == 'session_changed'
+    assert TEST_ADDR1 not in str(response)
+    with pytest.raises(UnknownReferenceError):
+        registry.resolve_block(ref, 'ethereum')
+    new_ref = registry.block_reference('ethereum', 42)
+    assert new_ref != ref
+    monkeypatch.setattr(analytics, 'query_logged_in_user', lambda: 'bob')
+    analytics.sync_privacy_mode()
+    with pytest.raises(UnknownReferenceError):
+        registry.resolve_block(new_ref, 'ethereum')
+
+
+def test_no_diagnosis_without_verified_privacy_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(analytics, 'query_logged_in_user', lambda: 'alice')
+    monkeypatch.setattr(analytics, 'query_settings', dict)
+    monkeypatch.setattr(accounting, 'query_backend', lambda **kwargs: pytest.fail('read blocked'))
+    response = accounting.get_accounting_health()
+    assert response['privacy_mode'] is None
+    assert response['error']['type'] == 'backend_unavailable'
+
+
+def test_error_message_scrubs_entire_transaction_hash() -> None:
+    message = accounting.error_result('failed', f'Failed {TX_HASH} for {TEST_ADDR1}')['error']
+    registry = get_reference_registry()
+    assert message['message'] == (
+        f'Failed {registry.reference(TX_HASH)} for {registry.reference(TEST_ADDR1)}'
+    )

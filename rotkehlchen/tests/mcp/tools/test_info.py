@@ -65,6 +65,8 @@ def test_get_info_should_report_unlocked_backend(monkeypatch) -> None:
             return MockResponse({'result': True, 'message': ''})
         if url.endswith('/users'):
             return MockResponse({'result': {'alice': 'loggedin'}, 'message': ''})
+        if url.endswith('/settings'):
+            return MockResponse({'result': {'mcp_privacy_mode': 'strict'}})
         return MockResponse({
             'result': {'version': {'our_version': '1.2.3'}},
             'message': '',
@@ -83,6 +85,7 @@ def test_get_info_should_report_unlocked_backend(monkeypatch) -> None:
         'version': '1.2.3',
     }
     assert isinstance(result['mcp']['version'], str)
+    assert result['privacy_mode'] == 'strict'
 
 
 def test_get_info_should_report_locked_backend(monkeypatch) -> None:
@@ -97,6 +100,7 @@ def test_get_info_should_report_locked_backend(monkeypatch) -> None:
     result = info_tool.get_info()
 
     assert result['backend']['connected'] is True
+    assert result['privacy_mode'] is None
     assert result['backend']['unlocked'] is False
     assert result['backend']['message'] == (
         'rotki backend is reachable but no user database is unlocked'
@@ -115,3 +119,17 @@ def test_get_info_should_report_connection_failure(monkeypatch) -> None:
     assert result['backend']['connected'] is False
     assert result['backend']['unlocked'] is False
     assert 'Could not connect to rotki backend' in str(result['backend']['message'])
+
+
+def test_info_never_falls_back_to_configured_mode(monkeypatch) -> None:
+    monkeypatch.setattr(info_tool, '_get_backend_status', lambda: {'unlocked': True})
+
+    def unavailable() -> None:
+        raise info_tool.BackendQueryError('settings unavailable')
+
+    monkeypatch.setattr(info_tool, 'sync_privacy_mode', unavailable)
+    result = info_tool.get_info()
+    assert result['privacy_mode'] is None
+    assert result['backend']['message'] == (
+        'Cannot verify the active privacy mode. Check rotki and retry.'
+    )

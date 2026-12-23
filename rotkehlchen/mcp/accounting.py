@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 from typing import TYPE_CHECKING, Any, Final, Literal
 
+from rotkehlchen.locations.chains import EVM_CHAIN_ID_TO_LOCATION
 from rotkehlchen.mcp.analytics import _scrub_identifiers, sync_privacy_mode
 from rotkehlchen.mcp.backend import (
     BackendOutcome,
@@ -46,7 +47,11 @@ def _privacy_mode() -> Any:
     return get_backend_config().privacy_mode
 
 
-def _outcome(outcome: BackendOutcome, privacy_mode: Any) -> dict[str, Any]:
+def _outcome(
+        outcome: BackendOutcome,
+        privacy_mode: Any,
+        location: str | None = None,
+) -> dict[str, Any]:
     if outcome.pending_task_id is not None:
         _pending_tasks.add(outcome.pending_task_id)
         return error_result(
@@ -57,10 +62,12 @@ def _outcome(outcome: BackendOutcome, privacy_mode: Any) -> dict[str, Any]:
         )
     if not outcome.ok:
         code = outcome.result.get('code') if isinstance(outcome.result, dict) else None
-        return error_result(code or f'backend_http_{outcome.status_code}', outcome.message)
+        message = outcome.message
+        if privacy_mode == 'strict':
+            message = 'Request failed. Backend details are hidden in strict mode.'
+        return error_result(code or f'backend_http_{outcome.status_code}', message)
     return {
-        'result': sanitize(outcome.result, privacy_mode=privacy_mode),
-        'privacy_mode': privacy_mode,
+        'result': sanitize(outcome.result, privacy_mode=privacy_mode, location=location),
     }
 
 
@@ -73,11 +80,27 @@ def _call(
     if plan_id is not None and PLAN_ID_RE.fullmatch(plan_id) is None:
         return error_result('unknown_plan', 'Not a remediation plan id')
     try:
-        return fn(_privacy_mode())
-    except UnknownReferenceError as e:
-        return error_result('unknown_reference', str(e))
-    except BackendQueryError as e:
-        return error_result('backend_unavailable', str(e))
+        mode = _privacy_mode()
+        generation = get_reference_registry().generation
+        try:
+            response = fn(mode)
+        except UnknownReferenceError as e:
+            return error_result('unknown_reference', str(e)) | {'privacy_mode': mode}
+
+        # An archive request may outlast the user or mode under which it was started.
+        current = _privacy_mode()
+        if current != mode or generation != get_reference_registry().generation:
+            return error_result(
+                'session_changed',
+                'The user or privacy mode changed. Discard old results and repeat diagnosis. '
+                'Check the status of any requested repair before taking further action.',
+            ) | {'privacy_mode': current}
+        return response | {'privacy_mode': mode}
+    except BackendQueryError:
+        return error_result(
+            'backend_unavailable',
+            'Cannot verify settings or reach rotki. Check the connection and retry.',
+        ) | {'privacy_mode': None}
 
 
 def get_accounting_health() -> dict[str, Any]:
@@ -203,6 +226,113 @@ def trace_bucket(
             json_data=body,
             timeout=DIAGNOSIS_TIMEOUT_SECONDS,
         ), privacy_mode)
+
+    return _call(run)
+
+
+def _query_wallet(
+        bucket: dict[str, Any],
+        privacy_mode: Any,
+        block_number: int | None = None,
+        to_timestamp: int | None = None,
+) -> dict[str, Any]:
+    chain = next((
+        chain_id.to_name() for chain_id, location in EVM_CHAIN_ID_TO_LOCATION.items()
+        if location == bucket['location']
+    ), None)
+    if chain is None or bucket['protocol'] or not bucket['location_label']:
+        return error_result('unsupported_bucket', 'Select an EVM wallet bucket outside a protocol')
+
+    body = {
+        'evm_chain': chain,
+        'address': bucket['location_label'],
+        'asset': bucket['asset'],
+    }
+    if block_number is not None:
+        body['block_number'] = block_number
+        endpoint = 'balances/historical/onchain/changes'
+    else:
+        body['to_timestamp'] = to_timestamp
+        endpoint = 'balances/historical/onchain/divergence'
+
+    response = _outcome(query_backend(
+        endpoint=endpoint,
+        method='POST',
+        json_data=body,
+        timeout=DIAGNOSIS_TIMEOUT_SECONDS,
+    ), privacy_mode, location=bucket['location'])
+    if 'result' in response:
+        result = response['result']
+        result['bucket_ref'] = get_reference_registry().bucket_reference(bucket)
+        block_key = 'block_ref' if privacy_mode == 'strict' else 'block_number'
+        if (boundary := result.get('first_diverged')) and boundary.get(block_key):
+            result['next_actions'] = [{
+                'tool': 'compare_onchain_balance_changes',
+                'arguments': {
+                    'bucket_ref': result['bucket_ref'],
+                    block_key: boundary[block_key],
+                },
+                'why': 'Check whether this block changed the wallet as recorded locally',
+            }]
+    elif response['error']['type'] in ('archive_node_required', 'archive_data_unavailable'):
+        message = (
+            f'Connect an archive RPC node for {chain} in Settings > RPC Nodes and retry.'
+            if response['error']['type'] == 'archive_node_required' else
+            f'Archive data unavailable for {chain}. Check historical coverage and retry.'
+        )
+        response['error'].update(chain=chain, settings_route='/settings/rpc/', message=message)
+    return response
+
+
+def find_balance_divergence(
+        issue_id: int | None = None,
+        bucket_ref: str | None = None,
+) -> dict[str, Any]:
+    def run(privacy_mode: Any) -> dict[str, Any]:
+        if (issue_id is None) == (bucket_ref is None):
+            return error_result('invalid_input', 'Provide exactly one of issue_id or bucket_ref')
+        if bucket_ref is not None:
+            return _query_wallet(get_reference_registry().resolve_bucket(bucket_ref), privacy_mode)
+
+        outcome = query_backend(
+            endpoint=f'data_issues/{issue_id}/explanation',
+            timeout=DIAGNOSIS_TIMEOUT_SECONDS,
+        )
+        if not outcome.ok:
+            return _outcome(outcome, privacy_mode)
+
+        issue = outcome.result['issue']
+        timestamp = issue['ts_end_ms']
+        if (context := outcome.result['facts'].get('missing_cost_basis_context')) is not None:
+            stop = context['balance_stop']
+            timestamp = (
+                stop['timestamp'] if stop and stop['applies_to_first_shortfall']
+                else context['first_shortfall']['timestamp']
+            )
+        return _query_wallet(issue['bucket'], privacy_mode, to_timestamp=timestamp // 1000)
+
+    return _call(run)
+
+
+def compare_onchain_balance_changes(
+        bucket_ref: str,
+        block_number: int | None = None,
+        block_ref: str | None = None,
+) -> dict[str, Any]:
+    def run(privacy_mode: Any) -> dict[str, Any]:
+        registry = get_reference_registry()
+        bucket = registry.resolve_bucket(bucket_ref)
+        if privacy_mode == 'strict':
+            if block_ref is None or block_number is not None:
+                return error_result(
+                    'invalid_input', 'Strict mode requires only a block_ref from this session',
+                )
+            number = registry.resolve_block(block_ref, bucket['location'])
+        elif block_number is None or block_ref is not None:
+            return error_result('invalid_input', 'Use only block_number in this privacy mode')
+        else:
+            number = block_number
+        return _query_wallet(bucket, privacy_mode, block_number=number)
 
     return _call(run)
 
