@@ -76,7 +76,12 @@ from rotkehlchen.history.events.structures.types import (
     HistoryEventSubType,
     HistoryEventType,
 )
-from rotkehlchen.history.forks import ASSET_FORKS, FORK_SEQUENCE_INDEX, pending_forks
+from rotkehlchen.history.forks import (
+    ASSET_FORKS,
+    FORK_SEQUENCE_INDEX,
+    fork_replay_start,
+    pending_forks,
+)
 from rotkehlchen.locations.chains import (
     BLOCKCHAIN_LOCATIONS,
     location_to_chain_id,
@@ -838,7 +843,10 @@ def process_historical_balances(
                 (previous_single_exchange_labels is not None or len(single_exchange_labels) > 0)
             ):
                 from_ts = None
-        forks = pending_forks(from_ts or 0, database.get_ignored_asset_ids(cursor))
+        ignored = database.get_ignored_asset_ids(cursor)
+        if from_ts is not None:
+            from_ts = fork_replay_start(from_ts, ignored)
+        forks = pending_forks(from_ts or 0, ignored)
         last_run_ts = database.get_static_cache(
             cursor=cursor,
             name=DBCacheStatic.LAST_HISTORICAL_BALANCE_PROCESSING_TS,
@@ -926,17 +934,21 @@ def process_historical_balances(
         """
         while forks and forks[0].timestamp <= through:
             fork = forks.pop(0)
-            for source, amount in tuple(bucket_balances.items()):
-                if source.asset != fork.parent or amount <= ZERO:
+            for source, child in fork.destinations(bucket_balances):
+                # A fork cannot reconcile a stopped bucket's missing history.
+                amount = bucket_balances[source]
+                if amount <= ZERO or bucket_balances.get(child, ZERO) < ZERO:
                     continue
 
                 anchor_ts, anchor = modified_buckets[source]
                 if anchor_ts < fork.genesis * 1000:
                     continue
 
-                child = fork.destination(source)
                 balance = bucket_balances[child] = bucket_balances.get(child, ZERO) + amount
                 modified_buckets[child] = (fork.timestamp, anchor)
+                if child.asset in ignored:
+                    continue
+
                 metrics_batch.append((
                     anchor, child.location, child.location_label, child.protocol,
                     EventMetricKey.BALANCE.serialize(), str(balance), child.asset,
