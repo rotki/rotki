@@ -30,7 +30,7 @@ from rotkehlchen.exchanges.exchange import (
     ExchangeQueryBalances,
     HistoryEventQueue,
 )
-from rotkehlchen.exchanges.margin import margin_events, margin_group_identifier
+from rotkehlchen.exchanges.margin import margin_events
 from rotkehlchen.exchanges.utils import SignatureGeneratorMixin
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.deserialization import deserialize_price
@@ -623,20 +623,9 @@ class Bitget(ExchangeInterface, SignatureGeneratorMixin):
             queue: HistoryEventQueue,
             save_progress: bool,
     ) -> None:
-        positions = self.query_online_margin_history(start_ts, end_ts)
-        with self.db.conn.read_ctx() as cursor:
-            for position in positions:
-                # The position hash is stable across reconnects. A connection UUID only
-                # disambiguates new groups. Renames update the stored location label.
-                prefix = margin_group_identifier(position)
-                row = cursor.execute(
-                    'SELECT group_identifier FROM history_events WHERE group_identifier GLOB ? '
-                    'AND (location_label=? OR location_label IS NULL) '
-                    'ORDER BY location_label IS NULL LIMIT 1',
-                    (f'{prefix}*', self.name),
-                ).fetchone()
-                group = row[0] if row else f'{prefix}:{self.connection_identifier}'
-                queue.events.extend(margin_events(position, self.name, group))
+        # The position hash includes Bitget's positionId and survives account reconnects.
+        for position in self.query_online_margin_history(start_ts, end_ts):
+            queue.events.extend(margin_events(position, self.name))
 
         queue.flush(queried_until_ts=end_ts if save_progress else None, update_existing=True)
 

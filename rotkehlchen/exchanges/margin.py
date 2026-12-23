@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 MARGIN_GROUP_PREFIX: Final = 'margin_position_'
 
 
-def margin_group_identifier(position: MarginPosition) -> str:
+def _margin_group_identifier(position: MarginPosition) -> str:
     # Old database versions used different identities. Only the two live sources
     # need to regenerate the same key on a subsequent import.
     if position.stored_id is not None and position.location not in (LOCATION_BITGET, LOCATION_BITMEX):  # noqa: E501
@@ -31,10 +31,9 @@ def margin_group_identifier(position: MarginPosition) -> str:
 def margin_events(
         position: MarginPosition,
         location_label: str | None = None,
-        group_identifier: str | None = None,
 ) -> list[HistoryEvent]:
     """Book a closed position and its separate fee in settlement order."""
-    group_identifier = group_identifier or margin_group_identifier(position)
+    group_identifier = _margin_group_identifier(position)
     pnl_type = (
         HistoryEventSubType.PROFIT if position.profit_loss > ZERO else HistoryEventSubType.LOSS
     )

@@ -73,15 +73,7 @@ class MarginPosition(AccountingEventMixin):
 
     @property
     def identifier(self) -> str:
-        """Formulates a unique identifier for the margin position to become the DB primary key
-
-        We are not using self.link (unique exchange identifier) as part of the ID
-        for exchange margins since it may not be available at import of data from
-        third party sources such as cointracking.info
-
-        Unfortunately this makes the Trade identifier pseudo unique and means
-        we can't have same trades with all of the following attributes.
-        """
+        """Identify a position by its settlement details and exchange or importer link."""
         open_time = 'None' if self.open_time is None else str(self.open_time)
         string = (
             str(self.location) +

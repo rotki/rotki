@@ -1,3 +1,4 @@
+from dataclasses import replace
 from http import HTTPStatus
 from typing import Any
 from unittest.mock import patch
@@ -600,34 +601,32 @@ def test_query_margin_history(bitget_exchange: Bitget, migrated: bool) -> None:
     with (
         patch.object(ExchangeInterface, 'query_history_events'),
         patch.object(bitget_exchange, 'query_online_margin_history', return_value=positions),
+        patch.object(bitget_exchange, 'query_online_history_events_into_queue'),
     ):
-        # Removing a connection leaves its history behind. Re-adding either account
-        # assigns a fresh UUID and must reuse the original position and fee.
-        for account in (bitget_exchange.name, 'second') * 2:
+        # Reconnect with a fresh UUID, first under the same name and then a new one.
+        for account in (bitget_exchange.name, bitget_exchange.name, 'renamed'):
             bitget_exchange.name = account
             bitget_exchange.connection_identifier = new_connection_identifier()
             bitget_exchange.query_history_events()
-            with patch.object(bitget_exchange, 'query_online_history_events_into_queue'):
-                queue = HistoryEventQueue(bitget_exchange.db, 'requery', BITGET_LAUNCH_TS)
-                bitget_exchange.requery_online_history_events_into_queue(
-                    BITGET_LAUNCH_TS, ts_now(), queue,
-                )
-                assert queue.queried_events == 2
-                assert queue.saved_events == 0
 
             with bitget_exchange.db.conn.read_ctx() as cursor:
                 assert cursor.execute(
-                    "SELECT timestamp, subtype, asset, amount FROM history_events "
-                    "WHERE type='margin' AND location_label=? ORDER BY sequence_index",
-                    (account,),
+                    "SELECT location_label, timestamp, subtype, asset, amount FROM history_events "
+                    "WHERE type='margin' ORDER BY sequence_index",
                 ).fetchall() == [
-                    (1700000100123, 'profit', A_USDT.identifier, '3.5'),
-                    (1700000100123, 'fee', A_USDT.identifier, '0.3'),
+                    (account, 1700000100123, 'profit', A_USDT.identifier, '3.5'),
+                    (account, 1700000100123, 'fee', A_USDT.identifier, '0.3'),
                 ]
                 assert len(bitget_exchange.db.get_margin_positions(cursor)) == int(migrated)
 
-        with bitget_exchange.db.conn.read_ctx() as cursor:
-            assert cursor.execute('SELECT COUNT(*) FROM history_events').fetchone() == (4,)
+        # Otherwise identical positions with different Bitget position IDs remain distinct.
+        positions.append(replace(positions[0], link='position-2'))
+        queue = HistoryEventQueue(bitget_exchange.db, 'requery', BITGET_LAUNCH_TS)
+        bitget_exchange.requery_online_history_events_into_queue(
+            BITGET_LAUNCH_TS, ts_now(), queue,
+        )
+        assert queue.queried_events == 4
+        assert queue.saved_events == 2
 
 
 @pytest.mark.freeze_time('2025-01-01 00:00:00 GMT')
