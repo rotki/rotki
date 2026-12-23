@@ -74,6 +74,7 @@ from rotkehlchen.history.events.structures.types import (
     HistoryEventSubType,
     HistoryEventType,
 )
+from rotkehlchen.history.forks import ASSET_FORKS
 from rotkehlchen.locations.constants import (
     LOCATION_ARBITRUM_ONE,
     LOCATION_BITCOIN,
@@ -229,8 +230,8 @@ def test_rebasing_reconciliation_skips_unrelated_events(
             database=database,
             events=[event],
             rebasing_assets=rebasing_assets,
-            treat_eth2_as_eth=False,
-        ) == {}
+            classify=Bucket.from_event,
+        ) == ({}, {})
 
     from_event_mock.assert_not_called()
 
@@ -289,11 +290,11 @@ def test_rebasing_reconciliation_queries_more_than_sqlite_expression_limit(
         identifier=idx + 1,
     ) for idx, tx_hash in enumerate(tx_hashes)]
 
-    points = _get_rebasing_reconciliation_points(
+    points, _ = _get_rebasing_reconciliation_points(
         database=database,
         events=events,
         rebasing_assets=frozenset({A_DAI.identifier}),
-        treat_eth2_as_eth=False,
+        classify=Bucket.from_event,
     )
 
     assert len(points) == transaction_count
@@ -332,8 +333,8 @@ def test_rebasing_reconciliation_uses_highest_block_for_same_timestamp(
         database=database,
         events=events,
         rebasing_assets=frozenset({A_DAI.identifier}),
-        treat_eth2_as_eth=False,
-    ) == {(2, bucket): 101}
+        classify=Bucket.from_event,
+    )[0] == {(2, bucket): 101}
 
 
 def _get_stale_cache_values(database: DBHandler) -> tuple[int | None, int | None]:
@@ -2759,11 +2760,13 @@ def test_healthy_rebasing_token_does_not_query_archive_node(
         node_inquirer.get_historical_token_balance.return_value = None
         chains_aggregator = MagicMock()
         chains_aggregator.get_evm_manager.return_value.node_inquirer = node_inquirer
-        process_historical_balances(
-            database=database,
-            msg_aggregator=messages_aggregator,
-            chains_aggregator=chains_aggregator,
-        )
+        with patch.object(Bucket, 'from_event', wraps=Bucket.from_event) as classify:
+            process_historical_balances(
+                database=database,
+                msg_aggregator=messages_aggregator,
+                chains_aggregator=chains_aggregator,
+            )
+        classify.assert_called_once()
 
         with database.conn.read_ctx() as cursor:
             assert cursor.execute(
@@ -6214,3 +6217,66 @@ def test_unignore_rebuild(database: DBHandler) -> None:
         database=database, msg_aggregator=database.msg_aggregator, from_ts=TimestampMS(1000),
     )
     assert manager.get_balances(query) == (False, {A_ETH: FVal(10)})
+
+
+@pytest.mark.parametrize('db_settings', [{'auto_create_profit_events': True}])
+def test_incremental_bucket_replay(database: DBHandler) -> None:
+    """Only fresh buckets need opening values, even across batches and profit adjustments."""
+    from rotkehlchen.tasks import historical_balances
+
+    start = ASSET_FORKS[-1].timestamp  # Earlier replays load the holdings of forked assets first.
+    history = DBHistoryEvents(database)
+    untouched = _make_balance_event(start + 1000, '123')
+    untouched.location_label = TEST_ADDR2
+    stopped = _make_balance_event(start + 2000, '3')
+    stopped.asset = A_BTC
+    stopped.event_type = HistoryEventType.SPEND
+    with database.user_write() as cursor:
+        history.add_history_events(cursor, [
+            _make_balance_event(start + 1000), untouched,
+            _liquity_event(start + 2000, '5', deposit=True), stopped,
+        ])
+    assert process_historical_balances(database, database.msg_aggregator) is True
+
+    after_stop = _make_balance_event(start + 4000)
+    after_stop.asset = A_BTC
+    with database.user_write() as cursor:
+        history.add_history_events(cursor, [
+            _liquity_event(start + 3000, '6'), after_stop, _make_balance_event(start + 5000, '2'),
+        ])
+
+    with (
+        patch.object(historical_balances, 'METRICS_BATCH_SIZE', 1),
+        patch.object(
+            historical_balances, '_load_bucket_balances_before_ts',
+            wraps=historical_balances._load_bucket_balances_before_ts,
+        ) as load,
+        patch.object(Bucket, 'from_event', wraps=Bucket.from_event) as classify,
+    ):
+        assert process_historical_balances(
+            database, database.msg_aggregator, from_ts=TimestampMS(start + 3000),
+        ) is True
+
+    assert classify.call_count == 4  # Three replayed events and the new reward.
+    load.assert_called_once()
+    assert load.call_args.kwargs['buckets'] == {
+        Bucket(LOCATION_ETHEREUM, TEST_ADDR1, None, A_ETH.identifier),
+        Bucket(LOCATION_ETHEREUM, TEST_ADDR1, CPT_LIQUITY, A_ETH.identifier),
+    }
+    query = HistoricalBalancesFilterQuery.make(timestamp=Timestamp(start // 1000 + 5))
+    manager = HistoricalBalancesManager(database)
+    _, incremental = manager.get_balances(query, group_by_account=True)
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            "SELECT amount FROM history_events WHERE subtype='reward'",
+        ).fetchall() == [('1',)]
+        assert cursor.execute(
+            'SELECT metric_value FROM event_metrics WHERE timestamp=?', (start + 5000,),
+        ).fetchall() == [('13',)]
+        assert cursor.execute(
+            'SELECT 1 FROM event_metrics WHERE timestamp=?', (start + 4000,),
+        ).fetchone() is None
+
+    assert process_historical_balances(database, database.msg_aggregator) is True
+    _, rebuilt = manager.get_balances(query, group_by_account=True)
+    assert rebuilt == incremental

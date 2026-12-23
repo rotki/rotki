@@ -12,6 +12,7 @@ from rotkehlchen.constants.assets import A_BCH, A_BSV, A_BTC, A_ETC, A_ETH
 from rotkehlchen.constants.timing import BCH_BSV_FORK_TS, BTC_BCH_FORK_TS, ETH_DAO_FORK_TS
 from rotkehlchen.db.cache import DBCacheStatic
 from rotkehlchen.db.filtering import HistoricalBalancesFilterQuery, HistoryEventFilterQuery
+from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.settings import DBSettings
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.data_issues.diagnostics import trace_bucket
@@ -141,6 +142,29 @@ def test_chained_fork_backfill(database: DBHandler) -> None:
             assert cursor.execute(
                 "SELECT basis_removed FROM event_cost_basis WHERE asset='BSV'",
             ).fetchall() == [('100',)]
+
+
+def test_fork_credits_untouched_holdings(database: DBHandler) -> None:
+    """A replay from before the forks must credit holdings none of its events touch."""
+    buy, other = Timestamp(BTC_BCH_FORK_TS - 9), Timestamp(BTC_BCH_FORK_TS - 1)
+    with database.user_write() as cursor:
+        DBHistoryEvents(database).add_history_events(cursor, [
+            history_event(buy, LOCATION_BITCOIN, HistoryEventType.RECEIVE, asset=A_BTC, amount=3),
+        ])
+    assert process_historical_balances(database, database.msg_aggregator)
+    with database.user_write() as cursor:
+        DBHistoryEvents(database).add_history_events(cursor, [
+            make_evm_event(other, HistoryEventType.RECEIVE),
+        ])
+    for start in (TimestampMS(other * 1000), None):
+        assert process_historical_balances(database, database.msg_aggregator, from_ts=start)
+        with database.conn.read_ctx() as cursor:
+            assert cursor.execute(
+                "SELECT asset, timestamp, metric_value FROM event_metrics "
+                "WHERE asset IN ('BCH', 'BSV') ORDER BY timestamp",
+            ).fetchall() == [
+                ('BCH', BTC_BCH_FORK_TS * 1000, '3'), ('BSV', BCH_BSV_FORK_TS * 1000, '3'),
+            ]
 
 
 def test_fork_without_later_activity(database: DBHandler) -> None:
