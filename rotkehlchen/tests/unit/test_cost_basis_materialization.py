@@ -45,6 +45,7 @@ from rotkehlchen.chain.ethereum.modules.eth2.structures import ValidatorDetails,
 from rotkehlchen.chain.ethereum.modules.makerdao.constants import CPT_VAULT
 from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAccountingTreatment
 from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V2, CPT_AAVE_V3
+from rotkehlchen.chain.evm.decoding.thegraph.constants import CPT_THEGRAPH
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.concurrency import TaskCancelledError
 from rotkehlchen.constants import ZERO
@@ -54,6 +55,8 @@ from rotkehlchen.constants.assets import (
     A_ETH,
     A_ETH2,
     A_EUR,
+    A_GRT,
+    A_GRT_ARB,
     A_MKR,
     A_SAI,
     A_USD,
@@ -66,6 +69,7 @@ from rotkehlchen.db.accounting_rules import DBAccountingRules
 from rotkehlchen.db.cache import DBCacheStatic, mark_stale_from_ts
 from rotkehlchen.db.constants import (
     COST_BASIS_CALCULATION_VERSION,
+    HISTORICAL_BALANCES_CALCULATION_VERSION,
     HISTORY_MAPPING_KEY_STATE,
     HistoryEventLinkType,
     HistoryMappingState,
@@ -84,7 +88,7 @@ from rotkehlchen.externalapis.hyperliquid import HyperliquidAPI
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import MANUAL_PRICE_CHANGES_RETENTION_MS, GlobalDBHandler
 from rotkehlchen.history.data_issues.constants import IssueKind, IssueState
-from rotkehlchen.history.data_issues.diagnostics import get_accounting_health
+from rotkehlchen.history.data_issues.diagnostics import get_accounting_health, trace_bucket
 from rotkehlchen.history.data_issues.manager import DataIssuesManager
 from rotkehlchen.history.data_issues.types import DataIssueFilters
 from rotkehlchen.history.events.structures.asset_movement import AssetMovement
@@ -95,6 +99,7 @@ from rotkehlchen.history.events.structures.types import HistoryEventSubType, His
 from rotkehlchen.history.price import HistoricalOracleState, PriceHistorian
 from rotkehlchen.history.types import HistoricalPrice, HistoricalPriceOracle
 from rotkehlchen.locations.constants import (
+    LOCATION_ARBITRUM_ONE,
     LOCATION_BINANCE,
     LOCATION_BITCOIN,
     LOCATION_COINBASE,
@@ -12550,3 +12555,231 @@ def test_lp_user_pool_separate_share_contract_cost_basis(database: DBHandler) ->
     assert not DataIssuesManager(database).list_issues(
         DataIssueFilters(kind=IssueKind.INCOMPLETE_SWAP),
     )
+
+
+@pytest.mark.parametrize('auto_create', [False, True])
+def test_thegraph_partial_withdrawal(database: DBHandler, auto_create: bool) -> None:
+    """Only the final excess is income. Preserve principal basis and isolate other accounts."""
+    events_db = DBHistoryEvents(database)
+    _add_rule(database, HistoryEventType.RECEIVE, HistoryEventSubType.REWARD)
+    events = [
+        _event(1, '10', HistoryEventType.RECEIVE, asset=A_GRT),
+        _event(2, '10', HistoryEventType.STAKING, HistoryEventSubType.DEPOSIT_ASSET,
+               asset=A_GRT, counterparty=CPT_THEGRAPH),
+        _event(3, '4', HistoryEventType.STAKING, HistoryEventSubType.REMOVE_ASSET,
+               asset=A_GRT, counterparty=CPT_THEGRAPH),
+        _event(4, '3', HistoryEventType.STAKING, HistoryEventSubType.REMOVE_ASSET,
+               asset=A_GRT, counterparty=CPT_THEGRAPH, location_label=TEST_ADDR2),
+        _event(5, '8', HistoryEventType.STAKING, HistoryEventSubType.REMOVE_ASSET,
+               asset=A_GRT, counterparty=CPT_THEGRAPH),
+    ]
+    with database.user_write() as cursor:
+        database.set_settings(cursor, ModifiableDBSettings(auto_create_profit_events=auto_create))
+        ids = [events_db.add_history_event(cursor, event) for event in events]
+
+    def price(from_asset: Asset, to_asset: Asset, timestamp: Timestamp) -> Price:
+        return Price(FVal({_ts(1): 2, _ts(5): 5}[timestamp]))
+
+    with patch('rotkehlchen.tasks.cost_basis.PriceHistorian') as historian:
+        historian.return_value.query_historical_price = price
+        for run in ('initial', 'upgrade', 'partial'):
+            if run == 'upgrade':
+                with database.user_write() as cursor:
+                    database.set_static_cache(
+                        cursor, DBCacheStatic.HISTORICAL_BALANCES_CALCULATION_VERSION,
+                        str(HISTORICAL_BALANCES_CALCULATION_VERSION - 1),
+                    )
+                    database.set_static_cache(
+                        cursor, DBCacheStatic.COST_BASIS_CALCULATION_VERSION,
+                        str(COST_BASIS_CALCULATION_VERSION - 1),
+                    )
+                database.invalidate_outdated_historical_balances()
+                database.invalidate_outdated_cost_basis()
+                assert _rows(database) == []
+            elif run == 'partial':
+                with database.user_write() as cursor:
+                    mark_stale_from_ts(write_cursor=cursor, from_ts=_ts_ms(5))
+            assert process_balances_and_cost_basis(
+                database, database.msg_aggregator, from_ts=_ts_ms(5) if run == 'partial' else None,
+            )
+            with database.conn.read_ctx() as cursor:
+                assert database.get_settings(cursor).auto_create_profit_events is auto_create
+                assert cursor.execute(
+                    'SELECT protocol, metric_value FROM event_metrics WHERE event_identifier=? '
+                    'ORDER BY protocol', (ids[-1],),
+                ).fetchall() == [(None, '12'), (CPT_THEGRAPH, '0')]
+                assert cursor.execute(
+                    'SELECT amount FROM history_events WHERE identifier=?', (ids[-1],),
+                ).fetchone() == ('6' if auto_create else '8',)
+                assert cursor.execute('SELECT COUNT(*) FROM history_events').fetchone() == (
+                    6 if auto_create else 5,
+                )
+                assert cursor.execute(
+                    'SELECT location_label, realized_pnl FROM event_cost_basis WHERE is_taxable=1',
+                ).fetchall() == [(TEST_ADDR1, '10')]
+                assert cursor.execute(
+                    'SELECT amount FROM history_events WHERE identifier=? AND subtype=?',
+                    (ids[3], HistoryEventSubType.REMOVE_ASSET.serialize()),
+                ).fetchone() == ('3',)
+
+        with database.user_write() as cursor:
+            spend_id = events_db.add_history_event(cursor, _event(
+                6, '12', HistoryEventType.SPEND, asset=A_GRT,
+            ))
+        assert process_balances_and_cost_basis(database, database.msg_aggregator)
+        assert _spend_row(database, str(spend_id))[2] == FVal(30)  # 10 * 2 + 2 * 5
+
+        _add_rule(
+            database, HistoryEventType.RECEIVE, HistoryEventSubType.REWARD,
+            counterparty=CPT_THEGRAPH, taxable=False,
+        )
+        assert process_cost_basis(database, database.msg_aggregator)
+        assert all(taxable == 0 for taxable, in _rows(database, 'is_taxable'))
+        assert _spend_row(database, str(spend_id))[2] == FVal(30)
+
+
+@pytest.mark.parametrize('auto_create', [False, True])
+@pytest.mark.parametrize(('principal', 'expected_basis'), [
+    ('1000', 2055), ('900', 2255), (None, 55),
+])
+def test_thegraph_migrated_principal(
+        database: DBHandler,
+        auto_create: bool,
+        principal: str | None,
+        expected_basis: int,
+) -> None:
+    """L1 principal and its original basis travel to the L2 delegator, even across accounts."""
+    _add_rule(database, HistoryEventType.RECEIVE, HistoryEventSubType.REWARD)
+    migration = _event(
+        3, '1000', HistoryEventType.INFORMATIONAL, asset=A_GRT, counterparty=CPT_THEGRAPH,
+    )
+    migration.extra_data = {'delegator_l2': TEST_ADDR2}
+    events = [] if principal is None else [
+        _event(1, principal, HistoryEventType.RECEIVE, asset=A_GRT),
+        _event(2, principal, HistoryEventType.STAKING, HistoryEventSubType.DEPOSIT_ASSET,
+               asset=A_GRT, counterparty=CPT_THEGRAPH),
+    ]
+    events += [
+        migration,
+        make_evm_event(_ts(4), HistoryEventType.RECEIVE, '10', asset=A_GRT_ARB,
+                       location=LOCATION_ARBITRUM_ONE, location_label=TEST_ADDR2),
+        make_evm_event(_ts(5), HistoryEventType.STAKING, '10', HistoryEventSubType.DEPOSIT_ASSET,
+                       A_GRT_ARB, LOCATION_ARBITRUM_ONE, TEST_ADDR2, CPT_THEGRAPH),
+        make_evm_event(_ts(6), HistoryEventType.STAKING, '1015', HistoryEventSubType.REMOVE_ASSET,
+                       A_GRT_ARB, LOCATION_ARBITRUM_ONE, TEST_ADDR2, CPT_THEGRAPH),
+        make_evm_event(_ts(7), HistoryEventType.SPEND, '1015', asset=A_GRT_ARB,
+                       location=LOCATION_ARBITRUM_ONE, location_label=TEST_ADDR2),
+    ]
+    with database.user_write() as cursor:
+        database.set_settings(cursor, ModifiableDBSettings(auto_create_profit_events=auto_create))
+        ids = [DBHistoryEvents(database).add_history_event(cursor, event) for event in events]
+
+    def price(from_asset: Asset, to_asset: Asset, timestamp: Timestamp) -> Price:
+        return Price(FVal({_ts(1): 2, _ts(3): 4, _ts(4): 3, _ts(6): 5}[timestamp]))
+
+    with patch('rotkehlchen.tasks.cost_basis.PriceHistorian') as historian:
+        historian.return_value.query_historical_price = price
+        assert process_balances_and_cost_basis(database, database.msg_aggregator)
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT realized_pnl FROM event_cost_basis WHERE is_taxable=1 ORDER BY timestamp',
+        ).fetchall() == ([('400',), ('25',)] if principal == '900' else [('25',)])
+        assert cursor.execute(
+            'SELECT kind FROM data_issues WHERE kind IN (?, ?)',
+            (IssueKind.NEGATIVE_BALANCE.value, IssueKind.MISSING_COST_BASIS.value),
+        ).fetchall() == []
+        if principal is None:
+            assert cursor.execute(
+                'SELECT basis_per_unit FROM event_cost_basis WHERE event_identifier=?', (ids[0],),
+            ).fetchall() == [('0',)]
+    assert _spend_row(database, str(ids[-1]))[2] == FVal(expected_basis)
+    if principal == '900':
+        _add_rule(
+            database, HistoryEventType.RECEIVE, HistoryEventSubType.REWARD,
+            counterparty=CPT_THEGRAPH, taxable=False,
+        )
+        with patch('rotkehlchen.tasks.cost_basis.PriceHistorian') as historian:
+            historian.return_value.query_historical_price = price
+            assert process_cost_basis(database, database.msg_aggregator)
+        assert all(taxable == 0 for taxable, in _rows(database, 'is_taxable'))
+
+    for bucket, expected in (
+        (Bucket(LOCATION_ETHEREUM, TEST_ADDR1, CPT_THEGRAPH, A_GRT.identifier),
+         [] if principal is None else [principal, '0']),
+        (Bucket(LOCATION_ARBITRUM_ONE, TEST_ADDR2, CPT_THEGRAPH, A_GRT_ARB.identifier),
+         ['1000', '1010', '0']),
+    ):
+        trace = trace_bucket(database, bucket)
+        assert [row['balance_after'] for row in trace['rows']] == expected
+        assert [row['stored_balance'] for row in trace['rows']] == expected
+
+
+@pytest.mark.parametrize('auto_create', [False, True])
+def test_thegraph_exhausted_delegation(database: DBHandler, auto_create: bool) -> None:
+    """A later reward can be all profit only after a known delegation was returned."""
+    _add_rule(database, HistoryEventType.RECEIVE, HistoryEventSubType.REWARD)
+    events = [
+        _event(1, '100', HistoryEventType.RECEIVE, asset=A_GRT),
+        _event(2, '100', HistoryEventType.STAKING, HistoryEventSubType.DEPOSIT_ASSET,
+               asset=A_GRT, counterparty=CPT_THEGRAPH),
+        *(_event(at, amount, HistoryEventType.STAKING, HistoryEventSubType.REMOVE_ASSET,
+                 asset=A_GRT, counterparty=CPT_THEGRAPH)
+          for at, amount in ((3, '60'), (4, '45'), (5, '5'))),
+        _event(2, '0', HistoryEventType.STAKING, HistoryEventSubType.DEPOSIT_ASSET,
+               asset=A_GRT, counterparty=CPT_THEGRAPH, location_label=TEST_ADDR2),
+        *(_event(at, '5', HistoryEventType.STAKING, HistoryEventSubType.REMOVE_ASSET,
+                 asset=A_GRT, counterparty=CPT_THEGRAPH, location_label=TEST_ADDR2)
+          for at in (6, 7)),
+    ]
+    with database.user_write() as cursor:
+        database.set_settings(cursor, ModifiableDBSettings(auto_create_profit_events=auto_create))
+        DBHistoryEvents(database).add_history_events(cursor, events)
+
+    with patch('rotkehlchen.tasks.cost_basis.PriceHistorian') as historian:
+        historian.return_value.query_historical_price.return_value = Price(FVal(2))
+        for from_ts in (None, _ts_ms(5)):
+            if from_ts is not None:
+                with database.user_write() as cursor:
+                    mark_stale_from_ts(write_cursor=cursor, from_ts=from_ts)
+            assert process_balances_and_cost_basis(
+                database, database.msg_aggregator, from_ts=from_ts,
+            )
+            with database.conn.read_ctx() as cursor:
+                assert cursor.execute(
+                    'SELECT location_label, realized_pnl FROM event_cost_basis WHERE is_taxable=1',
+                ).fetchall() == [(TEST_ADDR1, '10')] * 2
+                assert cursor.execute(
+                    'SELECT DISTINCT location_label, kind FROM data_issues WHERE kind IN (?, ?) '
+                    'ORDER BY kind',
+                    (IssueKind.NEGATIVE_BALANCE.value, IssueKind.MISSING_COST_BASIS.value),
+                ).fetchall() == [
+                    (TEST_ADDR2, IssueKind.MISSING_COST_BASIS.value),
+                    (TEST_ADDR2, IssueKind.NEGATIVE_BALANCE.value),
+                ]
+
+
+def test_thegraph_reward_trace(database: DBHandler) -> None:
+    events = [
+        _event(1, '100', HistoryEventType.RECEIVE, asset=A_GRT),
+        *(_event(at, amount, HistoryEventType.STAKING, subtype, asset=A_GRT,
+                 counterparty=CPT_THEGRAPH) for at, amount, subtype in (
+            (2, '100', HistoryEventSubType.DEPOSIT_ASSET),
+            (3, '105', HistoryEventSubType.REMOVE_ASSET),
+            (4, '50', HistoryEventSubType.DEPOSIT_ASSET),
+            (5, '20', HistoryEventSubType.REMOVE_ASSET),
+        )),
+    ]
+    with database.user_write() as cursor:
+        database.set_settings(cursor, ModifiableDBSettings(auto_create_profit_events=False))
+        DBHistoryEvents(database).add_history_events(cursor, events)
+    assert process_historical_balances(database, database.msg_aggregator)
+    trace = trace_bucket(
+        database, Bucket(LOCATION_ETHEREUM, TEST_ADDR1, CPT_THEGRAPH, A_GRT.identifier),
+    )
+    assert [
+        (row['signed_amount'], row['balance_after'], row['status']) for row in trace['rows']
+    ] == [
+        ('100', '100', 'applied'), ('-100', '0', 'applied'),
+        ('50', '50', 'applied'), ('-20', '30', 'applied'),
+    ]
+    assert trace['summary']['stored_balance_mismatches'] == 0

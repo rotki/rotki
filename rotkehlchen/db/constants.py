@@ -87,13 +87,10 @@ COST_BASIS_SETTINGS: Final = (
     'treat_eth2_as_eth',
     'negative_balance_dust_threshold',
 )
-# Keep at 1 until history-based accounting ships. After release, bump when previously
-# materialized rows need recomputing (see `invalidate_outdated_cost_basis`).
+# Keep both versions at 1 until history-based accounting ships. After release, bump the
+# affected version when previously stored balances or cost basis need recomputing.
 COST_BASIS_CALCULATION_VERSION: Final = 1
-# Bumped whenever a change to historical balance processing makes stored metrics or stops
-# computed before wrong, so that profiles holding such state compute all of them again, see
-# `invalidate_outdated_historical_balances`.
-HISTORICAL_BALANCES_CALCULATION_VERSION: Final = 3
+HISTORICAL_BALANCES_CALCULATION_VERSION: Final = 1
 LINKABLE_ACCOUNTING_PROPERTIES = Literal[
     'taxable',
     'count_entire_amount_spend',

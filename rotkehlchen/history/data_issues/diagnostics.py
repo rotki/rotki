@@ -24,7 +24,9 @@ from rotkehlchen.assets.asset import Asset
 from rotkehlchen.assets.resolver import AssetResolver
 from rotkehlchen.assets.types import AssetFlag
 from rotkehlchen.balances.dust import clamp_dust_negative_balance
+from rotkehlchen.chain.evm.decoding.thegraph.constants import CPT_THEGRAPH
 from rotkehlchen.constants import ZERO
+from rotkehlchen.constants.assets import A_GRT, A_GRT_ARB
 from rotkehlchen.db.cache import DBCacheStatic
 from rotkehlchen.db.constants import TX_DECODED, HistoryMappingState
 from rotkehlchen.db.filtering import DataIssuesFilterQuery, HistoryEventFilterQuery
@@ -51,9 +53,15 @@ from rotkehlchen.history.data_issues.reconciliation import get_reconciliation_re
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.history.events.structures.types import EventDirection
 from rotkehlchen.locations.chains import EVM_LOCATIONS, location_to_chain_id
+from rotkehlchen.locations.constants import LOCATION_ARBITRUM_ONE
 from rotkehlchen.locations.types import LocationIdentifier
 from rotkehlchen.logging import RotkehlchenLogsAdapter
-from rotkehlchen.tasks.historical_balances import Bucket, get_single_exchange_labels
+from rotkehlchen.tasks.historical_balances import (
+    Bucket,
+    BucketEffectRule,
+    delegation_reward,
+    get_single_exchange_labels,
+)
 from rotkehlchen.types import SPAM_PROTOCOL, EventMetricKey, TimestampMS
 from rotkehlchen.utils.misc import ts_now
 
@@ -502,14 +510,23 @@ def _trace_rows(
     negative_balance_dust_threshold = settings.negative_balance_dust_threshold
     rebasing_assets = GlobalDBHandler.get_asset_ids_with_flag(AssetFlag.REBASING)
     rebasing = bucket.asset in rebasing_assets
+    assets = _bucket_event_assets(bucket=bucket, treat_eth2_as_eth=treat_eth2_as_eth)
+    location: LocationIdentifier | None = LocationIdentifier(bucket.location)
+    if (
+        bucket.protocol == CPT_THEGRAPH and location == LOCATION_ARBITRUM_ONE and
+        bucket.asset == A_GRT_ARB.identifier
+    ):
+        # The incoming delegation is recorded on Ethereum, with the L1 asset.
+        location = None
+        assets = (*assets, A_GRT)
     event_filter = HistoryEventFilterQuery.make(
         order_by_rules=[
             ('timestamp', True),
             ('sequence_index', True),
             ('history_events_identifier', True),
         ],
-        location=bucket.location,  # type: ignore[arg-type]  # the bucket location is a location identifier
-        assets=_bucket_event_assets(bucket=bucket, treat_eth2_as_eth=treat_eth2_as_eth),
+        location=location,
+        assets=assets,
         exclude_ignored_assets=True,
         exclude_untracked_withdrawals=True,
     )
@@ -530,6 +547,7 @@ def _trace_rows(
 
     rows: list[dict[str, Any]] = []
     balance, stopped, awaiting_rebase = ZERO, False, False
+    has_balance = False
     stored_mismatches = 0
     balance_metric = EventMetricKey.BALANCE.serialize()
     rebase_metric = EventMetricKey.REBASE_YIELD.serialize()
@@ -540,7 +558,10 @@ def _trace_rows(
             single_exchange_labels=single_exchange_labels,
         )
         for effect_bucket, direction in effects:
-            if effect_bucket != bucket:
+            if effect_bucket != bucket or (
+                rule == BucketEffectRule.DELEGATION_MIGRATION and
+                direction == EventDirection.OUT and not has_balance
+            ):
                 continue
 
             signed = event.amount if direction == EventDirection.IN else -event.amount
@@ -552,7 +573,12 @@ def _trace_rows(
             elif event.amount < ZERO:  # the processor stops the bucket without applying the amount
                 status, stopped, after, awaiting_rebase = 'stop', True, before, False
             else:
+                if direction == EventDirection.OUT and has_balance and event.amount > before:
+                    signed += delegation_reward(
+                        event, bucket, before, negative_balance_dust_threshold,
+                    )
                 after = before + signed
+                has_balance = True
                 if (
                     event.identifier is not None and
                     (rebase_yield := stored.get((event.identifier, rebase_metric))) is not None
