@@ -204,7 +204,7 @@ class HistoricalBalancesManager:
                 WHERE metric_key = ? {filter_str}
                 AND asset NOT IN (SELECT value FROM multisettings WHERE name='ignored_asset')
                 ORDER BY location, location_label, protocol, asset, timestamp,
-                         sequence_index, event_identifier
+                         sequence_index, event_identifier, id
                 """,
                 query_bindings,
             )
@@ -759,7 +759,7 @@ class HistoricalBalancesManager:
                         SELECT
                             timestamp,
                             metric_value AS balance,
-                            sequence_index, event_identifier,
+                            sequence_index, event_identifier, id,
                             location,
                             location_label,
                             protocol,
@@ -773,18 +773,18 @@ class HistoricalBalancesManager:
                     with_prev AS (
                         SELECT
                             timestamp,
-                            sequence_index, event_identifier,
+                            sequence_index, event_identifier, id,
                             balance,
                             LAG(balance) OVER (
                                 PARTITION BY location, location_label, protocol, asset
-                                ORDER BY timestamp, sequence_index, event_identifier
+                                ORDER BY timestamp, sequence_index, event_identifier, id
                             ) AS prev_balance
                         FROM all_events
                     )
                     SELECT timestamp, sequence_index, event_identifier, balance, prev_balance
                     FROM with_prev
                     WHERE timestamp >= ? AND timestamp <= ?
-                    ORDER BY timestamp, sequence_index, event_identifier
+                    ORDER BY timestamp, sequence_index, event_identifier, id
                     """,
                     (metric_key, *chunk, from_ts_ms, to_ts_ms),
                 ).fetchall()
@@ -847,7 +847,7 @@ class HistoricalBalancesManager:
                            asset, metric_value
                     FROM event_metrics
                     WHERE metric_key = ? AND timestamp BETWEEN ? AND ? {visible}
-                    ORDER BY timestamp, sequence_index, event_identifier""",
+                    ORDER BY timestamp, sequence_index, event_identifier, id""",
                 (
                     DAY_IN_MILLISECONDS, DAY_IN_MILLISECONDS, EventMetricKey.BALANCE.serialize(),
                     from_ts_ms, to_ts_ms,
@@ -945,7 +945,7 @@ class HistoricalBalancesManager:
                     WHERE em.metric_key = ? AND em.location = ? AND em.location_label = ?
                     AND em.protocol IS NULL AND em.asset = ?
                     AND (? IS NULL OR em.timestamp <= ?)
-                    ORDER BY em.timestamp, em.sequence_index, em.event_identifier
+                    ORDER BY em.timestamp, em.sequence_index, em.event_identifier, em.id
                     """,
                     (
                         evm_chain.serialize_for_db(),

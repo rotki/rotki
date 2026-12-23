@@ -621,7 +621,8 @@ def _load_bucket_balances_before_ts(
                         WHERE metric_key = ? AND location = r.location
                             AND location_label IS r.label AND protocol IS r.protocol
                             AND asset = r.asset AND timestamp < ?
-                        ORDER BY timestamp DESC, sequence_index DESC, event_identifier DESC LIMIT 1
+                        ORDER BY timestamp DESC, sequence_index DESC, event_identifier DESC,
+                                 id DESC LIMIT 1
                     ) FROM requested r""",
                 [*(field for bucket in chunk for field in bucket),
                  EventMetricKey.BALANCE.serialize(), from_ts],
@@ -1592,6 +1593,16 @@ def _apply_to_buckets(
         bucket_directions: BucketEffects,
 ) -> None:
     """Apply the given event to the buckets it affects."""
+    # A self-transfer has one closing balance. Applying its debit independently can
+    # create a false negative stop before the matching credit reaches the same bucket.
+    self_transfer = (
+        len(bucket_directions) == 2 and
+        bucket_directions[0][0] == bucket_directions[1][0] and
+        bucket_directions[0][1] != bucket_directions[1][1]
+    )
+    if self_transfer:
+        bucket_directions = bucket_directions[:1]
+
     for bucket_idx, (bucket, direction) in enumerate(bucket_directions):
         if (
             direction == EventDirection.OUT and bucket.protocol == CPT_THEGRAPH and
@@ -1650,7 +1661,7 @@ def _apply_to_buckets(
             bucket_balances[bucket] = event.amount
             continue
 
-        raw_new_balance = (
+        raw_new_balance = current_balance if self_transfer else (
             current_balance + event.amount if direction == EventDirection.IN else
             current_balance - event.amount
         )

@@ -6323,6 +6323,74 @@ def test_profit_split_replay_order(database: DBHandler, interleaved: bool) -> No
                 )
 
 
+@pytest.mark.parametrize('amount', ['3', '12'])
+def test_self_transfer_closing_balance(database: DBHandler, amount: str) -> None:
+    """Both legs affect one bucket, even when the recorded opening balance is incomplete."""
+    transfer = _make_balance_event(2000, amount)
+    transfer.event_type = HistoryEventType.TRANSFER
+    transfer.address = TEST_ADDR1
+    history = DBHistoryEvents(database)
+    with database.user_write() as cursor:
+        history.add_history_events(cursor, [_make_balance_event(1000, '9'), transfer])
+    assert process_historical_balances(database, database.msg_aggregator)
+    manager = HistoricalBalancesManager(database)
+    assert manager.get_balances(HistoricalBalancesFilterQuery.make(timestamp=Timestamp(2))) == (
+        False, {A_ETH: FVal(9)},
+    )
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT metric_value FROM event_metrics WHERE timestamp=2000',
+        ).fetchall() == [('9',)]
+    with database.user_write() as cursor:
+        history.add_history_event(cursor, _make_balance_event(3000, '1'))
+    assert process_historical_balances(
+        database, database.msg_aggregator, from_ts=TimestampMS(3000),
+    )
+    assert manager.get_balances(HistoricalBalancesFilterQuery.make(timestamp=Timestamp(3))) == (
+        False, {A_ETH: FVal(10)},
+    )
+
+
+def test_legacy_self_transfer_metrics(database: DBHandler) -> None:
+    """Older replays persisted the intermediate debit before the closing credit."""
+    history = DBHistoryEvents(database)
+    transfer = _make_balance_event(2000, '3')
+    transfer.event_type = HistoryEventType.TRANSFER
+    transfer.address = TEST_ADDR1
+    with database.user_write() as cursor:
+        opening = history.add_history_event(cursor, _make_balance_event(1000, '9'))
+        event_id = history.add_history_event(cursor, transfer)
+    assert opening is not None and event_id is not None
+    assert process_historical_balances(database, database.msg_aggregator)
+    assert _flush_metrics_batch(
+        database=database,
+        metrics_batch=[
+            (opening, LOCATION_ETHEREUM, TEST_ADDR1, None, 'balance', '9', 'ETH', 1000, 0, 1000),
+            (event_id, LOCATION_ETHEREUM, TEST_ADDR1, None, 'balance', '6', 'ETH', 2000, 0, 2000),
+            (event_id, LOCATION_ETHEREUM, TEST_ADDR1, None, 'balance', '9', 'ETH', 2000, 0, 2000),
+        ],
+        from_ts=None,
+        first_batch_written=False,
+    )
+    manager = HistoricalBalancesManager(database)
+    query = HistoricalBalancesFilterQuery.make(timestamp=Timestamp(2))
+    assert manager.get_balances(query) == (False, {A_ETH: FVal(9)})
+    assert manager.get_historical_netvalue(Timestamp(0), Timestamp(2)) == (
+        False, ([Timestamp(0)], [{'ETH': FVal(9)}]),
+    )
+    assert manager.get_assets_amounts_event_metrics((A_ETH,), Timestamp(0), Timestamp(2)) == (
+        False, {Timestamp(1): FVal(9), Timestamp(2): FVal(9)},
+    )
+    with database.user_write() as cursor:
+        history.add_history_event(cursor, _make_balance_event(3000, '1'))
+    assert process_historical_balances(
+        database, database.msg_aggregator, from_ts=TimestampMS(3000),
+    )
+    assert manager.get_balances(HistoricalBalancesFilterQuery.make(timestamp=Timestamp(3))) == (
+        False, {A_ETH: FVal(10)},
+    )
+
+
 @pytest.mark.parametrize('db_settings', [{'auto_create_profit_events': True}])
 def test_profit_split_moves_rebasing_checkpoint(database: DBHandler) -> None:
     """A shifted transfer must still reconcile only after all same-time token activity."""

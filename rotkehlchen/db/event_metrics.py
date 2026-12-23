@@ -33,7 +33,7 @@ def latest_balance_metrics(
                 WHERE metric_key = ? AND location = b.location AND asset = b.asset
                     AND location_label IS b.location_label AND protocol IS b.protocol
                     AND timestamp = b.last_ts
-                ORDER BY sequence_index DESC, event_identifier DESC LIMIT 1
+                ORDER BY sequence_index DESC, event_identifier DESC, id DESC LIMIT 1
             )""",
         (metric_key, *bindings, metric_key),
     )

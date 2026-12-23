@@ -429,7 +429,7 @@ def _issue_still_reproduces(cursor: DBCursor, issue: DataIssue, tolerance: FVal)
 
     latest_balance = cursor.execute(
         f'SELECT metric_value FROM event_metrics WHERE {bucket_filter} AND timestamp<=? '
-        'ORDER BY timestamp DESC, sequence_index DESC, event_identifier DESC LIMIT 1',
+        'ORDER BY timestamp DESC, sequence_index DESC, event_identifier DESC, id DESC LIMIT 1',
         (*bucket_bindings, cutoff),
     ).fetchone()
     return latest_balance is None or balances_match(
