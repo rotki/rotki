@@ -26,6 +26,7 @@ from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.externalapis.coingecko import NftFloorPrice
 from rotkehlchen.fval import FVal
+from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.oracles.structures import CurrentPriceOracle
 from rotkehlchen.tests.utils.api import api_url_for, assert_proper_sync_response_with_result
 from rotkehlchen.tests.utils.factories import make_evm_address
@@ -81,8 +82,9 @@ def _nft_id(token: EvmToken, owner: str | None = None) -> str:
 
 def test_coingecko_floor_price(coingecko: Coingecko) -> None:
     """Test that the floor price is in ETH if that is the currency of the collection, else in USD,
-    and that a collection that CoinGecko does not know or that has no floor has none"""
-    eth, usd, unknown, no_floor, zero, broken = (make_evm_address() for _ in range(6))
+    that a collection that CoinGecko does not know or that has no floor has none, and that an
+    answer that is not the one of a collection is a failure, which keeps the known price"""
+    eth, usd, unknown, no_floor, zero, broken, empty, no_floor_key, bad_floor = (make_evm_address() for _ in range(9))  # noqa: E501
     answers: dict[str, tuple[int, Any]] = {
         eth: (200, {'native_currency': 'ethereum', 'floor_price': {'native_currency': 5.97, 'usd': 8745.06}}),  # noqa: E501
         usd: (200, {'native_currency': 'apecoin', 'floor_price': {'native_currency': 1000, 'usd': 300}}),  # noqa: E501
@@ -90,6 +92,9 @@ def test_coingecko_floor_price(coingecko: Coingecko) -> None:
         no_floor: (200, {'native_currency': 'ethereum', 'floor_price': None}),
         zero: (200, {'native_currency': 'ethereum', 'floor_price': {'native_currency': 0, 'usd': 0}}),  # noqa: E501
         broken: (200, {'native_currency': 'ethereum', 'floor_price': {'native_currency': 'a lot'}}),  # noqa: E501
+        empty: (200, []),
+        no_floor_key: (200, {'native_currency': 'ethereum'}),
+        bad_floor: (200, {'native_currency': 'ethereum', 'floor_price': '5.97'}),
     }
 
     def get(url: str, **_: Any) -> Mock:
@@ -105,9 +110,10 @@ def test_coingecko_floor_price(coingecko: Coingecko) -> None:
         assert coingecko.nft_floor_price(usd) == NftFloorPrice(price=FVal(300), asset=A_USD)
         for contract in (unknown, no_floor, zero):
             assert coingecko.nft_floor_price(contract) is None
-        with pytest.raises(RemoteError) as error:
-            coingecko.nft_floor_price(broken)
-        assert error.value.cause == FailureCause.BAD_DATA
+        for contract in (broken, empty, no_floor_key, bad_floor):
+            with pytest.raises(RemoteError) as error:
+                coingecko.nft_floor_price(contract)
+            assert error.value.cause == FailureCause.BAD_DATA
 
 
 def test_when_floor_prices_are_asked(globaldb: Any, freezer: Any) -> None:  # pylint: disable=unused-argument
@@ -263,6 +269,75 @@ def test_floor_prices_of_held_nfts(
     freezer.tick(DAY_IN_SECONDS)
     nfts.update_floor_prices(coingecko)  # type: ignore[arg-type]
     assert prices()[_nft_id(ape)] == (ZERO, False)
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1]])
+@pytest.mark.parametrize('ethereum_modules', [['nfts']])
+@pytest.mark.parametrize('mocked_current_prices', [{A_ETH: 2000}])
+def test_floor_prices_are_not_edits_of_the_user(
+        blockchain: ChainsAggregator,
+        inquirer: Any,  # pylint: disable=unused-argument
+        freezer: Any,
+) -> None:
+    """Test that refreshing the floor prices does not make the DB look newer for premium sync,
+    whether there are no NFTs or the floor price is the same, and only writes when it changes"""
+    freezer.move_to('2026-01-01 00:00:00')
+    database = blockchain.database
+    nfts = blockchain.get_module('nfts')
+    assert nfts is not None
+    coingecko = FakeCoingecko({})
+    with database.conn.read_ctx() as cursor:
+        last_write = database.get_setting(cursor, 'last_write_ts')
+
+    freezer.tick(HOUR_IN_SECONDS)
+    nfts.update_floor_prices(coingecko)  # type: ignore[arg-type]
+    with database.conn.read_ctx() as cursor:
+        assert database.get_setting(cursor, 'last_write_ts') == last_write  # no NFTs
+
+    ape = _create_token(database)
+    hold_nfts_on_chain(database, {_nft_id(ape): TEST_ACC1})
+    nfts._save_held_nfts()
+    with database.conn.read_ctx() as cursor:
+        last_write = database.get_setting(cursor, 'last_write_ts')
+    coingecko.prices[ape.evm_address] = NftFloorPrice(price=FVal(2), asset=A_ETH)
+    freezer.tick(HOUR_IN_SECONDS)
+    nfts.update_floor_prices(coingecko)  # type: ignore[arg-type]
+    with patch.object(database.conn, 'write_ctx', wraps=database.conn.write_ctx) as write_ctx:
+        freezer.tick(DAY_IN_SECONDS)
+        nfts.update_floor_prices(coingecko)  # type: ignore[arg-type]
+    assert len(coingecko.asked) == 2
+    assert write_ctx.call_count == 0  # the floor price is the same
+    with database.conn.read_ctx() as cursor:
+        assert database.get_setting(cursor, 'last_write_ts') == last_write
+
+    entries = nfts.get_db_nft_balances(NFTFilterQuery.make())['entries']
+    assert [(x['price_in_asset'], x['is_floor_price']) for x in entries] == [(FVal(2), True)]
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1]])
+@pytest.mark.parametrize('ethereum_modules', [['nfts']])
+@pytest.mark.parametrize('mocked_current_prices', [{A_ETH: 2000}])
+@pytest.mark.parametrize('manual_price', [ZERO, FVal(3)])
+def test_no_floor_price_for_a_token_with_a_manual_price(
+        blockchain: ChainsAggregator,
+        inquirer: Any,  # pylint: disable=unused-argument
+        manual_price: FVal,
+) -> None:
+    """Test that CoinGecko is not asked about the collection of an NFT whose token has a manual
+    price, also of zero, so that it does not learn which collections the user holds"""
+    database = blockchain.database
+    ape = _create_token(database)
+    hold_nfts_on_chain(database, {_nft_id(ape): TEST_ACC1})
+    nfts = blockchain.get_module('nfts')
+    assert nfts is not None
+    GlobalDBHandler.add_manual_latest_price(
+        from_asset=Asset(ape.identifier),
+        to_asset=A_ETH,
+        price=Price(manual_price),
+    )
+    coingecko = FakeCoingecko({ape.evm_address: NftFloorPrice(price=FVal(2), asset=A_ETH)})
+    nfts.update_floor_prices(coingecko)  # type: ignore[arg-type]
+    assert coingecko.asked == []
 
 
 @pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1]])

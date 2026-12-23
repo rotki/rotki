@@ -443,14 +443,22 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
                 )}
             )
 
-        contracts: dict[str, ChecksumEvmAddress] = {}  # identifier in the nfts table -> contract
-        for identifier, nft in held_nfts.items():
+        candidates = {
+            identifier: nft.token_id for identifier, nft in held_nfts.items()
             if (
                 identifier not in left_out and nft.token_id not in left_out and
                 nft.token_id.startswith(NFT_TOKEN_PREFIXES[0]) and
-                not nft.token_id.startswith(UNISWAP_V3_POSITION_PREFIX) and
-                (token := _get_shown_token(nft.token_id)) is not None
-            ):
+                not nft.token_id.startswith(UNISWAP_V3_POSITION_PREFIX)
+            )
+        }
+        # a manual price of the token itself, even zero, is the one the user chose
+        manually_priced = {asset.identifier for asset in GlobalDBHandler.get_manual_current_prices(
+            assets=[Asset(token_id) for token_id in set(candidates.values())],
+        )}
+
+        contracts: dict[str, ChecksumEvmAddress] = {}  # identifier in the nfts table -> contract
+        for identifier, token_id in candidates.items():
+            if token_id not in manually_priced and (token := _get_shown_token(token_id)) is not None:  # noqa: E501
                 contracts[identifier] = token.evm_address
 
         return contracts
@@ -458,35 +466,50 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
     def _write_floor_prices(self, contracts: dict[str, ChecksumEvmAddress]) -> None:
         """Give the saved floor prices of their collections to the given NFTs (identifier ->
         contract) that have no manual price or one of OpenSea. A floor price that is no longer
-        known, or of an NFT that should not have one, is removed."""
-        floor_prices = get_floor_prices(set(contracts.values()))
-        with self.db.user_write() as write_cursor:
-            to_set, to_remove = [], []
-            for identifier, last_price, source in write_cursor.execute(
-                'SELECT identifier, last_price, price_source FROM nfts WHERE manual_price=0',
-            ).fetchall():
-                if source == 'O' and deserialize_fval_or_zero(last_price, 'last_price', 'nfts') != ZERO:  # noqa: E501
-                    continue  # the price of OpenSea is the one of this NFT
+        known, or of an NFT that should not have one, is removed.
 
+        Only the rows that change are written, and not as an edit of the user, since this runs
+        every few minutes and premium sync takes the newer of the local and the remote DB."""
+        floor_prices = get_floor_prices(set(contracts.values()))
+        with self.db.conn.read_ctx() as cursor:
+            rows = cursor.execute(
+                'SELECT identifier, last_price, last_price_asset, price_source FROM nfts '
+                'WHERE manual_price=0',
+            ).fetchall()
+
+        to_set, to_remove = [], []
+        for identifier, last_price, last_price_asset, source in rows:
+            price = deserialize_fval_or_zero(last_price, 'last_price', 'nfts')
+            if source == 'O' and price != ZERO:
+                continue  # the price of OpenSea is the one of this NFT
+
+            if (
+                (contract := contracts.get(identifier)) is not None and
+                (floor_price := floor_prices.get(contract)) is not None and
+                floor_price.status != FloorStatus.UNLISTED and
+                floor_price.asset is not None and floor_price.price != ZERO
+            ):
                 if (
-                    (contract := contracts.get(identifier)) is not None and
-                    (floor_price := floor_prices.get(contract)) is not None and
-                    floor_price.status != FloorStatus.UNLISTED and
-                    floor_price.asset is not None and floor_price.price != ZERO
+                    source != 'F' or price != floor_price.price or
+                    last_price_asset != floor_price.asset.identifier
                 ):
                     to_set.append((str(floor_price.price), floor_price.asset.identifier, identifier))  # noqa: E501
-                elif source == 'F':
-                    to_remove.append((identifier,))
+            elif source == 'F':
+                to_remove.append((A_ETH.identifier, identifier))
 
+        if len(to_set) == 0 and len(to_remove) == 0:
+            return
+
+        with self.db.conn.write_ctx() as write_cursor:
             write_cursor.executemany(
                 "UPDATE nfts SET last_price=?, last_price_asset=?, price_source='F' "
-                'WHERE identifier=?',
+                'WHERE identifier=? AND manual_price=0',
                 to_set,
             )
             write_cursor.executemany(
                 "UPDATE nfts SET last_price='0', last_price_asset=?, price_source=NULL "
-                'WHERE identifier=?',
-                [(A_ETH.identifier, *x) for x in to_remove],
+                "WHERE identifier=? AND manual_price=0 AND price_source='F'",
+                to_remove,
             )
 
     def get_all_info(

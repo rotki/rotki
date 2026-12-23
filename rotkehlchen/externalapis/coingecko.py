@@ -736,7 +736,8 @@ class Coingecko(
         knows no floor price for it.
 
         May raise:
-        - RemoteError if there is a problem querying coingecko
+        - RemoteError if there is a problem querying coingecko, or its answer is not the one of a
+        collection, so that the last known floor price is kept
         """
         try:
             data = self._query(module='nfts', subpath=f'ethereum/contract/{contract_address}')
@@ -745,8 +746,20 @@ class Coingecko(
                 return None
             raise
 
-        if not isinstance(data, dict) or not isinstance(floor := data.get('floor_price'), dict):
+        if not isinstance(data, dict) or 'floor_price' not in data:
+            raise RemoteError(
+                f'Unexpected answer of coingecko for NFT collection {contract_address}: '
+                f'{str(data)[:200]}',
+                cause=FailureCause.BAD_DATA,
+            )
+        if (floor := data['floor_price']) is None:
             return None
+        if not isinstance(floor, dict):
+            raise RemoteError(
+                f'Unexpected floor price of NFT collection {contract_address} from coingecko: '
+                f'{floor}',
+                cause=FailureCause.BAD_DATA,
+            )
 
         try:
             if data.get('native_currency') == 'ethereum' and floor.get('native_currency') is not None:  # noqa: E501
