@@ -16,6 +16,7 @@ from rotkehlchen.chain.evm.decoding.constants import (
     ERC20_OR_ERC721_APPROVE,
     ERC20_OR_ERC721_TRANSFER,
 )
+from rotkehlchen.chain.evm.decoding.zora.constants import CPT_ZORA
 from rotkehlchen.chain.evm.l2_with_l1_fees.types import L2WithL1FeesTransaction
 from rotkehlchen.chain.evm.structures import EvmTxReceipt, EvmTxReceiptLog
 from rotkehlchen.chain.evm.types import string_to_evm_address
@@ -187,6 +188,7 @@ def test_decoders_initialization(ethereum_transaction_decoder: EthereumTransacti
         'Uniswapv4',
         'Votium',
         'Zksync',
+        'Zora',
         'Hop',
         'Convex',
         'Weth',
@@ -337,6 +339,7 @@ def test_decoders_initialization(ethereum_transaction_decoder: EthereumTransacti
         'zerion',
         'zapper',
         '1inch-liquidity',
+        CPT_ZORA,
     }
 
 
