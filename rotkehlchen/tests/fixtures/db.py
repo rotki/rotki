@@ -130,6 +130,7 @@ def _init_database(
             stack.enter_context(upgrades_patch)
             # without upgrades the DB may predate the connections the check reads
             stack.enter_context(patch.object(DBHandler, '_check_settings'))
+            stack.enter_context(patch('rotkehlchen.db.dbhandler.track_history_event_deletions'))
         if skip_sync_globaldb_assets:
             stack.enter_context(mock_dbhandler_sync_globaldb_assets())
         db = DBHandler(
