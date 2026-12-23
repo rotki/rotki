@@ -11,6 +11,7 @@ import { forwardStarlingLine } from '@electron/main/starling-log';
 import { crashMessage, getMcpServerState, isMcpCrash, isServiceLive, setMcpServerRunning } from '@electron/main/starling-mcp';
 import { isMacOsVersionSupported, isWindowsVersionSupported } from '@electron/main/starling-platform-support';
 import { BackendCode, type BackendOptions, StarlingServiceStatus } from '@shared/ipc';
+import { LOOPBACK_HOST } from '@shared/loopback';
 import { selectPort } from '@shared/port-utils';
 import { buildStarlingInvocation, SHUTDOWN_GRACE_SECS, type StarlingInvocation } from '@shared/starling/starling-args';
 import { definedOptions, spawnStarling, stopStarling } from '@shared/starling/starling-launch';
@@ -19,7 +20,6 @@ import { StarlingRpc } from '@shared/starling/starling-rpc';
 
 /** starling exits with this code when the data dir is already locked (main.rs). */
 const EXIT_DATADIR_IN_USE = 3;
-const API_HOST = '127.0.0.1';
 
 /**
  * How long `stop` may take to answer: starling only replies once the backend tree
@@ -132,7 +132,7 @@ export class StarlingHandler {
     const proxyPort = await this.resolvePort(StarlingService.PROXY);
     const logsDir = this.logsDirectory();
 
-    this.config.apiUrl = `http://${API_HOST}:${proxyPort}`;
+    this.config.apiUrl = `http://${LOOPBACK_HOST}:${proxyPort}`;
 
     try {
       const invocation = buildStarlingInvocation({
@@ -142,7 +142,7 @@ export class StarlingHandler {
         mcpPort,
         proxyPort,
         coreUpstreamPort: this.config.ports.coreUpstreamPort,
-        apiHost: API_HOST,
+        apiHost: LOOPBACK_HOST,
         logsDir,
         options,
         devServerUrl: getDevServerUrl(),
@@ -317,7 +317,7 @@ export class StarlingHandler {
   }
 
   getMcpServerEndpoint(): string {
-    return `http://${API_HOST}:${this.config.ports.mcpPort}/mcp`;
+    return `http://${LOOPBACK_HOST}:${this.config.ports.mcpPort}/mcp`;
   }
 
   async setMcpServerRunning(running: boolean): Promise<StarlingServiceStatus> {
@@ -389,7 +389,7 @@ export class StarlingHandler {
    */
   private async resolvePort(name: StarlingService): Promise<number> {
     const defaultPort = this.config.ports[`${name}Port`];
-    const port = await selectPort(defaultPort, API_HOST);
+    const port = await selectPort(defaultPort, LOOPBACK_HOST);
     if (port !== defaultPort)
       this.logger.warn(`Using non-default port ${port} for ${name}`);
     if (name === StarlingService.MCP)
