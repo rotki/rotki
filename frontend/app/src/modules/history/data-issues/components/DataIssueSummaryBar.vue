@@ -5,6 +5,7 @@ import { get } from '@vueuse/shared';
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useCountFormatter } from '@/modules/assets/amount-display/use-count-formatter';
+import AccountingAssistant from '@/modules/history/data-issues/components/AccountingAssistant.vue';
 import { IssueState, STATE_META } from '@/modules/history/data-issues/constants';
 import { useDataIssuesFormat } from '@/modules/history/data-issues/use-data-issues-format';
 
@@ -116,5 +117,10 @@ function countLabel(count: number): string {
       />
       {{ t('data_issues.summary.all_clear') }}
     </div>
+    <AccountingAssistant
+      v-if="!allClear"
+      class="col-span-full"
+      context="triage"
+    />
   </div>
 </template>

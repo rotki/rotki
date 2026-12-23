@@ -3,6 +3,21 @@
 
 @config '../tailwind.config.ts';
 
+@utility bg-assistant-spectrum {
+  background-image: linear-gradient(100deg, #ff9947, #ff7874 23%, #f69ac6 40%, #ccafe4 52%, #89d5b9 70%, #7dbce8 89%, #97a3ec);
+}
+
+@utility assistant-wash {
+  @apply relative isolate rounded-lg;
+
+  &::before {
+    @apply bg-assistant-spectrum pointer-events-none absolute inset-0 -z-10 rounded-[inherit] opacity-16;
+
+    content: '';
+    mask-image: linear-gradient(110deg, black, rgb(0 0 0 / 70%) 65%, transparent);
+  }
+}
+
 /*
   The default border color has changed to `currentcolor` in Tailwind CSS v4,
   so we've added these compatibility styles to make sure everything still

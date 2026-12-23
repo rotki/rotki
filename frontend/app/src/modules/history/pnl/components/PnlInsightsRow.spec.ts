@@ -4,6 +4,7 @@ import { makePnlBreakdownRow, makePnlTotals } from '@test/fixtures/pnl-report';
 import { FiatDisplayStub } from '@test/stubs/FiatDisplay';
 import { mount, type VueWrapper } from '@vue/test-utils';
 import { set } from '@vueuse/shared';
+import { createPinia, setActivePinia } from 'pinia';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { defineComponent, type Ref } from 'vue';
 import PnlInsightsRow from '@/modules/history/pnl/components/PnlInsightsRow.vue';
@@ -75,6 +76,7 @@ const baseMonths: PnlBreakdownRow[] = [
 
 describe('pnl insights row', () => {
   beforeEach(() => {
+    setActivePinia(createPinia());
     set(mockShouldShowAmount, true);
   });
 
@@ -105,6 +107,13 @@ describe('pnl insights row', () => {
       },
     });
   }
+
+  it('should offer gains and losses analysis only for a settled report', async () => {
+    const wrapper = mountRow();
+    expect(wrapper.text()).not.toContain('ai_assistant.pnl_drivers');
+    await wrapper.setProps({ showAssistant: true });
+    expect(wrapper.text()).toContain('ai_assistant.pnl_drivers');
+  });
 
   it('should forward chart props to PnlMonthlyChart and re-emit select-year', async () => {
     const wrapper = mountRow({ fromTimestamp: 1735689600, toTimestamp: 1767225599 });

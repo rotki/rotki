@@ -203,6 +203,7 @@ const {
             <PnlInsightsRow
               :by-month="summary.breakdowns.byMonth"
               :insights="summary.insights"
+              :show-assistant="!!loadedFilter && !isSnapshotUpdating && !isProcessing && !hasProcessedSinceLoad"
               :totals="summary.totals"
               :profit-currency="summary.profitCurrency"
               :from-timestamp="loadedFilter?.fromTimestamp"
