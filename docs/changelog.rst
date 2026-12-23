@@ -2,6 +2,7 @@
 Changelog
 =========
 
+* :feature:`12613` Aave v4 is now supported on Ethereum. Supplying and withdrawing assets, borrowing and repaying debt, enabling or disabling an asset as collateral, and liquidations are decoded in transaction history. Active supplied assets and outstanding debt are tracked in blockchain balances.
 * :feature:`5892` Wrapped ENS names are now decoded in transaction history. Wrapping and unwrapping a .eth name, creating a wrapped subname, sending or receiving a wrapped name, burning fuses and extending the expiry of a subname all show as ENS events with the name. A name registered through the current ENS registrar is now shown as a swap of ETH for the wrapped name, and migrating a wrapped name to ENS v2 is shown as a migration like for an unwrapped name. Wrapped names are no longer checked for spam.
 * :feature:`4911` An ERC721 NFT that a collection sends to more than 50 wallets in a transaction you did not send is now marked as spam and ignored, as ERC1155 tokens already were, unless you have used that collection before. You can undo this from the ignored assets.
 * :bug:`-` Decoding a transaction that mints NFTs to many wallets no longer adds an asset for each NFT approval that only concerns the other wallets.

@@ -31,6 +31,7 @@ from rotkehlchen.chain.ethereum.interfaces.balances import (
     ProtocolWithGauges,
 )
 from rotkehlchen.chain.ethereum.modules.aave.balances import AaveBalances
+from rotkehlchen.chain.ethereum.modules.aave.v4.balances import AaveV4Balances
 from rotkehlchen.chain.ethereum.modules.across.balances import AcrossBalances
 from rotkehlchen.chain.ethereum.modules.blur.balances import BlurBalances
 from rotkehlchen.chain.ethereum.modules.blur.constants import BLUR_IDENTIFIER, CPT_BLUR
@@ -59,7 +60,7 @@ from rotkehlchen.chain.ethereum.modules.yearn.vesting.balances import (
 from rotkehlchen.chain.ethereum.modules.yearn.vesting.constants import CPT_YEARN_VESTING
 from rotkehlchen.chain.ethereum.utils import should_update_protocol_cache
 from rotkehlchen.chain.evm.contracts import WEB3
-from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE, CPT_AAVE_V3
+from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE, CPT_AAVE_V3, CPT_AAVE_V4
 from rotkehlchen.chain.evm.decoding.across.constants import CPT_ACROSS
 from rotkehlchen.chain.evm.decoding.balancer.constants import CPT_BEETS_V2, CPT_BEETS_V3
 from rotkehlchen.chain.evm.decoding.compound.v3.balances import Compoundv3Balances
@@ -140,6 +141,7 @@ from rotkehlchen.constants.assets import (
     A_GMX,
     A_GRT_ARB,
     A_HYPE,
+    A_LINK,
     A_STETH,
     A_USDC,
     A_USDT,
@@ -1303,6 +1305,51 @@ def test_aave_v3_balances(blockchain: ChainsAggregator) -> None:
         amount=FVal(789),
         value=FVal(789) * aave_prices[variable_debt_eth_usdc],
     )
+
+
+@pytest.mark.vcr(filter_query_parameters=['apikey'])
+@pytest.mark.parametrize('ethereum_accounts', [['0x15367602274b1cd129a2Faf347C1195c5Ecb143b']])
+def test_aave_v4_balances(
+        ethereum_inquirer: EthereumInquirer,
+        ethereum_transaction_decoder: EthereumTransactionDecoder,
+        ethereum_accounts: list[ChecksumEvmAddress],
+        inquirer: Inquirer,  # pylint: disable=unused-argument
+) -> None:
+    """Check that the supplied assets and the debt of an AAVE v4 position are queried from
+    the spoke of the reserve the user interacted with.
+    """
+    user_address = ethereum_accounts[0]
+    spoke_address = string_to_evm_address('0x94e7A5dCbE816e498b89aB752661904E2F56c485')
+    events_db = DBHistoryEvents(ethereum_inquirer.database)
+    for event_type, event_subtype, asset, reserve_id in (
+        (HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_TO_PROTOCOL, A_AAVE, 5),
+        (HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_TO_PROTOCOL, A_LINK, 6),
+        (HistoryEventType.RECEIVE, HistoryEventSubType.GENERATE_DEBT, A_USDC, 7),
+    ):
+        with ethereum_inquirer.database.conn.write_ctx() as write_cursor:
+            events_db.add_history_event(write_cursor=write_cursor, event=EvmEvent(
+                tx_ref=deserialize_evm_tx_hash('0x389b65c15b525efc5cdadd67a37dcbe47a104fd61bfb6532f5791897aeeee060'),
+                sequence_index=reserve_id,
+                timestamp=TimestampMS(0),
+                location=LOCATION_ETHEREUM,
+                event_type=event_type,
+                event_subtype=event_subtype,
+                asset=asset,
+                amount=FVal('1'),
+                location_label=user_address,
+                counterparty=CPT_AAVE_V4,
+                address=spoke_address,
+                extra_data={'reserve_id': reserve_id},
+            ))
+
+    balances = AaveV4Balances(
+        evm_inquirer=ethereum_inquirer,
+        tx_decoder=ethereum_transaction_decoder,
+    ).query_balances(addresses=ethereum_accounts)
+    user_balance = balances[user_address]
+    assert user_balance.assets[A_AAVE][CPT_AAVE_V4].amount == FVal('26.40633355')
+    assert user_balance.assets[A_LINK][CPT_AAVE_V4].amount == FVal('817.515355573784171445')
+    assert user_balance.liabilities[A_USDC][CPT_AAVE_V4].amount == FVal('5076.128292')
 
 
 @pytest.mark.vcr(filter_query_parameters=['apikey'])

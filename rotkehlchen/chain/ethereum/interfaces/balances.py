@@ -53,6 +53,7 @@ PROTOCOLS_WITH_BALANCES = Literal[
     'gmx',
     'compound-v3',
     'aave',
+    'aave-v4',
     'blur',
     'hop',
     'gearbox',
