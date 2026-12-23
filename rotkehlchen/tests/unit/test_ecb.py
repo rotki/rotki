@@ -10,7 +10,7 @@ import pytest
 import requests
 
 from rotkehlchen.constants import APPDIR_NAME, DAY_IN_SECONDS, HOUR_IN_SECONDS
-from rotkehlchen.constants.assets import A_ETH_EURE, A_EUR, A_KFEE, A_USD
+from rotkehlchen.constants.assets import A_ETH, A_ETH_EURE, A_EUR, A_KFEE, A_USD
 from rotkehlchen.externalapis.ecb import ECBRates, _download
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import GlobalDBHandler
@@ -384,3 +384,33 @@ def test_special_asset_cached_fiat_day(
     timestamp = Timestamp(monday - 1800)
     assert query(asset, quote, timestamp, HOUR_IN_SECONDS) is None
     assert query(asset, quote, timestamp, DAY_IN_SECONDS) == factor * FVal('1.2')
+
+
+@pytest.mark.parametrize('use_clean_caching_directory', [True])
+@pytest.mark.parametrize('should_mock_price_queries', [False])
+@pytest.mark.parametrize('historical_price_oracles_order', [(HistoricalPriceOracle.DEFILLAMA,)])
+def test_crypto_conversion_tracks_ecb_revision(
+        price_historian: PriceHistorian,
+        inquirer: Inquirer,
+        tmp_path: Path,
+) -> None:
+    ecb = ECBRates(tmp_path, persist=True)
+    query = price_historian.query_historical_price
+    direct = HistoricalPrice(
+        A_ETH, A_GBP, HistoricalPriceOracle.COINGECKO, FRIDAY, Price(FVal(99)),
+    )
+    GlobalDBHandler.add_single_historical_price(direct)
+    with (
+        patch.object(inquirer, '_ecb', ecb),
+        patch(DOWNLOAD, side_effect=[archive(), archive(LAST.replace('1.2', '1.4') + FIRST)]),
+        patch.object(price_historian._defillama, '_query', return_value={
+            'coins': {'coingecko:ethereum': {'price': '120'}},
+        }) as oracle,
+    ):
+        assert query(A_ETH, A_EUR, FRIDAY) == 120 * (1 / FVal('1.2'))
+        ecb._refresh_at = 0
+        assert query(A_USD, A_EUR, FRIDAY) == 1 / FVal('1.4')
+        assert query(A_ETH, A_EUR, FRIDAY) == 120 * (1 / FVal('1.4'))
+        assert query(A_ETH, A_USD, FRIDAY) == 120
+        oracle.assert_called_once()
+        assert GlobalDBHandler.get_historical_price(A_ETH, A_GBP, FRIDAY, 0) == direct

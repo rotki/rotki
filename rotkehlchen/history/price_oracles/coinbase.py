@@ -9,6 +9,7 @@ from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.exchanges.coinbase import Coinbase
 from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.deserialization import deserialize_price
+from rotkehlchen.history.types import HistoricalPrice, HistoricalPriceOracle
 from rotkehlchen.interfaces import HistoricalPriceOracleInterface
 from rotkehlchen.locations.constants import (
     LOCATION_COINBASE,
@@ -124,15 +125,30 @@ class CoinbaseHistoricalPriceOracle(HistoricalPriceOracleInterface):
             if product_id is None:
                 continue
 
-            candles = coinbase.query_product_candles(
-                product_id=product_id,
-                start=candle_start,
-                end=candle_end,
-                granularity=COINBASE_CANDLE_GRANULARITY,
-                limit=1,
-            )
-            if (price := self._select_candle(candles=candles, timestamp=timestamp)) is None:
-                continue
+            # A fallback pair may need a revised fiat rate. Cache only the candle
+            # for the product Coinbase actually returned.
+            cached = GlobalDBHandler.get_historical_price(
+                from_asset=from_asset,
+                to_asset=quote_asset,
+                timestamp=timestamp,
+                max_seconds_distance=0,
+                sources=(HistoricalPriceOracle.COINBASE,),
+            ) if quote_asset != resolved_to_asset else None
+            if cached is None:
+                candles = coinbase.query_product_candles(
+                    product_id=product_id,
+                    start=candle_start,
+                    end=candle_end,
+                    granularity=COINBASE_CANDLE_GRANULARITY,
+                    limit=1,
+                )
+                if (price := self._select_candle(candles=candles, timestamp=timestamp)) is None:
+                    continue
+                GlobalDBHandler.add_historical_prices([HistoricalPrice(
+                    from_asset, quote_asset, HistoricalPriceOracle.COINBASE, timestamp, price,
+                )])
+            else:
+                price = cached.price
             if quote_asset == resolved_to_asset:
                 return price
 

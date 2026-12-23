@@ -177,4 +177,6 @@ def price_historian(
         force_no_price_found_for=force_no_price_found_for,
     )
 
-    return historian
+    yield historian
+    # API tests initialize their own historian with the logged-in user's oracle clients.
+    PriceHistorian._PriceHistorian__instance = None
