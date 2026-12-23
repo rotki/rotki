@@ -4,6 +4,7 @@ from rotkehlchen.assets.asset import AssetWithOracles
 from rotkehlchen.constants.assets import A_EUR, A_USD, A_USDC, A_USDT
 from rotkehlchen.constants.prices import ZERO_PRICE
 from rotkehlchen.errors.asset import UnknownAsset, WrongAssetType
+from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.errors.price import NoPriceForGivenTimestamp, PriceQueryUnsupportedAsset
 from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.exchanges.coinbase import Coinbase
@@ -113,6 +114,7 @@ class CoinbaseHistoricalPriceOracle(HistoricalPriceOracleInterface):
         candle_start = Timestamp(timestamp - (timestamp % COINBASE_CANDLE_SECONDS))
         candle_end = Timestamp(candle_start + COINBASE_CANDLE_SECONDS - 1)
 
+        request_error = None
         for quote_asset in quote_assets:
             if quote_asset == resolved_from_asset:
                 continue
@@ -135,13 +137,19 @@ class CoinbaseHistoricalPriceOracle(HistoricalPriceOracleInterface):
                 sources=(HistoricalPriceOracle.COINBASE,),
             ) if quote_asset != resolved_to_asset else None
             if cached is None:
-                candles = coinbase.query_product_candles(
-                    product_id=product_id,
-                    start=candle_start,
-                    end=candle_end,
-                    granularity=COINBASE_CANDLE_GRANULARITY,
-                    limit=1,
-                )
+                if request_error is not None:
+                    continue  # after a failed request only try cached fallback pairs
+                try:
+                    candles = coinbase.query_product_candles(
+                        product_id=product_id,
+                        start=candle_start,
+                        end=candle_end,
+                        granularity=COINBASE_CANDLE_GRANULARITY,
+                        limit=1,
+                    )
+                except RemoteError as e:
+                    request_error = e
+                    continue
                 if (price := self._select_candle(candles=candles, timestamp=timestamp)) is None:
                     continue
                 GlobalDBHandler.add_historical_prices([HistoricalPrice(
@@ -154,12 +162,20 @@ class CoinbaseHistoricalPriceOracle(HistoricalPriceOracleInterface):
 
             # Imported locally to avoid a module cycle with history.price.
             from rotkehlchen.history.price import PriceHistorian
-            quote_rate = PriceHistorian().query_historical_price(
-                from_asset=quote_asset,
-                to_asset=to_asset,
-                timestamp=timestamp,
-            )
+            try:
+                quote_rate = PriceHistorian().query_historical_price(
+                    from_asset=quote_asset,
+                    to_asset=to_asset,
+                    timestamp=timestamp,
+                )
+            except NoPriceForGivenTimestamp:
+                if request_error is None:
+                    raise
+                continue  # preserve the original outage if no fallback can be converted
             return Price(price * quote_rate)
+
+        if request_error is not None:
+            raise request_error
 
         raise NoPriceForGivenTimestamp(
             from_asset=from_asset,
