@@ -232,6 +232,7 @@ from rotkehlchen.history.data_issues.remediation.plans import (
     verify_plan as verify_remediation_plan,
 )
 from rotkehlchen.history.data_issues.transaction_diagnostics import (
+    compare_onchain_balance_changes,
     explain_bridge_match,
     explain_exchange_transfer_match,
     inspect_transaction,
@@ -5241,6 +5242,46 @@ class RestAPI:
             ],
         }
 
+    @staticmethod
+    def _archive_node_required(evm_chain: EVM_CHAIN_IDS_WITH_TRANSACTIONS_TYPE) -> FailResult:
+        return FailResult(
+            f'No archive node available for {evm_chain.to_name()}. Connect an archive RPC '
+            'node for this chain in rotki Settings > RPC Nodes and retry.',
+            HTTPStatus.CONFLICT,
+            FailureCause.UNSUPPORTED,
+            result={'code': 'archive_node_required'},
+        )
+
+    @async_api_call()
+    @accounting_update_required('Historical balance comparison is disabled')
+    def compare_onchain_balance_changes(
+            self,
+            evm_chain: EVM_CHAIN_IDS_WITH_TRANSACTIONS_TYPE,
+            address: ChecksumEvmAddress,
+            asset: Asset,
+            block_number: int,
+    ) -> ApiResult:
+        evm_manager = self.rotkehlchen.chains_aggregator.get_evm_manager(chain_id=evm_chain)
+        if not evm_manager.node_inquirer.has_archive_node():
+            return self._archive_node_required(evm_chain)
+
+        try:
+            return OkResult(compare_onchain_balance_changes(
+                database=self.rotkehlchen.data.db,
+                evm_manager=evm_manager,
+                address=address,
+                asset=asset,
+                block_number=block_number,
+            ))
+        except RemoteError as e:
+            return FailResult(
+                f'Archive balance lookup failed for {evm_chain.to_name()} at block '
+                f'{block_number - 1} or {block_number}. Check archive coverage and retry.',
+                HTTPStatus.CONFLICT,
+                e.cause,
+                result={'code': 'archive_data_unavailable'},
+            )
+
     @async_api_call()
     @accounting_update_required('Historical balance divergence search is disabled')
     def find_onchain_historical_balance_divergence(
@@ -5253,11 +5294,7 @@ class RestAPI:
     ) -> ApiResult:
         evm_manager = self.rotkehlchen.chains_aggregator.get_evm_manager(chain_id=evm_chain)
         if not evm_manager.node_inquirer.has_archive_node():
-            return FailResult(
-                f'No archive node available for {evm_chain.to_name()} to query historical balance divergence',  # noqa: E501
-                HTTPStatus.CONFLICT,
-                FailureCause.UNSUPPORTED,
-            )
+            return self._archive_node_required(evm_chain)
 
         try:
             result = HistoricalBalancesManager(
@@ -5271,7 +5308,9 @@ class RestAPI:
                 to_timestamp=to_timestamp,
             )
         except RemoteError as e:
-            return FailResult(str(e), HTTPStatus.CONFLICT, e.cause)
+            return FailResult(
+                str(e), HTTPStatus.CONFLICT, e.cause, result={'code': 'archive_data_unavailable'},
+            )
         except DeserializationError as e:
             return FailResult(str(e), HTTPStatus.CONFLICT, FailureCause.BAD_DATA)
         except UnknownAsset as e:

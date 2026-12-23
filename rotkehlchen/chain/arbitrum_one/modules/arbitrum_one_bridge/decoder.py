@@ -3,7 +3,12 @@ from typing import TYPE_CHECKING, Any, Final
 
 from rotkehlchen.api.websockets.typedefs import UserMessageRecord
 from rotkehlchen.assets.utils import asset_normalized_value, get_or_create_evm_token
-from rotkehlchen.chain.arbitrum_one.constants import ARBITRUM_ONE_CPT_DETAILS, CPT_ARBITRUM_ONE
+from rotkehlchen.chain.arbitrum_one.constants import (
+    ARB_RETRYABLE_TX,
+    ARBITRUM_ONE_CPT_DETAILS,
+    CPT_ARBITRUM_ONE,
+    TICKET_CREATED,
+)
 from rotkehlchen.chain.arbitrum_one.decoding.interfaces import ArbitrumDecoderInterface
 from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.chain.evm.constants import ZERO_ADDRESS
@@ -53,9 +58,7 @@ TRANSFER_ROUTED: Final = b'\x85)\x1d\xff!a\xa9</\x12\xc8\x19\xd3\x18\x89\xc9lc\x
 TOKEN_WITHDRAWAL_INITIATED: Final = b'0s\xa7N\xcbr\x8d\x10\xbew\x9f\xe1\x9at\xa1B\x8e F\x8f[M\x16{\xf9\xc7=\x90g\x84}s'  # noqa: E501
 L2_TO_L1_TX: Final = b'>z\xaf\xa7}\xbf\x18k\x7f\xd4\x88\x00k\xef\xf8\x93tL\xaa<Oo)\x9e\x8ap\x9f\xa2\x08st\xfc'  # https://github.com/OffchainLabs/bold/blob/4c45c226da2662f357450fcce9270bb00324eb57/contracts/src/precompiles/ArbSys.sol#L113  # noqa: E501
 CLASSIC_RETRYABLE_TX_TYPE: Final = 120
-ARB_RETRYABLE_TX: Final = string_to_evm_address('0x000000000000000000000000000000000000006E')
 CREATE_RETRYABLE_TICKET: Final = b'g\x9bm\xed'
-TICKET_CREATED: Final = b'|y<\xce\xd5t=\xc5\xf51\xbb\xe2\xbf\xb5\xa9\xfa?@\xad\xef)#\x1ej\xb1e\xc0\x8a)\xe3\xdd\x89'  # noqa: E501
 SUBMISSION_PRICE_ABI: Final[ABI] = [{
     'type': 'function',
     'name': 'getSubmissionPrice',

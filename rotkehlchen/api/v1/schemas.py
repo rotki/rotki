@@ -5582,25 +5582,13 @@ class OnchainHistoricalBalanceSchema(AsyncQueryArgumentSchema):
             )
 
 
-class OnchainHistoricalBalanceDivergenceSchema(AsyncQueryArgumentSchema):
+class OnchainWalletSchema(AsyncQueryArgumentSchema):
     evm_chain = EvmChainNameField(required=True, limit_to=list(EVM_CHAIN_IDS_WITH_TRANSACTIONS))
     address = EvmAddressField(required=True)
     asset = AssetField(expected_type=Asset, required=True)
-    tolerance = AmountField(load_default=ZERO)
-    to_timestamp = TimestampField(load_default=None, allow_none=True)
 
     @validates_schema
-    def validate_schema(
-            self,
-            data: dict[str, Any],
-            **_kwargs: Any,
-    ) -> None:
-        if data['tolerance'] < ZERO:
-            raise ValidationError(
-                message='Tolerance must be non-negative',
-                field_name='tolerance',
-            )
-
+    def validate_wallet(self, data: dict[str, Any], **_kwargs: Any) -> None:
         if (chain_id := data['evm_chain']).to_blockchain().get_native_token_id() == (asset := data['asset']).identifier:  # noqa: E501
             return
 
@@ -5617,6 +5605,27 @@ class OnchainHistoricalBalanceDivergenceSchema(AsyncQueryArgumentSchema):
                 message=f'{asset.identifier} is not on the {chain_id.to_name()}',
                 field_name='asset',
             )
+        if 'block_number' in data and token.token_kind != TokenKind.ERC20:
+            raise ValidationError('Expected an ERC20 or native asset', field_name='asset')
+
+
+class OnchainHistoricalBalanceDivergenceSchema(OnchainWalletSchema):
+    tolerance = AmountField(load_default=ZERO)
+    to_timestamp = TimestampField(load_default=None, allow_none=True)
+
+    @validates_schema
+    def validate_schema(self, data: dict[str, Any], **_kwargs: Any) -> None:
+        if data['tolerance'] < ZERO:
+            raise ValidationError(
+                message='Tolerance must be non-negative',
+                field_name='tolerance',
+            )
+
+
+class OnchainBalanceChangesSchema(OnchainWalletSchema):
+    block_number = fields.Integer(
+        required=True, strict=True, validate=validate.Range(min=1, max=2**63 - 1),
+    )
 
 
 class RefreshProtocolDataSchema(AsyncQueryArgumentSchema):

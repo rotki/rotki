@@ -5,13 +5,14 @@ their bucket effects) with what its saved receipt shows moved (ERC20 transfer lo
 native value and internal transactions). explain_bridge_match runs the bridge matcher's own
 candidate classification and reports why each candidate was accepted or rejected.
 
-Both only read the database: receipts and internal transactions come from what was saved
-when the transaction was pulled, and are reported as missing rather than queried.
+inspect_transaction only reads local evidence. compare_onchain_balance_changes independently
+checks the recorded wallet effects against historical archive node balances.
 """
 from collections import defaultdict
 from typing import TYPE_CHECKING, Any, Final, NamedTuple
 
 from rotkehlchen.assets.asset import Asset
+from rotkehlchen.chain.arbitrum_one.constants import ARB_RETRYABLE_TX, TICKET_CREATED
 from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.chain.evm.decoding.constants import ERC20_OR_ERC721_TRANSFER
 from rotkehlchen.chain.evm.types import string_to_evm_address
@@ -44,7 +45,7 @@ from rotkehlchen.history.events.structures.types import (
     HistoryEventSubType,
     HistoryEventType,
 )
-from rotkehlchen.locations.chains import EVM_LOCATIONS, location_to_chain
+from rotkehlchen.locations.chains import EVM_CHAIN_ID_TO_LOCATION, EVM_LOCATIONS, location_to_chain
 from rotkehlchen.tasks.bridges import (
     can_match_crosscurve_cross_asset,
     classify_bridge_candidate,
@@ -69,14 +70,16 @@ from rotkehlchen.tasks.events import (
     get_already_matched_event_ids,
 )
 from rotkehlchen.tasks.historical_balances import Bucket, get_single_exchange_labels
+from rotkehlchen.types import ChainID, Timestamp
 from rotkehlchen.utils.misc import bytes_to_address
 
 if TYPE_CHECKING:
+    from rotkehlchen.chain.evm.manager import EvmManager
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.drivers.sqlite import DBCursor
     from rotkehlchen.db.settings import DBSettings
     from rotkehlchen.history.events.structures.base import HistoryBaseEntry
-    from rotkehlchen.types import ChainID, ChecksumEvmAddress, EvmTransaction, TimestampMS
+    from rotkehlchen.types import ChecksumEvmAddress, EvmTransaction, TimestampMS
 
 MAX_LISTED_CANDIDATES: Final = 50
 # Candidates up to this many match windows away are listed as outside the window, so a leg
@@ -100,7 +103,7 @@ def _receipt_transfers(
         database: DBHandler,
         transaction: EvmTransaction,
         tracked: set[ChecksumEvmAddress],
-) -> tuple[dict[AccountAsset, FVal], list[dict[str, Any]], list[str]]:
+) -> tuple[dict[AccountAsset, FVal], list[dict[str, Any]], list[str], dict[str, Any]]:
     """Net movement per (tracked account, asset) that the saved receipt shows, the token
     transfers that could not be valued, and caveats about what the receipt can't show."""
     caveats: list[str] = []
@@ -119,10 +122,41 @@ def _receipt_transfers(
         blockchain=chain_id.to_blockchain(),
         parent_tx_id=transaction.db_id,
     )
+    metadata = {
+        'source': 'local_unverified',
+        'block_number': transaction.block_number,
+        'from_address': transaction.from_address,
+        'to_address': transaction.to_address,
+        'native_value_wei': str(transaction.value),
+        'method_selector': (
+            '0x' + transaction.input_data[:4].hex()
+            if transaction.to_address is not None and len(transaction.input_data) >= 4 else None
+        ),
+        'transaction_type': receipt.tx_type if receipt else None,
+        'receipt_status': receipt.status if receipt else None,
+        'logs': [{
+            'log_index': log.log_index,
+            'address': log.address,
+            'topic0': '0x' + log.topics[0].hex() if log.topics else None,
+            'system_contract': 'ArbRetryableTx' if (
+                chain_id == ChainID.ARBITRUM_ONE and log.address == ARB_RETRYABLE_TX
+            ) else None,
+            'event_signature': {
+                ERC20_OR_ERC721_TRANSFER: 'Transfer',
+                TICKET_CREATED: 'TicketCreated',
+            }.get(log.topics[0]) if log.topics else None,
+        } for log in receipt.logs] if receipt else [],
+        'internal_transfers': [{
+            'trace_id': tx.trace_id,
+            'from_address': tx.from_address,
+            'to_address': tx.to_address,
+            'native_value_wei': str(tx.value),
+        } for tx in internal_txs if tx.value != 0],
+    }
     native = chain_id.to_blockchain().get_native_token_id()
     if receipt is None:
         caveats.append('receipt_missing')
-        return net, unvalued, caveats
+        return net, unvalued, caveats, metadata
 
     if receipt.status is False:
         caveats.append('transaction_reverted')
@@ -162,7 +196,7 @@ def _receipt_transfers(
         caveats.append('gas_fee_excluded_from_comparison')
     if len(internal_txs) == 0 and transaction.to_address is not None:
         caveats.append('internal_transactions_may_be_missing')
-    return net, unvalued, caveats
+    return net, unvalued, caveats, metadata
 
 
 def _bucket_asset(identifier: str, treat_eth2_as_eth: bool) -> str:
@@ -196,6 +230,82 @@ def _decoded_wallet_effects(
                 event.amount if direction == EventDirection.IN else -event.amount
             )
     return net
+
+
+def compare_onchain_balance_changes(
+        database: DBHandler,
+        evm_manager: EvmManager,
+        address: ChecksumEvmAddress,
+        asset: Asset,
+        block_number: int,
+) -> dict[str, Any]:
+    """Compare whole-block wallet effects, including gas, even when processing stopped.
+
+    Archive state establishes the balance change. Local transaction coverage and block
+    assignments can be incomplete, so even one recorded transaction cannot prove attribution.
+    May raise RemoteError if either archive read fails.
+    """
+    node = evm_manager.node_inquirer
+    location = EVM_CHAIN_ID_TO_LOCATION[node.chain_id]
+    token = None if asset == node.native_token else asset.resolve_to_evm_token()
+
+    def balance_at(block: int) -> FVal:
+        if token is not None:
+            return node.query_historical_token_balance(
+                address=address, token=token, block_number=block,
+            )
+        return node.query_historical_native_balance(
+            address=address, block_number=block, queried_timestamp=Timestamp(0), save_query=False,
+        )
+
+    before, after = balance_at(block_number - 1), balance_at(block_number)
+    with database.conn.read_snapshot_ctx() as cursor:
+        identifiers = [row[0] for row in cursor.execute(
+            """SELECT he.identifier FROM evm_transactions et
+            JOIN chain_events_info cei ON cei.tx_ref = et.tx_hash
+            JOIN history_events he ON he.identifier = cei.identifier
+            WHERE et.chain_id = ? AND et.block_number = ? AND he.location = ?""",
+            (node.chain_id.serialize_for_db(), block_number, location),
+        )]
+        events = DBHistoryEvents(database).get_history_events_internal(
+            cursor=cursor,
+            filter_query=HistoryEventFilterQuery.make(
+                identifiers=identifiers,
+                exclude_ignored_actions=True,
+            ),
+        ) if identifiers else []
+
+    amounts: dict[str, FVal] = defaultdict(lambda: ZERO)
+    treat_eth2_as_eth = CachedSettings().get_entry('treat_eth2_as_eth') is True
+    for event in events:
+        for bucket, direction in Bucket.from_event(event, treat_eth2_as_eth=treat_eth2_as_eth):
+            if (
+                bucket.protocol is None and bucket.location_label == address and
+                bucket.asset == asset.identifier
+            ):
+                amounts[event.group_identifier] += (
+                    event.amount if direction == EventDirection.IN else -event.amount
+                )
+    decoded = sum(amounts.values(), ZERO)
+    change = after - before
+    return {
+        'block_number': block_number,
+        'asset': asset.identifier,
+        'address': address,
+        'balance_before': str(before),
+        'balance_after': str(after),
+        'onchain_change': str(change),
+        'decoded_change': str(decoded),
+        'difference': str(change - decoded),
+        'direction_mismatch': change < ZERO < decoded or decoded < ZERO < change,
+        'status': 'match' if change == decoded else 'discrepancy',
+        'attribution': 'block_only',
+        'local_coverage': 'unverified',
+        'transactions': [
+            {'group_identifier': group, 'net_amount': str(amount)}
+            for group, amount in sorted(amounts.items())
+        ],
+    }
 
 
 def inspect_transaction(database: DBHandler, group_identifier: str) -> dict[str, Any] | None:
@@ -268,7 +378,7 @@ def inspect_transaction(database: DBHandler, group_identifier: str) -> dict[str,
         result['receipt_comparison'] = {'available': False, 'caveats': ['transaction_missing']}
         return result
 
-    observed_raw, unvalued, caveats = _receipt_transfers(
+    observed_raw, unvalued, caveats, result['transaction_metadata'] = _receipt_transfers(
         database=database,
         transaction=transactions[0],
         tracked=tracked,

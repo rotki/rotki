@@ -181,6 +181,7 @@ from rotkehlchen.api.v1.schemas import (
     NFTFilterQuerySchema,
     NftImagesSchema,
     NFTLpFilterSchema,
+    OnchainBalanceChangesSchema,
     OnchainHistoricalBalanceDivergenceSchema,
     OnchainHistoricalBalanceSchema,
     OptionalAddressesWithBlockchainsListSchema,
@@ -4573,6 +4574,29 @@ class OnchainHistoricalBalanceResource(BaseMethodView):
             address=address,
             asset=asset,
             timestamp=timestamp,
+        )
+
+
+class OnchainBalanceChangesResource(BaseMethodView):
+
+    post_schema = OnchainBalanceChangesSchema()
+
+    @require_premium_user(active_check=False)
+    @use_kwargs(post_schema, location='json')
+    def post(
+            self,
+            async_query: bool,
+            evm_chain: EVM_CHAIN_IDS_WITH_TRANSACTIONS_TYPE,
+            address: ChecksumEvmAddress,
+            asset: Asset,
+            block_number: int,
+    ) -> Response:
+        return self.rest_api.compare_onchain_balance_changes(
+            async_query=async_query,
+            evm_chain=evm_chain,
+            address=address,
+            asset=asset,
+            block_number=block_number,
         )
 
 
