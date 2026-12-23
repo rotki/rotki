@@ -1646,6 +1646,19 @@ class GlobalDBHandler:
         return prices_results
 
     @staticmethod
+    def invalidate_ecb_prices(days: list[int] | None) -> None:
+        """Remove prices for the given UTC days, or all ECB prices if the archive was lost."""
+        source = HistoricalPriceOracle.ECB.serialize_for_db()
+        with GlobalDBHandler().conn.write_ctx() as cursor:
+            if days is None:
+                cursor.execute('DELETE FROM price_history WHERE source_type=?', (source,))
+            else:
+                cursor.executemany(
+                    'DELETE FROM price_history WHERE source_type=? AND timestamp=?',
+                    [(source, day * DAY_IN_SECONDS) for day in days],
+                )
+
+    @staticmethod
     def add_historical_prices(entries: list[HistoricalPrice]) -> None:
         """Adds the given historical price entries in the DB
 

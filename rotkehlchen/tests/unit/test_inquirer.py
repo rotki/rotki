@@ -235,7 +235,7 @@ def test_fiat_pair_uses_older_rate_when_sources_fail(
 @pytest.mark.parametrize('use_clean_caching_directory', [True])
 def test_historical_fiat_rate_falls_back_to_frankfurter(inquirer: Inquirer) -> None:
     """Test that if x-rates.com fails, the historical fiat rate comes from frankfurter
-    and all the rates it returns are cached at the UTC day start"""
+    and only the requested rate is cached at the UTC day start"""
     with patch(
         'rotkehlchen.externalapis.xratescom._scrape_xratescom_exchange_rates',
         side_effect=RemoteError('x-rates.com is down', cause=FailureCause.NETWORK),
@@ -260,12 +260,12 @@ def test_historical_fiat_rate_falls_back_to_frankfurter(inquirer: Inquirer) -> N
         timestamp=Timestamp(1762732800),
         price=rate,
     )
-    assert GlobalDBHandler.get_historical_price(  # the other rates are cached too
+    assert GlobalDBHandler.get_historical_price(
         from_asset=eur,
         to_asset=A_JPY,
         timestamp=Timestamp(1762732800),
         max_seconds_distance=0,
-    ) is not None
+    ) is None
 
 
 @pytest.mark.vcr

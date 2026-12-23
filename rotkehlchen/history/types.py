@@ -33,10 +33,12 @@ class HistoricalPriceOracle(DBCharEnumMixIn, OracleSource):
     MORALIS = 10
     COINBASE = 11
     BIRDEYE = 12
+    ECB = 13
 
 
 NOT_EXPOSED_SOURCES = (
     HistoricalPriceOracle.XRATESCOM,
+    HistoricalPriceOracle.ECB,
 )
 
 DEFAULT_HISTORICAL_PRICE_ORACLES_ORDER = (

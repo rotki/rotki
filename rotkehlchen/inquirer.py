@@ -505,7 +505,7 @@ class Inquirer:
         Inquirer.__instance = object.__new__(cls)
 
         Inquirer.__instance._data_directory = data_dir
-        Inquirer.__instance._ecb = ECBRates(data_dir)
+        Inquirer.__instance._ecb = ECBRates(data_dir, persist=True)
         Inquirer._cryptocompare = cryptocompare
         Inquirer._coingecko = coingecko
         Inquirer._defillama = defillama
@@ -1868,22 +1868,22 @@ class Inquirer:
             max_seconds_distance=DAY_IN_SECONDS,
             same_day=True,
         )
-        if price_cache_entry:
+        ecb = Inquirer()._ecb
+        if price_cache_entry and (
+            price_cache_entry.source != HistoricalPriceOracle.ECB or not ecb.refresh_due
+        ):
             return price_cache_entry.price
 
-        if (rate := Inquirer()._ecb.query(
-            base=from_fiat_currency.identifier,
-            quote=to_fiat_currency.identifier,
-            timestamp=timestamp,
-        )) is not None:
-            GlobalDBHandler.add_historical_prices([HistoricalPrice(
-                from_asset=from_fiat_currency,
-                to_asset=to_fiat_currency,
-                source=HistoricalPriceOracle.XRATESCOM,
-                timestamp=timestamp_to_daystart_timestamp(timestamp),
-                price=rate,
-            )])
-            return rate
+        ecb_error = None
+        try:
+            if (rate := ecb.query(
+                base=from_fiat_currency.identifier,
+                quote=to_fiat_currency.identifier,
+                timestamp=timestamp,
+            )) is not None:
+                return rate
+        except RemoteError as e:
+            ecb_error = e
 
         if (rate := Inquirer._query_fiat_rates_sources(
             queries=(
@@ -1893,6 +1893,7 @@ class Inquirer:
             base=from_fiat_currency,
             quote=to_fiat_currency,
             timestamp=timestamp,
+            ecb_error=ecb_error,
         )) is None:
             log.debug(
                 'Could not find historical fiat exchange rate',
@@ -1909,13 +1910,12 @@ class Inquirer:
             base: FiatAsset,
             quote: FiatAsset,
             timestamp: Timestamp,
+            ecb_error: RemoteError | None = None,
+            cache_all: bool = False,
     ) -> Price | None:
         """Query the daily rates of `base` from each fiat rates source in order, until one
-        has the `quote` rate. All the rates a source returns are cached at the UTC day
-        start of `timestamp` since the sources have daily rates.
-
-        All fiat rates sources are cached under the XRATESCOM source type. It is not
-        exposed to the user and stands for any fiat exchange rates source.
+        has the `quote` rate. Only current lookups cache the full table. Incidental historical
+        quotes would otherwise mask ECB rates for pairs that have not been queried yet.
 
         Returns None if no source had the `quote` rate and none failed for a reason a retry
         may heal.
@@ -1941,6 +1941,12 @@ class Inquirer:
                 errors.append(e)
                 continue
 
+            rate = prices_map.get(quote)
+            if not cache_all:
+                if rate is None:
+                    continue
+                prices_map = {quote: rate}
+
             GlobalDBHandler.add_historical_prices(entries=[HistoricalPrice(
                 from_asset=base,
                 to_asset=asset,
@@ -1948,12 +1954,14 @@ class Inquirer:
                 timestamp=daystart,
                 price=asset_price,
             ) for asset, asset_price in prices_map.items()])
-            if (rate := prices_map.get(quote)) is not None:
+            if rate is not None:
                 return rate
 
-        if len(errors) == len(queries) or any(
+        if ecb_error is not None or len(errors) == len(queries) or any(
             e.cause in TRANSIENT_FAILURE_CAUSES for e in errors
         ):
+            if ecb_error is not None:
+                errors.append(ecb_error)
             raise RemoteError(
                 f'Failed to query any fiat exchange rates source for {base.identifier}. '
                 f'Errors: {", ".join(str(e) for e in errors)}',
@@ -2040,6 +2048,7 @@ class Inquirer:
                 base=base,
                 quote=quote,
                 timestamp=now,
+                cache_all=True,
             )) is not None:
                 return price, CurrentPriceOracle.FIAT
 
