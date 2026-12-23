@@ -257,6 +257,25 @@ describe('bucketTraceDrawer', () => {
     expect(wrapper.find('[data-testid="bucket-trace-load-more"]').exists()).toBe(true);
   });
 
+  it('should hide stale amounts and events until the same balance refreshes and offer retry on failure', async () => {
+    fetchBucketTrace.mockResolvedValueOnce(traceResponse()).mockResolvedValueOnce(traceResponse({ rows: [makeRow(99)] }));
+    const wrapper = mountDrawer();
+    await flushPromises();
+    expect(wrapper.find('[data-testid="bucket-trace-row"]').exists()).toBe(true);
+    await wrapper.setProps({ refreshing: true });
+    expect(wrapper.text()).toContain('data_issues.reconciliation.trace.refreshing');
+    expect(wrapper.find('[data-testid="bucket-trace-summary"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="bucket-trace-row"]').exists()).toBe(false);
+    await wrapper.setProps({ refreshFailure: new Error('offline'), refreshing: false });
+    expect(wrapper.text()).toContain('data_issues.reconciliation.trace.refresh_error');
+    wrapper.getComponent({ name: 'FailureStrip' }).vm.$emit('retry');
+    expect(wrapper.emitted('retry')).toHaveLength(1);
+    await wrapper.setProps({ refreshFailure: undefined, target: { ...TARGET } });
+    await flushPromises();
+    expect(fetchBucketTrace).toHaveBeenCalledTimes(2);
+    expect(wrapper.findAll('[data-testid="bucket-trace-row"]')).toHaveLength(1);
+  });
+
   it('should drop stale responses when switching targets or closing the drawer', async () => {
     const first = deferred<BucketTraceResponse>();
     const second = deferred<BucketTraceResponse>();

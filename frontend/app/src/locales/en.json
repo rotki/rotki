@@ -3649,6 +3649,9 @@
         "load_more_range": "Load more events ({from}–{to} of {total})",
         "observed_at": "Observed",
         "rebasing_note": "This is a rebasing asset. On-chain balance changes from rebases are reconciled separately from transfers.",
+        "refresh_error": "Couldn't refresh this balance",
+        "refreshing": "Refreshing balance and events…",
+        "removed": "The trace closed because this balance is no longer in the report.",
         "row_status": {
           "applied": "Applied",
           "negative_awaiting_rebase_reconciliation": "Awaiting rebase",
