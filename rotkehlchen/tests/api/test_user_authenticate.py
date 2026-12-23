@@ -8,6 +8,7 @@ cookie's `sid` is the single active session (so a new login revokes old windows 
 exercised end-to-end through real HTTP.
 """
 import os
+import socket
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
@@ -16,6 +17,7 @@ from pathlib import Path
 from threading import Event
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 import pytest
 import requests
@@ -804,6 +806,73 @@ def test_failed_create_revokes_the_minted_session(
         assert_error_response(response=response, status_code=HTTPStatus.BAD_REQUEST)
         assert SESSION_COOKIE_NAME not in response.cookies  # no live cookie shipped
         assert store.active_sid('ghost') is None  # the minted session was revoked
+    finally:
+        _disable_session(rotkehlchen_api_server)
+
+
+_STORED_KEY = 'stored-etherscan-key'
+
+
+@pytest.mark.parametrize(('method', 'endpoint', 'body'), [
+    ('GET', 'externalservicesresource', '{}'),
+    ('GET', 'settingsresource', '{}'),
+    ('GET', 'messagesresource', '{}'),
+    (
+        'PUT',
+        'externalservicesresource',
+        '{"services": [{"name": "etherscan", "api_key": "written-by-someone-else"}]}',
+    ),
+])
+def test_request_whose_body_arrives_after_a_login_is_refused(
+        rotkehlchen_api_server: APIServer,
+        username: str,
+        method: str,
+        endpoint: str,
+        body: str,
+) -> None:
+    """The gate runs before the body is read, and only ties a credential to the unlocked
+    user while somebody is logged in. A request that passes it while nobody is, and whose
+    body arrives after a login, must still be refused when its credential belongs to
+    someone else: it can neither read the user's data nor change it."""
+    services_url = api_url_for(rotkehlchen_api_server, 'externalservicesresource')
+    assert_proper_sync_response_with_result(requests.put(
+        services_url,
+        json={'services': [{'name': 'etherscan', 'api_key': _STORED_KEY}]},
+    ))
+    _logout(rotkehlchen_api_server, username)  # before the gate, which needs a cookie for it
+    store = _enable_session(rotkehlchen_api_server)
+    try:
+        foreign_cookie = store.login(f'{username}_other')
+        url = urlsplit(api_url_for(rotkehlchen_api_server, endpoint))
+        padding = 8  # trickled in while the request is held, like a slow upload
+        with socket.create_connection((url.hostname, url.port), timeout=10) as connection:
+            connection.sendall(
+                f'{method} {url.path} HTTP/1.1\r\n'
+                f'Host: {url.netloc}\r\n'
+                f'Cookie: {SESSION_COOKIE_NAME}={foreign_cookie}\r\n'
+                'Content-Type: application/json\r\n'
+                f'Content-Length: {padding + len(body)}\r\n'
+                'Connection: close\r\n\r\n'.encode(),
+            )
+            for _ in range(padding // 2):  # the gate passes while nobody is logged in
+                time.sleep(0.1)
+                connection.sendall(b' ')
+            login = requests.post(
+                api_url_for(rotkehlchen_api_server, 'usersbynameresource', name=username),
+                json={'password': '123'},
+            )
+            assert_proper_sync_response_with_result(login)
+            connection.sendall(b' ' * (padding - padding // 2) + body.encode())
+            reply = b''
+            while chunk := connection.recv(65536):
+                reply += chunk
+
+        assert reply.startswith(b'HTTP/1.1 401'), reply[:200]
+        own_cookie = store.login(username)
+        stored = requests.get(services_url, cookies={SESSION_COOKIE_NAME: own_cookie})
+        assert assert_proper_sync_response_with_result(stored)['etherscan'] == {
+            'api_key': _STORED_KEY,
+        }
     finally:
         _disable_session(rotkehlchen_api_server)
 

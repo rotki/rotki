@@ -629,6 +629,31 @@ class RestAPI:
 
         self.rotkehlchen.rotki_notifier.disconnect_deauthorized(is_authorized)
 
+    def session_is_for_another_user(self) -> bool:
+        """Whether the credential the session gate accepted for this request is no longer
+        good for the user unlocked now.
+
+        The gate only ties a credential to the unlocked user while one is logged in. It runs
+        after the JSON body has been parsed, so a request whose body is held back is judged
+        against the user logged in once the body has arrived. The gate still runs before the
+        handler, and a login or a revocation can land in between, and a non-JSON body is
+        only read by the handler itself. Handlers that touch user data therefore call this
+        once a session is usable, so the binding is checked again against the user who is
+        logged in at that moment.
+        """
+        if self.session_store is None:
+            return False
+
+        username = getattr(g, 'rotki_session_user', None)
+        sid = getattr(g, 'rotki_session_sid', None)
+        if username is None or sid is None:  # a cookie-less route, never gated
+            return False
+
+        return username != self.rotkehlchen.data.username or not (
+            self.session_store.is_active(username, sid) or
+            self.session_store.is_mcp_active(username, sid)
+        )
+
     @contextmanager
     def session_usage(self) -> Generator[bool]:
         """Register the calling request as using the logged-in session for its
