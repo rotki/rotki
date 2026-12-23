@@ -1404,6 +1404,74 @@ def test_upload_failure_with_nothing_at_risk_ends_the_streak(
 
 @pytest.mark.parametrize('start_with_valid_premium', [True])
 @pytest.mark.parametrize('db_settings', [{'premium_should_sync': True}])
+def test_remote_holding_all_writes_becomes_the_baseline(rotkehlchen_instance: Rotkehlchen) -> None:
+    """When the remote backup already holds every local write, that write becomes the backed
+    up baseline, so a failure without a new write starts no streak but one after it does"""
+    db, sync_manager = rotkehlchen_instance.data.db, rotkehlchen_instance.premium_sync_manager
+    assert rotkehlchen_instance.premium is not None
+    _set_backup_state(db, last_write_ts=2000, last_upload_ts=1000, failure=(500, 'server_error'))
+    with create_patched_requests_get_for_premium(
+        session=rotkehlchen_instance.premium.session,
+        metadata_last_modify_ts=2000,
+        metadata_data_hash='remote_hash',
+        metadata_data_size=2,
+        saved_data=b'foo',
+    ):
+        assert sync_manager.maybe_upload_data_to_server() == (
+            False, 'Remote database is more recent than local',
+        )
+    assert _upload_failure_cache(db) == (None, None)
+    with db.conn.read_ctx() as cursor:
+        assert db.get_static_cache(cursor=cursor, name=DBCacheStatic.LAST_BACKED_UP_WRITE_TS) == 2000  # noqa: E501
+
+    for last_write_ts, expected in ((2000, (None, None)), (2001, (3000, 'server_error'))):
+        with db.conn.write_ctx() as write_cursor:
+            db.set_setting(write_cursor, name='last_write_ts', value=Timestamp(last_write_ts))
+        with (
+            patch.object(
+                sync_manager,
+                '_query_last_data_metadata',
+                side_effect=RemoteError('server down', cause=FailureCause.NETWORK),
+            ),
+            patch('rotkehlchen.premium.sync.ts_now', return_value=Timestamp(3000)),
+        ):
+            assert sync_manager.maybe_upload_data_to_server(force_upload=True)[0] is False
+        assert _upload_failure_cache(db) == expected
+
+
+@pytest.mark.parametrize('start_with_valid_premium', [True])
+@pytest.mark.parametrize('db_settings', [{'premium_should_sync': False}])
+def test_failure_streak_counts_only_automatic_backups(rotkehlchen_instance: Rotkehlchen) -> None:
+    """A manual upload failing while automatic backup is off starts no streak, so turning
+    automatic backup on reports nothing old. Turning it off ends a running streak, from the
+    settings or from deleting the server backup."""
+    db, sync_manager = rotkehlchen_instance.data.db, rotkehlchen_instance.premium_sync_manager
+    assert rotkehlchen_instance.premium is not None
+    _set_backup_state(db, last_write_ts=2000, last_upload_ts=1000)
+    with patch.object(
+        rotkehlchen_instance.premium,
+        'get_capabilities',
+        side_effect=RemoteError('server down', cause=FailureCause.NETWORK),
+    ):
+        assert sync_manager.check_if_should_sync(force_upload=True)[0] is False
+    assert _upload_failure_cache(db) == (None, None)
+
+    assert rotkehlchen_instance.set_settings(ModifiableDBSettings(premium_should_sync=True)) == (True, '')  # noqa: E501
+    assert sync_manager.get_upload_failure() is None
+
+    for turn_off in (
+        lambda: rotkehlchen_instance.set_settings(ModifiableDBSettings(premium_should_sync=False)),
+        lambda: sync_manager._set_premium_should_sync(False),
+    ):
+        with db.user_write() as write_cursor:
+            db.set_setting(write_cursor, name='premium_should_sync', value=True)
+        _set_backup_state(db, last_write_ts=2000, last_upload_ts=1000, failure=(500, 'server_error'))  # noqa: E501
+        turn_off()
+        assert _upload_failure_cache(db) == (None, None)
+
+
+@pytest.mark.parametrize('start_with_valid_premium', [True])
+@pytest.mark.parametrize('db_settings', [{'premium_should_sync': True}])
 def test_successful_upload_ends_the_failure_streak(rotkehlchen_instance: Rotkehlchen) -> None:
     db, sync_manager = rotkehlchen_instance.data.db, rotkehlchen_instance.premium_sync_manager
     assert rotkehlchen_instance.premium is not None

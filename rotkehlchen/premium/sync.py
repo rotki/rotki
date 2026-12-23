@@ -313,7 +313,7 @@ class PremiumSyncManager:
                 name=DBCacheStatic.LAST_BACKED_UP_WRITE_TS,
                 value=self.data.db.get_setting(write_cursor, name='last_write_ts'),
             )
-            self._delete_failure_streak(write_cursor=write_cursor)
+            self.delete_failure_streak(write_cursor=write_cursor)
 
     def finish_restore_after_migrations(self) -> None:
         """Marks a DB restored during login as backed up, now that unlock ran the migrations"""
@@ -442,8 +442,9 @@ class PremiumSyncManager:
                 data={'uploaded': False, 'actionable': True, 'message': message},
             )
             self.last_upload_attempt_ts = ts_now()
-            # The remote backup holds everything we have, so nothing is at risk
-            self._clear_upload_failure()
+            # The remote backup holds everything we have, so nothing is at risk. A write after
+            # the timestamp read above is not in it, so it stays at risk.
+            self._clear_upload_failure(backed_up_write_ts=our_last_write_ts)
             return False, message
 
         try:
@@ -572,7 +573,7 @@ class PremiumSyncManager:
                 value=our_last_write_ts,
             )
             self.upload_attempted = True
-            self._delete_failure_streak(write_cursor=cursor)
+            self.delete_failure_streak(write_cursor=cursor)
             # Keep a replacement upload immediately due when the password changed after the
             # snapshot was encrypted. Do this while holding the DB write lock so a concurrent
             # password change either appears above or resets the gate after acquiring the lock.
@@ -614,10 +615,18 @@ class PremiumSyncManager:
 
     def _record_upload_failure(self, reason: UploadFailureReason) -> None:
         """Starts the failure streak, or keeps the time it began, when the local DB has writes
-        that no backup holds. Without such writes nothing is at risk and the streak ends."""
+        that no backup holds. Without such writes nothing is at risk and the streak ends.
+
+        A failure while automatic backup is off, so of a manual upload, starts no streak.
+        Otherwise turning automatic backup on later would report it as failing since then.
+        """
         self.upload_attempted = True
         try:
             with self.data.db.conn.write_ctx() as write_cursor:  # don't bump last_write_ts
+                if not self.data.db.get_setting(write_cursor, 'premium_should_sync'):
+                    self.delete_failure_streak(write_cursor=write_cursor)
+                    return
+
                 last_write_ts = self.data.db.get_setting(write_cursor, name='last_write_ts')
                 backed_up_write_ts, last_upload_ts, last_sync_ts, failure_since = (
                     self.data.db.get_static_caches(
@@ -638,7 +647,7 @@ class PremiumSyncManager:
                     else int(backed_up_write_ts)
                 )
                 if last_write_ts <= backed_up_until:
-                    self._delete_failure_streak(write_cursor=write_cursor)
+                    self.delete_failure_streak(write_cursor=write_cursor)
                     return
 
                 if failure_since is None:
@@ -656,15 +665,22 @@ class PremiumSyncManager:
             # The failure may be the local DB itself, and the upload result was already sent
             log.error('Could not record the failed premium backup upload due to %s', e)
 
-    def _clear_upload_failure(self) -> None:
-        """Ends the failure streak after an upload attempt found the remote backup holds all
-        local writes"""
+    def _clear_upload_failure(self, backed_up_write_ts: Timestamp) -> None:
+        """Ends the failure streak after an upload attempt found that the remote backup holds
+        every local write up to backed_up_write_ts, and records that as the new baseline"""
         self.upload_attempted = True
         with self.data.db.conn.write_ctx() as write_cursor:  # don't bump last_write_ts
-            self._delete_failure_streak(write_cursor=write_cursor)
+            self.data.db.set_static_cache(
+                write_cursor=write_cursor,
+                name=DBCacheStatic.LAST_BACKED_UP_WRITE_TS,
+                value=backed_up_write_ts,
+            )
+            self.delete_failure_streak(write_cursor=write_cursor)
 
     @staticmethod
-    def _delete_failure_streak(write_cursor: DBCursor) -> None:
+    def delete_failure_streak(write_cursor: DBCursor) -> None:
+        """Ends the failure streak. Also when automatic backup is turned off, since the streak
+        counts failed automatic backups and must start over once they are turned on again."""
         write_cursor.execute(
             'DELETE FROM key_value_cache WHERE name IN (?, ?)',
             (
@@ -776,6 +792,8 @@ class PremiumSyncManager:
                 name='premium_should_sync',
                 value=value,
             )
+            if value is False:
+                self.delete_failure_streak(write_cursor=write_cursor)
 
     def sync_data(
             self,

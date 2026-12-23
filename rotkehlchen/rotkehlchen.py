@@ -1658,6 +1658,8 @@ class Rotkehlchen:
 
         with self.data.db.user_write() as cursor:
             self.data.db.set_settings(cursor, settings)
+            if settings.premium_should_sync is False:
+                PremiumSyncManager.delete_failure_streak(write_cursor=cursor)
             if settings.disabled_chain_queries is not None:
                 self.data.db.delete_balances_query_ts_for_disabled_chains(
                     write_cursor=cursor,
