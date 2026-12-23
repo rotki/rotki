@@ -29,6 +29,8 @@ const Nft = z.object({
     .nullable()
     .transform(item => item ?? undefined),
   imageUrl: z.string().nullable(),
+  /** The price is the floor price of the NFT's collection, from CoinGecko. */
+  isFloorPrice: z.boolean(),
   name: z.string().nullable(),
   permalink: z.string().nullable(),
   priceAsset: z.string(),

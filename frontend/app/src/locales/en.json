@@ -6400,6 +6400,8 @@
       "percentage": "% of net value",
       "price_in_asset": "Price in asset"
     },
+    "floor_price": "Collection floor",
+    "floor_price_hint": "Neither you nor OpenSea set a price for this NFT, so it is valued at the floor price of its collection on CoinGecko: the lowest price an NFT of the collection is listed for.",
     "hidden_hint": "Image is hidden for safety reason, you can manage it in NFT setting.",
     "open_page": "Open the NFT balances page",
     "title": "NFT Balances",

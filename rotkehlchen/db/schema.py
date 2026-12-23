@@ -569,6 +569,7 @@ CREATE TABLE IF NOT EXISTS nfts (
     image_url TEXT,
     collection_name TEXT,
     usd_price REAL NOT NULL DEFAULT 0,
+    price_source TEXT CHECK (price_source IN ('O', 'F')),
     FOREIGN KEY(blockchain, owner_address) REFERENCES blockchain_accounts(blockchain, account) ON DELETE CASCADE,
     FOREIGN KEY (identifier) REFERENCES assets(identifier) ON UPDATE CASCADE,
     FOREIGN KEY (last_price_asset) REFERENCES assets(identifier) ON UPDATE CASCADE

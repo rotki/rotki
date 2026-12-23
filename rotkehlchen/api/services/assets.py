@@ -63,6 +63,7 @@ from rotkehlchen.chain.evm.decoding.velodrome.velodrome_cache import (
 from rotkehlchen.chain.evm.nft_prices import (
     delete_nft_token_manual_price,
     find_nft_token_prices,
+    nft_rows_of_token,
 )
 from rotkehlchen.chain.evm.types import ChainID, RemoteDataQueryStatus
 from rotkehlchen.constants.location_details import LOCATION_DETAILS
@@ -1068,11 +1069,21 @@ class AssetsService:
             assets_to_invalidate = GlobalDBHandler.delete_manual_latest_price(asset=asset)
         except InputError as e:
             if deleted_nft_price:
+                self._apply_saved_nft_floor_prices(asset)
                 return OkResult(True)
             return FailResult(str(e), HTTPStatus.CONFLICT, FailureCause.INVALID_INPUT)
         Inquirer.remove_cache_prices_for_asset(assets_to_invalidate)
+        self._apply_saved_nft_floor_prices(asset)
 
         return OkResult(True)
+
+    def _apply_saved_nft_floor_prices(self, asset: Asset) -> None:
+        """An NFT whose token lost its manual price can have the floor price of its collection"""
+        if (
+            nft_rows_of_token(asset.identifier) is not None and
+            (nft_module := self.rotkehlchen.chains_aggregator.get_module('nfts')) is not None
+        ):
+            nft_module.apply_saved_floor_prices()
 
     @staticmethod
     def _requery_nft_transfers(write_cursor: DBCursor, token: EvmToken | SolanaToken) -> None:

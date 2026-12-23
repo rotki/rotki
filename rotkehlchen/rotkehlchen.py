@@ -736,6 +736,7 @@ class Rotkehlchen:
             api_tasks=self.api_tasks,
             database=self.data.db,
             cryptocompare=self.cryptocompare,
+            coingecko=self.coingecko,
             premium_sync_manager=self.premium_sync_manager,
             chains_aggregator=self.chains_aggregator,
             exchange_manager=self.exchange_manager,

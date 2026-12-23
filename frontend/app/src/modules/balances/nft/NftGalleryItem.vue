@@ -7,6 +7,7 @@ import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useAmountDisplaySettings, useScrambledValue } from '@/modules/assets/amount-display';
 import { AssetAmountDisplay, FiatDisplay } from '@/modules/assets/amount-display/components';
+import NftFloorPriceLabel from '@/modules/balances/nft/NftFloorPriceLabel.vue';
 import NftMedia from '@/modules/balances/nft/NftMedia.vue';
 import ExternalLink from '@/modules/shell/components/ExternalLink.vue';
 import IconLink from '@/modules/shell/components/IconLink.vue';
@@ -99,6 +100,7 @@ const hasPrice = computed<boolean>(() => !item.price.isZero() || !item.priceInAs
             />
             <span v-if="isMany">{{ t('nft_gallery.each') }}</span>
           </div>
+          <NftFloorPriceLabel v-if="item.isFloorPrice" />
         </div>
         <span
           v-else

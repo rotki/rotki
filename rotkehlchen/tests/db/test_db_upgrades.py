@@ -5778,6 +5778,40 @@ def test_upgrade_db_53_to_54_nft_image_settings(user_data_dir, messages_aggregat
     db.logout()
 
 
+def test_upgrade_db_53_to_54_nft_price_source(user_data_dir, messages_aggregator):
+    """The prices of NFTs that are not manual and not zero were all of OpenSea"""
+    _use_prepared_db(user_data_dir, 'v50_rotkehlchen.db')
+    db_v53 = _init_db_with_target_version(
+        target_version=53,
+        user_data_dir=user_data_dir,
+        msg_aggregator=messages_aggregator,
+        resume_from_backup=False,
+    )
+    rows = {'_nft_0x1_1': ('2.5', 0), '_nft_0x2_1': ('0', 0), '_nft_0x3_1': ('3', 1), '_nft_0x4_1': ('0.0', 0)}  # noqa: E501
+    with db_v53.conn.write_ctx() as write_cursor:
+        write_cursor.executemany(
+            'INSERT OR IGNORE INTO assets(identifier) VALUES(?)', [(x,) for x in rows],
+        )
+        write_cursor.executemany(
+            'INSERT INTO nfts(identifier, last_price, last_price_asset, manual_price, is_lp) '
+            "VALUES(?, ?, 'ETH', ?, 0)",
+            [(x, *y) for x, y in rows.items()],
+        )
+    db_v53.logout()
+
+    db = _init_db_with_target_version(
+        target_version=54,
+        user_data_dir=user_data_dir,
+        msg_aggregator=messages_aggregator,
+        resume_from_backup=False,
+    )
+    with db.conn.read_ctx() as cursor:
+        assert dict(cursor.execute('SELECT identifier, price_source FROM nfts')) == {
+            '_nft_0x1_1': 'O', '_nft_0x2_1': None, '_nft_0x3_1': None, '_nft_0x4_1': None,
+        }
+    db.logout()
+
+
 def test_upgrade_db_53_to_54_unknown_location_restores_backup(user_data_dir, messages_aggregator):
     """An event with a location no v53 DB can hold aborts the upgrade and keeps the v53 DB"""
     _use_prepared_db(user_data_dir, 'v50_rotkehlchen.db')

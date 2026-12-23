@@ -11,6 +11,7 @@ function response(collection: unknown, collections: unknown[] = []): unknown {
         collection,
         externalLink: null,
         imageUrl: null,
+        isFloorPrice: false,
         name: 'An NFT',
         permalink: null,
         price: '1.5',

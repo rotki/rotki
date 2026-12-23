@@ -25,6 +25,7 @@ class GalleryNft(NamedTuple):
     price_in_asset: FVal
     price_asset: Asset
     price: FVal  # of a single unit, in the main currency
+    is_floor_price: bool  # the floor price of its collection, from CoinGecko
     amount: FVal  # more than one only for ERC1155 tokens
     blocked_domain: str | None  # has the metadata, but the user doesn't allow to contact it
 
@@ -39,6 +40,7 @@ class GalleryNft(NamedTuple):
             'price_asset': self.price_asset.identifier,
             'price_in_asset': str(self.price_in_asset),
             'price': str(self.price),
+            'is_floor_price': self.is_floor_price,
             'amount': str(self.amount),
             'collection': {'address': self.collection_address, 'name': self.collection_name},
             'blocked_domain': self.blocked_domain,
