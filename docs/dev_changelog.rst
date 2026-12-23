@@ -19,7 +19,8 @@ Balance reconciliation
 ----------------------
 
 Reconciliation reports include ``check_blocker``, ``pending_reasons`` and per-chain
-``recovery`` instructions for decoding, balance refresh and token detection. The
+``recovery`` instructions for decoding, balance refresh and token detection. Missing NFT observations
+do not trigger a balance refresh or token detection. The
 ``current_balance_detection`` task now returns an object with the integer ``compared``
 instead of a boolean. Balance mismatch issues include the linked event group when available.
 

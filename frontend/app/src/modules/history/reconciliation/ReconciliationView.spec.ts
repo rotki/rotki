@@ -25,10 +25,15 @@ import { reconciliationAccountKey } from '@/modules/history/reconciliation/use-r
 import { createRuiPlugin } from '@/plugins/rui';
 
 const recovery = vi.hoisted(() => ({
+  accounts: vi.fn<(chains: string[]) => { address: string; chain: string }[]>(() => []),
   decode: vi.fn<ReturnType<typeof useHistoryTransactionDecoding>['decodeTransactionsTask']>(async () => ok(undefined)),
   process: vi.fn<() => Promise<boolean>>(async () => true),
   refresh: vi.fn<() => Promise<void>>(),
   sync: vi.fn<() => Promise<void>>(),
+}));
+
+vi.mock('@/modules/history/events/tx/use-history-transaction-accounts', () => ({
+  useHistoryTransactionAccounts: (): { getAllAccounts: typeof recovery.accounts } => ({ getAllAccounts: recovery.accounts }),
 }));
 
 vi.mock('@/modules/history/events/tx/use-refresh-transactions', () => ({
@@ -658,7 +663,7 @@ describe('reconciliationView', () => {
     expect(recovery.decode).toHaveBeenCalledWith('eth');
   });
 
-  it('should show a decode failure without starting comparison', async () => {
+  it('should show a decode failure and still compare ready balances', async () => {
     beginSession();
     fetchSummary.mockResolvedValue(report(false, {
       recovery: [{ chain: 'eth', decode: true, detectAddresses: [], refresh: false }],
@@ -669,7 +674,53 @@ describe('reconciliationView', () => {
     await wrapper.get('[data-testid="reconciliation-check-now"]').trigger('click');
     await flushPromises();
     expect(wrapper.get('[data-testid="reconciliation-check-error"]').text()).toContain('Receipt retrieval failed');
-    expect(detectMock).not.toHaveBeenCalled();
+    expect(detectMock).toHaveBeenCalledOnce();
+  });
+
+  it('should keep the recovery error visible if comparison also fails', async () => {
+    beginSession();
+    fetchSummary.mockResolvedValue(report(false, {
+      recovery: [{ chain: 'eth', decode: true, detectAddresses: [], refresh: false }],
+    }));
+    recovery.decode.mockResolvedValueOnce(err(TaskFailed({ message: 'Missing receipt' })));
+    detectMock.mockResolvedValueOnce({ cancelled: false, conflict: true, message: 'History busy', success: false });
+    const wrapper = mountView();
+    await flushPromises();
+    await wrapper.get('[data-testid="reconciliation-check-now"]').trigger('click');
+    await flushPromises();
+    const error = wrapper.get('[data-testid="reconciliation-check-error"]').text();
+    expect(error).toContain('History busy');
+    expect(error).toContain('Missing receipt');
+  });
+
+  it('should rotate through outstanding actions when a receipt stays missing', async () => {
+    beginSession();
+    fetchSummary.mockResolvedValue(report(false, {
+      pendingReasons: ['history_pending_decoding', 'history_not_synced'],
+      recovery: [{ chain: 'eth', decode: true, detectAddresses: [], refresh: true }],
+    }));
+    const wrapper = mountView();
+    await flushPromises();
+    const button = wrapper.get('[data-testid="reconciliation-check-now"]');
+    for (const action of ['decode', 'sync', 'refresh']) {
+      expect(button.text()).toContain(`data_issues.reconciliation.check.${action}`);
+      await button.trigger('click');
+      await flushPromises();
+    }
+    expect(detectMock).toHaveBeenCalledTimes(3);
+    expect(button.text()).toContain('data_issues.reconciliation.check.decode');
+  });
+
+  it('should compare ready balances after a history request throws', async () => {
+    beginSession();
+    fetchSummary.mockResolvedValue(report(false, { pendingReasons: ['history_not_synced'] }));
+    recovery.sync.mockRejectedValueOnce(new Error('Sync failed'));
+    const wrapper = mountView();
+    await flushPromises();
+    await wrapper.get('[data-testid="reconciliation-check-now"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.get('[data-testid="reconciliation-check-error"]').text()).toContain('Sync failed');
+    expect(detectMock).toHaveBeenCalledOnce();
   });
 
   it('should detect missing tokens only on affected accounts and refresh expired observations independently', async () => {
@@ -681,10 +732,16 @@ describe('reconciliationView', () => {
         { chain: 'base', decode: false, detectAddresses: [], refresh: true },
       ],
     }));
+    const accounts = [{ address: '0xabc', chain: 'eth' }, { address: '0xdef', chain: 'base' }];
+    recovery.accounts.mockReturnValueOnce(accounts);
     const wrapper = mountView();
     await flushPromises();
     await wrapper.get('[data-testid="reconciliation-check-now"]').trigger('click');
     await flushPromises();
+    expect(recovery.accounts).toHaveBeenCalledWith(['eth', 'base']);
+    expect(recovery.sync).toHaveBeenCalledWith({ payload: { accounts }, userInitiated: true });
+    expect(recovery.sync).toHaveBeenCalledAfter(recovery.refresh);
+    expect(detectMock).toHaveBeenCalledAfter(recovery.sync);
     expect(recovery.refresh).toHaveBeenCalledWith({ blockchain: 'eth' }, 'user', { detect: true, detectAddresses: ['0xabc'] });
     expect(recovery.refresh).toHaveBeenCalledWith({ blockchain: 'base' }, 'user');
   });

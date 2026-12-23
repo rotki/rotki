@@ -114,6 +114,23 @@ def test_recovery_targets_missing_receipts_and_token_coverage(
     }]
 
 
+def test_sold_nft_does_not_request_detection(rotkehlchen_api_server: APIServer) -> None:
+    database = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
+    now = ts_now()
+    add_complete_sync(database, TEST_ADDR1, now)
+    add_observation(database, TEST_ADDR1, A_ETH, '1', now)
+    nft = Asset(f'eip155:1/erc721:{TEST_ADDR2}/42')
+    with database.user_write() as cursor:
+        database.add_asset_identifiers(cursor, [nft.identifier])
+    add_balance_bucket(database, TEST_ADDR1, '0', now - 1, asset=nft)
+
+    result = _report(rotkehlchen_api_server, location=LOCATION_ETHEREUM, location_label=TEST_ADDR1)
+    bucket = _bucket(_account(result, LOCATION_ETHEREUM, TEST_ADDR1), nft.identifier)
+    assert bucket['observed_balance'] is None
+    assert 'asset_coverage_missing' in bucket['reasons']
+    assert result['recovery'] == []
+
+
 def test_recovery_uses_each_current_observation(rotkehlchen_api_server: APIServer) -> None:
     database = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
     now = ts_now()

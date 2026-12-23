@@ -175,14 +175,16 @@ def _recovery_targets(
             now - bucket.observed_at > BALANCE_CHECK_MAX_AGE or
             BucketReason.OBSERVATION_STALE in bucket.reasons
         ):
+            # Detection certifies missing balances only for ERC20s on this chain.
+            # A sold NFT can remain uncovered even after a successful detection.
+            if bucket.asset != blockchain.get_native_token_id():
+                if not bucket.asset.startswith(f'eip155:{blockchain.to_chain_id().serialize()}/erc20:'):  # noqa: E501
+                    continue
+
+                if bucket.observed_balance is None or bucket.observed_balance == 0:
+                    detect[chain].add(bucket.location_label)
+
             refresh.add(chain)
-            # Ordinary queries only cover saved tokens. Detection also certifies zero
-            # balances for historical tokens that are no longer in the saved list.
-            if (
-                bucket.asset != blockchain.get_native_token_id() and
-                (bucket.observed_balance is None or bucket.observed_balance == 0)
-            ):
-                detect[chain].add(bucket.location_label)
 
     return tuple(ChainRecovery(
         chain=chain,

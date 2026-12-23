@@ -18271,7 +18271,9 @@ Historical Balance Queries
     ``recovery`` lists the chains requiring decoding or a balance refresh, once per chain.
     Each entry contains the blockchain identifier ``chain``, booleans ``decode`` and
     ``refresh``, and ``detect_addresses``, the addresses needing token detection before
-    refreshing balances. Decoding includes transactions still missing receipts.
+    refreshing balances. Only native assets and ERC-20 tokens on the same chain
+    request a refresh. Missing NFT observations remain unknown and do not request
+    detection. Decoding includes transactions still missing receipts.
     Refresh decisions use each bucket's latest observation, even if a different bucket
     has a newer observation than its saved comparison.
 
