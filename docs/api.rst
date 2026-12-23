@@ -4019,8 +4019,9 @@ Get latest raw blockchain transaction timestamps
    If a Solana account query fails or discovered transactions are still missing, the sync reports
    incomplete history (HTTP 503 for synchronous requests). Stored transactions are retained.
    Sync retries outstanding signatures even if no new signatures are discovered. After five
-   failed attempts for a signature, sync logs the gap and stops reporting it as a failure.
-   The transaction may still be missing from history.
+   null RPC responses or deserialization failures for a signature on an account, sync logs the
+   gap and stops reporting it as a failure. The transaction may still be missing from history.
+   Network errors and rate limits do not count toward this limit.
 
    .. note::
       This endpoint can also be queried asynchronously by using ``"async_query": true``.

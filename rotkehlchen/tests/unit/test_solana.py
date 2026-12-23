@@ -63,7 +63,15 @@ def identifier_to_address(identifier: str) -> SolanaAddress:
     return SolanaAddress(identifier.split(':')[1])
 
 
-def test_pending_signature_retry_limit(solana_manager: SolanaManager) -> None:
+@pytest.mark.parametrize('error', [
+    RemoteError('empty transaction', cause=FailureCause.BAD_DATA),
+    DeserializationError('invalid transaction'),
+])
+def test_pending_signature_retry_limit(
+        solana_manager: SolanaManager,
+        error: RemoteError | DeserializationError,
+        caplog: pytest.LogCaptureFixture,
+) -> None:
     """A missing newest transaction keeps appearing in discovery until the cursor advances."""
     transactions = solana_manager.transactions
     address = SolanaAddress('updtkJ8HAhh3rSkBCd3p9Z1Q74yJW4rMhSbScRskDPM')
@@ -75,26 +83,30 @@ def test_pending_signature_retry_limit(solana_manager: SolanaManager) -> None:
             'query_tx_signatures_for_address',
             return_value=[missing],
         ) as discover,
-        patch.object(transactions, 'query_transactions_for_signatures') as fetch,
-        patch('rotkehlchen.chain.solana.transactions.log.error') as log_error,
+        patch.object(transactions.helius, 'get_transactions', return_value=[]),
+        patch.object(
+            transactions.node_inquirer,
+            'get_transaction_for_signature',
+            side_effect=error,
+        ) as fetch,
     ):
         for _ in range(MAX_SIGNATURE_FAILED_ATTEMPTS - 1):
             with pytest.raises(IncompleteTransactionsQuery):
                 transactions.query_transactions_for_address(address)
 
-        log_error.assert_not_called()
+        give_up_message = f'Giving up on solana transaction {missing} for {address}'
+        assert give_up_message not in caplog.text
         transactions.query_transactions_for_address(address)
         transactions.query_transactions_for_address(address)
         assert fetch.call_count == MAX_SIGNATURE_FAILED_ATTEMPTS
-        log_error.assert_called_once()
-        assert missing in log_error.call_args.args
+        assert caplog.text.count(give_up_message) == 1
 
         discover.return_value = [newer, missing]
         with pytest.raises(IncompleteTransactionsQuery):
             transactions.query_transactions_for_address(address)
 
-        fetch.assert_called_with(signatures=[newer], relevant_address=address)
-        log_error.assert_called_once()
+        fetch.assert_called_with(newer)
+        assert caplog.text.count(give_up_message) == 1
 
 
 def test_solana_sync_address_lock(solana_manager: SolanaManager) -> None:
@@ -122,7 +134,7 @@ def test_solana_sync_address_lock(solana_manager: SolanaManager) -> None:
             'query_tx_signatures_for_address',
             side_effect=discover,
         ),
-        patch.object(transactions, 'query_transactions_for_signatures'),
+        patch.object(transactions, 'query_transactions_for_signatures', return_value=([], set())),
         patch.object(transactions, '_save_pending_signatures', side_effect=check_lock) as save,
         pytest.raises(IncompleteTransactionsQuery),
     ):
