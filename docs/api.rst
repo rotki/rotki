@@ -293,7 +293,7 @@ Query oracle prices
 
    :query string[optional] from_asset: Filter by ``price_history.from_asset``
    :query string[optional] to_asset: Filter by ``price_history.to_asset``
-   :query string[optional] source_type: Price oracle/source filter. Accepted values are db chars ``A``..``I`` (case-insensitive) or oracle names ``manual``, ``coingecko``, ``cryptocompare``, ``fiat`` (preferred), ``xratescom`` (legacy alias), ``manualcurrent``/``manual_current``, ``defillama``, ``uniswap2``/``uniswapv2``, ``uniswap3``/``uniswapv3``, ``alchemy``. ``blockchain`` is rejected because it is not stored in ``price_history``.
+   :query string[optional] source_type: Price oracle/source filter. Accepted values are db chars ``A``..``I`` and ``M`` (case-insensitive) or oracle names ``manual``, ``coingecko``, ``cryptocompare``, ``fiat`` (preferred), ``xratescom`` (legacy alias), ``manualcurrent``/``manual_current``, ``defillama``, ``uniswap2``/``uniswapv2``, ``uniswap3``/``uniswapv3``, ``alchemy``, ``ecb``. ``blockchain`` is rejected because it is not stored in ``price_history``.
    :query integer[optional] from_timestamp: Inclusive lower bound for ``timestamp``
    :query integer[optional] to_timestamp: Inclusive upper bound for ``timestamp``
    :query integer[optional] limit: Number of rows to return. Defaults to ``100``.
@@ -302,7 +302,7 @@ Query oracle prices
    :resjson list result.entries: A list of matching ``price_history`` rows.
    :resjson string from_asset: The source asset identifier.
    :resjson string to_asset: The quote asset identifier.
-   :resjson string source_type: Oracle source name (``manual``, ``coingecko``, ``cryptocompare``, ``fiat``, ``manualcurrent``, ``defillama``, ``uniswapv2``, ``uniswapv3``, ``alchemy``).
+   :resjson string source_type: Oracle source name (``manual``, ``coingecko``, ``cryptocompare``, ``fiat``, ``manualcurrent``, ``defillama``, ``uniswapv2``, ``uniswapv3``, ``alchemy``, ``ecb``).
    :resjson integer timestamp: UNIX timestamp in seconds.
    :resjson string price: Price stored as string.
    :resjson int result.entries_found: The number of entries matching the requested supplied filters.
@@ -1844,7 +1844,7 @@ Getting or modifying settings
    :reqjson bool[optional] submit_usage_analytics: A boolean denoting whether or not to submit anonymous usage analytics to the rotki server.
    :reqjson list active_module: A list of strings denoting the active modules with which rotki should run.
    :reqjson list current_price_oracles: A list of strings denoting the price oracles rotki should query in specific order for requesting current prices.
-   :reqjson list historical_price_oracles: A list of strings denoting the price oracles rotki should query in specific order for requesting historical prices.
+   :reqjson list historical_price_oracles: A list of strings denoting the price oracles rotki should query in specific order for requesting historical prices. Internal fiat sources ``ecb`` and ``xratescom`` are selected automatically and cannot be configured.
    :reqjson object[optional] evm_indexers_order: Mapping of EVM chain names to the ordered list of indexers to query per chain. Each list must contain the available indexers without duplicates.
    :resjson list[optional] default_evm_indexer_order: Default order to use for chains where no specific indexer order has been given.
    :reqjson list non_syncing_exchanges: A list of exchange connection identifiers. These connections will be ignored when querying the history. Example: ``["0b6f5c1e-3f2a-4a4e-8d1c-5e7a9b2c4d6f"]``.
@@ -2936,7 +2936,7 @@ Query the historical price of assets
 .. http:post:: /api/(version)/assets/prices/historical
 
    Querying this endpoint with a list of lists of asset and timestamp, and a target asset will return an object with the price of the assets at the given timestamp in the target asset currency. Providing an empty list or no target asset is an error. Timestamps for which no price is found will be omitted from the response.
-   If ``only_cache_period`` is provided, the endpoint will only return prices found in cache within the specified time period around each timestamp. This is useful for scenarios requiring immediate responses, such as graph rendering.
+   With ``only_cache_period``, the endpoint uses cached prices within the specified number of seconds of each timestamp. If a direct price is missing, it can combine a cached USD quote with a cached exchange rate. Both prices must be within the requested window, and the exchange rate must be from the requested UTC day.
 
    .. note::
       This endpoint can also be queried asynchronously by using ``"async_query": true``.
@@ -18498,7 +18498,7 @@ Historical Balance Queries
     Gets historical price data for a specific asset within a given time range at specified intervals.
     Returns both the available prices and timestamps where price data is missing.
 
-    If ``only_cache_period`` is provided, the endpoint will only return prices found in cache within the specified time period around each timestamp. This is useful for scenarios requiring immediate responses, such as graph rendering.
+    With ``only_cache_period``, the endpoint uses cached prices within the specified number of seconds of each timestamp. If a direct price is missing, it can combine a cached USD quote with a cached exchange rate. Both prices must be within the requested window, and the exchange rate must be from the requested UTC day.
 
     .. note::
       This endpoint can also be queried asynchronously by using ``"async_query": true``.

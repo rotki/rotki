@@ -153,6 +153,7 @@ from rotkehlchen.errors.misc import (
 )
 from rotkehlchen.errors.price import PriceQueryUnsupportedAsset
 from rotkehlchen.errors.serialization import DeserializationError
+from rotkehlchen.externalapis.ecb import ECBRates
 from rotkehlchen.externalapis.frankfurter import (
     get_current_frankfurter_exchange_rates,
     get_historical_frankfurter_exchange_rates,
@@ -162,7 +163,12 @@ from rotkehlchen.externalapis.xratescom import (
     get_historical_xratescom_exchange_rates,
 )
 from rotkehlchen.fval import FVal
-from rotkehlchen.globaldb.cache import globaldb_get_unique_cache_value, read_curve_pool_tokens
+from rotkehlchen.globaldb.cache import (
+    compute_cache_key,
+    globaldb_get_unique_cache_value,
+    globaldb_set_unique_cache_value_at_ts,
+    read_curve_pool_tokens,
+)
 from rotkehlchen.globaldb.handler import GlobalDBHandler, GlobalDBState
 from rotkehlchen.history.types import HistoricalPrice, HistoricalPriceOracle
 from rotkehlchen.interfaces import CurrentPriceOracleInterface
@@ -444,7 +450,7 @@ class CurrentOracleState(NamedTuple):
 
 class Inquirer:
     __instance: Inquirer | None = None
-    _cached_forex_data: dict
+    _ecb: ECBRates
     _cached_current_price: LRUCacheWithRemove[tuple[Asset, Asset], CachedPriceEntry]
     _inflight_prices: dict[tuple[Asset, Asset, bool], InflightPrice]
     _inflight_prices_lock: Lock
@@ -504,6 +510,7 @@ class Inquirer:
         Inquirer.__instance = object.__new__(cls)
 
         Inquirer.__instance._data_directory = data_dir
+        Inquirer.__instance._ecb = ECBRates(data_dir, persist=True)
         Inquirer._cryptocompare = cryptocompare
         Inquirer._coingecko = coingecko
         Inquirer._defillama = defillama
@@ -1858,15 +1865,41 @@ class Inquirer:
         if from_fiat_currency == to_fiat_currency:
             return Price(ONE)
 
-        # Check cache
-        price_cache_entry = GlobalDBHandler.get_historical_price(
-            from_asset=from_fiat_currency,
-            to_asset=to_fiat_currency,
-            timestamp=timestamp,
-            max_seconds_distance=DAY_IN_SECONDS,
-        )
-        if price_cache_entry:
-            return price_cache_entry.price
+        def cached_rate() -> HistoricalPrice | None:
+            return GlobalDBHandler.get_historical_price(
+                from_asset=from_fiat_currency,
+                to_asset=to_fiat_currency,
+                timestamp=timestamp,
+                max_seconds_distance=DAY_IN_SECONDS,
+                same_day=True,
+            )
+
+        ecb = Inquirer()._ecb
+        cached = cached_rate()
+        if (
+            cached is not None and
+            cached.source != HistoricalPriceOracle.XRATESCOM and
+            (cached.source != HistoricalPriceOracle.ECB or not ecb.refresh_due)
+        ):
+            return cached.price
+
+        ecb_error = None
+        try:
+            rate = ecb.query(
+                base=from_fiat_currency.identifier,
+                quote=to_fiat_currency.identifier,
+                timestamp=timestamp,
+            )
+        except RemoteError as e:
+            ecb_error = e
+            rate = None
+
+        # A refresh can remove the selected row, expose a fallback, or leave
+        # an edited ECB price intact when the archive price is inserted.
+        if cached is not None and (surviving := cached_rate()) is not None:
+            return surviving.price
+        if rate is not None:
+            return rate
 
         if (rate := Inquirer._query_fiat_rates_sources(
             queries=(
@@ -1876,6 +1909,7 @@ class Inquirer:
             base=from_fiat_currency,
             quote=to_fiat_currency,
             timestamp=timestamp,
+            ecb_error=ecb_error,
         )) is None:
             log.debug(
                 'Could not find historical fiat exchange rate',
@@ -1892,13 +1926,12 @@ class Inquirer:
             base: FiatAsset,
             quote: FiatAsset,
             timestamp: Timestamp,
+            ecb_error: RemoteError | None = None,
+            current: bool = False,
     ) -> Price | None:
         """Query the daily rates of `base` from each fiat rates source in order, until one
-        has the `quote` rate. All the rates a source returns are cached at the UTC day
-        start of `timestamp` since the sources have daily rates.
-
-        All fiat rates sources are cached under the XRATESCOM source type. It is not
-        exposed to the user and stands for any fiat exchange rates source.
+        has the `quote` rate. Only current lookups cache the full table. Incidental historical
+        quotes would otherwise mask ECB rates for pairs that have not been queried yet.
 
         Returns None if no source had the `quote` rate and none failed for a reason a retry
         may heal.
@@ -1909,7 +1942,6 @@ class Inquirer:
         `quote`. Its cause is the one most worth acting on, so that callers can tell sources
         that could not be reached from a rate that does not exist.
         """
-        daystart = timestamp_to_daystart_timestamp(timestamp)
         errors: list[RemoteError] = []
         for query, name in queries:
             try:
@@ -1924,19 +1956,35 @@ class Inquirer:
                 errors.append(e)
                 continue
 
-            GlobalDBHandler.add_historical_prices(entries=[HistoricalPrice(
-                from_asset=base,
-                to_asset=asset,
-                source=HistoricalPriceOracle.XRATESCOM,
-                timestamp=daystart,
-                price=asset_price,
-            ) for asset, asset_price in prices_map.items()])
-            if (rate := prices_map.get(quote)) is not None:
+            rate = prices_map.get(quote)
+            if current:
+                # A spot quote must never satisfy an export's historical lookup.
+                with GlobalDBHandler().conn.write_ctx() as cursor:
+                    for asset, price in prices_map.items():
+                        globaldb_set_unique_cache_value_at_ts(
+                            write_cursor=cursor,
+                            key_parts=(
+                                CacheType.CURRENT_FIAT_RATE, base.identifier, asset.identifier,
+                            ),
+                            value=str(price),
+                            timestamp=timestamp,
+                        )
+            elif rate is not None:
+                GlobalDBHandler.add_historical_prices([HistoricalPrice(
+                    from_asset=base,
+                    to_asset=quote,
+                    source=HistoricalPriceOracle.XRATESCOM,
+                    timestamp=timestamp_to_daystart_timestamp(timestamp),
+                    price=rate,
+                )])
+            if rate is not None:
                 return rate
 
-        if len(errors) == len(queries) or any(
+        if ecb_error is not None or len(errors) == len(queries) or any(
             e.cause in TRANSIENT_FAILURE_CAUSES for e in errors
         ):
+            if ecb_error is not None:
+                errors.append(ecb_error)
             raise RemoteError(
                 f'Failed to query any fiat exchange rates source for {base.identifier}. '
                 f'Errors: {", ".join(str(e) for e in errors)}',
@@ -2003,15 +2051,23 @@ class Inquirer:
             return Price(ONE), CurrentPriceOracle.FIAT
 
         now = ts_now()
-        # Check cache for a price within the last 24 hrs
-        price_cache_entry = GlobalDBHandler.get_historical_price(
+        if (manual := GlobalDBHandler.get_historical_price(
             from_asset=base,
             to_asset=quote,
             timestamp=now,
             max_seconds_distance=DAY_IN_SECONDS,
-        )
-        if price_cache_entry:
-            return price_cache_entry.price, CurrentPriceOracle.FIAT
+            sources=(HistoricalPriceOracle.MANUAL,),
+        )) is not None:
+            return manual.price, CurrentPriceOracle.FIAT
+
+        key = compute_cache_key((CacheType.CURRENT_FIAT_RATE, base.identifier, quote.identifier))
+        with GlobalDBHandler().conn.read_ctx() as cursor:
+            current = cursor.execute(
+                'SELECT value, last_queried_ts FROM unique_cache WHERE key=?',
+                (key,),
+            ).fetchone()
+        if current is not None and now - DAY_IN_SECONDS < current[1] <= now:
+            return Price(FVal(current[0])), CurrentPriceOracle.FIAT
 
         # Query the fiat rates sources and save all prices in the cache
         with suppress(RemoteError):  # each failed source is logged, and older rates may do
@@ -2023,10 +2079,14 @@ class Inquirer:
                 base=base,
                 quote=quote,
                 timestamp=now,
+                current=True,
             )) is not None:
                 return price, CurrentPriceOracle.FIAT
 
-        # Check cache
+        if current is not None and now - MONTH_IN_SECONDS <= current[1] <= now:
+            return Price(FVal(current[0])), CurrentPriceOracle.FIAT
+
+        # Historical rates are a last resort when no current quote is available.
         price_cache_entry = GlobalDBHandler.get_historical_price(
             from_asset=base,
             to_asset=quote,

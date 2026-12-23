@@ -18,6 +18,7 @@ const sourceLabels: Record<string, string> = {
   coinbase: 'Coinbase',
   cryptocompare: 'CryptoCompare',
   defillama: 'DefiLlama',
+  ecb: 'ECB',
   manual: 'Manual',
   manualcurrent: 'Manual (current)',
   moralis: 'Moralis',

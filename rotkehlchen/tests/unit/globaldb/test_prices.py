@@ -1,8 +1,22 @@
+from contextlib import closing
+
+import rsqlite
+
+from rotkehlchen.constants import DAY_IN_SECONDS
 from rotkehlchen.constants.assets import A_BAL, A_BTC, A_ETH, A_USD
 from rotkehlchen.fval import FVal
+from rotkehlchen.globaldb.schema import DB_SCRIPT_CREATE_TABLES
 from rotkehlchen.history.types import HistoricalPrice, HistoricalPriceOracle
 from rotkehlchen.tests.utils.constants import A_EUR
 from rotkehlchen.types import Price, Timestamp
+
+
+def test_create_globaldb_from_scratch() -> None:
+    with closing(rsqlite.connect(':memory:')) as conn:
+        conn.executescript(DB_SCRIPT_CREATE_TABLES)
+        assert conn.execute(
+            "SELECT seq FROM price_history_source_types WHERE type='M'",
+        ).fetchone() == (HistoricalPriceOracle.ECB.value,)
 
 
 def test_get_historical_price_range(globaldb, historical_price_test_data):  # pylint: disable=unused-argument
@@ -156,3 +170,45 @@ def test_historical_price_lookup_uses_pair_timestamp_index(globaldb) -> None:
         and 'timestamp>? AND timestamp<?' in row[-1]
         for row in query_plan
     )
+
+
+def test_get_historical_price_same_day(globaldb) -> None:
+    """same_day restricts lookups to the UTC day containing timestamp."""
+    daystart = Timestamp(1704067200)  # 2024-01-01 00:00:00 UTC
+    entry = HistoricalPrice(
+        from_asset=A_EUR,
+        to_asset=A_USD,
+        source=HistoricalPriceOracle.XRATESCOM,
+        timestamp=daystart,
+        price=Price(FVal('1.1')),
+    )
+    globaldb.add_historical_prices([entry])
+
+    assert globaldb.get_historical_price(
+        from_asset=A_EUR,
+        to_asset=A_USD,
+        timestamp=Timestamp(daystart + DAY_IN_SECONDS - 1),
+        max_seconds_distance=DAY_IN_SECONDS,
+        same_day=True,
+    ) == entry
+    assert globaldb.get_historical_price(
+        from_asset=A_EUR,
+        to_asset=A_USD,
+        timestamp=Timestamp(daystart + DAY_IN_SECONDS),
+        max_seconds_distance=DAY_IN_SECONDS,
+        same_day=True,
+    ) is None
+    assert globaldb.get_historical_price(
+        from_asset=A_EUR,
+        to_asset=A_USD,
+        timestamp=Timestamp(daystart - 1),
+        max_seconds_distance=DAY_IN_SECONDS,
+        same_day=True,
+    ) is None
+    assert globaldb.get_historical_price(
+        from_asset=A_EUR,
+        to_asset=A_USD,
+        timestamp=Timestamp(daystart + DAY_IN_SECONDS),
+        max_seconds_distance=DAY_IN_SECONDS,
+        same_day=False,
+    ) == entry

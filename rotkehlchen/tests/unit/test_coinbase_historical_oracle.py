@@ -11,8 +11,13 @@ from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.errors.price import NoPriceForGivenTimestamp, PriceQueryUnsupportedAsset
 from rotkehlchen.fval import FVal
+from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.price_oracles.coinbase import CoinbaseHistoricalPriceOracle
-from rotkehlchen.history.types import DEFAULT_HISTORICAL_PRICE_ORACLES_ORDER, HistoricalPriceOracle
+from rotkehlchen.history.types import (
+    DEFAULT_HISTORICAL_PRICE_ORACLES_ORDER,
+    HistoricalPrice,
+    HistoricalPriceOracle,
+)
 from rotkehlchen.locations.constants import (
     LOCATION_COINBASE,
 )
@@ -201,6 +206,29 @@ def test_cached_coinbase_price_avoids_second_request(
     assert query_mock.call_count == 1
 
 
+@pytest.mark.parametrize('should_mock_price_queries', [False])
+def test_coinbase_fallback_caches_native_pair(
+        price_historian: PriceHistorian,
+        coinbase_oracle: CoinbaseHistoricalPriceOracle,
+) -> None:
+    coinbase = coinbase_oracle._get_coinbase()
+    assert coinbase is not None
+    price_historian._coinbase = coinbase_oracle
+    price_historian.set_oracles_order([HistoricalPriceOracle.COINBASE])
+    with (
+        patch.object(coinbase, 'query_product_candles', return_value=[
+            {'start': str(CANDLE_START), 'close': '120'},
+        ]) as candles,
+        patch('rotkehlchen.inquirer.Inquirer.query_historical_fiat_exchange_rates', side_effect=[
+            Price(FVal('0.8')), Price(FVal('0.9')),
+        ]),
+    ):
+        assert price_historian.query_historical_price(A_BTC, A_EUR, QUERY_TIMESTAMP) == 96
+        assert price_historian.query_historical_price(A_BTC, A_EUR, QUERY_TIMESTAMP) == 108
+        candles.assert_called_once()
+        assert GlobalDBHandler.get_historical_price(A_BTC, A_EUR, QUERY_TIMESTAMP, 0) is None
+
+
 def test_historian_falls_back_after_coinbase_error(price_historian: PriceHistorian) -> None:
     coinbase = MagicMock(spec=CoinbaseHistoricalPriceOracle)
     coinbase.can_query_history.return_value = True
@@ -224,3 +252,26 @@ def test_historian_falls_back_after_coinbase_error(price_historian: PriceHistori
 
     coinbase.query_historical_price.assert_called_once()
     coingecko_query.assert_called_once()
+
+
+@pytest.mark.parametrize('should_mock_price_queries', [False])
+def test_coinbase_direct_timeout_reuses_cached_fallback(
+        price_historian: PriceHistorian,
+        coinbase_oracle: CoinbaseHistoricalPriceOracle,
+) -> None:
+    coinbase = coinbase_oracle._get_coinbase()
+    assert coinbase is not None
+    price_historian._coinbase = coinbase_oracle
+    price_historian.set_oracles_order([HistoricalPriceOracle.COINBASE])
+    GlobalDBHandler.add_single_historical_price(HistoricalPrice(
+        A_USD, A_EUR, HistoricalPriceOracle.MANUAL, QUERY_TIMESTAMP, Price(FVal('0.8')),
+    ))
+    with patch.object(coinbase, 'query_product_candles', side_effect=[
+        [], [{'start': str(CANDLE_START), 'close': '120'}],
+        RemoteError('timeout', cause=FailureCause.NETWORK),
+    ]) as candles:
+        for _ in range(2):
+            assert price_historian.query_historical_price(A_ETH, A_EUR, QUERY_TIMESTAMP) == 96
+        assert [call.kwargs['product_id'] for call in candles.call_args_list] == [
+            'ETH-EUR', 'ETH-USD', 'ETH-EUR',
+        ]

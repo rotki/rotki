@@ -36,6 +36,7 @@ from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.externalapis.coingecko import Coingecko
 from rotkehlchen.externalapis.cryptocompare import Cryptocompare
 from rotkehlchen.externalapis.defillama import Defillama
+from rotkehlchen.externalapis.ecb import ECBRates
 from rotkehlchen.externalapis.ipfs import DEFAULT_IPFS_GATEWAYS
 from rotkehlchen.feature_flags import is_accounting_update_enabled
 from rotkehlchen.logging import TRACE, RotkehlchenLogsAdapter, add_logging_level, configure_logging
@@ -325,6 +326,19 @@ def _bypass_rate_limiter(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(TokenBucket, 'acquire', lambda self, weight=1: None)
     for client in (Coingecko, Cryptocompare, Defillama):
         monkeypatch.setattr(client, '_maybe_probe', lambda self: None)
+
+
+@pytest.fixture(autouse=True)
+def _disable_ecb_rates(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Disable ECB archive lookups in tests by default.
+
+    ECBRates lazily downloads eurofxref-hist.zip into the data directory on the first
+    historical fiat lookup, which misses existing VCR cassettes and leaks the archive
+    across tests that share a data directory.
+
+    test_ecb.py overrides this fixture so its tests exercise the real ECBRates behavior.
+    """
+    monkeypatch.setattr(ECBRates, 'query', lambda self, base, quote, timestamp: None)
 
 
 @pytest.fixture(autouse=True)

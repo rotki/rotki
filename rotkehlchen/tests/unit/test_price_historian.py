@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple
 from unittest.mock import MagicMock, patch
 
 import pytest
+import requests
 
 from rotkehlchen.assets.asset import Asset, EvmToken, UnderlyingToken
 from rotkehlchen.chain.ethereum.oracles.uniswap import UniswapV2Oracle, UniswapV3Oracle
@@ -45,6 +46,7 @@ from rotkehlchen.externalapis.birdeye import Birdeye
 from rotkehlchen.externalapis.coingecko import Coingecko
 from rotkehlchen.externalapis.cryptocompare import Cryptocompare
 from rotkehlchen.externalapis.defillama import Defillama
+from rotkehlchen.externalapis.ecb import ECBRates
 from rotkehlchen.externalapis.moralis import Moralis
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import (
@@ -779,7 +781,7 @@ def test_price_priority_order():
     """Test to ensure that we detect changes on the constant value returned"""
     order_clause, order_bindings = _prioritize_manual_balances_query()
     assert order_clause.startswith(' ORDER BY ABS(timestamp - ?),')
-    assert order_bindings == [HistoricalPriceOracle.MANUAL.serialize_for_db()]
+    assert order_bindings == []
 
     # With explicit sources, closeness is still first and source order is tie-breaker
     sources = (
@@ -2055,6 +2057,70 @@ def test_fiat_rate_source_outage_is_flagged_when_other_lacks_rate(
     assert xratescom.call_count == frankfurter.call_count == 1
     assert exception.rate_limited is rate_limited
     assert exception.remote_error is remote_error
+
+
+class TestECBOutage:
+    @pytest.fixture(autouse=True)
+    def _disable_ecb_rates(self) -> None:
+        """Use the real reader to exercise its retry cooldown."""
+        return
+
+    @pytest.mark.parametrize('use_clean_caching_directory', [True])
+    @pytest.mark.parametrize('rate_limited', [False, True])
+    def test_ecb_outage_survives_secondary_lookup(
+            self,
+            globaldb: GlobalDBHandler,
+            fake_price_historian: PriceHistorian,
+            inquirer: Inquirer,
+            tmp_path: Path,
+            rate_limited: bool,
+    ) -> None:
+        monday = Timestamp(1704672000)
+        globaldb.add_single_historical_price(HistoricalPrice(
+            A_EUR, A_USD, HistoricalPriceOracle.XRATESCOM, monday, Price(FVal('1.0946')),
+        ))
+        response = requests.Response()
+        response.status_code = HTTPStatus.TOO_MANY_REQUESTS
+        with (
+            patch.object(inquirer, '_ecb', ECBRates(tmp_path, persist=True)),
+            patch(
+                'rotkehlchen.externalapis.ecb._download',
+                side_effect=requests.HTTPError(response=response) if rate_limited else requests.Timeout(),  # noqa: E501
+            ) as download,
+            patch('rotkehlchen.inquirer.get_historical_xratescom_exchange_rates', return_value={}),
+            patch('rotkehlchen.inquirer.get_historical_frankfurter_exchange_rates', return_value={}),  # noqa: E501
+        ):
+            for _ in range(2):
+                error = _query_unpriced(fake_price_historian, A_EUR, Timestamp(monday - 1800))
+                assert error.remote_error
+                assert error.rate_limited is rate_limited
+            download.assert_called_once()
+
+
+@pytest.mark.parametrize('source', [HistoricalPriceOracle.XRATESCOM, HistoricalPriceOracle.ECB])
+def test_batch_daily_fiat_prices_respect_utc_day(
+        globaldb: GlobalDBHandler,
+        source: HistoricalPriceOracle,
+) -> None:
+    monday = Timestamp(1704672000)
+    sunday = Timestamp(monday - DAY_IN_SECONDS)
+    query = [(A_EUR, A_USD, Timestamp(monday - 1800))]
+    globaldb.add_historical_prices([
+        HistoricalPrice(A_EUR, A_USD, source, sunday, Price(FVal('1.0921'))),
+        HistoricalPrice(A_EUR, A_USD, source, monday, Price(FVal('1.0946'))),
+    ])
+    for selected in (None, source):
+        assert globaldb.get_historical_prices(query, HOUR_IN_SECONDS, selected) == [None]
+        assert globaldb.get_historical_prices(query, DAY_IN_SECONDS, selected) == [
+            HistoricalPrice(A_EUR, A_USD, source, query[0][2], Price(FVal('1.0921'))),
+        ]
+
+    globaldb.add_single_historical_price(HistoricalPrice(
+        A_EUR, A_USD, HistoricalPriceOracle.MANUAL, Timestamp(monday + 60), Price(FVal('1.1')),
+    ))
+    assert globaldb.get_historical_prices(query, HOUR_IN_SECONDS) == [
+        HistoricalPrice(A_EUR, A_USD, HistoricalPriceOracle.MANUAL, query[0][2], Price(FVal('1.1'))),  # noqa: E501
+    ]
 
 
 def test_price_historian_skips_fiat_resolve_for_crypto_and_resolves_evm_token_once(

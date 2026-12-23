@@ -5284,8 +5284,9 @@ class RestAPI:
                     prices[ts] = str(special_asset_price)
 
             if (missing_timestamps := [ts for ts in timestamps if ts not in prices]):
-                for price_result in GlobalDBHandler.get_historical_prices(
-                    query_data=[(asset, main_currency, ts) for ts in missing_timestamps],
+                for price_result in PriceHistorian.get_cached_prices(
+                    assets_timestamp=[(asset, ts) for ts in missing_timestamps],
+                    target_asset=main_currency,
                     max_seconds_distance=only_cache_period,
                 ):
                     if price_result is not None:

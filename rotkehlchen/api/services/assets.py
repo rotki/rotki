@@ -726,8 +726,9 @@ class AssetsService:
                 'assets': defaultdict(lambda: defaultdict(lambda: ZERO_PRICE)),
                 'target_asset': target_asset.identifier,
             }
-            for price_result in GlobalDBHandler.get_historical_prices(
-                query_data=[(entry[0], target_asset, entry[1]) for entry in assets_timestamp],
+            for price_result in PriceHistorian.get_cached_prices(
+                assets_timestamp=assets_timestamp,
+                target_asset=target_asset,
                 max_seconds_distance=only_cache_period,
             ):
                 if price_result is not None:
