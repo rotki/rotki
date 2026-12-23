@@ -6,6 +6,7 @@ import path from 'node:path';
 import { getMimeType } from '@electron/main/create-protocol';
 import { getDevServerUrl } from '@electron/main/dev-server-url';
 import { sanitizePath } from '@electron/main/path-sanitizer';
+import { isLoopbackHost, listenOnLoopback, LOOPBACK_HOST } from '@shared/loopback';
 
 const HttpStatus = {
   OK: 200,
@@ -45,77 +46,82 @@ export class AppServer {
   private async startDevelopmentProxy(port: number, devServerUrl: string, initialRoute?: string): Promise<void> {
     const { createProxyServer } = await import('httpxy');
 
-    return new Promise((resolve, reject) => {
-      const proxy = createProxyServer({
-        target: devServerUrl,
-        changeOrigin: true,
-      });
+    const proxy = createProxyServer({
+      target: devServerUrl,
+      changeOrigin: true,
+    });
 
-      const server = http.createServer((req, res) => {
-        this.logger.debug(`Proxy request: ${req.method} ${req.url}`);
+    const server = http.createServer((req, res) => {
+      if (this.refusesForeignHost(req, res))
+        return;
 
-        proxy.web(req, res).catch((error: Error) => {
-          this.logger.error('Proxy error:', error);
-          res.writeHead(HttpStatus.INTERNAL_SERVER_ERROR, { 'Content-Type': 'text/plain' });
-          res.end('Proxy error');
-        });
-      });
+      this.logger.debug(`Proxy request: ${req.method} ${req.url}`);
 
-      // Handle WebSocket upgrade requests (for HMR)
-      server.on('upgrade', (req, socket, head) => {
-        this.logger.debug(`WebSocket upgrade request: ${req.url}`);
-        // Node types it as Duplex; an HTTP/1.1 upgrade is always the net.Socket httpxy wants.
-        if (!(socket instanceof net.Socket)) {
-          socket.destroy();
-          return;
-        }
-        proxy.ws(req, socket, {}, head).catch((error: Error) => {
-          this.logger.error('WebSocket proxy error:', error);
-          socket.destroy();
-        });
-      });
-
-      server.once('error', reject);
-
-      server.listen(port, () => {
-        server.removeListener('error', reject);
-        server.on('error', (error) => {
-          this.logger.error('Development proxy server error:', error);
-        });
-
-        this.server = server;
-        this.logger.info(`Development proxy server started at http://localhost:${port}`);
-        if (initialRoute) {
-          this.logger.info(`Initial route configured: ${initialRoute}`);
-        }
-        resolve();
+      proxy.web(req, res).catch((error: Error) => {
+        this.logger.error('Proxy error:', error);
+        res.writeHead(HttpStatus.INTERNAL_SERVER_ERROR, { 'Content-Type': 'text/plain' });
+        res.end('Proxy error');
       });
     });
+
+    // Handle WebSocket upgrade requests (for HMR)
+    server.on('upgrade', (req, socket, head) => {
+      this.logger.debug(`WebSocket upgrade request: ${req.url}`);
+      // Node types it as Duplex; an HTTP/1.1 upgrade is always the net.Socket httpxy wants.
+      if (!(socket instanceof net.Socket) || !isLoopbackHost(req.headers.host)) {
+        socket.destroy();
+        return;
+      }
+      proxy.ws(req, socket, {}, head).catch((error: Error) => {
+        this.logger.error('WebSocket proxy error:', error);
+        socket.destroy();
+      });
+    });
+
+    await listenOnLoopback(server, port);
+    server.on('error', (error) => {
+      this.logger.error('Development proxy server error:', error);
+    });
+
+    this.server = server;
+    this.logger.info(`Development proxy server started at http://${LOOPBACK_HOST}:${port}`);
+    if (initialRoute) {
+      this.logger.info(`Initial route configured: ${initialRoute}`);
+    }
   }
 
   private async startProductionServer(port: number): Promise<void> {
-    return new Promise((resolve, reject) => {
-      const server = http.createServer((req, res) => {
-        this.handleProductionRequest(req, res, this.baseDirectory).catch((error) => {
-          this.logger.error('Unhandled error in production request handler:', error);
-          res.writeHead(HttpStatus.INTERNAL_SERVER_ERROR, { 'Content-Type': 'text/plain' });
-          res.end('500 Internal Server Error');
-        });
-      });
+    const server = http.createServer((req, res) => {
+      if (this.refusesForeignHost(req, res))
+        return;
 
-      server.once('error', reject);
-
-      server.listen(port, () => {
-        server.removeListener('error', reject);
-        server.on('error', (error) => {
-          this.logger.error('Production server error:', error);
-        });
-
-        this.server = server;
-        this.logger.info(`Production server started at http://localhost:${port}`);
-        resolve();
+      this.handleProductionRequest(req, res, this.baseDirectory).catch((error) => {
+        this.logger.error('Unhandled error in production request handler:', error);
+        res.writeHead(HttpStatus.INTERNAL_SERVER_ERROR, { 'Content-Type': 'text/plain' });
+        res.end('500 Internal Server Error');
       });
     });
+
+    await listenOnLoopback(server, port);
+    server.on('error', (error) => {
+      this.logger.error('Production server error:', error);
+    });
+
+    this.server = server;
+    this.logger.info(`Production server started at http://${LOOPBACK_HOST}:${port}`);
+  }
+
+  /**
+   * Answers 403 to a request whose `Host` is not loopback, so a DNS-rebinding page cannot read the
+   * bridge page or reach the dev server through it.
+   */
+  private refusesForeignHost(req: http.IncomingMessage, res: http.ServerResponse): boolean {
+    if (isLoopbackHost(req.headers.host))
+      return false;
+
+    res.writeHead(HttpStatus.FORBIDDEN, { 'Content-Type': 'text/plain' });
+    res.end('403 Forbidden');
+    return true;
   }
 
   private async handleProductionRequest(req: http.IncomingMessage, res: http.ServerResponse, currentDir: string): Promise<void> {

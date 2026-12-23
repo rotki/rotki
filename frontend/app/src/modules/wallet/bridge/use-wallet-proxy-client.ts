@@ -1,3 +1,4 @@
+import { LOOPBACK_HOST } from '@shared/loopback';
 import { BRIDGE_NOTIFICATION_TYPES } from '@shared/proxy/constants';
 import {
   isWalletBridgeNotification,
@@ -148,11 +149,11 @@ export function useWalletProxyClient(): WalletProxyClientComposable {
     if (currentPort) {
       // WebSocket server runs on HTTP port + 1
       const wsPort = Number.parseInt(currentPort) + 1;
-      return `ws://localhost:${wsPort}/wallet-bridge`;
+      return `ws://${LOOPBACK_HOST}:${wsPort}/wallet-bridge`;
     }
 
     // Fallback to default if no port in URL (shouldn't happen for wallet bridge)
-    return `ws://localhost:${CLIENT_CONFIG.DEFAULT_BASE_PORT}/wallet-bridge`;
+    return `ws://${LOOPBACK_HOST}:${CLIENT_CONFIG.DEFAULT_BASE_PORT}/wallet-bridge`;
   };
 
   function cancelRetry(): void {

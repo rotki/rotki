@@ -15,6 +15,7 @@ from webargs.multidictproxy import MultiDictProxy
 from werkzeug.exceptions import RequestEntityTooLarge
 
 from rotkehlchen.api.result import (
+    AUTH_REQUIRED,
     NOT_LOGGED_IN,
     ApiResult,
     FailResult,
@@ -512,6 +513,19 @@ def allow_async_validation() -> Callable:
     return _allow_async_validation
 
 
+def _session_refusal(rest_api: RestAPI, session_usable: bool) -> Response | None:
+    """The response for a request that may not use the logged-in session, or None if it may.
+
+    No usable session means nobody is logged in. A credential the gate accepted for another
+    user, or one revoked since, is refused as unauthenticated so the client logs in again.
+    """
+    if session_usable is False:
+        return api_response(NOT_LOGGED_IN)
+    if rest_api.session_is_for_another_user():
+        return api_response(AUTH_REQUIRED)
+    return None
+
+
 def require_loggedin_user() -> Callable:
     """ This is a decorator for the RestAPI class's methods requiring a logged in user.
 
@@ -525,8 +539,8 @@ def require_loggedin_user() -> Callable:
             view_class = args[0]
             rest_api = view_class.rest_api
             with rest_api.session_usage() as session_usable:
-                if session_usable is False:
-                    return api_response(NOT_LOGGED_IN)
+                if (refusal := _session_refusal(rest_api, session_usable)) is not None:
+                    return refusal
                 return f(*args, **kwargs)
 
         return wrapper
@@ -550,8 +564,8 @@ def require_premium_user(active_check: bool) -> Callable:
             view_class = args[0]
             rest_api = view_class.rest_api
             with rest_api.session_usage() as session_usable:
-                if session_usable is False:
-                    return api_response(NOT_LOGGED_IN)
+                if (refusal := _session_refusal(rest_api, session_usable)) is not None:
+                    return refusal
 
                 msg = (
                     f'Currently logged in user {rest_api.rotkehlchen.data.username} '
@@ -578,8 +592,8 @@ def require_premium_capability(capability_name: str, pretty_name: str) -> Callab
             view_class = args[0]
             rest_api = view_class.rest_api
             with rest_api.session_usage() as session_usable:
-                if session_usable is False:
-                    return api_response(NOT_LOGGED_IN)
+                if (refusal := _session_refusal(rest_api, session_usable)) is not None:
+                    return refusal
 
                 if has_premium_capability(rest_api.rotkehlchen.premium, capability_name):
                     return f(*args, **kwargs)

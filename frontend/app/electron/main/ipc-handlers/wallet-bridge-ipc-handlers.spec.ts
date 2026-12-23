@@ -68,7 +68,7 @@ describe('electron/main/ipc-handlers/wallet-bridge-ipc-handlers', () => {
 
     expect(start).toHaveBeenCalledExactlyOnceWith(40011);
     expect(appServer.start).not.toHaveBeenCalled();
-    expect(openExternal).toHaveBeenCalledExactlyOnceWith('http://localhost:40010/#/wallet-bridge');
+    expect(openExternal).toHaveBeenCalledExactlyOnceWith('http://127.0.0.1:40010/#/wallet-bridge');
   });
 
   it('should start a fresh pair when the websocket server cannot come back on its port', async () => {

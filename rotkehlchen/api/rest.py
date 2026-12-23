@@ -463,8 +463,10 @@ def async_api_call(session_token: bool = False) -> Callable:
     The mint is guarded so a create that cannot succeed never touches the session
     store: it is skipped when a user is already logged in (the create will 409, and
     minting would clobber that user's active session — kicking their live window via
-    the network-reachable, cookie-less create endpoint). If the create still fails
-    afterwards (bad premium key, unlock error) the just-minted session is revoked so a
+    the network-reachable, cookie-less create endpoint), and when an account with that
+    name already exists (the create will fail, and until it did the cookie would be a
+    live session for that account). If the create still fails afterwards (bad premium
+    key, unlock error, an unexpected exception) the just-minted session is revoked so a
     failed create leaves no live session behind for a user that was never created.
     """
     def wrapper(func: Callable[..., ApiResult | Response]) -> Callable[..., Response]:
@@ -474,7 +476,8 @@ def async_api_call(session_token: bool = False) -> Callable:
             mint_session = (
                 session_token and
                 rest_api.session_store is not None and
-                not rest_api.rotkehlchen.user_is_logged_in
+                not rest_api.rotkehlchen.user_is_logged_in and
+                kwargs['name'] not in rest_api.rotkehlchen.data.get_users()
             )
             if mint_session:
                 name = kwargs['name']
@@ -510,10 +513,15 @@ def _revoke_session_on_failed_create(
         name: str,
 ) -> Callable[..., ApiResult | Response]:
     """Wrap an account-creation command so the session minted for `name` on the ack is
-    revoked when the create itself fails, which every failure path reports as a FailResult.
-    Runs in the async task worker, so revocation happens once the outcome is known."""
+    revoked when the create itself fails: reported as a FailResult or raised. Runs in the
+    async task worker, so revocation happens once the outcome is known."""
     def wrapped(rest_api: RestAPI, **kwargs: Any) -> ApiResult | Response:
-        result = func(rest_api, **kwargs)
+        try:
+            result = func(rest_api, **kwargs)
+        except BaseException:
+            if rest_api.session_store is not None:
+                rest_api.session_store.revoke(name)
+            raise
         if isinstance(result, FailResult) and rest_api.session_store is not None:
             rest_api.session_store.revoke(name)
         return result
@@ -628,6 +636,31 @@ class RestAPI:
             return self.session_store is not None and self.session_store.is_active(username, sid)
 
         self.rotkehlchen.rotki_notifier.disconnect_deauthorized(is_authorized)
+
+    def session_is_for_another_user(self) -> bool:
+        """Whether the credential the session gate accepted for this request is no longer
+        good for the user unlocked now.
+
+        The gate only ties a credential to the unlocked user while one is logged in. It runs
+        after the JSON body has been parsed, so a request whose body is held back is judged
+        against the user logged in once the body has arrived. The gate still runs before the
+        handler, and a login or a revocation can land in between, and a non-JSON body is
+        only read by the handler itself. Handlers that touch user data therefore call this
+        once a session is usable, so the binding is checked again against the user who is
+        logged in at that moment.
+        """
+        if self.session_store is None:
+            return False
+
+        username = getattr(g, 'rotki_session_user', None)
+        sid = getattr(g, 'rotki_session_sid', None)
+        if username is None or sid is None:  # a cookie-less route, never gated
+            return False
+
+        return username != self.rotkehlchen.data.username or not (
+            self.session_store.is_active(username, sid) or
+            self.session_store.is_mcp_active(username, sid)
+        )
 
     @contextmanager
     def session_usage(self) -> Generator[bool]:

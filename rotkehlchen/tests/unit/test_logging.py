@@ -28,6 +28,7 @@ def test_api_json_validation_independent_of_logging(
     """Invalid JSON must not turn a scoped deletion into a request to delete everything."""
     caplog.set_level(level, logger='rotkehlchen.api.server')
     rest_api = MagicMock(session_key=None)
+    rest_api.session_is_for_another_user.return_value = False
     rest_api.session_usage.return_value.__enter__.return_value = True
     rest_api.clear_icons_cache.return_value = rest_api.purge_exchange_data.return_value = {
         'result': True, 'message': '',

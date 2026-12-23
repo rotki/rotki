@@ -5,6 +5,7 @@ import http, { type IncomingMessage, type OutgoingHttpHeaders, type Server, type
 import path from 'node:path';
 import { sanitizePath } from '@electron/main/path-sanitizer';
 import { assert } from '@rotki/common';
+import { isLoopbackHost, listenOnLoopback, LOOPBACK_HOST } from '@shared/loopback';
 import { checkIfDevelopment } from '@shared/utils';
 
 const HttpStatus = {
@@ -48,6 +49,7 @@ export class AddressImportServer {
   ];
 
   private server: Server | undefined;
+  private starting: Promise<Server> | undefined;
 
   constructor(private readonly logger: LogService, maxContentLength?: number) {
     this.maxContentLength = maxContentLength ?? AddressImportServer.defaultMaxContentLength;
@@ -205,9 +207,21 @@ export class AddressImportServer {
     }
   }
 
+  /**
+   * Answers 403 to a request whose `Host` is not loopback. A DNS-rebinding page is same-origin with
+   * this server, so it could post addresses without any preflight; only the `Host` tells it apart.
+   */
+  private refusesForeignHost(req: IncomingMessage, res: ServerResponse): boolean {
+    if (isLoopbackHost(req.headers.host))
+      return false;
+
+    this.invalidRequest(res, HttpErrorMessage.ACCESS_DENIED, HttpStatus.FORBIDDEN);
+    return true;
+  }
+
   private async handleRequests(req: IncomingMessage, res: ServerResponse, cb: AddressImportCallback): Promise<void> {
     try {
-      if (this.exceedsContentLength(req, res))
+      if (this.refusesForeignHost(req, res) || this.exceedsContentLength(req, res))
         return;
 
       await this.route(req, res, cb, this.resolveBasePath());
@@ -218,20 +232,36 @@ export class AddressImportServer {
     }
   }
 
-  public start(cb: AddressImportCallback, port = 43432): number {
-    if (!(this.server?.listening)) {
-      this.logger.info(`Address Import Server: Listening at: http://localhost:${port}`);
-      this.server = http.createServer((req, resp) => {
-        this.handleRequests(req, resp, cb).catch((error) => {
-          this.logger.error('Unhandled error in request handler:', error);
-        });
-      });
-      this.server.listen(port);
-    }
+  /**
+   * Starts listening on the loopback port and resolves with the port once it is bound.
+   *
+   * @remarks
+   * With a host, `listen` binds asynchronously, so concurrent callers share one in-flight start
+   * instead of each creating a server on the same port.
+   */
+  public async start(cb: AddressImportCallback, port = 43432): Promise<number> {
+    const server = this.server?.listening ? this.server : await (this.starting ??= this.listen(cb, port));
 
-    const address = this.server.address();
+    const address = server.address();
     assert(address && typeof address !== 'string');
     return address.port;
+  }
+
+  private async listen(cb: AddressImportCallback, port: number): Promise<Server> {
+    const server = http.createServer((req, resp) => {
+      this.handleRequests(req, resp, cb).catch((error) => {
+        this.logger.error('Unhandled error in request handler:', error);
+      });
+    });
+    try {
+      await listenOnLoopback(server, port);
+    }
+    finally {
+      this.starting = undefined;
+    }
+    this.server = server;
+    this.logger.info(`Address Import Server: Listening at: http://${LOOPBACK_HOST}:${port}`);
+    return server;
   }
 
   public stop() {

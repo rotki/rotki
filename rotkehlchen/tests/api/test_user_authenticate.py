@@ -8,6 +8,7 @@ cookie's `sid` is the single active session (so a new login revokes old windows 
 exercised end-to-end through real HTTP.
 """
 import os
+import socket
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
@@ -16,6 +17,7 @@ from pathlib import Path
 from threading import Event
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 import pytest
 import requests
@@ -804,6 +806,175 @@ def test_failed_create_revokes_the_minted_session(
         assert_error_response(response=response, status_code=HTTPStatus.BAD_REQUEST)
         assert SESSION_COOKIE_NAME not in response.cookies  # no live cookie shipped
         assert store.active_sid('ghost') is None  # the minted session was revoked
+    finally:
+        _disable_session(rotkehlchen_api_server)
+
+
+@pytest.mark.parametrize('start_with_logged_in_user', [False])
+def test_failed_create_revokes_the_session_when_it_raises(
+        rotkehlchen_api_server: APIServer,
+) -> None:
+    """A create that raises instead of returning a FailResult still revokes its session."""
+    store = _enable_session(rotkehlchen_api_server)
+    try:
+        with patch.object(
+            rotkehlchen_api_server.rest_api.rotkehlchen,
+            'unlock_user',
+            side_effect=RuntimeError('unlock blew up'),
+        ):
+            response = requests.put(
+                api_url_for(rotkehlchen_api_server, 'usersresource'),
+                json={'name': 'ghost', 'password': '123'},
+            )
+        assert response.status_code == HTTPStatus.INTERNAL_SERVER_ERROR
+        assert SESSION_COOKIE_NAME not in response.cookies
+        assert store.active_sid('ghost') is None
+    finally:
+        _disable_session(rotkehlchen_api_server)
+
+
+@pytest.mark.parametrize('start_with_logged_in_user', [False])
+def test_create_with_a_non_ascii_premium_secret_is_a_format_error(
+        rotkehlchen_api_server: APIServer,
+) -> None:
+    """A premium secret that is not ASCII is refused as badly formatted, like any other
+    secret that is not base64, and leaves no session behind."""
+    store = _enable_session(rotkehlchen_api_server)
+    try:
+        response = requests.put(
+            api_url_for(rotkehlchen_api_server, 'usersresource'),
+            json={
+                'name': 'ghost',
+                'password': '123',
+                'premium_api_key': 'key',
+                'premium_api_secret': '\u00e9',
+            },
+        )
+        assert_error_response(
+            response=response,
+            contained_in_msg='Provided API/Key secret format is invalid',
+            status_code=HTTPStatus.BAD_REQUEST,
+        )
+        assert store.active_sid('ghost') is None
+    finally:
+        _disable_session(rotkehlchen_api_server)
+
+
+def test_create_for_an_existing_name_mints_no_session(
+        rotkehlchen_api_server: APIServer,
+        username: str,
+) -> None:
+    """Creating an account under a name that already exists cannot succeed, so it must not
+    hand out a cookie: until the create failed, that cookie would be a live session for
+    the existing account."""
+    _logout(rotkehlchen_api_server, username)  # before the gate, which needs a cookie for it
+    store = _enable_session(rotkehlchen_api_server)
+    try:
+        response = requests.put(
+            api_url_for(rotkehlchen_api_server, 'usersresource'),
+            json={'name': username, 'password': '123', 'async_query': True},
+        )
+        assert_ok_async_response(response)
+        assert SESSION_COOKIE_NAME not in response.cookies
+        assert store.active_sid(username) is None
+    finally:
+        _disable_session(rotkehlchen_api_server)
+
+
+_STORED_KEY = 'stored-etherscan-key'
+
+
+@pytest.mark.parametrize(('method', 'endpoint', 'body'), [
+    ('GET', 'externalservicesresource', '{}'),
+    ('GET', 'settingsresource', '{}'),
+    ('GET', 'messagesresource', '{}'),
+    (
+        'PUT',
+        'externalservicesresource',
+        '{"services": [{"name": "etherscan", "api_key": "written-by-someone-else"}]}',
+    ),
+])
+def test_request_whose_body_arrives_after_a_login_is_refused(
+        rotkehlchen_api_server: APIServer,
+        username: str,
+        method: str,
+        endpoint: str,
+        body: str,
+) -> None:
+    """The gate runs before the body is read, and only ties a credential to the unlocked
+    user while somebody is logged in. A request that passes it while nobody is, and whose
+    body arrives after a login, must still be refused when its credential belongs to
+    someone else: it can neither read the user's data nor change it."""
+    services_url = api_url_for(rotkehlchen_api_server, 'externalservicesresource')
+    assert_proper_sync_response_with_result(requests.put(
+        services_url,
+        json={'services': [{'name': 'etherscan', 'api_key': _STORED_KEY}]},
+    ))
+    _logout(rotkehlchen_api_server, username)  # before the gate, which needs a cookie for it
+    store = _enable_session(rotkehlchen_api_server)
+    try:
+        foreign_cookie = store.login(f'{username}_other')
+        url = urlsplit(api_url_for(rotkehlchen_api_server, endpoint))
+        padding = 8  # trickled in while the request is held, like a slow upload
+        with socket.create_connection((url.hostname, url.port), timeout=10) as connection:
+            connection.sendall(
+                f'{method} {url.path} HTTP/1.1\r\n'
+                f'Host: {url.netloc}\r\n'
+                f'Cookie: {SESSION_COOKIE_NAME}={foreign_cookie}\r\n'
+                'Content-Type: application/json\r\n'
+                f'Content-Length: {padding + len(body)}\r\n'
+                'Connection: close\r\n\r\n'.encode(),
+            )
+            for _ in range(padding // 2):  # the gate passes while nobody is logged in
+                time.sleep(0.1)
+                connection.sendall(b' ')
+            login = requests.post(
+                api_url_for(rotkehlchen_api_server, 'usersbynameresource', name=username),
+                json={'password': '123'},
+            )
+            assert_proper_sync_response_with_result(login)
+            connection.sendall(b' ' * (padding - padding // 2) + body.encode())
+            reply = b''
+            while chunk := connection.recv(65536):
+                reply += chunk
+
+        assert reply.startswith(b'HTTP/1.1 401'), reply[:200]
+        own_cookie = store.login(username)
+        stored = requests.get(services_url, cookies={SESSION_COOKIE_NAME: own_cookie})
+        assert assert_proper_sync_response_with_result(stored)['etherscan'] == {
+            'api_key': _STORED_KEY,
+        }
+    finally:
+        _disable_session(rotkehlchen_api_server)
+
+
+@pytest.mark.parametrize('start_with_logged_in_user', [False])
+def test_async_create_with_a_non_ascii_premium_secret_leaves_no_session(
+        rotkehlchen_api_server: APIServer,
+) -> None:
+    """In async mode the cookie ships on the ack, before the create has run. When the
+    create then fails on a non-ASCII premium secret, that session has to be revoked."""
+    store = _enable_session(rotkehlchen_api_server)
+    try:
+        response = requests.put(
+            api_url_for(rotkehlchen_api_server, 'usersresource'),
+            json={
+                'name': 'ghost',
+                'password': '123',
+                'premium_api_key': 'key',
+                'premium_api_secret': '\u00e9',
+                'async_query': True,
+            },
+        )
+        assert_ok_async_response(response)
+        deadline = time.monotonic() + 10
+        while store.active_sid('ghost') is not None:
+            assert time.monotonic() < deadline, 'the failed create left its session live'
+            time.sleep(0.05)
+        assert requests.get(
+            api_url_for(rotkehlchen_api_server, 'settingsresource'),
+            cookies={SESSION_COOKIE_NAME: response.cookies[SESSION_COOKIE_NAME]},
+        ).status_code == HTTPStatus.UNAUTHORIZED
     finally:
         _disable_session(rotkehlchen_api_server)
 

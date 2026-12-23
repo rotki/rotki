@@ -760,6 +760,19 @@ class APIServer:
                 FailureCause.FORBIDDEN,
             ))
 
+        # Some endpoints interpret an absent body as a request to delete all entries.
+        # Reject malformed JSON before dispatch, regardless of the logging level. Read
+        # before the session gate, so a request whose body is held back is judged against
+        # the user logged in once it has arrived, not the one logged in when it started.
+        try:
+            json_data = request.get_json() if request.is_json else None
+        except BadRequest:
+            return api_response(FailResult(
+                'Invalid JSON body',
+                HTTPStatus.BAD_REQUEST,
+                FailureCause.INVALID_INPUT,
+            ))
+
         # Session-cookie gate (Docker). Inert without a key; otherwise deny-by-default
         # against `_cookie_less_rules`, rejecting with a plain 401 so the frontend
         # routes to login. The cookie's `sid` must be the user's active session, so a
@@ -821,17 +834,6 @@ class APIServer:
                 g.rotki_session_sid = claims.sid
                 if cookie_is_active:
                     g.rotki_session_exp = claims.exp
-
-        # Some endpoints interpret an absent body as a request to delete all entries.
-        # Reject malformed JSON before dispatch, regardless of the logging level.
-        try:
-            json_data = request.get_json() if request.is_json else None
-        except BadRequest:
-            return api_response(FailResult(
-                'Invalid JSON body',
-                HTTPStatus.BAD_REQUEST,
-                FailureCause.INVALID_INPUT,
-            ))
 
         if log.isEnabledFor(logging.DEBUG):
             log.debug(

@@ -1,7 +1,9 @@
 import type { LogService } from '@electron/main/log-service';
 import type { WalletBridgeNotification, WalletBridgeRequest } from '@shared/wallet-bridge-types';
+import type { IncomingMessage } from 'node:http';
 import type { RpcRequest } from '@/types';
 import { WalletBridgeNotConnectedError, WalletBridgeTimeoutError } from '@electron/main/wallet-bridge-errors';
+import { isLoopbackHost, LOOPBACK_HOST } from '@shared/loopback';
 import { ROTKI_RPC_METHODS, ROTKI_RPC_RESPONSES } from '@shared/proxy/constants';
 import { WebSocketServer } from 'ws';
 import { WalletBridgeConnectionManager } from './wallet-bridge-connection-manager';
@@ -14,6 +16,26 @@ import {
   type WalletBridgeIpcCallbacks,
   WEBSOCKET_PATH,
 } from './wallet-bridge-ws-types';
+
+/** Refusals are logged once per origin and host, up to this many, so a retrying page cannot flood the log. */
+const MAX_LOGGED_REFUSED_CLIENTS = 10;
+
+/**
+ * Whether a handshake comes from the bridge page the app opened.
+ *
+ * @remarks
+ * Browsers apply no CORS to websockets, so without this any open tab could connect and, through
+ * the takeover of the active connection, receive the app's wallet requests and answer them. A
+ * browser always sends `Origin` on a websocket handshake, so one that does not name the page
+ * served on `pagePort` is refused, and so is a `Host` that is not loopback (DNS rebinding).
+ */
+export function admitsBridgeClient(request: Pick<IncomingMessage, 'headers'>, pagePort: number): boolean {
+  const { host, origin } = request.headers;
+  if (!isLoopbackHost(host))
+    return false;
+
+  return origin === `http://${LOOPBACK_HOST}:${pagePort}` || origin === `http://localhost:${pagePort}`;
+}
 
 /**
  * WebSocket server for managing wallet bridge connections
@@ -35,16 +57,36 @@ export class WalletBridgeWebSocketServer {
     );
   }
 
-  /** Start the WebSocket server on the specified port */
+  /**
+   * Start the WebSocket server on the specified loopback port.
+   *
+   * @remarks
+   * The bridge page is served one port below, and only its origin may connect.
+   */
   public async start(port: number): Promise<void> {
     if (this.wsServer) {
       return;
     }
 
+    const pagePort = port - 1;
+    const refusedClients = new Set<string>();
+
     return new Promise((resolve, reject) => {
       const wss = new WebSocketServer({
+        host: LOOPBACK_HOST,
         port,
         path: WEBSOCKET_PATH,
+        verifyClient: ({ req }: { req: IncomingMessage }): boolean => {
+          if (admitsBridgeClient(req, pagePort))
+            return true;
+
+          const client = `origin ${req.headers.origin ?? '<none>'} on host ${req.headers.host ?? '<none>'}`;
+          if (refusedClients.size < MAX_LOGGED_REFUSED_CLIENTS && !refusedClients.has(client)) {
+            refusedClients.add(client);
+            this.logger.warn(`Refused a wallet bridge connection from ${client}`);
+          }
+          return false;
+        },
       });
 
       wss.once('error', reject);
@@ -56,7 +98,7 @@ export class WalletBridgeWebSocketServer {
         });
 
         this.wsServer = wss;
-        this.logger.info(`Wallet bridge WebSocket server started at ws://localhost:${port}${WEBSOCKET_PATH}`);
+        this.logger.info(`Wallet bridge WebSocket server started at ws://${LOOPBACK_HOST}:${port}${WEBSOCKET_PATH}`);
         resolve();
       });
 

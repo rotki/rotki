@@ -2,6 +2,7 @@ import type { LogService } from '@electron/main/log-service';
 import type { WalletBridgeWebSocketServer } from '@electron/main/ws';
 import type { EIP6963ProviderDetail } from '@/types';
 import { AppServer } from '@electron/main/app-server';
+import { LOOPBACK_HOST } from '@shared/loopback';
 import { selectPort } from '@shared/port-utils';
 import { ROTKI_RPC_METHODS } from '@shared/proxy/constants';
 import { wait } from '@shared/utils';
@@ -49,28 +50,31 @@ export class WalletBridgeIpcHandlers {
 
     if (this.walletConnectBridgePort && httpRunning && wsRunning) {
       if (wsConnected) {
-        this.logger.info(`Wallet Connect Bridge already running and connected at http://localhost:${this.walletConnectBridgePort}, resetting provider selection and opening page`);
+        this.logger.info(`Wallet Connect Bridge already running and connected at http://${LOOPBACK_HOST}:${this.walletConnectBridgePort}, resetting provider selection and opening page`);
         await this.resetSelectedProvider();
-        await shell.openExternal(`http://localhost:${this.walletConnectBridgePort}/#/wallet-bridge`);
       }
       else {
         this.logger.info(`Wallet Connect Bridge servers running but client disconnected, reopening URL to reconnect`);
-        await shell.openExternal(`http://localhost:${this.walletConnectBridgePort}/#/wallet-bridge`);
       }
+      await this.openBridgePage(this.walletConnectBridgePort);
       return;
     }
 
-    if (await this.restartWebSocketServer()) {
-      await shell.openExternal(`http://localhost:${this.walletConnectBridgePort}/#/wallet-bridge`);
+    if (this.walletConnectBridgePort && await this.restartWebSocketServer()) {
+      await this.openBridgePage(this.walletConnectBridgePort);
       return;
     }
 
-    // Servers not running or not configured, start them with retry
+    // Start new servers
     const portNumber = await this.startServersWithRetry();
     this.walletConnectBridgePort = portNumber;
 
-    await shell.openExternal(`http://localhost:${portNumber}/#/wallet-bridge`);
+    await this.openBridgePage(portNumber);
   };
+
+  private async openBridgePage(port: number): Promise<void> {
+    await shell.openExternal(`http://${LOOPBACK_HOST}:${port}/#/wallet-bridge`);
+  }
 
   /**
    * Brings back a websocket server the idle timeout stopped, on the port the page expects.
@@ -99,7 +103,7 @@ export class WalletBridgeIpcHandlers {
   }
 
   private async startServersWithRetry(): Promise<number> {
-    const port = await selectPort(40010);
+    const port = await selectPort(40010, LOOPBACK_HOST);
     let lastError: unknown;
 
     for (let attempt = 0; attempt <= MAX_PORT_RETRIES; attempt++) {
