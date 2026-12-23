@@ -7,16 +7,17 @@ This changelog documents API changes, schema modifications, and other developer-
 Unreleased
 ==========
 
-MCP accounting guidance
------------------------
-
-* MCP initialization now guides assistants through accounting diagnostics, supported repairs and verification using only rotki MCP tools.
-
 Historical price sources
 ------------------------
 
 * ``PUT /api/(version)/settings`` rejects internal fiat sources ``ecb`` and ``xratescom`` in ``historical_price_oracles``. Colibri's ``GET /prices/oracle`` returns and accepts ``ecb`` as a source filter.
 * The historical asset and balance price endpoints can now use a cached USD price and a same-day exchange rate for ``only_cache_period`` requests. Current exchange rates are cached separately from historical prices.
+
+MCP accounting guidance
+-----------------------
+
+* MCP initialization now guides assistants through accounting diagnostics, supported repairs and verification using only rotki MCP tools.
+* The ``get_realized_pnl`` tool description clarifies that ``total_realized_pnl`` and each breakdown row's ``realized_pnl`` are taxable only. Add the corresponding tax-free amount to get overall PnL.
 
 Solana transaction sync
 -----------------------

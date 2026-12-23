@@ -99,7 +99,10 @@ async def get_realized_pnl(
 ) -> dict[str, Any]:
     """Query materialized realized PnL and report readiness for a filter or tax window.
 
-    Returns totals (``total_realized_pnl``, ``total_taxfree_pnl``), optional ``breakdown``,
+    ``total_realized_pnl`` is taxable only. Add ``total_taxfree_pnl`` to get overall PnL.
+    In each ``breakdown`` row, add taxable ``realized_pnl`` and ``taxfree_pnl`` the same way.
+
+    Also returns
     ``num_unpriced_events``, ``num_unruled_events`` (non-blocking), and ``report_readiness``:
     - ``ready``: true iff ``stale`` is false and zero open/unresolved/auto-remediating
       ``data_issues`` exist with ``ts_start <= evaluated_through_ts`` (including pre-window
