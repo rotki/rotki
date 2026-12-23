@@ -51,13 +51,7 @@ def test_aave_v2_deposit_withdraw_profit(
         database: DBHandler,
         run_balance_pass: bool,
 ) -> None:
-    """Deposit 100 DAI to Aave v2 and withdraw 120 DAI (+20 DAI interest gain).
-
-    KNOWN_GAP: Legacy `Aavev2Accountant._process_withdraw` emits a synthetic +20 DAI
-    taxable gain on `WITHDRAWAL/REDEEM_WRAPPED`, whereas `process_cost_basis` has no
-    protocol accountant callbacks and `process_historical_balances` does not synthesize
-    profit events for wrapped rebasing receipt tokens (`DEPOSIT_FOR_WRAPPED`/`REDEEM_WRAPPED`).
-    """
+    """Deposit 100 DAI to Aave v2 and withdraw 120 DAI (+20 DAI interest gain)."""
     deposit_tx = make_evm_tx_hash()
     withdraw_tx = make_evm_tx_hash()
     events: list[HistoryBaseEntry] = [
@@ -123,16 +117,15 @@ def test_aave_v2_deposit_withdraw_profit(
         run_balance_pass=run_balance_pass,
     )
     diff = run_parity_scenario(database, scenario)
-    diff.assert_expected_divergence(
-        reason=(
-            'KNOWN_GAP: Aavev2Accountant._process_withdraw emits synthetic +20 DAI '
-            'interest gain; unported in new cost_basis pipeline (and balance pass '
-            'does not synthesize profit for DEPOSIT_FOR_WRAPPED/REDEEM_WRAPPED)'
+    diff.assert_parity(
+        expected_taxable=FVal('20'),
+        check_remaining_lots=False,
+        remaining_lots_reason=(
+            'Legacy created an extra 20 DAI lot for interest already in the withdrawal.'
         ),
-        old_taxable=FVal('20'),
-        new_taxable=ZERO,
-        per_asset={A_DAI.identifier: (FVal('20'), ZERO, ZERO, ZERO)},
     )
+    assert diff.remaining_lots[A_DAI.identifier].new_qty == FVal('120')
+    assert diff.remaining_lots[A_DAI.identifier].new_basis == FVal('120')
 
 
 def test_aave_v2_borrow_payback_loss(database: DBHandler) -> None:
