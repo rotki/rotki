@@ -36,6 +36,7 @@ from rotkehlchen.chain.bitcoin.xpub import (
     deserialize_derivation_path_for_db,
     deserialize_xpub_type_from_db,
 )
+from rotkehlchen.chain.evm.liquidity_positions import POSITION_PREFIXES
 from rotkehlchen.chain.evm.types import NodeName, WeightedNode
 from rotkehlchen.chain.gnosis.constants import BRIDGE_QUERIED_ADDRESS_PREFIX
 from rotkehlchen.connections.types import (
@@ -51,6 +52,7 @@ from rotkehlchen.constants.misc import CONTRACT_TAG_NAME, NFT_DIRECTIVE, USERDB_
 from rotkehlchen.constants.timing import HOUR_IN_SECONDS
 from rotkehlchen.db.bitcointx import DBBitcoinTx
 from rotkehlchen.db.cache import (
+    POSITION_PRICE_PREFIX,
     AddressArgType,
     BinancePairLastTradeArgsType,
     BlockchainAddressArgType,
@@ -1719,11 +1721,23 @@ class DBHandler:
             (name.get_db_key(**kwargs), value),
         )
 
+    @staticmethod
+    def get_cached_position_prices(cursor: DBCursor, currency: Asset) -> dict[str, FVal]:
+        """Read the on-chain quotes stored with the balances, only in the requested currency."""
+        return {
+            name.removeprefix(POSITION_PRICE_PREFIX): FVal(parts[0])
+            for name, value in cursor.execute(
+                'SELECT name, value FROM key_value_cache WHERE name GLOB ?',
+                (f'{POSITION_PRICE_PREFIX}*',),
+            ) if (parts := value.partition(':'))[2] == currency.identifier
+        }
+
     def set_blockchain_balances_cache(
             self,
             write_cursor: DBCursor,
             blockchain: SupportedBlockchain,
             balances: dict[str, BalanceSheet | Balance],
+            position_prices: dict[str, Price] | None = None,
     ) -> None:
         rows: list[tuple[str, str, str, str, str, str, str, str]] = []
         for address, entry in balances.items():
@@ -1759,6 +1773,14 @@ class DBHandler:
 
         if len(rows) == 0:
             return
+
+        if position_prices:
+            currency = CachedSettings().main_currency.identifier
+            write_cursor.executemany(
+                'INSERT OR REPLACE INTO key_value_cache(name, value) VALUES(?, ?)',
+                [(f'{POSITION_PRICE_PREFIX}{asset}', f'{price}:{currency}')
+                 for asset, price in position_prices.items()],
+            )
 
         self.add_asset_identifiers(
             write_cursor=write_cursor,
@@ -1932,6 +1954,15 @@ class DBHandler:
             bindings.append(address)
         if len(conditions) != 0:
             query += f' WHERE {" AND ".join(conditions)}'
+
+        if blockchain is None or blockchain.is_evm():
+            # Drop the quotes of the positions being removed or refreshed in the same transaction.
+            write_cursor.execute(
+                'DELETE FROM key_value_cache WHERE name IN (SELECT ? || asset FROM '
+                'blockchain_balances_cache WHERE asset GLOB ?' +
+                (f' AND {" AND ".join(conditions)}' if conditions else '') + ')',
+                (POSITION_PRICE_PREFIX, 'eip155:*/erc721:*', *bindings),
+            )
 
         write_cursor.execute(query, bindings)
 
@@ -4016,46 +4047,38 @@ class DBHandler:
         """
         with self.conn.read_ctx() as cursor:
             excluded_values: defaultdict[Timestamp, FVal] = defaultdict(FVal)
-            if include_nfts:
-                # a snapshot has the token of an NFT and not the identifier that was ignored
-                nft_tokens = self.get_tokens_of_nfts(
-                    cursor=cursor,
-                    nft_ids=self.get_ignored_asset_ids(cursor, only_nfts=True),
+            # A snapshot can have the token of an NFT instead of the identifier that was ignored.
+            excluded_ids = self.get_tokens_of_nfts(
+                cursor=cursor,
+                nft_ids=self.get_ignored_asset_ids(cursor, only_nfts=True),
+            )
+            excluded_query = (
+                "SELECT value FROM multisettings WHERE name='ignored_asset' "
+                'UNION SELECT value FROM json_each(?)'
+            )
+            bindings: tuple[Timestamp | str, ...] = (from_ts, json.dumps(list(excluded_ids)))
+            if not include_nfts:
+                # Keep the potentially large set of collectibles in SQLite. Compare only the
+                # prefix through the separator after the 42-character contract address, either
+                # _nft_<address>_ or eip155:<chain>/erc721:<address>/.
+                excluded_query += (
+                    ' UNION SELECT identifier FROM assets WHERE '
+                    '(identifier GLOB ? OR identifier GLOB ? OR identifier GLOB ? '
+                    'OR identifier GLOB ?) AND substr(identifier, 1, '
+                    f'CASE WHEN identifier GLOB ? THEN {len(NFT_DIRECTIVE) + 43} '
+                    f"ELSE instr(identifier, '/') + {len('erc721:') + 43} END) "
+                    'COLLATE NOCASE NOT IN (SELECT value FROM json_each(?))'
                 )
-                query = (
-                    'SELECT timestamp, category, SUM(usd_value) FROM timed_balances '
-                    'WHERE timestamp >= ? AND currency IN '
-                    "(SELECT value FROM multisettings WHERE name='ignored_asset' "
-                    'UNION SELECT value FROM json_each(?)) '
-                    'GROUP BY timestamp, category'
+                bindings += (
+                    f'{NFT_DIRECTIVE}*', 'eip155:*/erc721:*', 'eip155:*/erc1155:*',
+                    'solana/nft:*', f'{NFT_DIRECTIVE}*', json.dumps(POSITION_PREFIXES),
                 )
-                bindings: tuple[Timestamp | str, ...] = (from_ts, json.dumps(list(nft_tokens)))
-            else:
-                # Keep ignored assets and NFTs in separate indexable scans. An ignored NFT is
-                # excluded from the second arm so it cannot be subtracted twice.
-                query = (
-                    'SELECT timestamp, category, SUM(usd_value) FROM ('
-                    'SELECT timestamp, category, usd_value FROM timed_balances '
-                    'WHERE timestamp >= ? AND currency IN '
-                    "(SELECT value FROM multisettings WHERE name='ignored_asset') "
-                    'UNION ALL '
-                    'SELECT timestamp, category, usd_value '
-                    'FROM timed_balances AS nft_balances '
-                    'WHERE timestamp >= ? AND currency IN ('
-                    'SELECT identifier FROM assets WHERE identifier GLOB ? OR identifier GLOB ? '
-                    'OR identifier GLOB ? OR identifier GLOB ?) AND NOT EXISTS ('
-                    'SELECT 1 FROM multisettings '
-                    "WHERE name='ignored_asset' AND value=nft_balances.currency)) "
-                    'GROUP BY timestamp, category'
-                )
-                bindings = (
-                    from_ts,
-                    from_ts,
-                    f'{NFT_DIRECTIVE}*',
-                    'eip155:*/erc721:*',
-                    'eip155:*/erc1155:*',
-                    'solana/nft:*',
-                )
+
+            query = (
+                'SELECT timestamp, category, SUM(usd_value) FROM timed_balances '
+                f'WHERE timestamp >= ? AND currency IN ({excluded_query}) '
+                'GROUP BY timestamp, category'
+            )
 
             asset_category = BalanceType.ASSET.serialize_for_db()  # pylint: disable=no-member
             for timestamp, category, usd_value in cursor.execute(query, bindings):

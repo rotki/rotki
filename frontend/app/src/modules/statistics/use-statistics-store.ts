@@ -8,7 +8,7 @@ import { computed, type ComputedRef, type MaybeRef, ref, shallowReadonly, shallo
 import { CURRENCY_USD, type SupportedCurrency } from '@/modules/assets/amount-display/currencies';
 import { useAmountDisplaySettings } from '@/modules/assets/amount-display/use-amount-display-settings';
 import { useNumberScrambler } from '@/modules/assets/amount-display/use-number-scrambler';
-import { isTokenNft } from '@/modules/assets/nft-utils';
+import { isCollectible } from '@/modules/assets/nft-utils';
 import { usePriceUtils } from '@/modules/assets/prices/use-price-utils';
 import { useAggregatedBalances } from '@/modules/balances/use-aggregated-balances';
 import { millisecondsToSeconds } from '@/modules/core/common/data/date';
@@ -73,12 +73,12 @@ export const useStatisticsStore = defineStore('statistics', () => {
   }
 
   /** The value of the NFTs held on chain, or added as manual balances, in the main currency. */
-  const nftValue = computed<BigNumber>(() => calculateSum(getBalances().filter(({ asset }) => isTokenNft(asset))));
+  const nftValue = computed<BigNumber>(() => calculateSum(getBalances().filter(({ asset }) => isCollectible(asset))));
 
   const calculateTotalValue = (includeNft: MaybeRef<boolean> = false): ComputedRef<BigNumber> => computed<BigNumber>(() => {
     const balances = get(includeNft)
       ? getBalances()
-      : getBalances().filter(item => !isTokenNft(item.asset));
+      : getBalances().filter(item => !isCollectible(item.asset));
     return calculateSum(balances).minus(calculateSum(getLiabilities()));
   });
 

@@ -3,7 +3,7 @@ import { type AssetBalanceWithPriceAndChains, type BigNumber, Zero } from '@rotk
 import { get } from '@vueuse/shared';
 import { storeToRefs } from 'pinia';
 import { computed, type ComputedRef } from 'vue';
-import { isTokenNft } from '@/modules/assets/nft-utils';
+import { isCollectible } from '@/modules/assets/nft-utils';
 import { useAggregatedBalances } from '@/modules/balances/use-aggregated-balances';
 import { useHistoricalSnapshotStore } from '@/modules/balances/use-historical-snapshot-store';
 import { useIsHistoryView } from '@/modules/balances/view/balance-view';
@@ -85,7 +85,7 @@ export function useBalanceViewData(isHistory: ComputedRef<boolean> = useIsHistor
   /** Live and history liabilities, keeping zero rows for liabilities held only in the other view. */
   const liabilities = computed<AssetBalanceWithPriceAndChains[]>(() => viewRows(getLiabilities(), get(historyLiabilities)));
 
-  const historyNetWorth = computed<BigNumber>(() => sumValues(get(historyBalances).filter(({ asset }) => !isTokenNft(asset)))
+  const historyNetWorth = computed<BigNumber>(() => sumValues(get(historyBalances).filter(({ asset }) => !isCollectible(asset)))
     .plus(get(nftsInNetValue) ? get(nftValue) : Zero)
     .minus(sumValues(get(historyLiabilities))));
 

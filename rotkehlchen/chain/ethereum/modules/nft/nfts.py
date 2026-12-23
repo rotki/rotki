@@ -9,7 +9,7 @@ from sqlcipher3 import dbapi2 as sqlcipher
 from rotkehlchen.accounting.structures.balance import BalanceType
 from rotkehlchen.api.websockets.typedefs import UserMessageRecord
 from rotkehlchen.assets.asset import Asset, EvmToken, Nft
-from rotkehlchen.chain.ethereum.modules.uniswap.v3.constants import UNISWAP_V3_NFT_MANAGER
+from rotkehlchen.chain.ethereum.modules.uniswap.positions import is_uniswap_position
 from rotkehlchen.chain.evm.nft_floor_prices import (
     FloorStatus,
     get_floor_prices,
@@ -70,8 +70,6 @@ NFT_METADATA_BATCH_SIZE: Final = 50
 # Collections whose floor price is asked each time. Few, since CoinGecko without a key allows
 # about one query in seven seconds, which the queries of other prices share.
 NFT_FLOOR_PRICE_BATCH_SIZE: Final = 5
-# These are in the balances as liquidity positions
-UNISWAP_V3_POSITION_PREFIX: Final = f'{NFT_TOKEN_PREFIXES[0]}{UNISWAP_V3_NFT_MANAGER}/'
 
 NFT_DB_WRITE_TUPLE = tuple[
     str,  # identifier
@@ -300,7 +298,8 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
                 *(f'{prefix}*' for prefix in NFT_TOKEN_PREFIXES),
             ),
         ):
-            amounts[address, asset] += FVal(amount)
+            if not is_uniswap_position(asset):  # priced as a financial position, even for old rows
+                amounts[address, asset] += FVal(amount)
 
         return {key: amount for key, amount in amounts.items() if amount != ZERO}
 
@@ -325,7 +324,7 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
             addresses = self._get_queried_addresses(cursor)
             owners: defaultdict[tuple[str, str | None], list[str]] = defaultdict(list)
             for address, token_id in balances:
-                if address in addresses and not token_id.startswith(UNISWAP_V3_POSITION_PREFIX):
+                if address in addresses:
                     owners[token_id, _owner_in_id(token_id, address)].append(address)
 
             rows, opensea_values = {}, {}
@@ -482,8 +481,7 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
             identifier: nft.token_id for identifier, nft in held_nfts.items()
             if (
                 identifier not in left_out and nft.token_id not in left_out and
-                nft.token_id.startswith(NFT_TOKEN_PREFIXES[0]) and
-                not nft.token_id.startswith(UNISWAP_V3_POSITION_PREFIX)
+                nft.token_id.startswith(NFT_TOKEN_PREFIXES[0])
             )
         }
         # a manual price of the token itself, even zero, is the one the user chose
@@ -840,7 +838,7 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
         for address, nfts in nft_results.items():
             for nft in nfts:
                 collection_name = nft.collection.name if nft.collection is not None else None
-                if collection_name == 'Uniswap V3 Positions':  # skip all uniswap v3 positions - they are handled by UniswapV3Balances now.  # noqa: E501
+                if is_uniswap_position(nft.token_identifier):
                     continue
                 db_data.append((nft.token_identifier, nft.name, str(nft.price_in_asset), nft.price_asset.identifier, False, address, False, nft.image_url, collection_name))  # noqa: E501
                 sources[nft.token_identifier] = 'C' if nft.is_floor_price else 'S'
@@ -868,9 +866,12 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
             # Remove NFTs that the user no longer owns from the DB cache
             write_cursor.executemany(
                 'DELETE FROM nfts WHERE identifier=?',
-                [(identifier,) for identifier, owner in write_cursor.execute(
-                    'SELECT identifier, owner_address FROM nfts',
-                ).fetchall() if owner in addresses and identifier not in kept_identifiers],
+                [(identifier,) for identifier, owner, manual in write_cursor.execute(
+                    'SELECT identifier, owner_address, manual_price FROM nfts',
+                ).fetchall() if (
+                    owner in addresses and identifier not in kept_identifiers and
+                    not (manual and is_uniswap_position(identifier))
+                )],
             )
 
             # Add new NFTs to the DB cache
@@ -945,6 +946,9 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
         with self.db.conn.read_ctx() as cursor:
             cursor.execute(query_str, bindings)
             for entry in cursor:
+                if not entry[3] and is_uniswap_position(entry[0]):
+                    continue
+
                 to_asset_id = entry[2] if entry[2] is not None else A_USD.identifier
                 try:
                     target_asset = Asset(to_asset_id).check_existence()

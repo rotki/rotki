@@ -2,12 +2,14 @@
 up as the prices of the NFTs"""
 import json
 from http import HTTPStatus
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest.mock import Mock, patch
 
 import pytest
 import requests
 
+from rotkehlchen.accounting.structures.balance import Balance
 from rotkehlchen.assets.asset import Asset, EvmToken
 from rotkehlchen.assets.utils import get_or_create_evm_token
 from rotkehlchen.chain.evm.nft_floor_prices import (
@@ -32,7 +34,15 @@ from rotkehlchen.oracles.structures import CurrentPriceOracle
 from rotkehlchen.tests.utils.api import api_url_for, assert_proper_sync_response_with_result
 from rotkehlchen.tests.utils.factories import make_evm_address
 from rotkehlchen.tests.utils.nfts import hold_nfts_on_chain
-from rotkehlchen.types import SPAM_PROTOCOL, ChainID, ChecksumEvmAddress, Price, TokenKind
+from rotkehlchen.types import (
+    SPAM_PROTOCOL,
+    SUPPORTED_EVM_CHAINS_TYPE,
+    ChainID,
+    ChecksumEvmAddress,
+    Price,
+    SupportedBlockchain,
+    TokenKind,
+)
 from rotkehlchen.utils.misc import ts_now
 
 if TYPE_CHECKING:
@@ -429,3 +439,84 @@ def test_floor_price_back_after_token_price_is_deleted(
     assert [(x['price_in_asset'], x['price_source'], x['manually_input']) for x in entries] == [
         (FVal(2), 'floor', False),
     ]
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1]])
+@pytest.mark.parametrize('ethereum_modules', [['nfts']])
+@pytest.mark.parametrize(('chain', 'protocol', 'contract'), [
+    (SupportedBlockchain.ETHEREUM, 'uniswap-v3', '0xC36442b4a4522E871399CD717aBDD847Ab11FE88'),
+    (SupportedBlockchain.ETHEREUM, 'uniswap-v4', '0xbD216513d74C8cf14cf4747E6AaA6420FF64ee9e'),
+    (SupportedBlockchain.POLYGON_POS, 'quickswap-v3', '0x8eF88E4c7CfbbaC1C163f7eddd4B578792201de6'),  # noqa: E501
+    (SupportedBlockchain.BASE, 'quickswap-v4', '0x84715977598247125C3D6E2e85370d1F6fDA1eaF'),
+    (SupportedBlockchain.OPTIMISM, 'velodrome', '0x416b433906b1B72FA758e166e239c43d68dC6F29'),
+    (SupportedBlockchain.BASE, 'aerodrome', '0x827922686190790b37229fd06084350E74485b72'),
+])
+def test_cached_position_price(
+        blockchain: ChainsAggregator,
+        chain: SUPPORTED_EVM_CHAINS_TYPE,
+        protocol: str,
+        contract: str,
+) -> None:
+    """Keep a successful on-chain quote across logins, without querying the collection."""
+    assert (nfts := blockchain.get_module('nfts')) is not None
+    token = get_or_create_evm_token(
+        userdb=blockchain.database,
+        evm_address=string_to_evm_address(contract),
+        chain_id=chain.to_chain_id(),
+        token_kind=TokenKind.ERC721,
+        collectible_id='7',
+        symbol='LP',
+        name='Position',
+        decimals=0,
+        protocol=protocol,
+    )
+    Inquirer.set_cached_price(
+        cache_key=(token, CachedSettings().main_currency),
+        cached_price=CachedPriceEntry(
+            price=Price(FVal(500)),
+            time=ts_now(),
+            oracle=CurrentPriceOracle.BLOCKCHAIN,
+        ),
+    )
+    blockchain.balances.get(chain)[TEST_ACC1].assets[token][protocol] = Balance(
+        amount=ONE,
+        value=FVal(500),
+    )
+    blockchain._update_blockchain_balances_cache(chain)
+    coingecko = FakeCoingecko({})
+    nfts.update_floor_prices(coingecko)  # type: ignore[arg-type]
+    assert coingecko.asked == []
+
+    def cached_balance() -> Balance:
+        update = blockchain.get_balances_update(
+            chain=chain,
+            from_cache=True,
+            only_cache=True,
+        )
+        balance = update.per_account.get(chain)[TEST_ACC1].assets[token][protocol]
+        assert update.totals.assets[token][protocol] == balance
+        return balance
+
+    expected = Balance(amount=ONE, value=FVal(500))
+    assert cached_balance() == expected
+    Inquirer.remove_cache_prices_for_asset({token})
+    assert cached_balance() == expected
+    with patch.object(Inquirer, 'valuation_excluded_ids', frozenset({token.identifier})):
+        assert cached_balance() == Balance(amount=ONE)
+
+    # A new balance query with no quote must not resurrect the previous price.
+    blockchain.balances.get(chain)[TEST_ACC1].assets[token][protocol] = Balance(amount=ONE)
+    blockchain._update_blockchain_balances_cache(chain)
+    assert cached_balance() == Balance(amount=ONE)
+    GlobalDBHandler.add_manual_latest_price(token, CachedSettings().main_currency, Price(FVal(42)))
+    assert cached_balance() == Balance(amount=ONE, value=FVal(42))
+
+
+def test_position_contracts_match_frontend() -> None:
+    """Offline snapshots and the frontend must classify the same managers as positions."""
+    from rotkehlchen.chain.evm.liquidity_positions import POSITION_CONTRACTS
+
+    catalog = (
+        Path(__file__).parents[3] / 'frontend/app/src/modules/assets/liquidity-positions.json'
+    )
+    assert json.loads(catalog.read_text()) == sorted(POSITION_CONTRACTS)

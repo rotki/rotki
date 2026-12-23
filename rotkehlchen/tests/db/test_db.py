@@ -1364,6 +1364,38 @@ def test_get_netvalue_without_nfts_uses_exact_prefix(
     data.logout()
 
 
+def test_get_netvalue_with_liquidity_positions(database: DBHandler) -> None:
+    """The NFT setting affects collectibles only. An ignored position is still excluded."""
+    positions = (
+        'eip155:1/erc721:0xbD216513d74C8cf14cf4747E6AaA6420FF64ee9e/7',
+        '_nft_0xC36442b4a4522E871399CD717aBDD847Ab11FE88_8',
+        'eip155:8453/erc721:0x827922686190790b37229fd06084350E74485b72/9',
+        'eip155:10/erc721:0x416b433906b1B72FA758e166e239c43d68dC6F29/10',
+        'eip155:137/erc721:0x8eF88E4c7CfbbaC1C163f7eddd4B578792201de6/11',
+        'eip155:8453/erc721:0x84715977598247125C3D6E2e85370d1F6fDA1eaF/12',
+    )
+    # The same address on a different chain does not identify a position manager.
+    ordinary = 'eip155:1/erc721:0x827922686190790b37229fd06084350E74485b72/9'
+    with database.user_write() as cursor:
+        database.add_asset_identifiers(cursor, [*positions, ordinary])
+        cursor.executemany(
+            'INSERT INTO timed_balances(category, timestamp, currency, amount, usd_value) '
+            'VALUES(?, ?, ?, 1, 100)',
+            [(BalanceType.ASSET.serialize_for_db(), 100, asset)
+             for asset in (*positions, ordinary)],
+        )
+        database.add_multiple_location_data(cursor, [LocationData(
+            time=Timestamp(100), location=LOCATION_TOTAL, usd_value='700',
+        )])
+        cursor.execute(
+            "INSERT INTO multisettings(name, value) VALUES('ignored_asset', ?)",
+            ('_nft_0xbD216513d74C8cf14cf4747E6AaA6420FF64ee9e_7',),
+        )
+
+    assert database.get_netvalue_data(Timestamp(100), include_nfts=True) == ([100], ['600'])
+    assert database.get_netvalue_data(Timestamp(100), include_nfts=False) == ([100], ['500'])
+
+
 @pytest.mark.parametrize('use_clean_caching_directory', [True])
 def test_get_netvalue_without_nfts_excludes_token_nfts(
         data_dir,

@@ -3,7 +3,7 @@ import type { Balances } from '@/modules/accounts/blockchain-accounts';
 import { get } from '@vueuse/shared';
 import { storeToRefs } from 'pinia';
 import { computed, type ComputedRef } from 'vue';
-import { isTokenNft } from '@/modules/assets/nft-utils';
+import { isCollectible } from '@/modules/assets/nft-utils';
 import { usePriceUtils } from '@/modules/assets/prices/use-price-utils';
 import { useAssetsStore } from '@/modules/assets/use-assets-store';
 import { blockchainValue } from '@/modules/balances/aggregation/core/location-totals';
@@ -66,7 +66,7 @@ export function useHoldingsContributions(): HoldingsInputs {
   }
 
   function isLeftOut(asset: string): boolean {
-    return isAssetHiddenFromBalances(asset) || isTokenNft(asset);
+    return isAssetHiddenFromBalances(asset) || isCollectible(asset);
   }
 
   function chainContribution(chain: string, accounts: Balances[string]): SourceContribution {
