@@ -17512,9 +17512,13 @@ none), ``revision`` (changes whenever events change) and ``observed_at_ts_s``.
 
 A bucket is one ``(location, location_label, protocol, asset)`` balance. Each balance effect
 reports the ``rule`` that produced it: ``wallet``, ``owned_address_transfer``,
-``protocol_deposit_withdrawal``, ``protocol_liquidation``, or one of the rules that produce no
-effect: ``no_balance_direction``, ``ignored_cowswap_escrow``, ``ignored_exchange_transfer``,
-``ignored_exchange_internal_staking``.
+``protocol_deposit_withdrawal``, ``protocol_liquidation``, ``delegation_migration``, or one of
+the rules that produce no effect such as ``no_balance_direction``, ``ignored_cowswap_escrow``,
+``ignored_exchange_transfer`` and ``ignored_exchange_internal_staking``.
+
+For The Graph, ``delegation_migration`` moves delegated GRT from Ethereum to the Arbitrum
+delegator. When a withdrawal includes a reward, the protocol trace debits only the returned
+principal. The wallet receives the full withdrawal.
 
 The issue explanation, bucket trace, transaction and bridge match diagnoses include
 ``asset_signals``: for each involved asset whose metadata looks deceptive, a list of flags out

@@ -5,6 +5,7 @@ from collections import defaultdict
 from enum import StrEnum
 from typing import TYPE_CHECKING, Final, Literal, NamedTuple
 
+from eth_utils import is_address, to_checksum_address
 from sqlcipher3 import dbapi2 as sqlcipher
 
 from rotkehlchen.api.websockets.typedefs import (
@@ -82,8 +83,10 @@ from rotkehlchen.locations.chains import (
     location_to_chain_id,
 )
 from rotkehlchen.locations.constants import (
+    LOCATION_ARBITRUM_ONE,
     LOCATION_BITCOIN,
     LOCATION_BITCOIN_CASH,
+    LOCATION_ETHEREUM,
     LOCATION_HYPERLIQUID,
     LOCATION_KRAKEN,
 )
@@ -273,6 +276,7 @@ class BucketEffectRule(StrEnum):
     PROTOCOL_DEPOSIT_WITHDRAWAL = 'protocol_deposit_withdrawal'
     OWNED_ADDRESS_TRANSFER = 'owned_address_transfer'
     NO_BALANCE_DIRECTION = 'no_balance_direction'
+    DELEGATION_MIGRATION = 'delegation_migration'
     PROTOCOL_LIQUIDATION = 'protocol_liquidation'
     WALLET = 'wallet'
 
@@ -379,6 +383,28 @@ class Bucket(NamedTuple):
         event_key = (event.event_type, event.event_subtype)
         counterparty = getattr(event, 'counterparty', None)
         address = getattr(event, 'address', None)
+        if counterparty == CPT_THEGRAPH and event.amount == ZERO:
+            return BucketEffectRule.NONE, []  # No evidence of a prior delegation.
+
+        if (
+            counterparty == CPT_THEGRAPH and
+            event_key == (HistoryEventType.INFORMATIONAL, HistoryEventSubType.NONE) and
+            isinstance(event, EvmEvent) and
+            location == LOCATION_ETHEREUM and
+            location_label is not None and
+            event.asset == A_GRT and
+            event.amount > ZERO and
+            isinstance(delegator := (event.extra_data or {}).get('delegator_l2'), str) and
+            is_address(delegator)
+        ):
+            return BucketEffectRule.DELEGATION_MIGRATION, [
+                (cls(location, location_label, CPT_THEGRAPH, asset), EventDirection.OUT),
+                (cls(
+                    LOCATION_ARBITRUM_ONE, to_checksum_address(delegator),
+                    CPT_THEGRAPH, A_GRT_ARB.identifier,
+                ), EventDirection.IN),
+            ]
+
         if (  # Bitcoin/BCH events are plain HistoryEvents with no address column, so recover the
             # counterparty from the notes. Without it a transfer between two owned addresses
             # would only debit the sender bucket and never credit the receiver.
@@ -1352,13 +1378,13 @@ def _bucket_key(bucket: Bucket) -> BucketKey:
 def delegation_reward(
         event: HistoryBaseEntry,
         source: Bucket,
-        principal: FVal,
+        principal: FVal | None,
         dust_threshold: FVal,
 ) -> FVal:
     """Infer only the excess over a known delegation in this account and chain.
 
-    A withdrawal alone may be returning principal delegated before tracking began or
-    migrated from another chain. Leave that shortfall for the usual missing-history checks.
+    None means no known delegation. Once principal has been fully returned, a later
+    withdrawal from the same bucket can consist entirely of rewards.
     """
     if (
         source.protocol == CPT_THEGRAPH and
@@ -1367,7 +1393,7 @@ def delegation_reward(
         event.event_subtype == HistoryEventSubType.REMOVE_ASSET and
         isinstance(event, EvmEvent) and
         event.asset in (A_GRT, A_GRT_ARB) and
-        ZERO < principal < event.amount and
+        principal is not None and ZERO <= principal < event.amount and
         not is_dust_shortfall(reward := event.amount - principal, dust_threshold)
     ):
         return reward
@@ -1463,9 +1489,9 @@ def _apply_to_buckets(
         if run_state.is_awaiting_reconciliation(bucket):
             new_balance, clamped = raw_new_balance, False
         elif (
-            direction == EventDirection.OUT and
+            direction == EventDirection.OUT and bucket.protocol == CPT_THEGRAPH and
             delegation_reward(
-                event, bucket, current_balance, negative_balance_dust_threshold,
+                event, bucket, bucket_balances.get(bucket), negative_balance_dust_threshold,
             ) > ZERO
         ):
             new_balance, clamped = ZERO, False
@@ -1690,7 +1716,7 @@ def _maybe_add_profit_event(
             (event.event_type, event.event_subtype) in PROTOCOL_WITHDRAWAL_EVENTS and
             isinstance(event, OnchainEvent) and
             (bucket.protocol != CPT_THEGRAPH or delegation_reward(
-                event, bucket, current_balance, negative_balance_dust_threshold,
+                event, bucket, bucket_balances.get(bucket), negative_balance_dust_threshold,
             ) > ZERO) and
             not (bucket.protocol == CPT_CURVE and _is_curve_llamalend_repay_withdrawal(event))
         ):

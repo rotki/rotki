@@ -96,6 +96,7 @@ from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAcc
 from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V2, CPT_AAVE_V3
 from rotkehlchen.chain.evm.decoding.aave.v3.constants import DEBT_TOKEN_SYMBOL_REGEX
 from rotkehlchen.chain.evm.decoding.spark.constants import CPT_SPARK
+from rotkehlchen.chain.evm.decoding.thegraph.constants import CPT_THEGRAPH
 from rotkehlchen.concurrency import TaskCancelledError, checkpoint
 from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.constants.assets import A_ETH2, A_KFEE
@@ -1709,6 +1710,17 @@ class _CostBasisPass:
         Reuse the mixed withdrawal metadata used by ETH2 so checkpoint replay and exports
         can distinguish the reward price from the blended basis of the incoming transfer.
         """
+        rule = self.rules.get_for_fields(
+            event_identifier=event.identifier,
+            event_type=HistoryEventType.RECEIVE,
+            event_subtype=HistoryEventSubType.REWARD,
+            counterparty=source.protocol,
+        )
+        timestamp = ts_ms_to_sec(event.timestamp)
+        if reward == event.amount:
+            self.receive(event, destination, timestamp, is_stale, rule)
+            return
+
         principal = event.amount - reward
         moved, lot_ids, basis = self.move_lots(
             event=event,
@@ -1719,7 +1731,6 @@ class _CostBasisPass:
             received=event,
             is_stale=is_stale,
         )
-        timestamp = ts_ms_to_sec(event.timestamp)
         price, price_source = self.resolve_receive_basis(event, timestamp, is_stale)
         self.lots.obtain(
             bucket=destination,
@@ -1736,12 +1747,6 @@ class _CostBasisPass:
             self.record_missing_price(
                 event=event, bucket=destination, direction='receive', amount=reward,
             )
-        rule = self.rules.get_for_fields(
-            event_identifier=event.identifier,
-            event_type=HistoryEventType.RECEIVE,
-            event_subtype=HistoryEventSubType.REWARD,
-            counterparty=source.protocol,
-        )
         taxable = self._is_taxable_receive(event, rule)
         realized, taxfree = self.compute_receive_pnl(reward, price, price_source, taxable)
         self.add_row(
@@ -2706,10 +2711,13 @@ class _CostBasisPass:
             source not in self.blocked_buckets and
             destination not in self.blocked_buckets
         ):
-            if source.protocol is not None and (reward := delegation_reward(
-                event, source, self.lots.amount_remaining(source),
-                self.settings.negative_balance_dust_threshold,
-            )) > ZERO:
+            if (
+                source.protocol == CPT_THEGRAPH and self.lots.has_bucket(source) and
+                (reward := delegation_reward(
+                    event, source, self.lots.amount_remaining(source),
+                    self.settings.negative_balance_dust_threshold,
+                )) > ZERO
+            ):
                 self._withdraw_delegation(event, source, destination, reward, is_stale)
             else:
                 self.transfer(event, source, destination, is_stale)

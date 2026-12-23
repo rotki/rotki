@@ -56,6 +56,7 @@ from rotkehlchen.constants.assets import (
     A_ETH2,
     A_EUR,
     A_GRT,
+    A_GRT_ARB,
     A_MKR,
     A_SAI,
     A_USD,
@@ -87,7 +88,7 @@ from rotkehlchen.externalapis.hyperliquid import HyperliquidAPI
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import MANUAL_PRICE_CHANGES_RETENTION_MS, GlobalDBHandler
 from rotkehlchen.history.data_issues.constants import IssueKind, IssueState
-from rotkehlchen.history.data_issues.diagnostics import get_accounting_health
+from rotkehlchen.history.data_issues.diagnostics import get_accounting_health, trace_bucket
 from rotkehlchen.history.data_issues.manager import DataIssuesManager
 from rotkehlchen.history.data_issues.types import DataIssueFilters
 from rotkehlchen.history.events.structures.asset_movement import AssetMovement
@@ -98,6 +99,7 @@ from rotkehlchen.history.events.structures.types import HistoryEventSubType, His
 from rotkehlchen.history.price import HistoricalOracleState, PriceHistorian
 from rotkehlchen.history.types import HistoricalPrice, HistoricalPriceOracle
 from rotkehlchen.locations.constants import (
+    LOCATION_ARBITRUM_ONE,
     LOCATION_BINANCE,
     LOCATION_BITCOIN,
     LOCATION_COINBASE,
@@ -12634,3 +12636,121 @@ def test_thegraph_partial_withdrawal(database: DBHandler, auto_create: bool) -> 
         assert process_cost_basis(database, database.msg_aggregator)
         assert all(taxable == 0 for taxable, in _rows(database, 'is_taxable'))
         assert _spend_row(database, str(spend_id))[2] == FVal(30)
+
+
+@pytest.mark.parametrize('auto_create', [False, True])
+def test_thegraph_migrated_principal(database: DBHandler, auto_create: bool) -> None:
+    """L1 principal and its original basis travel to the L2 delegator, even across accounts."""
+    _add_rule(database, HistoryEventType.RECEIVE, HistoryEventSubType.REWARD)
+    migration = _event(
+        3, '1000', HistoryEventType.INFORMATIONAL, asset=A_GRT, counterparty=CPT_THEGRAPH,
+    )
+    migration.extra_data = {'delegator_l2': TEST_ADDR2}
+    events = [
+        _event(1, '1000', HistoryEventType.RECEIVE, asset=A_GRT),
+        _event(2, '1000', HistoryEventType.STAKING, HistoryEventSubType.DEPOSIT_ASSET,
+               asset=A_GRT, counterparty=CPT_THEGRAPH),
+        migration,
+        make_evm_event(_ts(4), HistoryEventType.RECEIVE, '10', asset=A_GRT_ARB,
+                       location=LOCATION_ARBITRUM_ONE, location_label=TEST_ADDR2),
+        make_evm_event(_ts(5), HistoryEventType.STAKING, '10', HistoryEventSubType.DEPOSIT_ASSET,
+                       A_GRT_ARB, LOCATION_ARBITRUM_ONE, TEST_ADDR2, CPT_THEGRAPH),
+        make_evm_event(_ts(6), HistoryEventType.STAKING, '1015', HistoryEventSubType.REMOVE_ASSET,
+                       A_GRT_ARB, LOCATION_ARBITRUM_ONE, TEST_ADDR2, CPT_THEGRAPH),
+        make_evm_event(_ts(7), HistoryEventType.SPEND, '1015', asset=A_GRT_ARB,
+                       location=LOCATION_ARBITRUM_ONE, location_label=TEST_ADDR2),
+    ]
+    with database.user_write() as cursor:
+        database.set_settings(cursor, ModifiableDBSettings(auto_create_profit_events=auto_create))
+        ids = [DBHistoryEvents(database).add_history_event(cursor, event) for event in events]
+
+    def price(from_asset: Asset, to_asset: Asset, timestamp: Timestamp) -> Price:
+        return Price(FVal({_ts(1): 2, _ts(4): 3, _ts(6): 5}[timestamp]))
+
+    with patch('rotkehlchen.tasks.cost_basis.PriceHistorian') as historian:
+        historian.return_value.query_historical_price = price
+        assert process_balances_and_cost_basis(database, database.msg_aggregator)
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT realized_pnl FROM event_cost_basis WHERE is_taxable=1',
+        ).fetchall() == [('25',)]
+    assert _spend_row(database, str(ids[-1]))[2] == FVal(2055)
+    for bucket, expected in (
+        (Bucket(LOCATION_ETHEREUM, TEST_ADDR1, CPT_THEGRAPH, A_GRT.identifier), ['1000', '0']),
+        (Bucket(LOCATION_ARBITRUM_ONE, TEST_ADDR2, CPT_THEGRAPH, A_GRT_ARB.identifier),
+         ['1000', '1010', '0']),
+    ):
+        trace = trace_bucket(database, bucket)
+        assert [row['balance_after'] for row in trace['rows']] == expected
+        assert [row['stored_balance'] for row in trace['rows']] == expected
+
+
+@pytest.mark.parametrize('auto_create', [False, True])
+def test_thegraph_exhausted_delegation(database: DBHandler, auto_create: bool) -> None:
+    """A later reward can be all profit only after a known delegation was returned."""
+    _add_rule(database, HistoryEventType.RECEIVE, HistoryEventSubType.REWARD)
+    events = [
+        _event(1, '100', HistoryEventType.RECEIVE, asset=A_GRT),
+        _event(2, '100', HistoryEventType.STAKING, HistoryEventSubType.DEPOSIT_ASSET,
+               asset=A_GRT, counterparty=CPT_THEGRAPH),
+        *(_event(at, amount, HistoryEventType.STAKING, HistoryEventSubType.REMOVE_ASSET,
+                 asset=A_GRT, counterparty=CPT_THEGRAPH)
+          for at, amount in ((3, '60'), (4, '45'), (5, '5'))),
+        _event(2, '0', HistoryEventType.STAKING, HistoryEventSubType.DEPOSIT_ASSET,
+               asset=A_GRT, counterparty=CPT_THEGRAPH, location_label=TEST_ADDR2),
+        *(_event(at, '5', HistoryEventType.STAKING, HistoryEventSubType.REMOVE_ASSET,
+                 asset=A_GRT, counterparty=CPT_THEGRAPH, location_label=TEST_ADDR2)
+          for at in (6, 7)),
+    ]
+    with database.user_write() as cursor:
+        database.set_settings(cursor, ModifiableDBSettings(auto_create_profit_events=auto_create))
+        DBHistoryEvents(database).add_history_events(cursor, events)
+
+    with patch('rotkehlchen.tasks.cost_basis.PriceHistorian') as historian:
+        historian.return_value.query_historical_price.return_value = Price(FVal(2))
+        for from_ts in (None, _ts_ms(5)):
+            if from_ts is not None:
+                with database.user_write() as cursor:
+                    mark_stale_from_ts(write_cursor=cursor, from_ts=from_ts)
+            assert process_balances_and_cost_basis(
+                database, database.msg_aggregator, from_ts=from_ts,
+            )
+            with database.conn.read_ctx() as cursor:
+                assert cursor.execute(
+                    'SELECT location_label, realized_pnl FROM event_cost_basis WHERE is_taxable=1',
+                ).fetchall() == [(TEST_ADDR1, '10')] * 2
+                assert cursor.execute(
+                    'SELECT DISTINCT location_label, kind FROM data_issues WHERE kind IN (?, ?) '
+                    'ORDER BY kind',
+                    (IssueKind.NEGATIVE_BALANCE.value, IssueKind.MISSING_COST_BASIS.value),
+                ).fetchall() == [
+                    (TEST_ADDR2, IssueKind.MISSING_COST_BASIS.value),
+                    (TEST_ADDR2, IssueKind.NEGATIVE_BALANCE.value),
+                ]
+
+
+def test_thegraph_reward_trace(database: DBHandler) -> None:
+    events = [
+        _event(1, '100', HistoryEventType.RECEIVE, asset=A_GRT),
+        *(_event(at, amount, HistoryEventType.STAKING, subtype, asset=A_GRT,
+                 counterparty=CPT_THEGRAPH) for at, amount, subtype in (
+            (2, '100', HistoryEventSubType.DEPOSIT_ASSET),
+            (3, '105', HistoryEventSubType.REMOVE_ASSET),
+            (4, '50', HistoryEventSubType.DEPOSIT_ASSET),
+            (5, '20', HistoryEventSubType.REMOVE_ASSET),
+        )),
+    ]
+    with database.user_write() as cursor:
+        database.set_settings(cursor, ModifiableDBSettings(auto_create_profit_events=False))
+        DBHistoryEvents(database).add_history_events(cursor, events)
+    assert process_historical_balances(database, database.msg_aggregator)
+    trace = trace_bucket(
+        database, Bucket(LOCATION_ETHEREUM, TEST_ADDR1, CPT_THEGRAPH, A_GRT.identifier),
+    )
+    assert [
+        (row['signed_amount'], row['balance_after'], row['status']) for row in trace['rows']
+    ] == [
+        ('100', '100', 'applied'), ('-100', '0', 'applied'),
+        ('50', '50', 'applied'), ('-20', '30', 'applied'),
+    ]
+    assert trace['summary']['stored_balance_mismatches'] == 0
