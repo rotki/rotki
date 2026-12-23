@@ -33,6 +33,7 @@ from rotkehlchen.accounting.cost_basis.liquidity_pools import (
     order_pool_cost_basis_events,
 )
 from rotkehlchen.accounting.cost_basis.lots import (
+    ACB_FORK_RECEIPTS,
     ACB_POOL_DEPLETED,
     ACB_SOURCE_EVENT_IDS,
     BASIS_DEPENDENCY_EVENT_IDS,
@@ -99,8 +100,8 @@ from rotkehlchen.chain.evm.decoding.spark.constants import CPT_SPARK
 from rotkehlchen.chain.evm.decoding.thegraph.constants import CPT_THEGRAPH
 from rotkehlchen.concurrency import TaskCancelledError, checkpoint
 from rotkehlchen.constants import ONE, ZERO
-from rotkehlchen.constants.assets import A_ETH2, A_KFEE
-from rotkehlchen.constants.timing import HOUR_IN_SECONDS
+from rotkehlchen.constants.assets import A_BCH, A_BTC, A_ETH2, A_KFEE
+from rotkehlchen.constants.timing import BTC_BCH_FORK_TS, HOUR_IN_SECONDS
 from rotkehlchen.db.cache import DBCacheStatic, invalidate_deleted_event_caches
 from rotkehlchen.db.constants import (
     HISTORY_MAPPING_KEY_STATE,
@@ -147,8 +148,9 @@ from rotkehlchen.history.events.structures.types import (
     HistoryEventSubType,
     HistoryEventType,
 )
+from rotkehlchen.history.forks import ASSET_FORKS, fork_replay_start, pending_forks
 from rotkehlchen.history.price import PriceHistorian
-from rotkehlchen.locations.constants import LOCATION_KRAKEN
+from rotkehlchen.locations.constants import LOCATION_BITCOIN_CASH, LOCATION_KRAKEN
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.tasks.events import (
     _get_movement_match_window,
@@ -499,6 +501,12 @@ class _CostBasisPass:
         self.borrowing = Borrowing()
         self.lots = BucketLots[Bucket](settings)
         self.rows: list[CostBasisRow] = []
+        # A partial spend leaves every price in the average, even for fully consumed lots.
+        self.acb_forks = {
+            fork.parent: fork.timestamp for fork in ASSET_FORKS
+        } if settings.cost_basis_method == CostBasisMethod.ACB else {}
+        self.acb_receipts: dict[Bucket, list[int]] = {}
+        self.inherited_receipts: dict[Bucket, list[int]] = {}
         self.blocked_buckets: set[Bucket] = set()
         self.invalid_amount_event_ids: set[int] = set()
         self.issue_keys: dict[IssueKind, set[EventIssueKey]] = {
@@ -1493,6 +1501,43 @@ class _CostBasisPass:
         for fee_id, entry in fee_proceeds:
             self._swap_proceeds[fee_id] = entry
 
+    def track_acb_receipt(self, bucket: Bucket, timestamp: TimestampMS, event_id: int) -> None:
+        if timestamp < self.acb_forks.get(bucket.asset, 0):
+            self.acb_receipts.setdefault(bucket, []).append(event_id)
+
+    def track_acb_spend(self, bucket: Bucket, depleted: bool) -> list[int] | None:
+        """Attach the inherited receipts once. Later spends follow the same pool until a drain."""
+        if depleted:
+            self.acb_receipts.pop(bucket, None)
+        return self.inherited_receipts.pop(bucket, None)
+
+    def replay_fork_receipts(
+            self,
+            cursor: DBCursor,
+            start_ts: TimestampMS,
+            from_ts: TimestampMS,
+    ) -> dict[int, list[tuple[Bucket, str, bool]]]:
+        """Retained rows bypass add_row. Replay their ACB changes alongside the lots."""
+        rows: dict[int, list[tuple[Bucket, str, bool]]] = {}
+        if len(self.acb_forks) == 0 or (
+            start_ts > ASSET_FORKS[-1].timestamp and len(self.inherited_receipts) == 0
+        ):
+            return rows
+
+        for event_id, location, label, protocol, asset, direction, depleted in cursor.execute(
+            'SELECT event_identifier, location, location_label, protocol, asset, direction, '
+            f"json_extract(lots_consumed_json, '$[0].{ACB_POOL_DEPLETED}') IS 1 "
+            'FROM event_cost_basis WHERE timestamp >= ? AND timestamp < ? '
+            "AND asset IN ('BTC', 'BCH', 'BSV', 'ETH', 'ETC') AND "
+            "((direction='receive' AND timestamp < ?) OR "
+            "json_extract(lots_consumed_json, '$[0].lot_id') IS NOT NULL) ORDER BY id",
+            (start_ts, from_ts, ASSET_FORKS[-1].timestamp),
+        ):
+            rows.setdefault(event_id, []).append((
+                Bucket(location, label, protocol, asset), direction, depleted,
+            ))
+        return rows
+
     def add_row(
             self,
             event: HistoryBaseEntry,
@@ -1528,6 +1573,7 @@ class _CostBasisPass:
         lots_json: str | None
         if direction == CostBasisDirection.RECEIVE:
             assert lots_consumed is None
+            self.track_acb_receipt(bucket, event.timestamp, event.identifier)
             metadata: dict[str, int | str | Sequence[int] | list[str]] = {}
             if pool_basis is not None:
                 metadata['pool_basis'] = str(pool_basis)
@@ -1586,8 +1632,14 @@ class _CostBasisPass:
             if lots_consumed and self.settings.cost_basis_method == CostBasisMethod.ACB:
                 if acb_source_event_ids is not None and len(acb_source_event_ids) > 0:
                     spend_metadata[ACB_SOURCE_EVENT_IDS] = acb_source_event_ids
-                if not isinstance(event, EthWithdrawalEvent) and self.lots.amount_remaining(bucket) == ZERO:  # noqa: E501
+                depleted = (
+                    not isinstance(event, EthWithdrawalEvent) and
+                    self.lots.amount_remaining(bucket) == ZERO
+                )
+                if depleted:
                     spend_metadata[ACB_POOL_DEPLETED] = True
+                if inherited := self.track_acb_spend(bucket, depleted):
+                    spend_metadata[ACB_FORK_RECEIPTS] = inherited
             if len(spend_metadata) == 0:
                 lots_json = json.dumps(lots_consumed)
             elif lots_consumed:
@@ -1873,7 +1925,12 @@ class _CostBasisPass:
             return stored
         if swap_basis is not None:
             return swap_basis
-        if (price := self.get_price(asset=event.asset, timestamp=timestamp)) is not None:
+        # BCH nodes return the common Bitcoin history before the chain split.
+        asset = A_BTC if (
+            event.location == LOCATION_BITCOIN_CASH and event.asset == A_BCH and
+            timestamp < BTC_BCH_FORK_TS
+        ) else event.asset
+        if (price := self.get_price(asset=asset, timestamp=timestamp)) is not None:
             return price, BasisSource.PRICE_ORACLE
         return ZERO, BasisSource.ZERO_COST
 
@@ -2375,6 +2432,8 @@ class _CostBasisPass:
             'principal': [[key, str(value)] for key, value in self.borrowing.principal.items()],
             'next_order': next_order,
             'buckets': [[list(bucket), state] for bucket, state in buckets],
+            'acb_receipts': list(self.acb_receipts.items()),
+            'inherited_receipts': list(self.inherited_receipts.items()),
             'blocked_buckets': [list(bucket) for bucket in self.blocked_buckets],
             'invalid_amount_event_ids': list(self.invalid_amount_event_ids),
             'events_since_interval': events_since_interval,
@@ -2394,6 +2453,8 @@ class _CostBasisPass:
             next_order=state['next_order'],
             buckets=[(Bucket(*bucket), lots) for bucket, lots in state['buckets']],
         )
+        self.acb_receipts = {Bucket(*k): v for k, v in state.get('acb_receipts', ())}
+        self.inherited_receipts = {Bucket(*k): v for k, v in state.get('inherited_receipts', ())}
         self.blocked_buckets = set(starmap(Bucket, state['blocked_buckets']))
         self.invalid_amount_event_ids = set(state['invalid_amount_event_ids'])
         self.borrowing.principal = {
@@ -2806,6 +2867,12 @@ def _write_checkpoint(
         replace_timestamp: TimestampMS | None = None,
 ) -> None:
     """Store the lots of the pass as they are after all events before `timestamp`."""
+    # Ignored forks have no inheritance step. Keep their inputs only while this
+    # checkpoint could still be used to replay the fork after unignoring the child.
+    for bucket in tuple(cost_basis_pass.acb_receipts):
+        if cost_basis_pass.acb_forks[bucket.asset] < timestamp:
+            del cost_basis_pass.acb_receipts[bucket]
+
     if replace_timestamp is not None and replace_timestamp != timestamp:
         write_cursor.execute(
             'DELETE FROM cost_basis_checkpoints WHERE timestamp = ?',
@@ -3895,7 +3962,7 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
         restored_terminal_ts: TimestampMS | None = None
         events_since_interval = 0
         if from_ts is not None:
-            checkpoint_limit = from_ts
+            checkpoint_limit = fork_replay_start(from_ts, ignored_asset_ids)
             stepped_back_for_orphan = False
             while (checkpoint_row := cursor.execute(
                 'SELECT timestamp, state FROM cost_basis_checkpoints WHERE timestamp <= ? '
@@ -4004,6 +4071,9 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
                 ):
                     cost_basis_pass._stored_pool_fees[event_identifier] = FVal(raw_fee)
 
+        retained_acb = {} if from_ts is None else cost_basis_pass.replay_fork_receipts(
+            cursor, start_ts, from_ts,
+        )
         events_db = DBHistoryEvents(database)
         event_filter = HistoryEventFilterQuery.make(
             order_by_rules=[
@@ -4259,11 +4329,48 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
         )
         if total_events != 0 else None
     )
+    forks = pending_forks(start_ts, ignored_asset_ids)
+
+    def apply_forks(through: int) -> TimestampMS:
+        """Snapshot surviving lots before processing events at the fork timestamp."""
+        last_applied = TimestampMS(0)
+        while forks and forks[0].timestamp <= through:
+            fork = forks.pop(0)
+            lots = cost_basis_pass.lots
+            for source, child in fork.destinations(lots.buckets()):
+                if (
+                    child in cost_basis_pass.blocked_buckets or
+                    source in cost_basis_pass.blocked_buckets or
+                    lots.amount_remaining(source) == ZERO
+                ):
+                    continue
+
+                if lots.inherit_lots(source, child, fork.genesis):
+                    if sources := cost_basis_pass.acb_receipts.pop(source, None):
+                        if child.asset not in ignored_asset_ids:
+                            cost_basis_pass.inherited_receipts[child] = sources
+                        if child.asset in cost_basis_pass.acb_forks:
+                            cost_basis_pass.acb_receipts.setdefault(child, []).extend(sources)
+                    last_applied = fork.timestamp
+                if source.asset in ignored_asset_ids:
+                    lots.drop_bucket(source)
+        return last_applied
+
     send_ws_every = msg_aggregator.how_many_events_per_ws(total_events)
     interrupted: _CostBasisInterruption | None = None
     record_failure = True  # unless the pass ends or is cancelled
     try:
         for idx, event in enumerate(events):
+            if forks:
+                apply_forks(event.timestamp)
+            if retained_acb and event.identifier is not None:
+                for bucket, direction, depleted in retained_acb.pop(event.identifier, ()):
+                    if direction == CostBasisDirection.RECEIVE.value:
+                        cost_basis_pass.track_acb_receipt(
+                            bucket, event.timestamp, event.identifier,
+                        )
+                    else:
+                        cost_basis_pass.track_acb_spend(bucket, depleted)
             max_seen_ts = max(max_seen_ts, event.timestamp)
             if isinstance(event, EthWithdrawalEvent) and event.is_exit_or_blocknumber == 0:
                 lookahead = idx + 1
@@ -4340,6 +4447,7 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
                         collections_revision=collections_revision_to_write,
                     )
                     if checkpoint_ts is not None:
+                        apply_forks(checkpoint_ts - 1)
                         _write_checkpoint(
                             write_cursor=write_cursor,
                             cost_basis_pass=cost_basis_pass,
@@ -4374,6 +4482,12 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
                 checkpoint()  # cancellation checkpoint of the cost basis processing loop
                 time.sleep(0)
 
+        # A terminal checkpoint may follow the last real event. Date it after the last
+        # inherited lot so a backfill before that fork cannot reuse the snapshot.
+        can_checkpoint = interrupted is None and not cost_basis_pass.has_pending_pair
+        if can_checkpoint:
+            max_seen_ts = max(max_seen_ts, apply_forks(ASSET_FORKS[-1].timestamp))
+
         with database.user_write() as write_cursor:  # also when empty, to drop the replaced rows
             _write_rows(
                 write_cursor=write_cursor,
@@ -4383,11 +4497,7 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
                 match_snapshot=snapshot_to_write,
                 collections_revision=collections_revision_to_write,
             )
-            if (
-                interrupted is None and
-                total_events != 0 and
-                not cost_basis_pass.has_pending_pair
-            ):
+            if can_checkpoint and (total_events != 0 or max_seen_ts != 0):
                 _write_checkpoint(
                     write_cursor=write_cursor,
                     cost_basis_pass=cost_basis_pass,

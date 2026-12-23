@@ -10,6 +10,7 @@ from operator import itemgetter
 from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple
 
 from rotkehlchen.accounting.cost_basis.lots import (
+    ACB_FORK_RECEIPTS,
     ACB_POOL_DEPLETED,
     ACB_SOURCE_EVENT_IDS,
     BASIS_DEPENDENCY_EVENT_IDS,
@@ -1449,9 +1450,12 @@ def _iter_acb_pool_receipts(
     """
     remaining_spends = len(spend_row_ids)
     next_spend: int | None = None
-    for row_id, direction, event_id, lots_json, basis_source, depleted in read_cursor.execute(
+    for (
+        row_id, direction, event_id, lots_json, basis_source, depleted, inherited,
+    ) in read_cursor.execute(
         'SELECT id, direction, event_identifier, lots_consumed_json, basis_source, '
-        f"CASE WHEN direction = 'spend' THEN json_extract(lots_consumed_json, '$[0].{ACB_POOL_DEPLETED}') END "  # noqa: E501
+        f"json_extract(lots_consumed_json, '$[0].{ACB_POOL_DEPLETED}'), "
+        f"json_extract(lots_consumed_json, '$[0].{ACB_FORK_RECEIPTS}') "
         'FROM event_cost_basis '
         'WHERE location = ? AND location_label IS ? AND protocol IS ? AND asset = ? '
         'AND method = ? AND id <= ? ORDER BY id DESC',
@@ -1472,6 +1476,11 @@ def _iter_acb_pool_receipts(
                 remaining_spends -= 1
             elif next_spend is None and remaining_spends == 0:
                 break
+            if next_spend is not None and inherited is not None:
+                for receipt in json.loads(inherited):
+                    if price_dependencies is not None:
+                        price_dependencies.lot_consumers[receipt].add(next_spend)
+                    yield receipt, None, None
         elif next_spend is not None:
             if price_dependencies is not None:
                 price_dependencies.lot_consumers[event_id].add(next_spend)

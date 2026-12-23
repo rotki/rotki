@@ -35,6 +35,8 @@ if TYPE_CHECKING:
 # A swap spend into fiat stores it on its first spend-list entry for capitalized fees
 # that changed its proceeds, even when it consumes no lots.
 BASIS_DEPENDENCY_EVENT_IDS: Final = 'basis_dependency_event_ids'
+# The first spend after a fork anchors the inherited receipts for the entire pool.
+ACB_FORK_RECEIPTS: Final = 'acb_fork_receipts'
 # Stored on the first consumed-lot entry when an ACB spend empties the pool.
 ACB_POOL_DEPLETED: Final = 'acb_pool_depleted'
 # Spend events that funded an internal ACB pool, which has no rows of its own.
@@ -219,22 +221,59 @@ class BucketLots[K: Hashable]:
         self._total_amount: dict[K, FVal] = {}
         self._total_basis: dict[K, FVal] = {}
         self._acb_sources: dict[K, set[int]] = {}
+        self._shared: dict[BaseCostBasisMethod, int] = {}
         self._next_order = 0
 
-    def _get(self, bucket: K) -> BaseCostBasisMethod:
+    def _for_write(self, bucket: K) -> BaseCostBasisMethod:
+        """Detach a shared heap before mutating it. Lot.remaining_amount is mutable."""
         if (manager := self._buckets.get(bucket)) is None:
             manager = CostBasisEvents(self.settings.cost_basis_method).acquisitions_manager
             self._buckets[bucket] = manager
+        elif manager in self._shared:
+            self._release(manager)
+            manager = self._buckets[bucket] = manager.clone()
 
         return manager
+
+    def _release(self, manager: BaseCostBasisMethod) -> None:
+        if (owners := self._shared[manager]) == 2:
+            del self._shared[manager]
+        else:
+            self._shared[manager] = owners - 1
+
+    def _share(self, source: K, destination: K) -> None:
+        """Forks with identical holdings share a single heap and checkpoint entry."""
+        manager = self._buckets[destination] = self._buckets[source]
+        self._shared[manager] = self._shared.get(manager, 1) + 1
+        self._total_amount[destination] = self.amount_remaining(source)
+        self._total_basis[destination] = self.basis_remaining(source)
+        if source in self._acb_sources:
+            self._acb_sources[destination] = self._acb_sources[source].copy()
 
     def serialize_state(self) -> tuple[int, list[tuple[K, dict[str, Any]]]]:
         """The lots of every bucket, to be restored by `restore_state`.
 
         The lots of a bucket are listed in the order of its heap, which pushing them back in
         reproduces exactly, including the order between lots that the method ranks the same.
+        Unchanged forks refer to the first identical bucket by its position in this checkpoint.
         """
-        return self._next_order, [(bucket, {
+        states: list[tuple[K, dict[str, Any]]] = []
+        shared: dict[tuple[BaseCostBasisMethod, tuple[int, ...]], int] = {}
+        for bucket, manager in self._buckets.items():
+            if manager in self._shared:
+                key = (manager, self.acb_sources(bucket))
+                if key in shared:
+                    states.append((bucket, {'shared_with': shared[key]}))
+                    continue
+
+                shared[key] = len(states)
+
+            states.append((bucket, self._serialize_bucket(bucket, manager)))
+
+        return self._next_order, states
+
+    def _serialize_bucket(self, bucket: K, manager: BaseCostBasisMethod) -> dict[str, Any]:
+        return {
             'lots': [
                 lot.serialize_state()  # type: ignore[attr-defined]  # only lots are added to the buckets
                 for lot in manager.get_acquisitions()
@@ -247,14 +286,19 @@ class BucketLots[K: Hashable]:
                 {'acb_sources': sorted(sources)}
                 if (sources := self._acb_sources.get(bucket)) else {}
             ),
-        }) for bucket, manager in self._buckets.items()]
+        }
 
     def restore_state(self, next_order: int, buckets: list[tuple[K, dict[str, Any]]]) -> None:
         """Replace the lots with ones serialized by `serialize_state`."""
         self._buckets, self._total_amount, self._total_basis, self._next_order = {}, {}, {}, next_order  # noqa: E501
         self._acb_sources.clear()
+        self._shared.clear()
         for bucket, state in buckets:
-            manager = self._get(bucket)
+            if 'shared_with' in state:
+                self._share(buckets[state['shared_with']][0], bucket)
+                continue
+
+            manager = self._for_write(bucket)
             is_acb = isinstance(manager, AverageCostBasisMethod)
             total_amount = total_basis = ZERO
             for lot_state in state['lots']:
@@ -312,7 +356,7 @@ class BucketLots[K: Hashable]:
             lot_id=lot_id,
             basis_source=basis_source,
         )
-        manager = self._get(bucket)
+        manager = self._for_write(bucket)
         manager.add_in_event(lot, order=lot.index)
         if not isinstance(manager, AverageCostBasisMethod):
             self._total_amount[bucket] = self._total_amount.get(bucket, ZERO) + amount
@@ -330,7 +374,7 @@ class BucketLots[K: Hashable]:
 
         Any part of the amount that no lot covers has no basis and counts as taxable.
         """
-        average_basis = self._average_basis(manager := self._get(bucket))
+        average_basis = self._average_basis(manager := self._for_write(bucket))
         info = manager.calculate_spend_cost_basis(
             spending_amount=amount,
             spending_asset=asset,
@@ -381,6 +425,33 @@ class BucketLots[K: Hashable]:
             uncovered_amount=max(ZERO, amount - covered),
         )
 
+    def inherit_lots(self, source: K, destination: K, genesis: Timestamp) -> bool:
+        """Copy the remaining lots at a fork without consuming or repricing the parent."""
+        manager = self._buckets[source]
+        acquisitions = manager.get_acquisitions()
+        if destination not in self._buckets and all(
+            lot.timestamp >= genesis for lot in acquisitions
+        ):
+            self._share(source, destination)
+            return True
+
+        average = self._average_basis(manager)
+        inherited = [
+            ConsumedLot(
+                lot=lot,
+                amount=lot.remaining_amount,
+                basis_per_unit=lot.rate if average is None else average,
+                taxable=False,
+            )
+            for lot in acquisitions if isinstance(lot, Lot) and lot.timestamp >= genesis
+        ]
+        if not inherited:
+            return False
+
+        self.deposit_lots(destination, inherited)
+        self.add_acb_sources(destination, self.acb_sources(source))
+        return True
+
     def extract(
             self,
             source: K,
@@ -395,10 +466,10 @@ class BucketLots[K: Hashable]:
         destination leg is reached and calls `deposit_lots`.
         """
         # An uncovered withdrawal must not turn an unknown delegation into a known zero.
-        if (manager := self._buckets.get(source)) is None:
+        if source not in self._buckets:
             return []
 
-        average_basis = self._average_basis(manager)
+        average_basis = self._average_basis(manager := self._for_write(source))
         is_acb = isinstance(manager, AverageCostBasisMethod)
         remaining, moved = amount, []
         amount_removed = basis_removed = ZERO
@@ -443,7 +514,7 @@ class BucketLots[K: Hashable]:
             ratio: FVal = ONE,
     ) -> None:
         """Deposit previously extracted lots into `destination`, preserving identity and basis."""
-        destination_manager = self._get(destination)
+        destination_manager = self._for_write(destination)
         is_acb = isinstance(destination_manager, AverageCostBasisMethod)
         amount_added = basis_added = ZERO
         for entry in moved:
@@ -527,7 +598,8 @@ class BucketLots[K: Hashable]:
 
     def drop_bucket(self, bucket: K) -> None:
         """Unconditionally remove a bucket from the lot table."""
-        self._buckets.pop(bucket, None)
+        if (manager := self._buckets.pop(bucket, None)) is not None and manager in self._shared:
+            self._release(manager)
         self._acb_sources.pop(bucket, None)
         self._total_amount.pop(bucket, None)
         self._total_basis.pop(bucket, None)

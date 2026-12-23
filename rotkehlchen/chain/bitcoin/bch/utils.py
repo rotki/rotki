@@ -31,11 +31,6 @@ def cash_to_legacy_address(address: str) -> BTCAddress | None:
     Returns None if an error occurred during conversion.
     """
     try:
-        if not is_valid_bitcoin_cash_address(address):
-            return None
-        if not address.startswith(CASHADDR_PREFIX):
-            address = CASHADDR_PREFIX + ':' + address
-
         version, data = cashaddr_decode(prefix=CASHADDR_PREFIX, address=address)
         legacy_version = convert_version(
             version=int.from_bytes(version),
@@ -51,11 +46,7 @@ def force_address_to_legacy_address(address: str) -> BTCAddress:
     Changes the format of a BCH address to Legacy.
     If address already in legacy format, return as is.
     """
-    if is_valid_bitcoin_cash_address(address):
-        addr = cash_to_legacy_address(address)
-        if addr is not None:
-            return addr
-    return BTCAddress(address)
+    return cash_to_legacy_address(address) or BTCAddress(address)
 
 
 def force_addresses_to_legacy_addresses(data: set[ChecksumAddress]) -> set[BTCAddress]:

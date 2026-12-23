@@ -78,6 +78,12 @@ from rotkehlchen.history.events.structures.types import (
     HistoryEventSubType,
     HistoryEventType,
 )
+from rotkehlchen.history.forks import (
+    ASSET_FORKS,
+    FORK_SEQUENCE_INDEX,
+    fork_replay_start,
+    pending_forks,
+)
 from rotkehlchen.locations.chains import (
     BLOCKCHAIN_LOCATIONS,
     location_to_chain_id,
@@ -589,6 +595,7 @@ type RebasingReconciliationPoints = dict[tuple[int, Bucket], int | None]
 def _load_bucket_balances_before_ts(
         database: DBHandler,
         from_ts: TimestampMS,
+        anchors: ModifiedBuckets,
 ) -> dict[Bucket, FVal]:
     """Load the latest balance per bucket before from_ts.
 
@@ -601,7 +608,8 @@ def _load_bucket_balances_before_ts(
         treat_eth2_as_eth = CachedSettings().get_entry('treat_eth2_as_eth') is True
         cursor.execute(
             """
-            SELECT location, location_label, protocol, asset, metric_value, MAX(sort_key)
+            SELECT location, location_label, protocol, asset, metric_value, timestamp,
+                event_identifier, MAX(sort_key)
             FROM event_metrics WHERE metric_key = ? AND timestamp < ?
             GROUP BY location, location_label, protocol, asset
             """,
@@ -614,6 +622,8 @@ def _load_bucket_balances_before_ts(
             )
             bucket = Bucket.from_db((row[0], row[1], row[2], asset))
             bucket_balances[bucket] = bucket_balances.get(bucket, ZERO) + FVal(row[4])
+            if from_ts <= ASSET_FORKS[-1].timestamp:
+                anchors[bucket] = (row[5], row[6])
 
     log.debug('Loaded %s bucket balances before ts=%s', len(bucket_balances), from_ts)
     return bucket_balances
@@ -860,6 +870,10 @@ def process_historical_balances(
                 (previous_single_exchange_labels is not None or len(single_exchange_labels) > 0)
             ):
                 from_ts = None
+        ignored = database.get_ignored_asset_ids(cursor)
+        if from_ts is not None:
+            from_ts = fork_replay_start(from_ts, ignored)
+        forks = pending_forks(from_ts or 0, ignored)
         last_run_ts = database.get_static_cache(
             cursor=cursor,
             name=DBCacheStatic.LAST_HISTORICAL_BALANCE_PROCESSING_TS,
@@ -881,10 +895,12 @@ def process_historical_balances(
             filter_query=event_filter,
         )
 
+    modified_buckets: ModifiedBuckets = {}
     if from_ts is not None:
         bucket_balances = _load_bucket_balances_before_ts(
             database=database,
             from_ts=from_ts,
+            anchors=modified_buckets,
         )
         with database.conn.read_ctx() as cursor:
             retained_stops = get_retained_stops(cursor=cursor, from_ts=from_ts)
@@ -909,8 +925,11 @@ def process_historical_balances(
         swapped_asset_ids=swapped_asset_ids,
     )
 
-    if (total_events := len(events)) == 0:
+    if (total_events := len(events)) == 0 and not (forks and bucket_balances):
         log.debug('No events to process for historical balances')
+        # Ignoring the last parent can leave derived metrics with no event to replay.
+        with database.user_write() as write_cursor:
+            _write_metrics_batch(write_cursor, [], from_ts, first_batch_written=False)
         DataIssuesManager(database).resolve_event_issues_except(
             kind=IssueKind.NEGATIVE_BALANCE,
             still_active_keys=set(),
@@ -933,12 +952,43 @@ def process_historical_balances(
     auto_create_profit_events = settings.auto_create_profit_events is not False
     expected_modification_ts = modification_ts_at_start
     metrics_batch: list[MetricRow] = []
-    modified_buckets: ModifiedBuckets = {}
+
+    def apply_forks(through: TimestampMS) -> None:
+        """Anchor each opening metric to the last parent event, at the fork instant.
+
+        Sequence -1 places it before real events at that timestamp. No invented receipt
+        enters history or generates income.
+        """
+        while forks and forks[0].timestamp <= through:
+            fork = forks.pop(0)
+            for source, child in fork.destinations(bucket_balances):
+                # A fork cannot reconcile a stopped bucket's missing history.
+                amount = bucket_balances[source]
+                if amount <= ZERO or bucket_balances.get(child, ZERO) < ZERO:
+                    continue
+
+                anchor_ts, anchor = modified_buckets[source]
+                if anchor_ts < fork.genesis * 1000:
+                    continue
+
+                balance = bucket_balances[child] = bucket_balances.get(child, ZERO) + amount
+                modified_buckets[child] = (fork.timestamp, anchor)
+                if child.asset in ignored:
+                    continue
+
+                metrics_batch.append((
+                    anchor, child.location, child.location_label, child.protocol,
+                    EventMetricKey.BALANCE.serialize(), str(balance), child.asset,
+                    fork.timestamp, FORK_SEQUENCE_INDEX, fork.timestamp + FORK_SEQUENCE_INDEX,
+                ))
+
     run_state = BucketRunState[Bucket](make_key=_bucket_key)
     resolved_rebasing_events: list[EventIssueScope] = []
     first_batch_written, send_ws_every = False, msg_aggregator.how_many_events_per_ws(total_events)
     try:
         for idx, event in enumerate(events):
+            if forks:
+                apply_forks(event.timestamp)
             if len(bucket_directions := Bucket.from_event(
                 event=event,
                 treat_eth2_as_eth=treat_eth2_as_eth,
@@ -1022,6 +1072,7 @@ def process_historical_balances(
                 checkpoint()  # cancellation checkpoint of the balance processing loop
                 time.sleep(0)
 
+        apply_forks(ASSET_FORKS[-1].timestamp)
         if (len(metrics_batch) != 0 or not first_batch_written) and not _flush_metrics_batch(
             database=database,
             metrics_batch=metrics_batch,
@@ -1325,9 +1376,8 @@ def _write_metrics_batch(
     if not first_batch_written:
         if from_ts is not None:
             write_cursor.execute(
-                'DELETE FROM event_metrics WHERE event_identifier IN '
-                '(SELECT identifier FROM history_events WHERE timestamp >= ?)',
-                (from_ts,),
+                'DELETE FROM event_metrics WHERE metric_key IN (?, ?) AND timestamp >= ?',
+                (EventMetricKey.BALANCE.serialize(), EventMetricKey.REBASE_YIELD.serialize(), from_ts),  # noqa: E501
             )
         else:
             write_cursor.execute('DELETE FROM event_metrics')

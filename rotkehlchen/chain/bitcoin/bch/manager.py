@@ -88,15 +88,14 @@ class BitcoinCashManager(BitcoinCommonManager):
         """
         self.converted_addresses.clear()
         for idx, account in enumerate(accounts):
-            cash_addr, is_valid_cashaddr = None, is_valid_bitcoin_cash_address(account)
-            # for valid bch addresses without prefix, add the prefix
-            if is_valid_cashaddr and ':' not in account:
-                cash_addr = BTCAddress(f'{CASHADDR_PREFIX}:{account}')
-            # for legacy addresses, convert to cashaddr format
-            elif not is_valid_cashaddr:
+            cash_addr: BTCAddress | None
+            if is_valid_bitcoin_cash_address(account):
+                payload = account.lower().removeprefix(f'{CASHADDR_PREFIX}:')
+                cash_addr = BTCAddress(f'{CASHADDR_PREFIX}:{payload}')
+            else:
                 cash_addr = legacy_to_cash_address(account)
 
-            if cash_addr is not None:
+            if cash_addr is not None and cash_addr != account:
                 self.converted_addresses[cash_addr] = account
                 accounts[idx] = cash_addr
 

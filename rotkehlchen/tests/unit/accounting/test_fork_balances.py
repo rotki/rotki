@@ -1,0 +1,380 @@
+import json
+from typing import TYPE_CHECKING
+from unittest.mock import patch
+
+import pytest
+
+from rotkehlchen.accounting.cost_basis.lots import BucketLots
+from rotkehlchen.accounting.cost_basis.price_impact import PnlPriceDependencies
+from rotkehlchen.accounting.cost_basis.report import query_pnl_report_open_issue_ids
+from rotkehlchen.balances.historical import HistoricalBalancesManager
+from rotkehlchen.constants.assets import A_BCH, A_BSV, A_BTC, A_ETC, A_ETH
+from rotkehlchen.constants.timing import BCH_BSV_FORK_TS, BTC_BCH_FORK_TS, ETH_DAO_FORK_TS
+from rotkehlchen.db.cache import DBCacheStatic
+from rotkehlchen.db.filtering import HistoricalBalancesFilterQuery, HistoryEventFilterQuery
+from rotkehlchen.db.settings import DBSettings
+from rotkehlchen.fval import FVal
+from rotkehlchen.history.data_issues.diagnostics import trace_bucket
+from rotkehlchen.history.events.structures.types import HistoryEventType
+from rotkehlchen.locations.constants import (
+    LOCATION_BITCOIN,
+    LOCATION_BITCOIN_CASH,
+    LOCATION_ETHEREUM,
+)
+from rotkehlchen.tasks.historical_balances import Bucket, process_historical_balances
+from rotkehlchen.tests.unit.accounting.parity.harness import history_event
+from rotkehlchen.tests.utils.cost_basis_report import (
+    add_accounting_rule,
+    make_evm_event,
+    run_cost_basis,
+)
+from rotkehlchen.tests.utils.ethereum import TEST_ADDR1, TEST_ADDR2
+from rotkehlchen.types import CostBasisMethod, Timestamp, TimestampMS
+
+if TYPE_CHECKING:
+    from rotkehlchen.assets.asset import Asset
+    from rotkehlchen.db.dbhandler import DBHandler
+
+pytestmark = pytest.mark.accounting_update
+
+
+@pytest.mark.parametrize(('method', 'basis', 'remaining'), [
+    (CostBasisMethod.FIFO, 10, 60),
+    (CostBasisMethod.LIFO, 30, 20),
+    (CostBasisMethod.HIFO, 30, 20),
+    (CostBasisMethod.ACB, 20, 40),
+])
+def test_fork_lot_selection(
+        database: DBHandler,
+        method: CostBasisMethod,
+        basis: int,
+        remaining: int,
+) -> None:
+    """A partial disposal changes the snapshot. A purchase at the fork is too late."""
+    t1, t2, t3, fork = (Timestamp(ETH_DAO_FORK_TS - n) for n in (3, 2, 1, 0))
+    prices = {(A_ETH, t1): 10, (A_ETH, t2): 30, (A_ETH, t3): 40, (A_ETH, fork): 50,
+              (A_ETC, fork): 60}
+    run_cost_basis(database, [
+        make_evm_event(t1, HistoryEventType.RECEIVE, '2'),
+        make_evm_event(t2, HistoryEventType.RECEIVE, '2'),
+        make_evm_event(t3, HistoryEventType.SPEND),
+    ], prices, method)
+    run_cost_basis(database, [
+        make_evm_event(fork, HistoryEventType.RECEIVE, '5'),
+        make_evm_event(fork, HistoryEventType.SPEND, asset=A_ETC, sequence_index=1),
+    ], prices)
+    for rebuild in (False, True):
+        if rebuild:
+            with database.user_write() as cursor:
+                database.wipe_cost_basis(cursor)
+            with patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', 1):
+                run_cost_basis(database, price_map=prices)
+        assert process_historical_balances(database, database.msg_aggregator)
+        trace = trace_bucket(database, Bucket(LOCATION_ETHEREUM, TEST_ADDR1, None, 'ETC'))
+        assert trace['summary']['final_balance'] == '2'
+        assert trace['summary']['stored_balance_mismatches'] == 0
+        assert trace['summary']['stop_row_index'] is None
+        with database.conn.read_ctx() as cursor:
+            assert cursor.execute(
+                "SELECT timestamp, metric_value FROM event_metrics WHERE asset='ETC' "
+                'ORDER BY sort_key',
+            ).fetchall() == [(fork * 1000, '3'), (fork * 1000, '2')]
+            assert cursor.execute('SELECT COUNT(*) FROM history_events').fetchone() == (5,)
+            assert cursor.execute('SELECT COUNT(*) FROM event_cost_basis').fetchone() == (5,)
+            assert tuple(map(FVal, cursor.execute(
+                'SELECT basis_removed, post_spend_basis_remaining FROM event_cost_basis '
+                "WHERE asset='ETC'",
+            ).fetchone())) == (basis, remaining)
+
+
+def test_fork_transfer_and_ignored_child(database: DBHandler) -> None:
+    before, transfer, after = (Timestamp(ETH_DAO_FORK_TS + n) for n in (-2, -1, 1))
+    prices = {(A_ETH, before): 12, (A_ETC, after): 40}
+    received, _, _ = run_cost_basis(database, [
+        make_evm_event(before, HistoryEventType.RECEIVE, '4'),
+        make_evm_event(transfer, HistoryEventType.TRANSFER, '3', address=TEST_ADDR2),
+        make_evm_event(after, HistoryEventType.SPEND, asset=A_ETC, location_label=TEST_ADDR2),
+    ], prices)
+    for ignored in (True, False):
+        with database.user_write() as cursor:
+            if ignored:
+                database.add_to_ignored_assets(cursor, A_ETC)
+            else:
+                database.remove_from_ignored_assets(cursor, A_ETC)
+        assert process_historical_balances(database, database.msg_aggregator)
+        run_cost_basis(database, price_map=prices)
+        with database.conn.read_ctx() as cursor:
+            assert dict(cursor.execute(
+                "SELECT location_label, metric_value FROM event_metrics WHERE asset='ETC' "
+                'AND timestamp=?', (ETH_DAO_FORK_TS * 1000,),
+            )) == ({} if ignored else {TEST_ADDR1: '1', TEST_ADDR2: '3'})
+            rows = cursor.execute(
+                "SELECT lots_consumed_json FROM event_cost_basis WHERE asset='ETC'",
+            ).fetchall()
+            if ignored:
+                assert rows == []
+            else:
+                assert json.loads(rows[0][0])[0]['lot_id'] == str(received)
+
+
+def test_chained_fork_backfill(database: DBHandler) -> None:
+    """A late BCH sale changes BSV even when the BTC event is before the replay window."""
+    buy = Timestamp(BTC_BCH_FORK_TS - 1)
+    sale = Timestamp(BCH_BSV_FORK_TS - 1)
+    after = Timestamp(BCH_BSV_FORK_TS + 1)
+    prices = {(A_BTC, buy): 100, (A_BCH, sale): 70, (A_BSV, after): 10}
+    run_cost_basis(database, [
+        history_event(buy, LOCATION_BITCOIN, HistoryEventType.RECEIVE, asset=A_BTC, amount=3),
+        history_event(after, LOCATION_BITCOIN_CASH, HistoryEventType.SPEND, asset=A_BSV, amount=2),
+    ], prices)
+    assert process_historical_balances(database, database.msg_aggregator)
+    run_cost_basis(database, [
+        history_event(sale, LOCATION_BITCOIN_CASH, HistoryEventType.SPEND, asset=A_BCH, amount=2),
+    ], prices)
+    for start in (TimestampMS(sale * 1000), None):
+        assert process_historical_balances(database, database.msg_aggregator, from_ts=start)
+        run_cost_basis(database, price_map=prices)
+        with database.conn.read_ctx() as cursor:
+            assert cursor.execute(
+                "SELECT timestamp, metric_value FROM event_metrics WHERE asset='BSV'",
+            ).fetchall() == [(BCH_BSV_FORK_TS * 1000, '1')]
+            assert cursor.execute(
+                "SELECT basis_removed FROM event_cost_basis WHERE asset='BSV'",
+            ).fetchall() == [('100',)]
+
+
+def test_fork_without_later_activity(database: DBHandler) -> None:
+    """The fork happens without a sale. Backfilling a parent spend must undo the snapshot."""
+    buy, sale = Timestamp(BTC_BCH_FORK_TS - 2), Timestamp(BTC_BCH_FORK_TS - 1)
+    prices = {(A_BTC, buy): 200, (A_BTC, sale): 300}
+    manager = HistoricalBalancesManager(database)
+    for event_type, timestamp in (
+        (HistoryEventType.RECEIVE, buy), (HistoryEventType.SPEND, sale),
+    ):
+        run_cost_basis(database, [
+            history_event(timestamp, LOCATION_BITCOIN, event_type, asset=A_BTC, amount=1),
+        ], prices)
+        assert process_historical_balances(database, database.msg_aggregator)
+        assert manager.get_balances(HistoricalBalancesFilterQuery.make(
+            timestamp=sale, asset=A_BCH,
+        )) == (False, None)
+        with database.conn.read_ctx() as cursor:
+            state = json.loads(cursor.execute(
+                'SELECT state FROM cost_basis_checkpoints ORDER BY timestamp DESC LIMIT 1',
+            ).fetchone()[0])
+        lots = BucketLots[Bucket](DBSettings())
+        lots.restore_state(state['next_order'], [
+            (Bucket(*bucket), data) for bucket, data in state['buckets']
+        ])
+        for child, fork in ((A_BCH, BTC_BCH_FORK_TS), (A_BSV, BCH_BSV_FORK_TS)):
+            held = event_type == HistoryEventType.RECEIVE
+            assert manager.get_balances(HistoricalBalancesFilterQuery.make(
+                timestamp=Timestamp(fork), asset=child,
+            )) == (False, {child: FVal(1)} if held else None)
+            bucket = Bucket(LOCATION_BITCOIN_CASH, None, None, child.identifier)
+            assert lots.amount_remaining(bucket) == (1 if held else 0)
+            assert lots.basis_remaining(bucket) == (200 if held else 0)
+
+
+def test_ignore_inherited_bsv(database: DBHandler) -> None:
+    """A BTC receipt can produce BSV without any BCH events."""
+    buy = Timestamp(BTC_BCH_FORK_TS - 1)
+    run_cost_basis(database, [
+        history_event(buy, LOCATION_BITCOIN, HistoryEventType.RECEIVE, asset=A_BTC, amount=1),
+    ], {(A_BTC, buy): 200})
+    assert process_historical_balances(database, database.msg_aggregator)
+    with database.user_write() as cursor:
+        assert database.get_static_cache(cursor, DBCacheStatic.STALE_BALANCES_FROM_TS) is None
+        database.add_to_ignored_assets(cursor, A_BSV)
+        assert database.get_static_cache(
+            cursor, DBCacheStatic.STALE_BALANCES_FROM_TS,
+        ) == str(BCH_BSV_FORK_TS * 1000)
+
+
+def test_ignore_without_child_events(database: DBHandler) -> None:
+    """Changing ignored assets must also refresh lots that have no receipt or sale."""
+    buy = Timestamp(ETH_DAO_FORK_TS - 1)
+    prices = {(A_ETH, buy): 12}
+    run_cost_basis(database, [make_evm_event(buy, HistoryEventType.RECEIVE)], prices)
+    assert process_historical_balances(database, database.msg_aggregator)
+    for asset in (A_ETC, A_ETH):
+        for ignored in (True, False):
+            with database.user_write() as cursor:
+                if ignored:
+                    database.ignore_multiple_assets(cursor, [asset.identifier])
+                else:
+                    database.remove_from_ignored_assets(cursor, asset)
+            assert process_historical_balances(
+                database, database.msg_aggregator, from_ts=TimestampMS(ETH_DAO_FORK_TS * 1000),
+            )
+            run_cost_basis(database, price_map=prices)
+            with database.conn.read_ctx() as cursor:
+                assert cursor.execute(
+                    "SELECT metric_value FROM event_metrics WHERE asset='ETC'",
+                ).fetchall() == ([] if ignored else [('1',)])
+                row = cursor.execute(
+                    'SELECT state FROM cost_basis_checkpoints ORDER BY timestamp DESC LIMIT 1',
+                ).fetchone()
+                buckets = json.loads(row[0])['buckets'] if row else []
+                assert [b[3] for b, _ in buckets if b[3] == 'ETC'] == ([] if ignored else ['ETC'])
+
+
+@pytest.mark.parametrize('method', list(CostBasisMethod))
+def test_shared_fork_checkpoint(method: CostBasisMethod) -> None:
+    """A fork snapshot stays independent through partial spends, transfers and restores."""
+    lots = BucketLots[str](DBSettings(cost_basis_method=method))
+    buy = Timestamp(BTC_BCH_FORK_TS - 1)
+    after = Timestamp(BCH_BSV_FORK_TS + 1)
+    lots.obtain('BTC', '1', FVal(10), FVal(12), buy)
+    lots.spend('BTC', A_BTC, FVal(2), buy)
+    assert lots.inherit_lots('BTC', 'BCH', buy)
+    assert lots.inherit_lots('BCH', 'BSV', buy)
+    order, state = lots.serialize_state()
+    assert sum('lots' in data for _, data in state) == 1
+    lots.restore_state(order, state)
+    lots.transfer('BCH', 'other', A_BCH, FVal(3))
+    order, state = lots.serialize_state()
+    lots.restore_state(order, state)
+    lots.obtain('BTC', '2', FVal(4), FVal(5), after)
+    consumed = lots.spend('BSV', A_BSV, FVal(1), after).consumed
+    assert [(entry.lot.timestamp, entry.basis_per_unit) for entry in consumed] == [(buy, 12)]
+    lots.restore_state(*lots.serialize_state())
+    assert {
+        bucket: (lots.amount_remaining(bucket), lots.basis_remaining(bucket))
+        for bucket in lots.buckets()
+    } == {'BTC': (12, 116), 'BCH': (5, 60), 'BSV': (7, 84), 'other': (3, 36)}
+
+
+@pytest.mark.parametrize('label', [
+    '1BpEi6DfDAUFd7GtittLSdBeYJvcoaVggu',
+    'bitcoincash:qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6a',
+    'BITCOINCASH:QPM2QSZNHKS23Z7629MMS6S4CWEF74VCWVY22GDX6A',
+    'QPM2QSZNHKS23Z7629MMS6S4CWEF74VCWVY22GDX6A',
+])
+def test_bch_chain_history(database: DBHandler, label: str) -> None:
+    address = '1BpEi6DfDAUFd7GtittLSdBeYJvcoaVggu'
+    buy = Timestamp(BTC_BCH_FORK_TS - 1)
+    sale = Timestamp(BCH_BSV_FORK_TS + 1)
+    run_cost_basis(database, [
+        history_event(buy, LOCATION_BITCOIN, HistoryEventType.RECEIVE, asset=A_BTC,
+                      amount=1, location_label=address),
+        history_event(buy, LOCATION_BITCOIN_CASH, HistoryEventType.RECEIVE, asset=A_BCH,
+                      amount=1, location_label=label),
+        history_event(sale, LOCATION_BITCOIN_CASH, HistoryEventType.SPEND, asset=A_BSV,
+                      amount=1, location_label=label),
+    ], {(A_BTC, buy): 100, (A_BSV, sale): 20})
+    assert process_historical_balances(database, database.msg_aggregator)
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            "SELECT asset, location_label, metric_value FROM event_metrics WHERE asset!='BTC' "
+            'ORDER BY timestamp',
+        ).fetchall() == [('BCH', label, '1'), ('BSV', label, '1'), ('BSV', label, '0')]
+        assert cursor.execute(
+            "SELECT basis_removed, post_spend_basis_remaining FROM event_cost_basis "
+            "WHERE asset='BSV'",
+        ).fetchone() == ('100', '0')
+
+
+def test_ignored_intermediate_fork(database: DBHandler) -> None:
+    buy = Timestamp(BTC_BCH_FORK_TS - 1)
+    spend = Timestamp(BTC_BCH_FORK_TS + 1)
+    sale = Timestamp(BCH_BSV_FORK_TS + 1)
+    with database.user_write() as cursor:
+        database.add_to_ignored_assets(cursor, A_BCH)
+    run_cost_basis(database, [
+        history_event(buy, LOCATION_BITCOIN, HistoryEventType.RECEIVE, asset=A_BTC, amount=1),
+        history_event(spend, LOCATION_BITCOIN, HistoryEventType.SPEND, asset=A_BTC, amount=1),
+        history_event(sale, LOCATION_BITCOIN_CASH, HistoryEventType.SPEND, asset=A_BSV, amount=1),
+    ], {(A_BTC, buy): 2800, (A_BTC, spend): 3000, (A_BSV, sale): 10})
+    for start in (None, TimestampMS(BCH_BSV_FORK_TS * 1000)):
+        assert process_historical_balances(database, database.msg_aggregator, from_ts=start)
+        with database.conn.read_ctx() as cursor:
+            assert cursor.execute(
+                "SELECT asset, timestamp, metric_value FROM event_metrics WHERE asset!='BTC' "
+                'ORDER BY timestamp',
+            ).fetchall() == [('BSV', BCH_BSV_FORK_TS * 1000, '1'), ('BSV', sale * 1000, '0')]
+            assert cursor.execute(
+                "SELECT basis_removed FROM event_cost_basis WHERE asset='BSV'",
+            ).fetchone() == ('2800',)
+
+
+def test_stopped_fork_child(database: DBHandler) -> None:
+    buy = Timestamp(BTC_BCH_FORK_TS - 2)
+    before = Timestamp(BTC_BCH_FORK_TS - 1)
+    after = Timestamp(BTC_BCH_FORK_TS + 1)
+    run_cost_basis(database, [
+        history_event(buy, LOCATION_BITCOIN, HistoryEventType.RECEIVE, asset=A_BTC, amount=5),
+        history_event(before, LOCATION_BITCOIN_CASH, HistoryEventType.SPEND,
+                      asset=A_BCH, amount=2),
+        history_event(after, LOCATION_BITCOIN_CASH, HistoryEventType.SPEND, asset=A_BCH, amount=1),
+    ], {(A_BTC, buy): 100, (A_BCH, before): 50, (A_BCH, after): 60})
+    for start in (None, TimestampMS(BTC_BCH_FORK_TS * 1000), TimestampMS(after * 1000)):
+        assert process_historical_balances(database, database.msg_aggregator, from_ts=start)
+        with database.conn.read_ctx() as cursor:
+            assert cursor.execute(
+                "SELECT 1 FROM event_metrics WHERE asset!='BTC'",
+            ).fetchall() == []
+
+
+@pytest.mark.parametrize('child', [A_BCH, A_BSV])
+def test_acb_fork_price_issue(database: DBHandler, child: Asset) -> None:
+    add_accounting_rule(database, HistoryEventType.RECEIVE)
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    buy = Timestamp(BTC_BCH_FORK_TS - 2)
+    missing = Timestamp(BTC_BCH_FORK_TS - 1)
+    sale = Timestamp(BCH_BSV_FORK_TS + 1)
+    _, unpriced = run_cost_basis(database, [
+        history_event(buy, LOCATION_BITCOIN, HistoryEventType.RECEIVE, asset=A_BTC, amount=1),
+        history_event(missing, LOCATION_BITCOIN, HistoryEventType.RECEIVE, asset=A_BTC, amount=1),
+    ], {(A_BTC, buy): 1000}, CostBasisMethod.ACB)
+    if child == A_BCH:  # Exercise retained rows as well as a restored fork checkpoint.
+        with database.user_write() as cursor:
+            cursor.execute('DELETE FROM cost_basis_checkpoints')
+    sold, = run_cost_basis(database, [
+        history_event(sale, LOCATION_BITCOIN_CASH, HistoryEventType.SPEND, asset=child, amount=1),
+    ], {(child, sale): 100})
+    dependencies = PnlPriceDependencies()
+    assert len(query_pnl_report_open_issue_ids(
+        database, HistoryEventFilterQuery.make(from_ts=sale), price_dependencies=dependencies,
+    )) == 1
+    assert dependencies.impact(unpriced) == {
+        'direct': False, 'affected_events_count': 1, 'affected_event_ids': [sold],
+    }
+
+    drain, refill, resale = (Timestamp(sale + offset) for offset in (1, 2, 3))
+    drained, _, _ = run_cost_basis(database, [
+        history_event(drain, LOCATION_BITCOIN_CASH, HistoryEventType.SPEND, asset=child, amount=1),
+        history_event(refill, LOCATION_BITCOIN_CASH, HistoryEventType.RECEIVE,
+                      asset=child, amount=1),
+        history_event(resale, LOCATION_BITCOIN_CASH, HistoryEventType.SPEND,
+                      asset=child, amount=1),
+    ], {(child, ts): 100 for ts in (drain, refill, resale)})
+    dependencies = PnlPriceDependencies()
+    assert len(query_pnl_report_open_issue_ids(
+        database, HistoryEventFilterQuery.make(from_ts=drain), price_dependencies=dependencies,
+    )) == 1
+    assert dependencies.impact(unpriced) == {
+        'direct': False, 'affected_events_count': 1, 'affected_event_ids': [drained],
+    }
+
+
+def test_ignored_fork_acb_checkpoint(database: DBHandler) -> None:
+    """The exact fork checkpoint must support unignoring ETC, later ones need no inputs."""
+    buy = Timestamp(ETH_DAO_FORK_TS - 1)
+    fork = Timestamp(ETH_DAO_FORK_TS)
+    with database.user_write() as cursor:
+        database.add_to_ignored_assets(cursor, A_ETC)
+    with patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', 1):
+        receipt, _ = run_cost_basis(database, [
+            make_evm_event(buy, HistoryEventType.RECEIVE),
+            make_evm_event(fork, HistoryEventType.RECEIVE),
+        ], {(A_ETH, buy): 12, (A_ETH, fork): 20}, CostBasisMethod.ACB)
+    with database.conn.read_ctx() as cursor:
+        checkpoints = {
+            ts: json.loads(state)['acb_receipts'] for ts, state in cursor.execute(
+                'SELECT timestamp, state FROM cost_basis_checkpoints',
+            )
+        }
+    assert checkpoints[fork * 1000] == [[[LOCATION_ETHEREUM, TEST_ADDR1, None, 'ETH'], [receipt]]]
+    assert max(checkpoints) > fork * 1000
+    assert checkpoints[max(checkpoints)] == []
