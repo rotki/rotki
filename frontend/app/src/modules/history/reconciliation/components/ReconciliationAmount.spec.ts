@@ -33,8 +33,7 @@ describe('reconciliation amount', () => {
   it('should sign a positive difference explicitly', () => {
     const wrapper = mountAmount({ amount: bigNumberify('195.9'), signed: true });
 
-    expect(wrapper.text()).toContain('+');
-    expect(wrapper.text()).toContain('195.9');
+    expect(wrapper.get('[data-testid="display-amount"]').text()).toBe('+195.90');
   });
 
   it('should leave a negative value with its own sign', () => {
@@ -45,11 +44,13 @@ describe('reconciliation amount', () => {
   });
 
   it.each([
+    ['1.2345', '<+1.24'],
+    ['-1.2345', '>-1.24'],
     ['-0.00123', '>-0.01'],
-    ['0.00123', '<0.01'],
+    ['0.00123', '<+0.01'],
     ['-0.001234567891234567', '>-0.01'],
-    ['0.001234567891234567', '<0.01'],
-  ])('should show a single comparison for %s and keep the exact change available', (value, expected) => {
+    ['0.001234567891234567', '<+0.01'],
+  ])('should place the sign after the comparison for %s and keep the exact change available', (value, expected) => {
     const wrapper = mountAmount({ amount: bigNumberify(value), signed: true });
 
     expect(wrapper.text()).toBe(expected);
@@ -60,7 +61,7 @@ describe('reconciliation amount', () => {
     useSettingsRepo().updateFrontend({ scrambleData: true, scrambleMultiplier: 1.02 });
     const wrapper = mountAmount({ amount: bigNumberify('0.01'), signed: true });
 
-    expect(wrapper.text()).toBe('<0.02');
+    expect(wrapper.text()).toBe('<+0.02');
     expect(wrapper.getComponent(CopyTooltip).props('value')).toBe('0.0102');
   });
 });

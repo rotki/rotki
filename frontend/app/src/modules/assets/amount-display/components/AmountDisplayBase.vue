@@ -23,7 +23,7 @@ interface Props {
   symbol?: string;
   /** Format options (integer, decimals, isFiatValue) */
   format?: FormatOptions;
-  /** Show a leading plus for positive changes when there is no rounding mark. */
+  /** Show a leading plus on positive changes, after any rounding mark. */
   signed?: boolean;
   /** Apply PnL coloring (green for positive, red for negative) */
   pnl?: boolean;
@@ -93,9 +93,6 @@ const ZERO_WIDTH_SPACE = '\u{200B}';
       <template v-if="comparisonSymbol">
         {{ comparisonSymbol }}
       </template>
-      <template v-else-if="signed && shouldShowAmount && value.gt(0)">
-        +
-      </template>
 
       <AmountCurrencySymbol
         v-if="symbol && currencyLocation === 'before'"
@@ -109,6 +106,7 @@ const ZERO_WIDTH_SPACE = '\u{200B}';
         data-testid="display-amount"
         :value="copyValue"
       >
+        <span v-if="signed && shouldShowAmount && value.gt(0)">+</span>
         <FormattedNumber :number-parts="numberParts" />
         <template #tooltip>
           <slot name="tooltip" />
