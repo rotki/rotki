@@ -48,6 +48,7 @@ from rotkehlchen.history.data_issues.manager import DataIssuesManager
 from rotkehlchen.history.data_issues.reconciliation import get_reconciliation_report
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.history.events.structures.types import EventDirection
+from rotkehlchen.history.forks import FORK_SEQUENCE_INDEX
 from rotkehlchen.locations.chains import EVM_LOCATIONS, location_to_chain_id
 from rotkehlchen.locations.types import LocationIdentifier
 from rotkehlchen.logging import RotkehlchenLogsAdapter
@@ -469,16 +470,21 @@ def _bucket_event_assets(bucket: Bucket, treat_eth2_as_eth: bool) -> tuple[Asset
 def _get_stored_metrics(
         cursor: DBCursor,
         bucket: Bucket,
-) -> dict[tuple[int, str], FVal]:
-    """The metric values the last processing pass stored for the bucket, per event and key."""
-    return {
-        (event_identifier, metric_key): FVal(value)
-        for event_identifier, metric_key, value in cursor.execute(
-            'SELECT event_identifier, metric_key, metric_value FROM event_metrics '
-            'WHERE location = ? AND location_label IS ? AND protocol IS ? AND asset = ?',
-            (bucket.location, bucket.location_label, bucket.protocol, bucket.asset),
-        )
-    }
+) -> tuple[dict[tuple[int, str], FVal], tuple[TimestampMS, FVal] | None]:
+    """Return the bucket's event metrics and any fork opening anchored to another asset."""
+    stored, opening = {}, None
+    for event_id, key, value, timestamp, sequence in cursor.execute(
+        'SELECT event_identifier, metric_key, metric_value, timestamp, sequence_index '
+        'FROM event_metrics WHERE location = ? AND location_label IS ? AND protocol IS ? '
+        'AND asset = ?',
+        (bucket.location, bucket.location_label, bucket.protocol, bucket.asset),
+    ):
+        if sequence == FORK_SEQUENCE_INDEX and key == EventMetricKey.BALANCE.serialize():
+            opening = (timestamp, FVal(value))
+        else:
+            stored[event_id, key] = FVal(value)
+
+    return stored, opening
 
 
 def _trace_rows(
@@ -517,7 +523,7 @@ def _trace_rows(
             cursor=cursor,
             filter_query=event_filter,
         )
-        stored = _get_stored_metrics(cursor=cursor, bucket=bucket)
+        stored, opening = _get_stored_metrics(cursor=cursor, bucket=bucket)
         stop = get_bucket_stops(cursor).get(make_bucket_key(
             location=bucket.location,
             location_label=bucket.location_label,
@@ -532,6 +538,9 @@ def _trace_rows(
     balance_metric = EventMetricKey.BALANCE.serialize()
     rebase_metric = EventMetricKey.REBASE_YIELD.serialize()
     for event in events:
+        if opening is not None and event.timestamp >= opening[0]:
+            balance, opening = opening[1], None
+
         rule, effects = Bucket.effects_with_rule(
             event=event,
             treat_eth2_as_eth=treat_eth2_as_eth,
@@ -607,7 +616,7 @@ def _trace_rows(
     return rows, stop, {
         'rebasing_asset': rebasing,
         'awaiting_rebase_reconciliation': awaiting_rebase,
-        'final_balance': str(balance),
+        'final_balance': str(balance if opening is None else opening[1]),
         'stored_balance_mismatches': stored_mismatches,
     }
 

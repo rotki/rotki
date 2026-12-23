@@ -589,32 +589,10 @@ def test_prefork_eth_etc_daofork(database: DBHandler) -> None:
             'taxfree_after_period': ONE_YEAR_SECS,
         },
         use_default_rules=True,
+        run_balance_pass=True,
     )
     diff = run_parity_scenario(database, scenario)
-    # Legacy AccountingPot invokes handle_prefork_asset_acquisitions/spends (pot.py:260,350),
-    # giving 550 ETC the pre-fork ETH basis (0.2315893 EUR @ 2015-11-08 -> +851.625885 tax-free).
-    # New process_cost_basis (tasks/cost_basis.py) does not wire prefork.py yet, so ETC sells
-    # with zero basis as taxable (+979 EUR). ETH and EUR match identically.
-    diff.assert_expected_divergence(
-        reason=(
-            'KNOWN_GAP: prefork_lots (rotkehlchen/accounting/cost_basis/prefork.py) '
-            'not yet wired into tasks/cost_basis.py'
-        ),
-        old_taxable=FVal('380.841535'),
-        old_free=FVal('923.809992'),
-        new_taxable=FVal('1359.841535'),
-        new_free=FVal('72.184107'),
-        per_asset={
-            A_ETC.identifier: (ZERO, FVal('851.625885'), FVal('979'), ZERO),
-            A_ETH.identifier: (
-                FVal('382.420535'),
-                FVal('72.184107'),
-                FVal('382.420535'),
-                FVal('72.184107'),
-            ),
-            A_EUR.identifier: (FVal('-1.579'), ZERO, FVal('-1.579'), ZERO),
-        },
-    )
+    diff.assert_parity(expected_taxable='380.841535', expected_free='923.809992')
 
 
 def test_prefork_btc_bch_bsv(database: DBHandler) -> None:
@@ -724,26 +702,7 @@ def test_prefork_btc_bch_bsv(database: DBHandler) -> None:
             'taxfree_after_period': ONE_YEAR_SECS,
         },
         use_default_rules=True,
+        run_balance_pass=True,
     )
     diff = run_parity_scenario(database, scenario)
-    # Legacy AccountingPot creates prefork BCH & BSV lots from the 2017-04-07 BTC buy
-    # (1128.905 EUR) and BSV from the 2018-04-28 BCH buy (pot.py:260,350).
-    # New process_cost_basis (tasks/cost_basis.py) lacks prefork lot wiring, so post-fork BCH
-    # (before the t5 buy) and BSV sell with zero basis, and t6/t7 BCH sells consume the t5 buy
-    # as taxable instead of the >1yr prefork lot as tax-free. BTC and EUR match identically.
-    diff.assert_expected_divergence(
-        reason=(
-            'KNOWN_GAP: prefork_lots (rotkehlchen/accounting/cost_basis/prefork.py) '
-            'not yet wired into tasks/cost_basis.py'
-        ),
-        old_taxable=FVal('13874.358'),
-        old_free=FVal('-1533.279'),
-        new_taxable=FVal('15826.2245'),
-        new_free=ZERO,
-        per_asset={
-            A_BCH.identifier: (FVal('-279.237'), FVal('-464.374'), FVal('1612.6295'), ZERO),
-            A_BSV.identifier: (ZERO, FVal('-1068.905'), FVal('60'), ZERO),
-            A_BTC.identifier: (FVal('14157.135'), ZERO, FVal('14157.135'), ZERO),
-            A_EUR.identifier: (FVal('-3.54'), ZERO, FVal('-3.54'), ZERO),
-        },
-    )
+    diff.assert_parity(expected_taxable='13874.358', expected_free='-1533.279')

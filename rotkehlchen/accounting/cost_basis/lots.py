@@ -381,6 +381,27 @@ class BucketLots[K: Hashable]:
             uncovered_amount=max(ZERO, amount - covered),
         )
 
+    def inherit_lots(self, source: K, destination: K, genesis: Timestamp) -> bool:
+        """Copy the remaining lots at a fork without consuming or repricing the parent."""
+        manager = self._buckets[source]
+        average = self._average_basis(manager)
+        inherited = [
+            ConsumedLot(
+                lot=lot,
+                amount=lot.remaining_amount,
+                basis_per_unit=lot.rate if average is None else average,
+                taxable=False,
+            )
+            for lot in manager.get_acquisitions()
+            if isinstance(lot, Lot) and lot.timestamp >= genesis
+        ]
+        if not inherited:
+            return False
+
+        self.deposit_lots(destination, inherited)
+        self.add_acb_sources(destination, self.acb_sources(source))
+        return True
+
     def extract(
             self,
             source: K,

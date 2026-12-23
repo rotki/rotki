@@ -146,6 +146,7 @@ from rotkehlchen.history.events.structures.types import (
     HistoryEventSubType,
     HistoryEventType,
 )
+from rotkehlchen.history.forks import ASSET_FORKS, pending_forks
 from rotkehlchen.history.price import PriceHistorian
 from rotkehlchen.locations.constants import LOCATION_KRAKEN
 from rotkehlchen.logging import RotkehlchenLogsAdapter
@@ -4155,11 +4156,33 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
         )
         if total_events != 0 else None
     )
+    forks = pending_forks(start_ts, ignored_asset_ids)
+
+    def apply_forks(through: int) -> TimestampMS:
+        """Snapshot surviving lots before processing events at the fork timestamp."""
+        last_applied = TimestampMS(0)
+        while forks and forks[0].timestamp <= through:
+            fork = forks.pop(0)
+            lots = cost_basis_pass.lots
+            for source in lots.buckets():
+                if (
+                    source.asset != fork.parent or
+                    source in cost_basis_pass.blocked_buckets or
+                    lots.amount_remaining(source) == ZERO
+                ):
+                    continue
+
+                if lots.inherit_lots(source, fork.destination(source), fork.genesis):
+                    last_applied = fork.timestamp
+        return last_applied
+
     send_ws_every = msg_aggregator.how_many_events_per_ws(total_events)
     interrupted: _CostBasisInterruption | None = None
     record_failure = True  # unless the pass ends or is cancelled
     try:
         for idx, event in enumerate(events):
+            if forks:
+                apply_forks(event.timestamp)
             max_seen_ts = max(max_seen_ts, event.timestamp)
             if isinstance(event, EthWithdrawalEvent) and event.is_exit_or_blocknumber == 0:
                 lookahead = idx + 1
@@ -4236,6 +4259,7 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
                         collections_revision=collections_revision_to_write,
                     )
                     if checkpoint_ts is not None:
+                        apply_forks(checkpoint_ts - 1)
                         _write_checkpoint(
                             write_cursor=write_cursor,
                             cost_basis_pass=cost_basis_pass,
@@ -4270,6 +4294,12 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
                 checkpoint()  # cancellation checkpoint of the cost basis processing loop
                 time.sleep(0)
 
+        # A terminal checkpoint may follow the last real event. Date it after the last
+        # inherited lot so a backfill before that fork cannot reuse the snapshot.
+        can_checkpoint = interrupted is None and not cost_basis_pass.has_pending_pair
+        if can_checkpoint:
+            max_seen_ts = max(max_seen_ts, apply_forks(ASSET_FORKS[-1].timestamp))
+
         with database.user_write() as write_cursor:  # also when empty, to drop the replaced rows
             _write_rows(
                 write_cursor=write_cursor,
@@ -4279,11 +4309,7 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
                 match_snapshot=snapshot_to_write,
                 collections_revision=collections_revision_to_write,
             )
-            if (
-                interrupted is None and
-                total_events != 0 and
-                not cost_basis_pass.has_pending_pair
-            ):
+            if can_checkpoint and (total_events != 0 or max_seen_ts != 0):
                 _write_checkpoint(
                     write_cursor=write_cursor,
                     cost_basis_pass=cost_basis_pass,

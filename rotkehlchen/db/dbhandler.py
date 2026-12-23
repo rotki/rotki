@@ -2163,6 +2163,17 @@ class DBHandler:
         if (min_ts := min((ts for ts in timestamps if ts is not None), default=None)) is not None:
             mark_stale_from_ts(write_cursor=write_cursor, from_ts=min_ts, include_balances=False)
 
+    @staticmethod
+    def _invalidate_fork_holdings(write_cursor: DBCursor, assets: list[str]) -> None:
+        """A child can have an opening balance without a single history event of its own."""
+        from rotkehlchen.history.forks import ASSET_FORKS
+
+        if (start := min((
+            fork.genesis * 1000 if fork.parent in assets else fork.timestamp
+            for fork in ASSET_FORKS if fork.parent in assets or fork.child in assets
+        ), default=None)) is not None:
+            mark_stale_from_ts(write_cursor, from_ts=start)
+
     def add_to_ignored_assets(self, write_cursor: DBCursor, asset: Asset) -> int:
         """Add a new asset to the set of ignored assets. If the asset was already marked as
         ignored then we don't do anything. Also ignore history events with this asset and delete
@@ -2172,6 +2183,7 @@ class DBHandler:
             'INSERT OR IGNORE INTO multisettings(name, value) VALUES(?, ?)',
             ('ignored_asset', asset.identifier),
         )
+        self._invalidate_fork_holdings(write_cursor, [asset.identifier])
         changed_groups = {
             row[0] for row in write_cursor.execute(
                 'UPDATE history_events SET ignored=? WHERE asset=? AND ignored!=? '
@@ -2196,6 +2208,7 @@ class DBHandler:
         marked as ignored then we don't do anything. Also ignore history events with these assets
         and delete any persisted data issues for them, returning the number of deleted data issues.
         """
+        self._invalidate_fork_holdings(write_cursor, assets)
         changed_groups: set[str] = set()
         for chunk, placeholders in get_query_chunks(data=assets):
             ms_placeholders = ','.join(["('ignored_asset', ?)"] * len(chunk))
@@ -2226,6 +2239,7 @@ class DBHandler:
             "DELETE FROM multisettings WHERE name='ignored_asset' AND value=?;",
             (asset.identifier,),
         )
+        self._invalidate_fork_holdings(write_cursor, [asset.identifier])
         changed_groups = {
             row[0] for row in write_cursor.execute(
                 'UPDATE history_events SET ignored=? WHERE asset=? AND ignored!=? '
