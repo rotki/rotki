@@ -40,7 +40,7 @@ from rotkehlchen.types import (
     TokenKind,
     deserialize_evm_tx_hash,
 )
-from rotkehlchen.utils.misc import ts_ms_to_sec, ts_sec_to_ms
+from rotkehlchen.utils.misc import timestamp_to_daystart_timestamp, ts_ms_to_sec, ts_sec_to_ms
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -820,62 +820,51 @@ class HistoricalBalancesManager:
     ) -> tuple[bool, tuple[list[Timestamp], list[dict[str, FVal]]] | None]:
         """Returns daily snapshots of asset balances between the given timestamps.
 
-        Computes exact balance deltas using SQL LAG() over location/protocol buckets, then
-        accumulates them per asset. Days without activity for an asset carry forward the
-        last known balance.
+        Seed each bucket from its last balance before the range. Each in-range metric
+        then replaces that bucket's contribution to its asset total.
 
         Returns a tuple of a boolean representing whether processing is still needed,
         and either None or a pair of day timestamps and their corresponding balances.
         """
         from_ts_ms, to_ts_ms = ts_sec_to_ms(from_ts), ts_sec_to_ms(to_ts)
         running: dict[str, FVal] = {}
-        timestamps: list[Timestamp] = []
-        balances_per_day: list[dict[str, FVal]] = []
-        with self.db.conn.read_ctx() as cursor:
+        buckets: dict[tuple[str, str | None, str | None, str], FVal] = {}
+        snapshots: dict[Timestamp, dict[str, FVal]] = {}
+        visible = "AND asset NOT IN (SELECT value FROM multisettings WHERE name='ignored_asset')"
+        with self.db.conn.read_snapshot_ctx() as cursor:
+            for location, label, protocol, asset, value, _, _ in latest_balance_metrics(
+                cursor, f'AND timestamp < ? {visible}', (from_ts_ms,),
+            ):
+                if (balance := FVal(value)) != ZERO:
+                    buckets[location, label, protocol, asset] = balance
+                    running[asset] = running.get(asset, ZERO) + balance
+
+            if len(running) != 0:
+                snapshots[timestamp_to_daystart_timestamp(from_ts)] = running.copy()
+
             rows = cursor.execute(
-                """
-                WITH all_events AS (
-                    SELECT timestamp, asset, metric_value AS balance,
-                           sort_key, location, location_label, protocol
-                    FROM event_metrics em
-                    WHERE metric_key = ?
-                    AND asset NOT IN (
-                        SELECT value FROM multisettings WHERE name='ignored_asset'
-                    )
-                ), with_prev AS (
-                    SELECT timestamp, sort_key, asset, balance,
-                           LAG(balance) OVER (
-                               PARTITION BY location, location_label, protocol, asset
-                               ORDER BY sort_key
-                           ) AS prev_balance
-                    FROM all_events
-                )
-                SELECT (timestamp / ?) * ? AS day, asset, balance, prev_balance
-                FROM with_prev
-                WHERE timestamp >= ? AND timestamp <= ?
-                ORDER BY day, sort_key
-                """,
+                f"""SELECT (timestamp / ?) * ? AS day, location, location_label, protocol,
+                           asset, metric_value
+                    FROM event_metrics
+                    WHERE metric_key = ? AND timestamp BETWEEN ? AND ? {visible}
+                    ORDER BY timestamp, sequence_index, event_identifier""",
                 (
-                    EventMetricKey.BALANCE.serialize(),
-                    DAY_IN_MILLISECONDS,
-                    DAY_IN_MILLISECONDS,
-                    from_ts_ms,
-                    to_ts_ms,
+                    DAY_IN_MILLISECONDS, DAY_IN_MILLISECONDS, EventMetricKey.BALANCE.serialize(),
+                    from_ts_ms, to_ts_ms,
                 ),
             )
             for day, day_rows in groupby(rows, key=itemgetter(0)):
-                for _, asset, balance_str, prev_balance_str in day_rows:
-                    delta = FVal(balance_str) - (
-                        FVal(prev_balance_str) if prev_balance_str is not None else ZERO
-                    )
-                    running[asset] = running.get(asset, ZERO) + delta
-                timestamps.append(ts_ms_to_sec(TimestampMS(day)))
-                balances_per_day.append(running.copy())
+                for _, location, label, protocol, asset, value in day_rows:
+                    key = (location, label, protocol, asset)
+                    balance = FVal(value)
+                    running[asset] = running.get(asset, ZERO) + (balance - buckets.get(key, ZERO))
+                    buckets[key] = balance
+                snapshots[ts_ms_to_sec(TimestampMS(day))] = running.copy()
 
-        data = (timestamps, balances_per_day) if timestamps else None
+        data = (list(snapshots), list(snapshots.values())) if snapshots else None
         return self._has_unprocessed_events(
-            where_clause='timestamp >= ? AND timestamp <= ?',
-            bindings=[from_ts_ms, to_ts_ms],
+            where_clause='timestamp <= ?',
+            bindings=[to_ts_ms],
         ), data
 
     def _has_unprocessed_events(

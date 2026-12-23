@@ -6167,3 +6167,28 @@ def test_exact_bucket_totals(database: DBHandler) -> None:
     assert HistoricalBalancesManager(database).get_balances(
         HistoricalBalancesFilterQuery.make(timestamp=Timestamp(2)),
     ) == (False, {A_ETH: FVal('1.000000000000000001')})
+
+
+def test_netvalue_opening_holdings(database: DBHandler) -> None:
+    untouched = _make_balance_event(1000, '2')
+    untouched.asset = A_BTC
+    spend = _make_balance_event(86400000, '6')
+    spend.event_type = HistoryEventType.SPEND
+    with database.user_write() as cursor:
+        DBHistoryEvents(database).add_history_events(write_cursor=cursor, history=[
+            _make_balance_event(1000), untouched, spend, _make_balance_event(86401000),
+        ])
+    process_historical_balances(database=database, msg_aggregator=database.msg_aggregator)
+    manager = HistoricalBalancesManager(database)
+    assert manager.get_historical_netvalue(Timestamp(2), Timestamp(3)) == (
+        False, ([Timestamp(0)], [{A_ETH.identifier: FVal(10), A_BTC.identifier: FVal(2)}]),
+    )
+    assert manager.get_historical_netvalue(Timestamp(2), Timestamp(86400)) == (
+        False, ([Timestamp(0), Timestamp(86400)], [
+            {A_ETH.identifier: FVal(10), A_BTC.identifier: FVal(2)},
+            {A_ETH.identifier: FVal(4), A_BTC.identifier: FVal(2)},
+        ]),
+    )
+    assert manager.get_historical_netvalue(Timestamp(86400), Timestamp(86400)) == (
+        False, ([Timestamp(86400)], [{A_ETH.identifier: FVal(4), A_BTC.identifier: FVal(2)}]),
+    )
