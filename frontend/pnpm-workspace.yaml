@@ -76,7 +76,7 @@ catalog:
   '@playwright/test': 1.66.0
   '@rotki/eslint-config': 8.5.0
   '@rotki/eslint-plugin': 1.10.1
-  '@rotki/ui-library': 3.6.0
+  '@rotki/ui-library': 3.7.0
   '@scure/base': 2.5.1
   '@stylistic/stylelint-plugin': 6.0.2
   '@tailwindcss/postcss': 4.3.5
