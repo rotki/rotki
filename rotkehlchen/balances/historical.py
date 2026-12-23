@@ -152,52 +152,41 @@ class HistoricalBalancesManager:
           None is returned when no balance data is available.
         """
         filter_str, filter_bindings = filter_query.prepare()
-        query_bindings: list = [EventMetricKey.BALANCE.serialize(), *filter_bindings]
-        data: dict[Asset, FVal] | list[HistoricalBalanceEntry] | None
+        entries: list[HistoricalBalanceEntry] = []
+        totals: dict[Asset, FVal] = {}
         with self.db.conn.read_ctx() as cursor:
-            if group_by_account is True:
-                cursor.execute(
-                    f"""SELECT
-                        location, location_label, protocol, asset, metric_value, MAX(sort_key)
+            for location, label, protocol, asset_id, value, _ in cursor.execute(
+                f"""SELECT location, location_label, protocol, asset, metric_value, MAX(sort_key)
                     FROM event_metrics em
                     WHERE metric_key = ? {filter_str}
                     AND asset NOT IN (
                         SELECT value FROM multisettings WHERE name='ignored_asset'
                     )
                     GROUP BY location, location_label, protocol, asset
-                    HAVING metric_value > 0
-                    """,
-                    query_bindings,
-                )
-                data = [
-                    HistoricalBalanceEntry(
-                        location=LocationIdentifier(location),
-                        location_label=location_label,
-                        protocol=protocol,
-                        asset=Asset(asset_id),
-                        amount=FVal(amount),
-                    ) for location, location_label, protocol, asset_id, amount, _sort_key in cursor
-                ] or None
-            else:
-                cursor.execute(
-                    f"""SELECT asset, SUM(metric_value) FROM (
-                        SELECT asset, metric_value, MAX(sort_key)
-                        FROM event_metrics em
-                        WHERE metric_key = ? {filter_str}
-                        AND asset NOT IN (
-                            SELECT value FROM multisettings WHERE name='ignored_asset'
-                        )
-                        GROUP BY location, location_label, protocol, asset
-                    ) GROUP BY asset HAVING SUM(metric_value) > 0
-                    """,
-                    query_bindings,
-                )
-                data = {Asset(asset_id): FVal(total) for asset_id, total in cursor} or None
+                """,
+                [EventMetricKey.BALANCE.serialize(), *filter_bindings],
+            ):
+                amount = FVal(value)
+                asset = Asset(asset_id)
+                if group_by_account:
+                    if amount > ZERO:
+                        entries.append(HistoricalBalanceEntry(
+                            location=LocationIdentifier(location),
+                            location_label=label,
+                            protocol=protocol,
+                            asset=asset,
+                            amount=amount,
+                        ))
+                else:
+                    totals[asset] = totals.get(asset, ZERO) + amount
 
+        data = entries if group_by_account else {
+            asset: amount for asset, amount in totals.items() if amount > ZERO
+        }
         return self._has_unprocessed_events(
             where_clause=filter_query.unprocessed_where_clause,
             bindings=filter_query.unprocessed_bindings,
-        ), data
+        ), data or None
 
     def get_balance_series(
             self,

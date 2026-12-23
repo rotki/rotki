@@ -6130,3 +6130,16 @@ def test_lp_events_cannot_generate_legacy_profit(database: DBHandler, key: str) 
             expected_modification_ts=None,
         ) is None
         write.assert_not_called()
+
+
+def test_exact_bucket_totals(database: DBHandler) -> None:
+    other = _make_balance_event(2000, '0.000000000000000001')
+    other.location_label = TEST_ADDR2
+    with database.user_write() as cursor:
+        DBHistoryEvents(database).add_history_events(write_cursor=cursor, history=[
+            _make_balance_event(1000, '1'), other,
+        ])
+    process_historical_balances(database=database, msg_aggregator=database.msg_aggregator)
+    assert HistoricalBalancesManager(database).get_balances(
+        HistoricalBalancesFilterQuery.make(timestamp=Timestamp(2)),
+    ) == (False, {A_ETH: FVal('1.000000000000000001')})
