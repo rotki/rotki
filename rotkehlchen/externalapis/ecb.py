@@ -126,11 +126,8 @@ class ECBRates:
 
         try:
             rates = _parse_archive(data := _download())
-            if len(self._rates) > 0 and (
-                len(rates) < len(self._rates) or
-                max(rates) < max(self._rates)
-            ):
-                raise ValueError('ECB update is older or shorter than cached archive')
+            if not self._rates.keys() <= rates.keys():
+                raise ValueError('ECB update is missing previously cached publication dates')
 
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with NamedTemporaryFile(dir=self.path.parent, delete_on_close=False) as tmp:

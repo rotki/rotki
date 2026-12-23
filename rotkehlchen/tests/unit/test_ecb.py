@@ -65,6 +65,10 @@ def test_daily_cross_rates(tmp_path: Path) -> None:
     archive('1999-01-07,1.2,0.8,129,\n' + FIRST),
     archive(LAST.replace('1.2', 'NaN') + FIRST), archive(LAST.replace('1.2', '0') + FIRST),
     archive('1999-01-09,3,\n' + FIRST),
+    archive('1999-01-11,1.3,0.7,130,\n' + FIRST),
+], ids=[
+    'broken-zip', 'shorter', 'missing-first', 'duplicate-date', 'older',
+    'nan', 'zero', 'short-row', 'missing-publication',
 ])
 def test_keep_valid_archive(tmp_path: Path, bad_data: bytes) -> None:
     ecb = ECBRates(tmp_path)
