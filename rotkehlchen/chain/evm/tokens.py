@@ -11,6 +11,7 @@ from rotkehlchen.assets.utils import (
     token_raw_value_decimals,
 )
 from rotkehlchen.balances.historical import HistoricalBalancesManager
+from rotkehlchen.chain.ethereum.modules.uniswap.positions import is_uniswap_position
 from rotkehlchen.chain.evm.proxies_inquirer import ProxyType
 from rotkehlchen.chain.evm.types import WeightedNode, asset_id_is_evm_token
 from rotkehlchen.constants import ONE, ZERO
@@ -718,28 +719,21 @@ class EvmTokens(ABC):  # noqa: B024
                 # tokens of its collection which the NFT module may not report.
                 nft_token_ids: set[str] = set()
                 nft_contracts: set[ChecksumEvmAddress] = set()
-                if nfts_module_active:
-                    for row in cursor.execute(
-                        'SELECT identifier, blockchain FROM nfts WHERE owner_address=?',
-                        (address,),
-                    ):
-                        if SupportedBlockchain.deserialize(row[1]) != self.evm_inquirer.blockchain:
-                            continue
+                for identifier, chain, manual, price, price_asset in cursor.execute(
+                    'SELECT identifier, blockchain, manual_price, last_price, last_price_asset '
+                    'FROM nfts WHERE owner_address=? AND (manual_price=1 OR ?)',
+                    (address, nfts_module_active),
+                ):
+                    if SupportedBlockchain.deserialize(chain) != self.evm_inquirer.blockchain:
+                        continue
 
-                        nft_contracts.add((nft := Nft(row[0])).evm_address)
-                        if (nft_token_id := nft.to_erc721_identifier()) is not None:
+                    nft_token_id = (nft := Nft(identifier)).to_erc721_identifier()
+                    if nfts_module_active and not is_uniswap_position(identifier):
+                        nft_contracts.add(nft.evm_address)
+                        if nft_token_id is not None:
                             nft_token_ids.add(nft_token_id)
-                else:
-                    for row in cursor.execute(
-                        'SELECT identifier, blockchain, last_price, last_price_asset FROM nfts '
-                        'WHERE owner_address=? AND manual_price=1',
-                        (address,),
-                    ):
-                        if SupportedBlockchain.deserialize(row[1]) != self.evm_inquirer.blockchain:
-                            continue
-
-                        if (nft_token_id := Nft(row[0]).to_erc721_identifier()) is not None:
-                            nft_manual_prices[nft_token_id] = row[2], row[3]
+                    elif manual and nft_token_id is not None:
+                        nft_manual_prices[nft_token_id] = price, price_asset
 
                 token_list = []
                 for token in saved_list:
@@ -814,6 +808,11 @@ class EvmTokens(ABC):  # noqa: B024
             token for token in tokens_with_balance
             if token.identifier in nft_manual_prices and token_price.get(token, ZERO) == ZERO
         ]
+        # An explicit zero on a position is a price too, ahead of any old NFT manual price.
+        if len(manual_positions := GlobalDBHandler.get_manual_current_prices([
+            token for token in unpriced_nft_tokens if is_uniswap_position(token.identifier)
+        ])) != 0:
+            unpriced_nft_tokens = [x for x in unpriced_nft_tokens if x not in manual_positions]
         if len(unpriced_nft_tokens) != 0:
             price_asset_prices = Inquirer.find_main_currency_prices(list({
                 Asset(nft_manual_prices[token.identifier][1]) for token in unpriced_nft_tokens

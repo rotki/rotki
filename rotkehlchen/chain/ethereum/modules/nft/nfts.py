@@ -4,8 +4,13 @@ from typing import TYPE_CHECKING, Any
 from sqlcipher3 import dbapi2 as sqlcipher
 
 from rotkehlchen.assets.asset import Asset
+from rotkehlchen.chain.ethereum.modules.uniswap.positions import (
+    POSITION_MANAGERS,
+    is_uniswap_position,
+)
 from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.constants.assets import A_USD
+from rotkehlchen.constants.misc import NFT_DIRECTIVE
 from rotkehlchen.db.filtering import NFTFilterQuery
 from rotkehlchen.db.settings import CachedSettings
 from rotkehlchen.errors.asset import UnknownAsset
@@ -170,16 +175,23 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
 
     def get_db_nft_balances(self, filter_query: NFTFilterQuery) -> dict[str, Any]:
         """Filters (with `filter_query`) and returns cached nft balances in the nfts table"""
+        # Old OpenSea rows must not count towards the total or occupy a page of collectibles.
+        collectibles = (
+            f'(SELECT * FROM nfts WHERE substr(identifier, {len(NFT_DIRECTIVE) + 1}, 42) '
+            'COLLATE NOCASE NOT IN (?, ?)) AS nfts'
+        )
         total_usd_value = ZERO
         query, bindings = filter_query.prepare(with_pagination=False)
         usd_to_main_currency_rate = ONE if CachedSettings().main_currency == A_USD else Inquirer.find_main_currency_price(A_USD)  # noqa: E501
         with self.db.conn.read_ctx() as cursor:
-            entries_total = cursor.execute('SELECT COUNT(*) FROM nfts').fetchone()[0]
+            entries_total = cursor.execute(
+                f'SELECT COUNT(*) FROM {collectibles}', POSITION_MANAGERS,
+            ).fetchone()[0]
             entries_found = 0
             usd_price_tuples = {}  # store the queried prices and calculated usd price
             cursor.execute(
-                'SELECT last_price, last_price_asset, identifier FROM nfts ' + query,
-                bindings,
+                f'SELECT last_price, last_price_asset, identifier FROM {collectibles} ' + query,
+                (*POSITION_MANAGERS, *bindings),
             )
             for db_entry in cursor:  # we do this query because the previous one is limited to the page and we need to query the total usd price  # noqa: E501
                 price_in_asset, price_asset, usd_price = _deserialize_nft_price(
@@ -200,8 +212,8 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
         with self.db.conn.read_ctx() as cursor:
             cursor.execute(
                 'SELECT identifier, name, last_price, last_price_asset, manual_price, is_lp, '
-                'image_url, collection_name FROM nfts ' + query,
-                bindings,
+                f'image_url, collection_name FROM {collectibles} ' + query,
+                (*POSITION_MANAGERS, *bindings),
             )
             entries = []
             for x in cursor:
@@ -235,7 +247,7 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
         for address, nfts in nft_results.items():
             for nft in nfts:
                 collection_name = nft.collection.name if nft.collection is not None else None
-                if collection_name == 'Uniswap V3 Positions':  # skip all uniswap v3 positions - they are handled by UniswapV3Balances now.  # noqa: E501
+                if is_uniswap_position(nft.token_identifier):
                     continue
                 db_data.append((nft.token_identifier, nft.name, str(nft.price_in_asset), nft.price_asset.identifier, False, address, False, nft.image_url, collection_name))  # noqa: E501
 
@@ -246,8 +258,10 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
             write_cursor.execute(
                 f'DELETE FROM nfts WHERE owner_address IN '
                 f'({",".join("?" * len(addresses))}) AND identifier NOT IN '
-                f'({",".join("?" * len(fresh_nfts_identifiers))})',
-                tuple(addresses) + tuple(fresh_nfts_identifiers),
+                f'({",".join("?" * len(fresh_nfts_identifiers))}) '
+                f'AND NOT (manual_price=1 AND substr(identifier, {len(NFT_DIRECTIVE) + 1}, 42) '
+                'COLLATE NOCASE IN (?, ?))',
+                (*addresses, *fresh_nfts_identifiers, *POSITION_MANAGERS),
             )
 
             # Add new NFTs to the DB cache
@@ -306,6 +320,9 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
         with self.db.conn.read_ctx() as cursor:
             cursor.execute(query_str, bindings)
             for entry in cursor:
+                if not entry[3] and is_uniswap_position(entry[0]):
+                    continue
+
                 to_asset_id = entry[2] if entry[2] is not None else A_USD.identifier
                 try:
                     target_asset = Asset(to_asset_id).check_existence()
