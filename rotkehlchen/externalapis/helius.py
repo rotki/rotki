@@ -77,7 +77,7 @@ class Helius(ExternalServiceWithRecommendedApiKey):
             log.debug(f'Querying Helius: {HELIUS_API_URL}/{endpoint} with params: {params}')
             try:
                 response = requests.post(
-                    url=f'{HELIUS_API_URL}/{endpoint}/?api-key={api_key}',
+                    url=f'{HELIUS_API_URL}/{endpoint}?api-key={api_key}',
                     json=params,
                     timeout=timeout,
                 )
