@@ -7902,6 +7902,19 @@
       "failed": "The backup did not complete",
       "upload": "Backing up this database"
     },
+    "backup_failing": {
+      "message": "Automatic backups have been failing since {date}, and this database has changes that are in no backup. {hint}",
+      "reason": {
+        "authentication_failed": "The rotki server rejected your premium API key. Check your premium credentials.",
+        "backup_too_large": "The backup is bigger than your plan allows. Upgrade your plan or make the database smaller.",
+        "export_failed": "rotki could not export this database for the backup. Check that the disk has free space.",
+        "local_db_corrupt": "This database failed its integrity check, so it cannot be backed up. Contact rotki support.",
+        "server_error": "The rotki server could not be reached. rotki tries again every hour.",
+        "size_discrepancy": "The backup on the server is bigger than this database. Back up or restore from this menu to decide which one to keep.",
+        "unknown": "Try a backup from this menu to see what went wrong."
+      },
+      "title": "Backups are failing"
+    },
     "cloud_backup_unavailable": "Cloud backup is not available for your current plan. Upgrade to enable cloud sync.",
     "cloud_backup_upgrade": "Upgrade plan",
     "db_upload_result": {

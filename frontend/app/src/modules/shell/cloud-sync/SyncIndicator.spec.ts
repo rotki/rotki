@@ -1,4 +1,5 @@
 import type { DatabaseUploadProgress, DbUploadResult } from '@/modules/core/messaging/types';
+import type { PremiumBackupFailure } from '@/modules/session/types';
 import { createCustomPinia } from '@test/utils/create-pinia';
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
 import { set } from '@vueuse/shared';
@@ -19,6 +20,7 @@ let confirmChecked: Ref<boolean>;
 let isSyncing: Ref<boolean>;
 let premium: Ref<boolean>;
 let lastDataUpload: Ref<number>;
+let backupFailure: Ref<PremiumBackupFailure | undefined>;
 
 const { cancelSync, forceSync, showSyncConfirmation } = vi.hoisted(() => ({
   cancelSync: vi.fn(),
@@ -52,6 +54,7 @@ vi.mock('@/modules/premium/use-feature-access', async () => {
 
 vi.mock('@/modules/premium/use-premium-store', () => ({
   usePremiumStore: (): Record<string, unknown> => ({
+    capabilities: ref(),
     premium,
     premiumSync: ref<boolean>(false),
   }),
@@ -59,6 +62,7 @@ vi.mock('@/modules/premium/use-premium-store', () => ({
 
 vi.mock('@/modules/session/use-session-metadata-store', () => ({
   useSessionMetadataStore: (): Record<string, unknown> => ({
+    backupFailure,
     lastDataUpload,
   }),
 }));
@@ -128,6 +132,33 @@ describe('modules/shell/cloud-sync/SyncIndicator.vue', () => {
     isSyncing = ref<boolean>(false);
     premium = ref<boolean>(true);
     lastDataUpload = ref<number>(1760882460);
+    backupFailure = shallowRef<PremiumBackupFailure>();
+  });
+
+  it('should show failing backups in place of the last upload failure', async () => {
+    set(uploadStatus, { actionable: false, message: 'server down', uploaded: false });
+    const wrapper = createWrapper();
+
+    expect(wrapper.find('[data-testid="sync-last-failed"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="sync-backup-failing"]').exists()).toBe(false);
+
+    set(backupFailure, { reason: 'server_error', since: 1760882460 });
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="sync-last-failed"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="sync-backup-failing"]').text()).toContain('sync_indicator.backup_failing.reason.server_error');
+  });
+
+  it('should show failing backups, not the plan lock, while the plan could not be loaded', async () => {
+    set(cloudBackupAllowed, false);
+    const wrapper = createWrapper();
+    expect(wrapper.find('[data-testid="sync-unavailable"]').exists()).toBe(true);
+
+    set(backupFailure, { reason: 'authentication_failed', since: 1760882460 });
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="sync-unavailable"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="sync-backup-failing"]').exists()).toBe(true);
   });
 
   it('should show the sync buttons until a sync asks for confirmation', async () => {

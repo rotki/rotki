@@ -5,8 +5,10 @@ import { get, set } from '@vueuse/shared';
 import { createPinia, setActivePinia } from 'pinia';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { effectScope, nextTick, type Ref, ref, shallowRef } from 'vue';
+import { usePremiumStore } from '@/modules/premium/use-premium-store';
 import { SYNC_DOWNLOAD, SYNC_UPLOAD, type SyncAction } from '@/modules/session/sync';
-import { useSyncIndicator } from './use-sync-indicator';
+import { useSessionMetadataStore } from '@/modules/session/use-session-metadata-store';
+import { BACKUP_FAILURE_CRITICAL_AFTER, useSyncIndicator } from './use-sync-indicator';
 
 let cloudBackupAllowed: Ref<boolean>;
 let syncAction: Ref<SyncAction | undefined>;
@@ -228,6 +230,99 @@ describe('modules/shell/cloud-sync/useSyncIndicator', () => {
       const { tooltip } = indicator();
 
       expect(get(tooltip)).toBe('sync_indicator.menu_tooltip');
+    });
+  });
+
+  describe('failing backups', () => {
+    const NOW = new Date('2026-12-22T12:00:00Z');
+    const nowSeconds = NOW.getTime() / 1000;
+
+    function failingSince(since: number, reason: string = 'server_error'): void {
+      useSessionMetadataStore().backupFailure = { reason, since };
+    }
+
+    beforeEach(() => {
+      vi.setSystemTime(NOW);
+    });
+
+    it('should not be critical for a streak that just began', () => {
+      failingSince(nowSeconds - 60);
+
+      const { backupCritical, tooltip } = indicator();
+
+      expect(get(backupCritical)).toBe(false);
+      expect(get(tooltip)).toBe('sync_indicator.menu_tooltip');
+    });
+
+    it('should turn critical once the streak is older than the threshold, while open', async () => {
+      failingSince(nowSeconds - BACKUP_FAILURE_CRITICAL_AFTER + 30);
+
+      const { backupCritical } = indicator();
+      expect(get(backupCritical)).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(60 * 1000);
+
+      expect(get(backupCritical)).toBe(true);
+    });
+
+    it('should be critical at once for a corrupt local database', () => {
+      failingSince(nowSeconds - 60, 'local_db_corrupt');
+
+      const { backupCritical } = indicator();
+
+      expect(get(backupCritical)).toBe(true);
+    });
+
+    it('should not be critical when the loaded plan includes no cloud backup', () => {
+      set(cloudBackupAllowed, false);
+      usePremiumStore().capabilities = { maxBackupSizeMb: 0 };
+      failingSince(nowSeconds - 2 * BACKUP_FAILURE_CRITICAL_AFTER);
+
+      const { backupCritical } = indicator();
+
+      expect(get(backupCritical)).toBe(false);
+    });
+
+    it('should stay critical while the plan could not be loaded, as in a server outage', () => {
+      set(cloudBackupAllowed, false);
+      usePremiumStore().capabilities = undefined;
+      failingSince(nowSeconds - 2 * BACKUP_FAILURE_CRITICAL_AFTER, 'authentication_failed');
+
+      const { backupCritical, tooltip } = indicator();
+
+      expect(get(backupCritical)).toBe(true);
+      expect(get(tooltip)).toContain('sync_indicator.backup_failing.reason.authentication_failed');
+    });
+
+    it('should stop being critical once the streak ends', async () => {
+      failingSince(nowSeconds - 2 * BACKUP_FAILURE_CRITICAL_AFTER);
+
+      const { backupCritical } = indicator();
+      expect(get(backupCritical)).toBe(true);
+
+      useSessionMetadataStore().backupFailure = undefined;
+      await nextTick();
+
+      expect(get(backupCritical)).toBe(false);
+    });
+
+    it('should report the failing backups ahead of the last upload failure', () => {
+      set(uploadStatus, uploadFailure('too big'));
+      failingSince(nowSeconds - 2 * BACKUP_FAILURE_CRITICAL_AFTER, 'authentication_failed');
+
+      const { tooltip } = indicator();
+
+      expect(get(tooltip)).toContain('sync_indicator.backup_failing.title');
+      expect(get(tooltip)).toContain('sync_indicator.backup_failing.reason.authentication_failed');
+      expect(get(tooltip)).not.toContain('too big');
+    });
+
+    it('should give a generic hint for a reason it does not know', () => {
+      failingSince(nowSeconds - 2 * BACKUP_FAILURE_CRITICAL_AFTER, 'something_new');
+
+      const { backupCriticalMessage } = indicator();
+
+      expect(get(backupCriticalMessage)).toContain('sync_indicator.backup_failing.reason.unknown');
     });
   });
 

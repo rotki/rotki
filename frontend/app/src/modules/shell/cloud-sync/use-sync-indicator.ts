@@ -1,15 +1,20 @@
 import type { RuiIcons } from '@rotki/ui-library';
 import type { DatabaseUploadProgress, DbUploadResult } from '@/modules/core/messaging/types';
-import { useInterval, watchImmediate } from '@vueuse/core';
+import { useInterval, useIntervalFn, useNow, watchImmediate } from '@vueuse/core';
 import { get, set } from '@vueuse/shared';
+import { storeToRefs } from 'pinia';
 import { computed, type ComputedRef, readonly, type Ref, shallowRef, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useLogout } from '@/modules/auth/use-logout';
 import { useBalancesLoading } from '@/modules/balances/use-balance-loading';
+import { displayDateFormatter } from '@/modules/core/common/date-formatter';
 import { PremiumFeature, useFeatureAccess } from '@/modules/premium/use-feature-access';
+import { usePremiumStore } from '@/modules/premium/use-premium-store';
 import { manualSyncActivity } from '@/modules/session/session.activity';
 import { SYNC_DOWNLOAD, SYNC_UPLOAD, type SyncAction } from '@/modules/session/sync';
+import { useSessionMetadataStore } from '@/modules/session/use-session-metadata-store';
 import { useSync } from '@/modules/session/use-session-sync';
+import { useSetting } from '@/modules/settings/use-setting';
 import { useTaskCenter } from '@/modules/task-center/use-task-center';
 
 /** How often the cloud icon alternates while a sync is in flight, in milliseconds. */
@@ -18,7 +23,25 @@ const ICON_TICK = 600;
 /** The upload phases worth animating; encrypting is too brief to be worth a moving icon. */
 const ANIMATED_PHASES = ['compressing', 'uploading'];
 
+/** How long automatic backups have to keep failing before it is critical, in seconds. */
+export const BACKUP_FAILURE_CRITICAL_AFTER = 24 * 60 * 60;
+
+/** How often the clock behind the critical threshold ticks, in milliseconds. */
+const CLOCK_TICK = 60 * 1000;
+
 interface UseSyncIndicatorReturn {
+  /**
+   * Whether automatic backups have been failing long enough that the user must act, while the
+   * local database holds data that no backup has.
+   *
+   * @remarks
+   * It reads only the failure streak the backend reports, never the transient upload status, so
+   * dismissing the transient warning cannot hide it. A corrupt local database is critical at
+   * once: no backup can succeed until the user acts.
+   */
+  backupCritical: ComputedRef<boolean>;
+  /** Since when backups are failing and what to do about it, for the critical state. */
+  backupCriticalMessage: ComputedRef<string>;
   /** Abandons the pending confirmation without syncing. */
   cancelSync: () => void;
   /** Whether the user's plan includes cloud backup. */
@@ -49,7 +72,7 @@ interface UseSyncIndicatorReturn {
    * is called from the confirmation. Closing the menu abandons it.
    */
   showConfirmation: (action: SyncAction) => void;
-  /** The activator's tooltip, which reports a failed upload ahead of anything else. */
+  /** The activator's tooltip, which reports failing backups ahead of anything else. */
   tooltip: ComputedRef<string>;
   /** How far the running upload has got, or undefined when none is running. */
   uploadProgress: Ref<DatabaseUploadProgress | undefined>;
@@ -89,6 +112,10 @@ export function useSyncIndicator(): UseSyncIndicatorReturn {
   const { useIsActive } = useTaskCenter();
   const { logout } = useLogout();
   const { loadingBalancesAndDetection: waitingForBalances } = useBalancesLoading();
+  const { backupFailure } = storeToRefs(useSessionMetadataStore());
+  const { capabilities } = storeToRefs(usePremiumStore());
+  const dateDisplayFormat = useSetting('dateDisplayFormat');
+  const now = useNow({ scheduler: tick => useIntervalFn(tick, CLOCK_TICK) });
 
   const isSyncing = useIsActive(manualSyncActivity.kind);
 
@@ -126,7 +153,60 @@ export function useSyncIndicator(): UseSyncIndicatorReturn {
     }
   });
 
+  /**
+   * Only capabilities that loaded and allow no backups rule the critical state out. They fail to
+   * load in the very outage that makes backups fail, which `cloudBackupAllowed` reads as no plan.
+   */
+  const planExcludesBackup = computed<boolean>(() => {
+    const caps = get(capabilities);
+    return caps !== undefined && (caps.maxBackupSizeMb ?? 0) === 0;
+  });
+
+  const backupCritical = computed<boolean>(() => {
+    const failure = get(backupFailure);
+    if (!failure || get(planExcludesBackup))
+      return false;
+
+    if (failure.reason === 'local_db_corrupt')
+      return true;
+
+    return get(now).getTime() / 1000 - failure.since > BACKUP_FAILURE_CRITICAL_AFTER;
+  });
+
+  function backupFailureHint(reason: string): string {
+    switch (reason) {
+      case 'server_error':
+        return t('sync_indicator.backup_failing.reason.server_error');
+      case 'authentication_failed':
+        return t('sync_indicator.backup_failing.reason.authentication_failed');
+      case 'local_db_corrupt':
+        return t('sync_indicator.backup_failing.reason.local_db_corrupt');
+      case 'export_failed':
+        return t('sync_indicator.backup_failing.reason.export_failed');
+      case 'backup_too_large':
+        return t('sync_indicator.backup_failing.reason.backup_too_large');
+      case 'size_discrepancy':
+        return t('sync_indicator.backup_failing.reason.size_discrepancy');
+      default:
+        return t('sync_indicator.backup_failing.reason.unknown');
+    }
+  }
+
+  const backupCriticalMessage = computed<string>(() => {
+    const failure = get(backupFailure);
+    if (!failure)
+      return '';
+
+    return t('sync_indicator.backup_failing.message', {
+      date: displayDateFormatter.format(new Date(failure.since * 1000), get(dateDisplayFormat)),
+      hint: backupFailureHint(failure.reason),
+    });
+  });
+
   const tooltip = computed<string>(() => {
+    if (get(backupCritical))
+      return `${t('sync_indicator.backup_failing.title')}: ${get(backupCriticalMessage)}`;
+
     if (!get(cloudBackupAllowed))
       return t('sync_indicator.cloud_backup_unavailable');
 
@@ -184,6 +264,8 @@ export function useSyncIndicator(): UseSyncIndicatorReturn {
   watchImmediate(runCounter, animateWhileWorking);
 
   return {
+    backupCritical,
+    backupCriticalMessage,
     cancelSync,
     cloudBackupAllowed,
     confirmChecked,

@@ -101,6 +101,24 @@ describe('usePeriodicDataFetcher', () => {
     expect(mockSyncCostBasisStalled).toHaveBeenCalledWith(costBasisStalled);
   });
 
+  it('should store the backup failure streak and clear it once the backend omits it', async () => {
+    const premiumBackupFailure = { reason: 'server_error', since: 1_700_000_000 };
+    const base = { connectedNodes: {}, lastBalanceSave: 0, lastDataUploadTs: 0, runningTasks: [] };
+    mockFetchPeriodicData.mockResolvedValue({ ...base, premiumBackupFailure });
+
+    const { usePeriodicDataFetcher } = await importModule();
+    const { check } = usePeriodicDataFetcher();
+    await check();
+
+    const store = useSessionMetadataStore();
+    expect(store.backupFailure).toEqual(premiumBackupFailure);
+
+    mockFetchPeriodicData.mockResolvedValue(base);
+    await check();
+
+    expect(store.backupFailure).toBeUndefined();
+  });
+
   it('should skip update when result is empty (user not logged in)', async () => {
     mockFetchPeriodicData.mockResolvedValue({});
 

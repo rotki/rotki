@@ -5,6 +5,21 @@ import type { Report } from '@/modules/reports/report-types';
 import { z } from 'zod';
 import { BackgroundTask, CostBasisStalled } from '@/modules/task-center/background/background-task-types';
 
+/**
+ * A streak of failed automatic backups while the local database holds writes no backup has.
+ *
+ * @remarks
+ * `since` is when the streak began, in seconds. `reason` is why the latest attempt failed. It
+ * stays a string so that a reason this build does not know falls back to a generic hint instead
+ * of failing the whole periodic query.
+ */
+const PremiumBackupFailureSchema = z.object({
+  reason: z.string(),
+  since: z.number(),
+});
+
+export type PremiumBackupFailure = z.infer<typeof PremiumBackupFailureSchema>;
+
 export const PeriodicClientQueryResultSchema = z.object({
   connectedNodes: z.record(z.string(), z.array(z.string())),
   coolingDownNodes: z.record(z.string(), z.array(z.string())).optional(),
@@ -12,6 +27,7 @@ export const PeriodicClientQueryResultSchema = z.object({
   failedToConnect: z.record(z.string(), z.array(z.string())).optional(),
   lastBalanceSave: z.number(),
   lastDataUploadTs: z.number(),
+  premiumBackupFailure: PremiumBackupFailureSchema.optional(),
   runningTasks: z.array(BackgroundTask),
 });
 
