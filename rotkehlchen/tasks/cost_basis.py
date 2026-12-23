@@ -99,8 +99,8 @@ from rotkehlchen.chain.evm.decoding.aave.v3.constants import DEBT_TOKEN_SYMBOL_R
 from rotkehlchen.chain.evm.decoding.spark.constants import CPT_SPARK
 from rotkehlchen.concurrency import TaskCancelledError, checkpoint
 from rotkehlchen.constants import ONE, ZERO
-from rotkehlchen.constants.assets import A_ETH2, A_KFEE
-from rotkehlchen.constants.timing import HOUR_IN_SECONDS
+from rotkehlchen.constants.assets import A_BCH, A_BTC, A_ETH2, A_KFEE
+from rotkehlchen.constants.timing import BTC_BCH_FORK_TS, HOUR_IN_SECONDS
 from rotkehlchen.db.cache import DBCacheStatic, invalidate_deleted_event_caches
 from rotkehlchen.db.constants import (
     HISTORY_MAPPING_KEY_STATE,
@@ -149,7 +149,7 @@ from rotkehlchen.history.events.structures.types import (
 )
 from rotkehlchen.history.forks import ASSET_FORKS, fork_replay_start, pending_forks
 from rotkehlchen.history.price import PriceHistorian
-from rotkehlchen.locations.constants import LOCATION_KRAKEN
+from rotkehlchen.locations.constants import LOCATION_BITCOIN_CASH, LOCATION_KRAKEN
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.tasks.events import (
     _get_movement_match_window,
@@ -1846,7 +1846,12 @@ class _CostBasisPass:
             return stored
         if swap_basis is not None:
             return swap_basis
-        if (price := self.get_price(asset=event.asset, timestamp=timestamp)) is not None:
+        # BCH nodes return the common Bitcoin history before the chain split.
+        asset = A_BTC if (
+            event.location == LOCATION_BITCOIN_CASH and event.asset == A_BCH and
+            timestamp < BTC_BCH_FORK_TS
+        ) else event.asset
+        if (price := self.get_price(asset=asset, timestamp=timestamp)) is not None:
             return price, BasisSource.PRICE_ORACLE
         return ZERO, BasisSource.ZERO_COST
 
@@ -2758,6 +2763,12 @@ def _write_checkpoint(
         replace_timestamp: TimestampMS | None = None,
 ) -> None:
     """Store the lots of the pass as they are after all events before `timestamp`."""
+    # Ignored forks have no inheritance step. Keep their inputs only while this
+    # checkpoint could still be used to replay the fork after unignoring the child.
+    for bucket in tuple(cost_basis_pass.acb_receipts):
+        if cost_basis_pass.acb_forks[bucket.asset] < timestamp:
+            del cost_basis_pass.acb_receipts[bucket]
+
     if replace_timestamp is not None and replace_timestamp != timestamp:
         write_cursor.execute(
             'DELETE FROM cost_basis_checkpoints WHERE timestamp = ?',
@@ -4239,9 +4250,6 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
                     last_applied = fork.timestamp
                 if source.asset in ignored_asset_ids:
                     lots.drop_bucket(source)
-            for bucket in tuple(cost_basis_pass.acb_receipts):
-                if bucket.asset == fork.parent:
-                    del cost_basis_pass.acb_receipts[bucket]
         return last_applied
 
     send_ws_every = msg_aggregator.how_many_events_per_ws(total_events)

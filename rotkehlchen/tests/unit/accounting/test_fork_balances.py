@@ -245,10 +245,14 @@ def test_shared_fork_checkpoint(method: CostBasisMethod) -> None:
     } == {'BTC': (12, 116), 'BCH': (5, 60), 'BSV': (7, 84), 'other': (3, 36)}
 
 
-@pytest.mark.parametrize('cashaddr', [False, True])
-def test_bch_chain_history(database: DBHandler, cashaddr: bool) -> None:
+@pytest.mark.parametrize('label', [
+    '1BpEi6DfDAUFd7GtittLSdBeYJvcoaVggu',
+    'bitcoincash:qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6a',
+    'BITCOINCASH:QPM2QSZNHKS23Z7629MMS6S4CWEF74VCWVY22GDX6A',
+    'QPM2QSZNHKS23Z7629MMS6S4CWEF74VCWVY22GDX6A',
+])
+def test_bch_chain_history(database: DBHandler, label: str) -> None:
     address = '1BpEi6DfDAUFd7GtittLSdBeYJvcoaVggu'
-    label = 'bitcoincash:qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6a' if cashaddr else address
     buy = Timestamp(BTC_BCH_FORK_TS - 1)
     sale = Timestamp(BCH_BSV_FORK_TS + 1)
     run_cost_basis(database, [
@@ -258,7 +262,7 @@ def test_bch_chain_history(database: DBHandler, cashaddr: bool) -> None:
                       amount=1, location_label=label),
         history_event(sale, LOCATION_BITCOIN_CASH, HistoryEventType.SPEND, asset=A_BSV,
                       amount=1, location_label=label),
-    ], {(A_BTC, buy): 100, (A_BCH, buy): 50, (A_BSV, sale): 20})
+    ], {(A_BTC, buy): 100, (A_BSV, sale): 20})
     assert process_historical_balances(database, database.msg_aggregator)
     with database.conn.read_ctx() as cursor:
         assert cursor.execute(
@@ -268,7 +272,7 @@ def test_bch_chain_history(database: DBHandler, cashaddr: bool) -> None:
         assert cursor.execute(
             "SELECT basis_removed, post_spend_basis_remaining FROM event_cost_basis "
             "WHERE asset='BSV'",
-        ).fetchone() == ('50', '0')
+        ).fetchone() == ('100', '0')
 
 
 def test_ignored_intermediate_fork(database: DBHandler) -> None:
@@ -352,3 +356,25 @@ def test_acb_fork_price_issue(database: DBHandler, child: Asset) -> None:
     assert dependencies.impact(unpriced) == {
         'direct': False, 'affected_events_count': 1, 'affected_event_ids': [drained],
     }
+
+
+def test_ignored_fork_acb_checkpoint(database: DBHandler) -> None:
+    """The exact fork checkpoint must support unignoring ETC, later ones need no inputs."""
+    buy = Timestamp(ETH_DAO_FORK_TS - 1)
+    fork = Timestamp(ETH_DAO_FORK_TS)
+    with database.user_write() as cursor:
+        database.add_to_ignored_assets(cursor, A_ETC)
+    with patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', 1):
+        receipt, _ = run_cost_basis(database, [
+            make_evm_event(buy, HistoryEventType.RECEIVE),
+            make_evm_event(fork, HistoryEventType.RECEIVE),
+        ], {(A_ETH, buy): 12, (A_ETH, fork): 20}, CostBasisMethod.ACB)
+    with database.conn.read_ctx() as cursor:
+        checkpoints = {
+            ts: json.loads(state)['acb_receipts'] for ts, state in cursor.execute(
+                'SELECT timestamp, state FROM cost_basis_checkpoints',
+            )
+        }
+    assert checkpoints[fork * 1000] == [[[LOCATION_ETHEREUM, TEST_ADDR1, None, 'ETH'], [receipt]]]
+    assert max(checkpoints) > fork * 1000
+    assert checkpoints[max(checkpoints)] == []

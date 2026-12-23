@@ -99,6 +99,10 @@ def test_validate_bch_address_input():
     '38ty1qB68gHsiyZ8k3RPeCJ1wYQPrUCPPr',  # legacy, converted to cashaddr
     'qrjp962nn74p57w0gaf77d335upghk220yceaxqxwa',  # cashaddr without the prefix
     'bitcoincash:qpplh0vyfn67cupcmhq4g2dt3s50rlarmclu9vnndt',  # already in the api format
+], [
+    '38ty1qB68gHsiyZ8k3RPeCJ1wYQPrUCPPr',
+    'QRJP962NN74P57W0GAF77D335UPGHK220YCEAXQXWA',
+    'BITCOINCASH:QPPLH0VYFN67CUPCMHQ4G2DT3S50RLARMCLU9VNNDT',
 ]])
 def test_bch_tracked_accounts_use_the_api_format(
         bitcoin_cash_manager: BitcoinCashManager,
