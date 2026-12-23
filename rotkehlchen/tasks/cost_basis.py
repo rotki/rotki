@@ -498,6 +498,7 @@ class _CostBasisPass:
         self.method = settings.cost_basis_method.serialize()
         self.profit_currency = settings.main_currency.resolve_to_asset_with_oracles()
         self.borrowing = Borrowing()
+        self.aave_supply: dict[Bucket, FVal] = {}
         self.lots = BucketLots[Bucket](settings)
         self.rows: list[CostBasisRow] = []
         # A partial spend leaves every price in the average, even for fully consumed lots.
@@ -2006,6 +2007,19 @@ class _CostBasisPass:
 
         return None, ZERO, ZERO
 
+    def _aave_withdrawal_interest(self, event: HistoryBaseEntry, bucket: Bucket) -> FVal:
+        """Only infer income when the wallet has a known supply history for this reserve."""
+        if (
+            event.event_subtype != HistoryEventSubType.REDEEM_WRAPPED or
+            event.event_type != HistoryEventType.WITHDRAWAL or
+            not isinstance(event, EvmEvent) or event.counterparty != CPT_AAVE_V2 or
+            (principal := self.aave_supply.get(bucket)) is None
+        ):
+            return ZERO
+
+        self.aave_supply[bucket] = max(ZERO, principal - event.amount)
+        return max(ZERO, event.amount - principal)
+
     def receive(
             self,
             event: HistoryBaseEntry,
@@ -2032,6 +2046,7 @@ class _CostBasisPass:
             timestamp=timestamp,
             order=self.next_lot_order(),
         )
+        interest = self._aave_withdrawal_interest(event, bucket)
         if is_stale:
             if swap_basis is None and basis_source == BasisSource.ZERO_COST:
                 self.record_missing_price(event=event, bucket=bucket, direction='receive')
@@ -2039,8 +2054,14 @@ class _CostBasisPass:
                 swap_basis is None and self._is_taxable_receive(event, rule)
                 if is_taxable is None else is_taxable
             )
+            income = event.amount
+            if interest > ZERO and not taxable and swap_basis is None and not (
+                self.rules.has_event_override(event.identifier)
+            ):
+                taxable = True
+                income = interest
             realized_pnl, taxfree_pnl = self.compute_receive_pnl(
-                amount=event.amount,
+                amount=income,
                 basis=basis,
                 basis_source=basis_source,
                 is_taxable=taxable,
@@ -2075,6 +2096,13 @@ class _CostBasisPass:
         the rule counts the entire amount as spent. The lots are consumed in any case.
         """
         assert event.identifier is not None
+        if (
+            event.event_subtype == HistoryEventSubType.DEPOSIT_FOR_WRAPPED and
+            event.event_type == HistoryEventType.DEPOSIT and event.amount > ZERO and
+            isinstance(event, EvmEvent) and event.counterparty == CPT_AAVE_V2 and
+            event.location_label
+        ):
+            self.aave_supply[bucket] = self.aave_supply.get(bucket, ZERO) + event.amount
         interest = self.borrowing.apply(event)
         swap_proceeds = self._swap_proceeds.pop(event.identifier, None)
         result = self.lots.spend(
@@ -2428,6 +2456,7 @@ class _CostBasisPass:
             next_order, buckets = self.lots.serialize_state()
         return json.dumps({
             'method': self.method,
+            'aave_supply': [[key, str(value)] for key, value in self.aave_supply.items()],
             'principal': [[key, str(value)] for key, value in self.borrowing.principal.items()],
             'next_order': next_order,
             'buckets': [[list(bucket), state] for bucket, state in buckets],
@@ -2456,6 +2485,9 @@ class _CostBasisPass:
         self.inherited_receipts = {Bucket(*k): v for k, v in state.get('inherited_receipts', ())}
         self.blocked_buckets = set(starmap(Bucket, state['blocked_buckets']))
         self.invalid_amount_event_ids = set(state['invalid_amount_event_ids'])
+        self.aave_supply = {
+            Bucket(*key): FVal(value) for key, value in state.get('aave_supply', ())
+        }
         self.borrowing.principal = {
             Loan(*key): FVal(value) for key, value in state.get('principal', ())
         }

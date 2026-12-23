@@ -3428,6 +3428,46 @@ def test_ens_migration_skips_incomplete_swap(
 
 
 @pytest.mark.usefixtures('queried_prices')
+def test_aave_v2_supply_replay(database: DBHandler) -> None:
+    """Only withdrawals above the same wallet's remaining supply earn interest."""
+    def withdraw(at: int, amount: str, account: ChecksumEvmAddress = TEST_ADDR1) -> EvmEvent:
+        return _event(
+            at=at, amount=amount, asset=A_DAI, counterparty=CPT_AAVE_V2, location_label=account,
+            event_type=HistoryEventType.WITHDRAWAL,
+            event_subtype=HistoryEventSubType.REDEEM_WRAPPED,
+        )
+
+    _process(database=database, method=CostBasisMethod.FIFO, events=[
+        _event(at=1, amount='100', asset=A_DAI, event_type=HistoryEventType.RECEIVE),
+        _event(
+            at=2, amount='100', asset=A_DAI, counterparty=CPT_AAVE_V2,
+            event_type=HistoryEventType.DEPOSIT,
+            event_subtype=HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+        ),
+        withdraw(3, '40'), withdraw(4, '90', TEST_ADDR2),
+    ])
+    with database.user_write() as cursor:
+        history = DBHistoryEvents(database)
+        withdrawal_id = history.add_history_event(cursor, withdraw(5, '65'))
+        assert withdrawal_id is not None
+        history.add_history_event(cursor, withdraw(6, '2'))
+
+    assert process_balances_and_cost_basis(database, database.msg_aggregator) is True
+    assert _rows(database, 'realized_pnl')[-4:] == [(None,), (None,), ('5',), ('2',)]
+    assert query_pnl_report_summary(
+        database, HistoryEventFilterQuery.make(),
+    )['totals']['total_pnl'] == '7'
+    assert _rows(database) == _full_rebuild_rows(database)
+
+    _add_rule(
+        database, HistoryEventType.WITHDRAWAL, HistoryEventSubType.REDEEM_WRAPPED,
+        counterparty=CPT_AAVE_V2, taxable=False, event_ids=[withdrawal_id],
+    )
+    assert process_cost_basis(database, database.msg_aggregator) is True
+    assert _rows(database, 'realized_pnl')[-2:] == [(None,), ('2',)]
+
+
+@pytest.mark.usefixtures('queried_prices')
 @pytest.mark.parametrize('protocol', [CPT_AAVE_V2, CPT_VAULT])
 def test_borrowing_expense_replay(database: DBHandler, protocol: str) -> None:
     """Principal survives checkpoints, further draws and wallet transfers."""
