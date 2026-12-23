@@ -13,18 +13,25 @@ from rotkehlchen.api.result import OkResult
 from rotkehlchen.api.services.assets import AssetsService
 from rotkehlchen.constants import APPDIR_NAME, DAY_IN_SECONDS, HOUR_IN_SECONDS
 from rotkehlchen.constants.assets import A_ETH, A_ETH_EURE, A_EUR, A_KFEE, A_USD
+from rotkehlchen.db.cache import DBCacheStatic
+from rotkehlchen.db.history_events import DBHistoryEvents
+from rotkehlchen.db.settings import ModifiableDBSettings
 from rotkehlchen.externalapis.ecb import ECBRates, _download
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import GlobalDBHandler
+from rotkehlchen.history.events.structures.types import HistoryEventType
 from rotkehlchen.history.price import PriceHistorian
 from rotkehlchen.history.types import HistoricalPrice, HistoricalPriceOracle
 from rotkehlchen.inquirer import Inquirer
+from rotkehlchen.tasks.cost_basis import process_cost_basis
 from rotkehlchen.tests.utils.constants import A_GBP, A_JPY
+from rotkehlchen.tests.utils.cost_basis_report import make_evm_event
 from rotkehlchen.types import Price, Timestamp
 from rotkehlchen.utils.misc import ts_now
 
 if TYPE_CHECKING:
     from rotkehlchen.assets.asset import Asset
+    from rotkehlchen.db.dbhandler import DBHandler
 
 FRIDAY: Final = Timestamp(915753600)  # 1999-01-08 UTC
 DOWNLOAD: Final = 'rotkehlchen.externalapis.ecb._download'
@@ -460,3 +467,51 @@ def test_refresh_preserves_edited_ecb_rate(inquirer: Inquirer, tmp_path: Path) -
     with patch.object(inquirer, '_ecb', ECBRates(tmp_path, persist=True)):
         for _ in range(2):
             assert query(eur, usd, FRIDAY) == FVal('1.6')
+
+
+@pytest.mark.accounting_update
+@pytest.mark.parametrize('use_clean_caching_directory', [True])
+@pytest.mark.parametrize('should_mock_price_queries', [False])
+@pytest.mark.parametrize('historical_price_oracles_order', [(HistoricalPriceOracle.DEFILLAMA,)])
+@pytest.mark.parametrize('relogin', [False, True])
+def test_ecb_revision_reprices_stored_cost_basis(
+        database: DBHandler,
+        price_historian: PriceHistorian,
+        inquirer: Inquirer,
+        tmp_path: Path,
+        relogin: bool,
+) -> None:
+    def stored_basis() -> FVal:
+        with database.conn.read_ctx() as cursor:
+            return FVal(cursor.execute(
+                'SELECT basis_per_unit FROM event_cost_basis',
+            ).fetchone()[0])
+
+    with database.user_write() as cursor:
+        database.set_settings(cursor, ModifiableDBSettings(
+            main_currency=A_EUR.resolve_to_asset_with_oracles(),
+        ))
+        DBHistoryEvents(database).add_history_events(cursor, [
+            make_evm_event(timestamp=FRIDAY, event_type=HistoryEventType.RECEIVE),
+        ])
+
+    with (
+        patch.object(inquirer, '_ecb', ecb := ECBRates(tmp_path, persist=True)),
+        patch(DOWNLOAD, side_effect=[archive(), archive(LAST.replace('1.2', '1.5') + FIRST)]),
+        patch.object(price_historian._defillama, '_query', return_value={
+            'coins': {'coingecko:ethereum': {'price': '120'}},
+        }) as oracle,
+    ):
+        assert process_cost_basis(database, database.msg_aggregator) is True
+        assert stored_basis() == 100
+        ecb._refresh_at = 0
+        assert price_historian.query_historical_price(A_ETH, A_EUR, FRIDAY) == 80
+        if relogin:
+            DBHistoryEvents(database).apply_manual_price_changes()
+            with database.conn.read_ctx() as cursor:
+                assert database.get_static_cache(
+                    cursor, DBCacheStatic.STALE_COST_BASIS_FROM_TS,
+                ) == str(FRIDAY * 1000)
+        assert process_cost_basis(database, database.msg_aggregator) is True
+        assert stored_basis() == 80
+        oracle.assert_called_once()

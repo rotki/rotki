@@ -1668,14 +1668,24 @@ class GlobalDBHandler:
     @staticmethod
     def invalidate_ecb_prices(days: list[int] | None) -> None:
         """Remove prices for the given UTC days, or all ECB prices if the archive was lost."""
-        source = HistoricalPriceOracle.ECB.serialize_for_db()
+        query = 'DELETE FROM price_history WHERE source_type=?'
+        bindings = [HistoricalPriceOracle.ECB.serialize_for_db()]
+        if days is not None:
+            query += ' AND timestamp IN (SELECT value FROM json_each(?))'
+            bindings.append(json.dumps([day * DAY_IN_SECONDS for day in days]))
+
         with GlobalDBHandler().conn.write_ctx() as cursor:
-            if days is None:
-                cursor.execute('DELETE FROM price_history WHERE source_type=?', (source,))
-            else:
-                cursor.executemany(
-                    'DELETE FROM price_history WHERE source_type=? AND timestamp=?',
-                    [(source, day * DAY_IN_SECONDS) for day in days],
+            # One fiat change rewinds every potentially converted asset. Record
+            # only the earliest day actually used, in the same transaction.
+            earliest = min(cursor.execute(
+                query + ' RETURNING timestamp, from_asset, to_asset', bindings,
+            ), default=None)
+            if earliest is not None:
+                GlobalDBHandler._record_price_change(
+                    write_cursor=cursor,
+                    from_asset=Asset(earliest[1]),
+                    to_asset=Asset(earliest[2]),
+                    timestamp=Timestamp(earliest[0]),
                 )
 
     @staticmethod
@@ -1731,7 +1741,7 @@ class GlobalDBHandler:
                     """,
                     serialized,
                 )
-                GlobalDBHandler._record_manual_price_change(
+                GlobalDBHandler._record_price_change(
                     write_cursor=write_cursor,
                     from_asset=entry.from_asset,
                     to_asset=entry.to_asset,
@@ -1746,15 +1756,15 @@ class GlobalDBHandler:
         return True
 
     @staticmethod
-    def _record_manual_price_change(
+    def _record_price_change(
             write_cursor: DBCursor,
             from_asset: Asset,
             to_asset: Asset,
             timestamp: Timestamp,
     ) -> None:
-        """Record that a manual historical price changed, for every profile to pick up.
+        """Record that a historical price changed, for every profile to pick up.
 
-        Manual prices are shared by all profiles of the data directory, while the cost basis
+        All profiles share manual and ECB prices, while the cost basis
         computed with them is stored per profile, which may not be logged in. Each change gets
         an id that is strictly greater than every earlier one, even within the same millisecond,
         so a profile that has seen every change up to an id never misses a later one.
@@ -1789,7 +1799,7 @@ class GlobalDBHandler:
 
     @staticmethod
     def get_manual_price_changes(after_id: int) -> ManualPriceChanges:
-        """The manual price changes recorded with an id greater than `after_id`, and the id up
+        """The price changes recorded with an id greater than `after_id`, and the id up
         to which older changes were removed (-1 if none were). See ManualPriceChanges."""
         changes = []
         with GlobalDBHandler().conn.read_ctx() as cursor:
@@ -1832,7 +1842,7 @@ class GlobalDBHandler:
                     continue
 
                 if write_cursor.rowcount == 1:
-                    GlobalDBHandler._record_manual_price_change(
+                    GlobalDBHandler._record_price_change(
                         write_cursor=write_cursor,
                         from_asset=entry.from_asset,
                         to_asset=entry.to_asset,
@@ -1880,7 +1890,7 @@ class GlobalDBHandler:
                     f'at {timestamp_to_date(ts=timestamp)}',
                 ) from e
             for demoted_to_asset, demoted_timestamp in demoted_prices:
-                GlobalDBHandler._record_manual_price_change(
+                GlobalDBHandler._record_price_change(
                     write_cursor=write_cursor,
                     from_asset=from_asset,
                     to_asset=Asset(demoted_to_asset),
@@ -2074,7 +2084,7 @@ class GlobalDBHandler:
                 if write_cursor.rowcount == 0:
                     return False
 
-                GlobalDBHandler._record_manual_price_change(
+                GlobalDBHandler._record_price_change(
                     write_cursor=write_cursor,
                     from_asset=entry.from_asset,
                     to_asset=entry.to_asset,
@@ -2128,7 +2138,7 @@ class GlobalDBHandler:
                 (from_asset.identifier, *affected_timestamps),
             )
             GlobalDBHandler.bump_price_misses_generation((from_asset.identifier,))
-            GlobalDBHandler._record_manual_price_change(
+            GlobalDBHandler._record_price_change(
                 write_cursor=write_cursor,
                 from_asset=from_asset,
                 to_asset=to_asset,

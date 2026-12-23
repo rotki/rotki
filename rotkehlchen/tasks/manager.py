@@ -38,6 +38,7 @@ from rotkehlchen.db.cache import DBCacheDynamic, DBCacheStatic
 from rotkehlchen.db.calendar import CalendarEntry
 from rotkehlchen.db.evmtx import DBEvmTx
 from rotkehlchen.db.filtering import EvmTransactionsFilterQuery
+from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.settings import CachedSettings
 from rotkehlchen.db.utils import table_exists
 from rotkehlchen.errors.api import PremiumAuthenticationError, PremiumPermissionError
@@ -950,6 +951,7 @@ class TaskManager:
         ):
             return None
 
+        DBHistoryEvents(self.database).apply_manual_price_changes()
         with self.database.conn.read_ctx() as cursor:
             if self.database.get_settings(cursor).auto_create_profit_events and (
                 self.task_supervisor.has_task(LP_PROFIT_TASK_ID) or (
