@@ -74,6 +74,7 @@ from rotkehlchen.history.events.structures.types import (
     HistoryEventSubType,
     HistoryEventType,
 )
+from rotkehlchen.history.forks import ASSET_FORKS
 from rotkehlchen.locations.constants import (
     LOCATION_ARBITRUM_ONE,
     LOCATION_BITCOIN,
@@ -229,8 +230,8 @@ def test_rebasing_reconciliation_skips_unrelated_events(
             database=database,
             events=[event],
             rebasing_assets=rebasing_assets,
-            treat_eth2_as_eth=False,
-        ) == {}
+            classify=Bucket.from_event,
+        ) == ({}, {})
 
     from_event_mock.assert_not_called()
 
@@ -289,11 +290,11 @@ def test_rebasing_reconciliation_queries_more_than_sqlite_expression_limit(
         identifier=idx + 1,
     ) for idx, tx_hash in enumerate(tx_hashes)]
 
-    points = _get_rebasing_reconciliation_points(
+    points, _ = _get_rebasing_reconciliation_points(
         database=database,
         events=events,
         rebasing_assets=frozenset({A_DAI.identifier}),
-        treat_eth2_as_eth=False,
+        classify=Bucket.from_event,
     )
 
     assert len(points) == transaction_count
@@ -332,8 +333,8 @@ def test_rebasing_reconciliation_uses_highest_block_for_same_timestamp(
         database=database,
         events=events,
         rebasing_assets=frozenset({A_DAI.identifier}),
-        treat_eth2_as_eth=False,
-    ) == {(2, bucket): 101}
+        classify=Bucket.from_event,
+    )[0] == {(2, bucket): 101}
 
 
 def _get_stale_cache_values(database: DBHandler) -> tuple[int | None, int | None]:
@@ -2759,11 +2760,13 @@ def test_healthy_rebasing_token_does_not_query_archive_node(
         node_inquirer.get_historical_token_balance.return_value = None
         chains_aggregator = MagicMock()
         chains_aggregator.get_evm_manager.return_value.node_inquirer = node_inquirer
-        process_historical_balances(
-            database=database,
-            msg_aggregator=messages_aggregator,
-            chains_aggregator=chains_aggregator,
-        )
+        with patch.object(Bucket, 'from_event', wraps=Bucket.from_event) as classify:
+            process_historical_balances(
+                database=database,
+                msg_aggregator=messages_aggregator,
+                chains_aggregator=chains_aggregator,
+            )
+        classify.assert_called_once()
 
         with database.conn.read_ctx() as cursor:
             assert cursor.execute(
@@ -6130,3 +6133,326 @@ def test_lp_events_cannot_generate_legacy_profit(database: DBHandler, key: str) 
             expected_modification_ts=None,
         ) is None
         write.assert_not_called()
+
+
+def test_balance_canonical_order(database: DBHandler) -> None:
+    """Large sequence indexes cannot cross timestamps. Ties follow insertion identifiers."""
+    history = DBHistoryEvents(database)
+    first = _make_balance_event(1000, '10')
+    first.sequence_index = 1500
+    with database.user_write() as cursor:
+        history.add_history_events(write_cursor=cursor, history=[
+            first, _make_balance_event(2000, '2'), _make_balance_event(2000, '3'),
+        ])
+    manager = HistoricalBalancesManager(database)
+    process_historical_balances(database=database, msg_aggregator=database.msg_aggregator)
+    query = HistoricalBalancesFilterQuery.make(timestamp=Timestamp(3))
+    assert manager.get_balances(query) == (False, {A_ETH: FVal(15)})
+    assert manager.get_assets_amounts_event_metrics((A_ETH,), Timestamp(0), Timestamp(3)) == (
+        False, {Timestamp(1): FVal(10), Timestamp(2): FVal(15)},
+    )
+    with database.user_write() as cursor:
+        history.add_history_event(write_cursor=cursor, event=_make_balance_event(3000, '1'))
+    process_historical_balances(
+        database=database, msg_aggregator=database.msg_aggregator, from_ts=TimestampMS(3000),
+    )
+    assert manager.get_balances(query) == (False, {A_ETH: FVal(16)})
+
+
+def test_exact_bucket_totals(database: DBHandler) -> None:
+    other = _make_balance_event(2000, '0.000000000000000001')
+    other.location_label = TEST_ADDR2
+    with database.user_write() as cursor:
+        DBHistoryEvents(database).add_history_events(write_cursor=cursor, history=[
+            _make_balance_event(1000, '1'), other,
+        ])
+    process_historical_balances(database=database, msg_aggregator=database.msg_aggregator)
+    assert HistoricalBalancesManager(database).get_balances(
+        HistoricalBalancesFilterQuery.make(timestamp=Timestamp(2)),
+    ) == (False, {A_ETH: FVal('1.000000000000000001')})
+
+
+def test_netvalue_opening_holdings(database: DBHandler) -> None:
+    untouched = _make_balance_event(1000, '2')
+    untouched.asset = A_BTC
+    spend = _make_balance_event(86400000, '6')
+    spend.event_type = HistoryEventType.SPEND
+    with database.user_write() as cursor:
+        DBHistoryEvents(database).add_history_events(write_cursor=cursor, history=[
+            _make_balance_event(1000), untouched, spend, _make_balance_event(86401000),
+        ])
+    process_historical_balances(database=database, msg_aggregator=database.msg_aggregator)
+    manager = HistoricalBalancesManager(database)
+    assert manager.get_historical_netvalue(Timestamp(2), Timestamp(3)) == (
+        False, ([Timestamp(0)], [{A_ETH.identifier: FVal(10), A_BTC.identifier: FVal(2)}]),
+    )
+    assert manager.get_historical_netvalue(Timestamp(2), Timestamp(86400)) == (
+        False, ([Timestamp(0), Timestamp(86400)], [
+            {A_ETH.identifier: FVal(10), A_BTC.identifier: FVal(2)},
+            {A_ETH.identifier: FVal(4), A_BTC.identifier: FVal(2)},
+        ]),
+    )
+    assert manager.get_historical_netvalue(Timestamp(86400), Timestamp(86400)) == (
+        False, ([Timestamp(86400)], [{A_ETH.identifier: FVal(4), A_BTC.identifier: FVal(2)}]),
+    )
+
+
+def test_unignore_rebuild(database: DBHandler) -> None:
+    with database.user_write() as cursor:
+        DBHistoryEvents(database).add_history_event(
+            write_cursor=cursor, event=_make_balance_event(1000),
+        )
+        database.add_to_ignored_assets(write_cursor=cursor, asset=A_ETH)
+    process_historical_balances(database=database, msg_aggregator=database.msg_aggregator)
+    with database.user_write() as cursor:
+        database.remove_from_ignored_assets(write_cursor=cursor, asset=A_ETH)
+    manager = HistoricalBalancesManager(database)
+    query = HistoricalBalancesFilterQuery.make(timestamp=Timestamp(2))
+    assert manager.get_balances(query) == (True, None)
+    with database.conn.read_ctx() as cursor:
+        assert int(database.get_static_cache(
+            cursor=cursor, name=DBCacheStatic.STALE_BALANCES_FROM_TS,
+        ) or 0) == 1000
+    process_historical_balances(
+        database=database, msg_aggregator=database.msg_aggregator, from_ts=TimestampMS(1000),
+    )
+    assert manager.get_balances(query) == (False, {A_ETH: FVal(10)})
+
+
+@pytest.mark.parametrize('db_settings', [{'auto_create_profit_events': True}])
+def test_incremental_bucket_replay(database: DBHandler) -> None:
+    """Only fresh buckets need opening values, even across batches and profit adjustments."""
+    from rotkehlchen.tasks import historical_balances
+
+    start = ASSET_FORKS[-1].timestamp  # Earlier replays load the holdings of forked assets first.
+    history = DBHistoryEvents(database)
+    untouched = _make_balance_event(start + 1000, '123')
+    untouched.location_label = TEST_ADDR2
+    stopped = _make_balance_event(start + 2000, '3')
+    stopped.asset = A_BTC
+    stopped.event_type = HistoryEventType.SPEND
+    with database.user_write() as cursor:
+        history.add_history_events(cursor, [
+            _make_balance_event(start + 1000), untouched,
+            _liquity_event(start + 2000, '5', deposit=True), stopped,
+        ])
+    assert process_historical_balances(database, database.msg_aggregator) is True
+
+    after_stop = _make_balance_event(start + 4000)
+    after_stop.asset = A_BTC
+    with database.user_write() as cursor:
+        history.add_history_events(cursor, [
+            _liquity_event(start + 3000, '6'), after_stop, _make_balance_event(start + 5000, '2'),
+        ])
+
+    with (
+        patch.object(historical_balances, 'METRICS_BATCH_SIZE', 1),
+        patch.object(
+            historical_balances, '_load_bucket_balances_before_ts',
+            wraps=historical_balances._load_bucket_balances_before_ts,
+        ) as load,
+        patch.object(Bucket, 'from_event', wraps=Bucket.from_event) as classify,
+    ):
+        assert process_historical_balances(
+            database, database.msg_aggregator, from_ts=TimestampMS(start + 3000),
+        ) is True
+
+    assert classify.call_count == 4  # Three replayed events and the new reward.
+    load.assert_called_once()
+    assert load.call_args.kwargs['buckets'] == {
+        Bucket(LOCATION_ETHEREUM, TEST_ADDR1, None, A_ETH.identifier),
+        Bucket(LOCATION_ETHEREUM, TEST_ADDR1, CPT_LIQUITY, A_ETH.identifier),
+    }
+    query = HistoricalBalancesFilterQuery.make(timestamp=Timestamp(start // 1000 + 5))
+    manager = HistoricalBalancesManager(database)
+    _, incremental = manager.get_balances(query, group_by_account=True)
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            "SELECT amount FROM history_events WHERE subtype='reward'",
+        ).fetchall() == [('1',)]
+        assert cursor.execute(
+            'SELECT metric_value FROM event_metrics WHERE timestamp=?', (start + 5000,),
+        ).fetchall() == [('13',)]
+        assert cursor.execute(
+            'SELECT 1 FROM event_metrics WHERE timestamp=?', (start + 4000,),
+        ).fetchone() is None
+
+    assert process_historical_balances(database, database.msg_aggregator) is True
+    _, rebuilt = manager.get_balances(query, group_by_account=True)
+    assert rebuilt == incremental
+
+
+@pytest.mark.parametrize('db_settings', [{'auto_create_profit_events': True}])
+@pytest.mark.parametrize('interleaved', [False, True])
+def test_profit_split_replay_order(database: DBHandler, interleaved: bool) -> None:
+    """The first pass must already follow the order of the rewritten history."""
+    from rotkehlchen.tasks import historical_balances
+
+    history = DBHistoryEvents(database)
+    with database.user_write() as cursor:
+        history.add_history_events(cursor, [
+            _make_balance_event(1000), _liquity_event(2000, '5', deposit=True),
+        ])
+    assert process_historical_balances(database, database.msg_aggregator)
+    withdrawal = _liquity_event(3000, '6')
+    with database.user_write() as cursor:
+        history.add_history_event(cursor, withdrawal)
+        if interleaved:
+            history.add_history_event(cursor, _make_balance_event(3000, '2'))
+            following = _make_balance_event(3000, '3')
+            following.group_identifier = withdrawal.group_identifier
+            following.sequence_index = 1
+            history.add_history_event(cursor, following)
+
+    manager = HistoricalBalancesManager(database)
+    query = HistoricalBalancesFilterQuery.make(timestamp=Timestamp(3))
+    with patch.object(historical_balances, 'METRICS_BATCH_SIZE', 1):
+        for start in (TimestampMS(3000), None):
+            assert process_historical_balances(database, database.msg_aggregator, from_ts=start)
+            assert manager.get_balances(query) == (False, {A_ETH: FVal(16 if interleaved else 11)})
+            with database.conn.read_ctx() as cursor:
+                assert cursor.execute(
+                    'SELECT he.sequence_index, em.sequence_index, em.metric_value '
+                    'FROM event_metrics em JOIN history_events he '
+                    'ON he.identifier=em.event_identifier '
+                    'WHERE em.timestamp=3000 AND em.protocol IS NULL '
+                    'ORDER BY he.sequence_index, he.identifier',
+                ).fetchall() == (
+                    [(0, 0, '7'), (0, 0, '8'), (1, 1, '13'), (2, 2, '16')] if interleaved else
+                    [(0, 0, '6'), (1, 1, '11')]
+                )
+
+
+@pytest.mark.parametrize('amount', ['3', '12'])
+def test_self_transfer_closing_balance(database: DBHandler, amount: str) -> None:
+    """Both legs affect one bucket, even when the recorded opening balance is incomplete."""
+    transfer = _make_balance_event(2000, amount)
+    transfer.event_type = HistoryEventType.TRANSFER
+    transfer.address = TEST_ADDR1
+    history = DBHistoryEvents(database)
+    with database.user_write() as cursor:
+        history.add_history_events(cursor, [_make_balance_event(1000, '9'), transfer])
+    assert process_historical_balances(database, database.msg_aggregator)
+    manager = HistoricalBalancesManager(database)
+    assert manager.get_balances(HistoricalBalancesFilterQuery.make(timestamp=Timestamp(2))) == (
+        False, {A_ETH: FVal(9)},
+    )
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT metric_value FROM event_metrics WHERE timestamp=2000',
+        ).fetchall() == [('9',)]
+    with database.user_write() as cursor:
+        history.add_history_event(cursor, _make_balance_event(3000, '1'))
+    assert process_historical_balances(
+        database, database.msg_aggregator, from_ts=TimestampMS(3000),
+    )
+    assert manager.get_balances(HistoricalBalancesFilterQuery.make(timestamp=Timestamp(3))) == (
+        False, {A_ETH: FVal(10)},
+    )
+
+
+def test_legacy_self_transfer_metrics(database: DBHandler) -> None:
+    """Older replays persisted the intermediate debit before the closing credit."""
+    history = DBHistoryEvents(database)
+    transfer = _make_balance_event(2000, '3')
+    transfer.event_type = HistoryEventType.TRANSFER
+    transfer.address = TEST_ADDR1
+    with database.user_write() as cursor:
+        opening = history.add_history_event(cursor, _make_balance_event(1000, '9'))
+        event_id = history.add_history_event(cursor, transfer)
+    assert opening is not None and event_id is not None
+    assert process_historical_balances(database, database.msg_aggregator)
+    assert _flush_metrics_batch(
+        database=database,
+        metrics_batch=[
+            (opening, LOCATION_ETHEREUM, TEST_ADDR1, None, 'balance', '9', 'ETH', 1000, 0, 1000),
+            (event_id, LOCATION_ETHEREUM, TEST_ADDR1, None, 'balance', '6', 'ETH', 2000, 0, 2000),
+            (event_id, LOCATION_ETHEREUM, TEST_ADDR1, None, 'balance', '9', 'ETH', 2000, 0, 2000),
+        ],
+        from_ts=None,
+        first_batch_written=False,
+    )
+    manager = HistoricalBalancesManager(database)
+    query = HistoricalBalancesFilterQuery.make(timestamp=Timestamp(2))
+    assert manager.get_balances(query) == (False, {A_ETH: FVal(9)})
+    assert manager.get_historical_netvalue(Timestamp(0), Timestamp(2)) == (
+        False, ([Timestamp(0)], [{'ETH': FVal(9)}]),
+    )
+    assert manager.get_assets_amounts_event_metrics((A_ETH,), Timestamp(0), Timestamp(2)) == (
+        False, {Timestamp(1): FVal(9), Timestamp(2): FVal(9)},
+    )
+    with database.user_write() as cursor:
+        history.add_history_event(cursor, _make_balance_event(3000, '1'))
+    assert process_historical_balances(
+        database, database.msg_aggregator, from_ts=TimestampMS(3000),
+    )
+    assert manager.get_balances(HistoricalBalancesFilterQuery.make(timestamp=Timestamp(3))) == (
+        False, {A_ETH: FVal(10)},
+    )
+
+
+@pytest.mark.parametrize('db_settings', [{'auto_create_profit_events': True}])
+def test_profit_split_moves_rebasing_checkpoint(database: DBHandler) -> None:
+    """A shifted transfer must still reconcile only after all same-time token activity."""
+    withdrawal = _liquity_event(3000, '6')
+    shifted = _make_balance_event(3000, '2')
+    shifted.tx_ref = withdrawal.tx_ref
+    shifted.group_identifier = withdrawal.group_identifier
+    shifted.sequence_index = 1
+    shifted.asset = A_DAI
+    spend = _make_balance_event(3000, '5')
+    spend.sequence_index = 1
+    spend.asset = A_DAI
+    spend.event_type = HistoryEventType.SPEND
+    with database.user_write() as cursor:
+        _add_test_evm_transactions(database, cursor, [
+            (withdrawal.tx_ref, Timestamp(3), 101), (spend.tx_ref, Timestamp(3), 100),
+        ])
+        DBHistoryEvents(database).add_history_events(cursor, [
+            _make_balance_event(1000), _liquity_event(2000, '5', deposit=True),
+            withdrawal, shifted, spend,
+        ])
+
+    with (
+        patch.object(GlobalDBHandler, 'get_asset_ids_with_flag', return_value={A_DAI.identifier}),
+        patch(
+            'rotkehlchen.tasks.historical_balances._query_rebasing_balance',
+            return_value=(FVal(3), None),
+        ) as query,
+    ):
+        assert process_historical_balances(database, database.msg_aggregator)
+    query.assert_called_once()
+    assert query.call_args.kwargs['event'].tx_ref == withdrawal.tx_ref
+    assert query.call_args.kwargs['block_number'] == 101
+    _, balances = HistoricalBalancesManager(database).get_balances(
+        HistoricalBalancesFilterQuery.make(timestamp=Timestamp(3), asset=A_DAI),
+    )
+    assert balances == {A_DAI: FVal(3)}
+
+
+@pytest.mark.parametrize('db_settings', [{'auto_create_profit_events': True}])
+def test_profit_split_equal_rewards(database: DBHandler) -> None:
+    """A second withdrawal can consume principal before the first withdrawal resumes."""
+    other = _liquity_event(3000, '3')
+    other.sequence_index = 1
+    with database.user_write() as cursor:
+        DBHistoryEvents(database).add_history_events(cursor, [
+            _make_balance_event(1000), _liquity_event(2000, '5', deposit=True),
+            other, _liquity_event(3000, '8'),
+        ])
+
+    for start in (None, TimestampMS(3000), None):
+        assert process_historical_balances(database, database.msg_aggregator, from_ts=start)
+        with database.conn.read_ctx() as cursor:
+            assert cursor.execute(
+                'SELECT subtype, amount FROM history_events WHERE timestamp=3000 '
+                'ORDER BY sequence_index, identifier',
+            ).fetchall() == [
+                ('reward', '3'), ('withdraw from protocol', '3'),
+                ('reward', '3'), ('withdraw from protocol', '2'),
+            ]
+            assert cursor.execute(
+                'SELECT metric_value FROM event_metrics WHERE timestamp=3000 '
+                'AND protocol=? ORDER BY sequence_index',
+                (CPT_LIQUITY,),
+            ).fetchall() == [('2',), ('0',)]

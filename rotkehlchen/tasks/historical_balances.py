@@ -3,6 +3,8 @@ import logging
 import time
 from collections import defaultdict
 from enum import StrEnum
+from functools import partial
+from itertools import batched, groupby
 from typing import TYPE_CHECKING, Final, Literal, NamedTuple
 
 from eth_utils import is_address, to_checksum_address
@@ -38,8 +40,10 @@ from rotkehlchen.db.cache import DBCacheStatic, invalidate_deleted_event_caches
 from rotkehlchen.db.constants import (
     HISTORY_MAPPING_KEY_STATE,
     LP_PROFIT_EXTRA_DATA_KEY,
+    SQL_VARIABLE_CHUNK_SIZE,
     HistoryMappingState,
 )
+from rotkehlchen.db.event_metrics import latest_balance_metrics
 from rotkehlchen.db.filtering import HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents, get_bitcoin_counterparty_addresses
 from rotkehlchen.db.settings import CachedSettings
@@ -57,6 +61,7 @@ from rotkehlchen.history.data_issues.bucket_state import (
     invalidate_swapped_asset_identities,
     make_bucket_key,
     replace_bucket_stops,
+    wallet_bucket_assets,
 )
 from rotkehlchen.history.data_issues.constants import IssueKind, IssueState
 from rotkehlchen.history.data_issues.manager import (
@@ -114,12 +119,13 @@ from rotkehlchen.utils.misc import ts_ms_to_sec, ts_now, ts_sec_to_ms
 from rotkehlchen.utils.mixins.lockable import skip_if_running
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Iterator, Mapping, Sequence
 
     from rotkehlchen.chain.aggregator import ChainsAggregator
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.drivers.sqlite import DBCursor
     from rotkehlchen.history.events.structures.base import HistoryBaseEntry
+    from rotkehlchen.history.forks import AssetFork
     from rotkehlchen.user_messages import MessagesAggregator
 
 logger = logging.getLogger(__name__)
@@ -303,10 +309,6 @@ class Bucket(NamedTuple):
     location_label: str | None
     protocol: str | None
     asset: str
-
-    @classmethod
-    def from_db(cls, row: tuple[str, str | None, str | None, str]) -> Bucket:
-        return cls(location=row[0], location_label=row[1], protocol=row[2], asset=row[3])
 
     def serialize(self) -> dict[str, str | None]:
         return {
@@ -595,38 +597,124 @@ type RebasingReconciliationPoints = dict[tuple[int, Bucket], int | None]
 def _load_bucket_balances_before_ts(
         database: DBHandler,
         from_ts: TimestampMS,
-        anchors: ModifiedBuckets,
+        buckets: set[Bucket],
+        treat_eth2_as_eth: bool,
 ) -> dict[Bucket, FVal]:
-    """Load the latest balance per bucket before from_ts.
+    """Seek each requested bucket in the latest-balance index, including legacy ETH2 rows.
 
-    We use MAX(sort_key) to identify the most recent row per bucket,
-    relying on SQLite's bare column behavior to return non-aggregated columns from
-    that row. See https://www.sqlite.org/lang_select.html#bareagg
+    Only a recorded zero establishes that a delegation was fully returned.
     """
-    bucket_balances: dict[Bucket, FVal] = {}
+    balances: dict[Bucket, FVal] = {}
+    requested = [
+        bucket._replace(asset=asset)
+        for bucket in buckets
+        for asset in wallet_bucket_assets(bucket.asset, treat_eth2_as_eth)
+    ]
     with database.conn.read_ctx() as cursor:
-        treat_eth2_as_eth = CachedSettings().get_entry('treat_eth2_as_eth') is True
-        cursor.execute(
-            """
-            SELECT location, location_label, protocol, asset, metric_value, timestamp,
-                event_identifier, MAX(sort_key)
-            FROM event_metrics WHERE metric_key = ? AND timestamp < ?
-            GROUP BY location, location_label, protocol, asset
-            """,
-            (EventMetricKey.BALANCE.serialize(), from_ts),
-        )
-        for row in cursor:
-            asset = (
-                A_ETH.identifier if treat_eth2_as_eth is True and row[3] == A_ETH2.identifier else
-                row[3]
-            )
-            bucket = Bucket.from_db((row[0], row[1], row[2], asset))
-            bucket_balances[bucket] = bucket_balances.get(bucket, ZERO) + FVal(row[4])
-            if from_ts <= ASSET_FORKS[-1].timestamp:
-                anchors[bucket] = (row[5], row[6])
+        for chunk in batched(requested, (SQL_VARIABLE_CHUNK_SIZE - 2) // 4, strict=False):
+            for location, label, protocol, asset, value in cursor.execute(
+                f"""WITH requested(location, label, protocol, asset) AS (
+                        VALUES {','.join(['(?, ?, ?, ?)'] * len(chunk))}
+                    )
+                    SELECT r.*, (
+                        SELECT metric_value FROM event_metrics
+                        WHERE metric_key = ? AND location = r.location
+                            AND location_label IS r.label AND protocol IS r.protocol
+                            AND asset = r.asset AND timestamp < ?
+                        ORDER BY timestamp DESC, sequence_index DESC, event_identifier DESC,
+                                 id DESC LIMIT 1
+                    ) FROM requested r""",
+                [*(field for bucket in chunk for field in bucket),
+                 EventMetricKey.BALANCE.serialize(), from_ts],
+            ):
+                if value is not None:
+                    key = Bucket(
+                        location, label, protocol,
+                        A_ETH.identifier if treat_eth2_as_eth and asset == A_ETH2.identifier else asset,  # noqa: E501
+                    )
+                    balances[key] = balances.get(key, ZERO) + FVal(value)
 
-    log.debug('Loaded %s bucket balances before ts=%s', len(bucket_balances), from_ts)
-    return bucket_balances
+    return balances
+
+
+def _load_fork_balances_before_ts(
+        database: DBHandler,
+        from_ts: TimestampMS,
+        forks: Sequence[AssetFork],
+        treat_eth2_as_eth: bool,
+) -> tuple[dict[Bucket, FVal], ModifiedBuckets]:
+    """Load the opening balances of all buckets a pending fork can read or credit.
+
+    A fork credits holdings that no replayed event touches, so they cannot wait for the
+    prefetch of an event batch. Each balance comes with the event its fork metric refers to.
+    """
+    balances: dict[Bucket, FVal] = {}
+    anchors: ModifiedBuckets = {}
+    if len(forks) == 0:
+        return balances, anchors
+
+    assets = sorted({
+        asset
+        for fork in forks
+        for forked in (fork.parent, fork.child)
+        for asset in wallet_bucket_assets(forked, treat_eth2_as_eth)
+    })
+    with database.conn.read_ctx() as cursor:
+        for location, label, protocol, asset, value, event_id, timestamp in latest_balance_metrics(
+            cursor=cursor,
+            filters=f"AND timestamp < ? AND asset IN ({','.join('?' * len(assets))})",
+            bindings=(from_ts, *assets),
+        ):
+            bucket = Bucket(
+                location, label, protocol,
+                A_ETH.identifier if treat_eth2_as_eth and asset == A_ETH2.identifier else asset,
+            )
+            balances[bucket] = balances.get(bucket, ZERO) + FVal(value)
+            anchor = (timestamp, event_id)
+            anchors[bucket] = max(anchors.get(bucket, anchor), anchor)
+
+    return balances, anchors
+
+
+def _events_with_bucket_effects(
+        database: DBHandler,
+        events: Sequence[HistoryBaseEntry],
+        from_ts: TimestampMS | None,
+        balances: dict[Bucket, FVal],
+        treat_eth2_as_eth: bool,
+        classify: Callable[[HistoryBaseEntry], BucketEffects],
+        rebasing_effects: dict[int, BucketEffects],
+) -> Iterator[tuple[HistoryBaseEntry, BucketEffects]]:
+    """Reuse reconciliation effects and prefetch only unseen buckets before each replay batch.
+
+    Retained stops are already in balances. Earlier batches own their running balances even
+    after the corresponding metrics have been flushed.
+    """
+    def effects(event: HistoryBaseEntry) -> BucketEffects:
+        if event.identifier is not None and event.identifier in rebasing_effects:
+            return rebasing_effects.pop(event.identifier)
+        return classify(event)
+
+    if from_ts is None or from_ts == 0:
+        for event in events:
+            yield event, effects(event)
+        return
+
+    looked_up = set(balances)
+    for batch in batched(events, METRICS_BATCH_SIZE, strict=False):
+        prepared = [(event, effects(event)) for event in batch]
+        if len(missing := {
+            bucket for _, directions in prepared for bucket, _ in directions
+            if bucket not in looked_up
+        }) != 0:
+            looked_up.update(missing)
+            balances.update(_load_bucket_balances_before_ts(
+                database=database,
+                from_ts=from_ts,
+                buckets=missing,
+                treat_eth2_as_eth=treat_eth2_as_eth,
+            ))
+        yield from prepared
 
 
 def resolve_bucket_asset_ids(
@@ -654,10 +742,9 @@ def _get_rebasing_reconciliation_points(
         database: DBHandler,
         events: Sequence[HistoryBaseEntry],
         rebasing_assets: frozenset[str],
-        treat_eth2_as_eth: bool,
-        swapped_asset_ids: Mapping[str, str] | None = None,
-) -> RebasingReconciliationPoints:
-    """Return the final rebasing event per timestamp and bucket with its highest block.
+        classify: Callable[[HistoryBaseEntry], BucketEffects],
+) -> tuple[RebasingReconciliationPoints, dict[int, BucketEffects]]:
+    """Return reconciliation points and the rebasing effects already classified for replay.
 
     Events are processed by timestamp and sequence index, while chains with sub-second blocks can
     have multiple blocks at the same timestamp whose log indexes do not preserve block order.
@@ -665,9 +752,10 @@ def _get_rebasing_reconciliation_points(
     end-of-block balance covers every event applied for that timestamp and no later event.
     """
     if len(rebasing_assets) == 0:
-        return {}
+        return {}, {}
 
-    event_buckets: list[tuple[EvmEvent, list[Bucket]]] = []
+    effects: dict[int, BucketEffects] = {}
+    rebasing_events: list[EvmEvent] = []
     transaction_keys: set[tuple[bytes, int]] = set()
     for event in events:
         if (
@@ -677,16 +765,11 @@ def _get_rebasing_reconciliation_points(
         ):
             continue
 
-        if len(buckets := [
-            bucket for bucket, _direction in Bucket.from_event(
-                event=event,
-                treat_eth2_as_eth=treat_eth2_as_eth,
-                swapped_asset_ids=swapped_asset_ids,
-            )
-        ]) == 0:
+        effects[event.identifier] = classify(event)
+        if len(effects[event.identifier]) == 0:
             continue
 
-        event_buckets.append((event, buckets))
+        rebasing_events.append(event)
         transaction_keys.add((
             bytes(event.tx_ref),
             location_to_chain_id(event.location),
@@ -711,16 +794,16 @@ def _get_rebasing_reconciliation_points(
 
     last_points: dict[tuple[int, TimestampMS, Bucket], tuple[int, int]] = {}
     missing_points: dict[tuple[bytes, int, Bucket], int] = {}
-    for event, buckets in event_buckets:
+    for event in rebasing_events:
         assert event.identifier is not None
         chain_id = location_to_chain_id(event.location)
         tx_key = (bytes(event.tx_ref), chain_id)
         if (block_number := transaction_blocks.get(tx_key)) is None:
-            for bucket in buckets:
+            for bucket, _ in effects[event.identifier]:
                 missing_points[*tx_key, bucket] = event.identifier
             continue
 
-        for bucket in buckets:
+        for bucket, _ in effects[event.identifier]:
             point_key = (chain_id, event.timestamp, bucket)
             previous = last_points.get(point_key)
             last_points[point_key] = (
@@ -735,7 +818,43 @@ def _get_rebasing_reconciliation_points(
         **{(event_identifier, bucket): None for (
             _tx_hash, _chain_id, bucket,
         ), event_identifier in missing_points.items()},
-    }
+    }, effects
+
+
+def _reorder_after_profit_split(
+        reward: HistoryBaseEntry,
+        remaining: list[tuple[HistoryBaseEntry, BucketEffects]],
+        rebasing_assets: frozenset[str],
+        points: RebasingReconciliationPoints,
+) -> None:
+    """Mirror the SQL sequence shift and restore replay order within this timestamp.
+    A rebasing checkpoint belongs to the last event with a known block, even when
+    another transaction now sorts last. The highest block itself is unchanged.
+    """
+    for event, _ in remaining:
+        if event is not reward and event.group_identifier == reward.group_identifier:
+            event.sequence_index += 1
+
+    remaining.sort(key=lambda pair: (pair[0].sequence_index, pair[0].identifier or 0))
+    if not points:
+        return
+
+    last: dict[Bucket, int] = {}
+    missing: set[tuple[bytes, Bucket]] = set()
+    for event, directions in reversed(remaining):
+        if not isinstance(event, EvmEvent) or event.asset.identifier not in rebasing_assets:
+            continue
+
+        assert event.identifier is not None
+        for bucket, _ in directions:
+            key = (event.identifier, bucket)
+            if key in points and points[key] is None:
+                # Missing-block checkpoints stay on the last leg of their own transaction.
+                missing.add((event.tx_ref, bucket))
+            elif (event.tx_ref, bucket) not in missing:
+                final_id = last.setdefault(bucket, event.identifier)
+                if final_id != event.identifier and key in points:
+                    points[final_id, bucket] = points.pop(key)
 
 
 def _query_rebasing_balance(
@@ -897,10 +1016,11 @@ def process_historical_balances(
 
     modified_buckets: ModifiedBuckets = {}
     if from_ts is not None:
-        bucket_balances = _load_bucket_balances_before_ts(
+        bucket_balances, modified_buckets = _load_fork_balances_before_ts(
             database=database,
             from_ts=from_ts,
-            anchors=modified_buckets,
+            forks=forks,
+            treat_eth2_as_eth=treat_eth2_as_eth,
         )
         with database.conn.read_ctx() as cursor:
             retained_stops = get_retained_stops(cursor=cursor, from_ts=from_ts)
@@ -912,18 +1032,6 @@ def process_historical_balances(
                 protocol=protocol or None,
                 asset=A_ETH.identifier if treat_eth2_as_eth and asset == A_ETH2 else asset,
             )] = stop.negative_amount
-
-    swapped_asset_ids = resolve_bucket_asset_ids(
-        events=events,
-        treat_eth2_as_eth=treat_eth2_as_eth,
-    )
-    rebasing_reconciliation_points = _get_rebasing_reconciliation_points(
-        database=database,
-        events=events,
-        rebasing_assets=rebasing_assets,
-        treat_eth2_as_eth=treat_eth2_as_eth,
-        swapped_asset_ids=swapped_asset_ids,
-    )
 
     if (total_events := len(events)) == 0 and not (forks and bucket_balances):
         log.debug('No events to process for historical balances')
@@ -949,8 +1057,28 @@ def process_historical_balances(
             )
         return True
 
+    classify = partial(
+        Bucket.from_event,
+        treat_eth2_as_eth=treat_eth2_as_eth,
+        swapped_asset_ids=resolve_bucket_asset_ids(events, treat_eth2_as_eth),
+        single_exchange_labels=single_exchange_labels,
+    )
+    rebasing_reconciliation_points, rebasing_effects = _get_rebasing_reconciliation_points(
+        database=database,
+        events=events,
+        rebasing_assets=rebasing_assets,
+        classify=classify,
+    )
+    prepared_events = _events_with_bucket_effects(
+        database=database,
+        events=events,
+        from_ts=from_ts,
+        balances=bucket_balances,
+        treat_eth2_as_eth=treat_eth2_as_eth,
+        classify=classify,
+        rebasing_effects=rebasing_effects,
+    )
     auto_create_profit_events = settings.auto_create_profit_events is not False
-    expected_modification_ts = modification_ts_at_start
     metrics_batch: list[MetricRow] = []
 
     def apply_forks(through: TimestampMS) -> None:
@@ -985,66 +1113,74 @@ def process_historical_balances(
     run_state = BucketRunState[Bucket](make_key=_bucket_key)
     resolved_rebasing_events: list[EventIssueScope] = []
     first_batch_written, send_ws_every = False, msg_aggregator.how_many_events_per_ws(total_events)
-    try:
-        for idx, event in enumerate(events):
-            if forks:
+
+    def ordered_events() -> Iterator[tuple[HistoryBaseEntry, BucketEffects]]:
+        """A split can reorder the rest of its timestamp, including other transactions
+        and events beyond the current prefetch batch. Buffer only that suffix on a split.
+        """
+        nonlocal total_events
+        if not auto_create_profit_events:
+            for event, directions in prepared_events:
                 apply_forks(event.timestamp)
-            if len(bucket_directions := Bucket.from_event(
-                event=event,
-                treat_eth2_as_eth=treat_eth2_as_eth,
-                swapped_asset_ids=swapped_asset_ids,
-                single_exchange_labels=single_exchange_labels,
-            )) != 0:
-                adjustment = None
-                if auto_create_profit_events:
-                    adjustment = _maybe_add_profit_event(
-                        database=database,
-                        event=event,
-                        bucket_balances=bucket_balances,
-                        rebasing_assets=rebasing_assets,
-                        bucket_directions=bucket_directions,
-                        negative_balance_dust_threshold=negative_balance_dust_threshold,
-                        expected_modification_ts=expected_modification_ts,
-                    )
-                if adjustment is None:
-                    _apply_to_buckets(
-                        database=database,
-                        event=event,
-                        bucket_balances=bucket_balances,
-                        chains_aggregator=chains_aggregator,
-                        metrics_batch=metrics_batch,
-                        modified_buckets=modified_buckets,
-                        run_state=run_state,
-                        resolved_rebasing_events=resolved_rebasing_events,
-                        last_run_ts=last_run_ts,
-                        rebasing_assets=rebasing_assets,
-                        rebasing_reconciliation_points=rebasing_reconciliation_points,
-                        treat_eth2_as_eth=treat_eth2_as_eth,
-                        negative_balance_dust_threshold=negative_balance_dust_threshold,
-                        bucket_directions=bucket_directions,
-                        swapped_asset_ids=swapped_asset_ids,
-                        single_exchange_labels=single_exchange_labels,
-                    )
-                else:
-                    events_to_apply, expected_modification_ts = adjustment
-                    for event_to_apply in events_to_apply:
-                        _apply_to_buckets(
-                            database=database,
-                            event=event_to_apply,
-                            bucket_balances=bucket_balances,
-                            chains_aggregator=chains_aggregator,
-                            metrics_batch=metrics_batch,
-                            modified_buckets=modified_buckets,
-                            run_state=run_state,
-                            resolved_rebasing_events=resolved_rebasing_events,
-                            last_run_ts=last_run_ts,
+                yield event, directions
+            return
+
+        expected_modification_ts = modification_ts_at_start
+        split_rewards: defaultdict[int, list[int]] = defaultdict(list)
+        for timestamp, same_time in groupby(prepared_events, key=lambda pair: pair[0].timestamp):
+            apply_forks(timestamp)
+            split_rewards.clear()
+            pending = iter(same_time)
+            while (current := next(pending, None)) is not None:
+                event, directions = current
+                assert event.identifier is not None
+                if directions and (adjustment := _maybe_add_profit_event(
+                    database=database,
+                    event=event,
+                    bucket_balances=bucket_balances,
+                    rebasing_assets=rebasing_assets,
+                    bucket_directions=directions,
+                    negative_balance_dust_threshold=negative_balance_dust_threshold,
+                    expected_modification_ts=expected_modification_ts,
+                    split_rewards=split_rewards.get(event.identifier, ()),
+                )) is not None:
+                    reward, expected_modification_ts = adjustment
+                    if reward is not event:
+                        assert reward.identifier is not None
+                        split_rewards[event.identifier].append(reward.identifier)
+                        total_events += 1
+                        remaining = [current, *pending, (reward, classify(reward))]
+                        _reorder_after_profit_split(
+                            reward=reward,
+                            remaining=remaining,
                             rebasing_assets=rebasing_assets,
-                            rebasing_reconciliation_points=rebasing_reconciliation_points,
-                            treat_eth2_as_eth=treat_eth2_as_eth,
-                            negative_balance_dust_threshold=negative_balance_dust_threshold,
-                            swapped_asset_ids=swapped_asset_ids,
-                            single_exchange_labels=single_exchange_labels,
+                            points=rebasing_reconciliation_points,
                         )
+                        pending = iter(remaining)
+                        continue
+
+                    directions = classify(reward)
+
+                yield event, directions
+
+    try:
+        for idx, (event, directions) in enumerate(ordered_events()):
+            if directions:
+                _apply_to_buckets(
+                    database=database,
+                    event=event,
+                    bucket_balances=bucket_balances,
+                    chains_aggregator=chains_aggregator,
+                    metrics_batch=metrics_batch,
+                    modified_buckets=modified_buckets,
+                    run_state=run_state,
+                    resolved_rebasing_events=resolved_rebasing_events,
+                    last_run_ts=last_run_ts,
+                    rebasing_assets=rebasing_assets,
+                    rebasing_reconciliation_points=rebasing_reconciliation_points,
+                    negative_balance_dust_threshold=negative_balance_dust_threshold,
+                    bucket_directions=directions,
+                )
 
             if idx % MIN_EVENTS_PROCESSED_TO_SLEEP == 0:
                 time.sleep(0)  # release the GIL so concurrent DB readers interleave
@@ -1123,11 +1259,7 @@ def process_historical_balances(
             message_type=WSMessageType.HISTORICAL_BALANCE_PROCESSING_COMPLETED,
             data={},
         )
-    log.debug(
-        'Completed historical balance processing for %s events with %s modified buckets',
-        total_events,
-        len(modified_buckets),
-    )
+    log.debug('Completed historical balance processing for %s events', total_events)
     return True
 
 
@@ -1465,22 +1597,19 @@ def _apply_to_buckets(
         last_run_ts: Timestamp | None,
         rebasing_assets: frozenset[str],
         rebasing_reconciliation_points: RebasingReconciliationPoints,
-        treat_eth2_as_eth: bool,
         negative_balance_dust_threshold: FVal,
-        bucket_directions: BucketEffects | None = None,
-        swapped_asset_ids: Mapping[str, str] | None = None,
-        single_exchange_labels: Mapping[str, str] | None = None,
+        bucket_directions: BucketEffects,
 ) -> None:
     """Apply the given event to the buckets it affects."""
-    if bucket_directions is None:
-        bucket_directions = Bucket.from_event(
-            event=event,
-            treat_eth2_as_eth=treat_eth2_as_eth,
-            swapped_asset_ids=swapped_asset_ids,
-            single_exchange_labels=single_exchange_labels,
-        )
-    if len(bucket_directions) == 0:
-        return
+    # A self-transfer has one closing balance. Applying its debit independently can
+    # create a false negative stop before the matching credit reaches the same bucket.
+    self_transfer = (
+        len(bucket_directions) == 2 and
+        bucket_directions[0][0] == bucket_directions[1][0] and
+        bucket_directions[0][1] != bucket_directions[1][1]
+    )
+    if self_transfer:
+        bucket_directions = bucket_directions[:1]
 
     for bucket_idx, (bucket, direction) in enumerate(bucket_directions):
         if (
@@ -1540,7 +1669,7 @@ def _apply_to_buckets(
             bucket_balances[bucket] = event.amount
             continue
 
-        raw_new_balance = (
+        raw_new_balance = current_balance if self_transfer else (
             current_balance + event.amount if direction == EventDirection.IN else
             current_balance - event.amount
         )
@@ -1749,8 +1878,12 @@ def _maybe_add_profit_event(
         negative_balance_dust_threshold: FVal,
         bucket_directions: BucketEffects,
         expected_modification_ts: str | None,
-) -> tuple[tuple[OnchainEvent, ...], str | None] | None:
-    """Return adjusted events and the history marker after our own writes, if yield was earned.
+        split_rewards: Sequence[int] = (),
+) -> tuple[OnchainEvent, str | None] | None:
+    """Return the reward and updated history marker, if yield was earned.
+
+    A full conversion returns the original event with its new type. A split returns a new
+    reward to apply before the withdrawal, whose amount changed but whose effects still apply.
 
     Profit adjustments change source history permanently. Check the revision under the writer
     lock: a deletion can invalidate the opening balance or any batch, even if IDs were reused.
@@ -1802,8 +1935,10 @@ def _maybe_add_profit_event(
         ):
             raise StaleHistoryError
 
-        if write_cursor.execute(
-            'SELECT COUNT(*) FROM history_events he '
+        # Reordering can consume more principal after a split. Only rewards already
+        # split off this withdrawal in this replay are exempt from the duplicate check.
+        for reward_id, in write_cursor.execute(
+            'SELECT he.identifier FROM history_events he '
             'JOIN chain_events_info cei ON he.identifier = cei.identifier '
             'WHERE group_identifier=? AND type=? AND subtype=? '
             'AND location_label=? AND asset=? AND amount=? AND counterparty=?',
@@ -1816,8 +1951,9 @@ def _maybe_add_profit_event(
                 str(profit_amount := abs(new_balance)),
                 bucket.protocol,
             ),
-        ).fetchone()[0] != 0:
-            return None
+        ):
+            if reward_id not in split_rewards:
+                return None
 
         # If the entire amount of the withdrawal is profit, convert the withdrawal itself
         # to an receive/reward event
@@ -1839,7 +1975,7 @@ def _maybe_add_profit_event(
                 'VALUES(?, ?, ?)',
                 (event.identifier, HISTORY_MAPPING_KEY_STATE, HistoryMappingState.PROFIT_ADJUSTMENT.serialize_for_db()),  # noqa: E501
             )
-            return (event,), expected_modification_ts
+            return event, expected_modification_ts
 
         # First increment the sequence indexes to ensure an unused index for the
         # new event. Can't adjust in a single query or it may try to set an index
@@ -1868,6 +2004,7 @@ def _maybe_add_profit_event(
         identifier = DBHistoryEvents(database).add_history_event(
             write_cursor=write_cursor,
             event=(profit_event := type(event)(
+                group_identifier=event.group_identifier,
                 tx_ref=event.tx_ref,
                 sequence_index=event.sequence_index,
                 timestamp=event.timestamp,
@@ -1884,7 +2021,7 @@ def _maybe_add_profit_event(
             mapping_values={HISTORY_MAPPING_KEY_STATE: HistoryMappingState.PROFIT_ADJUSTMENT},
         )
         profit_event.identifier = identifier
-        return (profit_event, event), database.get_static_cache(
+        return profit_event, database.get_static_cache(
             cursor=write_cursor,
             name=DBCacheStatic.STALE_BALANCES_MODIFICATION_TS,
         )

@@ -9,6 +9,7 @@ from rotkehlchen.api.websockets.typedefs import WSMessageType
 from rotkehlchen.concurrency import TaskCancelledError, checkpoint
 from rotkehlchen.constants.assets import A_ETH, A_ETH2
 from rotkehlchen.db.cache import DBCacheStatic
+from rotkehlchen.db.event_metrics import latest_balance_metrics
 from rotkehlchen.db.settings import CachedSettings
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.data_issues.bucket_checks import (
@@ -89,14 +90,11 @@ def get_derived_wallet_balances(
         only_bindings = (only_location, only_address, *only_assets)
     balances: dict[tuple[str, str, str], WalletBalance] = {}
     with database.conn.read_ctx() as cursor:
-        # bare columns take their value from the row holding MAX(sort_key), see
-        # https://www.sqlite.org/lang_select.html#bareagg
-        for location, address, row_asset, value, event_identifier, timestamp, _ in cursor.execute(
-            'SELECT location, location_label, asset, metric_value, event_identifier, timestamp, '
-            'MAX(sort_key) FROM event_metrics WHERE metric_key = ? AND protocol IS NULL '
-            f'AND location_label IS NOT NULL AND location IN ({placeholders}) {only_filter} '
-            'GROUP BY location, location_label, asset',
-            (EventMetricKey.BALANCE.serialize(), *evm_locations, *only_bindings),
+        for location, address, _, row_asset, value, event_identifier, timestamp in latest_balance_metrics(  # noqa: E501
+            cursor,
+            'AND protocol IS NULL AND location_label IS NOT NULL '
+            f'AND location IN ({placeholders}) {only_filter}',
+            (*evm_locations, *only_bindings),
         ):
             asset = (
                 A_ETH.identifier if treat_eth2_as_eth and row_asset == A_ETH2
