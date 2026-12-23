@@ -45,6 +45,7 @@ from rotkehlchen.chain.ethereum.modules.eth2.structures import ValidatorDetails,
 from rotkehlchen.chain.ethereum.modules.makerdao.constants import CPT_VAULT
 from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAccountingTreatment
 from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V2, CPT_AAVE_V3
+from rotkehlchen.chain.evm.decoding.thegraph.constants import CPT_THEGRAPH
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.concurrency import TaskCancelledError
 from rotkehlchen.constants import ZERO
@@ -54,6 +55,7 @@ from rotkehlchen.constants.assets import (
     A_ETH,
     A_ETH2,
     A_EUR,
+    A_GRT,
     A_MKR,
     A_SAI,
     A_USD,
@@ -66,6 +68,7 @@ from rotkehlchen.db.accounting_rules import DBAccountingRules
 from rotkehlchen.db.cache import DBCacheStatic, mark_stale_from_ts
 from rotkehlchen.db.constants import (
     COST_BASIS_CALCULATION_VERSION,
+    HISTORICAL_BALANCES_CALCULATION_VERSION,
     HISTORY_MAPPING_KEY_STATE,
     HistoryEventLinkType,
     HistoryMappingState,
@@ -12550,3 +12553,84 @@ def test_lp_user_pool_separate_share_contract_cost_basis(database: DBHandler) ->
     assert not DataIssuesManager(database).list_issues(
         DataIssueFilters(kind=IssueKind.INCOMPLETE_SWAP),
     )
+
+
+@pytest.mark.parametrize('auto_create', [False, True])
+def test_thegraph_partial_withdrawal(database: DBHandler, auto_create: bool) -> None:
+    """Only the final excess is income. Preserve principal basis and isolate other accounts."""
+    events_db = DBHistoryEvents(database)
+    _add_rule(database, HistoryEventType.RECEIVE, HistoryEventSubType.REWARD)
+    events = [
+        _event(1, '10', HistoryEventType.RECEIVE, asset=A_GRT),
+        _event(2, '10', HistoryEventType.STAKING, HistoryEventSubType.DEPOSIT_ASSET,
+               asset=A_GRT, counterparty=CPT_THEGRAPH),
+        _event(3, '4', HistoryEventType.STAKING, HistoryEventSubType.REMOVE_ASSET,
+               asset=A_GRT, counterparty=CPT_THEGRAPH),
+        _event(4, '3', HistoryEventType.STAKING, HistoryEventSubType.REMOVE_ASSET,
+               asset=A_GRT, counterparty=CPT_THEGRAPH, location_label=TEST_ADDR2),
+        _event(5, '8', HistoryEventType.STAKING, HistoryEventSubType.REMOVE_ASSET,
+               asset=A_GRT, counterparty=CPT_THEGRAPH),
+    ]
+    with database.user_write() as cursor:
+        database.set_settings(cursor, ModifiableDBSettings(auto_create_profit_events=auto_create))
+        ids = [events_db.add_history_event(cursor, event) for event in events]
+
+    def price(from_asset: Asset, to_asset: Asset, timestamp: Timestamp) -> Price:
+        return Price(FVal({_ts(1): 2, _ts(5): 5}[timestamp]))
+
+    with patch('rotkehlchen.tasks.cost_basis.PriceHistorian') as historian:
+        historian.return_value.query_historical_price = price
+        for run in ('initial', 'upgrade', 'partial'):
+            if run == 'upgrade':
+                with database.user_write() as cursor:
+                    database.set_static_cache(
+                        cursor, DBCacheStatic.HISTORICAL_BALANCES_CALCULATION_VERSION,
+                        str(HISTORICAL_BALANCES_CALCULATION_VERSION - 1),
+                    )
+                    database.set_static_cache(
+                        cursor, DBCacheStatic.COST_BASIS_CALCULATION_VERSION,
+                        str(COST_BASIS_CALCULATION_VERSION - 1),
+                    )
+                database.invalidate_outdated_historical_balances()
+                database.invalidate_outdated_cost_basis()
+                assert _rows(database) == []
+            elif run == 'partial':
+                with database.user_write() as cursor:
+                    mark_stale_from_ts(write_cursor=cursor, from_ts=_ts_ms(5))
+            assert process_balances_and_cost_basis(
+                database, database.msg_aggregator, from_ts=_ts_ms(5) if run == 'partial' else None,
+            )
+            with database.conn.read_ctx() as cursor:
+                assert database.get_settings(cursor).auto_create_profit_events is auto_create
+                assert cursor.execute(
+                    'SELECT protocol, metric_value FROM event_metrics WHERE event_identifier=? '
+                    'ORDER BY protocol', (ids[-1],),
+                ).fetchall() == [(None, '12'), (CPT_THEGRAPH, '0')]
+                assert cursor.execute(
+                    'SELECT amount FROM history_events WHERE identifier=?', (ids[-1],),
+                ).fetchone() == ('6' if auto_create else '8',)
+                assert cursor.execute('SELECT COUNT(*) FROM history_events').fetchone() == (
+                    6 if auto_create else 5,
+                )
+                assert cursor.execute(
+                    'SELECT location_label, realized_pnl FROM event_cost_basis WHERE is_taxable=1',
+                ).fetchall() == [(TEST_ADDR1, '10')]
+                assert cursor.execute(
+                    'SELECT amount FROM history_events WHERE identifier=? AND subtype=?',
+                    (ids[3], HistoryEventSubType.REMOVE_ASSET.serialize()),
+                ).fetchone() == ('3',)
+
+        with database.user_write() as cursor:
+            spend_id = events_db.add_history_event(cursor, _event(
+                6, '12', HistoryEventType.SPEND, asset=A_GRT,
+            ))
+        assert process_balances_and_cost_basis(database, database.msg_aggregator)
+        assert _spend_row(database, str(spend_id))[2] == FVal(30)  # 10 * 2 + 2 * 5
+
+        _add_rule(
+            database, HistoryEventType.RECEIVE, HistoryEventSubType.REWARD,
+            counterparty=CPT_THEGRAPH, taxable=False,
+        )
+        assert process_cost_basis(database, database.msg_aggregator)
+        assert all(taxable == 0 for taxable, in _rows(database, 'is_taxable'))
+        assert _spend_row(database, str(spend_id))[2] == FVal(30)

@@ -22,6 +22,7 @@ from rotkehlchen.chain.evm.decoding.quickswap.constants import (
     CPT_QUICKSWAP_V3,
     CPT_QUICKSWAP_V4,
 )
+from rotkehlchen.chain.evm.decoding.thegraph.constants import CPT_THEGRAPH
 from rotkehlchen.chain.evm.decoding.uniswap.constants import (
     CPT_UNISWAP_V3,
     CPT_UNISWAP_V4,
@@ -31,7 +32,7 @@ from rotkehlchen.chain.gnosis.modules.gnosisdao.constants import CPT_GNOSISDAO
 from rotkehlchen.chain.hyperliquid.modules.project_x.constants import CPT_PROJECT_X
 from rotkehlchen.concurrency import TaskCancelledError, checkpoint
 from rotkehlchen.constants import ZERO
-from rotkehlchen.constants.assets import A_ETH, A_ETH2
+from rotkehlchen.constants.assets import A_ETH, A_ETH2, A_GRT, A_GRT_ARB
 from rotkehlchen.db.cache import DBCacheStatic, invalidate_deleted_event_caches
 from rotkehlchen.db.constants import (
     HISTORY_MAPPING_KEY_STATE,
@@ -1348,6 +1349,32 @@ def _bucket_key(bucket: Bucket) -> BucketKey:
     )
 
 
+def delegation_reward(
+        event: HistoryBaseEntry,
+        source: Bucket,
+        principal: FVal,
+        dust_threshold: FVal,
+) -> FVal:
+    """Infer only the excess over a known delegation in this account and chain.
+
+    A withdrawal alone may be returning principal delegated before tracking began or
+    migrated from another chain. Leave that shortfall for the usual missing-history checks.
+    """
+    if (
+        source.protocol == CPT_THEGRAPH and
+        source.location_label is not None and
+        event.event_type == HistoryEventType.STAKING and
+        event.event_subtype == HistoryEventSubType.REMOVE_ASSET and
+        isinstance(event, EvmEvent) and
+        event.asset in (A_GRT, A_GRT_ARB) and
+        ZERO < principal < event.amount and
+        not is_dust_shortfall(reward := event.amount - principal, dust_threshold)
+    ):
+        return reward
+
+    return ZERO
+
+
 def _apply_to_buckets(
         database: DBHandler,
         event: HistoryBaseEntry,
@@ -1435,6 +1462,13 @@ def _apply_to_buckets(
         )
         if run_state.is_awaiting_reconciliation(bucket):
             new_balance, clamped = raw_new_balance, False
+        elif (
+            direction == EventDirection.OUT and
+            delegation_reward(
+                event, bucket, current_balance, negative_balance_dust_threshold,
+            ) > ZERO
+        ):
+            new_balance, clamped = ZERO, False
         elif (
             direction == EventDirection.OUT and
             raw_new_balance < ZERO and
@@ -1655,6 +1689,9 @@ def _maybe_add_profit_event(
             bucket.protocol is not None and
             (event.event_type, event.event_subtype) in PROTOCOL_WITHDRAWAL_EVENTS and
             isinstance(event, OnchainEvent) and
+            (bucket.protocol != CPT_THEGRAPH or delegation_reward(
+                event, bucket, current_balance, negative_balance_dust_threshold,
+            ) > ZERO) and
             not (bucket.protocol == CPT_CURVE and _is_curve_llamalend_repay_withdrawal(event))
         ):
             # Withdrawal exceeds deposit, meaning yield was earned. Only applies to

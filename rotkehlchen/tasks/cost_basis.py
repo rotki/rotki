@@ -158,6 +158,7 @@ from rotkehlchen.tasks.historical_balances import (
     MIN_EVENTS_PROCESSED_TO_SLEEP,
     Bucket,
     _get_wallet_protocol,
+    delegation_reward,
     get_single_exchange_labels,
     process_historical_balances,
     resolve_bucket_asset_ids,
@@ -1695,6 +1696,79 @@ class _CostBasisPass:
         )
         return moved, lot_ids, basis
 
+    def _withdraw_delegation(
+            self,
+            event: HistoryBaseEntry,
+            source: Bucket,
+            destination: Bucket,
+            reward: FVal,
+            is_stale: bool,
+    ) -> None:
+        """Keep principal lots and price only the reward when history has no separate reward.
+
+        Reuse the mixed withdrawal metadata used by ETH2 so checkpoint replay and exports
+        can distinguish the reward price from the blended basis of the incoming transfer.
+        """
+        principal = event.amount - reward
+        moved, lot_ids, basis = self.move_lots(
+            event=event,
+            source=source,
+            destination=destination,
+            move_amount=principal,
+            dest_amount=principal,
+            received=event,
+            is_stale=is_stale,
+        )
+        timestamp = ts_ms_to_sec(event.timestamp)
+        price, price_source = self.resolve_receive_basis(event, timestamp, is_stale)
+        self.lots.obtain(
+            bucket=destination,
+            lot_id=str(event.identifier),
+            amount=reward,
+            basis_per_unit=price,
+            timestamp=timestamp,
+            order=self.next_lot_order(),
+        )
+        if not is_stale:
+            return
+
+        if price_source == BasisSource.ZERO_COST:
+            self.record_missing_price(
+                event=event, bucket=destination, direction='receive', amount=reward,
+            )
+        rule = self.rules.get_for_fields(
+            event_identifier=event.identifier,
+            event_type=HistoryEventType.RECEIVE,
+            event_subtype=HistoryEventSubType.REWARD,
+            counterparty=source.protocol,
+        )
+        taxable = self._is_taxable_receive(event, rule)
+        realized, taxfree = self.compute_receive_pnl(reward, price, price_source, taxable)
+        self.add_row(
+            event=event,
+            bucket=source,
+            direction=CostBasisDirection.SPEND,
+            lots_consumed=[entry.serialize() for entry in moved],
+            realized_pnl=ZERO,
+            basis_removed=basis,
+            post_spend_basis_remaining=self.lots.basis_remaining(source),
+            eth2_principal=Eth2TransferSlice(principal, basis, tuple(lot_ids)),
+        )
+        self.add_row(
+            event=event,
+            bucket=destination,
+            direction=CostBasisDirection.RECEIVE,
+            lot_created_id=','.join([*lot_ids, str(event.identifier)]),
+            basis_per_unit=(basis + reward * price) / event.amount,
+            basis_source=price_source,
+            realized_pnl=realized,
+            taxfree_pnl=taxfree,
+            is_taxable=taxable,
+            eth2_receive_breakdown=Eth2ReceiveBreakdown(
+                principal, basis, tuple(lot_ids), reward, price,
+            ),
+        )
+
     def transfer(
             self,
             event: HistoryBaseEntry,
@@ -2632,7 +2706,13 @@ class _CostBasisPass:
             source not in self.blocked_buckets and
             destination not in self.blocked_buckets
         ):
-            self.transfer(event, source, destination, is_stale)
+            if source.protocol is not None and (reward := delegation_reward(
+                event, source, self.lots.amount_remaining(source),
+                self.settings.negative_balance_dust_threshold,
+            )) > ZERO:
+                self._withdraw_delegation(event, source, destination, reward, is_stale)
+            else:
+                self.transfer(event, source, destination, is_stale)
 
 
 def _write_rows(

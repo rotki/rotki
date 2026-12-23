@@ -15,6 +15,7 @@ from rotkehlchen.chain.evm.accounting.structures import (
     EventsAccountantCallback,
     TxAccountingTreatment,
 )
+from rotkehlchen.chain.evm.decoding.thegraph.constants import CPT_THEGRAPH
 from rotkehlchen.db.cache import mark_stale_from_ts
 from rotkehlchen.db.constants import (
     LINKABLE_ACCOUNTING_PROPERTIES,
@@ -104,6 +105,17 @@ class DBAccountingRules:
                     (event_type.serialize(), event_subtype.serialize()),
                 ).fetchone()) is not None
             ]
+            if (HistoryEventType.RECEIVE, HistoryEventSubType.REWARD) in event_keys:
+                # A mixed delegation withdrawal uses the reward rule without a reward event.
+                timestamps.append(write_cursor.execute(
+                    'SELECT MIN(H.timestamp) FROM chain_events_info C '
+                    'JOIN history_events H ON H.identifier=C.identifier '
+                    'WHERE C.counterparty=? AND H.type=? AND H.subtype=?',
+                    (
+                        CPT_THEGRAPH, HistoryEventType.STAKING.serialize(),
+                        HistoryEventSubType.REMOVE_ASSET.serialize(),
+                    ),
+                ).fetchone()[0])
             if (min_ts := min((ts for ts in timestamps if ts is not None), default=None)) is None:
                 return  # no event is affected
             from_ts = min_ts
