@@ -1,31 +1,8 @@
 from enum import auto
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import Any
 
 from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.utils.mixins.enums import DBCharEnumMixIn
-
-if TYPE_CHECKING:
-    from more_itertools import peekable
-
-    from rotkehlchen.accounting.pot import AccountingPot
-    from rotkehlchen.history.events.structures.evm_event import EvmEvent
-
-
-class EventsAccountantCallback(Protocol):
-    """Type of a Submodule's accountant callback"""
-    def __call__(
-            self,
-            pot: AccountingPot,
-            event: EvmEvent,
-            other_events: peekable[EvmEvent],
-    ) -> int:
-        """
-        Callback to be called by the accounting module.
-        If the callback expects more than 1 events, it is supposed to iterate over the
-        `other_events` iterator to get them.
-        Note that events consumed by the callback from the iterator will not be re-processed later.
-        It returns the number of events processed by the callback.
-        """
 
 
 class TxAccountingTreatment(DBCharEnumMixIn):

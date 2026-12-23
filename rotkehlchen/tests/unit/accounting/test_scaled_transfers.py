@@ -85,7 +85,6 @@ def test_scaled_transfer_keeps_small_lot() -> None:
         assert lots.amount_remaining('dst') == ZERO
 
 
-@pytest.mark.accounting_update
 @pytest.mark.parametrize('held', [0, 1, 2, 3])
 def test_scaled_transfer_materialization(database: DBHandler, held: int) -> None:
     """Only the unfunded part receives zero basis, with the shortfall in source units."""

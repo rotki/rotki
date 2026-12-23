@@ -17,4 +17,4 @@ def test_discover_submodules_returns_the_requested_module():
 
 
 def test_discover_submodules_walks_each_root_once():
-    assert discover_submodules(ETHEREUM_MODULES, 'accountant') is discover_submodules(ETHEREUM_MODULES, 'accountant')  # noqa: E501
+    assert discover_submodules(ETHEREUM_MODULES, 'decoder') is discover_submodules(ETHEREUM_MODULES, 'decoder')  # noqa: E501

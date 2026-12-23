@@ -10,6 +10,7 @@ from rotkehlchen.constants.assets import A_CUSDC, A_ETH, A_USDC
 from rotkehlchen.constants.misc import ONE
 from rotkehlchen.db.accounting_rules import (
     DBAccountingRules,
+    _prefetch_accounting_treatments,
     _resolve_accounting_treatment,
     query_missing_accounting_rules,
 )
@@ -31,7 +32,6 @@ from rotkehlchen.tests.utils.history_base_entry import add_entries, store_and_re
 from rotkehlchen.types import TimestampMS
 
 if TYPE_CHECKING:
-    from rotkehlchen.accounting.accountant import Accountant
     from rotkehlchen.db.dbhandler import DBHandler
 
 
@@ -170,11 +170,8 @@ def test_accounting_rules_linking(database: DBHandler, counterparty: str) -> Non
     }
 
 
-@pytest.mark.parametrize('accountant_without_rules', [True])
-@pytest.mark.parametrize('use_dummy_pot', [True])
 def test_missing_accounting_rules_accounting_treatment(
         database: DBHandler,
-        accountant: Accountant,
 ) -> None:
     """
     Test that if a rule has a special accounting treatment then the events
@@ -233,17 +230,12 @@ def test_missing_accounting_rules_accounting_treatment(
     events = store_and_retrieve_events([swap_event_spend, swap_event_receive, swap_event_fee], database)  # noqa: E501
     assert EventAccountingRuleStatus.NOT_PROCESSED not in query_missing_accounting_rules(
         db=database,
-        pot_factory=lambda: accountant.pots[0],
         events=events,
-        accountant=accountant,
     )
 
 
-@pytest.mark.parametrize('accountant_without_rules', [True])
-@pytest.mark.parametrize('use_dummy_pot', [True])
 def test_events_affected_by_others_accounting_treatment(
         database: DBHandler,
-        accountant: Accountant,
 ) -> None:
     """
     Test that if a rule has a special accounting treatment then the events
@@ -291,20 +283,15 @@ def test_events_affected_by_others_accounting_treatment(
     events = store_and_retrieve_events([return_wrapped, remove_asset], database)
     assert query_missing_accounting_rules(
         db=database,
-        pot_factory=lambda: accountant.pots[0],
         events=events,
-        accountant=accountant,
     ) == [
         EventAccountingRuleStatus.HAS_RULE,
         EventAccountingRuleStatus.PROCESSED,
     ]
 
 
-@pytest.mark.parametrize('accountant_without_rules', [True])
-@pytest.mark.parametrize('use_dummy_pot', [True])
 def test_events_affected_by_others_accounting_treatment_with_fee(
         database: DBHandler,
-        accountant: Accountant,
 ) -> None:
     """
     Test that if a rule has an accounting treatment with fee then the events
@@ -364,9 +351,7 @@ def test_events_affected_by_others_accounting_treatment_with_fee(
     events = store_and_retrieve_events([return_wrapped, fee_event, remove_asset], database)
     assert query_missing_accounting_rules(
         db=database,
-        pot_factory=lambda: accountant.pots[0],
         events=events,
-        accountant=accountant,
     ) == [
         EventAccountingRuleStatus.HAS_RULE,
         EventAccountingRuleStatus.PROCESSED,
@@ -374,11 +359,8 @@ def test_events_affected_by_others_accounting_treatment_with_fee(
     ]
 
 
-@pytest.mark.parametrize('accountant_without_rules', [True])
-@pytest.mark.parametrize('use_dummy_pot', [True])
 def test_correct_accounting_treatment_is_selected(
         database: DBHandler,
-        accountant: Accountant,
 ) -> None:
     """
     Test that if an event is affected by both a rule with counterparty and a generic rule
@@ -439,20 +421,15 @@ def test_correct_accounting_treatment_is_selected(
     events = store_and_retrieve_events([return_wrapped, remove_asset], database)
     assert query_missing_accounting_rules(
         db=database,
-        pot_factory=lambda: accountant.pots[0],
         events=events,
-        accountant=accountant,
     ) == [EventAccountingRuleStatus.HAS_RULE, EventAccountingRuleStatus.PROCESSED]
 
 
-@pytest.mark.parametrize('accountant_without_rules', [True])
-@pytest.mark.parametrize('use_dummy_pot', [True])
 @pytest.mark.parametrize('subtype', [
     HistoryEventSubType.PROFIT, HistoryEventSubType.LOSS, HistoryEventSubType.FEE,
 ])
 def test_margin_position_rule_status(
         database: DBHandler,
-        accountant: Accountant,
         subtype: HistoryEventSubType,
 ) -> None:
     events = [
@@ -488,12 +465,11 @@ def test_margin_position_rule_status(
     ]
     assert query_missing_accounting_rules(
         db=database,
-        pot_factory=lambda: accountant.pots[0],
         events=events,
-        accountant=accountant,
     ) == expected
     with database.conn.read_ctx() as cursor:
-        assert [_resolve_accounting_treatment(cursor, event)[1] for event in events] == expected
+        treatments = _prefetch_accounting_treatments(cursor, events)
+    assert [_resolve_accounting_treatment(event, *treatments)[0] for event in events] == expected
 
 
 def test_resolve_accounting_treatment_prefers_event_specific_rule(database: DBHandler) -> None:
@@ -541,13 +517,12 @@ def test_resolve_accounting_treatment_prefers_event_specific_rule(database: DBHa
     )
 
     with database.conn.read_ctx() as cursor:
-        cache_identifier, accounting_outcome, accounting_treatment = _resolve_accounting_treatment(
-            cursor=cursor,
-            event=stored_event,
+        accounting_outcome, accounting_treatment = _resolve_accounting_treatment(
+            stored_event,
+            *_prefetch_accounting_treatments(cursor, [stored_event]),
         )
 
     assert accounting_outcome is EventAccountingRuleStatus.HAS_RULE
-    assert cache_identifier == stored_event.get_accounting_rule_key()
     assert accounting_treatment is None
 
 
@@ -595,13 +570,12 @@ def test_resolve_accounting_treatment_prefers_counterparty_specific(database: DB
     )
 
     with database.conn.read_ctx() as cursor:
-        cache_identifier, accounting_outcome, accounting_treatment = _resolve_accounting_treatment(
-            cursor=cursor,
-            event=stored_event,
+        accounting_outcome, accounting_treatment = _resolve_accounting_treatment(
+            stored_event,
+            *_prefetch_accounting_treatments(cursor, [stored_event]),
         )
 
     assert accounting_outcome is EventAccountingRuleStatus.HAS_RULE
-    assert cache_identifier == stored_event.get_type_identifier()
     assert accounting_treatment == TxAccountingTreatment.SWAP
 
 

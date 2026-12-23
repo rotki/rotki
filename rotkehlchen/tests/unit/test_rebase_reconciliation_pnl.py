@@ -43,7 +43,6 @@ if TYPE_CHECKING:
     from rotkehlchen.db.dbhandler import DBHandler
 
 
-@pytest.mark.accounting_update
 @pytest.mark.parametrize('method', list(CostBasisMethod))
 @pytest.mark.parametrize('flagged', [False, True])
 def test_rebased_wallet_sale(
@@ -126,7 +125,6 @@ def test_rebased_wallet_sale(
         assert 'rebase_reconciliation' not in context
 
 
-@pytest.mark.accounting_update
 @pytest.mark.parametrize(('credit', 'balance', 'adjustment', 'gap'), [
     ('2', '0', '1', '2'),
     ('4', '0', '-1', '3'),
@@ -209,7 +207,6 @@ def test_shared_rebase_adjustment(
         )
 
 
-@pytest.mark.accounting_update
 def test_rebase_transfer_and_checkpoint(database: DBHandler) -> None:
     """Compare two distinct checkpoints and invalidate both by correcting the source receipt."""
     add_nontaxable_receive_rule(database)
@@ -300,7 +297,6 @@ def test_rebase_transfer_and_checkpoint(database: DBHandler) -> None:
         ).fetchone() == ('20',)
 
 
-@pytest.mark.accounting_update
 @pytest.mark.parametrize('missing_parent', [True, False])
 def test_rebase_measurement_covers_all_shortfalls(
         database: DBHandler,

@@ -94,7 +94,7 @@ class AccountingService:
         if success is False:
             return FailResult(error_msg, HTTPStatus.CONFLICT, FailureCause.INVALID_INPUT)
 
-        self.rotkehlchen.accountant.clear_processable_events_cache()
+        self.rotkehlchen.data.db.processable_events_cache.clear()
 
         return OkResult(True)
 
@@ -120,7 +120,7 @@ class AccountingService:
         except InputError as e:
             return FailResult(str(e), HTTPStatus.CONFLICT, FailureCause.INVALID_INPUT)
 
-        self.rotkehlchen.accountant.clear_processable_events_cache()
+        self.rotkehlchen.data.db.processable_events_cache.clear()
         return OkResult(True)
 
     def update_accounting_rule(
@@ -147,7 +147,7 @@ class AccountingService:
         except InputError as e:
             return FailResult(str(e), HTTPStatus.CONFLICT, FailureCause.INVALID_INPUT)
 
-        self.rotkehlchen.accountant.clear_processable_events_cache()
+        self.rotkehlchen.data.db.processable_events_cache.clear()
         return OkResult(True)
 
     def delete_accounting_rule(self, rule_id: int) -> ApiResult:
@@ -157,7 +157,7 @@ class AccountingService:
         except InputError as e:
             return FailResult(str(e), HTTPStatus.CONFLICT, FailureCause.INVALID_INPUT)
 
-        self.rotkehlchen.accountant.clear_processable_events_cache()
+        self.rotkehlchen.data.db.processable_events_cache.clear()
         return OkResult(True)
 
     def query_accounting_rules(self, filter_query: AccountingRulesFilterQuery) -> ApiResult:
@@ -201,7 +201,7 @@ class AccountingService:
         except (InputError, KeyError) as e:
             return FailResult(str(e), HTTPStatus.CONFLICT, FailureCause.INVALID_INPUT)
         finally:  # earlier conflicts may already be committed when a later one fails
-            self.rotkehlchen.accountant.clear_processable_events_cache()
+            self.rotkehlchen.data.db.processable_events_cache.clear()
 
         return OkResult(True)
 

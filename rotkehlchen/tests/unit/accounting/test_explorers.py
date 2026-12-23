@@ -1,7 +1,6 @@
 import json
 import logging
 from typing import TYPE_CHECKING
-from unittest.mock import MagicMock
 
 import pytest
 
@@ -11,23 +10,13 @@ from rotkehlchen.accounting.export.explorers import (
     get_explorer_tx_base_url,
     get_transaction_explorers,
 )
-from rotkehlchen.accounting.mixins.event import AccountingEventType
-from rotkehlchen.accounting.pnl import PNL
-from rotkehlchen.accounting.structures.processed_event import (
-    AccountingEventExportType,
-    ProcessedAccountingEvent,
-)
-from rotkehlchen.constants import ONE, ZERO
-from rotkehlchen.constants.assets import A_ETH
-from rotkehlchen.fval import FVal
 from rotkehlchen.locations.constants import (
     LOCATION_ARBITRUM_ONE,
     LOCATION_BITCOIN,
     LOCATION_ETHEREUM,
     LOCATION_ZKSYNC_LITE,
 )
-from rotkehlchen.types import Price, SupportedBlockchain, Timestamp
-from rotkehlchen.utils.misc import timestamp_to_date
+from rotkehlchen.types import SupportedBlockchain
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -181,69 +170,3 @@ def test_build_explorer_tx_url(
         expected: str,
 ) -> None:
     assert build_explorer_tx_url(location, tx_hash, explorers) == expected
-
-
-@pytest.mark.parametrize(
-    ('location', 'tx_ref', 'explorers', 'expected_notes'),
-    [
-        (
-            LOCATION_ETHEREUM,
-            '0xabc',
-            {SupportedBlockchain.ETHEREUM: 'https://x.io/tx'},
-            'https://x.io/tx/0xabc  ->  swap eth',
-        ),
-        (
-            LOCATION_ETHEREUM,
-            '0xabc',
-            {SupportedBlockchain.ETHEREUM: 'https://x.io/tx/'},
-            'https://x.io/tx/0xabc  ->  swap eth',
-        ),
-        (
-            LOCATION_ETHEREUM,
-            '0xabc',
-            {},
-            'swap eth',
-        ),
-        (
-            LOCATION_BITCOIN,
-            'btc-tx-1',
-            DEFAULT_TRANSACTION_EXPLORERS,
-            'swap eth',
-        ),
-        (
-            LOCATION_ETHEREUM,
-            None,
-            {SupportedBlockchain.ETHEREUM: 'https://x.io/tx'},
-            'swap eth',
-        ),
-    ],
-)
-def test_processed_event_csv_notes_uses_build_explorer_tx_url(
-        location: LocationIdentifier,
-        tx_ref: str | None,
-        explorers: Mapping[SUPPORTED_EVM_EVMLIKE_CHAINS_TYPE, str],
-        expected_notes: str,
-) -> None:
-    event = ProcessedAccountingEvent(
-        event_type=AccountingEventType.TRANSACTION_EVENT,
-        notes='swap eth',
-        location=location,
-        timestamp=Timestamp(1741634066),
-        asset=A_ETH,
-        free_amount=ONE,
-        taxable_amount=ZERO,
-        price=Price(FVal('2000')),
-        pnl=PNL(free=ZERO, taxable=ZERO),
-        cost_basis=None,
-        index=0,
-        extra_data={'tx_ref': tx_ref} if tx_ref is not None else {},
-    )
-
-    exported = event.to_exported_dict(
-        ts_converter=timestamp_to_date,
-        export_type=AccountingEventExportType.CSV,
-        database=MagicMock(),
-        transaction_explorers=explorers,
-    )
-
-    assert exported['notes'] == expected_notes

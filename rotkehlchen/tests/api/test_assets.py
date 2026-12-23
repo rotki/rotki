@@ -1,7 +1,6 @@
 from contextlib import ExitStack
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Literal
-from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
@@ -1119,14 +1118,10 @@ def test_edit_rebasing_asset_flag(
             ),
         )
 
-    with patch(
-        'rotkehlchen.db.history_events.is_accounting_update_enabled',
-        return_value=True,
-    ):
-        assert_proper_response(requests.patch(
-            api_url_for(rotkehlchen_api_server, 'allassetsresource'),
-            json=payload | {'is_rebasing': True},
-        ))
+    assert_proper_response(requests.patch(
+        api_url_for(rotkehlchen_api_server, 'allassetsresource'),
+        json=payload | {'is_rebasing': True},
+    ))
     assert token.identifier in globaldb.get_asset_ids_with_flag(AssetFlag.REBASING)
     with database.conn.read_ctx() as cursor:
         assert database.get_static_cache(

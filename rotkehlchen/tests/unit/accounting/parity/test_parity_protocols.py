@@ -38,7 +38,6 @@ if TYPE_CHECKING:
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.history.events.structures.base import HistoryBaseEntry
 
-pytestmark = pytest.mark.accounting_update
 
 A_ADAI: Final = Asset('eip155:1/erc20:0x028171bCA77440897B824Ca71D1c56caC55b68A3')
 
@@ -121,7 +120,6 @@ def test_aave_v2_deposit_withdraw_profit(
         default_prices={A_DAI: Price(ONE), A_ADAI: Price(ONE)},
         settings={'auto_create_profit_events': True} if run_balance_pass else {},
         use_default_rules=True,
-        use_real_evm_accountants=True,
         run_balance_pass=run_balance_pass,
     )
     diff = run_parity_scenario(database, scenario)
@@ -172,7 +170,6 @@ def test_aave_v2_borrow_payback_loss(database: DBHandler) -> None:
         events=events,
         default_prices={A_DAI: Price(ONE)},
         use_default_rules=True,
-        use_real_evm_accountants=True,
     )
     diff = run_parity_scenario(database, scenario)
     diff.assert_parity(
@@ -257,7 +254,6 @@ def test_protocol_deposit_withdraw_profit_with_balance_pass(
         prices=prices,
         settings={'auto_create_profit_events': True} if run_balance_pass else {},
         use_default_rules=True,
-        use_real_evm_accountants=True,
         run_balance_pass=run_balance_pass,
     )
     diff = run_parity_scenario(database, scenario)
@@ -309,7 +305,6 @@ def test_makerdao_vault_generate_payback_loss(database: DBHandler) -> None:
         events=events,
         default_prices={A_DAI: Price(ONE)},
         use_default_rules=True,
-        use_real_evm_accountants=True,
     )
     diff = run_parity_scenario(database, scenario)
     diff.assert_parity(
@@ -384,7 +379,6 @@ def test_thegraph_delegation_reward(
         default_prices={A_GRT: Price(ONE)},
         settings={'auto_create_profit_events': True} if run_balance_pass else {},
         use_default_rules=True,
-        use_real_evm_accountants=True,
         run_balance_pass=run_balance_pass,
     )
     diff = run_parity_scenario(database, scenario)

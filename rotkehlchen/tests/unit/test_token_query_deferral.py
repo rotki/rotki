@@ -541,8 +541,7 @@ def test_user_requests_retry_deferred_txs(
         rotkehlchen_api_server: APIServer,
         ethereum_accounts: list[ChecksumEvmAddress],
 ) -> None:
-    """The decode endpoint and the decoding of the PnL report retry the deferred txs right
-    away, inside the cooldown. The report warns about the ones that are still deferred."""
+    """A user-requested decode retries deferred transactions inside the cooldown."""
     rotki = rotkehlchen_api_server.rest_api.rotkehlchen
     database = rotki.data.db
     evm_manager = rotki.chains_aggregator.get_evm_manager(ChainID.ETHEREUM)
@@ -553,22 +552,6 @@ def test_user_requests_retry_deferred_txs(
         decoder.get_and_decode_undecoded_transactions()
     assert _deferred(database) == [tx_hash]
     consume_warnings(database.msg_aggregator)
-
-    with (  # the report retries it, and warns since it fails again
-        patch.object(inquirer, 'multicall_2', **NODES_DOWN) as multicall,
-        patch.object(evm_manager.transactions, 'query_chain'),
-        patch.object(evm_manager.transactions, 'get_receipts_for_transactions_missing_them'),
-    ):
-        rotki.history_querying_manager.get_history(
-            start_ts=Timestamp(0),
-            end_ts=ts_now(),
-            has_premium=False,
-        )
-    assert multicall.call_count == 1
-    assert any(
-        'transactions could not be decoded since the details of their tokens' in x
-        for x in consume_warnings(database.msg_aggregator)
-    )
 
     with patch.object(inquirer, 'multicall_2', return_value=_erc20_output()):
         assert assert_proper_response_with_result(

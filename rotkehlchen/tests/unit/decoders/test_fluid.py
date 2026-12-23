@@ -1274,7 +1274,6 @@ def test_fluid_funding_another_tracked_account_nft(
         )]
 
 
-@pytest.mark.accounting_update
 @pytest.mark.parametrize('ethereum_accounts', [[
     '0xB83E6edF8325e7d1Fc916A021866BeFe475DdbB6',
     '0xe4637833F5513524D0B9337A75963619034fbB23',
@@ -1476,7 +1475,6 @@ def test_fluid_payout_to_another_account(
     )]
 
 
-@pytest.mark.accounting_update
 @pytest.mark.parametrize('ethereum_accounts', [[
     '0xB83E6edF8325e7d1Fc916A021866BeFe475DdbB6',
     '0xe4637833F5513524D0B9337A75963619034fbB23',

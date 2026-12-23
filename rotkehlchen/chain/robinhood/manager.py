@@ -2,7 +2,6 @@ from typing import TYPE_CHECKING
 
 from rotkehlchen.chain.evm.manager import EvmManager
 
-from .accountant import RobinhoodAccountingAggregator
 from .decoding.decoder import RobinhoodTransactionDecoder
 from .tokens import RobinhoodTokens
 from .transactions import RobinhoodTransactions
@@ -31,10 +30,6 @@ class RobinhoodManager(EvmManager):
                 robinhood_inquirer=node_inquirer,
                 transactions=transactions,
                 premium=premium,
-            ),
-            accounting_aggregator=RobinhoodAccountingAggregator(
-                node_inquirer=node_inquirer,
-                msg_aggregator=transactions.msg_aggregator,
             ),
         )
         self.node_inquirer: RobinhoodInquirer  # just to make the type specific

@@ -1,32 +1,20 @@
-"""Shared declarative harness for old-vs-new PnL parity testing.
-
-Runs a declarative `ParityScenario` through both:
-1. New pipeline: `process_cost_basis()` + `query_realized_pnl(..., group_by=ASSET)`
-2. Legacy pipeline: `Accountant.process_history()`
-
-and produces a `ParityDiff` comparing totals, per-asset PnL, remaining non-fiat
-cost-basis lots, unpriced event counts, and ignored-event materialization.
-"""
+"""Compare materialized PnL to fixed results captured from the retired report engine."""
 import copy
 import itertools
 import json
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal
 from unittest.mock import MagicMock, patch
 
 from eth_utils import to_checksum_address
 
-from rotkehlchen.accounting.accountant import Accountant
-from rotkehlchen.accounting.cost_basis.base import AverageCostBasisMethod
 from rotkehlchen.accounting.cost_basis.lots import BucketLots
 from rotkehlchen.accounting.cost_basis.pnl import RealizedPnlGroupBy, query_realized_pnl
 from rotkehlchen.assets.asset import Asset
-from rotkehlchen.chain.ethereum.modules.aave.v2.accountant import Aavev2Accountant
-from rotkehlchen.chain.ethereum.modules.makerdao.accountant import MakerdaoAccountant
-from rotkehlchen.chain.ethereum.modules.thegraph.accountant import ThegraphAccountant
-from rotkehlchen.chain.evm.accounting.aggregator import EVMAccountingAggregator
+from rotkehlchen.assets.resolver import AssetResolver
 from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAccountingTreatment
-from rotkehlchen.chain.evm.types import ChainID, string_to_evm_address
+from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.constants.assets import A_ETH, A_USD
 from rotkehlchen.db.accounting_rules import DBAccountingRules
@@ -70,10 +58,6 @@ from rotkehlchen.utils.misc import ts_sec_to_ms
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
-    from rotkehlchen.accounting.mixins.event import AccountingEventMixin
-    from rotkehlchen.accounting.pot import AccountingPot
-    from rotkehlchen.accounting.structures.processed_event import ProcessedAccountingEvent
-    from rotkehlchen.accounting.types import MissingPrice
     from rotkehlchen.chain.accounts import BlockchainAccountData
     from rotkehlchen.db.constants import (
         LINKABLE_ACCOUNTING_PROPERTIES,
@@ -144,9 +128,7 @@ class ParityScenario:
     ignored_assets: Sequence[Asset] = ()
     ignored_actions: Sequence[str | HistoryBaseEntry] = ()
     blockchain_accounts: Sequence[BlockchainAccountData] = ()
-    use_real_evm_accountants: bool = False
     run_balance_pass: bool = False
-    extra_legacy_events: Sequence[AccountingEventMixin] = ()
     post_insert_hook: Callable[[DBHandler], None] | None = None
 
 
@@ -200,19 +182,18 @@ class RemainingLotDiff:
 
 @dataclass(frozen=True)
 class ParityDiff:
-    """Comparison output from running both legacy and new PnL pipelines."""
+    """Comparison output against the frozen legacy report."""
     scenario_id: str
     old_taxable: FVal
     old_free: FVal
     new_taxable: FVal
     new_free: FVal
     stale: bool
-    old_missing_prices: set[MissingPrice]
+    old_missing_prices: int
     new_unpriced_events: int
     per_asset: dict[str, AssetPnlDiff]
     remaining_lots: dict[str, RemainingLotDiff]
     leaked_ignored_rows: list[dict[str, Any]]
-    old_events: list[ProcessedAccountingEvent]
     new_cost_basis_rows: list[dict[str, Any]]
 
     @property
@@ -229,7 +210,7 @@ class ParityDiff:
             f'=== Parity Report: {self.scenario_id} ===',
             (
                 f'stale={self.stale} | '
-                f'old_missing_prices={len(self.old_missing_prices)} | '
+                f'old_missing_prices={self.old_missing_prices} | '
                 f'new_unpriced_events={self.new_unpriced_events} | '
                 f'leaked_ignored_rows={len(self.leaked_ignored_rows)}'
             ),
@@ -284,14 +265,6 @@ class ParityDiff:
                 for asset_id, lot in self.remaining_lots.items()
             )
 
-        lines.extend(['', f'Legacy processed events ({len(self.old_events)}):'])
-        lines.extend(
-            f'  ts={ev.timestamp} type={ev.event_type.name} asset={ev.asset.identifier} '
-            f'free_amt={ev.free_amount} tax_amt={ev.taxable_amount} price={ev.price} '
-            f'pnl=(tax={ev.pnl.taxable}, free={ev.pnl.free}) notes={ev.notes!r}'
-            for ev in self.old_events
-        )
-
         lines.extend(['', f'New event_cost_basis rows ({len(self.new_cost_basis_rows)}):'])
         lines.extend(
             f'  id={row["event_identifier"]} group={row["group_identifier"]} '
@@ -302,10 +275,6 @@ class ParityDiff:
             f'taxfree={row["taxfree_pnl"]} taxable={row["is_taxable"]}'
             for row in self.new_cost_basis_rows
         )
-
-        if self.old_missing_prices:
-            lines.extend(['', f'Legacy missing prices ({len(self.old_missing_prices)}):'])
-            lines.extend(f'  {mp}' for mp in sorted(self.old_missing_prices, key=str))
 
         return '\n'.join(lines)
 
@@ -349,10 +318,10 @@ class ParityDiff:
             if expected_old_missing_prices is None
             else expected_old_missing_prices
         )
-        if len(self.old_missing_prices) != exp_old_missing:
+        if self.old_missing_prices != exp_old_missing:
             failures.append(
                 f'old_missing_prices count mismatch: expected {exp_old_missing}, '
-                f'got {len(self.old_missing_prices)}',
+                f'got {self.old_missing_prices}',
             )
         if self.new_unpriced_events != expected_unpriced:
             failures.append(
@@ -659,63 +628,6 @@ def history_event(
     )
 
 
-class _EmptyEVMAccountingAggregator(EVMAccountingAggregator):
-    def initialize_all_accountants(self) -> None:
-        self.accountants = {}
-
-
-class _RealProtocolEVMAccountingAggregator(EVMAccountingAggregator):
-    """Wires real Aave v2, MakerDAO, and The Graph accountants with stubbed node_inquirer."""
-
-    def initialize_all_accountants(self) -> None:
-        self.accountants = {
-            'aavev2': Aavev2Accountant(
-                node_inquirer=self.node_inquirer,
-                msg_aggregator=self.msg_aggregator,
-            ),
-            'makerdao': MakerdaoAccountant(
-                node_inquirer=self.node_inquirer,
-                msg_aggregator=self.msg_aggregator,
-            ),
-            'thegraph': ThegraphAccountant(
-                node_inquirer=self.node_inquirer,
-                msg_aggregator=self.msg_aggregator,
-            ),
-        }
-
-
-def _make_chains_aggregator(
-        database: DBHandler,
-        use_real_evm_accountants: bool,
-) -> MagicMock:
-    node_inquirer_stub = MagicMock()
-    empty_aggregator = _EmptyEVMAccountingAggregator(
-        node_inquirer=node_inquirer_stub,
-        msg_aggregator=database.msg_aggregator,
-        modules_path='',
-    )
-    eth_aggregator: EVMAccountingAggregator = (
-        _RealProtocolEVMAccountingAggregator(
-            node_inquirer=node_inquirer_stub,
-            msg_aggregator=database.msg_aggregator,
-            modules_path='',
-        )
-        if use_real_evm_accountants
-        else empty_aggregator
-    )
-
-    def _get_evm_manager(chain_id: ChainID) -> MagicMock:
-        manager = MagicMock()
-        manager.accounting_aggregator = (
-            eth_aggregator if chain_id == ChainID.ETHEREUM else empty_aggregator
-        )
-        return manager
-
-    chains_aggregator = MagicMock()
-    chains_aggregator.get_evm_manager.side_effect = _get_evm_manager
-    return chains_aggregator
-
-
 def _load_default_accounting_rules(database: DBHandler) -> None:
     global _DEFAULT_RULES_CACHE  # noqa: PLW0603
     if _DEFAULT_RULES_CACHE is None:
@@ -758,12 +670,6 @@ def _pnl_filter(start_ts: Timestamp, end_ts: Timestamp) -> HistoryEventFilterQue
         exclude_ignored_actions=True,
         exclude_untracked_withdrawals=True,
     )
-
-
-def _legacy_event_sort_key(event: AccountingEventMixin) -> tuple[int, str, int]:
-    if isinstance(event, HistoryBaseEntry):
-        return (int(event.timestamp), event.group_identifier, event.sequence_index)
-    return (int(ts_sec_to_ms(event.get_timestamp())), '', 0)
 
 
 _COST_BASIS_ROW_COLUMNS: Final[tuple[tuple[str, str], ...]] = (
@@ -817,30 +723,8 @@ def _is_fiat_identifier(asset_id: str) -> bool:
         return False
 
 
-def _load_old_remaining_lots(pot: AccountingPot) -> dict[str, tuple[FVal, FVal]]:
-    totals: dict[str, tuple[FVal, FVal]] = {}
-    for asset, cb_events in pot.cost_basis._events.items():
-        if asset.is_fiat():
-            continue
-        manager = cb_events.acquisitions_manager
-        if isinstance(manager, AverageCostBasisMethod):
-            qty = manager.current_amount
-            basis = manager.current_total_acb
-        else:
-            acqs = manager.get_acquisitions()
-            qty = sum((lot.remaining_amount for lot in acqs), start=ZERO)
-            basis = sum((lot.remaining_amount * lot.rate for lot in acqs), start=ZERO)
-        if qty == ZERO and basis == ZERO:
-            continue
-        asset_id = asset.identifier
-        prev_qty, prev_basis = totals.get(asset_id, (ZERO, ZERO))
-        totals[asset_id] = (prev_qty + qty, prev_basis + basis)
-    return totals
-
-
 def _load_new_remaining_lots(
         database: DBHandler,
-        pot: AccountingPot,
 ) -> dict[str, tuple[FVal, FVal]]:
     with database.conn.read_ctx() as cursor:
         row = cursor.execute(
@@ -864,8 +748,8 @@ def _load_new_remaining_lots(
         basis = lots.basis_remaining(bucket)
         if qty == ZERO and basis == ZERO:
             continue
-        # Legacy resolves WETH and asset-collection members to canonical bucket assets.
-        resolved_id = pot.cost_basis._resolve_bucket_asset(Asset(bucket.asset)).identifier
+        # The frozen report grouped collection members under their main asset.
+        resolved_id = AssetResolver.get_collection_main_asset(bucket.asset) or bucket.asset
         prev_qty, prev_basis = totals.get(resolved_id, (ZERO, ZERO))
         totals[resolved_id] = (prev_qty + qty, prev_basis + basis)
     return totals
@@ -890,18 +774,9 @@ def _build_remaining_lot_diff(
 
 
 def _build_per_asset_diff(
-        old_events: Sequence[ProcessedAccountingEvent],
+        old_by_asset: dict[str, tuple[FVal, FVal]],
         new_breakdown: Sequence[Mapping[str, Any]],
 ) -> dict[str, AssetPnlDiff]:
-    old_by_asset: dict[str, tuple[FVal, FVal]] = {}
-    for event in old_events:
-        asset_id = event.asset.identifier
-        prev_taxable, prev_free = old_by_asset.get(asset_id, (ZERO, ZERO))
-        old_by_asset[asset_id] = (
-            prev_taxable + event.pnl.taxable,
-            prev_free + event.pnl.free,
-        )
-
     new_by_asset: dict[str, tuple[FVal, FVal]] = {}
     for row in new_breakdown:
         group_key = row['group_key']
@@ -927,7 +802,7 @@ def _build_per_asset_diff(
 
 
 def run_parity_scenario(database: DBHandler, scenario: ParityScenario) -> ParityDiff:
-    """Persist `scenario` into `database`, run both pipelines, and return a `ParityDiff`."""
+    """Persist `scenario` into `database`, compute realized PnL, and return a `ParityDiff`."""
     settings_dict = dict(scenario.settings)
     raw_main_currency = settings_dict.pop('main_currency', A_USD)
     main_currency = raw_main_currency.resolve_to_asset_with_oracles()
@@ -1005,50 +880,14 @@ def run_parity_scenario(database: DBHandler, scenario: ParityScenario) -> Parity
         )
         new_cost_basis_rows = _load_cost_basis_rows(database)
 
-        with database.conn.read_ctx() as cursor:
-            db_events = DBHistoryEvents(database).get_history_events_internal(
-                cursor=cursor,
-                filter_query=HistoryEventFilterQuery.make(
-                    from_ts=Timestamp(0),
-                    to_ts=scenario.end_ts,
-                    exclude_untracked_withdrawals=True,
-                ),
-                aggregate_by_group_ids=False,
-            )
-
-        legacy_events: list[AccountingEventMixin] = [
-            *db_events,
-            *scenario.extra_legacy_events,
-        ]
-        legacy_events.sort(key=_legacy_event_sort_key)
-
-        premium = MagicMock()
-        premium.is_active.return_value = True
-        accountant = Accountant(
-            db=database,
-            msg_aggregator=database.msg_aggregator,
-            chains_aggregator=_make_chains_aggregator(
-                database=database,
-                use_real_evm_accountants=scenario.use_real_evm_accountants,
-            ),
-            premium=premium,
-        )
-        accountant.process_history(
-            start_ts=scenario.start_ts,
-            end_ts=scenario.end_ts,
-            events=legacy_events,
-        )
-
-    assert len(accountant.pots) == 1, f'Expected 1 accounting pot, got {len(accountant.pots)}'
-    pot = accountant.pots[0]
-    old_events = list(pot.processed_events)
+    baseline = json.loads(Path(__file__).with_name('legacy_results.json').read_text())[scenario.id]
     per_asset = _build_per_asset_diff(
-        old_events=old_events,
+        old_by_asset={k: (FVal(a), FVal(b)) for k, (a, b) in baseline['assets'].items()},
         new_breakdown=new_result['breakdown'],
     )
     remaining_lots = _build_remaining_lot_diff(
-        old_remaining=_load_old_remaining_lots(pot),
-        new_remaining=_load_new_remaining_lots(database, pot),
+        old_remaining={k: (FVal(a), FVal(b)) for k, (a, b) in baseline['lots'].items()},
+        new_remaining=_load_new_remaining_lots(database),
     )
     leaked_ignored_rows = [
         row for row in new_cost_basis_rows
@@ -1062,16 +901,15 @@ def run_parity_scenario(database: DBHandler, scenario: ParityScenario) -> Parity
     ]
     return ParityDiff(
         scenario_id=scenario.id,
-        old_taxable=pot.pnls.taxable,
-        old_free=pot.pnls.free,
+        old_taxable=FVal(baseline['taxable']),
+        old_free=FVal(baseline['free']),
         new_taxable=FVal(new_result['total_realized_pnl']),
         new_free=FVal(new_result['total_taxfree_pnl']),
         stale=bool(new_result['stale']),
-        old_missing_prices=set(pot.cost_basis.missing_prices),
+        old_missing_prices=baseline['missing'],
         new_unpriced_events=int(new_result['num_unpriced_events']),
         per_asset=per_asset,
         remaining_lots=remaining_lots,
         leaked_ignored_rows=leaked_ignored_rows,
-        old_events=old_events,
         new_cost_basis_rows=new_cost_basis_rows,
     )

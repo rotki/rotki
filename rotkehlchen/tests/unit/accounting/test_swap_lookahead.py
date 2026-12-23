@@ -26,7 +26,6 @@ if TYPE_CHECKING:
     from rotkehlchen.assets.asset import Asset
     from rotkehlchen.history.events.structures.base import HistoryBaseEntry
 
-pytestmark = pytest.mark.accounting_update
 
 BASE_TS_MS: Final = 1_700_000_000_000
 

@@ -43,7 +43,6 @@ from rotkehlchen.types import EventMetricKey, SupportedBlockchain, Timestamp, Ti
 from rotkehlchen.utils.misc import ts_now
 
 pytestmark = [
-    pytest.mark.accounting_update,
     pytest.mark.parametrize('use_clean_caching_directory', [True]),
     pytest.mark.parametrize('ethereum_accounts', [[TEST_ADDR1, TEST_ADDR2]]),
 ]

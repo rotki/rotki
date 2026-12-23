@@ -2,13 +2,11 @@ import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from rotkehlchen.accounting.mixins.event import AccountingEventMixin, AccountingEventType
 from rotkehlchen.assets.asset import Asset, AssetWithOracles
 from rotkehlchen.assets.converters import asset_from_binance
 from rotkehlchen.constants import ZERO
 from rotkehlchen.crypto import sha3
 from rotkehlchen.errors.serialization import DeserializationError
-from rotkehlchen.history.events.structures.types import EventDirection
 from rotkehlchen.locations.types import LocationIdentifier, deserialize_location_identifier
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.serialization.deserialize import (
@@ -18,9 +16,7 @@ from rotkehlchen.serialization.deserialize import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
 
-    from rotkehlchen.accounting.pot import AccountingPot
     from rotkehlchen.fval import FVal
     from rotkehlchen.types import Timestamp, TimestampMS
 
@@ -49,7 +45,7 @@ MarginPositionDBTuple = tuple[
 
 
 @dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=True)
-class MarginPosition(AccountingEventMixin):
+class MarginPosition:
     """A closed margin position as returned by an exchange that supports margin trading"""
     location: LocationIdentifier
     open_time: Timestamp | None
@@ -144,63 +140,9 @@ class MarginPosition(AccountingEventMixin):
             notes=entry[9] or '',
         )
 
-    # -- Methods of AccountingEventMixin
-
-    def get_timestamp(self) -> Timestamp:
-        return self.close_time
-
-    @staticmethod
-    def get_accounting_event_type() -> AccountingEventType:
-        return AccountingEventType.MARGIN_POSITION
-
-    def get_identifier(self) -> str:
-        return self.identifier
-
-    def get_assets(self) -> list[Asset]:
-        return [self.pl_currency]
-
-    def should_ignore(self, ignored_ids: set[str]) -> bool:
-        return False
-
-    def process(
-            self,
-            accounting: AccountingPot,
-            events_iterator: Iterator[AccountingEventMixin],  # pylint: disable=unused-argument
-    ) -> int:
-        if self.profit_loss >= ZERO:
-            amount = self.profit_loss
-            direction = EventDirection.IN
-        else:
-            direction = EventDirection.OUT
-            amount = -self.profit_loss
-
-        accounting.add_asset_change_event(
-            direction=direction,
-            event_type=AccountingEventType.MARGIN_POSITION,
-            notes='Margin position. PnL',
-            location=self.location,
-            timestamp=self.close_time,
-            asset=self.pl_currency,
-            amount=amount,
-            taxable=True,
-        )
-        if self.fee != ZERO:  # Fee is not included in the asset price here since it is not a swap/trade event.  # noqa: E501
-            accounting.add_out_event(
-                originating_event_id=None,  # not a history event, but a Trade
-                event_type=AccountingEventType.FEE,
-                notes='Margin position. Fee',
-                location=self.location,
-                timestamp=self.close_time,
-                asset=self.fee_currency,
-                amount=self.fee,
-                taxable=True,
-            )
-
-        return 1
-
 
 @dataclass(init=True, repr=True, eq=False, order=False, unsafe_hash=False, frozen=True)
-class Loan(AccountingEventMixin):
+class Loan:
     """We only support loans in poloniex at the moment"""
     location: LocationIdentifier
     open_time: Timestamp
@@ -209,11 +151,6 @@ class Loan(AccountingEventMixin):
     fee: FVal
     earned: FVal
     amount_lent: FVal
-
-    # -- Methods of AccountingEventMixin
-
-    def get_timestamp(self) -> Timestamp:
-        return self.close_time
 
     def serialize(self) -> dict[str, Any]:
         """Serialize the loan into a dict."""
@@ -244,35 +181,6 @@ class Loan(AccountingEventMixin):
             earned=deserialize_fval(data['earned']),
             amount_lent=deserialize_fval(data['amount_lent']),
         )
-
-    @staticmethod
-    def get_accounting_event_type() -> AccountingEventType:
-        return AccountingEventType.LOAN
-
-    def get_identifier(self) -> str:
-        return 'loan_' + str(self.close_time)
-
-    def should_ignore(self, ignored_ids: set[str]) -> bool:
-        return False
-
-    def get_assets(self) -> list[Asset]:
-        return [self.currency]
-
-    def process(
-            self,
-            accounting: AccountingPot,
-            events_iterator: Iterator[AccountingEventMixin],  # pylint: disable=unused-argument
-    ) -> int:
-        accounting.add_in_event(
-            event_type=AccountingEventType.LOAN,
-            notes='Loan',
-            location=self.location,
-            timestamp=self.close_time,
-            asset=self.currency,
-            amount=self.earned - self.fee,
-            taxable=True,
-        )
-        return 1
 
 
 BINANCE_PAIR_DB_TUPLE = tuple[str, str, str, str]

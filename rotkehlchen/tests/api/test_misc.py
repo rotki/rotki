@@ -8,7 +8,6 @@ from unittest.mock import MagicMock, patch
 import pytest
 import requests
 
-from rotkehlchen.accounting.mixins.event import AccountingEventType
 from rotkehlchen.api.session_store import SessionStore
 from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.chain.ethereum.constants import EVM_INDEXERS_NODE_NAME
@@ -645,12 +644,6 @@ def test_events_mappings(rotkehlchen_api_server_with_exchanges: APIServer) -> No
     for group_details in result['event_category_groups'].values():
         assert {'icon', 'order'} == group_details.keys()
         assert isinstance(group_details['order'], int)
-    assert 'accounting_events_icons' in result
-    received_accounting_event_types = {
-        AccountingEventType.deserialize(event_type)
-        for event_type in result['accounting_events_icons']
-    }
-    assert received_accounting_event_types == set(AccountingEventType)
 
     response = requests.get(
         api_url_for(

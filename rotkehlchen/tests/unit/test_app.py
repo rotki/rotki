@@ -47,7 +47,7 @@ def test_logout_closes_substrate_connections() -> None:
     for attribute in (
         'data', 'exchange_manager', 'bank_manager', 'task_manager', 'task_supervisor',
         'cryptocompare', 'defillama', 'coingecko', 'alchemy', 'moralis', 'birdeye',
-        'msg_aggregator', 'accountant', 'history_querying_manager', 'data_importer',
+        'msg_aggregator', 'history_querying_manager', 'data_importer',
     ):
         setattr(rotki, attribute, mock.MagicMock())
     rotki.indexer_stats = None
@@ -70,7 +70,7 @@ def test_logout_does_not_wait_for_indexer_analytics() -> None:
     for attribute in (
         'data', 'exchange_manager', 'bank_manager', 'task_manager', 'task_supervisor',
         'cryptocompare', 'defillama', 'coingecko', 'alchemy', 'moralis', 'birdeye',
-        'msg_aggregator', 'chains_aggregator', 'accountant', 'history_querying_manager',
+        'msg_aggregator', 'chains_aggregator', 'history_querying_manager',
         'data_importer',
     ):
         setattr(rotki, attribute, mock.MagicMock())

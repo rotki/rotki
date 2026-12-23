@@ -38,7 +38,6 @@ from rotkehlchen.externalapis.cryptocompare import Cryptocompare
 from rotkehlchen.externalapis.defillama import Defillama
 from rotkehlchen.externalapis.ecb import ECBRates
 from rotkehlchen.externalapis.ipfs import DEFAULT_IPFS_GATEWAYS
-from rotkehlchen.feature_flags import is_accounting_update_enabled
 from rotkehlchen.logging import TRACE, RotkehlchenLogsAdapter, add_logging_level, configure_logging
 from rotkehlchen.tests.fixtures.messages import MockRotkiNotifier
 from rotkehlchen.tests.utils.args import default_args
@@ -436,18 +435,6 @@ def _fixture_profiler(request):
 
             if profiler_instance is not None:
                 profiler_instance.stop()
-
-
-def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
-    if is_accounting_update_enabled():
-        return
-
-    skip_accounting_update = pytest.mark.skip(
-        reason='Accounting update tests require ROTKI_ACCOUNTING_UPDATE=True',
-    )
-    for item in items:
-        if 'accounting_update' in item.keywords:
-            item.add_marker(skip_accounting_update)
 
 
 def pytest_terminal_summary(terminalreporter: Any) -> None:

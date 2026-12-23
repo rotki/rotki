@@ -2,7 +2,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from functools import partial
 from typing import TYPE_CHECKING, Literal
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 
@@ -352,7 +352,7 @@ def test_get_history_events_internal_skips_ignored_group_lookup(database: DBHand
     """get_history_events_internal discards ignored_group_identifiers, so it must not run the
     per-group `... IN (...) AND ignored=1` lookup.
 
-    On an unpaginated full-history fetch (the accounting pot) that lookup would otherwise
+    On an unpaginated full-history fetch that lookup would otherwise
     build a single IN(...) over every group the user has, exceeding SQLite's 32766 variable
     limit - and its result is thrown away anyway.
     """
@@ -883,13 +883,8 @@ def test_query_missing_accounting_rules_skips_complete_and_cached_groups(
         )
     by_key = {(e.group_identifier, e.sequence_index): e for e in all_events}
 
-    accountant = MagicMock()
-    accountant.processable_events_cache = LRUCacheWithRemove(maxsize=100)
-    pot = MagicMock()
-    pot.events_accountant.evm_accounting_aggregators.get_accounting_callbacks.return_value = {}
-    pot_factory = MagicMock(return_value=pot)
+    database.processable_events_cache = LRUCacheWithRemove(maxsize=100)
 
-    # 1. Informational-only page skips pot_factory and DB completely
     read_ctx_calls = 0
     original_read_ctx = database.conn.read_ctx
 
@@ -903,12 +898,9 @@ def test_query_missing_accounting_rules_skips_complete_and_cached_groups(
     with patch.object(database.conn, 'read_ctx', counting_read_ctx):
         statuses = query_missing_accounting_rules(
             db=database,
-            accountant=accountant,
-            pot_factory=pot_factory,
             events=[by_key['info_grp', 0]],
         )
     assert statuses == [EventAccountingRuleStatus.PROCESSED]
-    assert pot_factory.call_count == 0
     assert read_ctx_calls == 0
 
     # 2. Complete single-event + incomplete swap group: 1 read_ctx, only swap_grp fetched
@@ -929,8 +921,6 @@ def test_query_missing_accounting_rules_skips_complete_and_cached_groups(
     ):
         statuses = query_missing_accounting_rules(
             db=database,
-            accountant=accountant,
-            pot_factory=pot_factory,
             events=[by_key['single_grp', 0], by_key['swap_grp', 1]],
         )
     assert read_ctx_calls == 1
@@ -1113,22 +1103,17 @@ def test_query_missing_accounting_rules_preserves_page_statuses_on_lru_eviction(
         )
     by_key = {(e.group_identifier, e.sequence_index): e for e in all_events}
 
-    accountant = MagicMock()
     # Smaller than large_grp (5 events) so resolving large_grp evicts earlier page entries.
-    accountant.processable_events_cache = LRUCacheWithRemove(maxsize=3)
+    database.processable_events_cache = LRUCacheWithRemove(maxsize=3)
     precached_event = by_key['precached_grp', 0]
     assert precached_event.identifier is not None
-    accountant.processable_events_cache.add(
+    database.processable_events_cache.add(
         precached_event.identifier,
         EventAccountingRuleStatus.PROCESSED,
     )
-    pot = MagicMock()
-    pot.events_accountant.evm_accounting_aggregators.get_accounting_callbacks.return_value = {}
 
     statuses = query_missing_accounting_rules(
         db=database,
-        accountant=accountant,
-        pot_factory=lambda: pot,
         events=[by_key['info_grp', 0], precached_event, by_key['large_grp', 0]],
     )
     assert statuses == [

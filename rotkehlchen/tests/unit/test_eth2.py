@@ -1,4 +1,3 @@
-import os
 import socket
 import threading
 from contextlib import contextmanager
@@ -40,7 +39,6 @@ from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.externalapis.beaconchain.service import BeaconChainQueryResponse
-from rotkehlchen.feature_flags import ROTKI_ACCOUNTING_UPDATE
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.events.structures.eth2 import (
     EthBlockEvent,
@@ -2223,7 +2221,6 @@ def test_withdrawals_derived_data_invalidated_without_eth2_module(
         )
 
     with (
-        patch.dict(os.environ, {ROTKI_ACCOUNTING_UPDATE: 'True'}),  # so the stale marking runs
         patch.object(blockchain.ethereum.node_inquirer.proxies_inquirer, 'query_address_for_proxies'),  # noqa: E501
         database.user_write() as write_cursor,
     ):

@@ -2,10 +2,8 @@ from http import HTTPStatus
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
-import pytest
 import requests
 
-from rotkehlchen.feature_flags import ROTKI_ACCOUNTING_UPDATE
 from rotkehlchen.tests.utils.api import (
     api_url_for,
     assert_error_response,
@@ -18,8 +16,6 @@ from rotkehlchen.types import ChainID
 
 if TYPE_CHECKING:
     from rotkehlchen.api.server import APIServer
-
-pytestmark = pytest.mark.accounting_update
 
 
 def test_liquidity_pools(rotkehlchen_api_server: APIServer) -> None:
@@ -124,29 +120,3 @@ def test_trigger_pool_profit_processing(rotkehlchen_api_server: APIServer) -> No
             requests.post(url, json={'task': 'cost_basis_reprocessing', name: value}),
             contained_in_msg='Pool filters require liquidity pool profit processing',
         )
-
-
-def test_liquidity_pool_feature_gate(
-        rotkehlchen_api_server: APIServer,
-        monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delenv(ROTKI_ACCOUNTING_UPDATE)
-    url = api_url_for(rotkehlchen_api_server, 'liquiditypoolsresource')
-    data = {'chain_id': 1, 'address': make_evm_address()}
-    for response in (
-        requests.get(url), requests.put(url, json=data), requests.delete(url, json=data),
-    ):
-        assert_error_response(
-            response,
-            contained_in_msg='Liquidity pools are disabled',
-            status_code=HTTPStatus.NOT_FOUND,
-        )
-
-    assert_error_response(
-        requests.post(
-            api_url_for(rotkehlchen_api_server, 'triggertaskresource'),
-            json={'task': 'liquidity_pool_profit_processing', 'async_query': False},
-        ),
-        contained_in_msg='Liquidity pool profit processing is disabled',
-        status_code=HTTPStatus.NOT_FOUND,
-    )
