@@ -6428,3 +6428,31 @@ def test_profit_split_moves_rebasing_checkpoint(database: DBHandler) -> None:
         HistoricalBalancesFilterQuery.make(timestamp=Timestamp(3), asset=A_DAI),
     )
     assert balances == {A_DAI: FVal(3)}
+
+
+@pytest.mark.parametrize('db_settings', [{'auto_create_profit_events': True}])
+def test_profit_split_equal_rewards(database: DBHandler) -> None:
+    """A second withdrawal can consume principal before the first withdrawal resumes."""
+    other = _liquity_event(3000, '3')
+    other.sequence_index = 1
+    with database.user_write() as cursor:
+        DBHistoryEvents(database).add_history_events(cursor, [
+            _make_balance_event(1000), _liquity_event(2000, '5', deposit=True),
+            other, _liquity_event(3000, '8'),
+        ])
+
+    for start in (None, TimestampMS(3000), None):
+        assert process_historical_balances(database, database.msg_aggregator, from_ts=start)
+        with database.conn.read_ctx() as cursor:
+            assert cursor.execute(
+                'SELECT subtype, amount FROM history_events WHERE timestamp=3000 '
+                'ORDER BY sequence_index, identifier',
+            ).fetchall() == [
+                ('reward', '3'), ('withdraw from protocol', '3'),
+                ('reward', '3'), ('withdraw from protocol', '2'),
+            ]
+            assert cursor.execute(
+                'SELECT metric_value FROM event_metrics WHERE timestamp=3000 '
+                'AND protocol=? ORDER BY sequence_index',
+                (CPT_LIQUITY,),
+            ).fetchall() == [('2',), ('0',)]

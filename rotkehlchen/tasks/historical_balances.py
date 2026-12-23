@@ -602,9 +602,9 @@ def _load_bucket_balances_before_ts(
 ) -> dict[Bucket, FVal]:
     """Seek each requested bucket in the latest-balance index, including legacy ETH2 rows.
 
-    Keep missing buckets at zero so subsequent batches never look them up again.
+    Only a recorded zero establishes that a delegation was fully returned.
     """
-    balances = dict.fromkeys(buckets, ZERO)
+    balances: dict[Bucket, FVal] = {}
     requested = [
         bucket._replace(asset=asset)
         for bucket in buckets
@@ -632,7 +632,7 @@ def _load_bucket_balances_before_ts(
                         location, label, protocol,
                         A_ETH.identifier if treat_eth2_as_eth and asset == A_ETH2.identifier else asset,  # noqa: E501
                     )
-                    balances[key] += FVal(value)
+                    balances[key] = balances.get(key, ZERO) + FVal(value)
 
     return balances
 
@@ -700,12 +700,14 @@ def _events_with_bucket_effects(
             yield event, effects(event)
         return
 
+    looked_up = set(balances)
     for batch in batched(events, METRICS_BATCH_SIZE, strict=False):
         prepared = [(event, effects(event)) for event in batch]
         if len(missing := {
             bucket for _, directions in prepared for bucket, _ in directions
-            if bucket not in balances
+            if bucket not in looked_up
         }) != 0:
+            looked_up.update(missing)
             balances.update(_load_bucket_balances_before_ts(
                 database=database,
                 from_ts=from_ts,
@@ -1124,11 +1126,14 @@ def process_historical_balances(
             return
 
         expected_modification_ts = modification_ts_at_start
+        split_rewards: defaultdict[int, list[int]] = defaultdict(list)
         for timestamp, same_time in groupby(prepared_events, key=lambda pair: pair[0].timestamp):
             apply_forks(timestamp)
+            split_rewards.clear()
             pending = iter(same_time)
             while (current := next(pending, None)) is not None:
                 event, directions = current
+                assert event.identifier is not None
                 if directions and (adjustment := _maybe_add_profit_event(
                     database=database,
                     event=event,
@@ -1137,9 +1142,12 @@ def process_historical_balances(
                     bucket_directions=directions,
                     negative_balance_dust_threshold=negative_balance_dust_threshold,
                     expected_modification_ts=expected_modification_ts,
+                    split_rewards=split_rewards.get(event.identifier, ()),
                 )) is not None:
                     reward, expected_modification_ts = adjustment
                     if reward is not event:
+                        assert reward.identifier is not None
+                        split_rewards[event.identifier].append(reward.identifier)
                         total_events += 1
                         remaining = [current, *pending, (reward, classify(reward))]
                         _reorder_after_profit_split(
@@ -1870,6 +1878,7 @@ def _maybe_add_profit_event(
         negative_balance_dust_threshold: FVal,
         bucket_directions: BucketEffects,
         expected_modification_ts: str | None,
+        split_rewards: Sequence[int] = (),
 ) -> tuple[OnchainEvent, str | None] | None:
     """Return the reward and updated history marker, if yield was earned.
 
@@ -1926,8 +1935,10 @@ def _maybe_add_profit_event(
         ):
             raise StaleHistoryError
 
-        if write_cursor.execute(
-            'SELECT COUNT(*) FROM history_events he '
+        # Reordering can consume more principal after a split. Only rewards already
+        # split off this withdrawal in this replay are exempt from the duplicate check.
+        for reward_id, in write_cursor.execute(
+            'SELECT he.identifier FROM history_events he '
             'JOIN chain_events_info cei ON he.identifier = cei.identifier '
             'WHERE group_identifier=? AND type=? AND subtype=? '
             'AND location_label=? AND asset=? AND amount=? AND counterparty=?',
@@ -1940,8 +1951,9 @@ def _maybe_add_profit_event(
                 str(profit_amount := abs(new_balance)),
                 bucket.protocol,
             ),
-        ).fetchone()[0] != 0:
-            return None
+        ):
+            if reward_id not in split_rewards:
+                return None
 
         # If the entire amount of the withdrawal is profit, convert the withdrawal itself
         # to an receive/reward event
