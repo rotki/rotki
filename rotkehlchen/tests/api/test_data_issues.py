@@ -50,8 +50,6 @@ from rotkehlchen.tests.utils.ethereum import TEST_ADDR1, TEST_ADDR2
 from rotkehlchen.types import CostBasisMethod, Price, Timestamp, TimestampMS
 from rotkehlchen.utils.misc import ts_now
 
-pytestmark = pytest.mark.accounting_update
-
 if TYPE_CHECKING:
     from rotkehlchen.api.server import APIServer
     from rotkehlchen.locations.types import LocationIdentifier

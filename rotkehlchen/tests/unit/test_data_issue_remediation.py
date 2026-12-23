@@ -76,7 +76,6 @@ if TYPE_CHECKING:
     from rotkehlchen.tasks.manager import TaskManager
 
 pytestmark = [
-    pytest.mark.accounting_update,
     pytest.mark.parametrize('use_clean_caching_directory', [True]),
 ]
 

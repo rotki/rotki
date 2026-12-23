@@ -41,10 +41,7 @@ if TYPE_CHECKING:
     from rotkehlchen.history.events.structures.base import HistoryBaseEntry
     from rotkehlchen.types import Timestamp
 
-pytestmark = [
-    pytest.mark.accounting_update,
-    pytest.mark.parametrize('incremental', [False, True], ids=['clean', 'incremental']),
-]
+pytestmark = pytest.mark.parametrize('incremental', [False, True], ids=['clean', 'incremental'])
 
 
 def _process(

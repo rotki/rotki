@@ -38,7 +38,6 @@ from rotkehlchen.tests.utils.api import (
     wait_for_async_task,
 )
 from rotkehlchen.tests.utils.factories import make_evm_tx_hash
-from rotkehlchen.tests.utils.history import prepare_rotki_for_history_processing_test
 from rotkehlchen.tests.utils.history_base_entry import add_entries
 from rotkehlchen.types import TimestampMS
 
@@ -250,10 +249,6 @@ def test_history_export_csv_errors(
 ) -> None:
     """Test that errors on the csv export REST API endpoint are handled correctly"""
     rotki = rotkehlchen_api_server_with_exchanges.rest_api.rotkehlchen
-    prepare_rotki_for_history_processing_test(
-        rotki,
-        should_mock_history_processing=False,
-    )
     csv_dir = str(tmpdir_factory.mktemp('test_csv_dir'))
 
     # Query the export endpoint without first having queried the history

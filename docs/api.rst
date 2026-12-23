@@ -1303,8 +1303,6 @@ Querying premium capabilities
    - `current_tier`: String. Current user tier name. As of this writing the possible values are `Free` (no active subscription), `Supporter`, `Basic` and `Advanced`. The tier names are defined server-side, not in this repository, so the authoritative and up-to-date list can be fetched with an unauthenticated ``GET`` at ``https://rotki.com/webapi/2/available-tiers`` (the ``tier_name`` field of each entry). Paid tiers are ordered `Supporter` < `Basic` < `Advanced`.
    - `limit_of_devices`: Integer. Maximum number of connected devices.
    - `history_events_limit`: Integer. Maximum number of history events.
-   - `pnl_events_limit`: Integer. Maximum number of PnL events.
-   - `reports_lookup_limit`: Integer. Maximum number of report lookups.
    - `max_backup_size_mb`: Integer. Maximum encrypted backup size in MB.
    - `eth_staked_limit`: Integer. Maximum ETH staking tracked by tier.
 
@@ -1327,8 +1325,6 @@ Querying premium capabilities
             "current_tier": "Advanced",
             "limit_of_devices": 4,
             "history_events_limit": 100000,
-            "pnl_events_limit": 100000,
-            "reports_lookup_limit": 300,
             "max_backup_size_mb": 600,
             "eth_staked_limit": 384,
             "graphs_view": {
@@ -1704,14 +1700,10 @@ Getting or modifying settings
               "read_timeout": 30,
               "btc_mempool_api": "",
               "btc_derivation_gap_limit": 20,
-              "calculate_past_cost_basis": true,
               "include_fees_in_cost_basis": true,
-              "use_asset_collections_in_cost_basis": true,
               "treat_eth2_as_eth": true,
               "eth_staking_taxable_after_withdrawal_enabled": true,
               "display_date_in_localtime": true,
-              "pnl_csv_with_formulas": true,
-              "pnl_csv_have_summary": false,
               "evmchains_to_skip_detection": ["avax"],
               "disabled_chain_queries": {},
               "mcp_privacy_mode": "balanced",
@@ -1773,14 +1765,10 @@ Getting or modifying settings
    :resjson int last_data_migration: The last data migration that ran on the database. Read only.
    :resjson string btc_mempool_api: URL of a mempool.space compatible API to query for bitcoin. Empty uses the default ones.
    :resjson int btc_derivation_gap_limit: The number of consecutive unused addresses after which deriving addresses from an xpub stops. Default is 20.
-   :resjson bool calculate_past_cost_basis: Whether events before the report period are processed too, so that assets bought earlier and sold inside it have a cost basis.
    :resjson bool include_fees_in_cost_basis: Whether fees paid on a trade are added to the cost basis of the asset instead of counting as a separate expense.
-   :resjson bool use_asset_collections_in_cost_basis: Whether the assets of a collection, such as a token and its bridged versions, share one cost basis.
    :resjson bool treat_eth2_as_eth: Whether staked ETH is treated as the same asset as ETH.
    :resjson bool eth_staking_taxable_after_withdrawal_enabled: Whether ETH staking rewards are taxable only once withdrawals are enabled.
    :resjson bool display_date_in_localtime: Whether dates are displayed in local time instead of UTC.
-   :resjson bool pnl_csv_with_formulas: Whether the exported PnL CSV contains formulas.
-   :resjson bool pnl_csv_have_summary: Whether the exported PnL CSV contains a summary.
    :resjson list evmchains_to_skip_detection: EVM chains for which accounts are not detected automatically.
    :resjson object disabled_chain_queries: Maps blockchains that should not be queried to a list of addresses. An empty list disables the whole chain.
    :resjson string mcp_privacy_mode: How much detail the MCP server exposes. One of ``"balanced"``, ``"strict"`` or ``"raw"``. Default is ``"balanced"``.
@@ -1853,14 +1841,10 @@ Getting or modifying settings
    :resjson int ssf_graph_multiplier: A multiplier to the snapshot saving frequency for zero amount graphs. Originally 0 by default. If set it denotes the multiplier of the snapshot saving frequency at which to insert 0 save balances for a graph between two saved values.
    :reqjson string[optional] btc_mempool_api: URL of a mempool.space compatible API to query for bitcoin. Empty uses the default ones.
    :reqjson int[optional] btc_derivation_gap_limit: The number of consecutive unused addresses after which deriving addresses from an xpub stops. Default is 20.
-   :reqjson bool[optional] calculate_past_cost_basis: Whether events before the report period are processed too, so that assets bought earlier and sold inside it have a cost basis.
    :reqjson bool[optional] include_fees_in_cost_basis: Whether fees paid on a trade are added to the cost basis of the asset instead of counting as a separate expense.
-   :reqjson bool[optional] use_asset_collections_in_cost_basis: Whether the assets of a collection, such as a token and its bridged versions, share one cost basis.
    :reqjson bool[optional] treat_eth2_as_eth: Whether staked ETH is treated as the same asset as ETH.
    :reqjson bool[optional] eth_staking_taxable_after_withdrawal_enabled: Whether ETH staking rewards are taxable only once withdrawals are enabled.
    :reqjson bool[optional] display_date_in_localtime: Whether dates are displayed in local time instead of UTC.
-   :reqjson bool[optional] pnl_csv_with_formulas: Whether the exported PnL CSV contains formulas.
-   :reqjson bool[optional] pnl_csv_have_summary: Whether the exported PnL CSV contains a summary.
    :reqjson list[optional] evmchains_to_skip_detection: EVM chains for which accounts are not detected automatically.
    :reqjson object[optional] disabled_chain_queries: Maps blockchains that should not be queried to a list of addresses. An empty list disables the whole chain.
    :reqjson string[optional] mcp_privacy_mode: How much detail the MCP server exposes. One of ``"balanced"``, ``"strict"`` or ``"raw"``. Default is ``"balanced"``.
@@ -2551,7 +2535,7 @@ Trigger an async task
         :reqjson optional[int] chain_id: Numeric EVM chain ID of a user-marked pool. Supply with ``pool_address``.
         :reqjson optional[string] pool_address: Contract address of a user-marked pool. This pair selects the pool even if a protocol is supplied.
 
-      With the accounting update enabled, posting ``{"task": "liquidity_pool_profit_processing"}``
+      Posting ``{"task": "liquidity_pool_profit_processing"}``
       schedules all known protocols and user-marked pools. For one protocol, post
       ``{"task": "liquidity_pool_profit_processing", "protocol": "curve"}``.
       A true result means the task was scheduled. An incomplete pool selector, an active history
@@ -2574,7 +2558,6 @@ Trigger an async task
         :statuscode 200: Task started successfully
         :statuscode 401: User is not logged in
         :statuscode 403: Task is not available for the current premium tier
-        :statuscode 404: ``liquidity_pool_profit_processing``, ``cost_basis_reprocessing`` or ``current_balance_detection`` was requested but the accounting update is disabled
         :statuscode 409: ``current_balance_detection`` could not start, because historical balance processing has not completed yet or history work, processing or another detection is running, or it was cancelled before finishing, for example by a historical balance processing run
         :statuscode 500: Internal Rotki error. For ``current_balance_detection`` also returned when the detection failed
 
@@ -8634,795 +8617,6 @@ Querying messages to show to the user
    :statuscode 200: Messages popped and read successfully.
    :statuscode 500: Internal rotki error.
 
-Querying complete action history
-================================
-
-.. http:get:: /api/(version)/history
-
-   .. note::
-      This endpoint can also be queried asynchronously by using ``"async_query": true``
-
-   .. note::
-      This endpoint also accepts parameters as query arguments.
-
-   Doing a GET on the history endpoint will trigger a query and processing of the history of all actions (trades, deposits, withdrawals, loans, eth transactions) within a specific time range. Passing them as a query arguments here would be given as: ``?async_query=true&from_timestamp=1514764800&to_timestamp=1572080165``. Will return the id of the generated report to query.
-
-
-   **Example Request**:
-
-   .. http:example:: curl wget httpie python-requests
-
-      GET /api/1/history HTTP/1.1
-      Host: localhost:5042
-      Content-Type: application/json;charset=UTF-8
-
-      {"from_timestamp": 1514764800, "to_timestamp": 1572080165, "async_query": true}
-
-   :reqjson int from_timestamp: The timestamp after which to return action history. If not given zero is considered as the start.
-   :reqjson int to_timestamp: The timestamp until which to return action history. If not given all balances until now are returned.
-   :reqjson bool async_query: Boolean denoting whether this is an asynchronous query or not
-   :param int from_timestamp: The timestamp after which to return action history. If not given zero is considered as the start.
-   :param int to_timestamp: The timestamp until which to return action history. If not given all balances until now are returned.
-   :param bool async_query: Boolean denoting whether this is an asynchronous query or not
-
-
-   **Example Response**:
-
-   .. sourcecode:: http
-
-      HTTP/1.1 200 OK
-      Content-Type: application/json
-
-      {
-          "result": 15,
-          "message": ""
-      }
-
-   :resjson int result: The id of the generated report to later query
-
-   :statuscode 200: History processed and returned successfully
-   :statuscode 400: Provided JSON is in some way malformed.
-   :statuscode 401: No user is currently logged in.
-   :statuscode 409: Fatal accounting error while processing the report. Another report is already being generated.
-   :statuscode 500: Internal rotki error.
-
-
-Export PnL report debug data
-============================
-
-.. http:post:: /api/(version)/history/debug
-
-   .. note::
-      This endpoint can also be queried asynchronously by using ``"async_query": true``
-
-   Doing a POST on the PnL report debug endpoint will trigger a query and export of the history of all actions (trades, deposits, withdrawals, loans, eth transactions) within a specific time range alongside the user settings and ignored events identifiers.
-
-   **Example Request**:
-
-   .. http:example:: curl wget httpie python-requests
-
-      POST /api/1/history/debug HTTP/1.1
-      Host: localhost:5042
-      Content-Type: application/json;charset=UTF-8
-
-       {
-            "from_timestamp": 1514764800,
-            "to_timestamp": 1572080165,
-            "async_query": false
-        }
-
-   :reqjson int from_timestamp: The timestamp after which to return action history. If not given zero is considered as the start.
-   :reqjson int to_timestamp: The timestamp until which to return action history. If not given all balances until now are returned.
-   :reqjson path directory_path: Optional. The directory the PnL debug data should be written to.
-   :reqjson bool async_query: Optional boolean denoting whether this is an asynchronous query or not. Defaults to false.
-
-   **Example Response**:
-
-   .. sourcecode:: http
-
-      HTTP/1.1 200 OK
-      Content-Type: application/json
-
-      {
-          "result": {
-            "events": [
-                {
-                "identifier": 12,
-                "group_identifier": "0xb626d9d9e3a5b9ecbe0c2194cf96ab7561063c6d31e0e6799d56a589b8094609",
-                "sequence_index": 0,
-                "timestamp": 1651258550,
-                "location": "blockchain",
-                "asset": "ETH",
-                "amount": "3.55448345",
-                "event_type": "receive",
-                "accounting_event_type": "history base entry",
-                "event_subtype": null,
-                "location_label": "0x19e4057A38a730be37c4DA690b103267AAE1d75d",
-                "notes": "Receive 3.55448345 ETH 0xaBEA9132b05A70803a4E85094fD0e1800777fBEF -> 0x19e4057A38a730be37c4DA690b103267AAE1d75d",
-                "counterparty": "0xaBEA9132b05A70803a4E85094fD0e1800777fBEF"
-                },
-                {
-                "identifier": 8,
-                "group_identifier": "0xa9905f5eaa664a53e6513f7ba2147dcebc3e54d4062df9df1925116b6a220014",
-                "sequence_index": 0,
-                "timestamp": 1651259834,
-                "location": "blockchain",
-                "accounting_event_type": "history base entry",
-                "asset": "ETH",
-                "amount": "0.009",
-                "event_type": "spend",
-                "event_subtype": "fee",
-                "location_label": "0x19e4057A38a730be37c4DA690b103267AAE1d75d",
-                "notes": "Burn 0.001367993179812 ETH for gas",
-                "counterparty": "gas"
-                }
-            ],
-            "settings": {
-                "have_premium": false,
-                "version": 32,
-                "last_write_ts": 1654528773,
-                "premium_should_sync": false,
-                "include_crypto2crypto": true,
-                "last_data_upload_ts": 0,
-                "ui_floating_precision": 2,
-                "taxfree_after_period": 31536000,
-                "balance_save_frequency": 24,
-                "include_gas_costs": true,
-                "ksm_rpc_endpoint": "http://localhost:9933",
-                "dot_rpc_endpoint": "",
-                "main_currency": "USD",
-                "date_display_format": "%d/%m/%Y %H:%M:%S %Z",
-                "last_balance_save": 0,
-                "submit_usage_analytics": true,
-                "active_modules": [
-                    "uniswap",
-                    "eth2",
-                    "aave",
-                    "balancer",
-                    "yearn_vaults_v2",
-                    "makerdao_vaults",
-                    "compound",
-                    "liquity",
-                    "pickle_finance",
-                    "nfts",
-                    "sushiswap"
-                ],
-                "frontend_settings": "{\"defi_setup_done\":false,\"timeframe_setting\":\"REMEMBER\",\"visible_timeframes\":[\"All\",\"1Y\",\"3M\",\"1M\",\"2W\",\"1W\"],\"last_known_timeframe\":\"2W\",\"query_period\":5,\"profit_loss_report_period\":{\"year\":\"2022\",\"quarter\":\"ALL\"},\"thousand_separator\":\",\",\"decimal_separator\":\".\",\"currency_location\":\"after\",\"refresh_period\":-1,\"explorers\":{},\"items_per_page\":10,\"amount_rounding_mode\":0,\"value_rounding_mode\":1,\"dark_mode_enabled\":false,\"light_theme\":{\"primary\":\"#7e4a3b\",\"accent\":\"#e45325\",\"graph\":\"#96DFD2\"},\"dark_theme\":{\"primary\":\"#ff5722\",\"accent\":\"#ff8a50\",\"graph\":\"#E96930\"},\"graph_zero_based\":false,\"nfts_in_net_value\":true,\"dashboard_tables_visible_columns\":{\"ASSETS\":[\"percentage_of_total_net_value\"],\"LIABILITIES\":[\"percentage_of_total_net_value\"],\"NFT\":[\"percentage_of_total_net_value\"]},\"date_input_format\":\"%d/%m/%Y %H:%M:%S\",\"version_update_check_frequency\":24,\"enable_ens\":true}",
-                "btc_derivation_gap_limit": 20,
-                "calculate_past_cost_basis": true,
-                "display_date_in_localtime": true,
-                "current_price_oracles": [
-                    "coingecko",
-                    "cryptocompare",
-                    "uniswapv2",
-                    "uniswapv3"
-                ],
-                "historical_price_oracles": ["cryptocompare", "coingecko", "uniswapv3", "defillama", "alchemy"],
-                "pnl_csv_with_formulas": true,
-                "pnl_csv_have_summary": false,
-                "ssf_graph_multiplier": 0,
-                "last_data_migration": 3,
-                "non_syncing_exchanges": [],
-                "evmchains_to_skip_detection": []
-            },
-            "ignored_events_ids": ["0xfoo", "0xboo"],
-            "pnl_settings": {
-                "from_timestamp": 0,
-                "to_timestamp": 1656608820
-            }
-            },
-          "message": ""
-      }
-
-   :resjson object result: This returns the requested Pnl debug data. ``"events"`` represent the history events created within specified timestamps. ``"settings"`` represent the user settings at the point when the pnl debug was exported. ``"ignored_events_ids"`` represent action identifiers ignored by the user.
-
-   :statuscode 200: Debugging history data returned successfully
-   :statuscode 400: Provided JSON is in some way malformed.
-   :statuscode 409: No user is currently logged in. Error occurred when creating history events for pnl debug data. A PnL report is already being generated. The export file could not be written or replaced in the given directory.
-   :statuscode 500: Internal rotki error.
-
-
-Import PnL report debug data
-============================
-
-.. http:put:: /api/(version)/history/debug
-.. http:patch:: /api/(version)/history/debug
-
-   .. note::
-      This endpoint can also be queried asynchronously by using ``"async_query": true``
-
-   Doing a PUT on the PnL report debug endpoint with a path to the debug PnL json file will import the history events, settings and ignored action identifiers.
-   Doing a PATCH on the PnL report debug endpoint with the debug PnL json file will import the history events, settings and ignored action identifiers uploaded as multipart/form-data.
-
-
-   **Example Request**:
-
-   .. http:example:: curl wget httpie python-requests
-
-      PUT /api/1/history/debug HTTP/1.1
-      Host: localhost:5042
-      Content-Type: application/json;charset=UTF-8
-
-       {
-            "filepath": "/home/user/Documents/pnl_debug.json",
-            "async_query": true
-        }
-
-   :reqjson str file: The path to the exported debug PnL JSON file.
-   :reqjson bool async_query: Boolean denoting whether this is an asynchronous query or not
-
-
-   **Example Response**:
-
-   .. sourcecode:: http
-
-      HTTP/1.1 200 OK
-      Content-Type: application/json
-
-      {
-          "result": true,
-          "message": ""
-      }
-
-   :resjson bool result: Boolean denoting success or failure of the query.
-
-   :statuscode 200: Import of debug history data successfully
-   :statuscode 400: Provided JSON is in some way malformed.
-   :statuscode 409: No user is currently logged in. Import history data does not contain required keys. Import history data contains some invalid data types. Error importing history debug data. A PnL report is already being generated.
-   :statuscode 500: Internal rotki error.
-
-
-Export Accounting rules
-============================
-
-.. http:post:: /api/(version)/accounting/rules/export
-
-   .. note::
-      This endpoint can also be queried asynchronously by using ``"async_query": true``
-
-   Doing a POST on the Export Accounting rules endpoint will trigger an export of all the accounting rules from the DB into a file on the given ``directory_path``.
-
-   **Example Request**:
-
-   .. http:example:: curl wget httpie python-requests
-
-      POST /api/1/accounting/rules/export HTTP/1.1
-      Host: localhost:5042
-      Content-Type: application/json;charset=UTF-8
-
-      {"directory_path": "/home/user/Documents"}
-
-   :reqjson string directory_path: The directory in which to write the exported JSON file
-
-   **Example Response**:
-
-   .. sourcecode:: http
-
-      HTTP/1.1 200 OK
-      Content-Type: application/json
-
-      {
-          "result": true,
-          "message": ""
-      }
-
-   :resjson bool result: Boolean denoting success or failure of the export. If ``directory_path`` is not present, it will return the JSON data directly.
-   :statuscode 200: File was exported successfully
-   :statuscode 400: Provided JSON is in some way malformed.
-   :statuscode 409: No user is currently logged in. No permissions to write in the given directory. Check error message.
-   :statuscode 500: Internal rotki error.
-
-
-Import Accounting rules
-============================
-
-.. http:put:: /api/(version)/accounting/rules/import
-.. http:patch:: /api/(version)/accounting/rules/import
-
-   .. note::
-      This endpoint can also be queried asynchronously by using ``"async_query": true``
-
-   Doing a PUT on the Import Accounting rules endpoint with a path to the exported accounting rules json file will import the accounting rules from it.
-   Doing a PATCH on the Import Accounting rules endpoint with the exported accounting rules json as multipart/form-data will import the accounting rules from it.
-
-
-   **Example Request**:
-
-   .. http:example:: curl wget httpie python-requests
-
-      PUT /api/1/accounting/rules/import HTTP/1.1
-      Host: localhost:5042
-      Content-Type: application/json;charset=UTF-8
-
-       {
-            "filepath": "/home/user/Documents/accounting_rules.json",
-            "async_query": false
-        }
-
-   :reqjson str file: The path to the exported accounting rules JSON file.
-   :reqjson bool async_query: Boolean denoting whether this is an asynchronous query or not
-
-
-   **Example Response**:
-
-   .. sourcecode:: http
-
-      HTTP/1.1 200 OK
-      Content-Type: application/json
-
-      {
-          "result": true,
-          "message": ""
-      }
-
-   :resjson bool result: Boolean denoting success or failure of the import
-
-   :statuscode 200: Import of accounting rules successfully
-   :statuscode 400: Provided JSON is in some way malformed. Import JSON contains some invalid data types.
-   :statuscode 409: No user is currently logged in. JSON does not contain required keys. Error importing accounting rules. Check error message.
-   :statuscode 500: Internal rotki error.
-
-
-Get missing acquisitions and prices
-====================================
-
-.. http:get:: /api/(version)/history/actionable_items
-
-   .. note::
-      This endpoint should be called after getting a PnL report data.
-
-   Doing a GET on the this endpoint will return all missing acquisitions and missing prices encountered during generation of the last PnL report.
-
-
-   **Example Request**:
-
-   .. http:example:: curl wget httpie python-requests
-
-      GET /api/1/history/actionable_items HTTP/1.1
-      Host: localhost:5042
-      Content-Type: application/json;charset=UTF-8
-
-
-   **Example Response**:
-
-   .. sourcecode:: http
-
-      HTTP/1.1 200 OK
-      Content-Type: application/json
-
-      {
-        "result": {
-            "report_id": 42,
-            "missing_acquisitions": [
-              {
-                "asset": "eip155:1/erc20:0x89d24A6b4CcB1B6fAA2625fE562bDD9a23260359",
-                "time": 1428994442,
-                "found_amount": "0",
-                "missing_amount": "0.1",
-                "originating_event_id": 424242
-              },
-              {
-                "asset": "eip155:1/erc20:0x89d24A6b4CcB1B6fAA2625fE562bDD9a23260359",
-                "time": 1439048640,
-                "found_amount": "0",
-                "missing_amount": "14.36963",
-                "originating_event_id": 424243
-              },
-              {
-                "asset": "eip155:1/erc20:0x89d24A6b4CcB1B6fAA2625fE562bDD9a23260359",
-                "time": 1439994442,
-                "found_amount": "0",
-                "missing_amount": "0.0035000000",
-                "originating_event_id": 424244
-              },
-              {
-                "asset": "eip155:1/erc20:0x89d24A6b4CcB1B6fAA2625fE562bDD9a23260359",
-                "time": 1439994442,
-                "found_amount": "0",
-                "missing_amount": "1.7500",
-                "originating_event_id": 424245
-              }
-            ],
-          "missing_prices": [
-            {
-              "from_asset": "eip155:1/erc20:0x89d24A6b4CcB1B6fAA2625fE562bDD9a23260359",
-              "to_asset": "AVAX",
-              "time": 1439994442,
-              "rate_limited": false
-            },
-            {
-              "from_asset": "eip155:1/erc20:0x89d24A6b4CcB1B6fAA2625fE562bDD9a23260359",
-              "to_asset": "USD",
-              "time": 1439995442,
-              "rate_limited": true
-            }
-          ],
-          "events_skipped_no_rule": 5
-        },
-        "message": ""
-      }
-
-   :resjson object result: An object with missing acquisitions and prices data.
-   :resjson int report_id: [Optional -- missing if no report was ran]. The id of the PnL report for which the actionable items were generated.
-   :resjson list missing_prices: A list that contains entries of missing prices found during PnL reporting.
-   :resjsonarr str from_asset: The asset whose price is missing.
-   :resjsonarr str to_asset: The asset in which we want the price of from_asset.
-   :resjsonarr int time: The timestamp for which the price is missing.
-   :resjsonarr bool rate_limited: True if we couldn't get the price and any of the oracles got rate limited.
-   :resjson list missing_acquisitions: A list that contains entries of missing acquisitions found during PnL reporting.
-   :resjsonarr str asset: The asset that is involved in the event.
-   :resjsonarr int time: The timestamp this event took place in.
-   :resjsonarr str found_amount: The matching amount found from an acquisition event for a spend.
-   :resjsonarr str missing_amount: The corresponding acquisition amount we can't find for a particular spend.
-   :resjsonarr int originating_event_id: The identifier of the history event of the spend.
-   :resjson int events_skipped_no_rule: The number of events that were skipped because no accounting rule applies to them.
-
-   :statuscode 200: Data were queried successfully.
-   :statuscode 409: No user is currently logged in.
-   :statuscode 500: Internal rotki error.
-
-
-Querying history progress status
-=================================
-
-.. http:get:: /api/(version)/history/status
-
-
-   Doing a GET on the history's query current status will return information about the progress of the current historical query process.
-
-   **Example Request**:
-
-   .. http:example:: curl wget httpie python-requests
-
-      GET /api/1/history/status HTTP/1.1
-      Host: localhost:5042
-
-   **Example Response**:
-
-   .. sourcecode:: http
-
-      HTTP/1.1 200 OK
-      Content-Type: application/json
-
-      {
-          "result": {
-              "processing_state": "Querying kraken exchange history",
-              "total_progress": "50%"
-          },
-          "message": ""
-      }
-
-   :resjson str processing_state: The name of the task that is currently being executed for the history query and profit/loss report.
-   :resjson str total_progress: A percentage showing the total progress of the profit/loss report.
-
-   When no report is being generated, ``processing_state`` is an empty string and ``total_progress`` is ``"0"``.
-
-   :statuscode 200: Data were queried successfully.
-   :statuscode 409: No user is currently logged in.
-   :statuscode 500: Internal rotki error.
-
-
-Query saved PnL Reports
-=================================
-
-.. http:get:: /api/(version)/reports
-.. http:get:: /api/(version)/reports/(report_id)
-
-
-   Doing a GET on the PnL reports endpoint with an optional report id will return information for that report or for all reports. Free users can only query up to 20 saved reports.
-
-   **Example Request**:
-
-   .. http:example:: curl wget httpie python-requests
-
-      GET /api/1/reports/4 HTTP/1.1
-      Host: localhost:5042
-
-   :reqjson int report_id: An optional id to limit the query to that specific report.
-
-   **Example Response**:
-
-   .. sourcecode:: http
-
-      HTTP/1.1 200 OK
-      Content-Type: application/json
-
-      {
-        "result":{
-          "entries":[
-            {
-              "identifier":2,
-              "timestamp":1637931305,
-              "start_ts":15,
-              "end_ts":1637928988,
-              "first_processed_timestamp":null,
-              "last_processed_timestamp": 1602042717,
-              "settings": {
-                  "profit_currency": "USD",
-                  "taxfree_after_period": 365,
-                  "include_crypto2crypto": true,
-                  "calculate_past_cost_basis": true,
-                  "include_gas_costs": true,
-                  "cost_basis_method": "lifo",
-                  "eth_staking_taxable_after_withdrawal_enabled": true
-              },
-              "overview": {
-                  "trade": {"free": "0", "taxable": "60.1"},
-                  "transaction event": {"free": "0", "taxable": "40.442"},
-                  "fee": {"free": "10", "taxable": "55.5"}
-              }
-            },
-            {
-              "identifier":3,
-              "timestamp":1637931305,
-              "start_ts":0,
-              "end_ts":1637928988,
-              "first_processed_timestamp":null,
-              "last_processed_timestamp": 1602042717,
-              "settings": {
-                  "profit_currency": "USD",
-                  "taxfree_after_period": 365,
-                  "include_crypto2crypto": true,
-                  "calculate_past_cost_basis": true,
-                  "include_gas_costs": true,
-                  "cost_basis_method": "fifo",
-                  "eth_staking_taxable_after_withdrawal_enabled": false
-              },
-              "overview": {
-                  "trade": {"free": "0", "taxable": "60.1"},
-                  "fee": {"free": "10", "taxable": "55.5"}
-              }
-            },
-            {
-              "identifier":4,
-              "timestamp":1647931305,
-              "start_ts":0,
-              "end_ts":1637928988,
-              "first_processed_timestamp":null,
-              "last_processed_timestamp": 1602042717,
-              "settings": {
-                  "profit_currency": "USD",
-                  "taxfree_after_period": 365,
-                  "include_crypto2crypto": true,
-                  "calculate_past_cost_basis": true,
-                  "include_gas_costs": true,
-                  "cost_basis_method": "fifo",
-                  "eth_staking_taxable_after_withdrawal_enabled": false
-              },
-              "overview": {
-                  "asset movement": {"free": "0", "taxable": "5"},
-                  "fee": {"free": "10", "taxable": "55.5"}
-              }
-            }
-          ],
-          "entries_found":3,
-          "entries_limit":20
-        },
-        "message":""
-      }
-
-   :resjson int identifier: The identifier of the PnL report
-   :resjson int start_ts: The end unix timestamp of the PnL report
-   :resjson int end_ts: The end unix timestamp of the PnL report
-   :resjson int first_processed_timestamp: The timestamp of the first even we processed in the PnL report or 0 for empty report.
-
-   :resjson object overview: The overview contains an entry for totals per event type. Each entry contains pnl breakdown (free/taxable for now).
-   :resjson int last_processed_timestamp: The timestamp of the last processed action. This helps us figure out when was the last action the backend processed and if it was before the start of the PnL period to warn the user WHY the PnL is empty.
-   :resjson int processed_actions: The number of actions processed by the PnL report. This is not the same as the events shown within the report as some of them may be before the time period of the report started. This may be smaller than "total_actions".
-   :resjson int total_actions: The total number of actions to be processed  by the PnL report. This is not the same as the events shown within the report as some of them they may be before or after the time period of the report.
-   :resjson int entries_found: The number of reports found if called without a specific report id.
-   :resjson int entries_limit: -1 if there is no limit (premium). Otherwise the limit of saved reports to inspect is 20.
-
-   **Settings**
-   This object contains an entry per PnL report setting.
-   :resjson str profit_currency: The identifier of the asset used as profit currency in the PnL report.
-   :resjson integer taxfree_after_period: An optional integer for the value of taxfree_after_period setting. Can be either null or an integer.
-   :resjson bool include_crypto2crypto: The value of the setting used in the PnL report.
-   :resjson bool calculate_past_cost_basis: The value of the setting used in the PnL report.
-   :resjson bool include_gas_costs: The value of the setting used in the PnL report.
-   :resjson str cost_basis_method: The method for cost basis calculation. Either fifo or lifo.
-   :resjson bool eth_staking_taxable_after_withdrawal_enabled: A boolean indicating whether the staking of ETH is taxable only after the merge and withdrawals are enabled (true) or (false) if each eth staking event is considered taxable at the point of receiving if you can't yet withdraw.
-   :statuscode 200: Data were queried successfully.
-   :statuscode 409: No user is currently logged in.
-   :statuscode 500: Internal rotki error.
-
-Get saved events of a PnL Report
-====================================
-
-.. http:post:: /api/(version)/reports/(report_id)/data
-
-
-   Doing a POST on the PnL reports data endpoint with a specific report id and optional pagination and timestamp filtering will query the events of the given report.
-
-   **Example Request**:
-
-   .. http:example:: curl wget httpie python-requests
-
-      POST /api/1/reports/4/data HTTP/1.1
-      Host: localhost:5042
-
-   :reqjson int report_id: Optional. The id of the report to query as a view arg.
-   :reqjson int limit: Optional. This signifies the limit of records to return as per the `sql spec <https://www.sqlite.org/lang_select.html#limitoffset>`__.
-   :reqjson int offset: This signifies the offset from which to start the return of records per the `sql spec <https://www.sqlite.org/lang_select.html#limitoffset>`__.
-   :reqjson str from_timestamp: Optional. A filter for the from_timestamp of the range of events to query.
-   :reqjson str to_timestamp: Optional. A filter for the to_timestamp of the range of events to query.
-   :reqjson list[string][optional] order_by_attributes: Optional. Default is ["timestamp"]. The list of the attributes to order results by. The attributes accepted for sorting are: asset, pnl_free, pnl_taxable and timestamp.
-   :reqjson list[bool][optional] ascending: Optional. Default is [false]. The order in which to return results depending on the order by attribute.
-   :reqjson str event_type: Optional. Not used yet. In the future will be a filter for the type of event to query.
-
-   **Example Response**:
-
-   .. sourcecode:: http
-
-      HTTP/1.1 200 OK
-      Content-Type: application/json
-
-      {
-        "result": {
-            "entries": [{
-                "asset": "BTC",
-                "cost_basis": {
-                    "is_complete": true,
-                    "matched_acquisitions": [
-                        {
-                            "amount": "0.001",
-                            "event": {
-                                "full_amount": "1",
-                                "index": 11,
-                                "rate": "100.1",
-                                "timestamp": 1458994442
-                            },
-                            "taxable": false}
-                     ]},
-                "free_amount": "1E-11",
-                "location": "bitmex",
-                "notes": "bitmex withdrawal",
-                "pnl_free": "-1.0010E-9",
-                "pnl_taxable": "0.00",
-                "price": "9367.55",
-                "taxable_amount": "0",
-                "timestamp": 1566572401,
-                "type": "asset movement"
-            }, {
-                "asset": "XMR",
-                "cost_basis": null,
-                "free_amount": "0",
-                "location": "poloniex",
-                "notes": "Buy XMR(Monero) with ETH(Ethereum).Amount in",
-                "pnl_free": "0",
-                "pnl_taxable": "0",
-                "price": "12.47924607060",
-                "taxable_amount": "1.40308443",
-                "timestamp": 1539713238,
-                "type": "trade"
-        }],
-        "entries_found": 2,
-        "entries_total": 10,
-        "entries_limit": 2
-       },
-       "message": ""
-      }
-
-   :resjson str asset: The asset that is involved in the event.
-   :resjson object cost_basis: Can be null. An object describing the cost basis of the event if it's a spend event. Contains a boolean attribute ``"is_complete"`` to denoting if we have complete cost basis information for the spent asset or not. If not then this means that rotki does not know enough to properly calculate cost basis. The other attribute is ``"matched_acquisitions"`` a list of matched acquisition events from which the cost basis is calculated. Each event has an ``"amount"`` attribute denoting how much of the acquisition event this entry uses. A ``"taxable"`` attribute denoting if this acquisition concerns taxable or tax-free spend. Then there is also an event which shows the full event. It's attributes show the full amount bought, when, at what rate and the index of the event in the PnL report.
-   :resjson str free_amount: The amount of the event that counts as tax free.
-   :resjson str taxable_amount: The amount of the event that counts as taxable.
-   :resjson str location: The location this event took place in.
-   :resjson str notes: A description of the event.
-   :resjson str pnl_free: The non-taxable profit/loss caused by this event.
-   :resjson str pnl_taxable: The taxable profit/loss caused by this event.
-   :resjson str price: The price in profit_currency for asset used
-   :resjson str taxable_amount: The amount of the event that counts as taxable.
-   :resjson int timestamp: The timestamp this event took place in.
-   :resjson str type: The type of event. Can be any of the possible accounting event types.
-   :resjson str group_id: Optional. Can be missing. An id signifying events that should be grouped together in the frontend. If missing no grouping needs to happen.
-   :resjson int entries_found: The number of entries matching the requested report id and any supplied filters. Additionally, for free users this is limited by FREE_PNL_EVENTS_LIMIT.
-   :resjson int entries_total: The total number of entries in the database, ignoring any filters or pagination.
-   :resjson int entries_limit: The limit of entries that can be returned.
-
-   :statuscode 200: Report event data was successfully queried.
-   :statuscode 400: Report id does not exist.
-   :statuscode 409: No user is currently logged in.
-   :statuscode 500: Internal rotki error.
-
-Export PnL report CSV
-======================
-
-.. http:get:: /api/(version)/reports/(report_id)/export
-
-   .. note::
-      This exports the CSV for a specific saved PnL report using data from the
-      transient DB, so it works after app restart.
-
-   Doing a GET on this endpoint will export the PnL report for the given report id
-   to CSV files and save them in the given directory.
-
-   **Example Request**:
-
-   .. http:example:: curl wget httpie python-requests
-
-      GET /api/1/reports/4/export HTTP/1.1
-      Host: localhost:5042
-      Content-Type: application/json;charset=UTF-8
-
-      {"directory_path": "/home/username/path/to/csvdir"}
-
-   :reqjson str directory_path: The directory in which to write the exported CSV files
-   :param str directory_path: The directory in which to write the exported CSV files
-
-   **Example Response**:
-
-   .. sourcecode:: http
-
-      HTTP/1.1 200 OK
-      Content-Type: application/json
-
-      {
-          "result": true,
-          "message": ""
-      }
-
-   :resjson bool result: Boolean denoting success or failure of the export
-   :statuscode 200: File exported successfully
-   :statuscode 409: No user is currently logged in. Report not found. No permissions to write in the given directory. Check error message.
-   :statuscode 500: Internal rotki error.
-
-
-Download PnL report CSV
-========================
-
-.. http:get:: /api/(version)/reports/(report_id)/download
-
-   .. note::
-      This downloads the CSV for a specific saved PnL report using data from the
-      transient DB, so it works after app restart.
-
-   Doing a GET on this endpoint will download the PnL report for the given report id
-   as a zip file. If no report exists, an error is returned.
-
-   **Example Request**:
-
-   .. http:example:: curl wget httpie python-requests
-
-      GET /api/1/reports/4/download HTTP/1.1
-      Host: localhost:5042
-      Content-Type: application/json;charset=UTF-8
-
-
-Purge PnL report and all its data
-====================================
-
-.. http:delete:: /api/(version)/reports/(report_id)
-
-
-   Doing a DELETE on the PnL reports endpoint with a specific report will remove the given report and all of its saved events from the DB.
-
-   **Example Request**:
-
-   .. http:example:: curl wget httpie python-requests
-
-      DELETE /api/1/reports/4 HTTP/1.1
-      Host: localhost:5042
-
-   :reqjson int report_id: The id of the report to delete as a view arg.
-
-   **Example Response**:
-
-   .. sourcecode:: http
-
-      HTTP/1.1 200 OK
-      Content-Type: application/json
-
-      {
-          "result": true,
-          "message": ""
-      }
-
-   :statuscode 200: Report was deleted.
-   :statuscode 400: Report id does not exist.
-   :statuscode 409: No user is currently logged in.
-   :statuscode 500: Internal rotki error.
-
 Querying periodic data
 ======================
 
@@ -14854,9 +14048,6 @@ Realized PnL of history events
 
    Doing a POST on this endpoint will return the realized PnL of the history events that match the given filter, optionally broken down by a grouping. The amounts are read from the cost basis that is materialized on the history events and are not computed by the query, so they are in the profit currency and cost basis method that the materialization ran with. Both spends (disposals and expenses) and taxable acquisitions (such as airdrops or staking rewards whose accounting rule is taxable) contribute to the totals.
 
-   .. note::
-      This endpoint is only available when the experimental accounting update is enabled.
-
    **Example Request**:
 
    .. http:example:: curl wget httpie python-requests
@@ -14915,7 +14106,6 @@ Realized PnL of history events
    :statuscode 200: The realized PnL was returned successfully.
    :statuscode 400: Provided JSON is in some way malformed.
    :statuscode 401: No user is currently logged in.
-   :statuscode 404: The accounting update is not enabled.
    :statuscode 500: Internal rotki error.
 
 
@@ -14925,9 +14115,6 @@ PnL report summary of history events
 .. http:post:: /api/(version)/history/events/pnl/summary
 
    Doing a POST on this endpoint will return everything the PnL report page shows for the history events that match the given filter: the totals, their breakdown by category, asset, location and month, the settings and accounting rules that were applied, and whether the data behind them is complete. As with the realized PnL endpoint, the amounts are read from the materialized cost basis and are in the profit currency.
-
-   .. note::
-      This endpoint is only available when the experimental accounting update is enabled.
 
    **Example Request**:
 
@@ -15045,7 +14232,6 @@ PnL report summary of history events
    :statuscode 200: The summary was returned successfully.
    :statuscode 400: Provided JSON is in some way malformed.
    :statuscode 401: No user is currently logged in.
-   :statuscode 404: The accounting update is not enabled.
    :statuscode 500: Internal rotki error.
 
 
@@ -15055,9 +14241,6 @@ Export the PnL report of history events
 .. http:post:: /api/(version)/history/events/pnl/export
 
    Doing a POST on this endpoint will export the PnL report of the history events that match the given filter as CSV files. Without a ``directory_path`` the response is the file to download: the CSV itself if a single file is requested, otherwise a ZIP archive named ``rotki_pnl_<period>_<currency>_<method>.zip``. With a ``directory_path`` the CSV files are written to a new directory inside it with the same name, and a number is appended to the name if it is already taken.
-
-   .. note::
-      This endpoint is only available when the experimental accounting update is enabled.
 
    .. note::
       The export is refused while any of the cost basis is waiting to be processed, even if that is outside the requested period.
@@ -15108,7 +14291,6 @@ Export the PnL report of history events
    :statuscode 200: The report was exported successfully.
    :statuscode 400: Provided JSON is in some way malformed. The directory does not exist. The CSV delimiter in the settings is not valid.
    :statuscode 401: No user is currently logged in.
-   :statuscode 404: The accounting update is not enabled.
    :statuscode 409: The cost basis is waiting to be processed. The files could not be written.
    :statuscode 500: Internal rotki error.
 
@@ -15119,9 +14301,6 @@ Cost basis of history events
 .. http:post:: /api/(version)/history/events/cost_basis
 
    Doing a POST on this endpoint will return the cost basis that is materialized for each of the given history events: the lots that an acquisition created and where their basis comes from, and the lots that a disposal consumed along with what it realized. Nothing is computed by the query.
-
-   .. note::
-      This endpoint is only available when the experimental accounting update is enabled.
 
    **Example Request**:
 
@@ -15209,7 +14388,6 @@ Cost basis of history events
    :statuscode 200: The cost basis was returned successfully.
    :statuscode 400: Provided JSON is in some way malformed.
    :statuscode 401: No user is currently logged in.
-   :statuscode 404: The accounting update is not enabled.
    :statuscode 500: Internal rotki error.
 
 
@@ -15512,10 +14690,6 @@ Event Mappings
                   "color":"error"
             }}}
           },
-          "accounting_events_icons": {
-            "trade": "lu-send-to-back",
-            "fee": "lu-banknote"
-          },
           "event_category_groups": {
             "trade": {"icon": "lu-arrow-left-right", "order": 10},
             "transfer": {"icon": "lu-arrow-right", "order": 20}
@@ -15527,7 +14701,6 @@ Event Mappings
   :resjson object global_mappings: keys of this object are the history event types names and values are mappings of subtypes' names to the ``EventCategory`` mapping. Each mapping is either a simple {"default": "send"}, or a different one depending on specific string values. Such as "exchange". At the moment the only such possible values are "default" and "exchange".
   :resjson object entry_type_mappings: the keys of this mapping are entry types and it contains the combinations of event type and subtype that would overwrite the information in ``global_mappings`` only for that entry type.
   :resjson object event_category_details: This is a mapping of ``EventCategory`` to its direction and mapping of counterparty to details. For all the ``EventCategoryDetails`` mapping there is a ``"default"`` key mapping to the default details. For some exceptions there is also other keys which are counterparties. Such as for spend/fee and counterparty gas.
-  :resjson object accounting_events_icons: Mapping of accounting event type to its corresponding icon name.
   :resjson object event_category_groups: Mapping of the groups of event categories to their icon and the order in which to show them.
   :resjson string group: The group to which the event category belongs.
   :resjson string label: Label to show in the frontend for the event type.
@@ -15916,7 +15089,7 @@ Dealing with skipped external events
 Liquidity pools
 ===============
 
-With the accounting update enabled, mark contracts that represent liquidity pools on a
+Mark contracts that represent liquidity pools on a
 specific chain. The processor reads the full deposit history, including previous years.
 Partial exits consume a proportional share of the remaining entry value and token quantities.
 
@@ -16987,9 +16160,6 @@ Statistics of history events
 Data Issues
 ==============================
 
-  All data issues endpoints require the experimental accounting update and return ``404`` when it
-  is disabled.
-
   Data issue response objects include ``event_identifier`` and ``group_identifier`` for navigating
   to the history event and event group associated with the issue. Both are ``null`` for
   ``current_balance_mismatch`` issues, which are bucket-scoped and do not reference a history event.
@@ -17528,7 +16698,6 @@ of ``spam_flagged``, ``mixed_scripts`` (letters of several scripts, as in lookal
 themselves are not returned. A flag is evidence, not a verdict, and an asset without flags is not
 vouched for.
 
-All of them require the accounting update feature and return 404 when it is disabled.
 
   .. http:get:: /api/(version)/data_issues/diagnostics/health
 
@@ -17739,7 +16908,7 @@ All of them require the accounting update feature and return 404 when it is disa
     :statuscode 200: The exchange transfer match explanation.
     :statuscode 400: Validation error.
     :statuscode 401: No user is currently logged in.
-    :statuscode 404: The event does not exist or is not an exchange transfer, or the accounting update is disabled.
+    :statuscode 404: The event does not exist or is not an exchange transfer.
 
 Remediation Plans
 =================
@@ -18131,8 +17300,7 @@ Historical Balance Queries
 
     Lists every asset an account had a positive balance in at any time, according to the processed
     historical events. Unlike ``/balances/historical/current``, assets whose latest balance is zero
-    are included. Ignored assets are excluded unless ``include_ignored`` is true. This endpoint requires premium access and the
-    accounting-update feature flag. It reads previously computed metrics; it does not run
+    are included. Ignored assets are excluded unless ``include_ignored`` is true. This endpoint requires premium access. It reads previously computed metrics; it does not run
     historical balance processing.
 
     **Example Request:**
@@ -18173,14 +17341,13 @@ Historical Balance Queries
       :statuscode 200: Assets returned
       :statuscode 400: Malformed query or unknown location label
       :statuscode 403: User does not have premium access
-      :statuscode 404: Accounting-update feature flag disabled
       :statuscode 409: User is not logged in
       :statuscode 500: Internal Rotki error
 
   .. http:post:: /api/(version)/balances/historical/events
 
     Gets bucket balances after each requested history event in a single batch. This
-    endpoint requires premium access and the accounting-update feature flag.
+    endpoint requires premium access.
     It reads previously computed metrics; it does not run historical balance processing.
 
     Each event selects its account (``location_label``) and asset, resolving replaced
@@ -18255,7 +17422,7 @@ Historical Balance Queries
       :statuscode 200: Bucket snapshots returned, including empty results
       :statuscode 400: Malformed query or event count outside 1 to 500
       :statuscode 403: User does not have premium access
-      :statuscode 404: Unknown event identifier or accounting-update feature flag disabled
+      :statuscode 404: Unknown event identifier
       :statuscode 409: User is not logged in
       :statuscode 500: Internal Rotki error
 
@@ -18265,7 +17432,7 @@ Historical Balance Queries
     why the rest don't or were not compared. A bucket is one asset of an account, or of a protocol
     the account uses. Without a full account scope only the per-account counts are returned. Giving
     both ``location`` and ``location_label`` also returns the buckets of that account. This
-    endpoint requires the accounting-update feature flag. It only reads saved data.
+    endpoint only reads saved data.
     ``check_blocker`` is null when ready, or ``busy``, ``stale``, ``never_processed`` or
     ``unprocessed``. ``pending_reasons`` lists distinct reasons across pending buckets.
     ``recovery`` lists the chains requiring decoding or a balance refresh, once per chain.
@@ -18356,7 +17523,6 @@ Historical Balance Queries
     :statuscode 200: Report returned.
     :statuscode 400: Validation error.
     :statuscode 401: No user is currently logged in.
-    :statuscode 404: The accounting update is disabled.
     :statuscode 500: Internal rotki error.
 
   .. http:post:: /api/(version)/balances/historical/asset/series
@@ -18676,7 +17842,7 @@ Historical Balance Queries
     still affect balances. Wallet events without a transaction reference, including validator
     withdrawals, count when their timestamp matches the block timestamp. Both archive balance
     reads bypass the balance cache.
-    Requires premium, ``ROTKI_ACCOUNTING_UPDATE=True`` and an archive node.
+    Requires premium and an archive node.
     Local history may be incomplete. Rebases and transfer fees can affect the comparison.
 
     :reqjson string evm_chain: EVM chain name
@@ -18698,7 +17864,6 @@ Historical Balance Queries
     :statuscode 400: Invalid block, chain, address or asset
     :statuscode 401: User is not logged in
     :statuscode 403: User does not have premium access
-    :statuscode 404: Accounting update is disabled
     :statuscode 409: ``result.code`` is ``archive_node_required`` or ``archive_data_unavailable``
 
   .. http:post:: /api/(version)/balances/historical/onchain/divergence
@@ -18715,8 +17880,7 @@ Historical Balance Queries
     resolve are outside the scope of the search.
 
     .. note::
-      This endpoint is only available when the accounting refactor feature flag is enabled
-      (``ROTKI_ACCOUNTING_UPDATE=True``). It requires an archive node to be available for the
+      This endpoint requires an archive node to be available for the
       specified chain. This endpoint can also be queried asynchronously by using
       ``"async_query": true``.
 
@@ -18811,7 +17975,6 @@ Historical Balance Queries
     :statuscode 400: Invalid request (wrong chain for asset, invalid chain, negative tolerance)
     :statuscode 401: User is not logged in
     :statuscode 403: User does not have premium access
-    :statuscode 404: Accounting refactor feature flag is disabled
     :statuscode 409: No archive node connected (``archive_node_required``) or archive query failed (``archive_data_unavailable``)
 
 

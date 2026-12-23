@@ -1,10 +1,4 @@
-"""Cost basis lots tracked per bucket, on top of the existing cost basis method heaps.
-
-The `CostBasisCalculator` of base.py keeps one pool of acquisitions per asset, which is what
-the PnL report needs. The materialization of cost basis on history events keeps one pool per
-bucket instead, so that the basis follows the asset as it moves between the user's accounts.
-The order in which lots are consumed is still decided by the same FIFO/LIFO/HIFO/ACB heaps.
-"""
+"""Cost basis lots follow assets between accounts, using a separate heap per bucket."""
 from collections.abc import Hashable
 from dataclasses import dataclass
 from enum import StrEnum, auto
@@ -14,7 +8,7 @@ from rotkehlchen.accounting.cost_basis.base import (
     AssetAcquisitionEvent,
     AverageCostBasisMethod,
     BaseCostBasisMethod,
-    CostBasisEvents,
+    create_cost_basis_method,
 )
 from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.errors.serialization import DeserializationError
@@ -228,7 +222,7 @@ class BucketLots[K: Hashable]:
     def _for_write(self, bucket: K) -> BaseCostBasisMethod:
         """Detach a shared heap before mutating it. Lot.remaining_amount is mutable."""
         if (manager := self._buckets.get(bucket)) is None:
-            manager = CostBasisEvents(self.settings.cost_basis_method).acquisitions_manager
+            manager = create_cost_basis_method(self.settings.cost_basis_method)
             self._buckets[bucket] = manager
         elif manager in self._shared:
             self._release(manager)
@@ -403,10 +397,7 @@ class BucketLots[K: Hashable]:
             spending_amount=amount,
             spending_asset=asset,
             timestamp=timestamp,
-            missing_acquisitions=[],
-            used_acquisitions=[],
             settings=self.settings,
-            timestamp_to_date=str,
             event=event,
         )
         consumed = [ConsumedLot(

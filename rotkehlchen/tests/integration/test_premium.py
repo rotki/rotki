@@ -1735,8 +1735,6 @@ def test_limits_caching(rotkehlchen_instance: Rotkehlchen) -> None:
         'max_backup_size_mb': 100,
         'mcp': True,
         'monerium': True,
-        'pnl_events_limit': 10000,
-        'reports_lookup_limit': 50,
         'unlocks': {},
     }
     with patch.object(  # mock the external request

@@ -17,7 +17,6 @@ import pytest
 import requests
 from urllib3.exceptions import ProtocolError
 
-from rotkehlchen.accounting.mixins.event import AccountingEventType
 from rotkehlchen.accounting.structures.balance import Balance
 from rotkehlchen.api.v1.types import IncludeExcludeFilterData
 from rotkehlchen.api.websockets.typedefs import WSMessageType
@@ -43,7 +42,6 @@ from rotkehlchen.constants.resolver import strethaddress_to_identifier
 from rotkehlchen.db.custom_assets import DBCustomAssets
 from rotkehlchen.db.filtering import HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
-from rotkehlchen.db.settings import ModifiableDBSettings
 from rotkehlchen.errors.asset import UnknownAsset
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import RemoteError
@@ -94,7 +92,6 @@ from rotkehlchen.tests.utils.kraken import (
 )
 from rotkehlchen.tests.utils.messages import consume_errors, consume_warnings
 from rotkehlchen.tests.utils.mock import MockResponse
-from rotkehlchen.tests.utils.pnl_report import query_api_create_and_get_report
 from rotkehlchen.types import ApiKey, ApiSecret, AssetAmount, Timestamp, TimestampMS
 from rotkehlchen.utils.serialization import jsonloads_dict
 
@@ -1907,32 +1904,6 @@ def test_kraken_staking(rotkehlchen_api_server_with_exchanges, start_with_valid_
         },
     )
     assert_proper_sync_response_with_result(response)
-
-    _, without_eth2_staking_report_result, _ = query_api_create_and_get_report(
-        server=rotkehlchen_api_server_with_exchanges,
-        start_ts=0,
-        end_ts=1640493377,
-        prepare_mocks=False,
-    )
-    without_eth2_staking_overview = without_eth2_staking_report_result['entries'][0]['overview']
-    assert FVal('39102.819423433620').is_close(
-        FVal(without_eth2_staking_overview.get(str(AccountingEventType.STAKING))['taxable']),
-    )
-    with rotki.data.db.user_write() as cursor:
-        rotki.data.db.set_settings(
-            cursor,
-            ModifiableDBSettings(eth_staking_taxable_after_withdrawal_enabled=True),
-        )
-    _, with_eth2_staking_report_result, _ = query_api_create_and_get_report(
-        server=rotkehlchen_api_server_with_exchanges,
-        start_ts=0,
-        end_ts=1640493377,
-        prepare_mocks=False,
-    )
-    with_eth2_staking_overview = with_eth2_staking_report_result['entries'][0]['overview']
-    assert FVal('0.000069900000').is_close(
-        FVal(with_eth2_staking_overview.get(str(AccountingEventType.STAKING))['taxable']),
-    )
 
 
 @pytest.mark.parametrize('use_clean_caching_directory', [True])

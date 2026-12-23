@@ -52,8 +52,6 @@ from rotkehlchen.tests.utils.ethereum import TEST_ADDR1, TEST_ADDR2
 from rotkehlchen.tests.utils.factories import make_ethereum_transaction
 from rotkehlchen.types import ChainID, SupportedBlockchain, Timestamp, TimestampMS, TokenKind
 
-pytestmark = pytest.mark.accounting_update
-
 
 @pytest.fixture(name='historian')
 def fixture_historian():

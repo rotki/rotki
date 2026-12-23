@@ -258,6 +258,5 @@ class ProfileBuilder:
             json.dumps(expected, indent=2, sort_keys=True),
             encoding='utf-8',
         )
-        self.db.conn_transient.close()  # checkpoint both DBs' WALs before caching
         self.db.conn.close()
         return expected

@@ -138,9 +138,9 @@ def test_remove_ignored_actions(rotkehlchen_api_server: APIServer) -> None:
 
 
 @pytest.mark.parametrize('number_of_eth_accounts', [0])
-def test_ignore_history_events_in_accountant(rotkehlchen_api_server: APIServer) -> None:
-    """Test that ignored history events are correctly ignored by the accountant"""
-    accountant = rotkehlchen_api_server.rest_api.rotkehlchen.accountant
+def test_ignore_history_events_by_group(rotkehlchen_api_server: APIServer) -> None:
+    """History events use the group identifier to check whether they are ignored."""
+    database = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
     events_list = [
         HistoryEvent(
             group_identifier='a',
@@ -174,10 +174,9 @@ def test_ignore_history_events_in_accountant(rotkehlchen_api_server: APIServer) 
     assert_simple_ok_response(response)
 
     # Retrieve ignored actions mapping. Should contain 2
-    with accountant.db.conn.read_ctx() as cursor:
-        ignored_actions = accountant.db.get_ignored_action_ids(cursor)
+    with database.conn.read_ctx() as cursor:
+        ignored_actions = database.get_ignored_action_ids(cursor)
     ignored = []
-    # Call the should_ignore method used in the accountant
     for event in events_list:
         should_ignore = event.should_ignore(ignored_actions)
         ignored.append(should_ignore)

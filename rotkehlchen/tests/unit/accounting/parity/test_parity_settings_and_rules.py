@@ -34,7 +34,6 @@ if TYPE_CHECKING:
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.history.events.structures.base import HistoryBaseEntry
 
-pytestmark = pytest.mark.accounting_update
 
 # ---------------------------------------------------------------------------
 # 1. include_crypto2crypto_false
@@ -166,16 +165,12 @@ def test_include_gas_costs_false(
 
 
 # ---------------------------------------------------------------------------
-# 3. calculate_past_cost_basis_false
+# 3. Cost basis before the report period
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize('calculate_past_cost_basis', [False, True])
-def test_calculate_past_cost_basis_false(
-        database: DBHandler,
-        calculate_past_cost_basis: bool,
-) -> None:
-    """Buy in year 1, sell in year 2, query year 2 with calculate_past_cost_basis=False vs True."""
+def test_pre_period_cost_basis(database: DBHandler) -> None:
+    """A sale uses lots acquired before the requested period."""
     t_buy = Timestamp(1_685_577_600)  # 2023-06-01
     t_start = Timestamp(1_704_067_200)  # 2024-01-01
     t_sell = Timestamp(1_717_200_000)  # 2024-06-01
@@ -201,7 +196,7 @@ def test_calculate_past_cost_basis_false(
         ),
     ]
     scenario = ParityScenario(
-        id=f'calculate_past_cost_basis_{calculate_past_cost_basis}',
+        id='pre_period_cost_basis',
         events=events,
         prices={
             (A_BTC, t_buy): Price(FVal('1000')),
@@ -210,28 +205,13 @@ def test_calculate_past_cost_basis_false(
         start_ts=t_start,
         end_ts=t_end,
         settings={
-            'calculate_past_cost_basis': calculate_past_cost_basis,
             'taxfree_after_period': TAXFREE_DISABLED,
             'include_fees_in_cost_basis': False,
         },
         use_default_rules=True,
     )
     diff = run_parity_scenario(database, scenario)
-    if calculate_past_cost_basis:
-        diff.assert_parity(expected_taxable=FVal('3990'), expected_free=ZERO)
-    else:
-        diff.assert_expected_divergence(
-            reason=(
-                'DELIBERATE: process_cost_basis() always builds lots from timestamp 0 '
-                '(cost_basis.py:1294) and ignores legacy calculate_past_cost_basis=False'
-            ),
-            old_taxable=FVal('5990'),
-            new_taxable=FVal('3990'),
-            per_asset={
-                A_BTC.identifier: (FVal('6000'), ZERO, FVal('4000'), ZERO),
-                A_USD.identifier: (FVal('-10'), ZERO, FVal('-10'), ZERO),
-            },
-        )
+    diff.assert_parity(expected_taxable=FVal('3990'), expected_free=ZERO)
 
 
 # ---------------------------------------------------------------------------
@@ -986,7 +966,7 @@ def test_unpriced_swap_and_spend(database: DBHandler, variant: str) -> None:
             new_taxable=FVal('800'),
             per_asset={A_ETH.identifier: (FVal('1000'), ZERO, FVal('800'), ZERO)},
         )
-        assert len(diff.old_missing_prices) == 1
+        assert diff.old_missing_prices == 1
         assert diff.new_unpriced_events == 1
 
 

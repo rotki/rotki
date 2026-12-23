@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, Self, TypeVar
 
 from eth_utils import is_checksum_address
 
-from rotkehlchen.accounting.types import SchemaEventType
 from rotkehlchen.api.v1.types import IncludeExcludeFilterData
 from rotkehlchen.assets.ignored_assets_handling import IgnoredAssetsHandling
 from rotkehlchen.chain.ethereum.modules.nft.structures import NftLpHandling
@@ -26,7 +25,6 @@ from rotkehlchen.db.constants import (
 )
 from rotkehlchen.db.locations import subtree_query
 from rotkehlchen.errors.misc import InputError
-from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.events.structures.auto_notes import AUTO_NOTES_SQL
 from rotkehlchen.history.events.structures.base import HistoryBaseEntryType
@@ -337,46 +335,6 @@ class DBEvmChainIDFilter(DBFilter):
 
         prefix = f'{self.table_name}.' if self.table_name else ''
         return [f'{prefix}chain_id=?'], [self.chain_id.serialize_for_db()]
-
-
-@dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
-class DBReportDataReportIDFilter(DBFilter):
-    report_id: str | int | None = None
-
-    def prepare(self) -> tuple[list[str], list[Any]]:
-        if self.report_id is None:
-            return [], []
-
-        if isinstance(self.report_id, str):
-            try:
-                value = int(self.report_id)
-            except DeserializationError as e:
-                log.error(f'Failed to filter a DB transaction query by report_id: {e!s}')
-                return [], []
-        else:
-            value = self.report_id
-
-        return ['report_id=?'], [value]
-
-
-@dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
-class DBReportDataEventTypeFilter(DBFilter):
-    event_type: str | SchemaEventType | None = None
-
-    def prepare(self) -> tuple[list[str], list[Any]]:
-        if self.event_type is None:
-            return [], []
-
-        if isinstance(self.event_type, str):
-            try:
-                value = SchemaEventType.deserialize_from_db(self.event_type)
-            except DeserializationError as e:
-                log.error(f'Failed to filter a DB transaction query by event_type: {e!s}')
-                return [], []
-        else:
-            value = self.event_type
-
-        return ['event_type=?'], [str(value)]
 
 
 @dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
@@ -814,72 +772,6 @@ class DBBitcoinEventAddressFilter(DBFilter):
             'SELECT event_identifier FROM bitcoin_events_addresses '
             f'WHERE address IN ({placeholders}))'
         )], self.addresses
-
-
-@dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
-class ReportDataFilterQuery(DBFilterQuery, FilterWithTimestamp):
-
-    @property
-    def report_id_filter(self) -> DBReportDataReportIDFilter | None:
-        if len(self.filters) >= 1 and isinstance(self.filters[0], DBReportDataReportIDFilter):
-            return self.filters[0]
-        return None
-
-    @property
-    def event_type_filter(self) -> DBReportDataEventTypeFilter | None:
-        if len(self.filters) >= 2 and isinstance(self.filters[1], DBReportDataEventTypeFilter):
-            return self.filters[1]
-        return None
-
-    @property
-    def report_id(self) -> str | int | None:
-        report_id_filter = self.report_id_filter
-        if report_id_filter is None:
-            return None
-        return report_id_filter.report_id
-
-    @property
-    def event_type(self) -> str | SchemaEventType | None:
-        event_type_filter = self.event_type_filter
-        if event_type_filter is None:
-            return None
-        return event_type_filter.event_type
-
-    @classmethod
-    def make(
-            cls: type[ReportDataFilterQuery],
-            and_op: bool = True,
-            order_by_rules: Sequence[OrderByRule] | None = None,
-            limit: int | None = None,
-            offset: int | None = None,
-            report_id: int | None = None,
-            event_type: str | None = None,
-            from_ts: Timestamp | None = None,
-            to_ts: Timestamp | None = None,
-    ) -> ReportDataFilterQuery:
-        if order_by_rules is None:
-            order_by_rules = [('timestamp', True)]
-
-        filter_query = cls.create(
-            and_op=and_op,
-            limit=limit,
-            offset=offset,
-            order_by_rules=order_by_rules,
-        )
-        filters: list[DBFilter] = []
-        if report_id is not None:
-            filters.append(DBReportDataReportIDFilter(and_op=True, report_id=report_id))
-        if event_type is not None:
-            filters.append(DBReportDataEventTypeFilter(and_op=True, event_type=event_type))
-
-        filter_query.timestamp_filter = DBTimestampFilter(
-            and_op=True,
-            from_ts=from_ts,
-            to_ts=to_ts,
-        )
-        filters.append(filter_query.timestamp_filter)
-        filter_query.filters = filters
-        return filter_query
 
 
 @dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)

@@ -53,7 +53,6 @@ from rotkehlchen.db.utils import LocationData
 from rotkehlchen.errors.api import PremiumAuthenticationError, PremiumPermissionError
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import RemoteError
-from rotkehlchen.feature_flags import is_accounting_update_enabled
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.data_issues.constants import IssueKind
@@ -161,10 +160,6 @@ def test_potential_maybe_schedule_task(task_manager: TaskManager):
     expected_tasks = {
         func for func in dir(task_manager) if func.startswith('_maybe_')
     }
-    if is_accounting_update_enabled() is False:
-        expected_tasks.remove('_maybe_process_historical_balances')
-        expected_tasks.remove('_maybe_run_data_issue_remediation')
-        expected_tasks.remove('_maybe_detect_current_balance_mismatches')
 
     assert expected_tasks == tasks
     assert [function.__name__ for function in task_manager.priority_tasks_queue] == [
@@ -244,7 +239,6 @@ def test_event_matching_blocks_balance_admission_sites(
         assert task_manager._maybe_detect_current_balance_mismatches(force=True) is None
 
     with (
-        patch('rotkehlchen.tasks.manager.is_accounting_update_enabled', return_value=True),
         patch.object(task_manager.task_supervisor, 'has_task', return_value=False),
         patch.object(task_manager, '_spawn_historical_balance_processing') as spawn,
         patch.object(task_manager.task_supervisor, 'spawn_and_track') as spawn_task,
@@ -387,7 +381,6 @@ def test_trigger_historical_balance_processing_reports_whether_it_runs(
 ) -> None:
     """The trigger is true only when a completion message will follow."""
     with (
-        patch('rotkehlchen.tasks.manager.is_accounting_update_enabled', return_value=True),
         patch.object(task_manager, '_spawn_historical_balance_processing') as spawn,
         patch.object(
             task_manager.history_processing_coordinator,
@@ -412,7 +405,6 @@ def test_retry_data_issue_auto_remediation_guards_against_running_remediation(
     DATA_ISSUE_REMEDIATION_TASK_NAME, and prevent trigger_historical_balance_processing from
     falsely reporting True while remediation is running."""
     with (
-        patch('rotkehlchen.tasks.manager.is_accounting_update_enabled', return_value=True),
         patch.object(task_manager.task_supervisor, 'spawn_and_track') as spawn_task,
     ):
         with patch.object(
@@ -459,7 +451,6 @@ def test_retry_data_issue_auto_remediation_guards_against_running_remediation(
     )
     try:
         with (
-            patch('rotkehlchen.tasks.manager.is_accounting_update_enabled', return_value=True),
             patch.object(task_manager, '_spawn_historical_balance_processing') as spawn_manual,
         ):
             assert task_manager.trigger_historical_balance_processing() is False
@@ -497,7 +488,6 @@ def test_trigger_cost_basis_reprocessing_wipes_and_respects_running_and_freshnes
     insert_checkpoint()
 
     with (
-        patch('rotkehlchen.tasks.manager.is_accounting_update_enabled', return_value=True),
         patch.object(task_manager, '_spawn_historical_balance_processing') as spawn,
         patch.object(
             task_manager.history_processing_coordinator,
@@ -586,7 +576,6 @@ def test_requested_processing_cancels_a_running_balance_detection(
     )
     detection_dead_at_spawn: list[bool] = []
     with (
-        patch('rotkehlchen.tasks.manager.is_accounting_update_enabled', return_value=True),
         patch.object(
             task_manager.task_supervisor,
             'spawn_and_track',
@@ -2955,7 +2944,6 @@ def test_cost_basis_modified_during_pass_is_reprocessed_immediately(
         assert spawn_task.call_args.kwargs['skip_balances'] is True
 
 
-@pytest.mark.accounting_update
 def test_scheduler_reprocesses_cost_basis_when_global_collection_changes(
         task_manager: TaskManager,
 ) -> None:

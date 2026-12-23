@@ -10,8 +10,7 @@ is what gets scheduled, so that a single processing pass advances both.
 Which buckets an event moves an asset between is decided as for the balances, so that the
 lots of a bucket always add up to what it holds. What the accounting rules decide is what a
 spend realizes, and which events are the two sides of a swap or of a basis transfer. An event
-without a rule still moves lots, but realizes nothing. The per protocol accounting callbacks
-of the PnL report are not applied.
+without a rule still moves lots, but realizes nothing.
 """
 import json
 import logging

@@ -361,7 +361,7 @@ def test_failed_conflict_resolution_clears_cache(
     """A later invalid conflict must not leave statuses cached before an earlier rule changed."""
     _setup_conflict_tests(rotkehlchen_api_server, latest_accounting_rules_data)
     rotki = rotkehlchen_api_server.rest_api.rotkehlchen
-    rotki.accountant.processable_events_cache.add(
+    rotki.data.db.processable_events_cache.add(
         key=1,
         value=EventAccountingRuleStatus.NOT_PROCESSED,
     )
@@ -379,7 +379,7 @@ def test_failed_conflict_resolution_clears_cache(
         ]},
     )
     assert_error_response(response, contained_in_msg='event_type', status_code=HTTPStatus.CONFLICT)
-    assert rotki.accountant.processable_events_cache.get(1) is None
+    assert rotki.data.db.processable_events_cache.get(1) is None
     with rotki.data.db.conn.read_ctx() as cursor:
         cursor.execute('SELECT taxable FROM accounting_rules WHERE identifier=?', (1,))
         assert cursor.fetchone()[0] == 0  # the first remote rule was committed before the failure

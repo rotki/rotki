@@ -5,7 +5,7 @@ import re
 import shutil
 import tempfile
 from collections import defaultdict
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from pathlib import Path
 from threading import Semaphore
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Unpack, cast, overload
@@ -97,7 +97,6 @@ from rotkehlchen.db.locations import DBLocations
 from rotkehlchen.db.misc import detect_sqlcipher_version, evaluate_integrity_check_rows
 from rotkehlchen.db.pending_transactions import PendingTransactionsTracker
 from rotkehlchen.db.schema import DB_SCRIPT_CREATE_TABLES
-from rotkehlchen.db.schema_transient import DB_SCRIPT_CREATE_TRANSIENT_TABLES
 from rotkehlchen.db.settings import (
     DEFAULT_ASK_USER_UPON_SIZE_DISCREPANCY,
     DEFAULT_LAST_DATA_MIGRATION,
@@ -105,7 +104,6 @@ from rotkehlchen.db.settings import (
     DEFAULT_PREMIUM_SHOULD_SYNC,
     DEFAULT_TREAT_ETH2_AS_ETH,
     ROTKEHLCHEN_DB_VERSION,
-    ROTKEHLCHEN_TRANSIENT_DB_VERSION,
     STRING_KEYS_REMOVE_IF_EMPTY,
     CachedSettings,
     DBSettings,
@@ -151,7 +149,6 @@ from rotkehlchen.exchanges.constants import SUPPORTED_EXCHANGES, exchange_locati
 from rotkehlchen.exchanges.data_structures import MarginPosition
 from rotkehlchen.exchanges.kraken import KrakenAccountType
 from rotkehlchen.exchanges.regions import EXCHANGE_REGIONS, REGION_KEY, ExchangeRegion
-from rotkehlchen.feature_flags import is_accounting_update_enabled
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.data_issues.bucket_state import (
@@ -224,6 +221,7 @@ from rotkehlchen.user_messages import (
     LocalDbProblem,
     UnknownAssetSeen,
 )
+from rotkehlchen.utils.data_structures import LRUCacheWithRemove
 from rotkehlchen.utils.hashing import file_md5
 from rotkehlchen.utils.misc import get_chunks, ts_ms_to_sec, ts_now
 from rotkehlchen.utils.redaction import redact_url
@@ -232,6 +230,7 @@ from rotkehlchen.utils.serialization import rlk_jsondumps
 if TYPE_CHECKING:
     from collections.abc import Collection, Generator, Iterable, Mapping, Sequence
 
+    from rotkehlchen.accounting.types import EventAccountingRuleStatus
     from rotkehlchen.chain.substrate.types import SubstrateAddress
     from rotkehlchen.db.constants import HistoryEventLinkType
     from rotkehlchen.db.filtering import UserNotesFilterQuery
@@ -242,7 +241,6 @@ logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
 
 DBINFO_FILENAME = 'dbinfo.json'
-TRANSIENT_DB_NAME = 'rotkehlchen_transient.db'
 
 # Tuples that contain first the name of a table and then the columns that
 # reference assets ids. This is used to query all assets that a user has ever owned.
@@ -320,11 +318,14 @@ class DBHandler:
             'negative_balance_dust_threshold': (FVal, DEFAULT_NEGATIVE_BALANCE_DUST_THRESHOLD),
         }
         self.conn: DBConnection = None  # type: ignore
-        self.conn_transient: DBConnection = None  # type: ignore
         # Lock to make sure that 2 callers of get_or_create_evm_token do not go in at the same time
         self.get_or_create_token_lock = Semaphore()
         self.match_asset_movements_lock = Semaphore()
         self.match_bridge_transactions_lock = Semaphore()
+        # Five pages of 100 groups averaging three events each.
+        self.processable_events_cache: LRUCacheWithRemove[int, EventAccountingRuleStatus] = (
+            LRUCacheWithRemove(maxsize=1500)
+        )
         self._ignored_asset_ids_cache: dict[bool, set[str]] = {}
         # Bumped on every cache invalidation. get_ignored_asset_ids snapshots it
         # before querying and skips the write-back if it changed in the meantime,
@@ -357,8 +358,7 @@ class DBHandler:
                 self.update_owned_assets_in_globaldb(cursor)
                 self.sync_globaldb_assets(cursor)
         except BaseException:
-            self.disconnect(conn_attribute='conn')
-            self.disconnect(conn_attribute='conn_transient')
+            self.disconnect()
             raise
 
     def _check_unfinished_upgrades(self, resume_from_backup: bool) -> None:
@@ -427,9 +427,7 @@ class DBHandler:
     def logout(self) -> None:
         self.password = ''
         if self.conn is not None:  # pyright: ignore[reportUnnecessaryComparison]  # Can be None before/after connect.
-            self.disconnect(conn_attribute='conn')
-        if self.conn_transient is not None:  # pyright: ignore[reportUnnecessaryComparison]  # Can be None before/after connect.
-            self.disconnect(conn_attribute='conn_transient')
+            self.disconnect()
         try:
             dbinfo = {'sqlcipher_version': self.sqlcipher_version, 'md5_hash': self.get_md5hash()}
         except (SystemPermissionError, FileNotFoundError) as e:
@@ -480,35 +478,12 @@ class DBHandler:
         # run checks on the database
         self.conn.schema_sanity_check()
         self._check_settings()
-        if is_accounting_update_enabled():
-            with self.conn.write_ctx() as write_cursor:
-                track_history_event_deletions(write_cursor)
-
-        # This logic executes only for the transient db
-        self._connect(conn_attribute='conn_transient')
-        transient_version = 0
-        with self.conn_transient.read_ctx() as cursor, suppress(sqlcipher.DatabaseError):  # pylint: disable=no-member  # not created yet
-            result = cursor.execute('SELECT value FROM settings WHERE name=?', ('version',)).fetchone()  # noqa: E501
-            if result is not None:
-                transient_version = int(result[0])
-
-        with self.conn_transient.write_ctx() as write_cursor:
-            if transient_version != ROTKEHLCHEN_TRANSIENT_DB_VERSION:
-                # "upgrade" transient DB
-                tables = list(write_cursor.execute("SELECT name FROM sqlite_master WHERE type IS 'table'"))  # noqa: E501
-                write_cursor.executescript('PRAGMA foreign_keys = OFF;')
-                write_cursor.executescript(';'.join([f'DROP TABLE IF EXISTS {name[0]}' for name in tables]))  # noqa: E501
-                write_cursor.executescript('PRAGMA foreign_keys = ON;')
-            write_cursor.executescript(DB_SCRIPT_CREATE_TRANSIENT_TABLES)
-            write_cursor.execute(
-                'INSERT OR IGNORE INTO settings(name, value) VALUES(?, ?)',
-                ('version', str(ROTKEHLCHEN_TRANSIENT_DB_VERSION)),
-            )
+        with self.conn.write_ctx() as write_cursor:
+            track_history_event_deletions(write_cursor)
 
         # Only now that upgrades ran, WAL mode is on and the schema is checked,
         # configure the lazy pool of read-only connections isolating read_ctx()
-        # readers from write commits. Only for the user DB -- the transient DB is
-        # not worth it.
+        # readers from write commits.
         self.conn.enable_read_pool(reader_setup=self._setup_read_pool_connection)
 
     def _setup_read_pool_connection(self, reader: DBConnection) -> None:
@@ -522,15 +497,13 @@ class DBHandler:
         with reader.read_ctx() as cursor:  # match the write connection's cache size
             cursor.execute('PRAGMA cache_size = -32768')
 
-    def get_md5hash(self, transient: bool = False) -> str:
+    def get_md5hash(self) -> str:
         """Get the md5hash of the DB
 
         May raise:
         - SystemPermissionError if there are permission errors when accessing the DB
         """
-        assert self.conn is None, 'md5hash should be taken only with a closed DB'
-        if transient:  # type: ignore
-            return file_md5(self.user_data_dir / TRANSIENT_DB_NAME)
+        assert getattr(self, 'conn', None) is None, 'md5hash requires a closed DB'
         return file_md5(self.user_data_dir / USERDB_NAME)
 
     @overload
@@ -623,7 +596,7 @@ class DBHandler:
         )
         CachedSettings().update_entry(name, value)
 
-    def _connect(self, conn_attribute: Literal['conn', 'conn_transient'] = 'conn') -> None:
+    def _connect(self) -> None:
         """Connect to the DB using password
 
         May raise:
@@ -631,16 +604,11 @@ class DBHandler:
         probably due to permission errors
         - AuthenticationError if the given password is not the right one for the DB
         """
-        if conn_attribute == 'conn':
-            fullpath = self.user_data_dir / USERDB_NAME
-            connection_type = DBConnectionType.USER
-        else:
-            fullpath = self.user_data_dir / TRANSIENT_DB_NAME
-            connection_type = DBConnectionType.TRANSIENT
+        fullpath = self.user_data_dir / USERDB_NAME
         try:
             conn = DBConnection(
                 path=str(fullpath),
-                connection_type=connection_type,
+                connection_type=DBConnectionType.USER,
                 sql_vm_instructions_cb=self.sql_vm_instructions_cb,
             )
         except sqlcipher.OperationalError as e:  # pylint: disable=no-member
@@ -660,32 +628,18 @@ class DBHandler:
                 'Wrong password or invalid/corrupt database for user',
             ) from e
 
-        setattr(self, conn_attribute, conn)
+        self.conn = conn
 
-    def _change_password(
-            self,
-            new_password: str,
-            conn_attribute: Literal['conn', 'conn_transient'],
-    ) -> bool:
-        conn = getattr(self, conn_attribute, None)
-        if conn is None:
-            log.error(
-                f'Attempted to change password for {conn_attribute} '
-                f'database but no such DB connection exists',
-            )
-            return False
+    def _change_password(self, new_password: str) -> bool:
         new_password_for_sqlcipher = protect_password_sqlcipher(new_password)
         script = f"PRAGMA rekey='{new_password_for_sqlcipher}';"
         if self.sqlcipher_version == 3:
             script += f'PRAGMA kdf_iter={KDF_ITER};'
         try:
-            with conn.write_ctx() as write_cursor:
+            with self.conn.write_ctx() as write_cursor:
                 write_cursor.executescript(script)
         except sqlcipher.OperationalError as e:  # pylint: disable=no-member
-            log.error(
-                f'At change password could not re-key the open {conn_attribute} '
-                f'database: {e!s}',
-            )
+            log.error('Could not re-key the open user database while changing password: %s', e)
             return False
         return True
 
@@ -696,10 +650,7 @@ class DBHandler:
         # fresh pool below once the effective password is known.
         self.conn.disable_read_pool()
         try:
-            result = (
-                self._change_password(new_password, 'conn') and
-                self._change_password(new_password, 'conn_transient')
-            )
+            result = self._change_password(new_password)
             if result is True:
                 self.password = new_password
                 # Backups made before are encrypted with the old password, so the rekey counts
@@ -723,22 +674,20 @@ class DBHandler:
             try:
                 self.conn.enable_read_pool(reader_setup=self._setup_read_pool_connection)
             except sqlcipher.DatabaseError as e:  # pylint: disable=no-member
-                # can only happen if the DB ended up half-rekeyed (conn succeeded but
-                # conn_transient failed) leaving self.password wrong for the user DB
                 log.error('Could not re-key the user DB read pool after password change: %s', e)
         return result
 
-    def disconnect(self, conn_attribute: Literal['conn', 'conn_transient'] = 'conn') -> None:
-        conn = getattr(self, conn_attribute, None)
+    def disconnect(self) -> None:
+        conn = self.conn
         if conn:
             conn.close()
-            setattr(self, conn_attribute, None)
-        if conn_attribute == 'conn':
-            self._history_events_count_cache.clear()
-            self._matched_group_reduction_cache = None
-            self._history_event_links_exist_cache.clear()
-            self._history_events_ts_bounds_cache = None
-            self._unfiltered_history_events_count_cache.clear()
+            self.conn = None  # type: ignore[assignment]
+        self.processable_events_cache.clear()
+        self._history_events_count_cache.clear()
+        self._matched_group_reduction_cache = None
+        self._history_event_links_exist_cache.clear()
+        self._history_events_ts_bounds_cache = None
+        self._unfiltered_history_events_count_cache.clear()
 
     def db_integrity_check(self) -> tuple[bool, str | None]:
         """Run `PRAGMA integrity_check` on the user DB.
@@ -843,14 +792,6 @@ class DBHandler:
         with self.conn.write_ctx(commit_ts=True) as cursor:
             yield cursor
 
-    @contextmanager
-    def transient_write(self) -> Generator[DBCursor]:
-        """Get a write context for the transient user db and after write is finished
-        also commit
-        """
-        with self.conn_transient.write_ctx() as cursor:
-            yield cursor
-
     def get_settings(self, cursor: DBCursor, have_premium: bool = False) -> DBSettings:
         """Aggregates settings from DB and from the given args and returns the settings object"""
         cursor.execute('SELECT name, value FROM settings;')
@@ -922,12 +863,9 @@ class DBHandler:
 
         Runs at login and after restoring a backup via `import_unencrypted`, since a pass only
         runs once something is stale and would otherwise keep the rows an older calculation got
-        wrong. Without the accounting update nothing is materialized, and the version is left
-        unrecorded so the first login or restore with it checks. Uses `write_ctx` directly so
+        wrong. Uses `write_ctx` directly so
         restoring a backup does not bump `last_write_ts`.
         """
-        if is_accounting_update_enabled() is False:
-            return
 
         with self.conn.write_ctx() as write_cursor:
             if self.get_static_cache(
@@ -970,8 +908,6 @@ class DBHandler:
         )
         previous_settings = (
             self.get_settings(write_cursor)
-            if is_accounting_update_enabled() or settings.lp_profit_calculation_method is not None
-            else None
         )
         settings_dict = settings.serialize()
         # Settings whose value is an empty string and which support being unset
@@ -1000,18 +936,17 @@ class DBHandler:
             delete_wallet_observations(write_cursor=write_cursor, assets=(A_ETH.identifier, A_ETH2.identifier))  # noqa: E501
         if dust_threshold_changed:
             mark_stale_from_ts(write_cursor=write_cursor, from_ts=0, include_cost_basis=False)
-        if previous_settings is not None:
-            new_settings = self.get_settings(write_cursor)
-            if (
-                previous_settings.lp_profit_calculation_method !=
-                new_settings.lp_profit_calculation_method
-            ):
-                mark_lp_profit_stale(write_cursor)
-            if any(
-                getattr(previous_settings, name) != getattr(new_settings, name)
-                for name in COST_BASIS_SETTINGS
-            ):
-                self.wipe_cost_basis(write_cursor)
+        new_settings = self.get_settings(write_cursor)
+        if (
+            previous_settings.lp_profit_calculation_method !=
+            new_settings.lp_profit_calculation_method
+        ):
+            mark_lp_profit_stale(write_cursor)
+        if any(
+            getattr(previous_settings, name) != getattr(new_settings, name)
+            for name in COST_BASIS_SETTINGS
+        ):
+            self.wipe_cost_basis(write_cursor)
         CachedSettings().update_entries(settings)
 
     def patch_frontend_settings(
@@ -2141,7 +2076,7 @@ class DBHandler:
         """Invalidate cost basis and optionally balances from the earliest event in these
         groups or any connected ``ASSET_MOVEMENT_MATCH`` components.
         """
-        if is_accounting_update_enabled() is False or len(group_identifiers) == 0:
+        if len(group_identifiers) == 0:
             return
 
         min_ts: int | None = None
@@ -2178,7 +2113,7 @@ class DBHandler:
         """Mark materialized cost basis stale from the earliest EthBlockEvent or EthWithdrawalEvent
         whose location_label is one of the given ETH addresses.
         """
-        if is_accounting_update_enabled() is False or len(addresses) == 0:
+        if len(addresses) == 0:
             return
 
         entry_types = (
@@ -2200,9 +2135,6 @@ class DBHandler:
     def _invalidate_fork_holdings(write_cursor: DBCursor, assets: list[str]) -> None:
         """A child can have an opening balance without a single history event of its own."""
         from rotkehlchen.history.forks import ASSET_FORKS
-
-        if is_accounting_update_enabled() is False:
-            return
 
         # A parent may itself be inherited (BTC -> BCH -> BSV), with no direct receipt.
         relevant = set(assets)

@@ -3940,7 +3940,6 @@ def test_curve_three_pool_round_trip_gnosis(
         gnosis_inquirer,
         gnosis_transactions,
         load_global_caches,
-        monkeypatch,
 ) -> None:
     """Both mints, including the December deposit, are consumed by the April burn."""
     from unittest.mock import Mock
@@ -3956,7 +3955,6 @@ def test_curve_three_pool_round_trip_gnosis(
     from rotkehlchen.tests.utils.cost_basis_report import add_accounting_rule, run_cost_basis
     from rotkehlchen.types import CostBasisMethod, LiquidityPoolProfitCalculationMethod, Price
 
-    monkeypatch.setenv('ROTKI_ACCOUNTING_UPDATE', 'True')
     pool = string_to_evm_address('0x14875ba4DD25d985876074C5ca6F9DcbCa20C80e')
     lp_token = f'eip155:100/erc20:{pool}'
     coins = (

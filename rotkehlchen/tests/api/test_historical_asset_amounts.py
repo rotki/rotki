@@ -22,10 +22,10 @@ if TYPE_CHECKING:
 
 
 @pytest.mark.parametrize('start_with_valid_premium', [True])
-def test_get_historical_asset_amounts_without_accounting_update(
+def test_get_historical_asset_amounts(
         rotkehlchen_api_server: APIServer,
 ) -> None:
-    """The graph endpoint must remain available while accounting update is disabled."""
+    """The graph includes the balance of a single receipt."""
     timestamp = Timestamp(1672531200)
     db = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
     with db.user_write() as write_cursor:

@@ -3,7 +3,6 @@ from typing import TYPE_CHECKING
 from rotkehlchen.chain.evm.manager import CurveManagerMixin, EvmManager
 from rotkehlchen.chain.evm.types import string_to_evm_address
 
-from .accountant import BinanceSCAccountingAggregator
 from .decoding.decoder import BinanceSCTransactionDecoder
 from .tokens import BinanceSCTokens
 from .transactions import BinanceSCTransactions
@@ -36,10 +35,6 @@ class BinanceSCManager(EvmManager, CurveManagerMixin):
                 binance_sc_inquirer=node_inquirer,
                 transactions=transactions,
                 premium=premium,
-            ),
-            accounting_aggregator=BinanceSCAccountingAggregator(
-                node_inquirer=node_inquirer,
-                msg_aggregator=transactions.msg_aggregator,
             ),
         )
         self.node_inquirer: BinanceSCInquirer  # just to make the type specific

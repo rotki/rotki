@@ -1,6 +1,5 @@
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from rotkehlchen.accounting.mixins.event import AccountingEventType
 from rotkehlchen.chain.solana.rpc import Signature
 from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.history.events.structures.base import HistoryBaseEntryType
@@ -133,9 +132,3 @@ class SolanaSwapEvent(SolanaEvent, SwapEvent):
             f'tx_ref={self.tx_ref} and time '
             f'{timestamp_to_date(ts_ms_to_sec(self.timestamp))} using {self.asset}'
         )
-
-    # -- Methods of AccountingEventMixin
-
-    @staticmethod
-    def get_accounting_event_type() -> AccountingEventType:
-        return AccountingEventType.TRADE

@@ -26,7 +26,6 @@ from rotkehlchen.db.filtering import (
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.utils import get_query_chunks
 from rotkehlchen.errors.misc import InputError
-from rotkehlchen.feature_flags import is_accounting_update_enabled
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.events.structures.auto_notes import NATIVE_TRANSFER_TEMPLATE
 from rotkehlchen.history.events.structures.base import HistoryBaseEntry, HistoryBaseEntryType
@@ -211,7 +210,7 @@ class DBEth2:
                 'UPDATE eth2_validators SET exited_timestamp=? WHERE validator_index=?',
                 (exit_ts, index),
             )
-            if exit_updated and is_accounting_update_enabled():
+            if exit_updated:
                 mark_stale_from_ts(
                     write_cursor=write_cursor,
                     from_ts=TimestampMS(latest_result[1]),
@@ -236,7 +235,7 @@ class DBEth2:
             validator_indices: Collection[int],
     ) -> None:
         """Mark materialized cost basis stale from the earliest withdrawal of the given validators."""  # noqa: E501
-        if is_accounting_update_enabled() is False or len(validator_indices) == 0:
+        if len(validator_indices) == 0:
             return
 
         withdrawal_type = HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT.serialize_for_db()

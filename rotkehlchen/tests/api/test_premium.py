@@ -16,7 +16,6 @@ import machineid
 import pytest
 import requests
 
-from rotkehlchen.accounting.constants import FREE_PNL_EVENTS_LIMIT, FREE_REPORTS_LOOKUP_LIMIT
 from rotkehlchen.constants.limits import FREE_HISTORY_EVENTS_LIMIT
 from rotkehlchen.data_handler import RemoteBackup
 from rotkehlchen.db.cache import DBCacheStatic
@@ -767,10 +766,8 @@ def test_get_premium_capabilities(rotkehlchen_api_server: APIServer) -> None:
         return_value={
             'current_tier': 'Advanced',
             'limit_of_devices': 4,
-            'pnl_events_limit': 100000,
             'max_backup_size_mb': 600,
             'history_events_limit': 100000,
-            'reports_lookup_limit': 300,
             'eth_staked_limit': 384,
             'eth_staking_view': True,
             'graphs_view': True,
@@ -799,10 +796,8 @@ def test_get_premium_capabilities(rotkehlchen_api_server: APIServer) -> None:
         assert result == {
             'current_tier': 'Advanced',
             'limit_of_devices': 4,
-            'pnl_events_limit': 100000,
             'max_backup_size_mb': 600,
             'history_events_limit': 100000,
-            'reports_lookup_limit': 300,
             'eth_staked_limit': 384,
             'eth_staking_view': {
                 'enabled': True,
@@ -845,10 +840,8 @@ def test_get_free_user_capabilities(rotkehlchen_api_server: APIServer) -> None:
         return_value={
             'current_tier': 'Free',
             'limit_of_devices': 0,
-            'pnl_events_limit': FREE_PNL_EVENTS_LIMIT,
             'max_backup_size_mb': 0,
             'history_events_limit': FREE_HISTORY_EVENTS_LIMIT,
-            'reports_lookup_limit': FREE_REPORTS_LOOKUP_LIMIT,
             'eth_staked_limit': 0,
             'eth_staking_view': {
                 'enabled': False,
@@ -885,10 +878,8 @@ def test_get_free_user_capabilities(rotkehlchen_api_server: APIServer) -> None:
         assert result == {
             'current_tier': 'Free',
             'limit_of_devices': 0,
-            'pnl_events_limit': FREE_PNL_EVENTS_LIMIT,
             'max_backup_size_mb': 0,
             'history_events_limit': FREE_HISTORY_EVENTS_LIMIT,
-            'reports_lookup_limit': FREE_REPORTS_LOOKUP_LIMIT,
             'eth_staked_limit': 0,
             'eth_staking_view': {
                 'enabled': False,

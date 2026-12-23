@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING, Any, Final, Literal
 from unittest.mock import MagicMock, patch
 
 import pytest
-from more_itertools import peekable
 from sqlcipher3 import dbapi2 as sqlcipher
 
 from rotkehlchen.accounting.cost_basis.liquidity_pools import (
@@ -31,7 +30,6 @@ from rotkehlchen.accounting.cost_basis.swap_lookahead import (
     IgnoredAwarePairLookup,
     can_start_pair,
 )
-from rotkehlchen.accounting.history_base_entries import EventsAccountant
 from rotkehlchen.api.rest import RestAPI
 from rotkehlchen.api.websockets.typedefs import WSMessageType
 from rotkehlchen.assets.asset import Asset
@@ -154,7 +152,6 @@ if TYPE_CHECKING:
     from rotkehlchen.locations.types import LocationIdentifier
     from rotkehlchen.types import ChecksumEvmAddress, EVMTxHash
 
-pytestmark = pytest.mark.accounting_update
 
 # Base timestamp well above 86400 so Windows datetime.fromtimestamp(ts).astimezone()
 # does not fail with EINVAL (python/cpython#107078).
@@ -12039,31 +12036,6 @@ def test_lp_manual_metadata(database: DBHandler, metadata: dict[str, Any]) -> No
     legs = _lp_exit(3)
     legs[0].extra_data = receipt.extra_data
     assert group_liquidity_pool_operations(legs, set())[0].is_complete
-
-
-@pytest.mark.parametrize(('kind', 'subtype'), [
-    (HistoryEventType.RECEIVE, HistoryEventSubType.REWARD),
-    (HistoryEventType.LOSS, HistoryEventSubType.LIQUIDITY_PROVISION_LOSS),
-])
-def test_lp_legacy_inventory(
-        kind: HistoryEventType,
-        subtype: HistoryEventSubType,
-) -> None:
-    pot = MagicMock()
-    accountant = EventsAccountant(evm_accounting_aggregators=MagicMock(), pot=pot)
-    event = _event(1, '1', kind, subtype)
-    event.extra_data = {'lp_profit': {'task_id': 'lp', 'exit_event_id': 1}}
-    with patch.object(accountant.rules_manager, 'get_event_settings') as settings:
-        settings.return_value = (BaseEventSettings(
-            taxable=True, count_entire_amount_spend=False, count_cost_basis_pnl=True,
-            accounting_treatment=None,
-        ), None)
-        assert accountant.process(event, peekable([])) == 1
-        pot.add_asset_change_event.assert_not_called()
-        event.extra_data = {'lp_profit': {'protocol': 'curve'}}
-        assert accountant.process(event, peekable([])) == 1
-        pot.add_asset_change_event.assert_called_once()
-        assert pot.add_asset_change_event.call_args.kwargs['event'] is event
 
 
 def test_lp_swap_join_override_and_fees(database: DBHandler) -> None:

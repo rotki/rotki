@@ -1,19 +1,13 @@
 import logging
 from abc import ABC
-from collections import defaultdict
 from typing import TYPE_CHECKING, Any, cast
 
-from rotkehlchen.accounting.mixins.event import AccountingEventMixin, AccountingEventType
 from rotkehlchen.chain.ethereum.constants import ETH2_DEPOSIT_ADDRESS
 from rotkehlchen.chain.ethereum.modules.eth2.constants import (
     CPT_ETH2,
-    MAX_EFFECTIVE_BALANCE,
-    MIN_EFFECTIVE_BALANCE,
     UNKNOWN_VALIDATOR_INDEX,
 )
-from rotkehlchen.chain.ethereum.modules.eth2.structures import ValidatorType
 from rotkehlchen.constants.assets import A_ETH
-from rotkehlchen.constants.misc import ZERO
 from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.history.events.structures.auto_notes import (
     ETH_BLOCK_TEMPLATE,
@@ -33,7 +27,6 @@ from rotkehlchen.types import (
     ChecksumEvmAddress,
     EVMTxHash,
     FVal,
-    Timestamp,
     TimestampMS,
     deserialize_evm_tx_hash,
 )
@@ -42,9 +35,7 @@ from .base import HISTORY_EVENT_DB_TUPLE_WRITE, HistoryBaseEntry, HistoryBaseEnt
 from .evm_event import EvmEvent
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
 
-    from rotkehlchen.accounting.pot import AccountingPot
     from rotkehlchen.assets.asset import Asset
 
     from .onchain_event import CHAIN_EVENT_FIELDS_TYPE
@@ -233,110 +224,6 @@ class EthWithdrawalEvent(EthStakingEvent):
             is_exit=is_exit,
         )
 
-    # -- Methods of AccountingEventMixin
-
-    @staticmethod
-    def get_accounting_event_type() -> AccountingEventType:
-        return AccountingEventType.HISTORY_EVENT
-
-    def process(
-            self,
-            accounting: AccountingPot,
-            events_iterator: Iterator[AccountingEventMixin],  # pylint: disable=unused-argument
-    ) -> int:
-        if accounting.is_tracked_eth_account(self.location_label) is False:
-            log.debug(
-                'Skipping withdrawal event for accounting since its withdrawal address '
-                'is not a tracked ethereum account',
-                event=self,
-                withdrawal_address=self.location_label,
-            )
-            return 1
-
-        if (validator_info := accounting.get_validator_with_status(self.validator_index)) is None:
-            log.error(
-                f'Could not find validator {self.validator_index} in the DB while processing '
-                f'{self} for accounting. Skipping the event.',
-            )
-            return 1
-
-        event_ts, is_exit = self.get_timestamp_in_sec(), self.is_exit_or_blocknumber != 0
-        name = 'Exit' if is_exit else 'Withdrawal'
-        if validator_info.validator_type != ValidatorType.ACCUMULATING:
-            profit_or_loss_amount = self.amount  # distributing validators, all of the withdrawal is profit  # noqa: E501
-
-            # Note: This doesn't correctly handle validators with >32 ETH initial deposits, where
-            # the first withdrawal might include both excess principal and possible rewards.
-            #
-            # handles both kinds of exits (profit if > 32 ETH) or (loss if < 32 ETH)
-            if self.amount >= MIN_EFFECTIVE_BALANCE or is_exit:
-                profit_or_loss_amount = self.amount - MIN_EFFECTIVE_BALANCE
-
-        elif is_exit:  # Accumulating validator exit
-            if (profit_or_loss_amount := max(ZERO, self.amount - MAX_EFFECTIVE_BALANCE)) == ZERO:
-                # If no profit detected, then it is a loss and equals total deposited - total withdrawn(just before this event)  # noqa: E501
-                balances, _, _ = accounting.dbeth2.process_accumulating_validators_balances_and_pnl(  # noqa: E501
-                    from_ts=Timestamp(0),
-                    to_ts=Timestamp(event_ts - 1),
-                    validator_indices=[self.validator_index],
-                    balances_over_time=defaultdict(lambda: defaultdict(lambda: ZERO)),
-                    withdrawals_pnl=defaultdict(lambda: ZERO),
-                    exits_pnl=defaultdict(lambda: ZERO),
-                )
-                if len(validator_balances := list(balances[self.validator_index].values())) == 0:
-                    log.error(
-                        f'Validator {self.validator_index} has no balance history before its '
-                        f'exit event {self}. Using zero as amount',
-                    )
-                    profit_or_loss_amount = ZERO
-                elif validator_balances[-1] < self.amount:
-                    log.error(
-                        f'Validator {self.validator_index} has an unexpected last balance '
-                        f'({validator_balances[-1]}) less than exit amount ({self.amount}) for '
-                        f'{self}. Using zero as amount',
-                    )
-                    profit_or_loss_amount = ZERO
-                else:
-                    profit_or_loss_amount = -FVal(validator_balances[-1] - self.amount)
-        else:  # Accumulating validator withdrawal (partial or skimming)
-            _, withdrawal_pnl, _ = accounting.dbeth2.process_accumulating_validators_balances_and_pnl(  # noqa: E501
-                from_ts=event_ts,
-                to_ts=event_ts,
-                validator_indices=[self.validator_index],
-                balances_over_time=defaultdict(lambda: defaultdict(lambda: ZERO)),
-                withdrawals_pnl=defaultdict(lambda: ZERO),
-                exits_pnl=defaultdict(lambda: ZERO),
-            )
-            profit_or_loss_amount = withdrawal_pnl.get(self.validator_index, ZERO)
-
-        if profit_or_loss_amount > ZERO:
-            notes = f'{name} of {self.amount} ETH from validator {self.validator_index}'
-            if self.amount != profit_or_loss_amount:  # this happens with validator exits and accumulating validator withdrawals  # noqa: E501
-                notes += f'. Only {profit_or_loss_amount} is profit'
-
-            accounting.add_in_event(
-                event_type=AccountingEventType.HISTORY_EVENT,
-                notes=notes,
-                location=self.location,
-                timestamp=event_ts,
-                asset=self.asset,
-                amount=profit_or_loss_amount,
-                taxable=accounting.events_accountant.rules_manager.eth_staking_taxable_after_withdrawal_enabled,
-            )
-        else:
-            accounting.add_out_event(
-                event_type=AccountingEventType.HISTORY_EVENT,
-                notes=f'Exit of {self.amount} ETH from validator {self.validator_index}. Loss of {profit_or_loss_amount} incurred',  # noqa: E501
-                location=self.location,
-                timestamp=event_ts,
-                asset=self.asset,
-                amount=abs(profit_or_loss_amount),
-                taxable=accounting.events_accountant.rules_manager.eth_staking_taxable_after_withdrawal_enabled,
-                originating_event_id=self.identifier,
-                event=self,
-            )
-        return 1
-
 
 class EthBlockEvent(EthStakingEvent):
     """An ETH block production/MEV event
@@ -474,39 +361,6 @@ class EthBlockEvent(EthStakingEvent):
             is_mev_reward=base_data['event_subtype'] == HistoryEventSubType.MEV_REWARD,
         )
 
-    # -- Methods of AccountingEventMixin
-
-    @staticmethod
-    def get_accounting_event_type() -> AccountingEventType:
-        return AccountingEventType.HISTORY_EVENT
-
-    def process(
-            self,
-            accounting: AccountingPot,
-            events_iterator: Iterator[AccountingEventMixin],  # pylint: disable=unused-argument
-    ) -> int:
-        """
-        For block production events we should consume all 3 possible events directly here
-        so that we do not double count anything
-        """
-        with accounting.database.conn.read_ctx() as cursor:
-            accounts = accounting.database.get_blockchain_accounts(cursor)
-
-        if self.event_type != HistoryEventType.STAKING or self.location_label not in accounts.eth:
-            return 1  # fee recipient not tracked or mev relay info. So do not add it in accounting
-
-        assert self.event_subtype == HistoryEventSubType.BLOCK_PRODUCTION, 'Only block production events should come here'  # Because MEV rewards are always information and actual MEV comes in as transaction events # noqa: E501
-        accounting.add_in_event(
-            event_type=AccountingEventType.HISTORY_EVENT,
-            notes=f'Block reward of {self.amount} for block {self.is_exit_or_blocknumber}',
-            location=self.location,
-            timestamp=self.get_timestamp_in_sec(),
-            asset=self.asset,
-            amount=self.amount,
-            taxable=True,
-        )
-        return 1
-
 
 class EthDepositEvent(EvmEvent, EthStakingEvent):  # noqa: PLW1641  # hash in superclass
     """An ETH deposit event"""
@@ -622,17 +476,3 @@ class EthDepositEvent(EvmEvent, EthStakingEvent):  # noqa: PLW1641  # hash in su
             identifier=base_data['identifier'],
             group_identifier=base_data['group_identifier'],
         )
-
-    # -- Methods of AccountingEventMixin
-
-    @staticmethod
-    def get_accounting_event_type() -> AccountingEventType:
-        return AccountingEventType.HISTORY_EVENT
-
-    def process(
-            self,
-            accounting: AccountingPot,
-            events_iterator: Iterator[AccountingEventMixin],  # pylint: disable=unused-argument
-    ) -> int:
-        """ETH staking deposits are not taxable"""
-        return 1

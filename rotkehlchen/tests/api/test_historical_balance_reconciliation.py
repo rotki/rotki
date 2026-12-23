@@ -28,7 +28,6 @@ from rotkehlchen.locations.constants import (
 )
 from rotkehlchen.tests.utils.api import (
     api_url_for,
-    assert_error_response,
     assert_proper_sync_response_with_result,
 )
 from rotkehlchen.tests.utils.ethereum import TEST_ADDR1, TEST_ADDR2
@@ -53,7 +52,6 @@ from rotkehlchen.types import SupportedBlockchain
 from rotkehlchen.utils.misc import ts_now, ts_sec_to_ms
 
 pytestmark = [
-    pytest.mark.accounting_update,
     pytest.mark.parametrize('use_clean_caching_directory', [True]),
     pytest.mark.parametrize('ethereum_accounts', [[TEST_ADDR1, TEST_ADDR2]]),
 ]
@@ -843,16 +841,3 @@ def test_reconciliation_reports_processing_while_detection_is_blocked(
     busy_report = _report(rotkehlchen_api_server)
     assert busy_report['processing'] is True
     assert busy_report['check_blocker'] == 'busy'
-
-
-def test_feature_gate(rotkehlchen_api_server: APIServer, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv('ROTKI_ACCOUNTING_UPDATE', 'False')
-    response = requests.get(api_url_for(
-        rotkehlchen_api_server,
-        'historicalbalancesreconciliationresource',
-    ))
-    assert_error_response(
-        response,
-        contained_in_msg='Historical balance reconciliation is disabled',
-        status_code=HTTPStatus.NOT_FOUND,
-    )

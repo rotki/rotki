@@ -101,7 +101,6 @@ if TYPE_CHECKING:
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.filtering import HistoryBaseEntryFilterQuery
 
-pytestmark = pytest.mark.accounting_update
 
 JAN_01_2024: Final = Timestamp(1_704_067_200)  # 2024-01-01T00:00:00Z
 DEC_31_2024: Final = Timestamp(1_735_689_599)  # 2024-12-31T23:59:59Z

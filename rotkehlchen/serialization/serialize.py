@@ -5,7 +5,6 @@ from hexbytes import HexBytes
 from packaging.version import Version
 from web3.datastructures import AttributeDict
 
-from rotkehlchen.accounting.mixins.event import AccountingEventType
 from rotkehlchen.accounting.structures.balance import AssetBalance, Balance, BalanceType
 from rotkehlchen.api.websockets.typedefs import WSMessageType
 from rotkehlchen.assets.asset import Asset
@@ -87,7 +86,7 @@ def _process_dict(entry: dict) -> dict:
     for k, v in entry.items():
         if isinstance(k, Asset) is True:
             k = k.identifier  # noqa: PLW2901
-        elif isinstance(k, HistoryEventType | HistoryEventSubType | EventCategory | AccountingEventType) is True:  # noqa: E501
+        elif isinstance(k, HistoryEventType | HistoryEventSubType | EventCategory) is True:
             k = _process_entry(k)  # noqa: PLW2901
         new_dict[k] = _process_entry(v)
     return new_dict
@@ -134,7 +133,6 @@ _register_handlers((
     TokenKind,
     HistoryBaseEntryType,
     EventCategory,
-    AccountingEventType,
     Version,
     WSMessageType,
 ), str)

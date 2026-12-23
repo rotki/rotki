@@ -105,7 +105,6 @@ if TYPE_CHECKING:
     from rotkehlchen.history.events.structures.base import HistoryBaseEntry
     from rotkehlchen.types import ChecksumEvmAddress
 
-pytestmark = pytest.mark.accounting_update
 
 # 2023-06-01T00:00:00Z, 2024-06-01T00:00:00Z, 2025-01-15T00:00:00Z, 2025-02-15T00:00:00Z
 TS_2023_JUN: Final = Timestamp(1685577600)

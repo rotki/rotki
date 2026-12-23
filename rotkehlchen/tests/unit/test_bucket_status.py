@@ -48,7 +48,6 @@ from rotkehlchen.tests.utils.factories import make_evm_tx_hash
 from rotkehlchen.types import SupportedBlockchain, Timestamp, TimestampMS
 from rotkehlchen.utils.misc import ts_now
 
-pytestmark = pytest.mark.accounting_update
 with_accounts = pytest.mark.parametrize('ethereum_accounts', [[TEST_ADDR1, TEST_ADDR2]])
 
 if TYPE_CHECKING:

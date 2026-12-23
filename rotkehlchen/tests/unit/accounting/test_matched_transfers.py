@@ -43,7 +43,6 @@ if TYPE_CHECKING:
     from rotkehlchen.locations.types import LocationIdentifier
     from rotkehlchen.types import ChecksumEvmAddress
 
-pytestmark = pytest.mark.accounting_update
 
 BASE_TS_MS: Final = 1_700_000_000_000
 

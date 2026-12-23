@@ -31,7 +31,6 @@ if TYPE_CHECKING:
 
     from rotkehlchen.api.server import APIServer
 
-pytestmark = pytest.mark.accounting_update
 
 JAN_01_2024: Final = Timestamp(1_704_067_200)
 DEC_31_2024: Final = Timestamp(1_735_689_599)
@@ -213,13 +212,6 @@ def test_pnl_export_validation_and_error_responses(
             response=_post_export(rotkehlchen_api_server, {}),
             contained_in_msg='disk full',
             status_code=HTTPStatus.CONFLICT,
-        )
-
-    with patch('rotkehlchen.api.rest.is_accounting_update_enabled', return_value=False):
-        assert_error_response(
-            response=_post_export(rotkehlchen_api_server, {}),
-            contained_in_msg='PnL report export from history events is disabled',
-            status_code=HTTPStatus.NOT_FOUND,
         )
 
 

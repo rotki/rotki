@@ -36,8 +36,6 @@ if TYPE_CHECKING:
     from rotkehlchen.assets.asset import Asset
     from rotkehlchen.db.dbhandler import DBHandler
 
-pytestmark = pytest.mark.accounting_update
-
 
 @pytest.mark.parametrize(('method', 'basis', 'remaining'), [
     (CostBasisMethod.FIFO, 10, 60),

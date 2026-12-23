@@ -49,7 +49,6 @@ logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
 
 ROTKEHLCHEN_DB_VERSION: Final = 54
-ROTKEHLCHEN_TRANSIENT_DB_VERSION: Final = 2
 DEFAULT_TAXFREE_AFTER_PERIOD: Final = YEAR_IN_SECONDS
 DEFAULT_INCLUDE_CRYPTO2CRYPTO: Final = True
 DEFAULT_INCLUDE_GAS_COSTS: Final = True
@@ -61,12 +60,9 @@ DEFAULT_DATE_DISPLAY_FORMAT: Final = '%d/%m/%Y %H:%M:%S %Z'
 DEFAULT_SUBMIT_USAGE_ANALYTICS: Final = True
 DEFAULT_ACTIVE_MODULES: Final = tuple(set(AVAILABLE_MODULES_MAP.keys()) - DEFAULT_OFF_MODULES)
 DEFAULT_BTC_DERIVATION_GAP_LIMIT: Final = 20
-DEFAULT_CALCULATE_PAST_COST_BASIS: Final = True
 DEFAULT_DISPLAY_DATE_IN_LOCALTIME: Final = True
 DEFAULT_CURRENT_PRICE_ORACLES: Final = DEFAULT_CURRENT_PRICE_ORACLES_ORDER
 DEFAULT_HISTORICAL_PRICE_ORACLES: Final = DEFAULT_HISTORICAL_PRICE_ORACLES_ORDER
-DEFAULT_PNL_CSV_WITH_FORMULAS: Final = True
-DEFAULT_PNL_CSV_HAVE_SUMMARY: Final = False
 DEFAULT_SSF_GRAPH_MULTIPLIER: Final = 0
 DEFAULT_LAST_DATA_MIGRATION: Final = LAST_USERDB_DATA_MIGRATION
 DEFAULT_COST_BASIS_METHOD: Final = CostBasisMethod.FIFO
@@ -91,7 +87,6 @@ DEFAULT_BRIDGE_MATCH_AMOUNT_TOLERANCE: Final = FVal('0.01')  # bridge relayer/bo
 DEFAULT_BRIDGE_MATCH_TIME_RANGE: Final = HOUR_IN_SECONDS * 4
 DEFAULT_NEGATIVE_BALANCE_DUST_THRESHOLD: Final = FVal('1e-18')
 DEFAULT_AUTO_CREATE_PROFIT_EVENTS: Final = False
-DEFAULT_USE_ASSET_COLLECTIONS_IN_COST_BASIS: Final = True
 DEFAULT_INTERNAL_TXS_TO_REPULL: Final = 100
 DEFAULT_INTERNAL_TX_CONFLICT_REPULL_FREQUENCY: Final = 900  # every 15 mins
 DEFAULT_MCP_PRIVACY_MODE: Final = 'balanced'
@@ -125,10 +120,7 @@ BOOLEAN_KEYS: Final = (
     'include_gas_costs',
     'premium_should_sync',
     'submit_usage_analytics',
-    'calculate_past_cost_basis',
     'display_date_in_localtime',
-    'pnl_csv_with_formulas',
-    'pnl_csv_have_summary',
     'treat_eth2_as_eth',
     'eth_staking_taxable_after_withdrawal_enabled',
     'include_fees_in_cost_basis',
@@ -138,7 +130,6 @@ BOOLEAN_KEYS: Final = (
     'ask_user_upon_size_discrepancy',
     'auto_detect_tokens',
     'auto_create_profit_events',
-    'use_asset_collections_in_cost_basis',
 )
 INTEGER_KEYS: Final = (
     'version',
@@ -207,14 +198,11 @@ CachedDBSettingsFieldNames = Literal[
     'active_modules',
     'frontend_settings',
     'btc_derivation_gap_limit',
-    'calculate_past_cost_basis',
     'display_date_in_localtime',
     'current_price_oracles',
     'historical_price_oracles',
     'evm_indexers_order',
     'default_evm_indexer_order',
-    'pnl_csv_with_formulas',
-    'pnl_csv_have_summary',
     'ssf_graph_multiplier',
     'last_data_migration',
     'non_syncing_exchanges',
@@ -241,7 +229,6 @@ CachedDBSettingsFieldNames = Literal[
     'negative_balance_dust_threshold',
     'suppress_missing_key_msg_services',
     'auto_create_profit_events',
-    'use_asset_collections_in_cost_basis',
     'internal_txs_to_repull',
     'internal_tx_conflict_repull_frequency',
     'disabled_chain_queries',
@@ -294,14 +281,11 @@ class DBSettings:
     active_modules: Sequence[ModuleName] = field(default=DEFAULT_ACTIVE_MODULES)  # type: ignore
     frontend_settings: str = ''
     btc_derivation_gap_limit: int = DEFAULT_BTC_DERIVATION_GAP_LIMIT
-    calculate_past_cost_basis: bool = DEFAULT_CALCULATE_PAST_COST_BASIS
     display_date_in_localtime: bool = DEFAULT_DISPLAY_DATE_IN_LOCALTIME
     current_price_oracles: Sequence[CurrentPriceOracle] = field(default=DEFAULT_CURRENT_PRICE_ORACLES)  # noqa: E501
     historical_price_oracles: Sequence[HistoricalPriceOracle] = field(default=DEFAULT_HISTORICAL_PRICE_ORACLES)  # noqa: E501
     evm_indexers_order: SerializableChainIndexerOrder = field(default=DEFAULT_INDEXERS_ORDER)
     default_evm_indexer_order: Sequence[EvmIndexer] = field(default=DEFAULT_EVM_INDEXER_ORDER)
-    pnl_csv_with_formulas: bool = DEFAULT_PNL_CSV_WITH_FORMULAS
-    pnl_csv_have_summary: bool = DEFAULT_PNL_CSV_HAVE_SUMMARY
     ssf_graph_multiplier: int = DEFAULT_SSF_GRAPH_MULTIPLIER
     last_data_migration: int = DEFAULT_LAST_DATA_MIGRATION
     non_syncing_exchanges: frozenset[ConnectionIdentifier] = field(default_factory=frozenset)
@@ -333,7 +317,6 @@ class DBSettings:
     negative_balance_dust_threshold: FVal = DEFAULT_NEGATIVE_BALANCE_DUST_THRESHOLD
     suppress_missing_key_msg_services: list[ExternalService] = field(default_factory=list)
     auto_create_profit_events: bool = DEFAULT_AUTO_CREATE_PROFIT_EVENTS
-    use_asset_collections_in_cost_basis: bool = DEFAULT_USE_ASSET_COLLECTIONS_IN_COST_BASIS
     internal_txs_to_repull: int = DEFAULT_INTERNAL_TXS_TO_REPULL
     internal_tx_conflict_repull_frequency: int = DEFAULT_INTERNAL_TX_CONFLICT_REPULL_FREQUENCY
     mcp_privacy_mode: str = DEFAULT_MCP_PRIVACY_MODE
@@ -387,14 +370,11 @@ class ModifiableDBSettings(NamedTuple):
     active_modules: list[ModuleName] | None = None
     frontend_settings: str | None = None
     btc_derivation_gap_limit: int | None = None
-    calculate_past_cost_basis: bool | None = None
     display_date_in_localtime: bool | None = None
     current_price_oracles: list[CurrentPriceOracle] | None = None
     historical_price_oracles: list[HistoricalPriceOracle] | None = None
     evm_indexers_order: SerializableChainIndexerOrder | None = None
     default_evm_indexer_order: list[EvmIndexer] | None = None
-    pnl_csv_with_formulas: bool | None = None
-    pnl_csv_have_summary: bool | None = None
     ssf_graph_multiplier: int | None = None
     non_syncing_exchanges: list[ConnectionIdentifier] | None = None
     evmchains_to_skip_detection: list[SUPPORTED_EVM_EVMLIKE_CHAINS_TYPE] | None = None
@@ -424,7 +404,6 @@ class ModifiableDBSettings(NamedTuple):
     negative_balance_dust_threshold: FVal | None = None
     suppress_missing_key_msg_services: list[ExternalService] | None = None
     auto_create_profit_events: bool | None = None
-    use_asset_collections_in_cost_basis: bool | None = None
     internal_txs_to_repull: int | None = None
     internal_tx_conflict_repull_frequency: int | None = None
     mcp_privacy_mode: str | None = None
@@ -495,6 +474,11 @@ def db_settings_from_dict(
             specified_args[key] = str(value)
         elif key in FVAL_KEYS:
             specified_args[key] = FVal(value)
+        elif key in {
+            'calculate_past_cost_basis', 'use_asset_collections_in_cost_basis',
+            'pnl_csv_with_formulas', 'pnl_csv_have_summary',
+        }:
+            continue  # obsolete report settings in existing profiles
         elif key in UPDATE_TYPES_VERSIONS:
             continue  # these are handled separately
         elif key == 'taxfree_after_period':

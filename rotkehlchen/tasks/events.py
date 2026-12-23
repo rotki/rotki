@@ -36,7 +36,6 @@ from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.settings import CachedSettings
 from rotkehlchen.db.utils import get_query_chunks
 from rotkehlchen.errors.serialization import DeserializationError
-from rotkehlchen.feature_flags import is_accounting_update_enabled
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.events.structures.asset_movement import AssetMovement
@@ -1219,25 +1218,24 @@ def update_asset_movement_matched_event(
             mapping_state=HistoryMappingState.MATCHED,
             save_backup=True,
         )
-        if is_accounting_update_enabled():
-            # Invalidate pre-existing match components of both endpoints before
-            # INSERT OR REPLACE can silently replace an earlier edge via
-            # UNIQUE(right_event_id, link_type).
-            stale_from_ts = min(asset_movement.timestamp, matched_event.timestamp)
-            if (matched_min_ts := DBHistoryEvents.get_earliest_matched_component_ts(
-                cursor=write_cursor,
-                event_ids=[
-                    event_id
-                    for event_id in (asset_movement.identifier, matched_event.identifier)
-                    if event_id is not None
-                ],
-            )) is not None and matched_min_ts < stale_from_ts:
-                stale_from_ts = matched_min_ts
-            mark_stale_from_ts(
-                write_cursor=write_cursor,
-                from_ts=stale_from_ts,
-                include_balances=False,
-            )
+        # Invalidate pre-existing match components of both endpoints before
+        # INSERT OR REPLACE can silently replace an earlier edge via
+        # UNIQUE(right_event_id, link_type).
+        stale_from_ts = min(asset_movement.timestamp, matched_event.timestamp)
+        if (matched_min_ts := DBHistoryEvents.get_earliest_matched_component_ts(
+            cursor=write_cursor,
+            event_ids=[
+                event_id
+                for event_id in (asset_movement.identifier, matched_event.identifier)
+                if event_id is not None
+            ],
+        )) is not None and matched_min_ts < stale_from_ts:
+            stale_from_ts = matched_min_ts
+        mark_stale_from_ts(
+            write_cursor=write_cursor,
+            from_ts=stale_from_ts,
+            include_balances=False,
+        )
         link_type_db = HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db()
         write_cursor.execute(
             'DELETE FROM history_event_link_ignores WHERE event_id=? AND link_type=?',

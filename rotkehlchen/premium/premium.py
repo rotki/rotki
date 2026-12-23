@@ -23,7 +23,6 @@ import machineid
 import requests
 from packaging.version import InvalidVersion, Version
 
-from rotkehlchen.accounting.constants import FREE_PNL_EVENTS_LIMIT, FREE_REPORTS_LOOKUP_LIMIT
 from rotkehlchen.api.websockets.typedefs import (
     DBUploadStatusStep,
     UserMessageRecord,
@@ -96,14 +95,10 @@ class UserLimits(TypedDict):
     current_tier: str
     # Maximum number of devices that can be registered with the premium account
     limit_of_devices: int
-    # Maximum number of profit and loss events that can be processed
-    pnl_events_limit: int
     # Maximum size in megabytes for database backups stored on rotki servers
     max_backup_size_mb: int
     # Maximum number of history events that can be stored and processed
     history_events_limit: int
-    # Maximum number of report lookups that can be performed
-    reports_lookup_limit: int
     # Maximum amount of ETH that can be staked (validator balance limit)
     eth_staked_limit: int
     # tier capabilities
@@ -127,10 +122,8 @@ class PremiumCapabilities(TypedDict):
     """Capabilities and limits shown to premium clients."""
     current_tier: str
     limit_of_devices: int
-    pnl_events_limit: int
     max_backup_size_mb: int
     history_events_limit: int
-    reports_lookup_limit: int
     eth_staked_limit: int
     eth_staking_view: PremiumFeatureCapability
     graphs_view: PremiumFeatureCapability
@@ -144,8 +137,6 @@ class PremiumCapabilities(TypedDict):
 class UserLimitType(Enum):
     """Enum of the different limits enforced by tiers"""
     HISTORY_EVENTS = 'history_events_limit'
-    PNL_EVENTS = 'pnl_events_limit'
-    PNL_REPORTS_LOOKUP = 'reports_lookup_limit'
     ETH_STAKED = 'eth_staked_limit'
 
     def get_free_limit(self) -> int:
@@ -155,10 +146,6 @@ class UserLimitType(Enum):
         """
         if self == UserLimitType.HISTORY_EVENTS:
             return FREE_HISTORY_EVENTS_LIMIT
-        if self == UserLimitType.PNL_EVENTS:
-            return FREE_PNL_EVENTS_LIMIT
-        if self == UserLimitType.PNL_REPORTS_LOOKUP:
-            return FREE_REPORTS_LOOKUP_LIMIT
         if self == UserLimitType.ETH_STAKED:
             return 0  # ETH staking is not available on free tier
 
@@ -430,10 +417,8 @@ def get_free_capabilities() -> PremiumCapabilities:
     return PremiumCapabilities(
         current_tier='Free',
         limit_of_devices=0,
-        pnl_events_limit=FREE_PNL_EVENTS_LIMIT,
         max_backup_size_mb=0,
         history_events_limit=FREE_HISTORY_EVENTS_LIMIT,
-        reports_lookup_limit=FREE_REPORTS_LOOKUP_LIMIT,
         eth_staked_limit=UserLimitType.ETH_STAKED.get_free_limit(),
         eth_staking_view=PremiumFeatureCapability(
             enabled=False,
@@ -1482,10 +1467,8 @@ class Premium:
         return PremiumCapabilities(
             current_tier=limits.get('current_tier', 'Free'),
             limit_of_devices=limits.get('limit_of_devices', 0),
-            pnl_events_limit=limits.get('pnl_events_limit', 0),
             max_backup_size_mb=limits.get('max_backup_size_mb', 0),
             history_events_limit=limits.get('history_events_limit', 0),
-            reports_lookup_limit=limits.get('reports_lookup_limit', 0),
             eth_staked_limit=limits.get('eth_staked_limit', 0),
             eth_staking_view=PremiumFeatureCapability(
                 enabled=limits.get('eth_staking_view', False),

@@ -10,7 +10,6 @@ from pathlib import Path
 from types import FunctionType
 from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
-from rotkehlchen.accounting.accountant import Accountant
 from rotkehlchen.accounting.structures.balance import Balance, BalanceType
 from rotkehlchen.api.rest_helpers.downloads import discard_pending_downloads
 from rotkehlchen.api.websockets.notifier import RotkiNotifier
@@ -89,7 +88,6 @@ from rotkehlchen.errors.asset import UnknownAsset
 from rotkehlchen.errors.misc import (
     EthSyncError,
     InputError,
-    PnlReportAlreadyRunning,
     RemoteError,
     SystemPermissionError,
 )
@@ -129,7 +127,6 @@ from rotkehlchen.oracles.structures import CurrentPriceOracle
 from rotkehlchen.premium.premium import (
     Premium,
     PremiumCredentials,
-    has_premium_check,
     premium_create_and_verify,
 )
 from rotkehlchen.premium.sync import PremiumSyncManager
@@ -168,7 +165,7 @@ from rotkehlchen.utils.misc import combine_dicts, ts_now
 
 if TYPE_CHECKING:
     import argparse
-    from collections.abc import Callable, Generator, Sequence
+    from collections.abc import Callable, Sequence
 
     from rotkehlchen.chain.bitcoin.xpub import XpubData
     from rotkehlchen.connections.types import ConnectionIdentifier
@@ -214,8 +211,6 @@ class Rotkehlchen:
             )
         self.main_loop_spawned = False
         self.api_tasks: list[Task] = []
-        # report runs share the single accountant and history querying manager
-        self.pnl_report_lock = threading.Lock()
         self.msg_aggregator = MessagesAggregator()
         self.task_supervisor = TaskSupervisor(msg_aggregator=self.msg_aggregator)
         self.rotki_notifier = RotkiNotifier()
@@ -709,26 +704,15 @@ class Rotkehlchen:
         self.data.load_valuation_excluded_assets()
 
         self.history_processing_coordinator = HistoryProcessingCoordinator()
-        self.accountant = Accountant(
-            db=self.data.db,
-            msg_aggregator=self.msg_aggregator,
-            chains_aggregator=self.chains_aggregator,
-            premium=self.premium,
-        )
         self.history_querying_manager = HistoryQueryingManager(
-            user_directory=self.user_directory,
             db=self.data.db,
-            msg_aggregator=self.msg_aggregator,
             exchange_manager=self.exchange_manager,
-            bank_manager=self.bank_manager,
             chains_aggregator=self.chains_aggregator,
-            processing_coordinator=self.history_processing_coordinator,
         )
         self.data_updater = RotkiDataUpdater(
             msg_aggregator=self.msg_aggregator,
             user_db=self.data.db,
             chains_aggregator=self.chains_aggregator,
-            accountant=self.accountant,
         )
         self.task_manager = TaskManager(
             max_tasks_num=DEFAULT_MAX_TASKS_NUM,
@@ -804,7 +788,6 @@ class Rotkehlchen:
         self.exchange_manager.delete_all_exchanges()
         self.bank_manager.delete_all_banks()
 
-        del self.accountant
         del self.history_querying_manager
         del self.data_importer
 
@@ -870,7 +853,6 @@ class Rotkehlchen:
                 )) from e
 
         self.premium_sync_manager.premium = self.premium
-        self.accountant.activate_premium_status(self.premium)
         self.chains_aggregator.activate_premium_status(self.premium)
 
         self.data.db.set_rotkehlchen_premium(credentials)
@@ -880,7 +862,6 @@ class Rotkehlchen:
         """Deactivate premium in the current session"""
         self.premium = None
         self.premium_sync_manager.premium = None
-        self.accountant.deactivate_premium_status()
         self.chains_aggregator.deactivate_premium_status()
 
     def activate_premium_status(self, premium: Premium) -> None:
@@ -892,7 +873,6 @@ class Rotkehlchen:
         was_inactive = self.premium_sync_manager.premium is None
         self.premium = premium
         self.premium_sync_manager.premium = self.premium
-        self.accountant.activate_premium_status(self.premium)
         self.chains_aggregator.activate_premium_status(self.premium)
         if was_inactive:
             self.premium_sync_manager.refresh_remote_backup_info()
@@ -1241,67 +1221,6 @@ class Rotkehlchen:
             # the NFTs of the accounts are gone too, and which token an excluded NFT excludes
             # depends on the owners that are left
             self.data.load_valuation_excluded_assets()
-
-    def get_history_query_status(self) -> dict[str, str]:
-        if not self.pnl_report_lock.locked():
-            return {'processing_state': '', 'total_progress': '0'}
-
-        if self.history_querying_manager.progress < FVal('100'):
-            processing_state = self.history_querying_manager.processing_state_name
-            progress = self.history_querying_manager.progress / 2
-        elif self.accountant.first_processed_timestamp == -1:
-            processing_state = 'Processing all retrieved historical events'
-            progress = FVal(50)
-        else:
-            processing_state = 'Processing all retrieved historical events'
-            # start_ts is min of the query start or the first action timestamp since action
-            # processing can start well before query start to calculate cost basis
-            start_ts = min(
-                self.accountant.query_start_ts,
-                self.accountant.first_processed_timestamp,
-            )
-            diff = self.accountant.query_end_ts - start_ts
-            progress = 50 + 100 * (
-                FVal(self.accountant.currently_processing_timestamp - start_ts) /
-                FVal(diff) / 2)
-
-        return {'processing_state': str(processing_state), 'total_progress': str(progress)}
-
-    def process_history(
-            self,
-            start_ts: Timestamp,
-            end_ts: Timestamp,
-    ) -> tuple[int, str]:
-        """May raise:
-        - PnlReportAlreadyRunning if another report is being generated
-        - AccountingError if a fatal error stopped processing
-        """
-        with self.pnl_report_run():
-            error_or_empty, events = self.history_querying_manager.get_history(
-                start_ts=start_ts,
-                end_ts=end_ts,
-                has_premium=has_premium_check(self.premium),
-            )
-            report_id = self.accountant.process_history(
-                start_ts=start_ts,
-                end_ts=end_ts,
-                events=events,
-            )
-        return report_id, error_or_empty
-
-    @contextlib.contextmanager
-    def pnl_report_run(self) -> Generator[None]:
-        """Holds the PnL report lock for a report run or its debug export/import.
-
-        May raise:
-        - PnlReportAlreadyRunning if another run holds it
-        """
-        if not self.pnl_report_lock.acquire(blocking=False):
-            raise PnlReportAlreadyRunning('A PnL report is already being generated')
-        try:
-            yield
-        finally:
-            self.pnl_report_lock.release()
 
     def query_balances(
             self,

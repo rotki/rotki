@@ -3,7 +3,6 @@ from typing import TYPE_CHECKING
 from rotkehlchen.chain.evm.manager import CurveManagerMixin, EvmManager
 from rotkehlchen.chain.evm.types import string_to_evm_address
 
-from .accountant import BaseAccountingAggregator
 from .decoding.decoder import BaseTransactionDecoder
 from .tokens import BaseTokens
 from .transactions import BaseTransactions
@@ -44,10 +43,6 @@ class BaseManager(EvmManager, CurveManagerMixin):
                 transactions=transactions,
                 premium=premium,
                 monerium=monerium,
-            ),
-            accounting_aggregator=BaseAccountingAggregator(
-                node_inquirer=node_inquirer,
-                msg_aggregator=transactions.msg_aggregator,
             ),
         )
         self.node_inquirer: BaseInquirer
