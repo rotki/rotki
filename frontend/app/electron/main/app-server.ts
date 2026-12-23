@@ -4,6 +4,7 @@ import http, { type Server } from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
 import { getMimeType } from '@electron/main/create-protocol';
+import { getDevServerUrl } from '@electron/main/dev-server-url';
 import { sanitizePath } from '@electron/main/path-sanitizer';
 
 const HttpStatus = {
@@ -22,7 +23,7 @@ export class AppServer {
   }
 
   public async start(port: number, initialRoute?: string): Promise<void> {
-    const devServerUrl = import.meta.env.VITE_DEV_SERVER_URL;
+    const devServerUrl = getDevServerUrl();
     const isDev = !!devServerUrl;
 
     if (isDev) {
