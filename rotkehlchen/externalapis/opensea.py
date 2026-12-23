@@ -10,6 +10,7 @@ from eth_utils import to_checksum_address
 
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.assets.utils import asset_normalized_value, get_or_create_evm_token
+from rotkehlchen.chain.ethereum.modules.uniswap.positions import POSITION_MANAGERS
 from rotkehlchen.concurrency import cancellable_sleep
 from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.assets import A_ETH, A_USD
@@ -358,11 +359,16 @@ class Opensea(ExternalServiceWithApiKey):
         """
         options = {'next': None, 'limit': ASSETS_MAX_LIMIT, 'address': account}
         raw_result: list[dict[str, Any]] = []
+        managers = {str(manager).lower() for manager in POSITION_MANAGERS}
 
         while True:
             result = self._query(endpoint='assets', options=options)
             log.debug(f'Got Opensea response for {account} assets {result=}')
-            raw_result.extend(result['nfts'])
+            # Filter before deserialization and collection stats, keeping pagination unchanged.
+            raw_result.extend(
+                entry for entry in result['nfts']
+                if str(entry.get('contract')).lower() not in managers
+            )
             if 'next' not in result or len(result['nfts']) != ASSETS_MAX_LIMIT:
                 break
 

@@ -51,6 +51,7 @@ from rotkehlchen.chain.ethereum.modules.octant.balances import OctantBalances
 from rotkehlchen.chain.ethereum.modules.pendle.balances import PendleBalances
 from rotkehlchen.chain.ethereum.modules.pickle_finance.constants import CPT_PICKLE
 from rotkehlchen.chain.ethereum.modules.safe.balances import SafeBalances
+from rotkehlchen.chain.ethereum.modules.uniswap.positions import is_uniswap_position
 from rotkehlchen.chain.ethereum.modules.yearn.vesting.balances import YearnVestingBalances
 from rotkehlchen.chain.evm.decoding.compound.v3.balances import Compoundv3Balances
 from rotkehlchen.chain.evm.decoding.curve.lend.balances import CurveLendBalances
@@ -647,6 +648,11 @@ class ChainsAggregator(CacheableMixIn, LockableQueryMixIn):
                         to_asset=main_currency,
                     )
                 price = FVal(current_price * current_to_asset_price)
+        elif (
+            is_uniswap_position(asset.identifier) and
+            (entry := Inquirer.get_cached_current_price_entry((asset, main_currency))) is not None
+        ):
+            price = entry.price
         elif (price_entry := GlobalDBHandler.get_historical_price(
             from_asset=asset,
             to_asset=main_currency,
