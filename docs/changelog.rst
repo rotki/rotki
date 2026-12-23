@@ -2,6 +2,7 @@
 Changelog
 =========
 
+* :feature:`13784` The accounting settings now let you choose how the profit or loss of withdrawing from a liquidity pool is calculated under the experimental accounting update: by value, by token amounts, or a mix of both. Realized PnL shows the method it used.
 * :feature:`12238` The cost basis details of a disposal in the history events now show the location and account where each lot was acquired.
 * :feature:`3561` The NFT balances and the gallery now say when a price comes from OpenSea, and whether it is the last sale of the NFT or the floor price of its collection there, as they do for the CoinGecko collection floor. If the metadata of an NFT loses its name or image, the one from OpenSea shows again at once, instead of nothing until the next OpenSea query.
 * :feature:`3560` The NFT gallery now groups your NFTs by collection. Each collection shows its value, how many NFTs you hold of it and its share of the value of all your NFTs, and opens to list its NFTs. The gallery also shows the total value of your NFTs, how many of an ERC1155 token you hold, and "No price" for an NFT without one. Without premium the gallery shows your most valuable NFTs instead of the first ones it found, and the totals and collections still count all the NFTs you hold.

@@ -1,7 +1,7 @@
 import type { ActionDataEntry } from '@/modules/core/common/action';
 import { computed, type ComputedRef } from 'vue';
 import { useI18n } from 'vue-i18n';
-import { CostBasisMethod } from '@/modules/settings/types/user-settings';
+import { CostBasisMethod, LiquidityPoolProfitCalculationMethod } from '@/modules/settings/types/user-settings';
 
 type CostBasicRef = ComputedRef<ActionDataEntry<CostBasisMethod>[]>;
 
@@ -30,5 +30,38 @@ export function useCostBasisMethod(): {
 
   return {
     costBasisMethodData,
+  };
+}
+
+interface LiquidityPoolProfitMethodEntry extends ActionDataEntry<LiquidityPoolProfitCalculationMethod> {
+  description: string;
+}
+
+type LiquidityPoolProfitMethodRef = ComputedRef<LiquidityPoolProfitMethodEntry[]>;
+
+export function useLiquidityPoolProfitMethod(): {
+  liquidityPoolProfitMethodData: LiquidityPoolProfitMethodRef;
+} {
+  const { t } = useI18n({ useScope: 'global' });
+  const liquidityPoolProfitMethodData: LiquidityPoolProfitMethodRef = computed(() => [
+    {
+      description: t('account_settings.lp_profit_method_settings.descriptions.value'),
+      identifier: LiquidityPoolProfitCalculationMethod.VALUE,
+      label: t('account_settings.lp_profit_method_settings.labels.value'),
+    },
+    {
+      description: t('account_settings.lp_profit_method_settings.descriptions.token'),
+      identifier: LiquidityPoolProfitCalculationMethod.TOKEN,
+      label: t('account_settings.lp_profit_method_settings.labels.token'),
+    },
+    {
+      description: t('account_settings.lp_profit_method_settings.descriptions.hybrid'),
+      identifier: LiquidityPoolProfitCalculationMethod.HYBRID,
+      label: t('account_settings.lp_profit_method_settings.labels.hybrid'),
+    },
+  ]);
+
+  return {
+    liquidityPoolProfitMethodData,
   };
 }

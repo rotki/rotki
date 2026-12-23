@@ -102,6 +102,7 @@ const displaySettings = computed<DisplayableAccountingSettings>(() => ({
   includeCrypto2crypto: settings.includeCrypto2crypto,
   includeFeesInCostBasis: settings.includeFeesInCostBasis,
   includeGasCosts: settings.includeGasCosts,
+  lpProfitCalculationMethod: settings.lpProfitCalculationMethod,
   negativeBalanceDustThreshold: settings.negativeBalanceDustThreshold,
   profitCurrency: settings.mainCurrency,
   taxfreeAfterPeriod: settings.taxfreeAfterPeriod,
