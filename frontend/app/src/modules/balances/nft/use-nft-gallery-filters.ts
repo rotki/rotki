@@ -1,5 +1,5 @@
 import type { AddressAccount } from '@/modules/accounts/blockchain-accounts';
-import type { GalleryNft, Nfts } from '@/modules/assets/nfts';
+import type { GalleryNft, NftCollectionHolding } from '@/modules/assets/nfts';
 import { assert, type BigNumber } from '@rotki/common';
 import { get, set } from '@vueuse/shared';
 import { computed, type ComputedRef, type MaybeRefOrGetter, type Ref, ref, shallowRef, toValue } from 'vue';
@@ -53,16 +53,14 @@ interface UseNftGalleryFiltersReturn {
 
 export function useNftGalleryFilters(
   nfts: ComputedRef<GalleryNft[]>,
-  perAccount: MaybeRefOrGetter<Nfts | null>,
+  holdings: MaybeRefOrGetter<readonly NftCollectionHolding[]>,
 ): UseNftGalleryFiltersReturn {
   const modelSelectedAccounts = ref<AddressAccount[]>([]);
   const modelSortBy = shallowRef<NftSortKey>('value');
   const modelSortDescending = shallowRef<boolean>(true);
 
-  const availableAddresses = computed<string[]>(() => {
-    const accounts = toValue(perAccount);
-    return accounts ? Object.keys(accounts) : [];
-  });
+  /** From the holdings, which also count the NFTs past the plan limit, so that an account whose NFTs are all hidden can be picked too. */
+  const availableAddresses = computed<string[]>(() => [...new Set(toValue(holdings).map(({ owner }) => owner))]);
 
   /** Kept apart from the sorting, so that what only needs the NFTs is not redone on a new order. */
   const accountItems = computed<GalleryNft[]>(() => {

@@ -31,7 +31,6 @@ const {
   fetchPrices,
   loading,
   nfts,
-  perAccount,
 } = useNftGalleryData();
 
 const { close, open, openCollection } = useNftOpenCollection();
@@ -45,7 +44,7 @@ const {
   modelSelectedAccounts,
   modelSortBy,
   modelSortDescending,
-} = useNftGalleryFilters(nfts, perAccount);
+} = useNftGalleryFilters(nfts, holdings);
 
 const selectedAddresses = computed<string[]>(() => get(modelSelectedAccounts).map(({ address }) => address));
 

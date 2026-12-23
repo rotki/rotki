@@ -112,6 +112,16 @@ describe('useNftCollections', () => {
     });
   });
 
+  it('should show an account with no NFT shown, since all are past the plan limit, with its collections and their value', () => {
+    const holdings = [holding(APES, '0x1', 1, 1, 20), holding(PUNKS, '0x2', 3, 0, 90)];
+    const shownOfSelected: GalleryNft[] = [];
+    const { collections, totals } = setup(holdings, shownOfSelected, ['0x2']);
+
+    expect(get(collections).map(({ address, nfts, shown }) => ({ address, nfts, shown }))).toEqual([{ address: PUNKS, nfts: 3, shown: 0 }]);
+    expect(get(totals).nfts).toBe(3);
+    expect(hiddenValue(get(totals), shownOfSelected).toNumber()).toBe(90);
+  });
+
   it('should sort by name, keeping the collections without one last', () => {
     const { collections, desc, sortBy } = setup([
       holding(APES, '0x1', 1, 1, 1, null),
