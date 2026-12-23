@@ -5,23 +5,21 @@ import { storeToRefs } from 'pinia';
 import { computed, type ComputedRef, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { ActionUrgency } from '@/modules/core/action-center/types';
-import { isAccountingUpdateEnabled } from '@/modules/core/common/feature-flags';
 import { useDataIssueRemediationStore } from '@/modules/history/data-issues/use-data-issue-remediation-store';
 import { useDataIssuesSummary } from '@/modules/history/data-issues/use-data-issues-summary';
 import { PinnedNames, toPinned } from '@/modules/session/types';
 import { createIssue, HISTORY_ISSUE_IDS, type HistoryEventIssue, type HistoryIssueId, type HistoryIssueTarget } from './history-issues';
 
 interface UseHistoryDataIssuesRowReturn {
-  /** The data-issues row, or nothing while the accounting update flag is off. */
+  /** The data-issues row. */
   items: ComputedRef<HistoryEventIssue[]>;
-  /** The data-issues summary source, or nothing while the accounting update flag is off. */
+  /** The data-issues summary source. */
   sources: ActionCenterOptions<HistoryIssueTarget, HistoryIssueId>['sources'];
 }
 
-/** The data-issues row of the history actions center, shown only with the accounting update flag. */
+/** The data-issues row of the history actions center. */
 export function useHistoryDataIssuesRow(): UseHistoryDataIssuesRowReturn {
   const { t } = useI18n({ useScope: 'global' });
-  const dataIssuesEnabled = isAccountingUpdateEnabled();
   const { actionableCount: dataIssuesCount, refreshSummary } = useDataIssuesSummary();
 
   /**
@@ -34,21 +32,19 @@ export function useHistoryDataIssuesRow(): UseHistoryDataIssuesRowReturn {
   const { remediationCompleted } = storeToRefs(useDataIssueRemediationStore());
   watch(remediationCompleted, () => startPromise(refreshSummary()));
 
-  const items = computed<HistoryEventIssue[]>(() => (dataIssuesEnabled
-    ? [createIssue({
-        actionLabel: t('transactions.alerts.issues.data_issues.action'),
-        count: get(dataIssuesCount),
-        description: t('transactions.alerts.issues.data_issues.description'),
-        icon: 'lu-shield-alert',
-        id: HISTORY_ISSUE_IDS.DATA_ISSUES,
-        urgency: ActionUrgency.DECISION,
-        target: { kind: 'pin', panel: toPinned(PinnedNames.DATA_ISSUES, {}) },
-        title: t('transactions.alerts.issues.data_issues.title'),
-      })]
-    : []));
+  const items = computed<HistoryEventIssue[]>(() => [createIssue({
+    actionLabel: t('transactions.alerts.issues.data_issues.action'),
+    count: get(dataIssuesCount),
+    description: t('transactions.alerts.issues.data_issues.description'),
+    icon: 'lu-shield-alert',
+    id: HISTORY_ISSUE_IDS.DATA_ISSUES,
+    urgency: ActionUrgency.DECISION,
+    target: { kind: 'pin', panel: toPinned(PinnedNames.DATA_ISSUES, {}) },
+    title: t('transactions.alerts.issues.data_issues.title'),
+  })]);
 
   return {
     items,
-    sources: dataIssuesEnabled ? [{ refresh: refreshSummary }] : [],
+    sources: [{ refresh: refreshSummary }],
   };
 }

@@ -52,10 +52,6 @@ const ACTIVITY_LABEL: Partial<Record<ActivityKind, Partial<Record<ActivityPart, 
     [Part.STAKE]: msg.$t('task_center.activity.liquity.staking'),
     [Part.STATISTICS]: msg.$t('task_center.activity.liquity.statistics'),
   },
-  [Kind.PNL_REPORT]: {
-    [Part.EXPORT]: msg.$t('task_center.activity.pnl_report.export'),
-    [Part.IMPORT]: msg.$t('task_center.activity.pnl_report.import'),
-  },
   [Kind.STAKING]: {
     [Part.HYPERLIQUID]: msg.$t('task_center.activity.staking.hyperliquid'),
     [Part.KRAKEN]: msg.$t('task_center.activity.staking.kraken'),

@@ -3,7 +3,6 @@ import type { DataIssue } from '@/modules/history/data-issues/schemas';
 import { get } from '@vueuse/shared';
 import { storeToRefs } from 'pinia';
 import { computed, type ComputedRef, type MaybeRefOrGetter, type Ref, toValue } from 'vue';
-import { isAccountingUpdateEnabled } from '@/modules/core/common/feature-flags';
 import { useSupportedChains } from '@/modules/core/common/use-supported-chains';
 import { useArchiveNodes } from '@/modules/history/balances/use-archive-nodes';
 import { type DivergenceBoundaryEvent, useBalanceDivergence } from '@/modules/history/balances/use-balance-divergence';
@@ -62,7 +61,7 @@ export function useDataIssueDivergence(issue: MaybeRefOrGetter<DataIssue>): UseD
     const searchableKind = current.kind === IssueKind.NEGATIVE_BALANCE
       || current.kind === IssueKind.CURRENT_BALANCE_MISMATCH
       || current.kind === IssueKind.MISSING_COST_BASIS;
-    if (!isAccountingUpdateEnabled() || !searchableKind || current.protocol
+    if (!searchableKind || current.protocol
       || !evmChain || !current.asset || !current.locationLabel) {
       return undefined;
     }

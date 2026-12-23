@@ -135,27 +135,7 @@
         "lifo": "后进先出"
       }
     },
-    "csv_export_settings": {
-      "descriptions": {
-        "export_csv_formulas": "单元格保留表格公式，编辑文件时合计会重新计算。",
-        "have_csv_summary": "在全部事件 CSV 中添加一组合计。"
-      },
-      "labels": {
-        "export_csv_formulas": "是否在盈亏 CSV 中导出公式？",
-        "have_csv_summary": "是否在全部事件 CSV 导出中包含所有事件的汇总？"
-      },
-      "title": "盈亏 CSV 导出",
-      "titles": {
-        "export_csv_formulas": "公式",
-        "have_csv_summary": "汇总"
-      }
-    },
     "messages": {
-      "cost_basis": {
-        "disabled": "已成功禁用历史成本基础计算",
-        "enabled": "已成功启用历史成本基础计算",
-        "error": "更改成本基础计算失败：{message}"
-      },
       "cost_basis_method": {
         "error": "将成本基础方法更改为 {method} 失败：{message}",
         "success": "已成功将成本基础方法更改为 {method}"
@@ -166,21 +146,14 @@
         "enabled": "已成功启用“ETH 质押在提款后才计税”设置",
         "error": "更改“ETH 质押在提款后才计税”设置失败：{message}"
       },
-      "export_csv_formulas": "设置 CSV 导出包含公式选项时出错：{message}",
       "gas_costs": "设置以太坊 Gas 费用时出错：{message}",
-      "have_csv_summary": "设置 CSV 导出包含汇总选项时出错：{message}",
       "include_fees_in_cost_basis": {
         "disabled": "已成功关闭成本基础计入手续费设置",
         "enabled": "已成功开启成本基础计入手续费设置",
         "error": "更改成本基础手续费设置失败：{message}"
       },
       "tax_free": "免税期 {enabled}",
-      "tax_free_period": "免税期设置为 {period} 天",
-      "use_asset_collections_in_cost_basis": {
-        "disabled": "已成功关闭资产集合成本基础",
-        "enabled": "已成功开启资产集合成本基础",
-        "error": "更改资产集合成本基础设置失败：{message}"
-      }
+      "tax_free_period": "免税期设置为 {period} 天"
     },
     "validation": {
       "tax_free_days": "请输入天数",
@@ -194,7 +167,6 @@
     "days": "{days} 天",
     "eth_staking_taxable_after_withdrawal_enabled": "在启用提款前忽略 ETH 质押事件：",
     "gas_costs": "是否计入 Gas 费用：",
-    "past_cost_basis": "创建报告时是否计算了历史成本基础：",
     "profit_currency": "盈亏计价货币：",
     "subtitle": "创建报告时使用了以下会计设置",
     "tax_free_period": "是否有免税期：",
@@ -325,35 +297,29 @@
     },
     "trade": {
       "descriptions": {
-        "calculate_past_cost_basis": "同时处理报告期之前的事件，这样期内卖出的早先买入资产也有成本基础。",
         "cost_basis_method": "决定卖出时与哪些早先的买入相匹配，这会改变已实现盈亏。",
         "eth_staking_taxable_after_withdrawal_enabled": "在上海升级开放提款之前的质押事件不计入报告。",
         "include_crypto2crypto": "将两种加密资产之间的兑换计为应税交易。若只有兑换为法币才征税，请关闭。",
         "include_fees_in_cost_basis": "交易支付的手续费计入资产的成本基础，而不是单独计为支出。",
         "include_gas_costs": "将以太坊交易手续费计为盈亏中的支出。",
-        "tax_free": "持有超过此期限的资产卖出时不征税，部分司法管辖区如此规定。",
-        "use_asset_collections_in_cost_basis": "rotki 归入同一集合的资产（例如代币及其跨链版本）共享一个成本基础。"
+        "tax_free": "持有超过此期限的资产卖出时不征税，部分司法管辖区如此规定。"
       },
       "labels": {
-        "calculate_past_cost_basis": "创建报告时计算历史成本基础",
         "cost_basis_method": "成本基础方法",
         "eth_staking_taxable_after_withdrawal_enabled": "在启用提款前，会计计算中忽略 ETH 质押事件",
         "include_crypto2crypto": "计入加密货币间交易",
         "include_fees_in_cost_basis": "成本基础计入手续费",
         "include_gas_costs": "计入以太坊 Gas 费用",
         "tax_free": "有免税期吗？",
-        "taxfree_after_period": "多少天后免税",
-        "use_asset_collections_in_cost_basis": "同一集合内的资产共享成本基础"
+        "taxfree_after_period": "多少天后免税"
       },
       "titles": {
-        "calculate_past_cost_basis": "历史成本基础",
         "cost_basis_method": "成本基础方法",
         "eth_staking_taxable_after_withdrawal_enabled": "ETH 质押",
         "include_crypto2crypto": "加密货币间交易",
         "include_fees_in_cost_basis": "成本基础中的手续费",
         "include_gas_costs": "Gas 费用",
-        "tax_free": "免税期",
-        "use_asset_collections_in_cost_basis": "资产集合"
+        "tax_free": "免税期"
       }
     }
   },
@@ -718,32 +684,6 @@
         "missing_api_key": {
           "beaconchain": "已跳过 {queryType}：此查询需要 Beaconcha.in API Key。如果你有，可以在设置中添加。",
           "default": "已跳过 {queryType}：缺少所需的 API Key。"
-        }
-      }
-    },
-    "reports": {
-      "csv_export": {
-        "message": {
-          "failure": "历史记录导出失败",
-          "success": "历史记录已成功导出为 CSV"
-        },
-        "title": "CSV 导出"
-      },
-      "delete": {
-        "error": {
-          "description": "删除报告历史时收到意外响应，这可能表示报告机制存在问题。请检查日志中的错误信息（可能需要先启用调试日志）并提交 issue。",
-          "title": "删除报告时出错。"
-        }
-      },
-      "fetch": {
-        "error": {
-          "description": "获取报告历史时收到意外响应，这可能表示报告机制存在问题。请检查日志中的错误信息（可能需要先启用调试日志）并提交 issue。",
-          "title": "获取已处理报告时出错。"
-        }
-      },
-      "generate": {
-        "error": {
-          "description": "生成盈亏报告时收到意外响应，这可能表示生成机制存在问题。请检查日志中的错误信息（可能需要先启用调试日志）并提交 issue。"
         }
       }
     },
@@ -1451,16 +1391,6 @@
         }
       }
     },
-    "profit_loss_event_type": {
-      "asset_movement": "资产转移",
-      "fee": "手续费",
-      "loan": "贷款",
-      "margin_position": "杠杆仓位",
-      "prefork_acquisition": "分叉前获得",
-      "staking": "质押",
-      "trade": "买卖",
-      "transaction_event": "链上交易事件"
-    },
     "trade_location": {
       "banks": "银行",
       "bonds": "债券",
@@ -1942,17 +1872,13 @@
       "discard": "放弃",
       "dismiss": "关闭",
       "download": "下载",
-      "download_csv": "下载 CSV",
       "edit": "编辑",
       "export": "导出",
       "export_csv": "导出 CSV",
       "filter": "筛选",
-      "finish": "完成",
-      "generate": "生成",
       "import": "导入",
       "install": "安装",
       "more": "更多操作",
-      "next": "下一步",
       "no": "否",
       "ok": "确定",
       "proceed": "继续",
@@ -2074,18 +2000,6 @@
       "unauthorized": "你的会话已失效，请重新登录。",
       "unavailable": "无法连接 rotki 后端以授权此操作，请稍后重试。"
     }
-  },
-  "cost_basis_table": {
-    "complete": "完整",
-    "cost_basis": "成本基础",
-    "headers": {
-      "amount": "卖出数量",
-      "full_amount": "该事件获得的总量",
-      "rate": "{currency} 汇率",
-      "remaining_amount": "卖出后剩余",
-      "taxable": "应税"
-    },
-    "incomplete": "不完整"
   },
   "create_account": {
     "credentials": {
@@ -3722,20 +3636,11 @@
     }
   },
   "generate": {
-    "all_time": "全部时间",
-    "custom_selection": "自定义",
     "labels": {
       "end_date": "结束日期",
       "start_date": "开始日期"
     },
-    "period": "时间段",
-    "sub_period": {
-      "all": "全部"
-    },
-    "sub_period_label": "时间段详情",
     "validation": {
-      "empty_end_date": "结束日期不能为空",
-      "empty_start_date": "开始日期不能为空",
       "end_after_start": "结束时间应晚于开始时间。"
     }
   },
@@ -4564,7 +4469,6 @@
     "onchain_sub": {
       "send": "发送"
     },
-    "profit_loss_report": "盈亏报告",
     "settings": "设置",
     "settings_sub": {
       "account": "账户",
@@ -4888,7 +4792,6 @@
       "events": "事件",
       "nfts": "NFT",
       "notes": "笔记",
-      "reports": "报告",
       "validators": "验证者"
     },
     "reached": "你已达到 {plan} 套餐 {limit} 项{label}的上限。{link}即可添加更多。",
@@ -5144,18 +5047,21 @@
   },
   "price_form": {
     "date_non_empty": "价格日期不能为空",
+    "edit_historic_price": "更新历史价格",
     "from_asset": "资产",
     "from_non_empty": "请选择要定价的资产",
     "historic": {
       "hint": "1 {fromAsset} 价值 {price} {toAsset}"
     },
+    "input_price": "输入价格",
     "latest": {
       "hint": "1 {fromAsset} 价值 {price} {toAsset}"
     },
+    "price_is_saved": "价格已保存",
     "price_non_empty": "价格不能为空",
+    "price_not_found": "未找到价格",
     "to_asset": "计价资产",
-    "to_non_empty": "请选择价格所用的资产",
-    "update_price": "更新价格"
+    "to_non_empty": "请选择价格所用的资产"
   },
   "price_management": {
     "add": {
@@ -5232,117 +5138,6 @@
       "move_up": "上移"
     }
   },
-  "profit_loss_events": {
-    "cost_basis": {
-      "hide": "隐藏成本基础",
-      "show": "显示成本基础"
-    },
-    "edit_historic_price": "更新历史价格",
-    "edit_price_warning": "你需要重新生成报告，才能在报告事件中看到更新后的价格。",
-    "headers": {
-      "pnl_free": "免税盈亏",
-      "pnl_taxable": "应税盈亏",
-      "tax_free_amount": "免税数量",
-      "taxable_amount": "应税数量"
-    },
-    "same_action": "这些事件发生在同一操作中"
-  },
-  "profit_loss_overview": {
-    "headers": {
-      "tax_free_profit_loss": "免税盈亏",
-      "taxable_profit_loss": "应税盈亏"
-    },
-    "title": "概览"
-  },
-  "profit_loss_report": {
-    "actionable": {
-      "actions": {
-        "pin_section": "固定版块",
-        "regenerate_report": "重新生成报告"
-      },
-      "issues_found": "生成的报告中发现 {total} 个问题",
-      "missing_acquisitions": {
-        "asset_is_ignored": "该资产已被忽略",
-        "headers": {
-          "found_amount": "已找到数量",
-          "missing_acquisitions": "缺失的获得记录",
-          "missing_amount": "缺失数量",
-          "total_missing": "缺失数量"
-        },
-        "hint": "部分资产缺少获得记录。你需要查明这些资产是在哪里买入的，然后导入或手动创建相应的获得事件",
-        "show_in_history_event": "在历史事件中显示",
-        "title": "缺失的获得记录（{total}）",
-        "to": "至"
-      },
-      "missing_prices": {
-        "all_prices_filled": "所有价格均已填写",
-        "headers": {
-          "from_asset": "源资产",
-          "to_asset": "目标资产"
-        },
-        "hint": "由于找不到相关资产的价格，部分事件被跳过。你可以手动输入价格来帮助 rotki，未填写的条目将继续被跳过。",
-        "if_sure": "如果你确定， ",
-        "input_price": "输入价格",
-        "no_filled_prices": "没有填写价格",
-        "price_is_saved": "价格已保存",
-        "price_not_found": "未找到价格",
-        "refresh_price_hint": "rotki 获取历史价格时触发了速率限制。你可以手动重新获取历史价格，或手动输入价格。",
-        "regenerate_report_nudge": "请点击下方按钮重新生成报告。",
-        "skipped_all_events_confirmation": "确定要跳过所有缺少资产价格的事件吗？",
-        "title": "缺失价格（{total}）",
-        "total_skipped_prices": "已跳过 {total} 个价格"
-      },
-      "overview_warning": "以下总额可能高估了你的收益。请使用“显示问题”查看并修复。",
-      "overview_warning_acquisitions": "{count} 笔处置缺少获得记录",
-      "overview_warning_prices": "缺少 {count} 个价格",
-      "overview_warning_title": "此报告数据不完整：",
-      "show_issues": "显示问题",
-      "skipped_no_rule": "有 {count} 个历史事件因没有会计规则而未计入此报告。它们在历史视图中以警告图标标记，在那里为其指定规则即可计入。",
-      "stale_details": "缺失价格和缺失获得记录的详情仅保留最近一次生成的报告。请重新生成此报告以查看。"
-    },
-    "binance_markets_alert": "以下 Binance 交易所尚未配置市场交易对：\n{exchanges}。\n\n 请在生成报告前配置市场交易对。",
-    "csv_export_error": "导出出错",
-    "download_failed": "无法下载报告",
-    "error": {
-      "subtitle": "由于发生错误，无法生成报告",
-      "title": "生成盈亏报告"
-    },
-    "go_to_exchanges": "前往交易所设置",
-    "loading": "正在加载你的盈亏报告，请稍候",
-    "loading_hint": "报告生成可能需要一段时间，具体取决于你在所选时间段内的交易和操作数量。",
-    "loading_message": "正在生成你的报告，请稍候...",
-    "out_of_sync_alert": "你的历史事件数据未同步。请在生成报告前更新历史事件。",
-    "processing_alert": "历史事件正在处理中（{percentage}%）。请等待处理完成。",
-    "report_period": "报告期间：{start} 至 {end}",
-    "sync_history": "立即同步历史"
-  },
-  "profit_loss_reports": {
-    "columns": {
-      "created": "创建日期",
-      "taxable_profit_loss": "应税盈亏",
-      "taxfree_profit_loss": "免税盈亏"
-    },
-    "debug": {
-      "export_data": "导出调试数据",
-      "export_message": {
-        "title": "导出盈亏报告调试数据"
-      },
-      "import_data": "导入调试数据",
-      "import_data_dialog": {
-        "title": "导入盈亏报告调试数据"
-      },
-      "import_message": {
-        "title": "导入盈亏报告调试数据"
-      },
-      "title": "调试"
-    },
-    "notification": {
-      "action": "查看报告",
-      "message": "{start} 至 {end} 的盈亏报告已生成。",
-      "title": "已生成盈亏报告"
-    },
-    "title": "已生成的报告"
-  },
   "progress_screen": {
     "progress": "{progress} %"
   },
@@ -5382,10 +5177,6 @@
     "remove_tooltip": "从查询地址中移除地址",
     "subtitle": "选择 rotki 为 {module} 查询哪些以太坊地址",
     "title": "查询的地址"
-  },
-  "reports_table": {
-    "delete": "删除报告",
-    "load": "加载报告"
   },
   "request_queue": {
     "loading_active": "加载中（{active} 个进行中）",
@@ -5896,11 +5687,6 @@
       "online_events": {
         "refresh": "正在刷新 {queryType}"
       },
-      "pnl_report": {
-        "export": "正在导出报告数据",
-        "generate": "正在生成 {period} 的报告",
-        "import": "正在导入报告数据"
-      },
       "prices": {
         "daily": "正在补全 {asset} 的每日价格",
         "exchange_rates": "正在更新 {currency} 的汇率",
@@ -5966,7 +5752,6 @@
       "nft_balances": "NFT 余额",
       "online_events": "在线事件",
       "other": "其他",
-      "pnl_report": "盈亏报告",
       "prices": "价格",
       "protocol_cache": "协议缓存",
       "purge": "清除数据",

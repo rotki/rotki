@@ -114,7 +114,7 @@ const {
   restrictions: () => restrictions,
 }, toggles, overlayMode);
 
-const { available: overlayAvailable } = useHistoryEventsOverlay(overlayMode, groups);
+useHistoryEventsOverlay(overlayMode, groups);
 
 const actions = useHistoryEventsActions({
   entryTypes: () => restrictions.entryTypes,
@@ -268,7 +268,6 @@ if (section)
                 v-model:overlay-mode="overlayMode"
                 :group-identifiers="groupIdentifiers"
                 :duplicate-handling-status="duplicateHandlingStatus"
-                :overlay-available="overlayAvailable"
                 @refresh="actions.fetch.dataAndLocations()"
               />
 

@@ -47,13 +47,6 @@ export const useBucketReconciliationStore = defineStore('history/reconciliation'
    * The previous summary, if any, is still what is shown.
    */
   const summaryFailure = shallowRef<unknown>();
-  /**
-   * The backend does not serve the report, because it runs without the accounting update.
-   *
-   * @remarks
-   * The frontend flag is fixed when the app is built and the backend flag is read when the backend
-   * starts, so a build can show this page against a backend that refuses it. A retry cannot help.
-   */
   const summaryUnavailable = ref<boolean>(false);
   const accounts = ref<Record<string, AccountDetailState>>({});
 

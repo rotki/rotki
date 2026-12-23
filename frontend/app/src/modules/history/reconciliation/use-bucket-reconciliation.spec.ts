@@ -123,7 +123,7 @@ describe('useBucketReconciliation', () => {
     expect(get(totals).reconciled).toBe(4);
   });
 
-  it('should mark the report unavailable, not failed, when the backend runs without the accounting update', async () => {
+  it('should mark the report unavailable, not failed, when the endpoint is missing', async () => {
     fetchSummary
       .mockResolvedValueOnce(response({ totals: counts({ mismatch: 1 }) }))
       .mockRejectedValueOnce(createStatusError(404, 'Historical balance reconciliation is disabled', {
@@ -180,7 +180,7 @@ describe('useBucketReconciliation', () => {
     expect(fetchAccount.mock.calls[0][0]).toMatchObject({ location: 'aave', locationLabel: '' });
   });
 
-  it('should mark the report unavailable when an account request finds the backend without the accounting update', async () => {
+  it('should mark the report unavailable when an account request returns not found', async () => {
     fetchSummary.mockResolvedValueOnce(response({ accounts: [account()], totals: counts({ mismatch: 1 }) }));
     fetchAccount.mockRejectedValueOnce(createStatusError(404, 'Historical balance reconciliation is disabled', {
       cause: 'not_found',

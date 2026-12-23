@@ -19,12 +19,9 @@ export const EditKind = {
 export type EditKind = (typeof EditKind)[keyof typeof EditKind];
 
 /**
- * Every event mutation makes a computed P&L report and any historical balance series stale, so an
+ * Every event mutation makes historical balance series stale, so an
  * edit offers to re-run them (#6825). Decoding and balances are driven by the mutation itself, so
  * only downstream work the user must re-trigger belongs here.
- *
- * NOTE: `PNL_REPORT` is deferred while the behaviour is validated. Add `ActivityKind.PNL_REPORT`
- * here to switch it on.
  */
 const COMPUTED_DOWNSTREAM: readonly ActivityKind[] = [
   ActivityKind.HISTORICAL_BALANCES,

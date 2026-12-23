@@ -90,11 +90,6 @@ export const SEARCH_CATEGORIES: readonly SearchCategory[] = [
     tab: '/settings/accounting/',
     titleKey: msg.$t('accounting_settings.taxes.title'),
   },
-  {
-    id: SettingsCategoryIds.PNL_CSV,
-    tab: '/settings/accounting/',
-    titleKey: msg.$t('account_settings.csv_export_settings.title'),
-  },
   // chains
   {
     id: SettingsCategoryIds.CHAIN_QUERIES,

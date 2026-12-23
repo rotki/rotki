@@ -68,19 +68,7 @@
         "lifo": "Dernier entré, premier sorti"
       }
     },
-    "csv_export_settings": {
-      "labels": {
-        "export_csv_formulas": "Les formules doivent-elles être exportées dans le CSV PnL ?",
-        "have_csv_summary": "Un résumé de tous les événements doit-il être inclus dans l'exportation CSV de tous les événements ?"
-      },
-      "title": "Paramètres d'exportation CSV"
-    },
     "messages": {
-      "cost_basis": {
-        "disabled": "Calcul du coût de base passé désactivé avec succès",
-        "enabled": "Calcul du coût de base passé activé avec succès",
-        "error": "Échec du changement de calcul du coût de base : {message}"
-      },
       "cost_basis_method": {
         "error": "Échec du changement de méthode de coût de base en {method} : {message}",
         "success": "Changement de méthode de coût de base en {method} réussi"
@@ -91,9 +79,7 @@
         "enabled": "Paramètre de taxation du staking ETH après retrait activé avec succès",
         "error": "Échec du changement du paramètre de taxation du staking ETH après retrait : {message}"
       },
-      "export_csv_formulas": "Erreur lors du paramétrage de l'option d'inclusion des formules dans l'exportation CSV : {message}",
       "gas_costs": "Erreur lors du paramétrage des coûts de gaz Ethereum : {message}",
-      "have_csv_summary": "Erreur lors du paramétrage de l'option d'inclusion du résumé dans l'exportation CSV : {message}",
       "include_fees_in_cost_basis": {
         "disabled": "Frais de coût de base désactivés avec succès",
         "enabled": "Frais de coût de base activés avec succès",
@@ -114,7 +100,6 @@
     "days": "{days} jours",
     "eth_staking_taxable_after_withdrawal_enabled": "Les événements de staking ETH sont omis jusqu'à ce que les retraits soient activés :",
     "gas_costs": "Les coûts de gaz ont été pris en compte :",
-    "past_cost_basis": "Le coût de base passé a été calculé lors de la création du rapport :",
     "profit_currency": "Devise de profit :",
     "subtitle": "Ces paramètres comptables ont été utilisés lors de la création du rapport",
     "tax_free_period": "Il y avait une période sans taxe :",
@@ -158,7 +143,6 @@
     },
     "trade": {
       "labels": {
-        "calculate_past_cost_basis": "Calculer le coût de base passé lors de la création du rapport",
         "cost_basis_method": "Méthode de coût de base",
         "eth_staking_taxable_after_withdrawal_enabled": "Omettre les événements de staking ETH de la comptabilité jusqu'à ce que les retraits soient activés",
         "include_crypto2crypto": "Prendre en compte les échanges crypto à crypto",
@@ -271,32 +255,6 @@
             "success": "Événements ignorés exportés avec succès en CSV"
           },
           "title": "Exportation CSV"
-        }
-      }
-    },
-    "reports": {
-      "csv_export": {
-        "message": {
-          "failure": "L'exportation de l'historique a échoué",
-          "success": "Historique exporté avec succès en CSV"
-        },
-        "title": "Exportation CSV"
-      },
-      "delete": {
-        "error": {
-          "description": "Une réponse inattendue a été reçue lors de la suppression de l'historique des rapports. Cela pourrait indiquer un problème avec le mécanisme de rapport. Veuillez vérifier les journaux pour tout message d'erreur (vous devrez peut-être activer la journalisation de débogage en premier) et créer un problème.",
-          "title": "Une erreur s'est produite lors de la suppression du ou des rapports."
-        }
-      },
-      "fetch": {
-        "error": {
-          "description": "Une réponse inattendue a été reçue lors de la récupération de l'historique des rapports. Cela pourrait indiquer un problème avec le mécanisme de rapport. Veuillez vérifier les journaux pour tout message d'erreur (vous devrez peut-être activer la journalisation de débogage en premier) et créer un problème.",
-          "title": "Une erreur s'est produite lors de la récupération des rapports traités."
-        }
-      },
-      "generate": {
-        "error": {
-          "description": "Une réponse inattendue a été reçue lors de la génération du rapport de profit et perte. Cela pourrait indiquer un problème avec le mécanisme de génération. Veuillez vérifier les journaux pour tout message d'erreur (vous devrez peut-être activer la journalisation de débogage en premier) et créer un problème."
         }
       }
     },
@@ -694,16 +652,6 @@
         }
       }
     },
-    "profit_loss_event_type": {
-      "asset_movement": "Mouvement d'actif",
-      "fee": "Frais",
-      "loan": "Prêt",
-      "margin_position": "Position de marge",
-      "prefork_acquisition": "Acquisition préfourche",
-      "staking": "Mise en jeu",
-      "trade": "Échange",
-      "transaction_event": "Événement de transaction"
-    },
     "trade_location": {
       "banks": "Banques",
       "bonds": "Obligations",
@@ -829,15 +777,11 @@
       "delete": "Supprimer",
       "dismiss": "Rejeter",
       "download": "Télécharger",
-      "download_csv": "Télécharger CSV",
       "edit": "Éditer",
       "export_csv": "Exporter CSV",
       "filter": "Filtre",
-      "finish": "Terminer",
-      "generate": "Générer",
       "import": "Importer",
       "install": "Installer",
-      "next": "Suivant",
       "no": "Non",
       "save": "Enregistrer",
       "search": "Rechercher",
@@ -910,18 +854,6 @@
   },
   "connection_loading": {
     "message": "Connexion au backend rotki"
-  },
-  "cost_basis_table": {
-    "complete": "Complet",
-    "cost_basis": "Base de coûts",
-    "headers": {
-      "amount": "Montant vendu",
-      "full_amount": "Total acquis par événement",
-      "rate": "{currency} Taux",
-      "remaining_amount": "Rester après la vente",
-      "taxable": "Imposable"
-    },
-    "incomplete": "Incomplet"
   },
   "create_account": {
     "credentials": {
@@ -1503,19 +1435,11 @@
     }
   },
   "generate": {
-    "custom_selection": "Personnalisé",
     "labels": {
       "end_date": "Date de fin",
       "start_date": "Date de début"
     },
-    "period": "Période",
-    "sub_period": {
-      "all": "Tout"
-    },
-    "sub_period_label": "Détails de la période",
     "validation": {
-      "empty_end_date": "La date de fin ne peut pas être vide",
-      "empty_start_date": "La date de début ne peut pas être vide",
       "end_after_start": "L'heure de fin doit être après l'heure de début."
     }
   },
@@ -1959,7 +1883,6 @@
       "latest_prices": "Derniers prix"
     },
     "nfts": "Galerie NFT",
-    "profit_loss_report": "Rapport sur les bénéfices et les pertes",
     "settings": "Paramètres",
     "settings_sub": {
       "accounting": "Comptabilité",
@@ -2061,7 +1984,6 @@
       "events": "événements",
       "nfts": "NFT",
       "notes": "notes",
-      "reports": "rapports",
       "validators": "validateurs"
     },
     "reached": "Vous avez atteint la limite de votre plan {plan} : {limit} {label}. {link} pour en ajouter davantage.",
@@ -2164,18 +2086,21 @@
   },
   "price_form": {
     "date_non_empty": "La date du prix ne peut être vide",
+    "edit_historic_price": "Mettre à jour le prix historique",
     "from_asset": "De la devise",
     "from_non_empty": "Le choix de la devise de départ ne peut être vide",
     "historic": {
       "hint": "1 {fromAsset} valait {price} {toAsset}"
     },
+    "input_price": "Saisir le prix",
     "latest": {
       "hint": "1 {fromAsset} vaut {price} {toAsset}"
     },
+    "price_is_saved": "Le prix est enregistré",
     "price_non_empty": "Le prix ne peut être vide",
+    "price_not_found": "Prix non trouvé",
     "to_asset": "À la devise",
-    "to_non_empty": "Le choix de la devise d'arrivée ne peut être vide",
-    "update_price": "Mettre à jour le prix"
+    "to_non_empty": "Le choix de la devise d'arrivée ne peut être vide"
   },
   "price_management": {
     "add": {
@@ -2243,104 +2168,6 @@
       "empty": "Aucune acquisition de {namePluralized} trouvée !"
     }
   },
-  "profit_loss_events": {
-    "cost_basis": {
-      "hide": "Masquer la base de coûts",
-      "show": "Afficher la base de coûts"
-    },
-    "edit_historic_price": "Mettre à jour le prix historique",
-    "edit_price_warning": "Vous devrez régénérer le rapport pour voir le prix mis à jour dans les événements du rapport.",
-    "headers": {
-      "pnl_free": "PnL hors impôt",
-      "pnl_taxable": "PnL imposable",
-      "tax_free_amount": "Montant hors impôt",
-      "taxable_amount": "Montant imposable"
-    },
-    "same_action": "Ces événements se produisent lors de la même action"
-  },
-  "profit_loss_overview": {
-    "headers": {
-      "tax_free_profit_loss": "Bénéfice/Perte hors impôt",
-      "taxable_profit_loss": "Bénéfice/Perte imposable"
-    },
-    "title": "Aperçu"
-  },
-  "profit_loss_report": {
-    "actionable": {
-      "actions": {
-        "pin_section": "Épingler la section",
-        "regenerate_report": "Générer le rapport à nouveau"
-      },
-      "issues_found": "{total} problèmes trouvés dans le rapport généré",
-      "missing_acquisitions": {
-        "asset_is_ignored": "Cet actif est ignoré",
-        "headers": {
-          "found_amount": "Montant trouvé",
-          "missing_acquisitions": "Acquisitions manquantes",
-          "missing_amount": "Montant manquant"
-        },
-        "hint": "Certaines acquisitions d'actifs sont manquantes. Vous devrez déterminer où vous les avez achetées et les importer ou les créer manuellement dans les événements pertinents.",
-        "title": "Acquisitions manquantes ({total})",
-        "to": "à"
-      },
-      "missing_prices": {
-        "all_prices_filled": "Tous les prix sont remplis",
-        "headers": {
-          "from_asset": "De la devise",
-          "to_asset": "À la devise"
-        },
-        "hint": "Certains événements sont ignorés car nous ne trouvons pas de prix pour les actifs associés. Vous pouvez aider rotki en saisissant manuellement les prix. Les entrées non remplies seront toujours ignorées.",
-        "if_sure": "Si vous êtes sûr, ",
-        "input_price": "Saisir le prix",
-        "no_filled_prices": "Aucun prix n'est rempli",
-        "price_is_saved": "Le prix est enregistré",
-        "price_not_found": "Prix non trouvé",
-        "refresh_price_hint": "Détection d'un taux de limitation lorsque rotki a tenté de récupérer le prix historique. Vous pouvez soit récupérer manuellement le prix historique, soit saisir manuellement le prix.",
-        "regenerate_report_nudge": "cliquez sur le bouton ci-dessous pour régénérer le rapport.",
-        "skipped_all_events_confirmation": "Êtes-vous sûr de vouloir ignorer tous les événements dont le prix de l'actif est manquant ?",
-        "title": "Prix manquants ({total})",
-        "total_skipped_prices": "{total} prix sont ignorés"
-      },
-      "show_issues": "Montrer les problèmes"
-    },
-    "csv_export_error": "Une erreur s'est produite lors de l'exportation au format CSV.",
-    "download_failed": "Le téléchargement du rapport n'est pas possible",
-    "error": {
-      "subtitle": "La génération du rapport n'a pas abouti en raison d'une erreur.",
-      "title": "Génération de rapport de bénéfice/perte"
-    },
-    "loading": "Attendez que votre rapport de bénéfice/perte se charge",
-    "loading_hint": "La génération de votre rapport peut prendre un certain temps en fonction du nombre d'opérations et d'actions que vous avez effectués pendant la période sélectionnée.",
-    "loading_message": "Patientez pendant la génération du rapport...",
-    "report_period": "Rapport à partir du {start} au {end}"
-  },
-  "profit_loss_reports": {
-    "columns": {
-      "created": "Date de création",
-      "taxable_profit_loss": "Bénéfice/Perte imposable",
-      "taxfree_profit_loss": "Bénéfice/Perte non imposable"
-    },
-    "debug": {
-      "export_data": "Exporter les données de débogage",
-      "export_message": {
-        "title": "Exportation des données de débogage du rapport de bénéfice/perte"
-      },
-      "import_data": "Importer les données de débogage",
-      "import_data_dialog": {
-        "title": "Importer les données de débogage du rapport de bénéfice/perte"
-      },
-      "import_message": {
-        "title": "Importation des données de débogage du rapport de bénéfice/perte"
-      },
-      "title": "Débogage"
-    },
-    "notification": {
-      "action": "Voir le rapport",
-      "message": "Le rapport de bénéfice/perte de {start} à {end} a été généré.",
-      "title": "Le rapport de bénéfice/perte a été généré"
-    },
-    "title": "Rapports générés"
-  },
   "purge_selector": {
     "centralized_exchange": "Échange centralisé",
     "centralized_exchange_to_clear": {
@@ -2369,10 +2196,6 @@
     "remove_tooltip": "Supprimer l'adresse des adresses interrogées",
     "subtitle": "Gérer les adresses qui seront interrogées pour {module}",
     "title": "Adresses interrogées"
-  },
-  "reports_table": {
-    "delete": "Supprimer le rapport",
-    "load": "Charger le rapport"
   },
   "rounding_settings": {
     "amount_rounding": "Arrondi des montants",

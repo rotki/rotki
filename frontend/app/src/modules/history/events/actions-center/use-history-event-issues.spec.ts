@@ -172,7 +172,6 @@ describe('useHistoryEventIssues', () => {
     set(state.bridgeAutoMatchLoading, false);
     set(state.dataIssuesCount, 0);
     set(state.decoding, false);
-    vi.stubEnv('VITE_ACCOUNTING_UPDATE', '');
     set(state.internalConflictsCount, 0);
     set(state.manualReviewCount, 0);
     set(state.manualReviewGroupIds, []);
@@ -198,9 +197,9 @@ describe('useHistoryEventIssues', () => {
   it('should report no issues when every count is zero', () => {
     const { activeItems, categoryCount, clearedItems, hasItems, issues } = createHistoryEventIssues();
 
-    expect(get(issues)).toHaveLength(7);
+    expect(get(issues)).toHaveLength(8);
     expect(get(activeItems)).toEqual([]);
-    expect(get(clearedItems)).toHaveLength(7);
+    expect(get(clearedItems)).toHaveLength(8);
     expect(get(categoryCount)).toBe(0);
     expect(get(hasItems)).toBe(false);
   });
@@ -225,6 +224,7 @@ describe('useHistoryEventIssues', () => {
       HISTORY_ISSUE_IDS.NO_TRACKED_ACCOUNTS,
       HISTORY_ISSUE_IDS.AUTO_FIX_DUPLICATES,
       HISTORY_ISSUE_IDS.MANUAL_REVIEW_DUPLICATES,
+      HISTORY_ISSUE_IDS.DATA_ISSUES,
     ]);
   });
 
@@ -404,18 +404,6 @@ describe('useHistoryEventIssues', () => {
     expect(state.fetchCounts).toHaveBeenCalledOnce();
   });
 
-  it('should leave the inbox out entirely when the build does not serve it', async () => {
-    set(state.dataIssuesCount, 4);
-    const { issues, refreshAll } = createHistoryEventIssues();
-
-    await refreshAll();
-
-    expect(get(issues).map(issue => issue.id)).not.toContain(HISTORY_ISSUE_IDS.DATA_ISSUES);
-    expect(get(issues)).toHaveLength(7);
-    // The summary costs four requests, so it must not be paid for a hidden row.
-    expect(state.refreshDataIssuesSummary).not.toHaveBeenCalled();
-  });
-
   describe('the tracked accounts row', () => {
     it('should raise it first when the user tracks nothing, pointing at the add-account page', () => {
       set(state.tracksNothing, true);
@@ -464,11 +452,7 @@ describe('useHistoryEventIssues', () => {
     });
   });
 
-  describe('with the inbox enabled', () => {
-    beforeEach(() => {
-      vi.stubEnv('VITE_ACCOUNTING_UPDATE', 'true');
-    });
-
+  describe('data issues inbox', () => {
     it('should raise a data issues row that opens the inbox in the pinned rail', () => {
       set(state.dataIssuesCount, 4);
       const { activeItems, issues } = createHistoryEventIssues();

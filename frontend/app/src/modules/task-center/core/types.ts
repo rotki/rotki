@@ -94,7 +94,6 @@ export const ActivityKind = {
   PRICES: 'prices',
   STAKING: 'staking',
   HISTORICAL_BALANCES: 'historical-balances',
-  PNL_REPORT: 'pnl-report',
   ASSETS: 'assets',
   ACCOUNTING_RULES: 'accounting-rules',
   AIRDROPS: 'airdrops',
@@ -186,7 +185,7 @@ interface ActivitySource {
   type: typeof ActivitySourceType.NATIVE;
 }
 
-/** Naive, step-based progress, the model already used by PnL and db-upgrade UIs. */
+/** Naive, step-based progress, used by database upgrades. */
 export interface ActivitySteps {
   current: number;
   total: number;

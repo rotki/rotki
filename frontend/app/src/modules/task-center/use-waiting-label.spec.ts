@@ -60,13 +60,13 @@ const account: Activity = {
 function queued(waiting?: ActivityWaiting): Activity {
   return {
     cancellable: true,
-    id: makeActivityId(ActivityKind.PNL_REPORT, 'report'),
-    kind: ActivityKind.PNL_REPORT,
+    id: makeActivityId(ActivityKind.CSV_IMPORT, 'csv-import'),
+    kind: ActivityKind.CSV_IMPORT,
     percentage: -1,
     rerunnable: false,
     source: { type: ActivitySourceType.NATIVE },
     status: ActivityStatus.PENDING,
-    title: 'Profit and loss report',
+    title: 'CSV import',
     waiting,
   };
 }

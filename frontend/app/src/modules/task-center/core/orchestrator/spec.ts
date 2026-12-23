@@ -208,7 +208,7 @@ export interface ActivitySpec<T = unknown> {
    * @remarks
    * Deliberately separate from {@link priority}: `Priority.USER` changes scheduling (it jumps the
    * lane queue and skips the balance pause during a history sync), which is wrong for work such as
-   * a PnL report or a redecode that the user started but that should queue like any other. This
+   * a redecode that the user started but that should queue like any other. This
    * flag changes only how the dock presents the job: it ranks first and opens the panel.
    */
   readonly userStarted?: boolean;

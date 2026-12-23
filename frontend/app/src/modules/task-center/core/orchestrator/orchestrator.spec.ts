@@ -577,8 +577,8 @@ describe('createTaskOrchestrator', () => {
     const orchestrator = createTaskOrchestrator();
     let report!: (steps: { current: number; total: number }) => void;
     const id = orchestrator.submit({
-      id: makeActivityId(Kind.PNL_REPORT, 'r'),
-      kind: Kind.PNL_REPORT,
+      id: makeActivityId(Kind.CSV_IMPORT, 'r'),
+      kind: Kind.CSV_IMPORT,
       run: async (r) => {
         report = r;
         return new Promise<Result<unknown, TaskError>>(() => {});
@@ -1380,8 +1380,7 @@ describe('createTaskOrchestrator', () => {
   describe('reset', () => {
     /**
      * Clearing `records` first made `settleTerminal` return at its identity guard when the
-     * abandoned run resolved, so producer teardown never fired: a P&L report generated across a
-     * logout kept polling `getProgress()` for a session that had ended.
+     * abandoned run resolved, so producers kept polling after logout.
      */
     it('should run cleanup for live activities on reset', async () => {
       const orchestrator = createTaskOrchestrator();

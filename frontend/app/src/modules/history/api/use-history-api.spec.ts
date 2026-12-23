@@ -10,62 +10,6 @@ describe('composables/api/history/index', () => {
     vi.clearAllMocks();
   });
 
-  describe('getProgress', () => {
-    it('should fetch report progress', async () => {
-      server.use(
-        http.get(`${backendUrl}/api/1/history/status`, () =>
-          HttpResponse.json({
-            result: {
-              processing_state: 'idle',
-              total_progress: '100%',
-            },
-            message: '',
-          })),
-      );
-
-      const { getProgress } = useHistoryApi();
-      const result = await getProgress();
-
-      expect(result.processingState).toBe('idle');
-      expect(result.totalProgress).toBe('100%');
-    });
-
-    it('should handle in-progress state', async () => {
-      server.use(
-        http.get(`${backendUrl}/api/1/history/status`, () =>
-          HttpResponse.json({
-            result: {
-              processing_state: 'processing',
-              total_progress: '45%',
-            },
-            message: '',
-          })),
-      );
-
-      const { getProgress } = useHistoryApi();
-      const result = await getProgress();
-
-      expect(result.processingState).toBe('processing');
-      expect(result.totalProgress).toBe('45%');
-    });
-
-    it('should throw error on failure', async () => {
-      server.use(
-        http.get(`${backendUrl}/api/1/history/status`, () =>
-          HttpResponse.json({
-            result: null,
-            message: 'Failed to get progress',
-          })),
-      );
-
-      const { getProgress } = useHistoryApi();
-
-      await expect(getProgress())
-        .rejects
-        .toThrow('Failed to get progress');
-    });
-  });
-
   describe('fetchAssociatedLocations', () => {
     it('should return the directly used locations, then their ancestors below the total', async () => {
       server.use(

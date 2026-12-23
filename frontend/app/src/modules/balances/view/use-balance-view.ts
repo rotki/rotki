@@ -6,11 +6,10 @@ import { useRoute, useRouter } from 'vue-router';
 import { useCurrentHistoricalBalances } from '@/modules/balances/use-current-historical-balances';
 import { useHistoricalSnapshotStore } from '@/modules/balances/use-historical-snapshot-store';
 import { BALANCE_VIEW_QUERY, BalanceView } from '@/modules/balances/view/balance-view';
-import { isAccountingUpdateEnabled } from '@/modules/core/common/feature-flags';
 import { usePremium } from '@/modules/premium/use-premium';
 
 interface UseBalanceViewReturn {
-  /** The history view can be offered: the accounting update is on and the user has premium. */
+  /** The history view can be offered: the user has premium. */
   readonly available: ComputedRef<boolean>;
   /** The page shows history-derived balances. */
   readonly isHistory: ComputedRef<boolean>;
@@ -34,12 +33,11 @@ export function useBalanceView(): UseBalanceViewReturn {
   const route = useRoute();
   const router = useRouter();
   const premium = usePremium();
-  const enabled = isAccountingUpdateEnabled();
-  const snapshot = enabled ? useCurrentHistoricalBalances() : undefined;
+  const snapshot = useCurrentHistoricalBalances();
 
   const { hasData: historyReady } = storeToRefs(useHistoricalSnapshotStore());
 
-  const available = computed<boolean>(() => enabled && get(premium));
+  const available = computed<boolean>(() => get(premium));
   const isHistory = computed<boolean>(() =>
     get(available) && get(historyReady) && get(route).query[BALANCE_VIEW_QUERY] === BalanceView.HISTORY);
   const view = computed<BalanceView>(() => (get(isHistory) ? BalanceView.HISTORY : BalanceView.QUERIED));
@@ -54,7 +52,7 @@ export function useBalanceView(): UseBalanceViewReturn {
   }
 
   watch(available, (isAvailable) => {
-    if (isAvailable && snapshot)
+    if (isAvailable)
       startPromise(snapshot.ensureLoaded());
   }, { immediate: true });
 

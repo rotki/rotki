@@ -13,7 +13,6 @@ const groups = ref<Collection<HistoryEventRow>>(
 );
 const processing = ref<boolean>(false);
 const refreshing = ref<boolean>(false);
-const overlayAvailable = ref<boolean>(false);
 const duplicateHandlingStatus = ref<string | undefined>();
 const groupIdentifiers = ref<string[] | undefined>();
 const ignoreStatus = ref<{ ignoredCount: number; notIgnoredCount: number } | undefined>();
@@ -84,7 +83,7 @@ vi.mock('@/modules/history/events/composables', () => ({
       sort: ref([]),
     };
   },
-  useHistoryEventsOverlay: (): unknown => ({ available: overlayAvailable }),
+  useHistoryEventsOverlay: vi.fn(),
   useHistoryEventsSelectionActions: (): unknown => ({
     handleAccountingRuleRefresh,
     handleSelectionAction,
@@ -165,7 +164,6 @@ describe('modules/history/events/HistoryEventsView', () => {
     vi.clearAllMocks();
     set(processing, false);
     set(refreshing, false);
-    set(overlayAvailable, false);
     set(duplicateHandlingStatus, undefined);
     set(groupIdentifiers, undefined);
     set(ignoreStatus, undefined);
@@ -225,23 +223,13 @@ describe('modules/history/events/HistoryEventsView', () => {
   });
 
   describe('the accounting overlay toggles', () => {
-    it('should stay hidden while no overlay is available', () => {
+    it('should show the overlay toggle', () => {
       const view = mountView();
-
-      expect(view.findComponent(OverlayToggleStub).exists()).toBe(false);
-    });
-
-    it('should appear once one is', async () => {
-      const view = mountView();
-
-      set(overlayAvailable, true);
-      await nextTick();
 
       expect(view.findComponent(OverlayToggleStub).exists()).toBe(true);
     });
 
     it('should carry a mode picked on the toggle into the filters, and back to the toggle', async () => {
-      set(overlayAvailable, true);
       const view = mountView();
       const overlayMode = useFiltersSpy.mock.lastCall?.[2];
       expect(get(overlayMode)).toBe(OverlayMode.NONE);

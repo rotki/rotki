@@ -26,13 +26,13 @@ describe('useNativeTask', () => {
     const { submitTask } = useNativeTask();
 
     await submitTask<number>({
-      id: makeActivityId(ActivityKind.PNL_REPORT, 'options'),
-      kind: ActivityKind.PNL_REPORT,
+      id: makeActivityId(ActivityKind.CSV_IMPORT, 'options'),
+      kind: ActivityKind.CSV_IMPORT,
       run: async ({ runTask }) => runTask<number>(async () => ({ taskId: 3 }), { conflictIsResult: true }),
-      title: 'report',
+      title: 'csv-import',
     });
 
-    expect(handler.runTask).toHaveBeenCalledWith(expect.any(Function), 'report', { conflictIsResult: true });
+    expect(handler.runTask).toHaveBeenCalledWith(expect.any(Function), 'csv-import', { conflictIsResult: true });
   });
 
   it('should run the spec and resolve ok on success', async () => {

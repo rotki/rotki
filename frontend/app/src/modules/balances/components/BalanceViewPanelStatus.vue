@@ -10,7 +10,6 @@ import { useAssetInfoRetrieval } from '@/modules/assets/use-asset-info-retrieval
 import { useCurrentHistoricalBalances } from '@/modules/balances/use-current-historical-balances';
 import { useHistoricalSnapshotStore } from '@/modules/balances/use-historical-snapshot-store';
 import { reconciliationAssetQuery } from '@/modules/balances/view/history-comparison';
-import { isAccountingUpdateEnabled } from '@/modules/core/common/feature-flags';
 import { historicalBalancesActivity } from '@/modules/history/balances/historical-balances.activity';
 import { reconciliationRoute } from '@/modules/history/reconciliation/routes';
 import { useBucketReconciliation } from '@/modules/history/reconciliation/use-bucket-reconciliation';
@@ -34,14 +33,14 @@ const { getAssetField } = useAssetInfoRetrieval();
 /** Backend processing is running, so a missing or stale snapshot is about to change. */
 const processing = useTaskCenter().useIsActive(historicalBalancesActivity.kind);
 const { refresh, triggerProcessing } = useCurrentHistoricalBalances();
-const reconciliation = isAccountingUpdateEnabled() ? useBucketReconciliation() : undefined;
+const reconciliation = useBucketReconciliation();
 
 const reconciliationLink = computed<RouteLocationRaw>(() => (asset
   ? reconciliationRoute(reconciliationAssetQuery(asset, isCollectionParent, getAssetField(asset, 'symbol')))
   : reconciliationRoute()));
 const behind = computed<boolean>(() => get(processingRequired) || get(stale));
-const blockedCount = computed<number>(() => (reconciliation ? get(reconciliation.totals).blocked : 0));
-const mismatchedCount = computed<number>(() => (reconciliation ? get(reconciliation.totals).mismatch : 0));
+const blockedCount = computed<number>(() => get(reconciliation.totals).blocked);
+const mismatchedCount = computed<number>(() => get(reconciliation.totals).mismatch);
 const reconciliationIssues = computed<boolean>(() => get(mismatchedCount) + get(blockedCount) > 0);
 </script>
 

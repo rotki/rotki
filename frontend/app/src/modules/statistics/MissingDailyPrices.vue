@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { FailedHistoricalAssetPriceResponse } from '@rotki/common';
-import type { EditableMissingPrice, MissingPrice } from '@/modules/reports/report-types';
+import type { EditableMissingPrice, MissingPrice } from '@/modules/assets/prices/missing-price';
 import { type DataTableColumn, type DataTableSortData, RuiButton, RuiCard, RuiDataTable, RuiTab, RuiTabItem, RuiTabItems, RuiTabs } from '@rotki/ui-library';
 import { get, set } from '@vueuse/shared';
 import { computed, onMounted, ref } from 'vue';
@@ -102,7 +102,6 @@ const {
   updatePrice,
 } = useEditableMissingPrices({
   items: missingPrices,
-  keyOf: item => item.time.toString(),
   onPriceDeleted: markUnresolved,
   onPriceUpdated: markResolved,
 });
@@ -179,8 +178,8 @@ onMounted(async () => {
                 v-model="row.price"
                 dense
                 :disabled="row.useRefreshedHistoricalPrice"
-                :label="t('profit_loss_report.actionable.missing_prices.input_price')"
-                :success-messages="row.saved ? [t('profit_loss_report.actionable.missing_prices.price_is_saved')] : []"
+                :label="t('price_form.input_price')"
+                :success-messages="row.saved ? [t('price_form.price_is_saved')] : []"
                 :error-messages="errorMessages[row.time]"
                 data-testid="missing-daily-price-input"
                 @focus="clearError(row)"
