@@ -12741,16 +12741,25 @@ Querying  NFTs
                 "price_in_asset": "0.025",
                 "price_asset": "ETH",
                 "price": "250",
+                "amount": "1",
                 "collection": {
-                  "name": "BASTARD GAN PUNKS V2",
-                  "banner_image": null,
-                  "description": null,
-                  "large_image": null
+                  "address": "0x31385d3520bCED94f77AaE104b406994D8F2168C",
+                  "name": "BASTARD GAN PUNKS V2"
                 },
                 "blocked_domain": null
               }
             ]
           },
+          "collections": [
+            {
+              "address": "0x31385d3520bCED94f77AaE104b406994D8F2168C",
+              "name": "BASTARD GAN PUNKS V2",
+              "owner": "0xeE3766e4F996DC0e0F8c929954EAAFef3441de87",
+              "nfts": 3,
+              "shown": 1,
+              "value": "750"
+            }
+          ],
           "entries_found": 95,
           "entries_limit": 500
         },
@@ -12758,7 +12767,13 @@ Querying  NFTs
       }
 
 
-   :resjson object addresses: A mapping of ethereum addresses to list of owned NFTs.
+   :resjson object addresses: A mapping of ethereum addresses to list of owned NFTs. Without premium these are the ``entries_limit`` most valuable ones.
+   :resjson list collections: What each address holds of each collection, counting also the NFTs that are not in ``addresses`` without premium. A collection is the contract of its NFTs.
+   :resjson string address: The contract of the collection, for an entry of ``collections``.
+   :resjson string owner: The address that holds the NFTs, for an entry of ``collections``.
+   :resjson int nfts: How many NFTs of the collection the owner holds. An ERC1155 token counts once, whatever its amount.
+   :resjson int shown: How many of those NFTs are in ``addresses``.
+   :resjson string value: The price times the amount of all those NFTs, in the user's preferred currency.
    :resjson int entries_found: The number of NFTs that the addresses hold. Without premium it can be more than the ones in ``addresses``, which are up to ``entries_limit``.
    :resjson int entries_limit: The free limit for NFTs.
    :resjson string token_identifier: The identifier of the NFT, which for an ERC1155 token also has its owner.
@@ -12771,6 +12786,8 @@ Querying  NFTs
    :resjson string price_in_asset: The last known price of the NFT in `price_asset`. Can be zero.
    :resjson string price_asset: The identifier of the asset used for `price_in_asset`.
    :resjson string price: The last known price of the NFT in the user's preferred currency. Can be zero.
+   :resjson string amount: How many of the NFT the address holds. More than one only for an ERC1155 token. The prices are of one.
+   :resjson object collection: The ``address`` of the contract of the NFT and its ``name``, which can be null.
    :statuscode 200: NFTs successfully queried
    :statuscode 400: Provided JSON is in some way malformed
    :statuscode 401: User is not logged in.

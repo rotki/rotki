@@ -44,7 +44,7 @@ from rotkehlchen.utils.mixins.cacheable import CacheableMixIn, cache_response_ti
 from rotkehlchen.utils.mixins.lockable import LockableQueryMixIn, protect_with_lock
 
 from .constants import FREE_NFT_LIMIT
-from .structures import GalleryNft, NftLpHandling, NFTResult
+from .structures import GalleryNft, NftCollectionHolding, NftLpHandling, NFTResult
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Sequence
@@ -163,6 +163,49 @@ def _names_from_token(token: EvmToken) -> tuple[str | None, str]:
 
     short_id = collectible_id if len(collectible_id) <= 12 else f'{collectible_id[:6]}...{collectible_id[-4:]}'  # noqa: E501
     return name, f'{name or f"{token.evm_address[:6]}...{token.evm_address[-4:]}"} #{short_id}'
+
+
+def _collection_holdings(
+        held: dict[str, tuple[ChecksumEvmAddress, str | None]],
+        contracts: dict[str, ChecksumEvmAddress],
+        values: dict[str, FVal],
+        shown: set[str],
+) -> list[NftCollectionHolding]:
+    """What each owner holds of each collection, from the owner and collection name of each NFT,
+    the contract and the value of each NFT"""
+    holdings: dict[tuple[ChecksumEvmAddress, ChecksumEvmAddress], NftCollectionHolding] = {}
+    for identifier, (owner, collection_name) in held.items():
+        contract = contracts[identifier]
+        saved = holdings.get(key := (contract, owner)) or NftCollectionHolding(
+            address=contract,
+            name=None,
+            owner=owner,
+            nfts=0,
+            shown=0,
+            value=ZERO,
+        )
+        holdings[key] = saved._replace(
+            # the name comes from the token of each NFT, so NFTs of one contract can differ
+            name=saved.name or collection_name,
+            nfts=saved.nfts + 1,
+            shown=saved.shown + (identifier in shown),
+            value=saved.value + values[identifier],
+        )
+
+    return list(holdings.values())
+
+
+def _contracts(identifiers: Collection[str]) -> dict[str, ChecksumEvmAddress]:
+    """The contract of each NFT, checksummed once for each contract instead of once for each NFT"""
+    by_raw: dict[str, ChecksumEvmAddress] = {}
+    result = {}
+    for identifier in identifiers:
+        raw = identifier.removeprefix(NFT_DIRECTIVE).split('_', 1)[0]
+        if (contract := by_raw.get(raw)) is None:
+            contract = by_raw[raw] = Nft(identifier).evm_address
+        result[identifier] = contract
+
+    return result
 
 
 class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
@@ -384,8 +427,12 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
         """Gets info for all NFTs that the given addresses hold on chain.
         Used by rest API get_nfts.
 
+        Without premium only the most valuable NFTs are in the result, but the collections count
+        and value all of them, so that the user sees what the plan leaves out.
+
         Returns a tuple with:
         - Mapping of addresses to list of NFTs
+        - What each address holds of each collection
         - Total NFTs found - integer
         - Limit for free NFTs - integer
         """
@@ -393,17 +440,34 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
         with self.db.conn.read_ctx() as cursor:
             held_nfts = self._get_held_nfts(cursor)
             ignored_ids = self.db.get_ignored_asset_ids(cursor)
-            shown_ids = [
-                identifier for identifier, owner in cursor.execute(
-                    'SELECT identifier, owner_address FROM nfts ORDER BY owner_address, identifier',  # noqa: E501
-                ) if (
+            held_rows: list[tuple[str, str, str, int]] = []
+            held: dict[str, tuple[ChecksumEvmAddress, str | None]] = {}
+            for identifier, owner, collection_name, *price_columns in cursor.execute(
+                'SELECT identifier, owner_address, collection_name, last_price, last_price_asset, '
+                'manual_price FROM nfts ORDER BY identifier',
+            ):
+                if (
                     (nft := held_nfts.get(identifier)) is not None and
                     owner in addresses and
                     identifier not in ignored_ids and
                     nft.token_id not in ignored_ids
-                )
-            ]
+                ):
+                    held_rows.append((identifier, *price_columns))
+                    held[identifier] = (owner, collection_name)
 
+        main_currency = CachedSettings().main_currency
+        prices = self._get_row_prices(
+            db=self.db,
+            rows=held_rows,
+            held_nfts=held_nfts,
+            main_currency=main_currency,
+        )
+        values = {
+            identifier: prices[identifier].price * held_nfts[identifier].amount
+            for identifier, *_ in held_rows
+        }
+        # sorted by identifier before, so the ones of equal value keep that order
+        shown_ids = sorted(values, key=lambda x: values[x], reverse=True)
         entries_found = len(shown_ids)
         if self.premium is None:
             shown_ids = shown_ids[:FREE_NFT_LIMIT]
@@ -412,39 +476,43 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
         self.update_metadata(retry_now=ignore_cache, only_tokens=token_ids)
         self._save_held_nfts()
         metadata = get_nft_metadata(token_ids)
-        rows = []
-        with self.db.conn.read_ctx() as cursor:
+        rows: dict[str, NftRow] = {}
+        with self.db.conn.read_ctx() as cursor:  # again, for the metadata that was just updated
             for chunk in get_chunks(shown_ids, n=500):
-                rows += cursor.execute(
-                    'SELECT identifier, last_price, last_price_asset, manual_price, '
-                    'owner_address, name, image_url, collection_name FROM nfts WHERE '
-                    f'identifier IN ({",".join("?" * len(chunk))})',
-                    chunk,
-                ).fetchall()
+                rows |= {
+                    entry[0]: NftRow(*entry) for entry in cursor.execute(
+                        'SELECT identifier, owner_address, name, image_url, collection_name '
+                        f'FROM nfts WHERE identifier IN ({",".join("?" * len(chunk))})',
+                        chunk,
+                    )
+                }
 
-        prices = self._get_row_prices(
-            db=self.db,
-            rows=[x[:4] for x in rows],
-            held_nfts=held_nfts,
-            main_currency=CachedSettings().main_currency,
-        )
+        contracts = _contracts(held)
         result: defaultdict[ChecksumEvmAddress, list[GalleryNft]] = defaultdict(list)
-        for identifier, _, _, _, owner, name, image_url, collection_name in rows:
-            token_metadata = metadata.get(token_id := held_nfts[identifier].token_id)
+        for identifier in shown_ids:
+            if (row := rows.get(identifier)) is None:
+                continue  # its row went away since the first read, as by a delete in between
+
+            # the first read checked the owner, and the metadata may have just set the collection
+            held[identifier] = (owner := held[identifier][0], row.collection_name)
+            token_metadata = metadata.get(token_id := (held_nft := held_nfts[identifier]).token_id)
             result[owner].append(GalleryNft(
                 token_identifier=identifier,
-                name=name,
-                image_url=image_url or None,
+                name=row.name,
+                image_url=row.image_url or None,
                 permalink=_explorer_link(token_id),
-                collection_name=collection_name,
+                collection_address=contracts[identifier],
+                collection_name=row.collection_name,
                 price_in_asset=(price := prices[identifier]).price_in_asset,
                 price_asset=price.price_asset,
                 price=price.price,
+                amount=held_nft.amount,
                 blocked_domain=token_metadata.blocked_host if token_metadata is not None else None,
             ))
 
         return NFTResult(
             addresses=result,
+            collections=_collection_holdings(held, contracts, values, shown=set(shown_ids)),
             entries_found=entries_found,
             entries_limit=FREE_NFT_LIMIT,
         )

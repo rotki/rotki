@@ -4609,7 +4609,6 @@
     "loading": "正在加载 NFT",
     "refresh_tooltip": "重新加载 NFT",
     "select_account": "选择账户",
-    "select_collection": "选择收藏集",
     "sort": {
       "collection": "收藏集"
     }

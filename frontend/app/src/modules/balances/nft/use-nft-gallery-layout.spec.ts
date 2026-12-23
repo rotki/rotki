@@ -7,9 +7,7 @@ import { useNftGalleryLayout } from './use-nft-gallery-layout';
 
 const breakpoint = {
   is2xl: ref<boolean>(false),
-  isMd: ref<boolean>(false),
-  isSm: ref<boolean>(false),
-  isSmAndDown: ref<boolean>(false),
+  isLgAndDown: ref<boolean>(false),
 };
 
 vi.mock('@rotki/ui-library', async () => {
@@ -25,9 +23,7 @@ function nftList(count: number): ComputedRef<GalleryNft[]> {
 describe('useNftGalleryLayout', () => {
   beforeEach(() => {
     set(breakpoint.is2xl, false);
-    set(breakpoint.isMd, false);
-    set(breakpoint.isSm, false);
-    set(breakpoint.isSmAndDown, false);
+    set(breakpoint.isLgAndDown, false);
   });
 
   afterEach(() => {
@@ -35,9 +31,7 @@ describe('useNftGalleryLayout', () => {
   });
 
   it.each([
-    ['isSmAndDown', 1],
-    ['isSm', 2],
-    ['isMd', 6],
+    ['isLgAndDown', 6],
     ['is2xl', 10],
   ] as const)('should pick the first limit for %s', (key, expected) => {
     set(breakpoint[key], true);
@@ -53,7 +47,7 @@ describe('useNftGalleryLayout', () => {
   });
 
   it('should derive the page-size limits from the first limit', () => {
-    set(breakpoint.isMd, true); // first = 6
+    set(breakpoint.isLgAndDown, true); // first = 6
     const { limits } = useNftGalleryLayout(nftList(0));
     expect(get(limits)).toEqual([6, 12, 24]);
   });

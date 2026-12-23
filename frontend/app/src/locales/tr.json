@@ -4731,7 +4731,6 @@
     "loading": "NFT'ler yükleniyor",
     "refresh_tooltip": "NFT'leri yeniden yükle",
     "select_account": "Hesap seç",
-    "select_collection": "Koleksiyon seç",
     "sort": {
       "collection": "Koleksiyon"
     }

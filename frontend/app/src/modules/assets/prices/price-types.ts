@@ -158,12 +158,10 @@ export const PriceInformation = z.object({
 
 export type PriceInformation = z.infer<typeof PriceInformation>;
 
-export const NftPrice = z.object({
+const NftPrice = z.object({
   ...PriceInformation.shape,
   ...AssetEntry.shape,
 });
-
-export type NftPrice = z.infer<typeof NftPrice>;
 
 export const NftPriceArray = z.array(NftPrice);
 

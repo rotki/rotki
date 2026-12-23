@@ -1,11 +1,14 @@
 <script setup lang="ts">
 import { RuiButton, RuiIcon, RuiTooltip } from '@rotki/ui-library';
+import { useI18n } from 'vue-i18n';
 import { useLinks } from '@/modules/shell/layout/use-links';
 
 const { text = '', url } = defineProps<{
   text?: string;
   url: string;
 }>();
+
+const { t } = useI18n({ useScope: 'global' });
 
 const { href, onLinkClick } = useLinks(() => url);
 </script>
@@ -20,6 +23,7 @@ const { href, onLinkClick } = useLinks(() => url);
         size="sm"
         variant="text"
         :icon="!text"
+        :aria-label="text ? undefined : t('hash_link.open_link')"
         color="primary"
         tag="a"
         :href="href"

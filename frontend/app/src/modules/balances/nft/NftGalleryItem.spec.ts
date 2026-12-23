@@ -6,11 +6,13 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { defineComponent, nextTick, ref } from 'vue';
 import NftGalleryItem from '@/modules/balances/nft/NftGalleryItem.vue';
 
-const { write, whitelisted } = await vi.hoisted(async () => {
+const { write, whitelisted, scrambleData, shouldShowAmount } = await vi.hoisted(async () => {
   const { ref } = await import('vue');
   return {
     write: vi.fn<(key: string, value: string[]) => Promise<{ success: boolean }>>(async () => Promise.resolve({ success: true })),
     whitelisted: ref<string[]>([]),
+    scrambleData: ref<boolean>(false),
+    shouldShowAmount: ref<boolean>(true),
   };
 });
 
@@ -26,7 +28,15 @@ vi.mock('@/modules/balances/nft/use-nft-image', async () => {
 });
 
 vi.mock('@/modules/settings/use-setting', () => ({
-  useSetting: (key: string): object => (key === 'nftMediaWhitelist' ? whitelisted : ref<string>('')),
+  useSetting: (key: string): object => {
+    const settings: Record<string, object> = {
+      nftMediaWhitelist: whitelisted,
+      scrambleData,
+      scrambleMultiplier: ref<number>(2),
+      shouldShowAmount,
+    };
+    return settings[key] ?? ref<string>('');
+  },
 }));
 
 vi.mock('@/modules/settings/settings-writer', () => ({
@@ -43,13 +53,14 @@ const RuiMenu = defineComponent({
   </div>`,
 });
 
-function createWrapper(blockedDomain: string | null = null): VueWrapper {
+function createWrapper(blockedDomain: string | null = null, overrides: Partial<GalleryNft> = {}): VueWrapper {
   return mount(NftGalleryItem, {
     global: {
       stubs: {
         AppImage: true,
+        RuiTooltip: { template: '<div><slot name="activator" /></div>' },
         AssetAmountDisplay: true,
-        ExternalLink: { template: '<div><slot /></div>' },
+        ExternalLink: { template: '<a><slot /></a>' },
         FiatDisplay: true,
         IconLink: true,
         RuiMenu,
@@ -58,9 +69,10 @@ function createWrapper(blockedDomain: string | null = null): VueWrapper {
     props: {
       item: {
         address: '0x0000000000000000000000000000000000000001',
+        amount: bigNumberify(1),
         backgroundColor: null,
         blockedDomain,
-        collection: null,
+        collection: { address: '0x0000000000000000000000000000000000000002', name: 'Punks' },
         externalLink: undefined,
         imageUrl: 'https://cdn.example.com/nft/1.png',
         name: 'Punk',
@@ -69,6 +81,8 @@ function createWrapper(blockedDomain: string | null = null): VueWrapper {
         priceAsset: 'ETH',
         priceInAsset: bigNumberify(0.5),
         tokenIdentifier: '_nft_0x0000000000000000000000000000000000000002_1',
+        value: bigNumberify(1500),
+        ...overrides,
       } satisfies GalleryNft,
     },
   });
@@ -78,6 +92,8 @@ describe('modules/balances/nft/NftGalleryItem', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     set(whitelisted, []);
+    set(scrambleData, false);
+    set(shouldShowAmount, true);
   });
 
   it('should ask beside the unlock button before allowing the media domain', async () => {
@@ -120,5 +136,65 @@ describe('modules/balances/nft/NftGalleryItem', () => {
 
     expect(write).not.toHaveBeenCalled();
     expect(wrapper.find('[data-testid=inline-confirm]').exists()).toBe(false);
+  });
+
+  it('should keep the unlock button out of the link to the NFT', () => {
+    const wrapper = createWrapper('cdn.example.com', { externalLink: 'https://example.com/punk' });
+
+    expect(wrapper.find('[data-testid=nft-external-link]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid=nft-allow-domain]').exists()).toBe(true);
+    expect(wrapper.find('a [data-testid=nft-allow-domain]').exists()).toBe(false);
+  });
+
+  it('should show how many an ERC1155 token the account holds', () => {
+    const wrapper = createWrapper(null, { amount: bigNumberify(12), value: bigNumberify(18000) });
+
+    expect(wrapper.find('[data-testid=nft-amount]').text()).toBe('nft_gallery.amount_badge::12');
+    expect(wrapper.text()).toContain('nft_gallery.each');
+  });
+
+  it('should hide and scramble the amount in privacy mode', () => {
+    set(shouldShowAmount, false);
+    const wrapper = createWrapper(null, { amount: bigNumberify(37), value: bigNumberify(370) });
+    const badge = wrapper.find('[data-testid=nft-amount]');
+
+    expect(badge.classes()).toContain('blur');
+    expect(badge.text()).toBe('nft_gallery.amount_badge::74');
+    expect(badge.attributes('aria-label')).toBe('nft_gallery.amount::74');
+  });
+
+  it('should scramble the amount when the data is scrambled', () => {
+    set(scrambleData, true);
+    const wrapper = createWrapper(null, { amount: bigNumberify(37), value: bigNumberify(370) });
+    const badge = wrapper.find('[data-testid=nft-amount]');
+
+    expect(badge.classes()).not.toContain('blur');
+    expect(badge.text()).toBe('nft_gallery.amount_badge::74');
+  });
+
+  it('should not badge a single NFT', () => {
+    const wrapper = createWrapper();
+
+    expect(wrapper.find('[data-testid=nft-amount]').exists()).toBe(false);
+    expect(wrapper.text()).not.toContain('nft_gallery.each');
+  });
+
+  it('should say there is no price instead of showing a zero', () => {
+    const wrapper = createWrapper(null, { price: bigNumberify(0), priceInAsset: bigNumberify(0), value: bigNumberify(0) });
+
+    expect(wrapper.find('[data-testid=nft-no-price]').exists()).toBe(true);
+  });
+
+  it('should show a blocked image apart from a missing one', () => {
+    expect(createWrapper().find('[data-testid=nft-media-blocked]').exists()).toBe(true);
+  });
+
+  it('should name the collection unless an open collection already does', async () => {
+    const wrapper = createWrapper();
+    expect(wrapper.find('[data-testid=nft-card-collection]').exists()).toBe(true);
+
+    await wrapper.setProps({ hideCollection: true });
+
+    expect(wrapper.find('[data-testid=nft-card-collection]').exists()).toBe(false);
   });
 });

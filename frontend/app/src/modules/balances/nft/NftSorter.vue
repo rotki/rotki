@@ -2,10 +2,16 @@
 import type { NftSortKey } from '@/modules/balances/nft/use-nft-gallery-filters';
 import { RuiButton, RuiIcon, RuiMenuSelect, RuiTooltip } from '@rotki/ui-library';
 import { get, set } from '@vueuse/shared';
+import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 
 const sortByModel = defineModel<NftSortKey>('sortBy', { required: true });
 const sortDescModel = defineModel<boolean>('sortDesc', { required: true });
+
+const { keys } = defineProps<{
+  /** The sort keys to offer. */
+  keys: NftSortKey[];
+}>();
 
 function toggleSortDesc(): void {
   set(sortDescModel, !get(sortDescModel));
@@ -13,20 +19,24 @@ function toggleSortDesc(): void {
 
 const { t } = useI18n({ useScope: 'global' });
 
-const sortProperties: { text: string; value: NftSortKey }[] = [
+const allSortProperties: { text: string; value: NftSortKey }[] = [
+  {
+    text: t('common.value'),
+    value: 'value',
+  },
   {
     text: t('common.name'),
     value: 'name',
-  },
-  {
-    text: t('common.price'),
-    value: 'price',
   },
   {
     text: t('nft_gallery.sort.collection'),
     value: 'collection',
   },
 ];
+
+const sortProperties = computed<{ text: string; value: NftSortKey }[]>(() =>
+  allSortProperties.filter(({ value }) => keys.includes(value)),
+);
 </script>
 
 <template>

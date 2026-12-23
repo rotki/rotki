@@ -4,23 +4,25 @@ import type { NftSortKey } from '@/modules/balances/nft/use-nft-gallery-filters'
 import { Blockchain } from '@rotki/common';
 import { useI18n } from 'vue-i18n';
 import BlockchainAccountSelector from '@/modules/accounts/BlockchainAccountSelector.vue';
-import NftCollectionSelector from '@/modules/balances/nft/NftCollectionSelector.vue';
 import NftSorter from '@/modules/balances/nft/NftSorter.vue';
 
 interface Props {
   availableAddresses: string[];
-  collections: string[];
+  sortKeys: NftSortKey[];
 }
 
 const selectedAccounts = defineModel<AddressAccount[]>('selectedAccounts', { required: true });
-
-const selectedCollection = defineModel<string | undefined>('selectedCollection', { required: true });
 
 const sortBy = defineModel<NftSortKey>('sortBy', { required: true });
 
 const sortDescending = defineModel<boolean>('sortDescending', { required: true });
 
 defineProps<Props>();
+
+defineSlots<{
+  /** Controls placed between the account selector and the sorter. */
+  default: () => unknown;
+}>();
 
 const { t } = useI18n({ useScope: 'global' });
 
@@ -41,15 +43,12 @@ const chains = [Blockchain.ETH];
       :placeholder="t('nft_gallery.select_account')"
     />
 
-    <NftCollectionSelector
-      v-model="selectedCollection"
-      class="w-full sm:w-64"
-      :items="collections"
-    />
+    <slot />
 
     <NftSorter
       v-model:sort-by="sortBy"
       v-model:sort-desc="sortDescending"
+      :keys="sortKeys"
       class="sm:ml-auto"
     />
   </div>

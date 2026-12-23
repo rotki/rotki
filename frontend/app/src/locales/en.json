@@ -6404,17 +6404,51 @@
   },
   "nft_gallery": {
     "allow_domain": "Click this button to trust images and details from domain: ",
+    "amount": "{amount} held",
+    "amount_badge": "×{amount}",
+    "collection": {
+      "accounts": "{count} account | {count} accounts",
+      "back": "All collections",
+      "held": "{nfts} · {accounts}",
+      "nfts": "{count} NFT | {count} NFTs",
+      "open": "Open the collection {name}",
+      "percent": "{share}%",
+      "share": "{share}% of the value of your NFTs",
+      "shown": "{shown} of {total} shown"
+    },
+    "each": "each",
+    "empty_actions": {
+      "accounts": "Go to EVM accounts",
+      "history": "Go to history"
+    },
     "empty_filter": "No NFTs matching the filter parameters",
     "empty_subtitle": "rotki finds NFTs in the transaction history of your EVM accounts, so load the history first. For NFTs that others sent you, such as airdrops, use Re-detect tokens on the EVM accounts page.",
     "empty_title": "No NFTs detected",
     "error_title": "Error while loading NFTs",
+    "grid": "NFTs",
     "loading": "Loading NFTs",
+    "locked": {
+      "more": "{count} more NFT | {count} more NFTs",
+      "worth": "worth {value}"
+    },
+    "media": {
+      "blocked": "Waiting for you to allow {domain}"
+    },
+    "no_price": "No price",
+    "per_page": "NFTs per page",
     "refresh_tooltip": "Reload NFTs",
     "select_account": "Select account",
-    "select_collection": "Select collection",
     "sort": {
       "by": "Sort by",
       "collection": "Collection"
+    },
+    "summary": {
+      "collections": "in {count} collection | in {count} collections",
+      "nfts": "{count} NFT | {count} NFTs"
+    },
+    "view": {
+      "collections": "Collections",
+      "nfts": "All NFTs"
     }
   },
   "nft_settings": {

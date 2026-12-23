@@ -1,9 +1,10 @@
 import { get, set } from '@vueuse/shared';
 import { omit } from 'es-toolkit';
 import { computed, type ComputedRef, shallowRef, watch } from 'vue';
-import { type Router, useRoute, useRouter } from 'vue-router';
+import { useRoute, useRouter } from 'vue-router';
 import { type AccountDetailsView, isAccountDetailsView } from '@/modules/accounts/details/account-details-views';
 import { firstQueryValue } from '@/modules/core/table/route';
+import { historyPosition } from '@/modules/shell/layout/history-position';
 
 const ACCOUNT_KEY = 'account';
 const VIEW_KEY = 'view';
@@ -24,16 +25,6 @@ interface UseAccountDetailsRouteReturn {
   /** Drops the drawer's keys from the current entry, for a key that names no account. */
   discard: () => Promise<void>;
   setView: (view: AccountDetailsView) => Promise<void>;
-}
-
-/** The vue-router position of the current history entry, `undefined` when it carries none. */
-function historyPosition(router: Router): number | undefined {
-  const { history } = router.options;
-  // The router types leave `state` out of its history since vue-router 5.7, but the web history still has it.
-  if (!('state' in history) || typeof history.state !== 'object' || history.state === null || !('position' in history.state))
-    return undefined;
-  const { position } = history.state;
-  return typeof position === 'number' ? position : undefined;
 }
 
 /**
