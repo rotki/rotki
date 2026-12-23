@@ -40,12 +40,11 @@ log = RotkehlchenLogsAdapter(logger)
 #    chain.receipts
 #    chain.tx decoding
 #
-# reading from the db trades, asset movements, margin positions
 # eth2
 # base history entries
 #
 # Please, update this number each time a history query step is either added or removed
-NUM_HISTORY_QUERY_STEPS_EXCL_EXCHANGES = 3 + 3 * len(EVM_CHAINS_WITH_TRANSACTIONS)
+NUM_HISTORY_QUERY_STEPS_EXCL_EXCHANGES = 2 + 3 * len(EVM_CHAINS_WITH_TRANSACTIONS)
 STEPS_PER_CEX = 5
 
 
@@ -197,16 +196,6 @@ class HistoryQueryingManager:
                 total_steps=total_steps,
                 step_by=0,
             )
-
-        # Query all trades, asset movements and margin positions from the DB for all
-        # possible locations.
-        self.processing_state_name = 'Reading trades, asset movements and margin positions from the DB'  # noqa: E501
-        with self.db.conn.read_ctx() as cursor:
-            # Include all margin positions
-            margin_positions = self.db.get_margin_positions(cursor, to_ts=end_ts)
-            history.extend(margin_positions)
-
-        step = self._increase_progress(step, total_steps)
 
         incomplete_chains: list[str] = []  # reported once after the loop, not once per chain
         deferred_chains: list[str] = []  # chains with txs left undecoded since token queries failed  # noqa: E501

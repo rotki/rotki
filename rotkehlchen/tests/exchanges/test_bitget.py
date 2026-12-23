@@ -4,7 +4,9 @@ from unittest.mock import patch
 
 import pytest
 
+from rotkehlchen.connections.types import new_connection_identifier
 from rotkehlchen.constants.assets import A_BTC, A_ETH, A_USDC, A_USDT
+from rotkehlchen.db.upgrades.v53_v54 import _convert_margin_positions
 from rotkehlchen.errors.asset import UnsupportedAsset
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import RemoteError
@@ -16,6 +18,7 @@ from rotkehlchen.exchanges.bitget import (
     BitgetAPIError,
     BitgetSymbol,
 )
+from rotkehlchen.exchanges.exchange import ExchangeInterface, HistoryEventQueue
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.locations.constants import LOCATION_BITGET
@@ -555,11 +558,12 @@ def test_query_movements(
 
 
 @pytest.mark.freeze_time('2025-01-01 00:00:00 GMT')
-def test_query_margin_history(bitget_exchange: Bitget) -> None:
+@pytest.mark.parametrize('migrated', [False, True])
+def test_query_margin_history(bitget_exchange: Bitget, migrated: bool) -> None:
     position = {
         'positionId': 'position-1',
         'ctime': '1700000000000',
-        'utime': '1700000100000',
+        'utime': '1700000100123',
         'pnl': '4',
         'totalFunding': '-0.5',
         'openFee': '-0.1',
@@ -587,6 +591,41 @@ def test_query_margin_history(bitget_exchange: Bitget) -> None:
     assert query.call_args_list[0].args[1]['startTime'] == ts_sec_to_ms(Timestamp(
         ts_now() - BITGET_MAX_HISTORY_WINDOW,
     ))
+
+    if migrated:
+        with bitget_exchange.db.user_write() as cursor:
+            bitget_exchange.db.add_margin_positions(cursor, positions)
+            _convert_margin_positions(bitget_exchange.db, cursor)
+
+    with (
+        patch.object(ExchangeInterface, 'query_history_events'),
+        patch.object(bitget_exchange, 'query_online_margin_history', return_value=positions),
+    ):
+        for account in (bitget_exchange.name, 'second'):
+            bitget_exchange.name = account
+            bitget_exchange.connection_identifier = new_connection_identifier()
+            bitget_exchange.query_history_events()
+            with patch.object(bitget_exchange, 'query_online_history_events_into_queue'):
+                queue = HistoryEventQueue(bitget_exchange.db, 'requery', BITGET_LAUNCH_TS)
+                bitget_exchange.requery_online_history_events_into_queue(
+                    BITGET_LAUNCH_TS, ts_now(), queue,
+                )
+                assert queue.queried_events == 2
+                assert queue.saved_events == 0
+
+            with bitget_exchange.db.conn.read_ctx() as cursor:
+                assert cursor.execute(
+                    "SELECT timestamp, subtype, asset, amount FROM history_events "
+                    "WHERE type='margin' AND location_label=? ORDER BY sequence_index",
+                    (account,),
+                ).fetchall() == [
+                    (1700000100123, 'profit', A_USDT.identifier, '3.5'),
+                    (1700000100123, 'fee', A_USDT.identifier, '0.3'),
+                ]
+                assert len(bitget_exchange.db.get_margin_positions(cursor)) == int(migrated)
+
+        with bitget_exchange.db.conn.read_ctx() as cursor:
+            assert cursor.execute('SELECT COUNT(*) FROM history_events').fetchone() == (4,)
 
 
 @pytest.mark.freeze_time('2025-01-01 00:00:00 GMT')

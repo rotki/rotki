@@ -23,7 +23,6 @@ if TYPE_CHECKING:
     from rotkehlchen.assets.asset import Asset, AssetWithOracles
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.drivers.sqlite import DBCursor
-    from rotkehlchen.exchanges.data_structures import MarginPosition
     from rotkehlchen.fval import FVal
     from rotkehlchen.history.events.structures.asset_movement import AssetMovementExtraData
     from rotkehlchen.history.events.structures.base import HistoryBaseEntry
@@ -43,7 +42,6 @@ class BaseExchangeImporter(ABC):
     def __init__(self, db: DBHandler, name: str) -> None:
         self.db = db
         self.history_db = DBHistoryEvents(self.db)
-        self._margin_trades: list[MarginPosition] = []
         self._history_events: list[HistoryBaseEntry] = []
         self.name = name
         self.reset()
@@ -98,10 +96,6 @@ class BaseExchangeImporter(ABC):
         - InputError if one of the rows is malformed
         """
 
-    def add_margin_trade(self, write_cursor: DBCursor, margin_trade: MarginPosition) -> None:
-        self._margin_trades.append(margin_trade)
-        self.maybe_flush_all(write_cursor)
-
     def add_history_events(self, write_cursor: DBCursor, history_events: Sequence[HistoryBaseEntry]) -> None:  # noqa: E501
         self._history_events.extend(history_events)
         self.maybe_flush_all(write_cursor)
@@ -117,11 +111,10 @@ class BaseExchangeImporter(ABC):
         ).fetchone()[0] == 1
 
     def maybe_flush_all(self, cursor: DBCursor) -> None:
-        if len(self._margin_trades) + len(self._history_events) >= ITEMS_PER_DB_WRITE:
+        if len(self._history_events) >= ITEMS_PER_DB_WRITE:
             self.flush_all(cursor)
 
     def flush_all(self, write_cursor: DBCursor) -> None:
-        self.db.add_margin_positions(write_cursor, margin_positions=self._margin_trades)
         for event in self._history_events:
             if self.history_db.add_history_event(
                 write_cursor=write_cursor,
@@ -137,7 +130,6 @@ class BaseExchangeImporter(ABC):
                     is_error=False,
                 )
 
-        self._margin_trades = []
         self._history_events = []
 
     def append_msg(self, row_index: int, msg: str, is_error: bool) -> None:

@@ -1,5 +1,5 @@
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from rotkehlchen.accounting.mixins.event import AccountingEventMixin, AccountingEventType
@@ -7,6 +7,7 @@ from rotkehlchen.assets.asset import Asset, AssetWithOracles
 from rotkehlchen.assets.converters import asset_from_binance
 from rotkehlchen.constants import ZERO
 from rotkehlchen.crypto import sha3
+from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.history.events.structures.types import EventDirection
 from rotkehlchen.locations.types import LocationIdentifier, deserialize_location_identifier
 from rotkehlchen.logging import RotkehlchenLogsAdapter
@@ -21,7 +22,7 @@ if TYPE_CHECKING:
 
     from rotkehlchen.accounting.pot import AccountingPot
     from rotkehlchen.fval import FVal
-    from rotkehlchen.types import Timestamp
+    from rotkehlchen.types import Timestamp, TimestampMS
 
 
 logger = logging.getLogger(__name__)
@@ -36,14 +37,14 @@ def hash_id(hashable: str) -> str:
 MarginPositionDBTuple = tuple[
     str,  # id
     str,  # location
-    int,  # open_time
+    int | None,  # open_time
     int,  # close_time
     str,  # profit_loss
     str,  # pl_currency
-    str,  # fee
-    str,  # fee_currency
-    str,  # link
-    str,  # notes
+    str | None,  # fee
+    str | None,  # fee_currency
+    str | None,  # link
+    str | None,  # notes
 ]
 
 
@@ -67,6 +68,8 @@ class MarginPosition(AccountingEventMixin):
     # the exchanges themselves then there is no way to avoid duplicates.
     link: str
     notes: str = ''
+    close_time_ms: TimestampMS | None = None
+    stored_id: str | None = field(default=None, compare=False)
 
     @property
     def identifier(self) -> str:
@@ -129,20 +132,24 @@ class MarginPosition(AccountingEventMixin):
             - DeserializationError
             - UnknownAsset
         """
-        if entry[2] == 0:
+        fee = deserialize_fval_or_zero(entry[6])
+        if fee != ZERO and not entry[7]:
+            raise DeserializationError(f'Missing fee currency for margin position {entry[0]}')
+        if entry[2] in (0, None):
             open_time = None
         else:
             open_time = deserialize_timestamp(entry[2])
         return MarginPosition(
             location=LocationIdentifier(entry[1]),
+            stored_id=entry[0],
             open_time=open_time,
             close_time=deserialize_timestamp(entry[3]),
             profit_loss=deserialize_fval(entry[4]),
             pl_currency=Asset(entry[5]).check_existence(),
-            fee=deserialize_fval_or_zero(entry[6]),
-            fee_currency=Asset(entry[7]).check_existence(),
-            link=entry[8],
-            notes=entry[9],
+            fee=fee,
+            fee_currency=Asset(entry[7] or entry[5]).check_existence(),
+            link=entry[8] or '',
+            notes=entry[9] or '',
         )
 
     # -- Methods of AccountingEventMixin

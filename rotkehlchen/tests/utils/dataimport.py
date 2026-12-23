@@ -32,7 +32,6 @@ from rotkehlchen.db.filtering import (
     HistoryEventFilterQuery,
 )
 from rotkehlchen.db.history_events import DBHistoryEvents
-from rotkehlchen.exchanges.data_structures import MarginPosition
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.events.structures.asset_movement import AssetMovement
 from rotkehlchen.history.events.structures.base import HistoryBaseEntry, HistoryEvent
@@ -1891,7 +1890,7 @@ def assert_bisq_trades_import_results(rotki: Rotkehlchen):
 def assert_bitmex_import_wallet_history(rotki: Rotkehlchen):
     expected_events = [
         AssetMovement(
-            identifier=3,
+            identifier=10,
             group_identifier='5513db07af7655fa44222961067b13192f310e3d4225309afb67778225b99434',
             location=LOCATION_BITMEX,
             event_subtype=HistoryEventSubType.RECEIVE,
@@ -1900,7 +1899,7 @@ def assert_bitmex_import_wallet_history(rotki: Rotkehlchen):
             amount=FVal('0.05'),
         ),
         AssetMovement(
-            identifier=1,
+            identifier=2,
             group_identifier='c0b576d4d564dbd7f8b1a0669cceda31ff362c2c9a56ed4045ab5bf11fa13e0a',
             location=LOCATION_BITMEX,
             event_subtype=HistoryEventSubType.SPEND,
@@ -1910,7 +1909,7 @@ def assert_bitmex_import_wallet_history(rotki: Rotkehlchen):
             extra_data={'address': '3Qsy5NGSnGA1vd1cmcNgeMjLrKPsKNhfCe'},
         ),
         AssetMovement(
-            identifier=2,
+            identifier=3,
             group_identifier='c0b576d4d564dbd7f8b1a0669cceda31ff362c2c9a56ed4045ab5bf11fa13e0a',
             location=LOCATION_BITMEX,
             event_subtype=HistoryEventSubType.FEE,
@@ -1919,95 +1918,27 @@ def assert_bitmex_import_wallet_history(rotki: Rotkehlchen):
             amount=FVal('0.001'),
         ),
     ]
-    expected_margin_positions = [
-        MarginPosition(
-            location=LOCATION_BITMEX,
-            open_time=None,
-            close_time=Timestamp(1576738800),
-            profit_loss=FVal(0.00000373),
-            pl_currency=A_BTC,
-            fee=ZERO,
-            fee_currency=A_BTC,
-            link='Imported from BitMEX CSV file. Transact Type: RealisedPNL',
-            notes='PnL from trade on XBTUSD',
-        ),
-        MarginPosition(
-            location=LOCATION_BITMEX,
-            open_time=None,
-            close_time=Timestamp(1576825200),
-            profit_loss=FVal(0.00000016),
-            pl_currency=A_BTC,
-            fee=ZERO,
-            fee_currency=A_BTC,
-            link='Imported from BitMEX CSV file. Transact Type: RealisedPNL',
-            notes='PnL from trade on XBTUSD',
-        ),
-        MarginPosition(
-            location=LOCATION_BITMEX,
-            open_time=None,
-            close_time=Timestamp(1576911600),
-            profit_loss=FVal(-0.00000123),
-            pl_currency=A_BTC,
-            fee=ZERO,
-            fee_currency=A_BTC,
-            link='Imported from BitMEX CSV file. Transact Type: RealisedPNL',
-            notes='PnL from trade on XBTUSD',
-        ),
-        MarginPosition(
-            location=LOCATION_BITMEX,
-            open_time=None,
-            close_time=Timestamp(1576998000),
-            profit_loss=FVal(-0.00000075),
-            pl_currency=A_BTC,
-            fee=ZERO,
-            fee_currency=A_BTC,
-            link='Imported from BitMEX CSV file. Transact Type: RealisedPNL',
-            notes='PnL from trade on XBTUSD',
-        ),
-        MarginPosition(
-            location=LOCATION_BITMEX,
-            open_time=None,
-            close_time=Timestamp(1577084400),
-            profit_loss=FVal(-0.00000203),
-            pl_currency=A_BTC,
-            fee=ZERO,
-            fee_currency=A_BTC,
-            link='Imported from BitMEX CSV file. Transact Type: RealisedPNL',
-            notes='PnL from trade on XBTUSD',
-        ),
-        MarginPosition(
-            location=LOCATION_BITMEX,
-            open_time=None,
-            close_time=Timestamp(1577170800),
-            profit_loss=FVal(-0.00000201),
-            pl_currency=A_BTC,
-            fee=ZERO,
-            fee_currency=A_BTC,
-            link='Imported from BitMEX CSV file. Transact Type: RealisedPNL',
-            notes='PnL from trade on XBTUSD',
-        ),
-        MarginPosition(
-            location=LOCATION_BITMEX,
-            open_time=None,
-            close_time=Timestamp(1577257200),
-            profit_loss=FVal(0.00085517),
-            pl_currency=A_BTC,
-            fee=ZERO,
-            fee_currency=A_BTC,
-            link='Imported from BitMEX CSV file. Transact Type: RealisedPNL',
-            notes='PnL from trade on XBTUSD',
-        ),
-    ]
     with rotki.data.db.conn.read_ctx() as cursor:
-        margin_positions = rotki.data.db.get_margin_positions(cursor)
+        assert rotki.data.db.get_margin_positions(cursor) == []
         warnings = consume_warnings(rotki.msg_aggregator)
         errors = consume_errors(rotki.msg_aggregator)
         events = DBHistoryEvents(rotki.data.db).get_history_events_internal(
             cursor=cursor,
             filter_query=HistoryEventFilterQuery.make(),
                     )
-    assert events == expected_events
-    assert margin_positions == expected_margin_positions
+    assert [event for event in events if isinstance(event, AssetMovement)] == expected_events
+    margins = [event for event in events if event.event_type == HistoryEventType.MARGIN]
+    assert len(events) == 10
+    assert [(event.timestamp, event.event_subtype, event.amount) for event in margins] == [
+        (1576738800000, HistoryEventSubType.PROFIT, FVal('0.00000373')),
+        (1576825200000, HistoryEventSubType.PROFIT, FVal('0.00000016')),
+        (1576911600000, HistoryEventSubType.LOSS, FVal('0.00000123')),
+        (1576998000000, HistoryEventSubType.LOSS, FVal('0.00000075')),
+        (1577084400000, HistoryEventSubType.LOSS, FVal('0.00000203')),
+        (1577170800000, HistoryEventSubType.LOSS, FVal('0.00000201')),
+        (1577257200000, HistoryEventSubType.PROFIT, FVal('0.00085517')),
+    ]
+    assert all(event.asset == A_BTC and event.location == LOCATION_BITMEX for event in margins)
     assert len(warnings) == 0
     assert len(errors) == 0
 

@@ -464,57 +464,6 @@ class ExchangeWithoutApiSecret(CacheableMixIn, LockableQueryMixIn):
             event_queue=event_queue,
         )
 
-    def query_margin_history(
-            self,
-            start_ts: Timestamp,
-            end_ts: Timestamp,
-    ) -> list[MarginPosition]:
-        """
-        Queries the local DB and the remote exchange for the margin positions history of the user
-        """
-        log.debug(f'Querying margin history for {self.name} exchange')
-        with self.db.conn.read_ctx() as cursor:
-            margin_positions = self.db.get_margin_positions(
-                cursor=cursor,
-                from_ts=start_ts,
-                to_ts=end_ts,
-                location=self.location,
-            )
-            ranges = DBQueryRanges(self.db)
-            location_string = connection_range_name(self.connection_identifier, 'margins')
-            ranges_to_query = ranges.get_location_query_ranges(
-                cursor=cursor,
-                location_string=location_string,
-                start_ts=start_ts,
-                end_ts=end_ts,
-            )
-
-        for query_start_ts, query_end_ts in ranges_to_query:
-            log.debug(
-                f'Querying online margin history for {self.name} between '
-                f'{query_start_ts} and {query_end_ts}',
-            )
-            new_positions = self.query_online_margin_history(
-                start_ts=query_start_ts,
-                end_ts=query_end_ts,
-            )
-
-            # make sure to add them to the DB
-            with self.db.user_write() as write_cursor:
-                if len(new_positions) != 0:
-                    self.db.add_margin_positions(write_cursor, new_positions)
-
-                # and also set the last queried timestamp for the exchange
-                ranges.update_used_query_range(
-                    write_cursor=write_cursor,
-                    location_string=location_string,
-                    queried_ranges=[(query_start_ts, query_end_ts)],
-                )
-            # finally append them to the already returned DB margin positions
-            margin_positions.extend(new_positions)
-
-        return margin_positions
-
     def send_history_events_status_msg(
             self,
             step: HistoryEventsStep,
@@ -602,18 +551,11 @@ class ExchangeWithoutApiSecret(CacheableMixIn, LockableQueryMixIn):
 
         `new_step_data` argument contains callback and exchange name to be used for steps.
         """
-        new_step_callback, exchange_name = None, None
         if new_step_data is not None:
             new_step_callback, exchange_name = new_step_data
-            new_step_callback(f'Querying {exchange_name} margin history')
+            new_step_callback(f'Querying {exchange_name} events history')
 
         try:
-            self.query_margin_history(
-                start_ts=start_ts,
-                end_ts=end_ts,
-            )
-            if new_step_callback is not None:
-                new_step_callback(f'Querying {exchange_name} events history')
             self.query_history_events()
             # No new step for exchange_specific_history since it is not used in any exchange atm.
             self.query_exchange_specific_history(

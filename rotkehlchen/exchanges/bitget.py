@@ -8,9 +8,11 @@ from urllib.parse import urlencode
 import requests
 
 from rotkehlchen.assets.converters import asset_from_bitget
+from rotkehlchen.connections.types import connection_range_name
 from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.timing import DAY_IN_SECONDS
 from rotkehlchen.data_import.utils import maybe_set_transaction_extra_data
+from rotkehlchen.db.ranges import DBQueryRanges
 from rotkehlchen.db.settings import CachedSettings
 from rotkehlchen.errors.asset import UnknownAsset, UnsupportedAsset
 from rotkehlchen.errors.cause import FailureCause
@@ -27,6 +29,11 @@ from rotkehlchen.exchanges.exchange import (
     ExchangeInterface,
     ExchangeQueryBalances,
     HistoryEventQueue,
+)
+from rotkehlchen.exchanges.margin import (
+    MARGIN_GROUP_PREFIX,
+    margin_events,
+    margin_group_identifier,
 )
 from rotkehlchen.exchanges.utils import SignatureGeneratorMixin
 from rotkehlchen.fval import FVal
@@ -584,6 +591,60 @@ class Bitget(ExchangeInterface, SignatureGeneratorMixin):
         self.query_online_history_events(start_ts, end_ts, event_queue=event_queue)
         return end_ts
 
+    def query_history_events(self) -> None:
+        super().query_history_events()
+        # Positions have an independent sync range, including for pre-migration users.
+        location_string = connection_range_name(self.connection_identifier, 'margins')
+        with self.db.conn.read_ctx() as cursor:
+            ranges = DBQueryRanges(self.db).get_location_query_ranges(
+                cursor=cursor,
+                location_string=location_string,
+                start_ts=Timestamp(0),
+                end_ts=ts_now(),
+            )
+
+        for start_ts, end_ts in ranges:
+            queue = HistoryEventQueue(self.db, location_string, start_ts)
+            # The saved range is in seconds, while Bitget closes positions in milliseconds.
+            self._query_margin_events(
+                Timestamp(max(0, start_ts - 1)), end_ts, queue, save_progress=True,
+            )
+
+    def requery_online_history_events_into_queue(
+            self,
+            start_ts: Timestamp,
+            end_ts: Timestamp,
+            event_queue: HistoryEventQueue,
+    ) -> Timestamp:
+        self.query_online_history_events_into_queue(start_ts, end_ts, event_queue)
+        self._query_margin_events(start_ts, end_ts, event_queue, save_progress=False)
+        return end_ts
+
+    def _query_margin_events(
+            self,
+            start_ts: Timestamp,
+            end_ts: Timestamp,
+            queue: HistoryEventQueue,
+            save_progress: bool,
+    ) -> None:
+        positions = self.query_online_margin_history(start_ts, end_ts)
+        with self.db.conn.read_ctx() as cursor:
+            for position in positions:
+                # Legacy rows have no account id. Reuse an unclaimed group on the first
+                # matching sync, keeping independent connections distinct thereafter.
+                group = margin_group_identifier(position)
+                row = cursor.execute(
+                    'SELECT location_label FROM history_events WHERE group_identifier=?',
+                    (group,),
+                ).fetchone()
+                if row is None or row[0] not in (None, self.name):
+                    group = MARGIN_GROUP_PREFIX + create_group_identifier_from_unique_id(
+                        self.location, f'{self.connection_identifier}:{position.identifier}',
+                    )
+                queue.events.extend(margin_events(position, self.name, group))
+
+        queue.flush(queried_until_ts=end_ts if save_progress else None, update_existing=True)
+
     def query_online_margin_history(
             self,
             start_ts: Timestamp,
@@ -624,7 +685,8 @@ class Bitget(ExchangeInterface, SignatureGeneratorMixin):
                     positions.append(MarginPosition(
                         location=self.location,
                         open_time=ts_ms_to_sec(TimestampMS(int(entry['ctime']))),
-                        close_time=ts_ms_to_sec(TimestampMS(int(entry['utime']))),
+                        close_time=ts_ms_to_sec(close_ms := TimestampMS(int(entry['utime']))),
+                        close_time_ms=close_ms,
                         profit_loss=deserialize_fval(entry['pnl']) + deserialize_fval(
                             entry.get('totalFunding', '0'),
                         ),
