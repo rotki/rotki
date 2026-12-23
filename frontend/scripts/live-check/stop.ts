@@ -94,7 +94,9 @@ function recordedChildren(session: string): number[] {
 }
 
 async function stopProcesses(record: SessionRecord, ports: number[], instanceDir: string): Promise<boolean> {
-  const stopped = async (): Promise<boolean> => !isAlive(record.pid) && (await heldPorts(ports)).length === 0;
+  const stopped = async (): Promise<boolean> => !isAlive(record.pid)
+    && recordedChildren(record.session).length === 0
+    && (await heldPorts(ports)).length === 0;
   if (isAlive(record.pid)) {
     signalTree(record.pid, 'SIGINT');
     if (await waitUntil(stopped, GRACEFUL_MS))
@@ -104,25 +106,28 @@ async function stopProcesses(record: SessionRecord, ports: number[], instanceDir
     return false;
   }
 
-  // No launcher left to forward the signal: stop its recorded children and own listeners directly.
-  const leftovers = [...new Set([
-    ...recordedChildren(record.session),
-    ...ownListeners(await heldPorts(ports), instanceDir),
-  ])];
-  for (const pid of leftovers)
-    signalTree(pid, 'SIGINT');
+  /** Recheck child identities and listener ownership after each grace period, since pids can be reused. */
+  async function signalLeftovers(signal: 'SIGINT' | 'SIGKILL'): Promise<void> {
+    const held = await heldPorts(ports);
+    const pids = new Set([...recordedChildren(record.session), ...ownListeners(held, instanceDir)]);
+    for (const pid of pids)
+      signalTree(pid, signal);
+  }
+
+  await signalLeftovers('SIGINT');
   if (await waitUntil(stopped, LISTENER_MS))
     return false;
 
-  for (const pid of [record.pid, ...leftovers]) {
-    if (isAlive(pid))
-      signalTree(pid, 'SIGKILL');
-  }
+  const { session, checkout } = record;
+  const launcherArgs = processArgs(record.pid);
+  if (launcherArgs !== undefined && !ownershipProblem({ session, checkout, launcherArgs }, checkout))
+    signalTree(record.pid, 'SIGKILL');
+  await signalLeftovers('SIGKILL');
   if (await waitUntil(stopped, KILL_MS))
     return true;
   const held = await heldPorts(ports);
   throw new Error(
-    `ports ${held.join(', ')} are still held after SIGKILL; left the session files in place. `
+    `session ${record.session} still has processes or listeners after SIGKILL (held ports: ${held.join(', ') || 'none'}); left the session files in place. `
     + 'Find their owners (see the platform table in the live-check skill) before removing anything.',
   );
 }

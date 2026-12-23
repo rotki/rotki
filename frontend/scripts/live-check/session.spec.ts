@@ -162,6 +162,40 @@ describe('live-check lifecycle', () => {
     });
   });
 
+  it('should stop a recorded child before it opens a port', async () => {
+    const { session } = await startSession(dir, dir, options);
+    fs.writeFileSync(childrenFile(session), JSON.stringify({ pid: 77, name: 'app', startTime: '1000' }));
+    let running = true;
+    vi.mocked(isAlive).mockImplementation(pid => pid === 77 && running);
+    vi.mocked(isSameProcess).mockReturnValue(true);
+    vi.mocked(signalTree).mockImplementation(() => {
+      running = false;
+    });
+
+    await stopSession(session, dir);
+    expect(signalTree).toHaveBeenCalledWith(77, 'SIGINT');
+  });
+
+  it.each([true, false])('should force kill only a child still owned after the grace period (reused=%s)', async (reused) => {
+    const { session } = await startSession(dir, dir, options);
+    fs.writeFileSync(childrenFile(session), JSON.stringify({ pid: 77, name: 'app', startTime: '1000' }));
+    vi.useFakeTimers();
+    const start = Date.now();
+    let running = true;
+    vi.mocked(isAlive).mockImplementation(pid => pid === 77 && running);
+    vi.mocked(isSameProcess).mockImplementation(() => !reused || Date.now() - start < 5000);
+    vi.mocked(isPortFree).mockImplementation(async () => Date.now() - start > 21_000);
+    vi.mocked(signalTree).mockImplementation((_, signal) => {
+      if (signal === 'SIGKILL')
+        running = false;
+    });
+
+    const stopping = stopSession(session, dir);
+    await vi.advanceTimersByTimeAsync(25_000);
+    await stopping;
+    expect(vi.mocked(signalTree).mock.calls).toEqual(reused ? [[77, 'SIGINT']] : [[77, 'SIGINT'], [77, 'SIGKILL']]);
+  });
+
   it('should stop a recorded child that outlived the launcher, and leave unrelated listeners alone', async () => {
     const { session } = await startSession(dir, dir, options);
     fs.writeFileSync(childrenFile(session), [
