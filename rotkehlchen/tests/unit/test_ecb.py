@@ -320,8 +320,14 @@ def test_current_quotes_do_not_mask_ecb(
         if not current_first:
             assert query(usd, eur, FRIDAY) == rate
         assert inquirer._query_fiat_pair(usd, jpy) is not None
-        current.assert_called_once_with(usd)
+        if current_first:
+            assert GlobalDBHandler.get_historical_prices(
+                [(usd, eur, Timestamp(FRIDAY + 1800))], HOUR_IN_SECONDS,
+            ) == [None]
+        assert inquirer.get_fiat_usd_exchange_rates([eur])[eur] == FVal('0.81')
         assert query(usd, eur, FRIDAY) == rate
+        assert inquirer.get_fiat_usd_exchange_rates([eur])[eur] == FVal('0.81')
+        current.assert_called_once_with(usd)
         now.return_value = Timestamp(FRIDAY + DAY_IN_SECONDS)
         assert query(usd, eur, FRIDAY) == rate
         for offset in (0, 3600):

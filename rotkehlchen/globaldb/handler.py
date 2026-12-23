@@ -98,7 +98,6 @@ if TYPE_CHECKING:
     from rotkehlchen.user_messages import MessagesAggregator
 
 MANUAL_SERIALIZED: Final = HistoricalPriceOracle.MANUAL.serialize_for_db()
-# Daily X-Rates rows may be incidental quotes from a current rate lookup.
 # At the same timestamp prefer a manual price, then ECB, then other sources.
 DEFAULT_PRICE_ORDER: Final = (
     f"CASE WHEN source_type='{MANUAL_SERIALIZED}' THEN 0 "

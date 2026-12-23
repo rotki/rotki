@@ -99,6 +99,7 @@ from rotkehlchen.db.settings import CachedSettings
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import NotERC20Conformant, RemoteError, TokenQueryFailed
 from rotkehlchen.fval import FVal
+from rotkehlchen.globaldb.cache import globaldb_set_unique_cache_value_at_ts
 from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.globaldb.manual_price_oracles import ManualCurrentOracle
 from rotkehlchen.history.types import HistoricalPrice, HistoricalPriceOracle
@@ -286,14 +287,11 @@ def test_current_fiat_rate_falls_back_to_frankfurter(inquirer: Inquirer) -> None
     assert xratescom_mock.call_count == 1
     assert result is not None
     assert result[1] == CurrentPriceOracle.FIAT
-    assert (cached := GlobalDBHandler.get_historical_price(
-        from_asset=usd,
-        to_asset=A_EUR,
-        timestamp=Timestamp(1794355200),  # 2026-11-11 00:00 UTC
-        max_seconds_distance=0,
-        sources=(HistoricalPriceOracle.XRATESCOM,),
-    )) is not None
-    assert cached.price == result[0] > ZERO
+    assert result[0] > ZERO
+    with patch('rotkehlchen.inquirer.get_current_xratescom_exchange_rates') as current:
+        assert inquirer._query_fiat_pair(usd, A_EUR.resolve_to_fiat_asset()) == result
+        current.assert_not_called()
+    assert GlobalDBHandler.get_historical_price(usd, A_EUR, ts_now(), DAY_IN_SECONDS) is None
 
 
 @pytest.mark.parametrize('use_clean_caching_directory', [True])
@@ -344,15 +342,13 @@ def test_parsing_forex_cache_works(
         current_price_oracles_order,
 ):  # pylint: disable=unused-argument
     price = Price(FVal('124.123'))
-    now = ts_now()
-    cache_data = [HistoricalPrice(
-        from_asset=A_EUR,
-        to_asset=A_JPY,
-        source=HistoricalPriceOracle.XRATESCOM,
-        timestamp=Timestamp(now - 2000),
-        price=price,
-    )]
-    GlobalDBHandler().add_historical_prices(cache_data)
+    with GlobalDBHandler().conn.write_ctx() as cursor:
+        globaldb_set_unique_cache_value_at_ts(
+            write_cursor=cursor,
+            key_parts=(CacheType.CURRENT_FIAT_RATE, 'EUR', 'JPY'),
+            timestamp=Timestamp(ts_now() - 2000),
+            value=str(price),
+        )
     assert inquirer._query_fiat_pair(A_EUR, A_JPY)[0] == price
 
 
@@ -3355,16 +3351,13 @@ def test_fiat_pair_cache_invalidates_on_historical_price_mutations(
     Inquirer._cached_current_price.clear()
     now = ts_now()
     manual_ts = Timestamp(now - 60)
-    fallback_ts = Timestamp(now - 120)
-    globaldb.add_historical_prices([
-        HistoricalPrice(
-            from_asset=A_EUR,
-            to_asset=A_USD,
-            source=HistoricalPriceOracle.XRATESCOM,
-            timestamp=fallback_ts,
-            price=Price(FVal('1.05')),
-        ),
-    ])
+    with globaldb.conn.write_ctx() as cursor:
+        globaldb_set_unique_cache_value_at_ts(
+            write_cursor=cursor,
+            key_parts=(CacheType.CURRENT_FIAT_RATE, 'EUR', 'USD'),
+            timestamp=Timestamp(now - 120),
+            value='1.05',
+        )
     globaldb.add_single_historical_price(HistoricalPrice(
         from_asset=A_EUR,
         to_asset=A_USD,
@@ -3400,7 +3393,7 @@ def test_fiat_pair_cache_invalidates_on_historical_price_mutations(
     )) is True
     assert Inquirer.find_price(A_EUR, A_USD) == Price(FVal('1.25'))
 
-    # Delete manual prices -> cached fiat pair must fall back to the remaining historical rate.
+    # Delete manual prices -> the cached current quote becomes visible again.
     assert globaldb.delete_historical_price(
         from_asset=A_EUR,
         to_asset=A_USD,
