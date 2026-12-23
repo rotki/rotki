@@ -2,6 +2,14 @@ import { type AssetInfoWithId, type BigNumber, NumericString } from '@rotki/comm
 import { z } from 'zod';
 
 /**
+ * Where a price that the user did not set comes from: OpenSea, or the floor price of the NFT's
+ * collection on CoinGecko. Null for a manual price or no price.
+ */
+export const NftPriceSource = z.enum(['opensea', 'opensea_last_sale', 'opensea_floor', 'floor']);
+
+export type NftPriceSource = z.infer<typeof NftPriceSource>;
+
+/**
  * It is like {@link AssetInfoWithId} but with two extra properties for
  * NFTs. It contains an imageUrl (optional) which is the image associated
  * with the NFT and a collectionName (optional)
@@ -29,8 +37,7 @@ const Nft = z.object({
     .nullable()
     .transform(item => item ?? undefined),
   imageUrl: z.string().nullable(),
-  /** The price is the floor price of the NFT's collection, from CoinGecko. */
-  isFloorPrice: z.boolean(),
+  priceSource: NftPriceSource.nullable(),
   name: z.string().nullable(),
   permalink: z.string().nullable(),
   priceAsset: z.string(),

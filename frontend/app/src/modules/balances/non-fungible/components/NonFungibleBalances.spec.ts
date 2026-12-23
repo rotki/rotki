@@ -1,13 +1,13 @@
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
 import { describe, expect, it, vi } from 'vitest';
 import { defineComponent } from 'vue';
-import NftFloorPriceLabel from '@/modules/balances/nft/NftFloorPriceLabel.vue';
+import NftPriceSourceLabel from '@/modules/balances/nft/NftPriceSourceLabel.vue';
 import NonFungibleBalances from '@/modules/balances/non-fungible/components/NonFungibleBalances.vue';
 
 const { rows } = vi.hoisted(() => ({
   rows: [
-    { id: '_nft_0x1_1', isFloorPrice: true, manuallyInput: false, price: '5', priceAsset: 'ETH', priceInAsset: '1' },
-    { id: '_nft_0x1_2', isFloorPrice: false, manuallyInput: false, price: '10', priceAsset: 'ETH', priceInAsset: '2' },
+    { id: '_nft_0x1_1', priceSource: 'floor', manuallyInput: false, price: '5', priceAsset: 'ETH', priceInAsset: '1' },
+    { id: '_nft_0x1_2', priceSource: null, manuallyInput: false, price: '10', priceAsset: 'ETH', priceInAsset: '2' },
   ],
 }));
 
@@ -77,7 +77,7 @@ function createWrapper(): VueWrapper<InstanceType<typeof NonFungibleBalances>> {
       stubs: {
         FiatDisplay: true,
         LatestPriceFormDialog: true,
-        NftFloorPriceLabel: true,
+        NftPriceSourceLabel: true,
         NonFungibleBalancesActions: true,
         RuiDataTable: TableStub,
         TablePageLayout: { template: '<div><slot /></div>' },
@@ -87,11 +87,11 @@ function createWrapper(): VueWrapper<InstanceType<typeof NonFungibleBalances>> {
 }
 
 describe('modules/balances/non-fungible/components/NonFungibleBalances', () => {
-  it('should label only the prices that are the floor price of the collection', async () => {
+  it('should label the collection floor and leave prices without a source unlabeled', async () => {
     const wrapper = createWrapper();
     await flushPromises();
 
-    expect(wrapper.find('[data-row="_nft_0x1_1"]').findComponent(NftFloorPriceLabel).exists()).toBe(true);
-    expect(wrapper.find('[data-row="_nft_0x1_2"]').findComponent(NftFloorPriceLabel).exists()).toBe(false);
+    expect(wrapper.find('[data-row="_nft_0x1_1"]').getComponent(NftPriceSourceLabel).props('source')).toBe('floor');
+    expect(wrapper.find('[data-row="_nft_0x1_2"]').findComponent(NftPriceSourceLabel).exists()).toBe(false);
   });
 });

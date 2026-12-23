@@ -21,17 +21,19 @@ from rotkehlchen.constants.assets import A_ETH, A_USD
 from rotkehlchen.constants.resolver import tokenid_to_collectible_id
 from rotkehlchen.constants.timing import DAY_IN_SECONDS, HOUR_IN_SECONDS, WEEK_IN_SECONDS
 from rotkehlchen.db.filtering import NFTFilterQuery
-from rotkehlchen.db.settings import ModifiableDBSettings
+from rotkehlchen.db.settings import CachedSettings, ModifiableDBSettings
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.externalapis.coingecko import NftFloorPrice
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import GlobalDBHandler
+from rotkehlchen.inquirer import CachedPriceEntry, Inquirer
 from rotkehlchen.oracles.structures import CurrentPriceOracle
 from rotkehlchen.tests.utils.api import api_url_for, assert_proper_sync_response_with_result
 from rotkehlchen.tests.utils.factories import make_evm_address
 from rotkehlchen.tests.utils.nfts import hold_nfts_on_chain
 from rotkehlchen.types import SPAM_PROTOCOL, ChainID, ChecksumEvmAddress, Price, TokenKind
+from rotkehlchen.utils.misc import ts_now
 
 if TYPE_CHECKING:
     from rotkehlchen.api.server import APIServer
@@ -40,6 +42,7 @@ if TYPE_CHECKING:
     from rotkehlchen.externalapis.coingecko import Coingecko
 
 TEST_ACC1 = string_to_evm_address('0xc37b40ABdB939635068d3c5f13E7faF686F03B65')
+TEST_ACC2 = string_to_evm_address('0x2B888954421b424C5D3D9Ce9bB67c9bD47537d12')
 
 
 class FakeCoingecko:
@@ -206,26 +209,30 @@ def test_floor_prices_of_held_nfts(
     nfts.update_floor_prices(coingecko)  # type: ignore[arg-type]
     assert set(coingecko.asked) == {ape.evm_address, unlisted.evm_address}
 
-    def prices() -> dict[str, tuple[FVal, bool]]:
+    def prices() -> dict[str, tuple[FVal, str | None]]:
         return {
-            x['id']: (x['price_in_asset'], x['is_floor_price'])
+            x['id']: (x['price_in_asset'], x['price_source'])
             for x in nfts.get_db_nft_balances(NFTFilterQuery.make())['entries']
         }
 
     assert prices() == {  # the balances leave out the excluded ones
-        _nft_id(ape): (FVal('5.97'), True),
-        _nft_id(unlisted): (ZERO, False),
-        _nft_id(of_opensea): (FVal(3), False),
-        _nft_id(manual): (ONE, False),
-        _nft_id(shared, TEST_ACC1): (ZERO, False),
-        _nft_id(ignored): (ZERO, False),
+        _nft_id(ape): (FVal('5.97'), 'floor'),
+        _nft_id(unlisted): (ZERO, None),
+        _nft_id(of_opensea): (FVal(3), 'opensea'),
+        _nft_id(manual): (ONE, None),
+        _nft_id(shared, TEST_ACC1): (ZERO, None),
+        _nft_id(ignored): (ZERO, None),
     }
     gallery = nfts.get_all_info([TEST_ACC1], ignore_cache=True)
-    assert {x.token_identifier for x in gallery.addresses[TEST_ACC1] if x.is_floor_price} == {_nft_id(ape)}  # noqa: E501
+    assert {x.token_identifier for x in gallery.addresses[TEST_ACC1] if x.price_source == 'floor'} == {_nft_id(ape)}  # noqa: E501
 
-    # OpenSea without a price keeps the floor price, and with one replaces it
-    for opensea_price, expected in ((ZERO, (FVal('5.97'), True)), (FVal(4), (FVal(4), False))):
-        of_ape = Mock(token_identifier=_nft_id(ape), collection=None, price_in_asset=opensea_price, price_asset=A_ETH, image_url=None)  # noqa: E501
+    # OpenSea without a price keeps the floor price, and with one replaces it, saying which one
+    for opensea_price, is_floor_price, expected in (
+            (ZERO, False, (FVal('5.97'), 'floor')),
+            (FVal(4), False, (FVal(4), 'opensea_last_sale')),
+            (FVal(5), True, (FVal(5), 'opensea_floor')),
+    ):
+        of_ape = Mock(token_identifier=_nft_id(ape), collection=None, price_in_asset=opensea_price, price_asset=A_ETH, image_url=None, is_floor_price=is_floor_price)  # noqa: E501
         of_ape.name = 'Ape'
         with patch.object(nfts, '_get_all_nft_data', return_value=({TEST_ACC1: [of_ape]}, 1)):
             nfts.query_balances([TEST_ACC1])
@@ -242,9 +249,9 @@ def test_floor_prices_of_held_nfts(
     coingecko.asked.clear()
     nfts.update_floor_prices(coingecko)  # type: ignore[arg-type]
     assert coingecko.asked == []  # the ape has a manual price, and unlisted ones wait a week
-    assert prices()[_nft_id(ape)] == (FVal(10), False)
+    assert prices()[_nft_id(ape)] == (FVal(10), None)
     nfts.delete_price_for_nft(Asset(_nft_id(ape)))
-    assert prices()[_nft_id(ape)] == (FVal('5.97'), True)
+    assert prices()[_nft_id(ape)] == (FVal('5.97'), 'floor')
 
     # without CoinGecko as an oracle it is not asked, and the floor prices go
     coingecko.asked.clear()
@@ -255,7 +262,7 @@ def test_floor_prices_of_held_nfts(
     freezer.tick(WEEK_IN_SECONDS)
     nfts.update_floor_prices(coingecko)  # type: ignore[arg-type]
     assert coingecko.asked == []
-    assert prices()[_nft_id(ape)] == (ZERO, False)
+    assert prices()[_nft_id(ape)] == (ZERO, None)
     with database.user_write() as write_cursor:
         database.set_settings(write_cursor, ModifiableDBSettings(
             current_price_oracles=[CurrentPriceOracle.COINGECKO],
@@ -264,11 +271,61 @@ def test_floor_prices_of_held_nfts(
     # a floor price goes when the collection is no longer listed
     freezer.tick(DAY_IN_SECONDS)
     nfts.update_floor_prices(coingecko)  # type: ignore[arg-type]
-    assert prices()[_nft_id(ape)] == (FVal('5.97'), True)
+    assert prices()[_nft_id(ape)] == (FVal('5.97'), 'floor')
     del coingecko.prices[ape.evm_address]
     freezer.tick(DAY_IN_SECONDS)
     nfts.update_floor_prices(coingecko)  # type: ignore[arg-type]
-    assert prices()[_nft_id(ape)] == (ZERO, False)
+    assert prices()[_nft_id(ape)] == (ZERO, None)
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1, TEST_ACC2]])
+@pytest.mark.parametrize('ethereum_modules', [['nfts']])
+@pytest.mark.parametrize('mocked_current_prices', [{A_ETH: 2000}])
+@pytest.mark.parametrize(('cached_price', 'expected'), [
+    (None, (FVal(6000), 'opensea_last_sale')),  # the last sale on OpenSea
+    (FVal(7000), (FVal(7000), None)),  # an oracle priced the token in the balance query
+])
+def test_shared_erc1155_price_keeps_its_source(
+        blockchain: ChainsAggregator,
+        inquirer: Any,  # pylint: disable=unused-argument
+        cached_price: FVal | None,
+        expected: tuple[FVal, str | None],
+) -> None:
+    """Test that both owners of an ERC1155 token that OpenSea priced for only one of them show
+    where the price comes from, and that a price of an oracle is not said to be of OpenSea"""
+    database = blockchain.database
+    with database.user_write() as write_cursor:
+        database.set_settings(write_cursor, ModifiableDBSettings(
+            main_currency=A_USD.resolve_to_asset_with_oracles(),
+        ))
+    shared = _create_token(database, TokenKind.ERC1155)
+    hold_nfts_on_chain(database, {
+        _nft_id(shared, TEST_ACC1): TEST_ACC1,
+        _nft_id(shared, TEST_ACC2): TEST_ACC2,
+    })
+    nfts = blockchain.get_module('nfts')
+    assert nfts is not None
+    nfts._save_held_nfts()
+    with database.user_write() as write_cursor:
+        write_cursor.execute(
+            "UPDATE nfts SET last_price='6000', last_price_asset='USD', price_source='S' "
+            'WHERE identifier=?',
+            (_nft_id(shared, TEST_ACC1),),
+        )
+    if cached_price is not None:
+        Inquirer.set_cached_price(
+            cache_key=(Asset(shared.identifier), CachedSettings().main_currency),
+            cached_price=CachedPriceEntry(
+                price=Price(cached_price),
+                time=ts_now(),
+                oracle=CurrentPriceOracle.BLOCKCHAIN,
+            ),
+        )
+
+    entries = nfts.get_db_nft_balances(NFTFilterQuery.make())['entries']
+    assert {x['id']: (x['price'], x['price_source'], x['manually_input']) for x in entries} == {
+        _nft_id(shared, owner): (*expected, False) for owner in (TEST_ACC1, TEST_ACC2)
+    }
 
 
 @pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1]])
@@ -311,7 +368,7 @@ def test_floor_prices_are_not_edits_of_the_user(
         assert database.get_setting(cursor, 'last_write_ts') == last_write
 
     entries = nfts.get_db_nft_balances(NFTFilterQuery.make())['entries']
-    assert [(x['price_in_asset'], x['is_floor_price']) for x in entries] == [(FVal(2), True)]
+    assert [(x['price_in_asset'], x['price_source']) for x in entries] == [(FVal(2), 'floor')]
 
 
 @pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1]])
@@ -369,6 +426,6 @@ def test_floor_price_back_after_token_price_is_deleted(
         assert_proper_sync_response_with_result(response)
 
     entries = nfts.get_db_nft_balances(NFTFilterQuery.make())['entries']
-    assert [(x['price_in_asset'], x['is_floor_price'], x['manually_input']) for x in entries] == [
-        (FVal(2), True, False),
+    assert [(x['price_in_asset'], x['price_source'], x['manually_input']) for x in entries] == [
+        (FVal(2), 'floor', False),
     ]

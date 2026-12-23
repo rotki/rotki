@@ -6400,10 +6400,18 @@
       "percentage": "% of net value",
       "price_in_asset": "Price in asset"
     },
-    "floor_price": "Collection floor",
-    "floor_price_hint": "Neither you nor OpenSea set a price for this NFT, so it is valued at the floor price of its collection on CoinGecko: the lowest price an NFT of the collection is listed for.",
     "hidden_hint": "Image is hidden for safety reason, you can manage it in NFT setting.",
     "open_page": "Open the NFT balances page",
+    "price_source": {
+      "floor": "Collection floor",
+      "floor_hint": "Neither you nor OpenSea set a price for this NFT, so it is valued at the floor price of its collection on CoinGecko: the lowest price an NFT of the collection is listed for.",
+      "opensea": "OpenSea",
+      "opensea_floor": "OpenSea floor",
+      "opensea_floor_hint": "The floor price of this NFT's collection on OpenSea: the lowest price an NFT of the collection is listed for. When OpenSea also has the last sale of this NFT, rotki uses the higher of the two. Set a manual price if you value it differently.",
+      "opensea_hint": "The price that OpenSea had for this NFT: its last sale or the floor price of its collection, the higher of the two when it had both. Which one it is shows after the next update of the prices. Set a manual price if you value it differently.",
+      "opensea_last_sale": "OpenSea last sale",
+      "opensea_last_sale_hint": "The price this NFT last sold for on OpenSea. When OpenSea also has the floor price of its collection, rotki uses the higher of the two. Set a manual price if you value it differently."
+    },
     "title": "NFT Balances",
     "token_id": "Token ID"
   },

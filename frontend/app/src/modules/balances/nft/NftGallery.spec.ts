@@ -58,7 +58,7 @@ function nft(contract: string, id: number, value: number): GalleryNft {
     collection: { address: contract, name: contract === APES ? 'Apes' : 'Punks' },
     externalLink: undefined,
     imageUrl: null,
-    isFloorPrice: false,
+    priceSource: null,
     name: `#${id}`,
     permalink: null,
     price: bigNumberify(value),

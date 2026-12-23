@@ -35,7 +35,7 @@ function nft(tokenIdentifier: string, blockedDomain: string | null = null, amoun
     collection: { address: '0xc0', name: 'Collection' },
     externalLink: undefined,
     imageUrl: null,
-    isFloorPrice: false,
+    priceSource: null,
     name: tokenIdentifier,
     permalink: null,
     price: bigNumberify(1),

@@ -2,6 +2,7 @@ import type { IgnoredAssetsHandlingType } from '@/modules/assets/types';
 import type { PaginationRequestPayload } from '@/modules/core/common/common-types';
 import { NumericString } from '@rotki/common';
 import { z } from 'zod';
+import { NftPriceSource } from '@/modules/assets/nfts';
 import { PriceInformation } from '@/modules/assets/prices/price-types';
 import { CollectionCommonFields } from '@/modules/core/common/collection';
 
@@ -12,8 +13,7 @@ export const NonFungibleBalance = z.object({
   collectionName: z.string().nullable(),
   id: z.string().min(1),
   imageUrl: z.string().nullable(),
-  /** The price is the floor price of the NFT's collection, from CoinGecko. */
-  isFloorPrice: z.boolean(),
+  priceSource: NftPriceSource.nullable(),
   isLp: z.boolean().nullish(),
   name: z.string().nullable(),
 });

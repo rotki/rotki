@@ -7,7 +7,7 @@ import { AssetAmountDisplay, FiatDisplay } from '@/modules/assets/amount-display
 import LatestPriceFormDialog from '@/modules/assets/prices/latest/LatestPriceFormDialog.vue';
 import { useAssetsStore } from '@/modules/assets/use-assets-store';
 import NftDetails from '@/modules/balances/nft/NftDetails.vue';
-import NftFloorPriceLabel from '@/modules/balances/nft/NftFloorPriceLabel.vue';
+import NftPriceSourceLabel from '@/modules/balances/nft/NftPriceSourceLabel.vue';
 import { useTableEmptyState } from '@/modules/core/table/use-table-empty-state';
 import SuccessDisplay from '@/modules/shell/components/display/SuccessDisplay.vue';
 import RowActions from '@/modules/shell/components/RowActions.vue';
@@ -129,7 +129,10 @@ watch(sectionLoading, async (isLoading, wasLoading) => {
             :value="row.price"
             no-scramble
           />
-          <NftFloorPriceLabel v-if="row.isFloorPrice" />
+          <NftPriceSourceLabel
+            v-if="row.priceSource"
+            :source="row.priceSource"
+          />
         </div>
       </template>
       <template #item.actions="{ row }">
