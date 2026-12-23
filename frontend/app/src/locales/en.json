@@ -7711,6 +7711,7 @@
     "unsupported_hint": "No estimate was produced: this asset does not have enough metadata or is not supported by the local spam model."
   },
   "sponsorship": {
+    "placeholder": "Your logo and name here",
     "sponsor": "Sponsor our next release!",
     "sponsored_by": "Sponsored by:",
     "version": "Version {version}"
