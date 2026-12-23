@@ -16,6 +16,7 @@ from rotkehlchen.chain.evm.types import NodeName, WeightedNode, string_to_evm_ad
 from rotkehlchen.constants.assets import A_ETH
 from rotkehlchen.constants.misc import ONE
 from rotkehlchen.fval import FVal
+from rotkehlchen.history.data_issues.transaction_diagnostics import inspect_transaction
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.locations.constants import (
@@ -517,6 +518,15 @@ def test_classic_eth_deposit(arbitrum_one_inquirer, arbitrum_one_accounts):
             counterparty=CPT_GAS,
         ),
     ]
+
+    diagnosis = inspect_transaction(arbitrum_one_inquirer.database, events[0].group_identifier)
+    assert diagnosis is not None
+    metadata = diagnosis['transaction_metadata']
+    assert metadata['transaction_type'] == 120
+    assert metadata['block_number'] == 238195
+    assert metadata['method_selector'] == '0x679b6ded'
+    assert metadata['logs'][0]['system_contract'] == 'ArbRetryableTx'
+    assert metadata['logs'][0]['event_signature'] == 'TicketCreated'
 
     with arbitrum_one_inquirer.database.conn.read_ctx() as cursor:
         transaction, receipt = decoder.transactions.get_or_create_transaction(

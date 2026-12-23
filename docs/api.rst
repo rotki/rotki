@@ -17690,6 +17690,12 @@ All of them require the accounting update feature and return 404 when it is disa
     value and internal transactions) against the decoded events. Gas fees are left out of the
     comparison. Only saved data is used.
 
+    When the EVM transaction is available, ``transaction_metadata`` includes its block number,
+    sender, recipient, native value in wei, method selector, receipt status, transaction type,
+    log emitters and first topics, recognized signatures and nonzero internal transfers.
+    Missing receipts have null status and type. The source is ``local_unverified`` because
+    indexer errors may affect both the receipt comparison and decoded events.
+
     :reqjson string group_identifier: The transaction's event group identifier.
     :statuscode 200: The transaction diagnosis.
     :statuscode 401: No user is currently logged in.
@@ -18647,6 +18653,39 @@ Historical Balance Queries
     :statuscode 409: No archive node available for the specified chain
     :statuscode 502: Failed to query balance from archive node
 
+  .. http:post:: /api/(version)/balances/historical/onchain/changes
+
+    Compares the wallet balance change from the end of the preceding block to the end of the
+    requested block with the sum of locally decoded wallet effects, including gas. As in
+    historical balance processing, ignored assets are excluded and groups ignored for PnL
+    still affect balances. Wallet events without a transaction reference, including validator
+    withdrawals, count when their timestamp matches the block timestamp. Both archive balance
+    reads bypass the balance cache.
+    Requires premium, ``ROTKI_ACCOUNTING_UPDATE=True`` and an archive node.
+    Local history may be incomplete. Rebases and transfer fees can affect the comparison.
+
+    :reqjson string evm_chain: EVM chain name
+    :reqjson string address: Wallet address
+    :reqjson string asset: Native asset or ERC20 token on that chain
+    :reqjson integer block_number: Positive block number
+    :reqjson boolean async_query: Optional, defaults to false
+    :resjson string status: ``match`` or ``discrepancy`` for the whole block
+    :resjson string balance_before: Archive balance at the preceding block
+    :resjson string balance_after: Archive balance at the requested block
+    :resjson string onchain_change: Balance after minus balance before
+    :resjson string decoded_change: Sum of recorded wallet effects
+    :resjson string difference: On-chain change minus decoded change
+    :resjson boolean direction_mismatch: True when the two changes have opposite signs
+    :resjson list[object] transactions: Local group identifiers and signed net amounts
+    :resjson string attribution: Always ``block_only``, even with one local transaction
+    :resjson string local_coverage: Always ``unverified``
+    :statuscode 200: Comparison completed or asynchronous task started
+    :statuscode 400: Invalid block, chain, address or asset
+    :statuscode 401: User is not logged in
+    :statuscode 403: User does not have premium access
+    :statuscode 404: Accounting update is disabled
+    :statuscode 409: ``result.code`` is ``archive_node_required`` or ``archive_data_unavailable``
+
   .. http:post:: /api/(version)/balances/historical/onchain/divergence
 
     Finds the first historical balance checkpoint where rotki's tracked wallet balance starts to
@@ -18654,10 +18693,11 @@ Historical Balance Queries
     debug accounting refactor balance mismatches for a specific EVM address and asset.
 
     The search uses the processed historical balance checkpoints for the given chain, address and
-    asset, checks that an archive node is connected, then probes on-chain balances with a binary
-    search. The result identifies the last matching checkpoint and the first diverged checkpoint,
-    along with every probe performed during the search. It assumes the mismatch persists once it
-    begins; transient mismatches that later resolve are outside the scope of the search.
+    asset, checks that an archive node is connected, then probes on-chain balances directly
+    with a binary search, bypassing the balance cache. The result identifies the last matching
+    checkpoint and the first diverged checkpoint, along with every probe performed during the
+    search. It assumes the mismatch persists once it begins. Transient mismatches that later
+    resolve are outside the scope of the search.
 
     .. note::
       This endpoint is only available when the accounting refactor feature flag is enabled
@@ -18683,7 +18723,7 @@ Historical Balance Queries
 
     :reqjson string evm_chain: The EVM chain name (e.g., "ethereum", "optimism", "arbitrum_one")
     :reqjson string address: The EVM address whose wallet balance should be checked
-    :reqjson string asset: The asset identifier (native token or ERC20 token on the specified chain)
+    :reqjson string asset: Native asset, ERC20 token or individual ERC1155 token on the specified chain. ERC721 collection balances cannot verify individual tokens.
     :reqjson string[optional] tolerance: Maximum absolute difference treated as a match. Defaults to ``"0"``.
     :reqjson int[optional] to_timestamp: Inclusive upper bound, in seconds, for the checkpoints considered by the search. Checkpoints after that second are ignored, so a divergence that a later event corrects can still be found. If omitted or ``null``, all checkpoints are considered.
 
@@ -18756,7 +18796,7 @@ Historical Balance Queries
     :statuscode 401: User is not logged in
     :statuscode 403: User does not have premium access
     :statuscode 404: Accounting refactor feature flag is disabled
-    :statuscode 409: No archive node available for the specified chain or archive balance query failed
+    :statuscode 409: No archive node connected (``archive_node_required``) or archive query failed (``archive_data_unavailable``)
 
 
 Refetch transactions for a specific time period

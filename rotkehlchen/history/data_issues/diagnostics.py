@@ -16,6 +16,8 @@ from collections import Counter, defaultdict
 from itertools import starmap
 from typing import TYPE_CHECKING, Any, Final, Literal
 
+from eth_utils import is_checksum_address
+
 from rotkehlchen.accounting.cost_basis.pnl import get_unprocessed_from_ts
 from rotkehlchen.accounting.cost_basis.report import query_pnl_report_open_issue_ids
 from rotkehlchen.assets.asset import Asset
@@ -1188,6 +1190,21 @@ def explain_data_issue(database: DBHandler, issue_id: int) -> dict[str, Any]:
                 'See every candidate counterpart and why it was rejected',
                 event_identifier=event_identifier,
             ))
+
+    if (
+        issue.kind in (
+            IssueKind.NEGATIVE_BALANCE, IssueKind.CURRENT_BALANCE_MISMATCH,
+            IssueKind.MISSING_COST_BASIS, IssueKind.REBASING_TOKEN,
+        ) and issue.location in EVM_LOCATIONS and bucket.protocol is None and
+        bucket.location_label is not None and is_checksum_address(bucket.location_label) and
+        '/erc721:' not in bucket.asset
+    ):
+        explanation['next_actions'].insert(0, _action(
+            'find_balance_divergence',
+            'Check processed wallet balances against an archive node. Local receipts and '
+            'decoded events can agree even when the indexer is wrong.',
+            issue_id=issue_id,
+        ))
 
     explanation['suggested_actions'] = build_suggested_actions(
         issue=issue,

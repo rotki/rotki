@@ -508,26 +508,7 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
             )) is not None:
                 return cached_balance
 
-        if len(archive_call_order := self.get_archive_call_order()) == 0:
-            raise RemoteError(
-                f'No archive node available for {self.blockchain} to query historical balance',
-                cause=FailureCause.UNSUPPORTED,
-            )
-
-        result = self._query(
-            method=self._get_balance,
-            call_order=archive_call_order,
-            address=address,
-            block_identifier=block_number,
-        )
-        try:
-            balance = from_wei(FVal(result))
-        except ValueError as e:
-            raise RemoteError(
-                f'The archive nodes returned a balance that is not a number: {result}',
-                cause=FailureCause.BAD_DATA,
-            ) from e
-
+        balance = self.query_archive_balance(address=address, block_number=block_number)
         if save_query:
             self._cache_historical_balance(address, self.native_token, balance, queried_timestamp, block_number)  # noqa: E501
         return balance
@@ -639,25 +620,52 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
             )) is not None:
                 return cached_balance
 
+        balance = self.query_archive_balance(
+            address=address, block_number=block_number, token=token,
+        )
+        if queried_timestamp is not None:
+            self._cache_historical_balance(address, token, balance, queried_timestamp, block_number)  # noqa: E501
+        return balance
+
+    def query_archive_balance(
+            self,
+            address: ChecksumEvmAddress,
+            block_number: int,
+            token: EvmToken | None = None,
+    ) -> FVal:
+        """Read directly from an archive node without reading or updating the balance cache.
+        A missing token selects the native asset. Raises RemoteError on lookup failure.
+        """
         if len(archive_call_order := self.get_archive_call_order()) == 0:
             raise RemoteError(
                 f'No archive node available for {self.blockchain} to query historical balance',
                 cause=FailureCause.UNSUPPORTED,
             )
 
-        try:
-            balance = self.query_token_balance(
-                address=address,
-                token=token,
-                call_order=archive_call_order,
-                block_identifier=block_number,
-            )
-        except BlockchainQueryError as e:
-            raise RemoteError(str(e), cause=FailureCause.REMOTE_REJECTED) from e
+        if token is not None:
+            try:
+                return self.query_token_balance(
+                    address=address,
+                    token=token,
+                    call_order=archive_call_order,
+                    block_identifier=block_number,
+                )
+            except BlockchainQueryError as e:
+                raise RemoteError(str(e), cause=FailureCause.REMOTE_REJECTED) from e
 
-        if queried_timestamp is not None:
-            self._cache_historical_balance(address, token, balance, queried_timestamp, block_number)  # noqa: E501
-        return balance
+        result = self._query(
+            method=self._get_balance,
+            call_order=archive_call_order,
+            address=address,
+            block_identifier=block_number,
+        )
+        try:
+            return from_wei(FVal(result))
+        except ValueError as e:
+            raise RemoteError(
+                f'The archive nodes returned a balance that is not a number: {result}',
+                cause=FailureCause.BAD_DATA,
+            ) from e
 
     def has_archive_node(self) -> bool:
         """Check if any connected RPC node is an archive node."""

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import secrets
 import threading
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any, Final
@@ -29,10 +30,10 @@ from rotkehlchen.mcp.analytics import (
     READABLE_LOCATION_LABELS,
     _hash_identifier,
     _scrub_identifiers,
-    _session_seed,
     on_session_change,
     resolve_hashed_value,
 )
+from rotkehlchen.mcp.constants import STRICT_CHAIN_FIELDS
 
 if TYPE_CHECKING:
     from rotkehlchen.mcp.constants import PrivacyMode
@@ -49,6 +50,7 @@ ACCOUNT_KEYS: Final = frozenset({
 TRANSACTION_KEYS: Final = frozenset({
     'group_identifier',
     'group_identifiers',
+    'topic0',
     'tx_hash',
     'tx_ref',
     'transfer_id',
@@ -86,10 +88,34 @@ class ReferenceRegistry:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._values: dict[str, Any] = {}
+        self._blocks: dict[str, tuple[str, int]] = {}
+        self._seed = secrets.token_bytes(32)
+        self.generation = 0
 
     def clear(self) -> None:
         with self._lock:
             self._values.clear()
+            self._blocks.clear()
+            self.generation += 1
+            self._seed = secrets.token_bytes(32)
+
+    def block_reference(self, location: str, number: int) -> str:
+        """Bind a block to its chain and the current user and privacy session."""
+        with self._lock:
+            digest = hmac.new(
+                self._seed, f'{location}:{number}'.encode(), sha256,
+            ).hexdigest()[:16]
+            reference = f'block_{digest}'
+            self._blocks[reference] = (location, number)
+            return reference
+
+    def resolve_block(self, reference: str, location: str) -> int:
+        with self._lock:
+            if (block := self._blocks.get(reference)) is not None and block[0] == location:
+                return block[1]
+        raise UnknownReferenceError(
+            'Unknown, expired or wrong-chain block reference. Repeat the diagnosis for this chain',
+        )
 
     @staticmethod
     def reference(value: str) -> str:
@@ -98,13 +124,13 @@ class ReferenceRegistry:
 
     def bucket_reference(self, bucket: dict[str, Any]) -> str:
         canonical = {key: bucket.get(key) for key in sorted(BUCKET_KEYS)}
-        digest = hmac.new(
-            _session_seed,
-            json.dumps(canonical, sort_keys=True).encode(),
-            sha256,
-        ).hexdigest()[:16]
-        reference = f'bucket_{digest}'
         with self._lock:
+            digest = hmac.new(
+                self._seed,
+                json.dumps(canonical, sort_keys=True).encode(),
+                sha256,
+            ).hexdigest()[:16]
+            reference = f'bucket_{digest}'
             self._values[reference] = canonical
         return reference
 
@@ -155,7 +181,12 @@ def _issue_id(value: dict[str, Any]) -> Any:
     return value.get('id') if value.keys() >= {'id', 'kind', 'state'} else None
 
 
-def sanitize(value: Any, privacy_mode: PrivacyMode, key: str | None = None) -> Any:
+def sanitize(
+        value: Any,
+        privacy_mode: PrivacyMode,
+        key: str | None = None,
+        location: str | None = None,
+) -> Any:
     """Return a copy of a diagnosis payload that is safe to hand to the agent.
 
     Every bucket gets a ``bucket_ref`` the agent can pass back, and every data issue an
@@ -163,6 +194,7 @@ def sanitize(value: Any, privacy_mode: PrivacyMode, key: str | None = None) -> A
     naming a transaction also gets the ``ui_route`` that opens it in rotki.
     """
     if isinstance(value, dict):
+        location = value.get('location', location)
         is_ignore_action = value.get('action') in ('ignore_action', 'ignore_group')
         sanitized = {
             child_key: (
@@ -171,14 +203,22 @@ def sanitize(value: Any, privacy_mode: PrivacyMode, key: str | None = None) -> A
                         param_val,
                         privacy_mode=privacy_mode,
                         key='group_identifier' if param_key == 'data' else param_key,
+                        location=location,
                     )
                     for param_key, param_val in child.items()
                 }
                 if is_ignore_action and child_key == 'params' and isinstance(child, dict)
-                else sanitize(child, privacy_mode=privacy_mode, key=child_key)
+                else sanitize(child, privacy_mode=privacy_mode, key=child_key, location=location)
             )
             for child_key, child in value.items()
+            if privacy_mode != 'strict' or child_key not in STRICT_CHAIN_FIELDS
         }
+        if privacy_mode == 'strict' and 'block_number' in value:
+            number = value['block_number']
+            sanitized['block_ref'] = (
+                _registry.block_reference(location, number)
+                if location and isinstance(number, int) and number > 0 else None
+            )
         if value.keys() >= BUCKET_KEYS:
             sanitized['bucket_ref'] = _registry.bucket_reference(value)
         if (
@@ -199,7 +239,7 @@ def sanitize(value: Any, privacy_mode: PrivacyMode, key: str | None = None) -> A
                 sanitized['issue_ui_route'] = f'{DATA_ISSUE_ROUTE}{issue_id}'
         return sanitized
     if isinstance(value, list):
-        return [sanitize(item, privacy_mode=privacy_mode, key=key) for item in value]
+        return [sanitize(item, privacy_mode, key, location) for item in value]
     if privacy_mode == 'raw':
         if isinstance(value, str) and key in TRANSACTION_KEYS:
             _registry.reference(value)  # so a hash taken from analytics still resolves

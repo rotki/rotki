@@ -31,6 +31,14 @@ MCP accounting guidance
 
 * MCP initialization now guides assistants through accounting diagnostics, supported repairs and verification using only rotki MCP tools.
 * The ``get_realized_pnl`` tool description clarifies that ``total_realized_pnl`` and each breakdown row's ``realized_pnl`` are taxable only. Add the corresponding tax-free amount to get overall PnL.
+* Added read-only MCP tools ``find_balance_divergence`` and ``compare_onchain_balance_changes`` for EVM wallet investigations using configured archive nodes.
+* Added ``POST /balances/historical/onchain/changes`` and structured archive availability errors for both balance diagnostics. Both bypass the balance cache. Divergence rejects ERC721 assets and retains per-token ERC1155 support.
+* Transaction diagnostics now include unverified local EVM metadata. Eligible issue explanations suggest an archive check.
+* MCP ``info`` reports the active ``privacy_mode``, or null when unavailable. Accounting responses are withheld when the session changes during a request.
+* In strict mode, use ``block_ref`` from transaction inspection or divergence search for block comparisons. Block references expire on user or mode changes. Diagnostics omit log, trace and sequence indexes. Strict analytics reports relative sequence order within each loaded group.
+* Block comparisons include wallet events without a transaction reference, such as validator withdrawals, at the block timestamp.
+* MCP accounting requests that time out return ``backend_timeout`` with the verified privacy mode.
+* Running and completed remediation tasks can be retrieved by ID after a temporary privacy settings failure. Changing users or privacy modes discards pending and completed tasks from the previous session.
 
 Solana transaction sync
 -----------------------

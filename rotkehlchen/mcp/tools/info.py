@@ -1,6 +1,7 @@
 import asyncio
 from typing import Any
 
+from rotkehlchen.mcp.analytics import sync_privacy_mode
 from rotkehlchen.mcp.backend import BackendQueryError, get_backend_config, request_api
 from rotkehlchen.mcp.registry import register_tool
 from rotkehlchen.utils.version_check import get_current_version
@@ -53,23 +54,31 @@ def _get_backend_status() -> dict[str, Any]:
             params={'check_for_updates': False},
         )
         status['version'] = _extract_backend_version(info_payload)
-    except BackendQueryError as e:
-        status['message'] = str(e)
+    except BackendQueryError:
+        status['message'] = 'Could not connect to rotki backend or read its status'
 
     return status
 
 
 def get_info() -> dict[str, Any]:
     """Return the MCP version and unlocked backend connectivity status."""
+    backend = _get_backend_status()
+    mode = None
+    if backend['unlocked']:
+        try:
+            sync_privacy_mode()
+        except BackendQueryError:
+            backend['message'] = 'Cannot verify the active privacy mode. Check rotki and retry.'
+        else:
+            mode = get_backend_config().privacy_mode
     return {
-        'mcp': {
-            'version': str(get_current_version().our_version),
-        },
-        'backend': _get_backend_status(),
+        'mcp': {'version': str(get_current_version().our_version)},
+        'backend': backend,
+        'privacy_mode': mode,
     }
 
 
 @register_tool(name='info', premium=False)
 async def info() -> dict[str, Any]:
-    """Return rotki version and verify connectivity to the unlocked backend."""
+    """Return rotki version, connectivity and the active privacy_mode, null if unverified."""
     return await asyncio.to_thread(get_info)

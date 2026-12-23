@@ -12,13 +12,16 @@ from rotkehlchen.api.websockets.typedefs import WSMessageType
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.assets.utils import get_or_create_evm_token
 from rotkehlchen.balances.historical import HistoricalBalancesManager
+from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.constants import DAY_IN_SECONDS, HOUR_IN_SECONDS, ONE
-from rotkehlchen.constants.assets import A_BTC, A_ETH, A_EUR, A_USD
+from rotkehlchen.constants.assets import A_BTC, A_ETH, A_EUR, A_USD, A_USDC
 from rotkehlchen.db.cache import DBCacheStatic
 from rotkehlchen.db.constants import HistoryMappingState
 from rotkehlchen.db.evmtx import DBEvmTx
 from rotkehlchen.db.history_events import DBHistoryEvents
+from rotkehlchen.errors.cause import FailureCause
+from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.errors.price import NoPriceForGivenTimestamp
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.data_issues.bucket_checks import BucketStatus
@@ -30,6 +33,7 @@ from rotkehlchen.history.data_issues.types import (
 )
 from rotkehlchen.history.events.structures.asset_movement import AssetMovement
 from rotkehlchen.history.events.structures.base import HistoryEvent
+from rotkehlchen.history.events.structures.eth2 import EthWithdrawalEvent
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.history.events.structures.swap import create_swap_events
 from rotkehlchen.history.events.structures.types import (
@@ -1099,7 +1103,7 @@ def test_find_onchain_historical_balance_divergence(
     with (
         patch.object(
             node_inquirer,
-            'get_historical_native_balance',
+            'query_archive_balance',
             side_effect=[FVal(9), FVal(1), FVal(5), FVal(7)],
         ) as balance_mock,
         patch.object(
@@ -1135,10 +1139,26 @@ def test_find_onchain_historical_balance_divergence(
     assert [probe['event']['block_number'] for probe in result['probes']] == [7, 1, 4, 5]
     assert balance_mock.call_count == 4
 
+    with (
+        patch.object(node_inquirer, 'has_archive_node', return_value=True),
+        patch.object(node_inquirer, 'query_archive_balance', side_effect=RemoteError(
+            'provider details', cause=FailureCause.RATE_LIMITED,
+        )),
+    ):
+        failed = requests.post(
+            api_url_for(rotkehlchen_api_server, 'onchainhistoricalbalancedivergenceresource'),
+            json={'evm_chain': 'ethereum', 'address': user_address, 'asset': A_ETH.identifier},
+        )
+    assert failed.status_code == HTTPStatus.CONFLICT
+    assert failed.json()['cause'] == FailureCause.RATE_LIMITED
+    assert failed.json()['result']['code'] == 'archive_data_unavailable'
+    assert 'at block 7' in failed.json()['message']
+    assert 'provider details' not in failed.json()['message']
+
     # A later correction must not hide the divergence when investigating an earlier issue.
     with (
         patch.object(node_inquirer, 'has_archive_node', return_value=True),
-        patch.object(node_inquirer, 'get_historical_native_balance', return_value=FVal(8)),
+        patch.object(node_inquirer, 'query_archive_balance', return_value=FVal(8)),
     ):
         latest = assert_proper_sync_response_with_result(requests.post(
             api_url_for(rotkehlchen_api_server, 'onchainhistoricalbalancedivergenceresource'),
@@ -1150,7 +1170,7 @@ def test_find_onchain_historical_balance_divergence(
         patch.object(node_inquirer, 'has_archive_node', return_value=True),
         patch.object(
             node_inquirer,
-            'get_historical_native_balance',
+            'query_archive_balance',
             side_effect=[FVal(7), FVal(1), FVal(3), FVal(5)],
         ) as bounded_mock,
     ):
@@ -1176,7 +1196,7 @@ def test_find_onchain_historical_balance_divergence(
         patch.object(node_inquirer, 'has_archive_node', return_value=True),
         patch.object(
             node_inquirer,
-            'get_historical_native_balance',
+            'query_archive_balance',
             side_effect=AssertionError('no checkpoints should require no archive queries'),
         ),
     ):
@@ -2533,3 +2553,178 @@ def test_get_historical_asset_amounts_no_events(
         contained_in_msg='No historical data found',
         status_code=HTTPStatus.NOT_FOUND,
     )
+
+
+@pytest.mark.parametrize('start_with_valid_premium', [True])
+def test_divergence_rejects_erc721(rotkehlchen_api_server: APIServer) -> None:
+    db = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
+    nft = get_or_create_evm_token(
+        userdb=db, evm_address=make_evm_address(), chain_id=ChainID.ETHEREUM,
+        token_kind=TokenKind.ERC721, collectible_id='182', decimals=0,
+    )
+    assert_error_response(
+        response=requests.post(
+            api_url_for(rotkehlchen_api_server, 'onchainhistoricalbalancedivergenceresource'),
+            json={'evm_chain': 'ethereum', 'address': make_evm_address(), 'asset': nft.identifier},
+        ),
+        contained_in_msg='ERC721 balanceOf counts the collection',
+        status_code=HTTPStatus.BAD_REQUEST,
+    )
+
+
+@pytest.mark.parametrize('start_with_valid_premium', [True])
+@pytest.mark.parametrize('have_decoders', [True])
+@pytest.mark.parametrize('ethereum_manager_connect_at_start', [()])
+def test_compare_onchain_balance_changes(rotkehlchen_api_server: APIServer) -> None:
+    rotki = rotkehlchen_api_server.rest_api.rotkehlchen
+    db = rotki.data.db
+    node = rotki.chains_aggregator.ethereum.node_inquirer
+    address = make_evm_address()
+    url = api_url_for(rotkehlchen_api_server, 'onchainbalancechangesresource')
+    payload = {'evm_chain': 'ethereum', 'address': address, 'asset': 'ETH', 'block_number': 42}
+    invalid = requests.post(url, json=payload | {'block_number': 0})
+    assert invalid.status_code == HTTPStatus.BAD_REQUEST
+    with patch.object(node, 'has_archive_node', return_value=False):
+        response = requests.post(url, json=payload)
+        assert response.status_code == HTTPStatus.CONFLICT
+        assert response.json()['result']['code'] == 'archive_node_required'
+
+    hashes = [make_evm_tx_hash() for _ in range(3)]
+    with db.user_write() as cursor:
+        DBEvmTx(db).add_transactions(
+            write_cursor=cursor,
+            evm_transactions=[
+                EvmTransaction(
+                    tx_hash=tx_hash,
+                    chain_id=ChainID.ETHEREUM,
+                    timestamp=Timestamp(START_TS + idx),
+                    block_number=42 if idx < 2 else 43,
+                    from_address=address,
+                    to_address=make_evm_address(),
+                    value=0,
+                    gas=21000,
+                    gas_price=1,
+                    gas_used=21000,
+                    input_data=b'',
+                    nonce=idx,
+                )
+                for idx, tx_hash in enumerate(hashes)
+            ],
+            relevant_address=None,
+        )
+        DBHistoryEvents(db).add_history_events(
+            write_cursor=cursor,
+            history=[
+                EvmEvent(
+                    tx_ref=hashes[idx],
+                    sequence_index=sequence,
+                    timestamp=TimestampMS((START_TS + idx) * 1000),
+                    location=LOCATION_ETHEREUM,
+                    event_type=event_type,
+                    event_subtype=(
+                        HistoryEventSubType.FEE if sequence else HistoryEventSubType.NONE
+                    ),
+                    counterparty=CPT_GAS if sequence else None,
+                    asset=A_ETH,
+                    amount=FVal(amount),
+                    location_label=address,
+                )
+                for idx, sequence, event_type, amount in (
+                    (0, 0, HistoryEventType.SPEND, '0.02'),
+                    (0, 1, HistoryEventType.SPEND, '0.001'),
+                    (1, 0, HistoryEventType.RECEIVE, '0.01'),
+                    (2, 0, HistoryEventType.RECEIVE, '1'),
+                )
+            ],
+        )
+
+        # Ignoring a group for PnL does not remove its wallet movement from checkpoints.
+        db.add_to_ignored_action_ids(write_cursor=cursor, identifiers=[f'1{hashes[1]}'])
+        for asset in (A_ETH, A_USDC):
+            for block in (41, 42):
+                db.set_historical_balance_cache(
+                    write_cursor=cursor, blockchain=SupportedBlockchain.ETHEREUM,
+                    address=address, asset=asset, amount=ONE, timestamp=Timestamp(START_TS),
+                    block_number=block,
+                )
+
+    with (
+        patch.object(node, 'has_archive_node', return_value=True),
+        patch.object(node, 'get_block_timestamp', return_value=START_TS + 2),
+        patch.object(node, 'get_archive_call_order', return_value=[object()]),
+        patch.object(node, '_query', side_effect=[0, 19_999_885_012_506_812]) as query,
+    ):
+        result = assert_proper_sync_response_with_result(requests.post(url, json=payload))
+        assert [call.kwargs['block_identifier'] for call in query.call_args_list] == [41, 42]
+        assert result['status'] == 'discrepancy'
+        assert result['direction_mismatch'] is True
+        assert result['decoded_change'] == '-0.011'
+        assert result['onchain_change'] == '0.019999885012506812'
+        assert result['attribution'] == 'block_only'
+        assert len(result['transactions']) == 2
+
+    with (
+        patch.object(node, 'has_archive_node', return_value=True),
+        patch.object(node, 'get_block_timestamp', return_value=START_TS + 2),
+        patch.object(node, 'get_archive_call_order', return_value=[object()]),
+        patch.object(node, 'call_contract', return_value=2_000_000) as contract,
+    ):
+        result = assert_proper_sync_response_with_result(requests.post(
+            url, json=payload | {'asset': A_USDC.identifier},
+        ))
+        assert result['status'] == 'match'
+        assert result['balance_before'] == result['balance_after'] == '2'
+        assert [call.kwargs['block_identifier'] for call in contract.call_args_list] == [41, 42]
+        assert result['transactions'] == []
+
+    with (
+        patch.object(node, 'has_archive_node', return_value=True),
+        patch.object(
+            node, 'query_archive_balance',
+            side_effect=RemoteError('pruned', cause=FailureCause.NETWORK),
+        ),
+    ):
+        response = requests.post(url, json=payload)
+        assert response.status_code == HTTPStatus.CONFLICT
+        assert response.json()['result']['code'] == 'archive_data_unavailable'
+
+
+@pytest.mark.parametrize('start_with_valid_premium', [True])
+@pytest.mark.parametrize('have_decoders', [True])
+@pytest.mark.parametrize('ethereum_manager_connect_at_start', [()])
+def test_compare_onchain_validator_withdrawal(rotkehlchen_api_server: APIServer) -> None:
+    rotki = rotkehlchen_api_server.rest_api.rotkehlchen
+    db = rotki.data.db
+    node = rotki.chains_aggregator.ethereum.node_inquirer
+    address = make_evm_address()
+    track_blockchain_account(db, address)
+    withdrawal = EthWithdrawalEvent(
+        validator_index=42, timestamp=ts_sec_to_ms(START_TS), amount=FVal('0.017348384'),
+        withdrawal_address=address, is_exit=False,
+    )
+    with db.user_write() as cursor:
+        DBHistoryEvents(db).add_history_events(write_cursor=cursor, history=[
+            withdrawal,
+            EthWithdrawalEvent(
+                validator_index=43, timestamp=ts_sec_to_ms(DAY_AFTER_START_TS), amount=ONE,
+                withdrawal_address=address, is_exit=False,
+            ),
+        ])
+
+    with (
+        patch.object(node, 'has_archive_node', return_value=True),
+        patch.object(node, 'get_block_timestamp', return_value=START_TS),
+        patch.object(node, 'query_archive_balance', side_effect=[ONE, ONE + withdrawal.amount]),
+    ):
+        result = assert_proper_sync_response_with_result(requests.post(
+            api_url_for(rotkehlchen_api_server, 'onchainbalancechangesresource'),
+            json={
+                'evm_chain': 'ethereum', 'address': address, 'asset': 'ETH',
+                'block_number': 18573000,
+            },
+        ))
+    assert result['status'] == 'match'
+    assert result['decoded_change'] == result['onchain_change'] == '0.017348384'
+    assert result['transactions'] == [
+        {'group_identifier': withdrawal.group_identifier, 'net_amount': '0.017348384'},
+    ]

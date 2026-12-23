@@ -26,6 +26,7 @@ from rotkehlchen.mcp.backend import (
     query_settings,
     set_privacy_mode,
 )
+from rotkehlchen.mcp.constants import STRICT_CHAIN_FIELDS
 from rotkehlchen.mcp.taxonomy import resolve_direction, resolve_group
 
 if TYPE_CHECKING:
@@ -157,18 +158,17 @@ SQL_ERROR_HINT: Final = (
 # top of the column allowlist; catches e.g. an address inside a counterparty product url).
 SENSITIVE_IDENTIFIER_RE: Final = re.compile(
     r'(?:'
-    r'0x[a-fA-F0-9]{40}|'           # EVM address
-    r'0x[a-fA-F0-9]{64}|'           # EVM tx/hash
+    r'0[xX](?:[a-fA-F0-9]{64}|[a-fA-F0-9]{40})|'  # match a full hash before an address
     r'(?:bc1|tb1)[ac-hj-np-z02-9]{20,90}|'  # bech32 BTC
     r'[13][a-km-zA-HJ-NP-Z1-9]{25,34}|'     # base58 BTC
     r'[1-9A-HJ-NP-Za-km-z]{32,44}'  # base58 (Solana etc.)
     r')',
 )
 
-# Per-process random seed so the same identifier hashes consistently within a session
+# Per-session random seed so the same identifier hashes consistently within a session
 # (GROUP BY / joins over the hash still work) but is not linkable across sessions or back
 # to the real value.
-_session_seed: Final = secrets.token_bytes(32)
+_session_seed = secrets.token_bytes(32)
 
 
 @dataclass(frozen=True)
@@ -222,7 +222,8 @@ def _scrub_identifiers(value: str) -> str:
 
 
 _KNOWN_COLUMN_NAMES: Final = tuple(sorted(
-    TEXT_COLUMN_NAMES | STRICT_IDENTIFIER_COLUMN_NAMES | SAFE_PASSTHROUGH_COLUMN_NAMES,
+    TEXT_COLUMN_NAMES | STRICT_IDENTIFIER_COLUMN_NAMES | SAFE_PASSTHROUGH_COLUMN_NAMES |
+    STRICT_CHAIN_FIELDS,
     key=len,
     reverse=True,
 ))
@@ -288,6 +289,11 @@ def _sanitize_row(row: dict[str, Any], privacy_mode: PrivacyMode) -> dict[str, A
     )
     sanitized: dict[str, Any] = {}
     for column, value in row.items():
+        if (
+            privacy_mode == 'strict' and
+            _base_column_name(column.removesuffix('_float')) in STRICT_CHAIN_FIELDS
+        ):
+            continue
         base = _base_column_name(column)
         if base in TEXT_COLUMN_NAMES:
             has_value = value not in (None, '')
@@ -504,6 +510,7 @@ def _load_history_events(scope: AnalyticsScope) -> TableData:
     # unless they explicitly bound it with --max-events to limit load time on a huge history.
     max_events = get_backend_config().max_events
     rows: list[dict[str, Any]] = []
+    sequences: dict[str, list[tuple[int, int]]] = {}
     offset = 0
     entries_found: int | None = None
     entries_total: int | None = None
@@ -542,10 +549,16 @@ def _load_history_events(scope: AnalyticsScope) -> TableData:
                 break
         else:
             consecutive_empty = 0
-            rows.extend(
-                _sanitize_row(_flatten(_promote_entry(entry)), scope.privacy_mode)
-                for entry in _iter_entries(entries)
-            )
+            for entry in _iter_entries(entries):
+                event = _promote_entry(entry)
+                row = _sanitize_row(_flatten(event), scope.privacy_mode)
+                if (
+                    scope.privacy_mode == 'strict' and
+                    isinstance(group := row.get('group_identifier_hash'), str) and
+                    isinstance(index := event.get('sequence_index'), int)
+                ):
+                    sequences.setdefault(group, []).append((index, len(rows)))
+                rows.append(row)
 
         offset += PAGE_SIZE
         if isinstance(entries_found, int) and offset >= entries_found:
@@ -553,6 +566,11 @@ def _load_history_events(scope: AnalyticsScope) -> TableData:
 
     if max_events is not None and len(rows) > max_events:
         rows = rows[:max_events]
+    # EVM sequence indexes can be raw log positions. Preserve order across pages without
+    # exposing those positions or gaps left by events outside the loaded range.
+    for positions in sequences.values():
+        for rank, (_, row_index) in enumerate(sorted(x for x in positions if x[1] < len(rows))):
+            rows[row_index]['sequence_index'] = rank
     cache_truncated = (
         max_events is not None and
         isinstance(entries_found, int) and
@@ -1033,7 +1051,7 @@ class AnalyticsSession:
 
 
 _analytics_session = AnalyticsSession()
-_privacy_mode_lock = threading.Lock()
+PRIVACY_MODE_LOCK: Final = threading.RLock()
 _session_user: str | None = None
 
 
@@ -1048,8 +1066,8 @@ def sync_privacy_mode() -> AnalyticsSession:
     one user under one privacy mode, so they are all dropped when either changes. Otherwise a
     reference handed out for one user could resolve against another user's database.
     """
-    global _session_user  # noqa: PLW0603  -- the user the session state was built for
-    with _privacy_mode_lock:
+    global _session_user, _session_seed  # noqa: PLW0603  -- the user the session state was built for
+    with PRIVACY_MODE_LOCK:
         user = query_logged_in_user()
         privacy_mode = query_settings().get('mcp_privacy_mode')
         if not isinstance(privacy_mode, str) or privacy_mode not in VALID_PRIVACY_MODES:
@@ -1059,6 +1077,7 @@ def sync_privacy_mode() -> AnalyticsSession:
         if mode_changed or user != _session_user:
             _session_user = user
             _analytics_session.clear()
+            _session_seed = secrets.token_bytes(32)
             _hashed_values.clear()
             for callback in _session_change_callbacks:
                 callback()
