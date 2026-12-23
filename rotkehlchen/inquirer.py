@@ -1869,10 +1869,14 @@ class Inquirer:
             same_day=True,
         )
         ecb = Inquirer()._ecb
-        if price_cache_entry and (
-            price_cache_entry.source != HistoricalPriceOracle.ECB or not ecb.refresh_due
-        ):
-            return price_cache_entry.price
+        # Current lookups cache the whole X-Rates table. Even a cached fallback
+        # must give ECB a chance to supply the historical rate for this day.
+        fallback = None
+        if price_cache_entry is not None:
+            if price_cache_entry.source == HistoricalPriceOracle.XRATESCOM:
+                fallback = price_cache_entry.price
+            elif price_cache_entry.source != HistoricalPriceOracle.ECB or not ecb.refresh_due:
+                return price_cache_entry.price
 
         ecb_error = None
         try:
@@ -1884,6 +1888,9 @@ class Inquirer:
                 return rate
         except RemoteError as e:
             ecb_error = e
+
+        if fallback is not None:
+            return fallback
 
         if (rate := Inquirer._query_fiat_rates_sources(
             queries=(

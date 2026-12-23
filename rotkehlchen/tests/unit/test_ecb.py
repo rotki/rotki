@@ -290,3 +290,42 @@ def test_stale_archive_remains_usable_during_outage(tmp_path: Path) -> None:
         assert ecb.query('EUR', 'USD', FRIDAY) == FVal('1.2')
         assert ecb.query('EUR', 'GBP', FRIDAY) == FVal('0.8')
         download.assert_called_once()
+
+
+@pytest.mark.parametrize('use_clean_caching_directory', [True])
+@pytest.mark.parametrize('should_mock_current_price_queries', [False])
+@pytest.mark.parametrize('current_first', [True, False])
+def test_current_quotes_do_not_mask_ecb(
+        inquirer: Inquirer,
+        tmp_path: Path,
+        current_first: bool,
+) -> None:
+    usd, eur = A_USD.resolve_to_fiat_asset(), A_EUR.resolve_to_fiat_asset()
+    jpy = A_JPY.resolve_to_fiat_asset()
+    query = inquirer.query_historical_fiat_exchange_rates
+    rate = 1 / FVal('1.2')
+    with (
+        patch.object(inquirer, '_ecb', ECBRates(tmp_path, persist=True)),
+        patch(DOWNLOAD, return_value=archive()),
+        patch('rotkehlchen.inquirer.ts_now', return_value=FRIDAY) as now,
+        patch('rotkehlchen.externalapis.ecb.ts_now', now),
+        patch('rotkehlchen.inquirer.get_current_xratescom_exchange_rates', return_value={
+            eur: Price(FVal('0.81')), jpy: Price(FVal(120)),
+        }) as current,
+    ):
+        if not current_first:
+            assert query(usd, eur, FRIDAY) == rate
+        assert inquirer._query_fiat_pair(usd, jpy) is not None
+        current.assert_called_once_with(usd)
+        assert query(usd, eur, FRIDAY) == rate
+        now.return_value = Timestamp(FRIDAY + DAY_IN_SECONDS)
+        assert query(usd, eur, FRIDAY) == rate
+        for offset in (0, 3600):
+            entry = GlobalDBHandler.get_historical_prices(
+                [(usd, eur, Timestamp(FRIDAY + offset))], DAY_IN_SECONDS,
+            )[0]
+            assert entry is not None and entry.price == rate
+        GlobalDBHandler.add_single_historical_price(HistoricalPrice(
+            usd, eur, HistoricalPriceOracle.MANUAL, FRIDAY, Price(FVal('0.9')),
+        ))
+        assert query(usd, eur, FRIDAY) == FVal('0.9')

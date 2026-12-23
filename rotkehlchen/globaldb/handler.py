@@ -98,6 +98,12 @@ if TYPE_CHECKING:
     from rotkehlchen.user_messages import MessagesAggregator
 
 MANUAL_SERIALIZED: Final = HistoricalPriceOracle.MANUAL.serialize_for_db()
+# Daily X-Rates rows may be incidental quotes from a current rate lookup.
+# At the same timestamp prefer a manual price, then ECB, then other sources.
+DEFAULT_PRICE_ORDER: Final = (
+    f"CASE WHEN source_type='{MANUAL_SERIALIZED}' THEN 0 "
+    f"WHEN source_type='{HistoricalPriceOracle.ECB.serialize_for_db()}' THEN 1 ELSE 2 END"
+)
 HISTORICAL_PRICE_MISS_TTL_SECONDS: Final = MONTH_IN_SECONDS
 # How often expired price misses are deleted. A deletion scans the whole table, since
 # nothing indexes checked_at, so it runs at most this often instead of with every write.
@@ -152,13 +158,14 @@ def _prioritize_manual_balances_query(
     Priority is:
       1. row with timestamp closest to ``timestamp``
       2. for equally-close rows, manual prices first
-      3. then explicit source order (if provided)
+      3. then explicit source order, or ECB first by default
       4. any non-listed sources last
     """
-    bindings: list = [MANUAL_SERIALIZED]
     if sources is None:
-        source_priority_case = 'CASE WHEN source_type=? THEN 0 ELSE 1 END'
+        source_priority_case = DEFAULT_PRICE_ORDER
+        bindings: list = []
     else:
+        bindings = [MANUAL_SERIALIZED]
         # assign a numerical priority to the rows based on the oracle priority order
         # so then the SQL query sorts by it
         case_parts, priority = ['CASE WHEN source_type=? THEN 0'], 1
@@ -1538,8 +1545,6 @@ class GlobalDBHandler:
 
         serialized_source = source.serialize_for_db() if source is not None else None
         if serialized_source is None:
-            # MANUAL serializes to 'A' (smallest source_type via DBCharEnumMixIn), so
-            # ORDER BY source_type ASC picks MANUAL first at any matched timestamp.
             daily_sources = (
                 f"'{HistoricalPriceOracle.XRATESCOM.serialize_for_db()}',"
                 f"'{HistoricalPriceOracle.ECB.serialize_for_db()}'"
@@ -1549,7 +1554,7 @@ class GlobalDBHandler:
                 'FROM price_history '
                 'WHERE from_asset=? AND to_asset=? AND timestamp BETWEEN ? AND ? '
                 f'AND (timestamp < ? OR source_type NOT IN ({daily_sources})) '
-                'ORDER BY timestamp ASC, source_type ASC LIMIT 1'
+                f'ORDER BY timestamp ASC, {DEFAULT_PRICE_ORDER}, source_type ASC LIMIT 1'
             )
             left_query = (
                 'SELECT from_asset, to_asset, source_type, timestamp, price '
@@ -1560,7 +1565,7 @@ class GlobalDBHandler:
                 f'    AND (timestamp >= ? OR source_type NOT IN ({daily_sources})) '
                 '    ORDER BY timestamp DESC LIMIT 1'
                 f') AND (timestamp >= ? OR source_type NOT IN ({daily_sources})) '
-                'ORDER BY source_type ASC LIMIT 1'
+                f'ORDER BY {DEFAULT_PRICE_ORDER}, source_type ASC LIMIT 1'
             )
         else:
             right_query = (

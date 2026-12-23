@@ -781,7 +781,7 @@ def test_price_priority_order():
     """Test to ensure that we detect changes on the constant value returned"""
     order_clause, order_bindings = _prioritize_manual_balances_query()
     assert order_clause.startswith(' ORDER BY ABS(timestamp - ?),')
-    assert order_bindings == [HistoricalPriceOracle.MANUAL.serialize_for_db()]
+    assert order_bindings == []
 
     # With explicit sources, closeness is still first and source order is tie-breaker
     sources = (
