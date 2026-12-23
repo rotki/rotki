@@ -1,14 +1,16 @@
 import type { useAddressNameResolution } from '@/modules/accounts/address-book/use-address-name-resolution';
 import type { DetectionResult, UseDataIssuesDetectionReturn } from '@/modules/history/data-issues/use-data-issues-detection';
-import type { UseBucketReconciliationApiReturn } from '@/modules/history/reconciliation/api/use-bucket-reconciliation-api';
-import type { ReconciliationAccount, ReconciliationResponse, StatusCounts } from '@/modules/history/reconciliation/schemas';
+import type { AccountReport, UseBucketReconciliationApiReturn } from '@/modules/history/reconciliation/api/use-bucket-reconciliation-api';
+import type { InspectedBucket, ReconciliationAccount, ReconciliationResponse, StatusCounts } from '@/modules/history/reconciliation/schemas';
 import type { NamedFailure } from '@/modules/shell/components/named-failure';
+import { bigNumberify } from '@rotki/common';
 import { createMock } from '@test/utils/create-mock';
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
 import { FetchError } from 'ofetch';
 import { createPinia, setActivePinia } from 'pinia';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { useRouter } from 'vue-router';
+import { RequestCancelledError } from '@/modules/core/api/request-queue/errors';
 import { createStatusError } from '@/modules/core/api/response-handlers';
 import { HistoricalBalanceProcessingPhase } from '@/modules/core/messaging/types/status-types';
 import { useHistoricalBalanceProcessingStore } from '@/modules/history/balances/use-historical-balance-processing-store';
@@ -20,7 +22,7 @@ import { createRuiPlugin } from '@/plugins/rui';
 
 const { detectMock, fetchAccount, fetchSummary } = vi.hoisted(() => ({
   detectMock: vi.fn<() => Promise<DetectionResult>>(async () => ({ cancelled: false, conflict: false, success: true })),
-  fetchAccount: vi.fn<() => Promise<ReconciliationAccount | undefined>>(),
+  fetchAccount: vi.fn<UseBucketReconciliationApiReturn['fetchAccount']>(),
   fetchSummary: vi.fn<(asset?: string) => Promise<ReconciliationResponse>>(),
 }));
 
@@ -56,6 +58,10 @@ vi.mock('@/modules/history/data-issues/use-data-issues-detection', async () => {
     }),
   };
 });
+
+function accountReport(account?: ReconciliationAccount): AccountReport {
+  return { account, processing: false, stale: false };
+}
 
 function counts(overrides: Partial<StatusCounts> = {}): StatusCounts {
   return { blocked: 0, mismatch: 0, notCompared: 0, pending: 0, reconciled: 0, ...overrides };
@@ -115,7 +121,7 @@ function mountView(options: { rui?: boolean; seed?: ReconciliationResponse; stub
 describe('reconciliationView', () => {
   beforeEach(async () => {
     vi.clearAllMocks();
-    fetchAccount.mockResolvedValue(undefined);
+    fetchAccount.mockReset().mockResolvedValue(accountReport());
     await useRouter().replace({ query: {} });
   });
 
@@ -240,7 +246,7 @@ describe('reconciliationView', () => {
     const base = report(false, { accounts: [acc] });
     const slow = deferred<ReconciliationResponse>();
     fetchSummary.mockImplementation(async (asset?: string) => (asset === 'ET' ? slow.promise : base));
-    fetchAccount.mockResolvedValue({ ...acc, buckets: [], pagination: { limit: 50, offset: 0, total: 0 } });
+    fetchAccount.mockResolvedValue(accountReport({ ...acc, buckets: [], pagination: { limit: 50, offset: 0, total: 0 } }));
 
     const wrapper = mountView();
     await flushPromises();
@@ -318,35 +324,193 @@ describe('reconciliationView', () => {
     expect(wrapper.findComponent({ name: 'ReconciliationTable' }).exists()).toBe(true);
   });
 
-  it('should open the trace drawer with the selected bucket when inspect-trace is emitted', async () => {
-    const base = report(false);
-    fetchSummary.mockResolvedValue(base);
-    const wrapper = mountView();
-    await flushPromises();
-
-    const target = {
-      account: base.accounts[0],
+  async function openTrace(): Promise<VueWrapper> {
+    const totals = counts({ mismatch: 1 });
+    const owner = account({ counts: totals });
+    const target: InspectedBucket = {
+      account: owner,
       bucket: {
         asset: 'ETH',
         check: null,
-        derivedBalance: null,
+        derivedBalance: bigNumberify('0.00123'),
         issueId: null,
         issueKind: null,
         lastEventTs: null,
         observedAt: null,
-        observedBalance: null,
+        observedBalance: bigNumberify(0),
         protocol: null,
         reasons: [],
-        status: 'pending' as const,
+        status: 'mismatch',
         stop: null,
       },
     };
-    wrapper.getComponent({ name: 'ReconciliationTable' }).vm.$emit('inspect-trace', target);
+    fetchSummary.mockResolvedValue(report(false, { accounts: [owner], totals }));
+    fetchAccount.mockResolvedValue(accountReport({ ...owner, buckets: [target.bucket] }));
+    const wrapper = mountView();
     await flushPromises();
+    const table = wrapper.getComponent({ name: 'ReconciliationTable' });
+    table.vm.$emit('expand', owner);
+    await flushPromises();
+    table.vm.$emit('inspect-trace', target);
+    await flushPromises();
+    return wrapper;
+  }
 
+  it('should refresh an open trace even when the next comparison has identical amounts', async () => {
+    const wrapper = await openTrace();
     const drawer = wrapper.getComponent({ name: 'BucketTraceDrawer' });
     expect(drawer.props('modelValue')).toBe(true);
-    expect(drawer.props('target')).toEqual(target);
+    const original: InspectedBucket = drawer.props('target');
+    expect(original.bucket.derivedBalance?.toFixed()).toBe('0.00123');
+    const [[reload]] = vi.mocked(useDataIssuesAutoReload).mock.calls;
+    const pending = deferred<AccountReport>();
+    fetchAccount.mockReturnValueOnce(pending.promise);
+    const refresh = reload();
+    await flushPromises();
+    expect(drawer.props('refreshing')).toBe(true);
+    const updated = { ...original.bucket, derivedBalance: bigNumberify('2.45') };
+    pending.resolve(accountReport({ ...original.account, buckets: [updated] }));
+    await refresh;
+    await flushPromises();
+    const current: InspectedBucket = drawer.props('target');
+    expect(current.bucket.derivedBalance?.toFixed()).toBe('2.45');
+    expect(drawer.props('refreshing')).toBe(false);
+    fetchAccount.mockResolvedValue(accountReport({ ...original.account, buckets: [{ ...updated }] }));
+    await reload();
+    await flushPromises();
+    expect(drawer.props('target')).not.toBe(current);
+    expect(fetchAccount).toHaveBeenCalledTimes(3);
+  });
+
+  it('should refresh a trace on later summaries after the account request fails and the fallback succeeds', async () => {
+    const wrapper = await openTrace();
+    const drawer = wrapper.getComponent({ name: 'BucketTraceDrawer' });
+    const original: InspectedBucket = drawer.props('target');
+    const [[reload]] = vi.mocked(useDataIssuesAutoReload).mock.calls;
+    fetchAccount.mockRejectedValueOnce(new Error('Account refresh failed'));
+    await reload();
+    await flushPromises();
+    expect(fetchAccount).toHaveBeenCalledTimes(3);
+    expect(drawer.props('refreshFailure')).toBeUndefined();
+
+    const totals = counts({ mismatch: 1 });
+    fetchSummary.mockResolvedValue(report(false, { accounts: [account({ counts: totals, lastComparedAt: 200 })], totals }));
+    const updated = { ...original.bucket, derivedBalance: bigNumberify('2.45') };
+    fetchAccount.mockResolvedValue(accountReport({ ...original.account, buckets: [updated] }));
+    await reload();
+    await flushPromises();
+    const current: InspectedBucket = drawer.props('target');
+    expect(current.bucket.derivedBalance?.toFixed()).toBe('2.45');
+  });
+
+  it.each(['processing', 'stale'] as const)('should recheck a missing trace after a %s report', async (flag) => {
+    const wrapper = await openTrace();
+    const drawer = wrapper.getComponent({ name: 'BucketTraceDrawer' });
+    const original: InspectedBucket = drawer.props('target');
+    const [[reload]] = vi.mocked(useDataIssuesAutoReload).mock.calls;
+    fetchSummary.mockResolvedValue(report());
+    fetchAccount.mockResolvedValueOnce({ ...accountReport(), [flag]: true });
+    await reload();
+    await flushPromises();
+    expect(drawer.props('modelValue')).toBe(true);
+    expect(drawer.props('refreshing')).toBe(true);
+    expect(wrapper.text()).not.toContain('data_issues.reconciliation.trace.removed');
+
+    const updated = { ...original.bucket, status: 'reconciled' as const };
+    fetchSummary.mockResolvedValue(report());
+    fetchAccount.mockResolvedValue(accountReport(account({ buckets: [updated] })));
+    await reload();
+    await flushPromises();
+    expect(drawer.props('refreshing')).toBe(false);
+    const current: InspectedBucket = drawer.props('target');
+    expect(current.bucket).toEqual(updated);
+  });
+
+  it('should restore the open trace after cancelling an account reload', async () => {
+    const wrapper = await openTrace();
+    const drawer = wrapper.getComponent({ name: 'BucketTraceDrawer' });
+    const original: InspectedBucket = drawer.props('target');
+    const [[reload]] = vi.mocked(useDataIssuesAutoReload).mock.calls;
+    fetchAccount.mockRejectedValueOnce(new RequestCancelledError('aborted'));
+    await reload();
+    await flushPromises();
+    expect(drawer.props('refreshing')).toBe(false);
+    expect(drawer.props('modelValue')).toBe(true);
+    expect(drawer.props('target')).toEqual(original);
+    expect(drawer.props('refreshFailure')).toBeUndefined();
+  });
+
+  it('should keep a resolved trace across attention filtering and close only after confirming removal', async () => {
+    const wrapper = await openTrace();
+    const drawer = wrapper.getComponent({ name: 'BucketTraceDrawer' });
+    const original: InspectedBucket = drawer.props('target');
+    const [[reload]] = vi.mocked(useDataIssuesAutoReload).mock.calls;
+    fetchSummary.mockResolvedValue(report());
+    const resolved = { ...original.bucket, status: 'reconciled' as const };
+    fetchAccount.mockResolvedValueOnce(accountReport(account({
+      buckets: [{ ...resolved, protocol: 'aave' }],
+      pagination: { limit: 1, offset: 0, total: 2 },
+    }))).mockResolvedValueOnce(accountReport(account({ buckets: [resolved] })));
+    await reload();
+    await flushPromises();
+    expect(fetchAccount).toHaveBeenLastCalledWith({
+      asset: 'ETH',
+      limit: 50,
+      location: 'ethereum',
+      locationLabel: original.account.locationLabel,
+      offset: 1,
+    });
+    expect(drawer.props('modelValue')).toBe(true);
+    expect(drawer.props('target')).toEqual({ account: account({ buckets: [resolved] }), bucket: resolved });
+
+    fetchSummary.mockResolvedValue(report());
+    fetchAccount.mockResolvedValue(accountReport());
+    await reload();
+    await flushPromises();
+    expect(drawer.props('modelValue')).toBe(false);
+    expect(wrapper.text()).toContain('data_issues.reconciliation.trace.removed');
+  });
+
+  it('should retry a failed lookup without treating a hidden balance as removed', async () => {
+    const wrapper = await openTrace();
+    const drawer = wrapper.getComponent({ name: 'BucketTraceDrawer' });
+    const [[reload]] = vi.mocked(useDataIssuesAutoReload).mock.calls;
+    fetchSummary.mockResolvedValue(report());
+    fetchAccount.mockRejectedValueOnce(new Error('Account lookup failed'));
+    await reload();
+    await flushPromises();
+    expect(drawer.props('modelValue')).toBe(true);
+    expect(drawer.props('refreshFailure')).toEqual(new Error('Account lookup failed'));
+    drawer.vm.$emit('retry');
+    await flushPromises();
+    expect(fetchAccount).toHaveBeenCalledTimes(3);
+    expect(drawer.props('refreshFailure')).toBeUndefined();
+    expect(drawer.props('modelValue')).toBe(true);
+  });
+
+  it('should ignore a late hidden balance lookup after closing and reopening a trace', async () => {
+    const wrapper = await openTrace();
+    const drawer = wrapper.getComponent({ name: 'BucketTraceDrawer' });
+    const original: InspectedBucket = drawer.props('target');
+    const [[reload]] = vi.mocked(useDataIssuesAutoReload).mock.calls;
+    const pending = deferred<AccountReport>();
+    fetchSummary.mockResolvedValue(report());
+    fetchAccount.mockReturnValueOnce(pending.promise);
+    await reload();
+    await flushPromises();
+    expect(drawer.props('refreshing')).toBe(true);
+    drawer.vm.$emit('update:modelValue', false);
+    await flushPromises();
+    fetchSummary.mockResolvedValue(report());
+    await reload();
+    await flushPromises();
+    expect(fetchAccount).toHaveBeenCalledTimes(2);
+    wrapper.getComponent({ name: 'ReconciliationTable' }).vm.$emit('inspect-trace', original);
+    await flushPromises();
+    pending.resolve(accountReport());
+    await flushPromises();
+    expect(drawer.props('modelValue')).toBe(true);
+    expect(drawer.props('target')).toEqual(original);
   });
 
   it('should reload open accounts only once when adding or clearing an asset filter flips the default view', async () => {
@@ -355,7 +519,7 @@ describe('reconciliationView', () => {
     const globalReport = report(false, { accounts: [acc], totals: mismatch });
     const filtered = deferred<ReconciliationResponse>();
     fetchSummary.mockImplementation(async (asset?: string) => (asset ? filtered.promise : globalReport));
-    fetchAccount.mockResolvedValue({ ...acc, buckets: [], pagination: { limit: 50, offset: 0, total: 0 } });
+    fetchAccount.mockResolvedValue(accountReport({ ...acc, buckets: [], pagination: { limit: 50, offset: 0, total: 0 } }));
 
     const wrapper = mountView();
     await flushPromises();
@@ -612,7 +776,7 @@ describe('reconciliationView', () => {
       totals: counts(),
     });
     fetchSummary.mockResolvedValueOnce(initialReport).mockResolvedValueOnce(drainedReport);
-    fetchAccount.mockResolvedValue({ ...mismatchAcc, buckets: [], pagination: { limit: 50, offset: 0, total: 0 } });
+    fetchAccount.mockResolvedValue(accountReport({ ...mismatchAcc, buckets: [], pagination: { limit: 50, offset: 0, total: 0 } }));
 
     const wrapper = mountView();
     await flushPromises();

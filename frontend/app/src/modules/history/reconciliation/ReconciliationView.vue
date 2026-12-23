@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { RuiButton, RuiIcon, RuiProgress, RuiTab, RuiTabs, RuiTextField } from '@rotki/ui-library';
+import { RuiAlert, RuiButton, RuiIcon, RuiProgress, RuiTab, RuiTabs, RuiTextField } from '@rotki/ui-library';
 import { get } from '@vueuse/shared';
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
@@ -10,6 +10,7 @@ import BucketTraceDrawer from '@/modules/history/reconciliation/components/Bucke
 import ReconciliationHeader from '@/modules/history/reconciliation/components/ReconciliationHeader.vue';
 import ReconciliationStatusBar from '@/modules/history/reconciliation/components/ReconciliationStatusBar.vue';
 import ReconciliationTable from '@/modules/history/reconciliation/components/ReconciliationTable.vue';
+import { useInspectedBucket } from '@/modules/history/reconciliation/use-inspected-bucket';
 import { totalBuckets } from '@/modules/history/reconciliation/use-reconciliation-rows';
 import { useReconciliationView } from '@/modules/history/reconciliation/use-reconciliation-view';
 import FailureStrip from '@/modules/shell/components/FailureStrip.vue';
@@ -18,6 +19,7 @@ import TablePageLayout from '@/modules/shell/layout/TablePageLayout.vue';
 
 const { t } = useI18n({ useScope: 'global' });
 const { formatCount } = useCountFormatter();
+const { inspectedBucket, inspectTrace, modelTraceOpen, refreshFailure, refreshing, removed, retry } = useInspectedBucket();
 
 const {
   accounts,
@@ -35,8 +37,6 @@ const {
   hasNoAccounts,
   hiddenBalanceCount,
   hiddenSummary,
-  inspectedBucket,
-  inspectTrace,
   isNeverCompared,
   isProcessing,
   lastComparedAt,
@@ -44,7 +44,6 @@ const {
   markSpam,
   modelAccountFilter,
   modelAssetFilter,
-  modelTraceOpen,
   openIssue,
   refresh,
   retryAccount,
@@ -79,6 +78,12 @@ const neverCheckedDescription = computed<string>(() => {
     </template>
 
     <div class="flex flex-col gap-4">
+      <RuiAlert
+        v-if="removed"
+        type="info"
+      >
+        {{ t('data_issues.reconciliation.trace.removed') }}
+      </RuiAlert>
       <NoDataScreen
         v-if="summaryUnavailable"
         full
@@ -315,6 +320,9 @@ const neverCheckedDescription = computed<string>(() => {
     <BucketTraceDrawer
       v-model="modelTraceOpen"
       :target="inspectedBucket"
+      :refreshing="refreshing"
+      :refresh-failure="refreshFailure"
+      @retry="retry()"
     />
   </TablePageLayout>
 </template>

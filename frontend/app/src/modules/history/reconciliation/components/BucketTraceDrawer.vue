@@ -10,10 +10,10 @@ import AssetDetails from '@/modules/assets/AssetDetails.vue';
 import { useHistoryEventCounterpartyMappings } from '@/modules/history/events/mapping/use-history-event-counterparty-mappings';
 import ReconciliationAccountIdentity from '@/modules/history/reconciliation/components/ReconciliationAccountIdentity.vue';
 import ReconciliationAmount from '@/modules/history/reconciliation/components/ReconciliationAmount.vue';
-import { traceRowStatusLabel } from '@/modules/history/reconciliation/messages';
+import { STATUS_LABEL, traceRowStatusLabel } from '@/modules/history/reconciliation/messages';
 import { bucketEventsRoute, traceRowEventRoute } from '@/modules/history/reconciliation/routes';
 import { useBucketTrace } from '@/modules/history/reconciliation/use-bucket-trace';
-import { amountsFor, type BucketAmounts } from '@/modules/history/reconciliation/use-reconciliation-rows';
+import { amountsFor, type BucketAmounts, displayStatus } from '@/modules/history/reconciliation/use-reconciliation-rows';
 import CounterpartyDisplay from '@/modules/shell/components/display/CounterpartyDisplay.vue';
 import DateDisplay from '@/modules/shell/components/display/DateDisplay.vue';
 import TimeAgoDisplay from '@/modules/shell/components/display/TimeAgoDisplay.vue';
@@ -21,9 +21,13 @@ import FailureStrip from '@/modules/shell/components/FailureStrip.vue';
 
 const open = defineModel<boolean>({ required: true });
 
-const { target } = defineProps<{
+const { target, refreshing, refreshFailure } = defineProps<{
+  refreshing?: boolean;
+  refreshFailure?: unknown;
   target?: InspectedBucket;
 }>();
+
+const emit = defineEmits<{ retry: [] }>();
 
 const ROW_STATUS_TONES: Record<string, string> = {
   negative_awaiting_rebase_reconciliation: 'text-rui-warning font-medium',
@@ -51,7 +55,7 @@ const {
   shownFrom,
   shownTo,
   trace,
-} = useBucketTrace(open, () => target);
+} = useBucketTrace(open, () => refreshing || refreshFailure !== undefined ? undefined : target);
 
 const amounts = computed<BucketAmounts>(() =>
   target ? amountsFor(target.bucket) : { comparedAt: null, delta: null, derived: null, observed: null, observedAt: null });
@@ -135,6 +139,9 @@ function eventTypeLabel(row: BucketTraceRow): string {
           {{ t('data_issues.reconciliation.trace.title') }}
         </div>
         <AssetDetails :asset="target.bucket.asset" />
+        <span v-if="!refreshing && refreshFailure === undefined">
+          {{ t(STATUS_LABEL[displayStatus(target.bucket.status)]) }}
+        </span>
         <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-rui-text-secondary">
           <ReconciliationAccountIdentity
             compact
@@ -166,7 +173,21 @@ function eventTypeLabel(row: BucketTraceRow): string {
     </div>
 
     <div
-      v-if="target"
+      v-if="refreshing"
+      class="p-5"
+      role="status"
+    >
+      {{ t('data_issues.reconciliation.trace.refreshing') }}
+      <RuiProgress variant="indeterminate" />
+    </div>
+    <FailureStrip
+      v-else-if="refreshFailure !== undefined"
+      :title="t('data_issues.reconciliation.trace.refresh_error')"
+      :failure="refreshFailure"
+      @retry="emit('retry')"
+    />
+    <div
+      v-else-if="target"
       class="flex flex-col gap-4 p-5 overflow-y-auto grow"
     >
       <div

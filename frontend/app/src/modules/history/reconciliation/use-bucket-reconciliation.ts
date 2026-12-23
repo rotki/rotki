@@ -246,7 +246,7 @@ export function useBucketReconciliation(): UseBucketReconciliationReturn {
     store.setAccountState(key, base);
 
     try {
-      const response = await api.fetchAccount({
+      const { account: response } = await api.fetchAccount({
         asset,
         limit: accountRequestLimit(current, statusKey, options),
         location: account.location,
@@ -283,8 +283,10 @@ export function useBucketReconciliation(): UseBucketReconciliationReturn {
    * update, which no single row can recover from.
    */
   function applyAccountFailure(key: string, base: AccountDetailState, error: unknown): void {
-    if (isRequestCancellation(error))
+    if (isRequestCancellation(error)) {
+      store.setAccountState(key, { ...base, loading: false });
       return;
+    }
     if (failureCauseOf(error) === FailureCause.NOT_FOUND)
       store.markSummaryUnavailable();
     else

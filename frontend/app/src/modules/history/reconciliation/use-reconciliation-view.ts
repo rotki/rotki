@@ -1,6 +1,5 @@
 import type {
   BucketStatus,
-  InspectedBucket,
   ReconciliationAccount,
   ReconciliationBucket,
   ReconciliationResponse,
@@ -52,13 +51,11 @@ interface UseReconciliationViewReturn {
   hasNoAccounts: ComputedRef<boolean>;
   hiddenBalanceCount: ComputedRef<number>;
   hiddenSummary: ComputedRef<string>;
-  inspectedBucket: ComputedRef<InspectedBucket | undefined>;
   isNeverCompared: ComputedRef<boolean>;
   isProcessing: ComputedRef<boolean>;
   lastComparedAt: ComputedRef<number | null>;
   modelAccountFilter: Ref<string>;
   modelAssetFilter: Ref<string>;
-  modelTraceOpen: Ref<boolean>;
   summary: Readonly<Ref<ReconciliationResponse | undefined>>;
   summaryFailure: Readonly<Ref<unknown>>;
   summaryLoading: Readonly<Ref<boolean>>;
@@ -69,7 +66,6 @@ interface UseReconciliationViewReturn {
   checkNow: () => Promise<void>;
   clearFilters: () => void;
   expandAccount: (account: ReconciliationAccount) => void;
-  inspectTrace: (target: InspectedBucket) => void;
   loadMore: (account: ReconciliationAccount) => void;
   markSpam: (bucket: ReconciliationBucket) => Promise<void>;
   openIssue: (issueId: number) => void;
@@ -100,8 +96,6 @@ export function useReconciliationView(): UseReconciliationViewReturn {
   const filteredSummaryAsset = shallowRef<string>('');
   const filterFailure = shallowRef<unknown>();
   const filterLoading = shallowRef<boolean>(false);
-  const modelTraceOpen = shallowRef<boolean>(false);
-  const inspectedBucket = shallowRef<InspectedBucket>();
   const modelAssetFilter = ref<string>(readQueryText(get(route).query.asset));
   const modelAccountFilter = ref<string>(readQueryText(get(route).query.account));
   let filterRequestSeq = 0;
@@ -266,11 +260,6 @@ export function useReconciliationView(): UseReconciliationViewReturn {
     }));
   }
 
-  function inspectTrace(target: InspectedBucket): void {
-    set(inspectedBucket, target);
-    set(modelTraceOpen, true);
-  }
-
   async function markSpam(bucket: ReconciliationBucket): Promise<void> {
     const symbol = getAssetField(bucket.asset, 'symbol') || bucket.asset;
     const choice = await ask({
@@ -364,8 +353,6 @@ export function useReconciliationView(): UseReconciliationViewReturn {
     hasNoAccounts,
     hiddenBalanceCount,
     hiddenSummary,
-    inspectedBucket: computed<InspectedBucket | undefined>(() => get(inspectedBucket)),
-    inspectTrace,
     isNeverCompared,
     isProcessing,
     lastComparedAt,
@@ -373,7 +360,6 @@ export function useReconciliationView(): UseReconciliationViewReturn {
     markSpam,
     modelAccountFilter,
     modelAssetFilter,
-    modelTraceOpen,
     openIssue,
     refresh,
     retryAccount,
