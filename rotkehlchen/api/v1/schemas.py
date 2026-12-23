@@ -5605,6 +5605,11 @@ class OnchainWalletSchema(AsyncQueryArgumentSchema):
                 message=f'{asset.identifier} is not on the {chain_id.to_name()}',
                 field_name='asset',
             )
+        if token.token_kind == TokenKind.ERC721:
+            raise ValidationError(
+                'ERC721 balanceOf counts the collection, not an individual token',
+                field_name='asset',
+            )
         if 'block_number' in data and token.token_kind != TokenKind.ERC20:
             raise ValidationError('Expected an ERC20 or native asset', field_name='asset')
 

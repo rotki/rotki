@@ -15,8 +15,7 @@ from rotkehlchen.db.filtering import (
 )
 from rotkehlchen.db.settings import CachedSettings
 from rotkehlchen.db.utils import get_query_chunks
-from rotkehlchen.errors.cause import FailureCause
-from rotkehlchen.errors.misc import NotFoundError, RemoteError
+from rotkehlchen.errors.misc import InputError, NotFoundError, RemoteError
 from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.data_issues.constants import IssueKind, IssueState
@@ -37,6 +36,7 @@ from rotkehlchen.types import (
     EVMTxHash,
     Timestamp,
     TimestampMS,
+    TokenKind,
     deserialize_evm_tx_hash,
 )
 from rotkehlchen.utils.misc import ts_ms_to_sec, ts_sec_to_ms
@@ -506,6 +506,7 @@ class HistoricalBalancesManager:
         If no processed checkpoints exist, returns no_checkpoints without making archive calls.
 
         May raise:
+        - InputError for an ERC721 checkpoint, since balanceOf counts the whole collection.
         - RemoteError if block lookup or archive balance lookup fails.
         """
         location = location_from_chain_id(evm_chain)
@@ -536,6 +537,9 @@ class HistoricalBalancesManager:
             if asset == evm_manager.node_inquirer.native_token
             else asset.resolve_to_evm_token()
         )
+        if token is not None and token.token_kind == TokenKind.ERC721:
+            raise InputError('ERC721 balanceOf counts the collection, not an individual token')
+
         probes: list[HistoricalBalanceDivergenceProbe] = []
         probe_cache: dict[int, HistoricalBalanceDivergenceProbe] = {}
         last_probe = self._probe_onchain_balance_divergence(
@@ -643,26 +647,18 @@ class HistoricalBalancesManager:
                 ts=event.timestamp,
             )
 
-        if token is None:
-            onchain_balance = evm_manager.node_inquirer.get_historical_native_balance(
+        try:
+            onchain_balance = evm_manager.node_inquirer.query_archive_balance(
                 address=address,
                 block_number=block_number,
-                queried_timestamp=event.timestamp,
-            )
-        else:
-            onchain_balance = evm_manager.node_inquirer.get_historical_token_balance(
-                address=address,
                 token=token,
-                block_number=block_number,
-                queried_timestamp=event.timestamp,
             )
-
-        if onchain_balance is None:
+        except RemoteError as e:
             raise RemoteError(
                 f'Failed to query historical on-chain balance for {asset.identifier} '
                 f'at block {block_number}',
-                cause=FailureCause.NETWORK,
-            )
+                cause=e.cause,
+            ) from e
 
         divergence_event = HistoricalBalanceDivergenceEvent(
             event_identifier=event.event_identifier,

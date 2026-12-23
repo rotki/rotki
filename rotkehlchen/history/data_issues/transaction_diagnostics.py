@@ -70,7 +70,7 @@ from rotkehlchen.tasks.events import (
     get_already_matched_event_ids,
 )
 from rotkehlchen.tasks.historical_balances import Bucket, get_single_exchange_labels
-from rotkehlchen.types import ChainID, Timestamp
+from rotkehlchen.types import ChainID
 from rotkehlchen.utils.misc import bytes_to_address
 
 if TYPE_CHECKING:
@@ -249,16 +249,10 @@ def compare_onchain_balance_changes(
     location = EVM_CHAIN_ID_TO_LOCATION[node.chain_id]
     token = None if asset == node.native_token else asset.resolve_to_evm_token()
 
-    def balance_at(block: int) -> FVal:
-        if token is not None:
-            return node.query_historical_token_balance(
-                address=address, token=token, block_number=block,
-            )
-        return node.query_historical_native_balance(
-            address=address, block_number=block, queried_timestamp=Timestamp(0), save_query=False,
-        )
-
-    before, after = balance_at(block_number - 1), balance_at(block_number)
+    before = node.query_archive_balance(
+        address=address, block_number=block_number - 1, token=token,
+    )
+    after = node.query_archive_balance(address=address, block_number=block_number, token=token)
     with database.conn.read_snapshot_ctx() as cursor:
         identifiers = [row[0] for row in cursor.execute(
             """SELECT he.identifier FROM evm_transactions et
@@ -271,7 +265,8 @@ def compare_onchain_balance_changes(
             cursor=cursor,
             filter_query=HistoryEventFilterQuery.make(
                 identifiers=identifiers,
-                exclude_ignored_actions=True,
+                exclude_ignored_assets=True,
+                exclude_untracked_withdrawals=True,
             ),
         ) if identifiers else []
 

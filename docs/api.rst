@@ -18656,8 +18656,10 @@ Historical Balance Queries
   .. http:post:: /api/(version)/balances/historical/onchain/changes
 
     Compares the wallet balance change from the end of the preceding block to the end of the
-    requested block with the sum of locally decoded wallet effects, including gas and excluding
-    ignored actions. Requires premium, ``ROTKI_ACCOUNTING_UPDATE=True`` and an archive node.
+    requested block with the sum of locally decoded wallet effects, including gas. As in
+    historical balance processing, ignored assets are excluded and groups ignored for PnL
+    still affect balances. Both reads bypass the balance cache.
+    Requires premium, ``ROTKI_ACCOUNTING_UPDATE=True`` and an archive node.
     Local history may be incomplete. Rebases and transfer fees can affect the comparison.
 
     :reqjson string evm_chain: EVM chain name
@@ -18689,10 +18691,11 @@ Historical Balance Queries
     debug accounting refactor balance mismatches for a specific EVM address and asset.
 
     The search uses the processed historical balance checkpoints for the given chain, address and
-    asset, checks that an archive node is connected, then probes on-chain balances with a binary
-    search. The result identifies the last matching checkpoint and the first diverged checkpoint,
-    along with every probe performed during the search. It assumes the mismatch persists once it
-    begins; transient mismatches that later resolve are outside the scope of the search.
+    asset, checks that an archive node is connected, then probes on-chain balances directly
+    with a binary search, bypassing the balance cache. The result identifies the last matching
+    checkpoint and the first diverged checkpoint, along with every probe performed during the
+    search. It assumes the mismatch persists once it begins. Transient mismatches that later
+    resolve are outside the scope of the search.
 
     .. note::
       This endpoint is only available when the accounting refactor feature flag is enabled
@@ -18718,7 +18721,7 @@ Historical Balance Queries
 
     :reqjson string evm_chain: The EVM chain name (e.g., "ethereum", "optimism", "arbitrum_one")
     :reqjson string address: The EVM address whose wallet balance should be checked
-    :reqjson string asset: The asset identifier (native token or ERC20 token on the specified chain)
+    :reqjson string asset: Native asset, ERC20 token or individual ERC1155 token on the specified chain. ERC721 collection balances cannot verify individual tokens.
     :reqjson string[optional] tolerance: Maximum absolute difference treated as a match. Defaults to ``"0"``.
     :reqjson int[optional] to_timestamp: Inclusive upper bound, in seconds, for the checkpoints considered by the search. Checkpoints after that second are ignored, so a divergence that a later event corrects can still be found. If omitted or ``null``, all checkpoints are considered.
 

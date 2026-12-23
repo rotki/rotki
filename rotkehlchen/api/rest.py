@@ -5315,7 +5315,7 @@ class RestAPI:
             return FailResult(str(e), HTTPStatus.CONFLICT, FailureCause.BAD_DATA)
         except UnknownAsset as e:
             return FailResult(str(e), HTTPStatus.CONFLICT, FailureCause.NOT_FOUND)
-        except WrongAssetType as e:
+        except (InputError, WrongAssetType) as e:
             return FailResult(str(e), HTTPStatus.CONFLICT, FailureCause.INVALID_INPUT)
 
         return OkResult(self._serialize_historical_balance_divergence_result(result))

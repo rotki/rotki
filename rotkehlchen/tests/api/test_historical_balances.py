@@ -1102,7 +1102,7 @@ def test_find_onchain_historical_balance_divergence(
     with (
         patch.object(
             node_inquirer,
-            'get_historical_native_balance',
+            'query_archive_balance',
             side_effect=[FVal(9), FVal(1), FVal(5), FVal(7)],
         ) as balance_mock,
         patch.object(
@@ -1138,10 +1138,26 @@ def test_find_onchain_historical_balance_divergence(
     assert [probe['event']['block_number'] for probe in result['probes']] == [7, 1, 4, 5]
     assert balance_mock.call_count == 4
 
+    with (
+        patch.object(node_inquirer, 'has_archive_node', return_value=True),
+        patch.object(node_inquirer, 'query_archive_balance', side_effect=RemoteError(
+            'provider details', cause=FailureCause.RATE_LIMITED,
+        )),
+    ):
+        failed = requests.post(
+            api_url_for(rotkehlchen_api_server, 'onchainhistoricalbalancedivergenceresource'),
+            json={'evm_chain': 'ethereum', 'address': user_address, 'asset': A_ETH.identifier},
+        )
+    assert failed.status_code == HTTPStatus.CONFLICT
+    assert failed.json()['cause'] == FailureCause.RATE_LIMITED
+    assert failed.json()['result']['code'] == 'archive_data_unavailable'
+    assert 'at block 7' in failed.json()['message']
+    assert 'provider details' not in failed.json()['message']
+
     # A later correction must not hide the divergence when investigating an earlier issue.
     with (
         patch.object(node_inquirer, 'has_archive_node', return_value=True),
-        patch.object(node_inquirer, 'get_historical_native_balance', return_value=FVal(8)),
+        patch.object(node_inquirer, 'query_archive_balance', return_value=FVal(8)),
     ):
         latest = assert_proper_sync_response_with_result(requests.post(
             api_url_for(rotkehlchen_api_server, 'onchainhistoricalbalancedivergenceresource'),
@@ -1153,7 +1169,7 @@ def test_find_onchain_historical_balance_divergence(
         patch.object(node_inquirer, 'has_archive_node', return_value=True),
         patch.object(
             node_inquirer,
-            'get_historical_native_balance',
+            'query_archive_balance',
             side_effect=[FVal(7), FVal(1), FVal(3), FVal(5)],
         ) as bounded_mock,
     ):
@@ -1179,7 +1195,7 @@ def test_find_onchain_historical_balance_divergence(
         patch.object(node_inquirer, 'has_archive_node', return_value=True),
         patch.object(
             node_inquirer,
-            'get_historical_native_balance',
+            'query_archive_balance',
             side_effect=AssertionError('no checkpoints should require no archive queries'),
         ),
     ):
@@ -2539,6 +2555,23 @@ def test_get_historical_asset_amounts_no_events(
 
 
 @pytest.mark.parametrize('start_with_valid_premium', [True])
+def test_divergence_rejects_erc721(rotkehlchen_api_server: APIServer) -> None:
+    db = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
+    nft = get_or_create_evm_token(
+        userdb=db, evm_address=make_evm_address(), chain_id=ChainID.ETHEREUM,
+        token_kind=TokenKind.ERC721, collectible_id='182', decimals=0,
+    )
+    assert_error_response(
+        response=requests.post(
+            api_url_for(rotkehlchen_api_server, 'onchainhistoricalbalancedivergenceresource'),
+            json={'evm_chain': 'ethereum', 'address': make_evm_address(), 'asset': nft.identifier},
+        ),
+        contained_in_msg='ERC721 balanceOf counts the collection',
+        status_code=HTTPStatus.BAD_REQUEST,
+    )
+
+
+@pytest.mark.parametrize('start_with_valid_premium', [True])
 @pytest.mark.parametrize('have_decoders', [True])
 def test_compare_onchain_balance_changes(rotkehlchen_api_server: APIServer) -> None:
     rotki = rotkehlchen_api_server.rest_api.rotkehlchen
@@ -2603,14 +2636,23 @@ def test_compare_onchain_balance_changes(rotkehlchen_api_server: APIServer) -> N
             ],
         )
 
+        # Ignoring a group for PnL does not remove its wallet movement from checkpoints.
+        db.add_to_ignored_action_ids(write_cursor=cursor, identifiers=[f'1{hashes[1]}'])
+        for asset in (A_ETH, A_USDC):
+            for block in (41, 42):
+                db.set_historical_balance_cache(
+                    write_cursor=cursor, blockchain=SupportedBlockchain.ETHEREUM,
+                    address=address, asset=asset, amount=ONE, timestamp=Timestamp(START_TS),
+                    block_number=block,
+                )
+
     with (
         patch.object(node, 'has_archive_node', return_value=True),
-        patch.object(node, 'query_historical_native_balance', side_effect=[
-            FVal(0), FVal('0.019999885012506812'),
-        ]) as query,
+        patch.object(node, 'get_archive_call_order', return_value=[object()]),
+        patch.object(node, '_query', side_effect=[0, 19_999_885_012_506_812]) as query,
     ):
         result = assert_proper_sync_response_with_result(requests.post(url, json=payload))
-        assert [call.kwargs['block_number'] for call in query.call_args_list] == [41, 42]
+        assert [call.kwargs['block_identifier'] for call in query.call_args_list] == [41, 42]
         assert result['status'] == 'discrepancy'
         assert result['direction_mismatch'] is True
         assert result['decoded_change'] == '-0.011'
@@ -2620,18 +2662,21 @@ def test_compare_onchain_balance_changes(rotkehlchen_api_server: APIServer) -> N
 
     with (
         patch.object(node, 'has_archive_node', return_value=True),
-        patch.object(node, 'query_historical_token_balance', side_effect=[ONE, ONE]),
+        patch.object(node, 'get_archive_call_order', return_value=[object()]),
+        patch.object(node, 'call_contract', return_value=2_000_000) as contract,
     ):
         result = assert_proper_sync_response_with_result(requests.post(
             url, json=payload | {'asset': A_USDC.identifier},
         ))
         assert result['status'] == 'match'
+        assert result['balance_before'] == result['balance_after'] == '2'
+        assert [call.kwargs['block_identifier'] for call in contract.call_args_list] == [41, 42]
         assert result['transactions'] == []
 
     with (
         patch.object(node, 'has_archive_node', return_value=True),
         patch.object(
-            node, 'query_historical_native_balance',
+            node, 'query_archive_balance',
             side_effect=RemoteError('pruned', cause=FailureCause.NETWORK),
         ),
     ):

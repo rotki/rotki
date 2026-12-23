@@ -1196,7 +1196,8 @@ def explain_data_issue(database: DBHandler, issue_id: int) -> dict[str, Any]:
             IssueKind.NEGATIVE_BALANCE, IssueKind.CURRENT_BALANCE_MISMATCH,
             IssueKind.MISSING_COST_BASIS, IssueKind.REBASING_TOKEN,
         ) and issue.location in EVM_LOCATIONS and bucket.protocol is None and
-        bucket.location_label is not None and is_checksum_address(bucket.location_label)
+        bucket.location_label is not None and is_checksum_address(bucket.location_label) and
+        '/erc721:' not in bucket.asset
     ):
         explanation['next_actions'].insert(0, _action(
             'find_balance_divergence',
