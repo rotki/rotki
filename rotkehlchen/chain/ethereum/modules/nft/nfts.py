@@ -49,7 +49,7 @@ from rotkehlchen.utils.misc import get_chunks
 from rotkehlchen.utils.mixins.cacheable import CacheableMixIn, cache_response_timewise_immutable
 from rotkehlchen.utils.mixins.lockable import LockableQueryMixIn, protect_with_lock
 
-from .constants import FREE_NFT_LIMIT
+from .constants import FREE_NFT_LIMIT, is_protocol_receipt
 from .structures import GalleryNft, NftCollectionHolding, NftLpHandling, NftPriceSource, NFTResult
 
 if TYPE_CHECKING:
@@ -481,7 +481,8 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
             identifier: nft.token_id for identifier, nft in held_nfts.items()
             if (
                 identifier not in left_out and nft.token_id not in left_out and
-                nft.token_id.startswith(NFT_TOKEN_PREFIXES[0])
+                nft.token_id.startswith(NFT_TOKEN_PREFIXES[0]) and
+                not is_protocol_receipt(identifier)
             )
         }
         # a manual price of the token itself, even zero, is the one the user chose
@@ -701,7 +702,13 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
         ) if len(rows) != 0 else {}
         result = {}
         for identifier, last_price, last_price_asset, manual_price, price_source in rows:
-            price_in_asset = deserialize_fval_or_zero(value=last_price, name='price_in_asset', location='nft_tuple')  # noqa: E501
+            # The gallery falls back to the row itself, including prices saved by older versions.
+            if not manual_price and is_protocol_receipt(identifier):
+                price_in_asset = ZERO
+            else:
+                price_in_asset = deserialize_fval_or_zero(
+                    value=last_price, name='price_in_asset', location='nft_tuple',
+                )
             price_asset = Asset(last_price_asset)
             row_price = price_in_asset * rates.get(price_asset, ZERO)
             token_price = token_prices.get(held_nfts[identifier].token_id)
@@ -946,7 +953,7 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
         with self.db.conn.read_ctx() as cursor:
             cursor.execute(query_str, bindings)
             for entry in cursor:
-                if not entry[3] and is_uniswap_position(entry[0]):
+                if not entry[3] and is_protocol_receipt(entry[0]):
                     continue
 
                 to_asset_id = entry[2] if entry[2] is not None else A_USD.identifier

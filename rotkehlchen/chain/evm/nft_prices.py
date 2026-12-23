@@ -2,7 +2,7 @@ from collections import defaultdict
 from typing import TYPE_CHECKING, Final, NamedTuple
 
 from rotkehlchen.assets.asset import Asset, Nft
-from rotkehlchen.chain.ethereum.modules.uniswap.positions import is_uniswap_position
+from rotkehlchen.chain.ethereum.modules.nft.constants import is_protocol_receipt
 from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.constants.assets import A_ETH
 from rotkehlchen.constants.misc import NFT_DIRECTIVE
@@ -113,7 +113,7 @@ def find_nft_token_prices(
                 identifier not in excluded_ids and
                 identifier not in ignored_ids and
                 (token_id := Nft(identifier).to_token_identifier()) in wanted_ids and
-                (manual_price == 1 or not is_uniswap_position(token_id)) and
+                (manual_price == 1 or not is_protocol_receipt(identifier)) and
                 ((price := FVal(last_price)) != ZERO or manual_price == 1)
             ):
                 quotes[token_id].append((
