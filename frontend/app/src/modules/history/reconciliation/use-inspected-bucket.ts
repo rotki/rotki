@@ -102,10 +102,14 @@ export function useInspectedBucket(): UseInspectedBucketReturn {
     return account && bucket ? { account, bucket } : undefined;
   }
 
-  /** Once a resolved account leaves the table, subsequent summaries still invalidate its trace. */
+  /** Failed and missing account details are skipped by reloadAccounts, so follow the summary instead. */
   function source(): unknown {
     const key = get(selected);
-    return key && (store.accountState(accountKeyOf(key)) ?? store.summary);
+    if (!key)
+      return undefined;
+
+    const detail = store.accountState(accountKeyOf(key));
+    return detail?.loaded || detail?.loading ? detail : store.summary;
   }
 
   watch([selected, source, retries], async ([key], [previous]) => {

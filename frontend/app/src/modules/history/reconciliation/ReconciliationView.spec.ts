@@ -377,6 +377,27 @@ describe('reconciliationView', () => {
     expect(fetchAccount).toHaveBeenCalledTimes(3);
   });
 
+  it('should refresh a trace on later summaries after the account request fails and the fallback succeeds', async () => {
+    const wrapper = await openTrace();
+    const drawer = wrapper.getComponent({ name: 'BucketTraceDrawer' });
+    const original: InspectedBucket = drawer.props('target');
+    const [[reload]] = vi.mocked(useDataIssuesAutoReload).mock.calls;
+    fetchAccount.mockRejectedValueOnce(new Error('Account refresh failed'));
+    await reload();
+    await flushPromises();
+    expect(fetchAccount).toHaveBeenCalledTimes(3);
+    expect(drawer.props('refreshFailure')).toBeUndefined();
+
+    const totals = counts({ mismatch: 1 });
+    fetchSummary.mockResolvedValue(report(false, { accounts: [account({ counts: totals, lastComparedAt: 200 })], totals }));
+    const updated = { ...original.bucket, derivedBalance: bigNumberify('2.45') };
+    fetchAccount.mockResolvedValue({ ...original.account, buckets: [updated] });
+    await reload();
+    await flushPromises();
+    const current: InspectedBucket = drawer.props('target');
+    expect(current.bucket.derivedBalance?.toFixed()).toBe('2.45');
+  });
+
   it('should keep a resolved trace across attention filtering and close only after confirming removal', async () => {
     const wrapper = await openTrace();
     const drawer = wrapper.getComponent({ name: 'BucketTraceDrawer' });
