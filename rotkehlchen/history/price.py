@@ -520,6 +520,7 @@ class PriceHistorian:
             timestamp=timestamp,
             max_seconds_distance=HOUR_IN_SECONDS,
             sources=sources,
+            same_day=from_is_fiat and to_is_fiat,
         )) is not None:
             return cached_price_entry.price
 

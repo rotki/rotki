@@ -1540,10 +1540,15 @@ class GlobalDBHandler:
         if serialized_source is None:
             # MANUAL serializes to 'A' (smallest source_type via DBCharEnumMixIn), so
             # ORDER BY source_type ASC picks MANUAL first at any matched timestamp.
+            daily_sources = (
+                f"'{HistoricalPriceOracle.XRATESCOM.serialize_for_db()}',"
+                f"'{HistoricalPriceOracle.ECB.serialize_for_db()}'"
+            )
             right_query = (
                 'SELECT from_asset, to_asset, source_type, timestamp, price '
                 'FROM price_history '
                 'WHERE from_asset=? AND to_asset=? AND timestamp BETWEEN ? AND ? '
+                f'AND (timestamp < ? OR source_type NOT IN ({daily_sources})) '
                 'ORDER BY timestamp ASC, source_type ASC LIMIT 1'
             )
             left_query = (
@@ -1552,8 +1557,10 @@ class GlobalDBHandler:
                 'WHERE from_asset=? AND to_asset=? AND timestamp = ('
                 '    SELECT timestamp FROM price_history '
                 '    WHERE from_asset=? AND to_asset=? AND timestamp BETWEEN ? AND ? '
+                f'    AND (timestamp >= ? OR source_type NOT IN ({daily_sources})) '
                 '    ORDER BY timestamp DESC LIMIT 1'
-                ') ORDER BY source_type ASC LIMIT 1'
+                f') AND (timestamp >= ? OR source_type NOT IN ({daily_sources})) '
+                'ORDER BY source_type ASC LIMIT 1'
             )
         else:
             right_query = (
@@ -1582,11 +1589,17 @@ class GlobalDBHandler:
                     prices_results.append(query_cache[cache_key])
                     continue
 
+                daystart = queried_timestamp - queried_timestamp % DAY_IN_SECONDS
+                dayend = daystart + DAY_IN_SECONDS
                 hi = queried_timestamp + max_seconds_distance
+                left_lo = queried_timestamp - max_seconds_distance
+                if source in (HistoricalPriceOracle.XRATESCOM, HistoricalPriceOracle.ECB):
+                    hi = min(hi, dayend - 1)
+                    left_lo = max(left_lo, daystart)
                 if serialized_source is None:
                     right_row = cursor.execute(
                         right_query,
-                        (from_key, to_key, queried_timestamp, hi),
+                        (from_key, to_key, queried_timestamp, hi, dayend),
                     ).fetchone()
                 else:
                     right_row = cursor.execute(
@@ -1596,7 +1609,6 @@ class GlobalDBHandler:
 
                 best_row = right_row
                 if right_row is None or right_row[3] != queried_timestamp:
-                    left_lo = queried_timestamp - max_seconds_distance
                     left_hi = queried_timestamp - 1
                     if right_row is not None:
                         left_lo = max(left_lo, queried_timestamp - (right_row[3] - queried_timestamp))  # noqa: E501
@@ -1605,7 +1617,8 @@ class GlobalDBHandler:
                         if serialized_source is None:
                             left_row = cursor.execute(
                                 left_query,
-                                (from_key, to_key, from_key, to_key, left_lo, left_hi),
+                                (from_key, to_key, from_key, to_key, left_lo, left_hi,
+                                 daystart, daystart),
                             ).fetchone()
                         else:
                             left_row = cursor.execute(
