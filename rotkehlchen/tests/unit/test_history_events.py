@@ -809,6 +809,79 @@ def test_event_links_emptiness_cache_short_circuits_queries(database: DBHandler)
         ) == (1, 1)
 
 
+@pytest.mark.parametrize('treatment', [
+    TxAccountingTreatment.SWAP, TxAccountingTreatment.BASIS_TRANSFER,
+])
+@pytest.mark.parametrize('approval', [True, False])
+def test_query_missing_accounting_rules_pairing(
+        database: DBHandler,
+        treatment: TxAccountingTreatment,
+        approval: bool,
+) -> None:
+    """Only valid pairs consume a receive leg across approvals, and only swaps consume fees."""
+    events_db = DBHistoryEvents(database)
+    with database.user_write() as cursor:
+        DBAccountingRules(database).add_accounting_rule(
+            event_type=HistoryEventType.TRADE,
+            event_subtype=HistoryEventSubType.SPEND,
+            counterparty=None,
+            rule=BaseEventSettings(
+                taxable=True,
+                count_entire_amount_spend=False,
+                count_cost_basis_pnl=True,
+                accounting_treatment=treatment,
+            ),
+            links={},
+            write_cursor=cursor,
+        )
+        legs = [
+            (HistoryEventType.TRADE, HistoryEventSubType.SPEND, A_ETH),
+            (HistoryEventType.INFORMATIONAL, HistoryEventSubType.APPROVE, A_BAT)
+            if approval else (HistoryEventType.SPEND, HistoryEventSubType.NONE, A_BAT),
+            (HistoryEventType.TRADE, HistoryEventSubType.RECEIVE, A_DAI),
+            (HistoryEventType.TRADE, HistoryEventSubType.FEE, A_ETH),
+        ]
+        events_db.add_history_events(write_cursor=cursor, history=[
+            HistoryEvent(
+                group_identifier='pair',
+                sequence_index=idx,
+                timestamp=TimestampMS(1710000000000),
+                location=LOCATION_KRAKEN,
+                event_type=event_type,
+                event_subtype=event_subtype,
+                asset=asset,
+                amount=ONE,
+            ) for idx, (event_type, event_subtype, asset) in enumerate(legs)
+        ])
+        events = events_db.get_history_events_internal(
+            cursor=cursor,
+            filter_query=HistoryEventFilterQuery.make(order_by_rules=[('sequence_index', True)]),
+        )
+
+    processed = EventAccountingRuleStatus.PROCESSED
+    missing = EventAccountingRuleStatus.NOT_PROCESSED
+    fee_status = processed if treatment == TxAccountingTreatment.SWAP else missing
+    expected = [
+        EventAccountingRuleStatus.HAS_RULE,
+        processed if approval else missing,
+        processed if approval else missing,
+        fee_status if approval else missing,
+    ]
+    assert query_missing_accounting_rules(db=database, events=events) == expected
+    # A cached outgoing leg must still be considered if its counterpart was evicted.
+    database.processable_events_cache.clear()
+    assert events[0].identifier is not None
+    database.processable_events_cache.add(events[0].identifier, EventAccountingRuleStatus.HAS_RULE)
+    assert query_missing_accounting_rules(db=database, events=events[1:]) == expected[1:]
+
+    if not approval:  # Ignoring the unrelated spend makes the receive leg reachable.
+        with database.user_write() as cursor:
+            database.add_to_ignored_assets(cursor, A_BAT)
+        assert query_missing_accounting_rules(db=database, events=events[2:]) == [
+            processed, fee_status,
+        ]
+
+
 def test_query_missing_accounting_rules_skips_complete_and_cached_groups(
         database: DBHandler,
 ) -> None:

@@ -275,7 +275,7 @@ def test_events_affected_by_others_accounting_treatment(
         asset=A_USDC,
         amount=ONE,
         event_type=HistoryEventType.WITHDRAWAL,
-        event_subtype=HistoryEventSubType.REMOVE_ASSET,
+        event_subtype=HistoryEventSubType.REDEEM_WRAPPED,
         counterparty=CPT_COMPOUND,
         notes='my notes',
     )
@@ -369,7 +369,7 @@ def test_correct_accounting_treatment_is_selected(
     db = DBAccountingRules(database)
     db.add_accounting_rule(  # this rule shouldn't affect the event
         event_type=HistoryEventType.DEPOSIT,
-        event_subtype=HistoryEventSubType.DEPOSIT_ASSET,
+        event_subtype=HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
         counterparty=NO_ACCOUNTING_COUNTERPARTY,
         rule=BaseEventSettings(
             taxable=True,
@@ -381,7 +381,7 @@ def test_correct_accounting_treatment_is_selected(
     )
     db.add_accounting_rule(
         event_type=HistoryEventType.DEPOSIT,
-        event_subtype=HistoryEventSubType.DEPOSIT_ASSET,
+        event_subtype=HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
         counterparty=CPT_COMPOUND,
         rule=BaseEventSettings(
             taxable=True,
@@ -393,24 +393,24 @@ def test_correct_accounting_treatment_is_selected(
     )
 
     tx_hash = make_evm_tx_hash()
-    return_wrapped = EvmEvent(
+    deposit = EvmEvent(
         tx_ref=tx_hash,
         sequence_index=0,
         timestamp=TimestampMS(16433333000),
         location=LOCATION_ETHEREUM,
-        asset=A_CUSDC,
+        asset=A_USDC,
         amount=ONE,
         event_type=HistoryEventType.DEPOSIT,
-        event_subtype=HistoryEventSubType.DEPOSIT_ASSET,
+        event_subtype=HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
         counterparty=CPT_COMPOUND,
         notes='my notes',
     )
-    remove_asset = EvmEvent(
+    receive_wrapped = EvmEvent(
         tx_ref=tx_hash,
         sequence_index=1,
         timestamp=TimestampMS(16433333000),
         location=LOCATION_ETHEREUM,
-        asset=A_USDC,
+        asset=A_CUSDC,
         amount=ONE,
         event_type=HistoryEventType.RECEIVE,
         event_subtype=HistoryEventSubType.RECEIVE_WRAPPED,
@@ -418,7 +418,7 @@ def test_correct_accounting_treatment_is_selected(
         notes='my notes',
     )
 
-    events = store_and_retrieve_events([return_wrapped, remove_asset], database)
+    events = store_and_retrieve_events([deposit, receive_wrapped], database)
     assert query_missing_accounting_rules(
         db=database,
         events=events,

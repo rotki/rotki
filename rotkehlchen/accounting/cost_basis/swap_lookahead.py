@@ -107,16 +107,15 @@ def swap_leg_direction(
 
 def _out_leg_treatment(
         event: HistoryBaseEntry,
-        rule: BaseEventSettings | None,
+        treatment: TxAccountingTreatment | None,
         bucket_directions: Sequence[tuple[Bucket, EventDirection]],
         *,
         fiat_asset_ids: Mapping[str, bool] | None = None,
 ) -> TxAccountingTreatment | None:
-    """Return the pairing treatment if `event` is a valid OUT leg under `rule`, else None."""
-    if event.amount <= ZERO or rule is None or rule.accounting_treatment is None:
+    """Return the pairing treatment if `event` is a valid OUT leg under `treatment`, else None."""
+    if event.amount <= ZERO or treatment is None:
         return None
 
-    treatment = rule.accounting_treatment
     if treatment == TxAccountingTreatment.LIQUIDITY_POOL:
         return None  # Only the operation grouper can establish the pool identity.
     if treatment == TxAccountingTreatment.BASIS_TRANSFER:
@@ -179,7 +178,7 @@ def pair_treatment(
 
     if (treatment := _out_leg_treatment(
         event,
-        rule,
+        rule.accounting_treatment if rule is not None else None,
         bucket_directions,
         fiat_asset_ids=fiat_asset_ids,
     )) is None:
@@ -214,7 +213,7 @@ def can_start_pair(
         return None
     return _out_leg_treatment(
         event=event,
-        rule=rule,
+        treatment=rule.accounting_treatment,
         bucket_directions=event_buckets(
             event,
             treat_eth2_as_eth,
@@ -306,6 +305,43 @@ class IgnoredAwarePairLookup:
             int,
         ] = {}
 
+    def _buckets(self, event: HistoryBaseEntry) -> Sequence[tuple[Bucket, EventDirection]]:
+        return event_buckets(
+            event,
+            self._treat_eth2_as_eth,
+            swapped_asset_ids=self._swapped_asset_ids,
+            fiat_asset_ids=self._fiat_asset_ids,
+            bucket_cache=self._bucket_cache,
+            single_exchange_labels=self._single_exchange_labels,
+        )
+
+    def paired_events(
+            self,
+            idx: int,
+            treatment: TxAccountingTreatment,
+    ) -> Sequence[HistoryBaseEntry]:
+        """Resolve the legs covered by a pairing rule for the history accounting status."""
+        event = self._events[idx]
+        if getattr(event, 'counterparty', None) == CPT_GAS or _out_leg_treatment(
+            event, treatment, self._buckets(event), fiat_asset_ids=self._fiat_asset_ids,
+        ) is None:
+            return ()
+
+        pair_idx = self.pair_candidate_idx(idx, treatment)
+        if pair_idx >= len(self._events) or not is_pair_receive_leg(
+            out_event=event,
+            candidate=self._events[pair_idx],
+            treatment=treatment,
+            candidate_buckets=self._buckets(self._events[pair_idx]),
+            fiat_asset_ids=self._fiat_asset_ids,
+        ):
+            return ()
+
+        if treatment == TxAccountingTreatment.BASIS_TRANSFER:
+            return (self._events[pair_idx],)
+
+        return (self._events[pair_idx], *self.collect_swap_fee_events(idx, pair_idx + 1))
+
     def pair_candidate_idx(self, idx: int, treatment: TxAccountingTreatment) -> int:
         """Index of the event that `events[idx]` may pair with under `treatment`."""
         out_event = self._events[idx]
@@ -327,14 +363,7 @@ class IgnoredAwarePairLookup:
         pos = bisect_right(group_indices, idx)
         while pos < len(group_indices) and (cand_idx := group_indices[pos]) < stop:
             candidate = self._events[cand_idx]
-            candidate_buckets = event_buckets(
-                candidate,
-                self._treat_eth2_as_eth,
-                swapped_asset_ids=self._swapped_asset_ids,
-                fiat_asset_ids=self._fiat_asset_ids,
-                bucket_cache=self._bucket_cache,
-                single_exchange_labels=self._single_exchange_labels,
-            )
+            candidate_buckets = self._buckets(candidate)
             if (
                 candidate.event_type == out_event.event_type and
                 candidate.event_subtype == out_event.event_subtype and

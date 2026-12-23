@@ -5,11 +5,10 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from more_itertools import peekable
 from sqlcipher3 import dbapi2 as sqlcipher
 
+from rotkehlchen.accounting.cost_basis.swap_lookahead import IgnoredAwarePairLookup
 from rotkehlchen.accounting.types import EventAccountingRuleStatus
-from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.chain.evm.accounting.structures import (
     BaseEventSettings,
     TxAccountingTreatment,
@@ -646,34 +645,6 @@ class DBAccountingRules:
         return True, ''
 
 
-def _consume_paired_events(
-        events: peekable[HistoryBaseEntry],
-        event: HistoryBaseEntry,
-        treatment: TxAccountingTreatment | None,
-) -> list[HistoryBaseEntry]:
-    """A swap consumes its incoming leg and fees. A basis transfer consumes only its pair."""
-    if (
-        treatment not in (TxAccountingTreatment.SWAP, TxAccountingTreatment.BASIS_TRANSFER) or
-        getattr(event, 'counterparty', None) == CPT_GAS
-    ):
-        return []
-
-    if (pair := events.peek(None)) is None or pair.group_identifier != event.group_identifier:
-        log.error('Missing paired event for %s in %s', treatment, event.group_identifier)
-        return []
-
-    paired = [next(events)]
-    if treatment == TxAccountingTreatment.SWAP:
-        while (
-            (fee := events.peek(None)) is not None and
-            fee.group_identifier == event.group_identifier and
-            fee.event_subtype == HistoryEventSubType.FEE
-        ):
-            paired.append(next(events))
-
-    return paired
-
-
 def _status_without_stored_rule(event: HistoryBaseEntry) -> EventAccountingRuleStatus:
     if margin_position_rule(
         event.event_type, event.event_subtype, event.group_identifier,
@@ -848,13 +819,19 @@ def query_missing_accounting_rules(
             cursor=cursor,
             related_events=related_events,
         )
-    events_iterator = peekable(related_events)
-    for event in events_iterator:
-        if (cached_status := db.processable_events_cache.get(event.identifier)) is not None:  # type: ignore
-            if event.identifier in page_event_ids:
-                resolved_statuses[event.identifier] = cached_status
-            continue
-        if _is_always_processed_event(event):
+        lookup = None
+        if any(event_specific_treatments.values()) or any(generic_treatments.values()):
+            lookup = IgnoredAwarePairLookup(
+                events=related_events,
+                ignored_asset_ids=db.get_ignored_asset_ids(cursor),
+                treat_eth2_as_eth=db.get_setting(cursor, 'treat_eth2_as_eth'),
+            )
+
+    # Re-evaluate the whole group on a partial cache miss. An outgoing leg may still be
+    # cached after its receive leg or fees have been evicted.
+    paired_ids: set[int] = set()
+    for idx, event in enumerate(related_events):
+        if event.identifier in paired_ids or _is_always_processed_event(event):
             _record_status(event.identifier, EventAccountingRuleStatus.PROCESSED)
             continue
         status, treatment = _resolve_accounting_treatment(
@@ -863,8 +840,14 @@ def query_missing_accounting_rules(
             generic_treatments=generic_treatments,
         )
         _record_status(event.identifier, status)
-        for paired_event in _consume_paired_events(events_iterator, event, treatment):
-            _record_status(paired_event.identifier, EventAccountingRuleStatus.PROCESSED)
+        if lookup is None or treatment not in (
+            TxAccountingTreatment.SWAP, TxAccountingTreatment.BASIS_TRANSFER,
+        ):
+            continue
+
+        for paired_event in lookup.paired_events(idx, treatment):
+            if paired_event.identifier is not None:
+                paired_ids.add(paired_event.identifier)
 
     return [
         resolved_statuses.get(event.identifier, EventAccountingRuleStatus.NOT_PROCESSED)  # type: ignore

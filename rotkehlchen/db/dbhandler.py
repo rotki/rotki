@@ -2247,6 +2247,8 @@ class DBHandler:
     def invalidate_ignored_assets_cache(self) -> None:
         self._ignored_assets_flush_generation += 1  # before the clear, so in-flight queries always notice  # noqa: E501
         self._ignored_asset_ids_cache.clear()
+        # Ignored events can change which legs are covered by a pairing rule.
+        self.processable_events_cache.clear()
 
     def _may_cache_ignored_assets(self, flush_generation: int) -> bool:
         """Whether a queried ignored assets result may be written to the cache.
