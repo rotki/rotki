@@ -2102,13 +2102,13 @@ class DBHandler:
             return ExternalServiceApiCredentials(service=service_name, api_key=result[0], api_secret=result[1])  # noqa: E501
 
     @staticmethod
-    def _mark_cost_basis_stale_for_groups(
+    def _mark_accounting_stale_for_groups(
             write_cursor: DBCursor,
             group_identifiers: Sequence[str],
+            include_balances: bool = False,
     ) -> None:
-        """Mark materialized cost basis stale from the earliest event in the given groups,
-        and from the earliest leg of any connected ``ASSET_MOVEMENT_MATCH`` components they
-        belong to.
+        """Invalidate cost basis and optionally balances from the earliest event in these
+        groups or any connected ``ASSET_MOVEMENT_MATCH`` components.
         """
         if is_accounting_update_enabled() is False or len(group_identifiers) == 0:
             return
@@ -2135,7 +2135,9 @@ class DBHandler:
             min_ts = matched_min_ts
 
         if min_ts is not None:
-            mark_stale_from_ts(write_cursor=write_cursor, from_ts=min_ts, include_balances=False)
+            mark_stale_from_ts(
+                write_cursor=write_cursor, from_ts=min_ts, include_balances=include_balances,
+            )
 
     @staticmethod
     def _mark_cost_basis_stale_for_eth_accounts(
@@ -2216,7 +2218,7 @@ class DBHandler:
             )
         }
         if len(changed_groups) > 0:
-            self._mark_cost_basis_stale_for_groups(
+            self._mark_accounting_stale_for_groups(
                 write_cursor=write_cursor,
                 group_identifiers=list(changed_groups),
             )
@@ -2246,7 +2248,7 @@ class DBHandler:
                 chunk,
             ))
         if len(changed_groups) > 0:
-            self._mark_cost_basis_stale_for_groups(
+            self._mark_accounting_stale_for_groups(
                 write_cursor=write_cursor,
                 group_identifiers=list(changed_groups),
             )
@@ -2272,8 +2274,9 @@ class DBHandler:
             )
         }
         if len(changed_groups) > 0:
-            self._mark_cost_basis_stale_for_groups(
+            self._mark_accounting_stale_for_groups(
                 write_cursor=write_cursor,
+                include_balances=True,
                 group_identifiers=list(changed_groups),
             )
         self.invalidate_ignored_assets_cache()
@@ -2410,7 +2413,7 @@ class DBHandler:
             )
         except sqlcipher.IntegrityError as e:  # pylint: disable=no-member
             raise InputError('One of the given action ids already exists in the database') from e
-        self._mark_cost_basis_stale_for_groups(
+        self._mark_accounting_stale_for_groups(
             write_cursor=write_cursor,
             group_identifiers=identifiers,
         )
@@ -2435,7 +2438,7 @@ class DBHandler:
                 f'Tried to remove {len(identifiers) - affected_rows} '
                 f'ignored actions that do not exist',
             )
-        self._mark_cost_basis_stale_for_groups(
+        self._mark_accounting_stale_for_groups(
             write_cursor=write_cursor,
             group_identifiers=identifiers,
         )

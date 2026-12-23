@@ -6192,3 +6192,25 @@ def test_netvalue_opening_holdings(database: DBHandler) -> None:
     assert manager.get_historical_netvalue(Timestamp(86400), Timestamp(86400)) == (
         False, ([Timestamp(86400)], [{A_ETH.identifier: FVal(4), A_BTC.identifier: FVal(2)}]),
     )
+
+
+def test_unignore_rebuild(database: DBHandler) -> None:
+    with database.user_write() as cursor:
+        DBHistoryEvents(database).add_history_event(
+            write_cursor=cursor, event=_make_balance_event(1000),
+        )
+        database.add_to_ignored_assets(write_cursor=cursor, asset=A_ETH)
+    process_historical_balances(database=database, msg_aggregator=database.msg_aggregator)
+    with database.user_write() as cursor:
+        database.remove_from_ignored_assets(write_cursor=cursor, asset=A_ETH)
+    manager = HistoricalBalancesManager(database)
+    query = HistoricalBalancesFilterQuery.make(timestamp=Timestamp(2))
+    assert manager.get_balances(query) == (True, None)
+    with database.conn.read_ctx() as cursor:
+        assert int(database.get_static_cache(
+            cursor=cursor, name=DBCacheStatic.STALE_BALANCES_FROM_TS,
+        ) or 0) == 1000
+    process_historical_balances(
+        database=database, msg_aggregator=database.msg_aggregator, from_ts=TimestampMS(1000),
+    )
+    assert manager.get_balances(query) == (False, {A_ETH: FVal(10)})
