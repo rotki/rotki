@@ -28,7 +28,6 @@ const {
   collections: holdings,
   error,
   fetchNfts,
-  fetchPrices,
   loading,
   nfts,
 } = useNftGalleryData();
@@ -152,7 +151,7 @@ watch(() => get(paginationData).page, async () => {
 });
 
 onMounted(() => {
-  startPromise(Promise.all([fetchPrices(), fetchNfts()]));
+  startPromise(fetchNfts());
 });
 </script>
 

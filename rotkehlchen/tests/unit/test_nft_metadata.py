@@ -403,6 +403,17 @@ def test_nfts_without_opensea(
         assert balances[_nft_id(ape)]['amount'] == ONE
         assert set(shown) <= set(balances)
 
+        # the gallery has the manual price too, and values the collections at their NFTs
+        result = nfts.get_all_info([TEST_ACC1, TEST_ACC2], ignore_cache=False)
+        gallery_ape = next(x for x in result.addresses[TEST_ACC1] if x.token_identifier == _nft_id(ape))  # noqa: E501
+        assert (gallery_ape.price_in_asset, gallery_ape.price_asset) == (FVal(2), A_ETH)
+        assert gallery_ape.price == FVal(2) * Inquirer.find_price(A_ETH, CachedSettings().main_currency)  # noqa: E501
+        for holding in result.collections:
+            assert holding.value == sum(
+                (x.price * x.amount for x in result.addresses[holding.owner] if x.collection_address == holding.address),  # noqa: E501
+                start=FVal(0),
+            )
+
         nfts.premium = None
         with patch('rotkehlchen.chain.ethereum.modules.nft.nfts.FREE_NFT_LIMIT', 2):
             result = nfts.get_all_info([TEST_ACC1, TEST_ACC2], ignore_cache=False)

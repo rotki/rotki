@@ -1,7 +1,5 @@
 import type { Nft } from '@/modules/assets/nfts';
-import type { NftPrice } from '@/modules/assets/prices/price-types';
 import { bigNumberify } from '@rotki/common';
-import { createMock } from '@test/utils/create-mock';
 import { flushPromises } from '@vue/test-utils';
 import { get, set } from '@vueuse/shared';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -10,7 +8,6 @@ import { useNftGalleryData } from './use-nft-gallery-data';
 const { spies, whitelist } = await vi.hoisted(async () => ({
   spies: {
     fetchNfts: vi.fn(),
-    fetchNftsPrices: vi.fn(),
   },
   whitelist: (await import('vue')).ref<string[]>([]),
 }));
@@ -21,9 +18,6 @@ vi.mock('@/modules/settings/use-setting', () => ({
 
 vi.mock('@/modules/assets/use-asset-nft', () => ({
   useNfts: (): object => ({ fetchNfts: spies.fetchNfts }),
-}));
-vi.mock('@/modules/assets/api/use-asset-prices-api', () => ({
-  useAssetPricesApi: (): object => ({ fetchNftsPrices: spies.fetchNftsPrices }),
 }));
 
 /**
@@ -145,40 +139,5 @@ describe('useNftGalleryData', () => {
     expect(spies.fetchNfts).toHaveBeenCalledTimes(2);
     expect(get(data.nfts)[0].blockedDomain).toBeNull();
     expect(get(data.loading)).toBe(false);
-  });
-
-  it('should apply a manually-entered price to the matching nft', async () => {
-    spies.fetchNftsPrices.mockResolvedValue([
-      createMock<NftPrice>({
-        asset: 't1',
-        manuallyInput: true,
-        price: bigNumberify(5),
-        priceAsset: 'ETH',
-        priceInAsset: bigNumberify(2),
-      }),
-    ]);
-    spies.fetchNfts.mockResolvedValue({
-      result: { addresses: { '0xabc': [nft('t1', null, 3)] }, collections: [], entriesFound: 1, entriesLimit: 10 },
-    });
-    const data = useNftGalleryData();
-    await data.fetchNfts();
-    await data.fetchPrices();
-    const nfts = get(data.nfts);
-    expect(nfts[0]).toMatchObject({ price: bigNumberify(5), priceAsset: 'ETH' });
-    expect(nfts[0].value.toNumber()).toBe(15);
-  });
-
-  it('should key fetched prices by asset', async () => {
-    spies.fetchNftsPrices.mockResolvedValue([createMock<NftPrice>({ asset: 't1' })]);
-    const data = useNftGalleryData();
-    await data.fetchPrices();
-    expect(get(data.prices)).toHaveProperty('t1');
-  });
-
-  it('should capture a price fetch error', async () => {
-    spies.fetchNftsPrices.mockRejectedValue(new Error('price boom'));
-    const data = useNftGalleryData();
-    await data.fetchPrices();
-    expect(get(data.priceError)).toBe('price boom');
   });
 });

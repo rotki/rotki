@@ -1,9 +1,6 @@
 import type { GalleryNft, Nft, NftCollectionHolding, Nfts } from '@/modules/assets/nfts';
-import type { NftPrice } from '@/modules/assets/prices/price-types';
 import { get, set } from '@vueuse/shared';
-import { keyBy } from 'es-toolkit';
-import { computed, type ComputedRef, type DeepReadonly, readonly, type Ref, ref, shallowReadonly, shallowRef, watch } from 'vue';
-import { useAssetPricesApi } from '@/modules/assets/api/use-asset-prices-api';
+import { computed, type ComputedRef, readonly, type Ref, shallowReadonly, shallowRef, watch } from 'vue';
 import { useNfts } from '@/modules/assets/use-asset-nft';
 import { useSetting } from '@/modules/settings/use-setting';
 
@@ -12,19 +9,14 @@ interface UseNftGalleryDataReturn {
   collections: Readonly<Ref<NftCollectionHolding[]>>;
   error: Readonly<Ref<string>>;
   fetchNfts: (ignoreCache?: boolean) => Promise<void>;
-  fetchPrices: () => Promise<void>;
   limit: Readonly<Ref<number>>;
   loading: Readonly<Ref<boolean>>;
   nfts: ComputedRef<GalleryNft[]>;
   perAccount: Readonly<Ref<Nfts | null>>;
-  priceError: Readonly<Ref<string>>;
-  prices: DeepReadonly<Ref<Record<string, NftPrice>>>;
   total: Readonly<Ref<number>>;
 }
 
 export function useNftGalleryData(): UseNftGalleryDataReturn {
-  const prices = ref<Record<string, NftPrice>>({});
-  const priceError = shallowRef<string>('');
   const total = shallowRef<number>(0);
   const limit = shallowRef<number>(0);
   const error = shallowRef<string>('');
@@ -36,28 +28,18 @@ export function useNftGalleryData(): UseNftGalleryDataReturn {
   let changedWhileLoading = false;
 
   const { fetchNfts: nftFetch } = useNfts();
-  const { fetchNftsPrices } = useAssetPricesApi();
 
   const nfts = computed<GalleryNft[]>(() => {
     const addresses: Nfts | null = get(perAccount);
-    const value = get(prices);
     if (!addresses)
       return [];
 
+    // the backend prices each NFT as the balances do, manual prices included, and values the collections at the same prices
     const allNfts: GalleryNft[] = [];
     for (const address in addresses) {
       const addressNfts: Nft[] = addresses[address];
-      for (const nft of addressNfts) {
-        const price = value[nft.tokenIdentifier];
-
-        if (price?.manuallyInput) {
-          const { priceAsset, priceInAsset, price: priceVal } = price;
-          allNfts.push({ ...nft, address, priceAsset, priceInAsset, price: priceVal, value: priceVal.multipliedBy(nft.amount) });
-        }
-        else {
-          allNfts.push({ ...nft, address, value: nft.price.multipliedBy(nft.amount) });
-        }
-      }
+      for (const nft of addressNfts)
+        allNfts.push({ ...nft, address, value: nft.price.multipliedBy(nft.amount) });
     }
     return allNfts;
   });
@@ -83,16 +65,6 @@ export function useNftGalleryData(): UseNftGalleryDataReturn {
     set(loading, false);
   }
 
-  async function fetchPrices(): Promise<void> {
-    try {
-      const data = await fetchNftsPrices();
-      set(prices, keyBy(data, item => item.asset));
-    }
-    catch (error_: any) {
-      set(priceError, error_.message);
-    }
-  }
-
   function hasBlockedNfts(): boolean {
     return get(nfts).some(({ blockedDomain }) => !!blockedDomain);
   }
@@ -108,13 +80,10 @@ export function useNftGalleryData(): UseNftGalleryDataReturn {
     collections: shallowReadonly(collections),
     error: readonly(error),
     fetchNfts,
-    fetchPrices,
     limit: readonly(limit),
     loading: readonly(loading),
     nfts,
     perAccount: shallowReadonly(perAccount),
-    priceError: readonly(priceError),
-    prices: readonly(prices),
     total: readonly(total),
   };
 }

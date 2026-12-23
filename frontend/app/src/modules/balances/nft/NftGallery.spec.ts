@@ -24,8 +24,7 @@ vi.mock('@/modules/balances/nft/use-nft-gallery-data', async () => {
     useNftGalleryData: (): object => ({
       collections: data.collections,
       error: ref<string>(''),
-      fetchNfts: vi.fn(),
-      fetchPrices: vi.fn(),
+      fetchNfts: vi.fn(async () => {}),
       loading: ref<boolean>(false),
       nfts: computed<GalleryNft[]>(() => data.nfts.value),
       perAccount: computed(() => ({ '0x1': data.nfts.value })),
