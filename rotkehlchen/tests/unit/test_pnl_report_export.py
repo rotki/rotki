@@ -44,6 +44,7 @@ from rotkehlchen.chain.accounts import BlockchainAccountData
 from rotkehlchen.chain.ethereum.modules.eth2.constants import CPT_ETH2
 from rotkehlchen.chain.ethereum.modules.eth2.structures import ValidatorDetails, ValidatorType
 from rotkehlchen.chain.evm.accounting.structures import TxAccountingTreatment
+from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V2
 from rotkehlchen.chain.solana.rpc import Signature
 from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.assets import A_BTC, A_ETH, A_EUR, A_KFEE, A_USD, A_USDC
@@ -3281,3 +3282,37 @@ def test_lp_csv_reconciliation(database: DBHandler, tmp_path: Path, scenario: st
     elif scenario == 'carry':
         assert acquisitions[ids[2]]['rule_applied'] == 'spend/return wrapped (balancer-v2)'
         assert {acquisitions[i]['lot_ids'] for i in payouts} == {str(ids[0])}
+
+
+def test_borrowing_expense_export(database: DBHandler, tmp_path: Path) -> None:
+    """Only the interest is valued at the repayment price in the PnL export."""
+    ids = _run_usd_cost_basis(
+        database=database,
+        events=[
+            make_evm_event(JAN_01_2024, HistoryEventType.RECEIVE),
+            make_evm_event(
+                JAN_10_2024, HistoryEventType.RECEIVE, '10', HistoryEventSubType.GENERATE_DEBT,
+                counterparty=CPT_AAVE_V2,
+            ), make_evm_event(
+                FEB_15_2024, HistoryEventType.SPEND, '11', HistoryEventSubType.PAYBACK_DEBT,
+                counterparty=CPT_AAVE_V2,
+            ),
+        ],
+        price_map={
+            (A_ETH, JAN_01_2024): '900',
+            (A_ETH, JAN_10_2024): '1000',
+            (A_ETH, FEB_15_2024): '1200',
+        },
+    )
+    parsed = _export_and_parse(
+        database, tmp_path, {PnlExportFile.PNL_EVENTS, PnlExportFile.LOT_DISPOSALS},
+    )
+    assert parsed[PnlExportFile.LOT_DISPOSALS][1] == []
+    row, = parsed[PnlExportFile.PNL_EVENTS][1]
+    _assert_subset(row, {
+        'event_id': str(ids[-1]),
+        'amount': '1',
+        'unit_price_usd': '1200',
+        'expense_usd': '1200',
+        'taxable_pnl_usd': '-1200',
+    })

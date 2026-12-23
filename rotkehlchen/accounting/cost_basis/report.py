@@ -705,6 +705,7 @@ def get_disposal_lots_and_amount(
     by `moved` principal lots into `lots_consumed_json` while `proceeds`/`realized_pnl` cover
     only the lost ETH. Position-release spends carry the disposed NFT liquidity fraction in
     `position_disposal_amount` because `history_events.amount` belongs to one withdrawn token leg.
+    For loan repayments this field is the interest portion of the total amount spent.
     """
     if position_disposal_amount is not None and direction == CostBasisDirection.SPEND.value:
         return lots_consumed, position_disposal_amount
@@ -1316,6 +1317,7 @@ def resolve_cost_basis_row_rule(
     )
     if (
         position_disposal_amount is not None and
+        event_subtype != HistoryEventSubType.PAYBACK_DEBT and
         (rule_info is None or rule_info.rule.accounting_treatment is None)
     ):
         return rules.resolve_info(

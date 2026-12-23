@@ -138,11 +138,7 @@ def test_aave_v2_deposit_withdraw_profit(
 
 
 def test_aave_v2_borrow_payback_loss(database: DBHandler) -> None:
-    """Borrow 100 DAI on Aave v2 and payback 115 DAI (-15 DAI debt interest loss).
-
-    KNOWN_GAP: Legacy `Aavev2Accountant._process_payback` emits a synthetic -15 DAI
-    taxable debt loss; unported in new cost_basis pipeline.
-    """
+    """Borrow 100 DAI on Aave v2 and payback 115 DAI (-15 DAI debt interest loss)."""
     events: list[HistoryBaseEntry] = [
         *swap_group(
             at=10,
@@ -179,15 +175,14 @@ def test_aave_v2_borrow_payback_loss(database: DBHandler) -> None:
         use_real_evm_accountants=True,
     )
     diff = run_parity_scenario(database, scenario)
-    diff.assert_expected_divergence(
-        reason=(
-            'KNOWN_GAP: Aavev2Accountant._process_payback emits synthetic -15 DAI '
-            'debt loss; unported in new cost_basis pipeline'
-        ),
-        old_taxable=FVal('-15'),
-        new_taxable=ZERO,
-        per_asset={A_DAI.identifier: (FVal('-15'), ZERO, ZERO, ZERO)},
+    diff.assert_parity(
+        expected_taxable=-15,
+        expected_free=ZERO,
+        check_remaining_lots=False,
+        remaining_lots_reason='Legacy retained the borrowed principal after full repayment.',
     )
+    lots = diff.remaining_lots[A_DAI.identifier]
+    assert (lots.new_qty, lots.new_basis) == (ZERO, ZERO)
 
 
 @pytest.mark.parametrize(
@@ -278,11 +273,7 @@ def test_protocol_deposit_withdraw_profit_with_balance_pass(
 
 
 def test_makerdao_vault_generate_payback_loss(database: DBHandler) -> None:
-    """Generate 500 DAI from MakerDAO Vault CDP #1 and payback 525 DAI (-25 DAI loss).
-
-    KNOWN_GAP: Legacy `MakerdaoAccountant._process_vault_dai_payback` emits a synthetic
-    -25 DAI taxable debt loss; unported in new cost_basis pipeline.
-    """
+    """Generate 500 DAI from MakerDAO Vault CDP #1 and payback 525 DAI (-25 DAI loss)."""
     events: list[HistoryBaseEntry] = [
         *swap_group(
             at=10,
@@ -321,15 +312,14 @@ def test_makerdao_vault_generate_payback_loss(database: DBHandler) -> None:
         use_real_evm_accountants=True,
     )
     diff = run_parity_scenario(database, scenario)
-    diff.assert_expected_divergence(
-        reason=(
-            'KNOWN_GAP: MakerdaoAccountant._process_vault_dai_payback emits synthetic '
-            '-25 DAI debt loss; unported in new cost_basis pipeline'
-        ),
-        old_taxable=FVal('-25'),
-        new_taxable=ZERO,
-        per_asset={A_DAI.identifier: (FVal('-25'), ZERO, ZERO, ZERO)},
+    diff.assert_parity(
+        expected_taxable=-25,
+        expected_free=ZERO,
+        check_remaining_lots=False,
+        remaining_lots_reason='Legacy retained the borrowed principal after full repayment.',
     )
+    lots = diff.remaining_lots[A_DAI.identifier]
+    assert (lots.new_qty, lots.new_basis) == (ZERO, ZERO)
 
 
 @pytest.mark.parametrize(
