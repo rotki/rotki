@@ -1,5 +1,6 @@
 from typing import TYPE_CHECKING, Final
 
+from rotkehlchen.chain.ethereum.modules.uniswap.positions import UNISWAP_V4_POSITION_MANAGER
 from rotkehlchen.chain.evm.decoding.uniswap.constants import CPT_UNISWAP_V4
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.types import ChainID
@@ -17,6 +18,15 @@ STATE_VIEW_ABI: Final[ABI] = [{'inputs': [{'name': 'poolId', 'type': 'bytes32'}]
 # Counterparty used exclusively for triggering a separate post decoding rule
 # for LP deposit/withdrawals versus for swaps.
 CPT_UNISWAP_V4_LP: Final = f'{CPT_UNISWAP_V4}-LP'
+
+UNISWAP_V4_POSITION_MANAGERS: Final = {
+    ChainID.ETHEREUM: UNISWAP_V4_POSITION_MANAGER,
+    ChainID.OPTIMISM: string_to_evm_address('0x3C3Ea4B57a46241e54610e5f022E5c45859A1017'),
+    ChainID.BASE: string_to_evm_address('0x7C5f5A4bBd8fD63184577525326123B519429bDc'),
+    ChainID.ARBITRUM_ONE: string_to_evm_address('0xd88F38F930b7952f2DB2432Cb002E7abbF3dD869'),
+    ChainID.POLYGON_POS: string_to_evm_address('0x1Ec2eBf4F37E7363FDfe3551602425af0B3ceef9'),
+    ChainID.BINANCE_SC: string_to_evm_address('0x7A4a5c919aE2541AeD11041A1AEeE68f1287f95b'),
+}
 
 UNISWAP_V4_STATE_VIEW_CONTRACTS: Final = {
     ChainID.ETHEREUM: string_to_evm_address('0x7fFE42C4a5DEeA5b0feC41C94C136Cf115597227'),

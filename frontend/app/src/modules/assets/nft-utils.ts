@@ -1,5 +1,6 @@
 import { getNftAssetIdDetail } from '@rotki/common';
 import { truncateAddress } from '@/modules/core/common/display/truncate';
+import positionContracts from './liquidity-positions.json';
 
 export function isNft(address?: string): boolean {
   if (!address)
@@ -42,6 +43,21 @@ export function isTokenNft(identifier?: string): boolean {
 /** Whether an identifier represents any non-fungible asset format supported by rotki. */
 export function isNonFungible(identifier?: string): boolean {
   return isNft(identifier) || isTokenNft(identifier);
+}
+
+const positionManagers = new Set(positionContracts.map(contract => contract.toLowerCase()));
+
+/** Only collectibles follow the NFT inclusion setting. Position tokens represent liquidity. */
+export function isCollectible(identifier: string): boolean {
+  if (!isNonFungible(identifier))
+    return false;
+
+  if (isNft(identifier)) {
+    const [, , contract] = identifier.split('_');
+    return !positionManagers.has(`eip155:1/erc721:${contract?.toLowerCase()}`);
+  }
+
+  return !positionManagers.has(identifier.slice(0, identifier.lastIndexOf('/')).toLowerCase());
 }
 
 /**

@@ -1,6 +1,6 @@
 import type { BalanceSnapshot, LocationDataSnapshot, Snapshot } from '@/modules/dashboard/snapshots';
 import { type BigNumber, Zero } from '@rotki/common';
-import { isNonFungible } from '@/modules/assets/nft-utils';
+import { isCollectible } from '@/modules/assets/nft-utils';
 import { BalanceType } from '@/modules/balances/types/balances';
 import { bigNumberSum } from '@/modules/core/common/data/calculation';
 
@@ -85,7 +85,7 @@ export function listedNetWorth(
   const nfts = includeNfts
     ? Zero
     : bigNumberSum(snapshot.balancesSnapshot.map(item =>
-        isNonFungible(item.assetIdentifier) && !isIgnored(item.assetIdentifier) ? signedUsdValue(item) : Zero,
+        isCollectible(item.assetIdentifier) && !isIgnored(item.assetIdentifier) ? signedUsdValue(item) : Zero,
       ));
   const value = getTotalValue(snapshot.locationDataSnapshot).minus(ignored).minus(nfts);
   return { ignored, nfts, value };

@@ -165,15 +165,22 @@ describe('useStatisticsStore', () => {
       expect(totalValue.toNumber()).toBe(3460000);
     });
 
-    it('should exclude ERC721 and Solana NFT chain balances when nftsInNetValue is false', () => {
+    it.each([
+      'eip155:1/erc721:0xbD216513d74C8cf14cf4747E6AaA6420FF64ee9e/7',
+      'eip155:137/erc721:0x8eF88E4c7CfbbaC1C163f7eddd4B578792201de6/11',
+      'eip155:8453/erc721:0x84715977598247125C3D6E2e85370d1F6fDA1eaF/12',
+      'eip155:10/erc721:0x416b433906b1B72FA758e166e239c43d68dC6F29/10',
+      'eip155:8453/erc721:0x827922686190790b37229fd06084350E74485b72/9',
+    ])('should count position %s once with either NFT setting', (position) => {
       const settingsStore = useSettingsRepo();
       settingsStore.updateFrontend({ nftsInNetValue: false });
 
       vi.mocked(useAggregatedBalances).mockReturnValueOnce(createMock<ReturnType<typeof useAggregatedBalances>>({
         getBalances: (): AssetBalanceWithPriceAndChains[] => [
           createBalanceWithPrice('1', 'ETH', '2000'),
-          createBalanceWithPrice('1', 'eip155:1/erc721:0x1234/1', '500'),
+          createBalanceWithPrice('1', 'eip155:1/erc721:0x827922686190790b37229fd06084350E74485b72/9', '500'),
           createBalanceWithPrice('1', 'solana/nft:SoL111111', '300'),
+          createBalanceWithPrice('1', position, '700'),
         ],
         getLiabilities: (): AssetBalanceWithPriceAndChains[] => [],
       }));
@@ -181,8 +188,10 @@ describe('useStatisticsStore', () => {
       const store = useStatisticsStore();
       const totalValue = get(store.totalNetWorth);
 
-      // 2000 ETH should be counted, 500 ERC721 and 300 Solana NFT should be excluded
-      expect(totalValue.toNumber()).toBe(2000);
+      expect(totalValue.toNumber()).toBe(2700);
+      expect(get(store.nftValue).toNumber()).toBe(800);
+      settingsStore.updateFrontend({ nftsInNetValue: true });
+      expect(get(store.totalNetWorth).toNumber()).toBe(3500);
     });
   });
 

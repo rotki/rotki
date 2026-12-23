@@ -13,6 +13,7 @@ if TYPE_CHECKING:
 
     from rotkehlchen.db.drivers.sqlite import DBCursor
 
+POSITION_PRICE_PREFIX: Final = 'position_price_'
 IGNORED_CUSTOMIZED_EVENT_DUPLICATE_PREFIX: Final = 'ignored_ced_'
 
 

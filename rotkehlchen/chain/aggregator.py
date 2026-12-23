@@ -68,6 +68,7 @@ from rotkehlchen.chain.evm.decoding.frankencoin.savings.balances import (
 from rotkehlchen.chain.evm.decoding.hop.balances import HopBalances
 from rotkehlchen.chain.evm.decoding.morpho_blue.balances import MorphoBlueBalances
 from rotkehlchen.chain.evm.decoding.woo_fi.balances import WoofiBalances
+from rotkehlchen.chain.evm.liquidity_positions import is_liquidity_position
 from rotkehlchen.chain.evm.nft_prices import find_nft_token_prices
 from rotkehlchen.chain.evm.types import EvmIndexer
 from rotkehlchen.chain.gnosis.modules.giveth.balances import GivethBalances as GivethGnosisBalances
@@ -112,6 +113,7 @@ from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.deserialization import deserialize_price
 from rotkehlchen.inquirer import Inquirer
 from rotkehlchen.logging import RotkehlchenLogsAdapter
+from rotkehlchen.oracles.structures import CurrentPriceOracle
 from rotkehlchen.types import (
     CHAINS_WITH_CHAIN_MANAGER,
     CHAINS_WITH_NODES,
@@ -613,6 +615,10 @@ class ChainsAggregator(CacheableMixIn, LockableQueryMixIn):
                     blockchain=chain,
                     addresses=addresses,
                 )
+                position_prices = self.database.get_cached_position_prices(
+                    cursor=cursor,
+                    currency=CachedSettings().main_currency,
+                )
                 last_query_ts = self.get_blockchain_balances_last_query_ts(
                     chain=chain,
                     cursor=cursor,
@@ -630,6 +636,7 @@ class ChainsAggregator(CacheableMixIn, LockableQueryMixIn):
             self._populate_cached_balances_values(
                 balances=balances,
                 last_query_ts=last_query_ts,
+                position_prices=position_prices,
                 only_cache=only_cache,
             )
             return BlockchainBalancesUpdate(
@@ -673,6 +680,7 @@ class ChainsAggregator(CacheableMixIn, LockableQueryMixIn):
             main_currency: Asset,
             price_cache: dict[tuple[str, Timestamp], FVal],
             manual_current_prices: dict[str, tuple[Asset, Price]],
+            position_price: FVal | None = None,
             only_cache: bool = False,
     ) -> FVal:
         if asset.identifier in Inquirer.valuation_excluded_ids:
@@ -702,6 +710,13 @@ class ChainsAggregator(CacheableMixIn, LockableQueryMixIn):
                         to_asset=main_currency,
                     )
                 price = FVal(current_price * current_to_asset_price)
+        elif (
+            is_liquidity_position(asset.identifier) and
+            (entry := Inquirer.get_cached_current_price_entry((asset, main_currency))) is not None
+        ):
+            price = entry.price
+        elif position_price is not None:
+            price = position_price
         elif (price_entry := GlobalDBHandler.get_historical_price(
             from_asset=asset,
             to_asset=main_currency,
@@ -719,6 +734,7 @@ class ChainsAggregator(CacheableMixIn, LockableQueryMixIn):
             self,
             balances: BlockchainBalances,
             last_query_ts: dict[str, Timestamp],
+            position_prices: dict[str, FVal],
             only_cache: bool = False,
     ) -> None:
         main_currency = CachedSettings().main_currency
@@ -751,6 +767,7 @@ class ChainsAggregator(CacheableMixIn, LockableQueryMixIn):
                             main_currency=main_currency,
                             price_cache=price_cache,
                             manual_current_prices=manual_current_prices,
+                            position_price=position_prices.get(asset.identifier),
                             only_cache=only_cache,
                         )
                         if price == ZERO and (nft_price := nft_prices.get(asset.identifier)) is not None:  # noqa: E501
@@ -1056,10 +1073,25 @@ class ChainsAggregator(CacheableMixIn, LockableQueryMixIn):
                 )
                 return
 
+            # On-chain position prices have no historical oracle. Keep the last successful
+            # quote with its balance so cache-only reads after login do not need an RPC call.
+            main_currency = CachedSettings().main_currency
+            position_prices = {
+                asset.identifier: quote.price
+                for sheet in balances_to_store.values() if isinstance(sheet, BalanceSheet)
+                for asset, positions in sheet.assets.items()
+                if (
+                    is_liquidity_position(asset.identifier) and
+                    (quote := Inquirer.get_cached_current_price_entry((asset, main_currency))) is not None and  # noqa: E501
+                    quote.oracle == CurrentPriceOracle.BLOCKCHAIN and quote.price != ZERO and
+                    any(b.value == b.amount * quote.price for b in positions.values())
+                )
+            }
             self.database.set_blockchain_balances_cache(
                 write_cursor=write_cursor,
                 blockchain=blockchain,
                 balances=balances_to_store,
+                position_prices=position_prices,
             )
             self.database.set_dynamic_cache(
                 write_cursor=write_cursor,

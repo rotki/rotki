@@ -86,6 +86,18 @@ describe('modules/dashboard/snapshots/utils/snapshot-totals', () => {
     const ignored = new Set<string>(['SPAM', 'DEBT', '_nft_0xabc_2']);
     const isIgnored = (identifier: string): boolean => ignored.has(identifier);
 
+    it('should keep legacy and token position balances when excluding collectibles', () => {
+      const result = listedNetWorth({
+        balancesSnapshot: [
+          balance({ assetIdentifier: '_nft_0xC36442b4a4522E871399CD717aBDD847Ab11FE88_8', usdValue: '10' }),
+          balance({ assetIdentifier: 'eip155:8453/erc721:0x827922686190790b37229fd06084350E74485b72/9', usdValue: '20' }),
+          balance({ assetIdentifier: '_nft_0xabc_1', usdValue: '30' }),
+        ],
+        locationDataSnapshot: [location(TOTAL_LOCATION, '60')],
+      }, { includeNfts: false, isIgnored });
+      expect(result.value.toNumber()).toBe(30);
+    });
+
     it('should subtract ignored assets and add back ignored liabilities', () => {
       const listed = listedNetWorth(snapshot, { includeNfts: true, isIgnored });
       // 1125 - (1000 - 20 + 5)
