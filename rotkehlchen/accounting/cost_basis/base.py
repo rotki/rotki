@@ -300,8 +300,8 @@ class BaseCostBasisMethod(ABC):
                 asset=spending_asset,
                 event=event,
             )
-            # and since this event is going to be removed, reduce its remaining to zero
-            acquisition_event.remaining_amount = ZERO
+            if remaining_sold_amount == ZERO:
+                break
 
         is_complete = True
         if remaining_sold_amount != ZERO:
@@ -453,9 +453,23 @@ class AverageCostBasisMethod(BaseCostBasisMethod):
                 'provide the log file for more information',
             )
 
-        self.current_total_acb *= (self.current_amount - used_amount) / self.current_amount
-        self.current_amount -= used_amount
         super().consume_result(used_amount=used_amount, asset=asset, event=event)
+        if len(self._acquisitions_heap) == 0:
+            self.current_amount = self.current_total_acb = ZERO
+            return
+
+        # Tiny lots can round partly or entirely out of the pool total. Use the last
+        # lot's actual quantity, but keep the pooled rate. Only scan a larger heap
+        # when subtraction would leave it with no balance.
+        if len(self._acquisitions_heap) == 1:
+            remaining = self._acquisitions_heap[0].acquisition_event.remaining_amount
+        elif (remaining := self.current_amount - used_amount) <= ZERO:
+            remaining = sum(
+                (entry.acquisition_event.remaining_amount for entry in self._acquisitions_heap),
+                start=ZERO,
+            )
+        self.current_total_acb *= remaining / self.current_amount
+        self.current_amount = remaining
 
     def calculate_spend_cost_basis(
             self,

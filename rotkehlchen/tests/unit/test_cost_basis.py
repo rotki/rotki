@@ -1570,6 +1570,65 @@ def test_asset_collections_enabled(accountant: Accountant) -> None:
     assert len(cost_basis.missing_acquisitions) == 0
 
 
+def test_exact_spend_does_not_match_next_lot() -> None:
+    """The shared spend loop must not record a zero-amount match against the next lot."""
+    manager = FIFOCostBasisMethod()
+    for index in (1, 2):
+        manager.add_in_event(AssetAcquisitionEvent(
+            amount=ONE, timestamp=Timestamp(index), rate=Price(ONE), index=index,
+        ))
+
+    result = manager.calculate_spend_cost_basis(
+        spending_amount=ONE,
+        spending_asset=A_ETH,
+        timestamp=Timestamp(3),
+        missing_acquisitions=[],
+        used_acquisitions=[],
+        settings=DBSettings(),
+        timestamp_to_date=str,
+    )
+    assert [(x.event.index, x.amount) for x in result.matched_acquisitions] == [(1, ONE)]
+
+
+@pytest.mark.parametrize('restore', [False, True])
+@pytest.mark.parametrize(('amounts', 'rate', 'average'), [
+    ((FVal('1e-80'),), FVal(5), FVal(2)),
+    ((FVal('1e-80'), FVal('2e-80')), FVal(5), FVal(2)),
+    ((FVal('1.1e-77'),), FVal(2), FVal(2)),
+    ((FVal(2),), FVal(5), FVal(4)),
+], ids=['rounded-away', 'multiple-rounded-away', 'rounded-down', 'ordinary'])
+def test_acb_spend_at_lot_boundary(
+        amounts: tuple[FVal, ...],
+        rate: FVal,
+        average: FVal,
+        restore: bool,
+) -> None:
+    """An exact spend leaves all later lots available at the pooled rate, even after restore."""
+    settings = DBSettings(cost_basis_method=CostBasisMethod.ACB)
+    lots: BucketLots[str] = BucketLots(settings)
+    lots.obtain('pool', 'first', ONE, FVal(2), Timestamp(1))
+    for index, amount in enumerate(amounts, start=2):
+        lots.obtain('pool', str(index), amount, rate, Timestamp(index))
+
+    first = lots.spend('pool', A_ETH, ONE, Timestamp(4))
+    assert first.uncovered_amount == ZERO
+    assert first.basis_removed == average
+    assert [(x.lot.lot_id, x.amount) for x in first.consumed] == [('first', ONE)]
+    if restore:
+        state = lots.serialize_state()
+        lots = BucketLots(settings)
+        lots.restore_state(*state)
+
+    remainder = sum(amounts, start=ZERO)
+    assert lots.amount_remaining('pool') == remainder
+    assert lots.basis_remaining('pool') == remainder * average
+    second = lots.spend('pool', A_ETH, remainder, Timestamp(5))
+    assert second.uncovered_amount == ZERO
+    assert second.basis_removed == remainder * average
+    assert tuple(x.amount for x in second.consumed) == amounts
+    assert lots.amount_remaining('pool') == lots.basis_remaining('pool') == ZERO
+
+
 @pytest.mark.parametrize('method', [
     CostBasisMethod.FIFO,
     CostBasisMethod.LIFO,
