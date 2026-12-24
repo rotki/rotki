@@ -218,6 +218,158 @@ def test_divergence_never_compares_an_nft_to_its_collection(
     query.assert_not_called()
 
 
+@pytest.mark.parametrize('use_clean_caching_directory', [True])
+def test_divergence_with_from_timestamp(
+        database: DBHandler,
+        ethereum_manager: EthereumManager,
+) -> None:
+    """Checks pre-period discrepancy, in-period bisection, and edge cases with from_timestamp."""
+    base_ts = 1700000000
+    tx_hashes = [make_evm_tx_hash() for _ in range(4)]
+    with database.user_write() as write_cursor:
+        _add_test_evm_transactions(
+            database=database,
+            write_cursor=write_cursor,
+            transactions=[
+                (tx_hash, Timestamp(base_ts + idx * 10), 100 + idx * 10)
+                for idx, tx_hash in enumerate(tx_hashes)
+            ],
+        )
+        DBHistoryEvents(database).add_history_events(
+            write_cursor=write_cursor,
+            history=[
+                EvmEvent(
+                    tx_ref=tx_hash,
+                    sequence_index=0,
+                    timestamp=TimestampMS((base_ts + idx * 10) * 1000),
+                    location=LOCATION_ETHEREUM,
+                    event_type=HistoryEventType.RECEIVE,
+                    event_subtype=HistoryEventSubType.NONE,
+                    asset=A_ETH,
+                    amount=ONE,
+                    location_label=TEST_ADDR1,
+                )
+                for idx, tx_hash in enumerate(tx_hashes)
+            ],
+        )
+    process_historical_balances(database=database, msg_aggregator=database.msg_aggregator)
+    manager = HistoricalBalancesManager(database)
+    node = ethereum_manager.node_inquirer
+
+    # Invalid range raises InputError before any archive queries.
+    with (
+        patch.object(node, 'query_archive_balance') as query_mock,
+        pytest.raises(InputError, match='from_timestamp must not be after to_timestamp'),
+    ):
+        manager.find_onchain_balance_divergence(
+            evm_manager=ethereum_manager,
+            evm_chain=ChainID.ETHEREUM,
+            address=TEST_ADDR1,
+            asset=A_ETH,
+            from_timestamp=Timestamp(base_ts + 20),
+            to_timestamp=Timestamp(base_ts + 10),
+        )
+    query_mock.assert_not_called()
+
+    # 1. Pre-period discrepancy: tracked entering base_ts + 10 is 1 ETH, on-chain is 2 ETH.
+    with (
+        patch.object(node, 'get_blocknumber_by_time', return_value=109) as block_mock,
+        patch.object(node, 'query_archive_balance', return_value=FVal(2)) as query_mock,
+    ):
+        result = manager.find_onchain_balance_divergence(
+            evm_manager=ethereum_manager,
+            evm_chain=ChainID.ETHEREUM,
+            address=TEST_ADDR1,
+            asset=A_ETH,
+            from_timestamp=Timestamp(base_ts + 10),
+        )
+    assert result.status == 'diverged_before_period'
+    assert result.total_events == 3
+    assert result.last_matching is None
+    assert result.first_diverged is not None
+    assert result.first_diverged.event_identifier is None
+    assert result.first_diverged.block_number == 109
+    assert result.first_diverged.timestamp == Timestamp(base_ts + 9)
+    assert result.first_diverged.tracked_balance == ONE
+    assert result.first_diverged.onchain_balance == FVal(2)
+    assert result.first_diverged.difference == ONE
+    assert len(result.probes) == 1
+    assert result.probes[0].event_index == 0
+    block_mock.assert_called_once_with(ts=Timestamp(base_ts + 9))
+    assert query_mock.call_count == 1
+
+    # 2. Pre-period matches and first in-period event diverges -> last_matching is start probe.
+    with (
+        patch.object(node, 'get_blocknumber_by_time', return_value=109),
+        patch.object(
+            node,
+            'query_archive_balance',
+            side_effect=lambda *, block_number, **_: {
+                109: ONE,
+                110: FVal(3),  # tracked 2, onchain 3
+                120: FVal(4),  # tracked 3, onchain 4
+                130: FVal(5),  # tracked 4, onchain 5
+            }[block_number],
+        ),
+    ):
+        result = manager.find_onchain_balance_divergence(
+            evm_manager=ethereum_manager,
+            evm_chain=ChainID.ETHEREUM,
+            address=TEST_ADDR1,
+            asset=A_ETH,
+            from_timestamp=Timestamp(base_ts + 10),
+        )
+    assert result.status == 'diverged'
+    assert result.total_events == 3
+    assert result.last_matching is not None
+    assert result.last_matching.block_number == 109
+    assert result.last_matching.event_identifier is None
+    assert result.first_diverged is not None
+    assert result.first_diverged.block_number == 110
+    assert result.first_diverged.difference == ONE
+
+    # 3. Pre-period matches and end of period matches -> no_divergence.
+    with (
+        patch.object(node, 'get_blocknumber_by_time', return_value=109),
+        patch.object(
+            node,
+            'query_archive_balance',
+            side_effect=lambda *, block_number, **_: {109: ONE, 120: FVal(3)}[block_number],
+        ) as query_mock,
+    ):
+        result = manager.find_onchain_balance_divergence(
+            evm_manager=ethereum_manager,
+            evm_chain=ChainID.ETHEREUM,
+            address=TEST_ADDR1,
+            asset=A_ETH,
+            from_timestamp=Timestamp(base_ts + 10),
+            to_timestamp=Timestamp(base_ts + 20),
+        )
+    assert result.status == 'no_divergence'
+    assert result.total_events == 2
+    assert result.last_matching is not None
+    assert result.last_matching.block_number == 120
+    assert query_mock.call_count == 2
+
+    # 4. Pre-period matches, no events inside [from_timestamp, to_timestamp] -> no_checkpoints.
+    with (
+        patch.object(node, 'get_blocknumber_by_time', return_value=135),
+        patch.object(node, 'query_archive_balance', return_value=FVal(4)),
+    ):
+        result = manager.find_onchain_balance_divergence(
+            evm_manager=ethereum_manager,
+            evm_chain=ChainID.ETHEREUM,
+            address=TEST_ADDR1,
+            asset=A_ETH,
+            from_timestamp=Timestamp(base_ts + 40),
+        )
+    assert result.status == 'no_checkpoints'
+    assert result.total_events == 0
+    assert result.first_diverged is None
+    assert result.last_matching is None
+    assert len(result.probes) == 1
+
+
 @pytest.mark.parametrize('rebasing_assets', [frozenset(), frozenset({A_DAI.identifier})])
 def test_rebasing_reconciliation_skips_unrelated_events(
         database: DBHandler,

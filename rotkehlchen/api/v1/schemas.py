@@ -5616,6 +5616,7 @@ class OnchainWalletSchema(AsyncQueryArgumentSchema):
 
 class OnchainHistoricalBalanceDivergenceSchema(OnchainWalletSchema):
     tolerance = AmountField(load_default=ZERO)
+    from_timestamp = TimestampField(load_default=None, allow_none=True)
     to_timestamp = TimestampField(load_default=None, allow_none=True)
 
     @validates_schema
@@ -5624,6 +5625,15 @@ class OnchainHistoricalBalanceDivergenceSchema(OnchainWalletSchema):
             raise ValidationError(
                 message='Tolerance must be non-negative',
                 field_name='tolerance',
+            )
+        if (
+            data['from_timestamp'] is not None
+            and data['to_timestamp'] is not None
+            and data['from_timestamp'] > data['to_timestamp']
+        ):
+            raise ValidationError(
+                message='from_timestamp must not be after to_timestamp',
+                field_name='from_timestamp',
             )
 
 
