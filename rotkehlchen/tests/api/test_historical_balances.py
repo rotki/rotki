@@ -1241,6 +1241,42 @@ def test_find_onchain_historical_balance_divergence(
     block_mock.assert_called_once_with(ts=Timestamp(START_TS + 5))
     assert query_mock.call_count == 1
 
+    # A divergence occurring after the last tracked event is caught when to_timestamp is set.
+    with (
+        patch.object(node_inquirer, 'has_archive_node', return_value=True),
+        patch.object(node_inquirer, 'get_blocknumber_by_time', return_value=100) as end_block_mock,
+        patch.object(
+            node_inquirer,
+            'query_archive_balance',
+            side_effect=lambda *, block_number, **_: {
+                100: FVal(10),
+                1: FVal(1),
+                4: FVal(5),
+                6: FVal(7),
+                7: FVal(8),
+            }[block_number],
+        ),
+    ):
+        after_last = assert_proper_sync_response_with_result(requests.post(
+            api_url_for(rotkehlchen_api_server, 'onchainhistoricalbalancedivergenceresource'),
+            json={
+                'evm_chain': 'ethereum',
+                'address': user_address,
+                'asset': A_ETH.identifier,
+                'to_timestamp': START_TS + 100,
+            },
+        ))
+    assert after_last['status'] == 'diverged'
+    assert after_last['total_events'] == 7
+    assert after_last['last_matching']['block_number'] == 7
+    assert after_last['first_diverged']['event_identifier'] is None
+    assert after_last['first_diverged']['block_number'] == 100
+    assert after_last['first_diverged']['timestamp'] == START_TS + 100
+    assert after_last['first_diverged']['tracked_balance'] == '8'
+    assert after_last['first_diverged']['onchain_balance'] == '10'
+    assert after_last['first_diverged']['difference'] == '2'
+    end_block_mock.assert_called_once_with(ts=Timestamp(START_TS + 100))
+
     # Invalid range is rejected by schema validation.
     assert_error_response(
         response=requests.post(

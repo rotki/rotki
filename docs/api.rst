@@ -18731,7 +18731,7 @@ Historical Balance Queries
     :reqjson string asset: Native asset, ERC20 token or individual ERC1155 token on the specified chain. ERC721 collection balances cannot verify individual tokens.
     :reqjson string[optional] tolerance: Maximum absolute difference treated as a match. Defaults to ``"0"``.
     :reqjson int[optional] from_timestamp: Inclusive lower bound, in seconds, for the period checked by the search. When positive, the tracked balance entering the period (at ``from_timestamp - 1``) is verified against the archive node first; if it already differs, the search stops with ``diverged_before_period``. If omitted or ``null``, the search starts at the first tracked checkpoint.
-    :reqjson int[optional] to_timestamp: Inclusive upper bound, in seconds, for the checkpoints considered by the search. Checkpoints after that second are ignored, so a divergence that a later event corrects can still be found. If omitted or ``null``, all checkpoints are considered.
+    :reqjson int[optional] to_timestamp: Inclusive upper bound, in seconds, for the period checked by the search. Checkpoints after that second are ignored, so a divergence that a later event corrects can still be found. When ``to_timestamp`` falls after the last tracked checkpoint at or before it, the tracked balance at ``to_timestamp`` is also compared against the chain as the final point of the period. If omitted or ``null``, all checkpoints are considered.
 
     **Example Response:**
 

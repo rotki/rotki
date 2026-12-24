@@ -51,7 +51,7 @@ from rotkehlchen.db.settings import (
     CachedSettings,
     ModifiableDBSettings,
 )
-from rotkehlchen.errors.misc import InputError
+from rotkehlchen.errors.misc import InputError, RemoteError
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.data_issues.bucket_state import (
@@ -368,6 +368,237 @@ def test_divergence_with_from_timestamp(
     assert result.first_diverged is None
     assert result.last_matching is None
     assert len(result.probes) == 1
+
+
+@pytest.mark.parametrize('use_clean_caching_directory', [True])
+def test_divergence_checks_period_end_at_to_timestamp(
+        database: DBHandler,
+        ethereum_manager: EthereumManager,
+) -> None:
+    """When to_timestamp is after the last tracked checkpoint, the balance at to_timestamp
+    is compared against the chain so missed movements after the last event are caught."""
+    base_ts = 1700000000
+    tx_hash = make_evm_tx_hash()
+    with database.user_write() as write_cursor:
+        _add_test_evm_transactions(
+            database=database,
+            write_cursor=write_cursor,
+            transactions=[(tx_hash, Timestamp(base_ts), 100)],
+        )
+        DBHistoryEvents(database).add_history_events(
+            write_cursor=write_cursor,
+            history=[
+                EvmEvent(
+                    tx_ref=tx_hash,
+                    sequence_index=0,
+                    timestamp=TimestampMS(base_ts * 1000),
+                    location=LOCATION_ETHEREUM,
+                    event_type=HistoryEventType.RECEIVE,
+                    event_subtype=HistoryEventSubType.NONE,
+                    asset=A_ETH,
+                    amount=FVal('10'),
+                    location_label=TEST_ADDR1,
+                ),
+            ],
+        )
+    process_historical_balances(database=database, msg_aggregator=database.msg_aggregator)
+    manager = HistoricalBalancesManager(database)
+    node = ethereum_manager.node_inquirer
+    end_ts = Timestamp(base_ts + 30 * 86400)
+
+    # 1. Start after the only event, end 30 days later where an untracked receive occurred.
+    with (
+        patch.object(
+            node,
+            'get_blocknumber_by_time',
+            side_effect=lambda *, ts: {Timestamp(base_ts): 100, end_ts: 200}[ts],
+        ),
+        patch.object(
+            node,
+            'query_archive_balance',
+            side_effect=lambda *, block_number, **_: {100: FVal('10'), 200: FVal('12')}[block_number],  # noqa: E501
+        ),
+    ):
+        result = manager.find_onchain_balance_divergence(
+            evm_manager=ethereum_manager,
+            evm_chain=ChainID.ETHEREUM,
+            address=TEST_ADDR1,
+            asset=A_ETH,
+            from_timestamp=Timestamp(base_ts + 1),
+            to_timestamp=end_ts,
+        )
+    assert result.status == 'diverged'
+    assert result.total_events == 0
+    assert result.last_matching is not None
+    assert result.last_matching.event_identifier is None
+    assert result.last_matching.timestamp == Timestamp(base_ts)
+    assert result.last_matching.block_number == 100
+    assert result.first_diverged is not None
+    assert result.first_diverged.event_identifier is None
+    assert result.first_diverged.timestamp == end_ts
+    assert result.first_diverged.block_number == 200
+    assert result.first_diverged.tracked_balance == FVal('10')
+    assert result.first_diverged.onchain_balance == FVal('12')
+    assert result.first_diverged.difference == FVal('2')
+
+    # 2. Same window when the chain balance still matches at to_timestamp -> no_divergence.
+    with (
+        patch.object(
+            node,
+            'get_blocknumber_by_time',
+            side_effect=lambda *, ts: {Timestamp(base_ts): 100, end_ts: 200}[ts],
+        ),
+        patch.object(node, 'query_archive_balance', return_value=FVal('10')),
+    ):
+        result = manager.find_onchain_balance_divergence(
+            evm_manager=ethereum_manager,
+            evm_chain=ChainID.ETHEREUM,
+            address=TEST_ADDR1,
+            asset=A_ETH,
+            from_timestamp=Timestamp(base_ts + 1),
+            to_timestamp=end_ts,
+        )
+    assert result.status == 'no_divergence'
+    assert result.total_events == 0
+    assert result.first_diverged is None
+    assert result.last_matching is not None
+    assert result.last_matching.event_identifier is None
+    assert result.last_matching.timestamp == end_ts
+    assert result.last_matching.block_number == 200
+
+    # 3. Only to_timestamp set: catches divergence after the last tracked event.
+    with (
+        patch.object(node, 'get_blocknumber_by_time', return_value=200) as block_mock,
+        patch.object(
+            node,
+            'query_archive_balance',
+            side_effect=lambda *, block_number, **_: {100: FVal('10'), 200: FVal('12')}[block_number],  # noqa: E501
+        ),
+    ):
+        result = manager.find_onchain_balance_divergence(
+            evm_manager=ethereum_manager,
+            evm_chain=ChainID.ETHEREUM,
+            address=TEST_ADDR1,
+            asset=A_ETH,
+            to_timestamp=end_ts,
+        )
+    assert result.status == 'diverged'
+    assert result.total_events == 1
+    assert result.last_matching is not None
+    assert result.last_matching.event_identifier is not None
+    assert result.last_matching.block_number == 100
+    assert result.first_diverged is not None
+    assert result.first_diverged.event_identifier is None
+    assert result.first_diverged.timestamp == end_ts
+    assert result.first_diverged.block_number == 200
+    assert result.first_diverged.difference == FVal('2')
+    block_mock.assert_called_once_with(ts=end_ts)
+
+
+@pytest.mark.parametrize('use_clean_caching_directory', [True])
+def test_divergence_token_without_code_at_block_counts_as_zero(
+        database: DBHandler,
+        ethereum_manager: EthereumManager,
+) -> None:
+    """A token contract with no bytecode at an earlier block (before deployment) counts as a
+    zero on-chain balance rather than failing the search with archive_data_unavailable."""
+    from web3 import Web3
+    from web3.providers.base import BaseProvider
+
+    from rotkehlchen.chain.evm.types import NodeName, WeightedNode
+    from rotkehlchen.chain.mixins.rpc_nodes import RPCNode
+    from rotkehlchen.types import SupportedBlockchain
+
+    base_ts = 1700000000
+    tx_hash = make_evm_tx_hash()
+    token = A_STETH.resolve_to_evm_token()
+    with database.user_write() as write_cursor:
+        _add_test_evm_transactions(
+            database=database,
+            write_cursor=write_cursor,
+            transactions=[(tx_hash, Timestamp(base_ts), 12000000)],
+        )
+        DBHistoryEvents(database).add_history_events(
+            write_cursor=write_cursor,
+            history=[
+                EvmEvent(
+                    tx_ref=tx_hash,
+                    sequence_index=0,
+                    timestamp=TimestampMS(base_ts * 1000),
+                    location=LOCATION_ETHEREUM,
+                    event_type=HistoryEventType.RECEIVE,
+                    event_subtype=HistoryEventSubType.NONE,
+                    asset=A_STETH,
+                    amount=ONE,
+                    location_label=TEST_ADDR1,
+                ),
+            ],
+        )
+    process_historical_balances(database=database, msg_aggregator=database.msg_aggregator)
+
+    code_by_block: dict[int, str] = {9193266: '0x', 12000000: '0x6080'}
+    balance_by_block: dict[int, str] = {
+        9193266: '0x',
+        12000000: f'0x{10**18:064x}',
+    }
+
+    class ArchiveMockProvider(BaseProvider):
+        def make_request(self, method: Any, params: Any) -> Any:
+            if method == 'eth_chainId':
+                return {'jsonrpc': '2.0', 'id': 1, 'result': '0x1'}
+            if method == 'eth_call':
+                block = int(params[1], 16)
+                return {'jsonrpc': '2.0', 'id': 1, 'result': balance_by_block[block]}
+            if method == 'eth_getCode':
+                block_param = params[1]
+                block = 12000000 if block_param == 'latest' else int(block_param, 16)
+                return {'jsonrpc': '2.0', 'id': 1, 'result': code_by_block[block]}
+            raise AssertionError(f'Unexpected RPC method: {method}')
+
+    node = ethereum_manager.node_inquirer
+    node_info = NodeName(
+        name='archive-test',
+        endpoint='http://archive.test',
+        owned=True,
+        blockchain=SupportedBlockchain.ETHEREUM,
+    )
+    rpc_node = RPCNode(
+        rpc_client=Web3(ArchiveMockProvider()),
+        is_archive=True,
+        is_pruned=False,
+    )
+    manager = HistoricalBalancesManager(database)
+    with (
+        patch.dict(node.rpc_mapping, {node_info: rpc_node}, clear=True),
+        patch.object(node, 'get_archive_call_order', return_value=[WeightedNode(node_info=node_info, active=True, weight=ONE)]),  # noqa: E501
+        patch.object(node, 'get_blocknumber_by_time', return_value=9193266),
+        patch.object(node, 'mark_node_failure') as failure_mock,
+    ):
+        # 1. Start before stETH deployment: no code -> 0 balance matches tracked 0 -> succeeds.
+        result = manager.find_onchain_balance_divergence(
+            evm_manager=ethereum_manager,
+            evm_chain=ChainID.ETHEREUM,
+            address=TEST_ADDR1,
+            asset=A_STETH,
+            from_timestamp=Timestamp(base_ts - 86400),
+        )
+        assert result.status == 'no_divergence'
+        assert len(result.probes) == 2
+        assert result.probes[0].event.block_number == 9193266
+        assert result.probes[0].event.onchain_balance == ZERO
+        assert result.probes[0].matches is True
+        failure_mock.assert_not_called()
+
+        # 2. If the contract DOES have code at that block, empty output still raises RemoteError.
+        code_by_block[9193266] = '0x6080'
+        with pytest.raises(RemoteError, match=f'for {token.identifier} at block 9193266'):
+            manager.find_onchain_balance_divergence(
+                evm_manager=ethereum_manager,
+                evm_chain=ChainID.ETHEREUM,
+                address=TEST_ADDR1,
+                asset=A_STETH,
+                from_timestamp=Timestamp(base_ts - 86400),
+            )
 
 
 @pytest.mark.parametrize('rebasing_assets', [frozenset(), frozenset({A_DAI.identifier})])
