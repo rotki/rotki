@@ -15,7 +15,7 @@ from rotkehlchen.balances.manual import ManuallyTrackedBalance
 from rotkehlchen.chain.aggregator import CHAIN_TO_BALANCE_PROTOCOLS
 from rotkehlchen.chain.ethereum.modules.liquity.constants import CPT_LIQUITY
 from rotkehlchen.chain.ethereum.modules.makerdao.vaults import MakerdaoVault
-from rotkehlchen.chain.evm.types import string_to_evm_address
+from rotkehlchen.chain.evm.types import NodeName, WeightedNode, string_to_evm_address
 from rotkehlchen.concurrency import result_of, spawn
 from rotkehlchen.constants import DEFAULT_BALANCE_LABEL, ONE, ZERO
 from rotkehlchen.constants.assets import (
@@ -760,24 +760,45 @@ def test_protocol_balances_all_chains(rotkehlchen_api_server: APIServer) -> None
     assert len(CHAIN_TO_BALANCE_PROTOCOLS) == mock_query_protocols_with_balance.call_count
 
 
-@pytest.mark.vcr(filter_query_parameters=['apikey'])
+@pytest.mark.vcr(match_on=['etherscan_matcher', 'rpc_body_matcher'])
+@pytest.mark.parametrize('db_settings', [{'main_currency': A_USD}], ids=['usd'])
+@pytest.mark.parametrize('arbitrum_one_manager_connect_at_start', [(WeightedNode(
+    node_info=NodeName(
+        name='Blast',
+        endpoint='https://arbitrum-one.public.blastapi.io',
+        owned=True,
+        blockchain=SupportedBlockchain.ARBITRUM_ONE,
+    ),
+    active=True,
+    weight=ONE,
+),)], ids=['archive'])
 @pytest.mark.parametrize('should_mock_current_price_queries', [False])
 @pytest.mark.parametrize('number_of_eth_accounts', [0])
 @pytest.mark.parametrize('arbitrum_one_accounts', [['0x706A70067BE19BdadBea3600Db0626859Ff25D74']])
 def test_uniswap_v3_v4_balances(
         arbitrum_one_accounts: list[ChecksumEvmAddress],
         rotkehlchen_api_server: APIServer,
+        monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Check that Uniswap V3 and V4 LP balances are properly detected via the erc721 token
     detection logic (using history event processing).
     """
     rotki = rotkehlchen_api_server.rest_api.rotkehlchen
+    node = rotki.chains_aggregator.arbitrum_one.node_inquirer
+    # The V3 position has since been emptied. Pin the contract reads to when it earned fees.
+    call_contract = node.call_contract
+
+    def call_at_snapshot(**kwargs: Any) -> Any:
+        kwargs['block_identifier'] = 417_000_000
+        return call_contract(**kwargs)
+
+    monkeypatch.setattr(node, 'call_contract', call_at_snapshot)
     for tx_hash in (
         '0x0ca4942007ea1e93a7b979da6066bb9b5ac25c14ebd8a8a4002bd03c339c0606',
         '0xe2b6233758c84618e8f08c8df0782e45b3ba4a012c8d5fe0b4281fae7cbcce50',
     ):
         get_decoded_events_of_transaction(
-            evm_inquirer=rotki.chains_aggregator.arbitrum_one.node_inquirer,
+            evm_inquirer=node,
             tx_hash=deserialize_evm_tx_hash(tx_hash),
         )
 
@@ -808,6 +829,8 @@ def test_uniswap_v3_v4_balances(
     result = assert_proper_sync_response_with_result(response)
     asset_balances = result['per_account']['arbitrum_one'][user_address]['assets']
     assert asset_balances[v3_nft]['uniswap-v3']['amount'] == '1'
+    # At the recorded prices, $14.52 of liquidity plus $1.08 in fees, rounded to cents.
+    assert FVal(asset_balances[v3_nft]['uniswap-v3']['value']).is_close('15.60', max_diff='0.005')
     assert asset_balances[v4_nft]['uniswap-v4']['amount'] == '1'
 
 
