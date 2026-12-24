@@ -18740,7 +18740,8 @@ Historical Balance Queries
     :reqjson string address: The EVM address whose wallet balance should be checked
     :reqjson string asset: Native asset, ERC20 token or individual ERC1155 token on the specified chain. ERC721 collection balances cannot verify individual tokens.
     :reqjson string[optional] tolerance: Maximum absolute difference treated as a match. Defaults to ``"0"``.
-    :reqjson int[optional] to_timestamp: Inclusive upper bound, in seconds, for the checkpoints considered by the search. Checkpoints after that second are ignored, so a divergence that a later event corrects can still be found. If omitted or ``null``, all checkpoints are considered.
+    :reqjson int[optional] from_timestamp: Inclusive lower bound, in seconds, for the period checked by the search. When positive, the tracked balance entering the period (at ``from_timestamp - 1``) is verified against the archive node first; if it already differs, the search stops with ``diverged_before_period``. If omitted or ``null``, the search starts at the first tracked checkpoint.
+    :reqjson int[optional] to_timestamp: Inclusive upper bound, in seconds, for the period checked by the search. Checkpoints after that second are ignored, so a divergence that a later event corrects can still be found. When ``to_timestamp`` falls after the last tracked checkpoint at or before it, the tracked balance at ``to_timestamp`` is also compared against the chain as the final point of the period. If omitted or ``null``, all checkpoints are considered.
 
     **Example Response:**
 
@@ -18796,7 +18797,7 @@ Historical Balance Queries
           "status_code": 200
         }
 
-    :resjson string status: ``"diverged"``, ``"diverged_from_start"``, ``"no_divergence"`` or ``"no_checkpoints"``. The last status means there are no processed wallet balance checkpoints in the searched range; no archive queries are made and both boundary events are ``null``.
+    :resjson string status: ``"diverged"``, ``"diverged_from_start"``, ``"diverged_before_period"``, ``"no_divergence"`` or ``"no_checkpoints"``. ``"diverged_before_period"`` means the balance entering ``from_timestamp`` already differed from the on-chain balance, so the search stopped without bisecting the period. ``"no_checkpoints"`` means there are no processed wallet balance checkpoints in the searched range (and both boundary events are ``null``).
     :resjson string location: The chain/location checked
     :resjson string address: The checked EVM address
     :resjson string asset: The checked asset identifier

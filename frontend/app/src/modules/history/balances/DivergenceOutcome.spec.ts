@@ -18,6 +18,7 @@ describe('divergenceOutcome', () => {
   it.each([
     ['no_divergence', 'success'],
     ['no_checkpoints', 'warning'],
+    ['diverged_before_period', 'warning'],
     ['diverged_from_start', 'warning'],
     ['diverged', 'warning'],
   ] as const)('should show a %s result as a %s status named after its outcome', (status, type) => {

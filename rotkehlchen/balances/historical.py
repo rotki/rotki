@@ -85,7 +85,7 @@ class HistoricalBalanceSeriesEntry(NamedTuple):
 
 
 class HistoricalBalanceDivergenceEvent(NamedTuple):
-    event_identifier: int
+    event_identifier: int | None
     group_identifier: str | None
     tx_hash: EVMTxHash | None
     timestamp: Timestamp
@@ -102,7 +102,13 @@ class HistoricalBalanceDivergenceProbe(NamedTuple):
 
 
 class HistoricalBalanceDivergenceResult(NamedTuple):
-    status: Literal['diverged', 'diverged_from_start', 'no_divergence', 'no_checkpoints']
+    status: Literal[
+        'diverged',
+        'diverged_from_start',
+        'diverged_before_period',
+        'no_divergence',
+        'no_checkpoints',
+    ]
     location: LocationIdentifier
     address: str
     asset: Asset
@@ -114,7 +120,7 @@ class HistoricalBalanceDivergenceResult(NamedTuple):
 
 
 class _TrackedBalanceEvent(NamedTuple):
-    event_identifier: int
+    event_identifier: int | None
     group_identifier: str | None
     tx_hash: EVMTxHash | None
     timestamp: Timestamp
@@ -475,6 +481,7 @@ class HistoricalBalancesManager:
             address: ChecksumEvmAddress,
             asset: Asset,
             tolerance: FVal = ZERO,
+            from_timestamp: Timestamp | None = None,
             to_timestamp: Timestamp | None = None,
     ) -> HistoricalBalanceDivergenceResult:
         """Find the first tracked wallet-balance event that disagrees with on-chain data.
@@ -483,14 +490,26 @@ class HistoricalBalancesManager:
         a point, then remain diverged because a balance-changing event is missing or incorrect.
         The database scan is narrow to one chain/address/asset wallet bucket, while remote archive
         node probes are O(log n). Transient mismatches that later resolve are outside this search.
-        When supplied, to_timestamp is an inclusive upper bound in seconds, so an issue can
-        be investigated without later corrections hiding its divergence.
-        If no processed checkpoints exist, returns no_checkpoints without making archive calls.
+        When supplied, from_timestamp and to_timestamp are inclusive bounds in seconds. If
+        from_timestamp is positive, the balance entering the period (at from_timestamp - 1) is
+        checked first; if it already differs, the search stops with diverged_before_period. When
+        to_timestamp falls after the last tracked checkpoint at or before it, the tracked balance
+        at to_timestamp is also compared against the chain as the final point of the period.
+        If no processed checkpoints exist at or before to_timestamp, returns no_checkpoints
+        without making archive calls.
 
         May raise:
-        - InputError for an ERC721 checkpoint, since balanceOf counts the whole collection.
+        - InputError for an invalid timestamp range or an ERC721 checkpoint, since balanceOf
+          counts the whole collection.
         - RemoteError if block lookup or archive balance lookup fails.
         """
+        if (
+            from_timestamp is not None
+            and to_timestamp is not None
+            and from_timestamp > to_timestamp
+        ):
+            raise InputError('from_timestamp must not be after to_timestamp')
+
         location = location_from_chain_id(evm_chain)
         events = self._get_tracked_wallet_balance_events(
             evm_chain=evm_chain,
@@ -522,64 +541,171 @@ class HistoricalBalancesManager:
         if token is not None and token.token_kind == TokenKind.ERC721:
             raise InputError('ERC721 balanceOf counts the collection, not an individual token')
 
+        period_end_event: _TrackedBalanceEvent | None = None
+        if to_timestamp is not None and events[-1].timestamp < to_timestamp:
+            period_end_event = _TrackedBalanceEvent(
+                event_identifier=None,
+                group_identifier=None,
+                tx_hash=None,
+                timestamp=to_timestamp,
+                tracked_balance=events[-1].tracked_balance,
+                block_number=None,
+            )
+
         probes: list[HistoricalBalanceDivergenceProbe] = []
         probe_cache: dict[int, HistoricalBalanceDivergenceProbe] = {}
-        last_probe = self._probe_onchain_balance_divergence(
-            evm_manager=evm_manager,
-            events=events,
-            probe_cache=probe_cache,
-            probes=probes,
-            index=len(events) - 1,
-            address=address,
-            asset=asset,
-            token=token,
-            tolerance=tolerance,
-        )
-        if last_probe.matches is True:
-            return HistoricalBalanceDivergenceResult(
-                status='no_divergence',
-                location=location,
-                address=address,
-                asset=asset,
-                total_events=len(events),
-                tolerance=tolerance,
-                first_diverged=None,
-                last_matching=last_probe.event,
-                probes=probes,
+
+        if from_timestamp is not None and from_timestamp > 0:
+            pre_period_event: _TrackedBalanceEvent | None = None
+            period_events: list[_TrackedBalanceEvent] = []
+            for event in events:
+                if event.timestamp < from_timestamp:
+                    pre_period_event = event
+                else:
+                    period_events.append(event)
+
+            tracked_events_count = len(period_events)
+            search_events = (
+                [*period_events, period_end_event]
+                if period_end_event is not None
+                else period_events
             )
 
-        first_probe = self._probe_onchain_balance_divergence(
-            evm_manager=evm_manager,
-            events=events,
-            probe_cache=probe_cache,
-            probes=probes,
-            index=0,
-            address=address,
-            asset=asset,
-            token=token,
-            tolerance=tolerance,
-        )
-        if first_probe.matches is False:
-            return HistoricalBalanceDivergenceResult(
-                status='diverged_from_start',
-                location=location,
+            start_probe = self._probe_onchain_balance_point(
+                evm_manager=evm_manager,
+                probes=probes,
+                event_index=0,
+                event_identifier=None,
+                group_identifier=None,
+                tx_hash=None,
+                timestamp=Timestamp(from_timestamp - 1),
+                block_number=None,
+                tracked_balance=(
+                    pre_period_event.tracked_balance if pre_period_event is not None else ZERO
+                ),
                 address=address,
                 asset=asset,
-                total_events=len(events),
+                token=token,
                 tolerance=tolerance,
-                first_diverged=first_probe.event,
-                last_matching=None,
+            )
+            if start_probe.matches is False:
+                return HistoricalBalanceDivergenceResult(
+                    status='diverged_before_period',
+                    location=location,
+                    address=address,
+                    asset=asset,
+                    total_events=tracked_events_count,
+                    tolerance=tolerance,
+                    first_diverged=start_probe.event,
+                    last_matching=None,
+                    probes=probes,
+                )
+
+            if len(search_events) == 0:
+                return HistoricalBalanceDivergenceResult(
+                    status='no_checkpoints',
+                    location=location,
+                    address=address,
+                    asset=asset,
+                    total_events=0,
+                    tolerance=tolerance,
+                    first_diverged=None,
+                    last_matching=None,
+                    probes=probes,
+                )
+
+            last_probe = self._probe_onchain_balance_divergence(
+                evm_manager=evm_manager,
+                events=search_events,
+                probe_cache=probe_cache,
                 probes=probes,
+                index=len(search_events) - 1,
+                address=address,
+                asset=asset,
+                token=token,
+                tolerance=tolerance,
+            )
+            if last_probe.matches is True:
+                return HistoricalBalanceDivergenceResult(
+                    status='no_divergence',
+                    location=location,
+                    address=address,
+                    asset=asset,
+                    total_events=tracked_events_count,
+                    tolerance=tolerance,
+                    first_diverged=None,
+                    last_matching=last_probe.event,
+                    probes=probes,
+                )
+
+            low, high = -1, len(search_events) - 1
+            last_matching = start_probe.event
+            first_diverged = last_probe.event
+        else:
+            tracked_events_count = len(events)
+            search_events = (
+                [*events, period_end_event]
+                if period_end_event is not None
+                else events
             )
 
-        low, high = 0, len(events) - 1
-        last_matching = first_probe.event
-        first_diverged = last_probe.event
+            last_probe = self._probe_onchain_balance_divergence(
+                evm_manager=evm_manager,
+                events=search_events,
+                probe_cache=probe_cache,
+                probes=probes,
+                index=len(search_events) - 1,
+                address=address,
+                asset=asset,
+                token=token,
+                tolerance=tolerance,
+            )
+            if last_probe.matches is True:
+                return HistoricalBalanceDivergenceResult(
+                    status='no_divergence',
+                    location=location,
+                    address=address,
+                    asset=asset,
+                    total_events=tracked_events_count,
+                    tolerance=tolerance,
+                    first_diverged=None,
+                    last_matching=last_probe.event,
+                    probes=probes,
+                )
+
+            first_probe = self._probe_onchain_balance_divergence(
+                evm_manager=evm_manager,
+                events=search_events,
+                probe_cache=probe_cache,
+                probes=probes,
+                index=0,
+                address=address,
+                asset=asset,
+                token=token,
+                tolerance=tolerance,
+            )
+            if first_probe.matches is False:
+                return HistoricalBalanceDivergenceResult(
+                    status='diverged_from_start',
+                    location=location,
+                    address=address,
+                    asset=asset,
+                    total_events=tracked_events_count,
+                    tolerance=tolerance,
+                    first_diverged=first_probe.event,
+                    last_matching=None,
+                    probes=probes,
+                )
+
+            low, high = 0, len(search_events) - 1
+            last_matching = first_probe.event
+            first_diverged = last_probe.event
+
         while low + 1 < high:
             mid = (low + high) // 2
             mid_probe = self._probe_onchain_balance_divergence(
                 evm_manager=evm_manager,
-                events=events,
+                events=search_events,
                 probe_cache=probe_cache,
                 probes=probes,
                 index=mid,
@@ -600,15 +726,16 @@ class HistoricalBalancesManager:
             location=location,
             address=address,
             asset=asset,
-            total_events=len(events),
+            total_events=tracked_events_count,
             tolerance=tolerance,
             first_diverged=first_diverged,
             last_matching=last_matching,
             probes=probes,
         )
 
-    @staticmethod
+    @classmethod
     def _probe_onchain_balance_divergence(
+            cls,
             evm_manager: EvmManager,
             events: list[_TrackedBalanceEvent],
             probe_cache: dict[int, HistoricalBalanceDivergenceProbe],
@@ -623,10 +750,43 @@ class HistoricalBalancesManager:
             return cached_probe
 
         event = events[index]
-        block_number = event.block_number
+        result = cls._probe_onchain_balance_point(
+            evm_manager=evm_manager,
+            probes=probes,
+            event_index=index + 1,
+            event_identifier=event.event_identifier,
+            group_identifier=event.group_identifier,
+            tx_hash=event.tx_hash,
+            timestamp=event.timestamp,
+            block_number=event.block_number,
+            tracked_balance=event.tracked_balance,
+            address=address,
+            asset=asset,
+            token=token,
+            tolerance=tolerance,
+        )
+        probe_cache[index] = result
+        return result
+
+    @staticmethod
+    def _probe_onchain_balance_point(
+            evm_manager: EvmManager,
+            probes: list[HistoricalBalanceDivergenceProbe],
+            event_index: int,
+            event_identifier: int | None,
+            group_identifier: str | None,
+            tx_hash: EVMTxHash | None,
+            timestamp: Timestamp,
+            block_number: int | None,
+            tracked_balance: FVal,
+            address: ChecksumEvmAddress,
+            asset: Asset,
+            token: EvmToken | None,
+            tolerance: FVal,
+    ) -> HistoricalBalanceDivergenceProbe:
         if block_number is None:
             block_number = evm_manager.node_inquirer.get_blocknumber_by_time(
-                ts=event.timestamp,
+                ts=timestamp,
             )
 
         try:
@@ -643,21 +803,20 @@ class HistoricalBalancesManager:
             ) from e
 
         divergence_event = HistoricalBalanceDivergenceEvent(
-            event_identifier=event.event_identifier,
-            group_identifier=event.group_identifier,
-            tx_hash=event.tx_hash,
-            timestamp=event.timestamp,
+            event_identifier=event_identifier,
+            group_identifier=group_identifier,
+            tx_hash=tx_hash,
+            timestamp=timestamp,
             block_number=block_number,
-            tracked_balance=event.tracked_balance,
+            tracked_balance=tracked_balance,
             onchain_balance=onchain_balance,
-            difference=onchain_balance - event.tracked_balance,
+            difference=onchain_balance - tracked_balance,
         )
         result = HistoricalBalanceDivergenceProbe(
-            event_index=index + 1,
+            event_index=event_index,
             event=divergence_event,
             matches=abs(divergence_event.difference) <= tolerance,
         )
-        probe_cache[index] = result
         probes.append(result)
         return result
 

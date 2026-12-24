@@ -308,6 +308,16 @@ class ContractReverted(RemoteError):
         super().__init__(message, cause=FailureCause.REMOTE_REJECTED)
 
 
+class NoContractCode(RemoteError):
+    """Raised when a contract call targets an address with no bytecode at the queried block.
+
+    For example, querying a token balance at a block before the token contract was deployed.
+    """
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, cause=FailureCause.REMOTE_REJECTED)
+
+
 # Errors that nodes word as a revert but that a smaller call may get past
 GAS_LIMIT_ERROR_PATTERNS: Final = ('out of gas', 'exceeds block gas limit')
 

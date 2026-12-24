@@ -5302,6 +5302,7 @@ class RestAPI:
             address: ChecksumEvmAddress,
             asset: Asset,
             tolerance: FVal,
+            from_timestamp: Timestamp | None = None,
             to_timestamp: Timestamp | None = None,
     ) -> ApiResult:
         evm_manager = self.rotkehlchen.chains_aggregator.get_evm_manager(chain_id=evm_chain)
@@ -5317,6 +5318,7 @@ class RestAPI:
                 address=address,
                 asset=asset,
                 tolerance=tolerance,
+                from_timestamp=from_timestamp,
                 to_timestamp=to_timestamp,
             )
         except RemoteError as e:

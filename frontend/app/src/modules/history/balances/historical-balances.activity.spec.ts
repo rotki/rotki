@@ -29,8 +29,8 @@ describe('historical balance activity ids', () => {
 
   it('should key a divergence search by every field, with the absent ones as defaults', () => {
     expect(balanceDivergenceActivity.id({ address, asset: 'ETH', evmChain: 'ethereum' }))
-      .toBe(`historical-balances:divergence:ETH:${address}:ethereum:0:latest`);
-    expect(balanceDivergenceActivity.id({ address, asset: 'ETH', evmChain: 'ethereum', tolerance: '0.1', toTimestamp: 1700000000 }))
-      .toBe(`historical-balances:divergence:ETH:${address}:ethereum:0.1:1700000000`);
+      .toBe(`historical-balances:divergence:ETH:${address}:ethereum:0:earliest:latest`);
+    expect(balanceDivergenceActivity.id({ address, asset: 'ETH', evmChain: 'ethereum', fromTimestamp: 1600000000, tolerance: '0.1', toTimestamp: 1700000000 }))
+      .toBe(`historical-balances:divergence:ETH:${address}:ethereum:0.1:1600000000:1700000000`);
   });
 });

@@ -16,6 +16,7 @@ from web3._utils.contracts import find_matching_event_abi
 from web3._utils.filters import construct_event_filter_params
 from web3.datastructures import MutableAttributeDict
 from web3.exceptions import (
+    BadFunctionCallOutput,
     ContractCustomError,
     ContractLogicError,
     ContractPanicError,
@@ -66,7 +67,7 @@ from rotkehlchen.chain.mixins.rpc_nodes import EVMRPCMixin, RPCNode, _is_rate_li
 from rotkehlchen.chain.optimism.constants import OP_BEDROCK_BLOCK
 from rotkehlchen.chain.structures import TimestampOrBlockRange
 from rotkehlchen.concurrency import checkpoint
-from rotkehlchen.constants import ONE
+from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.constants.resolver import tokenid_to_collectible_id
 from rotkehlchen.constants.timing import TOKEN_QUERY_FAILURE_COOLDOWN
 from rotkehlchen.db.evmtx import DBEvmTx
@@ -83,6 +84,7 @@ from rotkehlchen.errors.misc import (
     IndexerRangeNotCovered,
     InputError,
     NoAvailableIndexers,
+    NoContractCode,
     NotERC20Conformant,
     NotERC721Conformant,
     RecoverableRemoteError,
@@ -605,10 +607,11 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
     ) -> FVal:
         """Query historical token balance at a specific block from the archive nodes.
 
+        Returns ZERO if the token contract has no code at the queried block.
+
         May raise:
         - RemoteError if there is no archive node, with REMOTE_REJECTED if the contract call
-        reverted (such as a token not deployed yet at that block), or with the cause the
-        nodes failed for
+        reverted, or with the cause the nodes failed for
         """
         with self.database.conn.read_ctx() as cursor:
             if (cached_balance := self.database.get_historical_balance_cache(
@@ -634,7 +637,8 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
             token: EvmToken | None = None,
     ) -> FVal:
         """Read directly from an archive node without reading or updating the balance cache.
-        A missing token selects the native asset. Raises RemoteError on lookup failure.
+        A missing token selects the native asset. Returns ZERO when a token has no code at
+        the queried block (e.g. before deployment). Raises RemoteError on lookup failure.
         """
         if len(archive_call_order := self.get_archive_call_order()) == 0:
             raise RemoteError(
@@ -650,6 +654,8 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
                     call_order=archive_call_order,
                     block_identifier=block_number,
                 )
+            except NoContractCode:
+                return ZERO
             except BlockchainQueryError as e:
                 raise RemoteError(str(e), cause=FailureCause.REMOTE_REJECTED) from e
 
@@ -795,6 +801,8 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
                     f'non-checksum address {e.args[1]}',
                     cause=FailureCause.INVALID_INPUT,
                 ) from e
+            except NoContractCode:
+                raise
             except ContractReverted as e:
                 # A single endpoint's verdict is not trusted, including its configured aliases.
                 # Keep known gas-limit errors eligible for retry with smaller multicall chunks.
@@ -1054,6 +1062,17 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
             if _is_contract_revert(e):
                 raise ContractReverted(
                     f'Contract {contract_address} call reverted: {e!s}',
+                ) from e
+            raise BlockchainQueryError(
+                f'Error doing call on contract {contract_address}: {e!s}',
+            ) from e
+        except BadFunctionCallOutput as e:
+            if (
+                block_identifier != 'latest'
+                and len(web3.eth.get_code(contract_address, block_identifier=block_identifier)) == 0  # noqa: E501
+            ):
+                raise NoContractCode(
+                    f'No contract code at {contract_address} at block {block_identifier!r}',
                 ) from e
             raise BlockchainQueryError(
                 f'Error doing call on contract {contract_address}: {e!s}',

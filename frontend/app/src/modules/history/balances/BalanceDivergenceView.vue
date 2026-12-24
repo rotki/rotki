@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { RuiAlert, RuiButton, RuiIcon } from '@rotki/ui-library';
+import { isDefined } from '@vueuse/core';
 import { get } from '@vueuse/shared';
-import { computed, watch } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import ChainSelect from '@/modules/accounts/blockchain/ChainSelect.vue';
 import { useSupportedChains } from '@/modules/core/common/use-supported-chains';
@@ -12,9 +13,13 @@ import { useBalanceDivergence } from '@/modules/history/balances/use-balance-div
 import { useDivergenceSelection } from '@/modules/history/balances/use-divergence-selection';
 import LocationLabelSelector from '@/modules/history/LocationLabelSelector.vue';
 import AssetSelect from '@/modules/shell/components/inputs/AssetSelect.vue';
+import DateTimeRangePicker from '@/modules/shell/components/inputs/DateTimeRangePicker.vue';
 import InternalLink from '@/modules/shell/components/InternalLink.vue';
 
 const { t } = useI18n({ useScope: 'global' });
+
+const fromTimestamp = ref<number>();
+const toTimestamp = ref<number>();
 
 const {
   chainOptions,
@@ -40,22 +45,36 @@ const missingArchiveNode = computed<boolean>(() =>
   !!get(modelSelectedChain) && !get(archiveLoading) && !get(selectedChainHasArchive),
 );
 
+const invalidPeriod = computed<boolean>(() => {
+  const from = get(fromTimestamp);
+  const to = get(toTimestamp);
+  return isDefined(from) && isDefined(to) && from > to;
+});
+
 const canFindDivergence = computed<boolean>(() =>
   !!get(modelSelectedAsset) && !!get(modelSelectedLocationLabel) && !!get(selectedEvmChain)
-  && get(selectedChainHasArchive),
+  && get(selectedChainHasArchive) && !get(invalidPeriod),
 );
 
 async function findDivergence(): Promise<void> {
   const asset = get(modelSelectedAsset);
   const evmChain = get(selectedEvmChain);
   const locationLabel = get(modelSelectedLocationLabel);
-  if (!asset || !evmChain || !locationLabel)
+  if (!asset || !evmChain || !locationLabel || get(invalidPeriod))
     return;
 
-  await find({ address: locationLabel, asset, evmChain });
+  const from = get(fromTimestamp);
+  const to = get(toTimestamp);
+  await find({
+    address: locationLabel,
+    asset,
+    evmChain,
+    ...(isDefined(from) ? { fromTimestamp: from } : {}),
+    ...(isDefined(to) ? { toTimestamp: to } : {}),
+  });
 }
 
-watch([modelSelectedAsset, modelSelectedChain, modelSelectedLocationLabel], clear);
+watch([modelSelectedAsset, modelSelectedChain, modelSelectedLocationLabel, fromTimestamp, toTimestamp], clear);
 </script>
 
 <template>
@@ -84,6 +103,15 @@ watch([modelSelectedAsset, modelSelectedChain, modelSelectedLocationLabel], clea
           :label="t('balance_divergence.asset')"
           :source="{ chain: modelSelectedChain, showIgnored: true }"
           data-testid="balance-divergence-asset"
+        />
+
+        <DateTimeRangePicker
+          v-model:start="fromTimestamp"
+          v-model:end="toTimestamp"
+          allow-empty
+          dense
+          max-end-date="now"
+          data-testid="balance-divergence-period"
         />
       </div>
 

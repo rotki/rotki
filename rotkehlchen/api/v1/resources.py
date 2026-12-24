@@ -4613,6 +4613,7 @@ class OnchainHistoricalBalanceDivergenceResource(BaseMethodView):
             address: ChecksumEvmAddress,
             asset: Asset,
             tolerance: FVal,
+            from_timestamp: Timestamp | None,
             to_timestamp: Timestamp | None,
     ) -> Response:
         return self.rest_api.find_onchain_historical_balance_divergence(
@@ -4621,6 +4622,7 @@ class OnchainHistoricalBalanceDivergenceResource(BaseMethodView):
             address=address,
             asset=asset,
             tolerance=tolerance,
+            from_timestamp=from_timestamp,
             to_timestamp=to_timestamp,
         )
 

@@ -55,6 +55,7 @@ export function useBalanceDivergence(
   const loading = shallowRef<boolean>(false);
   const result = shallowRef<HistoricalBalanceDivergenceResponse>();
   const error = ref<string>();
+  let activeRequest = 0;
 
   const boundaries = computed<DivergenceBoundaryEvent[]>(() => {
     const current = get(result);
@@ -87,6 +88,9 @@ export function useBalanceDivergence(
     if (current.status === 'no_checkpoints')
       return t('balance_divergence.no_checkpoints');
 
+    if (current.status === 'diverged_before_period')
+      return t('balance_divergence.diverged_before_period');
+
     return t('balance_divergence.checked', { probes: current.probes.length });
   });
 
@@ -96,12 +100,14 @@ export function useBalanceDivergence(
   });
 
   function clear(): void {
+    activeRequest += 1;
+    set(loading, false);
     set(result, undefined);
     set(error, undefined);
   }
 
   function navigate(event: HistoricalBalanceDivergenceEvent, asset: string): void {
-    if (!event.groupIdentifier || !asset)
+    if (!event.groupIdentifier || event.eventIdentifier === null || !asset)
       return;
 
     setHighlightTarget(HighlightTargetTypes.ACCOUNTING_EVENT, {
@@ -147,10 +153,14 @@ export function useBalanceDivergence(
   }
 
   async function find(payload: HistoricalBalanceDivergencePayload): Promise<void> {
+    const requestId = ++activeRequest;
     set(loading, true);
     set(error, undefined);
 
     const outcome = await run(payload);
+    if (requestId !== activeRequest)
+      return;
+
     set(loading, false);
 
     if (!outcome.ok) {

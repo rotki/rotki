@@ -88,6 +88,14 @@ const stubs = {
     },
     template: '<label><span>{{ label }}</span><select :value="modelValue" @change="$emit(\'update:modelValue\', $event.target.value)"><option v-for="item in items" :key="item" :value="item">{{ item }}</option></select></label>',
   }),
+  DateTimeRangePicker: defineComponent({
+    emits: ['update:start', 'update:end'],
+    props: {
+      end: Number,
+      start: Number,
+    },
+    template: '<div><input data-testid="period-start-input" :value="start ?? \'\'" @input="$emit(\'update:start\', $event.target.value ? Number($event.target.value) : undefined)" /><input data-testid="period-end-input" :value="end ?? \'\'" @input="$emit(\'update:end\', $event.target.value ? Number($event.target.value) : undefined)" /></div>',
+  }),
   LocationLabelSelector: defineComponent({
     emits: ['update:modelValue'],
     props: {
@@ -237,8 +245,64 @@ describe('balanceDivergenceView.vue', () => {
     await flushPromises();
 
     const alert = wrapper.find('[data-testid=divergence-error]');
-    expect(alert.exists()).toBe(true);
+    expect(wrapper.find('[data-testid=divergence-error]').exists()).toBe(true);
     expect(alert.text()).toContain('balance_divergence.search_failed');
     expect(wrapper.text()).not.toContain('No historical wallet balance data');
+  });
+
+  it('should pass the selected time period bounds and disable search when the range is inverted', async () => {
+    const wrapper = mountView();
+
+    await nextTick();
+    await flushPromises();
+    await wrapper.find('[data-testid=asset-select-input]').setValue('ETH');
+    await wrapper.find('[data-testid=period-start-input]').setValue('2000');
+    await wrapper.find('[data-testid=period-end-input]').setValue('1000');
+
+    expect(wrapper.find('[data-testid=find-divergence]').attributes('disabled')).toBeDefined();
+
+    await wrapper.find('[data-testid=period-start-input]').setValue('1000');
+    await wrapper.find('[data-testid=period-end-input]').setValue('2000');
+    expect(wrapper.find('[data-testid=find-divergence]').attributes('disabled')).toBeUndefined();
+
+    await wrapper.find('[data-testid=find-divergence]').trigger('click');
+    await flushPromises();
+
+    expect(mockFindDivergence).toHaveBeenCalledWith({
+      address: '0xA',
+      asset: 'ETH',
+      evmChain: 'ethereum',
+      fromTimestamp: 1000,
+      toTimestamp: 2000,
+    });
+  });
+
+  it('should drop an in-flight result when the period or selection changes before it finishes', async () => {
+    let finishTask = (): void => {};
+    runTask.mockImplementationOnce(async (task: () => Promise<unknown>): Promise<unknown> => {
+      await task();
+      return new Promise((resolve) => {
+        finishTask = (): void => resolve(ok(makeDivergenceResult().result));
+      });
+    });
+
+    const wrapper = mountView();
+
+    await nextTick();
+    await flushPromises();
+    await wrapper.find('[data-testid=asset-select-input]').setValue('ETH');
+    await wrapper.find('[data-testid=period-start-input]').setValue('1000');
+    await wrapper.find('[data-testid=find-divergence]').trigger('click');
+    await flushPromises();
+
+    await wrapper.find('[data-testid=period-start-input]').setValue('2000');
+    await nextTick();
+
+    finishTask();
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid=divergence-comparison]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid=divergence-outcome]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid=divergence-error]').exists()).toBe(false);
   });
 });

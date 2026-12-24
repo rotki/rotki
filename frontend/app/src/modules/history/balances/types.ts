@@ -100,7 +100,7 @@ export interface HistoricalBalanceSeriesPayload {
 }
 
 export const HistoricalBalanceDivergenceEvent = z.object({
-  eventIdentifier: z.number(),
+  eventIdentifier: z.number().nullable(),
   groupIdentifier: z.string().nullable(),
   txHash: z.string().nullable(),
   /** Seconds, unlike the millisecond timestamps of history events. */
@@ -120,7 +120,7 @@ const HistoricalBalanceDivergenceProbe = z.object({
 });
 
 export const HistoricalBalanceDivergenceResponse = z.object({
-  status: z.enum(['diverged', 'diverged_from_start', 'no_divergence', 'no_checkpoints']),
+  status: z.enum(['diverged', 'diverged_from_start', 'diverged_before_period', 'no_divergence', 'no_checkpoints']),
   location: z.string(),
   address: z.string(),
   asset: z.string(),
@@ -138,6 +138,8 @@ export interface HistoricalBalanceDivergencePayload {
   address: string;
   asset: string;
   tolerance?: string;
+  /** Inclusive lower bound in seconds. */
+  fromTimestamp?: number;
   /** Inclusive upper bound in seconds. */
   toTimestamp?: number;
 }
