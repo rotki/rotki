@@ -16,6 +16,7 @@ from rotkehlchen.chain.evm.decoding.weth.constants import (
     CHAIN_ID_TO_WETH_MAPPING,
     CHAINS_WITHOUT_NATIVE_ETH,
 )
+from rotkehlchen.chain.evm.transactions import RECEIPTS_QUERY_BATCH_SIZE
 from rotkehlchen.chain.evm.types import (
     EvmIndexer,
     NodeName,
@@ -427,6 +428,52 @@ def test_has_activity_checks_nfts_last(
         assert actions == ['txlist', 'txlistinternal', 'tokentx', 'balance', *queried_nft_actions]
         balance = 1
         assert indexer.has_activity(ChainID.ETHEREUM, address) == HasChainActivity.BALANCE
+
+
+@pytest.mark.parametrize(('active_at', 'can_batch', 'single_indices'), [
+    (0, True, [0]),  # the first receipt is enough
+    (2, True, [0]),  # stop before requesting the next chunk
+    (2, False, [0, 1, 2]),  # stop early during individual fallback
+    (None, True, [0, -1]),  # scan the whole page, including a final singleton
+])
+def test_spam_receipt_batching(
+        ethereum_manager: EthereumManager,
+        active_at: int | None,
+        can_batch: bool,
+        single_indices: list[int],
+) -> None:
+    inquirer = ethereum_manager.node_inquirer
+    hashes = [make_evm_tx_hash() for _ in range(RECEIPTS_QUERY_BATCH_SIZE + 2)]
+    transfer = {
+        'topics': ['0x' + ERC20_OR_ERC721_TRANSFER.hex(), '0x0', '0x0'],
+        'address': make_evm_address(),
+    }
+    receipts = {
+        tx_hash: {'logs': [transfer] * (1 if idx == active_at else MULTISEND_SPAM_THRESHOLD + 1)}
+        for idx, tx_hash in enumerate(hashes)
+    }
+    with (
+        patch.object(inquirer, 'get_blocknumber_by_time', return_value=1),
+        patch.object(inquirer, 'get_token_transaction_hashes', return_value=[[], hashes]),
+        patch.object(
+            inquirer, 'get_transaction_receipt', side_effect=receipts.__getitem__,
+        ) as single,
+        patch.object(inquirer, 'get_transaction_receipts', return_value=(
+            [receipts[tx_hash] for tx_hash in hashes[1:-1]] if can_batch else None
+        )) as batch,
+    ):
+        assert ethereum_manager.transactions._has_only_spam_transfers(
+            address=make_evm_address(),
+            action='tokentx',
+            end_ts=Timestamp(1700000000),
+        ) is (active_at is None)
+
+    if active_at == 0:
+        batch.assert_not_called()
+    else:
+        batch.assert_called_once_with(tx_hashes=hashes[1:-1])
+
+    assert [call.args[0] for call in single.call_args_list] == [hashes[i] for i in single_indices]
 
 
 def _is_spammed_by_nft(

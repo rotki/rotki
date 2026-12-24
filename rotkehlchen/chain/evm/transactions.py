@@ -1,7 +1,7 @@
 import logging
 from abc import ABC
 from collections import defaultdict
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Iterator, Sequence
 from contextlib import contextmanager
 from enum import IntEnum
 from functools import wraps
@@ -1551,6 +1551,29 @@ class EvmTransactions(ABC):  # noqa: B024
             self._has_only_spam_transfers(address=address, action='token1155tx', end_ts=end_ts)
         )
 
+    def _iter_spam_check_receipts(
+            self,
+            tx_hashes: list[EVMTxHash],
+    ) -> Iterator[tuple[EVMTxHash, dict[str, Any]]]:
+        """Check the first transfer before fetching a batch, since it may establish activity
+        on its own. Keep the individual fallback lazy for the same reason.
+        """
+        if not tx_hashes:
+            return
+
+        yield tx_hashes[0], self.evm_inquirer.get_transaction_receipt(tx_hashes[0])
+        for chunk in get_chunks(tx_hashes[1:], n=RECEIPTS_QUERY_BATCH_SIZE):
+            checkpoint()
+            receipts = (
+                self.evm_inquirer.get_transaction_receipts(tx_hashes=chunk)
+                if len(chunk) > 1 else None
+            )
+            if receipts is not None:
+                yield from zip(chunk, receipts, strict=True)
+            else:
+                for tx_hash in chunk:
+                    yield tx_hash, self.evm_inquirer.get_transaction_receipt(tx_hash)
+
     def _has_only_spam_transfers(
             self,
             address: ChecksumEvmAddress,
@@ -1598,8 +1621,7 @@ class EvmTransactions(ABC):  # noqa: B024
                 action=action,
             ):
                 checkpoint()  # cancellation checkpoint at each pagination boundary
-                for tx_hash in token_tx_hashes:
-                    raw_receipt_data = self.evm_inquirer.get_transaction_receipt(tx_hash)
+                for tx_hash, raw_receipt_data in self._iter_spam_check_receipts(token_tx_hashes):
                     detected_transfers = 0
                     # per receipt, since a contract's verdict depends on its recipients here
                     erc1155_verdicts: dict[ChecksumEvmAddress, bool] = {}
