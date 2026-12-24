@@ -142,6 +142,9 @@ class _StubHost:
             return self._current_lot_order
         return self.lots.reserve_order()
 
+    def next_lot_order(self) -> int | None:
+        return self._current_lot_order
+
     @contextmanager
     def with_lot_order(self, order: int | None) -> Generator[None]:
         prev = self._current_lot_order
@@ -169,9 +172,11 @@ class _StubHost:
             *,
             basis_dependency_event_ids: Sequence[int] = (),
             acb_source_event_ids: Sequence[int] | None = None,
+            transfer_acb_source_event_ids: Sequence[int] = (),
     ) -> None:
         del (
             acb_source_event_ids,
+            transfer_acb_source_event_ids,
             basis_dependency_event_ids,
             bucket,
             lot_created_id,

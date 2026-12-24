@@ -5497,6 +5497,7 @@ def test_summary_ordinary_spend_persists_counts_cost_basis_across_stale_rule_edi
     assert summary['export_counts']['lot_disposals'] == expected_disposals
 
 
+@pytest.mark.parametrize('db_settings', [{'wallet_based_cost_tracking': True}])
 def test_summary_post_cutoff_pricing_dependency_restricts_issue_kinds(database: DBHandler) -> None:
     """Across a cutoff, pricing dependencies on a reverse-dated swap only surface pricing issues,
     never outgoing-asset balance/cost-basis issues."""
@@ -6280,3 +6281,128 @@ def test_lp_curve_summary_2025(database: DBHandler) -> None:
     assert summary['totals']['basis_removed'] == '300.05247'
     assert summary['export_counts']['lot_disposals'] == 3
     _assert_breakdowns_reconcile(summary)
+
+
+@pytest.mark.parametrize('drain_before_arrival', [True, False])
+def test_global_acb_pooled_receipt_does_not_reconnect_price_dependency_after_drain(
+        database: DBHandler,
+        drain_before_arrival: bool,
+) -> None:
+    """In global ACB mode a pooled matched receipt adds no quantity or cost, so draining the
+    global pool before arrival ends the old price dependency instead of reconnecting it."""
+    add_nontaxable_receive_rule(database)
+    add_accounting_rule(database, _T.SPEND)
+
+    t1, t2, t3, t4, t5, t6 = (Timestamp(TS_2025_JAN + i * 60) for i in range(6))
+    events_db = DBHistoryEvents(database)
+    with database.user_write() as write_cursor:
+        unpriced_id = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=make_evm_event(t1, _T.RECEIVE, amount='1', asset=A_ETH, location_label=TEST_ADDR1),  # noqa: E501
+        )
+        out_id = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=AssetMovement(
+                timestamp=TimestampMS(t2 * 1000),
+                location=LOCATION_KRAKEN,
+                location_label='kraken',
+                event_subtype=_S.SPEND,
+                asset=A_ETH,
+                amount=FVal(1),
+                group_identifier='acb-drain-out',
+            ),
+        )
+        if drain_before_arrival:
+            events_db.add_history_event(
+                write_cursor=write_cursor,
+                event=make_evm_event(
+                    t3, _T.SPEND, amount='1', asset=A_ETH, location_label=TEST_ADDR1,
+                ),
+            )
+        in_id = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=make_evm_event(t4, _T.RECEIVE, amount='1', asset=A_ETH, location_label=TEST_ADDR2),  # noqa: E501
+        )
+        events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=make_evm_event(t5, _T.RECEIVE, amount='1', asset=A_ETH, location_label=TEST_ADDR2),  # noqa: E501
+        )
+        final_sale_id = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=make_evm_event(t6, _T.SPEND, amount='1', asset=A_ETH, location_label=TEST_ADDR2),
+        )
+        assert (
+            unpriced_id is not None and out_id is not None and
+            in_id is not None and final_sale_id is not None
+        )
+        write_cursor.execute(
+            'INSERT INTO history_event_links(left_event_id, right_event_id, link_type) '
+            'VALUES (?, ?, ?)',
+            (out_id, in_id, HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db()),
+        )
+
+    def price_fn(_asset: Any, _to: Any, ts: Timestamp) -> Price:
+        if ts == t1:
+            raise NoPriceForGivenTimestamp(A_ETH, A_USD, ts)
+        if ts == t5:
+            return Price(FVal(1000))
+        return Price(FVal(2000))
+
+    run_cost_basis(
+        database=database,
+        method=CostBasisMethod.ACB,
+        events=[],
+        price_map=price_fn,
+    )
+
+    sale_filter = HistoryEventFilterQuery.make(from_ts=t6)
+    dependencies = PnlPriceDependencies()
+    issue_ids = query_pnl_report_open_issue_ids(
+        database=database,
+        filter_query=sale_filter,
+        price_dependencies=dependencies,
+    )
+    summary = query_pnl_report_summary(database, sale_filter)
+    assert_preloaded_parity(database, sale_filter, summary)
+    if drain_before_arrival:
+        assert summary['totals']['basis_removed'] == '1000'
+        assert summary['totals']['taxable_pnl'] == '1000'
+        assert issue_ids == set()
+        assert dependencies.impact(unpriced_id) is None
+
+        # Even in an unfiltered report containing the pooled receipt itself, the drain still
+        # prevents the old missing price from reaching the post-drain sale.
+        full_dependencies = PnlPriceDependencies()
+        query_pnl_report_open_issue_ids(
+            database=database,
+            filter_query=HistoryEventFilterQuery.make(),
+            price_dependencies=full_dependencies,
+        )
+        full_impact = full_dependencies.impact(unpriced_id)
+        assert full_impact is not None
+        assert final_sale_id not in full_impact['affected_event_ids']
+    else:
+        assert len(issue_ids) == 1
+        assert dependencies.impact(unpriced_id) == {
+            'direct': False,
+            'affected_events_count': 1,
+            'affected_event_ids': [final_sale_id],
+        }
+
+
+def test_global_acb_lookup_uses_asset_method_index(database: DBHandler) -> None:
+    """Global ACB lineage walks must seek via the asset-leading index rather than scanning
+    unrelated assets by method."""
+    with database.conn.read_ctx() as cursor:
+        plan = ' '.join(
+            row[3]
+            for row in cursor.execute(
+                'EXPLAIN QUERY PLAN '
+                'SELECT id, direction, event_identifier, lots_consumed_json, basis_source '
+                'FROM event_cost_basis '
+                'WHERE asset = ? AND (protocol IS NULL OR protocol = ?) '
+                'AND method = ? AND id <= ? ORDER BY id DESC',
+                ('ETH', 'hypercore', CostBasisMethod.ACB.serialize(), 1000),
+            )
+        )
+    assert 'idx_event_cost_basis_asset_method' in plan

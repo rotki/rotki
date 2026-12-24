@@ -26,7 +26,10 @@ from rotkehlchen.accounting.cost_basis.pnl import (
     query_events_cost_basis,
     query_realized_pnl,
 )
-from rotkehlchen.accounting.cost_basis.report import query_pnl_report_summary
+from rotkehlchen.accounting.cost_basis.report import (
+    query_pnl_report_open_issue_ids,
+    query_pnl_report_summary,
+)
 from rotkehlchen.accounting.cost_basis.swap_lookahead import (
     IgnoredAwarePairLookup,
     can_start_pair,
@@ -466,6 +469,220 @@ def test_global_sale_during_matched_transfer(
     assert process_cost_basis(database, database.msg_aggregator)
     assert _spend_row(database, str(sale.identifier))[2] == FVal(expected_basis)
     assert _spend_row(database, str(last.identifier))[2:] == (FVal(4000 - expected_basis), ZERO)
+
+
+@pytest.mark.parametrize('method', list(CostBasisMethod))
+@pytest.mark.parametrize('has_future_buy', [True, False])
+@pytest.mark.usefixtures('queried_prices')
+def test_global_reverse_dated_match_keeps_disposal_before_future_purchase(
+        database: DBHandler,
+        method: CostBasisMethod,
+        has_future_buy: bool,
+) -> None:
+    """In global mode a reverse-dated match keeps disposals in chronological order so a sale
+    cannot consume a later acquisition, and the delayed OUT leg does not report a false deficit."""
+    events = _init_cost_basis_db(database, method=method)
+    with database.user_write() as cursor:
+        first_buy = _add_exchange_event(cursor, events, at=1, event_type=HistoryEventType.RECEIVE)
+        arrival = _add_evm_event(cursor, events, at=2, event_type=HistoryEventType.RECEIVE)
+        sale = _add_evm_event(cursor, events, at=3, event_type=HistoryEventType.SPEND)
+        if has_future_buy:
+            _add_exchange_event(cursor, events, at=4, event_type=HistoryEventType.RECEIVE)
+        withdrawal = _add_asset_movement(
+            cursor, events, at=5, event_subtype=HistoryEventSubType.SPEND,
+        )
+
+    update_asset_movement_matched_event(
+        events_db=events,
+        asset_movement=withdrawal,
+        fee_event=None,
+        matched_event=arrival,
+        is_deposit=False,
+    )
+    assert process_cost_basis(database, database.msg_aggregator)
+    assert _spend_row(database, str(sale.identifier)) == (
+        [(str(first_buy), FVal(1))],
+        FVal(1000),  # sold at 2,000 against the only pre-sale lot at 1,000
+        FVal(1000),
+        ZERO,
+    )
+    assert withdrawal.identifier is not None and arrival.identifier is not None
+    assert _spend_row(database, str(withdrawal.identifier))[:3] == (
+        [(str(first_buy), FVal(1))],
+        ZERO,
+        FVal(1000),
+    )
+    assert _spend_row(database, str(withdrawal.identifier))[3] == (
+        FVal(4000) if has_future_buy else ZERO
+    )
+    assert _rows_by_id(database, 'lot_created_id, basis_per_unit, basis_source')[
+        arrival.identifier
+    ] == (str(first_buy), '1000', 'transfer_in')
+    assert query_pnl_report_open_issue_ids(database, HistoryEventFilterQuery.make()) == set()
+
+
+@pytest.mark.parametrize('transfer_kind', ['owned_transfer', 'matched_transfer'])
+@pytest.mark.parametrize('wallet_based', [False, True])
+@pytest.mark.usefixtures('queried_prices')
+def test_global_uncovered_transfer_creates_zero_cost_lot_and_surfaces_issue(
+        database: DBHandler,
+        transfer_kind: Literal['owned_transfer', 'matched_transfer'],
+        wallet_based: bool,
+) -> None:
+    """Uncovered transfers in global mode create a zero-cost lot for the shortfall, preserve
+    FIFO acquisition order, and link the sale-only report to the missing-cost-basis issue."""
+    events = _init_cost_basis_db(database, method=CostBasisMethod.FIFO)
+    with database.user_write() as cursor:
+        database.set_settings(cursor, ModifiableDBSettings(
+            wallet_based_cost_tracking=wallet_based,
+        ))
+        if transfer_kind == 'owned_transfer':
+            transfer_event = _event(
+                at=1, amount='1', event_type=HistoryEventType.TRANSFER, address=TEST_ADDR2,
+            )
+            missing_id = events.add_history_event(cursor, transfer_event)
+            zero_lot_id = missing_id
+        else:
+            withdrawal = _add_asset_movement(
+                cursor, events, at=1, event_subtype=HistoryEventSubType.SPEND,
+            )
+            arrival = _add_evm_event(
+                cursor, events, at=2, event_type=HistoryEventType.RECEIVE,
+                location_label=TEST_ADDR2,
+            )
+            missing_id = withdrawal.identifier
+            zero_lot_id = arrival.identifier
+        _add_evm_event(
+            cursor, events, at=3, event_type=HistoryEventType.RECEIVE, location_label=TEST_ADDR2,
+        )
+        sale = _add_evm_event(
+            cursor, events, at=4, event_type=HistoryEventType.SPEND, location_label=TEST_ADDR2,
+        )
+
+    if transfer_kind == 'matched_transfer':
+        update_asset_movement_matched_event(
+            events_db=events,
+            asset_movement=withdrawal,
+            fee_event=None,
+            matched_event=arrival,
+            is_deposit=False,
+        )
+
+    assert process_cost_basis(database, database.msg_aggregator)
+    assert zero_lot_id is not None and missing_id is not None
+    # Sale at 4,000 consumes the earlier zero-cost lot (0 basis, +4,000 PnL), leaving the
+    # later 2,000 lot untouched in the pool.
+    assert _spend_row(database, str(sale.identifier)) == (
+        [(str(zero_lot_id), FVal(1))],
+        FVal(4000),
+        ZERO,
+        FVal(2000),
+    )
+    sale_only_summary = query_pnl_report_summary(
+        database,
+        HistoryEventFilterQuery.make(from_ts=_ts(4)),
+    )
+    assert sale_only_summary['health']['open_data_issues'] == {
+        'total': 1,
+        'by_kind': {IssueKind.MISSING_COST_BASIS.value: 1},
+    }
+
+
+@pytest.mark.usefixtures('queried_prices')
+def test_global_partial_uncovered_transfer_keeps_covered_lot_once(database: DBHandler) -> None:
+    """In global mode a partially covered transfer keeps the covered quantity in the pool once
+    and adds a zero-cost lot only for the uncovered remainder."""
+    events = _init_cost_basis_db(database, method=CostBasisMethod.FIFO)
+    with database.user_write() as cursor:
+        first_buy = _add_exchange_event(
+            cursor, events, at=1, event_type=HistoryEventType.RECEIVE, amount='0.4',
+        )
+        withdrawal = _add_asset_movement(
+            cursor, events, at=2, event_subtype=HistoryEventSubType.SPEND, amount='1',
+        )
+        arrival = _add_evm_event(
+            cursor, events, at=3, event_type=HistoryEventType.RECEIVE, amount='1',
+        )
+        second_buy = _add_evm_event(
+            cursor, events, at=3, event_type=HistoryEventType.RECEIVE, amount='1',
+            sequence_index=1,
+        )
+        sale = _add_evm_event(
+            cursor, events, at=4, event_type=HistoryEventType.SPEND, amount='1',
+        )
+
+    update_asset_movement_matched_event(
+        events_db=events,
+        asset_movement=withdrawal,
+        fee_event=None,
+        matched_event=arrival,
+        is_deposit=False,
+    )
+    assert process_cost_basis(database, database.msg_aggregator)
+    assert arrival.identifier is not None and second_buy.identifier is not None
+    assert _spend_row(database, str(sale.identifier)) == (
+        [(str(first_buy), FVal('0.4')), (str(arrival.identifier), FVal('0.6'))],
+        FVal(3600),  # 4,000 proceeds - 400 basis
+        FVal(400),
+        FVal(2000),  # only second_buy (1 ETH @ 2,000) remains
+    )
+
+
+@pytest.mark.usefixtures('queried_prices')
+def test_global_multi_out_matched_transfer_allocates_distinct_lots(database: DBHandler) -> None:
+    """Sibling OUT legs of a pooled many-to-one match must claim distinct lots in preview."""
+    events = _init_cost_basis_db(database, method=CostBasisMethod.FIFO)
+    with database.user_write() as cursor:
+        buy1 = _add_evm_event(
+            cursor, events, at=1, event_type=HistoryEventType.RECEIVE, location_label=TEST_ADDR1,
+        )
+        buy2 = _add_evm_event(
+            cursor, events, at=2, event_type=HistoryEventType.RECEIVE, location_label=TEST_ADDR2,
+        )
+        shared_tx = make_evm_tx_hash()
+        out1 = _add_evm_event(
+            cursor, events, at=3, event_type=HistoryEventType.SPEND, location_label=TEST_ADDR1,
+            tx_ref=shared_tx, sequence_index=0,
+        )
+        out2 = _add_evm_event(
+            cursor, events, at=3, event_type=HistoryEventType.SPEND, location_label=TEST_ADDR2,
+            tx_ref=shared_tx, sequence_index=1,
+        )
+        deposit = _add_asset_movement(
+            cursor, events, at=4, amount='2', event_subtype=HistoryEventSubType.RECEIVE,
+        )
+        sale = _add_exchange_event(
+            cursor, events, at=5, amount='2', event_type=HistoryEventType.SPEND,
+        )
+        assert (
+            buy1.identifier is not None and buy2.identifier is not None and
+            out1.identifier is not None and out2.identifier is not None and
+            deposit.identifier is not None
+        )
+        _link_match(cursor, deposit.identifier, out1.identifier)
+        _link_match(cursor, deposit.identifier, out2.identifier)
+
+    assert process_cost_basis(database, database.msg_aggregator)
+    assert _spend_row(database, str(out1.identifier))[:3] == (
+        [(str(buy1.identifier), FVal(1))],
+        ZERO,
+        FVal(1000),
+    )
+    assert _spend_row(database, str(out2.identifier))[:3] == (
+        [(str(buy2.identifier), FVal(1))],
+        ZERO,
+        FVal(3000),
+    )
+    assert _rows_by_id(database, 'lot_created_id, basis_per_unit, basis_source')[
+        deposit.identifier
+    ] == (f'{buy1.identifier},{buy2.identifier}', '2000', 'transfer_in')
+    # The shared pool still holds both lots for the later disposal.
+    assert _spend_row(database, str(sale)) == (
+        [(str(buy1.identifier), FVal(1)), (str(buy2.identifier), FVal(1))],
+        FVal(6000),  # 2 * 5,000 - (1,000 + 3,000)
+        FVal(4000),
+        ZERO,
+    )
 
 
 @pytest.mark.usefixtures('queried_prices')
@@ -6301,6 +6518,7 @@ def test_matched_leg_mutation_marks_earlier_leg_stale_and_rewrites(
 
 
 @pytest.mark.parametrize('checkpoint_interval', [1, 10_000])
+@pytest.mark.parametrize('db_settings', [{'wallet_based_cost_tracking': True}])
 @pytest.mark.usefixtures('queried_prices')
 def test_asset_movement_match_reverse_timestamp_keeps_source_and_destination_order(
         database: DBHandler,

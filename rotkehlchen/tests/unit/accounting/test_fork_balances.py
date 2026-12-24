@@ -6,7 +6,10 @@ import pytest
 
 from rotkehlchen.accounting.cost_basis.lots import BucketLots
 from rotkehlchen.accounting.cost_basis.price_impact import PnlPriceDependencies
-from rotkehlchen.accounting.cost_basis.report import query_pnl_report_open_issue_ids
+from rotkehlchen.accounting.cost_basis.report import (
+    query_pnl_report_open_issue_ids,
+    query_pnl_report_summary,
+)
 from rotkehlchen.balances.historical import HistoricalBalancesManager
 from rotkehlchen.constants.assets import A_BCH, A_BSV, A_BTC, A_ETC, A_ETH
 from rotkehlchen.constants.timing import BCH_BSV_FORK_TS, BTC_BCH_FORK_TS, ETH_DAO_FORK_TS
@@ -16,7 +19,8 @@ from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.settings import DBSettings
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.data_issues.diagnostics import trace_bucket
-from rotkehlchen.history.events.structures.types import HistoryEventType
+from rotkehlchen.history.events.structures.bitcoin_event import BitcoinEvent
+from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.locations.constants import (
     LOCATION_BITCOIN,
     LOCATION_BITCOIN_CASH,
@@ -30,7 +34,7 @@ from rotkehlchen.tests.utils.cost_basis_report import (
     run_cost_basis,
 )
 from rotkehlchen.tests.utils.ethereum import TEST_ADDR1, TEST_ADDR2
-from rotkehlchen.types import CostBasisMethod, Timestamp, TimestampMS
+from rotkehlchen.types import BTCTxId, CostBasisMethod, Timestamp, TimestampMS
 
 if TYPE_CHECKING:
     from rotkehlchen.assets.asset import Asset
@@ -270,6 +274,10 @@ def test_shared_fork_checkpoint(method: CostBasisMethod) -> None:
     } == {'BTC': (12, 116), 'BCH': (5, 60), 'BSV': (7, 84), 'other': (3, 36)}
 
 
+@pytest.mark.parametrize('db_settings', [
+    {'wallet_based_cost_tracking': False},
+    {'wallet_based_cost_tracking': True},
+])
 @pytest.mark.parametrize('label', [
     '1BpEi6DfDAUFd7GtittLSdBeYJvcoaVggu',
     'bitcoincash:qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6a',
@@ -404,3 +412,103 @@ def test_ignored_fork_acb_checkpoint(database: DBHandler) -> None:
     assert checkpoints[fork * 1000] == [[[LOCATION_ETHEREUM, TEST_ADDR1, None, 'ETH'], [receipt]]]
     assert max(checkpoints) > fork * 1000
     assert checkpoints[max(checkpoints)] == []
+
+
+@pytest.mark.parametrize('db_settings', [
+    {'wallet_based_cost_tracking': False},
+    {'wallet_based_cost_tracking': True},
+])
+def test_prefork_shared_bitcoin_income_deduplicated_in_both_modes(
+        database: DBHandler,
+) -> None:
+    """A shared pre-fork BTC/BCH BitcoinEvent realizes taxable income once in both modes while
+    preserving per-address fork holdings, BCH-only addresses, and distinct tx_ref payments."""
+    add_accounting_rule(database, HistoryEventType.RECEIVE, taxable=True)
+    add_accounting_rule(database, HistoryEventType.SPEND, taxable=True)
+
+    shared_legacy = '1BpEi6DfDAUFd7GtittLSdBeYJvcoaVggu'
+    shared_cashaddr = 'bitcoincash:qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6a'
+    bch_only_addr = '1KAt6STtisWMMVo5XGdos9P7DBNNsFfjx7'
+    tx_shared = BTCTxId('11' * 32)
+    tx_distinct = BTCTxId('22' * 32)
+    tx_bch_only = BTCTxId('33' * 32)
+    tx_sale = BTCTxId('44' * 32)
+
+    buy = Timestamp(BTC_BCH_FORK_TS - 2)
+    sale = Timestamp(BTC_BCH_FORK_TS + 2)
+    buy_ms = TimestampMS(buy * 1000)
+    sale_ms = TimestampMS(sale * 1000)
+
+    run_cost_basis(database, [
+        BitcoinEvent(
+            tx_ref=tx_shared,
+            sequence_index=0,
+            timestamp=buy_ms,
+            location=LOCATION_BITCOIN,
+            location_label=shared_legacy,
+            event_type=HistoryEventType.RECEIVE,
+            event_subtype=HistoryEventSubType.NONE,
+            asset=A_BTC,
+            amount=FVal(1),
+        ),
+        BitcoinEvent(
+            tx_ref=tx_shared,
+            sequence_index=0,
+            timestamp=buy_ms,
+            location=LOCATION_BITCOIN_CASH,
+            location_label=shared_cashaddr,
+            event_type=HistoryEventType.RECEIVE,
+            event_subtype=HistoryEventSubType.NONE,
+            asset=A_BCH,
+            amount=FVal(1),
+        ),
+        # Same timestamp, address and amount as tx_shared, but a different tx_ref -> kept.
+        BitcoinEvent(
+            tx_ref=tx_distinct,
+            sequence_index=0,
+            timestamp=buy_ms,
+            location=LOCATION_BITCOIN_CASH,
+            location_label=bch_only_addr,
+            event_type=HistoryEventType.RECEIVE,
+            event_subtype=HistoryEventSubType.NONE,
+            asset=A_BCH,
+            amount=FVal(1),
+        ),
+        # Post-fork BCH sale on shared_cashaddr consumes the inherited BTC lot (basis 100).
+        BitcoinEvent(
+            tx_ref=tx_sale,
+            sequence_index=0,
+            timestamp=sale_ms,
+            location=LOCATION_BITCOIN_CASH,
+            location_label=shared_cashaddr,
+            event_type=HistoryEventType.SPEND,
+            event_subtype=HistoryEventSubType.NONE,
+            asset=A_BCH,
+            amount=FVal(1),
+        ),
+    ], {(A_BTC, buy): 100, (A_BCH, sale): 150})
+
+    summary = query_pnl_report_summary(database, HistoryEventFilterQuery.make())
+    # Income counts the shared BTC/BCH tx once (100) plus the BCH-only address (100);
+    # the post-fork disposal realizes +50 against the inherited 100 basis.
+    assert summary['totals']['income_taxable_pnl'] == '200'
+    assert summary['totals']['disposals_taxable_pnl'] == '50'
+    assert summary['totals']['taxable_pnl'] == '250'
+
+    # Also verify two same-address payments with identical timestamp & amount but distinct tx_ref
+    # are not collapsed into one when only one exists on BTC.
+    run_cost_basis(database, [
+        BitcoinEvent(
+            tx_ref=tx_bch_only,
+            sequence_index=0,
+            timestamp=buy_ms,
+            location=LOCATION_BITCOIN_CASH,
+            location_label=shared_cashaddr,
+            event_type=HistoryEventType.RECEIVE,
+            event_subtype=HistoryEventSubType.NONE,
+            asset=A_BCH,
+            amount=FVal(1),
+        ),
+    ], {(A_BTC, buy): 100, (A_BCH, sale): 150})
+    summary_with_distinct = query_pnl_report_summary(database, HistoryEventFilterQuery.make())
+    assert summary_with_distinct['totals']['income_taxable_pnl'] == '300'

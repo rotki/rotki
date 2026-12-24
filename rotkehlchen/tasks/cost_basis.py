@@ -16,6 +16,7 @@ of the PnL report are not applied.
 import json
 import logging
 import time
+from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from decimal import getcontext, localcontext
@@ -50,6 +51,7 @@ from rotkehlchen.accounting.cost_basis.lots import (
     POOL_FEES,
     POSITION_DISPOSAL_AMOUNT,
     SWAP_OUT_EVENT_ID,
+    TRANSFER_ACB_SOURCE_EVENT_IDS,
     UNCOVERED_TAXABLE,
     BasisSource,
     BucketLots,
@@ -140,6 +142,7 @@ from rotkehlchen.history.data_issues.types import (
 )
 from rotkehlchen.history.events.structures.asset_movement import AssetMovement
 from rotkehlchen.history.events.structures.base import is_protocol_liquidation_debt_settlement
+from rotkehlchen.history.events.structures.bitcoin_event import BitcoinEvent
 from rotkehlchen.history.events.structures.eth2 import (
     EthBlockEvent,
     EthDepositEvent,
@@ -246,31 +249,59 @@ BASIS_TRANSFER_TRANSIT_LOCATION: Final = 'basis_transfer'
 
 
 def _exclude_shared_bitcoin_history(events: list[HistoryBaseEntry]) -> list[HistoryBaseEntry]:
-    """A global BTC pool already contributes its entire balance at the BCH fork.
+    """Both BTC and BCH share the same pre-split chain history.
 
-    BCH nodes also return the shared pre-fork history. Only skip those entries when the
-    corresponding BTC history is present, keeping addresses tracked exclusively on BCH.
+    BCH nodes also return the shared pre-fork transactions. Only skip those duplicates when the
+    corresponding BTC history is present so taxable events are recognized once in either mode
+    while fork inheritance supplies the BCH opening lots and BCH-only addresses or distinct
+    transactions stay intact.
     """
     cutoff = BTC_BCH_FORK_TS * 1000
     if not events or events[0].timestamp >= cutoff:
         return events
 
-    bitcoin = {
-        (event.timestamp, event.location_label, event.event_type, event.amount) for event in events
+    bitcoin = Counter(
+        (
+            event.timestamp,
+            event.location_label,
+            event.event_type,
+            event.amount,
+            event.tx_ref.lower() if isinstance(event, BitcoinEvent) and event.tx_ref else None,
+        )
+        for event in events
         if event.timestamp < cutoff and event.location == LOCATION_BITCOIN and
         event.asset == A_BTC and event.location_label
-    }
-    if not bitcoin:
+    )
+    if len(bitcoin) == 0:
         return events
 
-    return [
-        event for event in events if not (
+    filtered: list[HistoryBaseEntry] = []
+    for event in events:
+        if (
             event.timestamp < cutoff and event.location == LOCATION_BITCOIN_CASH and
-            event.asset == A_BCH and event.location_label and
-            (event.timestamp, force_address_to_legacy_address(event.location_label),
-             event.event_type, event.amount) in bitcoin
+            event.asset == A_BCH and event.location_label
+        ):
+            key = (
+                event.timestamp,
+                force_address_to_legacy_address(event.location_label),
+                event.event_type,
+                event.amount,
+                event.tx_ref.lower() if isinstance(event, BitcoinEvent) and event.tx_ref else None,
+            )
+            if bitcoin[key] > 0:
+                bitcoin[key] -= 1
+                continue
+        filtered.append(event)
+    return filtered
+
+
+def _wallet_pool(bucket: Bucket) -> Bucket:
+    """Keep per-wallet pools separate while normalizing BCH CashAddr and legacy aliases."""
+    if bucket.location == LOCATION_BITCOIN_CASH and bucket.location_label:
+        return bucket._replace(
+            location_label=force_address_to_legacy_address(bucket.location_label),
         )
-    ]
+    return bucket
 
 
 def _global_pool(bucket: Bucket) -> Bucket:
@@ -549,9 +580,9 @@ class _CostBasisPass:
         self.method = settings.cost_basis_method.serialize()
         self.profit_currency = settings.main_currency.resolve_to_asset_with_oracles()
         self.borrowing = Borrowing()
-        self.lots = (
-            BucketLots[Bucket](settings) if settings.wallet_based_cost_tracking else
-            BucketLots[Bucket](settings, pool_key=_global_pool)
+        self.lots = BucketLots[Bucket](
+            settings,
+            pool_key=_wallet_pool if settings.wallet_based_cost_tracking else _global_pool,
         )
         self.rows: list[CostBasisRow] = []
         # A partial spend leaves every price in the average, even for fully consumed lots.
@@ -1610,6 +1641,7 @@ class _CostBasisPass:
             *,
             basis_dependency_event_ids: Sequence[int] = (),
             acb_source_event_ids: Sequence[int] | None = None,
+            transfer_acb_source_event_ids: Sequence[int] = (),
             swap_out_event_id: int | None = None,
             counts_cost_basis: bool | None = None,
             counts_entire_amount_spend: bool | None = None,
@@ -1643,6 +1675,8 @@ class _CostBasisPass:
                 metadata[BASIS_DEPENDENCY_EVENT_IDS] = list(basis_dependency_event_ids)
             if acb_source_event_ids is not None and self.settings.cost_basis_method == CostBasisMethod.ACB:  # noqa: E501
                 metadata[ACB_SOURCE_EVENT_IDS] = acb_source_event_ids
+            if transfer_acb_source_event_ids and self.settings.cost_basis_method == CostBasisMethod.ACB:  # noqa: E501
+                metadata[TRANSFER_ACB_SOURCE_EVENT_IDS] = list(transfer_acb_source_event_ids)
             if eth2_principal is not None:
                 metadata[ETH2_PRINCIPAL_AMOUNT] = str(eth2_principal.amount)
                 metadata[ETH2_PRINCIPAL_BASIS] = str(eth2_principal.basis)
@@ -1789,10 +1823,27 @@ class _CostBasisPass:
             self.lots.pool_key(source) == self.lots.pool_key(destination)
         ):
             moved = self.lots.preview(source, move_amount)
+            lot_ids, basis = transfer_basis(moved)
             covered = sum((entry.amount for entry in moved), start=ZERO)
-            if is_stale and covered < move_amount:
-                self.record_missing_cost_basis(event, source, move_amount, covered)
-            return moved, *transfer_basis(moved)
+            if (unknown_amount := move_amount - covered) > ZERO:
+                if is_stale:
+                    self.record_missing_cost_basis(
+                        event=event,
+                        bucket=source if issue_bucket is None else issue_bucket,
+                        requested_amount=move_amount,
+                        covered_amount=covered,
+                    )
+                lot_ids.append(lot_id := str(received.identifier))
+                self.lots.obtain(
+                    bucket=destination,
+                    lot_id=lot_id,
+                    amount=unknown_amount,
+                    basis_per_unit=ZERO,
+                    timestamp=ts_ms_to_sec(received.timestamp),
+                    order=self.next_lot_order(),
+                    basis_source=BasisSource.ZERO_COST,
+                )
+            return moved, lot_ids, basis
 
         moved = self.lots.extract(source, event.asset, move_amount, event)
         lot_ids, basis = self._deposit_moved_lots(
@@ -4179,7 +4230,7 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
             filter_query=event_filter,
         )
 
-        if not settings.wallet_based_cost_tracking and A_BTC.identifier not in ignored_asset_ids:
+        if A_BTC.identifier not in ignored_asset_ids:
             raw_events = _exclude_shared_bitcoin_history(raw_events)
 
         # A checkpoint contains the NFT lots but liquidity is denominated in pool

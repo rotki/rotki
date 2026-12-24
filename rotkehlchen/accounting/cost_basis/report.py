@@ -28,6 +28,7 @@ from rotkehlchen.accounting.cost_basis.lots import (
     POSITION_DISPOSAL_AMOUNT,
     SPEND_METADATA_KEYS,
     SWAP_OUT_EVENT_ID,
+    TRANSFER_ACB_SOURCE_EVENT_IDS,
     UNCOVERED_TAXABLE,
     BasisSource,
     CostBasisDirection,
@@ -385,11 +386,19 @@ def _parse_receive_fields(raw_json: str | None) -> _ReceiveMetadata:
     if not metadata:
         return _ReceiveMetadata()
     raw_acb_sources = metadata.get(ACB_SOURCE_EVENT_IDS)
+    raw_transfer_acb_sources = metadata.get(TRANSFER_ACB_SOURCE_EVENT_IDS)
+    acb_source_event_ids: tuple[int, ...] | None
+    if raw_acb_sources:
+        acb_source_event_ids = tuple(raw_acb_sources)
+    elif raw_transfer_acb_sources:
+        acb_source_event_ids = tuple(raw_transfer_acb_sources)
+    else:
+        acb_source_event_ids = None if raw_acb_sources is None else ()
     return _ReceiveMetadata(
         pool_basis=_extract_fval_field(metadata, 'pool_basis'),
         basis_dependency_event_ids=tuple(metadata.get(BASIS_DEPENDENCY_EVENT_IDS, ())),
         swap_out_event_id=_extract_int_field(metadata, SWAP_OUT_EVENT_ID),
-        acb_source_event_ids=None if raw_acb_sources is None else tuple(raw_acb_sources),
+        acb_source_event_ids=acb_source_event_ids,
         eth2_receive_breakdown=_extract_eth2_receive_breakdown(metadata),
         eth2_principal=_extract_eth2_transfer_slice(
             metadata, ETH2_PRINCIPAL_AMOUNT, ETH2_PRINCIPAL_BASIS,
@@ -1532,6 +1541,15 @@ def _iter_acb_pool_receipts(
                         price_dependencies.lot_consumers[receipt].add(next_spend)
                     yield receipt, None, None
         elif next_spend is not None:
+            if basis_source == BasisSource.TRANSFER_IN.value and lots_json:
+                metadata = _parse_receive_metadata(lots_json)
+                if (
+                    ACB_SOURCE_EVENT_IDS in metadata and
+                    not metadata[ACB_SOURCE_EVENT_IDS]
+                ):
+                    if metadata.get(BASIS_DEPENDENCY_EVENT_IDS):
+                        yield event_id, lots_json, basis_source
+                    continue
             if price_dependencies is not None:
                 price_dependencies.lot_consumers[event_id].add(next_spend)
             yield event_id, lots_json, basis_source

@@ -16,7 +16,7 @@ from rotkehlchen.fval import FVal
 from rotkehlchen.types import CostBasisMethod, Price, Timestamp
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Collection, Iterable
 
     from rotkehlchen.assets.asset import Asset
     from rotkehlchen.db.settings import DBSettings
@@ -36,6 +36,9 @@ ACB_FORK_RECEIPTS: Final = 'acb_fork_receipts'
 ACB_POOL_DEPLETED: Final = 'acb_pool_depleted'
 # Spend events that funded an internal ACB pool, which has no rows of its own.
 ACB_SOURCE_EVENT_IDS: Final = 'acb_source_event_ids'
+# Outgoing leg(s) of a pooled same-asset transfer: records provenance for the transfer row
+# itself without reconnecting the shared ACB pool across an intervening drain.
+TRANSFER_ACB_SOURCE_EVENT_IDS: Final = 'transfer_acb_source_event_ids'
 # Stored on paired swap receive metadata and on the first spend-list entry for a swap fee,
 # even when the fee consumes no lots.
 SWAP_OUT_EVENT_ID: Final = 'swap_out_event_id'
@@ -460,6 +463,8 @@ class BucketLots[K: Hashable]:
 
     def inherit_lots(self, source: K, destination: K, genesis: Timestamp) -> bool:
         """Copy the remaining lots at a fork without consuming or repricing the parent."""
+        source = self.pool_key(source)
+        destination = self.pool_key(destination)
         manager = self._buckets[source]
         acquisitions = manager.get_acquisitions()
         if destination not in self._buckets and all(
@@ -485,16 +490,53 @@ class BucketLots[K: Hashable]:
         self.add_acb_sources(destination, self.acb_sources(source))
         return True
 
-    def preview(self, source: K, amount: FVal) -> list[ConsumedLot]:
-        """Describe a transfer within one pool without changing the order or basis of its lots."""
+    def preview(
+            self,
+            source: K,
+            amount: FVal,
+            exclude_bucket: K | None = None,
+            exclude_lot_ids: Collection[str] = (),
+    ) -> list[ConsumedLot]:
+        """Describe a transfer within one pool without changing the order or basis of its lots.
+
+        `exclude_bucket` skips quantities already assigned to sibling legs in that transit bucket,
+        and `exclude_lot_ids` skips lots created by the same match so sibling legs do not claim
+        each other's lots.
+        """
         if (manager := self._buckets.get(self.pool_key(source))) is None:
             return []
+
+        remaining_reserved: dict[tuple[str, int], FVal] = {}
+        if (
+            exclude_bucket is not None and
+            (excluded := self._buckets.get(self.pool_key(exclude_bucket))) is not None
+        ):
+            for excluded_lot in excluded.get_acquisitions():
+                assert isinstance(excluded_lot, Lot)
+                key = (excluded_lot.lot_id, excluded_lot.index)
+                remaining_reserved[key] = (
+                    remaining_reserved.get(key, ZERO) + excluded_lot.remaining_amount
+                )
 
         average = self._average_basis(manager)
         moved = []
         for lot in manager.peek_acquisitions():
             assert isinstance(lot, Lot)
-            used = min(amount, lot.remaining_amount)
+            if exclude_lot_ids and lot.lot_id in exclude_lot_ids:
+                continue
+            available = lot.remaining_amount
+            if remaining_reserved and (
+                claimed := remaining_reserved.get(key := (lot.lot_id, lot.index))
+            ):
+                skip = min(available, claimed)
+                available -= skip
+                if skip == claimed:
+                    del remaining_reserved[key]
+                else:
+                    remaining_reserved[key] = claimed - skip
+            if available <= ZERO:
+                continue
+            used = min(amount, available)
             moved.append(ConsumedLot(lot, used, lot.rate if average is None else average, False))
             amount -= used
             if amount <= ZERO:
