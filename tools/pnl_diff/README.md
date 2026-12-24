@@ -188,9 +188,11 @@ tolerance. The tool skips account sync, decoding and external
 price requests. Profit events already present at capture remain in the input.
 
 `prices.json` freezes hits and misses by asset, profit currency and second. For
-new requests the worker uses the same global snapshot, including manual prices,
-cached special-asset handling, the one-hour price window, supported USD conversions
-and same-day fiat or daily-oracle lookups. A live report might obtain more prices.
+new requests the worker uses the same global snapshot, including manual prices
+and cached special assets. It looks up point-in-time quotes within one hour
+and daily quotes at UTC midnight. Fiat rates, including the conversion of a
+cached USD quote, use the event's UTC day. A live report might obtain more prices.
+Start a fresh capture to reassess misses after a price cache or lookup change.
 If coverage is poor, populate the profile normally and make a new capture.
 
 ## Record the verification

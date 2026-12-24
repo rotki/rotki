@@ -6,9 +6,12 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from rotkehlchen.constants.assets import A_DAI, A_USD
+from rotkehlchen.constants import DAY_IN_SECONDS, HOUR_IN_SECONDS
+from rotkehlchen.constants.assets import A_BTC, A_DAI, A_ETH, A_ETH_EURE, A_EUR, A_KFEE, A_USD
 from rotkehlchen.errors.price import NoPriceForGivenTimestamp
 from rotkehlchen.fval import FVal
+from rotkehlchen.history.types import HistoricalPrice, HistoricalPriceOracle
+from rotkehlchen.inquirer import Inquirer
 from rotkehlchen.types import Price, Timestamp
 from tools.pnl_diff.__main__ import _period, main
 from tools.pnl_diff.compare import compare
@@ -26,6 +29,8 @@ from tools.pnl_diff.worker import _offline
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from rotkehlchen.globaldb.handler import GlobalDBHandler
 
 
 def _entry(
@@ -268,6 +273,76 @@ def test_pnl_review_is_bound_to_capture_and_group(tmp_path: Path) -> None:
         record(tmp_path, manifest, key, Expectation(Pnl(), ' '))
     with pytest.raises(ValueError, match='finite'):
         expected_amount('NaN', '0')
+
+
+@pytest.mark.parametrize('offset', [60, 12 * HOUR_IN_SECONDS + 60])
+def test_pnl_daily_fiat_conversion(
+        globaldb: GlobalDBHandler,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        offset: int,
+) -> None:
+    monkeypatch.setattr(Inquirer, 'eur_pegged_assets', {A_ETH_EURE.identifier}, raising=False)
+    day = Timestamp(1704067200)
+    trade = Timestamp(day + offset)
+    globaldb.add_historical_prices([
+        HistoricalPrice(A_ETH, A_USD, HistoricalPriceOracle.DEFILLAMA, trade, Price(FVal(2000))),
+        HistoricalPrice(A_USD, A_EUR, HistoricalPriceOracle.ECB, day, Price(FVal('0.9'))),
+        HistoricalPrice(A_EUR, A_USD, HistoricalPriceOracle.XRATESCOM, day, Price(FVal('1.1'))),
+    ])
+    prices = FrozenPrices(tmp_path / 'prices.json')
+    assert prices.query_historical_price(A_ETH, A_EUR, trade) == FVal(1800)
+    assert prices.query_historical_price(A_KFEE, A_EUR, trade) == FVal('0.009')
+    assert prices.query_historical_price(A_ETH_EURE, A_USD, trade) == FVal('1.1')
+    with pytest.raises(NoPriceForGivenTimestamp):
+        prices.query_historical_price(A_ETH, A_EUR, Timestamp(trade + HOUR_IN_SECONDS + 1))
+
+
+def test_pnl_uses_trade_day_for_fiat_conversion(
+        globaldb: GlobalDBHandler,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(Inquirer, 'eur_pegged_assets', {A_ETH_EURE.identifier}, raising=False)
+    day = Timestamp(1704067200)
+    trade = Timestamp(day + DAY_IN_SECONDS - 60)
+    midnight = Timestamp(day + DAY_IN_SECONDS)
+    globaldb.add_historical_prices([
+        HistoricalPrice(A_ETH, A_USD, HistoricalPriceOracle.COINBASE, midnight, Price(FVal(2000))),
+        HistoricalPrice(A_BTC, A_USD, HistoricalPriceOracle.MANUAL, trade, Price(FVal(40000))),
+        HistoricalPrice(A_USD, A_EUR, HistoricalPriceOracle.ECB, day, Price(FVal('0.9'))),
+        HistoricalPrice(A_USD, A_EUR, HistoricalPriceOracle.ECB, midnight, Price(FVal('0.8'))),
+        HistoricalPrice(
+            A_EUR, A_USD, HistoricalPriceOracle.XRATESCOM, midnight, Price(FVal('1.1')),
+        ),
+    ])
+    prices = FrozenPrices(tmp_path / 'prices.json')
+    assert prices.query_historical_price(A_ETH, A_EUR, trade) == FVal(1800)
+    assert prices.query_historical_price(A_ETH, A_EUR, midnight) == FVal(1600)
+    with pytest.raises(NoPriceForGivenTimestamp):
+        prices.query_historical_price(A_BTC, A_EUR, trade)
+    with pytest.raises(NoPriceForGivenTimestamp):
+        prices.query_historical_price(A_ETH_EURE, A_USD, trade)
+
+
+def test_pnl_prefers_direct_quotes_over_usd_conversion(
+        globaldb: GlobalDBHandler,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(Inquirer, 'eur_pegged_assets', set(), raising=False)
+    day = Timestamp(1704067200)
+    trade = Timestamp(day + 12 * HOUR_IN_SECONDS)
+    globaldb.add_historical_prices([
+        HistoricalPrice(A_ETH, A_USD, HistoricalPriceOracle.DEFILLAMA, trade, Price(FVal(2000))),
+        HistoricalPrice(A_USD, A_EUR, HistoricalPriceOracle.ECB, day, Price(FVal('0.9'))),
+        HistoricalPrice(A_ETH, A_EUR, HistoricalPriceOracle.COINGECKO, day, Price(FVal(1700))),
+        HistoricalPrice(A_ETH, A_EUR, HistoricalPriceOracle.MANUAL, trade, Price(FVal(1900))),
+    ])
+    prices = FrozenPrices(tmp_path / 'prices.json')
+    assert prices.query_historical_price(A_ETH, A_EUR, trade) == FVal(1900)
+    later = Timestamp(trade + HOUR_IN_SECONDS + 1)
+    assert prices.query_historical_price(A_ETH, A_EUR, later) == FVal(1700)
 
 
 def test_pnl_freezes_hits_and_misses(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
