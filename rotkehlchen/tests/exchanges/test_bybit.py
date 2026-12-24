@@ -8,8 +8,9 @@ import pytest
 
 from rotkehlchen.accounting.structures.balance import Balance
 from rotkehlchen.assets.asset import Asset
-from rotkehlchen.constants.assets import A_ETH, A_ETH_MATIC, A_USDC
+from rotkehlchen.constants.assets import A_BTC, A_ETH, A_ETH_MATIC, A_USDC, A_USDT
 from rotkehlchen.constants.timing import DAY_IN_SECONDS
+from rotkehlchen.db.constants import HISTORY_MAPPING_KEY_STATE, HistoryMappingState
 from rotkehlchen.errors.asset import UnknownAsset
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import RemoteError
@@ -19,10 +20,12 @@ from rotkehlchen.exchanges.bybit import (
     Bybit,
     bybit_symbol_to_base_quote,
 )
+from rotkehlchen.exchanges.exchange import HistoryEventQueue
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.events.structures.asset_movement import AssetMovement
 from rotkehlchen.history.events.structures.swap import SwapEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType
+from rotkehlchen.history.events.utils import create_group_identifier_from_unique_id
 from rotkehlchen.locations.constants import (
     LOCATION_BYBIT,
 )
@@ -229,7 +232,7 @@ def test_trades(bybit_exchange: Bybit) -> None:
         location=LOCATION_BYBIT,
         event_subtype=HistoryEventSubType.SPEND,
         asset=A_USDC,
-        amount=FVal('17.482000'),
+        amount=FVal('17.472000'),
         location_label='bybit',
     ), SwapEvent(
         group_identifier='e17bb4a812dcbfd54c097cda3990f99fe38fb8d829843636051dc9be8dd9c12d',
@@ -245,7 +248,7 @@ def test_trades(bybit_exchange: Bybit) -> None:
         location=LOCATION_BYBIT,
         event_subtype=HistoryEventSubType.SPEND,
         asset=A_USDC,
-        amount=FVal('5.1573250'),
+        amount=FVal('5.1557000'),
         location_label='bybit',
     ), SwapEvent(
         group_identifier='294efd1df37cfe316f763f198ec6c471412d806497d2d2d5c90a2b53402db3ac',
@@ -256,6 +259,114 @@ def test_trades(bybit_exchange: Bybit) -> None:
         amount=FVal('0.00250'),
         location_label='bybit',
     )]
+
+
+@pytest.mark.parametrize(('unit', 'qty'), [('quoteCoin', '100'), ('baseCoin', '0.002')])
+def test_spot_market_buy(bybit_exchange: Bybit, unit: str, qty: str) -> None:
+    """The same execution must produce identical events in either order unit."""
+    with patch.object(bybit_exchange, '_api_query', return_value={'list': [{
+        'symbol': 'BTCUSDT', 'orderType': 'Market', 'side': 'Buy', 'orderStatus': 'Filled',
+        'orderId': '123', 'updatedTime': str((now := ts_now()) * 1000),
+        'marketUnit': unit, 'qty': qty, 'avgPrice': '50000',
+        'cumExecQty': '0.002', 'cumExecValue': '100',
+        'cumFeeDetail': {'BTC': '0.000002'}, 'cumExecFee': '0.000001',
+    }]}):
+        events = bybit_exchange._query_trades(Timestamp(now - 3600), now)
+
+    assert [(event.event_subtype, event.asset, event.amount) for event in events] == [
+        (HistoryEventSubType.SPEND, A_USDT, FVal(100)),
+        (HistoryEventSubType.RECEIVE, A_BTC, FVal('0.002')),
+        (HistoryEventSubType.FEE, A_BTC, FVal('0.000002')),
+    ]
+
+
+def test_spot_partial_sell(bybit_exchange: Bybit) -> None:
+    """Only final fills count. Preserve exact totals and separate fees by currency."""
+    order = {
+        'symbol': 'ETHUSDT', 'side': 'Sell', 'orderType': 'Limit', 'price': '2000',
+        'orderId': '123', 'updatedTime': str((now := ts_now()) * 1000),
+        'qty': '2', 'cumExecQty': '0.5', 'cumExecValue': '1000.012345',
+        'orderStatus': 'PartiallyFilledCanceled', 'cumFeeDetail': {'USDT': '0.5', 'ETH': '0.0001'},
+    }
+    with patch.object(bybit_exchange, '_api_query', return_value={'list': [
+        dict(order, orderStatus='PartiallyFilled'),
+        dict(order, orderStatus='Filled', cumExecQty='0'),
+        dict(order, orderStatus='Filled', cumExecValue=''),
+        dict(order, orderStatus='Filled', cumExecValue='0'),
+        dict(order, orderStatus='Filled', cumExecQty='NaN'),
+        dict(order, orderStatus='Filled', cumExecValue=None),
+        order,
+    ]}):
+        events = bybit_exchange._query_trades(Timestamp(now - 3600), now)
+
+    assert [(event.event_subtype, event.asset, event.amount) for event in events] == [
+        (HistoryEventSubType.SPEND, A_ETH, FVal('0.5')),
+        (HistoryEventSubType.RECEIVE, A_USDT, FVal('1000.012345')),
+        (HistoryEventSubType.FEE, A_ETH, FVal('0.0001')),
+        (HistoryEventSubType.FEE, A_USDT, FVal('0.5')),
+    ]
+
+
+@pytest.mark.parametrize('customized', [False, True])
+def test_repull_spot_trades(bybit_exchange: Bybit, customized: bool) -> None:
+    """Re-pulling repairs old amounts in place and preserves manual edits and order IDs."""
+    group_id = create_group_identifier_from_unique_id(location=LOCATION_BYBIT, unique_id='123')
+    with bybit_exchange.db.user_write() as cursor:
+        spend_id = bybit_exchange.history_events_db.add_history_event(
+            write_cursor=cursor,
+            event=SwapEvent(
+                group_identifier=group_id,
+                timestamp=(timestamp := TimestampMS((now := ts_now()) * 1000)),
+                location=LOCATION_BYBIT,
+                event_subtype=HistoryEventSubType.SPEND,
+                asset=A_USDT,
+                amount=FVal(5000000),
+                location_label=bybit_exchange.name,
+            ),
+        )
+        receive_id = bybit_exchange.history_events_db.add_history_event(
+            write_cursor=cursor,
+            event=SwapEvent(
+                group_identifier=group_id,
+                timestamp=timestamp,
+                location=LOCATION_BYBIT,
+                event_subtype=HistoryEventSubType.RECEIVE,
+                asset=A_BTC,
+                amount=FVal('0.00199' if customized else '100'),
+                location_label=bybit_exchange.name,
+            ),
+            mapping_values={HISTORY_MAPPING_KEY_STATE: HistoryMappingState.CUSTOMIZED}
+            if customized else None,
+        )
+
+    for _ in range(2):
+        with patch.object(bybit_exchange, '_api_query', side_effect=bybit_account_mock(
+            is_unified=True,
+            calls={
+                'asset/deposit/query-record': [{'rows': []}],
+                'asset/withdraw/query-record': [{'rows': []}],
+                'order/history': [{'list': [{
+                    'symbol': 'BTCUSDT', 'side': 'Buy', 'orderStatus': 'Filled',
+                    'orderType': 'Market', 'orderId': '123', 'updatedTime': str(timestamp),
+                    'qty': '100', 'avgPrice': '50000', 'marketUnit': 'quoteCoin',
+                    'cumExecQty': '0.002', 'cumExecValue': '100', 'cumExecFee': '0.000002',
+                }]}],
+            },
+        )):
+            bybit_exchange.requery_online_history_events_into_queue(
+                start_ts=(start_ts := Timestamp(now - 3600)),
+                end_ts=now,
+                event_queue=HistoryEventQueue(bybit_exchange.db, 'bybit_history_events', start_ts),
+            )
+
+        with bybit_exchange.db.conn.read_ctx() as cursor:
+            spend, receive, fee = cursor.execute(
+                'SELECT identifier, asset, amount FROM history_events WHERE group_identifier=? '
+                'ORDER BY sequence_index', (group_id,),
+            )
+            assert spend == (spend_id, A_USDT.identifier, '100')
+            assert receive == (receive_id, A_BTC.identifier, '0.00199' if customized else '0.002')
+            assert fee[1:] == (A_BTC.identifier, '0.000002')
 
 
 @pytest.mark.freeze_time('2023-12-01 00:00:00 GMT')
@@ -365,6 +476,11 @@ def test_query_trades_range(bybit_exchange: Bybit) -> None:
     assert range_calls[0] == (oldest_plus_delta, oldest_plus_delta + DAY_IN_SECONDS * 7)
     assert range_calls[1][1] - range_calls[1][0] == DAY_IN_SECONDS * 7
     assert range_calls[-1][1] == end_ts
+
+    # A re-pull shorter than a week must not refresh trades after the requested end.
+    with patch.object(bybit_exchange, '_api_query', side_effect=mock_fn):
+        bybit_exchange._query_trades(Timestamp(end_ts - 3600), end_ts)
+    assert range_calls[-1] == (end_ts - 3600, end_ts)
 
 
 def test_history_does_not_record_coverage_without_account_mode(bybit_exchange: Bybit) -> None:

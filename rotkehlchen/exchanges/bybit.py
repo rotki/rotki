@@ -28,16 +28,14 @@ from rotkehlchen.exchanges.exchange import (
 from rotkehlchen.exchanges.regions import BybitRegion
 from rotkehlchen.exchanges.utils import SignatureGeneratorMixin
 from rotkehlchen.fval import FVal
-from rotkehlchen.history.deserialization import deserialize_price
 from rotkehlchen.history.events.structures.asset_movement import (
     AssetMovement,
     create_asset_movement_with_fee,
 )
 from rotkehlchen.history.events.structures.swap import (
     SwapEvent,
-    create_swap_events,
+    create_swap_events_multi_fee,
     deserialize_trade_type_is_buy,
-    get_swap_spend_receive,
 )
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.history.events.utils import create_group_identifier_from_unique_id
@@ -45,7 +43,7 @@ from rotkehlchen.locations.constants import (
     LOCATION_BYBIT,
 )
 from rotkehlchen.logging import RotkehlchenLogsAdapter
-from rotkehlchen.serialization.deserialize import deserialize_fval
+from rotkehlchen.serialization.deserialize import deserialize_fval, deserialize_timestamp
 from rotkehlchen.types import (
     ApiKey,
     ApiSecret,
@@ -343,6 +341,41 @@ class Bybit(ExchangeInterface, ExchangeWithRegion, SignatureGeneratorMixin):
 
         return result
 
+    def _deserialize_spot_fees(
+            self,
+            order: dict[str, Any],
+            received: AssetAmount,
+    ) -> list[tuple[AssetAmount, None, None]]:
+        """Bybit reports fees by coin, or a single fee in the received asset on older orders."""
+        fees: list[tuple[AssetAmount, None, None]] = []
+        if details := order.get('cumFeeDetail'):
+            if not isinstance(details, dict):
+                log.error('Invalid fee details for Bybit order %s: %s', order['orderId'], details)
+                return fees
+
+            # Re-pulls must assign the same sequence index to each fee currency.
+            entries = sorted(details.items())
+        elif legacy_fee := order.get('cumExecFee'):
+            entries = [(order.get('feeCurrency'), legacy_fee)]
+        else:
+            return fees
+
+        for symbol, value in entries:
+            try:
+                if not (amount := deserialize_fval(value)).num.is_finite():
+                    raise DeserializationError(f'Invalid fee amount {value}')
+                if amount != ZERO:
+                    fees.append((AssetAmount(
+                        asset=asset_from_bybit(symbol) if symbol else received.asset,
+                        amount=amount,
+                    ), None, None))
+            except UnknownAsset as e:
+                self.send_unknown_asset_message(e.identifier, 'trade fee')
+            except DeserializationError as e:
+                log.error('Failed to read fee for Bybit order %s: %s', order['orderId'], e)
+
+        return fees
+
     def _query_trades(
             self,
             start_ts: Timestamp,
@@ -373,12 +406,10 @@ class Bybit(ExchangeInterface, ExchangeWithRegion, SignatureGeneratorMixin):
 
         if start_ts <= earliest_query_start_ts:
             start_ts = Timestamp(earliest_query_start_ts + 60 * 5)  # 5 minutes safety margin
-            lower_ts = start_ts
 
-        lower_ts, upper_ts = start_ts, Timestamp(start_ts + WEEK_IN_SECONDS)
-        while True:
-            # TODO: Use the execution/list endpoint for trades in order to handle fees.
-            # See https://github.com/orgs/rotki/projects/11?pane=issue&itemId=104934914
+        lower_ts = start_ts
+        while lower_ts < end_ts:
+            upper_ts = min(Timestamp(lower_ts + WEEK_IN_SECONDS), end_ts)
             raw_data = self._paginated_api_query(
                 endpoint='order/history',
                 options={
@@ -390,26 +421,31 @@ class Bybit(ExchangeInterface, ExchangeWithRegion, SignatureGeneratorMixin):
             )
             page_events: list[SwapEvent] = []
             for raw_trade in raw_data:
-                if (order_status := raw_trade.get('orderStatus')) != 'Filled':
-                    log.debug(f'Skipping entry {raw_trade} with status {order_status}')
-                    continue  # api doesn't allow to filter by status in the classic spot
-
-                try:
-                    base_asset, quote_asset = bybit_symbol_to_base_quote(raw_trade['symbol'])
-                except (UnknownAsset, KeyError):
-                    log.error(f'Could not read assets from bybit trade {raw_trade}')
+                # A still-open partial fill can change before the order closes.
+                if raw_trade.get('orderStatus') not in ('Filled', 'PartiallyFilledCanceled'):
                     continue
 
                 try:
-                    spend, receive = get_swap_spend_receive(
-                        is_buy=deserialize_trade_type_is_buy(raw_trade['side']),
-                        base_asset=base_asset,
-                        quote_asset=quote_asset,
-                        amount=deserialize_fval(raw_trade['qty']),
-                        rate=deserialize_price(raw_trade['avgPrice' if raw_trade['orderType'] == 'Market' else 'price']),  # noqa: E501
-                    )
-                    page_events.extend(create_swap_events(
-                        timestamp=TimestampMS(int(raw_trade['updatedTime'])),
+                    base_asset, quote_asset = bybit_symbol_to_base_quote(raw_trade['symbol'])
+                    # Spot market buys may specify qty in the quote currency. Both execution
+                    # totals are independent of marketUnit and include any price improvement.
+                    base = AssetAmount(base_asset, deserialize_fval(raw_trade['cumExecQty']))
+                    quote = AssetAmount(quote_asset, deserialize_fval(raw_trade['cumExecValue']))
+                    if any(
+                        not leg.amount.num.is_finite() or leg.amount <= ZERO
+                        for leg in (base, quote)
+                    ):
+                        raise DeserializationError('Expected positive execution totals')
+
+                    if not isinstance(side := raw_trade['side'], str):
+                        raise DeserializationError(f'Invalid order side {side}')
+                    if deserialize_trade_type_is_buy(side):
+                        spend, receive = quote, base
+                    else:
+                        spend, receive = base, quote
+
+                    page_events.extend(create_swap_events_multi_fee(
+                        timestamp=TimestampMS(deserialize_timestamp(raw_trade['updatedTime'])),
                         location=self.location,
                         spend=spend,
                         receive=receive,
@@ -418,26 +454,19 @@ class Bybit(ExchangeInterface, ExchangeWithRegion, SignatureGeneratorMixin):
                             location=self.location,
                             unique_id=raw_trade['orderId'],
                         ),
+                        fees=self._deserialize_spot_fees(raw_trade, receive),
                     ))
-                except DeserializationError as e:
-                    log.error(f'{e} when reading rate for bybit trade {raw_trade}')
-                except KeyError as e:
-                    log.error(
-                        f'Failed to deserialize bybit trade {raw_trade} due to missing key {e}. '
-                        'Skipping...',
-                    )
+                except UnknownAsset as e:
+                    self.send_unknown_asset_message(e.identifier, 'trade')
+                except (DeserializationError, KeyError, TypeError) as e:
+                    log.error('Failed to deserialize Bybit trade %s due to %s', raw_trade, e)
 
             if event_queue is None:
                 events.extend(page_events)
             else:
-                event_queue.flush(page_events)
+                event_queue.flush(page_events, update_existing=True)
 
-            lower_ts = Timestamp(lower_ts + WEEK_IN_SECONDS)
-            upper_ts = Timestamp(upper_ts + WEEK_IN_SECONDS)
-            if lower_ts >= end_ts:
-                break
-
-            upper_ts = min(upper_ts, end_ts)  # don't query more than needed in last iteration
+            lower_ts = upper_ts
 
         return events
 
