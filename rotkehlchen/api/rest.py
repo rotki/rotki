@@ -114,6 +114,7 @@ from rotkehlchen.concurrency import (
     TaskCancelledError,
     exception_of,
     join_forwarding_cancellation,
+    result_of,
     wait,
 )
 from rotkehlchen.connections.types import ConnectionIdentifier
@@ -4761,6 +4762,14 @@ class RestAPI:
         return {
             'stale': report.stale,
             'processing': report.processing,
+            'check_blocker': report.check_blocker,
+            'pending_reasons': [reason.value for reason in report.pending_reasons],
+            'recovery': [{
+                'chain': target.chain,
+                'decode': target.decode,
+                'refresh': target.refresh,
+                'detect_addresses': list(target.detect_addresses),
+            } for target in report.recovery],
             'totals': {status.value: count for status, count in report.totals.items()},
             'buckets_total': sum(report.totals.values()),
             'accounts': accounts,
@@ -5059,6 +5068,7 @@ class RestAPI:
                     HTTPStatus.CONFLICT,
                     FailureCause.CONFLICT,
                 )
+            compared = 0
             for detection_task in tasks:  # finish before answering so the caller sees its issues
                 join_forwarding_cancellation(detection_task)
                 if isinstance(exception := exception_of(detection_task), TaskCancelledError):
@@ -5073,6 +5083,8 @@ class RestAPI:
                         HTTPStatus.INTERNAL_SERVER_ERROR,
                         FailureCause.INTERNAL,
                     )
+                compared += result_of(detection_task)
+            return OkResult({'compared': compared})
         else:  # task in (TaskName.ASSET_MOVEMENT_MATCHING, TaskName.BRIDGE_MATCHING)
             if has_premium_capability(
                     premium=self.rotkehlchen.premium,

@@ -94,7 +94,7 @@ const attentionDotClass = computed<string | undefined>(() => {
  * cannot be checked. Zero groups are omitted, so a clean account says only that it matches.
  */
 const summaryParts = computed<string[]>(() => {
-  const { blocked, hidden, mismatch, notChecked, reconciled } = get(summary);
+  const { blocked, hidden, mismatch, reconciled } = get(summary);
   const counts: { count: number; key: keyof typeof ACCOUNT_SUMMARY_LABEL }[] = view === 'attention'
     ? [
         { count: mismatch, key: 'mismatch' },
@@ -105,7 +105,8 @@ const summaryParts = computed<string[]>(() => {
         { count: mismatch, key: 'mismatch' },
         { count: blocked, key: 'blocked' },
         { count: reconciled, key: 'reconciled' },
-        { count: notChecked, key: 'not_checked' },
+        { count: account.counts.pending, key: 'not_checked' },
+        { count: account.counts.notCompared, key: 'unsupported' },
       ];
 
   return counts

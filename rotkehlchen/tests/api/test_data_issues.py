@@ -9,6 +9,7 @@ import requests
 
 from rotkehlchen.accounting.cost_basis import report as cost_basis_report
 from rotkehlchen.assets.asset import Asset
+from rotkehlchen.concurrency import spawn
 from rotkehlchen.constants import ONE
 from rotkehlchen.constants.assets import A_DAI, A_ETH, A_ETH2, A_GLM
 from rotkehlchen.db.filtering import DataIssuesFilterQuery
@@ -93,7 +94,7 @@ def test_trigger_current_balance_detection(
     with patch.object(
         task_manager,
         'trigger_current_balance_detection',
-        return_value=[] if can_schedule else None,
+        return_value=[spawn(lambda: 3)] if can_schedule else None,
     ) as schedule:
         response = requests.post(
             api_url_for(rotkehlchen_api_server, 'triggertaskresource'),
@@ -101,7 +102,7 @@ def test_trigger_current_balance_detection(
         )
     schedule.assert_called_once_with()
     if can_schedule:
-        assert assert_proper_sync_response_with_result(response) is True
+        assert assert_proper_sync_response_with_result(response) == {'compared': 3}
     else:
         assert_error_response(
             response,

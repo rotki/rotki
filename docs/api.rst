@@ -2545,7 +2545,7 @@ Trigger an async task
 
           {"task": "historical_balance_processing"}
 
-        :reqjson str task: Name of the task to run. Valid values are ``liquidity_pool_profit_processing``, ``historical_balance_processing``, ``cost_basis_reprocessing``, ``current_balance_detection``, ``asset_movement_matching`` and ``bridge_matching``. Both matching tasks require the premium capability ``asset_movement_matching``. ``cost_basis_reprocessing`` wipes materialized cost basis and triggers reprocessing, skipping the historical balance calculation when balances are already fresh (otherwise running it first), and reuses the ``historical_balance_processing_completed`` websocket message. ``current_balance_detection`` compares the balances derived from history events with the chain balances cached by the last balance refresh and records a data issue for each mismatch. Chains and addresses skipped through ``disabled_chain_queries`` are not compared, and neither are balances with an event newer than the last refresh of their chain. The request returns only once the comparison has finished, and a ``current_balance_detection_completed`` websocket message is sent when it ends. Starting ``historical_balance_processing`` or ``cost_basis_reprocessing`` cancels a running current balance detection, since the detection must not read the balances that processing rewrites.
+        :reqjson str task: Name of the task to run. Valid values are ``liquidity_pool_profit_processing``, ``historical_balance_processing``, ``cost_basis_reprocessing``, ``current_balance_detection``, ``asset_movement_matching`` and ``bridge_matching``. Both matching tasks require the premium capability ``asset_movement_matching``. ``cost_basis_reprocessing`` wipes materialized cost basis and triggers reprocessing, skipping the historical balance calculation when balances are already fresh (otherwise running it first), and reuses the ``historical_balance_processing_completed`` websocket message. ``current_balance_detection`` compares the balances derived from history events with the chain balances cached by the last balance refresh and records a data issue for each mismatch. Chains and addresses skipped through ``disabled_chain_queries`` are not compared, and neither are balances with an event newer than the last refresh of their chain. The result contains ``compared``, the number of buckets compared in this run, and a ``current_balance_detection_completed`` websocket message is sent when it ends. Starting ``historical_balance_processing`` or ``cost_basis_reprocessing`` cancels a running current balance detection, since the detection must not read the balances that processing rewrites.
 
         :reqjson optional[string] protocol: Restrict liquidity pool processing to one protocol, for example ``curve`` or ``balancer-v2``.
         :reqjson optional[int] chain_id: Numeric EVM chain ID of a user-marked pool. Supply with ``pool_address``.
@@ -18266,6 +18266,16 @@ Historical Balance Queries
     the account uses. Without a full account scope only the per-account counts are returned. Giving
     both ``location`` and ``location_label`` also returns the buckets of that account. This
     endpoint requires the accounting-update feature flag. It only reads saved data.
+    ``check_blocker`` is null when ready, or ``busy``, ``stale``, ``never_processed`` or
+    ``unprocessed``. ``pending_reasons`` lists distinct reasons across pending buckets.
+    ``recovery`` lists the chains requiring decoding or a balance refresh, once per chain.
+    Each entry contains the blockchain identifier ``chain``, booleans ``decode`` and
+    ``refresh``, and ``detect_addresses``, the addresses needing token detection before
+    refreshing balances. Only native assets and ERC-20 tokens on the same chain
+    request a refresh. Missing NFT observations remain unknown and do not request
+    detection. Decoding includes transactions still missing receipts.
+    Refresh decisions use each bucket's latest observation, even if a different bucket
+    has a newer observation than its saved comparison.
 
     **Example Request**:
 

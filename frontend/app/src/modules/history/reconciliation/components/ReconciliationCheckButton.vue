@@ -2,10 +2,11 @@
 import { RuiButton, RuiIcon, RuiTooltip } from '@rotki/ui-library';
 import { useI18n } from 'vue-i18n';
 
-const { detecting = false, disabled = false, disabledReason } = defineProps<{
+const { detecting = false, disabled = false, disabledReason, label } = defineProps<{
   detecting?: boolean;
   disabled?: boolean;
   disabledReason?: string;
+  label?: string;
 }>();
 
 const emit = defineEmits<{
@@ -32,7 +33,7 @@ const { t } = useI18n({ useScope: 'global' });
           <template #prepend>
             <RuiIcon name="lu-scale" />
           </template>
-          {{ t('data_issues.reconciliation.check.action') }}
+          {{ label ?? t('data_issues.reconciliation.check.action') }}
         </RuiButton>
       </span>
     </template>

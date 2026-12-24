@@ -58,9 +58,9 @@ function bucket(overrides: Partial<ReconciliationBucket> = {}): ReconciliationBu
 }
 
 describe('reconciliation row rules', () => {
-  it('should show pending and not_compared under the same Not checked label', () => {
+  it('should distinguish unsupported balances from those waiting for data', () => {
     expect(displayStatus('pending')).toBe('not_checked');
-    expect(displayStatus('not_compared')).toBe('not_checked');
+    expect(displayStatus('not_compared')).toBe('unsupported');
     expect(displayStatus('reconciled')).toBe('matches');
   });
 

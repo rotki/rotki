@@ -10,9 +10,13 @@ import pytest
 import requests
 
 from rotkehlchen.assets.asset import Asset
-from rotkehlchen.constants.assets import A_ETH, A_ETH2
+from rotkehlchen.constants.assets import A_DAI, A_ETH, A_ETH2
 from rotkehlchen.db.settings import ModifiableDBSettings
-from rotkehlchen.history.data_issues.bucket_checks import BucketReason, BucketStatus
+from rotkehlchen.history.data_issues.bucket_checks import (
+    BALANCE_CHECK_MAX_AGE,
+    BucketReason,
+    BucketStatus,
+)
 from rotkehlchen.history.data_issues.constants import IssueState
 from rotkehlchen.locations.constants import (
     LOCATION_BANKS,
@@ -28,7 +32,7 @@ from rotkehlchen.tests.utils.api import (
     assert_proper_sync_response_with_result,
 )
 from rotkehlchen.tests.utils.ethereum import TEST_ADDR1, TEST_ADDR2
-from rotkehlchen.tests.utils.factories import make_evm_address
+from rotkehlchen.tests.utils.factories import make_evm_address, make_evm_tx_hash
 from rotkehlchen.tests.utils.reconciliation import (
     add_balance_bucket,
     add_check,
@@ -80,6 +84,74 @@ def _bucket(account: dict, asset: str, protocol: str | None = None) -> dict:
     )
 
 
+def test_recovery_targets_missing_receipts_and_token_coverage(
+        rotkehlchen_api_server: APIServer,
+) -> None:
+    database = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
+    now = ts_now()
+    for address in (TEST_ADDR1, TEST_ADDR2):
+        add_complete_sync(database, address, now)
+        add_observation(database, address, A_ETH, '1', now)
+    add_balance_bucket(database, TEST_ADDR2, '0', now - 1, asset=A_DAI)
+    with database.user_write() as cursor:
+        cursor.execute(
+            'INSERT INTO evm_transactions(tx_hash, chain_id, timestamp, block_number, '
+            'from_address, to_address, value, gas, gas_price, gas_used, input_data, nonce) '
+            'VALUES (?, ?, ?, 1, ?, ?, "0", "21000", "1", "21000", "", 0)',
+            (make_evm_tx_hash(), SupportedBlockchain.ETHEREUM.to_chain_id().serialize_for_db(),
+             now, TEST_ADDR1, TEST_ADDR2),
+        )
+        cursor.execute(
+            'INSERT INTO evmtx_address_mappings(tx_id, address) VALUES (last_insert_rowid(), ?)',
+            (TEST_ADDR1,),
+        )
+
+    result = _report(rotkehlchen_api_server)
+    assert 'history_pending_decoding' in result['pending_reasons']
+    assert 'asset_coverage_missing' in result['pending_reasons']
+    assert result['recovery'] == [{
+        'chain': 'eth', 'decode': True, 'refresh': True, 'detect_addresses': [TEST_ADDR2],
+    }]
+
+
+def test_sold_nft_does_not_request_detection(rotkehlchen_api_server: APIServer) -> None:
+    database = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
+    now = ts_now()
+    add_complete_sync(database, TEST_ADDR1, now)
+    add_observation(database, TEST_ADDR1, A_ETH, '1', now)
+    nft = Asset(f'eip155:1/erc721:{TEST_ADDR2}/42')
+    with database.user_write() as cursor:
+        database.add_asset_identifiers(cursor, [nft.identifier])
+    add_balance_bucket(database, TEST_ADDR1, '0', now - 1, asset=nft)
+
+    result = _report(rotkehlchen_api_server, location=LOCATION_ETHEREUM, location_label=TEST_ADDR1)
+    bucket = _bucket(_account(result, LOCATION_ETHEREUM, TEST_ADDR1), nft.identifier)
+    assert bucket['observed_balance'] is None
+    assert 'asset_coverage_missing' in bucket['reasons']
+    assert result['recovery'] == []
+
+
+def test_recovery_uses_each_current_observation(rotkehlchen_api_server: APIServer) -> None:
+    database = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
+    now = ts_now()
+    expired = now - BALANCE_CHECK_MAX_AGE - 1
+    for address in (TEST_ADDR1, TEST_ADDR2):
+        add_complete_sync(database, address, now)
+        add_observation(database, address, A_ETH, '5', expired)
+        add_check(
+            database, address, observed_at=expired,
+            observation_id=latest_observation_id(database, address, A_ETH),
+        )
+    add_observation(database, TEST_ADDR2, A_ETH, '5', now)
+    result = _report(rotkehlchen_api_server)
+    assert {'result_expired', 'observation_superseded'} <= set(result['pending_reasons'])
+    assert result['recovery'] == [{
+        'chain': 'eth', 'decode': False, 'refresh': True, 'detect_addresses': [],
+    }]
+    add_observation(database, TEST_ADDR1, A_ETH, '5', now)
+    assert _report(rotkehlchen_api_server)['recovery'] == []
+
+
 def test_summary_counts_and_scoped_detail(rotkehlchen_api_server: APIServer) -> None:
     database = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
     seeded = seed_reconciliation_scenarios(database, (TEST_ADDR1, TEST_ADDR2))
@@ -88,6 +160,7 @@ def test_summary_counts_and_scoped_detail(rotkehlchen_api_server: APIServer) -> 
     assert result['stale'] is False
     assert result['processing'] is False
     assert result['buckets_total'] == 6
+    assert 'never_compared' in result['pending_reasons']
     assert result['totals'] == {
         'reconciled': 1,
         'mismatch': 1,
@@ -764,10 +837,12 @@ def test_reconciliation_reports_processing_while_detection_is_blocked(
     monkeypatch.setattr(task_manager, 'is_current_balance_detection_blocked', lambda: False)
     idle_report = _report(rotkehlchen_api_server)
     assert idle_report['processing'] is False
+    assert idle_report['check_blocker'] == 'never_processed'
 
     monkeypatch.setattr(task_manager, 'is_current_balance_detection_blocked', lambda: True)
     busy_report = _report(rotkehlchen_api_server)
     assert busy_report['processing'] is True
+    assert busy_report['check_blocker'] == 'busy'
 
 
 def test_feature_gate(rotkehlchen_api_server: APIServer, monkeypatch: pytest.MonkeyPatch) -> None:

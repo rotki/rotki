@@ -298,7 +298,7 @@ export function highlightedIssueKindQuery(kind: string | null | undefined): Reco
 function highlightQuery(issue: DataIssue, eventIdentifier: number): Record<string, string> {
   const query: Record<string, string> = {};
   const groupIdentifier = issueGroupIdentifier(issue);
-  if (issue.kind === IssueKind.UNMATCHED_EXCHANGE_TRANSFER) {
+  if (issue.kind === IssueKind.UNMATCHED_EXCHANGE_TRANSFER || issue.kind === IssueKind.CURRENT_BALANCE_MISMATCH) {
     if (groupIdentifier) {
       query.highlightedGroupIdentifier = groupIdentifier;
       query.targetGroupIdentifier = groupIdentifier;

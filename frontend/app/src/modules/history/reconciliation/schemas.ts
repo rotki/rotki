@@ -4,10 +4,6 @@ import { FailureCause } from '@/modules/core/api/failure-cause';
 
 /**
  * The five states the backend classifier reports.
- *
- * @remarks
- * The UI shows four labels: `pending` and `not_compared` both read as "Not checked", because the
- * reason sentence, not a second grey label, tells the user which one it is.
  */
 export const BucketStatus = z.enum([
   'reconciled',
@@ -124,6 +120,14 @@ export const ReconciliationAccount = z.object({
 export type ReconciliationAccount = z.infer<typeof ReconciliationAccount>;
 
 export const ReconciliationResponse = z.object({
+  checkBlocker: z.enum(['busy', 'never_processed', 'stale', 'unprocessed']).nullish(),
+  pendingReasons: z.array(BucketReason).optional(),
+  recovery: z.array(z.object({
+    chain: z.string(),
+    decode: z.boolean(),
+    detectAddresses: z.array(z.string()),
+    refresh: z.boolean(),
+  })).optional(),
   /** STALE_BALANCES_FROM_TS is set. */
   stale: z.boolean(),
   /** Historical balance processing is running. */

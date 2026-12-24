@@ -161,7 +161,7 @@ function openIssue(): void {
       </i18n-t>
     </div>
     <div
-      v-else-if="observedAt !== null && bucket.status !== 'blocked'"
+      v-if="observedAt !== null && bucket.status !== 'blocked'"
       class="text-xs text-rui-text-secondary"
     >
       <i18n-t

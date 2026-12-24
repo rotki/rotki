@@ -6,8 +6,7 @@ import type {
   StatusCounts,
 } from '@/modules/history/reconciliation/schemas';
 
-/** The four labels the page shows for the backend's five statuses. */
-export type DisplayStatus = 'mismatch' | 'blocked' | 'not_checked' | 'matches';
+export type DisplayStatus = 'mismatch' | 'blocked' | 'not_checked' | 'unsupported' | 'matches';
 
 export const EMPTY_STATUS_COUNTS: StatusCounts = {
   reconciled: 0,
@@ -59,8 +58,9 @@ export function displayStatus(status: BucketStatus): DisplayStatus {
     case 'reconciled':
       return 'matches';
     case 'pending':
-    case 'not_compared':
       return 'not_checked';
+    case 'not_compared':
+      return 'unsupported';
   }
 }
 
@@ -72,6 +72,8 @@ export function displayStatusIcon(status: DisplayStatus): string {
     case 'blocked':
       return 'lu-triangle-alert';
     case 'not_checked':
+      return 'lu-clock';
+    case 'unsupported':
       return 'lu-circle-minus';
     case 'matches':
       return 'lu-circle-check';
@@ -85,6 +87,7 @@ export function displayStatusColor(status: DisplayStatus): string {
     case 'blocked':
       return 'text-rui-warning';
     case 'not_checked':
+    case 'unsupported':
       return 'text-rui-text-secondary';
     case 'matches':
       return 'text-rui-success';

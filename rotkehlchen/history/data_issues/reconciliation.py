@@ -40,12 +40,14 @@ from rotkehlchen.errors.asset import UnknownAsset, WrongAssetType
 from rotkehlchen.exchanges.constants import ALL_SUPPORTED_EXCHANGES
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.data_issues.bucket_checks import (
+    BALANCE_CHECK_MAX_AGE,
     BucketBalanceCheck,
     BucketClassification,
     BucketReason,
     BucketStatus,
     DerivedSnapshot,
     classify_bucket,
+    detection_blocker,
     get_balance_checks,
 )
 from rotkehlchen.history.data_issues.bucket_state import (
@@ -61,6 +63,7 @@ from rotkehlchen.history.data_issues.observations import get_wallet_observations
 from rotkehlchen.locations.chains import (
     BLOCKCHAIN_LOCATIONS,
     location_of_chain_balances,
+    location_to_chain,
 )
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.types import (
@@ -143,12 +146,64 @@ class ReconciliationAccount:
 
 
 @dataclass(frozen=True)
+class ChainRecovery:
+    chain: str
+    decode: bool
+    refresh: bool
+    detect_addresses: tuple[str, ...]
+
+
+def _recovery_targets(
+        buckets: Iterable[ReconciliationBucket],
+        now: Timestamp,
+) -> tuple[ChainRecovery, ...]:
+    """Plan work from each wallet's current evidence before merging reasons across buckets."""
+    decode: set[str] = set()
+    refresh: set[str] = set()
+    detect: defaultdict[str, set[str]] = defaultdict(set)
+    for bucket in buckets:
+        if bucket.status != BucketStatus.PENDING or bucket.location_label is None:
+            continue
+
+        blockchain = location_to_chain(bucket.location)
+        chain = blockchain.serialize()
+        if BucketReason.HISTORY_PENDING_DECODING in bucket.reasons:
+            decode.add(chain)
+
+        if (
+            bucket.observed_at is None or
+            now - bucket.observed_at > BALANCE_CHECK_MAX_AGE or
+            BucketReason.OBSERVATION_STALE in bucket.reasons
+        ):
+            # Detection certifies missing balances only for ERC20s on this chain.
+            # A sold NFT can remain uncovered even after a successful detection.
+            if bucket.asset != blockchain.get_native_token_id():
+                if not bucket.asset.startswith(f'eip155:{blockchain.to_chain_id().serialize()}/erc20:'):  # noqa: E501
+                    continue
+
+                if bucket.observed_balance is None or bucket.observed_balance == 0:
+                    detect[chain].add(bucket.location_label)
+
+            refresh.add(chain)
+
+    return tuple(ChainRecovery(
+        chain=chain,
+        decode=chain in decode,
+        refresh=chain in refresh,
+        detect_addresses=tuple(sorted(detect[chain])),
+    ) for chain in sorted(decode | refresh))
+
+
+@dataclass(frozen=True)
 class ReconciliationReport:
     """The reconciliation summary and, when an account is scoped, its paginated bucket rows."""
     stale: bool
     processing: bool
+    check_blocker: str | None
+    pending_reasons: tuple[BucketReason, ...]
     totals: Mapping[BucketStatus, int]
     accounts: tuple[ReconciliationAccount, ...]
+    recovery: tuple[ChainRecovery, ...] = ()
     entries: tuple[ReconciliationBucket, ...] = ()  # only for a scoped account
     entries_total: int = 0  # bucket rows of the scoped account, before the status filter
     entries_found: int = 0  # bucket rows matching the status filter
@@ -505,10 +560,14 @@ def get_reconciliation_report(  # one branch per scope rule
 
     with database.conn.read_ctx() as cursor:
         ignored_assets = database.get_ignored_asset_ids(cursor)
-        stale = database.get_static_cache(
+        stale_from_ts, last_processing_ts = database.get_static_caches(
             cursor=cursor,
-            name=DBCacheStatic.STALE_BALANCES_FROM_TS,
-        ) is not None
+            names=(
+                DBCacheStatic.STALE_BALANCES_FROM_TS,
+                DBCacheStatic.LAST_HISTORICAL_BALANCE_PROCESSING_TS,
+            ),
+        )
+        stale = stale_from_ts is not None
         tracked_accounts = _read_tracked_accounts(cursor)
         metrics = _read_latest_metrics(
             cursor=cursor,
@@ -673,16 +732,17 @@ def get_reconciliation_report(  # one branch per scope rule
         )
     ]
 
-    if scoped is False:
-        return ReconciliationReport(
-            stale=stale,
-            processing=processing,
-            totals=totals,
-            accounts=tuple(accounts),
-            all_buckets=tuple(sorted(accounted.values(), key=_bucket_sort_key)),
-        )
-
+    blocker = 'busy' if processing_active else detection_blocker(stale_from_ts, last_processing_ts)
+    if blocker is None and processing:
+        blocker = 'unprocessed'
+    pending_reasons = tuple(sorted({
+        reason for bucket in accounted.values() if bucket.status == BucketStatus.PENDING
+        for reason in bucket.reasons
+    }))
     return ReconciliationReport(
+        check_blocker=blocker,
+        pending_reasons=pending_reasons,
+        recovery=_recovery_targets(accounted.values(), now),
         stale=stale,
         processing=processing,
         totals=totals,
@@ -690,9 +750,9 @@ def get_reconciliation_report(  # one branch per scope rule
         entries=tuple(scoped_page),
         entries_total=len(scoped_rows),
         entries_found=scoped_found,
-        limit=limit,
-        offset=offset,
-        scoped=True,
+        limit=limit if scoped else DEFAULT_PAGE_SIZE,
+        offset=offset if scoped else 0,
+        scoped=scoped,
         all_buckets=tuple(sorted(accounted.values(), key=_bucket_sort_key)),
     )
 

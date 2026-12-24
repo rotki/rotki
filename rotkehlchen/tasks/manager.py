@@ -50,6 +50,7 @@ from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.externalapis.google_calendar import GoogleCalendarAPI
 from rotkehlchen.feature_flags import is_accounting_update_enabled
 from rotkehlchen.globaldb.handler import GlobalDBHandler
+from rotkehlchen.history.data_issues.bucket_checks import detection_blocker
 from rotkehlchen.history.data_issues.constants import IssueKind
 from rotkehlchen.history.data_issues.detectors.current_balance import (
     run_current_balance_detection,
@@ -1104,7 +1105,7 @@ class TaskManager:
                 ),
             )
 
-        if stale_from_ts is not None or last_processing_ts is None:
+        if detection_blocker(stale_from_ts, last_processing_ts) is not None:
             return None
 
         from_ts: TimestampMS | None = None  # None is a full comparison

@@ -19,9 +19,9 @@ import { useConfirm } from '@/modules/core/common/use-confirm';
 import { useLocations } from '@/modules/core/common/use-locations';
 import { useHistoricalBalanceProcessingStore } from '@/modules/history/balances/use-historical-balance-processing-store';
 import { useDataIssuesAutoReload } from '@/modules/history/data-issues/use-data-issues-auto-reload';
-import { useDataIssuesDetection } from '@/modules/history/data-issues/use-data-issues-detection';
 import { useBucketReconciliation } from '@/modules/history/reconciliation/use-bucket-reconciliation';
 import { type AccountDetailState, useBucketReconciliationStore } from '@/modules/history/reconciliation/use-bucket-reconciliation-store';
+import { useReconciliationCheck } from '@/modules/history/reconciliation/use-reconciliation-check';
 import {
   attentionCount,
   buildReconciliationQuery,
@@ -41,6 +41,7 @@ const FILTER_DEBOUNCE_MS = 250;
 interface UseReconciliationViewReturn {
   accounts: Readonly<Ref<ReconciliationAccount[]>>;
   attention: Readonly<Ref<number>>;
+  checkLabel: ComputedRef<string>;
   checkError: Readonly<Ref<string | undefined>>;
   checkNotice: Readonly<Ref<string | undefined>>;
   details: Readonly<Ref<Record<string, AccountDetailState>>>;
@@ -111,7 +112,7 @@ export function useReconciliationView(): UseReconciliationViewReturn {
   const { markAssetsAsSpam } = useSpamAsset();
   const { ask } = useConfirm();
   const { formatCount } = useCountFormatter();
-  const { detect, detecting } = useDataIssuesDetection(async () => refresh());
+  const { checkLabel, checkNow, detecting } = useReconciliationCheck(summary, refresh, summaryFailure, checkError, checkNotice);
 
   const queriedView = computed<ReconciliationView | undefined>(() => {
     const value = get(route).query.view;
@@ -137,7 +138,11 @@ export function useReconciliationView(): UseReconciliationViewReturn {
 
   const lastComparedAt = computed<number | null>(() => latestComparedAt(get(accounts)));
   const isNeverCompared = computed<boolean>(() => !!get(summary) && neverCompared(get(accounts), get(totals)));
-  const isProcessing = computed<boolean>(() => Boolean(get(summary)?.processing) || get(processingPhase) !== undefined);
+  const isProcessing = computed<boolean>(() => {
+    const report = get(summary);
+    const busy = report?.checkBlocker ? report.checkBlocker === 'busy' : report?.processing;
+    return Boolean(busy) || get(processingPhase) !== undefined;
+  });
   const hasNoAccounts = computed<boolean>(() => !!get(summary) && get(accounts).length === 0);
   const hiddenBalanceCount = computed<number>(() => get(totals).reconciled + notCheckedCount(get(totals)));
 
@@ -211,23 +216,6 @@ export function useReconciliationView(): UseReconciliationViewReturn {
 
   function retryFilter(): void {
     startPromise(retryFiltered());
-  }
-
-  async function checkNow(): Promise<void> {
-    set(checkError, undefined);
-    set(checkNotice, undefined);
-    const previousComparedAt = get(lastComparedAt);
-    const result = await detect();
-    if (!result.success) {
-      set(checkError, result.message);
-    }
-    else if (!result.cancelled && get(summaryFailure) === undefined) {
-      const waiting = get(totals).pending;
-      if (get(lastComparedAt) === previousComparedAt && waiting > 0)
-        set(checkNotice, t('data_issues.reconciliation.check.no_balances_compared', { count: waiting }, waiting));
-    }
-    if (result.conflict)
-      await refresh();
   }
 
   function updateQuery(patch: { account?: string; asset?: string; view?: ReconciliationView }): void {
@@ -340,6 +328,7 @@ export function useReconciliationView(): UseReconciliationViewReturn {
   return {
     accounts,
     attention,
+    checkLabel,
     checkError: readonly(checkError),
     checkNotice: readonly(checkNotice),
     checkNow,

@@ -25,6 +25,7 @@ const {
   accounts,
   attention,
   checkError,
+  checkLabel,
   checkNotice,
   checkNow,
   clearFilters,
@@ -159,11 +160,11 @@ const neverCheckedDescription = computed<string>(() => {
             :totals="totals"
             :last-compared-at="lastComparedAt"
             :detecting="detecting"
-            :disabled="summary.stale || isProcessing"
+            :disabled="isProcessing || (summary.stale && !summary.checkBlocker) || summaryLoading"
+            :check-label="checkLabel"
             :stale="summary.stale"
             :processing="isProcessing"
-            :check-error="checkError"
-            :check-notice="checkNotice"
+            :feedback="{ error: checkError, notice: checkNotice }"
             @check="checkNow()"
           />
 
@@ -229,7 +230,7 @@ const neverCheckedDescription = computed<string>(() => {
           />
 
           <NoDataScreen
-            v-if="isNeverCompared && !hasActiveFilters"
+            v-if="isNeverCompared && !hasActiveFilters && totalBuckets(totals) === 0"
             icon="lu-scale"
             data-testid="reconciliation-never-checked"
           >
@@ -242,7 +243,7 @@ const neverCheckedDescription = computed<string>(() => {
           <template v-else-if="accounts.length > 0">
             <ReconciliationTable
               :accounts="visible"
-              :auto-expand="hasActiveFilters"
+              :auto-expand="hasActiveFilters || isNeverCompared"
               :details="details"
               :view="view"
               :loading="summaryLoading || filterLoading"

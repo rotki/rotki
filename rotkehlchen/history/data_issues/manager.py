@@ -69,7 +69,10 @@ DATA_ISSUE_SELECT_QUERY = (
     'history_events.group_identifier, history_events.asset AS event_asset, '
     'history_events.timestamp AS event_timestamp '
     'FROM data_issues LEFT JOIN history_events ON '
-    'data_issues.event_identifier = history_events.identifier'
+    'history_events.identifier = CASE '
+    f"WHEN data_issues.kind = '{IssueKind.CURRENT_BALANCE_MISMATCH}' "
+    "THEN json_extract(data_issues.payload_json, '$.latest_event_identifier') "
+    'ELSE data_issues.event_identifier END'
 )
 
 DATA_ISSUE_INSERT_QUERY = """
@@ -193,6 +196,8 @@ def _row_to_data_issue(
     else:
         joined_group, event_asset, event_timestamp = row[15], row[16], row[17]
         price_asset = None
+        if row[1] == IssueKind.CURRENT_BALANCE_MISMATCH and event_timestamp != row[7]:
+            joined_group = None  # The linked event ID may have been reused.
         if row[1] == IssueKind.MISSING_PRICE and event_asset is not None:
             payload_group = payload.get('group_identifier')
             if (

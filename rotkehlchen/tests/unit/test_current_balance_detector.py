@@ -214,6 +214,7 @@ def test_divergence_outside_tolerance_writes_an_issue(database: DBHandler) -> No
     assert issues[0].payload['observed_balance'] == '3'
     assert issues[0].payload['delta'] == '-2'
     assert issues[0].payload['latest_event_identifier'] == event_id
+    assert issues[0].group_identifier is not None
 
 
 def test_divergence_within_tolerance_writes_nothing(database: DBHandler) -> None:

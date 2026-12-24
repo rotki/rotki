@@ -1,5 +1,6 @@
 import type { useAddressNameResolution } from '@/modules/accounts/address-book/use-address-name-resolution';
 import type { DetectionResult, UseDataIssuesDetectionReturn } from '@/modules/history/data-issues/use-data-issues-detection';
+import type { useHistoryTransactionDecoding } from '@/modules/history/events/tx/use-history-transaction-decoding';
 import type { AccountReport, UseBucketReconciliationApiReturn } from '@/modules/history/reconciliation/api/use-bucket-reconciliation-api';
 import type { InspectedBucket, ReconciliationAccount, ReconciliationResponse, StatusCounts } from '@/modules/history/reconciliation/schemas';
 import type { NamedFailure } from '@/modules/shell/components/named-failure';
@@ -8,11 +9,14 @@ import { createMock } from '@test/utils/create-mock';
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
 import { FetchError } from 'ofetch';
 import { createPinia, setActivePinia } from 'pinia';
+import { err, ok } from 'plainfp/result';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { useRouter } from 'vue-router';
 import { RequestCancelledError } from '@/modules/core/api/request-queue/errors';
 import { createStatusError } from '@/modules/core/api/response-handlers';
 import { HistoricalBalanceProcessingPhase } from '@/modules/core/messaging/types/status-types';
+import { beginSession } from '@/modules/core/session/session-lifecycle';
+import { TaskFailed } from '@/modules/core/tasks/task-result';
 import { useHistoricalBalanceProcessingStore } from '@/modules/history/balances/use-historical-balance-processing-store';
 import { useDataIssuesAutoReload } from '@/modules/history/data-issues/use-data-issues-auto-reload';
 import ReconciliationView from '@/modules/history/reconciliation/ReconciliationView.vue';
@@ -20,8 +24,36 @@ import { useBucketReconciliationStore } from '@/modules/history/reconciliation/u
 import { reconciliationAccountKey } from '@/modules/history/reconciliation/use-reconciliation-rows';
 import { createRuiPlugin } from '@/plugins/rui';
 
+const recovery = vi.hoisted(() => ({
+  accounts: vi.fn<(chains: string[]) => { address: string; chain: string }[]>(() => []),
+  decode: vi.fn<ReturnType<typeof useHistoryTransactionDecoding>['decodeTransactionsTask']>(async () => ok(undefined)),
+  process: vi.fn<() => Promise<boolean>>(async () => true),
+  refresh: vi.fn<() => Promise<void>>(),
+  sync: vi.fn<() => Promise<void>>(),
+}));
+
+vi.mock('@/modules/history/events/tx/use-history-transaction-accounts', () => ({
+  useHistoryTransactionAccounts: (): { getAllAccounts: typeof recovery.accounts } => ({ getAllAccounts: recovery.accounts }),
+}));
+
+vi.mock('@/modules/history/events/tx/use-refresh-transactions', () => ({
+  useRefreshTransactions: (): { refreshTransactions: typeof recovery.sync } => ({ refreshTransactions: recovery.sync }),
+}));
+
+vi.mock('@/modules/history/events/tx/use-history-transaction-decoding', () => ({
+  useHistoryTransactionDecoding: (): { decodeTransactionsTask: typeof recovery.decode } => ({ decodeTransactionsTask: recovery.decode }),
+}));
+
+vi.mock('@/modules/balances/use-blockchain-balances', () => ({
+  useBlockchainBalances: (): { refreshBlockchainBalances: typeof recovery.refresh } => ({ refreshBlockchainBalances: recovery.refresh }),
+}));
+
+vi.mock('@/modules/history/balances/use-historical-balances', () => ({
+  useHistoricalBalances: (): { triggerHistoricalBalancesProcessing: typeof recovery.process } => ({ triggerHistoricalBalancesProcessing: recovery.process }),
+}));
+
 const { detectMock, fetchAccount, fetchSummary } = vi.hoisted(() => ({
-  detectMock: vi.fn<() => Promise<DetectionResult>>(async () => ({ cancelled: false, conflict: false, success: true })),
+  detectMock: vi.fn<() => Promise<DetectionResult>>(async () => ({ cancelled: false, compared: 0, conflict: false, success: true })),
   fetchAccount: vi.fn<UseBucketReconciliationApiReturn['fetchAccount']>(),
   fetchSummary: vi.fn<(asset?: string) => Promise<ReconciliationResponse>>(),
 }));
@@ -582,6 +614,146 @@ describe('reconciliationView', () => {
 
     expect(header.props('disabled')).toBe(true);
     expect(header.props('processing')).toBe(true);
+  });
+
+  it.each([
+    ['history_pending_decoding', 'decode'],
+    ['history_not_synced', 'sync'],
+    ['observation_stale', 'refresh'],
+    ['result_expired', 'refresh'],
+    ['never_compared', 'process'],
+  ] as const)('should show unchecked rows and offer recovery for %s', async (reason, action) => {
+    beginSession();
+    const totals = counts({ pending: 2 });
+    fetchSummary.mockResolvedValue(report(false, {
+      accounts: [account({ counts: totals, lastComparedAt: null })],
+      checkBlocker: 'never_processed',
+      pendingReasons: [reason],
+      recovery: [{ chain: 'eth', decode: action === 'decode', detectAddresses: [], refresh: action === 'refresh' }],
+      totals,
+    }));
+    const wrapper = mountView();
+    await flushPromises();
+    expect(wrapper.getComponent({ name: 'ReconciliationTable' }).props('autoExpand')).toBe(true);
+    expect(wrapper.get('[data-testid="reconciliation-check-now"]').text()).toContain(`data_issues.reconciliation.check.${action}`);
+
+    fetchSummary.mockResolvedValue(report(false, { checkBlocker: 'busy', processing: true }));
+    await wrapper.get('[data-testid="reconciliation-check-now"]').trigger('click');
+    await flushPromises();
+    expect(recovery[action]).toHaveBeenCalledOnce();
+    expect(detectMock).not.toHaveBeenCalled();
+
+    const ready = report(false, { checkBlocker: null });
+    fetchSummary.mockResolvedValue(ready);
+    useBucketReconciliationStore().setSummary(ready);
+    await flushPromises();
+    expect(detectMock).toHaveBeenCalledOnce();
+  });
+
+  it('should decode the affected chain even when no receipts are available', async () => {
+    beginSession();
+    fetchSummary.mockResolvedValue(report(false, {
+      pendingReasons: ['history_pending_decoding'],
+      recovery: [{ chain: 'eth', decode: true, detectAddresses: [], refresh: false }],
+    }));
+    const wrapper = mountView();
+    await flushPromises();
+    await wrapper.get('[data-testid="reconciliation-check-now"]').trigger('click');
+    await flushPromises();
+    expect(recovery.decode).toHaveBeenCalledWith('eth');
+  });
+
+  it('should show a decode failure and still compare ready balances', async () => {
+    beginSession();
+    fetchSummary.mockResolvedValue(report(false, {
+      recovery: [{ chain: 'eth', decode: true, detectAddresses: [], refresh: false }],
+    }));
+    recovery.decode.mockResolvedValueOnce(err(TaskFailed({ message: 'Receipt retrieval failed' })));
+    const wrapper = mountView();
+    await flushPromises();
+    await wrapper.get('[data-testid="reconciliation-check-now"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.get('[data-testid="reconciliation-check-error"]').text()).toContain('Receipt retrieval failed');
+    expect(detectMock).toHaveBeenCalledOnce();
+  });
+
+  it('should keep the recovery error visible if comparison also fails', async () => {
+    beginSession();
+    fetchSummary.mockResolvedValue(report(false, {
+      recovery: [{ chain: 'eth', decode: true, detectAddresses: [], refresh: false }],
+    }));
+    recovery.decode.mockResolvedValueOnce(err(TaskFailed({ message: 'Missing receipt' })));
+    detectMock.mockResolvedValueOnce({ cancelled: false, conflict: true, message: 'History busy', success: false });
+    const wrapper = mountView();
+    await flushPromises();
+    await wrapper.get('[data-testid="reconciliation-check-now"]').trigger('click');
+    await flushPromises();
+    const error = wrapper.get('[data-testid="reconciliation-check-error"]').text();
+    expect(error).toContain('History busy');
+    expect(error).toContain('Missing receipt');
+  });
+
+  it('should rotate through outstanding actions when a receipt stays missing', async () => {
+    beginSession();
+    fetchSummary.mockResolvedValue(report(false, {
+      pendingReasons: ['history_pending_decoding', 'history_not_synced'],
+      recovery: [{ chain: 'eth', decode: true, detectAddresses: [], refresh: true }],
+    }));
+    const wrapper = mountView();
+    await flushPromises();
+    const button = wrapper.get('[data-testid="reconciliation-check-now"]');
+    for (const action of ['decode', 'sync', 'refresh']) {
+      expect(button.text()).toContain(`data_issues.reconciliation.check.${action}`);
+      await button.trigger('click');
+      await flushPromises();
+    }
+    expect(detectMock).toHaveBeenCalledTimes(3);
+    expect(button.text()).toContain('data_issues.reconciliation.check.decode');
+  });
+
+  it('should compare ready balances after a history request throws', async () => {
+    beginSession();
+    fetchSummary.mockResolvedValue(report(false, { pendingReasons: ['history_not_synced'] }));
+    recovery.sync.mockRejectedValueOnce(new Error('Sync failed'));
+    const wrapper = mountView();
+    await flushPromises();
+    await wrapper.get('[data-testid="reconciliation-check-now"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.get('[data-testid="reconciliation-check-error"]').text()).toContain('Sync failed');
+    expect(detectMock).toHaveBeenCalledOnce();
+  });
+
+  it('should detect missing tokens only on affected accounts and refresh expired observations independently', async () => {
+    beginSession();
+    fetchSummary.mockResolvedValue(report(false, {
+      pendingReasons: ['asset_coverage_missing', 'observation_superseded', 'result_expired'],
+      recovery: [
+        { chain: 'eth', decode: false, detectAddresses: ['0xabc'], refresh: true },
+        { chain: 'base', decode: false, detectAddresses: [], refresh: true },
+      ],
+    }));
+    const accounts = [{ address: '0xabc', chain: 'eth' }, { address: '0xdef', chain: 'base' }];
+    recovery.accounts.mockReturnValueOnce(accounts);
+    const wrapper = mountView();
+    await flushPromises();
+    await wrapper.get('[data-testid="reconciliation-check-now"]').trigger('click');
+    await flushPromises();
+    expect(recovery.accounts).toHaveBeenCalledWith(['eth', 'base']);
+    expect(recovery.sync).toHaveBeenCalledWith({ payload: { accounts }, userInitiated: true });
+    expect(recovery.sync).toHaveBeenCalledAfter(recovery.refresh);
+    expect(detectMock).toHaveBeenCalledAfter(recovery.sync);
+    expect(recovery.refresh).toHaveBeenCalledWith({ blockchain: 'eth' }, 'user', { detect: true, detectAddresses: ['0xabc'] });
+    expect(recovery.refresh).toHaveBeenCalledWith({ blockchain: 'base' }, 'user');
+  });
+
+  it('should show the run count even when the latest comparison timestamp did not change', async () => {
+    fetchSummary.mockResolvedValue(report(false));
+    detectMock.mockResolvedValueOnce({ cancelled: false, compared: 2, conflict: false, success: true });
+    const wrapper = mountView();
+    await flushPromises();
+    await wrapper.get('[data-testid="reconciliation-check-now"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.get('[data-testid="reconciliation-check-notice"]').text()).toContain('data_issues.reconciliation.check.compared::2');
   });
 
   it('should show an inline notice counting only pending balances when Check now completes with zero balances compared', async () => {
