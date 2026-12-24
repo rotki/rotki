@@ -1,0 +1,212 @@
+"""Rebuild and read history-based realized PnL on one disposable copy."""
+from decimal import localcontext
+from typing import TYPE_CHECKING, Any
+
+from rotkehlchen.accounting.cost_basis.lots import CostBasisDirection
+from rotkehlchen.accounting.cost_basis.pnl import RealizedPnlGroupBy, query_realized_pnl
+from rotkehlchen.accounting.cost_basis.report import iter_cost_basis_event_rows
+from rotkehlchen.db.accounting_rules import DBAccountingRules
+from rotkehlchen.db.cache import DBCacheStatic, mark_stale_from_ts
+from rotkehlchen.db.constants import HISTORY_MAPPING_KEY_STATE, HistoryMappingState
+from rotkehlchen.db.filtering import AccountingRulesFilterQuery, HistoryEventFilterQuery
+from rotkehlchen.fval import FVal
+from rotkehlchen.history.data_issues.constants import OPEN_ISSUE_STATES
+from rotkehlchen.history.price import PriceHistorian
+from rotkehlchen.tasks.cost_basis import process_cost_basis
+from rotkehlchen.tasks.historical_balances import process_historical_balances
+from rotkehlchen.tasks.liquidity_pool_profit import (
+    lp_profit_processing_due,
+    process_liquidity_pool_profits,
+)
+from rotkehlchen.types import TimestampMS
+from tools.pnl_diff.result import Entry, Pnl, Result
+
+if TYPE_CHECKING:
+    from rotkehlchen.db.dbhandler import DBHandler
+    from rotkehlchen.types import Timestamp
+
+
+def _adjustments(database: DBHandler, end: Timestamp) -> set[tuple[str, int, str]]:
+    with database.conn.read_ctx() as cursor:
+        return set(cursor.execute(
+            'SELECT h.group_identifier, h.identifier, h.amount FROM history_events h '
+            'JOIN history_events_mappings m ON m.parent_identifier=h.identifier '
+            'WHERE m.name=? AND m.value IN (?, ?) AND h.timestamp < ?',
+            (
+                HISTORY_MAPPING_KEY_STATE,
+                HistoryMappingState.PROFIT_ADJUSTMENT.serialize_for_db(),
+                HistoryMappingState.LP_PROFIT_ADJUSTMENT.serialize_for_db(),
+                (end + 1) * 1000,
+            ),
+        ))
+
+
+def _process(
+        db: DBHandler,
+        result: Result,
+        from_ts: TimestampMS | None = None,
+) -> None:
+    with db.conn.read_ctx() as cursor:
+        generate = db.get_settings(cursor).auto_create_profit_events and (
+            from_ts is None or lp_profit_processing_due(cursor)
+        )
+    if generate:
+        lp = process_liquidity_pool_profits(db, PriceHistorian(), msg_aggregator=db.msg_aggregator)
+        result.details['lp_gaps'] = [(g.group_identifier, g.reason) for g in lp.gaps]
+        result.gap('lp_gaps', len(lp.gaps))
+        result.gap('unmatched_lp_exits', len(lp.unmatched_exposures))
+        if lp.processed_revision is None:
+            result.failures.append('Liquidity pool processing did not finish.')
+            return
+
+    # Splitting a withdrawal creates a reward and keeps the stale marker for the
+    # scheduler's next pass. Let it settle once on our isolated copy as well.
+    for _ in range(2):
+        if process_historical_balances(db, db.msg_aggregator, from_ts=from_ts) is not True:
+            result.failures.append('Historical balance processing did not finish.')
+            return
+        with db.conn.read_ctx() as cursor:
+            stale = db.get_static_cache(cursor, DBCacheStatic.STALE_BALANCES_FROM_TS)
+        if stale is None:
+            break
+        from_ts = TimestampMS(int(stale))
+    if process_cost_basis(db, db.msg_aggregator) is not True:
+        result.failures.append('Cost basis processing did not finish.')
+
+
+def _replay(db: DBHandler, end: Timestamp, result: Result) -> None:
+    """Use existing checkpoints when possible, seeding them for pre-cutover profiles."""
+    db.invalidate_outdated_historical_balances()
+    db.invalidate_outdated_cost_basis()
+    with db.conn.read_ctx() as cursor:
+        last_event = cursor.execute(
+            'SELECT MAX(timestamp) FROM history_events WHERE timestamp < ?',
+            ((end + 1) * 1000,),
+        ).fetchone()[0]
+        seeded = db.get_static_cache(
+            cursor, DBCacheStatic.LAST_HISTORICAL_BALANCE_PROCESSING_TS,
+        ) is None or cursor.execute('SELECT 1 FROM cost_basis_checkpoints LIMIT 1').fetchone() is None  # noqa: E501
+
+    if seeded:
+        _process(db, result)
+        if result.failures:
+            return
+
+    from_ts = TimestampMS(last_event or 0)
+    with db.user_write() as cursor:
+        mark_stale_from_ts(cursor, from_ts)
+        result.details['seeded'] = seeded
+        result.details['replay_from_ms'] = from_ts
+        result.details['checkpoint_available'] = cursor.execute(
+            'SELECT MAX(timestamp) FROM cost_basis_checkpoints WHERE timestamp <= ?', (from_ts,),
+        ).fetchone()[0]
+    _process(db, result, from_ts=from_ts)
+
+
+def _read_report(
+        database: DBHandler,
+        filters: HistoryEventFilterQuery,
+        result: Result,
+) -> dict[str, Any]:
+    report = query_realized_pnl(database, filters, group_by=RealizedPnlGroupBy.ASSET)
+    result.total = Pnl(FVal(report['total_realized_pnl']), FVal(report['total_taxfree_pnl']))
+    result.assets = {
+        row['group_key']: Pnl(FVal(row['realized_pnl']), FVal(row['taxfree_pnl']))
+        for row in report['breakdown']
+    }
+    return report
+
+
+def _reconcile(database: DBHandler, filters: HistoryEventFilterQuery, result: Result) -> None:
+    if not (errors := result.reconciliation_errors()):
+        return
+
+    # The query and the event export can add identical rows in different orders.
+    # Recheck the sums of the stored decimals with extra precision, without changing
+    # the published amounts or introducing any tolerance into the actual comparison.
+    with localcontext() as context:
+        context.prec *= 3
+        precise = Result(entries=result.entries)
+        _read_report(database, filters, precise)
+        if precise.reconciliation_errors():
+            result.failures.extend(errors)
+        else:
+            result.details['reconciled_at_precision'] = context.prec
+
+
+def run_history(
+        database: DBHandler,
+        start: Timestamp,
+        end: Timestamp,
+        result: Result,
+        replay: bool = False,
+) -> None:
+    # Keep the effective settings for review even if a rule prevents any PnL row.
+    result.details['profile_rules'] = [{
+        'id': info.identifier,
+        'kind': f'{info.event_key[0].serialize()}/{info.event_key[1].serialize()}',
+        'counterparty': info.event_key[2],
+        'event_ids': info.event_ids,
+        'taxable': info.rule.taxable,
+        'linked_setting': info.links.get('taxable'),
+    } for info in DBAccountingRules(database).query_rules(
+        AccountingRulesFilterQuery.make(),
+    )[0] if not info.is_event_specific or info.event_ids]
+    before = _adjustments(database, end)
+    if replay:
+        _replay(database, end, result)
+    else:
+        with database.user_write() as cursor:
+            database.wipe_cost_basis(cursor)
+        _process(database, result)
+
+    after = _adjustments(database, end)
+    result.details['changed_profit_groups'] = sorted({row[0] for row in before ^ after})
+    filters = HistoryEventFilterQuery.make(
+        from_ts=start,
+        to_ts=end,
+        exclude_ignored_assets=True,
+        exclude_ignored_actions=True,
+        exclude_untracked_withdrawals=True,
+    )
+    report = _read_report(database, filters, result)
+    if report['stale']:
+        result.failures.append('Realized PnL is stale.')
+    result.gap('unpriced_events', report['num_unpriced_events'])
+    result.gap('unruled_events', report['num_unruled_events'])
+    readiness = report['report_readiness']
+    result.details['readiness'] = readiness
+    result.gap('open_issues', readiness['open_issues_count'])
+    with database.conn.read_ctx() as cursor:
+        if database.get_static_cache(cursor, DBCacheStatic.STALE_BALANCES_FROM_TS) is not None:
+            result.failures.append('Historical balances are stale.')
+        issues = list(cursor.execute(
+            'SELECT kind, ts_start, asset, event_identifier FROM data_issues '
+            'WHERE state IN (?, ?, ?) AND ts_start <= ? ORDER BY ts_start, id',
+            (*OPEN_ISSUE_STATES, readiness['evaluated_through_ts']),
+        ))
+        result.details['issues'] = issues
+        result.details['issues_before_period'] = sum(row[1] < start * 1000 for row in issues)
+        result.gap('stopped_balances', cursor.execute(
+            'SELECT COUNT(*) FROM bucket_processing_stops WHERE event_timestamp <= ?',
+            (readiness['evaluated_through_ts'],),
+        ).fetchone()[0])
+        for event in iter_cost_basis_event_rows(cursor, filters):
+            if event.direction != CostBasisDirection.SPEND.value and not (
+                event.direction == CostBasisDirection.RECEIVE.value and event.is_taxable
+            ):
+                continue
+            result.entries.append(Entry(
+                asset=event.asset_id,
+                location=event.location,
+                group=event.group_identifier,
+                timestamp_ms=event.timestamp_ms,
+                event_id=event.event_identifier,
+                kind=f'{event.event_type.serialize()}/{event.event_subtype.serialize()}',
+                counterparty=event.counterparty,
+                amount=str(event.amount),
+                pnl=None if event.realized_pnl is None else Pnl(
+                    FVal(event.realized_pnl), FVal(event.taxfree_pnl or '0'),
+                ),
+            ))
+    _reconcile(database, filters, result)
