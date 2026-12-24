@@ -3,6 +3,7 @@ from typing import TYPE_CHECKING, Final
 
 import pytest
 
+from rotkehlchen.accounting.cost_basis.pnl import query_realized_pnl
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.chain.ethereum.modules.liquity.constants import CPT_LIQUITY
 from rotkehlchen.chain.ethereum.modules.makerdao.constants import CPT_DSR, CPT_VAULT
@@ -26,6 +27,7 @@ from rotkehlchen.tests.unit.accounting.parity.harness import (
     TAXFREE_DISABLED,
     ParityScenario,
     RuleSpec,
+    _pnl_filter,
     evm_event,
     run_parity_scenario,
     swap_group,
@@ -176,27 +178,25 @@ def test_aave_v2_borrow_payback_loss(database: DBHandler) -> None:
 
 
 @pytest.mark.parametrize(
-    ('run_balance_pass', 'sell_after', 'expected_taxable'),
+    ('run_balance_pass', 'sell_after', 'incremental', 'expected_taxable'),
     [
-        (False, False, ZERO),
-        (True, False, FVal('50')),
-        (True, True, FVal('155')),
+        (False, False, False, ZERO),
+        (True, False, False, FVal('50')),
+        (True, True, False, FVal('155')),
+        (True, True, True, FVal('155')),
     ],
-    ids=['no_balance_pass', 'balance_pass', 'balance_pass_and_sell'],
+    ids=['no_balance_pass', 'balance_pass', 'balance_pass_and_sell', 'incremental_sale'],
 )
 def test_protocol_deposit_withdraw_profit_with_balance_pass(
         database: DBHandler,
         run_balance_pass: bool,
         sell_after: bool,
+        incremental: bool,
         expected_taxable: FVal,
 ) -> None:
-    """Deposit 1000 DAI to MakerDAO DSR, withdraw 1050 DAI (+50 profit), and optionally sell.
-
-    Without `run_balance_pass`, legacy skips neutral `DEPOSIT_TO_PROTOCOL`/`WITHDRAW_FROM_PROTOCOL`
-    while new transfers 1000 DAI basis and adds 50 zero-basis DAI (remaining lots differ).
-    With `run_balance_pass=True`, `process_historical_balances` adds +50 DAI `RECEIVE/REWARD`
-    so both pipelines match on both PnL and subsequent sale (+50 reward + 1050 * 0.1 = +155).
-    """
+    """The DSR reward belongs to December even though the entire position sells in January."""
+    withdrawal = ts(1704067199)  # 2023-12-31 23:59:59 UTC
+    sale = ts(1704067200)
     events: list[HistoryBaseEntry] = [
         *swap_group(
             at=10,
@@ -216,7 +216,7 @@ def test_protocol_deposit_withdraw_profit_with_balance_pass(
             notes='Deposit 1000 DAI into MakerDAO DSR',
         ),
         evm_event(
-            at=30,
+            at=withdrawal,
             amount='1050',
             asset=A_DAI,
             event_type=HistoryEventType.WITHDRAWAL,
@@ -228,18 +228,18 @@ def test_protocol_deposit_withdraw_profit_with_balance_pass(
     prices = {
         (A_DAI, ts(10)): Price(ONE),
         (A_DAI, ts(20)): Price(ONE),
-        (A_DAI, ts(30)): Price(ONE),
+        (A_DAI, withdrawal): Price(ONE),
     }
     if sell_after:
         events.extend(swap_group(
-            at=40,
+            at=sale,
             group_id='sell-dai-after-dsr',
             location=LOCATION_ETHEREUM,
             location_label=DEFAULT_EVM_ADDRESS,
             spend=(A_DAI, '1050'),
             receive=(A_USD, '1155'),
         ))
-        prices[A_DAI, ts(40)] = Price(FVal('1.1'))
+        prices[A_DAI, sale] = Price(FVal('1.1'))
 
     scenario = ParityScenario(
         id=f'protocol_deposit_withdraw_profit[bp={run_balance_pass},sell={sell_after}]',
@@ -249,7 +249,7 @@ def test_protocol_deposit_withdraw_profit_with_balance_pass(
         use_default_rules=True,
         run_balance_pass=run_balance_pass,
     )
-    diff = run_parity_scenario(database, scenario)
+    diff = run_parity_scenario(database, scenario, incremental=incremental)
     diff.assert_parity(
         expected_taxable=expected_taxable,
         expected_free=ZERO,
@@ -259,6 +259,16 @@ def test_protocol_deposit_withdraw_profit_with_balance_pass(
             '(1050 qty, 1000 basis) while legacy skips neutral events (1000 qty, 1000 basis)'
         ),
     )
+    if sell_after:
+        for start, end, expected in (
+            (ts(1672531200), withdrawal, 50),
+            (sale, ts(1735689599), 105),
+        ):
+            report = query_realized_pnl(database, _pnl_filter(start, end), group_by=None)
+            assert not report['stale']
+            assert report['num_unpriced_events'] == 0
+            assert FVal(report['total_realized_pnl']) == expected
+            assert FVal(report['total_taxfree_pnl']) == ZERO
 
 
 def test_makerdao_vault_generate_payback_loss(database: DBHandler) -> None:
