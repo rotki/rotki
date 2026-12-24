@@ -9,6 +9,8 @@ from rotkehlchen.assets.asset import Asset
 from rotkehlchen.assets.utils import get_or_create_evm_token
 from rotkehlchen.chain.ethereum.modules.lido.balances import LidoBalances
 from rotkehlchen.chain.ethereum.modules.lido.constants import CPT_LIDO, WITHDRAWAL_QUEUE
+from rotkehlchen.chain.ethereum.modules.nft.constants import is_protocol_receipt
+from rotkehlchen.chain.ethereum.modules.uniswap.positions import POSITION_MANAGERS
 from rotkehlchen.chain.evm.constants import ETH_SPECIAL_ADDRESS, ZERO_ADDRESS
 from rotkehlchen.chain.evm.decoding.fluid.balances import FluidBalances
 from rotkehlchen.chain.evm.decoding.fluid.constants import CPT_FLUID, FLUID_VAULT_FACTORY
@@ -36,6 +38,20 @@ from rotkehlchen.types import (
 if TYPE_CHECKING:
     from rotkehlchen.chain.aggregator import ChainsAggregator
     from rotkehlchen.rotkehlchen import Rotkehlchen
+
+
+@pytest.mark.parametrize(('identifier', 'expected'), [
+    (WITHDRAWAL_QUEUE, True),
+    (str(FLUID_VAULT_FACTORY).lower(), True),
+    (f'_nft_{str(WITHDRAWAL_QUEUE).lower()}_7', True),
+    (f'eip155:1/erc721:{FLUID_VAULT_FACTORY}/7', True),
+    *[(f'eip155:1/erc721:{manager}/7', True) for manager in POSITION_MANAGERS],
+    (f'eip155:10/erc721:{WITHDRAWAL_QUEUE}/7', False),
+    (f'eip155:1/erc20:{WITHDRAWAL_QUEUE}', False),
+    (f'_nft_{ZERO_ADDRESS}_7', False),
+])
+def test_is_protocol_receipt(identifier: str, expected: bool) -> None:
+    assert is_protocol_receipt(identifier) is expected
 
 
 @pytest.mark.parametrize('number_of_eth_accounts', [1])
@@ -78,6 +94,45 @@ def test_receipt_marketplace_prices(
 
 @pytest.mark.parametrize('number_of_eth_accounts', [1])
 @pytest.mark.parametrize('ethereum_modules', [['nfts']])
+@pytest.mark.parametrize('contract', [WITHDRAWAL_QUEUE, str(WITHDRAWAL_QUEUE).lower()])
+def test_receipt_metadata_refresh(
+        blockchain: ChainsAggregator,
+        ethereum_accounts: list[ChecksumEvmAddress],
+        contract: str,
+) -> None:
+    """Keep the saved collection when neither the token nor OpenSea supplies a name."""
+    assert (nfts := blockchain.get_module('nfts')) is not None
+    db = blockchain.database
+    hold_nfts_on_chain(db, {
+        (identifier := f'_nft_{contract}_42'): (owner := ethereum_accounts[0]),
+    })
+    with db.user_write() as cursor:
+        db.add_asset_identifiers(cursor, [identifier])
+        cursor.execute(
+            'INSERT INTO nfts(identifier, owner_address, collection_name, last_price, '
+            'last_price_asset, manual_price, is_lp) '
+            "VALUES (?, ?, 'Withdrawals', '3', 'USD', 1, 0)",
+            (identifier, owner),
+        )
+
+    with patch.object(nfts.opensea, '_query', return_value={'nfts': [{
+        'contract': str(WITHDRAWAL_QUEUE).lower(), 'identifier': '42', 'token_standard': 'erc721',
+        'name': None, 'collection': 'withdrawals', 'image_url': 'https://example.org/42.png',
+        'metadata_url': None, 'opensea_url': None,
+    }]}) as request:
+        nfts.query_balances([owner])
+
+    request.assert_called_once()
+    row, = nfts.get_db_nft_balances(NFTFilterQuery.make())['entries']
+    assert row['id'] == f'_nft_{WITHDRAWAL_QUEUE}_42'
+    assert row['collection_name'] == 'Withdrawals'
+    assert row['image_url'] == 'https://example.org/42.png'
+    assert row['manually_input'] is True
+    assert row['price_in_asset'] == FVal(3)
+
+
+@pytest.mark.parametrize('number_of_eth_accounts', [1])
+@pytest.mark.parametrize('ethereum_modules', [['nfts']])
 @pytest.mark.parametrize('contract', [WITHDRAWAL_QUEUE, FLUID_VAULT_FACTORY])
 def test_stale_receipt_price(
         blockchain: ChainsAggregator,
@@ -90,17 +145,53 @@ def test_stale_receipt_price(
     hold_nfts_on_chain(db, {(identifier := f'_nft_{contract}_7'): ethereum_accounts[0]})
     nfts._save_held_nfts()
     with db.user_write() as cursor:
+        db.set_settings(cursor, ModifiableDBSettings(
+            main_currency=A_USD.resolve_to_asset_with_oracles(),
+        ))
         cursor.execute(
-            "UPDATE nfts SET last_price='7', last_price_asset='USD', price_source='C' "
+            "UPDATE nfts SET last_price='7', last_price_asset='ETH', price_source='C' "
             'WHERE identifier=?', (identifier,),
         )
     token_id = f'eip155:1/erc721:{contract}/7'
     assert find_nft_token_prices(db, [token_id], A_USD) == {}
     assert nfts.get_nfts_with_price(identifier) == []
-    assert nfts.get_db_nft_balances(NFTFilterQuery.make())['entries'][0]['price_in_asset'] == ZERO
+    with patch.object(Inquirer, 'find_prices', return_value={}) as rates:
+        row, = nfts.get_db_nft_balances(NFTFilterQuery.make())['entries']
+        assert row['price_in_asset'] == ZERO
+        rates.assert_not_called()
     nfts.add_nft_with_price(from_asset=Asset(identifier), to_asset=A_USD, price=Price(ONE))
     assert find_nft_token_prices(db, [token_id], A_USD)[token_id].price == ONE
     assert nfts.get_db_nft_balances(NFTFilterQuery.make())['entries'][0]['manually_input'] is True
+
+
+@pytest.mark.parametrize('number_of_eth_accounts', [1])
+@pytest.mark.parametrize('ethereum_modules', [['nfts']])
+def test_shared_receipt_price_asset(
+        blockchain: ChainsAggregator,
+        ethereum_accounts: list[ChecksumEvmAddress],
+) -> None:
+    """A discarded ETH quote must not hide the rate needed by other gallery rows."""
+    assert (nfts := blockchain.get_module('nfts')) is not None
+    db = blockchain.database
+    hold_nfts_on_chain(db, {
+        (stale := f'_nft_{WITHDRAWAL_QUEUE}_1'): (owner := ethereum_accounts[0]),
+        (manual := f'_nft_{FLUID_VAULT_FACTORY}_2'): owner,
+        (ordinary := f'_nft_{make_evm_address()}_3'): owner,
+    })
+    nfts._save_held_nfts()
+    with db.user_write() as cursor:
+        db.set_settings(cursor, ModifiableDBSettings(
+            main_currency=A_USD.resolve_to_asset_with_oracles(),
+        ))
+        cursor.execute("UPDATE nfts SET last_price='2', last_price_asset='ETH'")
+        cursor.execute('UPDATE nfts SET manual_price=1 WHERE identifier=?', (manual,))
+        for identifier in (manual, ordinary):  # use the row fallback, without a token price
+            db.add_to_ignored_assets(cursor, Asset(identifier))
+
+    with patch.object(Inquirer, 'find_prices', return_value={A_ETH: FVal(3)}) as rates:
+        rows = nfts.get_db_nft_balances(NFTFilterQuery.make())['entries']
+        rates.assert_called_once_with(from_assets=[A_ETH], to_asset=A_USD)
+    assert {x['id']: x['price'] for x in rows} == {stale: ZERO, manual: FVal(6), ordinary: FVal(6)}
 
 
 @pytest.mark.parametrize('number_of_eth_accounts', [1])

@@ -696,14 +696,22 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
             token_ids={held_nfts[identifier].token_id for identifier, *_ in rows},
             to_asset=main_currency,
         )
+        # Older versions saved automatic receipt quotes. Ignore them even for the row fallback.
+        unpriced_receipts = set()
+        price_assets = set()
+        for identifier, _, last_price_asset, manual_price, _ in rows:
+            if not manual_price and is_protocol_receipt(identifier):
+                unpriced_receipts.add(identifier)
+            else:
+                price_assets.add(Asset(last_price_asset))
+
         rates = Inquirer.find_prices(
-            from_assets=list({Asset(price_asset) for _, _, price_asset, *_ in rows}),
+            from_assets=list(price_assets),
             to_asset=main_currency,
-        ) if len(rows) != 0 else {}
+        ) if len(price_assets) != 0 else {}
         result = {}
         for identifier, last_price, last_price_asset, manual_price, price_source in rows:
-            # The gallery falls back to the row itself, including prices saved by older versions.
-            if not manual_price and is_protocol_receipt(identifier):
+            if identifier in unpriced_receipts:
                 price_in_asset = ZERO
             else:
                 price_in_asset = deserialize_fval_or_zero(
@@ -852,6 +860,7 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
 
         # Update DB cache
         fresh_nfts_identifiers = [x[0] for x in db_data]
+        receipts = {x for x in fresh_nfts_identifiers if is_protocol_receipt(x)}
         # An NFT that is held stays also if OpenSea doesn't know it, but only once. Old versions
         # could save the address of its contract in lower case. OpenSea may know only some of the
         # owners of an ERC1155 token, so each of them is another NFT.
@@ -870,6 +879,15 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
                 )
             }
         with self.db.user_write() as write_cursor:
+            write_cursor.executemany(
+                'INSERT OR IGNORE INTO assets(identifier) VALUES(?)',
+                [(x,) for x in fresh_nfts_identifiers],
+            )
+            # Keep the collection and any manual price when OpenSea checksums an old receipt id.
+            write_cursor.executemany(
+                'UPDATE OR IGNORE nfts SET identifier=? WHERE identifier=?',
+                [(x, x.lower()) for x in receipts if x != x.lower()],
+            )
             # Remove NFTs that the user no longer owns from the DB cache
             write_cursor.executemany(
                 'DELETE FROM nfts WHERE identifier=?',
@@ -883,10 +901,6 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
 
             # Add new NFTs to the DB cache
             write_cursor.executemany(
-                'INSERT OR IGNORE INTO assets(identifier) VALUES(?)',
-                [(x,) for x in fresh_nfts_identifiers],
-            )
-            write_cursor.executemany(
                 'INSERT OR IGNORE INTO nfts('
                 'identifier, name, last_price, last_price_asset, manual_price, owner_address, is_lp, image_url, collection_name, opensea_name, opensea_image_url'  # noqa: E501
                 ') VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
@@ -896,9 +910,10 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
             # Update NFTs that already exist in the cache. First, update everything except price.
             # The shown name and image are then those of the metadata again, if it has them.
             write_cursor.executemany(
-                'UPDATE nfts SET name=?, owner_address=?, image_url=?, collection_name=?, '
+                'UPDATE nfts SET name=?, owner_address=?, image_url=?, '
+                'collection_name=CASE WHEN ? THEN collection_name ELSE ? END, '
                 'opensea_name=?, opensea_image_url=? WHERE identifier=?',
-                [(x[1], x[5], x[7], x[8], x[1], x[7], x[0]) for x in db_data],
+                [(x[1], x[5], x[7], x[0] in receipts, x[8], x[1], x[7], x[0]) for x in db_data],
             )
             # Then, update price where it was not manually input.
             # To preserve user manually input price
