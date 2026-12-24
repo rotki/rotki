@@ -291,4 +291,64 @@ describe('useBalanceDivergence', () => {
     expect(get(divergence.summary)).toBeUndefined();
     expect(get(divergence.error)).toBeUndefined();
   });
+
+  it.each([
+    ['result', ok(divergedResult())],
+    ['error', err(TaskFailed({ message: 'stale failure' }))],
+  ])('should drop an in-flight %s when cleared before the search finishes', async (_, outcome) => {
+    let resolveTask = (): void => {};
+    runTaskMock.mockImplementationOnce(async () => new Promise((resolve) => {
+      resolveTask = (): void => resolve(outcome);
+    }));
+    const divergence = useBalanceDivergence();
+
+    const search = divergence.find({ address: '0xA', asset: 'ETH', evmChain: 'ethereum', fromTimestamp: 100 });
+    await flushPromises();
+    expect(get(divergence.loading)).toBe(true);
+
+    divergence.clear();
+    expect(get(divergence.loading)).toBe(false);
+
+    resolveTask();
+    await search;
+    await flushPromises();
+
+    expect(get(divergence.loading)).toBe(false);
+    expect(get(divergence.result)).toBeUndefined();
+    expect(get(divergence.boundaries)).toStrictEqual([]);
+    expect(get(divergence.error)).toBeUndefined();
+  });
+
+  it('should ignore an older search when a newer search is already running', async () => {
+    let resolveFirst = (): void => {};
+    let resolveSecond = (): void => {};
+    const firstResult = { ...divergedResult(), status: 'diverged_before_period', lastMatching: null };
+    const secondResult = { ...divergedResult(), status: 'no_divergence', firstDiverged: null };
+    runTaskMock
+      .mockImplementationOnce(async () => new Promise((resolve) => {
+        resolveFirst = (): void => resolve(ok(firstResult));
+      }))
+      .mockImplementationOnce(async () => new Promise((resolve) => {
+        resolveSecond = (): void => resolve(ok(secondResult));
+      }));
+    const divergence = useBalanceDivergence();
+
+    const firstSearch = divergence.find({ address: '0xA', asset: 'ETH', evmChain: 'ethereum', fromTimestamp: 100 });
+    await flushPromises();
+    divergence.clear();
+    const secondSearch = divergence.find({ address: '0xA', asset: 'ETH', evmChain: 'ethereum', fromTimestamp: 200 });
+    await flushPromises();
+
+    resolveFirst();
+    await firstSearch;
+    await flushPromises();
+    expect(get(divergence.loading)).toBe(true);
+    expect(get(divergence.result)).toBeUndefined();
+
+    resolveSecond();
+    await secondSearch;
+    await flushPromises();
+    expect(get(divergence.loading)).toBe(false);
+    expect(get(divergence.result)?.status).toBe('no_divergence');
+  });
 });

@@ -276,4 +276,33 @@ describe('balanceDivergenceView.vue', () => {
       toTimestamp: 2000,
     });
   });
+
+  it('should drop an in-flight result when the period or selection changes before it finishes', async () => {
+    let finishTask = (): void => {};
+    runTask.mockImplementationOnce(async (task: () => Promise<unknown>): Promise<unknown> => {
+      await task();
+      return new Promise((resolve) => {
+        finishTask = (): void => resolve(ok(makeDivergenceResult().result));
+      });
+    });
+
+    const wrapper = mountView();
+
+    await nextTick();
+    await flushPromises();
+    await wrapper.find('[data-testid=asset-select-input]').setValue('ETH');
+    await wrapper.find('[data-testid=period-start-input]').setValue('1000');
+    await wrapper.find('[data-testid=find-divergence]').trigger('click');
+    await flushPromises();
+
+    await wrapper.find('[data-testid=period-start-input]').setValue('2000');
+    await nextTick();
+
+    finishTask();
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid=divergence-comparison]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid=divergence-outcome]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid=divergence-error]').exists()).toBe(false);
+  });
 });
