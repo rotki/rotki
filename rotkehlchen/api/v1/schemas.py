@@ -52,6 +52,7 @@ from rotkehlchen.chain.ethereum.modules.lido_csm.constants import LidoCsmStaking
 from rotkehlchen.chain.ethereum.modules.nft.structures import NftLpHandling
 from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAccountingTreatment
 from rotkehlchen.chain.evm.decoding.ens.utils import is_valid_ens_name
+from rotkehlchen.chain.evm.decoding.uniswap.v3.constants import UNISWAP_V3_NFT_MANAGER_ADDRESSES
 from rotkehlchen.chain.evm.names import maybe_resolve_name
 from rotkehlchen.chain.evm.nft_metadata import STORED_IMAGE_RE
 from rotkehlchen.chain.evm.types import EvmIndexer, SerializableChainIndexerOrder
@@ -4284,6 +4285,14 @@ class RpcNodeListDeleteSchema(Schema):
     def __init__(self, dbhandler: DBHandler) -> None:
         super().__init__()
         self.dbhandler = dbhandler
+
+
+class DetectUniswapV3PositionsSchema(AsyncQueryArgumentSchema):
+    address = EvmAddressField(required=True)
+    blockchain = BlockchainField(
+        required=True,
+        allow_only=[chain.to_blockchain() for chain in UNISWAP_V3_NFT_MANAGER_ADDRESSES],
+    )
 
 
 class DetectTokensSchema(

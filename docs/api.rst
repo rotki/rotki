@@ -5463,6 +5463,25 @@ Querying owned assets
    :statuscode 401: No user is currently logged in.
    :statuscode 500: Internal rotki error
 
+Detecting Uniswap V3 positions
+===============================
+
+.. http:post:: /api/(version)/blockchains/(blockchain)/uniswap/v3/positions/detect
+
+   Searches the Uniswap V3 position manager for NFTs held directly by one tracked,
+   enabled account. Supports Ethereum, Base, Arbitrum One, Optimism, Polygon PoS and
+   BNB Smart Chain. Refresh this account's balances afterwards to update valuations.
+   The search leaves transaction history and the full token detection timestamp unchanged.
+
+   :reqjson string address: Tracked EVM address on the specified chain.
+   :reqjson boolean async_query: Run as a task if true (default false).
+   :resjson int result.count: Number of owned position NFTs, including those with no liquidity.
+   :statuscode 200: Detection completed or an asynchronous task started.
+   :statuscode 400: Unsupported chain or invalid input.
+   :statuscode 401: No user is logged in.
+   :statuscode 409: The account is not tracked or queries are disabled.
+   :statuscode 502: The position manager query failed.
+
 Detecting owned tokens
 ======================
 

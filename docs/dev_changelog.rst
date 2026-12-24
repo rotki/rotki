@@ -7,6 +7,13 @@ This changelog documents API changes, schema modifications, and other developer-
 Unreleased
 ==========
 
+Uniswap V3 position detection
+-----------------------------
+
+Added ``POST /api/1/blockchains/<blockchain>/uniswap/v3/positions/detect`` with a required
+``address`` and optional ``async_query``. Returns the number of directly held position NFTs
+in ``result.count`` and updates the account's detected positions without importing history.
+
 The Graph delegation accounting
 -------------------------------
 
