@@ -16,7 +16,6 @@ from rotkehlchen.assets.utils import (
 )
 from rotkehlchen.balances.historical import HistoricalBalancesManager
 from rotkehlchen.chain.evm.decoding.uniswap.constants import CPT_UNISWAP_V3
-from rotkehlchen.chain.evm.decoding.uniswap.v3.constants import UNISWAP_V3_NFT_MANAGER_ADDRESSES
 from rotkehlchen.chain.evm.proxies_inquirer import ProxyType
 from rotkehlchen.chain.evm.types import WeightedNode, asset_id_is_evm_token
 from rotkehlchen.constants import DEFAULT_BALANCE_LABEL, ONE, ZERO
@@ -61,6 +60,7 @@ from .constants import (
     ZERO_ADDRESS,
 )
 from .contracts import EvmContract
+from .decoding.uniswap.v3.constants import UNISWAP_V3_NFT_MANAGER_ADDRESSES
 from .nft_prices import find_nft_token_prices
 
 if TYPE_CHECKING:
