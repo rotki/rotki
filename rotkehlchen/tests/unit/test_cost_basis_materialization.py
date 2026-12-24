@@ -124,7 +124,11 @@ from rotkehlchen.tasks.events import (
     update_asset_movement_matched_event,
 )
 from rotkehlchen.tasks.historical_balances import Bucket, process_historical_balances
-from rotkehlchen.tests.utils.cost_basis_report import make_evm_event, run_cost_basis
+from rotkehlchen.tests.utils.cost_basis_report import (
+    make_evm_event,
+    process_event_batches,
+    run_cost_basis,
+)
 from rotkehlchen.tests.utils.ethereum import TEST_ADDR1, TEST_ADDR2
 from rotkehlchen.tests.utils.factories import make_evm_tx_hash
 from rotkehlchen.tests.utils.hyperliquid import query_history_events
@@ -12569,6 +12573,25 @@ def test_lp_user_pool_separate_share_contract_cost_basis(database: DBHandler) ->
     )
 
 
+def _assert_non_taxable_graph_rewards(database: DBHandler, replay_from: TimestampMS) -> None:
+    """The protocol override applies both after a rule change and on incremental replay."""
+    _add_rule(
+        database, HistoryEventType.RECEIVE, HistoryEventSubType.REWARD,
+        counterparty=CPT_THEGRAPH, taxable=False,
+    )
+    for start in (None, replay_from):
+        if start is not None:
+            with database.user_write() as cursor:
+                mark_stale_from_ts(cursor, start)
+            assert process_historical_balances(database, database.msg_aggregator, from_ts=start)
+        assert process_cost_basis(database, database.msg_aggregator)
+        report = query_realized_pnl(database, HistoryEventFilterQuery.make(), group_by=None)
+        assert not report['stale']
+        assert report['num_unpriced_events'] == 0
+        assert FVal(report['total_realized_pnl']) == FVal(report['total_taxfree_pnl']) == ZERO
+        assert all(taxable == 0 for taxable, in _rows(database, 'is_taxable'))
+
+
 @pytest.mark.parametrize('auto_create', [False, True])
 def test_thegraph_partial_withdrawal(database: DBHandler, auto_create: bool) -> None:
     """Only the final excess is income. Preserve principal basis and isolate other accounts."""
@@ -12641,22 +12664,19 @@ def test_thegraph_partial_withdrawal(database: DBHandler, auto_create: bool) -> 
         assert process_balances_and_cost_basis(database, database.msg_aggregator)
         assert _spend_row(database, str(spend_id))[2] == FVal(30)  # 10 * 2 + 2 * 5
 
-        _add_rule(
-            database, HistoryEventType.RECEIVE, HistoryEventSubType.REWARD,
-            counterparty=CPT_THEGRAPH, taxable=False,
-        )
-        assert process_cost_basis(database, database.msg_aggregator)
-        assert all(taxable == 0 for taxable, in _rows(database, 'is_taxable'))
+        _assert_non_taxable_graph_rewards(database, _ts_ms(5))
         assert _spend_row(database, str(spend_id))[2] == FVal(30)
 
 
 @pytest.mark.parametrize('auto_create', [False, True])
+@pytest.mark.parametrize('incremental', [False, True], ids=['clean', 'incremental'])
 @pytest.mark.parametrize(('principal', 'expected_basis'), [
-    ('1000', 2055), ('900', 2255), (None, 55),
+    ('1000', 2050), ('900', 2250), (None, 50),
 ])
 def test_thegraph_migrated_principal(
         database: DBHandler,
         auto_create: bool,
+        incremental: bool,
         principal: str | None,
         expected_basis: int,
 ) -> None:
@@ -12684,36 +12704,35 @@ def test_thegraph_migrated_principal(
     ]
     with database.user_write() as cursor:
         database.set_settings(cursor, ModifiableDBSettings(auto_create_profit_events=auto_create))
-        ids = [DBHistoryEvents(database).add_history_event(cursor, event) for event in events]
 
     def price(from_asset: Asset, to_asset: Asset, timestamp: Timestamp) -> Price:
-        return Price(FVal({_ts(1): 2, _ts(3): 4, _ts(4): 3, _ts(6): 5}[timestamp]))
+        return Price(FVal({_ts(1): 2, _ts(3): 4, _ts(4): 3, _ts(6): 4}[timestamp]))
 
     with patch('rotkehlchen.tasks.cost_basis.PriceHistorian') as historian:
         historian.return_value.query_historical_price = price
-        assert process_balances_and_cost_basis(database, database.msg_aggregator)
+        process_event_batches(database, events, incremental)
+    income = [(_ts_ms(6), '20')]
+    if principal == '900':
+        income.insert(0, (_ts_ms(3), '400'))
     with database.conn.read_ctx() as cursor:
         assert cursor.execute(
-            'SELECT realized_pnl FROM event_cost_basis WHERE is_taxable=1 ORDER BY timestamp',
-        ).fetchall() == ([('400',), ('25',)] if principal == '900' else [('25',)])
+            'SELECT timestamp, realized_pnl FROM event_cost_basis WHERE is_taxable=1 '
+            'ORDER BY timestamp',
+        ).fetchall() == income
         assert cursor.execute(
             'SELECT kind FROM data_issues WHERE kind IN (?, ?)',
             (IssueKind.NEGATIVE_BALANCE.value, IssueKind.MISSING_COST_BASIS.value),
         ).fetchall() == []
         if principal is None:
             assert cursor.execute(
-                'SELECT basis_per_unit FROM event_cost_basis WHERE event_identifier=?', (ids[0],),
+                'SELECT basis_per_unit FROM event_cost_basis WHERE event_identifier=?',
+                (migration.identifier,),
             ).fetchall() == [('0',)]
-    assert _spend_row(database, str(ids[-1]))[2] == FVal(expected_basis)
+    assert _spend_row(database, str(events[-1].identifier))[2] == FVal(expected_basis)
     if principal == '900':
-        _add_rule(
-            database, HistoryEventType.RECEIVE, HistoryEventSubType.REWARD,
-            counterparty=CPT_THEGRAPH, taxable=False,
-        )
         with patch('rotkehlchen.tasks.cost_basis.PriceHistorian') as historian:
             historian.return_value.query_historical_price = price
-            assert process_cost_basis(database, database.msg_aggregator)
-        assert all(taxable == 0 for taxable, in _rows(database, 'is_taxable'))
+            _assert_non_taxable_graph_rewards(database, _ts_ms(3))
 
     for bucket, expected in (
         (Bucket(LOCATION_ETHEREUM, TEST_ADDR1, CPT_THEGRAPH, A_GRT.identifier),

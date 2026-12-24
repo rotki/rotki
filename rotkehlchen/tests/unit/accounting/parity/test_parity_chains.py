@@ -1,4 +1,5 @@
 """Old-vs-new PnL parity tests for multi-chain (L2, non-EVM, bridges) and prefork assets."""
+import json
 from typing import TYPE_CHECKING, Final
 
 import pytest
@@ -39,6 +40,7 @@ from rotkehlchen.tests.unit.accounting.parity.harness import (
     ONE_DAY_SECS,
     ONE_YEAR_SECS,
     TAXFREE_DISABLED,
+    ParityDiff,
     ParityScenario,
     RuleSpec,
     evm_event,
@@ -526,7 +528,28 @@ def test_substrate_polkadot_staking_reward(database: DBHandler) -> None:
     diff.assert_parity(expected_taxable=FVal('680'), expected_free=ZERO)
 
 
-def test_prefork_eth_etc_daofork(database: DBHandler) -> None:
+def _assert_fork_sale(
+        diff: ParityDiff,
+        group: str,
+        asset: Asset,
+        acquired_at: Timestamp,
+        basis: str,
+        taxable: str,
+        taxfree: str,
+) -> None:
+    sale, = (
+        row for row in diff.new_cost_basis_rows
+        if row['group_identifier'] == group and row['asset'] == asset.identifier
+    )
+    lot, = json.loads(sale['lots_consumed_json'])
+    assert lot['acquired_at'] == acquired_at
+    assert FVal(lot['basis_per_unit']) == FVal(basis)
+    assert FVal(sale['realized_pnl']) == FVal(taxable)
+    assert FVal(sale['taxfree_pnl']) == FVal(taxfree)
+
+
+@pytest.mark.parametrize('incremental', [False, True], ids=['clean', 'incremental'])
+def test_prefork_eth_etc_daofork(database: DBHandler, incremental: bool) -> None:
     """Buy/sell ETH before DAO fork, sell ETC & ETH after fork (mirrors test_prefork_assets.py)."""
     t1 = Timestamp(1446979735)  # 2015-11-08 (pre-fork)
     t2 = Timestamp(1461021812)  # 2016-04-18 (pre-fork)
@@ -590,11 +613,13 @@ def test_prefork_eth_etc_daofork(database: DBHandler) -> None:
         use_default_rules=True,
         run_balance_pass=True,
     )
-    diff = run_parity_scenario(database, scenario)
+    diff = run_parity_scenario(database, scenario, incremental=incremental)
     diff.assert_parity(expected_taxable='380.841535', expected_free='923.809992')
+    _assert_fork_sale(diff, 'etc-sell-postfork', A_ETC, t1, '0.2315893', '0', '851.625885')
 
 
-def test_prefork_btc_bch_bsv(database: DBHandler) -> None:
+@pytest.mark.parametrize('incremental', [False, True], ids=['clean', 'incremental'])
+def test_prefork_btc_bch_bsv(database: DBHandler, incremental: bool) -> None:
     """Buy/sell BTC before BCH fork, trade BCH before/after BSV fork, sell BSV after BSV fork."""
     t1 = Timestamp(1491593374)  # 2017-04-07 (pre-BCH-fork)
     t2 = Timestamp(1500595200)  # 2017-07-21 (pre-BCH-fork)
@@ -703,5 +728,12 @@ def test_prefork_btc_bch_bsv(database: DBHandler) -> None:
         use_default_rules=True,
         run_balance_pass=True,
     )
-    diff = run_parity_scenario(database, scenario)
+    diff = run_parity_scenario(database, scenario, incremental=incremental)
     diff.assert_parity(expected_taxable='13874.358', expected_free='-1533.279')
+    for group, asset, taxable, taxfree in (
+        ('bch-sell-post-bch-fork', A_BCH, '-279.237', '0'),
+        ('bch-sell-pre-bsv-fork', A_BCH, '0', '42.9435'),
+        ('bch-sell-post-bsv-fork', A_BCH, '0', '-507.3175'),
+        ('bsv-sell-post-bsv-fork', A_BSV, '0', '-1068.905'),
+    ):
+        _assert_fork_sale(diff, group, asset, t1, '1128.905', taxable, taxfree)

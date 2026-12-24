@@ -43,6 +43,7 @@ from rotkehlchen.tests.fixtures.accounting import (
     _ensure_accounting_rules,
     _read_rules_from_file,
 )
+from rotkehlchen.tests.utils.cost_basis_report import process_event_batches
 from rotkehlchen.tests.utils.ethereum import TEST_ADDR1, TEST_ADDR2
 from rotkehlchen.tests.utils.factories import make_evm_tx_hash
 from rotkehlchen.types import (
@@ -801,7 +802,12 @@ def _build_per_asset_diff(
     return per_asset
 
 
-def run_parity_scenario(database: DBHandler, scenario: ParityScenario) -> ParityDiff:
+def run_parity_scenario(
+        database: DBHandler,
+        scenario: ParityScenario,
+        *,
+        incremental: bool = False,
+) -> ParityDiff:
     """Persist `scenario` into `database`, compute realized PnL, and return a `ParityDiff`."""
     settings_dict = dict(scenario.settings)
     raw_main_currency = settings_dict.pop('main_currency', A_USD)
@@ -833,7 +839,7 @@ def run_parity_scenario(database: DBHandler, scenario: ParityScenario) -> Parity
                 write_cursor=write_cursor,
                 identifiers=list(ignored_action_ids),
             )
-        if scenario.events:
+        if scenario.events and not incremental:
             db_events_writer = DBHistoryEvents(database)
             for event in scenario.events:
                 event.identifier = db_events_writer.add_history_event(
@@ -841,6 +847,8 @@ def run_parity_scenario(database: DBHandler, scenario: ParityScenario) -> Parity
                     event=event,
                 )
 
+    if incremental:
+        assert scenario.run_balance_pass and scenario.post_insert_hook is None
     if scenario.post_insert_hook is not None:
         scenario.post_insert_hook(database)
 
@@ -869,10 +877,12 @@ def run_parity_scenario(database: DBHandler, scenario: ParityScenario) -> Parity
     historian_stub = MagicMock(spec=PriceHistorian)
     historian_stub.query_historical_price.side_effect = price_fn
     with patch.object(PriceHistorian, '__new__', return_value=historian_stub):
-        if scenario.run_balance_pass:
-            assert process_historical_balances(database, database.msg_aggregator) is True
-
-        assert process_cost_basis(database, database.msg_aggregator) is True
+        if incremental:
+            process_event_batches(database, scenario.events, incremental=True)
+        else:
+            if scenario.run_balance_pass:
+                assert process_historical_balances(database, database.msg_aggregator) is True
+            assert process_cost_basis(database, database.msg_aggregator) is True
         new_result = query_realized_pnl(
             database=database,
             filter_query=_pnl_filter(scenario.start_ts, scenario.end_ts),
