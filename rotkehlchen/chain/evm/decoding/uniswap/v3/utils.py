@@ -1,4 +1,5 @@
 import logging
+from functools import cache
 from typing import TYPE_CHECKING, Any, Final, NamedTuple
 
 from eth_abi import encode as encode_abi
@@ -14,11 +15,13 @@ from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.chain.decoding.types import get_versioned_counterparty_label
 from rotkehlchen.chain.decoding.utils import maybe_reshuffle_events
 from rotkehlchen.chain.ethereum.oracles.constants import UNISWAP_FACTORY_ADDRESSES
-from rotkehlchen.chain.ethereum.utils import generate_address_via_create2
+from rotkehlchen.chain.ethereum.utils import MULTICALL_CHUNKS, generate_address_via_create2
+from rotkehlchen.chain.evm.contracts import EvmContract, EvmContracts
 from rotkehlchen.chain.evm.decoding.structures import ActionItem, DecoderContext, EvmDecodingOutput
-from rotkehlchen.chain.evm.decoding.uniswap.utils import get_position_price_from_state
+from rotkehlchen.chain.evm.decoding.uniswap.utils import get_position_price_from_underlying
 from rotkehlchen.constants.prices import ZERO_PRICE
 from rotkehlchen.constants.resolver import tokenid_to_collectible_id
+from rotkehlchen.errors.defi import DefiPoolError
 from rotkehlchen.errors.misc import ContractReverted, RemoteError
 from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.fval import FVal
@@ -26,12 +29,14 @@ from rotkehlchen.history.events.structures.types import HistoryEventSubType, His
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.serialization.deserialize import deserialize_evm_address
 from rotkehlchen.types import ChecksumEvmAddress, Price, TokenKind
+from rotkehlchen.utils.misc import get_chunks
 
 from .constants import UNISWAP_V3_NFT_MANAGER_ADDRESSES
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from eth_typing import ABI
     from web3.types import BlockIdentifier
 
     from rotkehlchen.assets.asset import Asset, EvmToken
@@ -186,65 +191,286 @@ def _compute_pool_address(
     )
 
 
+class _Position(NamedTuple):
+    """The immutable pool and tick range, followed by the mutable manager balances."""
+    token0: str
+    token1: str
+    fee: int
+    lower: int
+    upper: int
+    liquidity: int
+    last_inside0: int
+    last_inside1: int
+    owed0: int
+    owed1: int
+
+
+@cache
+def _pool_abi() -> ABI:
+    """Keep a stable ABI object for the Web3 contract cache across positions and refreshes."""
+    abi = EvmContracts.abi_or_none('UNISWAP_V3_POOL', fallback_to_packaged_db=True)
+    assert abi is not None, 'Missing Uniswap V3 pool ABI'
+    return abi
+
+
+def _position_manager(evm_inquirer: EvmNodeInquirer) -> EvmContract:
+    return EvmContract(
+        address=UNISWAP_V3_NFT_MANAGER_ADDRESSES[evm_inquirer.chain_id],
+        abi=evm_inquirer.contracts.erc721_abi,
+    )
+
+
+def _claimable_amount(
+        tick: int,
+        lower: int,
+        upper: int,
+        liquidity: int,
+        global_growth: int,
+        outside_lower: int,
+        outside_upper: int,
+        last_inside: int,
+        owed: int,
+) -> int:
+    """Add growth since the last update to the raw amount held by the manager.
+    Growth wraps at uint256. The stored amount can also include withdrawn principal.
+    """
+    below = outside_lower if tick >= lower else global_growth - outside_lower
+    above = outside_upper if tick < upper else global_growth - outside_upper
+    delta = (global_growth - below - above - last_inside) % (1 << 256)
+    return owed + liquidity * delta // (1 << 128)
+
+
+def _price_position(
+        evm_inquirer: EvmNodeInquirer,
+        position: _Position,
+        tick: int,
+        claimable_raw: tuple[int, int],
+        price_func: Callable[[Asset], Price],
+        historical: bool,
+) -> Price:
+    return get_position_price_from_underlying(
+        evm_inquirer=evm_inquirer,
+        token0_raw_address=position.token0,
+        token1_raw_address=position.token1,
+        tick_lower=position.lower,
+        tick_upper=position.upper,
+        liquidity=position.liquidity,
+        tick=tick,
+        claimable_raw=claimable_raw,
+        price_func=price_func,
+        require_complete=historical,
+    )
+
+
+def _decode_result(
+        results: list[tuple[bool, bytes]],
+        index: int,
+        contract: EvmContract,
+        method: str,
+        arguments: list[int] | None = None,
+) -> tuple[Any, ...]:
+    if index >= len(results) or not results[index][0]:
+        raise DeserializationError(f'Missing {method} result for {contract.address}')
+
+    return contract.decode(results[index][1], method, arguments)
+
+
+def _price_active_position(
+        evm_inquirer: EvmNodeInquirer,
+        manager: EvmContract,
+        token: EvmToken,
+        token_id: int,
+        position: _Position,
+        pool: EvmContract,
+        results: list[tuple[bool, bytes]],
+        price_func: Callable[[Asset], Price],
+        block_identifier: BlockIdentifier,
+        historical: bool,
+) -> Price:
+    """A missing fee read must not discard an otherwise valid current liquidity quote."""
+    tick = None
+    try:
+        if block_identifier == 'latest' and len(results) > 5:
+            if results[5][0] is False:
+                log.debug('Uniswap V3 position reverted during refresh', token=token)
+                return ZERO_PRICE
+
+            position = _Position(*_decode_result(results, 5, manager, 'positions', [token_id])[2:])
+            if position.liquidity == 0:  # removed between the two requests
+                return _price_position(
+                    evm_inquirer, position, position.lower, (position.owed0, position.owed1),
+                    price_func, historical,
+                )
+
+        tick = _decode_result(results, 0, pool, 'slot0')[1]
+        if block_identifier == 'latest' and len(results) <= 5:
+            raise DeserializationError('Missing same-block position data')
+
+        lower = _decode_result(results, 3, pool, 'ticks', [position.lower])
+        upper = _decode_result(results, 4, pool, 'ticks', [position.upper])
+        if lower[7] is False or upper[7] is False:
+            raise DeserializationError('Uninitialized tick for active liquidity')
+
+        claimable = (
+            _claimable_amount(
+                tick, position.lower, position.upper, position.liquidity,
+                _decode_result(results, 1, pool, 'feeGrowthGlobal0X128')[0],
+                lower[2], upper[2], position.last_inside0, position.owed0,
+            ),
+            _claimable_amount(
+                tick, position.lower, position.upper, position.liquidity,
+                _decode_result(results, 2, pool, 'feeGrowthGlobal1X128')[0],
+                lower[3], upper[3], position.last_inside1, position.owed1,
+            ),
+        )
+    except DeserializationError as e:
+        if historical:
+            raise
+
+        log.warning(
+            'Incomplete Uniswap V3 position quote, omitting unconfirmed growth',
+            token=token, pool=pool.address, error=str(e),
+        )
+        if tick is None:
+            slot = pool.call(evm_inquirer, 'slot0', block_identifier=block_identifier)
+            if (
+                    not isinstance(slot, (tuple, list)) or
+                    len(slot) < 2 or not isinstance(slot[1], int)
+            ):
+                log.error('Invalid Uniswap V3 slot0', token=token, pool=pool.address)
+                return ZERO_PRICE
+            tick = slot[1]
+        claimable = position.owed0, position.owed1
+
+    return _price_position(evm_inquirer, position, tick, claimable, price_func, historical)
+
+
+def _price_positions(
+        evm_inquirer: EvmNodeInquirer,
+        manager: EvmContract,
+        positions: dict[EvmToken, tuple[int, _Position]],
+        price_func: Callable[[Asset], Price],
+        block_identifier: BlockIdentifier,
+        historical: bool,
+) -> dict[EvmToken, Price]:
+    """Batch pool reads for active positions. At latest, read the mutable position state
+    again in the very same call as the pool, since a collection can change it between calls.
+    """
+    prices: dict[EvmToken, Price] = {}
+    pools: dict[EvmToken, EvmContract] = {}
+    calls: list[tuple[ChecksumEvmAddress, str]] = []
+    for token, (token_id, position) in positions.items():
+        if position.liquidity == 0:
+            prices[token] = _price_position(
+                evm_inquirer, position, position.lower, (position.owed0, position.owed1),
+                price_func, historical,
+            )
+            continue
+
+        pools[token] = pool = EvmContract(
+            address=_compute_pool_address(
+                uniswap_v3_factory_address=UNISWAP_FACTORY_ADDRESSES[3][evm_inquirer.chain_id],
+                token0_address_raw=position.token0,
+                token1_address_raw=position.token1,
+                fee=position.fee,
+            ),
+            abi=_pool_abi(),
+        )
+        calls.extend((
+            (pool.address, pool.encode('slot0')),
+            (pool.address, pool.encode('feeGrowthGlobal0X128')),
+            (pool.address, pool.encode('feeGrowthGlobal1X128')),
+            (pool.address, pool.encode('ticks', [position.lower])),
+            (pool.address, pool.encode('ticks', [position.upper])),
+        ))
+        if block_identifier == 'latest':
+            calls.append((manager.address, manager.encode('positions', [token_id])))
+
+    if len(calls) == 0:
+        return prices
+
+    try:
+        results = evm_inquirer.multicall_2(
+            calls=calls,
+            require_success=False,
+            block_identifier=block_identifier,
+        )
+    except RemoteError as e:
+        if historical:
+            raise
+
+        log.warning('Uniswap V3 pool multicall failed', tokens=list(pools), error=str(e))
+        results = []
+
+    stride = len(calls) // len(pools)
+    for idx, (token, pool) in enumerate(pools.items()):
+        token_id, position = positions[token]
+        try:
+            prices[token] = _price_active_position(
+                evm_inquirer=evm_inquirer,
+                manager=manager,
+                token=token,
+                token_id=token_id,
+                position=position,
+                pool=pool,
+                results=results[idx * stride:(idx + 1) * stride],
+                price_func=price_func,
+                block_identifier=block_identifier,
+                historical=historical,
+            )
+        except RemoteError as e:
+            if historical:
+                raise
+            log.error('Failed to query Uniswap V3 liquidity', token=token, error=str(e))
+
+    return prices
+
+
 def _query_uniswap_v3_position(
         evm_inquirer: EvmNodeInquirer,
         token: EvmToken,
+        price_func: Callable[[Asset], Price],
         block_identifier: BlockIdentifier,
-) -> tuple[Any, Any] | None:
-    """Read a Uniswap V3 position and the `slot0` state of its pool.
-
-    Returns None if the position can't be read.
-
-    May raise:
-    - ContractReverted if the NFT manager reverts on the position, such as a burned one
-    - RemoteError if a contract call failed, with the cause it failed for
-    """
+        historical: bool,
+) -> Price | None:
+    """Read the NFT manager first so a burned position can be distinguished from a pool error."""
     if (collectible_id := tokenid_to_collectible_id(identifier=token.identifier)) is None:
         log.error('Can not read a Uniswap V3 position without a token ID', token=token)
         return None
 
-    uniswap_v3_nft_manager = evm_inquirer.contracts.contract(UNISWAP_V3_NFT_MANAGER_ADDRESSES[evm_inquirer.chain_id])  # noqa: E501
-    uniswap_v3_factory = evm_inquirer.contracts.contract(UNISWAP_FACTORY_ADDRESSES[3][evm_inquirer.chain_id])  # noqa: E501
-    uniswap_v3_pool_abi = evm_inquirer.contracts.abi('UNISWAP_V3_POOL')
-
-    # Get the user liquidity position information using the token ID.
-    # See https://docs.uniswap.org/contracts/v3/reference/periphery/interfaces/INonfungiblePositionManager#positions
+    manager = _position_manager(evm_inquirer)
     try:
-        position = evm_inquirer.call_contract(
-            contract_address=uniswap_v3_nft_manager.address,
-            abi=uniswap_v3_nft_manager.abi,
+        result = manager.call(
+            node_inquirer=evm_inquirer,
             method_name='positions',
-            arguments=[int(collectible_id)],
+            arguments=[token_id := int(collectible_id)],
             block_identifier=block_identifier,
         )
+    except ContractReverted as e:
+        log.debug('Uniswap V3 position reverted, so it holds nothing', token=token, error=str(e))
+        return ZERO_PRICE
     except ValueError as e:
         log.error('Can not read a Uniswap V3 position', token=token, error=str(e))
         return None
 
-    # Generate the LP contract address with CREATE2 opcode replicated in Python using
-    # factory_address, token_0, token1 and the fee of the LP all gotten from the position.
-    try:
-        pool_address = _compute_pool_address(
-            uniswap_v3_factory_address=uniswap_v3_factory.address,
-            token0_address_raw=position[2],
-            token1_address_raw=position[3],
-            fee=position[4],
-        )
-    except DeserializationError as e:
-        log.error('Failed to compute a Uniswap V3 pool address', token=token, error=str(e))
+    if not isinstance(result, (tuple, list)) or len(result) != 12:
+        log.error('Incomplete Uniswap V3 position', token=token)
         return None
 
-    try:  # Get the liquidity pool's state i.e `slot0`
-        slot_0 = evm_inquirer.call_contract(
-            contract_address=pool_address,
-            abi=uniswap_v3_pool_abi,
-            method_name='slot0',
+    try:
+        return _price_positions(
+            evm_inquirer=evm_inquirer,
+            manager=manager,
+            positions={token: (token_id, _Position(*result[2:]))},
+            price_func=price_func,
             block_identifier=block_identifier,
-        )
-    except ContractReverted as e:  # only a revert on the position itself means it is gone
+            historical=historical,
+        ).get(token)
+    except ContractReverted as e:  # a pool revert does not mean the position was burned
         raise RemoteError(str(e), cause=e.cause) from e
-
-    return position, slot_0
+    except (DeserializationError, DefiPoolError) as e:
+        log.error('Failed to value Uniswap V3 position', token=token, error=str(e))
+        return None
 
 
 def get_uniswap_v3_position_price(
@@ -253,31 +479,68 @@ def get_uniswap_v3_position_price(
         price_func: Callable[[Asset], Price],
         block_identifier: BlockIdentifier = 'latest',
 ) -> Price:
-    """
-    Get the price of a Uniswap V3 LP position identified by the token's collectible ID.
-
-    `price_func` is a function to get the price of the asset, allowing this function to be used
-    for both current and historical prices. Returns ZERO_PRICE if the position can't be read
-    for any reason. query_uniswap_v3_position_price tells those reasons apart.
-    """
+    """Price a current position, retaining its active liquidity on a failed fee read."""
     try:
-        if (state := _query_uniswap_v3_position(
-            evm_inquirer=evm_inquirer,
-            token=token,
-            block_identifier=block_identifier,
-        )) is None:
-            return ZERO_PRICE
+        return _query_uniswap_v3_position(
+            evm_inquirer, token, price_func, block_identifier, historical=False,
+        ) or ZERO_PRICE
     except RemoteError as e:
         log.error('Failed to query a Uniswap V3 position', token=token, error=str(e))
         return ZERO_PRICE
 
-    position, slot_0 = state
-    return get_position_price_from_state(
-        evm_inquirer=evm_inquirer,
-        position=position,
-        slot_0=slot_0,
-        price_func=price_func,
-    )
+
+def get_uniswap_v3_position_prices(
+        evm_inquirer: EvmNodeInquirer,
+        tokens: list[EvmToken],
+        price_func: Callable[[Asset], Price],
+) -> dict[EvmToken, Price]:
+    """Price a group of known positions on one chain in two round trips per batch."""
+    manager = _position_manager(evm_inquirer)
+    prices: dict[EvmToken, Price] = {}
+    price_func = cache(price_func)  # shared underlyings need one price per query
+    for chunk in get_chunks(tokens, n=MULTICALL_CHUNKS):
+        token_ids = {
+            token: int(collectible_id) for token in chunk
+            if (collectible_id := tokenid_to_collectible_id(token.identifier)) is not None and
+            collectible_id.isdecimal()
+        }
+        if len(token_ids) == 0:
+            continue
+
+        try:
+            results = evm_inquirer.multicall_2(
+                calls=[
+                    (manager.address, manager.encode('positions', [token_id]))
+                    for token_id in token_ids.values()
+                ],
+                require_success=False,
+            )
+        except RemoteError as e:
+            log.warning('Failed to batch Uniswap V3 positions', tokens=chunk, error=str(e))
+            for token in chunk:
+                prices[token] = get_uniswap_v3_position_price(evm_inquirer, token, price_func)
+            continue
+
+        positions = {}
+        for idx, (token, token_id) in enumerate(token_ids.items()):
+            try:
+                raw = _decode_result(results, idx, manager, 'positions', [token_id])
+            except DeserializationError as e:
+                log.error('Could not read Uniswap V3 position', token=token, error=str(e))
+                continue
+
+            positions[token] = token_id, _Position(*raw[2:])
+
+        prices.update(_price_positions(
+            evm_inquirer=evm_inquirer,
+            manager=manager,
+            positions=positions,
+            price_func=price_func,
+            block_identifier='latest',
+            historical=False,
+        ))
+
+    return prices
 
 
 def query_uniswap_v3_position_price(
@@ -286,31 +549,11 @@ def query_uniswap_v3_position_price(
         price_func: Callable[[Asset], Price],
         block_identifier: BlockIdentifier,
 ) -> Price | None:
-    """Get the price of a Uniswap V3 LP position, telling apart why it has none.
-
-    Returns ZERO_PRICE for a position the NFT manager reverts on, such as a burned one,
-    since it holds nothing, and None for a position that can't be read.
-
-    May raise:
-    - RemoteError if a contract call failed, with the cause it failed for
+    """Return zero for burned positions and None for incomplete historical valuations.
+    Raises RemoteError on RPC failure so callers can distinguish outages from misses.
     """
-    try:
-        if (state := _query_uniswap_v3_position(
-            evm_inquirer=evm_inquirer,
-            token=token,
-            block_identifier=block_identifier,
-        )) is None:
-            return None
-    except ContractReverted as e:
-        log.debug('Uniswap V3 position reverted, so it holds nothing', token=token, error=str(e))
-        return ZERO_PRICE
-
-    position, slot_0 = state
-    return get_position_price_from_state(
-        evm_inquirer=evm_inquirer,
-        position=position,
-        slot_0=slot_0,
-        price_func=price_func,
+    return _query_uniswap_v3_position(
+        evm_inquirer, token, price_func, block_identifier, historical=True,
     )
 
 

@@ -80,7 +80,10 @@ from rotkehlchen.chain.evm.decoding.quickswap.constants import CPT_QUICKSWAP_V3,
 from rotkehlchen.chain.evm.decoding.quickswap.v3.utils import get_quickswap_v3_position_price
 from rotkehlchen.chain.evm.decoding.quickswap.v4.utils import get_quickswap_v4_position_price
 from rotkehlchen.chain.evm.decoding.uniswap.constants import CPT_UNISWAP_V3, CPT_UNISWAP_V4
-from rotkehlchen.chain.evm.decoding.uniswap.v3.utils import get_uniswap_v3_position_price
+from rotkehlchen.chain.evm.decoding.uniswap.v3.utils import (
+    get_uniswap_v3_position_price,
+    get_uniswap_v3_position_prices,
+)
 from rotkehlchen.chain.evm.decoding.uniswap.v4.price import get_uniswap_v4_position_price
 from rotkehlchen.chain.evm.decoding.velodrome.constants import CPT_AERODROME, CPT_VELODROME
 from rotkehlchen.chain.evm.decoding.velodrome.utils import get_slipstream_position_price
@@ -837,8 +840,11 @@ class Inquirer:
         For non-USD target currencies, converts the USD prices to the target currency.
         """
         usd_found_prices, found_prices, assets_without_special_price, eur_collection_assets = {}, {}, [], []  # noqa: E501
+        positions: dict[ChainID, list[EvmToken]] = {}
         for from_asset in from_assets:
-            if from_asset == A_BSQ:
+            if isinstance(from_asset, EvmToken) and from_asset.protocol == CPT_UNISWAP_V3:
+                positions.setdefault(from_asset.chain_id, []).append(from_asset)
+            elif from_asset == A_BSQ:
                 # BSQ is defined as 100 satohis but can be traded. Before we were using an api
                 # to query the BSQ market but it isn't available anymore so we assume BTC_PER_BSQ
                 # to obtain a price based on BTC price.
@@ -852,6 +858,31 @@ class Inquirer:
                 usd_found_prices[from_asset] = price_and_oracle
             else:
                 assets_without_special_price.append(from_asset)
+
+        for chain_id, tokens in positions.items():
+            if len(tokens) == 1:
+                if (quote := Inquirer._maybe_get_evm_token_usd_price(tokens[0])) is not None:
+                    usd_found_prices[tokens[0]] = quote
+                else:
+                    assets_without_special_price.append(tokens[0])
+                continue
+
+            prices = get_uniswap_v3_position_prices(
+                evm_inquirer=Inquirer.get_evm_manager(chain_id=chain_id).node_inquirer,
+                tokens=tokens,
+                price_func=Inquirer.find_usd_price,
+            )
+
+            missing: set[Asset] = set()
+            for token in tokens:
+                if (price := prices.get(token, ZERO_PRICE)) == ZERO_PRICE:
+                    assets_without_special_price.append(token)
+                    missing.add(token)
+                else:
+                    usd_found_prices[token] = price, CurrentPriceOracle.BLOCKCHAIN
+
+            if len(missing) != 0:
+                Inquirer.remove_cache_prices_for_asset(missing)
 
         if to_asset == A_USD:
             found_prices = usd_found_prices
@@ -953,6 +984,8 @@ class Inquirer:
             price_result, oracle = get_underlying_asset_price(asset)
 
         if price_result is None or price_result == ZERO_PRICE:
+            if asset.protocol == CPT_UNISWAP_V3:  # zero after collection won't overwrite the cache
+                Inquirer.remove_cache_prices_for_asset({asset})
             return None
 
         Inquirer.set_cached_price(
