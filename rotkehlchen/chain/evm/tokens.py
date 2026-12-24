@@ -726,16 +726,6 @@ class EvmTokens(ABC):  # noqa: B024
                 token for token in extra_candidates.get(address, ())
                 if token.token_kind == TokenKind.ERC721
             )
-            if manager is not None and position_ids:
-                with self.db.conn.read_ctx() as cursor:
-                    candidates.update(dict.fromkeys(
-                        EvmToken(identifier) for (identifier,) in cursor.execute(
-                            'SELECT value FROM evm_accounts_details WHERE account=? AND '
-                            'chain_id=? AND key=? AND value GLOB ?',
-                            self._position_cache_filter(address, manager),
-                        ) if identifier in position_ids
-                    ))
-
             if len(assets_to_check) != 0:
                 try:
                     candidates |= dict.fromkeys(
@@ -752,6 +742,17 @@ class EvmTokens(ABC):  # noqa: B024
                         address,
                         e,
                     )
+
+            # Append cache-only positions so a warm cache preserves the history multicall order.
+            if manager is not None and position_ids:
+                with self.db.conn.read_ctx() as cursor:
+                    candidates.update(dict.fromkeys(
+                        EvmToken(identifier) for (identifier,) in cursor.execute(
+                            'SELECT value FROM evm_accounts_details WHERE account=? AND '
+                            'chain_id=? AND key=? AND value GLOB ?',
+                            self._position_cache_filter(address, manager),
+                        ) if identifier in position_ids
+                    ))
 
             if len(candidates) == 0:
                 continue

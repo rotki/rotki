@@ -14,6 +14,7 @@ from rotkehlchen.chain.evm.constants import ERC1155_ABI, ZERO_ADDRESS
 from rotkehlchen.chain.evm.contracts import EvmContract
 from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V3
 from rotkehlchen.chain.evm.decoding.summer_fi.constants import CPT_SUMMER_FI
+from rotkehlchen.chain.evm.decoding.uniswap.v3.constants import UNISWAP_V3_NFT_MANAGER_ADDRESSES
 from rotkehlchen.chain.evm.proxies_inquirer import ProxyType
 from rotkehlchen.chain.evm.tokens import (
     ETHERSCAN_MAX_ARGUMENTS_TO_CONTRACT,
@@ -1146,6 +1147,52 @@ def test_erc721_token_ownership_verification(
             addresses=ethereum_accounts,
         )
         assert user_tokens[user_address][0] == [A_DAI, token_7776]
+
+
+def test_erc721_detection_appends_only_missing_uniswap_positions(
+        tokens: EthereumTokens,
+        ethereum_accounts: list[ChecksumEvmAddress],
+) -> None:
+    """Cached positions supplement history without changing the order of ownership checks."""
+    first, shared, cached = [get_or_create_evm_token(
+        userdb=tokens.db,
+        evm_address=UNISWAP_V3_NFT_MANAGER_ADDRESSES[ChainID.ETHEREUM],
+        chain_id=ChainID.ETHEREUM,
+        token_kind=TokenKind.ERC721,
+        collectible_id=str(position_id),
+        symbol=f'UNI-V3-POS-{position_id}',
+        name=f'Uniswap V3 Positions #{position_id}',
+    ) for position_id in (1, 2, 3)]
+    with tokens.db.user_write() as cursor:
+        tokens.db.add_tokens_for_address(
+            write_cursor=cursor,
+            address=(address := ethereum_accounts[0]),
+            blockchain=SupportedBlockchain.ETHEREUM,
+            tokens=[shared, cached],
+        )
+
+    with (
+        patch(
+            'rotkehlchen.chain.evm.tokens.HistoricalBalancesManager.get_erc721_tokens_balances',
+            return_value={first: ONE, shared: ONE},
+        ),
+        patch.object(tokens.evm_inquirer, 'multicall_2', return_value=[
+            (True, bytes.fromhex(address[2:]).rjust(32, b'\x00')),
+        ] * 3) as multicall,
+    ):
+        detected, _ = tokens._detect_erc721_tokens(
+            addresses=[address],
+            tokens_to_check=[
+                EvmTokenDetectionData(token.identifier, token.evm_address, 0)
+                for token in (first, shared, cached)
+            ],
+            detected_tokens=defaultdict(list),
+            extra_candidates={},
+        )
+
+    assert detected[address] == [first, shared, cached]
+    multicall.assert_called_once()
+    assert len(multicall.call_args.kwargs['calls']) == 3
 
 
 @pytest.mark.parametrize('number_of_eth_accounts', [1])
