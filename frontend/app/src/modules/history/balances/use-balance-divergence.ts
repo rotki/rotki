@@ -87,6 +87,9 @@ export function useBalanceDivergence(
     if (current.status === 'no_checkpoints')
       return t('balance_divergence.no_checkpoints');
 
+    if (current.status === 'diverged_before_period')
+      return t('balance_divergence.diverged_before_period');
+
     return t('balance_divergence.checked', { probes: current.probes.length });
   });
 
@@ -101,7 +104,7 @@ export function useBalanceDivergence(
   }
 
   function navigate(event: HistoricalBalanceDivergenceEvent, asset: string): void {
-    if (!event.groupIdentifier || !asset)
+    if (!event.groupIdentifier || event.eventIdentifier === null || !asset)
       return;
 
     setHighlightTarget(HighlightTargetTypes.ACCOUNTING_EVENT, {

@@ -118,12 +118,29 @@ describe('useBalanceDivergence', () => {
     runTaskMock.mockReturnValue(ok(divergedResult()));
     const asset = 'eip155:1/erc721:0x73cD8626b3cD47B009E68380720CFE6679A3Ec3D/182';
     await useBalanceDivergence().find({ address: '0xA', asset, evmChain: 'ethereum' });
-    const id = makeActivityId(ActivityKind.HISTORICAL_BALANCES, ActivityPart.DIVERGENCE, asset, '0xA', 'ethereum', 0, 'latest');
+    const id = makeActivityId(ActivityKind.HISTORICAL_BALANCES, ActivityPart.DIVERGENCE, asset, '0xA', 'ethereum', 0, 'earliest', 'latest');
     expect(useTaskOrchestrator().snapshot().find(activity => activity.id === id)?.subtitle).toEqual({
       key: 'task_center.activity.historical_balances.divergence',
       params: { asset: 'VTLP' },
       plural: undefined,
     });
+  });
+
+  it('should explain a pre-period divergence in the outcome alert alongside the boundary', async () => {
+    runTaskMock.mockReturnValue(ok({
+      ...divergedResult(),
+      firstDiverged: boundaryEvent({ blockNumber: 10, difference: '1', eventIdentifier: null, groupIdentifier: null, onchainBalance: '6', txHash: null }),
+      lastMatching: null,
+      status: 'diverged_before_period',
+      totalEvents: 2,
+    }));
+    const divergence = useBalanceDivergence();
+
+    await divergence.find({ address: '0xA', asset: 'ETH', evmChain: 'ethereum', fromTimestamp: 100 });
+
+    expect(get(divergence.summary)).toBe('balance_divergence.diverged_before_period');
+    expect(get(divergence.summaryInFooter)).toBe(false);
+    expect(get(divergence.boundaries).map(boundary => boundary.key)).toStrictEqual(['first_diverged']);
   });
 
   it('should explain a search without checkpoints without showing boundary cards', async () => {
@@ -148,7 +165,7 @@ describe('useBalanceDivergence', () => {
     runTaskMock.mockReturnValue(ok({ status: 'invalid' }));
     await divergence.find({ address: '0xA', asset: 'ETH', evmChain: 'ethereum' });
     await flushPromises();
-    const id = makeActivityId(ActivityKind.HISTORICAL_BALANCES, ActivityPart.DIVERGENCE, 'ETH', '0xA', 'ethereum', 0, 'latest');
+    const id = makeActivityId(ActivityKind.HISTORICAL_BALANCES, ActivityPart.DIVERGENCE, 'ETH', '0xA', 'ethereum', 0, 'earliest', 'latest');
     const activity = useTaskOrchestrator().snapshot().find(activity => activity.id === id);
     expect(activity?.status).toBe(ActivityStatus.FAILED);
     expect(get(divergence.error)).toBeTruthy();

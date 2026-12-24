@@ -2070,6 +2070,7 @@
     "chain_missing_archive_node": "This check requires an archive node. No archive node is connected for {chain}. Add or connect one in {link}.",
     "checked": "Checked {probes} points.",
     "difference": "Difference",
+    "diverged_before_period": "The tracked and on-chain balances already differed before the selected period. Check an earlier period first.",
     "event": "Tx",
     "first_diverged": "First diverged",
     "last_matching": "Last match",
@@ -2087,6 +2088,7 @@
     "settings_link": "RPC node settings",
     "status": {
       "diverged": "Divergence found",
+      "diverged_before_period": "Already diverged before period",
       "diverged_from_start": "Diverged from the first event",
       "no_checkpoints": "Nothing to compare",
       "no_divergence": "No divergence found"

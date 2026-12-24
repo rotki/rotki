@@ -28,14 +28,21 @@ export const overlaySeriesActivity = defineActivity<OverlaySeriesSubject, readon
  * Looking for where a balance diverges from its events, keyed by every field of the request.
  *
  * @remarks
- * An absent tolerance is `0` and an absent upper bound is `latest`, so each stays part of the
- * identity rather than collapsing two requests onto one.
+ * An absent tolerance is `0`, an absent lower bound is `earliest`, and an absent upper bound is
+ * `latest`, so each stays part of the identity rather than collapsing two requests onto one.
  */
 export const balanceDivergenceActivity = defineActivity<
   HistoricalBalanceDivergencePayload,
-  readonly [string, string, string, string | number, string | number]
+  readonly [string, string, string, string | number, string | number, string | number]
 >({
-  key: subject => [subject.asset, subject.address, subject.evmChain, subject.tolerance ?? 0, subject.toTimestamp ?? 'latest'],
+  key: subject => [
+    subject.asset,
+    subject.address,
+    subject.evmChain,
+    subject.tolerance ?? 0,
+    subject.fromTimestamp ?? 'earliest',
+    subject.toTimestamp ?? 'latest',
+  ],
   kind: ActivityKind.HISTORICAL_BALANCES,
   part: ActivityPart.DIVERGENCE,
 });

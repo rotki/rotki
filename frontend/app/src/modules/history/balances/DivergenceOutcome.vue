@@ -22,6 +22,8 @@ const type = computed<'success' | 'warning'>(() => (status === 'no_divergence' ?
 const title = computed<string>(() => {
   if (status === 'diverged')
     return t('balance_divergence.status.diverged');
+  if (status === 'diverged_before_period')
+    return t('balance_divergence.status.diverged_before_period');
   if (status === 'diverged_from_start')
     return t('balance_divergence.status.diverged_from_start');
   if (status === 'no_checkpoints')
