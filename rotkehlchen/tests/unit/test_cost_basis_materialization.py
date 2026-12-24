@@ -12783,3 +12783,97 @@ def test_thegraph_reward_trace(database: DBHandler) -> None:
         ('50', '50', 'applied'), ('-20', '30', 'applied'),
     ]
     assert trace['summary']['stored_balance_mismatches'] == 0
+
+
+@pytest.mark.parametrize('corrupt_all', [False, True], ids=['step-back', 'full-replay'])
+def test_inconsistent_acb_checkpoint_replays_from_valid_state(
+        database: DBHandler,
+        corrupt_all: bool,
+) -> None:
+    """Rejecting a pre-fix ACB checkpoint (surviving lot with acb=['0', '0']) steps back to a
+    valid checkpoint or replays from scratch so the surviving lot keeps its pooled rate."""
+    prices = {
+        _ts(1): Price(FVal(2)),
+        _ts(2): Price(FVal(5)),
+        _ts(3): Price(FVal(2)),
+        _ts(4): Price(FVal(10)),
+    }
+
+    def query_price(from_asset: Asset, to_asset: Asset, timestamp: Timestamp) -> Price:
+        return prices[timestamp]
+
+    with (
+        patch('rotkehlchen.tasks.cost_basis.PriceHistorian') as historian,
+        patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', 1),
+    ):
+        historian.return_value.query_historical_price = query_price
+        _, tiny_id, _ = _process(
+            database=database,
+            method=CostBasisMethod.ACB,
+            events=[
+                _event(at=1, amount='1', event_type=HistoryEventType.RECEIVE),
+                _event(at=2, amount='1e-80', event_type=HistoryEventType.RECEIVE),
+                _event(at=3, amount='1', event_type=HistoryEventType.TRANSFER, address=TEST_ADDR2),
+            ],
+        )
+
+        # Rewrite the post-transfer terminal checkpoint to match the pre-fix bug:
+        # source bucket still holds the 1e-80 lot, but serialized acb totals are ['0', '0'].
+        with database.user_write() as write_cursor:
+            row = write_cursor.execute(
+                'SELECT timestamp, state FROM cost_basis_checkpoints '
+                'ORDER BY timestamp DESC LIMIT 1',
+            ).fetchone()
+            assert row is not None
+            terminal_ts, raw_state = row
+            state = json.loads(raw_state)
+            mutated = False
+            for bucket_key, bucket_state in state['buckets']:
+                if bucket_key == [LOCATION_ETHEREUM, TEST_ADDR1, None, A_ETH.identifier]:
+                    assert len(bucket_state['lots']) == 1
+                    bucket_state['acb'] = ['0', '0']
+                    mutated = True
+            assert mutated is True
+            write_cursor.execute(
+                'UPDATE cost_basis_checkpoints SET state = ? WHERE timestamp = ?',
+                (json.dumps(state, separators=(',', ':')), terminal_ts),
+            )
+            if corrupt_all:
+                write_cursor.execute(
+                    'DELETE FROM cost_basis_checkpoints WHERE timestamp < ?',
+                    (terminal_ts,),
+                )
+            spend_id = str(DBHistoryEvents(database).add_history_event(
+                write_cursor=write_cursor,
+                event=_event(at=4, amount='1e-80', event_type=HistoryEventType.SPEND),
+            ))
+
+        applied = _process_counting_applied(database)
+        if corrupt_all:
+            assert applied == [_ts_ms(1), _ts_ms(2), _ts_ms(3), _ts_ms(4)]
+        else:
+            assert applied == [_ts_ms(3), _ts_ms(4)]
+
+    # Surviving 1e-80 lot must be fully covered at the pooled rate of 2 (basis 2e-80, not 5e-80).
+    assert _spend_row(database, spend_id) == (
+        [(tiny_id, FVal('1e-80'))],
+        FVal('8e-80'),
+        FVal('2e-80'),
+        ZERO,
+    )
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT COUNT(*) FROM data_issues WHERE kind = ?',
+            (IssueKind.MISSING_COST_BASIS.value,),
+        ).fetchone()[0] == 0
+        # Every stored checkpoint must now restore cleanly.
+        settings = database.get_settings(cursor)
+        for (raw_checkpoint,) in cursor.execute(
+            'SELECT state FROM cost_basis_checkpoints ORDER BY timestamp',
+        ):
+            parsed = json.loads(raw_checkpoint)
+            lots: BucketLots[tuple[Any, ...]] = BucketLots(settings)
+            lots.restore_state(
+                parsed['next_order'],
+                [(tuple(k), v) for k, v in parsed['buckets']],
+            )

@@ -3964,17 +3964,32 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
         if from_ts is not None:
             checkpoint_limit = fork_replay_start(from_ts, ignored_asset_ids)
             stepped_back_for_orphan = False
+            stepped_back_for_invalid_checkpoint = False
             while (checkpoint_row := cursor.execute(
                 'SELECT timestamp, state FROM cost_basis_checkpoints WHERE timestamp <= ? '
                 'ORDER BY timestamp DESC LIMIT 1',
                 (checkpoint_limit,),
             ).fetchone()) is not None:
-                if (restored_events_since_interval := cost_basis_pass.restore_checkpoint(
-                    checkpoint_row[1],
-                )) is None:
+                candidate_start_ts = TimestampMS(checkpoint_row[0])
+                try:
+                    restored_events_since_interval = cost_basis_pass.restore_checkpoint(
+                        checkpoint_row[1],
+                    )
+                except DeserializationError as e:
+                    log.warning(
+                        'Rejecting inconsistent cost basis checkpoint; stepping back to an '
+                        'earlier checkpoint',
+                        timestamp=candidate_start_ts,
+                        error=str(e),
+                    )
+                    stepped_back_for_invalid_checkpoint = True
+                    cost_basis_pass = _make_pass(from_ts)
+                    checkpoint_limit = TimestampMS(candidate_start_ts - 1)
+                    continue
+
+                if restored_events_since_interval is None:
                     break
 
-                candidate_start_ts = TimestampMS(checkpoint_row[0])
                 split_min_ts, has_orphaned_transit = asset_movement_matches.check_checkpoint(
                     candidate_start_ts=candidate_start_ts,
                     lots=cost_basis_pass.lots,
@@ -4000,7 +4015,7 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
                     events_since_interval = restored_events_since_interval
                 break
 
-            if stepped_back_for_orphan:
+            if stepped_back_for_orphan or stepped_back_for_invalid_checkpoint:
                 from_ts = min(from_ts, start_ts)
 
             # Pull `from_ts` back if any match spans `from_ts`, clamping at `start_ts` when an
@@ -4011,65 +4026,71 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
                 from_ts=from_ts,
             )
 
+            if stepped_back_for_invalid_checkpoint and start_ts == 0:
+                from_ts = None
+
             cost_basis_pass.from_ts = from_ts
 
             stored_basis: dict[int, tuple[FVal, BasisSource]] = {}
-            for event_identifier, basis_per_unit, raw_basis_source, raw_lots_json in cursor.execute(  # noqa: E501
-                'SELECT event_identifier, basis_per_unit, basis_source, lots_consumed_json '
-                'FROM event_cost_basis '
-                'WHERE direction = ? AND basis_source IS NOT NULL AND timestamp >= ? '
-                'AND timestamp < ?',
-                (
-                    CostBasisDirection.RECEIVE.value,
-                    start_ts,
-                    from_ts,
-                ),
-            ):
-                basis_source = BasisSource(raw_basis_source)
-                if basis_source == BasisSource.TRANSFER_IN:
-                    if raw_lots_json and ('pool_weights' in raw_lots_json or POOL_FEES in raw_lots_json):  # noqa: E501
-                        pool_data = json.loads(raw_lots_json)
-                        if 'pool_weights' in pool_data:
-                            cost_basis_pass._stored_pool_weights[event_identifier] = (
-                                pool_data['pool_weights'], FVal(pool_data.get(POOL_FEES, 0)),
-                            )
-                        elif POOL_FEES in pool_data:
-                            cost_basis_pass._stored_pool_fees[event_identifier] = FVal(
-                                pool_data[POOL_FEES],
-                            )
-                    continue
-                basis = FVal(basis_per_unit)
-                if (
-                    raw_lots_json and
-                    ETH2_REWARD_BASIS_PER_UNIT in raw_lots_json and
-                    isinstance(metadata := json.loads(raw_lots_json), dict) and
-                    isinstance(raw_reward_basis := metadata.get(ETH2_REWARD_BASIS_PER_UNIT), str) and  # noqa: E501
-                    raw_reward_basis != ''
+            if from_ts is not None:
+                for event_identifier, basis_per_unit, raw_basis_source, raw_lots_json in cursor.execute(  # noqa: E501
+                    'SELECT event_identifier, basis_per_unit, basis_source, lots_consumed_json '
+                    'FROM event_cost_basis '
+                    'WHERE direction = ? AND basis_source IS NOT NULL AND timestamp >= ? '
+                    'AND timestamp < ?',
+                    (
+                        CostBasisDirection.RECEIVE.value,
+                        start_ts,
+                        from_ts,
+                    ),
                 ):
-                    basis = FVal(raw_reward_basis)
-                stored_basis[event_identifier] = (basis, basis_source)
-            cost_basis_pass.stored_basis = stored_basis
-            for event_identifier, raw_proceeds, raw_lots_json in cursor.execute(
-                'SELECT event_identifier, proceeds, lots_consumed_json '
-                'FROM event_cost_basis '
-                'WHERE direction = ? AND timestamp >= ? AND timestamp < ? '
-                'AND (proceeds IS NOT NULL OR lots_consumed_json LIKE ?)',
-                (
-                    CostBasisDirection.SPEND.value,
-                    start_ts,
-                    from_ts,
-                    f'%"{POOL_FEES}"%',
-                ),
-            ):
-                if raw_proceeds is not None:
-                    cost_basis_pass._stored_pool_proceeds[event_identifier] = FVal(raw_proceeds)
-                if (
-                    raw_lots_json and POOL_FEES in raw_lots_json and
-                    isinstance(spend_lots := json.loads(raw_lots_json), list) and
-                    spend_lots and isinstance(spend_lots[0], dict) and
-                    isinstance(raw_fee := spend_lots[0].get(POOL_FEES), str)
+                    basis_source = BasisSource(raw_basis_source)
+                    if basis_source == BasisSource.TRANSFER_IN:
+                        if raw_lots_json and ('pool_weights' in raw_lots_json or POOL_FEES in raw_lots_json):  # noqa: E501
+                            pool_data = json.loads(raw_lots_json)
+                            if 'pool_weights' in pool_data:
+                                cost_basis_pass._stored_pool_weights[event_identifier] = (
+                                    pool_data['pool_weights'], FVal(pool_data.get(POOL_FEES, 0)),
+                                )
+                            elif POOL_FEES in pool_data:
+                                cost_basis_pass._stored_pool_fees[event_identifier] = FVal(
+                                    pool_data[POOL_FEES],
+                                )
+                        continue
+                    basis = FVal(basis_per_unit)
+                    if (
+                        raw_lots_json and
+                        ETH2_REWARD_BASIS_PER_UNIT in raw_lots_json and
+                        isinstance(metadata := json.loads(raw_lots_json), dict) and
+                        isinstance(raw_reward_basis := metadata.get(ETH2_REWARD_BASIS_PER_UNIT), str) and  # noqa: E501
+                        raw_reward_basis != ''
+                    ):
+                        basis = FVal(raw_reward_basis)
+                    stored_basis[event_identifier] = (basis, basis_source)
+                cost_basis_pass.stored_basis = stored_basis
+                for event_identifier, raw_proceeds, raw_lots_json in cursor.execute(
+                    'SELECT event_identifier, proceeds, lots_consumed_json '
+                    'FROM event_cost_basis '
+                    'WHERE direction = ? AND timestamp >= ? AND timestamp < ? '
+                    'AND (proceeds IS NOT NULL OR lots_consumed_json LIKE ?)',
+                    (
+                        CostBasisDirection.SPEND.value,
+                        start_ts,
+                        from_ts,
+                        f'%"{POOL_FEES}"%',
+                    ),
                 ):
-                    cost_basis_pass._stored_pool_fees[event_identifier] = FVal(raw_fee)
+                    if raw_proceeds is not None:
+                        cost_basis_pass._stored_pool_proceeds[event_identifier] = FVal(
+                            raw_proceeds,
+                        )
+                    if (
+                        raw_lots_json and POOL_FEES in raw_lots_json and
+                        isinstance(spend_lots := json.loads(raw_lots_json), list) and
+                        spend_lots and isinstance(spend_lots[0], dict) and
+                        isinstance(raw_fee := spend_lots[0].get(POOL_FEES), str)
+                    ):
+                        cost_basis_pass._stored_pool_fees[event_identifier] = FVal(raw_fee)
 
         retained_acb = {} if from_ts is None else cost_basis_pass.replay_fork_receipts(
             cursor, start_ts, from_ts,

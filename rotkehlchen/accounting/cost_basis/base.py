@@ -4,7 +4,8 @@ from abc import ABC, abstractmethod
 from collections import defaultdict
 from copy import copy
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal, NamedTuple, overload
+from decimal import Decimal, getcontext
+from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, overload
 
 from rotkehlchen.accounting.types import MissingAcquisition, MissingPrice
 from rotkehlchen.assets.asset import Asset
@@ -14,6 +15,7 @@ from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.assets import A_ETH, A_WETH
 from rotkehlchen.errors.misc import AccountingError
 from rotkehlchen.errors.serialization import DeserializationError
+from rotkehlchen.fval import FVal
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.serialization.deserialize import deserialize_fval
 from rotkehlchen.types import CostBasisMethod, Price, Timestamp
@@ -25,13 +27,97 @@ if TYPE_CHECKING:
     from rotkehlchen.accounting.structures.processed_event import ProcessedAccountingEvent
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.settings import DBSettings
-    from rotkehlchen.fval import FVal
     from rotkehlchen.history.events.structures.base import HistoryBaseEntry
     from rotkehlchen.locations.types import LocationIdentifier
     from rotkehlchen.user_messages import MessagesAggregator
 
 logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
+
+_DECIMAL_ZERO: Final = Decimal(0)
+_ACB_CHECKPOINT_REL_TOL: Final = FVal('1e-70')
+
+
+def _split_decimal_to_precision(value: Decimal) -> tuple[Decimal, ...]:
+    """Split a Decimal wider than the active precision into exact context-sized chunks."""
+    if value == _DECIMAL_ZERO:
+        return ()
+
+    prec = getcontext().prec
+    value_tuple = value.as_tuple()
+    digits = value_tuple.digits
+    if len(digits) <= prec or not isinstance(value_tuple.exponent, int):
+        return (value,)
+
+    sign = value_tuple.sign
+    exp = value_tuple.exponent
+    total_len = len(digits)
+    chunks: list[Decimal] = []
+    for start in range(0, total_len, prec):
+        chunk_digits = digits[start:start + prec]
+        chunk = Decimal((sign, chunk_digits, exp + total_len - start - len(chunk_digits)))
+        if chunk != _DECIMAL_ZERO:
+            chunks.append(chunk)
+    return tuple(chunks)
+
+
+def _grow_decimal_expansion(
+        parts: tuple[Decimal, ...],
+        delta: Decimal,
+) -> tuple[Decimal, ...]:
+    """Add `delta` to an exact non-overlapping Decimal expansion and compress it.
+
+    The exact mathematical sum of the returned tuple equals `sum(parts) + delta`, with the
+    last element holding the rounded context-precision total.
+    """
+    current = parts
+    for chunk in _split_decimal_to_precision(delta):
+        q = chunk
+        grown: list[Decimal] = []
+        for part in current:
+            s = q + part
+            v = s - q
+            err = (q - (s - v)) + (part - v)
+            if err != _DECIMAL_ZERO:
+                grown.append(err)
+            q = s
+        if q != _DECIMAL_ZERO:
+            grown.append(q)
+
+        if len(grown) <= 1:
+            current = tuple(grown)
+            continue
+
+        # Compress (top-down then bottom-up) so terms stay non-overlapping and O(1) in length.
+        q = grown[-1]
+        top_down: list[Decimal] = []
+        for idx in range(len(grown) - 2, -1, -1):
+            part = grown[idx]
+            s = q + part
+            v = s - q
+            err = (q - (s - v)) + (part - v)
+            if err != _DECIMAL_ZERO:
+                top_down.append(s)
+                q = err
+            else:
+                q = s
+        top_down.append(q)
+        top_down.reverse()
+
+        q = top_down[0]
+        bottom_up: list[Decimal] = []
+        for idx in range(1, len(top_down)):
+            part = top_down[idx]
+            s = q + part
+            v = s - q
+            err = (q - (s - v)) + (part - v)
+            if err != _DECIMAL_ZERO:
+                bottom_up.append(err)
+            q = s
+        if q != _DECIMAL_ZERO:
+            bottom_up.append(q)
+        current = tuple(bottom_up)
+    return current
 
 
 @dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
@@ -300,8 +386,8 @@ class BaseCostBasisMethod(ABC):
                 asset=spending_asset,
                 event=event,
             )
-            # and since this event is going to be removed, reduce its remaining to zero
-            acquisition_event.remaining_amount = ZERO
+            if remaining_sold_amount == ZERO:
+                break
 
         is_complete = True
         if remaining_sold_amount != ZERO:
@@ -412,6 +498,83 @@ class AverageCostBasisMethod(BaseCostBasisMethod):
         self.current_amount = ZERO
         # the current total cost basis of the asset
         self.current_total_acb = ZERO
+        # Exact non-overlapping expansion for `current_amount` when additions/subtractions round;
+        # empty on the ordinary exact path so `add_in_event` and `consume_result` stay O(1).
+        self._amount_terms: tuple[Decimal, ...] = ()
+
+    def _adjust_current_amount(self, delta: Decimal) -> FVal:
+        """Update `self.current_amount` by `delta`, preserving exact remainders across rounding."""
+        if not self._amount_terms:
+            prev = self.current_amount.num
+            total = prev + delta
+            if total - prev == delta and total - delta == prev:
+                result = FVal._from_decimal(total)
+                self.current_amount = result
+                return result
+            terms = _grow_decimal_expansion(_split_decimal_to_precision(prev), delta)
+        else:
+            terms = _grow_decimal_expansion(self._amount_terms, delta)
+
+        if not terms:
+            self._amount_terms = ()
+            self.current_amount = ZERO
+            return ZERO
+
+        self._amount_terms = terms if len(terms) > 1 else ()
+        result = FVal._from_decimal(terms[-1])
+        self.current_amount = result
+        return result
+
+    def restore_totals(self, current_amount: FVal, current_total_acb: FVal) -> None:
+        """Restore serialized ACB totals after validating them against the restored lots.
+
+        Rebuilds the exact amount expansion from the lots so later spends stay accurate, and
+        raises DeserializationError if the serialized totals contradict the surviving lots.
+        """
+        if len(self._acquisitions_heap) == 0:
+            if current_amount != ZERO or current_total_acb != ZERO:
+                raise DeserializationError(
+                    f'Inconsistent ACB checkpoint: empty bucket has totals '
+                    f'amount={current_amount}, acb={current_total_acb}',
+                )
+            self.current_amount = self.current_total_acb = ZERO
+            self._amount_terms = ()
+            return
+
+        terms: tuple[Decimal, ...] = ()
+        for entry in self._acquisitions_heap:
+            lot_remaining = entry.acquisition_event.remaining_amount
+            if lot_remaining <= ZERO:
+                raise DeserializationError(
+                    f'Inconsistent ACB checkpoint: non-positive lot remaining amount '
+                    f'{lot_remaining}',
+                )
+            terms = _grow_decimal_expansion(terms, lot_remaining.num)
+
+        if not terms or terms[-1] <= _DECIMAL_ZERO:
+            raise DeserializationError(
+                'Inconsistent ACB checkpoint: surviving lots do not sum to a positive amount',
+            )
+
+        expected_amount = FVal._from_decimal(terms[-1])
+        if current_amount <= ZERO or current_total_acb < ZERO:
+            raise DeserializationError(
+                f'Inconsistent ACB checkpoint: surviving lots total {expected_amount} '
+                f'but serialized totals are amount={current_amount}, acb={current_total_acb}',
+            )
+
+        if abs(current_amount - expected_amount) > expected_amount * _ACB_CHECKPOINT_REL_TOL:
+            raise DeserializationError(
+                f'Inconsistent ACB checkpoint: surviving lots total {expected_amount} '
+                f'but serialized amount is {current_amount}',
+            )
+
+        self._amount_terms = terms if len(terms) > 1 else ()
+        self.current_amount = expected_amount
+        if current_amount != expected_amount:
+            self.current_total_acb = current_total_acb * (expected_amount / current_amount)
+        else:
+            self.current_total_acb = current_total_acb
 
     def add_in_event(self, acquisition: AssetAcquisitionEvent, order: int | None = None) -> None:
         """
@@ -428,7 +591,7 @@ class AverageCostBasisMethod(BaseCostBasisMethod):
             AssetAcquisitionHeapElement(self._count if order is None else order, acquisition),
         )
         self.current_total_acb += acquisition.amount * acquisition.rate
-        self.current_amount += acquisition.amount
+        self._adjust_current_amount(acquisition.amount.num)
         self._count += 1
 
     def consume_result(
@@ -453,9 +616,37 @@ class AverageCostBasisMethod(BaseCostBasisMethod):
                 'provide the log file for more information',
             )
 
-        self.current_total_acb *= (self.current_amount - used_amount) / self.current_amount
-        self.current_amount -= used_amount
+        head_event = self._acquisitions_heap[0].acquisition_event
+        before_remaining = head_event.remaining_amount.num
         super().consume_result(used_amount=used_amount, asset=asset, event=event)
+        if len(self._acquisitions_heap) == 0:
+            self.current_amount = self.current_total_acb = ZERO
+            self._amount_terms = ()
+            return
+
+        prev_amount = self.current_amount
+        if len(self._acquisitions_heap) == 1:
+            remaining = self._acquisitions_heap[0].acquisition_event.remaining_amount
+            self._amount_terms = ()
+            self.current_amount = remaining
+        else:
+            after_remaining = head_event.remaining_amount.num
+            used_num = used_amount.num
+            if after_remaining == _DECIMAL_ZERO:
+                remaining = self._adjust_current_amount(before_remaining.copy_negate())
+            elif (
+                before_remaining - after_remaining == used_num and
+                after_remaining + used_num == before_remaining
+            ):
+                remaining = self._adjust_current_amount(used_num.copy_negate())
+            elif after_remaining == before_remaining:
+                remaining = prev_amount
+            else:
+                # Partial consumption rounded on the head lot itself; reflect its exact change.
+                self._adjust_current_amount(before_remaining.copy_negate())
+                remaining = self._adjust_current_amount(after_remaining)
+
+        self.current_total_acb *= remaining / prev_amount
 
     def calculate_spend_cost_basis(
             self,

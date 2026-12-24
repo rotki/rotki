@@ -25,6 +25,7 @@ from rotkehlchen.constants.assets import A_3CRV, A_BTC, A_ETH, A_EUR, A_WETH
 from rotkehlchen.db.accounting_rules import DBAccountingRules
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.settings import DBSettings
+from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.events.structures.base import HistoryEvent
@@ -1568,6 +1569,167 @@ def test_asset_collections_enabled(accountant: Accountant) -> None:
     )
     assert result is True
     assert len(cost_basis.missing_acquisitions) == 0
+
+
+def test_exact_spend_does_not_match_next_lot() -> None:
+    """The shared spend loop must not record a zero-amount match against the next lot."""
+    manager = FIFOCostBasisMethod()
+    for index in (1, 2):
+        manager.add_in_event(AssetAcquisitionEvent(
+            amount=ONE, timestamp=Timestamp(index), rate=Price(ONE), index=index,
+        ))
+
+    result = manager.calculate_spend_cost_basis(
+        spending_amount=ONE,
+        spending_asset=A_ETH,
+        timestamp=Timestamp(3),
+        missing_acquisitions=[],
+        used_acquisitions=[],
+        settings=DBSettings(),
+        timestamp_to_date=str,
+    )
+    assert [(x.event.index, x.amount) for x in result.matched_acquisitions] == [(1, ONE)]
+
+
+@pytest.mark.parametrize('restore', ['none', 'before_spend', 'after_spend'])
+@pytest.mark.parametrize(('amounts', 'rate', 'average'), [
+    ((FVal('1e-80'),), FVal(5), FVal(2)),
+    ((FVal('1e-80'), FVal('2e-80')), FVal(5), FVal(2)),
+    ((FVal('1.1e-77'),), FVal(2), FVal(2)),
+    ((FVal('8e-78'), FVal('8e-78')), FVal(2), FVal(2)),
+    ((FVal(2),), FVal(5), FVal(4)),
+], ids=['rounded-away', 'multiple-rounded-away', 'rounded-down', 'positive-residual', 'ordinary'])
+def test_acb_spend_at_lot_boundary(
+        amounts: tuple[FVal, ...],
+        rate: FVal,
+        average: FVal,
+        restore: str,
+) -> None:
+    """An exact spend leaves all later lots available at the pooled rate, even after restore."""
+    settings = DBSettings(cost_basis_method=CostBasisMethod.ACB)
+    lots: BucketLots[str] = BucketLots(settings)
+    lots.obtain('pool', 'first', ONE, FVal(2), Timestamp(1))
+    for index, amount in enumerate(amounts, start=2):
+        lots.obtain('pool', str(index), amount, rate, Timestamp(index))
+
+    if restore == 'before_spend':
+        state = lots.serialize_state()
+        lots = BucketLots(settings)
+        lots.restore_state(*state)
+
+    first = lots.spend('pool', A_ETH, ONE, Timestamp(4))
+    assert first.uncovered_amount == ZERO
+    assert first.basis_removed == average
+    assert [(x.lot.lot_id, x.amount) for x in first.consumed] == [('first', ONE)]
+    if restore == 'after_spend':
+        state = lots.serialize_state()
+        lots = BucketLots(settings)
+        lots.restore_state(*state)
+
+    remainder = sum(amounts, start=ZERO)
+    assert lots.amount_remaining('pool') == remainder
+    assert lots.basis_remaining('pool') == remainder * average
+    second = lots.spend('pool', A_ETH, remainder, Timestamp(5))
+    assert second.uncovered_amount == ZERO
+    assert second.basis_removed == remainder * average
+    assert tuple(x.amount for x in second.consumed) == amounts
+    assert lots.amount_remaining('pool') == lots.basis_remaining('pool') == ZERO
+
+
+@pytest.mark.parametrize('full_spend', [True, False], ids=['full', 'partial'])
+def test_acb_spend_preserves_wide_lot_precision(full_spend: bool) -> None:
+    """Negating a lot wider than the Decimal context must preserve its low digits."""
+    lots: BucketLots[str] = BucketLots(DBSettings(cost_basis_method=CostBasisMethod.ACB))
+    wide = FVal('1.' + '0' * 77 + '8')
+    lots.obtain('pool', 'first', wide, FVal(2), Timestamp(1))
+    lots.obtain('pool', 'second', FVal('1e-78'), FVal(2), Timestamp(2))
+    lots.obtain('pool', 'third', FVal('1e-78'), FVal(2), Timestamp(3))
+
+    first = lots.spend('pool', A_ETH, wide if full_spend else ONE, Timestamp(4))
+    assert first.uncovered_amount == ZERO
+    remainder = FVal('2e-78' if full_spend else '1e-77')
+    assert lots.amount_remaining('pool') == remainder
+    assert lots.basis_remaining('pool') == remainder * 2
+    second = lots.spend('pool', A_ETH, remainder, Timestamp(5))
+    assert second.uncovered_amount == ZERO
+    assert second.basis_removed == remainder * 2
+    assert lots.amount_remaining('pool') == lots.basis_remaining('pool') == ZERO
+
+
+@pytest.mark.parametrize('restore', ['none', 'before_spend', 'after_spend'])
+def test_acb_positive_residual_followup_acquisition_pricing(restore: str) -> None:
+    """A positive rounding residual must not distort subsequent ACB pool repricing."""
+    settings = DBSettings(cost_basis_method=CostBasisMethod.ACB)
+    lots: BucketLots[str] = BucketLots(settings)
+    lots.obtain('pool', 'first', ONE, FVal(2), Timestamp(1))
+    lots.obtain('pool', 'second', FVal('8e-78'), FVal(2), Timestamp(2))
+    lots.obtain('pool', 'third', FVal('8e-78'), FVal(2), Timestamp(3))
+
+    if restore == 'before_spend':
+        state = lots.serialize_state()
+        lots = BucketLots(settings)
+        lots.restore_state(*state)
+
+    first = lots.spend('pool', A_ETH, ONE, Timestamp(4))
+    assert first.uncovered_amount == ZERO
+    if restore == 'after_spend':
+        state = lots.serialize_state()
+        lots = BucketLots(settings)
+        lots.restore_state(*state)
+
+    assert lots.amount_remaining('pool') == FVal('1.6e-77')
+    assert lots.basis_remaining('pool') == FVal('3.2e-77')
+
+    # Acquiring 1.6e-77 at 20 on top of 1.6e-77 at 2 must yield an average rate of 11 (not 10).
+    lots.obtain('pool', 'fourth', FVal('1.6e-77'), FVal(20), Timestamp(5))
+    assert lots.amount_remaining('pool') == FVal('3.2e-77')
+    assert lots.basis_remaining('pool') == FVal('3.52e-76')
+
+    second = lots.spend('pool', A_ETH, FVal('3.2e-77'), Timestamp(6))
+    assert second.uncovered_amount == ZERO
+    assert second.basis_removed == FVal('3.52e-76')
+    assert all(entry.basis_per_unit == FVal(11) for entry in second.consumed)
+    assert lots.amount_remaining('pool') == lots.basis_remaining('pool') == ZERO
+
+
+def test_acb_restore_rejects_inconsistent_checkpoint() -> None:
+    """Restoring a pre-fix checkpoint whose ACB totals contradict its lots must fail atomically."""
+    settings = DBSettings(cost_basis_method=CostBasisMethod.ACB)
+    lots: BucketLots[str] = BucketLots(settings)
+    lots.obtain('existing', 'e1', ONE, FVal(10), Timestamp(1))
+
+    # Pre-fix transfer of 1 out of (1 @ 2, 1e-80 @ 5) serialized a surviving lot with acb=['0','0']
+    with pytest.raises(DeserializationError):
+        lots.restore_state(2, [
+            ('pool', {
+                'lots': [['2', 2, 1, '1e-80', '1e-80', '5']],
+                'acb': ['0', '0'],
+            }),
+        ])
+    # Existing state must remain untouched after a rejected restore
+    assert lots.amount_remaining('existing') == ONE
+    assert lots.basis_remaining('existing') == FVal(10)
+
+    # Pre-fix positive rounding residual: surviving lots total 1.6e-77, serialized total is 2e-77
+    with pytest.raises(DeserializationError):
+        lots.restore_state(3, [
+            ('pool', {
+                'lots': [
+                    ['2', 2, 1, '8e-78', '8e-78', '2'],
+                    ['3', 3, 2, '8e-78', '8e-78', '2'],
+                ],
+                'acb': ['2e-77', '4e-77'],
+            }),
+        ])
+
+    # Empty bucket with nonzero totals must also be rejected
+    with pytest.raises(DeserializationError):
+        lots.restore_state(1, [
+            ('pool', {
+                'lots': [],
+                'acb': ['1', '2'],
+            }),
+        ])
 
 
 @pytest.mark.parametrize('method', [
