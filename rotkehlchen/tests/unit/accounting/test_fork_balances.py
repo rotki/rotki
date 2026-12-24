@@ -462,7 +462,7 @@ def test_prefork_shared_bitcoin_income_deduplicated_in_both_modes(
             asset=A_BCH,
             amount=FVal(1),
         ),
-        # Same timestamp, address and amount as tx_shared, but a different tx_ref -> kept.
+        # A payment on an address tracked only on BCH.
         BitcoinEvent(
             tx_ref=tx_distinct,
             sequence_index=0,
@@ -495,8 +495,7 @@ def test_prefork_shared_bitcoin_income_deduplicated_in_both_modes(
     assert summary['totals']['disposals_taxable_pnl'] == '50'
     assert summary['totals']['taxable_pnl'] == '250'
 
-    # Also verify two same-address payments with identical timestamp & amount but distinct tx_ref
-    # are not collapsed into one when only one exists on BTC.
+    # Add a distinct payment at the shared address, then sell both remaining units.
     run_cost_basis(database, [
         BitcoinEvent(
             tx_ref=tx_bch_only,
@@ -509,6 +508,22 @@ def test_prefork_shared_bitcoin_income_deduplicated_in_both_modes(
             asset=A_BCH,
             amount=FVal(1),
         ),
+        *(
+            BitcoinEvent(
+                tx_ref=BTCTxId('55' * 32),
+                sequence_index=index,
+                timestamp=TimestampMS(sale_ms + 1),
+                location=LOCATION_BITCOIN_CASH,
+                location_label=address,
+                event_type=HistoryEventType.SPEND,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_BCH,
+                amount=FVal(1),
+            )
+            for index, address in enumerate((shared_cashaddr, bch_only_addr))
+        ),
     ], {(A_BTC, buy): 100, (A_BCH, sale): 150})
     summary_with_distinct = query_pnl_report_summary(database, HistoryEventFilterQuery.make())
     assert summary_with_distinct['totals']['income_taxable_pnl'] == '300'
+    assert summary_with_distinct['totals']['basis_removed'] == '300'
+    assert summary_with_distinct['totals']['disposals_taxable_pnl'] == '150'

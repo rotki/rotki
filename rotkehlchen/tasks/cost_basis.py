@@ -4475,7 +4475,13 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
         while forks and forks[0].timestamp <= through:
             fork = forks.pop(0)
             lots = cost_basis_pass.lots
-            for source, child in fork.destinations(lots.buckets()):
+            # _exclude_shared_bitcoin_history already removed duplicate payments. A remaining
+            # BCH lot at the same address is distinct and must coexist with the inherited lots.
+            for source in lots.buckets():
+                if source.asset != fork.parent:
+                    continue
+
+                child = fork.destination(source)
                 if (
                     child in cost_basis_pass.blocked_buckets or
                     source in cost_basis_pass.blocked_buckets or
