@@ -970,7 +970,11 @@ class DBHandler:
         )
         previous_settings = (
             self.get_settings(write_cursor)
-            if is_accounting_update_enabled() or settings.lp_profit_calculation_method is not None
+            if (
+                is_accounting_update_enabled() or
+                settings.lp_profit_calculation_method is not None or
+                settings.wallet_based_cost_tracking is not None
+            )
             else None
         )
         settings_dict = settings.serialize()

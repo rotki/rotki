@@ -2,6 +2,7 @@
 Changelog
 =========
 
+* :feature:`2438` With the accounting update enabled, you can track cost basis separately for each wallet and exchange account under Accounting settings. The default pools holdings across accounts. Realized PnL shows the cost basis by account and asset, with links to the matching history events. The CSV export includes the setting and account totals.
 * :feature:`13784` The accounting settings now let you choose how the profit or loss of withdrawing from a liquidity pool is calculated under the experimental accounting update: by value, by token amounts, or a mix of both. Realized PnL shows the method it used.
 * :feature:`12238` The cost basis details of a disposal in the history events now show the location and account where each lot was acquired.
 * :feature:`8811` Minting an NFT on Zora is now decoded as a mint on Ethereum, Optimism, Base and Arbitrum One, with the ETH you paid as the cost of the NFT.

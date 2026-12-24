@@ -7,6 +7,16 @@ This changelog documents API changes, schema modifications, and other developer-
 Unreleased
 ==========
 
+Wallet-based cost tracking
+--------------------------
+
+``GET /settings`` and ``PUT /settings`` support the boolean ``wallet_based_cost_tracking``
+(default ``false``). The history-based PnL summary and ``rules_and_settings.csv`` include
+this setting. Changing it rebuilds cost basis while preserving historical balances.
+The summary API and CSV include a ``by_account`` breakdown. In the API, each account
+includes an ``assets`` list with disposed quantities, proceeds, basis removed, total
+PnL and an indicator for unpriced events.
+
 The Graph delegation accounting
 -------------------------------
 

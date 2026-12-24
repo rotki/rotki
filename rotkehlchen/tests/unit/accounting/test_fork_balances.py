@@ -167,6 +167,7 @@ def test_fork_credits_untouched_holdings(database: DBHandler) -> None:
             ]
 
 
+@pytest.mark.parametrize('db_settings', [{'wallet_based_cost_tracking': True}])
 def test_fork_without_later_activity(database: DBHandler) -> None:
     """The fork happens without a sale. Backfilling a parent spend must undo the snapshot."""
     buy, sale = Timestamp(BTC_BCH_FORK_TS - 2), Timestamp(BTC_BCH_FORK_TS - 1)
@@ -382,6 +383,7 @@ def test_acb_fork_price_issue(database: DBHandler, child: Asset) -> None:
     }
 
 
+@pytest.mark.parametrize('db_settings', [{'wallet_based_cost_tracking': True}])
 def test_ignored_fork_acb_checkpoint(database: DBHandler) -> None:
     """The exact fork checkpoint must support unignoring ETC, later ones need no inputs."""
     buy = Timestamp(ETH_DAO_FORK_TS - 1)

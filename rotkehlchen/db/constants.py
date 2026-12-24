@@ -81,15 +81,15 @@ COST_BASIS_SETTINGS: Final = (
     'include_fees_in_cost_basis',
     'eth_staking_taxable_after_withdrawal_enabled',
     'cost_basis_method',
+    'wallet_based_cost_tracking',
     'lp_profit_calculation_method',
     'taxfree_after_period',
     'main_currency',
     'treat_eth2_as_eth',
     'negative_balance_dust_threshold',
 )
-# Keep both versions at 1 until history-based accounting ships. After release, bump the
-# affected version when previously stored balances or cost basis need recomputing.
-COST_BASIS_CALCULATION_VERSION: Final = 1
+# Previous accounting-update builds materialized per-wallet lots without a scope setting.
+COST_BASIS_CALCULATION_VERSION: Final = 2
 HISTORICAL_BALANCES_CALCULATION_VERSION: Final = 1
 LINKABLE_ACCOUNTING_PROPERTIES = Literal[
     'taxable',

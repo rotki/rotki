@@ -65,6 +65,7 @@ from rotkehlchen.history.events.structures.types import (
 )
 from rotkehlchen.locations.constants import LOCATION_KRAKEN
 from rotkehlchen.tasks.historical_balances import (
+    HYPERCORE_BUCKET_PROTOCOL,
     Bucket,
     _get_wallet_protocol,
     get_single_exchange_labels,
@@ -195,7 +196,7 @@ _SUMMARY_COST_BASIS_COLUMNS: Final = (
     'cost_basis.taxfree_pnl, cost_basis.basis_removed, cost_basis.is_taxable, '
     'history_events.entry_type, history_events.type, history_events.subtype, '
     'history_events.amount, chain_events_info.counterparty, history_events.asset, cost_basis.id, '
-    'history_events.group_identifier'
+    'history_events.group_identifier, history_events.location_label'
 )
 _ISSUE_SCOPE_COST_BASIS_COLUMNS: Final = (
     'cost_basis.id, cost_basis.event_identifier, cost_basis.location, '
@@ -840,6 +841,46 @@ class _BreakdownAccumulator:
 
 
 @dataclass
+class _AccountAsset:
+    """Only common event fields can filter history for an entire accounting bucket."""
+
+    event_asset: str | None
+    event_location_label: str | None
+    amount_disposed: FVal = ZERO
+    basis_removed: FVal = ZERO
+    total_pnl: FVal = ZERO
+    proceeds: FVal = ZERO
+    unpriced: bool = False
+
+
+@dataclass
+class _AccountAccumulator(_BreakdownAccumulator):
+    assets: dict[str, _AccountAsset] = field(default_factory=dict)
+
+    def serialize_account(self, location: str, label: str | None) -> dict[str, Any]:
+        return {
+            **self.serialize(json.dumps([location, label], separators=(',', ':'))),
+            'location': location,
+            'location_label': label,
+            'assets': [
+                {
+                    'asset': asset,
+                    'event_asset': totals.event_asset,
+                    'event_location_label': totals.event_location_label,
+                    'amount_disposed': str(totals.amount_disposed),
+                    'basis_removed': str(totals.basis_removed),
+                    'total_pnl': str(totals.total_pnl),
+                    'proceeds': str(totals.proceeds),
+                    'unpriced': totals.unpriced,
+                }
+                for asset, totals in sorted(
+                    self.assets.items(), key=lambda item: (-item[1].basis_removed, item[0]),
+                )
+            ],
+        }
+
+
+@dataclass
 class _RuleAccumulator:
     rule_info: RuleInformation
     matched_event_ids: set[int] = field(default_factory=set)
@@ -903,6 +944,7 @@ class _SummaryRow(NamedTuple):
     has_eth2_cleanup_spend: bool = False
     position_disposal_amount: FVal | None = None
     group_identifier: str = ''
+    event_location_label: str | None = None
 
 
 class _OpenIssueRow(NamedTuple):
@@ -1168,7 +1210,7 @@ def _iter_summary_rows(
                 r.eth2_receive_breakdown is not None,
                 r.eth2_principal is not None,
                 r.eth2_cleanup is not None and r.eth2_cleanup.amount > ZERO,
-                r.position_disposal_amount, r.group_identifier,
+                r.position_disposal_amount, r.group_identifier, r.event_location_label,
             )
         return
 
@@ -1186,6 +1228,7 @@ def _iter_summary_rows(
             HistoryEventType.deserialize(raw[16]),
             HistoryEventSubType.deserialize(raw[17]),
             raw[18], raw[19], raw[20], row_id=raw[21], group_identifier=raw[22],
+            event_location_label=raw[23],
         )
 
 
@@ -1439,7 +1482,7 @@ def _prepare_constrained_filter(
 
 def _iter_acb_pool_receipts(
         read_cursor: DBCursor,
-        bucket: Bucket,
+        pool: Bucket | str,
         spend_row_ids: set[int],
         price_dependencies: PnlPriceDependencies | None,
 ) -> Iterator[tuple[int, str | None, str | None]]:
@@ -1448,6 +1491,13 @@ def _iter_acb_pool_receipts(
     A spend depends on every receipt since the preceding drain, not just its consumed lots.
     A drain takes effect after its own spend, so that spend can still use the old pool.
     """
+    if isinstance(pool, Bucket):
+        condition = 'location = ? AND location_label IS ? AND protocol IS ? AND asset = ?'
+        bindings: tuple[str | None, ...] = pool
+    else:
+        condition = 'asset = ? AND (protocol IS NULL OR protocol = ?)'
+        bindings = (pool, HYPERCORE_BUCKET_PROTOCOL)
+
     remaining_spends = len(spend_row_ids)
     next_spend: int | None = None
     for (
@@ -1457,9 +1507,9 @@ def _iter_acb_pool_receipts(
         f"json_extract(lots_consumed_json, '$[0].{ACB_POOL_DEPLETED}'), "
         f"json_extract(lots_consumed_json, '$[0].{ACB_FORK_RECEIPTS}') "
         'FROM event_cost_basis '
-        'WHERE location = ? AND location_label IS ? AND protocol IS ? AND asset = ? '
+        f'WHERE {condition} '
         'AND method = ? AND id <= ? ORDER BY id DESC',
-        (*bucket, CostBasisMethod.ACB.serialize(), max(spend_row_ids)),
+        (*bindings, CostBasisMethod.ACB.serialize(), max(spend_row_ids)),
     ):
         if direction == CostBasisDirection.SPEND.value:
             if depleted:
@@ -1491,9 +1541,10 @@ def _load_lot_lineage(
         read_cursor: DBCursor,
         scope: _IssueScope,
         *,
-        is_acb: bool,
+        settings: DBSettings,
 ) -> tuple[_BucketSet, set[int], set[int]]:
     """Load the events and buckets that contributed to consumed lots and ACB pools."""
+    is_acb = settings.cost_basis_method == CostBasisMethod.ACB
     pending = _IssueScope(
         consumed_lot_event_ids=set(scope.consumed_lot_event_ids),
         acb_source_event_ids=set(scope.acb_source_event_ids),
@@ -1507,13 +1558,22 @@ def _load_lot_lineage(
     buckets = _BucketSet()
 
     while pending.acb_spends or pending.consumed_lot_event_ids or pending.acb_source_event_ids:
-        acb_batch = list(pending.acb_spends.items())
+        # Walk a shared asset's receipt history only once across all spending wallets.
+        acb_batch: defaultdict[Bucket | str, set[int]] = defaultdict(set)
+        for bucket, spend_ids in pending.acb_spends.items():
+            if (
+                settings.wallet_based_cost_tracking or
+                bucket.protocol not in (None, HYPERCORE_BUCKET_PROTOCOL)
+            ):
+                acb_batch[bucket].update(spend_ids)
+            else:
+                acb_batch[bucket.asset].update(spend_ids)
         pending.acb_spends.clear()
-        for bucket, spend_ids in acb_batch:
+        for pool, spend_ids in acb_batch.items():
             visited_acb_spends.update(spend_ids)
             for event_id, lots_json, basis_source in _iter_acb_pool_receipts(
                 read_cursor=read_cursor,
-                bucket=bucket,
+                pool=pool,
                 spend_row_ids=spend_ids,
                 price_dependencies=scope.price_dependencies,
             ):
@@ -1556,11 +1616,11 @@ def _collect_open_data_issues(
         prepared_conditions: tuple[list[str], list[str], list[Any]],
         scope: _IssueScope,
         *,
-        is_acb: bool,
-        treat_eth2_as_eth: bool,
+        settings: DBSettings,
         fiat_cache: dict[str, bool],
 ) -> tuple[set[int], dict[str, int]]:
     """Collect open data issue IDs and per-kind counts affecting buckets, lot lineage, or events."""  # noqa: E501
+    treat_eth2_as_eth = settings.treat_eth2_as_eth
     open_state_placeholders = ', '.join('?' * len(OPEN_ISSUE_STATES))
     issue_clauses = [f'state IN ({open_state_placeholders})']
     issue_bindings: list[Any] = [*OPEN_ISSUE_STATES]
@@ -1649,7 +1709,7 @@ def _collect_open_data_issues(
         lineage_buckets, lineage_event_ids, lineage_pricing_ids = _load_lot_lineage(
             read_cursor=read_cursor,
             scope=scope,
-            is_acb=is_acb,
+            settings=settings,
         )
         if unmatched:
             unmatched = record_bucket_matches(
@@ -1878,6 +1938,9 @@ class _SummaryAggregator:
     )
     by_location: defaultdict[str, _BreakdownAccumulator] = field(
         default_factory=lambda: defaultdict(_BreakdownAccumulator),
+    )
+    by_account: defaultdict[tuple[str, str | None], _AccountAccumulator] = field(
+        default_factory=lambda: defaultdict(_AccountAccumulator),
     )
     by_month: defaultdict[str, _BreakdownAccumulator] = field(
         default_factory=lambda: defaultdict(_BreakdownAccumulator),
@@ -2115,7 +2178,7 @@ class _SummaryAggregator:
             counts_cost_basis: bool | None,
             counts_entire_amount_spend: bool | None,
             position_disposal_amount: FVal | None = None,
-    ) -> tuple[FVal, FVal]:
+    ) -> tuple[FVal, FVal, FVal]:
         event_amount = _to_fval(row.amount_or_raw)
         disposal_lots, disposal_amount = get_disposal_lots_and_amount(
             entry_type=row.entry_type,
@@ -2174,7 +2237,10 @@ class _SummaryAggregator:
         else:
             row_proceeds = ZERO
 
-        return row_proceeds, row_basis_removed
+        if not recognizes_disposal and not (is_unpriced and counts_cost_basis is not False):
+            disposal_amount = ZERO
+
+        return row_proceeds, row_basis_removed, disposal_amount
 
     def _process_taxable_row(
             self,
@@ -2209,7 +2275,7 @@ class _SummaryAggregator:
 
         rule = None if rule_info is None else rule_info.rule
         if row.direction == CostBasisDirection.SPEND.value:
-            row_proceeds, row_basis_removed = self._process_taxable_spend(
+            row_proceeds, row_basis_removed, disposed = self._process_taxable_spend(
                 row=row,
                 rule=rule,
                 consumed_lots=consumed_lots,
@@ -2222,6 +2288,27 @@ class _SummaryAggregator:
                 counts_entire_amount_spend=counts_entire_amount_spend,
                 position_disposal_amount=position_disposal_amount,
             )
+        else:
+            disposed = ZERO
+
+        account = self.by_account[row.location, row.location_label]
+        if (asset := account.assets.get(row.asset)) is None:
+            asset = account.assets[row.asset] = _AccountAsset(
+                event_asset=row.event_asset,
+                event_location_label=row.event_location_label,
+            )
+        else:
+            if row.event_asset != asset.event_asset:
+                asset.event_asset = None
+            if row.event_location_label != asset.event_location_label:
+                asset.event_location_label = None
+
+        asset.amount_disposed += disposed
+        asset.basis_removed += row_basis_removed
+        asset.total_pnl += row_realized_pnl + row_taxfree_pnl
+        asset.unpriced |= is_unpriced
+        if not is_unpriced:
+            asset.proceeds += row_proceeds
 
         category = classify_pnl_event_category(
             direction=row.direction,
@@ -2235,6 +2322,7 @@ class _SummaryAggregator:
             self.by_category[category.value],
             self.by_asset[row.asset],
             self.by_location[row.location],
+            account,
             self.by_month[month_key],
         ):
             acc.add(
@@ -2374,6 +2462,13 @@ def _build_summary_response(
     ]
     by_asset_rows = _serialize_breakdown_by_abs_pnl(agg.by_asset)
     by_location_rows = _serialize_breakdown_by_abs_pnl(agg.by_location)
+    by_account_rows = [
+        acc.serialize_account(location, label)
+        for (location, label), acc in sorted(
+            agg.by_account.items(),
+            key=lambda item: (-item[1].basis_removed, item[0][0], item[0][1] or '', item[0][1] is None),  # noqa: E501
+        )
+    ]
     by_month_rows = [
         acc.serialize(key)
         for key, acc in sorted(agg.by_month.items(), key=itemgetter(0))
@@ -2453,6 +2548,7 @@ def _build_summary_response(
         len(by_category_rows) +
         len(by_asset_rows) +
         len(by_location_rows) +
+        len(by_account_rows) +
         len(by_month_rows) +
         (1 if len(agg.totals_acc.events) > 0 else 0)
     )
@@ -2486,6 +2582,7 @@ def _build_summary_response(
             'by_category': by_category_rows,
             'by_asset': by_asset_rows,
             'by_location': by_location_rows,
+            'by_account': by_account_rows,
             'by_month': by_month_rows,
         },
         'settings': serialized_settings,
@@ -2581,8 +2678,7 @@ def query_pnl_report_summary(
             filter_query=filter_query,
             prepared_conditions=prepared_conditions,
             scope=agg.issue_scope,
-            is_acb=is_acb,
-            treat_eth2_as_eth=resolved_settings.treat_eth2_as_eth,
+            settings=resolved_settings,
             fiat_cache=agg.fiat_cache,
         )
         open_issues_total = len(matched_issue_ids)
@@ -2684,8 +2780,7 @@ def query_pnl_report_open_issue_ids(
             filter_query=filter_query,
             prepared_conditions=prepared_conditions,
             scope=scope,
-            is_acb=is_acb,
-            treat_eth2_as_eth=resolved_settings.treat_eth2_as_eth,
+            settings=resolved_settings,
             fiat_cache={},
         )
         return matched_issue_ids

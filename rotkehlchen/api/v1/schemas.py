@@ -2049,6 +2049,7 @@ class ModifiableSettingsSchema(Schema):
     auto_create_calendar_reminders = fields.Boolean(load_default=None)
     auto_create_profit_events = fields.Boolean(load_default=None)
     use_asset_collections_in_cost_basis = fields.Boolean(load_default=None)
+    wallet_based_cost_tracking = fields.Boolean(load_default=None)
     ask_user_upon_size_discrepancy = fields.Boolean(load_default=None)
     auto_detect_tokens = fields.Boolean(load_default=None)
     csv_export_delimiter = EmptyAsNoneStringField(
@@ -2191,6 +2192,7 @@ class ModifiableSettingsSchema(Schema):
             suppress_missing_key_msg_services=data['suppress_missing_key_msg_services'],
             auto_create_profit_events=data['auto_create_profit_events'],
             use_asset_collections_in_cost_basis=data['use_asset_collections_in_cost_basis'],
+            wallet_based_cost_tracking=data['wallet_based_cost_tracking'],
             internal_txs_to_repull=data['internal_txs_to_repull'],
             internal_tx_conflict_repull_frequency=data['internal_tx_conflict_repull_frequency'],
             mcp_privacy_mode=data['mcp_privacy_mode'],

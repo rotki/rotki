@@ -414,6 +414,7 @@ def test_spend_consumes_lots_in_method_order(
 
 @pytest.mark.parametrize('method', list(CostBasisMethod))
 @pytest.mark.usefixtures('queried_prices')
+@pytest.mark.parametrize('db_settings', [{'wallet_based_cost_tracking': True}])
 def test_transfer_between_owned_accounts_keeps_the_lot(
         database: DBHandler,
         method: CostBasisMethod,
@@ -436,11 +437,84 @@ def test_transfer_between_owned_accounts_keeps_the_lot(
     assert _spend_row(database, spent) == ([(received, FVal(1))], FVal(500), FVal(1000), FVal(1000))  # noqa: E501
 
 
+@pytest.mark.parametrize(('method', 'expected_basis'), [
+    (CostBasisMethod.FIFO, 1000),
+    (CostBasisMethod.LIFO, 3000),
+    (CostBasisMethod.HIFO, 3000),
+    (CostBasisMethod.ACB, 2000),
+])
+@pytest.mark.usefixtures('queried_prices')
+def test_global_sale_during_matched_transfer(
+        database: DBHandler,
+        method: CostBasisMethod,
+        expected_basis: int,
+) -> None:
+    """An in-flight transfer cannot hide lots or add units to the shared pool on arrival."""
+    events = _init_cost_basis_db(database, method=method)
+    with database.user_write() as cursor:
+        _add_exchange_event(cursor, events, at=1, event_type=HistoryEventType.RECEIVE)
+        _add_evm_event(cursor, events, at=2, event_type=HistoryEventType.RECEIVE)
+        move = _add_asset_movement(cursor, events, at=3, event_subtype=HistoryEventSubType.SPEND)
+        sale = _add_evm_event(cursor, events, at=4, event_type=HistoryEventType.SPEND)
+        arrival = _add_evm_event(cursor, events, at=5, event_type=HistoryEventType.RECEIVE)
+        last = _add_evm_event(cursor, events, at=6, event_type=HistoryEventType.SPEND)
+
+    update_asset_movement_matched_event(
+        events_db=events, asset_movement=move, fee_event=None, matched_event=arrival,
+        is_deposit=False,
+    )
+    assert process_cost_basis(database, database.msg_aggregator)
+    assert _spend_row(database, str(sale.identifier))[2] == FVal(expected_basis)
+    assert _spend_row(database, str(last.identifier))[2:] == (FVal(4000 - expected_basis), ZERO)
+
+
+@pytest.mark.usefixtures('queried_prices')
+def test_wallet_tracking_switch_rebuilds_matched_transfer_lots(database: DBHandler) -> None:
+    """Global FIFO sells both old units. Per-wallet FIFO leaves the transferred one untouched."""
+    events = _init_cost_basis_db(database, taxfree_after_period=4)
+    with database.user_write() as cursor:
+        assert database.get_settings(cursor).wallet_based_cost_tracking is False
+        first = _add_exchange_event(
+            cursor, events, at=1, event_type=HistoryEventType.RECEIVE, amount='2',
+        )
+        move = _add_asset_movement(cursor, events, at=2, event_subtype=HistoryEventSubType.SPEND)
+        arrival = _add_evm_event(cursor, events, at=3, event_type=HistoryEventType.RECEIVE)
+        second = _add_exchange_event(cursor, events, at=4, event_type=HistoryEventType.RECEIVE)
+        sale = _add_exchange_event(
+            cursor, events, at=7, event_type=HistoryEventType.SPEND, amount='2',
+        )
+        wallet_sale = _add_evm_event(cursor, events, at=8, event_type=HistoryEventType.SPEND)
+
+    update_asset_movement_matched_event(
+        events_db=events, asset_movement=move, fee_event=None, matched_event=arrival,
+        is_deposit=False,
+    )
+    for enabled in (False, True, False):
+        with database.user_write() as cursor:
+            database.set_settings(cursor, ModifiableDBSettings(wallet_based_cost_tracking=enabled))
+        assert _rows(database) == []
+        assert process_cost_basis(database, database.msg_aggregator)
+        assert _spend_row(database, str(sale))[2] == FVal(5000 if enabled else 2000)
+        assert wallet_sale.identifier is not None
+        assert _spend_row(database, str(wallet_sale.identifier))[0] == [
+            (str(first if enabled else second), FVal(1)),
+        ]
+        with database.conn.read_ctx() as cursor:
+            assert cursor.execute(
+                'SELECT location_label, realized_pnl, taxfree_pnl FROM event_cost_basis '
+                'WHERE event_identifier=?', (sale,),
+            ).fetchone() == (('kraken', '-2500', '500') if enabled else ('kraken', '0', '1000'))
+
+
 @pytest.mark.parametrize(('method', 'consumed_lot', 'pnl'), [
     (CostBasisMethod.FIFO, 0, 3000),  # the lot received at 1 is the first one acquired
     (CostBasisMethod.LIFO, 1, 1000),
 ])
 @pytest.mark.usefixtures('queried_prices')
+@pytest.mark.parametrize('db_settings', [
+    {'wallet_based_cost_tracking': False},
+    {'wallet_based_cost_tracking': True},
+])
 def test_transferred_lot_keeps_its_acquisition_order(
         database: DBHandler,
         method: CostBasisMethod,
@@ -1772,6 +1846,7 @@ def test_swap_fees_follow_include_fees_in_cost_basis(database: DBHandler) -> Non
     )
 
 
+@pytest.mark.parametrize('db_settings', [{'wallet_based_cost_tracking': True}])
 def test_eth2_pre_shapella_staking_reward_follows_withdrawal_setting(
         database: DBHandler,
 ) -> None:
@@ -3432,6 +3507,7 @@ def test_ens_migration_skips_incomplete_swap(
 
 @pytest.mark.usefixtures('queried_prices')
 @pytest.mark.parametrize('protocol', [CPT_AAVE_V2, CPT_VAULT])
+@pytest.mark.parametrize('db_settings', [{'wallet_based_cost_tracking': True}])
 def test_borrowing_expense_replay(database: DBHandler, protocol: str) -> None:
     """Principal survives checkpoints, further draws and wallet transfers."""
     def debt(at: int, amount: str, borrow: bool, vault: int = 1) -> EvmEvent:
@@ -3552,6 +3628,7 @@ def test_split_borrowing_expense(
 @pytest.mark.parametrize(('protocol', 'delegated_draw'), [
     (CPT_VAULT, False), (CPT_AAVE_V2, False), (CPT_AAVE_V2, True),
 ])
+@pytest.mark.parametrize('db_settings', [{'wallet_based_cost_tracking': True}])
 def test_borrowing_across_wallets(
         database: DBHandler,
         protocol: str,
@@ -4840,6 +4917,7 @@ def test_mid_pass_interruption_and_cancel_resolve_earlier_fixed_issues(
 
 
 @pytest.mark.usefixtures('queried_prices')
+@pytest.mark.parametrize('db_settings', [{'wallet_based_cost_tracking': True}])
 def test_matched_transfer_edit_delete_ignore_unignore_invalidates_counterpart(
         database: DBHandler,
 ) -> None:
@@ -5619,6 +5697,7 @@ def _full_rebuild_rows(database: DBHandler) -> list[tuple[Any, ...]]:
     ],
 )
 @pytest.mark.usefixtures('queried_prices')
+@pytest.mark.parametrize('db_settings', [{'wallet_based_cost_tracking': True}])
 def test_asset_movement_retroactive_match_and_incremental_replay(
         database: DBHandler,
         scenario: str,
@@ -5734,6 +5813,7 @@ def test_asset_movement_retroactive_match_and_incremental_replay(
 
 
 @pytest.mark.usefixtures('queried_prices')
+@pytest.mark.parametrize('db_settings', [{'wallet_based_cost_tracking': True}])
 def test_asset_movement_match_reverse_timestamp_and_uncovered_remainder(
         database: DBHandler,
 ) -> None:
@@ -5785,6 +5865,7 @@ def test_asset_movement_match_reverse_timestamp_and_uncovered_remainder(
     ['source', 'destination_before', 'destination_between', 'destination_reverse'],
 )
 @pytest.mark.usefixtures('queried_prices')
+@pytest.mark.parametrize('db_settings', [{'wallet_based_cost_tracking': True}])
 def test_asset_movement_match_blocked_bucket_falls_back_on_healthy_side(
         database: DBHandler,
         blocked_side: str,
@@ -5900,6 +5981,7 @@ def test_asset_movement_match_one_to_many_repeating_ratio_has_no_dust_or_spuriou
 
 @pytest.mark.parametrize('ignored_leg', ['out', 'in'])
 @pytest.mark.usefixtures('queried_prices')
+@pytest.mark.parametrize('db_settings', [{'wallet_based_cost_tracking': True}])
 def test_asset_movement_match_skips_component_when_leg_action_is_ignored(
         database: DBHandler,
         ignored_leg: str,
@@ -6034,6 +6116,7 @@ def test_asset_movement_match_adding_or_removing_leg_invalidates_spanning_checkp
 
 
 @pytest.mark.usefixtures('queried_prices')
+@pytest.mark.parametrize('db_settings', [{'wallet_based_cost_tracking': True}])
 def test_asset_movement_match_reverse_one_to_many_blocked_sibling_falls_back_cleanly(
         database: DBHandler,
 ) -> None:
@@ -6100,6 +6183,7 @@ def test_asset_movement_match_reverse_one_to_many_blocked_sibling_falls_back_cle
     ],
 )
 @pytest.mark.usefixtures('queried_prices')
+@pytest.mark.parametrize('db_settings', [{'wallet_based_cost_tracking': True}])
 def test_matched_leg_mutation_marks_earlier_leg_stale_and_rewrites(
         database: DBHandler,
         order: str,
@@ -6752,6 +6836,7 @@ def test_reverse_match_intersecting_deferrals_keep_chronological_order(
 
 @pytest.mark.parametrize('checkpoint_interval', [1, 10_000])
 @pytest.mark.usefixtures('queried_prices')
+@pytest.mark.parametrize('db_settings', [{'wallet_based_cost_tracking': True}])
 def test_reverse_match_nested_chained_resumes_preserve_tail_order(
         database: DBHandler,
         checkpoint_interval: int,
@@ -6821,6 +6906,7 @@ def test_reverse_match_nested_chained_resumes_preserve_tail_order(
 
 
 @pytest.mark.usefixtures('queried_prices')
+@pytest.mark.parametrize('db_settings', [{'wallet_based_cost_tracking': True}])
 def test_reverse_match_nested_one_to_many_completes_earlier_in_before_later_in(
         database: DBHandler,
 ) -> None:
@@ -6997,6 +7083,7 @@ def test_one_to_many_reverse_match_unlink_or_purge_marks_earlier_receipt_stale(
 
 
 @pytest.mark.usefixtures('queried_prices')
+@pytest.mark.parametrize('db_settings', [{'wallet_based_cost_tracking': True}])
 def test_spanning_match_pullback_clamps_to_checkpoint_start_ts(
         database: DBHandler,
 ) -> None:
@@ -7410,6 +7497,7 @@ def test_ignore_unignore_matched_leg_marks_earlier_leg_stale_immediately(
     ],
 )
 @pytest.mark.usefixtures('queried_prices')
+@pytest.mark.parametrize('db_settings', [{'wallet_based_cost_tracking': True}])
 def test_reverse_timestamp_deferred_replay_preserves_acquisition_order(
         database: DBHandler,
         method: CostBasisMethod,
@@ -7813,6 +7901,7 @@ def test_outdated_calculation_version_wipes_empty_tables_with_cache_markers(
 
 
 @pytest.mark.usefixtures('queried_prices')
+@pytest.mark.parametrize('db_settings', [{'wallet_based_cost_tracking': True}])
 def test_displaced_asset_movement_match_marks_earlier_leg_stale_immediately(
         database: DBHandler,
 ) -> None:
@@ -10265,6 +10354,7 @@ def test_restoring_displaced_event_recomputes_ignored_from_current_settings(
 
 
 @pytest.mark.usefixtures('queried_prices')
+@pytest.mark.parametrize('db_settings', [{'wallet_based_cost_tracking': True}])
 def test_matched_transfer_uncovered_out_records_missing_cost_basis(
         database: DBHandler,
 ) -> None:
@@ -12558,6 +12648,7 @@ def test_lp_user_pool_separate_share_contract_cost_basis(database: DBHandler) ->
 
 
 @pytest.mark.parametrize('auto_create', [False, True])
+@pytest.mark.parametrize('db_settings', [{'wallet_based_cost_tracking': True}])
 def test_thegraph_partial_withdrawal(database: DBHandler, auto_create: bool) -> None:
     """Only the final excess is income. Preserve principal basis and isolate other accounts."""
     events_db = DBHistoryEvents(database)

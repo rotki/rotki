@@ -14,7 +14,7 @@ from operator import itemgetter
 from typing import TYPE_CHECKING, Any, Final, NamedTuple
 from weakref import WeakKeyDictionary
 
-from rotkehlchen.accounting.cost_basis.lots import BasisSource, CostBasisDirection
+from rotkehlchen.accounting.cost_basis.lots import BasisSource, CostBasisDirection, transfer_basis
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAccountingTreatment
 from rotkehlchen.constants import ZERO
@@ -790,6 +790,12 @@ class MatchedTransferState:
         self._matches: AssetMovementMatches = (
             AssetMovementMatches.empty() if matches is None else matches
         )
+        # Identify each shared pool once, even when a transfer has many outgoing or incoming legs.
+        self._pooled_matches = {
+            match.match_key for match in self._matches.unique
+            if not match.is_cross_asset and match.total_in_amount == match.total_out_amount and
+            len({host.lots.pool_key(bucket) for bucket in match.endpoint_buckets.values()}) == 1
+        } if not host.lots.settings.wallet_based_cost_tracking else set()
         self._event_positions: dict[int, int] = {}
         # OUT legs that an IN leg recorded before them waits for, see `apply_in`.
         self._pending_out_ids: dict[int, AssetMovementMatch] = {}
@@ -933,14 +939,18 @@ class MatchedTransferState:
             return
 
         transit_amount = match.transit_amount_for_out(event.identifier)
-        moved = self._host.lots.transfer(
-            source=source,
-            destination=transit,
-            asset=event.asset,
-            amount=event.amount,
-            destination_amount=transit_amount if transit_amount != event.amount else None,
-            event=event,
-        )
+        if match.match_key in self._pooled_matches:
+            moved = self._host.lots.preview(source, event.amount)
+            self._host.lots.deposit_lots(transit, moved)
+        else:
+            moved = self._host.lots.transfer(
+                source=source,
+                destination=transit,
+                asset=event.asset,
+                amount=event.amount,
+                destination_amount=transit_amount if transit_amount != event.amount else None,
+                event=event,
+            )
         if moved:
             self._host.lots.add_acb_sources(transit, (event.identifier,))
         if is_stale:
@@ -1256,14 +1266,18 @@ class MatchedTransferState:
             else move_amount
         )
         acb_sources = self._host.lots.acb_sources(transit)
-        moved, lot_ids, basis = self._host.move_lots(
-            event=event,
-            source=transit,
-            destination=destination,
-            move_amount=move_amount,
-            dest_amount=dest_amount,
-            received=event,
-        )
+        if match.match_key in self._pooled_matches:
+            moved = self._host.lots.extract(transit, event.asset, move_amount, event)
+            lot_ids, basis = transfer_basis(moved)
+        else:
+            moved, lot_ids, basis = self._host.move_lots(
+                event=event,
+                source=transit,
+                destination=destination,
+                move_amount=move_amount,
+                dest_amount=dest_amount,
+                received=event,
+            )
         if is_last_in:
             self._cleanup_finished_transit(match)
         if is_stale:

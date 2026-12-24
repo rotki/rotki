@@ -233,8 +233,9 @@ def test_cross_chain_bridge_basis_transfer(database: DBHandler) -> None:
     diff.assert_parity(expected_taxable=FVal('600'), expected_free=FVal('800'))
 
 
-def test_same_address_two_evm_chains(database: DBHandler) -> None:
-    """Deliberate divergence (#2438): same EVM address on Ethereum vs Arbitrum uses separate buckets."""  # noqa: E501
+@pytest.mark.parametrize('wallet_based', [False, True])
+def test_same_address_two_evm_chains(database: DBHandler, wallet_based: bool) -> None:
+    """The same address on two chains shares lots only in global mode."""
     events: list[HistoryBaseEntry] = [
         evm_event(
             at=10,
@@ -272,15 +273,20 @@ def test_same_address_two_evm_chains(database: DBHandler) -> None:
         start_ts=ts(0),
         end_ts=ts(100),
         method=CostBasisMethod.FIFO,
-        settings={'taxfree_after_period': TAXFREE_DISABLED},
+        settings={
+            'taxfree_after_period': TAXFREE_DISABLED,
+            'wallet_based_cost_tracking': wallet_based,
+        },
         rules=[
             RuleSpec(event_type=HistoryEventType.RECEIVE, taxable=False),
             RuleSpec(event_type=HistoryEventType.SPEND, taxable=True),
         ],
     )
     diff = run_parity_scenario(database, scenario)
-    # Legacy global pot FIFO consumes the Ethereum $1000 lot (+1500);
-    # new per-bucket FIFO isolates by (location, address) and consumes Arbitrum $2000 lot (+500).
+    if not wallet_based:
+        diff.assert_parity(expected_taxable=FVal('1500'), expected_free=ZERO)
+        return
+
     diff.assert_expected_divergence(
         reason=(
             'DELIBERATE: per-bucket lot isolation by (location, address) '
