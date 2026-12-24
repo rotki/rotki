@@ -496,17 +496,20 @@ class BucketLots[K: Hashable]:
             amount: FVal,
             exclude_bucket: K | None = None,
             exclude_lot_ids: Collection[str] = (),
+            reserved_lots: Iterable[ConsumedLot] = (),
     ) -> list[ConsumedLot]:
         """Describe a transfer within one pool without changing the order or basis of its lots.
 
-        `exclude_bucket` skips quantities already assigned to sibling legs in that transit bucket,
-        and `exclude_lot_ids` skips lots created by the same match so sibling legs do not claim
-        each other's lots.
+        Skip quantities still in transit and those already reserved by deferred receipts.
+        `exclude_lot_ids` also excludes zero-cost lots created by the same match.
         """
         if (manager := self._buckets.get(self.pool_key(source))) is None:
             return []
 
         remaining_reserved: dict[tuple[str, int], FVal] = {}
+        for entry in reserved_lots:
+            key = (entry.lot.lot_id, entry.lot.index)
+            remaining_reserved[key] = remaining_reserved.get(key, ZERO) + entry.amount
         if (
             exclude_bucket is not None and
             (excluded := self._buckets.get(self.pool_key(exclude_bucket))) is not None

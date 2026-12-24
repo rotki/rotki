@@ -605,7 +605,7 @@ def test_global_partial_uncovered_transfer_keeps_covered_lot_once(database: DBHa
         )
         second_buy = _add_evm_event(
             cursor, events, at=3, event_type=HistoryEventType.RECEIVE, amount='1',
-            sequence_index=1,
+            tx_ref=arrival.tx_ref, sequence_index=1,
         )
         sale = _add_evm_event(
             cursor, events, at=4, event_type=HistoryEventType.SPEND, amount='1',
@@ -625,6 +625,53 @@ def test_global_partial_uncovered_transfer_keeps_covered_lot_once(database: DBHa
         FVal(3600),  # 4,000 proceeds - 400 basis
         FVal(400),
         FVal(2000),  # only second_buy (1 ETH @ 2,000) remains
+    )
+
+
+@pytest.mark.usefixtures('queried_prices')
+@pytest.mark.parametrize(('method', 'initial_amount', 'removed', 'remaining'), [
+    (CostBasisMethod.ACB, '0', 1000, 1000),
+    (CostBasisMethod.ACB, '0.4', 1200, 1200),
+    (CostBasisMethod.FIFO, '0.4', 400, 2000),
+    (CostBasisMethod.LIFO, '0.4', 2000, 400),
+    (CostBasisMethod.HIFO, '0.4', 2000, 400),
+])
+def test_global_split_receipts_before_withdrawal(
+        database: DBHandler,
+        method: CostBasisMethod,
+        initial_amount: str,
+        removed: int,
+        remaining: int,
+) -> None:
+    """A shortfall on the first receipt must not consume the second receipt's covered lots."""
+    events = _init_cost_basis_db(database, method=method)
+    with database.user_write() as cursor:
+        first_lots = []
+        if initial_amount != '0':
+            first_lots.append(str(_add_exchange_event(
+                cursor, events, at=1, event_type=HistoryEventType.RECEIVE, amount=initial_amount,
+            )))
+        first = _add_evm_event(cursor, events, at=2, event_type=HistoryEventType.RECEIVE)
+        purchase = _add_exchange_event(cursor, events, at=3, event_type=HistoryEventType.RECEIVE)
+        second = _add_evm_event(cursor, events, at=4, event_type=HistoryEventType.RECEIVE)
+        withdrawal = _add_asset_movement(
+            cursor, events, at=5, event_subtype=HistoryEventSubType.SPEND, amount='2',
+        )
+        assert withdrawal.identifier is not None
+        assert first.identifier is not None and second.identifier is not None
+        _link_match(cursor, withdrawal.identifier, first.identifier)
+        _link_match(cursor, withdrawal.identifier, second.identifier)
+        sale = _add_evm_event(cursor, events, at=6, event_type=HistoryEventType.SPEND)
+
+    assert process_cost_basis(database, database.msg_aggregator)
+    assert _spend_row(database, str(sale.identifier))[2:] == (FVal(removed), FVal(remaining))
+    receipts = _rows_by_id(database, 'lot_created_id, basis_per_unit')
+    first_lots.append(str(first.identifier))  # The uncovered part is a zero-cost lot.
+    assert receipts[first.identifier] == (
+        ','.join(first_lots), '0' if initial_amount == '0' else '400',
+    )
+    assert receipts[second.identifier] == (
+        str(purchase), str(removed) if method == CostBasisMethod.ACB else '2000',
     )
 
 
