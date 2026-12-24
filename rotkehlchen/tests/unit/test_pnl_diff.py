@@ -188,6 +188,22 @@ def test_pnl_reconcile_and_roundtrip(tmp_path: Path) -> None:
     ]
 
 
+def test_pnl_replay_across_schema_versions() -> None:
+    legacy = _result(_entry('reward', '20'))
+    legacy.inputs = {'user_version': 54, 'global_version': 12, 'assets_version': 99}
+    history = _result(_entry('reward', '20'))
+    history.inputs = legacy.inputs | {'user_version': 55, 'global_version': 13}
+    reviews = {('DAI', 'ethereum', 'reward'): Expectation(Pnl(FVal(20)), '10 DAI at 2 USD')}
+    assert compare(legacy, history, baseline=history)['exit_code'] == 0
+    assert check_expectations(legacy, history, reviews, FVal(0))['exit_code'] == 0
+    history.inputs['assets_version'] += 1
+    assert compare(legacy, history)['failures'] == [
+        'Incompatible accounting input: assets_version',
+    ]
+    assert compare(legacy, legacy, baseline=history)['exit_code'] == 2
+    assert check_expectations(legacy, history, reviews, FVal(0))['exit_code'] == 2
+
+
 def test_pnl_lp_coverage_needs_two_observations(tmp_path: Path) -> None:
     full, checkpoint = _result(), _result()
     full.details['lp_gaps'] = [('pool', 'missing price')]

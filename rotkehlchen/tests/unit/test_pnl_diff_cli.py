@@ -1,4 +1,5 @@
 """Exercise the CLI against synthetic encrypted profiles, including commits in the WAL."""
+import argparse
 import json
 import subprocess  # noqa: S404
 import sys
@@ -32,7 +33,9 @@ from rotkehlchen.locations.constants import (
     LOCATION_ARBITRUM_ONE,
     LOCATION_BITMEX,
     LOCATION_ETHEREUM,
+    LOCATION_KRAKEN,
 )
+from rotkehlchen.locations.legacy_chars import location_to_v53_char
 from rotkehlchen.tests.unit.accounting.parity.harness import (
     DEFAULT_EVM_ADDRESS,
     _load_default_accounting_rules,
@@ -40,10 +43,11 @@ from rotkehlchen.tests.unit.accounting.parity.harness import (
     swap_group,
     ts,
 )
+from rotkehlchen.tests.utils.database import _use_prepared_db
 from rotkehlchen.tests.utils.ethereum import TEST_ADDR2
 from rotkehlchen.tests.utils.factories import make_evm_tx_hash
 from rotkehlchen.types import Price, TimestampMS
-from tools.pnl_diff import __main__ as cli, history, snapshot
+from tools.pnl_diff import __main__ as cli, history, review as pnl_review, snapshot
 from tools.pnl_diff.inputs import record_inputs
 from tools.pnl_diff.result import Entry, Pnl, Result
 from tools.pnl_diff.snapshot import fingerprints, read_manifest
@@ -54,6 +58,7 @@ if TYPE_CHECKING:
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.drivers.sqlite import DBConnection
     from rotkehlchen.history.events.structures.base import HistoryBaseEntry
+    from rotkehlchen.user_messages import MessagesAggregator
 
 HAS_LEGACY: Final = find_spec('rotkehlchen.accounting.accountant') is not None
 if HAS_LEGACY:  # The cutover also removes the accounting_update marker.
@@ -252,6 +257,7 @@ def test_pnl_diff_isolated_capture_replay(
     assert 'Groups for review: 2' in run.stdout
     assert not any(path.is_dir() for path in output.iterdir())
     assert (output / GLOBALDB_NAME).is_file()
+    assert not (output / 'review.db').exists()
     assert (output / USERDB_NAME).read_bytes()[:16] != b'SQLite format 3\x00'
     manifest = read_manifest(output)
     assert manifest['inputs']['events_through_end'] == 6
@@ -622,6 +628,63 @@ def test_pnl_non_taxable_receipts(
     diff = json.loads((output / 'legacy_vs_history.json').read_text())
     assert diff['groups'] == []
     assert diff['one_sided_groups']['before_only'] == []
+
+
+@REQUIRES_LEGACY
+@pytest.mark.parametrize('use_in_memory_globaldb', [False])
+def test_pnl_review_migrated_group(
+        user_data_dir: Path,
+        globaldb: GlobalDBHandler,
+        messages_aggregator: MessagesAggregator,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A v53 margin position only has history event IDs after the accounting upgrade."""
+    from rotkehlchen.tests.db.test_db_upgrades import _init_db_with_target_version
+
+    _use_prepared_db(user_data_dir, 'v50_rotkehlchen.db')
+    db = _init_db_with_target_version(
+        target_version=53, user_data_dir=user_data_dir,
+        msg_aggregator=messages_aggregator, resume_from_backup=False,
+    )
+    with db.conn.write_ctx() as cursor:
+        # The upgrade fixture includes obsolete event pairs that no report can deserialize.
+        cursor.execute('DELETE FROM history_events')
+        cursor.execute('DELETE FROM margin_positions')
+        cursor.execute("INSERT OR IGNORE INTO assets(identifier) VALUES ('ETH')")
+        cursor.execute(
+            'INSERT INTO margin_positions(id, location, close_time, profit_loss, pl_currency) '
+            "VALUES ('synthetic', ?, ?, '2', 'ETH')",
+            (location_to_v53_char(LOCATION_KRAKEN), ts(10)),
+        )
+    db.logout()
+    output = tmp_path / 'run'
+    run = _cli(
+        '123', 'run', '--db', user_data_dir / USERDB_NAME, '--global-db', globaldb.filepath(),
+        '--from-ts', str(ts(9)), '--to-ts', str(ts(11)), '--out', output,
+    )
+    assert (output / 'manifest.json').exists(), (run.stdout, run.stderr)
+    with snapshot.open_user(output / USERDB_NAME, '123') as user, user.read_ctx() as cursor:
+        version = cursor.execute("SELECT value FROM settings WHERE name='version'").fetchone()
+        assert version == ('53',)
+    with patch.object(pnl_review, 'read_password', return_value='123'):
+        ids = pnl_review._source_events(
+            args=argparse.Namespace(run=output, password_stdin=True, prior=0, context_asset=None),
+            root=output,
+            group={
+                'asset': 'ETH', 'location': LOCATION_KRAKEN, 'group': 'margin_position_synthetic',
+                'timestamp_ms': ts(10) * 1000,
+            },
+            currency='USD',
+        )
+    assert len(ids) == 1
+    evidence = capsys.readouterr().out
+    assert "'kraken' 'margin_position_synthetic'" in evidence
+    assert "margin/profit 2 'ETH'" in evidence
+    assert 'review.db' in read_manifest(output)['files']
+    (output / 'review.db').unlink()
+    with pytest.raises(ValueError, match='snapshots changed'):
+        read_manifest(output)
 
 
 @pytest.mark.parametrize('pending', ['balances', 'cost_basis', 'neither'])

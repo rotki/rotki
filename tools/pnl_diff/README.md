@@ -50,7 +50,11 @@ The original profile can be open. The CLI uses read-only connections and
 `VACUUM INTO` to include committed WAL pages. A commit detected during capture
 aborts the run. Pause syncing and retry. Each worker gets its own disposable clone.
 Schema upgrades, generated profit events, settings overrides and accounting writes
-stay on those clones.
+stay on those clones. When the user schema needs an upgrade, allow room for an
+additional encrypted copy named `review.db` in each affected run.
+
+The time range filters reported PnL. Historical processing can read the entire
+profile. A later bad event can therefore block a report for an earlier year.
 
 ## Replay a change
 
@@ -68,6 +72,9 @@ period and method. The tolerance can be overridden and is applied to both the
 previous and current comparisons. By default the reference is the history result
 from capture. `--against` selects a reviewed replay of the same capture. It also
 reuses that replay's additional price requests.
+User and global schema versions are recorded for context. Changes to accounting
+settings, rules, asset data version or other compared inputs still make a replay
+inconclusive.
 
 ## Decide which result is supported
 
@@ -86,8 +93,10 @@ uv run python -m tools.pnl_diff review --run "$RUN/candidate" --check
 Listing shows the group numbers from that run's legacy versus history comparison.
 Filter by `--asset`, `--counterparty`, `--kind`, `--change` or `--unreviewed`.
 Numbers stay fixed when filtering but can change between runs. For a selected case,
-the tool opens the original encrypted snapshot read-only and shows the original
-legs, earlier transactions, recorded quotes, related taxability rules, event overrides,
+the tool opens the encrypted source data read-only. When an upgrade ran, it uses
+the copy taken after migration and before profit processing, so migrated settlements
+and locations match the report. It shows the original legs, earlier transactions,
+recorded quotes, related taxability rules, event overrides,
 accounting contributions, generated profit changes and relevant gaps. The rules
 include related rewards even when they produced no realized row. Protocol callbacks
 can apply their own logic. Earlier rows provide context and do not establish

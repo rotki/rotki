@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 FORMAT_VERSION: Final = 1
+REVIEW_DB_NAME: Final = 'review.db'
 REPLAY_FILES: Final = ('history.json', 'prices.json')
 BASELINE_FILES: Final = (USERDB_NAME, GLOBALDB_NAME, 'legacy.json', *REPLAY_FILES)
 
@@ -100,6 +101,8 @@ def snapshot(user_db: Path, global_db: Path, password: str, directory: Path) -> 
 
 def fingerprints(directory: Path, names: tuple[str, ...] = BASELINE_FILES) -> dict[str, str]:
     result = {}
+    if (directory / REVIEW_DB_NAME).is_file():
+        names = (*names, REVIEW_DB_NAME)
     for name in names:
         with (directory / name).open('rb') as source:
             result[name] = hashlib.file_digest(source, 'sha256').hexdigest()

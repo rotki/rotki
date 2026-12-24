@@ -126,7 +126,7 @@ def check_expectations(
     old = _assess(legacy, reviews, tolerance)
     current = _assess(history, reviews, tolerance)
     counts = Counter(row['status'] for row in current.values())
-    if history.failures or legacy.inputs != history.inputs or len(reviews) == 0:
+    if history.failures or legacy.incompatible_inputs(history) or len(reviews) == 0:
         code = 2
     elif counts['differs'] or counts['missing']:
         code = 1

@@ -16,7 +16,13 @@ from tools.pnl_diff.expectations import (
 )
 from tools.pnl_diff.prices import FrozenPrices
 from tools.pnl_diff.result import Result
-from tools.pnl_diff.snapshot import open_user, read_manifest, read_password, reviewed_revision
+from tools.pnl_diff.snapshot import (
+    REVIEW_DB_NAME,
+    open_user,
+    read_manifest,
+    read_password,
+    reviewed_revision,
+)
 
 if TYPE_CHECKING:
     import argparse
@@ -106,8 +112,12 @@ def _source_events(
         currency: str,
 ) -> set[int]:
     asset, _, identifier = _KEY(group)
+    source = args.run / REVIEW_DB_NAME
     with (
-        open_user(root / USERDB_NAME, read_password(args.password_stdin)) as user,
+        open_user(
+            source if source.is_file() else root / USERDB_NAME,
+            read_password(args.password_stdin),
+        ) as user,
         user.read_ctx() as cursor,
     ):
         # A migration can realize income on a different chain from its source transaction.

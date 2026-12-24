@@ -85,6 +85,15 @@ class Result:
         if count:
             self.gaps[name] = count
 
+    def incompatible_inputs(self, other: Self) -> list[str]:
+        """A schema upgrade alone need not change the accounting inputs."""
+        keys = (self.inputs.keys() | other.inputs.keys()) - {'user_version', 'global_version'}
+        return sorted(
+            key for key in keys
+            if key not in self.inputs or key not in other.inputs or
+            self.inputs[key] != other.inputs[key]
+        )
+
     def by_asset(self) -> dict[str, Pnl]:
         by_asset: defaultdict[str, Pnl] = defaultdict(Pnl)
         for entry in self.entries:

@@ -154,11 +154,9 @@ def compare(
     failures = [*before.failures, *after.failures]
     failures.extend(
         f'Incompatible accounting input: {key}'
-        for key in sorted(before.inputs.keys() | after.inputs.keys())
-        if key not in before.inputs or key not in after.inputs or
-        before.inputs[key] != after.inputs[key]
+        for key in before.incompatible_inputs(after)
     )
-    if baseline is not None and (baseline.failures or baseline.inputs != before.inputs):
+    if baseline is not None and (baseline.failures or baseline.incompatible_inputs(before)):
         failures.append('The previous history run is incomplete or used different inputs.')
 
     total = _amounts(before.total, after.total, tolerance)

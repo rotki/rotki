@@ -6,7 +6,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
-from rotkehlchen.constants.misc import DEFAULT_SQL_VM_INSTRUCTIONS_CB
+from rotkehlchen.constants.misc import DEFAULT_SQL_VM_INSTRUCTIONS_CB, USERDB_NAME
 from rotkehlchen.db.dbhandler import DBHandler
 from rotkehlchen.db.settings import CachedSettings, ModifiableDBSettings
 from rotkehlchen.globaldb.handler import GlobalDBHandler
@@ -19,6 +19,7 @@ from tools.pnl_diff.history import run_history
 from tools.pnl_diff.inputs import record_inputs
 from tools.pnl_diff.prices import FrozenPrices
 from tools.pnl_diff.result import Result
+from tools.pnl_diff.snapshot import REVIEW_DB_NAME, open_user
 
 
 def _offline(event: str, _args: tuple[object, ...]) -> None:
@@ -38,6 +39,12 @@ def run(
     messages = MessagesAggregator()
     prices_path = root.parent / 'prices.json'
     prices = FrozenPrices(prices_path)
+    original_version = None
+    if engine == 'history':
+        with open_user(root / 'user' / USERDB_NAME, password) as user, user.read_ctx() as cursor:
+            original_version = int(cursor.execute(
+                "SELECT value FROM settings WHERE name='version'",
+            ).fetchone()[0])
     with ExitStack() as stack:
         globaldb = GlobalDBHandler(
             data_dir=root,
@@ -65,6 +72,10 @@ def run(
                     cost_basis_method=CostBasisMethod.deserialize(method),
                 ))
         record_inputs(db, start, end, result)
+        if original_version is not None and original_version != result.inputs['user_version']:
+            # Migrations can create and renumber events. Save their encrypted source rows
+            # before balance processing splits withdrawals or generates profit events.
+            db.conn.vacuum_into(root.parent / REVIEW_DB_NAME)
 
         # The cache-only special asset lookup needs the EUR collection normally
         # populated by the online Inquirer at application startup.
