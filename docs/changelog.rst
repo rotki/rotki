@@ -10,6 +10,7 @@ Changelog
 * :feature:`7375` The cloud sync icon turns red when automatic premium backups have failed for more than a day while this database has changes that are in no backup. Its tooltip and menu say since when backups are failing and what to do about it. If the rotki server can't be reached or rejects your API key, rotki now also reports the failed backup instead of skipping it silently.
 * :bug:`13992` Outstanding Lido withdrawals now appear in balances after your first request or when you receive a withdrawal receipt from another account.
 * :bug:`-` Uniswap, QuickSwap and Slipstream liquidity positions now count toward net worth even when you exclude NFTs. Cached balances retain their liquidity values, and collection floor prices no longer replace missing position prices.
+* :bug:`13993` Lido withdrawal receipts and Fluid vault NFTs no longer add extra value to your portfolio from NFT sales or collection floor prices.
 * :bug:`-` When the Docker image runs with a session key, an account creation that fails, or one under a name that already exists, no longer leaves a session behind. A premium API secret with non-ASCII characters is now reported as invalid instead of breaking the account creation.
 * :bug:`-` When the Docker image runs with a session key, a request is now checked against the logged-in user again when it is handled, not only when it arrives.
 * :bug:`-` The temporary page the desktop app opens to import addresses from a browser wallet now only listens on this machine, so other devices on your network can no longer send addresses to it.

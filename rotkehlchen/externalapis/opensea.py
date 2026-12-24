@@ -9,6 +9,7 @@ from eth_utils import to_checksum_address
 
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.assets.utils import asset_normalized_value, get_or_create_evm_token
+from rotkehlchen.chain.ethereum.modules.nft.constants import is_protocol_receipt
 from rotkehlchen.chain.ethereum.modules.uniswap.positions import POSITION_MANAGERS
 from rotkehlchen.concurrency import cancellable_sleep
 from rotkehlchen.constants import ZERO
@@ -264,7 +265,8 @@ class Opensea(ExternalServiceWithRecommendedApiKey):
             )
 
         try:
-            last_sale: dict[str, Any] | None = entry.get('last_sale')
+            receipt = is_protocol_receipt(str(entry['contract']))
+            last_sale: dict[str, Any] | None = None if receipt else entry.get('last_sale')
             if last_sale is not None and last_sale.get('payment_token') is not None:
                 if last_sale['payment_token']['symbol'] in {'ETH', 'WETH'}:
                     payment_asset = self.eth_asset
@@ -303,7 +305,7 @@ class Opensea(ExternalServiceWithRecommendedApiKey):
             floor_price, floor_price_asset = ZERO, A_ETH
             collection = None
             # NFT might not be part of a collection
-            if 'collection' in entry:
+            if not receipt and 'collection' in entry:
                 saved_entry = self.collections.get(entry['collection'])
                 if saved_entry is None:
                     try:
@@ -400,6 +402,9 @@ class Opensea(ExternalServiceWithRecommendedApiKey):
         raw_result = self._consume_assets_endpoint(account=account)
         for entry in raw_result:
             try:
+                if is_protocol_receipt(str(entry['contract'])):
+                    continue
+
                 options = {'collection_slug': entry['collection']}
                 collection = self._query(endpoint='collection', options=options)
                 slug = collection['collection']

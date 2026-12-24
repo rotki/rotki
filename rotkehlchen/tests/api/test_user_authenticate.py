@@ -860,6 +860,7 @@ def test_create_with_a_non_ascii_premium_secret_is_a_format_error(
         _disable_session(rotkehlchen_api_server)
 
 
+@pytest.mark.parametrize('use_clean_caching_directory', [True])
 def test_create_for_an_existing_name_mints_no_session(
         rotkehlchen_api_server: APIServer,
         username: str,
