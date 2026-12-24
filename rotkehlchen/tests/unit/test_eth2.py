@@ -1104,6 +1104,44 @@ def _staking_progress_frames(add_message_mock) -> list[dict]:
     ]
 
 
+@pytest.mark.parametrize('has_recipient', [True, False])
+def test_produced_blocks_query_rewards_once_per_new_block(eth2, database, has_recipient):
+    """The proposal slot and reward recipient suffice without a separate block request."""
+    beaconchain = eth2.beacon_inquirer.beaconchain
+    recipient = make_evm_address()
+    proposal = {'validator': {'index': 45555}, 'block': 22779700, 'slot': 12000776}
+    with (
+        patch.object(
+            beaconchain,
+            '_query_chunked_endpoint_with_cursor_pagination',
+            return_value=[proposal, proposal],
+        ),
+        patch.object(beaconchain, '_query_block_data', return_value={
+            'timestamp': 1750833335,
+            'fee_recipient': recipient,
+        }) as block,
+        patch.object(beaconchain, '_query_block_rewards', return_value={
+            'priority_fees': {
+                'amount': '21063674879423491',
+                'recipient': {'address': recipient} if has_recipient else None,
+            },
+        }) as rewards,
+    ):
+        for _ in range(2):  # also skip the stored block on a refetch
+            beaconchain.get_and_store_produced_blocks(indices=[45555], update_cache=False)
+
+    rewards.assert_called_once_with(22779700)
+    if has_recipient:
+        block.assert_not_called()
+    else:
+        block.assert_called_once_with(22779700)
+
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute('SELECT timestamp, location_label, amount FROM history_events').fetchall() == [  # noqa: E501
+            (1750833335000, recipient, '0.021063674879423491'),
+        ]
+
+
 def test_block_productions_report_progress_per_validator(eth2):
     """Test that the beaconcha.in block productions query reports a validator as processed once
     all its proposals are, and one with no proposals right away."""

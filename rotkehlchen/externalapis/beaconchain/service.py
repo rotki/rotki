@@ -17,12 +17,17 @@ from rotkehlchen.chain.ethereum.modules.eth2.progress import (
     StakingEventsProgress,
 )
 from rotkehlchen.chain.ethereum.modules.eth2.structures import ValidatorID
-from rotkehlchen.chain.ethereum.modules.eth2.utils import calculate_query_chunks
+from rotkehlchen.chain.ethereum.modules.eth2.utils import (
+    ETH2_GENESIS_TIMESTAMP,
+    SECONDS_PER_SLOT,
+    calculate_query_chunks,
+)
 from rotkehlchen.concurrency import cancellable_sleep
 from rotkehlchen.constants.timing import DAY_IN_SECONDS, HOUR_IN_SECONDS
 from rotkehlchen.db.cache import DBCacheDynamic, DBCacheStatic
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.settings import CachedSettings
+from rotkehlchen.db.utils import get_query_chunks
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import APIKeyNotAvailable, RemoteError, cause_for_status
 from rotkehlchen.externalapis.interface import (
@@ -678,22 +683,24 @@ class BeaconChain(ExternalServiceWithRecommendedApiKey):
         with self.db.conn.read_ctx() as cursor:
             ethereum_tracked_accounts = self.db.get_blockchain_accounts(cursor).get(SupportedBlockchain.ETHEREUM)  # noqa: E501
         try:
+            block_numbers = list({
+                int(entry['block']) for entry in data if entry.get('block') is not None
+            })
+            with self.db.conn.read_ctx() as cursor:
+                known_blocks = {
+                    row[0] for chunk, placeholders in get_query_chunks(data=block_numbers)
+                    for row in cursor.execute(
+                        f'SELECT is_exit_or_blocknumber FROM eth_staking_events_info '
+                        f'WHERE is_exit_or_blocknumber IN ({placeholders})',
+                        chunk,
+                    )
+                }
+
             for entry in self._entries_with_validator_progress(data, indices, progress):
-                if entry.get('block') is None:
+                if entry.get('block') is None or (blocknumber := int(entry['block'])) in known_blocks:  # noqa: E501
                     continue
 
-                blocknumber = int(entry['block'])
-                with self.db.conn.read_ctx() as cursor:
-                    cursor.execute(
-                        'SELECT COUNT(*) from eth_staking_events_info WHERE is_exit_or_blocknumber IS ?',  # noqa: E501
-                        (blocknumber,),
-                    )
-                    if cursor.fetchone()[0] != 0:
-                        continue
-
-                block_data = self._query_block_data(blocknumber)
                 rewards_data = self._query_block_rewards(blocknumber)
-                timestamp = ts_sec_to_ms(block_data['timestamp'])
                 priority_fees = rewards_data.get('priority_fees', {})
                 priority_fees_recipient = (
                     priority_fees.get('recipient', {}) if isinstance(priority_fees, dict) else {}
@@ -723,10 +730,22 @@ class BeaconChain(ExternalServiceWithRecommendedApiKey):
                     'beaconcha.in produced blocks',
                 ))
 
-                if (fee_recipient_raw := block_data.get(
-                    'fee_recipient',
-                    rewards_data.get('fee_recipient', priority_fees_recipient.get('address')),
-                )) is None:
+                fee_recipient_raw = rewards_data.get('fee_recipient')
+                if fee_recipient_raw is None and isinstance(priority_fees_recipient, dict):
+                    fee_recipient_raw = priority_fees_recipient.get('address')
+
+                # Post-merge execution timestamps are fixed by the proposal slot.
+                slot = entry.get('slot')
+                if type(slot) is int and slot > 0 and fee_recipient_raw is not None:
+                    timestamp = ts_sec_to_ms(Timestamp(
+                        ETH2_GENESIS_TIMESTAMP + slot * SECONDS_PER_SLOT,
+                    ))
+                else:
+                    block_data = self._query_block_data(blocknumber)
+                    timestamp = ts_sec_to_ms(block_data['timestamp'])
+                    fee_recipient_raw = block_data.get('fee_recipient', fee_recipient_raw)
+
+                if fee_recipient_raw is None:
                     raise RemoteError(
                         'Beaconcha.in produced blocks response error. Missing fee recipient',
                         cause=FailureCause.BAD_DATA,
@@ -767,6 +786,8 @@ class BeaconChain(ExternalServiceWithRecommendedApiKey):
                     dbevents.add_history_event(write_cursor=write_cursor, event=block_event)
                     if mev_event is not None:
                         dbevents.add_history_event(write_cursor=write_cursor, event=mev_event)
+
+                known_blocks.add(blocknumber)
 
             if update_cache:
                 with self.db.user_write() as write_cursor:
