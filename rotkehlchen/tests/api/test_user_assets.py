@@ -1160,8 +1160,8 @@ def test_exporting_user_assets_list(
         if with_custom_path:
             assert path in result['file_path']
 
-        zip_file = ZipFile(zip_path)
-        data = json.loads(zip_file.read('assets.json'))
+        with ZipFile(zip_path) as zip_file:
+            data = json.loads(zip_file.read('assets.json'))
         assert int(data['version']) == GLOBAL_DB_VERSION
         assert len(data['assets']) == 3
         assert {
