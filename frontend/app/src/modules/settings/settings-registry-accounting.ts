@@ -1,4 +1,5 @@
 import { msg } from '@/message-key';
+import { isAccountingUpdateEnabled } from '@/modules/core/common/feature-flags';
 import { SettingsCategoryIds, SettingsHighlightIds } from '@/modules/settings/setting-highlight-ids';
 import { accounting, type RegistryEntry } from '@/modules/settings/settings-channels';
 
@@ -102,5 +103,15 @@ export const accountingRegistry = {
       keywords: [msg.$t('accounting_settings.trade.labels.use_asset_collections_in_cost_basis')],
       titleKey: msg.$t('accounting_settings.trade.titles.use_asset_collections_in_cost_basis'),
     },
+  }),
+  walletBasedCostTracking: accounting('walletBasedCostTracking', {
+    anchor: SettingsHighlightIds.WALLET_BASED_COST_TRACKING,
+    search: isAccountingUpdateEnabled()
+      ? {
+          category: SettingsCategoryIds.COST_BASIS,
+          keywords: [msg.$t('accounting_settings.trade.labels.wallet_based_cost_tracking')],
+          titleKey: msg.$t('accounting_settings.trade.titles.wallet_based_cost_tracking'),
+        }
+      : undefined,
   }),
 } satisfies Record<string, RegistryEntry>;

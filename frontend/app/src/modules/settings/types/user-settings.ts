@@ -136,6 +136,7 @@ export const BaseAccountingSettings = z.object({
   includeGasCosts: z.boolean(),
   profitCurrency: z.string().nullish(),
   taxfreeAfterPeriod: z.number().nullish(),
+  walletBasedCostTracking: z.boolean().optional(),
 });
 
 export type BaseAccountingSettings = z.infer<typeof BaseAccountingSettings>;
@@ -147,6 +148,7 @@ const AccountingSettings = z.object({
   negativeBalanceDustThreshold: z.string().default(Defaults.NEGATIVE_BALANCE_DUST_THRESHOLD),
   pnlCsvHaveSummary: z.boolean(),
   pnlCsvWithFormulas: z.boolean(),
+  walletBasedCostTracking: z.boolean().default(false),
 });
 
 export type AccountingSettings = z.infer<typeof AccountingSettings>;
@@ -189,6 +191,7 @@ function getAccountingSettings(settings: UserSettings): AccountingSettings {
     pnlCsvWithFormulas: settings.pnlCsvWithFormulas,
     taxfreeAfterPeriod: settings.taxfreeAfterPeriod,
     useAssetCollectionsInCostBasis: settings.useAssetCollectionsInCostBasis,
+    walletBasedCostTracking: settings.walletBasedCostTracking,
   };
 }
 

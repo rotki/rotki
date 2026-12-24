@@ -76,6 +76,7 @@ export const SettingsHighlightIds = {
   USAGE_ANALYTICS: 'setting-usage-analytics',
   USERDB_INFO: 'setting-userdb-info',
   VERSION_UPDATE_CHECK: 'setting-version-update-check',
+  WALLET_BASED_COST_TRACKING: 'setting-wallet-based-cost-tracking',
 } as const;
 
 export type SettingsHighlightId = typeof SettingsHighlightIds[keyof typeof SettingsHighlightIds];

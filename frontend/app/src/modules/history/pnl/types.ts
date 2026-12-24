@@ -93,7 +93,27 @@ const PnlBreakdownRowSchema = z.object({
 
 export type PnlBreakdownRow = z.infer<typeof PnlBreakdownRowSchema>;
 
+const PnlAccountAssetSchema = z.object({
+  amountDisposed: NumericString,
+  asset: z.string(),
+  basisRemoved: NumericString,
+  eventAsset: z.string().nullable(),
+  eventLocationLabel: z.string().nullable(),
+  proceeds: NumericString,
+  totalPnl: NumericString,
+  unpriced: z.boolean(),
+});
+
+const PnlAccountSchema = PnlBreakdownRowSchema.extend({
+  assets: z.array(PnlAccountAssetSchema),
+  location: z.string(),
+  locationLabel: z.string().nullable(),
+});
+
+export type PnlAccount = z.infer<typeof PnlAccountSchema>;
+
 const PnlBreakdownsSchema = z.object({
+  byAccount: z.array(PnlAccountSchema).optional(),
   byAsset: z.array(PnlBreakdownRowSchema),
   byCategory: z.array(PnlBreakdownRowSchema),
   byLocation: z.array(PnlBreakdownRowSchema),
@@ -102,7 +122,7 @@ const PnlBreakdownsSchema = z.object({
 
 export type PnlBreakdowns = z.infer<typeof PnlBreakdownsSchema>;
 
-/** Snapshot of all 10 `COST_BASIS_SETTINGS` used to materialize cost basis. */
+/** Snapshot of all `COST_BASIS_SETTINGS` used to materialize cost basis. */
 const PnlCostBasisSettingsSchema = z.object({
   costBasisMethod: CostBasisMethodSchema,
   ethStakingTaxableAfterWithdrawalEnabled: z.boolean(),
@@ -115,6 +135,7 @@ const PnlCostBasisSettingsSchema = z.object({
   /** Holding threshold in seconds, or null when tax-free holding period is disabled. */
   taxfreeAfterPeriod: z.number().nullable(),
   treatEth2AsEth: z.boolean(),
+  walletBasedCostTracking: z.boolean().default(false),
 });
 
 export type PnlCostBasisSettings = z.infer<typeof PnlCostBasisSettingsSchema>;

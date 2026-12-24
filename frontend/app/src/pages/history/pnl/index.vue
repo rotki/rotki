@@ -7,6 +7,7 @@ import { msg } from '@/message-key';
 import { NoteLocation } from '@/modules/core/common/notes';
 import AccountingAssistant from '@/modules/history/data-issues/components/AccountingAssistant.vue';
 import PnlBreakdownSection from '@/modules/history/pnl/components/PnlBreakdownSection.vue';
+import PnlCostBasisSection from '@/modules/history/pnl/components/PnlCostBasisSection.vue';
 import PnlEmptyState from '@/modules/history/pnl/components/PnlEmptyState.vue';
 import PnlHealthAlerts from '@/modules/history/pnl/components/PnlHealthAlerts.vue';
 import PnlInsightsRow from '@/modules/history/pnl/components/PnlInsightsRow.vue';
@@ -16,7 +17,6 @@ import PnlReportActions from '@/modules/history/pnl/components/PnlReportActions.
 import PnlReportSkeleton from '@/modules/history/pnl/components/PnlReportSkeleton.vue';
 import PnlReviewChanges from '@/modules/history/pnl/components/PnlReviewChanges.vue';
 import PnlRulesAndSettingsSection from '@/modules/history/pnl/components/PnlRulesAndSettingsSection.vue';
-import PnlTransfersNote from '@/modules/history/pnl/components/PnlTransfersNote.vue';
 import { usePnlReportActions } from '@/modules/history/pnl/use-pnl-report-actions';
 import TablePageLayout from '@/modules/shell/layout/TablePageLayout.vue';
 
@@ -99,6 +99,7 @@ const {
         :custom-range-error="customRangeError"
         :utc-range-label="utcRangeLabel"
         :method="hideReportContent ? undefined : summary?.method"
+        :wallet-based="hideReportContent ? undefined : summary?.settings.walletBasedCostTracking"
         :profit-currency="hideReportContent ? undefined : summary?.profitCurrency"
       />
 
@@ -200,12 +201,11 @@ const {
               :open-data-issues="summary.health.openDataIssues"
             />
 
-            <PnlTransfersNote
-              :applied-rules="summary.appliedRules"
-              :disabled="isSnapshotUpdating"
+            <PnlCostBasisSection
+              :key="loadedPeriodKey"
+              :summary="summary"
+              :disabled="reportPending || isStaleInPeriod"
               :filter="loadedFilter"
-              :profit-currency="summary.profitCurrency"
-              :total-pnl="summary.totals.totalPnl"
             />
 
             <PnlInsightsRow

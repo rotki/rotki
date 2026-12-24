@@ -87,6 +87,14 @@ const items = computed<SettingDisplayItem[]>(() => {
     });
   }
 
+  if (settings.walletBasedCostTracking !== undefined) {
+    entries.push({
+      data: settings.walletBasedCostTracking,
+      key: 'wallet_based_cost_tracking',
+      label: t('account_settings_display.wallet_based_cost_tracking'),
+    });
+  }
+
   entries.push({
     data: formatTaxfreeValue(),
     key: 'taxfree_after_period',
@@ -108,7 +116,7 @@ const items = computed<SettingDisplayItem[]>(() => {
       label: t('account_settings_display.crypto2crypto'),
     },
     {
-      data: settings.includeFeesInCostBasis || false,
+      data: !!settings.includeFeesInCostBasis,
       key: 'include_fees_in_cost_basis',
       label: t('account_settings_display.cost_basis_fees'),
     },

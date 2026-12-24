@@ -16,6 +16,10 @@ import { useRuleEventsLink } from '@/modules/settings/accounting/rule/use-rule-e
 import { anchorId } from '@/modules/settings/settings-actions';
 import FailureStrip from '@/modules/shell/components/FailureStrip.vue';
 
+const emit = defineEmits<{
+  ready: [];
+}>();
+
 const {
   collection,
   fields,
@@ -65,6 +69,7 @@ const {
 onMounted(async () => {
   await applyRouteIntent();
   await refresh();
+  emit('ready');
 });
 </script>
 

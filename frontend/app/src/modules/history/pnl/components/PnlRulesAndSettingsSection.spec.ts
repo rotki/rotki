@@ -102,6 +102,7 @@ function mountSection(props: Partial<InstanceType<typeof PnlRulesAndSettingsSect
         lpProfitCalculationMethod: LiquidityPoolProfitCalculationMethod.HYBRID,
         mainCurrency: 'EUR',
         taxfreeAfterPeriod: 365 * 86400,
+        walletBasedCostTracking: true,
       }),
       unruledEventsCount: 0,
       ...props,
@@ -129,6 +130,7 @@ describe('pnlRulesAndSettingsSection', () => {
       profitCurrency: 'EUR',
       taxfreeAfterPeriod: 365 * 86400,
       treatEth2AsEth: false,
+      walletBasedCostTracking: true,
     });
     expect(settingsDisplay.props('collapsible')).toBe(true);
   });
