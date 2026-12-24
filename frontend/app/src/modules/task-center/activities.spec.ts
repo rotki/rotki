@@ -149,6 +149,7 @@ const samples = new Map<string, readonly unknown[]>([
   ['tokenDetectionActivity', [{ address, chain: 'eth' }]],
   ['txLookupActivity', [{ requestId: 1, txHash: '0x7a1b' }]],
   ['undecodedBreakdownActivity', [undefined]],
+  ['uniswapV3DetectionActivity', [{ address, chain: 'eth' }]],
   ['validatorAddActivity', [{ validatorIndex: '12345' }, { publicKey: '0xb0456681b8a0c7c4d4b1b9a48fa6c1bb4bc2a1c5b62f5a0b39c7fa4e53e0c1c1f3d5c6a8b3d2e1f0a9b8c7d6e5f4a3b2' }]],
   ['validatorsActivity', [undefined]],
 ]);
