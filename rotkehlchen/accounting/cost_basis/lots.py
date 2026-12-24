@@ -17,6 +17,7 @@ from rotkehlchen.accounting.cost_basis.base import (
     CostBasisEvents,
 )
 from rotkehlchen.constants import ONE, ZERO
+from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.fval import FVal
 from rotkehlchen.types import CostBasisMethod, Price, Timestamp
 
@@ -289,16 +290,19 @@ class BucketLots[K: Hashable]:
         }
 
     def restore_state(self, next_order: int, buckets: list[tuple[K, dict[str, Any]]]) -> None:
-        """Replace the lots with ones serialized by `serialize_state`."""
-        self._buckets, self._total_amount, self._total_basis, self._next_order = {}, {}, {}, next_order  # noqa: E501
-        self._acb_sources.clear()
-        self._shared.clear()
+        """Replace the lots with ones serialized by `serialize_state`.
+
+        Raises DeserializationError if a serialized ACB bucket has totals inconsistent with its
+        lots, leaving the current state untouched.
+        """
+        restored: BucketLots[K] = BucketLots(self.settings)
+        restored._next_order = next_order
         for bucket, state in buckets:
             if 'shared_with' in state:
-                self._share(buckets[state['shared_with']][0], bucket)
+                restored._share(buckets[state['shared_with']][0], bucket)
                 continue
 
-            manager = self._for_write(bucket)
+            manager = restored._for_write(bucket)
             is_acb = isinstance(manager, AverageCostBasisMethod)
             total_amount = total_basis = ZERO
             for lot_state in state['lots']:
@@ -308,13 +312,33 @@ class BucketLots[K: Hashable]:
                     total_amount += lot.remaining_amount
                     total_basis += lot.remaining_amount * lot.rate
             if isinstance(manager, AverageCostBasisMethod):
-                manager.current_amount = FVal(state['acb'][0])
-                manager.current_total_acb = FVal(state['acb'][1])
+                if not isinstance(acb := state.get('acb'), list | tuple) or len(acb) != 2:
+                    raise DeserializationError(
+                        f'Inconsistent ACB checkpoint: missing totals for bucket {bucket}',
+                    )
+                try:
+                    current_amount = FVal(acb[0])
+                    current_total_acb = FVal(acb[1])
+                except ValueError as e:
+                    raise DeserializationError(
+                        f'Inconsistent ACB checkpoint: invalid totals {acb} for bucket {bucket}',
+                    ) from e
+                manager.restore_totals(
+                    current_amount=current_amount,
+                    current_total_acb=current_total_acb,
+                )
                 if sources := state.get('acb_sources'):
-                    self._acb_sources[bucket] = set(sources)
+                    restored._acb_sources[bucket] = set(sources)
             else:
-                self._total_amount[bucket] = total_amount
-                self._total_basis[bucket] = total_basis
+                restored._total_amount[bucket] = total_amount
+                restored._total_basis[bucket] = total_basis
+
+        self._buckets = restored._buckets
+        self._total_amount = restored._total_amount
+        self._total_basis = restored._total_basis
+        self._acb_sources = restored._acb_sources
+        self._shared = restored._shared
+        self._next_order = restored._next_order
 
     @staticmethod
     def _average_basis(manager: BaseCostBasisMethod) -> FVal | None:
