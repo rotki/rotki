@@ -33,9 +33,11 @@ accounting flag inside the workers.
   `0`. Values exactly at the threshold pass. `--limit` controls how many groups
   print, default 10. JSON retains every difference.
 - `--check-replay` also processes a separate copy incrementally, marking the last
-  event through the report end stale. It seeds missing materializations first.
+  event through the report end stale. It finishes pending work and seeds missing
+  materializations first, so an older pending edit cannot widen the replay window.
   Small histories may have no earlier checkpoint. Check `checkpoint.json` for
-  `seeded`, `replay_from_ms` and `checkpoint_available` before claiming checkpoint coverage.
+  `seeded`, `replay_from_ms` and `checkpoint_available`. An available checkpoint
+  can still be bypassed if the engine needs to replay an earlier transfer.
 
 **Keep the entire run private.** It contains an encrypted copy of the user database,
 a global database, plaintext financial data, group identifiers, prices and possibly
@@ -154,12 +156,14 @@ individual comparisons.
   input can affect a later sale. A period with no input events is flagged.
   Non-taxable acquisitions still contribute to inventory. A missing quote for
   one can affect future basis without counting as an unpriced realized event.
+  LP gaps are compared only when both passes ran LP profit processing.
 - `legacy.json`, `history.json` and optional `checkpoint.json` contain the rows,
   totals, settings and diagnostics, including missing margin legs and changed
   profit groups. `manifest.json` identifies the revisions, inputs and files.
   A worker crash leaves `failure.json` with each failed stage, status and private
-  log name. A legacy crash still allows the independent history run. A missing
-  report is never treated as a zero result. No failed calculation counts as a match.
+  log name. A legacy crash still allows the independent history run. If a requested
+  worker crashes, including the checkpoint worker, the run has no usable manifest.
+  A missing report is never treated as a zero result.
 
 ## What is held constant
 

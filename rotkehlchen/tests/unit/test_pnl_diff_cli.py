@@ -4,7 +4,8 @@ import subprocess  # noqa: S404
 import sys
 from decimal import getcontext
 from importlib.util import find_spec
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Any, Final
+from unittest.mock import patch
 
 import pytest
 
@@ -17,6 +18,7 @@ from rotkehlchen.constants import ONE
 from rotkehlchen.constants.assets import A_DAI, A_ETH, A_GRT, A_GRT_ARB, A_USD
 from rotkehlchen.constants.misc import GLOBALDB_NAME, USERDB_NAME
 from rotkehlchen.db.accounting_rules import DBAccountingRules
+from rotkehlchen.db.cache import DBCacheStatic, mark_stale_from_ts
 from rotkehlchen.db.filtering import HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.settings import ModifiableDBSettings
@@ -41,7 +43,7 @@ from rotkehlchen.tests.unit.accounting.parity.harness import (
 from rotkehlchen.tests.utils.ethereum import TEST_ADDR2
 from rotkehlchen.tests.utils.factories import make_evm_tx_hash
 from rotkehlchen.types import Price, TimestampMS
-from tools.pnl_diff import history, snapshot
+from tools.pnl_diff import __main__ as cli, history, snapshot
 from tools.pnl_diff.inputs import record_inputs
 from tools.pnl_diff.result import Entry, Pnl, Result
 from tools.pnl_diff.snapshot import fingerprints, read_manifest
@@ -154,6 +156,30 @@ def test_pnl_replay_from_saved_reports(
     changed = json.loads((replay / 'baseline_vs_history.json').read_text())
     assert changed['exit_code'] == 1
     assert changed['total']['delta']['taxable'] == '20'
+
+    def fail_checkpoint(engine: str, *args: Any) -> Result | cli._WorkerFailure:
+        if engine == 'checkpoint':
+            return cli._WorkerFailure(engine, 1)
+        return calculate(engine, *args)
+
+    calculate = cli._calculate
+    with (
+        patch.object(cli, '_calculate', fail_checkpoint),
+        patch.object(cli, 'read_password', return_value=db_password),
+        patch.object(sys, 'argv', [
+            'pnl_diff', 'replay', '--run', str(tmp_path), '--label', 'partial', '--check-replay',
+        ]),
+    ):
+        assert cli.main() == 2
+    partial = tmp_path / 'partial'
+    assert set(json.loads((partial / 'failure.json').read_text())['workers']) == {'checkpoint'}
+    assert not (partial / 'manifest.json').exists()
+    assert not (partial / 'legacy_vs_history.json').exists()
+    # Older captures wrote the manifest before trying the checkpoint worker.
+    with pytest.raises(ValueError, match='worker failure'):
+        snapshot.reviewed_revision(partial, read_manifest(tmp_path))
+    with pytest.raises(ValueError, match='worker failure'):
+        read_manifest(partial)
 
     # A deliberately different expectation must flag even two identical, complete reports.
     negative = _cli(
@@ -596,6 +622,46 @@ def test_pnl_non_taxable_receipts(
     diff = json.loads((output / 'legacy_vs_history.json').read_text())
     assert diff['groups'] == []
     assert diff['one_sided_groups']['before_only'] == []
+
+
+@pytest.mark.parametrize('pending', ['balances', 'cost_basis', 'neither'])
+def test_pnl_replay_settles_pending_work(
+        database: DBHandler,
+        pending: str,
+) -> None:
+    _load_default_accounting_rules(database)
+    with database.user_write() as cursor:
+        database.set_settings(cursor, ModifiableDBSettings(auto_create_profit_events=False))
+        DBHistoryEvents(database).add_history_events(cursor, [
+            evm_event(
+                at=i, amount='10', asset=A_DAI, event_type=HistoryEventType.RECEIVE,
+                event_subtype=HistoryEventSubType.REWARD,
+            ) for i in (10, 20, 30)
+        ])
+    database.invalidate_outdated_historical_balances()
+    database.invalidate_outdated_cost_basis()
+    with (
+        patch('rotkehlchen.tasks.cost_basis.PriceHistorian') as prices,
+        patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', 1),
+    ):
+        prices.return_value.query_historical_price.return_value = Price(ONE)
+        history._process(database, initial := Result())
+        assert not initial.failures
+        if pending != 'neither':
+            with database.user_write() as cursor:
+                mark_stale_from_ts(
+                    cursor, 0,
+                    include_balances=pending == 'balances',
+                    include_cost_basis=pending == 'cost_basis',
+                )
+        history._replay(database, ts(40), replay := Result())
+        assert not replay.failures
+        assert replay.details['seeded'] is (pending != 'neither')
+        assert replay.details['replay_from_ms'] == ts(30) * 1000
+        assert 0 < replay.details['checkpoint_available'] <= replay.details['replay_from_ms']
+    with database.conn.read_ctx() as cursor:
+        for key in (DBCacheStatic.STALE_BALANCES_FROM_TS, DBCacheStatic.STALE_COST_BASIS_FROM_TS):
+            assert database.get_static_cache(cursor, key) is None
 
 
 @pytest.mark.parametrize('use_in_memory_globaldb', [False])

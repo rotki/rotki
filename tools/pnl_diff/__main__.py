@@ -175,6 +175,12 @@ def _compare_run(args: argparse.Namespace) -> int:
     history = _calculate('history', source, output, params, password)
     if isinstance(legacy, _WorkerFailure) or isinstance(history, _WorkerFailure):
         return _inconclusive(output, legacy, history)
+    checkpoint = (
+        _calculate('checkpoint', source, output, params, password) if args.check_replay else None
+    )
+    if isinstance(checkpoint, _WorkerFailure):
+        return _inconclusive(output, checkpoint)
+
     revision = _revision()
     if baseline is None:
         manifest['files'] = fingerprints(source)
@@ -224,10 +230,7 @@ def _compare_run(args: argparse.Namespace) -> int:
         summaries.append(review_summary(checked))
         different |= checked['exit_code'] == 1
         gaps |= checked['exit_code'] == 2
-    if args.check_replay:
-        checkpoint = _calculate('checkpoint', source, output, params, password)
-        if isinstance(checkpoint, _WorkerFailure):
-            return _inconclusive(output, checkpoint)
+    if checkpoint is not None:
         report('history_vs_checkpoint', history, checkpoint)
         if checkpoint.details.get('checkpoint_available') is None:
             note = 'No earlier cost basis checkpoint was available for the incremental pass.'

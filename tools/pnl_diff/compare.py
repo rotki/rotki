@@ -115,6 +115,9 @@ def _coverage(before: Result, after: Result) -> dict[str, Any]:
         if (unpriced := sum(entry.pnl is None for entry in result.entries)) > 0:
             coverage[side].setdefault('unpriced_events', unpriced)
     for name in ('price_misses', 'issues', 'lp_gaps'):
+        if name == 'lp_gaps' and (name in before.details) != (name in after.details):
+            coverage['lp_skipped'] = 'after' if name in before.details else 'before'
+            continue  # Only an executed LP pass can confirm a gap appeared or disappeared.
         left, right = (
             {tuple(item) for item in result.details.get(name, [])}
             for result in (before, after)

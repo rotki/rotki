@@ -188,6 +188,23 @@ def test_pnl_reconcile_and_roundtrip(tmp_path: Path) -> None:
     ]
 
 
+def test_pnl_lp_coverage_needs_two_observations(tmp_path: Path) -> None:
+    full, checkpoint = _result(), _result()
+    full.details['lp_gaps'] = [('pool', 'missing price')]
+    full.gap('lp_gaps', 1)
+    full.gap('unmatched_lp_exits', 2)
+    diff = compare(full, checkpoint)
+    assert diff['exit_code'] == 2
+    assert diff['coverage']['before'] == full.gaps
+    assert 'lp_gaps' not in diff['coverage']
+    assert 'skipped' in publish(tmp_path, 'history_vs_checkpoint', diff, limit=0)
+
+    checkpoint.details['lp_gaps'] = []
+    assert compare(full, checkpoint)['coverage']['lp_gaps'] == {
+        'before_only': [('pool', 'missing price')], 'after_only': [],
+    }
+
+
 @pytest.mark.parametrize(('legacy', 'history', 'old_status', 'new_status', 'exit_code'), [
     ('0', '20', 'differs', 'matches', 0),
     ('20', '0', 'matches', 'differs', 1),

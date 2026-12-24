@@ -3,7 +3,11 @@ from decimal import localcontext
 from typing import TYPE_CHECKING, Any
 
 from rotkehlchen.accounting.cost_basis.lots import CostBasisDirection
-from rotkehlchen.accounting.cost_basis.pnl import RealizedPnlGroupBy, query_realized_pnl
+from rotkehlchen.accounting.cost_basis.pnl import (
+    RealizedPnlGroupBy,
+    get_unprocessed_from_ts,
+    query_realized_pnl,
+)
 from rotkehlchen.accounting.cost_basis.report import iter_cost_basis_event_rows
 from rotkehlchen.db.accounting_rules import DBAccountingRules
 from rotkehlchen.db.cache import DBCacheStatic, mark_stale_from_ts
@@ -75,25 +79,31 @@ def _process(
 
 
 def _replay(db: DBHandler, end: Timestamp, result: Result) -> None:
-    """Use existing checkpoints when possible, seeding them for pre-cutover profiles."""
+    """Settle pending work before marking only the final event stale."""
     db.invalidate_outdated_historical_balances()
     db.invalidate_outdated_cost_basis()
     with db.conn.read_ctx() as cursor:
-        last_event = cursor.execute(
-            'SELECT MAX(timestamp) FROM history_events WHERE timestamp < ?',
-            ((end + 1) * 1000,),
-        ).fetchone()[0]
-        seeded = db.get_static_cache(
-            cursor, DBCacheStatic.LAST_HISTORICAL_BALANCE_PROCESSING_TS,
-        ) is None or cursor.execute('SELECT 1 FROM cost_basis_checkpoints LIMIT 1').fetchone() is None  # noqa: E501
+        processed, stale = db.get_static_caches(cursor, (
+            DBCacheStatic.LAST_HISTORICAL_BALANCE_PROCESSING_TS,
+            DBCacheStatic.STALE_BALANCES_FROM_TS,
+        ))
+        seeded = (
+            processed is None or stale is not None or
+            get_unprocessed_from_ts(cursor, db) is not None or
+            cursor.execute('SELECT 1 FROM cost_basis_checkpoints LIMIT 1').fetchone() is None
+        )
 
     if seeded:
         _process(db, result)
         if result.failures:
             return
 
-    from_ts = TimestampMS(last_event or 0)
     with db.user_write() as cursor:
+        last_event = cursor.execute(
+            'SELECT MAX(timestamp) FROM history_events WHERE timestamp < ?',
+            ((end + 1) * 1000,),
+        ).fetchone()[0]
+        from_ts = TimestampMS(last_event or 0)
         mark_stale_from_ts(cursor, from_ts)
         result.details['seeded'] = seeded
         result.details['replay_from_ms'] = from_ts

@@ -107,6 +107,8 @@ def fingerprints(directory: Path, names: tuple[str, ...] = BASELINE_FILES) -> di
 
 
 def read_manifest(directory: Path) -> dict[str, Any]:
+    if (directory / 'failure.json').exists():
+        raise ValueError('This capture had a worker failure. Capture a new run.')
     manifest = json.loads((directory / 'manifest.json').read_text(encoding='utf8'))
     if not isinstance(manifest, dict) or manifest.get('version') != FORMAT_VERSION:
         raise ValueError('Unsupported PnL run format.')
@@ -128,6 +130,8 @@ def read_manifest(directory: Path) -> dict[str, Any]:
 
 def reviewed_revision(directory: Path, baseline: dict[str, Any]) -> str:
     """Only reuse a reviewed replay made from this capture, including its extra price requests."""
+    if (directory / 'failure.json').exists():
+        raise ValueError('This replay had a worker failure. Choose a completed replay.')
     manifest = json.loads((directory / 'manifest.json').read_text(encoding='utf8'))
     if (
         not isinstance(manifest, dict) or manifest.get('version') != FORMAT_VERSION or

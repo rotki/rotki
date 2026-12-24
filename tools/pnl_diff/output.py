@@ -96,4 +96,9 @@ def publish(
             summary += f' The {label} run flagged {_counts(coverage[side])}.'
     if not coverage['before'] and not coverage['after']:
         summary += ' No coverage gaps detected.'
+    if before != 'legacy' and (skipped := coverage.get('lp_skipped')):
+        label = before if skipped == 'before' else after
+        note = f'The {label} run skipped LP profit processing. LP gaps cannot be compared.'
+        print(note)
+        summary += f' {note}'
     return summary
