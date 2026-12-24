@@ -1,0 +1,634 @@
+"""Exercise the CLI against synthetic encrypted profiles, including commits in the WAL."""
+import json
+import subprocess  # noqa: S404
+import sys
+from decimal import getcontext
+from importlib.util import find_spec
+from typing import TYPE_CHECKING, Final
+
+import pytest
+
+from rotkehlchen.assets.asset import Asset
+from rotkehlchen.chain.ethereum.modules.makerdao.constants import CPT_DSR
+from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings
+from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V2
+from rotkehlchen.chain.evm.decoding.thegraph.constants import CPT_THEGRAPH
+from rotkehlchen.constants import ONE
+from rotkehlchen.constants.assets import A_DAI, A_ETH, A_GRT, A_GRT_ARB, A_USD
+from rotkehlchen.constants.misc import GLOBALDB_NAME, USERDB_NAME
+from rotkehlchen.db.accounting_rules import DBAccountingRules
+from rotkehlchen.db.filtering import HistoryEventFilterQuery
+from rotkehlchen.db.history_events import DBHistoryEvents
+from rotkehlchen.db.settings import ModifiableDBSettings
+from rotkehlchen.exchanges.data_structures import MarginPosition
+from rotkehlchen.exchanges.margin import margin_events
+from rotkehlchen.fval import FVal
+from rotkehlchen.globaldb.handler import GlobalDBHandler
+from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
+from rotkehlchen.history.types import HistoricalPrice, HistoricalPriceOracle
+from rotkehlchen.locations.constants import (
+    LOCATION_ARBITRUM_ONE,
+    LOCATION_BITMEX,
+    LOCATION_ETHEREUM,
+)
+from rotkehlchen.tests.unit.accounting.parity.harness import (
+    DEFAULT_EVM_ADDRESS,
+    _load_default_accounting_rules,
+    evm_event,
+    swap_group,
+    ts,
+)
+from rotkehlchen.tests.utils.ethereum import TEST_ADDR2
+from rotkehlchen.tests.utils.factories import make_evm_tx_hash
+from rotkehlchen.types import Price, TimestampMS
+from tools.pnl_diff import history, snapshot
+from tools.pnl_diff.inputs import record_inputs
+from tools.pnl_diff.result import Entry, Pnl, Result
+from tools.pnl_diff.snapshot import fingerprints, read_manifest
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from rotkehlchen.db.dbhandler import DBHandler
+    from rotkehlchen.db.drivers.sqlite import DBConnection
+    from rotkehlchen.history.events.structures.base import HistoryBaseEntry
+
+HAS_LEGACY: Final = find_spec('rotkehlchen.accounting.accountant') is not None
+if HAS_LEGACY:  # The cutover also removes the accounting_update marker.
+    pytestmark = pytest.mark.accounting_update
+
+REQUIRES_LEGACY: Final = pytest.mark.skipif(
+    not HAS_LEGACY,
+    reason='A fresh dual-engine capture needs the legacy accountant',
+)
+
+
+@pytest.fixture(autouse=True, name='_fast_sqlcipher_kdf')
+def fixture_cli_sqlcipher() -> None:
+    """The CLI reopens these files in independent interpreters with SQLCipher defaults."""
+
+
+def _cli(
+        password: str,
+        *args: str | Path,
+        answers: tuple[str, ...] = (),
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(  # noqa: S603
+        [sys.executable, '-m', 'tools.pnl_diff', *args, '--password-stdin'],
+        check=False, capture_output=True, text=True, input='\n'.join((password, *answers, '')),
+        timeout=120,
+    )
+
+
+@pytest.mark.parametrize('use_in_memory_globaldb', [False])
+def test_pnl_replay_from_saved_reports(
+        database: DBHandler,
+        db_password: str,
+        tmp_path: Path,
+) -> None:
+    """Replaying the saved reports must still work when the old engine is no longer installed."""
+    _load_default_accounting_rules(database)
+    event = evm_event(
+        at=10, amount='10', asset=A_DAI, event_type=HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.REWARD,
+    )
+    with database.user_write() as cursor:
+        database.set_settings(cursor, ModifiableDBSettings(
+            main_currency=A_USD.resolve_to_asset_with_oracles(),
+        ))
+        identifier = DBHistoryEvents(database).add_history_event(cursor, event)
+    assert identifier is not None
+    override = DBAccountingRules(database).add_accounting_rule(
+        event_type=HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.REWARD,
+        counterparty=None,
+        rule=BaseEventSettings(
+            taxable=True, count_entire_amount_spend=False, count_cost_basis_pnl=True,
+        ),
+        links={},
+        event_ids=[identifier],
+    )
+    GlobalDBHandler.add_historical_prices([
+        HistoricalPrice(A_DAI, A_USD, HistoricalPriceOracle.MANUAL, ts(10), Price(FVal(2))),
+    ])
+    snapshot.snapshot(
+        database.user_data_dir / USERDB_NAME, GlobalDBHandler().filepath(), db_password, tmp_path,
+    )
+    record_inputs(database, ts(0), ts(20), saved := Result())
+    saved.save(tmp_path / 'history.json')  # Prior version skipped this reward.
+    saved.total = Pnl(FVal(20))
+    saved.assets = {A_DAI.identifier: saved.total}
+    saved.entries.append(Entry(
+        asset=A_DAI.identifier, group=event.group_identifier, location=event.location,
+        timestamp_ms=event.timestamp, event_id=identifier, kind='receive/reward',
+        counterparty=None, pnl=saved.total,
+    ))
+    saved.save(tmp_path / 'legacy.json')
+    snapshot.write_json(tmp_path / 'prices.json', [])
+    snapshot.write_json(tmp_path / 'manifest.json', {
+        'version': snapshot.FORMAT_VERSION, 'revision': 'synthetic', 'price_policy': 'cache-only',
+        'parameters': {'start': ts(0), 'end': ts(20), 'method': None},
+        'tolerance': '0', 'files': fingerprints(tmp_path),
+    })
+    failed = _cli('wrong-secret', 'replay', '--run', tmp_path, '--label', 'failed')
+    assert failed.returncode == 2
+    failed_dir = tmp_path / 'failed'
+    failure = json.loads((failed_dir / 'failure.json').read_text())
+    assert set(failure['workers']) == {'history'}
+    assert failure['exit_code'] == 2
+    assert 'wrong-secret' not in (failed_dir / failure['workers']['history']['log']).read_text()
+    assert not any(path.is_dir() for path in failed_dir.iterdir())
+    assert not (failed_dir / 'legacy_vs_history.json').exists()
+
+    run = _cli(db_password, 'replay', '--run', tmp_path)
+    assert run.returncode == 1, (run.stdout, run.stderr)
+    assert 'Running legacy' not in run.stdout
+    replay = tmp_path / 'candidate'
+    assert json.loads((replay / 'prices.json').read_text()) == [
+        [A_DAI.identifier, 'USD', ts(10), '2'],
+    ]
+    assert (tmp_path / 'prices.json').read_text().strip() == '[]'
+    diff = json.loads((replay / 'legacy_vs_history.json').read_text())
+    assert diff['exit_code'] == 0
+    assert diff['groups'][0]['change'] == 'now_matches'
+    changed = json.loads((replay / 'baseline_vs_history.json').read_text())
+    assert changed['exit_code'] == 1
+    assert changed['total']['delta']['taxable'] == '20'
+
+    # A deliberately different expectation must flag even two identical, complete reports.
+    negative = _cli(
+        db_password, 'review', '--run', replay, '--case', '1', '--record',
+        answers=('25', '0', 'Deliberate negative control'),
+    )
+    assert negative.returncode == 1, (negative.stdout, negative.stderr)
+    assert f'Event override #{override} receive/reward None taxable=True' in negative.stdout
+    assert 'legacy=differs history=differs' in negative.stdout
+    rerun = _cli(
+        db_password, 'replay', '--run', tmp_path, '--against', 'candidate', '--label', 'again',
+    )
+    assert rerun.returncode == 1, (rerun.stdout, rerun.stderr)
+    again = tmp_path / 'again'
+    assert json.loads((again / 'legacy_vs_history.json').read_text())['different'] is False
+    assert json.loads((again / 'baseline_vs_history.json').read_text())['different'] is False
+    assert json.loads((again / 'reviewed.json').read_text())['history_counts'] == {'differs': 1}
+    assert 'negative control' not in (again / 'summary.md').read_text()
+
+
+@REQUIRES_LEGACY
+@pytest.mark.parametrize('use_in_memory_globaldb', [False])
+def test_pnl_diff_isolated_capture_replay(
+        database: DBHandler,
+        db_password: str,
+        tmp_path: Path,
+) -> None:
+    """An earlier DSR deposit changes basis. After splitting the withdrawal, totals still tie."""
+    _load_default_accounting_rules(database)
+    sale = swap_group(
+        at=40, group_id='sale', location=LOCATION_ETHEREUM, location_label=DEFAULT_EVM_ADDRESS,
+        spend=(A_DAI, '1050'), receive=(A_USD, '1155'),
+    )
+    for leg in sale:
+        leg.timestamp = TimestampMS(leg.timestamp + 999)
+    with database.user_write() as cursor:
+        database.set_settings(cursor, ModifiableDBSettings(
+            main_currency=A_USD.resolve_to_asset_with_oracles(),
+            auto_create_profit_events=True,
+        ))
+        assert DBHistoryEvents(database).add_history_events(cursor, [
+            *swap_group(
+                at=10, group_id='buy', location=LOCATION_ETHEREUM,
+                location_label=DEFAULT_EVM_ADDRESS, spend=(A_USD, '1000'), receive=(A_DAI, '1000'),
+            ),
+            evm_event(
+                at=20, amount='1000', asset=A_DAI, counterparty=CPT_DSR,
+                event_type=HistoryEventType.DEPOSIT,
+                event_subtype=HistoryEventSubType.DEPOSIT_TO_PROTOCOL,
+            ),
+            evm_event(
+                at=30, amount='1050', asset=A_DAI, counterparty=CPT_DSR,
+                event_type=HistoryEventType.WITHDRAWAL,
+                event_subtype=HistoryEventSubType.WITHDRAW_FROM_PROTOCOL,
+            ),
+            *sale,
+        ]) == 6
+    GlobalDBHandler.add_historical_prices([
+        HistoricalPrice(A_DAI, A_USD, HistoricalPriceOracle.MANUAL, ts(30), Price(ONE)),
+    ])
+    user_db = database.user_data_dir / USERDB_NAME
+    output = tmp_path / 'capture'
+    run = _cli(
+        db_password, 'run', '--db', user_db, '--global-db', GlobalDBHandler().filepath(),
+        '--out', output, '--from-ts', str(ts(21)), '--to-ts', str(ts(40)), '--method', 'HIFO',
+        '--check-replay', '--limit', '1',
+    )
+    assert run.returncode == 1, (run.stdout, run.stderr)
+    assert 'method hifo' in run.stdout
+    assert 'Groups for review: 2' in run.stdout
+    assert not any(path.is_dir() for path in output.iterdir())
+    assert (output / GLOBALDB_NAME).is_file()
+    assert (output / USERDB_NAME).read_bytes()[:16] != b'SQLite format 3\x00'
+    manifest = read_manifest(output)
+    assert manifest['inputs']['events_through_end'] == 6
+    assert manifest['inputs']['events_in_period'] == 3
+    legacy = Result.load(output / 'legacy.json')
+    current = Result.load(output / 'history.json')
+    assert legacy.inputs == current.inputs
+    assert legacy.details['legacy_end_boundary_events'] == 2
+    assert legacy.total.taxable == current.total.taxable == 155
+    assert legacy.gaps['missing_acquisitions'] == 1
+    assert current.gaps['open_issues'] > 0
+    assert legacy.failures == current.failures == []
+    diff = json.loads((output / 'legacy_vs_history.json').read_text())
+    assert [group['delta']['taxable'] for group in diff['groups']] == ['50', '-50']
+    assert current.details['changed_profit_groups'] == [diff['groups'][0]['group']]
+    assert diff['groups'][1]['group'] == 'sale'
+    assert diff['groups'][1]['before_entries'][0]['event_id'] is None
+    checkpoint = json.loads((output / 'history_vs_checkpoint.json').read_text())
+    assert checkpoint['different'] is False
+    assert checkpoint['failures'] == []
+    assert 'sale' not in (output / 'summary.md').read_text()
+
+    review = _cli(
+        db_password, 'review', '--run', output, '--case', '1', '--record',
+        answers=('50', '0', 'Private check of returned principal and interest'),
+    )
+    assert review.returncode == 0, (review.stdout, review.stderr)
+    assert 'withdrawal/withdraw from protocol 1050' in review.stdout
+    assert 'deposit/deposit to protocol 1000' in review.stdout
+    assert "trade/spend 1000 'USD'" in review.stdout
+    assert 'Recorded quote in USD: 1' in review.stdout
+    assert 'legacy=missing history=matches' in review.stdout
+    assert 'receive/reward' in review.stdout
+    assert 'amount 50, taxable 50' in review.stdout
+    unreviewed = _cli(db_password, 'review', '--run', output, '--unreviewed')
+    assert unreviewed.returncode == 0
+    assert '1 matching group.' in unreviewed.stdout and '#2' in unreviewed.stdout
+
+    # Neither the generated reward nor the temporary cost basis method reached the original.
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute('SELECT COUNT(*) FROM history_events').fetchone()[0] == 6
+        assert database.get_settings(cursor).cost_basis_method.serialize() == 'fifo'
+    with database.user_write() as cursor:
+        database.set_settings(cursor, ModifiableDBSettings(auto_create_profit_events=False))
+    replay = _cli(db_password, 'replay', '--run', output, '--label', 'head')
+    assert replay.returncode == 1, (replay.stdout, replay.stderr)
+    assert fingerprints(output) == manifest['files']
+    assessed = json.loads((output / 'head' / 'reviewed.json').read_text())
+    assert assessed['history_counts'] == {'matches': 1}
+    assert 'Private check' not in (output / 'head' / 'summary.md').read_text()
+    checked = _cli(db_password, 'review', '--run', output / 'head', '--check')
+    assert checked.returncode == 0
+    assert 'legacy=missing history=matches' in checked.stdout
+    listed = _cli(
+        db_password, 'review', '--run', output / 'head', '--counterparty', CPT_DSR,
+        '--asset', A_DAI.identifier, '--kind', 'receive/reward', '--change', 'unchanged',
+    )
+    assert listed.returncode == 0
+    assert '#1' in listed.stdout and '#2' not in listed.stdout
+    replay_diff = json.loads((output / 'head' / 'legacy_vs_history.json').read_text())
+    assert [g['change'] for g in replay_diff['groups']] == ['unchanged', 'unchanged']
+    same = json.loads((output / 'head' / 'baseline_vs_history.json').read_text())
+    assert same['different'] is False
+    assert same['failures'] == []
+    assert same['exit_code'] == 2  # Missing history remains visible despite agreement.
+
+    reviewed = _cli(
+        db_password, 'replay', '--run', output, '--against', 'head', '--label', 'follow-up',
+    )
+    assert reviewed.returncode == 1, (reviewed.stdout, reviewed.stderr)
+    review_dir = output / 'follow-up'
+    assert 'reference_revision' in json.loads((review_dir / 'manifest.json').read_text())
+    assert json.loads((review_dir / 'baseline_vs_history.json').read_text()) == same
+    (review_dir / 'prices.json').write_text('[]')
+    with pytest.raises(ValueError, match='Reviewed replay changed'):
+        snapshot.reviewed_revision(review_dir, manifest)
+
+    (output / 'legacy.json').write_text('{}')
+    failed = _cli(db_password, 'replay', '--run', output, '--label', 'other')
+    assert failed.returncode == 2
+    assert 'baseline or its snapshots changed' in failed.stderr
+    assert not (output / 'other').exists()
+
+
+@REQUIRES_LEGACY
+def test_pnl_capture_rejects_bad_password(database: DBHandler, tmp_path: Path) -> None:
+    output = tmp_path / 'rejected'
+    failed = _cli(
+        'wrong-secret', 'run', '--db', database.user_data_dir / USERDB_NAME,
+        '--global-db', GlobalDBHandler().filepath(), '--year', '2023', '--out', output,
+    )
+    assert failed.returncode == 2
+    assert 'Check password' in failed.stderr
+    assert 'wrong-secret' not in failed.stderr + failed.stdout
+    assert not output.exists()
+
+
+@REQUIRES_LEGACY
+@pytest.mark.parametrize('use_in_memory_globaldb', [False])
+def test_pnl_bad_event_still_runs_both_workers(
+        database: DBHandler,
+        db_password: str,
+        tmp_path: Path,
+) -> None:
+    """Reproduce the invalid receive/fee combination in the v50 upgrade fixture."""
+    with database.user_write() as cursor:
+        identifier = DBHistoryEvents(database).add_history_event(cursor, evm_event(
+            at=10, amount='10', asset=A_USD, event_type=HistoryEventType.RECEIVE,
+            event_subtype=HistoryEventSubType.REWARD,
+        ))
+        cursor.execute("UPDATE history_events SET subtype='fee' WHERE identifier=?", (identifier,))
+
+    output = tmp_path / 'failed'
+    run = _cli(
+        db_password, 'run', '--db', database.user_data_dir / USERDB_NAME,
+        '--global-db', GlobalDBHandler().filepath(), '--year', '2023', '--out', output,
+    )
+    assert run.returncode == 2, (run.stdout, run.stderr)
+    assert 'Running history' in run.stdout
+    failure = json.loads((output / 'failure.json').read_text())
+    assert 'legacy' in failure['workers']
+    assert 'receive, fee' in (output / 'legacy.log').read_text()
+    assert (output / 'history.json').exists() or 'history' in failure['workers']
+    assert not (output / 'legacy_vs_history.json').exists()
+    assert not any(path.is_dir() for path in output.iterdir())
+
+
+@REQUIRES_LEGACY
+@pytest.mark.parametrize('use_in_memory_globaldb', [False])
+def test_pnl_diff_legacy_callback(
+        database: DBHandler,
+        db_password: str,
+        tmp_path: Path,
+) -> None:
+    """Aave V2 emits additional legacy income on the redeem leg of the withdrawal."""
+    _load_default_accounting_rules(database)
+    adai = Asset('eip155:1/erc20:0x028171bCA77440897B824Ca71D1c56caC55b68A3')
+    events: list[HistoryBaseEntry] = [
+        *swap_group(
+            at=10, group_id='buy', location=LOCATION_ETHEREUM, location_label=DEFAULT_EVM_ADDRESS,
+            spend=(A_USD, '100'), receive=(A_DAI, '100'),
+        ),
+    ]
+    for at, amount, legs in (
+        (20, '100', (
+            (A_DAI, HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED),
+            (adai, HistoryEventType.RECEIVE, HistoryEventSubType.RECEIVE_WRAPPED),
+        )),
+        (30, '120', (
+            (adai, HistoryEventType.SPEND, HistoryEventSubType.RETURN_WRAPPED),
+            (A_DAI, HistoryEventType.WITHDRAWAL, HistoryEventSubType.REDEEM_WRAPPED),
+        )),
+    ):
+        tx_ref = make_evm_tx_hash()
+        events.extend(evm_event(
+            at=at, amount=amount, asset=asset, counterparty=CPT_AAVE_V2,
+            event_type=kind, event_subtype=subtype, tx_ref=tx_ref, sequence_index=index,
+        ) for index, (asset, kind, subtype) in enumerate(legs))
+    with database.user_write() as cursor:
+        database.set_settings(cursor, ModifiableDBSettings(
+            main_currency=A_USD.resolve_to_asset_with_oracles(),
+            auto_create_profit_events=True,
+        ))
+        DBHistoryEvents(database).add_history_events(cursor, events)
+    GlobalDBHandler.add_historical_prices([
+        HistoricalPrice(asset, A_USD, HistoricalPriceOracle.MANUAL, ts(30), Price(ONE))
+        for asset in (A_DAI, adai)
+    ])
+    output = tmp_path / 'run'
+    run = _cli(
+        db_password, 'run', '--db', database.user_data_dir / USERDB_NAME,
+        '--global-db', GlobalDBHandler().filepath(), '--year', '2023', '--out', output,
+    )
+    assert run.returncode == 1, (run.stdout, run.stderr)
+    diff = json.loads((output / 'legacy_vs_history.json').read_text())
+    assert diff['total']['before']['taxable'] == '20'
+    assert diff['total']['delta']['taxable'] == '-20'
+    group, = diff['groups']
+    assert group['group'] == events[-1].group_identifier
+    assert [entry['pnl']['taxable'] for entry in group['before_entries']] == ['20', '0']
+    assert {e['counterparty'] for e in group['before_entries']} == {CPT_AAVE_V2}
+
+
+@REQUIRES_LEGACY
+@pytest.mark.parametrize('use_in_memory_globaldb', [False])
+@pytest.mark.parametrize('taxable_reward', [True, False])
+def test_pnl_cross_chain_reward_source(
+        database: DBHandler,
+        db_password: str,
+        tmp_path: Path,
+        taxable_reward: bool,
+) -> None:
+    """GRT migration income belongs to Arbitrum but the source event is on Ethereum."""
+    _load_default_accounting_rules(database)
+    DBAccountingRules(database).add_accounting_rule(
+        event_type=HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.REWARD,
+        counterparty=CPT_THEGRAPH,
+        rule=BaseEventSettings(
+            taxable=taxable_reward, count_entire_amount_spend=False, count_cost_basis_pnl=True,
+        ),
+        links={},
+        force_update=True,
+    )
+    events = [
+        evm_event(
+            at=1, amount='900', asset=A_GRT, event_type=HistoryEventType.RECEIVE,
+            event_subtype=HistoryEventSubType.NONE,
+        ),
+        evm_event(
+            at=2, amount='900', asset=A_GRT, event_type=HistoryEventType.STAKING,
+            event_subtype=HistoryEventSubType.DEPOSIT_ASSET, counterparty=CPT_THEGRAPH,
+        ),
+        evm_event(
+            at=3, amount='1000', asset=A_GRT, event_type=HistoryEventType.INFORMATIONAL,
+            event_subtype=HistoryEventSubType.NONE, counterparty=CPT_THEGRAPH,
+            extra_data={'delegator_l2': TEST_ADDR2},
+        ),
+        evm_event(
+            at=4, amount='1005', asset=A_GRT_ARB, event_type=HistoryEventType.STAKING,
+            event_subtype=HistoryEventSubType.REMOVE_ASSET, counterparty=CPT_THEGRAPH,
+            location=LOCATION_ARBITRUM_ONE, location_label=TEST_ADDR2,
+        ),
+    ]
+    with database.user_write() as cursor:
+        database.set_settings(cursor, ModifiableDBSettings(
+            main_currency=A_USD.resolve_to_asset_with_oracles(),
+            auto_create_profit_events=True,
+        ))
+        DBHistoryEvents(database).add_history_events(cursor, events)
+    GlobalDBHandler.add_historical_prices([
+        HistoricalPrice(asset, A_USD, HistoricalPriceOracle.MANUAL, ts(3), Price(FVal(4)))
+        for asset in (A_GRT, A_GRT_ARB)
+    ])
+    output = tmp_path / 'migration'
+    run = _cli(
+        db_password, 'run', '--db', database.user_data_dir / USERDB_NAME,
+        '--global-db', GlobalDBHandler().filepath(), '--year', '2023', '--out', output,
+    )
+    assert run.returncode == 1, (run.stdout, run.stderr)
+    withdrawal, *others = json.loads((output / 'legacy_vs_history.json').read_text())['groups']
+    assert withdrawal['before']['taxable'] == '4020'
+    if taxable_reward:
+        assert withdrawal['after']['taxable'] == '20'  # 1005 less the 1000 migrated
+        migration, = others
+        assert migration['location'] == LOCATION_ARBITRUM_ONE
+        assert migration['after']['taxable'] == '400'  # 1000 less the 900 delegated
+    else:
+        assert withdrawal['after']['taxable'] == '0'
+        assert others == []
+    review = _cli(
+        db_password, 'review', '--run', output, '--case', '2' if taxable_reward else '1',
+        '--context-asset', A_GRT.identifier,
+    )
+    assert review.returncode == 0, (review.stdout, review.stderr)
+    assert f"receive/reward 'thegraph' taxable={taxable_reward}" in review.stdout
+    assert 'informational/none 1000' in review.stdout
+    assert 'staking/deposit asset 900' in review.stdout
+
+
+def test_pnl_detects_missing_margin_settlement(database: DBHandler) -> None:
+    position = MarginPosition(
+        location=LOCATION_BITMEX, open_time=ts(1), close_time=ts(2), profit_loss=FVal(5),
+        pl_currency=A_DAI, fee=FVal('0.01'), fee_currency=A_DAI, link='settlement',
+    )
+    pnl, fee = margin_events(position)
+    with database.user_write() as cursor:
+        database.add_margin_positions(cursor, [position])
+        DBHistoryEvents(database).add_history_event(cursor, pnl)
+    record_inputs(database, ts(1), ts(2), result := Result())
+    assert result.gaps['unmatched_margin_legs'] == 1
+    assert result.details['unmatched_margin_groups'] == [fee.group_identifier]
+    with database.user_write() as cursor:
+        DBHistoryEvents(database).add_history_event(cursor, fee)
+    record_inputs(database, ts(1), ts(2), result := Result())
+    assert 'unmatched_margin_legs' not in result.gaps
+
+
+@REQUIRES_LEGACY
+@pytest.mark.parametrize('use_in_memory_globaldb', [False])
+@pytest.mark.parametrize(('asset', 'status'), [(A_USD, 0), (A_DAI, 2)])
+def test_pnl_ignored_and_unpriced_rewards(
+        database: DBHandler,
+        db_password: str,
+        tmp_path: Path,
+        asset: Asset,
+        status: int,
+) -> None:
+    _load_default_accounting_rules(database)
+    rewards = [
+        evm_event(
+            at=10 + i, amount='10', asset=currency, event_type=HistoryEventType.RECEIVE,
+            event_subtype=HistoryEventSubType.REWARD,
+        ) for i, currency in enumerate((asset, A_USD, A_ETH))
+    ]
+    with database.user_write() as cursor:
+        database.set_settings(cursor, ModifiableDBSettings(
+            main_currency=A_USD.resolve_to_asset_with_oracles(),
+        ))
+        DBHistoryEvents(database).add_history_events(cursor, rewards)
+        database.add_to_ignored_action_ids(cursor, [rewards[1].group_identifier])
+        database.add_to_ignored_assets(cursor, A_ETH)
+
+    run = _cli(
+        db_password, 'run', '--db', database.user_data_dir / USERDB_NAME,
+        '--global-db', GlobalDBHandler().filepath(), '--year', '2023', '--out', tmp_path / 'run',
+    )
+    assert run.returncode == status, (run.stdout, run.stderr)
+    for engine in ('legacy', 'history'):
+        report = Result.load(tmp_path / 'run' / f'{engine}.json')
+        assert [e.group for e in report.entries] == [rewards[0].group_identifier]
+        if asset == A_USD:
+            assert report.total.taxable == 10
+            assert report.gaps == {}
+        else:
+            assert report.entries[0].pnl is None
+            assert report.gaps['price_misses'] == report.gaps['unpriced_events'] == 1
+
+
+@pytest.mark.parametrize('use_in_memory_globaldb', [False])
+def test_pnl_snapshot_rejects_concurrent_commit(
+        database: DBHandler,
+        db_password: str,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    vacuum = snapshot.DBConnection.vacuum_into
+
+    def concurrent_commit(connection: DBConnection, target: Path) -> None:
+        vacuum(connection, target)
+        if target.name == USERDB_NAME:
+            with database.user_write() as cursor:
+                database.add_to_ignored_action_ids(cursor, ['new ignored group'])
+
+    monkeypatch.setattr(snapshot.DBConnection, 'vacuum_into', concurrent_commit)
+    with pytest.raises(ValueError, match='changed during capture'):
+        snapshot.snapshot(
+            database.user_data_dir / USERDB_NAME, GlobalDBHandler().filepath(), db_password,
+            tmp_path,
+        )
+
+
+@REQUIRES_LEGACY
+def test_pnl_capture_rejects_empty_globaldb(
+        database: DBHandler,
+        db_password: str,
+        tmp_path: Path,
+) -> None:
+    (empty := tmp_path / GLOBALDB_NAME).touch()
+    failed = _cli(
+        db_password, 'run', '--db', database.user_data_dir / USERDB_NAME,
+        '--global-db', empty, '--year', '2023', '--out', output := tmp_path / 'rejected',
+    )
+    assert failed.returncode == 2
+    assert 'Expected a price_history table' in failed.stderr
+    assert not output.exists()
+
+
+@pytest.mark.parametrize('failed_stage', ['balances', 'cost_basis'])
+def test_pnl_incomplete_processing(
+        database: DBHandler,
+        monkeypatch: pytest.MonkeyPatch,
+        failed_stage: str,
+) -> None:
+    with database.user_write() as cursor:
+        database.set_settings(cursor, ModifiableDBSettings(auto_create_profit_events=False))
+    monkeypatch.setattr(
+        history, 'process_historical_balances', lambda *a, **kw: failed_stage != 'balances',
+    )
+    monkeypatch.setattr(history, 'process_cost_basis', lambda *a: False)
+    result = Result()
+    history._process(database, result)
+    assert result.failures == [
+        'Historical balance processing did not finish.' if failed_stage == 'balances'
+        else 'Cost basis processing did not finish.',
+    ]
+
+
+def test_pnl_reconciliation_preserves_report_precision(
+        database: DBHandler,
+        monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The report adds the cancelling terms first, the timestamp-ordered export adds them last."""
+    precision = getcontext().prec
+    large = FVal(f'1e{precision}')
+    result = Result(entries=[
+        Entry('ETH', 'ethereum', 'income', i, i, 'receive/reward', None, Pnl(amount))
+        for i, amount in enumerate((large, ONE, -large))
+    ])
+    filters = HistoryEventFilterQuery.make()
+    monkeypatch.setattr(history, 'query_realized_pnl', lambda *args, **kwargs: {
+        'total_realized_pnl': '1',
+        'total_taxfree_pnl': '0',
+        'breakdown': [{'group_key': 'ETH', 'realized_pnl': '1', 'taxfree_pnl': '0'}],
+    })
+    history._read_report(database, filters, result)
+    assert result.by_asset()['ETH'].taxable == 0
+    history._reconcile(database, filters, result)
+    assert result.failures == []
+    assert result.total.taxable == 1
+    assert result.details['reconciled_at_precision'] > precision
+    assert getcontext().prec == precision
+
+    del result.entries[1]
+    history._reconcile(database, filters, result)
+    assert result.failures == ['Event contributions do not reconcile with asset PnL.']
