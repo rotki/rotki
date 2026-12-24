@@ -633,17 +633,17 @@ class AverageCostBasisMethod(BaseCostBasisMethod):
             after_remaining = head_event.remaining_amount.num
             used_num = used_amount.num
             if after_remaining == _DECIMAL_ZERO:
-                remaining = self._adjust_current_amount(-before_remaining)
+                remaining = self._adjust_current_amount(before_remaining.copy_negate())
             elif (
                 before_remaining - after_remaining == used_num and
                 after_remaining + used_num == before_remaining
             ):
-                remaining = self._adjust_current_amount(-used_num)
+                remaining = self._adjust_current_amount(used_num.copy_negate())
             elif after_remaining == before_remaining:
                 remaining = prev_amount
             else:
                 # Partial consumption rounded on the head lot itself; reflect its exact change.
-                self._adjust_current_amount(-before_remaining)
+                self._adjust_current_amount(before_remaining.copy_negate())
                 remaining = self._adjust_current_amount(after_remaining)
 
         self.current_total_acb *= remaining / prev_amount

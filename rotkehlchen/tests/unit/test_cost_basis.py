@@ -1636,6 +1636,26 @@ def test_acb_spend_at_lot_boundary(
     assert lots.amount_remaining('pool') == lots.basis_remaining('pool') == ZERO
 
 
+@pytest.mark.parametrize('full_spend', [True, False], ids=['full', 'partial'])
+def test_acb_spend_preserves_wide_lot_precision(full_spend: bool) -> None:
+    """Negating a lot wider than the Decimal context must preserve its low digits."""
+    lots: BucketLots[str] = BucketLots(DBSettings(cost_basis_method=CostBasisMethod.ACB))
+    wide = FVal('1.' + '0' * 77 + '8')
+    lots.obtain('pool', 'first', wide, FVal(2), Timestamp(1))
+    lots.obtain('pool', 'second', FVal('1e-78'), FVal(2), Timestamp(2))
+    lots.obtain('pool', 'third', FVal('1e-78'), FVal(2), Timestamp(3))
+
+    first = lots.spend('pool', A_ETH, wide if full_spend else ONE, Timestamp(4))
+    assert first.uncovered_amount == ZERO
+    remainder = FVal('2e-78' if full_spend else '1e-77')
+    assert lots.amount_remaining('pool') == remainder
+    assert lots.basis_remaining('pool') == remainder * 2
+    second = lots.spend('pool', A_ETH, remainder, Timestamp(5))
+    assert second.uncovered_amount == ZERO
+    assert second.basis_removed == remainder * 2
+    assert lots.amount_remaining('pool') == lots.basis_remaining('pool') == ZERO
+
+
 @pytest.mark.parametrize('restore', ['none', 'before_spend', 'after_spend'])
 def test_acb_positive_residual_followup_acquisition_pricing(restore: str) -> None:
     """A positive rounding residual must not distort subsequent ACB pool repricing."""
