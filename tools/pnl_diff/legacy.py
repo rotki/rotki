@@ -10,6 +10,7 @@ from rotkehlchen.db.filtering import HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.errors.misc import AccountingError
 from rotkehlchen.history.events.structures.base import HistoryBaseEntry
+from rotkehlchen.history.events.structures.types import EventDirection
 from rotkehlchen.types import Timestamp
 from tools.pnl_diff.result import Entry, Pnl, Result
 
@@ -55,6 +56,11 @@ class _RecordingAccountant(Accountant):
         finally:
             if isinstance(source, HistoryBaseEntry) and source.get_timestamp() >= start_ts:
                 for event in processed[before:]:
+                    if (
+                        event.taxable_amount == event.pnl.taxable == event.pnl.free == ZERO and
+                        (event.extra_data or {}).get('direction') == EventDirection.IN.serialize()
+                    ):
+                        continue  # The acquisition adds inventory without realizing PnL.
                     # The legacy pot uses a zero price for acquisitions when the lookup
                     # fails. Keep those distinct from a genuinely priced zero.
                     missing = (

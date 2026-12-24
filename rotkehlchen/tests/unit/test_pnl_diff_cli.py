@@ -405,7 +405,8 @@ def test_pnl_diff_legacy_callback(
     assert diff['total']['delta']['taxable'] == '-20'
     group, = diff['groups']
     assert group['group'] == events[-1].group_identifier
-    assert [entry['pnl']['taxable'] for entry in group['before_entries']] == ['20', '0']
+    # Only the interest is realized. The non-taxable return of principal adds inventory.
+    assert [entry['pnl']['taxable'] for entry in group['before_entries']] == ['20']
     assert {e['counterparty'] for e in group['before_entries']} == {CPT_AAVE_V2}
 
 
@@ -543,6 +544,58 @@ def test_pnl_ignored_and_unpriced_rewards(
         else:
             assert report.entries[0].pnl is None
             assert report.gaps['price_misses'] == report.gaps['unpriced_events'] == 1
+
+
+@REQUIRES_LEGACY
+@pytest.mark.parametrize('use_in_memory_globaldb', [False])
+def test_pnl_non_taxable_receipts(
+        database: DBHandler,
+        db_password: str,
+        tmp_path: Path,
+) -> None:
+    """Keep acquisitions in inventory without reporting a realized zero or a missing gain."""
+    _load_default_accounting_rules(database)
+    receipts = [
+        evm_event(
+            at=10 + i, amount='10', asset=currency, event_type=HistoryEventType.RECEIVE,
+            event_subtype=HistoryEventSubType.NONE,
+        ) for i, currency in enumerate((A_DAI, A_ETH))
+    ]
+    with database.user_write() as cursor:
+        database.set_settings(cursor, ModifiableDBSettings(
+            main_currency=A_USD.resolve_to_asset_with_oracles(),
+        ))
+        identifiers: list[int] = []
+        for event in receipts:
+            identifier = DBHistoryEvents(database).add_history_event(cursor, event)
+            assert identifier is not None
+            identifiers.append(identifier)
+    DBAccountingRules(database).add_accounting_rule(
+        event_type=HistoryEventType.RECEIVE, event_subtype=HistoryEventSubType.NONE,
+        counterparty=None,
+        rule=BaseEventSettings(
+            taxable=False, count_entire_amount_spend=False, count_cost_basis_pnl=False,
+        ),
+        links={},
+        event_ids=identifiers,
+    )
+    GlobalDBHandler.add_historical_prices([
+        HistoricalPrice(A_ETH, A_USD, HistoricalPriceOracle.MANUAL, ts(11), Price(FVal(2))),
+    ])
+    output = tmp_path / 'run'
+    run = _cli(
+        db_password, 'run', '--db', database.user_data_dir / USERDB_NAME,
+        '--global-db', GlobalDBHandler().filepath(), '--year', '2023', '--out', output,
+    )
+    assert run.returncode == 2, (run.stdout, run.stderr)
+    for engine in ('legacy', 'history'):
+        report = Result.load(output / f'{engine}.json')
+        assert report.entries == []
+        assert 'unpriced_events' not in report.gaps
+        assert report.gaps['price_misses'] == 1
+    diff = json.loads((output / 'legacy_vs_history.json').read_text())
+    assert diff['groups'] == []
+    assert diff['one_sided_groups']['before_only'] == []
 
 
 @pytest.mark.parametrize('use_in_memory_globaldb', [False])

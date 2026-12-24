@@ -152,6 +152,8 @@ individual comparisons.
   events, skipped rules and open issues measure different things. Review missing
   acquisitions and issues before the period as well. A stopped balance or missing
   input can affect a later sale. A period with no input events is flagged.
+  Non-taxable acquisitions still contribute to inventory. A missing quote for
+  one can affect future basis without counting as an unpriced realized event.
 - `legacy.json`, `history.json` and optional `checkpoint.json` contain the rows,
   totals, settings and diagnostics, including missing margin legs and changed
   profit groups. `manifest.json` identifies the revisions, inputs and files.
