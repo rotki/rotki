@@ -387,6 +387,7 @@ def test_pnl_period() -> None:
     (['--tolerance', 'nan'], 'finite and nonnegative'),
     (['--tolerance', 'inf'], 'finite and nonnegative'),
     (['--limit', '-1'], 'nonnegative'),
+    ([], 'Capture on a revision with both engines. Use replay here.'),
 ])
 def test_pnl_invalid_arguments(
         tmp_path: Path,

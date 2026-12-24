@@ -61,8 +61,6 @@ if TYPE_CHECKING:
     from rotkehlchen.user_messages import MessagesAggregator
 
 HAS_LEGACY: Final = find_spec('rotkehlchen.accounting.accountant') is not None
-if HAS_LEGACY:  # The cutover also removes the accounting_update marker.
-    pytestmark = pytest.mark.accounting_update
 
 REQUIRES_LEGACY: Final = pytest.mark.skipif(
     not HAS_LEGACY,

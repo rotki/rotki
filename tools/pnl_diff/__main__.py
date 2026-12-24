@@ -1,4 +1,4 @@
-"""Compare both engines locally, then replay on the same inputs after a code change."""
+"""Replay history against a saved dual-engine capture and review the differences."""
 import argparse
 import json
 import os
@@ -8,7 +8,6 @@ import subprocess  # noqa: S404
 import sys
 import tempfile
 from datetime import datetime
-from importlib.util import find_spec
 from pathlib import Path
 from typing import Any, Final, NamedTuple
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -29,7 +28,6 @@ from tools.pnl_diff.snapshot import (
     read_manifest,
     read_password,
     reviewed_revision,
-    snapshot,
     write_json,
 )
 
@@ -98,7 +96,6 @@ def _calculate(
         worker = subprocess.run(
             [sys.executable, '-m', 'tools.pnl_diff.worker'],
             input=json.dumps({**params, 'engine': engine, 'root': temp, 'password': password}),
-            env=os.environ | {'ROTKI_ACCOUNTING_UPDATE': 'True'},
             capture_output=True,
             text=True,
             check=False,
@@ -113,29 +110,15 @@ def _calculate(
 
 
 def _setup(args: argparse.Namespace) -> tuple[Path, Path, Path, dict[str, Any]]:
-    if args.command == 'run':
-        start, end = _period(args)
-        reference = source = output = args.out.resolve()
-        params = {'start': start, 'end': end, 'method': args.method}
-        manifest = {
-            'version': FORMAT_VERSION,
-            'revision': _revision(),
-            'parameters': params,
-            'year': args.year,
-            'timezone': args.timezone if args.year is not None else None,
-            'price_policy': 'cache-only',
-        }
-    else:
-        for label in (args.label, args.against):
-            if label is not None and not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', label):
-                raise ValueError('Use a single directory name for --label and --against.')
-        reference = source = args.run.resolve()
-        manifest = read_manifest(source)
-        if args.against is not None:
-            reference = source / args.against
-            manifest['reference_revision'] = reviewed_revision(reference, manifest)
-        output = source / args.label
-
+    for label in (args.label, args.against):
+        if label is not None and not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', label):
+            raise ValueError('Use a single directory name for --label and --against.')
+    reference = source = args.run.resolve()
+    manifest = read_manifest(source)
+    if args.against is not None:
+        reference = source / args.against
+        manifest['reference_revision'] = reviewed_revision(reference, manifest)
+    output = source / args.label
     if output.is_relative_to(REPO):
         raise ValueError('Choose a private output directory outside this repository.')
     if output.exists():
@@ -143,38 +126,32 @@ def _setup(args: argparse.Namespace) -> tuple[Path, Path, Path, dict[str, Any]]:
     return source, reference, output, manifest
 
 
-def _compare_run(args: argparse.Namespace) -> int:
-    source, reference, output, manifest = _setup(args)
-    params = manifest['parameters']
-    tolerance = FVal(
-        manifest.get('tolerance', '0') if args.tolerance is None else args.tolerance,
-    )
+def _tolerance(value: str) -> FVal:
+    tolerance = FVal(value)
     if not tolerance.num.is_finite() or tolerance < 0:
         raise ValueError('Tolerance must be finite and nonnegative.')
-    if args.command == 'run' and find_spec('rotkehlchen.accounting.accountant') is None:
+    return tolerance
+
+
+def _compare_run(args: argparse.Namespace) -> int:
+    tolerance = _tolerance(args.tolerance) if args.tolerance is not None else None
+    if args.command == 'run':
+        _period(args)
         raise ValueError('Capture on a revision with both engines. Use replay here.')
-    reviews = load_expectations(source, manifest) if args.command == 'replay' else {}
+
+    source, reference, output, manifest = _setup(args)
+    params = manifest['parameters']
+    if tolerance is None:
+        tolerance = _tolerance(manifest.get('tolerance', '0'))
+    reviews = load_expectations(source, manifest)
     password = read_password(args.password_stdin)
     output.mkdir(mode=0o700, parents=True)
-    if args.command == 'run':
-        user_db = args.db.resolve()
-        global_db = args.global_db or user_db.parent.parent.parent / GLOBALDIR_NAME / GLOBALDB_NAME
-        try:
-            snapshot(user_db, global_db, password, output)
-        except (ValueError, OSError, KeyboardInterrupt):
-            for name in (USERDB_NAME, GLOBALDB_NAME):
-                (output / name).unlink(missing_ok=True)
-            output.rmdir()
-            raise
-        legacy = _calculate('legacy', source, output, params, password)
-        baseline = None
-    else:
-        legacy = Result.load(source / 'legacy.json')
-        baseline = Result.load(reference / 'history.json')
-        shutil.copyfile(reference / 'prices.json', output / 'prices.json')
+    legacy = Result.load(source / 'legacy.json')
+    baseline = Result.load(reference / 'history.json')
+    shutil.copyfile(reference / 'prices.json', output / 'prices.json')
     history = _calculate('history', source, output, params, password)
-    if isinstance(legacy, _WorkerFailure) or isinstance(history, _WorkerFailure):
-        return _inconclusive(output, legacy, history)
+    if isinstance(history, _WorkerFailure):
+        return _inconclusive(output, history)
     checkpoint = (
         _calculate('checkpoint', source, output, params, password) if args.check_replay else None
     )
@@ -182,12 +159,9 @@ def _compare_run(args: argparse.Namespace) -> int:
         return _inconclusive(output, checkpoint)
 
     revision = _revision()
-    if baseline is None:
-        manifest['files'] = fingerprints(source)
-    else:
-        manifest['baseline_files'] = manifest.pop('files')
-        manifest['replay_files'] = fingerprints(output, REPLAY_FILES)
-        manifest['replay_revision'] = revision
+    manifest['baseline_files'] = manifest.pop('files')
+    manifest['replay_files'] = fingerprints(output, REPLAY_FILES)
+    manifest['replay_revision'] = revision
     manifest['inputs'] = history.inputs
     manifest['tolerance'] = str(tolerance)
     write_json(output / 'manifest.json', manifest)
@@ -222,8 +196,7 @@ def _compare_run(args: argparse.Namespace) -> int:
         gaps |= bool(diff['coverage']['before'] or diff['coverage']['after'])
 
     report('legacy_vs_history', legacy, history, baseline)
-    if baseline is not None:
-        report('baseline_vs_history', baseline, history)
+    report('baseline_vs_history', baseline, history)
     if reviews:
         checked = check_expectations(legacy, history, reviews, tolerance)
         write_json(output / 'reviewed.json', checked)
@@ -250,7 +223,7 @@ def _compare_run(args: argparse.Namespace) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
-    run = commands.add_parser('run', help='Capture and compare legacy and history-based PnL')
+    run = commands.add_parser('run', help='Capture requires a revision with both engines')
     run.add_argument('--db', type=Path, required=True, help='Encrypted user database')
     run.add_argument('--global-db', type=Path, help='Matching global.db (inferred for profiles)')
     run.add_argument('--out', type=Path, required=True, help='New directory outside the repo')

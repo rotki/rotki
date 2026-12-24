@@ -7,8 +7,10 @@ the available inputs.
 
 ## Capture a tax year
 
-From the repository root on a revision with both accountants, use a private directory
-outside the checkout. The directory must be new. For a standard rotki profile the
+Capture on a revision with both accountants that supports your database schema.
+[2041399f63](https://github.com/rotki/rotki/commit/2041399f631bfe058f1c2528758a1106fc66c4ed)
+is the dual-engine revision used to verify the cutover. Run the command from that
+checkout's root and choose a new private directory outside it. For a standard rotki profile the
 tool finds `global/global.db` beside `users/`. Pass `--global-db` explicitly when
 the files are laid out differently. Use the global database from the same installation.
 
@@ -20,8 +22,7 @@ uv run python -m tools.pnl_diff run \
 ```
 
 The password prompt hides input. For a password manager, pipe one line to
-`--password-stdin`. Never put the password on the command line. The tool enables the
-accounting flag inside the workers.
+`--password-stdin`. Never put the password on the command line.
 
 - `--year` uses UTC by default. Alternatively pass `--from-ts` and `--to-ts` as
   inclusive Unix seconds. Both sides include the last millisecond of the ending
@@ -58,11 +59,11 @@ profile. A later bad event can therefore block a report for an earlier year.
 
 ## Replay a change
 
-Run from the candidate revision with this tool available. Replay works after the
-legacy accountant is removed. Keep a revision with both engines for fresh captures.
+Return to the candidate revision. After the cutover, `replay` and `review` use the
+saved legacy results. Only the history engine runs on this revision.
 
 ```sh
-uv run python -m tools.pnl_diff replay --run "$RUN" --label candidate
+uv run python -m tools.pnl_diff replay --run "$RUN" --label candidate --check-replay
 uv run python -m tools.pnl_diff replay --run "$RUN" --label fix --against candidate
 ```
 
@@ -208,6 +209,6 @@ Keep personal data out of descriptions and fixtures.
 Run the developer tool tests with
 
 ```sh
-ROTKI_ACCOUNTING_UPDATE=True uv run pytest -q \
+uv run pytest -q \
   rotkehlchen/tests/unit/test_pnl_diff.py rotkehlchen/tests/unit/test_pnl_diff_cli.py
 ```
