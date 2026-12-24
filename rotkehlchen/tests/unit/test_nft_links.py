@@ -111,7 +111,7 @@ def test_metadata_on_chain(link):
     'data:application/json;base64,!!',
     'data:application/json',
     'data:,[1]',
-    'data:,' + '[' * 100000,
+    pytest.param('data:,' + '[' * 100000, id='deeply-nested-json'),
 ])
 def test_invalid_metadata(link):
     with pytest.raises(RemoteError):
