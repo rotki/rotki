@@ -2431,7 +2431,7 @@ class DBHistoryEvents:
         write_cursor.execute(query, bindings)
 
     @staticmethod
-    def _get_customized_exclusions_for_tx_refs(
+    def get_customized_exclusions_for_tx_refs(
             cursor: DBCursor,
             tx_refs: Sequence[EVMTxHash | BTCTxId | Signature],
             location: LocationIdentifier,
@@ -2534,7 +2534,7 @@ class DBHistoryEvents:
         bindings: list[str | bytes] = [location, *tx_ref_bindings]
 
         if customized_handling != 'delete' and (
-            length := len(exclusions := self._get_customized_exclusions_for_tx_refs(
+            length := len(exclusions := self.get_customized_exclusions_for_tx_refs(
                 cursor=write_cursor,
                 tx_refs=tx_refs,
                 location=location,

@@ -231,7 +231,7 @@ class DBEvmTx(DBCommonTx[ChecksumEvmAddress, EvmTransaction, EVMTxHash, EvmTrans
         customized_group_ids: set[str] = set()
         for tx_hash_chunk, _ in get_query_chunks(decoded_tx_hashes):
             customized_group_ids.update(str(group_identifier) for group_identifier in (
-                dbevents._get_customized_exclusions_for_tx_refs(
+                dbevents.get_customized_exclusions_for_tx_refs(
                     cursor=write_cursor,
                     tx_refs=tx_hash_chunk,
                     location=location,

@@ -394,37 +394,49 @@ class TransactionDecoder[
             ignore_cache: bool,
             delete_customized: bool,
     ) -> list[T_Event] | None:
-        """Load events from the DB for the given tx if they are already decoded and return them,
-        or purge them from the DB if ignore_cache is True.
-        Returns the list of events or None if the tx was not decoded or the events were purged.
-        """
-        if (tx_id := transaction.db_id) == -1:
+        """Load cached or preserved events. Return None only when decoding should proceed."""
+        if ignore_cache is False:
             with self.database.conn.read_ctx() as cursor:
-                tx_id = transaction.get_or_query_db_id(cursor)
+                if cursor.execute(
+                    f'SELECT 1 FROM {self.tx_mappings_table} WHERE tx_id=? AND value=?',
+                    (transaction.get_or_query_db_id(cursor), TX_DECODED),
+                ).fetchone() is None:
+                    return None
 
-        if ignore_cache is True:  # delete all decoded events for the given tx ref
-            with self.database.user_write() as write_cursor:
-                self.dbevents.delete_events_by_tx_ref(
-                    write_cursor=write_cursor,
-                    tx_refs=[tx_ref],
-                    location=location,
-                    customized_handling='delete' if delete_customized else 'preserve_transactions',
+                return self.dbevents.get_history_events_internal(  # type: ignore[call-overload]
+                    cursor=cursor,
+                    filter_query=self._make_event_filter_query(tx_ref),
                 )
+
+        with self.database.user_write() as write_cursor:
+            tx_id = transaction.get_or_query_db_id(write_cursor)
+            if not delete_customized and self.dbevents.get_customized_exclusions_for_tx_refs(
+                cursor=write_cursor,
+                tx_refs=[tx_ref],
+                location=location,
+                customized_handling='preserve_transactions',
+            ):
+                # A refetch can give the same transaction a new DB id. Keep it decoded so a
+                # later background pass cannot insert new indices alongside the saved events.
                 write_cursor.execute(
-                    f'DELETE from {self.tx_mappings_table} WHERE tx_id=? AND value IN (?, ?)',
-                    (tx_id, TX_DECODED, TX_SPAM),
-                )
-        else:  # see if events are already decoded and return them
-            with self.database.conn.read_ctx() as cursor:
-                cursor.execute(
-                    f'SELECT COUNT(*) from {self.tx_mappings_table} WHERE tx_id=? AND value=?',
+                    f'INSERT OR IGNORE INTO {self.tx_mappings_table}(tx_id, value) VALUES(?, ?)',
                     (tx_id, TX_DECODED),
                 )
-                if cursor.fetchone()[0] != 0:  # already decoded and in the DB
-                    return self.dbevents.get_history_events_internal(  # type: ignore[call-overload]
-                        cursor=cursor,
-                        filter_query=self._make_event_filter_query(tx_ref),
-                    )
+                return self.dbevents.get_history_events_internal(  # type: ignore[call-overload]
+                    cursor=write_cursor,
+                    filter_query=self._make_event_filter_query(tx_ref),
+                )
+
+            self.dbevents.delete_events_by_tx_ref(
+                write_cursor=write_cursor,
+                tx_refs=[tx_ref],
+                location=location,
+                customized_handling='delete',
+            )
+            write_cursor.execute(
+                f'DELETE FROM {self.tx_mappings_table} WHERE tx_id=? AND value IN (?, ?)',
+                (tx_id, TX_DECODED, TX_SPAM),
+            )
 
         return None
 
