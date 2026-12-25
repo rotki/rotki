@@ -1787,7 +1787,9 @@ class _CostBasisPass:
             ONE if dest_amount == source_amount or source_amount <= ZERO
             else dest_amount / source_amount
         )
-        self.lots.deposit_lots(destination=destination, moved=moved, ratio=ratio)
+        self.lots.deposit_lots(
+            destination=destination, moved=moved, ratio=ratio, receipt_id=received.identifier,
+        )
         lot_ids, basis = transfer_basis(moved)
         covered = sum((entry.amount for entry in moved), start=ZERO)
         if (unknown_amount := source_amount - covered) > ZERO:
@@ -1804,6 +1806,7 @@ class _CostBasisPass:
                 bucket=destination,
                 lot_id=lot_id,
                 amount=unknown_amount * ratio,
+                receipt_id=received.identifier,
                 basis_per_unit=ZERO,
                 timestamp=ts_ms_to_sec(received.timestamp),
                 order=self.next_lot_order(),
@@ -3562,7 +3565,7 @@ def _detect_incomplete_swaps(
             )
         )
         for slice_events in swap_slices:
-            _handle_ignored_swap_slice(
+            if _handle_ignored_swap_slice(
                 slice_events=slice_events,
                 ignored_asset_ids=ignored_asset_ids,
                 standalone_resolutions=standalone_resolutions,
@@ -3573,7 +3576,10 @@ def _detect_incomplete_swaps(
                 fiat_asset_ids=fiat_asset_ids,
                 bucket_cache=bucket_cache,
                 single_exchange_labels=single_exchange_labels,
-            )
+            ):
+                for leg in slice_events:
+                    if (leg_id := _leg_id(leg)) not in confirmed_standalone_ids:
+                        cost_basis_pass.matched_transfers.skip_endpoint(leg_id)
 
         if (
             len(unpaired_swap_slice) > 0 and

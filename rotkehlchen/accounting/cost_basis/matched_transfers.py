@@ -776,8 +776,6 @@ class DeferredMatchIn(NamedTuple):
     is_stale: bool
     rule: BaseEventSettings | None
     lot_order: int
-    pooled_lots: list[ConsumedLot] | None = None
-    has_shortfall: bool = False
 
 
 class DeferredEvent(NamedTuple):
@@ -803,7 +801,7 @@ class MatchedTransferState:
         # Identify each shared pool once, even when a transfer has many outgoing or incoming legs.
         self._pooled_matches = {
             match.match_key for match in self._matches.unique
-            if not match.is_cross_asset and match.total_in_amount == match.total_out_amount and
+            if not match.is_cross_asset and
             len({host.lots.pool_key(bucket) for bucket in match.endpoint_buckets.values()}) == 1
         } if not host.lots.settings.wallet_based_cost_tracking else set()
         self._event_positions: dict[int, int] = {}
@@ -817,16 +815,23 @@ class MatchedTransferState:
         self._deferred_group_ids: dict[int, set[str]] = {}
         self._visited_out_ids: set[int] = set()
         self._visited_in_ids: set[int] = set()
-        # Reverse-dated pooled matches capture their pool preview at the earlier IN leg so later
-        # disposals stay chronological and do not let OUT legs pick future lots or false deficits.
-        self._preclaimed_out_lots: defaultdict[str, deque[ConsumedLot]] = defaultdict(deque)
-        self._preclaimed_shortfall: defaultdict[str, FVal] = defaultdict(lambda: ZERO)
-        self._visited_out_amount: defaultdict[str, FVal] = defaultdict(lambda: ZERO)
+        # A pooled receipt is final at arrival. Only the OUT rows still need the reserved
+        # lots. Keep uncovered quantities in sequence so a sibling cannot fill an earlier gap.
+        self._preclaimed: defaultdict[str, deque[tuple[FVal, ConsumedLot | None]]] = (
+            defaultdict(deque)
+        )
+        self._reserved: defaultdict[str, list[ConsumedLot]] = defaultdict(list)
+        self._unallocated_out: defaultdict[str, FVal] = defaultdict(lambda: ZERO)
         self._match_waits_on: defaultdict[str, set[str]] = defaultdict(set)
         self._pending_resumes: deque[AssetMovementMatch] = deque()
         self._is_replaying_deferred = False
         self._resuming_match_key: str | None = None
         self._replaying_deferred_min_ts: TimestampMS | None = None
+
+    def skip_endpoint(self, event_id: int) -> None:
+        """An ignored swap suppresses this leg, so siblings must wait for fallback processing."""
+        if (match := self._matches.get(event_id)) is not None:
+            self._pooled_matches.discard(match.match_key)
 
     def index_events(self, events: Sequence[HistoryBaseEntry]) -> None:
         """Record stream positions for legs participating in active matches."""
@@ -835,6 +840,18 @@ class MatchedTransferState:
         for idx, event in enumerate(events):
             if event.identifier is not None and event.identifier in self._matches.by_event_id:
                 self._event_positions[event.identifier] = idx
+
+        # A checkpoint can contain an empty transit bucket after an uncovered OUT. Its
+        # nominal amount still counts towards the next receipt, even with no lots to restore.
+        for match in self._matches.unique:
+            if (
+                match.match_key in self._pooled_matches and
+                self._host.lots.has_bucket(match.transit_bucket)
+            ):
+                self._unallocated_out[match.match_key] = sum((
+                    match.transit_amount_for_out(out_id) for out_id in match.out_ids
+                    if out_id not in self._event_positions
+                ), start=ZERO)
 
     def get_match(self, event_id: int) -> AssetMovementMatch | None:
         return self._matches.get(event_id)
@@ -857,6 +874,7 @@ class MatchedTransferState:
             for deferred_list in self._deferred_ins.values()
             for deferred in deferred_list
         ]
+        timestamps.extend(match.min_ts for match in self._pending_out_ids.values())
         timestamps.extend(deferred.event.timestamp for deferred in self._deferred_events)
         if self._replaying_deferred_min_ts is not None:
             timestamps.append(self._replaying_deferred_min_ts)
@@ -891,49 +909,79 @@ class MatchedTransferState:
             transit = match.transit_bucket
             self._host.lots.drop_bucket(transit)
             self._host.blocked_buckets.discard(transit)
-            self._preclaimed_out_lots.pop(match.match_key, None)
-            self._preclaimed_shortfall.pop(match.match_key, None)
-            self._visited_out_amount.pop(match.match_key, None)
+            self._preclaimed.pop(match.match_key, None)
+            self._reserved.pop(match.match_key, None)
+            self._unallocated_out.pop(match.match_key, None)
 
     def _consume_preclaimed_out(
             self,
             match_key: str,
             amount: FVal,
     ) -> tuple[list[ConsumedLot], FVal]:
-        """Consume lots and shortfalls already snapshotted by earlier reverse-dated IN legs."""
+        """Attribute earlier receipts to this OUT without touching the pool a second time."""
         moved: list[ConsumedLot] = []
-        remaining = amount
-        if (queue := self._preclaimed_out_lots.get(match_key)) is not None:
-            while remaining > ZERO and len(queue) != 0:
-                entry = queue.popleft()
-                if entry.amount <= remaining:
-                    moved.append(entry)
-                    remaining -= entry.amount
-                else:
-                    moved.append(entry._replace(amount=remaining))
-                    queue.appendleft(entry._replace(amount=entry.amount - remaining))
-                    remaining = ZERO
-        if remaining > ZERO and (shortfall := self._preclaimed_shortfall.get(match_key, ZERO)) > ZERO:  # noqa: E501
-            used_shortfall = min(remaining, shortfall)
-            self._preclaimed_shortfall[match_key] = shortfall - used_shortfall
-            remaining -= used_shortfall
-        return moved, remaining
+        queue = self._preclaimed.get(match_key)
+        while queue and amount > ZERO:
+            reserved, entry = queue.popleft()
+            used = min(amount, reserved)
+            if entry is not None:
+                moved.append(entry._replace(amount=used))
+            if used < reserved:
+                queue.appendleft((reserved - used, entry))
+            amount -= used
+        return moved, amount
 
-    def _preview_pooled(
+    def _fund_transit(
             self,
             match: AssetMovementMatch,
             source: Bucket,
             amount: FVal,
+            event: HistoryBaseEntry,
     ) -> list[ConsumedLot]:
-        """Only preview quantities that no other leg of this match has claimed."""
-        receipts = self._deferred_ins.get(match.match_key, ())
-        return self._host.lots.preview(
-            source,
-            amount,
-            exclude_bucket=match.transit_bucket,
-            exclude_lot_ids={str(r.event.identifier) for r in receipts if r.has_shortfall},
-            reserved_lots=(lot for r in receipts if r.pooled_lots for lot in r.pooled_lots),
-        )
+        """Unequal amounts use actual transit lots so a fee preserves the full basis and
+        excess units cannot stretch the withdrawal. Equal amounts only need a preview.
+        """
+        lots = self._host.lots
+        if match.total_in_amount != match.total_out_amount:
+            moved = lots.extract(
+                source, event.asset, amount, event,
+                exclude_receipts=match.in_id_set if len(match.in_ids) > 1 else frozenset(),
+            )
+        else:
+            moved = lots.preview(
+                source,
+                amount,
+                exclude_bucket=match.transit_bucket,
+                exclude_lot_ids={str(i) for i in match.in_ids if i in self._visited_in_ids},
+                reserved_lots=self._reserved.get(match.match_key, ()),
+            )
+        lots.deposit_lots(match.transit_bucket, moved)
+        return moved
+
+    def _reserve_early_receipt(
+            self,
+            match: AssetMovementMatch,
+            destination: Bucket,
+            event: HistoryBaseEntry,
+    ) -> None:
+        """Use prior withdrawals first, then reserve the balance at the current pool price."""
+        assert event.identifier is not None
+        key = match.match_key
+        amount = match.move_amount_for_in(event.identifier)
+        allocated = min(amount, self._unallocated_out[key])
+        self._unallocated_out[key] -= allocated
+        if (needed := amount - allocated) <= ZERO:
+            return
+
+        moved = self._fund_transit(match, destination, needed, event)
+        for entry in moved:
+            self._preclaimed[key].append((entry.amount, entry))
+            needed -= entry.amount
+        if needed > ZERO:
+            self._preclaimed[key].append((needed, None))
+        if moved:
+            # The receipt's own row marks the pool snapshot before any later purchases.
+            self._host.lots.add_acb_sources(match.transit_bucket, (event.identifier,))
 
     def _is_ready_to_resume(self, match: AssetMovementMatch) -> bool:
         return match.match_key in self._deferred_ins and not any(
@@ -1000,12 +1048,11 @@ class MatchedTransferState:
         if match.match_key in self._pooled_matches:
             moved, remaining = self._consume_preclaimed_out(match.match_key, event.amount)
             if remaining > ZERO:
-                extra = self._preview_pooled(match, source, remaining)
-                self._host.lots.deposit_lots(transit, extra)
+                extra = self._fund_transit(match, source, remaining, event)
+                self._unallocated_out[match.match_key] += remaining
+                if extra:
+                    self._host.lots.add_acb_sources(transit, (event.identifier,))
                 moved.extend(extra)
-            if moved:
-                self._host.lots.add_acb_sources(transit, (event.identifier,))
-            self._visited_out_amount[match.match_key] += event.amount
         else:
             moved = self._host.lots.transfer(
                 source=source,
@@ -1049,7 +1096,8 @@ class MatchedTransferState:
     ) -> None:
         """Pull lots from the match's transit bucket into `destination`, keeping basis and age.
 
-        A leg recorded before an OUT leg of its match waits until that OUT is applied at its own
+        In a shared pool, reserve the lots and write the receipt immediately. Across pools,
+        a leg recorded before an OUT leg of its match waits until that OUT is applied at its own
         position, so the source bucket gives the lots it holds at the withdrawal and its events in
         between consume theirs in order. Subsequent events touching `destination` are also
         deferred behind this match and replayed once the lots arrive, preserving destination-bucket
@@ -1068,79 +1116,25 @@ class MatchedTransferState:
             ],
         ) != 0:
             self._pending_out_ids.update(dict.fromkeys(pending_out_ids, match))
-            lot_order = self._host.reserve_lot_order(event)
-            pooled_lots = None
-            in_shortfall = ZERO
-            if match.match_key in self._pooled_matches:
-                transit = match.transit_bucket
-                if (
-                    destination not in self._host.blocked_buckets and
-                    transit not in self._host.blocked_buckets
-                ):
-                    move_amount = match.move_amount_for_in(event.identifier)
-                    existing_deferred = self._deferred_ins.get(match.match_key, ())
-                    total_in_so_far = sum(
-                        (
-                            match.move_amount_for_in(deferred.event.identifier)
-                            for deferred in existing_deferred
-                            if deferred.event.identifier is not None
-                        ),
-                        start=move_amount,
-                    )
-                    preclaimed_total = sum(
-                        (
-                            entry.amount
-                            for entry in self._preclaimed_out_lots.get(match.match_key, ())
-                        ),
-                        start=self._preclaimed_shortfall.get(match.match_key, ZERO),
-                    )
-                    accounted_out = (
-                        self._visited_out_amount.get(match.match_key, ZERO) + preclaimed_total
-                    )
-                    if (to_preclaim := total_in_so_far - accounted_out) > ZERO:
-                        previewed = self._preview_pooled(match, destination, to_preclaim)
-                        self._host.lots.deposit_lots(transit, previewed)
-                        self._preclaimed_out_lots[match.match_key].extend(previewed)
-                        previewed_covered = sum(
-                            (entry.amount for entry in previewed),
-                            start=ZERO,
-                        )
-                        if (shortfall := to_preclaim - previewed_covered) > ZERO:
-                            self._preclaimed_shortfall[match.match_key] += shortfall
-
-                    # Freeze this receipt's lots before later purchases can change their
-                    # priority or average cost. Keep OUT provenance until the match resumes.
-                    sources = self._host.lots.acb_sources(transit)
-                    pooled_lots = self._host.lots.extract(transit, event.asset, move_amount, event)
-                    if sources:
-                        self._host.lots.add_acb_sources(transit, sources)
-                    in_shortfall = move_amount - sum(
-                        (entry.amount for entry in pooled_lots), start=ZERO,
-                    )
-                    if in_shortfall > ZERO:
-                        self._host.lots.obtain(
-                            bucket=destination,
-                            lot_id=str(event.identifier),
-                            amount=in_shortfall,
-                            basis_per_unit=ZERO,
-                            timestamp=ts_ms_to_sec(event.timestamp),
-                            order=lot_order,
-                            basis_source=BasisSource.ZERO_COST,
-                        )
-            else:
+            if match.match_key not in self._pooled_matches:
                 self._deferred_buckets[destination].add(match.match_key)
+                self._deferred_ins.setdefault(match.match_key, []).append(DeferredMatchIn(
+                    event=event,
+                    destination=destination,
+                    timestamp=timestamp,
+                    is_stale=is_stale,
+                    rule=rule,
+                    lot_order=self._host.reserve_lot_order(event),
+                ))
+                return
 
-            self._deferred_ins.setdefault(match.match_key, []).append(DeferredMatchIn(
-                event=event,
-                destination=destination,
-                timestamp=timestamp,
-                is_stale=is_stale,
-                rule=rule,
-                lot_order=lot_order,
-                pooled_lots=pooled_lots,
-                has_shortfall=in_shortfall > ZERO,
-            ))
-            return
+            if self._has_blocked_endpoint(match, pending_out_ids):
+                self._host.blocked_buckets.add(match.transit_bucket)
+            elif (
+                destination not in self._host.blocked_buckets and
+                match.transit_bucket not in self._host.blocked_buckets
+            ):
+                self._reserve_early_receipt(match, destination, event)
 
         self._complete_matched_in(
             event=event,
@@ -1278,8 +1272,6 @@ class MatchedTransferState:
         self._deferred_group_ids.clear()
         self._match_waits_on.clear()
         for match_key, deferred_ins in self._deferred_ins.items():
-            if match_key in self._pooled_matches:
-                continue
             for deferred in deferred_ins:
                 self._deferred_buckets[deferred.destination].add(match_key)
 
@@ -1335,7 +1327,6 @@ class MatchedTransferState:
                                 timestamp=deferred.timestamp,
                                 is_stale=deferred.is_stale,
                                 rule=deferred.rule,
-                                pooled_lots=deferred.pooled_lots,
                             )
                 finally:
                     self._resuming_match_key = None
@@ -1371,7 +1362,6 @@ class MatchedTransferState:
             timestamp: Timestamp,
             is_stale: bool,
             rule: BaseEventSettings | None,
-            pooled_lots: list[ConsumedLot] | None = None,
     ) -> None:
         """Move the share of the transit lots of the IN leg into `destination`.
 
@@ -1397,27 +1387,24 @@ class MatchedTransferState:
             else move_amount
         )
         acb_sources = self._host.lots.acb_sources(transit)
-        if match.match_key in self._pooled_matches:
-            moved = (
-                pooled_lots if pooled_lots is not None else
-                self._host.lots.extract(transit, event.asset, move_amount, event)
-            )
+        pooled = match.match_key in self._pooled_matches
+        preview_only = pooled and match.total_in_amount == match.total_out_amount
+        if preview_only:
+            moved = self._host.lots.extract(transit, event.asset, move_amount, event)
+            self._reserved[match.match_key].extend(moved)
             lot_ids, basis = transfer_basis(moved)
             covered = sum((entry.amount for entry in moved), start=ZERO)
             if (unknown_amount := move_amount - covered) > ZERO:
                 lot_ids.append(lot_id := str(event.identifier))
-                if pooled_lots is None:  # Deferred receipts already own their zero-cost lots.
-                    self._host.lots.obtain(
-                        bucket=destination,
-                        lot_id=lot_id,
-                        amount=unknown_amount,
-                        basis_per_unit=ZERO,
-                        timestamp=ts_ms_to_sec(event.timestamp),
-                        order=self._host.next_lot_order(),
-                        basis_source=BasisSource.ZERO_COST,
-                    )
-            row_acb_sources: Sequence[int] = ()
-            row_transfer_acb_sources: Sequence[int] = acb_sources if moved else ()
+                self._host.lots.obtain(
+                    bucket=destination,
+                    lot_id=lot_id,
+                    amount=unknown_amount,
+                    basis_per_unit=ZERO,
+                    timestamp=ts_ms_to_sec(event.timestamp),
+                    order=self._host.next_lot_order(),
+                    basis_source=BasisSource.ZERO_COST,
+                )
         else:
             moved, lot_ids, basis = self._host.move_lots(
                 event=event,
@@ -1427,11 +1414,18 @@ class MatchedTransferState:
                 dest_amount=dest_amount,
                 received=event,
             )
-            row_acb_sources = acb_sources if moved else ()
-            row_transfer_acb_sources = ()
         if is_last_in:
             self._cleanup_finished_transit(match)
         if is_stale:
+            # Only actual withdrawals into transit re-enter the pool. Previews and early
+            # reservations describe this transfer without reconnecting a drained average.
+            pool_inputs = acb_sources
+            transfer_inputs: tuple[int, ...] = ()
+            if preview_only:
+                pool_inputs, transfer_inputs = (), acb_sources
+            elif pooled and event.identifier in acb_sources:
+                pool_inputs = tuple(i for i in acb_sources if i != event.identifier)
+                transfer_inputs = (event.identifier,)
             self._host.add_row(
                 event=event,
                 bucket=destination,
@@ -1440,6 +1434,6 @@ class MatchedTransferState:
                 basis_per_unit=basis / event.amount,
                 basis_source=BasisSource.TRANSFER_IN,
                 basis_dependency_event_ids=match.out_ids if str(event.identifier) in lot_ids else (),  # noqa: E501
-                acb_source_event_ids=row_acb_sources,
-                transfer_acb_source_event_ids=row_transfer_acb_sources,
+                acb_source_event_ids=pool_inputs if moved else (),
+                transfer_acb_source_event_ids=transfer_inputs if moved else (),
             )

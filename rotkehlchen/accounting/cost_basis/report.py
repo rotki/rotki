@@ -390,10 +390,8 @@ def _parse_receive_fields(raw_json: str | None) -> _ReceiveMetadata:
     raw_acb_sources = metadata.get(ACB_SOURCE_EVENT_IDS)
     raw_transfer_acb_sources = metadata.get(TRANSFER_ACB_SOURCE_EVENT_IDS)
     acb_source_event_ids: tuple[int, ...] | None
-    if raw_acb_sources:
-        acb_source_event_ids = tuple(raw_acb_sources)
-    elif raw_transfer_acb_sources:
-        acb_source_event_ids = tuple(raw_transfer_acb_sources)
+    if raw_acb_sources or raw_transfer_acb_sources:
+        acb_source_event_ids = tuple(raw_acb_sources or ()) + tuple(raw_transfer_acb_sources or ())
     else:
         acb_source_event_ids = None if raw_acb_sources is None else ()
     return _ReceiveMetadata(
@@ -999,27 +997,13 @@ def _issue_matches_event_ids(issue: _OpenIssueRow, event_ids: set[int]) -> bool:
     )
 
 
-def _uses_bucket_matching(
-        issue: _OpenIssueRow,
-        *,
-        is_upstream: bool = False,
-) -> bool:
-    """Whether an open issue applies bucket-wide rather than only to its specific event.
-
-    Event-specific `missing_price` issues only affect the event itself and any lots or pools
-    that depend on it via exact lineage; bucket-level matching would falsely pull unrelated
-    unpriced deposits from the same bucket into narrow or transferred-lot reports.
-
-    On upstream lineage buckets outside the report, event-specific `missing_cost_basis` issues
-    also require an exact event dependency so an unrelated unfunded spend on an upstream bucket
-    does not leak into a downstream report, while bucket-wide warnings and transfer shortfalls
-    on the events that funded the receipt still surface.
+def _uses_bucket_matching(issue: _OpenIssueRow) -> bool:
+    """Event-specific price and basis issues follow the exact lots or average they affect.
+    Matching by account alone would carry them over to new acquisitions after a drain.
     """
-    if issue.event_identifier is None:
-        return True
-    if issue.kind == IssueKind.MISSING_PRICE.value:
-        return False
-    return not (is_upstream and issue.kind == IssueKind.MISSING_COST_BASIS.value)
+    return issue.event_identifier is None or issue.kind not in (
+        IssueKind.MISSING_PRICE.value, IssueKind.MISSING_COST_BASIS.value,
+    )
 
 
 def _month_key_utc(timestamp_ms: TimestampMS) -> str:
@@ -1164,6 +1148,10 @@ class _IssueScope:
                     bucket = Bucket(location, location_label, protocol, asset)
                     self.acb_spends[bucket].add(row_id)
         else:
+            if is_acb and acb_source_event_ids and event_id in acb_source_event_ids:
+                # A reverse-dated pooled receipt reserved its share at this row.
+                self.acb_spends[Bucket(location, location_label, protocol, asset)].add(row_id)
+                acb_source_event_ids = tuple(i for i in acb_source_event_ids if i != event_id)
             self.record_receive_dependencies(
                 event_id, basis_source, basis_dependency_event_ids, acb_source_event_ids, is_acb,
             )
@@ -1537,7 +1525,7 @@ def _iter_acb_pool_receipts(
         'AND method = ? AND id <= ? ORDER BY id DESC',
         (*bindings, CostBasisMethod.ACB.serialize(), max(spend_row_ids)),
     ):
-        if direction == CostBasisDirection.SPEND.value:
+        if direction == CostBasisDirection.SPEND.value or row_id in spend_row_ids:
             if depleted:
                 next_spend = None
             if row_id in spend_row_ids:
@@ -1695,8 +1683,6 @@ def _collect_open_data_issues(
             buckets: _BucketSet,
             event_ids: set[int] | None = None,
             pricing_event_ids: set[int] | None = None,
-            *,
-            is_upstream: bool = False,
     ) -> list[_OpenIssueRow]:
         remaining: list[_OpenIssueRow] = []
         for issue in issues:
@@ -1708,7 +1694,7 @@ def _collect_open_data_issues(
                     _issue_matches_event_ids(issue, pricing_event_ids)
                 ) or
                 (
-                    _uses_bucket_matching(issue, is_upstream=is_upstream) and
+                    _uses_bucket_matching(issue) and
                     buckets.matches(
                         location=issue.location,
                         label=issue.location_label,
@@ -1752,7 +1738,6 @@ def _collect_open_data_issues(
                 buckets=lineage_buckets,
                 event_ids=lineage_event_ids,
                 pricing_event_ids=lineage_pricing_ids,
-                is_upstream=True,
             )
         # A reverse-dated matched movement can fund an in-period disposal from a later event.
         # Only exact dependencies, not bucket matches, cross the cutoff; pass them via

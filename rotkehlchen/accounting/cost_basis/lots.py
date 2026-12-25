@@ -1,5 +1,6 @@
 """Acquisition lots grouped by cost basis pool and ordered by the selected method."""
 from collections.abc import Hashable
+from contextlib import closing, nullcontext
 from dataclasses import dataclass
 from enum import StrEnum, auto
 from typing import TYPE_CHECKING, Any, Final, NamedTuple
@@ -39,8 +40,8 @@ ACB_FORK_RECEIPTS: Final = 'acb_fork_receipts'
 ACB_POOL_DEPLETED: Final = 'acb_pool_depleted'
 # Spend events that funded an internal ACB pool, which has no rows of its own.
 ACB_SOURCE_EVENT_IDS: Final = 'acb_source_event_ids'
-# Outgoing leg(s) of a pooled same-asset transfer: records provenance for the transfer row
-# itself without reconnecting the shared ACB pool across an intervening drain.
+# A pooled transfer uses the OUT snapshots or its own receipt position for early reservations.
+# These price inputs apply only to the transfer row, never to the pool after a drain.
 TRANSFER_ACB_SOURCE_EVENT_IDS: Final = 'transfer_acb_source_event_ids'
 # Stored on paired swap receive metadata and on the first spend-list entry for a swap fee,
 # even when the fee consumes no lots.
@@ -144,6 +145,9 @@ class Lot(AssetAcquisitionEvent):
     """
     lot_id: str
     basis_source: BasisSource | None = None
+    # Sibling transfers cannot withdraw units just deposited by the same match. No checkpoint
+    # can split a pending reverse match, so this marker only lives for the current pass.
+    receipt_id: int | None = None
 
     def serialize_state(self) -> list[str | int]:
         state: list[str | int] = [
@@ -385,6 +389,7 @@ class BucketLots[K: Hashable]:
             timestamp: Timestamp,
             order: int | None = None,
             basis_source: BasisSource | None = None,
+            receipt_id: int | None = None,
     ) -> None:
         """Add a new lot to the bucket, at `order` if given or after every lot added before it."""
         bucket = self.pool_key(bucket)
@@ -402,6 +407,7 @@ class BucketLots[K: Hashable]:
             index=lot_order,
             lot_id=lot_id,
             basis_source=basis_source,
+            receipt_id=receipt_id,
         )
         manager = self._for_write(bucket)
         manager.add_in_event(lot, order=lot.index)
@@ -625,6 +631,7 @@ class BucketLots[K: Hashable]:
             asset: Asset,
             amount: FVal,
             event: HistoryBaseEntry | None = None,
+            exclude_receipts: frozenset[int] = frozenset(),
     ) -> list[ConsumedLot]:
         """Remove lots for `amount` from `source` without depositing them yet.
 
@@ -641,26 +648,31 @@ class BucketLots[K: Hashable]:
         is_acb = isinstance(manager, AverageCostBasisMethod)
         remaining, moved = amount, []
         amount_removed = basis_removed = ZERO
-        for lot in manager.processing_iterator():
-            if remaining <= ZERO:
-                break
+        with (
+            closing(manager.excluding_acquisitions(
+                lambda lot: isinstance(lot, Lot) and lot.receipt_id in exclude_receipts,
+            )) if exclude_receipts else nullcontext(manager.processing_iterator())
+        ) as acquisitions:
+            for lot in acquisitions:
+                if remaining <= ZERO:
+                    break
 
-            rem_before = lot.remaining_amount
-            used = min(remaining, rem_before)
-            moved.append(ConsumedLot(
-                lot=lot,  # type: ignore[arg-type]  # only lots are added to the buckets
-                amount=used,
-                basis_per_unit=lot.rate if average_basis is None else average_basis,
-                taxable=False,
-            ))
-            remaining -= used
-            manager.consume_result(used_amount=used, asset=asset, event=event)
-            if not is_acb:
-                amount_removed += used
-                if lot.remaining_amount == ZERO:
-                    basis_removed += rem_before * lot.rate
-                else:
-                    basis_removed += rem_before * lot.rate - lot.remaining_amount * lot.rate
+                rem_before = lot.remaining_amount
+                used = min(remaining, rem_before)
+                moved.append(ConsumedLot(
+                    lot=lot,  # type: ignore[arg-type]  # only lots are added to the buckets
+                    amount=used,
+                    basis_per_unit=lot.rate if average_basis is None else average_basis,
+                    taxable=False,
+                ))
+                remaining -= used
+                manager.consume_result(used_amount=used, asset=asset, event=event)
+                if not is_acb:
+                    amount_removed += used
+                    if lot.remaining_amount == ZERO:
+                        basis_removed += rem_before * lot.rate
+                    else:
+                        basis_removed += rem_before * lot.rate - lot.remaining_amount * lot.rate
 
         if isinstance(manager, AverageCostBasisMethod):
             if manager.current_amount == ZERO:
@@ -680,6 +692,7 @@ class BucketLots[K: Hashable]:
             destination: K,
             moved: list[ConsumedLot],
             ratio: FVal = ONE,
+            receipt_id: int | None = None,
     ) -> None:
         """Deposit previously extracted lots into `destination`, preserving identity and basis."""
         destination = self.pool_key(destination)
@@ -696,6 +709,7 @@ class BucketLots[K: Hashable]:
                 index=entry.lot.index,
                 lot_id=entry.lot.lot_id,
                 basis_source=entry.lot.basis_source,
+                receipt_id=receipt_id,
             ), order=entry.lot.index)
             if not is_acb:
                 amount_added += lot_amount
