@@ -1917,6 +1917,23 @@ def test_upgrade_v17_v18(
         ).fetchone() == (11,)
 
 
+def _check_origin_flags(globaldb: GlobalDBHandler) -> None:
+    """Wrapped vault shares and unrelated OS tokens on other chains do not rebase."""
+    with globaldb.conn.read_ctx() as cursor:
+        assert set(cursor.execute(
+            "SELECT e.chain, a.symbol FROM evm_tokens e "
+            "JOIN common_asset_details a ON a.identifier=e.identifier "
+            "JOIN asset_flags f ON f.identifier=e.identifier "
+            "WHERE f.flag=? AND a.symbol IN "
+            "('OUSD', 'OETH', 'superOETHb', 'OS', 'WOETH', 'wsuperOETHb', 'wOS')",
+            (AssetFlag.REBASING,),
+        )) == {(1, 'OUSD'), (1, 'OETH'), (8453, 'superOETHb'), (146, 'OS')}
+
+
+def test_packaged_origin_flags(globaldb: GlobalDBHandler) -> None:
+    _check_origin_flags(globaldb)
+
+
 @pytest.mark.parametrize('custom_globaldb', ['v14_global.db'])
 @pytest.mark.parametrize('target_globaldb_version', [18])
 @pytest.mark.parametrize('reload_user_assets', [False])
@@ -1930,6 +1947,16 @@ def test_upgrade_v18_v19(
     mappings and binance pairs by connector identifier. It also adds the ERC1155 token kind."""
     assert globaldb.get_setting_value('version', 0) == 18
     with globaldb.conn.write_ctx() as write_cursor:
+        # Keep a user flag and tolerate an already marked Origin token.
+        write_cursor.execute(
+            "INSERT INTO asset_flags(identifier, flag) "
+            "SELECT identifier, ? FROM common_asset_details WHERE symbol='OETH'",
+            (AssetFlag.REBASING,),
+        )
+        write_cursor.execute(
+            'INSERT INTO asset_flags(identifier, flag) VALUES (?, ?)',
+            (A_USDT.identifier, AssetFlag.REBASING),
+        )
         assert write_cursor.execute(
             "SELECT COUNT(*) FROM price_history_source_types WHERE type IN ('L', 'M')",
         ).fetchone()[0] == 0
@@ -1961,6 +1988,8 @@ def test_upgrade_v18_v19(
         )
 
     assert globaldb.get_setting_value('version', 0) == 19
+    _check_origin_flags(globaldb)
+    assert A_USDT.identifier in GlobalDBHandler.get_asset_ids_with_flag(AssetFlag.REBASING)
     with globaldb.conn.read_ctx() as cursor:
         assert cursor.execute(
             "SELECT seq FROM price_history_source_types WHERE type IN ('L', 'M') ORDER BY seq",
