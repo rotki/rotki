@@ -77,7 +77,7 @@ from rotkehlchen.types import (
     deserialize_evm_tx_hash,
 )
 from rotkehlchen.utils.hexbytes import hexstring_to_bytes
-from rotkehlchen.utils.misc import get_chunks, ts_now
+from rotkehlchen.utils.misc import address_to_bytes32, get_chunks, ts_now
 
 if TYPE_CHECKING:
     from web3 import Web3
@@ -114,6 +114,32 @@ TOKEN_TRANSFER_RANGES: Final[dict[TokenTransferAction, EvmTxRangeType]] = {
     'tokennfttx': 'nfttxs',
     'token1155tx': 'erc1155txs',
 }
+
+
+def _has_indexed_transfer(
+        logs: list[dict[str, Any]],
+        action: TokenTransferAction,
+        address_topic: str,
+) -> bool:
+    """Check that the batch contains the kind of transfer the indexer found for this account."""
+    for entry in logs:
+        topics = entry['topics']
+        if action == 'token1155tx':
+            # TransferSingle and TransferBatch index the operator before the sender and recipient.
+            if (
+                len(topics) == 4 and
+                address_topic in topics[2:4] and
+                hexstring_to_bytes(topics[0]) in ERC1155_TRANSFER_TOPICS
+            ):
+                return True
+        elif (
+            len(topics) == (4 if action == 'tokennfttx' else 3) and
+            address_topic in topics[1:3] and
+            hexstring_to_bytes(topics[0]) == ERC20_OR_ERC721_TRANSFER
+        ):
+            return True
+
+    return False
 
 
 def _erc1155_log_token_ids(log_entry: dict[str, Any]) -> list[int] | None:
@@ -1560,6 +1586,8 @@ class EvmTransactions(ABC):  # noqa: B024
     def _iter_spam_check_receipts(
             self,
             tx_hashes: list[EVMTxHash],
+            action: TokenTransferAction,
+            address_topic: str,
             batch_rejections: set[Web3],
     ) -> Iterator[tuple[EVMTxHash, dict[str, Any]]]:
         """Check the first transfer before fetching a batch, since it may establish activity
@@ -1579,7 +1607,11 @@ class EvmTransactions(ABC):  # noqa: B024
                 if len(chunk) > 1 else None
             )
             if receipts is not None:
-                yield from zip(chunk, receipts, strict=True)
+                for tx_hash, receipt in zip(chunk, receipts, strict=True):
+                    yield tx_hash, (
+                        receipt if _has_indexed_transfer(receipt['logs'], action, address_topic)
+                        else self.evm_inquirer.get_transaction_receipt(tx_hash)
+                    )
             else:
                 for tx_hash in chunk:
                     yield tx_hash, self.evm_inquirer.get_transaction_receipt(tx_hash)
@@ -1603,6 +1635,7 @@ class EvmTransactions(ABC):  # noqa: B024
         if batch_rejections is None:
             batch_rejections = set()
 
+        address_topic = '0x' + address_to_bytes32(address).hex()
         cache_name = {
             'tokentx': LAST_SPAM_TXS_CACHE,
             'tokennfttx': LAST_SPAM_NFT_TXS_CACHE,
@@ -1637,6 +1670,8 @@ class EvmTransactions(ABC):  # noqa: B024
                 checkpoint()  # cancellation checkpoint at each pagination boundary
                 for tx_hash, raw_receipt_data in self._iter_spam_check_receipts(
                     tx_hashes=token_tx_hashes,
+                    action=action,
+                    address_topic=address_topic,
                     batch_rejections=batch_rejections,
                 ):
                     detected_transfers = 0

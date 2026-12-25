@@ -8,17 +8,18 @@ from eth_abi import encode as encode_abi
 from web3 import HTTPProvider, Web3
 
 from rotkehlchen.assets.asset import EvmToken
-from rotkehlchen.chain.evm.constants import EVM_ADDRESS_REGEX
+from rotkehlchen.chain.evm.constants import EVM_ADDRESS_REGEX, LAST_SPAM_TXS_CACHE
 from rotkehlchen.chain.evm.contracts import EvmContract
 from rotkehlchen.chain.evm.decoding.constants import (
     ERC20_OR_ERC721_TRANSFER,
+    ERC1155_TRANSFER_BATCH,
     ERC1155_TRANSFER_SINGLE,
 )
 from rotkehlchen.chain.evm.decoding.weth.constants import (
     CHAIN_ID_TO_WETH_MAPPING,
     CHAINS_WITHOUT_NATIVE_ETH,
 )
-from rotkehlchen.chain.evm.transactions import RECEIPTS_QUERY_BATCH_SIZE
+from rotkehlchen.chain.evm.transactions import RECEIPTS_QUERY_BATCH_SIZE, _has_indexed_transfer
 from rotkehlchen.chain.evm.types import (
     EvmIndexer,
     NodeName,
@@ -28,6 +29,7 @@ from rotkehlchen.chain.evm.types import (
 )
 from rotkehlchen.chain.mixins.rpc_nodes import RPCNode
 from rotkehlchen.constants import ONE
+from rotkehlchen.db.cache import DBCacheDynamic
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import (
     RecoverableRemoteError,
@@ -55,6 +57,7 @@ from rotkehlchen.types import (
     SupportedBlockchain,
     Timestamp,
     TokenKind,
+    deserialize_evm_tx_hash,
 )
 from rotkehlchen.utils.misc import address_to_bytes32
 
@@ -433,6 +436,18 @@ def test_has_activity_checks_nfts_last(
         assert indexer.has_activity(ChainID.ETHEREUM, address) == HasChainActivity.BALANCE
 
 
+def _erc20_transfer_log(address: ChecksumEvmAddress) -> dict[str, Any]:
+    return {
+        'topics': [
+            '0x' + ERC20_OR_ERC721_TRANSFER.hex(),
+            '0x' + '00' * 32,
+            '0x' + address_to_bytes32(address).hex(),
+        ],
+        'address': make_evm_address(),
+        'data': '0x',
+    }
+
+
 @pytest.mark.parametrize(('active_at', 'can_batch', 'single_indices'), [
     (0, True, [0]),  # the first receipt is enough
     (2, True, [0]),  # stop before requesting the next chunk
@@ -446,11 +461,9 @@ def test_spam_receipt_batching(
         single_indices: list[int],
 ) -> None:
     inquirer = ethereum_manager.node_inquirer
+    address = make_evm_address()
     hashes = [make_evm_tx_hash() for _ in range(RECEIPTS_QUERY_BATCH_SIZE + 2)]
-    transfer = {
-        'topics': ['0x' + ERC20_OR_ERC721_TRANSFER.hex(), '0x0', '0x0'],
-        'address': make_evm_address(),
-    }
+    transfer = _erc20_transfer_log(address)
     receipts = {
         tx_hash: {'logs': [transfer] * (1 if idx == active_at else MULTISEND_SPAM_THRESHOLD + 1)}
         for idx, tx_hash in enumerate(hashes)
@@ -466,7 +479,7 @@ def test_spam_receipt_batching(
         )) as batch,
     ):
         assert ethereum_manager.transactions._has_only_spam_transfers(
-            address=make_evm_address(),
+            address=address,
             action='tokentx',
             end_ts=Timestamp(1700000000),
         ) is (active_at is None)
@@ -479,8 +492,28 @@ def test_spam_receipt_batching(
     assert [call.args[0] for call in single.call_args_list] == [hashes[i] for i in single_indices]
 
 
+def test_spam_receipt_batch_nft_topics() -> None:
+    """The indexed account must be the sender or recipient, not the operator or token id."""
+    account = '0x' + address_to_bytes32(make_evm_address()).hex()
+    other = '0x' + '00' * 32
+
+    def matches(action: TokenTransferAction, topics: list[str]) -> bool:
+        return _has_indexed_transfer([{'topics': topics}], action, account)
+
+    transfer = '0x' + ERC20_OR_ERC721_TRANSFER.hex()
+    assert matches('tokennfttx', [transfer, account, other, other])
+    assert not matches('tokennfttx', [transfer, other, other, account])
+    assert not matches('tokennfttx', [transfer, account, other])
+    for signature in (ERC1155_TRANSFER_SINGLE, ERC1155_TRANSFER_BATCH):
+        transfer = '0x' + signature.hex()
+        assert matches('token1155tx', [transfer, other, other, account])
+        assert not matches('token1155tx', [transfer, account, other, other])
+
+
 @pytest.mark.parametrize('failure', [
-    'duplicate', 'missing_logs', 'invalid_log', 'timeout', 'missing_receipt', 'rejected', None,
+    'duplicate', 'missing_logs', 'invalid_log', 'short_topic', 'short_sender', 'empty_logs',
+    'unrelated_log', 'other_account', 'timeout', 'missing_receipt', 'rejected', 'rpc_rejected',
+    'invalid_request', 'invalid_size', None,
 ])
 def test_spam_receipt_batch_fallback(
         ethereum_manager: EthereumManager,
@@ -490,17 +523,15 @@ def test_spam_receipt_batch_fallback(
     prevent trying another batch on the next page.
     """
     inquirer = ethereum_manager.node_inquirer
+    address = make_evm_address()
     node = NodeName('test', 'http://node.invalid', True, SupportedBlockchain.ETHEREUM)
     nodes = [WeightedNode(node, True, ONE)]
     provider = HTTPProvider(node.endpoint)
     inquirer.rpc_mapping[node] = RPCNode(Web3(provider), is_pruned=False, is_archive=True)
-    hashes = [make_evm_tx_hash() for _ in range(6)]
+    # A hash containing '429' must not turn a malformed batch into a rate limit.
+    hashes = [deserialize_evm_tx_hash(f'0x429{idx:061x}') for idx in range(6)]
     pages = [hashes[:3], hashes[3:]]
-    transfer = {
-        'topics': ['0x' + ERC20_OR_ERC721_TRANSFER.hex(), '0x' + '00' * 32, '0x' + '00' * 32],
-        'address': make_evm_address(),
-        'data': '0x',
-    }
+    transfer = _erc20_transfer_log(address)
 
     def receipt(tx_hash: str) -> dict[str, Any]:
         count = 1 if tx_hash == hashes[-1].hex() else MULTISEND_SPAM_THRESHOLD + 1
@@ -510,13 +541,21 @@ def test_spam_receipt_batch_fallback(
         assert method == 'eth_getTransactionReceipt'
         return {'jsonrpc': '2.0', 'id': 1, 'result': receipt(params[0])}
 
-    def batch_request(calls: list[tuple[str, list[str]]]) -> list[dict[str, Any]]:
+    def batch_request(
+            calls: list[tuple[str, list[str]]],
+    ) -> list[dict[str, Any]] | dict[str, Any]:
         if failure == 'timeout':
             raise requests.ReadTimeout
         if failure == 'rejected':
             response = requests.Response()
             response.status_code = 400
             raise requests.HTTPError(response=response)
+        if failure is not None and (message := {
+            'rpc_rejected': 'Batch requests not supported',
+            'invalid_request': 'Invalid request',
+            'invalid_size': 'Unsupported batch size',
+        }.get(failure)) is not None:
+            return {'jsonrpc': '2.0', 'id': None, 'error': {'code': -32600, 'message': message}}
 
         results = [receipt(params[0]) for _, params in calls]
         if failure == 'duplicate':
@@ -525,6 +564,18 @@ def test_spam_receipt_batch_fallback(
             del results[-1]['logs']
         elif failure == 'invalid_log':
             results[-1]['logs'] = [{'address': transfer['address']}]
+        elif failure == 'empty_logs':
+            results[-1]['logs'] = []
+        elif failure is not None and (replacement := {
+            'short_topic': (0, '0x01'),
+            'short_sender': (1, '0x01'),
+            'unrelated_log': (0, '0x' + '00' * 32),
+            'other_account': (2, '0x' + '00' * 32),
+        }.get(failure)) is not None:
+            topics = list(transfer['topics'])
+            idx, topic = replacement
+            topics[idx] = topic
+            results[-1]['logs'] = [dict(transfer, topics=topics)]
         responses = [
             {'jsonrpc': '2.0', 'id': idx, 'result': result} for idx, result in enumerate(results)
         ]
@@ -540,11 +591,25 @@ def test_spam_receipt_batch_fallback(
         patch.object(provider, 'make_batch_request', side_effect=batch_request) as batch,
         patch.object(inquirer, '_try_indexers', side_effect=AssertionError('unexpected indexer')),
     ):
-        assert ethereum_manager.transactions.address_has_been_spammed(make_evm_address()) is False
+        assert ethereum_manager.transactions.address_has_been_spammed(address) is False
 
-    expected = hashes if failure is not None else [page[0] for page in pages]
+    with inquirer.database.conn.read_ctx() as cursor:
+        assert inquirer.database.get_dynamic_cache(
+            cursor=cursor,
+            name=DBCacheDynamic.LAST_QUERY_TS,
+            location=inquirer.chain_name,
+            location_name=LAST_SPAM_TXS_CACHE,
+            account_id=address,
+        ) is None
+
+    if failure is None:
+        expected = [page[0] for page in pages]
+    elif failure in ('empty_logs', 'unrelated_log', 'other_account'):
+        expected = [hashes[0], hashes[2], hashes[3], hashes[5]]
+    else:
+        expected = hashes
     assert [call.args[1][0] for call in single.call_args_list] == [h.hex() for h in expected]
-    assert batch.call_count == (1 if failure == 'rejected' else 2)
+    assert batch.call_count == (1 if failure in ('rejected', 'rpc_rejected') else 2)
 
 
 def _is_spammed_by_nft(

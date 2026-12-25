@@ -1,6 +1,7 @@
 import itertools
 import json
 import logging
+import re
 from collections import defaultdict
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -23,6 +24,7 @@ from web3.exceptions import (
     InvalidAddress,
     TransactionNotFound,
     Web3Exception,
+    Web3RPCError,
 )
 
 from rotkehlchen.api.websockets.typedefs import WSMessageType
@@ -142,6 +144,12 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
 MIN_NODES_CONFIRMING_REVERT: Final = 2
+LOG_TOPIC_RE: Final = re.compile(r'0x[0-9a-fA-F]{64}')
+BATCH_UNSUPPORTED_RE: Final = re.compile(
+    r'\bbatch(?:ing| requests?)? (?:is |are )?(?:not supported|disabled)\b|'
+    r'\b(?:unsupported|does not support) batch(?:ing| requests?)\b',
+    re.IGNORECASE,
+)
 
 
 def _valid_receipt_logs(logs: Any) -> bool:
@@ -151,7 +159,7 @@ def _valid_receipt_logs(logs: Any) -> bool:
         isinstance(entry.get('address'), str) and
         isinstance(entry.get('data'), str) and
         isinstance(topics := entry.get('topics'), list) and
-        all(isinstance(topic, str) for topic in topics)
+        all(isinstance(topic, str) and LOG_TOPIC_RE.fullmatch(topic) for topic in topics)
         for entry in logs
     )
 
@@ -1286,8 +1294,11 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
             if isinstance(e, TransactionNotFound):
                 raise  # the node is missing a receipt. Handled by _query() as documented
 
-            # Any other web3-level error here most likely means the node does not
-            # properly support batched JSON-RPC requests
+            match e:
+                case Web3RPCError(rpc_response={'error': {'message': str(message)}}):
+                    if batch_rejections is not None and BATCH_UNSUPPORTED_RE.search(message):
+                        batch_rejections.add(web3)
+
             raise RemoteError(
                 f'Batched receipt query to a {self.chain_name} node failed, probably '
                 f'due to the node not supporting batched requests: {e!s}',
@@ -1314,7 +1325,7 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
                 not _valid_receipt_logs(receipt.get('logs'))
             ):
                 raise RemoteError(
-                    f'Invalid batched {self.chain_name} receipt for {tx_hash!s}',
+                    f'Invalid {self.chain_name} receipt at batch index {len(receipts)}',
                     cause=FailureCause.BAD_DATA,
                 )
             receipts.append(receipt)
@@ -1335,7 +1346,7 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
         if no such node exists or none of them could serve the full batch, in which case
         the caller should fall back to per-tx queries which can also use indexers and
         handle single missing receipts. Pass the same batch_rejections set across pages
-        to skip nodes that rejected a batch with HTTP 400 for the rest of the scan.
+        to skip nodes that returned HTTP 400 or explicitly rejected batching via JSON-RPC.
         """
         if len(tx_hashes) == 0:
             return []
