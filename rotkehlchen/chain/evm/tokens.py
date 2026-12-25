@@ -1252,7 +1252,7 @@ class EvmTokens(ABC):  # noqa: B024
 
         # A collection moves value from the position into the wallet. Refresh both together.
         if len(positions) != 0:
-            Inquirer.remove_cache_prices_for_asset(positions)
+            Inquirer.remove_cache_prices_for_asset(positions, invalidate_inflight=True)
 
         token_price: dict[Asset, Price] = Inquirer.find_holding_prices(assets_to_price)
         # the price of the NFT module only fills in for a token without a price of its own, so

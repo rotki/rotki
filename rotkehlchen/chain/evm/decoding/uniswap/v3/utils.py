@@ -22,7 +22,7 @@ from rotkehlchen.chain.evm.decoding.uniswap.utils import get_position_price_from
 from rotkehlchen.constants.prices import ZERO_PRICE
 from rotkehlchen.constants.resolver import tokenid_to_collectible_id
 from rotkehlchen.errors.defi import DefiPoolError
-from rotkehlchen.errors.misc import ContractReverted, RemoteError
+from rotkehlchen.errors.misc import ContractReverted, RemoteError, RequestTooLargeError
 from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
@@ -282,15 +282,22 @@ def _price_active_position(
         token_id: int,
         position: _Position,
         pool: EvmContract,
-        results: list[tuple[bool, bytes]],
+        results: list[tuple[bool, bytes]] | None,
         price_func: Callable[[Asset], Price],
         block_identifier: BlockIdentifier,
         historical: bool,
 ) -> Price:
     """A missing fee read must not discard an otherwise valid current liquidity quote."""
+    def read(index: int, method: str, arguments: list[int] | None = None) -> tuple[Any, ...]:
+        if results is not None:
+            return _decode_result(results, index, pool, method, arguments)
+
+        value = pool.call(evm_inquirer, method, arguments, block_identifier=block_identifier)
+        return tuple(value) if isinstance(value, (tuple, list)) else (value,)
+
     tick = None
     try:
-        if block_identifier == 'latest' and len(results) > 5:
+        if block_identifier == 'latest' and results is not None and len(results) > 5:
             if results[5][0] is False:
                 log.debug('Uniswap V3 position reverted during refresh', token=token)
                 return ZERO_PRICE
@@ -302,24 +309,33 @@ def _price_active_position(
                     price_func, historical,
                 )
 
-        tick = _decode_result(results, 0, pool, 'slot0')[1]
-        if block_identifier == 'latest' and len(results) <= 5:
+        slot = read(0, 'slot0')
+        if len(slot) < 2 or not isinstance(slot[1], int):
+            raise DeserializationError('Invalid Uniswap V3 slot0')
+        tick = slot[1]
+        if block_identifier == 'latest' and (results is None or len(results) <= 5):
             raise DeserializationError('Missing same-block position data')
 
-        lower = _decode_result(results, 3, pool, 'ticks', [position.lower])
-        upper = _decode_result(results, 4, pool, 'ticks', [position.upper])
-        if lower[7] is False or upper[7] is False:
-            raise DeserializationError('Uninitialized tick for active liquidity')
+        growth0 = read(1, 'feeGrowthGlobal0X128')
+        growth1 = read(2, 'feeGrowthGlobal1X128')
+        lower = read(3, 'ticks', [position.lower])
+        upper = read(4, 'ticks', [position.upper])
+        if (
+            len(lower) < 8 or len(upper) < 8 or lower[7] is not True or upper[7] is not True or
+            len(growth0) != 1 or len(growth1) != 1 or
+            not all(isinstance(value, int) for value in (
+                growth0[0], growth1[0], lower[2], lower[3], upper[2], upper[3],
+            ))
+        ):
+            raise DeserializationError('Invalid fee growth or uninitialized tick for active liquidity')  # noqa: E501
 
         claimable = (
             _claimable_amount(
-                tick, position.lower, position.upper, position.liquidity,
-                _decode_result(results, 1, pool, 'feeGrowthGlobal0X128')[0],
+                tick, position.lower, position.upper, position.liquidity, growth0[0],
                 lower[2], upper[2], position.last_inside0, position.owed0,
             ),
             _claimable_amount(
-                tick, position.lower, position.upper, position.liquidity,
-                _decode_result(results, 2, pool, 'feeGrowthGlobal1X128')[0],
+                tick, position.lower, position.upper, position.liquidity, growth1[0],
                 lower[3], upper[3], position.last_inside1, position.owed1,
             ),
         )
@@ -332,17 +348,63 @@ def _price_active_position(
             token=token, pool=pool.address, error=str(e),
         )
         if tick is None:
-            slot = pool.call(evm_inquirer, 'slot0', block_identifier=block_identifier)
-            if (
+            try:
+                slot = pool.call(evm_inquirer, 'slot0', block_identifier=block_identifier)
+                if (
                     not isinstance(slot, (tuple, list)) or
                     len(slot) < 2 or not isinstance(slot[1], int)
-            ):
-                log.error('Invalid Uniswap V3 slot0', token=token, pool=pool.address)
-                return ZERO_PRICE
-            tick = slot[1]
+                ):
+                    raise DeserializationError('Invalid Uniswap V3 slot0')
+                tick = slot[1]
+            except (RemoteError, DeserializationError) as error:
+                log.warning(
+                    'Missing Uniswap V3 tick, valuing only stored amounts owed',
+                    token=token, pool=pool.address, error=str(error),
+                )
+                position = position._replace(liquidity=0)
+                tick = position.lower
         claimable = position.owed0, position.owed1
 
     return _price_position(evm_inquirer, position, tick, claimable, price_func, historical)
+
+
+def _query_pool_batches(
+        evm_inquirer: EvmNodeInquirer,
+        calls: list[tuple[ChecksumEvmAddress, str]],
+        stride: int,
+        block_identifier: BlockIdentifier,
+        historical: bool,
+) -> list[list[tuple[bool, bytes]]]:
+    """Retry oversized batches at position boundaries to keep each snapshot together."""
+    try:
+        results = evm_inquirer.multicall_2(
+            calls=calls,
+            require_success=False,
+            block_identifier=block_identifier,
+        )
+    except RequestTooLargeError as e:
+        if len(calls) > stride:
+            middle = (len(calls) // stride // 2) * stride
+            return [
+                result for batch in (calls[:middle], calls[middle:])
+                for result in _query_pool_batches(
+                    evm_inquirer, batch, stride, block_identifier, historical,
+                )
+            ]
+
+        if historical:
+            raise
+
+        log.warning('Uniswap V3 position exceeds provider limit', pool=calls[0][0], error=str(e))
+        return [[]]
+    except RemoteError as e:
+        if historical:
+            raise
+
+        log.warning('Uniswap V3 pool multicall failed', pool=calls[0][0], error=str(e))
+        results = []
+
+    return [results[i:i + stride] for i in range(0, len(calls), stride)]
 
 
 def _price_positions(
@@ -359,6 +421,10 @@ def _price_positions(
     prices: dict[EvmToken, Price] = {}
     pools: dict[EvmToken, EvmContract] = {}
     calls: list[tuple[ChecksumEvmAddress, str]] = []
+    direct = (
+        isinstance(block_identifier, int) and
+        block_identifier < evm_inquirer.contract_multicall.deployed_block
+    )
     for token, (token_id, position) in positions.items():
         if position.liquidity == 0:
             prices[token] = _price_position(
@@ -376,6 +442,9 @@ def _price_positions(
             ),
             abi=_pool_abi(),
         )
+        if direct:
+            continue  # The pool existed before the chain's Multicall contract.
+
         calls.extend((
             (pool.address, pool.encode('slot0')),
             (pool.address, pool.encode('feeGrowthGlobal0X128')),
@@ -386,23 +455,12 @@ def _price_positions(
         if block_identifier == 'latest':
             calls.append((manager.address, manager.encode('positions', [token_id])))
 
-    if len(calls) == 0:
+    if len(pools) == 0:
         return prices
 
-    try:
-        results = evm_inquirer.multicall_2(
-            calls=calls,
-            require_success=False,
-            block_identifier=block_identifier,
-        )
-    except RemoteError as e:
-        if historical:
-            raise
-
-        log.warning('Uniswap V3 pool multicall failed', tokens=list(pools), error=str(e))
-        results = []
-
-    stride = len(calls) // len(pools)
+    batches = None if direct else _query_pool_batches(
+        evm_inquirer, calls, len(calls) // len(pools), block_identifier, historical,
+    )
     for idx, (token, pool) in enumerate(pools.items()):
         token_id, position = positions[token]
         try:
@@ -413,7 +471,7 @@ def _price_positions(
                 token_id=token_id,
                 position=position,
                 pool=pool,
-                results=results[idx * stride:(idx + 1) * stride],
+                results=None if batches is None else batches[idx],
                 price_func=price_func,
                 block_identifier=block_identifier,
                 historical=historical,

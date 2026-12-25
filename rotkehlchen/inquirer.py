@@ -633,11 +633,26 @@ class Inquirer:
         return cache
 
     @staticmethod
-    def remove_cache_prices_for_asset(assets_to_invalidate: set[Asset]) -> None:
-        """Deletes all prices cache that contains any asset in the possible pairs."""
-        for asset_pair in Inquirer._cached_current_price.snapshot_keys():  # snapshot to avoid mutating the map while iterating it  # noqa: E501
-            if asset_pair[0] in assets_to_invalidate or asset_pair[1] in assets_to_invalidate:
-                Inquirer._cached_current_price.remove(asset_pair)
+    def remove_cache_prices_for_asset(
+            assets_to_invalidate: set[Asset],
+            invalidate_inflight: bool = False,
+    ) -> None:
+        """Drop cached pairs and optionally retire pending reads of an older snapshot."""
+        with Inquirer._inflight_prices_lock:
+            if invalidate_inflight:
+                for key in list(Inquirer._inflight_prices):
+                    if key[0] in assets_to_invalidate or key[1] in assets_to_invalidate:
+                        Inquirer._inflight_prices.pop(key).event.set()
+            elif (claimed := getattr(_inflight_queries, 'claimed', None)) is not None:
+                # A late zero quote must not clear a newer price.
+                assets_to_invalidate = {
+                    asset for asset in assets_to_invalidate
+                    if asset not in claimed or not claimed[asset].event.is_set()
+                }
+
+            for asset_pair in Inquirer._cached_current_price.snapshot_keys():
+                if asset_pair[0] in assets_to_invalidate or asset_pair[1] in assets_to_invalidate:
+                    Inquirer._cached_current_price.remove(asset_pair)
 
     @staticmethod
     def set_oracles_order(oracles: Sequence[CurrentPriceOracle]) -> None:
@@ -682,7 +697,17 @@ class Inquirer:
         the collection main asset. Storing extra entries for the other collection members would
         therefore never be read and only evict useful entries from the LRU.
         """
-        Inquirer._cached_current_price.add(cache_key, cached_price)
+        # A wallet refresh may have retired this query while it priced the underlying
+        # assets. Check and publish under the same lock as invalidation.
+        if (
+            (claimed := getattr(_inflight_queries, 'claimed', None)) is not None and
+            (entry := claimed.get(cache_key[0])) is not None
+        ):
+            with Inquirer._inflight_prices_lock:
+                if not entry.event.is_set():
+                    Inquirer._cached_current_price.add(cache_key, cached_price)
+        else:
+            Inquirer._cached_current_price.add(cache_key, cached_price)
 
     @staticmethod
     def _try_oracle_price_query(
@@ -1188,7 +1213,7 @@ class Inquirer:
             for asset, entry in claimed.items():
                 if Inquirer._inflight_prices.get(key := (asset, to_asset, skip_onchain)) is entry:
                     del Inquirer._inflight_prices[key]
-                entry.result = found_prices.get(asset)
+                    entry.result = found_prices.get(asset)
                 entry.event.set()
 
     @staticmethod
@@ -1236,6 +1261,8 @@ class Inquirer:
             )
             found_prices.update(cached)
             queried_prices: dict[Asset, tuple[Price, CurrentPriceOracle]] = {}
+            previous_claims = getattr(_inflight_queries, 'claimed', None)
+            _inflight_queries.claimed = claimed
             _inflight_queries.count, _inflight_queries.generation = depth + 1, generation
             try:
                 if len(to_query) != 0:
@@ -1245,6 +1272,7 @@ class Inquirer:
                         skip_onchain=skip_onchain,
                     )
             finally:
+                _inflight_queries.claimed = previous_claims
                 _inflight_queries.count = depth
                 Inquirer._release_inflight_prices(
                     claimed=claimed,
