@@ -13333,6 +13333,7 @@ def test_inconsistent_acb_checkpoint_replays_from_valid_state(
         _, tiny_id, _ = _process(
             database=database,
             method=CostBasisMethod.ACB,
+            wallet_based_cost_tracking=True,
             events=[
                 _event(at=1, amount='1', event_type=HistoryEventType.RECEIVE),
                 _event(at=2, amount='1e-80', event_type=HistoryEventType.RECEIVE),
