@@ -89,7 +89,7 @@ def _calculate(
         password: str,
 ) -> Result | _WorkerFailure:
     """Give each worker disposable copies. The password travels only over a pipe."""
-    print(f'Running {engine}…', flush=True)
+    print(f'Running {engine}...', flush=True)
     with tempfile.TemporaryDirectory(dir=output) as temp:
         root = Path(temp)
         for folder, name in (('user', USERDB_NAME), (GLOBALDIR_NAME, GLOBALDB_NAME)):

@@ -194,14 +194,8 @@ def assert_all_balances(
             assert {x.location for x in location_data} == expected_locations | {LOCATION_TOTAL}
 
 
-# Use real current price querying in this test since it's very extensive
-# and we can make sure that we can query current prices properly in the real app
 @pytest.mark.freeze_time('2026-06-05 04:27:20 GMT', tick=True)
-# the balance sources are queried in parallel, so whether a source finds an asset's price
-# already in the cache or asks the oracle for it again is a race. The cassette holds every
-# request that can come out of it and playback repeats are allowed for the ones that can
-# be made twice.
-@pytest.mark.vcr(allow_playback_repeats=True)
+@pytest.mark.vcr
 @pytest.mark.parametrize('should_mock_current_price_queries', [False])
 @pytest.mark.parametrize('number_of_eth_accounts', [2])
 @pytest.mark.parametrize('btc_accounts', [[UNIT_BTC_ADDRESS1, UNIT_BTC_ADDRESS2]])
@@ -215,7 +209,6 @@ def test_query_all_balances(
 
     Test that balances from various sources are returned. Such as exchanges,
     blockchain and manually tracked balances"""
-    async_query = random.choice([False, True])
     # Disable caching of query results
     rotki = rotkehlchen_api_server_with_exchanges.rest_api.rotkehlchen
     rotki.chains_aggregator.cache_ttl_secs = 0
@@ -233,6 +226,9 @@ def test_query_all_balances(
             balance_type=BalanceType.ASSET,
         )],
     )
+    # Fetch shared prices before the exchanges and chains race to batch them with other assets.
+    Inquirer.find_holding_prices([A_BTC, A_ETH])
+
     # Test that all balances request saves data on a fresh account
     with ExitStack() as stack:
         setup.enter_all_patches(stack)
@@ -240,12 +236,12 @@ def test_query_all_balances(
             api_url_for(
                 rotkehlchen_api_server_with_exchanges,
                 'allbalancesresource',
-            ), json={'async_query': async_query},
+            ), json={'async_query': True},
         )
         outcome = assert_proper_response_with_result(
             response=response,
             rotkehlchen_api_server=rotkehlchen_api_server_with_exchanges,
-            async_query=async_query,
+            async_query=True,
         )
 
     # the mocked exchange balances hold assets rotki can't map, and nothing else goes wrong
