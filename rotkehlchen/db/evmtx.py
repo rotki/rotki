@@ -182,15 +182,16 @@ class DBEvmTx(DBCommonTx[ChecksumEvmAddress, EvmTransaction, EVMTxHash, EvmTrans
             ):
                 transactions_to_redecode[tx.chain_id][row_id] = tx.tx_hash
 
-            if row_id is not None and tx.authorization_list is not None:
+            if row_id is not None and tx.authorization_list:
+                # The schema allows one row per transaction. Keep the final authorization
+                # used by the delegation decoder, including a possible revocation.
+                authorization = tx.authorization_list[-1]
                 self.db.write_tuples(
                     write_cursor=write_cursor,
                     tuple_type='evm_transactions_authorization',
-                    query='INSERT OR IGNORE INTO evm_transactions_authorizations(tx_id, nonce, delegated_address) VALUES (?, ?, ?)',  # noqa: E501
-                    tuples=[
-                        (row_id, auth.nonce, auth.delegated_address)
-                        for auth in tx.authorization_list
-                    ],
+                    query='INSERT OR REPLACE INTO evm_transactions_authorizations'
+                          '(tx_id, nonce, delegated_address) VALUES (?, ?, ?)',
+                    tuples=[(row_id, authorization.nonce, authorization.delegated_address)],
                 )
 
         for redecode_chain_id, transactions in transactions_to_redecode.items():

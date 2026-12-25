@@ -10,7 +10,7 @@ from rotkehlchen.chain.ethereum.modules.eth2.constants import (
     CONSOLIDATION_REQUEST_CONTRACT,
     WITHDRAWAL_REQUEST_CONTRACT,
 )
-from rotkehlchen.chain.evm.constants import GENESIS_HASH
+from rotkehlchen.chain.evm.constants import GENESIS_HASH, ZERO_ADDRESS
 from rotkehlchen.chain.evm.decoding.decoder import (
     TRANSACTION_READ_BATCH_SIZE,
     EVMTransactionDecoder,
@@ -91,6 +91,49 @@ def test_batch_contexts(
     assert actual[0].receipt == replace(receipt, logs=ordered_logs)
     assert actual[1].receipt.logs == []
     assert actual[0].receipt.logs is not actual[2].receipt.logs
+
+
+def test_fresh_delegation_revocation(
+        ethereum_accounts: list[ChecksumEvmAddress],
+        ethereum_transaction_decoder: EthereumTransactionDecoder,
+) -> None:
+    """The last authorization determines the event both on the RPC miss and on redecode."""
+    decoder = ethereum_transaction_decoder
+    tx = replace(
+        make_ethereum_transaction(),
+        from_address=(account := ethereum_accounts[0]),
+        to_address=account,
+        value=0,
+        authorization_list=[
+            EvmTransactionAuthorization(nonce=1, delegated_address=make_evm_address()),
+            EvmTransactionAuthorization(nonce=2, delegated_address=ZERO_ADDRESS),
+        ],
+    )
+    receipt: dict[str, Any] = {
+        'transactionHash': str(tx.tx_hash),
+        'contractAddress': None,
+        'type': 4,
+        'logs': [],
+    }
+    with (
+        patch.object(
+            decoder.evm_inquirer, 'get_transaction_by_hash', return_value=(tx, receipt),
+        ) as rpc,
+        patch.object(
+            decoder, '_get_or_decode_transaction_events',
+            wraps=decoder._get_or_decode_transaction_events,
+        ) as decode,
+    ):
+        for _ in range(2):
+            events = decoder.decode_and_get_transaction_hashes(
+                ignore_cache=True, tx_hashes=[tx.tx_hash],
+            )
+            assert events[-1].notes == f'Revoke account delegation for {account}'
+            assert events[-1].address == ZERO_ADDRESS
+
+    rpc.assert_called_once_with(tx.tx_hash)
+    fresh_tx = decode.call_args_list[0].kwargs['transaction']
+    assert fresh_tx.authorization_list == tx.authorization_list
 
 
 def test_batch_read_count(

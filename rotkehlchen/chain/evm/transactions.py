@@ -1856,6 +1856,11 @@ class EvmTransactions(ABC):  # noqa: B024
                     # A partial import won the insert. Roll back the receipt for the old block.
                     raise InputError(f'Transaction {tx_hash!s} changed during receipt lookup')
 
+                # Only the final authorization fits in the DB. Preserve the full ordered
+                # list for the fresh decode without losing the stored chain-specific fields.
+                if transaction.authorization_list and stored.transaction.authorization_list:
+                    stored.transaction.authorization_list[:] = transaction.authorization_list
+
             return stored.transaction, stored.receipt, True
 
     def get_and_ensure_internal_txns_of_parent_in_db(
