@@ -9,7 +9,10 @@ from unittest.mock import MagicMock, patch
 import pytest
 import requests
 
+from rotkehlchen.api.result import OkResult
+from rotkehlchen.api.services.assets import AssetsService
 from rotkehlchen.assets.asset import Asset, EvmToken, UnderlyingToken
+from rotkehlchen.assets.resolver import AssetResolver
 from rotkehlchen.chain.ethereum.modules.compound.constants import CPT_COMPOUND
 from rotkehlchen.chain.ethereum.oracles.uniswap import UniswapV2Oracle, UniswapV3Oracle
 from rotkehlchen.chain.evm.decoding.balancer.constants import BALANCER_CACHE_TYPE_MAPPING
@@ -25,7 +28,9 @@ from rotkehlchen.constants import HOUR_IN_SECONDS
 from rotkehlchen.constants.assets import (
     A_AAVE,
     A_BTC,
+    A_CDAI,
     A_CRV,
+    A_DAI,
     A_ETH,
     A_ETH_MATIC,
     A_ETH_POL,
@@ -55,12 +60,14 @@ from rotkehlchen.globaldb.handler import (
     HISTORICAL_PRICE_MISS_TTL_SECONDS,
     _prioritize_manual_balances_query,
 )
+from rotkehlchen.globaldb.utils import set_token_spam_protocol
 from rotkehlchen.history.price import PriceHistorian
 from rotkehlchen.history.types import (
     DEFAULT_HISTORICAL_PRICE_ORACLES_ORDER,
     HistoricalPrice,
     HistoricalPriceOracle,
 )
+from rotkehlchen.inquirer import CachedPriceEntry, CurrentPriceOracle, Inquirer
 from rotkehlchen.tests.utils.constants import A_GBP
 from rotkehlchen.tests.utils.ethereum import INFURA_ETH_NODE
 from rotkehlchen.tests.utils.factories import make_evm_address
@@ -73,13 +80,13 @@ from rotkehlchen.types import (
 )
 from rotkehlchen.utils.misc import timestamp_to_date, timestamp_to_daystart_timestamp, ts_now
 from rotkehlchen.utils.mixins.penalizable_oracle import PenalizablePriceOracleMixin
+from tools.pnl_diff.prices import FrozenPrices
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from rotkehlchen.assets.asset import FiatAsset
     from rotkehlchen.globaldb.handler import GlobalDBHandler
-    from rotkehlchen.inquirer import Inquirer
 
 
 mocked_prices = {
@@ -1008,6 +1015,63 @@ def test_historical_price_underlying_tokens(globaldb: GlobalDBHandler) -> None:
         max_seconds_distance=3600,
     )
     assert price == Price(FVal('67'))
+
+
+@pytest.mark.parametrize('should_mock_current_price_queries', [False])
+@pytest.mark.parametrize('unflag', [False, True])
+@pytest.mark.parametrize('direct_quote', [False, True])
+def test_compound_latest_then_historical_price(
+        globaldb: GlobalDBHandler,
+        fake_price_historian: PriceHistorian,
+        tmp_path: Path,
+        unflag: bool,
+        direct_quote: bool,
+) -> None:
+    """A price refresh must never store the underlying unit price as the share price."""
+    with globaldb.conn.write_ctx() as cursor:
+        cursor.execute(
+            'INSERT OR REPLACE INTO underlying_tokens_list'
+            '(identifier, weight, parent_token_entry) VALUES(?, ?, ?)',
+            (A_DAI.identifier, '1', A_CDAI.identifier),
+        )
+        if unflag:
+            set_token_spam_protocol(cursor, A_CDAI.resolve_to_evm_token(), True)
+            set_token_spam_protocol(cursor, A_CDAI.resolve_to_evm_token(), False)
+
+    AssetResolver.clean_memory_cache(identifier=A_CDAI.identifier)
+    token = A_CDAI.resolve_to_evm_token()
+    assert token.protocol == (None if unflag else CPT_COMPOUND)
+    globaldb.add_single_historical_price(HistoricalPrice(
+        token, A_USD, HistoricalPriceOracle.MANUAL, Timestamp((now := ts_now()) - 60),
+        (previous := Price(FVal('0.02'))),
+    ))
+    globaldb.add_single_historical_price(HistoricalPrice(
+        A_DAI, A_USD, HistoricalPriceOracle.MANUAL, now, Price(ONE),
+    ))
+    Inquirer.set_cached_price(
+        cache_key=(A_DAI, A_USD),
+        cached_price=CachedPriceEntry(Price(ONE), now, CurrentPriceOracle.COINGECKO),
+    )
+    assert fake_price_historian.query_historical_price(token, A_USD, now) == previous
+    latest = Price(FVal('0.021')) if direct_quote else ZERO_PRICE
+    with (
+        patch('rotkehlchen.api.services.assets.ts_now', return_value=now),
+        patch.object(Inquirer, '_query_oracle_instances', return_value={
+            token: (latest, CurrentPriceOracle.COINGECKO),
+        }) as query,
+    ):
+        result = AssetsService(MagicMock()).get_current_assets_price(
+            assets=[token], target_asset=A_USD, ignore_cache=False,
+        )
+        assert isinstance(result, OkResult)
+        assert result.result['assets'][token][0] == latest
+        query.assert_called_once()
+
+    expected = latest if direct_quote else previous
+    assert fake_price_historian.query_historical_price(token, A_USD, now) == expected
+    assert FrozenPrices(tmp_path / 'prices.json').query_historical_price(
+        token, A_USD, now,
+    ) == expected
 
 
 @pytest.mark.parametrize('protocol', [*BALANCER_CACHE_TYPE_MAPPING, CPT_COMPOUND])

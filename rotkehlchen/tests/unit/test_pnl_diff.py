@@ -10,7 +10,17 @@ from rotkehlchen.assets.asset import EvmToken, UnderlyingToken
 from rotkehlchen.chain.ethereum.modules.compound.constants import CPT_COMPOUND
 from rotkehlchen.chain.evm.decoding.compound.v3.constants import CPT_COMPOUND_V3
 from rotkehlchen.constants import DAY_IN_SECONDS, HOUR_IN_SECONDS, ONE
-from rotkehlchen.constants.assets import A_BTC, A_DAI, A_ETH, A_ETH_EURE, A_EUR, A_KFEE, A_USD
+from rotkehlchen.constants.assets import (
+    A_BTC,
+    A_CDAI,
+    A_DAI,
+    A_ETH,
+    A_ETH_EURE,
+    A_EUR,
+    A_KFEE,
+    A_USD,
+    A_WETH_ARB,
+)
 from rotkehlchen.errors.price import NoPriceForGivenTimestamp
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.types import HistoricalPrice, HistoricalPriceOracle
@@ -277,6 +287,62 @@ def test_pnl_review_is_bound_to_capture_and_group(tmp_path: Path) -> None:
         record(tmp_path, manifest, key, Expectation(Pnl(), ' '))
     with pytest.raises(ValueError, match='finite'):
         expected_amount('NaN', '0')
+
+
+@pytest.mark.parametrize('has_history', [True, False])
+def test_pnl_share_ignores_manual_current(
+        globaldb: GlobalDBHandler,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        has_history: bool,
+) -> None:
+    """A nearer current-only quote cannot replace a historical quote or a missing price."""
+    monkeypatch.setattr(Inquirer, 'eur_pegged_assets', set(), raising=False)
+    globaldb.add_historical_prices([
+        HistoricalPrice(
+            A_CDAI, A_USD, HistoricalPriceOracle.MANUAL_CURRENT,
+            (trade := Timestamp(1_700_000_000)), Price(FVal('0.025')),
+        ),
+    ])
+    prices = FrozenPrices(tmp_path / 'prices.json')
+    if has_history:
+        globaldb.add_single_historical_price(HistoricalPrice(
+            A_CDAI, A_USD, HistoricalPriceOracle.MANUAL, Timestamp(trade - 60),
+            (quote := Price(FVal('0.02'))),
+        ))
+        assert prices.query_historical_price(A_CDAI, A_USD, trade) == quote
+    else:
+        with pytest.raises(NoPriceForGivenTimestamp):
+            prices.query_historical_price(A_CDAI, A_USD, trade)
+
+
+def test_pnl_compound_address_on_another_chain(
+        globaldb: GlobalDBHandler,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The same address on a second chain is still an ordinary one-to-one wrapper."""
+    monkeypatch.setattr(Inquirer, 'eur_pegged_assets', set(), raising=False)
+    globaldb.add_asset(token := EvmToken.initialize(
+        address=A_CDAI.resolve_to_evm_token().evm_address,
+        chain_id=ChainID.ARBITRUM_ONE,
+        token_kind=TokenKind.ERC20,
+        decimals=18,
+        name='Wrapper',
+        symbol='WRAP',
+        underlying_tokens=[UnderlyingToken(
+            address=A_WETH_ARB.resolve_to_evm_token().evm_address,
+            token_kind=TokenKind.ERC20,
+            weight=ONE,
+        )],
+    ))
+    globaldb.add_single_historical_price(HistoricalPrice(
+        A_WETH_ARB, A_USD, HistoricalPriceOracle.MANUAL,
+        (trade := Timestamp(1_700_000_000)), Price(ONE),
+    ))
+    assert FrozenPrices(tmp_path / 'prices.json').query_historical_price(
+        token, A_USD, trade,
+    ) == ONE
 
 
 def test_pnl_missing_share_quote(

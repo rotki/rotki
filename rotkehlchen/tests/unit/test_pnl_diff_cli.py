@@ -50,6 +50,7 @@ from rotkehlchen.tests.utils.factories import make_evm_tx_hash
 from rotkehlchen.types import Price, TimestampMS
 from tools.pnl_diff import __main__ as cli, history, review as pnl_review, snapshot
 from tools.pnl_diff.inputs import record_inputs
+from tools.pnl_diff.prices import FrozenPrices
 from tools.pnl_diff.result import Entry, Pnl, Result
 from tools.pnl_diff.snapshot import fingerprints, read_manifest
 
@@ -59,6 +60,7 @@ if TYPE_CHECKING:
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.drivers.sqlite import DBConnection
     from rotkehlchen.history.events.structures.base import HistoryBaseEntry
+    from rotkehlchen.history.price import PriceHistorian
     from rotkehlchen.user_messages import MessagesAggregator
 
 HAS_LEGACY: Final = find_spec('rotkehlchen.accounting.accountant') is not None
@@ -388,10 +390,14 @@ def test_pnl_bad_event_still_runs_both_workers(
 
 @REQUIRES_LEGACY
 @pytest.mark.parametrize('use_in_memory_globaldb', [False])
+@pytest.mark.parametrize('should_mock_price_queries', [False])
+@pytest.mark.parametrize('delayed_quote', [False, True])
 def test_pnl_compound_redemption_basis(
         database: DBHandler,
         db_password: str,
         tmp_path: Path,
+        price_historian: PriceHistorian,
+        delayed_quote: bool,
 ) -> None:
     """Both engines can agree on a loss if a share is valued at the underlying unit price."""
     _load_default_accounting_rules(database)
@@ -403,7 +409,6 @@ def test_pnl_compound_redemption_basis(
         )
     GlobalDBHandler.add_historical_prices([
         HistoricalPrice(A_DAI, A_USD, HistoricalPriceOracle.MANUAL, ts(20), Price(ONE)),
-        HistoricalPrice(A_CDAI, A_USD, HistoricalPriceOracle.MANUAL, ts(20), Price(FVal('0.02'))),
     ])
     with database.user_write() as cursor:
         database.set_settings(cursor, ModifiableDBSettings(
@@ -435,6 +440,42 @@ def test_pnl_compound_redemption_basis(
                 location_label=DEFAULT_EVM_ADDRESS, spend=(A_DAI, '100'), receive=(A_USD, '110'),
             ),
         ])
+    if delayed_quote:
+        # Seed the actual fallback basis and a sale checkpoint before the oracle answers.
+        database.invalidate_outdated_historical_balances()
+        database.invalidate_outdated_cost_basis()
+        with (
+            patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', 1),
+            patch(
+                'rotkehlchen.tasks.cost_basis.PriceHistorian',
+                return_value=FrozenPrices(tmp_path / 'initial.json'),
+            ),
+        ):
+            history.run_history(database, ts(0), ts(40), initial := Result())
+        assert not initial.failures
+        assert initial.total == Pnl(FVal(10))
+        with database.conn.read_ctx() as cursor:
+            assert cursor.execute(
+                'SELECT COUNT(*) FROM cost_basis_checkpoints WHERE timestamp BETWEEN ? AND ?',
+                (ts(20) * 1000, ts(30) * 1000),
+            ).fetchone()[0] > 0
+
+        price_historian.set_oracles_order([HistoricalPriceOracle.DEFILLAMA])
+        with (
+            patch.object(price_historian._defillama, 'can_query_history', return_value=True),
+            patch.object(
+                price_historian._defillama, 'query_historical_price',
+                return_value=(quote := Price(FVal('0.018'))),
+            ) as query,
+        ):
+            assert price_historian.query_historical_price(A_CDAI, A_USD, ts(20)) == quote
+            query.assert_called_once()
+    else:
+        GlobalDBHandler.add_historical_prices([
+            HistoricalPrice(
+                A_CDAI, A_USD, HistoricalPriceOracle.MANUAL, ts(20), Price(FVal('0.02')),
+            ),
+        ])
     run = _cli(
         db_password, 'run', '--db', database.user_data_dir / USERDB_NAME,
         '--global-db', GlobalDBHandler().filepath(), '--year', '2023',
@@ -443,7 +484,12 @@ def test_pnl_compound_redemption_basis(
     assert run.returncode == 0, (run.stdout, run.stderr)
     for engine in ('legacy', 'history', 'checkpoint'):
         result = Result.load(output / f'{engine}.json')
-        assert result.total == result.assets[A_DAI.identifier] == Pnl(FVal(10))
+        assert result.total == result.assets[A_DAI.identifier] == Pnl(
+            FVal(20 if delayed_quote else 10),
+        )
+    if delayed_quote:
+        assert result.details['seeded'] is False
+        assert 0 < result.details['checkpoint_available'] <= result.details['replay_from_ms']
 
 
 @REQUIRES_LEGACY

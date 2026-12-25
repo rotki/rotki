@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Final, NamedTuple
 from rotkehlchen.api.websockets.typedefs import ProgressUpdateSubType, WSMessageType
 from rotkehlchen.assets.asset import Asset, EvmToken
 from rotkehlchen.assets.resolver import AssetResolver
-from rotkehlchen.chain.ethereum.modules.compound.constants import CPT_COMPOUND
+from rotkehlchen.chain.ethereum.modules.compound.utils import is_compound_v2_share
 from rotkehlchen.chain.evm.decoding.balancer.constants import BALANCER_CACHE_TYPE_MAPPING
 from rotkehlchen.chain.evm.decoding.uniswap.constants import CPT_UNISWAP_V2, CPT_UNISWAP_V3
 from rotkehlchen.chain.evm.decoding.uniswap.v3.utils import query_uniswap_v3_position_price
@@ -266,6 +266,7 @@ class PriceHistorian:
                 to_asset=to_asset,
                 timestamp=timestamp,
                 max_seconds_distance=max_seconds_distance,
+                include_current=False,
                 same_day=from_asset.is_fiat() and to_asset.is_fiat(),
             )
             # we return None here by design to avoid making remote queries in cache-only mode
@@ -341,6 +342,7 @@ class PriceHistorian:
                         to_asset=to_asset,
                         timestamp=timestamp,
                         max_seconds_distance=max_seconds_distance,
+                        include_current=False,
                     )
                     return cached_price_entry.price if cached_price_entry is not None else None
                 else:
@@ -372,6 +374,7 @@ class PriceHistorian:
                         to_asset=to_asset,
                         timestamp=timestamp,
                         max_seconds_distance=max_seconds_distance,
+                        include_current=False,
                     )
                     return cached_price_entry.price if cached_price_entry is not None else None
 
@@ -397,7 +400,7 @@ class PriceHistorian:
             # Composition weights don't give the historical exchange rate of Compound v2
             # cTokens or Balancer/Beets LP shares. Let the caller price the share itself.
             if (
-                evm_token.protocol == CPT_COMPOUND or
+                is_compound_v2_share(evm_token) or
                 evm_token.protocol in BALANCER_CACHE_TYPE_MAPPING
             ):
                 return None
@@ -708,6 +711,7 @@ class PriceHistorian:
         prices = GlobalDBHandler.get_historical_prices(
             query_data=[(asset, target_asset, ts) for asset, ts in assets_timestamp],
             max_seconds_distance=max_seconds_distance,
+            include_current=False,
         )
         if target_asset == A_USD or not target_asset.is_fiat():
             return prices
@@ -719,6 +723,7 @@ class PriceHistorian:
         usd_prices = GlobalDBHandler.get_historical_prices(
             query_data=[(asset, A_USD, ts) for _, asset, ts in missing],
             max_seconds_distance=max_seconds_distance,
+            include_current=False,
         )
         conversions = [
             (idx, native) for (idx, _, _), native in zip(missing, usd_prices, strict=True)
@@ -730,6 +735,7 @@ class PriceHistorian:
         rates = GlobalDBHandler.get_historical_prices(
             query_data=[(A_USD, target_asset, native.timestamp) for _, native in conversions],
             max_seconds_distance=max_seconds_distance,
+            include_current=False,
             same_day=True,
         )
         for (idx, native), rate in zip(conversions, rates, strict=True):
