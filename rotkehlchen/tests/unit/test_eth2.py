@@ -4,7 +4,7 @@ import threading
 from contextlib import contextmanager
 from time import monotonic
 from typing import TYPE_CHECKING, Final
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import pytest
 
@@ -1334,6 +1334,36 @@ def test_conflicting_proposal_slots(eth2, database, slots):
     with database.conn.read_ctx() as cursor:
         assert cursor.execute('SELECT timestamp FROM history_events').fetchall() == [
             (1750833335000,),
+        ]
+
+
+@pytest.mark.parametrize(('second_slot', 'metadata_calls'), [
+    (12000776, [call(22779700), call(22779701)]),
+    (12000777, []),
+])
+def test_produced_blocks_sharing_slot(eth2, database, second_slot, metadata_calls):
+    """Resolve both blocks through metadata only if they claim the same slot."""
+    beaconchain = eth2.beacon_inquirer.beaconchain
+    with (
+        patch.object(beaconchain, '_query_chunked_endpoint_with_cursor_pagination', return_value=[
+            {'validator': {'index': 45555}, 'block': 22779700, 'slot': 12000776},
+            {'validator': {'index': 45555}, 'block': 22779701, 'slot': second_slot},
+        ]),
+        patch.object(beaconchain, '_query_block_rewards', return_value={
+            'fee_recipient': BLOCK_FEE_RECIPIENT,
+        }) as rewards,
+        patch.object(beaconchain, '_query_block_data', side_effect=[
+            {'timestamp': 1750833335}, {'timestamp': 1750833347},
+        ]) as block,
+    ):
+        for _ in range(2):
+            beaconchain.get_and_store_produced_blocks(indices=[45555], update_cache=False)
+
+    assert rewards.call_args_list == [call(22779700), call(22779701)]
+    assert block.call_args_list == metadata_calls
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute('SELECT timestamp FROM history_events ORDER BY timestamp').fetchall() == [  # noqa: E501
+            (1750833335000,), (1750833347000,),
         ]
 
 

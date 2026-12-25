@@ -827,6 +827,7 @@ class BeaconChain(ExternalServiceWithRecommendedApiKey):
         try:
             block_numbers: list[int | None] = []
             slots: dict[int, int | None] = {}
+            blocks_by_slot: dict[int, int] = {}
             proposers: dict[int, int | None] = {}
             validators = [_proposal_validator_index(entry) for entry in data]
             for entry, validator in zip(data, validators, strict=True):
@@ -839,7 +840,11 @@ class BeaconChain(ExternalServiceWithRecommendedApiKey):
                     proposers[number] = None  # Block metadata cannot resolve a disputed proposer.
 
                 slot = entry.get('slot')
-                if type(slot) is not int or slots.setdefault(number, slot) != slot:
+                if type(slot) is not int:
+                    slots[number] = None
+                elif (other_number := blocks_by_slot.setdefault(slot, number)) != number:
+                    slots[other_number] = slots[number] = None
+                elif slots.setdefault(number, slot) != slot:
                     slots[number] = None  # No later duplicate can restore a disputed slot.
 
             with self.db.conn.read_ctx() as cursor:
