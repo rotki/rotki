@@ -970,11 +970,10 @@ def _explain_bucket_stop_issue(
                       'decoders would not necessarily produce',
             'basis': ['mapping_states of the transaction events'],
         })
-    if (
-        (attempts := issue.auto_remediation_attempts) and
-        (last_result := attempts[-1].get('result')) is not None
-    ):
-        facts['last_redecode_comparison'] = last_result
+    for attempt in reversed(issue.auto_remediation_attempts):
+        if (last_result := attempt.get('result')) is not None:
+            facts['last_redecode_comparison'] = last_result
+            break
 
     is_evm_event = isinstance(trigger, EvmEvent) and trigger.location in EVM_LOCATIONS
     explanation['next_actions'].extend([
@@ -1091,7 +1090,8 @@ def explain_data_issue(database: DBHandler, issue_id: int) -> dict[str, Any]:
         'missing_prerequisites': [],
         'next_actions': [],
         'remediation_history': [{
-            key: value for key, value in attempt.items() if key != 'transactions'
+            key: value for key, value in attempt.items()
+            if key not in ('transactions', 'divergence', 'revision')
         } for attempt in issue.auto_remediation_attempts],
     }
     if processing_state['stale_from_ts_ms'] is not None:

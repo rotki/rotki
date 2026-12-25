@@ -1139,6 +1139,59 @@ def test_find_onchain_historical_balance_divergence(
     assert [probe['event']['block_number'] for probe in result['probes']] == [7, 1, 4, 5]
     assert balance_mock.call_count == 4
 
+    track_blockchain_account(db, user_address)
+    with db.user_write() as cursor:
+        cursor.execute('DELETE FROM key_value_cache WHERE name IN (?, ?)', (
+            DBCacheStatic.STALE_BALANCES_FROM_TS.value,
+            DBCacheStatic.PENDING_DETECTION_FROM_TS.value,
+        ))
+        db.set_static_cache(
+            cursor, DBCacheStatic.LAST_HISTORICAL_BALANCE_PROCESSING_TS, Timestamp(42),
+        )
+    issue_id = DataIssuesManager(db).write_issue(
+        kind=IssueKind.CURRENT_BALANCE_MISMATCH,
+        location=LOCATION_ETHEREUM,
+        location_label=user_address,
+        asset=A_ETH.identifier,
+        protocol=None,
+        payload={'derived_balance': '8', 'observed_balance': '9', 'delta': '1',
+                 'queried_at_ts': START_TS + 7, 'latest_event_identifier': None},
+        ts_start=START_TS * 1000, ts_end=(START_TS + 7) * 1000,
+    )
+    url = api_url_for(rotkehlchen_api_server, 'onchainhistoricalbalancedivergenceresource')
+    payload = {
+        'evm_chain': 'ethereum', 'address': user_address, 'asset': A_ETH.identifier,
+        'issue_id': issue_id, 'to_timestamp': START_TS + 7,
+    }
+    with (
+        patch.object(node_inquirer, 'has_archive_node', return_value=True),
+        patch.object(node_inquirer, 'query_archive_balance', return_value=FVal('8.000000001')),
+    ):
+        checked = assert_proper_sync_response_with_result(requests.post(url, json=payload))
+        assert checked['status'] == 'no_divergence'
+        stale = requests.post(url, json={**payload, 'to_timestamp': START_TS + 6})
+        assert stale.status_code == HTTPStatus.CONFLICT
+        assert 'Refresh the issue' in stale.json()['message']
+
+        assert rotki.task_manager is not None
+        rotki.task_manager.balance_investigations.run(lambda: False)
+
+    detail_url = api_url_for(rotkehlchen_api_server, 'dataissueresource', issue_id=issue_id)
+    detail = assert_proper_sync_response_with_result(requests.get(detail_url))
+    attempt, = detail['auto_remediation_attempts']
+    assert attempt['divergence'] == checked
+    assert detail['state'] == IssueState.OPEN
+    with db.user_write() as cursor:
+        db.set_static_cache(cursor, DBCacheStatic.STALE_BALANCES_FROM_TS, '0')
+    detail = assert_proper_sync_response_with_result(requests.get(detail_url))
+    attempt, = detail['auto_remediation_attempts']
+    assert attempt['outcome'] == 'stale'
+    assert 'divergence' not in attempt
+    with db.user_write() as cursor:
+        cursor.execute('DELETE FROM key_value_cache WHERE name=?', (
+            DBCacheStatic.STALE_BALANCES_FROM_TS.value,
+        ))
+
     with (
         patch.object(node_inquirer, 'has_archive_node', return_value=True),
         patch.object(node_inquirer, 'query_archive_balance', side_effect=RemoteError(

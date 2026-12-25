@@ -17091,6 +17091,8 @@ Data Issues
     :query limit: Optional pagination limit.
     :query offset: Optional pagination offset.
     :resjson list entries: Matching data issues, with parsed ``payload``, expanded ``auto_remediation_attempts``, and computed ``suggested_actions``.
+    :resjson list entries.auto_remediation_attempts: Automatic checks and fixes in chronological order. With the accounting update enabled, premium users get historical balance checks for up to ten eligible wallet issues across chains with available archive nodes. Checks leave issue state and history events unchanged.
+    :resjson object entries.auto_remediation_attempts.divergence: The latest ``balance_divergence`` attempt can include the on-chain divergence response. Its ``outcome`` is the search status. When evidence becomes stale, the API omits ``divergence`` and returns ``outcome`` set to ``stale``. Failed checks have ``success`` set to false.
     :resjson int entries.event_identifier: Identifier of the history event referenced by the issue, or ``null`` for bucket-scoped issues such as ``current_balance_mismatch``.
     :resjson string entries.group_identifier: Group identifier of the history event referenced by the issue. ``null`` for ``current_balance_mismatch`` issues.
     :resjson int entries.ts_start: Start of the issue time range as a Unix timestamp in milliseconds.
@@ -18739,6 +18741,7 @@ Historical Balance Queries
     :reqjson string evm_chain: The EVM chain name (e.g., "ethereum", "optimism", "arbitrum_one")
     :reqjson string address: The EVM address whose wallet balance should be checked
     :reqjson string asset: Native asset, ERC20 token or individual ERC1155 token on the specified chain. ERC721 collection balances cannot verify individual tokens.
+    :reqjson int[optional] issue_id: Search an open or unresolved wallet issue. The chain, address, asset and ``to_timestamp`` must match the issue. Omit ``from_timestamp`` and ``tolerance``. This search uses the relative reconciliation tolerance and shares an identical in-flight investigation. A stale issue returns HTTP 409.
     :reqjson string[optional] tolerance: Maximum absolute difference treated as a match. Defaults to ``"0"``.
     :reqjson int[optional] from_timestamp: Inclusive lower bound, in seconds, for the period checked by the search. When positive, the tracked balance entering the period (at ``from_timestamp - 1``) is verified against the archive node first; if it already differs, the search stops with ``diverged_before_period``. If omitted or ``null``, the search starts at the first tracked checkpoint.
     :reqjson int[optional] to_timestamp: Inclusive upper bound, in seconds, for the period checked by the search. Checkpoints after that second are ignored, so a divergence that a later event corrects can still be found. When ``to_timestamp`` falls after the last tracked checkpoint at or before it, the tracked balance at ``to_timestamp`` is also compared against the chain as the final point of the period. If omitted or ``null``, all checkpoints are considered.

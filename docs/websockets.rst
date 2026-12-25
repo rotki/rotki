@@ -930,6 +930,9 @@ the issues inbox; it does not imply that an issue was resolved.
 
 - ``subtype``: Set to ``data_issue_remediation`` to indicate that automatic data-issue remediation is running.
 - ``phase``: ``running`` once when the job starts, and ``completed`` once when it ends. ``completed`` is also sent when the run fails or is cancelled.
+- ``strategy`` and ``issue_id`` are present for automatic balance checks. Each check sends
+  ``running`` and ``completed`` with strategy ``balance_divergence`` and the numeric issue ID.
+  Refresh the issue on completion to read any new evidence.
 
 
 Data Issues Removed

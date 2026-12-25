@@ -90,9 +90,6 @@ from rotkehlchen.assets.asset import (
 )
 from rotkehlchen.assets.resolver import AssetResolver
 from rotkehlchen.balances.historical import (
-    HistoricalBalanceDivergenceEvent,
-    HistoricalBalanceDivergenceProbe,
-    HistoricalBalanceDivergenceResult,
     HistoricalBalanceEntry,
     HistoricalBalancesManager,
 )
@@ -118,6 +115,7 @@ from rotkehlchen.concurrency import (
     wait,
 )
 from rotkehlchen.connections.types import ConnectionIdentifier
+from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.misc import (
     AIRDROPS_TOLERANCE,
     DEFAULT_LOGLEVEL,
@@ -4366,6 +4364,9 @@ class RestAPI:
                 entries = manager.list_issues(effective_query, cursor=cursor)
                 entries_found = manager.count_issues(effective_query, cursor=cursor)
 
+            if (tasks := self.rotkehlchen.task_manager) is not None:
+                for issue in entries:
+                    tasks.balance_investigations.hide_stale_results(cursor, issue)
             precomputed_bucket_contexts = None
             if wants_cost_basis_summary:
                 cost_basis_summary, precomputed_bucket_contexts = get_missing_cost_basis_summary(
@@ -4397,6 +4398,8 @@ class RestAPI:
         try:
             with database.conn.read_snapshot_ctx() as cursor:
                 issue = manager.get_issue(issue_id, cursor=cursor)
+                if (tasks := self.rotkehlchen.task_manager) is not None:
+                    tasks.balance_investigations.hide_stale_results(cursor, issue)
                 cost_basis_context = get_missing_cost_basis_contexts_for_issues(
                     cursor=cursor,
                     issues=(issue,),
@@ -5202,59 +5205,6 @@ class RestAPI:
         return OkResult({asset.identifier: str(balance)})
 
     @staticmethod
-    def _serialize_historical_balance_divergence_event(
-            event: HistoricalBalanceDivergenceEvent | None,
-    ) -> dict[str, Any] | None:
-        if event is None:
-            return None
-
-        return {
-            'event_identifier': event.event_identifier,
-            'group_identifier': event.group_identifier,
-            'tx_hash': None if event.tx_hash is None else str(event.tx_hash),
-            'timestamp': event.timestamp,
-            'block_number': event.block_number,
-            'tracked_balance': str(event.tracked_balance),
-            'onchain_balance': str(event.onchain_balance),
-            'difference': str(event.difference),
-        }
-
-    @classmethod
-    def _serialize_historical_balance_divergence_probe(
-            cls,
-            probe: HistoricalBalanceDivergenceProbe,
-    ) -> dict[str, Any]:
-        return {
-            'event_index': probe.event_index,
-            'matches': probe.matches,
-            'event': cls._serialize_historical_balance_divergence_event(probe.event),
-        }
-
-    @classmethod
-    def _serialize_historical_balance_divergence_result(
-            cls,
-            result: HistoricalBalanceDivergenceResult,
-    ) -> dict[str, Any]:
-        return {
-            'status': result.status,
-            'location': result.location,
-            'address': result.address,
-            'asset': result.asset.identifier,
-            'total_events': result.total_events,
-            'tolerance': str(result.tolerance),
-            'first_diverged': cls._serialize_historical_balance_divergence_event(
-                result.first_diverged,
-            ),
-            'last_matching': cls._serialize_historical_balance_divergence_event(
-                result.last_matching,
-            ),
-            'probes': [
-                cls._serialize_historical_balance_divergence_probe(probe)
-                for probe in result.probes
-            ],
-        }
-
-    @staticmethod
     def _archive_node_required(evm_chain: EVM_CHAIN_IDS_WITH_TRANSACTIONS_TYPE) -> FailResult:
         return FailResult(
             f'No archive node available for {evm_chain.to_name()}. Connect an archive RPC '
@@ -5302,6 +5252,7 @@ class RestAPI:
             address: ChecksumEvmAddress,
             asset: Asset,
             tolerance: FVal,
+            issue_id: int | None = None,
             from_timestamp: Timestamp | None = None,
             to_timestamp: Timestamp | None = None,
     ) -> ApiResult:
@@ -5310,17 +5261,27 @@ class RestAPI:
             return self._archive_node_required(evm_chain)
 
         try:
-            result = HistoricalBalancesManager(
-                self.rotkehlchen.data.db,
-            ).find_onchain_balance_divergence(
-                evm_manager=evm_manager,
-                evm_chain=evm_chain,
-                address=address,
-                asset=asset,
-                tolerance=tolerance,
-                from_timestamp=from_timestamp,
-                to_timestamp=to_timestamp,
-            )
+            if issue_id is not None:
+                if (
+                    (tasks := self.rotkehlchen.task_manager) is None or
+                    from_timestamp is not None or tolerance != ZERO
+                ):
+                    raise InputError('Issue searches use their own bounds and tolerance.')
+                result = tasks.balance_investigations.search_issue(
+                    issue_id, evm_chain, address, asset, to_timestamp,
+                )
+            else:
+                result = HistoricalBalancesManager(
+                    self.rotkehlchen.data.db,
+                ).find_onchain_balance_divergence(
+                    evm_manager=evm_manager,
+                    evm_chain=evm_chain,
+                    address=address,
+                    asset=asset,
+                    tolerance=tolerance,
+                    from_timestamp=from_timestamp,
+                    to_timestamp=to_timestamp,
+                )
         except RemoteError as e:
             return FailResult(
                 str(e), HTTPStatus.CONFLICT, e.cause, result={'code': 'archive_data_unavailable'},
@@ -5332,7 +5293,7 @@ class RestAPI:
         except (InputError, WrongAssetType) as e:
             return FailResult(str(e), HTTPStatus.CONFLICT, FailureCause.INVALID_INPUT)
 
-        return OkResult(self._serialize_historical_balance_divergence_result(result))
+        return OkResult(result.serialize())
 
     @async_api_call()
     def get_historical_prices_per_asset(

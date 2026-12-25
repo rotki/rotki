@@ -69,6 +69,11 @@ from rotkehlchen.tasks.assets import (
     update_owned_assets,
     update_spark_underlying_assets,
 )
+from rotkehlchen.tasks.balance_investigations import (
+    INVESTIGATION_INTERVAL,
+    BalanceInvestigations,
+    processing_revision,
+)
 from rotkehlchen.tasks.calendar import (
     CalendarNotification,
     delete_past_calendar_entries,
@@ -121,6 +126,7 @@ HISTORICAL_BALANCE_PROCESSING_TASK_NAME: Final = 'Process historical balances'
 DATA_ISSUE_REMEDIATION_REFRESH: Final = DAY_IN_SECONDS
 TX_DECODING_TASK_NAME_PREFIX: Final = 'decode '
 DATA_ISSUE_REMEDIATION_TASK_NAME: Final = 'Auto-remediate data issues'
+BALANCE_INVESTIGATION_TASK_NAME: Final = 'Investigate balance differences'
 CURRENT_BALANCE_DETECTION_REFRESH: Final = DAY_IN_SECONDS
 CURRENT_BALANCE_DETECTION_TASK_NAME: Final = 'Detect current balance mismatches'
 CURRENT_BALANCE_DETECTION_TIME_BUDGET: Final = 300  # seconds a single detection run may take
@@ -260,6 +266,8 @@ class TaskManager:
         self.history_processing_coordinator = history_processing_coordinator
         self._balance_work_admission = threading.Lock()  # see _admitting_balance_work
 
+        self.balance_investigations = BalanceInvestigations(database, chains_aggregator)
+        self._next_investigation_check = 0
         accounting_tasks: list[SchedulerTask] = []
         if is_accounting_update_enabled():
             self._maybe_process_liquidity_pool_profits: SchedulerTask = MethodType(
@@ -270,6 +278,7 @@ class TaskManager:
                 self._maybe_process_historical_balances,
                 self._maybe_run_data_issue_remediation,
                 self._maybe_detect_current_balance_mismatches,
+                self._maybe_investigate_balances,
             ]
 
         self.potential_tasks: list[SchedulerTask] = [
@@ -736,7 +745,10 @@ class TaskManager:
         May raise TaskCancelledError.
         """
         while (started := admit()) is None:
-            for task in self.task_supervisor.running_tasks(CURRENT_BALANCE_DETECTION_TASK_NAME):
+            for task in (
+                *self.task_supervisor.running_tasks(CURRENT_BALANCE_DETECTION_TASK_NAME),
+                *self.task_supervisor.running_tasks(BALANCE_INVESTIGATION_TASK_NAME),
+            ):
                 task.request_cancellation('Cancelled for historical balance processing')
                 join_forwarding_cancellation(task)
 
@@ -763,7 +775,7 @@ class TaskManager:
             self.task_supervisor.has_task(DATA_ISSUE_REMEDIATION_TASK_NAME)
         ):
             return False
-        if self.task_supervisor.has_task(CURRENT_BALANCE_DETECTION_TASK_NAME):
+        if self._balance_checks_running():
             return None
         self._spawn_historical_balance_processing(from_ts=None)
         return True
@@ -865,7 +877,7 @@ class TaskManager:
             self.task_supervisor.has_task(DATA_ISSUE_REMEDIATION_TASK_NAME)
         ):
             return False
-        if self.task_supervisor.has_task(CURRENT_BALANCE_DETECTION_TASK_NAME):
+        if self._balance_checks_running():
             return None
         with self.database.user_write() as write_cursor:
             self.database.wipe_cost_basis(write_cursor)
@@ -917,7 +929,7 @@ class TaskManager:
             self.task_supervisor.has_task(DATA_ISSUE_REMEDIATION_TASK_NAME)
         ):
             return False
-        if self.task_supervisor.has_task(CURRENT_BALANCE_DETECTION_TASK_NAME):
+        if self._balance_checks_running():
             return None
 
         if kind == IssueKind.UNMATCHED_EXCHANGE_TRANSFER:
@@ -954,7 +966,7 @@ class TaskManager:
             self.history_processing_coordinator.is_history_fetching() or
             self.task_supervisor.has_task(HISTORICAL_BALANCE_PROCESSING_TASK_NAME) or
             self.task_supervisor.has_task(DATA_ISSUE_REMEDIATION_TASK_NAME) or
-            self.task_supervisor.has_task(CURRENT_BALANCE_DETECTION_TASK_NAME)
+            self._balance_checks_running()
         ):
             return None
 
@@ -1033,7 +1045,7 @@ class TaskManager:
             self.task_supervisor.has_task(TX_DECODING_TASK_NAME_PREFIX) or
             self.task_supervisor.has_task(HISTORICAL_BALANCE_PROCESSING_TASK_NAME) or
             self.task_supervisor.has_task(DATA_ISSUE_REMEDIATION_TASK_NAME) or
-            self.task_supervisor.has_task(CURRENT_BALANCE_DETECTION_TASK_NAME)
+            self._balance_checks_running()
         ):
             return None
 
@@ -1072,12 +1084,51 @@ class TaskManager:
             self.task_supervisor.has_task(HISTORICAL_BALANCE_PROCESSING_TASK_NAME)
         )
 
+    def _balance_checks_running(self) -> bool:
+        return (
+            self.task_supervisor.has_task(CURRENT_BALANCE_DETECTION_TASK_NAME) or
+            self.task_supervisor.has_task(BALANCE_INVESTIGATION_TASK_NAME)
+        )
+
+    def _investigation_blocked(self) -> bool:
+        return (
+            self.is_historical_balance_processing_active() or
+            self.task_supervisor.has_task(TX_DECODING_TASK_NAME_PREFIX) or
+            self.task_supervisor.has_task(DATA_ISSUE_REMEDIATION_TASK_NAME) or
+            self.task_supervisor.has_task(CURRENT_BALANCE_DETECTION_TASK_NAME)
+        )
+
+    @_admitting_balance_work
+    def _maybe_investigate_balances(self) -> list[Task] | None:
+        """Run independently of the visible inbox page. Revisit deferred chains after cooldown."""
+        if (
+            self.chains_aggregator.premium is None or
+            ts_now() < self._next_investigation_check or
+            self._investigation_blocked() or
+            self.task_supervisor.has_task(BALANCE_INVESTIGATION_TASK_NAME)
+        ):
+            return None
+
+        with self.database.conn.read_ctx() as cursor:
+            if processing_revision(self.database, cursor) is None:
+                return None
+
+        self._next_investigation_check = ts_now() + INVESTIGATION_INTERVAL
+        return [self.task_supervisor.spawn_and_track(
+            after_seconds=None,
+            task_name=BALANCE_INVESTIGATION_TASK_NAME,
+            exception_is_error=True,
+            kind=BackgroundTaskKind.HISTORICAL_BALANCES,
+            method=self.balance_investigations.run,
+            blocked=self._investigation_blocked,
+        )]
+
     def is_current_balance_detection_blocked(self) -> bool:
         """Whether active history, balance, remediation, or detection work blocks detection."""
         return (
             self.is_historical_balance_processing_active() or
             self.task_supervisor.has_task(DATA_ISSUE_REMEDIATION_TASK_NAME) or
-            self.task_supervisor.has_task(CURRENT_BALANCE_DETECTION_TASK_NAME)
+            self._balance_checks_running()
         )
 
     @_admitting_balance_work
@@ -1119,6 +1170,7 @@ class TaskManager:
         ) is False:
             return None
 
+        self._next_investigation_check = 0
         return [self.task_supervisor.spawn_and_track(
             after_seconds=None,
             task_name=CURRENT_BALANCE_DETECTION_TASK_NAME,

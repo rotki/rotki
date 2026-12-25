@@ -98,6 +98,7 @@ from rotkehlchen.tasks.data_issues import (
 )
 from rotkehlchen.tasks.events import process_asset_movements
 from rotkehlchen.tasks.manager import (
+    BALANCE_INVESTIGATION_TASK_NAME,
     CURRENT_BALANCE_DETECTION_TASK_NAME,
     CURRENT_BALANCE_DETECTION_TIME_BUDGET,
     DATA_ISSUE_REMEDIATION_TASK_NAME,
@@ -572,14 +573,18 @@ def test_trigger_cost_basis_reprocessing_wipes_and_respects_running_and_freshnes
         from_ts=TimestampMS(0),
     ),
 ])
+@pytest.mark.parametrize('task_name', [
+    CURRENT_BALANCE_DETECTION_TASK_NAME, BALANCE_INVESTIGATION_TASK_NAME,
+])
 def test_requested_processing_cancels_a_running_balance_detection(
+        task_name: str,
         task_manager: TaskManager,
         start_processing: Callable[[TaskManager], bool],
 ) -> None:
     """The detection must have stopped before processing starts rewriting its balances."""
     detection = task_manager.task_supervisor.spawn_and_track(
         after_seconds=None,
-        task_name=CURRENT_BALANCE_DETECTION_TASK_NAME,
+        task_name=task_name,
         exception_is_error=True,
         method=cancellable_sleep,
         seconds=10,

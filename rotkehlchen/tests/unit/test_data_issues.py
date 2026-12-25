@@ -329,7 +329,9 @@ def test_only_latest_attempt_keeps_comparison(database: DBHandler, use_update_st
     assert manager.get_issue(issue_id).auto_remediation_attempts == [
         {'strategy': 'test', 'changed_transaction_count': 1}, new_attempt,
     ]
-    manager.append_auto_remediation_attempt(issue_id, attempt={'strategy': 'failed'})
+    manager.append_auto_remediation_attempt(issue_id, attempt={'strategy': 'balance_divergence'})
+    assert manager.get_issue(issue_id).auto_remediation_attempts[1] == new_attempt
+    manager.append_auto_remediation_attempt(issue_id, attempt={'strategy': 'test'})
     assert all(
         'transactions' not in attempt
         for attempt in manager.get_issue(issue_id).auto_remediation_attempts

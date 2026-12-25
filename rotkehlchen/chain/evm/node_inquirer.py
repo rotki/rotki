@@ -674,18 +674,36 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
             ) from e
 
     def has_archive_node(self) -> bool:
-        """Check if any connected RPC node is an archive node."""
-        # iterate a snapshot: spawned connect tasks insert into the mapping concurrently
-        return any(rpc_node.is_archive for rpc_node in list(self.rpc_mapping.values()))
+        return bool(self.get_archive_call_order())
 
     def get_archive_call_order(self) -> list[WeightedNode]:
-        """Get connected archive nodes for historical queries."""
-        return [
-            WeightedNode(node_info=node, active=True, weight=ONE)
-            # iterate a snapshot: spawned connect tasks insert into the mapping concurrently
-            for node, rpc_node in list(self.rpc_mapping.items())
-            if rpc_node.is_archive
-        ]
+        """Only connected archive nodes outside their rate-limit cooldown can serve probes."""
+        with self._nodes_lock:
+            return [
+                entry for entry in self._get_configured_nodes()
+                if (rpc := self.rpc_mapping.get(entry.node_info)) is not None and
+                rpc.is_archive and not self.is_node_in_cooldown(entry.node_info)
+            ]
+
+    def ensure_archive_node(self) -> bool:
+        """Discover unconnected candidates once per chain, even if a regular node is ready.
+
+        Let existing connection tasks finish first. A failed connection or cooldown is
+        temporary. The next investigation pass will reconsider those nodes.
+        """
+        if self.has_archive_node():
+            return True
+
+        if not self.task_supervisor.has_task(self._connect_task_prefix(self.chain_name)):
+            candidates = [
+                entry for entry in self._get_configured_nodes()
+                if entry.node_info not in self.rpc_mapping and
+                not self.is_node_in_cooldown(entry.node_info) and
+                self.database.get_rpc_node_capabilities(entry.node_info)[0] is not False
+            ]
+            self.connect_to_multiple_nodes(candidates)
+
+        return self.has_archive_node()
 
     def _have_archive(self, web3: Web3) -> bool:
         """Returns a boolean representing if node is an archive one."""

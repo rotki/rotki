@@ -2,11 +2,12 @@ import logging
 from collections import defaultdict
 from itertools import groupby
 from operator import itemgetter
-from typing import TYPE_CHECKING, Literal, NamedTuple
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 from rotkehlchen.accounting.constants import EVENT_CATEGORY_MAPPINGS
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.balances.dust import clamp_dust_negative_balance
+from rotkehlchen.concurrency import checkpoint
 from rotkehlchen.constants import DAY_IN_MILLISECONDS, ZERO
 from rotkehlchen.db.cache import DBCacheStatic
 from rotkehlchen.db.event_metrics import latest_balance_metrics
@@ -19,6 +20,7 @@ from rotkehlchen.db.utils import get_query_chunks
 from rotkehlchen.errors.misc import InputError, NotFoundError, RemoteError
 from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.fval import FVal
+from rotkehlchen.history.data_issues.bucket_checks import balances_match
 from rotkehlchen.history.data_issues.constants import IssueKind, IssueState
 from rotkehlchen.history.events.structures.base import (
     HistoryBaseEntry,
@@ -94,6 +96,18 @@ class HistoricalBalanceDivergenceEvent(NamedTuple):
     onchain_balance: FVal
     difference: FVal
 
+    def serialize(self) -> dict[str, Any]:
+        return {
+            'event_identifier': self.event_identifier,
+            'group_identifier': self.group_identifier,
+            'tx_hash': None if self.tx_hash is None else str(self.tx_hash),
+            'timestamp': self.timestamp,
+            'block_number': self.block_number,
+            'tracked_balance': str(self.tracked_balance),
+            'onchain_balance': str(self.onchain_balance),
+            'difference': str(self.difference),
+        }
+
 
 class HistoricalBalanceDivergenceProbe(NamedTuple):
     event_index: int
@@ -117,6 +131,22 @@ class HistoricalBalanceDivergenceResult(NamedTuple):
     first_diverged: HistoricalBalanceDivergenceEvent | None
     last_matching: HistoricalBalanceDivergenceEvent | None
     probes: list[HistoricalBalanceDivergenceProbe]
+
+    def serialize(self) -> dict[str, Any]:
+        return {
+            'status': self.status,
+            'location': self.location,
+            'address': self.address,
+            'asset': self.asset.identifier,
+            'total_events': self.total_events,
+            'tolerance': str(self.tolerance),
+            'first_diverged': self.first_diverged.serialize() if self.first_diverged else None,
+            'last_matching': self.last_matching.serialize() if self.last_matching else None,
+            'probes': [
+                {'event_index': p.event_index, 'matches': p.matches, 'event': p.event.serialize()}
+                for p in self.probes
+            ],
+        }
 
 
 class _TrackedBalanceEvent(NamedTuple):
@@ -483,6 +513,8 @@ class HistoricalBalancesManager:
             tolerance: FVal = ZERO,
             from_timestamp: Timestamp | None = None,
             to_timestamp: Timestamp | None = None,
+            *,
+            relative: bool = False,
     ) -> HistoricalBalanceDivergenceResult:
         """Find the first tracked wallet-balance event that disagrees with on-chain data.
 
@@ -573,6 +605,7 @@ class HistoricalBalancesManager:
 
             start_probe = self._probe_onchain_balance_point(
                 evm_manager=evm_manager,
+                relative=relative,
                 probes=probes,
                 event_index=0,
                 event_identifier=None,
@@ -616,6 +649,7 @@ class HistoricalBalancesManager:
 
             last_probe = self._probe_onchain_balance_divergence(
                 evm_manager=evm_manager,
+                relative=relative,
                 events=search_events,
                 probe_cache=probe_cache,
                 probes=probes,
@@ -651,6 +685,7 @@ class HistoricalBalancesManager:
 
             last_probe = self._probe_onchain_balance_divergence(
                 evm_manager=evm_manager,
+                relative=relative,
                 events=search_events,
                 probe_cache=probe_cache,
                 probes=probes,
@@ -675,6 +710,7 @@ class HistoricalBalancesManager:
 
             first_probe = self._probe_onchain_balance_divergence(
                 evm_manager=evm_manager,
+                relative=relative,
                 events=search_events,
                 probe_cache=probe_cache,
                 probes=probes,
@@ -705,6 +741,7 @@ class HistoricalBalancesManager:
             mid = (low + high) // 2
             mid_probe = self._probe_onchain_balance_divergence(
                 evm_manager=evm_manager,
+                relative=relative,
                 events=search_events,
                 probe_cache=probe_cache,
                 probes=probes,
@@ -745,6 +782,7 @@ class HistoricalBalancesManager:
             asset: Asset,
             token: EvmToken | None,
             tolerance: FVal,
+            relative: bool,
     ) -> HistoricalBalanceDivergenceProbe:
         if (cached_probe := probe_cache.get(index)) is not None:
             return cached_probe
@@ -752,6 +790,7 @@ class HistoricalBalancesManager:
         event = events[index]
         result = cls._probe_onchain_balance_point(
             evm_manager=evm_manager,
+            relative=relative,
             probes=probes,
             event_index=index + 1,
             event_identifier=event.event_identifier,
@@ -783,7 +822,9 @@ class HistoricalBalancesManager:
             asset: Asset,
             token: EvmToken | None,
             tolerance: FVal,
+            relative: bool,
     ) -> HistoricalBalanceDivergenceProbe:
+        checkpoint()
         if block_number is None:
             block_number = evm_manager.node_inquirer.get_blocknumber_by_time(
                 ts=timestamp,
@@ -815,7 +856,10 @@ class HistoricalBalancesManager:
         result = HistoricalBalanceDivergenceProbe(
             event_index=event_index,
             event=divergence_event,
-            matches=abs(divergence_event.difference) <= tolerance,
+            matches=(
+                balances_match(tracked_balance, onchain_balance, tolerance) if relative else
+                abs(divergence_event.difference) <= tolerance
+            ),
         )
         probes.append(result)
         return result

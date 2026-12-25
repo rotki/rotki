@@ -157,14 +157,18 @@ def _with_remediation_attempt(
 ) -> list[Any]:
     """Return `attempts` plus `attempt`, capped to the most recent MAX_REMEDIATION_ATTEMPTS.
 
-    Only the newest attempt keeps its full payload; older ones drop the bulky transaction
-    comparison.
+    Keep the latest evidence per strategy. A balance check must not discard the
+    customized transaction comparison the user may still need to review.
     """
-    return [
-        *({key: value for key, value in old.items() if key != 'transactions'}
-          for old in attempts),
-        attempt,
-    ][-MAX_REMEDIATION_ATTEMPTS:]
+    history = []
+    for old in attempts:
+        if old.get('strategy') != attempt.get('strategy'):
+            history.append(old)
+        else:
+            history.append({
+                k: v for k, v in old.items() if k not in ('transactions', 'divergence')
+            })
+    return [*history, attempt][-MAX_REMEDIATION_ATTEMPTS:]
 
 
 def _price_asset_override(event_asset: str, bucket_asset: str) -> str | None:

@@ -190,7 +190,19 @@ def test_trace_and_explain_decimal_residue_stop(database: DBHandler) -> None:
         assert health['stops']['entries'][0]['issue_kind'] == IssueKind.NEGATIVE_BALANCE.value
 
         issue_id, = _issues(database, IssueKind.NEGATIVE_BALANCE)
+        manager = DataIssuesManager(database)
+        manager.append_auto_remediation_attempt(issue_id, {
+            'strategy': 'redecode_customized_transactions',
+            'result': 'redecoding_would_change_balance',
+        })
+        manager.append_auto_remediation_attempt(issue_id, {
+            'strategy': 'balance_divergence', 'outcome': 'diverged', 'divergence': {},
+        })
         explanation = explain_data_issue(database=database, issue_id=issue_id)
+        assert (
+            explanation['facts']['last_redecode_comparison'] == 'redecoding_would_change_balance'
+        )
+        assert 'divergence' not in explanation['remediation_history'][-1]
         assert explanation['facts']['shortfall'] == '0.000000000000000001'
         assert explanation['facts']['derived_balance_before_event'] == '0.6'
         assert explanation['facts']['bucket_stopped_at_this_event'] is True
