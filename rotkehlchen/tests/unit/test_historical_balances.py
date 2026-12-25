@@ -1,12 +1,14 @@
 import json
 import time
 from contextlib import contextmanager
+from functools import partial
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 from sqlcipher3 import dbapi2 as sqlcipher
 
+from rotkehlchen.accounting.constants import EVENT_CATEGORY_MAPPINGS
 from rotkehlchen.api.websockets.typedefs import WSMessageType
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.assets.types import AssetFlag
@@ -24,6 +26,7 @@ from rotkehlchen.chain.evm.decoding.compound.v3.constants import CPT_COMPOUND_V3
 from rotkehlchen.chain.evm.decoding.cowswap.constants import CPT_COWSWAP
 from rotkehlchen.chain.evm.decoding.curve.constants import CPT_CURVE
 from rotkehlchen.chain.evm.decoding.hop.constants import CPT_HOP
+from rotkehlchen.chain.evm.decoding.thegraph.constants import CPT_THEGRAPH
 from rotkehlchen.chain.evm.decoding.weth.constants import CPT_WETH
 from rotkehlchen.chain.evm.structures import EvmTxReceipt
 from rotkehlchen.chain.evm.types import string_to_evm_address
@@ -34,6 +37,8 @@ from rotkehlchen.constants.assets import (
     A_ETH,
     A_ETH2,
     A_EUR,
+    A_GRT,
+    A_GRT_ARB,
     A_HYPE,
     A_STETH,
     A_USDC,
@@ -87,6 +92,7 @@ from rotkehlchen.locations.constants import (
 from rotkehlchen.locations.types import LocationIdentifier
 from rotkehlchen.tasks.events import match_asset_movements
 from rotkehlchen.tasks.historical_balances import (
+    _WALLET_DIRECTIONS,
     HYPERCORE_BUCKET_PROTOCOL,
     Bucket,
     BucketEffectRule,
@@ -137,6 +143,66 @@ def _make_balance_event(timestamp: int, amount: str = '10') -> EvmEvent:
         amount=FVal(amount),
         location_label=TEST_ADDR1,
     )
+
+
+def test_wallet_directions_match_full_bucket_rules() -> None:
+    """Compare deciding rules and ordered effects with and without precomputed directions."""
+    onchain = _make_balance_event(1000)
+    onchain.counterparty = CPT_COMPOUND_V3
+    onchain.address = TEST_ADDR2
+    onchain.extra_data = {'is_liquidation': True}
+    exchange = HistoryEvent(
+        group_identifier='exchange',
+        sequence_index=0,
+        timestamp=TimestampMS(1000),
+        location=LOCATION_KRAKEN,
+        event_type=HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=A_ETH2,
+        amount=ONE,
+    )
+    classify = partial(
+        Bucket.effects_with_rule,
+        treat_eth2_as_eth=True,
+        single_exchange_labels={LOCATION_KRAKEN: 'Kraken 1'},
+    )
+    assert _WALLET_DIRECTIONS
+    for event_type, subtypes in EVENT_CATEGORY_MAPPINGS.items():
+        for subtype in subtypes:
+            for event in (onchain, exchange):
+                event.event_type, event.event_subtype = event_type, subtype
+                with patch.dict(_WALLET_DIRECTIONS, clear=True):
+                    expected = classify(event)
+                assert classify(event) == expected, (event_type, subtype, event.location)
+
+
+def test_wallet_direction_binds_each_event() -> None:
+    event = _make_balance_event(1000)
+    assert Bucket.from_event(event) == [
+        (Bucket(LOCATION_ETHEREUM, TEST_ADDR1, None, A_ETH.identifier), EventDirection.IN),
+    ]
+    event.location_label = TEST_ADDR2
+    event.asset = A_WETH
+    assert Bucket.from_event(event, swapped_asset_ids={A_WETH.identifier: A_STETH.identifier}) == [
+        (Bucket(LOCATION_ETHEREUM, TEST_ADDR2, None, A_STETH.identifier), EventDirection.IN),
+    ]
+    event.event_subtype = HistoryEventSubType.APPROVE  # Invalid for RECEIVE
+    assert Bucket.effects_with_rule(event) == (BucketEffectRule.NO_BALANCE_DIRECTION, [])
+
+
+def test_graph_overrides_wallet_directions() -> None:
+    event = _make_balance_event(1000, amount='0')
+    event.counterparty = CPT_THEGRAPH
+    event.asset = A_GRT
+    assert Bucket.effects_with_rule(event) == (BucketEffectRule.NONE, [])
+
+    event.amount = ONE
+    event.event_type = HistoryEventType.INFORMATIONAL
+    event.extra_data = {'delegator_l2': TEST_ADDR2}
+    assert Bucket.effects_with_rule(event) == (BucketEffectRule.DELEGATION_MIGRATION, [
+        (Bucket(LOCATION_ETHEREUM, TEST_ADDR1, CPT_THEGRAPH, A_GRT.identifier), EventDirection.OUT),  # noqa: E501
+        (Bucket(LOCATION_ARBITRUM_ONE, TEST_ADDR2, CPT_THEGRAPH, A_GRT_ARB.identifier), EventDirection.IN),  # noqa: E501
+    ])
 
 
 @pytest.mark.parametrize('token_kind', [TokenKind.ERC20, TokenKind.ERC721])
