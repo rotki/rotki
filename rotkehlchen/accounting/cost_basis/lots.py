@@ -19,7 +19,7 @@ from rotkehlchen.locations.constants import LOCATION_BITCOIN_CASH
 from rotkehlchen.types import CostBasisMethod, Price, Timestamp
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Iterable
+    from collections.abc import Callable, Iterable
 
     from rotkehlchen.assets.asset import Asset
     from rotkehlchen.db.settings import DBSettings
@@ -145,8 +145,7 @@ class Lot(AssetAcquisitionEvent):
     """
     lot_id: str
     basis_source: BasisSource | None = None
-    # Sibling transfers cannot withdraw units just deposited by the same match. No checkpoint
-    # can split a pending reverse match, so this marker only lives for the current pass.
+    # Sibling receipts cannot charge a second fee on the same units across a checkpoint.
     receipt_id: int | None = None
 
     def serialize_state(self) -> list[str | int]:
@@ -160,6 +159,8 @@ class Lot(AssetAcquisitionEvent):
         ]
         if self.basis_source is not None:
             state.append(self.basis_source.value)
+        if self.receipt_id is not None:
+            state.append(self.receipt_id)
         return state
 
     @classmethod
@@ -171,7 +172,8 @@ class Lot(AssetAcquisitionEvent):
             rate=Price(FVal(rate)),
             index=int(index),
             lot_id=str(lot_id),
-            basis_source=BasisSource(str(extra[0])) if extra else None,
+            basis_source=BasisSource(extra[0]) if extra and isinstance(extra[0], str) else None,
+            receipt_id=extra[-1] if extra and isinstance(extra[-1], int) else None,
         )
         lot.remaining_amount = FVal(remaining_amount)
         return lot
@@ -573,13 +575,13 @@ class BucketLots[K: Hashable]:
             source: K,
             amount: FVal,
             exclude_bucket: K | None = None,
-            exclude_lot_ids: Collection[str] = (),
+            exclude_receipts: frozenset[int] = frozenset(),
             reserved_lots: Iterable[ConsumedLot] = (),
     ) -> list[ConsumedLot]:
         """Describe a transfer within one pool without changing the order or basis of its lots.
 
         Skip quantities still in transit and those already reserved by deferred receipts.
-        `exclude_lot_ids` also excludes zero-cost lots created by the same match.
+        Skip lots already credited by sibling receipts, including zero-cost shortfalls.
         """
         if (manager := self._buckets.get(self.pool_key(source))) is None:
             return []
@@ -603,7 +605,7 @@ class BucketLots[K: Hashable]:
         moved = []
         for lot in manager.peek_acquisitions():
             assert isinstance(lot, Lot)
-            if exclude_lot_ids and lot.lot_id in exclude_lot_ids:
+            if lot.receipt_id in exclude_receipts:
                 continue
             available = lot.remaining_amount
             if remaining_reserved and (
@@ -631,7 +633,7 @@ class BucketLots[K: Hashable]:
             asset: Asset,
             amount: FVal,
             event: HistoryBaseEntry | None = None,
-            exclude_receipts: frozenset[int] = frozenset(),
+            exclude: Callable[[AssetAcquisitionEvent], bool] | None = None,
     ) -> list[ConsumedLot]:
         """Remove lots for `amount` from `source` without depositing them yet.
 
@@ -649,9 +651,8 @@ class BucketLots[K: Hashable]:
         remaining, moved = amount, []
         amount_removed = basis_removed = ZERO
         with (
-            closing(manager.excluding_acquisitions(
-                lambda lot: isinstance(lot, Lot) and lot.receipt_id in exclude_receipts,
-            )) if exclude_receipts else nullcontext(manager.processing_iterator())
+            closing(manager.excluding_acquisitions(exclude)) if exclude is not None
+            else nullcontext(manager.processing_iterator())
         ) as acquisitions:
             for lot in acquisitions:
                 if remaining <= ZERO:
@@ -673,6 +674,8 @@ class BucketLots[K: Hashable]:
                         basis_removed += rem_before * lot.rate
                     else:
                         basis_removed += rem_before * lot.rate - lot.remaining_amount * lot.rate
+                if remaining == ZERO:
+                    break  # Do not search the remaining heap for another eligible acquisition.
 
         if isinstance(manager, AverageCostBasisMethod):
             if manager.current_amount == ZERO:
@@ -686,6 +689,40 @@ class BucketLots[K: Hashable]:
                 self._total_basis[source] = self._total_basis.get(source, ZERO) - basis_removed
 
         return moved
+
+    def apply_transfer_fee(
+            self,
+            bucket: K,
+            event: HistoryBaseEntry,
+            moved: list[ConsumedLot],
+            covered: FVal,
+            fee: FVal,
+            exclude_receipts: frozenset[int],
+    ) -> None:
+        """Reduce the live pool by the fee without restoring lots sold since withdrawal."""
+        if fee <= ZERO:
+            return
+
+        origins = {(entry.lot.lot_id, entry.lot.index) for entry in moved}
+        live = self.extract(
+            bucket, event.asset, covered, event,
+            exclude=lambda lot: isinstance(lot, Lot) and (
+                lot.receipt_id in exclude_receipts or (lot.lot_id, lot.index) not in origins
+            ),
+        )
+        available = sum((entry.amount for entry in live), start=ZERO)
+        if available <= fee:
+            # The sale exhausted the transferred lots. The fee still reduces the shared pool.
+            extra = self.extract(
+                bucket, event.asset, covered - available, event,
+                exclude=lambda lot: isinstance(lot, Lot) and lot.receipt_id in exclude_receipts,
+            )
+            available += sum((entry.amount for entry in extra), start=ZERO)
+            live.extend(extra)
+        if available > fee:
+            self.deposit_lots(
+                bucket, live, ratio=(available - fee) / available, receipt_id=event.identifier,
+            )
 
     def deposit_lots(
             self,

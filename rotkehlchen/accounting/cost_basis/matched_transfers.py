@@ -942,25 +942,16 @@ class MatchedTransferState:
             match: AssetMovementMatch,
             source: Bucket,
             amount: FVal,
-            event: HistoryBaseEntry,
     ) -> list[ConsumedLot]:
-        """Unequal amounts use actual transit lots so a fee preserves the full basis and
-        excess units cannot stretch the withdrawal. Equal amounts only need a preview.
-        """
+        """Snapshot pooled lots for attribution without hiding them from other wallets."""
         lots = self._host.lots
-        if match.total_in_amount != match.total_out_amount:
-            moved = lots.extract(
-                source, event.asset, amount, event,
-                exclude_receipts=match.in_id_set if len(match.in_ids) > 1 else frozenset(),
-            )
-        else:
-            moved = lots.preview(
-                source,
-                amount,
-                exclude_bucket=match.transit_bucket,
-                exclude_lot_ids={str(i) for i in match.in_ids if i in self._visited_in_ids},
-                reserved_lots=self._reserved.get(match.match_key, ()),
-            )
+        moved = lots.preview(
+            source,
+            amount,
+            exclude_bucket=match.transit_bucket,
+            exclude_receipts=match.in_id_set,
+            reserved_lots=self._reserved.get(match.match_key, ()),
+        )
         lots.deposit_lots(match.transit_bucket, moved)
         return moved
 
@@ -979,7 +970,7 @@ class MatchedTransferState:
         if (needed := amount - allocated) <= ZERO:
             return
 
-        moved = self._fund_transit(match, destination, needed, event)
+        moved = self._fund_transit(match, destination, needed)
         for entry in moved:
             self._preclaimed[key].append((entry.amount, entry))
             needed -= entry.amount
@@ -1034,7 +1025,7 @@ class MatchedTransferState:
         if match.match_key in self._pooled_matches:
             moved, remaining = self._consume_preclaimed_out(match.match_key, event.amount)
             if remaining > ZERO:
-                extra = self._fund_transit(match, source, remaining, event)
+                extra = self._fund_transit(match, source, remaining)
                 self._unallocated_out[match.match_key] += remaining
                 if extra:
                     self._host.lots.add_acb_sources(transit, (event.identifier,))
@@ -1377,18 +1368,33 @@ class MatchedTransferState:
         )
         acb_sources = self._host.lots.acb_sources(transit)
         pooled = match.match_key in self._pooled_matches
-        preview_only = pooled and match.total_in_amount == match.total_out_amount
-        if preview_only:
-            moved = self._host.lots.extract(transit, event.asset, move_amount, event)
-            self._reserved[match.match_key].extend(moved)
+        if pooled:
+            lots = self._host.lots
+            moved = lots.extract(transit, event.asset, move_amount, event)
             lot_ids, basis = transfer_basis(moved)
             covered = sum((entry.amount for entry in moved), start=ZERO)
-            if (unknown_amount := move_amount - covered) > ZERO:
+            unknown_amount = move_amount - covered
+            if dest_amount < move_amount:
+                # The withdrawal is only a snapshot. Charge the quantity difference once
+                # at arrival, preserving the basis of the units still held after any sales.
+                unknown_amount *= dest_amount / move_amount
+                lots.apply_transfer_fee(
+                    bucket=destination,
+                    event=event,
+                    moved=moved,
+                    covered=covered,
+                    fee=covered - (dest_amount - unknown_amount),
+                    exclude_receipts=match.in_id_set,
+                )
+            else:
+                self._reserved[match.match_key].extend(moved)
+            if unknown_amount > ZERO:
                 lot_ids.append(lot_id := str(event.identifier))
                 self._host.lots.obtain(
                     bucket=destination,
                     lot_id=lot_id,
                     amount=unknown_amount,
+                    receipt_id=event.identifier,
                     basis_per_unit=ZERO,
                     timestamp=ts_ms_to_sec(event.timestamp),
                     order=self._host.next_lot_order(),
@@ -1406,15 +1412,7 @@ class MatchedTransferState:
         if is_last_in:
             self._cleanup_finished_transit(match)
         if is_stale:
-            # Only actual withdrawals into transit re-enter the pool. Previews and early
-            # reservations describe this transfer without reconnecting a drained average.
-            pool_inputs = acb_sources
-            transfer_inputs: tuple[int, ...] = ()
-            if preview_only:
-                pool_inputs, transfer_inputs = (), acb_sources
-            elif pooled and event.identifier in acb_sources:
-                pool_inputs = tuple(i for i in acb_sources if i != event.identifier)
-                transfer_inputs = (event.identifier,)
+            # Pooled transfers never reintroduce a prior average after a drain.
             self._host.add_row(
                 event=event,
                 bucket=destination,
@@ -1423,6 +1421,6 @@ class MatchedTransferState:
                 basis_per_unit=basis / event.amount,
                 basis_source=BasisSource.TRANSFER_IN,
                 basis_dependency_event_ids=match.out_ids if str(event.identifier) in lot_ids else (),  # noqa: E501
-                acb_source_event_ids=pool_inputs if moved else (),
-                transfer_acb_source_event_ids=transfer_inputs if moved else (),
+                acb_source_event_ids=acb_sources if moved and not pooled else (),
+                transfer_acb_source_event_ids=acb_sources if moved and pooled else (),
             )
