@@ -23,7 +23,12 @@ from rotkehlchen.constants.assets import A_USD, A_USDC, A_WETH, A_WETH_ARB
 from rotkehlchen.constants.prices import ZERO_PRICE
 from rotkehlchen.db.settings import ModifiableDBSettings
 from rotkehlchen.errors.cause import FailureCause
-from rotkehlchen.errors.misc import ContractReverted, RemoteError, RequestTooLargeError
+from rotkehlchen.errors.misc import (
+    ContractReverted,
+    RemoteError,
+    RequestTooLargeError,
+    TokenQueryFailed,
+)
 from rotkehlchen.errors.price import NoPriceForGivenTimestamp
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.types import HistoricalPrice, HistoricalPriceOracle
@@ -279,6 +284,35 @@ def test_partial_pool_read(ethereum_inquirer: EthereumInquirer, failure: str) ->
             assert query_uniswap_v3_position_price(
                 ethereum_inquirer, _token(), _price, ETH_BLOCK,
             ) is None
+
+
+@pytest.mark.parametrize('ethereum_manager_connect_at_start', [()])
+@pytest.mark.parametrize(('unavailable', 'expected'), [(A_USDC, 21), (A_WETH, 4)])
+def test_missing_underlying_metadata(
+        ethereum_inquirer: EthereumInquirer,
+        unavailable: Asset,
+        expected: int,
+) -> None:
+    """A temporary metadata failure leaves the other side of a current quote intact."""
+    tokens = {
+        token.evm_address: token for token in (
+            A_USDC.resolve_to_evm_token(), A_WETH.resolve_to_evm_token(),
+        )
+    }
+
+    def lookup(evm_address: ChecksumEvmAddress, **kwargs: Any) -> EvmToken:
+        if (token := tokens[evm_address]) == unavailable:
+            raise TokenQueryFailed('metadata timed out')
+        return token
+
+    with (
+        patch.object(ethereum_inquirer, 'call_contract', return_value=_position(0)),
+        patch('rotkehlchen.chain.evm.decoding.uniswap.utils.get_or_create_evm_token', side_effect=lookup),  # noqa: E501
+    ):
+        assert get_uniswap_v3_position_price(ethereum_inquirer, _token(), _price) == expected
+        assert query_uniswap_v3_position_price(
+            ethereum_inquirer, _token(), _price, ETH_BLOCK,
+        ) is None
 
 
 @pytest.mark.parametrize('ethereum_manager_connect_at_start', [()])

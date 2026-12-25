@@ -237,6 +237,8 @@ def get_position_price_from_underlying(
                 f'Failed to fetch {evm_inquirer.chain_name} token {token_address} while '
                 f'getting Uniswap LP position price due to: {e!s}',
             )
+            if claimable_raw is not None:  # Keep the other token's value for current V3 quotes.
+                continue
             return ZERO_PRICE
 
         if (asset_price := price_func(underlying_asset)) == ZERO_PRICE:
