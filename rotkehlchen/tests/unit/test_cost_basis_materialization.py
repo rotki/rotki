@@ -39,6 +39,7 @@ from rotkehlchen.assets.utils import get_or_create_evm_token
 from rotkehlchen.chain.accounts import BlockchainAccountData
 from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.chain.ethereum.constants import SHAPPELA_TIMESTAMP
+from rotkehlchen.chain.ethereum.modules.eigenlayer.constants import CPT_EIGENLAYER
 from rotkehlchen.chain.ethereum.modules.ens.constants import CPT_ENS
 from rotkehlchen.chain.ethereum.modules.eth2.constants import CPT_ETH2
 from rotkehlchen.chain.ethereum.modules.eth2.structures import ValidatorDetails, ValidatorType
@@ -413,14 +414,28 @@ def test_spend_consumes_lots_in_method_order(
 
 
 @pytest.mark.parametrize('method', list(CostBasisMethod))
+@pytest.mark.parametrize(('location_label', 'address', 'counterparty'), [
+    (TEST_ADDR1, TEST_ADDR2, None),
+    (TEST_ADDR2, TEST_ADDR1, CPT_EIGENLAYER),
+])
 @pytest.mark.usefixtures('queried_prices')
 def test_transfer_between_owned_accounts_keeps_the_lot(
         database: DBHandler,
         method: CostBasisMethod,
+        location_label: ChecksumEvmAddress,
+        address: ChecksumEvmAddress,
+        counterparty: str | None,
 ) -> None:
     received, transferred, spent = _process(database=database, method=method, events=[
         _event(at=1, amount='2', event_type=HistoryEventType.RECEIVE),
-        _event(at=6, amount='2', event_type=HistoryEventType.TRANSFER, address=TEST_ADDR2),
+        _event(
+            at=6,
+            amount='2',
+            event_type=HistoryEventType.TRANSFER,
+            location_label=location_label,
+            address=address,
+            counterparty=counterparty,
+        ),
         _event(at=7, amount='1', event_type=HistoryEventType.SPEND, location_label=TEST_ADDR2),
     ])
     assert _spend_row(database, transferred) == (
