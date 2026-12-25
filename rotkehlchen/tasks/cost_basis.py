@@ -1555,6 +1555,10 @@ class _CostBasisPass:
         sources = self.acb_receipts.get(child)
         debited = self.sync_prefork_bitcoin(source, child)
         if destination.asset == A_BCH.identifier:
+            target = self.lots.pool_key(destination)
+            if debited and sources and self.acb_receipts.get(target) is not sources:
+                self.inherited_receipts.setdefault(target, []).extend(sources)
+                self.acb_receipts.setdefault(target, []).extend(sources)
             return debited
 
         target = self.lots.pool_key(destination)
@@ -1980,6 +1984,14 @@ class _CostBasisPass:
         source_basis_before = (
             self.lots.basis_remaining(source) if is_stale and source == destination else None
         )
+        acb_sources: Sequence[int] | None = (_leg_id(event),) if in_event is not None else None
+        if (
+            source.asset == 'BTC' and destination.asset == 'BCH' and
+            event.timestamp < BTC_BCH_FORK_TS * 1000 and
+            self.lots.pool_key(source) in self.prefork_btc_lots
+        ):
+            # The child carries its own receipt history, independent of the BTC withdrawal.
+            acb_sources = ()
         moved, lot_ids, basis = self.move_lots(
             event=event,
             source=source,
@@ -2020,7 +2032,7 @@ class _CostBasisPass:
                 lot_created_id=','.join(lot_ids),
                 basis_per_unit=basis / dest_amount,
                 basis_source=BasisSource.TRANSFER_IN,
-                acb_source_event_ids=(_leg_id(event),) if in_event is not None else None,
+                acb_source_event_ids=acb_sources,
             )
 
     def _is_taxable_receive(

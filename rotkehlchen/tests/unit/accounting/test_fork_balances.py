@@ -45,6 +45,7 @@ from rotkehlchen.types import BTCAddress, BTCTxId, CostBasisMethod, Timestamp, T
 if TYPE_CHECKING:
     from rotkehlchen.assets.asset import Asset
     from rotkehlchen.db.dbhandler import DBHandler
+    from rotkehlchen.history.events.structures.base import HistoryBaseEntry
 
 pytestmark = pytest.mark.accounting_update
 
@@ -833,6 +834,62 @@ def test_prefork_transfer_with_one_address_on_bch(
 
 
 @pytest.mark.parametrize('wallet_based', [False, True])
+@pytest.mark.parametrize('mixed_on_btc', [False, True])
+@pytest.mark.parametrize('recipient_only', [False, True])
+def test_prefork_mixed_bitcoin_payment(
+        database: DBHandler,
+        wallet_based: bool,
+        mixed_on_btc: bool,
+        recipient_only: bool,
+) -> None:
+    """Neither chain knows all participants. Only half the output is new income."""
+    add_accounting_rule(database, HistoryEventType.RECEIVE)
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    buy, transfer, sale = (Timestamp(BTC_BCH_FORK_TS + n) for n in (-2, -1, 1))
+    inputs = {
+        BTCAddress('1KAt6STtisWMMVo5XGdos9P7DBNNsFfjx7'): FVal(1),
+        BTCAddress('1BoatSLRHtKNngkdXEeobR76b53LETtpyT'): FVal(1),
+    }
+    outputs = {
+        BTCAddress('1BpEi6DfDAUFd7GtittLSdBeYJvcoaVggu'): FVal(1),
+        BTCAddress('1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa'): FVal(1),
+    }
+    sender, recipient = next(iter(inputs)), next(iter(outputs))
+    btc, bch = BitcoinManager(database), BitcoinCashManager(database)
+    mixed, single = (btc, bch) if mixed_on_btc else (bch, btc)
+    mixed.tracked_accounts_set = frozenset((sender, recipient))
+    single.tracked_accounts_set = frozenset((recipient if recipient_only else sender,))
+    owner = btc if sender in btc.tracked_accounts_set else bch
+    tx = BitcoinTx('ab' * 32, transfer, 470000, FVal(0), [], [])
+    legs = []
+    for manager in (btc, bch):
+        for index, event in enumerate(manager._decode_many_to_many_transfers(tx, inputs, outputs)):
+            event.sequence_index = index
+            legs.append(event)
+    *_, sold = run_cost_basis(database, [
+        history_event(buy, owner.location, HistoryEventType.RECEIVE, asset=owner.asset,
+                      amount=1, location_label=sender),
+        *legs,
+        history_event(sale, LOCATION_BITCOIN_CASH, HistoryEventType.SPEND, asset=A_BCH,
+                      amount=1, location_label=recipient),
+    ], {
+        (A_BTC, buy): 100, (A_BTC, transfer): 150, (A_BCH, transfer): 150, (A_BCH, sale): 200,
+    }, wallet_based_cost_tracking=wallet_based)
+    report = query_pnl_report_summary(database, HistoryEventFilterQuery.make())
+    assert report['totals']['income_taxable_pnl'] == '175'
+    assert report['totals']['disposals_taxable_pnl'] == '100'
+    assert sum(
+        FVal(asset['amount_disposed'])
+        for account in report['breakdowns']['by_account'] for asset in account['assets']
+    ) == FVal('1.5')
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT basis_removed, post_spend_basis_remaining FROM event_cost_basis '
+            'WHERE event_identifier=?', (sold,),
+        ).fetchone() == ('125', '0')
+
+
+@pytest.mark.parametrize('wallet_based', [False, True])
 @pytest.mark.parametrize('tracked', ['senders', 'recipients', 'mixed', 'senders_with_fee'])
 @pytest.mark.parametrize('full_on_btc', [False, True])
 def test_prefork_many_to_many(
@@ -897,28 +954,19 @@ def test_prefork_many_to_many(
         ).fetchall() == [('100', '0' if wallet_based else '100'), ('100', '0')]
 
 
-@pytest.mark.parametrize('btc_transfer', [False, True])
-@pytest.mark.parametrize('buy_after_spend', [False, True])
-@pytest.mark.parametrize('checkpoint_interval', [1, 10_000])
-def test_prefork_replacement_transfer(
-        database: DBHandler,
+def _replacement_transfer_events(
+        first: Timestamp,
+        second: Timestamp,
+        spend: Timestamp,
+        transfer: Timestamp,
+        sale: Timestamp,
+        sender: str,
+        destination: str,
         btc_transfer: bool,
-        buy_after_spend: bool,
-        checkpoint_interval: int,
-        monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """An owned transfer moves the remaining BCH basis even if BTC spent a different lot."""
-    monkeypatch.setattr(
-        'rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', checkpoint_interval,
-    )
-    add_accounting_rule(database, HistoryEventType.SPEND)
-    first, second, spend, transfer, sale = (
-        Timestamp(BTC_BCH_FORK_TS + n) for n in (-5, -2 if buy_after_spend else -4, -3, -1, 1)
-    )
-    sender = '1KAt6STtisWMMVo5XGdos9P7DBNNsFfjx7'
-    destination = '1BpEi6DfDAUFd7GtittLSdBeYJvcoaVggu'
+) -> list[HistoryBaseEntry]:
+    """Only BCH spends the first unit before the shared half-unit transfer."""
     tx = BTCTxId('77' * 32)
-    _, replacement, *_, sale1, sale2 = run_cost_basis(database, [
+    return [
         *(history_event(at, LOCATION_BITCOIN, HistoryEventType.RECEIVE, asset=A_BTC,
                         amount=1, location_label=sender) for at in (first, second)),
         history_event(spend, LOCATION_BITCOIN_CASH, HistoryEventType.SPEND, asset=A_BCH,
@@ -939,7 +987,33 @@ def test_prefork_replacement_transfer(
         *(history_event(sale, LOCATION_BITCOIN_CASH, HistoryEventType.SPEND, asset=A_BCH,
                         amount='0.5', location_label=address)
           for address in (sender, destination)),
-    ], prices := {
+    ]
+
+
+@pytest.mark.parametrize('btc_transfer', [False, True])
+@pytest.mark.parametrize('buy_after_spend', [False, True])
+@pytest.mark.parametrize('checkpoint_interval', [1, 10_000])
+def test_prefork_replacement_transfer(
+        database: DBHandler,
+        btc_transfer: bool,
+        buy_after_spend: bool,
+        checkpoint_interval: int,
+        monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An owned transfer moves the remaining BCH basis even if BTC spent a different lot."""
+    monkeypatch.setattr(
+        'rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', checkpoint_interval,
+    )
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    first, second, spend, transfer, sale = (
+        Timestamp(BTC_BCH_FORK_TS + n) for n in (-5, -2 if buy_after_spend else -4, -3, -1, 1)
+    )
+    sender = '1KAt6STtisWMMVo5XGdos9P7DBNNsFfjx7'
+    destination = '1BpEi6DfDAUFd7GtittLSdBeYJvcoaVggu'
+    events = _replacement_transfer_events(
+        first, second, spend, transfer, sale, sender, destination, btc_transfer,
+    )
+    _, replacement, *_, sale1, sale2 = run_cost_basis(database, events, prices := {
         (A_BTC, first): 100, (A_BTC, second): 300, (A_BTC, spend): 400, (A_BCH, sale): 400,
     }, wallet_based_cost_tracking=True)
 
@@ -950,6 +1024,59 @@ def test_prefork_replacement_transfer(
                 "json_extract(lots_consumed_json, '$[0].lot_id') FROM event_cost_basis "
                 'WHERE event_identifier IN (?, ?)', (sale1, sale2),
             ).fetchall() == [('150', '0', str(replacement))] * 2
+
+    check_sales()
+    with database.user_write() as cursor:
+        mark_stale_from_ts(cursor, from_ts=transfer * 1000, include_balances=False)
+    run_cost_basis(database, price_map=prices)
+    check_sales()
+
+
+@pytest.mark.parametrize('btc_transfer', [False, True])
+@pytest.mark.parametrize('wallet_based', [False, True])
+@pytest.mark.parametrize('missing_replacement', [False, True])
+@pytest.mark.parametrize('checkpoint_interval', [1, 10_000])
+def test_prefork_replacement_acb_prices(
+        database: DBHandler,
+        btc_transfer: bool,
+        wallet_based: bool,
+        missing_replacement: bool,
+        checkpoint_interval: int,
+        monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both sales depend only on the replacement price, including after checkpoint replay."""
+    monkeypatch.setattr(
+        'rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', checkpoint_interval,
+    )
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    first, second, spend, transfer, sale = (
+        Timestamp(BTC_BCH_FORK_TS + n) for n in (-5, -2, -3, -1, 1)
+    )
+    sender = '1KAt6STtisWMMVo5XGdos9P7DBNNsFfjx7'
+    destination = '1BpEi6DfDAUFd7GtittLSdBeYJvcoaVggu'
+    events = _replacement_transfer_events(
+        first, second, spend, transfer, sale, sender, destination, btc_transfer,
+    )
+    original, replacement, *_, sale1, sale2 = run_cost_basis(database, events, prices := {
+        (A_BTC, first if missing_replacement else second): 300,
+        (A_BCH, spend): 400, (A_BCH, sale): 400,
+    }, CostBasisMethod.ACB, wallet_based_cost_tracking=wallet_based)
+
+    def check_sales() -> None:
+        for address, sold in ((sender, sale1), (destination, sale2)):
+            sale_filter = HistoryEventFilterQuery.make(from_ts=sale, location_labels=[address])
+            dependencies = PnlPriceDependencies()
+            assert len(query_pnl_report_open_issue_ids(
+                database, sale_filter, price_dependencies=dependencies,
+            )) == int(missing_replacement)
+            assert dependencies.impact(original) is None
+            if missing_replacement:
+                assert dependencies.impact(replacement) == {
+                    'direct': False, 'affected_events_count': 1, 'affected_event_ids': [sold],
+                }
+            assert query_pnl_report_summary(database, sale_filter)['totals']['basis_removed'] == (
+                '0' if missing_replacement else '150'
+            )
 
     check_sales()
     with database.user_write() as cursor:

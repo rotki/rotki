@@ -1,5 +1,6 @@
 """Reconcile shared BTC/BCH history and distinct pre-fork wallet activity."""
 from collections import defaultdict
+from copy import copy
 from typing import TYPE_CHECKING, NamedTuple
 
 from rotkehlchen.accounting.cost_basis.pools import wallet_pool
@@ -50,20 +51,24 @@ def _match_address_effects(
 ) -> Iterator[tuple[int, _Leg]]:
     """Match the total at one address before comparing individual decoded amounts.
 
-    For a shared transaction, a single external payment can represent several owned
-    transfers on the other chain. If both endpoints match, the BTC transfer already
-    covers them. Otherwise replace the one-sided BTC event with the split transfers.
+    A single payment can cover both internal transfers and an external remainder
+    on the other chain. Prefer the split legs, keeping BTC when both sides already
+    describe the full amount as transfers.
     """
     if tx_ref and (len(bitcoin) > 1 or len(cash) > 1) and sum(
         (event.amount for event, _ in bitcoin), start=ZERO,
     ).is_close(sum((event.amount for event, _ in cash), start=ZERO), max_diff='1e-70'):
-        if all(event.event_type == HistoryEventType.TRANSFER for event, _ in bitcoin):
+        if len(cash) == 1 or all(
+            event.event_type == HistoryEventType.TRANSFER for event, _ in bitcoin
+        ):
             for event, _ in cash:
                 assert event.identifier is not None
                 yield event.identifier, bitcoin[0]
             return
 
-        if all(event.event_type == HistoryEventType.TRANSFER for event, _ in cash):
+        if len(bitcoin) == 1 or all(
+            event.event_type == HistoryEventType.TRANSFER for event, _ in cash
+        ):
             standalone = [
                 leg for leg in bitcoin
                 if leg[0].event_type in (HistoryEventType.SPEND, HistoryEventType.RECEIVE)
@@ -124,6 +129,7 @@ def exclude_shared_bitcoin_history(
             effects[key].append((event, bucket))
 
     excluded: set[int] = set()
+    residuals: dict[int | None, HistoryBaseEntry] = {}
     matched: defaultdict[int, dict[EventDirection, _Leg]] = defaultdict(dict)
     for key in bitcoin.keys() & cash.keys():
         for identifier, leg in _match_address_effects(bitcoin[key], cash[key], key.tx_ref):
@@ -132,6 +138,19 @@ def exclude_shared_bitcoin_history(
     for identifier, sides in matched.items():
         event, buckets = cash_events[identifier]
         if len(sides) == len(buckets):
+            if len(buckets) == 1:
+                parent, _ = next(iter(sides.values()))
+                if parent.event_type == event.event_type and parent.amount > event.amount:
+                    # Use the shared BTC pool, but keep the BCH leg's ID and amount.
+                    # Reports read the disposed quantity from the original history row.
+                    assert parent.identifier is not None
+                    excluded.add(parent.identifier)
+                    residuals[identifier] = residual = copy(event)
+                    residual.location = parent.location
+                    residual.location_label = parent.location_label
+                    residual.asset = parent.asset
+                    continue
+
             excluded.add(identifier)
         elif (
             len(buckets) == 2 and isinstance(event, BitcoinEvent) and event.tx_ref and
@@ -153,7 +172,7 @@ def exclude_shared_bitcoin_history(
                 incoming if incoming.amount == event.amount else event, destination,
             )
 
-    return [event for event in events if event.identifier not in excluded]
+    return [residuals.get(e.identifier, e) for e in events if e.identifier not in excluded]
 
 
 class BitcoinLotChanges(NamedTuple):
