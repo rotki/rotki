@@ -54,6 +54,7 @@ from rotkehlchen.errors.misc import (
     RequestTooLargeError,
 )
 from rotkehlchen.errors.serialization import DeserializationError
+from rotkehlchen.externalapis.utils import maybe_read_integer
 from rotkehlchen.locations.chains import (
     location_from_chain_id,
 )
@@ -1815,8 +1816,11 @@ class EvmTransactions(ABC):  # noqa: B024
             cursor: DBCursor | None,
             tx_hash: EVMTxHash,
             relevant_address: ChecksumEvmAddress | None,
-    ) -> tuple[EvmTransaction, EvmTxReceipt, bool]:
-        """Return a consistent stored pair and whether this call already tried the remote."""
+    ) -> tuple[EvmTransaction, EvmTxReceipt, EvmTransaction | None]:
+        """Return a consistent stored pair and the RPC transaction, if fetched.
+
+        A concurrent import may have saved the receipt without resolving its L1 fee.
+        """
         chain_id = self.evm_inquirer.chain_id
         with (
             self.database.conn.read_snapshot_ctx() if cursor is None else nullcontext(cursor)
@@ -1825,10 +1829,15 @@ class EvmTransactions(ABC):  # noqa: B024
                 return self.dbevmtx.get_transactions(
                     cursor=reader,
                     filter_=EvmTransactionsFilterQuery.make(tx_hash=tx_hash, chain_id=chain_id),
-                )[0], receipt, False
+                )[0], receipt, None
 
         log.debug(f'Querying transaction data for {tx_hash=}({self.evm_inquirer.chain_name})')
         transaction, raw_receipt_data = self.evm_inquirer.get_transaction_by_hash(tx_hash)
+        if maybe_read_integer(
+            raw_receipt_data, 'blockNumber', default_value=transaction.block_number,
+        ) != transaction.block_number:
+            raise InputError(f'Transaction {tx_hash!s} changed during receipt lookup')
+
         with self.database.conn.write_ctx() as write_cursor:
             # Another writer may have populated the receipt during the RPC. In that case
             # use its transaction and fee too, without merging stale RPC fields into them.
@@ -1861,7 +1870,7 @@ class EvmTransactions(ABC):  # noqa: B024
                 if transaction.authorization_list and stored.transaction.authorization_list:
                     stored.transaction.authorization_list[:] = transaction.authorization_list
 
-            return stored.transaction, stored.receipt, True
+            return stored.transaction, stored.receipt, transaction
 
     def get_and_ensure_internal_txns_of_parent_in_db(
             self,

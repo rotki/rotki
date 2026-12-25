@@ -425,3 +425,84 @@ def test_partial_import_during_rpc(
 
     with database.conn.read_ctx() as cursor:
         assert DBEvmTx(database).get_receipt(cursor, tx.tx_hash, tx.chain_id) is None
+
+
+@pytest.mark.parametrize(('stored_fee', 'rpc_fee', 'rpc_block', 'expected_fee'), [
+    (None, 123, 42, 123),
+    (None, 0, 42, 0),
+    (0, 123, 42, 0),
+    (456, 123, 42, 456),
+    (None, 123, 43, None),
+])
+def test_concurrent_l1_fee_import(
+        database: DBHandler,
+        optimism_transaction_decoder: OptimismTransactionDecoder,
+        stored_fee: int | None,
+        rpc_fee: int,
+        rpc_block: int,
+        expected_fee: int | None,
+) -> None:
+    """Only fill a missing fee when the concurrent import is for the same block."""
+    decoder = optimism_transaction_decoder
+    db = decoder.transactions.dbevmtx
+    tx = replace(make_ethereum_transaction(), chain_id=ChainID.OPTIMISM, block_number=42)
+    receipt: dict[str, Any] = {
+        'transactionHash': str(tx.tx_hash),
+        'contractAddress': None,
+        'type': 2,
+        'logs': [],
+    }
+
+    def import_transaction() -> None:
+        with database.user_write() as cursor:
+            db.add_transactions(
+                cursor, [L2WithL1FeesTransaction(**vars(tx), l1_fee=stored_fee)], None,
+            )
+            db.add_or_ignore_receipt_data(cursor, tx.chain_id, receipt)
+
+    def fetch(tx_hash: bytes) -> tuple[EvmTransaction, dict[str, Any]]:
+        assert tx_hash == tx.tx_hash
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(import_transaction).result(timeout=5)
+        return (
+            L2WithL1FeesTransaction(**vars(replace(tx, block_number=rpc_block)), l1_fee=rpc_fee),
+            dict(receipt, blockNumber=hex(rpc_block), l1Fee=rpc_fee),
+        )
+
+    with (
+        patch.object(decoder.evm_inquirer, 'get_transaction_by_hash', side_effect=fetch),
+        patch.object(decoder.evm_inquirer, 'maybe_get_l1_fees') as indexer,
+    ):
+        context = next(decoder._transaction_contexts([tx.tx_hash]))
+
+    indexer.assert_not_called()
+    assert isinstance(context.transaction, L2WithL1FeesTransaction)
+    assert context.transaction.block_number == 42
+    assert context.transaction.l1_fee == expected_fee
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute('SELECT l1_fee FROM optimism_transactions').fetchall() == [
+            (None if expected_fee is None else str(expected_fee),),
+        ]
+
+
+def test_conflicting_rpc_receipt(
+        database: DBHandler,
+        ethereum_transaction_decoder: EthereumTransactionDecoder,
+) -> None:
+    """A reorg between the transaction and receipt requests must not save a mixed pair."""
+    decoder = ethereum_transaction_decoder
+    tx = replace(make_ethereum_transaction(), block_number=123)
+    receipt: dict[str, Any] = {
+        'transactionHash': str(tx.tx_hash),
+        'blockNumber': '0x7c',
+        'contractAddress': None,
+        'logs': [],
+    }
+    with (
+        patch.object(decoder.evm_inquirer, 'get_transaction_by_hash', return_value=(tx, receipt)),
+        pytest.raises(InputError, match='changed during receipt lookup'),
+    ):
+        next(decoder._transaction_contexts([tx.tx_hash]))
+
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute('SELECT COUNT(*) FROM evm_transactions').fetchone() == (0,)

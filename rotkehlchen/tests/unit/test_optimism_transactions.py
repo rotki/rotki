@@ -919,6 +919,8 @@ def test_add_transaction_by_hash_unresolved_fee(
 @pytest.mark.parametrize(('indexer_fee', 'receipt', 'expected_fee', 'receipt_calls', 'indexer_calls'), [  # noqa: E501
     (321, {'l1Fee': '0x3e7'}, 321, 0, 1),  # the indexers repair it, no receipt needed
     (None, {'l1Fee': '0x3e7'}, 999, 1, 1),
+    (None, {'blockNumber': 106757395, 'l1Fee': '0x3e7'}, 999, 1, 1),
+    (None, {'blockNumber': 106757396, 'l1Fee': '0x3e7'}, None, 2, 2),
     (0, {'l1Fee': '0x3e7'}, 0, 0, 1),  # a zero from the indexers is a resolved fee
     (None, {}, None, 2, 2),  # still unresolved, so the second call retries
 ])
