@@ -13,7 +13,6 @@ from rotkehlchen.fval import FVal
 from rotkehlchen.history.types import HistoricalPrice, HistoricalPriceOracle
 from rotkehlchen.inquirer import Inquirer
 from rotkehlchen.types import Price, Timestamp
-from tools.pnl_diff import snapshot
 from tools.pnl_diff.__main__ import _period, main
 from tools.pnl_diff.compare import compare
 from tools.pnl_diff.expectations import (
@@ -26,6 +25,7 @@ from tools.pnl_diff.expectations import (
 from tools.pnl_diff.output import publish
 from tools.pnl_diff.prices import FrozenPrices
 from tools.pnl_diff.result import Entry, Pnl, Result
+from tools.pnl_diff.snapshot import BASELINE_FILES, FORMAT_VERSION, fingerprints, write_json
 from tools.pnl_diff.worker import _offline
 
 if TYPE_CHECKING:
@@ -224,7 +224,7 @@ def test_pnl_review_provisional_without_diff(
         traced: bool,
 ) -> None:
     """Listing unpriced receipts needs neither a monetary difference nor database access."""
-    for name in snapshot.BASELINE_FILES:
+    for name in BASELINE_FILES:
         if name != 'history.json':
             (tmp_path / name).touch()
     report = _result(_entry('sale', '30'))
@@ -233,10 +233,10 @@ def test_pnl_review_provisional_without_diff(
             (1, 'ETH', 2, '5'), (3, 'DAI', 4, '2.5'), (3, 'DAI', 5, '1.5'),
         ]
     report.save(tmp_path / 'history.json')
-    snapshot.write_json(tmp_path / 'manifest.json', {
-        'version': snapshot.FORMAT_VERSION, 'revision': 'synthetic', 'price_policy': 'cache-only',
+    write_json(tmp_path / 'manifest.json', {
+        'version': FORMAT_VERSION, 'revision': 'synthetic', 'price_policy': 'cache-only',
         'parameters': {'start': 0, 'end': 10, 'method': None},
-        'tolerance': '0', 'files': snapshot.fingerprints(tmp_path),
+        'tolerance': '0', 'files': fingerprints(tmp_path),
     })
     monkeypatch.setattr(sys, 'argv', [
         'pnl_diff', 'review', '--run', str(tmp_path), '--provisional',

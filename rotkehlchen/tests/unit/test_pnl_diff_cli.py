@@ -11,7 +11,6 @@ from unittest.mock import patch
 import pytest
 
 from rotkehlchen.assets.asset import Asset
-from rotkehlchen.chain.accounts import BlockchainAccountData
 from rotkehlchen.chain.ethereum.modules.makerdao.constants import CPT_DSR
 from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings
 from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V2
@@ -55,7 +54,8 @@ from rotkehlchen.tests.utils.cost_basis_report import (
 from rotkehlchen.tests.utils.database import _use_prepared_db
 from rotkehlchen.tests.utils.ethereum import TEST_ADDR2
 from rotkehlchen.tests.utils.factories import make_evm_tx_hash
-from rotkehlchen.types import CostBasisMethod, Price, SupportedBlockchain, TimestampMS
+from rotkehlchen.tests.utils.reconciliation import track_blockchain_account
+from rotkehlchen.types import CostBasisMethod, Price, TimestampMS
 from tools.pnl_diff import __main__ as cli, history, review as pnl_review, snapshot
 from tools.pnl_diff.inputs import record_inputs
 from tools.pnl_diff.prices import FrozenPrices
@@ -644,14 +644,12 @@ def test_pnl_unpriced_receipt_through_transfer(database: DBHandler, tmp_path: Pa
     """The original receipt predates the report and the sale mixes lots after a transfer."""
     add_nontaxable_receive_rule(database)
     add_accounting_rule(database, HistoryEventType.SPEND)
+    for address in (DEFAULT_EVM_ADDRESS, SECOND_EVM_ADDRESS):
+        track_blockchain_account(database, address)
     with database.user_write() as cursor:
         database.set_settings(cursor, ModifiableDBSettings(
             main_currency=A_USD.resolve_to_asset_with_oracles(), auto_create_profit_events=False,
         ))
-        database.add_blockchain_accounts(cursor, [
-            BlockchainAccountData(address=address, chain=SupportedBlockchain.ETHEREUM)
-            for address in (DEFAULT_EVM_ADDRESS, SECOND_EVM_ADDRESS)
-        ])
         events = DBHistoryEvents(database)
         receipt = events.add_history_event(cursor, evm_event(
             at=10, amount='10', event_type=HistoryEventType.RECEIVE,
