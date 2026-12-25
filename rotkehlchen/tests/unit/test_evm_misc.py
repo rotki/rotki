@@ -10,7 +10,7 @@ from eth_abi import encode as encode_abi
 from web3 import HTTPProvider, Web3
 
 from rotkehlchen.assets.asset import EvmToken
-from rotkehlchen.chain.evm.constants import EVM_ADDRESS_REGEX, LAST_SPAM_TXS_CACHE
+from rotkehlchen.chain.evm.constants import EVM_ADDRESS_REGEX, LAST_SPAM_TXS_CACHE, SYSTEM_ADDRESS
 from rotkehlchen.chain.evm.contracts import EvmContract
 from rotkehlchen.chain.evm.decoding.constants import (
     ERC20_OR_ERC721_TRANSFER,
@@ -494,6 +494,28 @@ def test_spam_receipt_batching(
         batch.assert_called_once_with(tx_hashes=hashes[1:-1], scan=ReceiptScan())
 
     assert [call.args[0] for call in single.call_args_list] == [hashes[i] for i in single_indices]
+
+
+@pytest.mark.parametrize('token_transfers', [0, MULTISEND_SPAM_THRESHOLD])
+def test_spam_check_ignores_eip7708_logs(
+        ethereum_manager: EthereumManager,
+        token_transfers: int,
+) -> None:
+    """ETH logs neither establish token activity nor count towards the multisend threshold."""
+    inquirer = ethereum_manager.node_inquirer
+    transfer = _erc20_transfer_log(address := make_evm_address())
+    logs = [transfer] * token_transfers + [dict(transfer, address=str(SYSTEM_ADDRESS).lower())]
+    tx_hash = make_evm_tx_hash()
+    with (
+        patch.object(inquirer, 'get_blocknumber_by_time', return_value=1),
+        patch.object(inquirer, 'get_token_transaction_hashes', return_value=[[tx_hash]]),
+        patch.object(inquirer, 'get_transaction_receipt', return_value={'logs': logs}),
+    ):
+        assert ethereum_manager.transactions._has_only_spam_transfers(
+            address=address,
+            action='tokentx',
+            end_ts=Timestamp(1700000000),
+        ) is (token_transfers == 0)
 
 
 def test_spam_receipt_batch_nft_topics() -> None:

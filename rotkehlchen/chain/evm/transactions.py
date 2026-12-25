@@ -24,6 +24,7 @@ from rotkehlchen.chain.evm.constants import (
     LAST_SPAM_ERC1155_TXS_CACHE,
     LAST_SPAM_NFT_TXS_CACHE,
     LAST_SPAM_TXS_CACHE,
+    SYSTEM_ADDRESS,
 )
 from rotkehlchen.chain.evm.decoding.constants import (
     ERC20_OR_ERC721_TRANSFER,
@@ -1648,6 +1649,10 @@ class EvmTransactions(ABC):  # noqa: B024
             )) is not None:
                 start_ts = Timestamp(result)
 
+        system_address = (
+            str(SYSTEM_ADDRESS).lower()
+            if self.evm_inquirer.chain_id == ChainID.ETHEREUM and action != 'token1155tx' else None
+        )
         checked_tokens = set()
         with self.database.conn.read_ctx() as cursor:
             ignored_assets = self.database.get_ignored_asset_ids(cursor)
@@ -1670,10 +1675,19 @@ class EvmTransactions(ABC):  # noqa: B024
                     address_topic=address_topic,
                     scan=scan,
                 ):
+                    logs = raw_receipt_data['logs']
+                    if system_address is not None:
+                        # EIP-7708 ETH transfers must not count towards the token spam threshold.
+                        logs = [
+                            entry for entry in logs
+                            if not isinstance(emitter := entry.get('address'), str) or
+                            emitter.lower() != system_address
+                        ]
+
                     detected_transfers = 0
                     # per receipt, since a contract's verdict depends on its recipients here
                     erc1155_verdicts: dict[ChecksumEvmAddress, bool] = {}
-                    for idx, log_entry in enumerate(raw_receipt_data['logs']):
+                    for idx, log_entry in enumerate(logs):
                         if len(log_entry['topics']) == 0:
                             continue
 
@@ -1703,7 +1717,7 @@ class EvmTransactions(ABC):  # noqa: B024
                             if log_address not in erc1155_verdicts:
                                 erc1155_verdicts[log_address] = self._is_spam_erc1155_receipt(
                                     address=log_address,
-                                    logs=raw_receipt_data['logs'],
+                                    logs=logs,
                                 )
                             if erc1155_verdicts[log_address] is False:
                                 return False
@@ -1730,7 +1744,7 @@ class EvmTransactions(ABC):  # noqa: B024
                         except UnknownAsset:
                             # since we don't track the token, check if the logs after this
                             # log event are transfer log events only.
-                            for following_log_entry in raw_receipt_data['logs'][idx + 1:]:
+                            for following_log_entry in logs[idx + 1:]:
                                 if (
                                     len(following_log_entry['topics']) == 0 or
                                     hexstring_to_bytes(following_log_entry['topics'][0]) != ERC20_OR_ERC721_TRANSFER  # noqa: E501
