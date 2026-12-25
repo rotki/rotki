@@ -554,7 +554,7 @@ class BucketLots[K: Hashable]:
             for lot in child.get_acquisitions():
                 assert isinstance(lot, Lot)
                 debit = min(lot.remaining_amount, removed.get(lot.lot_id, ZERO))
-                if debit:
+                if debit > ZERO:
                     removed[lot.lot_id] -= debit
                 if lot.remaining_amount > debit:
                     retained.append(ConsumedLot(

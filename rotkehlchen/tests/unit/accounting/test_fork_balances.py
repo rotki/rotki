@@ -701,3 +701,76 @@ def test_prefork_bch_checkpoint_reconciles_later_btc_activity(
         mark_stale_from_ts(cursor, from_ts=debit * 1000, include_balances=False)
     run_cost_basis(database, price_map=prices)
     assert bch_spends() == initial
+
+
+@pytest.mark.parametrize('wallet_based', [False, True])
+def test_prefork_parent_debit_preserves_unaffected_lot(
+        database: DBHandler,
+        wallet_based: bool,
+) -> None:
+    first, second, spend, debit, sale = (Timestamp(BTC_BCH_FORK_TS + n) for n in (-4, -3, -2, -1, 1))  # noqa: E501
+    address = '1BpEi6DfDAUFd7GtittLSdBeYJvcoaVggu'
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    *_, sale_id = run_cost_basis(database, [
+        history_event(first, LOCATION_BITCOIN, HistoryEventType.RECEIVE, asset=A_BTC,
+                      amount=1, location_label=address),
+        history_event(second, LOCATION_BITCOIN, HistoryEventType.RECEIVE, asset=A_BTC,
+                      amount=1, location_label=address),
+        history_event(spend, LOCATION_BITCOIN_CASH, HistoryEventType.SPEND, asset=A_BCH,
+                      amount='0.25', location_label=address),
+        history_event(debit, LOCATION_BITCOIN, HistoryEventType.SPEND, asset=A_BTC,
+                      amount='0.5', location_label=address),
+        history_event(sale, LOCATION_BITCOIN_CASH, HistoryEventType.SPEND, asset=A_BCH,
+                      amount='1.25', location_label=address),
+    ], {
+        (A_BTC, first): 100, (A_BTC, second): 300, (A_BTC, spend): 400,
+        (A_BTC, debit): 400, (A_BCH, sale): 400,
+    }, wallet_based_cost_tracking=wallet_based)
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT basis_removed, post_spend_basis_remaining FROM event_cost_basis '
+            'WHERE event_identifier=?', (sale_id,),
+        ).fetchone() == ('325', '0')
+
+
+@pytest.mark.parametrize('wallet_based', [False, True])
+@pytest.mark.parametrize('destination_only', [True, False])
+def test_prefork_transfer_with_one_address_on_bch(
+        database: DBHandler,
+        wallet_based: bool,
+        destination_only: bool,
+) -> None:
+    """BCH sees just one side of the transfer already recorded between two BTC wallets."""
+    add_accounting_rule(database, HistoryEventType.RECEIVE)
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    sender = '1KAt6STtisWMMVo5XGdos9P7DBNNsFfjx7'
+    destination = '1BpEi6DfDAUFd7GtittLSdBeYJvcoaVggu'
+    cash = 'bitcoincash:qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6a'
+    buy, transfer, sale = (Timestamp(BTC_BCH_FORK_TS + n) for n in (-2, -1, 1))
+    tx = BTCTxId('77' * 32)
+    _, _, duplicate, sale_id = run_cost_basis(database, [
+        history_event(buy, LOCATION_BITCOIN, HistoryEventType.RECEIVE, asset=A_BTC,
+                      amount=1, location_label=sender),
+        BitcoinEvent(
+            tx_ref=tx, sequence_index=0, timestamp=TimestampMS(transfer * 1000),
+            location=LOCATION_BITCOIN, location_label=sender,
+            event_type=HistoryEventType.TRANSFER, event_subtype=HistoryEventSubType.NONE,
+            asset=A_BTC, amount=FVal(1), notes=f'Transfer 1 BTC to {destination}',
+        ),
+        BitcoinEvent(
+            tx_ref=tx, sequence_index=0, timestamp=TimestampMS(transfer * 1000),
+            location=LOCATION_BITCOIN_CASH, location_label=cash if destination_only else sender,
+            event_type=HistoryEventType.RECEIVE if destination_only else HistoryEventType.SPEND,
+            event_subtype=HistoryEventSubType.NONE, asset=A_BCH, amount=FVal(1),
+        ),
+        history_event(sale, LOCATION_BITCOIN_CASH, HistoryEventType.SPEND, asset=A_BCH,
+                      amount=1, location_label=cash),
+    ], {(A_BTC, buy): 100, (A_BTC, transfer): 150, (A_BCH, sale): 200},
+        wallet_based_cost_tracking=wallet_based)
+    summary = query_pnl_report_summary(database, HistoryEventFilterQuery.make())
+    assert summary['totals']['income_taxable_pnl'] == '100'
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT event_identifier, basis_removed, post_spend_basis_remaining '
+            'FROM event_cost_basis WHERE event_identifier IN (?, ?)', (duplicate, sale_id),
+        ).fetchall() == [(sale_id, '100', '0')]

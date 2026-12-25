@@ -93,7 +93,6 @@ from rotkehlchen.api.websockets.typedefs import (
 )
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.balances.dust import is_dust_shortfall
-from rotkehlchen.chain.bitcoin.bch.utils import force_address_to_legacy_address
 from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.chain.ethereum.constants import SHAPPELA_TIMESTAMP
 from rotkehlchen.chain.ethereum.modules.ens.constants import CPT_ENS
@@ -251,28 +250,30 @@ BASIS_TRANSFER_TRANSIT_LOCATION: Final = 'basis_transfer'
 
 
 def _exclude_shared_bitcoin_history(events: list[HistoryBaseEntry]) -> list[HistoryBaseEntry]:
-    """Both BTC and BCH share the same pre-split chain history.
+    """Count both sides of owned BTC transfers when matching shared pre-fork history.
 
-    BCH nodes also return the shared pre-fork transactions. Only skip those duplicates when the
-    corresponding BTC history is present. Match by movement direction because linking a
-    withdrawal reclassifies the BTC receipt. A distinct BCH spend draws from the shared
-    holdings early, with any later BTC changes reconciled at the fork.
+    Tracking only the recipient on BCH turns the same transaction into a plain receive.
+    Keep the original BTC event and skip a BCH event only if all its effects are present.
     """
     cutoff = BTC_BCH_FORK_TS * 1000
     if not events or events[0].timestamp >= cutoff:
         return events
 
+    def effects(
+            event: HistoryBaseEntry,
+    ) -> list[tuple[TimestampMS, str | None, EventDirection, FVal, str | None]]:
+        tx_ref = event.tx_ref.lower() if isinstance(event, BitcoinEvent) and event.tx_ref else None
+        return [
+            (event.timestamp, wallet_pool(bucket).location_label, direction, event.amount, tx_ref)
+            for bucket, direction in Bucket.from_event(event)
+        ]
+
     bitcoin = Counter(
-        (
-            event.timestamp,
-            event.location_label,
-            event.maybe_get_direction(for_balance_tracking=True),
-            event.amount,
-            event.tx_ref.lower() if isinstance(event, BitcoinEvent) and event.tx_ref else None,
-        )
+        effect
         for event in events
         if event.timestamp < cutoff and event.location == LOCATION_BITCOIN and
         event.asset == A_BTC and event.location_label
+        for effect in effects(event)
     )
     if len(bitcoin) == 0:
         return events
@@ -281,18 +282,11 @@ def _exclude_shared_bitcoin_history(events: list[HistoryBaseEntry]) -> list[Hist
     for event in events:
         if (
             event.timestamp < cutoff and event.location == LOCATION_BITCOIN_CASH and
-            event.asset == A_BCH and event.location_label
+            event.asset == A_BCH and event.location_label and
+            (keys := effects(event)) and all(bitcoin[key] > 0 for key in keys)
         ):
-            key = (
-                event.timestamp,
-                force_address_to_legacy_address(event.location_label),
-                event.maybe_get_direction(for_balance_tracking=True),
-                event.amount,
-                event.tx_ref.lower() if isinstance(event, BitcoinEvent) and event.tx_ref else None,
-            )
-            if bitcoin[key] > 0:
-                bitcoin[key] -= 1
-                continue
+            bitcoin.subtract(keys)
+            continue
         filtered.append(event)
     return filtered
 
