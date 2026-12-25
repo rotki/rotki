@@ -1549,16 +1549,23 @@ def test_eth2_accumulating_exit_slashing_consolidate_and_different_depositor_par
     assert row == ('0',)
 
 
-def test_eth2_consolidated_source_exit_sweep_and_checkpoint_resume(database: DBHandler) -> None:
-    """Consolidated 0x01 source exit sweep is treated as reward income (not slashing), and
-    resuming from a cost-basis checkpoint preserves validator principal and consolidated state."""
+@pytest.mark.parametrize('source_type', [ValidatorType.DISTRIBUTING, ValidatorType.ACCUMULATING])
+@pytest.mark.parametrize('taxable_after_withdrawal', [True, False])
+@pytest.mark.parametrize('priced_sweep', [True, False], ids=['priced', 'missing-price'])
+def test_eth2_consolidated_source_exit_sweep_and_checkpoint_resume(
+        database: DBHandler,
+        source_type: ValidatorType,
+        taxable_after_withdrawal: bool,
+        priced_sweep: bool,
+) -> None:
+    """Only the target returns principal after a consolidation, including on checkpoint replay."""
     _add_rule(database, HistoryEventType.RECEIVE, taxable=False)
     _add_rule(database, HistoryEventType.SPEND)
     _setup_eth2_accounts_and_validators(
         database=database,
         accounts=[TEST_ADDR1],
         validators=[
-            _validator(10, ValidatorType.DISTRIBUTING),
+            _validator(10, source_type),
             _validator(20, ValidatorType.ACCUMULATING),
         ],
     )
@@ -1566,14 +1573,16 @@ def test_eth2_consolidated_source_exit_sweep_and_checkpoint_resume(database: DBH
     t_buy, t_dep = _shappela(10), _shappela(20)
     t_cons, t_skim = _shappela(100), _shappela(150)
     t_src_exit, t_tgt_exit, t_spend = _shappela(200), _shappela(300), _shappela(400)
-    price_fn = _price_lookup({
+    prices = {
         (A_ETH, t_buy): Price(FVal(1000)),
         (A_ETH, t_dep): Price(FVal(1500)),
         (A_ETH, t_skim): Price(FVal(2000)),
-        (A_ETH, t_src_exit): Price(FVal(2200)),
         (A_ETH, t_tgt_exit): Price(FVal(2500)),
         (A_ETH, t_spend): Price(FVal(3000)),
-    })
+    }
+    if priced_sweep:
+        prices[A_ETH, t_src_exit] = Price(FVal(2200))
+    price_fn = _price_lookup(prices)
 
     initial_events: list[HistoryBaseEntry] = [
         _evm_event(at=t_buy, amount=MIN_EFFECTIVE_BALANCE, event_type=HistoryEventType.RECEIVE),
@@ -1584,7 +1593,7 @@ def test_eth2_consolidated_source_exit_sweep_and_checkpoint_resume(database: DBH
         ),
     ]
     later_events: list[HistoryBaseEntry] = [
-        # Consolidated 0x01 source exit sweep of 0.1 ETH -> reward income (220), not slashing loss
+        # All 32 ETH of source principal have already moved to the target.
         _eth_withdrawal(at=t_src_exit, amount='0.1', validator_index=10, is_exit=True),
         # Target 0x02 exit of 34.5 ETH: 32 principal + 2.5 remaining rewards (6250)
         _eth_withdrawal(
@@ -1597,9 +1606,12 @@ def test_eth2_consolidated_source_exit_sweep_and_checkpoint_resume(database: DBH
     _write_settings_and_events(
         database=database,
         events=initial_events,
-        eth_staking_taxable_after_withdrawal_enabled=True,
+        eth_staking_taxable_after_withdrawal_enabled=taxable_after_withdrawal,
     )
     _run_new_pipeline(database, price_fn, _shappela(0), _shappela(1000))
+    state = _get_latest_checkpoint_state(database)
+    assert state['consolidated_sources'] == [10]
+    assert state['validator_principal'] == {'20': '32'}
 
     # Append later events and resume incrementally from the terminal checkpoint.
     with database.user_write() as write_cursor:
@@ -1609,10 +1621,38 @@ def test_eth2_consolidated_source_exit_sweep_and_checkpoint_resume(database: DBH
         )
     resumed_result = _run_new_pipeline(database, price_fn, _shappela(0), _shappela(1000))
 
-    # Skim (1 * 2000 = 2000) + src_exit (0.1 * 2200 = 220) + tgt_exit (2.5 * 2500 = 6250)
-    # + spend 35.6 @ 3000 (106_800) minus basis (32*1000 + 1*2000 + 0.1*2200 + 2.5*2500 = 40_470)
-    # = 8470 + 66_330 = 74_800 == 35.6 * 3000 - 32 * 1000.
-    assert FVal(resumed_result['total_realized_pnl']) == FVal(74_800)
+    sale_gain = 66_330 if priced_sweep else 66_550
+
+    def assert_withdrawals() -> None:
+        # A missing reward and the lower basis at sale can cancel in the lifetime total.
+        with database.conn.read_ctx() as cursor:
+            assert list(cursor.execute(
+                'SELECT direction, basis_source, basis_per_unit FROM event_cost_basis '
+                'WHERE timestamp = ?', (ts_sec_to_ms(t_src_exit),),
+            )) == [(
+                'receive',
+                'price_oracle' if priced_sweep else 'zero_cost',
+                '2200' if priced_sweep else '0',
+            )]
+
+        assert _get_latest_checkpoint_state(database)['consolidated_sources'] == []
+        for at, income in (
+            (t_skim, 2000 if taxable_after_withdrawal else 0),
+            (t_src_exit, 220 if priced_sweep and taxable_after_withdrawal else 0),
+            (t_tgt_exit, 6250 if taxable_after_withdrawal else 0),
+            (t_spend, sale_gain),
+        ):
+            report = query_realized_pnl(database, _pnl_filter(at, at), group_by=None)
+            assert report['num_unpriced_events'] == int(
+                at == t_src_exit and taxable_after_withdrawal and not priced_sweep,
+            )
+            assert FVal(report['total_realized_pnl']) == FVal(income)
+            assert FVal(report['total_taxfree_pnl']) == ZERO
+
+    assert_withdrawals()
+    assert FVal(resumed_result['total_realized_pnl']) == FVal(
+        74_800 if taxable_after_withdrawal else sale_gain,
+    )
     assert resumed_result['stale'] is False
 
     # Verify a fresh full pass (without checkpoints) yields the exact same result.
@@ -1628,6 +1668,27 @@ def test_eth2_consolidated_source_exit_sweep_and_checkpoint_resume(database: DBH
         )
     full_result = _run_new_pipeline(database, price_fn, _shappela(0), _shappela(1000))
     assert full_result == resumed_result
+    assert_withdrawals()
+
+
+def test_eth2_accumulating_exit_without_principal_history(database: DBHandler) -> None:
+    """Without a deposit or consolidation, the exit still uses the principal fallback."""
+    _setup_eth2_accounts_and_validators(
+        database, [TEST_ADDR1], [_validator(validator_type=ValidatorType.ACCUMULATING)],
+    )
+    _write_settings_and_events(
+        database=database,
+        events=[_eth_withdrawal(at=(t_exit := _shappela(200)), amount='32', is_exit=True)],
+        eth_staking_taxable_after_withdrawal_enabled=True,
+    )
+    result = _run_new_pipeline(
+        database, _price_lookup({(A_ETH, t_exit): Price(FVal(2500))}), t_exit, t_exit,
+    )
+    assert FVal(result['total_realized_pnl']) == ZERO
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            "SELECT basis_source FROM event_cost_basis WHERE direction = 'receive'",
+        ).fetchone() == ('transfer_in',)
 
 
 @pytest.mark.parametrize(
