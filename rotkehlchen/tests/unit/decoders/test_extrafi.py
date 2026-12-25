@@ -1,9 +1,12 @@
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import pytest
 
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.chain.decoding.constants import CPT_GAS
+from rotkehlchen.chain.evm.decoding.constants import ERC20_OR_ERC721_TRANSFER
+from rotkehlchen.chain.evm.decoding.extrafi.constants import REDEEM
 from rotkehlchen.chain.evm.decoding.extrafi.decoder import (
     CPT_EXTRAFI,
     EXTRAFI_FARMING_CONTRACT,
@@ -11,9 +14,12 @@ from rotkehlchen.chain.evm.decoding.extrafi.decoder import (
     EXTRAFI_STAKING_CONTRACT,
     VOTE_ESCROW,
 )
+from rotkehlchen.chain.evm.decoding.structures import DecoderContext
+from rotkehlchen.chain.evm.structures import EvmTxReceiptLog
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.chain.optimism.modules.extrafi.constants import EXTRAFI_COMMUNITY_FUND
-from rotkehlchen.constants.assets import A_ETH, A_OP
+from rotkehlchen.chain.optimism.modules.extrafi.decoder import ExtrafiDecoder
+from rotkehlchen.constants.assets import A_ETH, A_OP, A_WETH_OPT
 from rotkehlchen.constants.misc import ZERO
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
@@ -24,10 +30,17 @@ from rotkehlchen.locations.constants import (
 )
 from rotkehlchen.tests.unit.test_types import LEGACY_TESTS_INDEXER_ORDER
 from rotkehlchen.tests.utils.ethereum import get_decoded_events_of_transaction
-from rotkehlchen.types import TimestampMS, deserialize_evm_tx_hash
+from rotkehlchen.tests.utils.factories import (
+    make_ethereum_transaction,
+    make_evm_address,
+    make_evm_tx_hash,
+)
+from rotkehlchen.types import ChainID, TimestampMS, deserialize_evm_tx_hash
+from rotkehlchen.utils.misc import address_to_bytes32
 
 if TYPE_CHECKING:
     from rotkehlchen.chain.base.node_inquirer import BaseInquirer
+    from rotkehlchen.chain.optimism.decoding.decoder import OptimismTransactionDecoder
     from rotkehlchen.chain.optimism.node_inquirer import OptimismInquirer
     from rotkehlchen.types import ChecksumEvmAddress
 
@@ -116,6 +129,7 @@ def test_extrafi_unstake_and_withdraw(
             notes=f'Withdraw {deposited_amount} USDC from Extrafi lend',
             address=string_to_evm_address('0x85B16A35d310Db338D7bA35b85F83ea44182A396'),
             counterparty=CPT_EXTRAFI,
+            extra_data={'reserve_index': 70},
         ),
     ]
 
@@ -703,3 +717,102 @@ def test_op_incentive_rewards(
             address=EXTRAFI_COMMUNITY_FUND,
         ),
     ]
+
+
+@pytest.mark.parametrize('case', [
+    'wrapped', 'native', 'recipient', 'amount', 'asset', 'sender', 'shares', 'other pool',
+    'missing burn', 'duplicate', 'later burn', 'earlier redemption', 'short data', 'short topics',
+])
+def test_extrafi_redemption_receipt(
+        optimism_transaction_decoder: OptimismTransactionDecoder,
+        case: str,
+) -> None:
+    """Only the payout backed by this reserve's share burn is a lending withdrawal."""
+    tx = replace(
+        make_ethereum_transaction(tx_hash=make_evm_tx_hash()),
+        chain_id=ChainID.OPTIMISM,
+        to_address=EXTRAFI_POOL_CONTRACT,
+    )
+    pool = address_to_bytes32(EXTRAFI_POOL_CONTRACT)
+    user = address_to_bytes32(tx.from_address)
+    shares = (2 * 10**18).to_bytes(32)
+    underlying = (25 * 10**17).to_bytes(32)
+    burn = EvmTxReceiptLog(
+        log_index=1,
+        address=(receipt_token := make_evm_address()),
+        data=underlying if case == 'shares' else shares,
+        topics=[ERC20_OR_ERC721_TRANSFER, user if case == 'other pool' else pool, bytes(32)],
+    )
+    payout = EvmTxReceiptLog(
+        log_index=3,
+        address=A_WETH_OPT.resolve_to_evm_token().evm_address,
+        data=underlying,
+        topics=[
+            ERC20_OR_ERC721_TRANSFER,
+            address_to_bytes32(receipt_token),
+            pool if case == 'native' else user,
+        ],
+    )
+    redemption = EvmTxReceiptLog(
+        log_index=4,
+        address=EXTRAFI_POOL_CONTRACT,
+        data=shares if case == 'short data' else shares + underlying,
+        topics=[
+            REDEEM, (9).to_bytes(32), user,
+            address_to_bytes32(make_evm_address()) if case == 'recipient' else user,
+        ],
+    )
+    if case == 'short topics':
+        redemption.topics.pop()
+    logs = [payout, redemption]
+    if case == 'later burn':
+        logs.append(replace(burn, log_index=5))
+    elif case != 'missing burn':
+        logs.insert(0, burn)
+    if case == 'earlier redemption':
+        logs.insert(1, replace(redemption, log_index=2))
+
+    def receive(index: int, asset: Asset, amount: str, sender: ChecksumEvmAddress) -> EvmEvent:
+        return EvmEvent(
+            tx_ref=tx.tx_hash,
+            sequence_index=index,
+            timestamp=TimestampMS(0),
+            location=LOCATION_OPTIMISM,
+            event_type=HistoryEventType.RECEIVE,
+            event_subtype=HistoryEventSubType.NONE,
+            location_label=tx.from_address,
+            address=sender,
+            amount=FVal(amount),
+            asset=asset,
+        )
+
+    events = [
+        receive(1, A_OP, '2.5', make_evm_address()),
+        receive(2, A_WETH_OPT, '1', receipt_token),
+    ]
+    if case == 'native':
+        events.append(receive(3, A_ETH, '2.5', EXTRAFI_POOL_CONTRACT))
+    else:
+        events.append(receive(
+            3,
+            A_OP if case == 'asset' else A_WETH_OPT,
+            '2' if case == 'amount' else '2.5',
+            make_evm_address() if case == 'sender' else receipt_token,
+        ))
+    if case == 'duplicate':
+        events.append(receive(4, A_WETH_OPT, '2.5', receipt_token))
+
+    before = [event.serialize() for event in events]
+    assert isinstance(decoder := optimism_transaction_decoder.decoders['Extrafi'], ExtrafiDecoder)
+    decoder._handle_pool_events(DecoderContext(
+        tx_log=redemption, transaction=tx, action_items=[], all_logs=logs, decoded_events=events,
+    ))
+    if case in ('wrapped', 'native'):
+        assert [event.serialize() for event in events[:2]] == before[:2]
+        assert events[2].event_type == HistoryEventType.WITHDRAWAL
+        assert events[2].event_subtype == HistoryEventSubType.WITHDRAW_FROM_PROTOCOL
+        assert events[2].counterparty == CPT_EXTRAFI
+        assert events[2].extra_data == {'reserve_index': 9}
+        assert events[2].notes == f'Withdraw 2.5 {"ETH" if case == "native" else "WETH"} from Extrafi lend'  # noqa: E501
+    else:
+        assert [event.serialize() for event in events] == before
