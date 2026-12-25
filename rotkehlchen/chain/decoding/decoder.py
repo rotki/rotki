@@ -30,7 +30,7 @@ from .tools import BaseDecoderTools
 from .types import CounterpartyDetails, DecodingRulesBase
 
 if TYPE_CHECKING:
-    from collections.abc import Generator, Sequence
+    from collections.abc import Generator, Iterator, Sequence
 
     from rotkehlchen.assets.asset import AssetWithOracles
     from rotkehlchen.chain.solana.rpc import Signature
@@ -352,6 +352,16 @@ class TransactionDecoder[
         located or fetched.
         """
 
+    def _transaction_contexts(
+            self,
+            tx_hashes: list[T_TxHash],
+    ) -> Iterator[T_TransactionDecodingContext]:
+        """Yield one context per requested hash, releasing the reader before decoding."""
+        for tx_hash in tx_hashes:
+            with self.database.conn.read_ctx() as cursor:
+                context = self._load_transaction_context(cursor=cursor, tx_hash=tx_hash)
+            yield context
+
     @abstractmethod
     def _decode_transaction_from_context(
             self,
@@ -388,8 +398,9 @@ class TransactionDecoder[
         or purge them from the DB if ignore_cache is True.
         Returns the list of events or None if the tx was not decoded or the events were purged.
         """
-        with self.database.conn.read_ctx() as cursor:
-            tx_id = transaction.get_or_query_db_id(cursor)
+        if (tx_id := transaction.db_id) == -1:
+            with self.database.conn.read_ctx() as cursor:
+                tx_id = transaction.get_or_query_db_id(cursor)
 
         if ignore_cache is True:  # delete all decoded events for the given tx ref
             with self.database.user_write() as write_cursor:
@@ -470,6 +481,7 @@ class TransactionDecoder[
         write_buffer: list[tuple[list[T_Event], str, int]] = []
         total_transactions = len(tx_hashes)
         log.debug(f'Started logic to decode {total_transactions} transactions from {self.chain_name}')  # noqa: E501
+        contexts = self._transaction_contexts(tx_hashes)
         for tx_index, tx_hash in enumerate(tx_hashes):
             checkpoint()  # cancellation checkpoint of the bulk decoding loop
             time.sleep(0)  # release the GIL between transactions so concurrent DB readers interleave  # noqa: E501
@@ -486,15 +498,8 @@ class TransactionDecoder[
                     },
                 )
 
-            # TODO: Change this if transaction filter query can accept multiple hashes
-            with self.database.conn.read_ctx() as cursor:
-                context = self._load_transaction_context(
-                    cursor=cursor,
-                    tx_hash=tx_hash,
-                )
-
             fresh_events, new_refresh_balances, reload_decoders = self._decode_transaction_from_context(  # noqa: E501
-                context=context,
+                context=next(contexts),
                 ignore_cache=ignore_cache,
                 delete_customized=delete_customized,
                 write_buffer=write_buffer,

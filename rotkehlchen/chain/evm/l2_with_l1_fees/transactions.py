@@ -10,9 +10,9 @@ from rotkehlchen.chain.evm.l2_with_l1_fees.types import (
 )
 from rotkehlchen.chain.evm.transactions import EvmTransactions
 from rotkehlchen.db.l2withl1feestx import DBL2WithL1FeesTx
-from rotkehlchen.errors.misc import RemoteError
+from rotkehlchen.errors.misc import InputError, RemoteError
 from rotkehlchen.errors.serialization import DeserializationError
-from rotkehlchen.externalapis.utils import read_integer
+from rotkehlchen.externalapis.utils import maybe_read_integer, read_integer
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.types import EVMTxHash, deserialize_evm_tx_hash
 
@@ -83,7 +83,7 @@ class L2WithL1FeesTransactions(EvmTransactions, ABC):
 
     def ensure_tx_data_exists(
             self,
-            cursor: DBCursor,
+            cursor: DBCursor | None,
             tx_hash: EVMTxHash,
             relevant_address: ChecksumEvmAddress | None,
     ) -> tuple[L2WithL1FeesTransaction, EvmTxReceipt]:
@@ -94,74 +94,80 @@ class L2WithL1FeesTransactions(EvmTransactions, ABC):
         - RemoteError if there is a problem querying the data sources.
         - InputError if the transaction hash does not exist.
         """
-        evm_tx, tx_receipt = super().ensure_tx_data_exists(
+        evm_tx, tx_receipt, queried_tx = self._get_or_query_transaction(
             cursor=cursor,
             tx_hash=tx_hash,
             relevant_address=relevant_address,
         )
-        tx_id = evm_tx.db_id
-        if isinstance(evm_tx, L2WithL1FeesTransaction):  # read from the DB with its fee
-            if (l1_fee := evm_tx.l1_fee) is not None:
+        assert isinstance(evm_tx, L2WithL1FeesTransaction)
+        if evm_tx.l1_fee is not None:
+            return evm_tx, tx_receipt
+
+        l1_fee: int | None
+        if tx_receipt.tx_type == L1_ORIGINATED_TX_TYPE:
+            # Relayed from L1, so no L1 fee exists and asking indexers can never resolve
+            # it. Covers rows saved before this was detected. See L1_ORIGINATED_TX_TYPE.
+            l1_fee = 0
+        elif queried_tx is not None:
+            # Deserialization already tried the indexers. Only reuse a fee for the
+            # same transaction and block, then recheck the row under the repair lock.
+            if (
+                not isinstance(queried_tx, L2WithL1FeesTransaction) or
+                queried_tx.tx_hash != tx_hash or queried_tx.chain_id != evm_tx.chain_id or
+                queried_tx.block_number != evm_tx.block_number or queried_tx.l1_fee is None
+            ):
                 return evm_tx, tx_receipt
 
-            if tx_receipt.tx_type == L1_ORIGINATED_TX_TYPE:
-                # Relayed from L1, so no L1 fee exists and asking indexers can never resolve
-                # it. Covers rows saved before this was detected. See L1_ORIGINATED_TX_TYPE.
-                l1_fee = 0
-            elif (l1_fee := self.evm_inquirer.maybe_get_l1_fees(
-                account=evm_tx.from_address,
-                tx_hash=tx_hash,
-                block_number=evm_tx.block_number,
-            )) is None:
-                # Old rows do not retain raw receipt fields. If indexers cannot repair one,
-                # read l1Fee from a freshly queried receipt. Only the receipt is fetched since
-                # deserializing the whole transaction would ask the indexers again.
-                try:
-                    l1_fee = read_integer(
-                        data=self.evm_inquirer.get_transaction_receipt(tx_hash=tx_hash),
-                        key='l1Fee',
-                    )
-                except (RemoteError, KeyError, DeserializationError) as e:
-                    log.warning(
-                        'Could not repair L1 fee for %s from a receipt due to %r',
-                        tx_hash,
-                        e,
-                    )
-
-            if l1_fee is not None:
-                with self.database.user_write() as write_cursor:
-                    DBL2WithL1FeesTx.set_l1_fee(
-                        write_cursor=write_cursor,
-                        tx_id=tx_id,
-                        l1_fee=l1_fee,
-                    )
-            else:
-                log.warning(
-                    'Could not resolve L1 fee for %s on %s',
-                    tx_hash,
-                    self.evm_inquirer.chain_name,
-                )
-        else:  # freshly queried, so the fee was already looked up during this call
-            saved_fee = cursor.execute(
-                'SELECT l1_fee FROM optimism_transactions WHERE tx_id=?', (tx_id,),
-            ).fetchone()
-            l1_fee = None if saved_fee is None or saved_fee[0] is None else int(saved_fee[0])
-
-        return L2WithL1FeesTransaction(
-            tx_hash=evm_tx.tx_hash,
-            chain_id=evm_tx.chain_id,
-            timestamp=evm_tx.timestamp,
+            l1_fee = queried_tx.l1_fee
+        elif (l1_fee := self.evm_inquirer.maybe_get_l1_fees(
+            account=evm_tx.from_address,
+            tx_hash=tx_hash,
             block_number=evm_tx.block_number,
-            from_address=evm_tx.from_address,
-            to_address=evm_tx.to_address,
-            value=evm_tx.value,
-            gas=evm_tx.gas,
-            gas_price=evm_tx.gas_price,
-            gas_used=evm_tx.gas_used,
-            input_data=evm_tx.input_data,
-            nonce=evm_tx.nonce,
-            l1_fee=l1_fee,
-            tx_type=tx_receipt.tx_type,
-            db_id=tx_id,
-            authorization_list=evm_tx.authorization_list,
-        ), tx_receipt
+        )) is None:
+            # Old rows do not retain raw receipt fields. If indexers cannot repair one,
+            # read l1Fee from a freshly queried receipt. Only the receipt is fetched since
+            # deserializing the whole transaction would ask the indexers again.
+            try:
+                receipt = self.evm_inquirer.get_transaction_receipt(tx_hash=tx_hash)
+                if deserialize_evm_tx_hash(receipt['transactionHash']) != tx_hash:
+                    raise DeserializationError('Receipt hash differs from the stored transaction')
+
+                if maybe_read_integer(
+                    receipt, 'blockNumber', default_value=evm_tx.block_number,
+                ) != evm_tx.block_number:
+                    raise DeserializationError('Receipt block differs from the stored transaction')
+
+                l1_fee = read_integer(receipt, 'l1Fee')
+            except (RemoteError, KeyError, DeserializationError) as e:
+                log.warning(
+                    'Could not repair L1 fee for %s from a receipt due to %r',
+                    tx_hash,
+                    e,
+                )
+
+        if l1_fee is None:
+            log.warning(
+                'Could not resolve L1 fee for %s on %s', tx_hash, self.evm_inquirer.chain_name,
+            )
+            return evm_tx, tx_receipt
+
+        with self.database.user_write() as write_cursor:
+            # A repull may have deleted the original row and SQLite can reuse its id.
+            # Resolve by chain and hash under the same write lock as the fee update.
+            current = self.dbevmtx.get_transactions_with_receipts(
+                write_cursor, self.evm_inquirer.chain_id, [tx_hash],
+            ).get(tx_hash)
+            if current is None or current.transaction.block_number != evm_tx.block_number:
+                raise InputError(f'Transaction {tx_hash!s} changed during L1 fee lookup')
+
+            assert isinstance(current.transaction, L2WithL1FeesTransaction)
+            if current.transaction.l1_fee is None:
+                self.database.evm_transaction_generation += 1
+                DBL2WithL1FeesTx.set_l1_fee(
+                    write_cursor=write_cursor,
+                    tx_id=current.transaction.db_id,
+                    l1_fee=l1_fee,
+                )
+                current.transaction.l1_fee = l1_fee
+
+            return current.transaction, current.receipt
