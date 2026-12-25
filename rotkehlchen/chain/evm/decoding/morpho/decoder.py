@@ -15,15 +15,18 @@ from rotkehlchen.chain.evm.decoding.structures import (
     EvmDecodingOutput,
 )
 from rotkehlchen.chain.evm.decoding.utils import get_address_to_address_dict_from_cache
+from rotkehlchen.chain.evm.decoding.weth.constants import CPT_WETH
+from rotkehlchen.chain.evm.decoding.weth.decoder import WETH_WITHDRAW_TOPIC
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.constants import ONE, ZERO
+from rotkehlchen.constants.assets import A_ETH
 from rotkehlchen.errors.misc import NotERC20Conformant, NotERC721Conformant
 from rotkehlchen.globaldb.cache import globaldb_get_general_cache_values
 from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.types import CacheType, ChecksumEvmAddress, EvmTransaction, TokenKind
-from rotkehlchen.utils.misc import bytes_to_address
+from rotkehlchen.utils.misc import address_to_bytes32, bytes_to_address
 
 from .constants import CPT_MORPHO
 from .utils import query_morpho_reward_distributors, query_morpho_vaults
@@ -358,14 +361,92 @@ class MorphoCommonDecoder(EvmDecoderInterface, ReloadableDecoderMixin):
 
         return DEFAULT_EVM_DECODING_OUTPUT
 
+    def _decode_bundler_unwrap(
+            self,
+            transaction: EvmTransaction,
+            decoded_events: list[EvmEvent],
+            all_logs: list[EvmTxReceiptLog],
+    ) -> None:
+        """A bundle can unwrap the net WETH left after several vault operations.
+        The native payout then matches no individual withdrawal. Keep it only when the
+        vault balance, the bundler's WETH withdrawal and the user's receipt agree.
+        """
+        if (
+            transaction.value != 0 or
+            transaction.to_address not in self.bundlers or
+            self.node_inquirer.native_token != A_ETH
+        ):
+            return
+
+        weth = self.node_inquirer.wrapped_native_token
+        remaining, payout = ZERO, None
+        for event in decoded_events:
+            if event.location_label != transaction.from_address:
+                continue
+
+            if (
+                event.asset == weth and
+                event.counterparty == CPT_WETH and
+                event.event_subtype == HistoryEventSubType.RETURN_WRAPPED
+            ):
+                return  # The wrapper decoder already accounted for an unwrap.
+
+            if event.asset == weth and event.counterparty == CPT_MORPHO:
+                if event.event_subtype == HistoryEventSubType.REDEEM_WRAPPED:
+                    remaining += event.amount
+                elif event.event_subtype == HistoryEventSubType.DEPOSIT_FOR_WRAPPED:
+                    remaining -= event.amount
+            elif (
+                event.event_type == HistoryEventType.RECEIVE and
+                event.event_subtype == HistoryEventSubType.NONE and
+                event.asset == A_ETH and
+                event.address == transaction.to_address
+            ):
+                if payout is not None:
+                    return  # Multiple native payouts cannot be attributed unambiguously.
+                payout = event
+
+        if payout is None or remaining <= ZERO or remaining != payout.amount:
+            return
+
+        topics = [WETH_WITHDRAW_TOPIC, address_to_bytes32(transaction.to_address)]
+        withdrawals = [
+            tx_log for tx_log in all_logs
+            if tx_log.address == weth.evm_address and tx_log.topics == topics
+        ]
+        if (
+            len(withdrawals) != 1 or
+            len(withdrawals[0].data) != 32 or
+            token_normalized_value(int.from_bytes(withdrawals[0].data), weth) != remaining
+        ):
+            return
+
+        payout.event_type = HistoryEventType.WITHDRAWAL
+        payout.event_subtype = HistoryEventSubType.REDEEM_WRAPPED
+        payout.counterparty = CPT_WETH
+        payout.notes = f'Receive {remaining} ETH'
+        decoded_events.append(out_event := self.base.make_event_from_transaction(
+            transaction=transaction,
+            tx_log=withdrawals[0],
+            event_type=HistoryEventType.SPEND,
+            event_subtype=HistoryEventSubType.RETURN_WRAPPED,
+            asset=weth,
+            amount=remaining,
+            location_label=transaction.from_address,
+            counterparty=CPT_WETH,
+            address=weth.evm_address,
+            notes=f'Unwrap {remaining} WETH',
+        ))
+        maybe_reshuffle_events(ordered_events=[out_event, payout], events_list=decoded_events)
+
     def _remove_unneeded_bundler_events(
             self,
             transaction: EvmTransaction,
             decoded_events: list[EvmEvent],
-            all_logs: list[EvmTxReceiptLog],  # pylint: disable=unused-argument
+            all_logs: list[EvmTxReceiptLog],
     ) -> list[EvmEvent]:
-        """Remove any transfers to/from the bundler since their amounts are included in
-        the deposit/withdrawal vault events."""
+        """Remove bundler transfers already covered by vault operations."""
+        self._decode_bundler_unwrap(transaction, decoded_events, all_logs)
         return [
             event for event in decoded_events if not (
                 event.event_type in {HistoryEventType.SPEND, HistoryEventType.RECEIVE} and
