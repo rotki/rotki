@@ -47,12 +47,12 @@ from rotkehlchen.types import (
 from rotkehlchen.utils.misc import ts_now
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Iterator, Sequence
 
     from rotkehlchen.chain.aggregator import ChainsAggregator
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.drivers.sqlite import DBCursor
-    from rotkehlchen.history.data_issues.types import DataIssue
+    from rotkehlchen.history.data_issues.types import DataIssue, MissingCostBasisContext
     from rotkehlchen.types import EVM_CHAIN_IDS_WITH_TRANSACTIONS_TYPE
 
 log = RotkehlchenLogsAdapter(logging.getLogger(__name__))
@@ -70,25 +70,48 @@ class Search(NamedTuple):
     address: ChecksumEvmAddress
     asset: Asset
     end: Timestamp
-    tolerance: FVal
     revision: str
 
 
-def processing_revision(database: DBHandler, cursor: DBCursor) -> str | None:
+class _ProbeInterrupted(Exception):
+    """The owner exited before producing a result for the other callers."""
+
+
+def processing_revision(
+        database: DBHandler,
+        cursor: DBCursor,
+        *,
+        manual: bool = False,
+) -> str | None:
     stale, modified, processed, pending = database.get_static_caches(cursor, (
         DBCacheStatic.STALE_BALANCES_FROM_TS,
         DBCacheStatic.STALE_BALANCES_MODIFICATION_TS,
         DBCacheStatic.LAST_HISTORICAL_BALANCE_PROCESSING_TS,
         DBCacheStatic.PENDING_DETECTION_FROM_TS,
     ))
-    if stale is not None or processed is None or pending is not None:
+    if not manual and (stale is not None or processed is None or pending is not None):
         return None
 
-    settings = CachedSettings().get_settings()
-    return (
-        f'{processed}:{modified}:{settings.asset_movement_amount_tolerance}:'
-        f'{settings.treat_eth2_as_eth}'
-    )
+    return f'{processed}:{modified}:{stale}:{pending}:{CachedSettings().get_settings().treat_eth2_as_eth}'  # noqa: E501
+
+
+def _evidence(
+        issue: DataIssue,
+        revision: str,
+        context: MissingCostBasisContext | None,
+) -> tuple[Timestamp, str]:
+    """Only detection changes the cutoff. Live refreshes and resolution notes do not."""
+    end = issue.ts_end
+    if context is not None:
+        stop = context['balance_stop']
+        end = (
+            stop['timestamp'] if stop and stop['applies_to_first_shortfall']
+            else context['first_shortfall']['timestamp']
+        )
+    evidence = issue.payload.copy()
+    evidence.pop('resolution', None)
+    payload = json.dumps(evidence, sort_keys=True).encode()
+    return Timestamp(end // 1000), f'{revision}:{hashlib.sha256(payload).hexdigest()}'
 
 
 def _supported(asset: Asset, chain: EVM_CHAIN_IDS_WITH_TRANSACTIONS_TYPE) -> bool:
@@ -169,12 +192,12 @@ class BalanceInvestigations:
         self._lock = Lock()
         self._running: dict[Search, Future[HistoricalBalanceDivergenceResult]] = {}
 
-    def _scope(self, cursor: DBCursor, issue: DataIssue) -> Search | None:
+    def _scope(self, cursor: DBCursor, issue: DataIssue, *, manual: bool = False) -> Search | None:
         if (
-            issue.state not in (IssueState.OPEN, IssueState.UNRESOLVED) or
+            (not manual and issue.state not in (IssueState.OPEN, IssueState.UNRESOLVED)) or
             issue.kind not in KINDS or issue.protocol or
             (chain := CHAINS.get(LocationIdentifier(issue.location))) is None or
-            (revision := processing_revision(self.db, cursor)) is None or
+            (revision := processing_revision(self.db, cursor, manual=manual)) is None or
             are_queries_disabled(blockchain := chain.to_blockchain(), issue.location_label) or
             cursor.execute(
                 'SELECT 1 FROM blockchain_accounts WHERE blockchain=? AND account=?',
@@ -184,34 +207,15 @@ class BalanceInvestigations:
         ):
             return None
 
-        # Reconciliation can update a mismatch in place without changing its time bound.
-        payload = json.dumps(issue.payload, sort_keys=True).encode()
-        revision += f':{hashlib.sha256(payload).hexdigest()}'
-        end = issue.ts_end
+        context = None
         if issue.kind == IssueKind.MISSING_COST_BASIS:
-            if (context := get_missing_cost_basis_contexts_for_issues(
-                cursor=cursor, issues=(issue,),
-            ).get(issue.id)) is None:
+            context = get_missing_cost_basis_contexts_for_issues(cursor, (issue,)).get(issue.id)
+            if context is None and not manual:
                 return None
-            stop = context['balance_stop']
-            end = (
-                stop['timestamp'] if stop and stop['applies_to_first_shortfall']
-                else context['first_shortfall']['timestamp']
-            )
-        elif issue.kind == IssueKind.CURRENT_BALANCE_MISMATCH and (row := cursor.execute(
-            'SELECT observation_id, observed_at FROM wallet_balance_observations '
-            'WHERE blockchain=? AND address=? AND asset=?',
-            (blockchain.serialize(), issue.location_label, issue.asset),
-        ).fetchone()) is not None:
-            if row[1] > end // 1000:
-                return None
-            revision += f':{row[0]}'
 
+        end, revision = _evidence(issue, revision, context)
         return Search(
-            chain, string_to_evm_address(issue.location_label), Asset(issue.asset),
-            Timestamp(end // 1000),
-            CachedSettings().get_settings().asset_movement_amount_tolerance,
-            revision,
+            chain, string_to_evm_address(issue.location_label), Asset(issue.asset), end, revision,
         )
 
     def search_issue(
@@ -226,27 +230,38 @@ class BalanceInvestigations:
         try:
             with self.db.conn.read_snapshot_ctx() as cursor:
                 issue = self.manager.get_issue(issue_id, cursor)
-                scope = self._scope(cursor, issue)
+                scope = self._scope(cursor, issue, manual=True)
             if scope is None or scope[:4] != (chain, address, asset, end):
                 raise InputError('Balance check unavailable. Refresh the issue and try again.')
             result = self._probe(scope)
             with self.db.conn.read_snapshot_ctx() as cursor:
                 current = self.manager.get_issue(issue_id, cursor)
-                if current.payload != issue.payload or self._scope(cursor, current) != scope:
+                if self._scope(cursor, current, manual=True) != scope:
                     raise InputError('The balance changed during the search. Please retry.')
+        except _ProbeInterrupted as e:
+            raise InputError('Balance investigation interrupted') from e
         except NotFoundError as e:
             raise InputError('This issue no longer exists.') from e
         return result
 
-    def hide_stale_results(self, cursor: DBCursor, issue: DataIssue) -> None:
-        """Keep the timeline record but never offer recovery based on obsolete evidence."""
-        for attempt in issue.auto_remediation_attempts:
-            if 'divergence' not in attempt:
-                continue
-            if (
-                (scope := self._scope(cursor, issue)) is None or
-                attempt.get('revision') != scope.revision or
-                attempt.get('to_timestamp') != scope.end
+    def hide_stale_results(
+            self,
+            cursor: DBCursor,
+            issues: Sequence[DataIssue],
+            contexts: dict[int, MissingCostBasisContext],
+    ) -> None:
+        """Check saved evidence against one history snapshot, independently of scheduling."""
+        comparisons = [
+            (issue, attempt) for issue in issues for attempt in issue.auto_remediation_attempts
+            if 'divergence' in attempt
+        ]
+        if not comparisons:
+            return
+
+        revision = processing_revision(self.db, cursor)
+        for issue, attempt in comparisons:
+            if revision is None or _evidence(issue, revision, contexts.get(issue.id)) != (
+                attempt.get('to_timestamp'), attempt.get('revision'),
             ):
                 del attempt['divergence']
                 attempt['outcome'] = 'stale'
@@ -274,8 +289,6 @@ class BalanceInvestigations:
                 address=scope.address,
                 asset=scope.asset,
                 to_timestamp=scope.end,
-                tolerance=scope.tolerance,
-                relative=True,
             )
         except (RemoteError, DeserializationError, InputError, UnknownAsset, WrongAssetType) as e:
             future.set_exception(e)
@@ -285,7 +298,7 @@ class BalanceInvestigations:
             return result
         finally:
             if not future.done():
-                future.set_exception(InputError('Balance investigation interrupted'))
+                future.set_exception(_ProbeInterrupted())
             with self._lock:
                 del self._running[scope]
 
@@ -355,6 +368,8 @@ class BalanceInvestigations:
         }
         try:
             result = self._probe(scope)
+        except _ProbeInterrupted:
+            return  # A cancelled owner says nothing about archive availability.
         except (RemoteError, DeserializationError, InputError, UnknownAsset, WrongAssetType) as e:
             log.warning('Balance investigation failed for issue %s: %s', issue.id, e)
             attempt['success'] = False

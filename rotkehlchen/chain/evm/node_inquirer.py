@@ -66,10 +66,10 @@ from rotkehlchen.chain.evm.types import (
 from rotkehlchen.chain.mixins.rpc_nodes import EVMRPCMixin, RPCNode, _is_rate_limit_error
 from rotkehlchen.chain.optimism.constants import OP_BEDROCK_BLOCK
 from rotkehlchen.chain.structures import TimestampOrBlockRange
-from rotkehlchen.concurrency import checkpoint
+from rotkehlchen.concurrency import checkpoint, wait
 from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.constants.resolver import tokenid_to_collectible_id
-from rotkehlchen.constants.timing import TOKEN_QUERY_FAILURE_COOLDOWN
+from rotkehlchen.constants.timing import HOUR_IN_SECONDS, TOKEN_QUERY_FAILURE_COOLDOWN
 from rotkehlchen.db.evmtx import DBEvmTx
 from rotkehlchen.db.settings import CachedSettings
 from rotkehlchen.errors.cause import FailureCause
@@ -686,23 +686,32 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
             ]
 
     def ensure_archive_node(self) -> bool:
-        """Discover unconnected candidates once per chain, even if a regular node is ready.
+        """Give discovery a bounded head start and back off unreachable endpoints.
 
-        Let existing connection tasks finish first. A failed connection or cooldown is
-        temporary. The next investigation pass will reconsider those nodes.
+        Background connection failures do not necessarily populate failed_to_connect_nodes.
+        Reserve the retry window when scheduling so slow or failed attempts also respect it.
         """
         if self.has_archive_node():
             return True
 
-        if not self.task_supervisor.has_task(self._connect_task_prefix(self.chain_name)):
+        prefix = self._connect_task_prefix(self.chain_name)
+        if not self.task_supervisor.has_task(prefix):
+            now = ts_now()
             candidates = [
                 entry for entry in self._get_configured_nodes()
                 if entry.node_info not in self.rpc_mapping and
+                entry.node_info.name not in self.failed_to_connect_nodes and
+                self._archive_retry_after.get(entry.node_info, 0) <= now and
                 not self.is_node_in_cooldown(entry.node_info) and
                 self.database.get_rpc_node_capabilities(entry.node_info)[0] is not False
             ]
-            self.connect_to_multiple_nodes(candidates)
+            if candidates:
+                for entry in candidates:
+                    self._archive_retry_after[entry.node_info] = now + HOUR_IN_SECONDS
+                self.connect_to_multiple_nodes(candidates)
 
+        wait(self.task_supervisor.running_tasks(prefix), timeout=1)
+        checkpoint()
         return self.has_archive_node()
 
     def _have_archive(self, web3: Web3) -> bool:

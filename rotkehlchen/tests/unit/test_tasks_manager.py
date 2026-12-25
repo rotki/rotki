@@ -166,6 +166,7 @@ def test_potential_maybe_schedule_task(task_manager: TaskManager):
         expected_tasks.remove('_maybe_process_historical_balances')
         expected_tasks.remove('_maybe_run_data_issue_remediation')
         expected_tasks.remove('_maybe_detect_current_balance_mismatches')
+        expected_tasks.remove('_maybe_investigate_balances')
 
     assert expected_tasks == tasks
     assert [function.__name__ for function in task_manager.priority_tasks_queue] == [

@@ -20,7 +20,6 @@ from rotkehlchen.db.utils import get_query_chunks
 from rotkehlchen.errors.misc import InputError, NotFoundError, RemoteError
 from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.fval import FVal
-from rotkehlchen.history.data_issues.bucket_checks import balances_match
 from rotkehlchen.history.data_issues.constants import IssueKind, IssueState
 from rotkehlchen.history.events.structures.base import (
     HistoryBaseEntry,
@@ -513,8 +512,6 @@ class HistoricalBalancesManager:
             tolerance: FVal = ZERO,
             from_timestamp: Timestamp | None = None,
             to_timestamp: Timestamp | None = None,
-            *,
-            relative: bool = False,
     ) -> HistoricalBalanceDivergenceResult:
         """Find the first tracked wallet-balance event that disagrees with on-chain data.
 
@@ -605,7 +602,6 @@ class HistoricalBalancesManager:
 
             start_probe = self._probe_onchain_balance_point(
                 evm_manager=evm_manager,
-                relative=relative,
                 probes=probes,
                 event_index=0,
                 event_identifier=None,
@@ -649,7 +645,6 @@ class HistoricalBalancesManager:
 
             last_probe = self._probe_onchain_balance_divergence(
                 evm_manager=evm_manager,
-                relative=relative,
                 events=search_events,
                 probe_cache=probe_cache,
                 probes=probes,
@@ -685,7 +680,6 @@ class HistoricalBalancesManager:
 
             last_probe = self._probe_onchain_balance_divergence(
                 evm_manager=evm_manager,
-                relative=relative,
                 events=search_events,
                 probe_cache=probe_cache,
                 probes=probes,
@@ -710,7 +704,6 @@ class HistoricalBalancesManager:
 
             first_probe = self._probe_onchain_balance_divergence(
                 evm_manager=evm_manager,
-                relative=relative,
                 events=search_events,
                 probe_cache=probe_cache,
                 probes=probes,
@@ -741,7 +734,6 @@ class HistoricalBalancesManager:
             mid = (low + high) // 2
             mid_probe = self._probe_onchain_balance_divergence(
                 evm_manager=evm_manager,
-                relative=relative,
                 events=search_events,
                 probe_cache=probe_cache,
                 probes=probes,
@@ -782,7 +774,6 @@ class HistoricalBalancesManager:
             asset: Asset,
             token: EvmToken | None,
             tolerance: FVal,
-            relative: bool,
     ) -> HistoricalBalanceDivergenceProbe:
         if (cached_probe := probe_cache.get(index)) is not None:
             return cached_probe
@@ -790,7 +781,6 @@ class HistoricalBalancesManager:
         event = events[index]
         result = cls._probe_onchain_balance_point(
             evm_manager=evm_manager,
-            relative=relative,
             probes=probes,
             event_index=index + 1,
             event_identifier=event.event_identifier,
@@ -822,7 +812,6 @@ class HistoricalBalancesManager:
             asset: Asset,
             token: EvmToken | None,
             tolerance: FVal,
-            relative: bool,
     ) -> HistoricalBalanceDivergenceProbe:
         checkpoint()
         if block_number is None:
@@ -856,10 +845,7 @@ class HistoricalBalancesManager:
         result = HistoricalBalanceDivergenceProbe(
             event_index=event_index,
             event=divergence_event,
-            matches=(
-                balances_match(tracked_balance, onchain_balance, tolerance) if relative else
-                abs(divergence_event.difference) <= tolerance
-            ),
+            matches=abs(divergence_event.difference) <= tolerance,
         )
         probes.append(result)
         return result

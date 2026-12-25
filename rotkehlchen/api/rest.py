@@ -4364,9 +4364,6 @@ class RestAPI:
                 entries = manager.list_issues(effective_query, cursor=cursor)
                 entries_found = manager.count_issues(effective_query, cursor=cursor)
 
-            if (tasks := self.rotkehlchen.task_manager) is not None:
-                for issue in entries:
-                    tasks.balance_investigations.hide_stale_results(cursor, issue)
             precomputed_bucket_contexts = None
             if wants_cost_basis_summary:
                 cost_basis_summary, precomputed_bucket_contexts = get_missing_cost_basis_summary(
@@ -4378,6 +4375,10 @@ class RestAPI:
                 issues=entries,
                 precomputed=precomputed_bucket_contexts,
             )
+            if (tasks := self.rotkehlchen.task_manager) is not None:
+                tasks.balance_investigations.hide_stale_results(
+                    cursor, entries, cost_basis_contexts,
+                )
 
         result['entries_found'] = entries_found
         if cost_basis_summary is not None:
@@ -4398,12 +4399,10 @@ class RestAPI:
         try:
             with database.conn.read_snapshot_ctx() as cursor:
                 issue = manager.get_issue(issue_id, cursor=cursor)
+                contexts = get_missing_cost_basis_contexts_for_issues(cursor, (issue,))
                 if (tasks := self.rotkehlchen.task_manager) is not None:
-                    tasks.balance_investigations.hide_stale_results(cursor, issue)
-                cost_basis_context = get_missing_cost_basis_contexts_for_issues(
-                    cursor=cursor,
-                    issues=(issue,),
-                ).get(issue.id)
+                    tasks.balance_investigations.hide_stale_results(cursor, (issue,), contexts)
+                cost_basis_context = contexts.get(issue.id)
         except NotFoundError as e:
             return api_response(FailResult(str(e), HTTPStatus.NOT_FOUND, FailureCause.NOT_FOUND))
 

@@ -6,15 +6,20 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from rotkehlchen.assets.asset import Asset
-from rotkehlchen.balances.historical import HistoricalBalancesManager
+from rotkehlchen.balances.historical import HistoricalBalancesManager, _TrackedBalanceEvent
 from rotkehlchen.chain.evm.types import NodeName, WeightedNode, string_to_evm_address
 from rotkehlchen.chain.mixins.rpc_nodes import RPCNode
-from rotkehlchen.concurrency import spawn
+from rotkehlchen.concurrency import TaskCancelledError, spawn
 from rotkehlchen.constants import ONE
 from rotkehlchen.db.cache import DBCacheStatic, mark_stale_from_ts
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import InputError, RemoteError
+from rotkehlchen.fval import FVal
 from rotkehlchen.history.data_issues.constants import IssueKind, IssueState
+from rotkehlchen.history.data_issues.observations import (
+    ObservationSource,
+    record_wallet_observations,
+)
 from rotkehlchen.locations.constants import LOCATION_ETHEREUM, LOCATION_OPTIMISM
 from rotkehlchen.tasks.balance_investigations import BalanceInvestigations
 from rotkehlchen.tests.unit.test_evm_indexer_order import DummyEvmNodeInquirer
@@ -89,9 +94,20 @@ def test_discovery_and_cooldown() -> None:
         connect.assert_not_called()
         pending.return_value = False
         assert node.ensure_archive_node() is False
+        assert node.ensure_archive_node() is False
         connect.assert_called_once_with([candidate])
-        node.rpc_mapping[archive] = RPCNode(MagicMock(), is_archive=True, is_pruned=False)
+        node.refresh_nodes(added={archive}, removed=set())
+        node.failed_to_connect_nodes.add(archive.name)
+        assert not node.ensure_archive_node()
+        connect.assert_called_once_with([candidate])
+        node.refresh_nodes(added={archive}, removed=set())
+        task = MagicMock()
+        task.join.side_effect = lambda timeout: node.rpc_mapping.update({
+            archive: RPCNode(MagicMock(), is_archive=True, is_pruned=False),
+        })
+        node.task_supervisor.running_tasks.return_value = [task]
         assert node.ensure_archive_node() is True
+        assert connect.call_count == 2
         with patch.object(node, '_get_configured_nodes', return_value=[]):
             assert not node.has_archive_node()  # No longer configured, still connected.
         node.mark_node_rate_limited(archive, '429')
@@ -221,7 +237,7 @@ def test_stale_evidence_and_refresh(checks: BalanceInvestigations) -> None:
         ))
     with checks.db.conn.read_snapshot_ctx() as cursor:
         issue = checks.manager.get_issue(issue_id, cursor)
-        checks.hide_stale_results(cursor, issue)
+        checks.hide_stale_results(cursor, (issue,), {})
     attempt, = issue.auto_remediation_attempts
     assert attempt['outcome'] == 'stale'
     assert 'divergence' not in attempt
@@ -257,3 +273,110 @@ def test_larger_cached_value_ranks_first(checks: BalanceInvestigations) -> None:
         price.return_value.price = ONE
         checks.run(lambda: False)
     assert checks.manager.get_issue(first).auto_remediation_attempts
+
+
+@pytest.mark.parametrize('change', ['refresh', 'resolve', 'dismiss', 'pending', 'stale'])
+def test_manual_issue_search(checks: BalanceInvestigations, change: str) -> None:
+    issue_id = _add(checks, 1)
+    checks.run(lambda: False)
+    address = string_to_evm_address(checks.manager.get_issue(issue_id).location_label)
+    if change == 'resolve':
+        checks.manager.resolve_manually(issue_id)
+    elif change == 'dismiss':
+        checks.manager.dismiss(issue_id)
+    else:
+        with checks.db.user_write() as cursor:
+            if change == 'refresh':
+                record_wallet_observations(
+                    cursor, SupportedBlockchain.ETHEREUM, address, {'ETH': FVal(2)},
+                    Timestamp(12), ObservationSource.BALANCE_QUERY,
+                )
+            elif change == 'pending':
+                checks.db.set_static_cache(cursor, DBCacheStatic.PENDING_DETECTION_FROM_TS, '0')
+            else:
+                mark_stale_from_ts(cursor, 0)
+
+    with checks.db.conn.read_snapshot_ctx() as cursor:
+        issue = checks.manager.get_issue(issue_id, cursor)
+        checks.hide_stale_results(cursor, (issue,), {})
+    attempt, = issue.auto_remediation_attempts
+    if change in ('pending', 'stale'):
+        assert attempt['outcome'] == 'stale'
+    else:
+        assert attempt['divergence']['status'] == 'no_checkpoints'
+    assert checks.search_issue(
+        issue_id, ChainID.ETHEREUM, address, Asset('ETH'), Timestamp(2),
+    ).status == 'no_checkpoints'
+
+
+def test_constant_discrepancy_through_withdrawal(checks: BalanceInvestigations) -> None:
+    issue_id = _add(checks, 1)
+    node = checks.chains.get_evm_manager(ChainID.ETHEREUM).node_inquirer
+    balances = {1: FVal(1001), 2: FVal(11)}
+    events = [
+        _TrackedBalanceEvent(i, None, None, Timestamp(i), FVal(amount), i)
+        for i, amount in enumerate((1000, 10), start=1)
+    ]
+    with (
+        patch.object(node, 'native_token', Asset('ETH')),
+        patch.object(
+            node, 'query_archive_balance', side_effect=lambda block_number, **_: balances[block_number],  # noqa: E501
+        ),
+        patch.object(
+            HistoricalBalancesManager, '_get_tracked_wallet_balance_events', return_value=events,
+        ),
+    ):
+        checks.run(lambda: False)
+    attempt, = checks.manager.get_issue(issue_id).auto_remediation_attempts
+    assert attempt['divergence']['first_diverged']['event_identifier'] == 1
+    assert attempt['divergence']['last_matching'] is None
+    assert attempt['divergence']['tolerance'] == '0'
+
+
+def test_cancelled_manual_owner_allows_immediate_retry(checks: BalanceInvestigations) -> None:
+    issue_id = _add(checks, 1)
+    address = string_to_evm_address(checks.manager.get_issue(issue_id).location_label)
+    entered, joined = threading.Event(), threading.Event()
+    original_wait = Future.result
+
+    def wait_for_probe(future, timeout=None):
+        joined.set()
+        return original_wait(future, timeout)
+
+    def cancel(**kwargs):
+        entered.set()
+        assert joined.wait(5)
+        raise TaskCancelledError
+
+    with (
+        patch.object(HistoricalBalancesManager, 'find_onchain_balance_divergence', side_effect=cancel),  # noqa: E501
+        patch.object(Future, 'result', wait_for_probe),
+    ):
+        manual = spawn(
+            checks.search_issue, issue_id, ChainID.ETHEREUM, address, Asset('ETH'), Timestamp(2),
+        )
+        assert entered.wait(5)
+        checks.run(lambda: False)
+        manual.join(5)
+    assert joined.is_set()
+    assert not checks.manager.get_issue(issue_id).auto_remediation_attempts
+    checks.run(lambda: False)
+    attempt, = checks.manager.get_issue(issue_id).auto_remediation_attempts
+    assert attempt['divergence']['status'] == 'no_checkpoints'
+
+
+def test_saved_comparisons_share_history_snapshot(checks: BalanceInvestigations) -> None:
+    issue_ids = [_add(checks, i) for i in range(1, 4)]
+    checks.run(lambda: False)
+    with checks.db.conn.read_snapshot_ctx() as cursor:
+        issues = [checks.manager.get_issue(issue_id, cursor) for issue_id in issue_ids]
+        issues[0].payload['delta'] = '3'
+        with patch.object(
+            checks.db, 'get_static_caches', wraps=checks.db.get_static_caches,
+        ) as read:
+            checks.hide_stale_results(cursor, issues, {})
+            read.assert_called_once()
+
+    assert issues[0].auto_remediation_attempts[0]['outcome'] == 'stale'
+    for issue in issues[1:]:
+        assert issue.auto_remediation_attempts[0]['divergence']['status'] == 'no_checkpoints'

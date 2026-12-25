@@ -4,11 +4,11 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ref } from 'vue';
 import { useArchiveNodes } from '@/modules/history/balances/use-archive-nodes';
 
-const nodesByChain: Record<string, { active?: boolean; isArchive: boolean; runtimeStatus?: string }[]> = {};
+const nodesByChain: Record<string, { active?: boolean; isArchive?: boolean; runtimeStatus?: string }[]> = {};
 
 vi.mock('@/modules/settings/api/use-evm-nodes-api', () => ({
   useEvmNodesApi: (chain: string): object => ({
-    fetchEvmNodes: async (): Promise<{ active: boolean; isArchive: boolean; weight: number }[]> => {
+    fetchEvmNodes: async (): Promise<{ active: boolean; isArchive?: boolean; weight: number }[]> => {
       if (chain === 'fail')
         throw new Error('network');
       return (nodesByChain[chain] ?? []).map(node => ({ active: true, weight: 1, ...node }));
@@ -38,6 +38,14 @@ describe('useArchiveNodes', () => {
     await flushPromises();
     expect(get(hasArchiveNode('eth'))).toBe(false);
     expect(get(unavailable)).toEqual(['eth']);
+  });
+
+  it('should show missing archive guidance when a regular node and an unconnected node are configured', async () => {
+    nodesByChain.eth = [{ isArchive: false }, {}];
+    const { hasArchiveNode, unavailable } = useArchiveNodes(ref(['eth']));
+    await flushPromises();
+    expect(get(hasArchiveNode('eth'))).toBe(false);
+    expect(get(unavailable)).toEqual([]);
   });
 
   it('should treat a failed node lookup as no archive node', async () => {

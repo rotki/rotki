@@ -6,7 +6,7 @@ import { useEvmNodesApi } from '@/modules/settings/api/use-evm-nodes-api';
 interface ArchiveProbe {
   chain: string;
   hasArchive: boolean;
-  pending: boolean;
+  coolingDown: boolean;
 }
 
 interface UseArchiveNodesReturn {
@@ -43,8 +43,8 @@ export function useArchiveNodes(chains: MaybeRefOrGetter<string[]>): UseArchiveN
           const nodes = (await useEvmNodesApi(chain).fetchEvmNodes()).filter(node => node.active && (node.owned || node.weight > 0));
           return {
             chain,
+            coolingDown: nodes.some(node => node.isArchive && node.runtimeStatus === 'cooling_down'),
             hasArchive: nodes.some(node => node.isArchive && node.runtimeStatus !== 'cooling_down'),
-            pending: nodes.some(node => node.isArchive === undefined || (node.isArchive && node.runtimeStatus === 'cooling_down')),
           };
         }),
       );
@@ -53,7 +53,7 @@ export function useArchiveNodes(chains: MaybeRefOrGetter<string[]>): UseArchiveN
 
       set(unavailable, list.filter((_, index) => {
         const result = results[index];
-        return result.status === 'rejected' || (result.value.pending && !result.value.hasArchive);
+        return result.status === 'rejected' || (result.value.coolingDown && !result.value.hasArchive);
       }));
       set(chainsWithArchiveNode, results
         .filter((result): result is PromiseFulfilledResult<ArchiveProbe> =>

@@ -12,7 +12,8 @@ Automatic balance investigations
 
 Data issues can now include a ``balance_divergence`` attempt with the saved on-chain comparison.
 The latest comparison for each strategy is retained independently. The on-chain divergence
-endpoint accepts an optional ``issue_id``. The ``data_issue_remediation`` progress message
+endpoint accepts an optional ``issue_id`` for an exact comparison through the issue cutoff,
+including for resolved and dismissed issues. The ``data_issue_remediation`` progress message
 includes ``strategy`` and ``issue_id`` for these checks.
 
 The Graph delegation accounting

@@ -1168,7 +1168,8 @@ def test_find_onchain_historical_balance_divergence(
         patch.object(node_inquirer, 'query_archive_balance', return_value=FVal('8.000000001')),
     ):
         checked = assert_proper_sync_response_with_result(requests.post(url, json=payload))
-        assert checked['status'] == 'no_divergence'
+        assert checked['status'] == 'diverged_from_start'
+        assert checked['tolerance'] == '0'
         stale = requests.post(url, json={**payload, 'to_timestamp': START_TS + 6})
         assert stale.status_code == HTTPStatus.CONFLICT
         assert 'Refresh the issue' in stale.json()['message']

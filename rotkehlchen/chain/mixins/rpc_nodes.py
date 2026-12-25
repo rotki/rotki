@@ -154,6 +154,7 @@ class RPCManagerMixin[WEB3_NODE_TYPE: (Web3, Client)](ABC):
         # moment of writing this we don't remove entries from the set after some time.
         # To force the app to retry a node a restart is needed.
         self.failed_to_connect_nodes: set[str] = set()
+        self._archive_retry_after: dict[NodeName, int] = {}
         # Per-endpoint runtime health: keyed by _normalize_endpoint(endpoint).
         # Reset on restart; never persisted.
         self._node_runtime_state: dict[str, NodeRuntimeState] = {}
@@ -206,6 +207,7 @@ class RPCManagerMixin[WEB3_NODE_TYPE: (Web3, Client)](ABC):
                 self.rpc_mapping.pop(node, None)
             for node in added | removed:
                 self.failed_to_connect_nodes.discard(node.name)
+                self._archive_retry_after.pop(node, None)
                 self.clear_runtime_state(node)
 
     def _endpoint_key(self, node: NodeName) -> str:
