@@ -1337,6 +1337,41 @@ def test_conflicting_proposal_slots(eth2, database, slots):
         ]
 
 
+@pytest.mark.parametrize('proposers', [(1, 2), (2, 1), (1, 2, 1)])
+def test_conflicting_block_proposers(eth2, database, proposers):
+    """Reject disputed attribution before writing either proposer, preserving earlier blocks."""
+    beaconchain = eth2.beacon_inquirer.beaconchain
+    proposals = [{'validator': {'index': 1}, 'block': 22779699, 'slot': 12000775}]
+    proposals.extend(
+        {'validator': {'index': index}, 'block': 22779700, 'slot': 12000776}
+        for index in proposers
+    )
+    with (
+        patch.object(beaconchain, 'has_api_key', return_value=True),
+        patch.object(beaconchain, '_query_chunked_endpoint_with_cursor_pagination', return_value=proposals),  # noqa: E501
+        patch.object(beaconchain, '_query_block_rewards', return_value={
+            'fee_recipient': BLOCK_FEE_RECIPIENT,
+        }) as rewards,
+        patch.object(eth2, '_get_and_store_produced_blocks_from_indexers') as fallback,
+    ):
+        with pytest.raises(RemoteError, match='22779700') as exc:
+            beaconchain.get_and_store_produced_blocks(indices=[1, 2])
+        assert exc.value.cause == FailureCause.BAD_DATA
+        eth2.get_and_store_produced_blocks(indices=[1, 2])
+
+    fallback.assert_called_once()
+    assert fallback.call_args.kwargs['indices'] == [1, 2]
+    rewards.assert_called_once_with(22779699)
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT validator_index, is_exit_or_blocknumber FROM eth_staking_events_info',
+        ).fetchall() == [(1, 22779699)]
+        for index in (1, 2):
+            assert database.get_dynamic_cache(
+                cursor, DBCacheDynamic.LAST_PRODUCED_BLOCKS_QUERY_TS, index=index,
+            ) is None
+
+
 @pytest.mark.parametrize('proposals', [
     None,
     {},

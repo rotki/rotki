@@ -657,13 +657,13 @@ class BeaconChain(ExternalServiceWithRecommendedApiKey):
     @staticmethod
     def _entries_with_validator_progress(
             data: list[dict[str, Any]],
+            validators: list[int | None],
             indices: list[int],
             progress: StakingEventsProgress | None,
     ) -> Iterator[tuple[dict[str, Any], int]]:
         """Validate proposals in order so an invalid entry cannot discard earlier events.
         A validator counts as processed once its last entry is, or right away if absent.
         """
-        validators = [_proposal_validator_index(entry) for entry in data]
         last_entry_of: dict[int | None, int] = {}
         if progress is not None:
             last_entry_of = {index: idx for idx, index in enumerate(validators)}
@@ -827,11 +827,16 @@ class BeaconChain(ExternalServiceWithRecommendedApiKey):
         try:
             block_numbers: list[int | None] = []
             slots: dict[int, int | None] = {}
-            for entry in data:
+            proposers: dict[int, int | None] = {}
+            validators = [_proposal_validator_index(entry) for entry in data]
+            for entry, validator in zip(data, validators, strict=True):
                 number = _proposal_block_number(entry.get('block')) if isinstance(entry, dict) else None  # noqa: E501
                 block_numbers.append(number)
                 if number is None:
                     continue
+
+                if proposers.setdefault(number, validator) != validator:
+                    proposers[number] = None  # Block metadata cannot resolve a disputed proposer.
 
                 slot = entry.get('slot')
                 if type(slot) is not int or slots.setdefault(number, slot) != slot:
@@ -848,7 +853,7 @@ class BeaconChain(ExternalServiceWithRecommendedApiKey):
                 }
 
             for (entry, proposer_index), blocknumber in zip(
-                    self._entries_with_validator_progress(data, indices, progress),
+                    self._entries_with_validator_progress(data, validators, indices, progress),
                     block_numbers,
                     strict=True,
             ):
@@ -864,6 +869,12 @@ class BeaconChain(ExternalServiceWithRecommendedApiKey):
 
                 if blocknumber in known_blocks:
                     continue
+
+                if proposers[blocknumber] is None:
+                    raise RemoteError(
+                        f'Conflicting beaconcha.in proposers for block {blocknumber}',
+                        cause=FailureCause.BAD_DATA,
+                    )
 
                 rewards_data = self._query_block_rewards(blocknumber)
                 try:
