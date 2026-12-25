@@ -1509,6 +1509,44 @@ def test_concurrent_price_queries_hit_oracle_once(inquirer: Inquirer) -> None:
 
 
 @pytest.mark.parametrize('should_mock_current_price_queries', [False])
+def test_forced_price_supersedes_pending_query(inquirer: Inquirer) -> None:
+    """A forced query fetches immediately and an older reply cannot overwrite its price."""
+    started, release = threading.Event(), threading.Event()
+    results: list[Price] = []
+    errors: list[BaseException] = []
+
+    def oracle_query(
+            from_assets: list[Asset],
+            to_asset: Asset,
+            ignore_cache: bool = False,
+            **kwargs: Any,
+    ) -> dict[Asset, tuple[Price, CurrentPriceOracle]]:
+        if not ignore_cache:
+            started.set()
+            assert release.wait(timeout=10)
+        return _cache_and_return_price(
+            from_assets, to_asset, Price(FVal(2 if ignore_cache else 1)),
+        )
+
+    with (
+        mock.patch.object(Inquirer, '_query_oracle_instances', side_effect=oracle_query),
+        mock.patch.object(Inquirer, '_wait_inflight_price', side_effect=AssertionError),
+    ):
+        thread = _start_price_threads(inquirer, 1, results, errors)[0]
+        try:
+            assert started.wait(timeout=10)
+            assert inquirer.find_usd_price(A_ETH, ignore_cache=True) == 2
+        finally:
+            release.set()
+            thread.join(timeout=10)
+
+    assert errors == []
+    assert results == [Price(ONE)]
+    assert (cached := Inquirer.get_cached_current_price_entry((A_ETH, A_USD))) is not None
+    assert cached.price == 2
+
+
+@pytest.mark.parametrize('should_mock_current_price_queries', [False])
 def test_price_cached_between_cache_check_and_claim_is_not_queried_again(
         inquirer: Inquirer,
 ) -> None:

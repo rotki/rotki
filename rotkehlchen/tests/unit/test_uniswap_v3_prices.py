@@ -332,9 +332,12 @@ def test_batch_positions(
 
 @pytest.mark.parametrize('ethereum_manager_connect_at_start', [()])
 @pytest.mark.parametrize('should_mock_current_price_queries', [False])
-@pytest.mark.parametrize('concurrent', [False, True])
+@pytest.mark.parametrize(('concurrent', 'ignore_cache'), [
+    (False, False), (True, False), (True, True),
+])
 def test_collection_refresh(
         concurrent: bool,
+        ignore_cache: bool,
         ethereum_manager: EthereumManager,
         ethereum_accounts: list[ChecksumEvmAddress],
         globaldb: GlobalDBHandler,
@@ -369,7 +372,7 @@ def test_collection_refresh(
         }),
         ThreadPoolExecutor(max_workers=1) as executor,
     ):
-        old = executor.submit(inquirer.find_usd_prices, [token])
+        old = executor.submit(inquirer.find_usd_prices, [token], ignore_cache=ignore_cache)
         try:
             assert pricing.wait(timeout=10)
             if not concurrent:

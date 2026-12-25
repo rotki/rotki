@@ -1140,6 +1140,7 @@ class Inquirer:
             unpriced_assets: list[Asset],
             to_asset: Asset,
             skip_onchain: bool,
+            ignore_cache: bool,
             generation: int,
     ) -> tuple[
         dict[Asset, tuple[Price, CurrentPriceOracle]],
@@ -1159,6 +1160,9 @@ class Inquirer:
         Claiming happens after normalization so that collection members share a key, as they
         share a cache entry. The lock is held only to claim, never across a query. An entry past
         its deadline is taken over by the first call to claim it, so only one waiter re-queries.
+
+        A forced query skips both the cache and the wait, superseding any earlier claim.
+        It still registers its own claim so a wallet refresh can retire its cache writes.
 
         A nested call (a price handler pricing a component asset while its outer call is still
         running) never waits and queries everything directly. Waiting could block on a result
@@ -1180,18 +1184,25 @@ class Inquirer:
                 return cached, list(unpriced_assets), claimed, waiting
 
             for asset in unpriced_assets:
-                if (cache := Inquirer.get_cached_current_price_entry(cache_key=(asset, to_asset))) is not None:  # noqa: E501
+                if (
+                    not ignore_cache and
+                    (cache := Inquirer.get_cached_current_price_entry(cache_key=(asset, to_asset))) is not None  # noqa: E501
+                ):
                     cached[asset] = cache.price, cache.oracle
                     continue
 
-                to_query.append(asset)
                 key = (asset, to_asset, skip_onchain)
-                if (entry := Inquirer._inflight_prices.get(key)) is not None and entry.deadline > now:  # noqa: E501
-                    if not nested:
-                        waiting[asset] = entry
-                        to_query.pop()
-                    continue  # a nested call queries it directly without owning it
+                if (entry := Inquirer._inflight_prices.get(key)) is not None:
+                    if not ignore_cache and entry.deadline > now:
+                        if nested:
+                            to_query.append(asset)  # query directly without owning it
+                        else:
+                            waiting[asset] = entry
+                        continue
 
+                    entry.event.set()  # retire the previous owner before taking over
+
+                to_query.append(asset)
                 Inquirer._inflight_prices[key] = claimed[asset] = InflightPrice(
                     deadline=now + INFLIGHT_PRICE_WAIT_SECS,
                 )
@@ -1237,6 +1248,7 @@ class Inquirer:
             unpriced_assets: list[Asset],
             to_asset: Asset,
             skip_onchain: bool,
+            ignore_cache: bool,
     ) -> dict[Asset, tuple[Price, CurrentPriceOracle]]:
         """Query the prices of unpriced_assets, sharing one query per price with any other
         call pricing the same asset at the same time. The first call queries and the others
@@ -1257,6 +1269,7 @@ class Inquirer:
                 unpriced_assets=unpriced_assets,
                 to_asset=to_asset,
                 skip_onchain=skip_onchain,
+                ignore_cache=ignore_cache,
                 generation=generation,
             )
             found_prices.update(cached)
@@ -1270,6 +1283,7 @@ class Inquirer:
                         unpriced_assets=to_query,
                         to_asset=to_asset,
                         skip_onchain=skip_onchain,
+                        ignore_cache=ignore_cache,
                     )
             finally:
                 _inflight_queries.claimed = previous_claims
@@ -1315,19 +1329,12 @@ class Inquirer:
             ignore_cache=ignore_cache,
         )
         if len(unpriced_assets) != 0:
-            if ignore_cache:  # a fresh price was asked for, so don't share anyone else's
-                found_prices.update(Inquirer._query_unpriced_assets(
-                    unpriced_assets=unpriced_assets,
-                    to_asset=to_asset,
-                    skip_onchain=skip_onchain,
-                    ignore_cache=True,
-                ))
-            else:
-                found_prices.update(Inquirer._query_coalesced_prices(
-                    unpriced_assets=unpriced_assets,
-                    to_asset=to_asset,
-                    skip_onchain=skip_onchain,
-                ))
+            found_prices.update(Inquirer._query_coalesced_prices(
+                unpriced_assets=unpriced_assets,
+                to_asset=to_asset,
+                skip_onchain=skip_onchain,
+                ignore_cache=ignore_cache,
+            ))
 
         # Only include the assets that were originally requested.
         unneeded_replacements = set()
