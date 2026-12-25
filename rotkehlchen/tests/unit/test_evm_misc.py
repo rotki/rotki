@@ -1,4 +1,5 @@
 import typing
+from io import BytesIO
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
@@ -513,7 +514,8 @@ def test_spam_receipt_batch_nft_topics() -> None:
 @pytest.mark.parametrize('failure', [
     'duplicate', 'missing_logs', 'invalid_log', 'short_topic', 'short_sender', 'empty_logs',
     'unrelated_log', 'other_account', 'timeout', 'missing_receipt', 'rejected', 'rpc_rejected',
-    'invalid_request', 'invalid_size', None,
+    'invalid_request', 'invalid_size', 'size_limit', 'bare_rejection', 'forbidden_batch',
+    'bad_address', 'bad_topic', None,
 ])
 def test_spam_receipt_batch_fallback(
         ethereum_manager: EthereumManager,
@@ -529,8 +531,8 @@ def test_spam_receipt_batch_fallback(
     provider = HTTPProvider(node.endpoint)
     inquirer.rpc_mapping[node] = RPCNode(Web3(provider), is_pruned=False, is_archive=True)
     # A hash containing '429' must not turn a malformed batch into a rate limit.
-    hashes = [deserialize_evm_tx_hash(f'0x429{idx:061x}') for idx in range(6)]
-    pages = [hashes[:3], hashes[3:]]
+    hashes = [deserialize_evm_tx_hash(f'0x429{idx:061x}') for idx in range(7)]
+    pages = [hashes[:4], hashes[4:]]
     transfer = _erc20_transfer_log(address)
 
     def receipt(tx_hash: str) -> dict[str, Any]:
@@ -546,16 +548,26 @@ def test_spam_receipt_batch_fallback(
     ) -> list[dict[str, Any]] | dict[str, Any]:
         if failure == 'timeout':
             raise requests.ReadTimeout
-        if failure == 'rejected':
+        if failure in ('rejected', 'forbidden_batch'):
             response = requests.Response()
-            response.status_code = 400
+            response.status_code = 400 if failure == 'rejected' else 403
+            response.raw = BytesIO(
+                b'' if failure == 'rejected' else b'{"error":{"message":"Batching disabled"}}',
+            )
             raise requests.HTTPError(response=response)
         if failure is not None and (message := {
             'rpc_rejected': 'Batch requests not supported',
+            'bare_rejection': 'This endpoint does not support batch',
             'invalid_request': 'Invalid request',
             'invalid_size': 'Unsupported batch size',
+            'size_limit': (
+                'Batching is not supported for more than 2 calls' if len(calls) > 2 else None
+            ),
         }.get(failure)) is not None:
-            return {'jsonrpc': '2.0', 'id': None, 'error': {'code': -32600, 'message': message}}
+            return {
+                'jsonrpc': '2.0', 'id': None,
+                'error': {'code': -32600, 'message': message, 'data': calls},
+            }
 
         results = [receipt(params[0]) for _, params in calls]
         if failure == 'duplicate':
@@ -564,6 +576,13 @@ def test_spam_receipt_batch_fallback(
             del results[-1]['logs']
         elif failure == 'invalid_log':
             results[-1]['logs'] = [{'address': transfer['address']}]
+        elif failure in ('bad_address', 'bad_topic'):
+            entry = dict(transfer, transactionHash=results[-1]['transactionHash'])
+            if failure == 'bad_address':
+                entry['address'] = '0x01'
+            else:
+                entry['topics'] = ['0xzz', *transfer['topics'][1:]]
+            results[-1]['logs'] = [entry]
         elif failure == 'empty_logs':
             results[-1]['logs'] = []
         elif failure is not None and (replacement := {
@@ -604,12 +623,49 @@ def test_spam_receipt_batch_fallback(
 
     if failure is None:
         expected = [page[0] for page in pages]
+    elif failure == 'size_limit':
+        expected = [*pages[0], pages[1][0]]
     elif failure in ('empty_logs', 'unrelated_log', 'other_account'):
-        expected = [hashes[0], hashes[2], hashes[3], hashes[5]]
+        expected = [tx_hash for page in pages for tx_hash in (page[0], page[-1])]
     else:
         expected = hashes
     assert [call.args[1][0] for call in single.call_args_list] == [h.hex() for h in expected]
-    assert batch.call_count == (1 if failure in ('rejected', 'rpc_rejected') else 2)
+    rejected = failure in ('rejected', 'rpc_rejected', 'bare_rejection', 'forbidden_batch')
+    assert batch.call_count == (1 if rejected else 2)
+
+
+@pytest.mark.parametrize('error', [403, 429, 'rpc_code', 'rpc_message'])
+def test_receipt_batch_rate_limit(ethereum_inquirer: EthereumInquirer, error: int | str) -> None:
+    """Genuine throttling must still cool down the node for individual calls."""
+    node = NodeName('test', 'http://node.invalid', True, SupportedBlockchain.ETHEREUM)
+    provider = HTTPProvider(node.endpoint)
+    ethereum_inquirer.rpc_mapping[node] = RPCNode(Web3(provider), is_pruned=False, is_archive=True)
+
+    def batch_request(_calls: Any) -> dict[str, Any]:
+        if isinstance(error, int):
+            response = requests.Response()
+            response.status_code = error
+            response.raw = BytesIO(b'Forbidden')
+            raise requests.HTTPError(response=response)
+
+        return {
+            'jsonrpc': '2.0', 'id': None,
+            'error': {
+                'code': 429 if error == 'rpc_code' else -32000,
+                'message': 'Quota exceeded' if error == 'rpc_code' else 'Rate limit exceeded',
+            },
+        }
+
+    rejected: set[Web3] = set()
+    with patch.object(provider, 'make_batch_request', side_effect=batch_request):
+        assert ethereum_inquirer.get_transaction_receipts(
+            tx_hashes=[make_evm_tx_hash(), make_evm_tx_hash()],
+            call_order=[WeightedNode(node, True, ONE)],
+            batch_rejections=rejected,
+        ) is None
+
+    assert len(rejected) == 0
+    assert ethereum_inquirer.is_node_in_cooldown(node)
 
 
 def _is_spammed_by_nft(

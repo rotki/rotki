@@ -147,9 +147,21 @@ MIN_NODES_CONFIRMING_REVERT: Final = 2
 LOG_TOPIC_RE: Final = re.compile(r'0x[0-9a-fA-F]{64}')
 BATCH_UNSUPPORTED_RE: Final = re.compile(
     r'\bbatch(?:ing| requests?)? (?:is |are )?(?:not supported|disabled)\b|'
-    r'\b(?:unsupported|does not support) batch(?:ing| requests?)\b',
+    r'\b(?:unsupported|does not support) batch(?:ing| requests?)?\b',
     re.IGNORECASE,
 )
+BATCH_SIZE_RE: Final = re.compile(r'\b(?:size|limit|more than|at most|maximum)\b', re.IGNORECASE)
+
+
+def _receipt_batch_message(response: object) -> str:
+    """Keep echoed request data out of _query's rate-limit detection."""
+    match response:
+        case {'error': {'code': 429}}:
+            return 'Rate limit exceeded'
+        case {'error': {'message': str(message)}}:
+            return message
+        case _:
+            return 'Invalid RPC error response'
 
 
 def _valid_receipt_logs(logs: Any) -> bool:
@@ -1283,26 +1295,41 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
                 cause=FailureCause.NETWORK,
             ) from e
         except requests.HTTPError as e:
+            if e.response is None or e.response.status_code not in (400, 403):
+                raise
+
+            try:
+                message = _receipt_batch_message(e.response.json())
+            except requests.exceptions.JSONDecodeError:
+                message = e.response.text
+
+            if e.response.status_code == 403 and not BATCH_UNSUPPORTED_RE.search(message):
+                raise  # preserve the normal cooldown for other forbidden requests
+            if batch_rejections is not None and BATCH_SIZE_RE.search(message) is None:
+                batch_rejections.add(web3)
+            raise RemoteError(
+                f'Receipt batch rejected on {self.chain_name} (HTTP {e.response.status_code})',
+                cause=FailureCause.UNSUPPORTED,
+            ) from e
+        except TransactionNotFound:
+            raise  # the node is missing a receipt. Handled by _query() as documented
+        except Web3RPCError as e:
+            message = _receipt_batch_message(e.rpc_response)
             if (
                 batch_rejections is not None and
-                e.response is not None and
-                e.response.status_code == 400
+                BATCH_UNSUPPORTED_RE.search(message) and
+                not BATCH_SIZE_RE.search(message)
             ):
                 batch_rejections.add(web3)
-            raise
-        except (Web3Exception, KeyError) as e:
-            if isinstance(e, TransactionNotFound):
-                raise  # the node is missing a receipt. Handled by _query() as documented
-
-            match e:
-                case Web3RPCError(rpc_response={'error': {'message': str(message)}}):
-                    if batch_rejections is not None and BATCH_UNSUPPORTED_RE.search(message):
-                        batch_rejections.add(web3)
-
             raise RemoteError(
-                f'Batched receipt query to a {self.chain_name} node failed, probably '
-                f'due to the node not supporting batched requests: {e!s}',
-                cause=FailureCause.UNSUPPORTED,
+                f'Batched receipt query failed on {self.chain_name}: {message}',
+                cause=FailureCause.REMOTE_REJECTED,
+            ) from e
+        except (Web3Exception, KeyError, ValueError, TypeError, AttributeError) as e:
+            # Web3 formatting errors can include the entire receipt, including hashes with "429".
+            raise RemoteError(
+                f'Invalid receipt batch on {self.chain_name} ({type(e).__name__})',
+                cause=FailureCause.BAD_DATA,
             ) from e
 
         if len(results) != len(batched_hashes):
@@ -1346,7 +1373,8 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
         if no such node exists or none of them could serve the full batch, in which case
         the caller should fall back to per-tx queries which can also use indexers and
         handle single missing receipts. Pass the same batch_rejections set across pages
-        to skip nodes that returned HTTP 400 or explicitly rejected batching via JSON-RPC.
+        to skip nodes that returned HTTP 400 or explicitly rejected batching. A size
+        restriction leaves the node eligible for smaller batches on later pages.
         """
         if len(tx_hashes) == 0:
             return []
