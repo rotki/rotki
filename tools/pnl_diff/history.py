@@ -1,8 +1,9 @@
 """Rebuild and read history-based realized PnL on one disposable copy."""
+from collections import defaultdict
 from decimal import localcontext
 from typing import TYPE_CHECKING, Any
 
-from rotkehlchen.accounting.cost_basis.lots import CostBasisDirection
+from rotkehlchen.accounting.cost_basis.lots import BasisSource, CostBasisDirection
 from rotkehlchen.accounting.cost_basis.pnl import (
     RealizedPnlGroupBy,
     get_unprocessed_from_ts,
@@ -14,7 +15,7 @@ from rotkehlchen.db.cache import DBCacheStatic, mark_stale_from_ts
 from rotkehlchen.db.constants import HISTORY_MAPPING_KEY_STATE, HistoryMappingState
 from rotkehlchen.db.filtering import AccountingRulesFilterQuery, HistoryEventFilterQuery
 from rotkehlchen.fval import FVal
-from rotkehlchen.history.data_issues.constants import OPEN_ISSUE_STATES
+from rotkehlchen.history.data_issues.constants import OPEN_ISSUE_STATES, IssueKind
 from rotkehlchen.history.price import PriceHistorian
 from rotkehlchen.tasks.cost_basis import process_cost_basis
 from rotkehlchen.tasks.historical_balances import process_historical_balances
@@ -22,7 +23,7 @@ from rotkehlchen.tasks.liquidity_pool_profit import (
     lp_profit_processing_due,
     process_liquidity_pool_profits,
 )
-from rotkehlchen.types import TimestampMS
+from rotkehlchen.types import CostBasisMethod, TimestampMS
 from tools.pnl_diff.result import Entry, Pnl, Result
 
 if TYPE_CHECKING:
@@ -201,11 +202,38 @@ def run_history(
             'SELECT COUNT(*) FROM bucket_processing_stops WHERE event_timestamp <= ?',
             (readiness['evaluated_through_ts'],),
         ).fetchone()[0])
+        # A transfer retains the original lot ID even if the acquisition predates the report.
+        # ACB spreads the missing cost over the pool, so it cannot be attributed by lot ID.
+        trace_lots = report['method'] != CostBasisMethod.ACB.serialize()
+        missing_receipts = dict(cursor.execute(
+            'SELECT b.lot_created_id, b.event_identifier FROM data_issues i '
+            'JOIN event_cost_basis b ON b.event_identifier=i.event_identifier '
+            'AND b.asset=i.asset WHERE i.kind=? AND i.state IN (?, ?, ?) AND i.ts_start<=? '
+            'AND b.direction=? AND b.basis_source=? AND b.lot_created_id IS NOT NULL',
+            (
+                IssueKind.MISSING_PRICE.value, *OPEN_ISSUE_STATES,
+                readiness['evaluated_through_ts'], CostBasisDirection.RECEIVE.value,
+                BasisSource.ZERO_COST.value,
+            ),
+        )) if trace_lots else {}
+        provisional: defaultdict[tuple[int, str, int], FVal] = defaultdict(FVal)
         for event in iter_cost_basis_event_rows(cursor, filters):
             if event.direction != CostBasisDirection.SPEND.value and not (
                 event.direction == CostBasisDirection.RECEIVE.value and event.is_taxable
             ):
                 continue
+            if (
+                missing_receipts and event.is_taxable and event.realized_pnl is not None and
+                event.counts_cost_basis is not False
+            ):
+                for lot in event.lots_consumed:
+                    if (
+                        not lot.get('moved') and
+                        (source := missing_receipts.get(lot.get('lot_id'))) is not None
+                    ):
+                        provisional[event.event_identifier, event.asset_id, source] += FVal(
+                            lot['amount_consumed'],
+                        )
             result.entries.append(Entry(
                 asset=event.asset_id,
                 location=event.location,
@@ -219,4 +247,9 @@ def run_history(
                     FVal(event.realized_pnl), FVal(event.taxfree_pnl or '0'),
                 ),
             ))
+    if trace_lots:
+        result.details['provisional_disposals'] = [
+            (*key, str(amount)) for key, amount in provisional.items()
+        ]
+        result.gap('provisional_disposals', len({key[0] for key in provisional}))
     _reconcile(database, filters, result)

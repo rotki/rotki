@@ -85,6 +85,7 @@ reintroduce a legacy bug. Both engines can also agree on a bad input.
 ```sh
 uv run python -m tools.pnl_diff review --run "$RUN/candidate" --change new
 uv run python -m tools.pnl_diff review --run "$RUN" --unreviewed --kind trade/spend
+uv run python -m tools.pnl_diff review --run "$RUN" --provisional --limit 20
 uv run python -m tools.pnl_diff review --run "$RUN" --case 1
 uv run python -m tools.pnl_diff review --run "$RUN" --case 1 --record
 uv run python -m tools.pnl_diff review --run "$RUN/candidate" --check
@@ -103,6 +104,21 @@ can apply their own logic. Earlier rows provide context and do not establish
 which acquisition lots were used. Increase `--prior` or supply `--context-asset ETH`
 when investigating inherited ETC basis. A recorded quote can come from either
 worker. The legacy report can also use prices implied by a swap.
+
+Use `--provisional` to find numeric history results that depend on an unpriced
+receipt, even when both engines agree. Filter by `--asset` if needed. Each link
+shows the disposal, amount consumed in the disposed asset and original receipt.
+For FIFO, LIFO and HIFO, this follows direct lot IDs through transfers and across
+the start of the report. It requires a zero-cost receipt with an open missing-price
+issue. A known zero price or absent acquisition alone does not qualify.
+
+The coverage count is per disposal. Each row of `details.provisional_disposals`
+in `history.json` or `checkpoint.json` contains the disposal event ID, disposed
+asset identifier, receipt event ID and quantity. A disposal can have multiple
+links. The trace leaves all amounts unchanged. It does not cover indirect swap
+pricing dependencies or average-cost pools. ACB spreads the missing basis over
+the pool and an individual lot quantity would be misleading. Replay older FIFO,
+LIFO or HIFO captures to populate the trace.
 
 With `--record`, enter the **independently expected** taxable and tax-free amounts
 for this asset in this group, in the profit currency, then explain the calculation.

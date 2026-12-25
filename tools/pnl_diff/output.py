@@ -71,7 +71,7 @@ def publish(
     for side, label in (('before', before), ('after', after)):
         print(f'Coverage gaps ({label}): {_counts(coverage[side])}')
     if before != 'legacy':
-        for key in ('issues', 'price_misses', 'lp_gaps'):
+        for key in ('issues', 'price_misses', 'lp_gaps', 'provisional_disposals'):
             if changeset := coverage.get(key):
                 print(
                     f"{key.replace('_', ' ')} changed. "

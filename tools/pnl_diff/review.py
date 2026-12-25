@@ -44,6 +44,10 @@ def add_review_options(parser: argparse.ArgumentParser) -> None:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--case', type=int, help='Inspect this numbered legacy vs history group')
     mode.add_argument('--check', action='store_true', help='Check all independent expectations')
+    mode.add_argument(
+        '--provisional', action='store_true',
+        help='List numeric history disposals that consumed unpriced receipts',
+    )
     parser.add_argument('--asset', help='List groups for this asset identifier')
     parser.add_argument('--counterparty', help='List groups for this counterparty')
     parser.add_argument('--kind', help='List groups with this event type/subtype')
@@ -176,6 +180,29 @@ def _show_rules(
               f"taxable={rule['taxable']}{setting}")
 
 
+def _show_provisional(
+        details: dict[str, Any],
+        limit: int,
+        asset: str | None,
+        events: set[int] | None = None,
+) -> None:
+    if (links := details.get('provisional_disposals')) is None:
+        if events is None:
+            raise ValueError('Direct lot tracing requires a current FIFO, LIFO or HIFO report.')
+        return
+
+    count = 0
+    for spend, identifier, receipt, amount in links:
+        if (asset and identifier != asset) or (events is not None and spend not in events):
+            continue
+        count += 1
+        if count <= limit:
+            print(f'  Provisional PnL for disposal {spend} uses {amount} {identifier!r} '
+                  f'from unpriced receipt {receipt}')
+    if events is None or count > limit:
+        print(f'{count} matching unpriced receipt {"link" if count == 1 else "links"}.')
+
+
 def _evidence(
         args: argparse.Namespace,
         root: Path,
@@ -200,6 +227,9 @@ def _evidence(
                   f"amount {quantity}, {_pnl(row['pnl'])}")
             if row.get('unit_price') is not None:
                 print(f"    Report unit price {row['unit_price']}")
+    _show_provisional(
+        details, args.limit, group['asset'], {e['event_id'] for e in group['after_entries']},
+    )
     if group['group'] in details['changed_profit_groups']:
         print('The balance pass created or changed profit entries in this group.')
     issues = [row for row in details['issues'] if (
@@ -259,12 +289,17 @@ def review(args: argparse.Namespace) -> int:
         args.asset, args.kind, args.change, args.counterparty, args.unreviewed,
     )):
         raise ValueError('Use list filters only when listing cases.')
+    if args.provisional and any((args.kind, args.change, args.counterparty, args.unreviewed)):
+        raise ValueError('Only --asset can filter provisional disposals.')
     directory = args.run.resolve()
     replay = 'baseline_files' in _read(directory / 'manifest.json')
     root = directory.parent if replay else directory
     manifest = read_manifest(root)
     if root != directory:
         reviewed_revision(directory, manifest)
+    if args.provisional:
+        _show_provisional(_read(directory / 'history.json')['details'], args.limit, args.asset)
+        return 0
     decisions = load_expectations(root, manifest)
     if args.check:
         return _check(root, directory, decisions, args.limit)

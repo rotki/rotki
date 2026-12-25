@@ -13,6 +13,7 @@ from rotkehlchen.fval import FVal
 from rotkehlchen.history.types import HistoricalPrice, HistoricalPriceOracle
 from rotkehlchen.inquirer import Inquirer
 from rotkehlchen.types import Price, Timestamp
+from tools.pnl_diff import snapshot
 from tools.pnl_diff.__main__ import _period, main
 from tools.pnl_diff.compare import compare
 from tools.pnl_diff.expectations import (
@@ -191,6 +192,67 @@ def test_pnl_reconcile_and_roundtrip(tmp_path: Path) -> None:
         'Event contributions do not reconcile with asset PnL.',
         'Asset PnL does not reconcile with the engine total.',
     ]
+
+
+def test_pnl_provisional_disposals_compare_lots_without_changing_pnl(
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+) -> None:
+    before = _result(_entry('sale', '30'))
+    after = _result(_entry('sale', '30'))
+    for result, receipt in ((before, 2), (after, 3)):
+        result.gap('provisional_disposals', 1)
+        result.details['provisional_disposals'] = [(1, 'DAI', receipt, '4')]
+    diff = compare(before, after)
+    assert diff['different'] is False
+    assert diff['groups'] == []
+    assert diff['exit_code'] == 2
+    assert diff['coverage']['provisional_disposals'] == {
+        'before_only': [(1, 'DAI', 2, '4')], 'after_only': [(1, 'DAI', 3, '4')],
+    }
+    publish(tmp_path, 'history_vs_checkpoint', diff, limit=1)
+    assert 'provisional disposals changed' in capsys.readouterr().out
+    # Older captures have no per-lot information to compare.
+    assert 'provisional_disposals' not in compare(_result(), after)['coverage']
+
+
+@pytest.mark.parametrize('traced', [False, True])
+def test_pnl_review_provisional_without_diff(
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        traced: bool,
+) -> None:
+    """Listing unpriced receipts needs neither a monetary difference nor database access."""
+    for name in snapshot.BASELINE_FILES:
+        if name != 'history.json':
+            (tmp_path / name).touch()
+    report = _result(_entry('sale', '30'))
+    if traced:
+        report.details['provisional_disposals'] = [
+            (1, 'ETH', 2, '5'), (3, 'DAI', 4, '2.5'), (3, 'DAI', 5, '1.5'),
+        ]
+    report.save(tmp_path / 'history.json')
+    snapshot.write_json(tmp_path / 'manifest.json', {
+        'version': snapshot.FORMAT_VERSION, 'revision': 'synthetic', 'price_policy': 'cache-only',
+        'parameters': {'start': 0, 'end': 10, 'method': None},
+        'tolerance': '0', 'files': snapshot.fingerprints(tmp_path),
+    })
+    monkeypatch.setattr(sys, 'argv', [
+        'pnl_diff', 'review', '--run', str(tmp_path), '--provisional',
+        '--asset', 'DAI', '--limit', '1',
+    ])
+    if traced:
+        assert main() == 0
+        assert capsys.readouterr().out.splitlines() == [
+            "  Provisional PnL for disposal 3 uses 2.5 'DAI' from unpriced receipt 4",
+            '2 matching unpriced receipt links.',
+        ]
+    else:
+        with pytest.raises(SystemExit) as exc:
+            main()
+        assert exc.value.code == 2
+        assert 'Direct lot tracing requires' in capsys.readouterr().err
 
 
 def test_pnl_replay_across_schema_versions() -> None:

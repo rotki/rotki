@@ -114,7 +114,11 @@ def _coverage(before: Result, after: Result) -> dict[str, Any]:
         coverage[side] = result.gaps.copy()
         if (unpriced := sum(entry.pnl is None for entry in result.entries)) > 0:
             coverage[side].setdefault('unpriced_events', unpriced)
-    for name in ('price_misses', 'issues', 'lp_gaps'):
+    for name in ('price_misses', 'issues', 'lp_gaps', 'provisional_disposals'):
+        if name == 'provisional_disposals' and (
+            name not in before.details or name not in after.details
+        ):
+            continue  # Older captures and legacy results lack per-lot coverage.
         if name == 'lp_gaps' and (name in before.details) != (name in after.details):
             coverage['lp_skipped'] = 'after' if name in before.details else 'before'
             continue  # Only an executed LP pass can confirm a gap appeared or disappeared.
