@@ -15,7 +15,12 @@ from rotkehlchen.chain.bitcoin.bch.manager import BitcoinCashManager
 from rotkehlchen.chain.bitcoin.btc.manager import BitcoinManager
 from rotkehlchen.chain.bitcoin.types import BitcoinTx
 from rotkehlchen.constants.assets import A_BCH, A_BSV, A_BTC, A_ETC, A_ETH
-from rotkehlchen.constants.timing import BCH_BSV_FORK_TS, BTC_BCH_FORK_TS, ETH_DAO_FORK_TS
+from rotkehlchen.constants.timing import (
+    BCH_BSV_FORK_TS,
+    BTC_BCH_FORK_TS,
+    ETH_DAO_FORK_TS,
+    MONTH_IN_SECONDS,
+)
 from rotkehlchen.db.cache import DBCacheStatic, mark_stale_from_ts
 from rotkehlchen.db.filtering import HistoricalBalancesFilterQuery, HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
@@ -347,7 +352,7 @@ def test_stopped_fork_child(database: DBHandler) -> None:
         history_event(before, LOCATION_BITCOIN_CASH, HistoryEventType.SPEND,
                       asset=A_BCH, amount=2),
         history_event(after, LOCATION_BITCOIN_CASH, HistoryEventType.SPEND, asset=A_BCH, amount=1),
-    ], {(A_BTC, buy): 100, (A_BCH, before): 50, (A_BCH, after): 60})
+    ], {(A_BTC, buy): 100, (A_BTC, before): 50, (A_BCH, after): 60})
     for start in (None, TimestampMS(BTC_BCH_FORK_TS * 1000), TimestampMS(after * 1000)):
         assert process_historical_balances(database, database.msg_aggregator, from_ts=start)
         with database.conn.read_ctx() as cursor:
@@ -614,7 +619,7 @@ def test_prefork_bch_spend_uses_shared_receipts(
                       amount=1, location_label=address),
         history_event(after, LOCATION_BITCOIN, HistoryEventType.SPEND, asset=A_BTC, amount=1,
                       location_label=address),
-    ], {(A_BTC, shared): 100, (A_BTC, other): 300, (A_BCH, before): 400, (A_BCH, after): 400,
+    ], {(A_BTC, shared): 100, (A_BTC, other): 300, (A_BTC, before): 400, (A_BCH, after): 400,
         (A_BTC, after): 400}, method)
     with database.conn.read_ctx() as cursor:
         assert cursor.execute(
@@ -682,7 +687,7 @@ def test_prefork_bch_checkpoint_reconciles_later_btc_activity(
             history_event(sale, LOCATION_BITCOIN_CASH, HistoryEventType.SPEND, asset=A_BCH,
                           amount='1.5', location_label=address),
         ], prices := {
-            (A_BTC, buy): 100, (A_BCH, spend): 200, (A_BTC, debit): 200,
+            (A_BTC, buy): 100, (A_BTC, spend): 200, (A_BTC, debit): 200,
             (A_BTC, refill): 300, (A_BCH, sale): 400,
         }, method)
 
@@ -845,7 +850,8 @@ def test_prefork_mixed_bitcoin_payment(
     """Neither chain knows all participants. Only half the output is new income."""
     add_accounting_rule(database, HistoryEventType.RECEIVE)
     add_accounting_rule(database, HistoryEventType.SPEND)
-    buy, transfer, sale = (Timestamp(BTC_BCH_FORK_TS + n) for n in (-2, -1, 1))
+    transfer = Timestamp(BTC_BCH_FORK_TS - MONTH_IN_SECONDS)
+    buy, sale = Timestamp(transfer - 1), Timestamp(BTC_BCH_FORK_TS + 1)
     inputs = {
         BTCAddress('1KAt6STtisWMMVo5XGdos9P7DBNNsFfjx7'): FVal(1),
         BTCAddress('1BoatSLRHtKNngkdXEeobR76b53LETtpyT'): FVal(1),
@@ -872,12 +878,13 @@ def test_prefork_mixed_bitcoin_payment(
         *legs,
         history_event(sale, LOCATION_BITCOIN_CASH, HistoryEventType.SPEND, asset=A_BCH,
                       amount=1, location_label=recipient),
-    ], {
-        (A_BTC, buy): 100, (A_BTC, transfer): 150, (A_BCH, transfer): 150, (A_BCH, sale): 200,
-    }, wallet_based_cost_tracking=wallet_based)
+    ], {(A_BTC, buy): 100, (A_BTC, transfer): 150, (A_BCH, sale): 200},
+        wallet_based_cost_tracking=wallet_based)
     report = query_pnl_report_summary(database, HistoryEventFilterQuery.make())
     assert report['totals']['income_taxable_pnl'] == '175'
     assert report['totals']['disposals_taxable_pnl'] == '100'
+    assert report['totals']['num_unpriced_events'] == 0
+    assert report['health']['open_data_issues']['total'] == 0
     assert sum(
         FVal(asset['amount_disposed'])
         for account in report['breakdowns']['by_account'] for asset in account['assets']
@@ -1059,7 +1066,7 @@ def test_prefork_replacement_acb_prices(
     )
     original, replacement, *_, sale1, sale2 = run_cost_basis(database, events, prices := {
         (A_BTC, first if missing_replacement else second): 300,
-        (A_BCH, spend): 400, (A_BCH, sale): 400,
+        (A_BTC, spend): 400, (A_BCH, sale): 400,
     }, CostBasisMethod.ACB, wallet_based_cost_tracking=wallet_based)
 
     def check_sales() -> None:

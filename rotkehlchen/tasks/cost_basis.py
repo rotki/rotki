@@ -161,7 +161,7 @@ from rotkehlchen.history.events.structures.types import (
     HistoryEventSubType,
     HistoryEventType,
 )
-from rotkehlchen.history.forks import ASSET_FORKS, fork_replay_start, pending_forks
+from rotkehlchen.history.forks import ASSET_FORKS, fork_replay_start, is_prefork_bch, pending_forks
 from rotkehlchen.history.price import PriceHistorian
 from rotkehlchen.locations.constants import (
     LOCATION_BITCOIN,
@@ -746,6 +746,12 @@ class _CostBasisPass:
 
         self._prices[key] = price
         return price
+
+    def _event_price(self, event: HistoryBaseEntry, timestamp: Timestamp) -> Price | None:
+        asset = A_BTC if is_prefork_bch(
+            event.location, event.asset.identifier, event.timestamp,
+        ) else event.asset
+        return self.get_price(asset, timestamp)
 
     def _pool_bucket(self, event: HistoryBaseEntry) -> Bucket:
         return _event_issue_bucket(
@@ -2072,12 +2078,7 @@ class _CostBasisPass:
             return stored
         if swap_basis is not None:
             return swap_basis
-        # BCH nodes return the common Bitcoin history before the chain split.
-        asset = A_BTC if (
-            event.location == LOCATION_BITCOIN_CASH and event.asset == A_BCH and
-            timestamp < BTC_BCH_FORK_TS
-        ) else event.asset
-        if (price := self.get_price(asset=asset, timestamp=timestamp)) is not None:
+        if (price := self._event_price(event, timestamp)) is not None:
             return price, BasisSource.PRICE_ORACLE
         return ZERO, BasisSource.ZERO_COST
 
@@ -2115,12 +2116,12 @@ class _CostBasisPass:
             counts_cost_basis = rule.taxable and rule.count_cost_basis_pnl
             count_entire_amount_spend = rule.taxable and rule.count_entire_amount_spend
             rate = (
-                self.get_price(asset=event.asset, timestamp=timestamp)
+                self._event_price(event, timestamp)
                 if price_non_taxable_rule or count_entire_amount_spend else None
             )
             return rate, counts_cost_basis, count_entire_amount_spend
         if isinstance(event, AssetMovement) and event.event_subtype == HistoryEventSubType.FEE:
-            return self.get_price(asset=event.asset, timestamp=timestamp), True, True
+            return self._event_price(event, timestamp), True, True
         return None, False, False
 
     @staticmethod
@@ -2224,8 +2225,8 @@ class _CostBasisPass:
         """
         assert event.identifier is not None
         if (
-            timestamp < BTC_BCH_FORK_TS and event.location == LOCATION_BITCOIN_CASH and
-            event.asset == A_BCH and A_BTC.identifier not in self.ignored_asset_ids
+            is_prefork_bch(event.location, event.asset.identifier, event.timestamp) and
+            A_BTC.identifier not in self.ignored_asset_ids
         ):
             child = self.lots.pool_key(bucket)
             source = self.lots.pool_key(child._replace(location=LOCATION_BITCOIN, asset='BTC'))
@@ -2268,7 +2269,7 @@ class _CostBasisPass:
             expense_amount = interest
             count_entire_amount_spend = True
             if rule is None:
-                rate = self.get_price(asset=event.asset, timestamp=timestamp)
+                rate = self._event_price(event, timestamp)
 
         if (
             swap_proceeds is None and

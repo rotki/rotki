@@ -17,6 +17,10 @@ The summary API and CSV include a ``by_account`` breakdown. In the API, each acc
 includes an ``assets`` list with disposed quantities, proceeds, basis removed, total
 PnL and an indicator for unpriced events.
 
+For Bitcoin Cash wallet history before the BTC/BCH split, missing price issues keep
+the BCH wallet and return ``BTC`` as ``price_asset``. Editing a historical BTC price
+also triggers recalculation of the affected pre-fork BCH transactions.
+
 The Graph delegation accounting
 -------------------------------
 

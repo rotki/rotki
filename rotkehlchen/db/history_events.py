@@ -25,7 +25,8 @@ from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V2
 from rotkehlchen.chain.evm.decoding.monerium.constants import CPT_MONERIUM
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.constants import HOUR_IN_SECONDS, ZERO
-from rotkehlchen.constants.assets import A_ETH, A_ETH2
+from rotkehlchen.constants.assets import A_BCH, A_BTC, A_ETH, A_ETH2
+from rotkehlchen.constants.timing import BTC_BCH_FORK_TS
 from rotkehlchen.db.cache import (
     IGNORED_CUSTOMIZED_EVENT_DUPLICATE_PREFIX,
     DBCacheDynamic,
@@ -663,11 +664,18 @@ class DBHistoryEvents:
             if A_ETH.identifier in assets:  # PriceHistorian also uses ETH prices for ETH2 events.
                 assets.append(A_ETH2.identifier)
             placeholders = ','.join('?' * len(assets))
-            row = write_cursor.execute(
-                f'SELECT MIN(timestamp) FROM history_events '
-                f'WHERE asset IN ({placeholders}) AND timestamp >= ?',
-                (*assets, window_start_ms),
-            ).fetchone()
+            query = (
+                'SELECT MIN(timestamp) FROM history_events '
+                f'WHERE asset IN ({placeholders}) AND timestamp >= ?'
+            )
+            bindings: list[str | int] = [*assets, window_start_ms]
+            if A_BTC.identifier in assets and window_start_ms < (cutoff := BTC_BCH_FORK_TS * 1000):
+                # BCH wallets can contain pre-fork Bitcoin history with no BTC rows.
+                query += ' OR (asset=? AND location=? AND timestamp >= ? AND timestamp < ?)'
+                bindings.extend((
+                    A_BCH.identifier, LOCATION_BITCOIN_CASH, window_start_ms, cutoff,
+                ))
+            row = write_cursor.execute(query, bindings).fetchone()
 
         if row is not None and row[0] is not None:
             mark_stale_from_ts(
