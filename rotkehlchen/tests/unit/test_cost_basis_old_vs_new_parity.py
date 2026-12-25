@@ -1671,6 +1671,90 @@ def test_eth2_consolidated_source_exit_sweep_and_checkpoint_resume(
     assert_withdrawals()
 
 
+@pytest.mark.parametrize(('target_type', 'with_deposit', 'amount'), [
+    (ValidatorType.DISTRIBUTING, False, '32'),
+    (ValidatorType.DISTRIBUTING, True, '32'),
+    (ValidatorType.ACCUMULATING, False, '32'),
+    (ValidatorType.ACCUMULATING, False, '0.1'),
+    (ValidatorType.ACCUMULATING, True, '32'),
+])
+def test_eth2_request_does_not_make_an_ordinary_exit_income(
+        database: DBHandler,
+        target_type: ValidatorType,
+        with_deposit: bool,
+        amount: str,
+) -> None:
+    """A request alone cannot establish that the source returned no principal."""
+    _setup_eth2_accounts_and_validators(
+        database=database,
+        accounts=[TEST_ADDR1],
+        validators=[_validator(10, ValidatorType.ACCUMULATING), _validator(20, target_type)],
+    )
+    _add_rule(database, HistoryEventType.RECEIVE, taxable=False)
+    initial: list[HistoryBaseEntry] = []
+    if with_deposit:
+        initial.extend((
+            _evm_event(at=_shappela(10), amount='32', event_type=HistoryEventType.RECEIVE),
+            _eth_deposit(at=_shappela(20), validator_index=10),
+        ))
+    initial.append(_eth2_consolidate(at=_shappela(100), source_index=10, target_index=20))
+    _write_settings_and_events(
+        database=database,
+        events=initial,
+        eth_staking_taxable_after_withdrawal_enabled=True,
+    )
+    price_fn = _price_lookup({
+        (A_ETH, _shappela(10)): Price(FVal(1000)),
+        (A_ETH, _shappela(20)): Price(FVal(1500)),
+        (A_ETH, (t_exit := _shappela(200))): Price(FVal(2500)),
+    })
+    _run_new_pipeline(database, price_fn, _shappela(0), t_exit)
+    state = _get_latest_checkpoint_state(database)
+    with database.user_write() as cursor:
+        DBHistoryEvents(database).add_history_events(
+            write_cursor=cursor,
+            history=[_eth_withdrawal(
+                at=t_exit, amount=amount, validator_index=10, is_exit=True,
+            )],
+        )
+    result = _run_new_pipeline(database, price_fn, t_exit, t_exit)
+    assert result['stale'] is False
+    assert FVal(result['total_realized_pnl']) == ZERO
+    if target_type == ValidatorType.DISTRIBUTING:
+        assert state['validator_principal'] == ({'10': '32'} if with_deposit else {})
+        assert state['consolidated_sources'] == []
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            "SELECT basis_source FROM event_cost_basis WHERE direction='receive' AND timestamp=?",
+            (ts_sec_to_ms(t_exit),),
+        ).fetchone() == ('transfer_in',)
+
+
+def test_eth2_consolidated_distributing_source_without_recorded_deposit(
+        database: DBHandler,
+) -> None:
+    """The distributing validator's fixed principal can move only once, even without a lot."""
+    _setup_eth2_accounts_and_validators(
+        database, [TEST_ADDR1], [_validator(10), _validator(20, ValidatorType.ACCUMULATING)],
+    )
+    _write_settings_and_events(
+        database=database,
+        events=[
+            _eth2_consolidate(at=_shappela(100), source_index=10, target_index=20),
+            _eth2_consolidate(at=_shappela(110), source_index=10, target_index=20),
+            _eth_withdrawal(
+                at=(t_exit := _shappela(200)), amount='0.1', validator_index=10, is_exit=True,
+            ),
+        ],
+        eth_staking_taxable_after_withdrawal_enabled=True,
+    )
+    result = _run_new_pipeline(
+        database, _price_lookup({(A_ETH, t_exit): Price(FVal(2500))}), t_exit, t_exit,
+    )
+    assert FVal(result['total_realized_pnl']) == FVal(250)
+    assert _get_latest_checkpoint_state(database)['validator_principal'] == {'20': '32'}
+
+
 def test_eth2_accumulating_exit_without_principal_history(database: DBHandler) -> None:
     """Without a deposit or consolidation, the exit still uses the principal fallback."""
     _setup_eth2_accounts_and_validators(

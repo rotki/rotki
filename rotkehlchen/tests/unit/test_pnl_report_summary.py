@@ -30,6 +30,7 @@ from rotkehlchen.accounting.cost_basis.report import (
 from rotkehlchen.accounting.cost_basis.rules import CostBasisRules
 from rotkehlchen.chain.accounts import BlockchainAccountData
 from rotkehlchen.chain.ethereum.modules.eth2.constants import CPT_ETH2
+from rotkehlchen.chain.ethereum.modules.eth2.structures import ValidatorType
 from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAccountingTreatment
 from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.assets import (
@@ -3513,11 +3514,15 @@ def test_summary_acb_pool_lineage_survives_validator_exit(
     _add_swap_rule(database)
     add_accounting_rule(database, HistoryEventType.SPEND)
     exit_validator = 43 if exit_kind == 'consolidated' else 42
-    add_eth2_validators(
-        database,
-        validator_indices=(42, 43) if exit_validator == 43 else (42,),
-        withdrawal_address=TEST_ADDR2,
-    )
+    add_eth2_validators(database, withdrawal_address=TEST_ADDR2)
+    if exit_validator == 43:
+        add_eth2_validators(
+            database,
+            validator_indices=(43,),
+            validator_type=ValidatorType.ACCUMULATING,
+            withdrawal_address=TEST_ADDR2,
+            add_account=False,
+        )
 
     acquisitions = [
         make_evm_event(TS_2025_JAN, HistoryEventType.RECEIVE, amount='32'),

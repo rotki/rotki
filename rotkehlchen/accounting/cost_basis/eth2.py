@@ -297,22 +297,25 @@ class Eth2StakingCostBasis:
             is_stale: bool,
     ) -> None:
         """Transfer staked principal and lots from a consolidated source validator to target."""
-        self._consolidated_sources.add(source_validator)
-        if source_validator in self._validator_principal:
-            source_principal = self._validator_principal.pop(source_validator)
-            has_source_principal = True
-        elif (
-            self.validator_types is not None and
-            (source_type := self.validator_types.get(source_validator)) is not None and
-            source_type != ValidatorType.ACCUMULATING
+        # The decoder observes requests, including repeats. A source can move once
+        # and only to a validator with compounding withdrawal credentials.
+        if (
+            source_validator in self._consolidated_sources or
+            self.validator_types is None or
+            self.validator_types.get(target_validator) != ValidatorType.ACCUMULATING
         ):
-            source_principal = MIN_EFFECTIVE_BALANCE
-            has_source_principal = True
-        else:
-            source_principal = ZERO
-            has_source_principal = False
+            return
 
-        if has_source_principal:
+        # A distributing validator has fixed principal even without a recorded deposit.
+        # An accumulating one needs its own principal history before we can move it.
+        source_principal = self._validator_principal.pop(
+            source_validator,
+            MIN_EFFECTIVE_BALANCE
+            if self.validator_types.get(source_validator) == ValidatorType.DISTRIBUTING
+            else ZERO,
+        )
+        if source_principal > ZERO:
+            self._consolidated_sources.add(source_validator)
             self._validator_principal[target_validator] = (
                 self._validator_principal.get(target_validator, ZERO) + source_principal
             )
@@ -656,15 +659,21 @@ class Eth2StakingCostBasis:
             return
 
         taxable_after_withdrawal = self._host.settings.eth_staking_taxable_after_withdrawal_enabled
+        # Only a residual exit after moving principal is evidence of a sweep. A normal
+        # principal-sized exit can follow a consolidation request ignored by consensus.
+        is_consolidation_sweep = (
+            is_exit and
+            event.amount < MIN_EFFECTIVE_BALANCE and
+            v_index in self._consolidated_sources
+        )
         if validator_type != ValidatorType.ACCUMULATING:
-            is_consolidated_source = v_index in self._consolidated_sources
             if is_exit:
                 self._validator_principal.pop(v_index, None)
                 self._consolidated_sources.discard(v_index)
                 self._withdrawal_requests.pop(v_index, None)
             if (
                 (not is_exit and event.amount < MIN_EFFECTIVE_BALANCE) or
-                (is_exit and is_consolidated_source)
+                is_consolidation_sweep
             ):
                 self._host.receive(
                     event,
@@ -698,11 +707,7 @@ class Eth2StakingCostBasis:
             effective_principal = event.amount
             drain_validator = False
         else:
-            # Consolidation moves the entire principal to the target. An absent source
-            # balance then means zero principal remaining, even after checkpoint restore.
-            has_principal_history = (
-                v_index in self._validator_principal or v_index in self._consolidated_sources
-            )
+            has_principal_history = v_index in self._validator_principal or is_consolidation_sweep
             principal_eth = self._validator_principal.pop(v_index, ZERO)
             self._consolidated_sources.discard(v_index)
             self._withdrawal_requests.pop(v_index, None)
