@@ -5,16 +5,21 @@ import { storeToRefs } from 'pinia';
 import { computed, type ComputedRef, type MaybeRefOrGetter, type Ref, toValue } from 'vue';
 import { isAccountingUpdateEnabled } from '@/modules/core/common/feature-flags';
 import { useSupportedChains } from '@/modules/core/common/use-supported-chains';
+import { captureSession } from '@/modules/core/session/session-lifecycle';
 import { useArchiveNodes } from '@/modules/history/balances/use-archive-nodes';
 import { type DivergenceBoundaryEvent, useBalanceDivergence } from '@/modules/history/balances/use-balance-divergence';
 import { IssueKind } from '@/modules/history/data-issues/constants';
 import { costBasisDivergenceTimestamp } from '@/modules/history/data-issues/use-data-issue-cost-basis-context';
-import { dataIssueDivergenceKey, type RepullState, useDataIssueDivergenceStore } from '@/modules/history/data-issues/use-data-issue-divergence-store';
+import { dataIssueDivergenceKey, latestBalanceCheck, type RepullState, useDataIssueDivergenceStore } from '@/modules/history/data-issues/use-data-issue-divergence-store';
+import { useDataIssueRemediationStore } from '@/modules/history/data-issues/use-data-issue-remediation-store';
+import { usePremiumStore } from '@/modules/premium/use-premium-store';
 import { PinnedNames } from '@/modules/session/types';
 import { usePinnedPanel } from '@/modules/shell/pinned/use-pinned-panel';
 
 interface UseDataIssueDivergenceReturn {
   available: ComputedRef<boolean>;
+  archiveUnavailable: ComputedRef<boolean>;
+  premium: Readonly<Ref<boolean>>;
   boundaries: ComputedRef<DivergenceBoundaryEvent[]>;
   canSearch: ComputedRef<boolean>;
   chain: ComputedRef<string | undefined>;
@@ -45,7 +50,12 @@ export function useDataIssueDivergence(issue: MaybeRefOrGetter<DataIssue>): UseD
   const store = useDataIssueDivergenceStore();
   const { errors, results, running } = storeToRefs(store);
   const key = computed<string>(() => dataIssueDivergenceKey(toValue(issue)));
-  const divergence = useBalanceDivergence(() => get(results).get(get(key)));
+  const { premium } = storeToRefs(usePremiumStore());
+  const { investigating } = storeToRefs(useDataIssueRemediationStore());
+  const divergence = useBalanceDivergence(() => {
+    const current = get(key);
+    return get(results).get(current) ?? (store.repulls.get(current) === 'updated' ? undefined : latestBalanceCheck(toValue(issue))?.divergence);
+  });
   const { pin } = usePinnedPanel(PinnedNames.BALANCE_DIVERGENCE);
 
   const chain = computed<string | undefined>(() => matchChain(toValue(issue).location));
@@ -71,20 +81,22 @@ export function useDataIssueDivergence(issue: MaybeRefOrGetter<DataIssue>): UseD
       address: current.locationLabel,
       asset: current.asset,
       evmChain,
+      issueId: current.id,
       toTimestamp: Math.floor(get(searchTimestamp) / 1000),
     };
   });
 
   const available = computed<boolean>(() => !!get(payload));
-  const { hasArchiveNode, loading: checkingArchive } = useArchiveNodes(() => {
+  const { hasArchiveNode, loading: checkingArchive, unavailable } = useArchiveNodes(() => {
     const selectedChain = get(chain);
-    return get(available) && selectedChain ? [selectedChain] : [];
+    return get(premium) && get(available) && selectedChain ? [selectedChain] : [];
   });
   const hasArchive = hasArchiveNode(chain);
-  const loading = computed<boolean>(() => get(divergence.loading) || get(running).has(get(key)));
-  const missingArchive = computed<boolean>(() => get(available) && !get(checkingArchive) && !get(hasArchive));
+  const loading = computed<boolean>(() => get(investigating) === toValue(issue).id || get(divergence.loading) || get(running).has(get(key)));
+  const archiveUnavailable = computed<boolean>(() => get(unavailable).includes(get(chain) ?? ''));
+  const missingArchive = computed<boolean>(() => get(premium) && !get(archiveUnavailable) && get(available) && !get(checkingArchive) && !get(hasArchive));
   const repullState = computed<RepullState | undefined>(() => store.repulls.get(get(key)));
-  const canSearch = computed<boolean>(() => get(available) && !get(checkingArchive)
+  const canSearch = computed<boolean>(() => get(premium) && get(available) && !get(checkingArchive)
     && get(hasArchive) && !get(loading)
     && get(repullState) !== 'repulling');
   const status = computed<HistoricalBalanceDivergenceResponse['status'] | undefined>(() => get(divergence.result)?.status);
@@ -95,16 +107,20 @@ export function useDataIssueDivergence(issue: MaybeRefOrGetter<DataIssue>): UseD
     if (!scope || !get(canSearch))
       return;
 
+    const sameSession = captureSession();
     const searchKey = get(key);
     store.setRepull(searchKey);
     store.setRunning(searchKey, true);
     try {
       await divergence.find(scope);
+      if (!sameSession())
+        return;
       store.setResult(searchKey, get(divergence.result));
       store.setError(searchKey, get(divergence.error));
     }
     finally {
-      store.setRunning(searchKey, false);
+      if (sameSession())
+        store.setRunning(searchKey, false);
     }
   }
 
@@ -117,6 +133,7 @@ export function useDataIssueDivergence(issue: MaybeRefOrGetter<DataIssue>): UseD
   }
 
   return {
+    archiveUnavailable,
     available,
     boundaries: divergence.boundaries,
     canSearch,
@@ -126,6 +143,7 @@ export function useDataIssueDivergence(issue: MaybeRefOrGetter<DataIssue>): UseD
     error,
     loading,
     missingArchive,
+    premium,
     repullState,
     search,
     searchTimestamp,

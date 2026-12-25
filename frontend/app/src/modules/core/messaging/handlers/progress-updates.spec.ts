@@ -327,6 +327,16 @@ describe('createProgressUpdateHandler', () => {
       });
     }
 
+    it('should report the issue being investigated until its check finishes', async () => {
+      const handler = createProgressUpdateHandler(mockT);
+      const store = useDataIssueRemediationStore();
+      const subtype = SocketMessageProgressUpdateSubType.DATA_ISSUE_REMEDIATION;
+      await handler.handle({ issueId: 45, phase: 'running', subtype });
+      expect(store.investigating).toBe(45);
+      await handler.handle({ issueId: 45, phase: 'completed', subtype });
+      expect(store.investigating).toBeUndefined();
+    });
+
     it('should not bump the completion signal when remediation starts', async () => {
       const handler = createProgressUpdateHandler(mockT);
 

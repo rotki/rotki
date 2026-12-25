@@ -18,7 +18,7 @@ const { archiveState } = vi.hoisted(() => ({ archiveState: { hasArchive: true } 
 
 vi.mock('@/modules/settings/api/use-evm-nodes-api', () => ({
   useEvmNodesApi: (): object => ({
-    fetchEvmNodes: async (): Promise<{ isArchive: boolean }[]> => [{ isArchive: archiveState.hasArchive }],
+    fetchEvmNodes: async (): Promise<{ active: boolean; weight: number; isArchive: boolean }[]> => [{ active: true, weight: 1, isArchive: archiveState.hasArchive }],
   }),
 }));
 

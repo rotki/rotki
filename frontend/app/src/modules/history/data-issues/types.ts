@@ -21,6 +21,7 @@ export interface RemediationTimelineItem {
   readonly attribution?: string;
   readonly changedTransactionCount?: number;
   readonly customizedTransactionCount?: number;
+  readonly outcome?: string;
   readonly result?:
     | 'redecoding_failed'
     | 'redecoding_would_change_balance'

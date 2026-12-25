@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import type { RemediationTimelineItem } from '@/modules/history/data-issues/types';
 import { RuiButton, RuiIcon } from '@rotki/ui-library';
+import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { humanizeStrategy, strategyMessageKey } from '@/modules/history/data-issues/transforms';
+import { useBalanceCheckLabel } from '@/modules/history/data-issues/use-balance-check-label';
 import DateDisplay from '@/modules/shell/components/display/DateDisplay.vue';
 
 const { items } = defineProps<{
@@ -13,7 +15,12 @@ const emit = defineEmits<{
   review: [item: RemediationTimelineItem];
 }>();
 
+defineSlots<{ divergence: () => unknown }>();
+
 const { t } = useI18n({ useScope: 'global' });
+
+const { balanceCheckLabel } = useBalanceCheckLabel();
+const latestInvestigation = computed<number>(() => items.map(item => item.strategy).lastIndexOf('balance_divergence'));
 
 function getStrategyLabel(strategy: string): string {
   const key = strategyMessageKey(strategy);
@@ -25,6 +32,11 @@ function isFailure(item: RemediationTimelineItem): boolean {
 }
 
 function getResultText(item: RemediationTimelineItem): string | undefined {
+  if (item.strategy === 'balance_divergence') {
+    if (item.success === false)
+      return t('balance_divergence.failed');
+    return balanceCheckLabel(item.outcome);
+  }
   switch (item.result) {
     case 'redecoding_failed':
       return t('data_issues.detail.redecoding_failed');
@@ -52,7 +64,7 @@ function getResultText(item: RemediationTimelineItem): string | undefined {
           :name="isFailure(item) ? 'lu-circle-x' : item.success ? 'lu-circle-check' : 'lu-circle-dot'"
           :color="isFailure(item) ? 'error' : item.success ? 'success' : 'secondary'"
         />
-        <div class="flex flex-col">
+        <div class="flex min-w-0 grow flex-col">
           <span class="text-body-2 font-medium">
             {{ getStrategyLabel(item.strategy) }}
           </span>
@@ -95,6 +107,10 @@ function getResultText(item: RemediationTimelineItem): string | undefined {
             v-if="item.timestamp"
             class="text-caption text-rui-text-secondary"
             :timestamp="item.timestamp"
+          />
+          <slot
+            v-if="index === latestInvestigation"
+            name="divergence"
           />
         </div>
       </li>

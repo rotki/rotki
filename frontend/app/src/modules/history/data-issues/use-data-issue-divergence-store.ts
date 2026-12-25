@@ -1,5 +1,5 @@
 import type { HistoricalBalanceDivergenceResponse } from '@/modules/history/balances/types';
-import type { DataIssue } from '@/modules/history/data-issues/schemas';
+import type { AutoRemediationAttempt, DataIssue } from '@/modules/history/data-issues/schemas';
 import { get, set } from '@vueuse/shared';
 import { defineStore } from 'pinia';
 import { shallowRef } from 'vue';
@@ -65,10 +65,15 @@ export const useDataIssueDivergenceStore = defineStore('history/data-issue-diver
  * creates a new issue for the same wallet, asset and time bound.
  */
 export function dataIssueDivergenceKey(
-  issue: Pick<DataIssue, 'asset' | 'id' | 'kind' | 'location' | 'locationLabel' | 'missingCostBasisContext' | 'tsEnd'>,
+  issue: Pick<DataIssue, 'asset' | 'autoRemediationAttempts' | 'id' | 'kind' | 'location' | 'locationLabel' | 'missingCostBasisContext' | 'tsEnd'>,
 ): string {
   const effectiveTs = costBasisDivergenceTimestamp(issue);
+  const check = latestBalanceCheck(issue);
   if (issue.locationLabel && issue.asset)
-    return JSON.stringify([issue.id, issue.location, issue.locationLabel, issue.asset, Math.floor(effectiveTs / 1000)]);
+    return JSON.stringify([issue.id, issue.location, issue.locationLabel, issue.asset, Math.floor(effectiveTs / 1000), check?.timestamp, check?.outcome]);
   return `${issue.id}:${effectiveTs}`;
+}
+
+export function latestBalanceCheck(issue: Pick<DataIssue, 'autoRemediationAttempts'>): AutoRemediationAttempt | undefined {
+  return [...issue.autoRemediationAttempts].reverse().find(attempt => attempt.strategy === 'balance_divergence');
 }

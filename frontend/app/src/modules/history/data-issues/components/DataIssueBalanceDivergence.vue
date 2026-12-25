@@ -24,6 +24,7 @@ const emit = defineEmits<{
 
 const { t } = useI18n({ useScope: 'global' });
 const {
+  archiveUnavailable,
   available,
   boundaries,
   canSearch,
@@ -33,6 +34,7 @@ const {
   error,
   loading,
   missingArchive,
+  premium,
   repullState,
   search,
   searchTimestamp,
@@ -72,7 +74,7 @@ function viewBoundary(boundary: DivergenceBoundaryEvent): void {
   >
     <div class="flex items-center justify-between gap-2">
       <h3 class="inline-flex items-center gap-1 text-xs font-medium text-rui-text-secondary">
-        {{ t('balance_divergence.title') }}
+        {{ status ? t('balance_divergence.comparison') : t('balance_divergence.title') }}
         <RuiTooltip
           :open-delay="200"
           :options="{ placement: 'top' }"
@@ -100,6 +102,7 @@ function viewBoundary(boundary: DivergenceBoundaryEvent): void {
         </RuiTooltip>
       </h3>
       <RuiButton
+        v-if="premium"
         color="primary"
         variant="outlined"
         size="sm"
@@ -117,8 +120,19 @@ function viewBoundary(boundary: DivergenceBoundaryEvent): void {
         {{ status ? t('balance_divergence.search_again') : t('balance_divergence.action') }}
       </RuiButton>
     </div>
+    <p
+      v-if="!premium"
+      class="text-sm text-rui-text-secondary"
+    >
+      {{ t('balance_divergence.premium') }}
+    </p>
     <RuiAlert
-      v-if="missingArchive"
+      v-else-if="archiveUnavailable"
+      type="info"
+      :description="t('balance_divergence.unavailable', { chain: chainName })"
+    />
+    <RuiAlert
+      v-else-if="missingArchive"
       type="warning"
       data-testid="data-issue-divergence-missing-archive"
     >

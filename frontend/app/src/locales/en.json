@@ -2069,10 +2069,13 @@
     "chain": "Chain",
     "chain_missing_archive_node": "This check requires an archive node. No archive node is connected for {chain}. Add or connect one in {link}.",
     "checked": "Checked {probes} points.",
+    "comparison": "Historical balances",
     "difference": "Difference",
     "diverged_before_period": "The tracked and on-chain balances already differed before the selected period. Check an earlier period first.",
     "event": "Tx",
+    "failed": "Could not check the historical balance. Try again.",
     "first_diverged": "First diverged",
+    "investigating": "Checking historical balances…",
     "last_matching": "Last match",
     "location_label": "Location label",
     "match": "Match",
@@ -2082,10 +2085,12 @@
     "no_divergence": "The tracked and on-chain balances match at the end of the searched history. No persistent divergence to locate. Checked {probes} points.",
     "no_options": "No EVM location labels are available.",
     "onchain": "On-chain",
+    "premium": "Checking historical balances requires rotki Premium.",
     "search_again": "Search again",
     "search_failed": "The last search failed. See the activity dock for details.",
     "search_window": "Search this window",
     "settings_link": "RPC node settings",
+    "stale": "History changed. Check again for an up-to-date comparison.",
     "status": {
       "diverged": "Divergence found",
       "diverged_before_period": "Already diverged before period",
@@ -2097,6 +2102,7 @@
     "tracked": "Tracked",
     "tracked_higher": "At the first diverged event, the tracked balance is higher than on-chain.",
     "tracked_lower": "At the first diverged event, the tracked balance is lower than on-chain.",
+    "unavailable": "Archive access for {chain} is temporarily unavailable. Try again later.",
     "view_event": "View event"
   },
   "balance_view": {
@@ -3375,6 +3381,7 @@
     "detail": {
       "after_event": "After the event",
       "before_event": "Before the event",
+      "checked_balances": "Checked historical balances",
       "checked_customizations": "Checked customized transactions",
       "comparison": {
         "added": "Added",

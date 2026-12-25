@@ -3,6 +3,7 @@ import type { PaginationRequestPayload } from '@/modules/core/common/common-type
 import { NumericString } from '@rotki/common';
 import { z } from 'zod';
 import { logger } from '@/modules/core/common/logging/logging';
+import { HistoricalBalanceDivergenceResponse } from '@/modules/history/balances/types';
 import { IssueSeverity, IssueState } from '@/modules/history/data-issues/constants';
 
 export const DecodingComparisonEvent = z.object({
@@ -61,6 +62,8 @@ export const AutoRemediationAttempt = z.looseObject({
   attribution: z.string().optional(),
   changedTransactionCount: z.number().optional(),
   customizedTransactionCount: z.number().optional(),
+  divergence: HistoricalBalanceDivergenceResponse.optional().catch(undefined),
+  outcome: z.string().optional(),
   reason: z.string().optional(),
   result: z.enum([
     'redecoding_failed',

@@ -99,6 +99,11 @@ describe('data-issues table', () => {
     markedAssets.clear();
   });
 
+  it('should show the balance finding without replacing the issue state', () => {
+    const wrapper = createWrapper([createIssue({ autoRemediationAttempts: [{ outcome: 'diverged', strategy: 'balance_divergence' }] })]);
+    expect(wrapper.get('[data-testid=data-issue-investigation]').text()).toBe('balance_divergence.status.diverged');
+  });
+
   it('should open the earliest shortfall from a downstream cost basis row', async () => {
     const wrapper = createWrapper([createIssue({
       kind: IssueKind.MISSING_COST_BASIS,

@@ -1,6 +1,5 @@
 import type { z } from 'zod';
 import type { useHistoricalBalancesApi } from '@/modules/balances/api/use-historical-balances-api';
-import type { HistoricalBalanceDivergenceResponse } from '@/modules/history/balances/types';
 import type { DataIssue } from '@/modules/history/data-issues/schemas';
 import type { PinnedNames, PinnedPanelProps } from '@/modules/session/types';
 import { bigNumberify } from '@rotki/common';
@@ -12,9 +11,12 @@ import { createPinia, setActivePinia } from 'pinia';
 import { err, ok, type Result } from 'plainfp/result';
 import { afterEach, assert, beforeEach, describe, expect, it, vi } from 'vitest';
 import { effectScope, ref } from 'vue';
+import { beginSession, endSession } from '@/modules/core/session/session-lifecycle';
 import { Cancelled, type TaskError, TaskFailed } from '@/modules/core/tasks/task-result';
+import { HistoricalBalanceDivergenceResponse } from '@/modules/history/balances/types';
 import { IssueKind } from '@/modules/history/data-issues/constants';
 import { useDataIssueDivergence } from '@/modules/history/data-issues/use-data-issue-divergence';
+import { usePremiumStore } from '@/modules/premium/use-premium-store';
 
 const { enabled, nodes, fetchNodes, findDivergence, runTask, pin, requestNavigation, setHighlightTarget } = vi.hoisted(() => ({
   enabled: { value: true },
@@ -61,15 +63,16 @@ vi.mock('@/modules/core/common/use-supported-chains', () => ({
 
 vi.mock('@/modules/settings/api/use-evm-nodes-api', () => ({
   useEvmNodesApi: (chain: string): object => ({
-    fetchEvmNodes: async (): Promise<{ isArchive: boolean }[]> => {
+    fetchEvmNodes: async (): Promise<{ active: boolean; isArchive: boolean; weight: number }[]> => {
       fetchNodes(chain);
-      return [{ isArchive: nodes.archive }];
+      return [{ active: true, isArchive: nodes.archive, weight: 1 }];
     },
   }),
 }));
 
 function makeIssue(overrides: Partial<DataIssue> = {}): DataIssue {
   return createMock<DataIssue>({
+    autoRemediationAttempts: [],
     asset: 'ETH',
     kind: IssueKind.NEGATIVE_BALANCE,
     location: 'ethereum',
@@ -117,6 +120,7 @@ describe('useDataIssueDivergence bounded wallet search with independent view ins
   beforeEach(() => {
     scope = effectScope();
     setActivePinia(createPinia());
+    usePremiumStore().premium = true;
     vi.clearAllMocks();
     findDivergence.mockResolvedValue({ taskId: 1 });
     runTask.mockReset();
@@ -137,6 +141,7 @@ describe('useDataIssueDivergence bounded wallet search with independent view ins
       address: '0x0000000000000000000000000000000000000001',
       asset: 'ETH',
       evmChain: 'ethereum',
+      issueId: 7,
       toTimestamp: 1710000000,
     });
   });
@@ -164,6 +169,36 @@ describe('useDataIssueDivergence bounded wallet search with independent view ins
     expect(get(diagnostic.available)).toBe(false);
     await diagnostic.search();
     expect(findDivergence).not.toHaveBeenCalled();
+  });
+
+  it('should restore persisted boundaries without issuing another search', async () => {
+    const diagnostic = useDiagnostic(makeIssue({
+      autoRemediationAttempts: [{ divergence: HistoricalBalanceDivergenceResponse.parse(makeResult()), strategy: 'balance_divergence' }],
+    }));
+    await flushPromises();
+    expect(get(diagnostic.boundaries)[0]?.event.eventIdentifier).toBe(123);
+    expect(findDivergence).not.toHaveBeenCalled();
+  });
+
+  it('should skip node discovery and searches on free profiles', async () => {
+    usePremiumStore().premium = false;
+    const diagnostic = useDiagnostic(makeIssue());
+    await flushPromises();
+    expect(get(diagnostic.canSearch)).toBe(false);
+    await diagnostic.search();
+    expect(fetchNodes).not.toHaveBeenCalled();
+    expect(findDivergence).not.toHaveBeenCalled();
+  });
+
+  it('should discard a search that finished after the profile changed', async () => {
+    const first = useDiagnostic(makeIssue());
+    await flushPromises();
+    const search = first.search();
+    endSession();
+    beginSession();
+    await search;
+    expect(runTask).toHaveBeenCalledOnce();
+    expect(get(useDiagnostic(makeIssue()).boundaries)).toEqual([]);
   });
 
   it('should block queries without an archive node', async () => {
