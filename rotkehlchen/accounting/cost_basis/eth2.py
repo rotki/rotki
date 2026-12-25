@@ -325,13 +325,14 @@ class Eth2StakingCostBasis:
             (lot_amount := self._host.lots.amount_remaining(source_bucket)) > ZERO
         ):
             acb_sources = self._host.lots.acb_sources(source_bucket)
-            moved = self._host.lots.transfer(
+            # The rounded quantity can be smaller than the sum of all remaining lots.
+            moved = self._host.lots.extract(
                 source=source_bucket,
-                destination=target_bucket,
                 asset=A_ETH,
-                amount=lot_amount,
+                amount=None,
                 event=event,
             )
+            self._host.lots.deposit_lots(target_bucket, moved)
             self._host.lots.add_acb_sources(target_bucket, acb_sources)
             if not is_stale:
                 return

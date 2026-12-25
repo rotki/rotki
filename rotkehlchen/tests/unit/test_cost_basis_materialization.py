@@ -10,6 +10,7 @@ import pytest
 from more_itertools import peekable
 from sqlcipher3 import dbapi2 as sqlcipher
 
+from rotkehlchen.accounting.cost_basis.eth2 import validator_eth2_bucket
 from rotkehlchen.accounting.cost_basis.liquidity_pools import (
     allocate_proportional_total,
     group_liquidity_pool_operations,
@@ -79,7 +80,7 @@ from rotkehlchen.db.eth2 import DBEth2
 from rotkehlchen.db.filtering import HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.liquidity_pools import DBLiquidityPools
-from rotkehlchen.db.settings import ModifiableDBSettings
+from rotkehlchen.db.settings import DBSettings, ModifiableDBSettings
 from rotkehlchen.db.updates import RotkiDataUpdater
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import RemoteError, StaleHistoryError, remote_error_for_status
@@ -7197,6 +7198,44 @@ def test_asset_movement_match_rejects_dual_bucket_protocol_endpoint(
     incremental_rows = _rows(database)
     with patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', 1):
         assert incremental_rows == _full_rebuild_rows(database)
+
+
+@pytest.mark.parametrize('method', list(CostBasisMethod))
+def test_consolidation_moves_every_source_lot(
+        database: DBHandler,
+        method: CostBasisMethod,
+) -> None:
+    """A validator consolidation moves the whole inventory even if its total rounds down."""
+    with database.conn.read_ctx() as cursor:
+        accounting = _CostBasisPass(
+            settings=DBSettings(cost_basis_method=method),
+            rules=_Rules(database=database, cursor=cursor),
+            from_ts=None,
+            stored_basis={},
+            validator_types={10: ValidatorType.DISTRIBUTING, 20: ValidatorType.ACCUMULATING},
+        )
+    source, target = validator_eth2_bucket(10), validator_eth2_bucket(20)
+    accounting.lots.obtain(
+        source, '1', FVal(32), FVal(10), Timestamp(1),
+        order=2 if method == CostBasisMethod.LIFO else 0,
+    )
+    accounting.lots.obtain(source, '2', FVal('1e-80'), FVal(2), Timestamp(2), order=1)
+    event = make_evm_event(
+        timestamp=Timestamp(3),
+        event_type=HistoryEventType.INFORMATIONAL,
+        event_subtype=HistoryEventSubType.CONSOLIDATE,
+        amount='0',
+        counterparty=CPT_ETH2,
+    )
+    event.identifier = 3
+    event.extra_data = {'source_validator_index': 10, 'target_validator_index': 20}
+    assert accounting.eth2.handle_informational_event(event, is_stale=True)
+    assert accounting.lots.amount_remaining(source) == ZERO
+    assert accounting.lots.basis_remaining(source) == ZERO
+    assert accounting.lots.basis_remaining(target) == FVal(320)
+    assert accounting.restore_checkpoint(accounting.serialize_checkpoint()) is not None
+    accounting.lots.spend(target, A_ETH, FVal(32), Timestamp(4))
+    assert accounting.lots.amount_remaining(target) == FVal('1e-80')
 
 
 @pytest.mark.usefixtures('queried_prices')
