@@ -1,5 +1,5 @@
 import type { HistoricalBalanceDivergencePayload, HistoricalBalanceDivergenceResponse } from '@/modules/history/balances/types';
-import type { DataIssue } from '@/modules/history/data-issues/schemas';
+import type { AutoRemediationAttempt, DataIssue } from '@/modules/history/data-issues/schemas';
 import { get } from '@vueuse/shared';
 import { storeToRefs } from 'pinia';
 import { computed, type ComputedRef, type MaybeRefOrGetter, type Ref, toValue } from 'vue';
@@ -30,7 +30,7 @@ interface UseDataIssueDivergenceReturn {
   missingArchive: ComputedRef<boolean>;
   repullState: ComputedRef<RepullState | undefined>;
   search: () => Promise<void>;
-  /** Effective inclusive upper bound (ms) queried on-chain and shown in the scope tooltip. */
+  /** Inclusive cutoff (ms) for the displayed comparison or the next search. */
   searchTimestamp: ComputedRef<number>;
   status: ComputedRef<HistoricalBalanceDivergenceResponse['status'] | undefined>;
   summary: ComputedRef<string | undefined>;
@@ -52,10 +52,13 @@ export function useDataIssueDivergence(issue: MaybeRefOrGetter<DataIssue>): UseD
   const key = computed<string>(() => dataIssueDivergenceKey(toValue(issue)));
   const { premium } = storeToRefs(usePremiumStore());
   const { investigating } = storeToRefs(useDataIssueRemediationStore());
-  const divergence = useBalanceDivergence(() => {
+  const savedCheck = computed<AutoRemediationAttempt | undefined>(() => {
     const current = get(key);
-    return get(results).get(current) ?? (store.repulls.get(current) === 'updated' ? undefined : latestBalanceCheck(toValue(issue))?.divergence);
+    if (get(results).has(current) || store.repulls.get(current) === 'updated')
+      return undefined;
+    return latestBalanceCheck(toValue(issue));
   });
+  const divergence = useBalanceDivergence(() => get(results).get(get(key)) ?? get(savedCheck)?.divergence);
   const { pin } = usePinnedPanel(PinnedNames.BALANCE_DIVERGENCE);
 
   const chain = computed<string | undefined>(() => matchChain(toValue(issue).location));
@@ -63,7 +66,11 @@ export function useDataIssueDivergence(issue: MaybeRefOrGetter<DataIssue>): UseD
     const selectedChain = get(chain);
     return selectedChain ? getChainName(selectedChain) : '';
   });
-  const searchTimestamp = computed<number>(() => costBasisDivergenceTimestamp(toValue(issue)));
+  const requestTimestamp = computed<number>(() => costBasisDivergenceTimestamp(toValue(issue)));
+  const searchTimestamp = computed<number>(() => {
+    const saved = get(savedCheck);
+    return saved?.divergence && saved.toTimestamp !== undefined ? saved.toTimestamp * 1000 : get(requestTimestamp);
+  });
 
   const payload = computed<HistoricalBalanceDivergencePayload | undefined>(() => {
     const current = toValue(issue);
@@ -82,7 +89,7 @@ export function useDataIssueDivergence(issue: MaybeRefOrGetter<DataIssue>): UseD
       asset: current.asset,
       evmChain,
       issueId: current.id,
-      toTimestamp: Math.floor(get(searchTimestamp) / 1000),
+      toTimestamp: Math.floor(get(requestTimestamp) / 1000),
     };
   });
 
@@ -109,13 +116,15 @@ export function useDataIssueDivergence(issue: MaybeRefOrGetter<DataIssue>): UseD
 
     const sameSession = captureSession();
     const searchKey = get(key);
+    const previous = get(divergence.result);
     store.setRunning(searchKey, true);
     try {
       await divergence.find(scope);
       if (!sameSession())
         return;
-      if (get(divergence.result)) {
-        store.setResult(searchKey, get(divergence.result));
+      const result = get(divergence.result);
+      if (result && result !== previous) {
+        store.setResult(searchKey, result);
         store.setRepull(searchKey);
       }
       store.setError(searchKey, get(divergence.error));

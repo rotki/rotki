@@ -1,11 +1,10 @@
 import type { z } from 'zod';
 import type { useHistoricalBalancesApi } from '@/modules/balances/api/use-historical-balances-api';
-import type { DataIssue } from '@/modules/history/data-issues/schemas';
 import type { PinnedNames, PinnedPanelProps } from '@/modules/session/types';
 import { bigNumberify } from '@rotki/common';
 import { createMock } from '@test/utils/create-mock';
 import { mockUseTaskHandler } from '@test/utils/mocks/task-runner';
-import { flushPromises } from '@vue/test-utils';
+import { flushPromises, mount } from '@vue/test-utils';
 import { get, set } from '@vueuse/core';
 import { createPinia, setActivePinia } from 'pinia';
 import { err, ok, type Result } from 'plainfp/result';
@@ -14,7 +13,9 @@ import { effectScope, ref } from 'vue';
 import { beginSession, endSession } from '@/modules/core/session/session-lifecycle';
 import { Cancelled, type TaskError, TaskFailed } from '@/modules/core/tasks/task-result';
 import { HistoricalBalanceDivergenceResponse } from '@/modules/history/balances/types';
-import { IssueKind } from '@/modules/history/data-issues/constants';
+import DataIssueBalanceDivergence from '@/modules/history/data-issues/components/DataIssueBalanceDivergence.vue';
+import { IssueKind, IssueState } from '@/modules/history/data-issues/constants';
+import { AutoRemediationAttempt, type DataIssue } from '@/modules/history/data-issues/schemas';
 import { useDataIssueDivergence } from '@/modules/history/data-issues/use-data-issue-divergence';
 import { dataIssueDivergenceKey, useDataIssueDivergenceStore } from '@/modules/history/data-issues/use-data-issue-divergence-store';
 import { usePremiumStore } from '@/modules/premium/use-premium-store';
@@ -179,6 +180,44 @@ describe('useDataIssueDivergence bounded wallet search with independent view ins
     await flushPromises();
     expect(get(diagnostic.boundaries)[0]?.event.eventIdentifier).toBe(123);
     expect(findDivergence).not.toHaveBeenCalled();
+  });
+
+  it('should show a closed shortfall’s saved cutoff until a manual search checks the issue end', async () => {
+    const issue = makeIssue({
+      autoRemediationAttempts: [AutoRemediationAttempt.parse({
+        divergence: makeResult({ firstDiverged: null, status: 'no_divergence' }),
+        strategy: 'balance_divergence',
+        toTimestamp: 1,
+      })],
+      kind: IssueKind.MISSING_COST_BASIS,
+      missingCostBasisContext: undefined,
+      state: IssueState.RESOLVED,
+      tsEnd: 2000,
+    });
+    const wrapper = mount(DataIssueBalanceDivergence, {
+      global: {
+        stubs: {
+          DateDisplay: { props: ['timestamp'], template: '<span>{{ timestamp }}</span>' },
+          DivergenceComparison: true,
+          DivergenceOutcome: true,
+          I18nT: { template: '<span><slot name="date" /></span>' },
+          RuiTooltip: { template: '<span><slot /></span>' },
+        },
+      },
+      props: { issue },
+    });
+    await flushPromises();
+    const tooltip = wrapper.get('[data-testid="data-issue-divergence-scope"]');
+    const search = wrapper.get('[data-testid="data-issue-find-divergence"]');
+    expect(tooltip.text()).toBe('1000');
+    runTask.mockResolvedValueOnce(err(Cancelled({ message: 'cancelled' })));
+    await search.trigger('click');
+    await flushPromises();
+    expect(tooltip.text()).toBe('1000');
+    await search.trigger('click');
+    await flushPromises();
+    expect(findDivergence).toHaveBeenCalledWith(expect.objectContaining({ toTimestamp: 2 }));
+    expect(tooltip.text()).toBe('2000');
   });
 
   it('should skip node discovery and searches on free profiles', async () => {

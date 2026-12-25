@@ -73,6 +73,7 @@ export const AutoRemediationAttempt = z.looseObject({
   strategy: z.string(),
   success: z.boolean().optional(),
   timestamp: z.number().optional(),
+  toTimestamp: z.number().optional(),
   transactions: StoredComparisons.optional(),
 });
 
