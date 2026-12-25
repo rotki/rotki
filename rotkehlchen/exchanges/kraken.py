@@ -26,9 +26,12 @@ from rotkehlchen.constants import (
 )
 from rotkehlchen.constants.assets import A_ETH2, A_KFEE, A_USD
 from rotkehlchen.db.constants import (
+    HISTORY_MAPPING_KEY_STATE,
     KRAKEN_ACCOUNT_TYPE_KEY,
     KRAKEN_FUTURES_API_KEY_KEY,
     KRAKEN_FUTURES_API_SECRET_KEY,
+    SQL_VARIABLE_CHUNK_SIZE,
+    HistoryMappingState,
 )
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.settings import CachedSettings
@@ -72,6 +75,7 @@ from rotkehlchen.types import (
 )
 from rotkehlchen.utils.misc import (
     combine_dicts,
+    get_chunks,
     pairwise,
     timestamp_to_date,
     ts_ms_to_sec,
@@ -895,6 +899,100 @@ class Kraken(ExchangeInterface, ExchangeWithExtras, SignatureGeneratorMixin):
 
         return swap_events + unconverted_adjustments, Timestamp(max_ts)
 
+    def _delete_incomplete_swaps(
+            self,
+            trade_events: list[HistoryEvent],
+            swap_events: Sequence[SwapEvent | HistoryEvent],
+    ) -> None:
+        """Delete the swaps that earlier queries saved for trades they saw only part of.
+
+        A swap is saved under its trade's refid and the timestamp of the earliest ledger
+        entry that was processed. A query that lost the older entries of a trade, as every
+        query of several pages did while Kraken's count broke the paging, saved the rest as
+        a swap with a zero side or without its fee, and under an identifier of its own if
+        the entries it had were newer by a millisecond or more. That swap stays next to the
+        complete one, or keeps it from being inserted where both have the same identifier.
+
+        For each trade of `swap_events` that has both sides, this deletes what is saved
+        under the refid with the timestamp of any other entry of the trade, and what is
+        saved under the trade's own identifier if that has a zero side. A swap the user
+        customized is kept, and so is a trade that still has a zero side, which is how a
+        dust trade looks.
+        """
+        sides = (HistoryEventSubType.SPEND, HistoryEventSubType.RECEIVE)
+        complete: set[str] = set()
+        zero_sided: set[str] = set()
+        for event in swap_events:
+            if not isinstance(event, SwapEvent):
+                continue
+
+            complete.add(event.group_identifier)
+            if event.amount == ZERO and event.event_subtype in sides:
+                zero_sided.add(event.group_identifier)
+
+        if len(complete := complete - zero_sided) == 0:
+            return
+
+        timestamps_by_refid: defaultdict[str, set[TimestampMS]] = defaultdict(set)
+        for trade_event in trade_events:
+            timestamps_by_refid[trade_event.group_identifier].add(trade_event.timestamp)
+
+        candidates: set[str] = set()
+        for refid, timestamps in timestamps_by_refid.items():
+            identifiers = {
+                create_group_identifier_from_unique_id(
+                    location=self.location,
+                    unique_id=f'{refid}{timestamp}',
+                ) for timestamp in timestamps
+            }
+            if not identifiers.isdisjoint(complete):
+                candidates |= identifiers
+
+        incomplete: set[str] = set()
+        with self.db.conn.read_ctx() as cursor:
+            for chunk in get_chunks(list(candidates), n=SQL_VARIABLE_CHUNK_SIZE):
+                incomplete.update(
+                    group_identifier for group_identifier, has_zero_side in cursor.execute(
+                        'SELECT group_identifier, MAX(subtype IN (?, ?) AND amount=?) '
+                        'FROM history_events '
+                        f'WHERE group_identifier IN ({",".join("?" * len(chunk))}) '
+                        'GROUP BY group_identifier',
+                        (*(side.serialize() for side in sides), str(ZERO), *chunk),
+                    ) if group_identifier not in complete or has_zero_side == 1
+                )
+
+        if len(incomplete) == 0:
+            return
+
+        deleted = 0
+        with self.db.user_write() as write_cursor:
+            for chunk in get_chunks(list(incomplete), n=SQL_VARIABLE_CHUNK_SIZE):
+                placeholders = ','.join('?' * len(chunk))
+                customized = {row[0] for row in write_cursor.execute(
+                    'SELECT DISTINCT he.group_identifier FROM history_events he '
+                    'JOIN history_events_mappings hem ON hem.parent_identifier=he.identifier '
+                    f'WHERE hem.name=? AND hem.value=? AND he.group_identifier IN ({placeholders})',  # noqa: E501
+                    (
+                        HISTORY_MAPPING_KEY_STATE,
+                        HistoryMappingState.CUSTOMIZED.serialize_for_db(),
+                        *chunk,
+                    ),
+                )}
+                if len(to_delete := [x for x in chunk if x not in customized]) == 0:
+                    continue
+
+                deleted += self.history_events_db.delete_events_and_track(
+                    write_cursor=write_cursor,
+                    where_clause=f'WHERE group_identifier IN ({",".join("?" * len(to_delete))})',
+                    where_bindings=tuple(to_delete),
+                )
+
+        if deleted != 0:
+            log.info(
+                'Deleted %s events of Kraken swaps that earlier queries saved incomplete',
+                deleted,
+            )
+
     def process_kraken_raw_events(
             self,
             events: list[dict[str, Any]],
@@ -995,6 +1093,7 @@ class Kraken(ExchangeInterface, ExchangeWithExtras, SignatureGeneratorMixin):
             trade_events=trade_events,
             adjustments=adjustment_events,
         )
+        self._delete_incomplete_swaps(trade_events=trade_events, swap_events=swap_events)
         final_events.extend(swap_events)
         return final_events, start_ts if with_errors else end_ts
 

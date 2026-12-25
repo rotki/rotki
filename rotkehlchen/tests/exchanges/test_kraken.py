@@ -8,7 +8,7 @@ from http import HTTPStatus
 from http.client import RemoteDisconnected
 from pathlib import Path
 from threading import Event
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import _patch, call, patch
 from uuid import uuid4
 
@@ -31,6 +31,7 @@ from rotkehlchen.constants.assets import (
     A_ETH,
     A_ETH2,
     A_GRT,
+    A_KFEE,
     A_KSM,
     A_USD,
     A_USDC,
@@ -38,6 +39,7 @@ from rotkehlchen.constants.assets import (
 )
 from rotkehlchen.constants.limits import FREE_HISTORY_EVENTS_LIMIT
 from rotkehlchen.constants.resolver import strethaddress_to_identifier
+from rotkehlchen.db.constants import HISTORY_MAPPING_KEY_STATE, HistoryMappingState
 from rotkehlchen.db.custom_assets import DBCustomAssets
 from rotkehlchen.db.filtering import HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
@@ -45,7 +47,7 @@ from rotkehlchen.db.settings import ModifiableDBSettings
 from rotkehlchen.errors.asset import UnknownAsset
 from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.errors.serialization import DeserializationError
-from rotkehlchen.exchanges.kraken import Kraken
+from rotkehlchen.exchanges.kraken import Kraken, KrakenApiMethod
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.events.structures.asset_movement import create_asset_movement_with_fee
 from rotkehlchen.history.events.structures.base import HistoryBaseEntryType, HistoryEvent
@@ -201,6 +203,221 @@ def test_partial_history_query_saves_events_without_advancing_range(kraken: Krak
             'SELECT COUNT(*) FROM used_query_ranges WHERE name=?',
             (f'{Location.KRAKEN!s}_history_events_{kraken.name}',),
         ).fetchone()[0] == 0
+
+
+KRAKEN_LEDGER_PAGE_SIZE = 50
+
+
+def _make_paged_ledger(total: int) -> tuple[list[tuple[str, dict[str, Any]]], int]:
+    """Build `total` ledger entries newest first, as Kraken pages them, with the two legs
+    of trade TRADE-1 on either side of the boundary of the last page.
+
+    Returns the entries and the index of the trade's first (newer) leg.
+    """
+    trade_leg_index = (total - 1) // KRAKEN_LEDGER_PAGE_SIZE * KRAKEN_LEDGER_PAGE_SIZE - 1
+    entries: list[tuple[str, dict[str, Any]]] = []
+    for index in range(total):
+        entry = {
+            'aclass': 'currency',
+            'fee': '0',
+            'balance': '1',
+            'time': str(1_700_000_000 - index * 60),
+            'subtype': '',
+        }
+        if index == trade_leg_index:
+            entry |= {
+                'refid': 'TRADE-1',
+                'type': 'trade',
+                'asset': 'ZEUR',
+                'amount': '100',
+            }
+        elif index == trade_leg_index + 1:
+            entry |= {
+                'refid': 'TRADE-1',
+                'type': 'trade',
+                'asset': 'XXBT',
+                'amount': '-0.01',
+                'time': str(1_700_000_000 - trade_leg_index * 60 - 0.0005),
+            }
+        else:
+            entry |= {
+                'refid': f'STAKE-{index}',
+                'type': 'staking',
+                'asset': 'XETH',
+                'amount': '0.001',
+            }
+        entries.append((f'L{index}', entry))
+
+    return entries, trade_leg_index
+
+
+def _query_paged_ledger(
+        kraken: MockKraken,
+        entries: list[tuple[str, dict[str, Any]]],
+        failing_offset: int | None = None,
+) -> tuple[list[int], list[str]]:
+    """Run a Kraken history query against `entries`, served the way Kraken pages Ledgers
+    with cursors: pages of 50 entries, each but the last naming the cursor of the next.
+
+    Returns the offset of each requested Ledgers page and every API method called.
+    """
+    offsets: list[int] = []
+    methods: list[str] = []
+    mock_api_query = kraken.api_query
+
+    def api_query(method: KrakenApiMethod, req: dict | None = None) -> dict:
+        methods.append(method)
+        if method != 'Ledgers':
+            return mock_api_query(method, req)
+
+        assert req is not None
+        offsets.append(offset := int(req.get('cursor', 'page-0').removeprefix('page-')))
+        if offset == failing_offset:
+            raise RemoteError('Kraken remote error')
+
+        page: dict[str, Any] = {
+            'ledger': dict(entries[offset:offset + KRAKEN_LEDGER_PAGE_SIZE]),
+            'count': None,
+        }
+        if offset + KRAKEN_LEDGER_PAGE_SIZE < len(entries):
+            page['cursor'] = {'next': f'page-{offset + KRAKEN_LEDGER_PAGE_SIZE}'}
+        return page
+
+    with (
+        patch('rotkehlchen.exchanges.exchange.ts_now', return_value=Timestamp(1_800_000_000)),
+        patch.object(kraken, 'api_query', side_effect=api_query),
+    ):
+        kraken.query_history_events()
+
+    return offsets, methods
+
+
+def _query_ledger_losing_the_last_page(
+        kraken: MockKraken,
+        entries: list[tuple[str, dict[str, Any]]],
+) -> None:
+    """Run a Kraken history query the way it went before Kraken's count change was
+    handled: the last page was never fetched and the rest was saved as a partial result."""
+    lost = len(entries) % KRAKEN_LEDGER_PAGE_SIZE or KRAKEN_LEDGER_PAGE_SIZE
+    with patch.object(
+        kraken,
+        '_query_ledgers',
+        return_value=([entry for _, entry in entries[:-lost]], True),
+    ):
+        kraken.query_history_events()
+
+
+def _get_kraken_swaps(kraken: MockKraken) -> list[tuple[int, HistoryEventSubType, Asset, FVal]]:
+    """The identifier, subtype, asset and amount of each saved Kraken swap event"""
+    with kraken.db.conn.read_ctx() as cursor:
+        events = DBHistoryEvents(kraken.db).get_history_events_internal(
+            cursor=cursor,
+            filter_query=HistoryEventFilterQuery.make(location=Location.KRAKEN),
+        )
+
+    return [
+        (event.identifier, event.event_subtype, event.asset, event.amount)  # type: ignore[misc]  # events read from the DB have an identifier
+        for event in events if isinstance(event, SwapEvent)
+    ]
+
+
+@pytest.mark.parametrize('legs_in_same_millisecond', [False, True])
+def test_swap_saved_with_a_zero_side_is_replaced_by_the_complete_trade(
+        kraken: MockKraken,
+        legs_in_same_millisecond: bool,
+) -> None:
+    """A query that lost the older leg of a trade saved a swap with a zero side. Once the
+    whole trade is queried, that swap must give way to the complete one, whether it was
+    saved under the same identifier (same leg timestamps) or under one of its own."""
+    entries, trade_leg_index = _make_paged_ledger(103)
+    received, spent = entries[trade_leg_index][1], entries[trade_leg_index + 1][1]
+    if legs_in_same_millisecond:
+        spent['time'] = received['time']
+
+    _query_ledger_losing_the_last_page(kraken, entries)
+    assert [swap[1:] for swap in _get_kraken_swaps(kraken)] == [
+        (HistoryEventSubType.SPEND, A_USD, ZERO),
+        (HistoryEventSubType.RECEIVE, A_EUR, FVal(received['amount'])),
+    ]
+
+    _query_paged_ledger(kraken, entries)
+    assert [swap[1:] for swap in _get_kraken_swaps(kraken)] == [
+        (HistoryEventSubType.SPEND, A_BTC, -FVal(spent['amount'])),
+        (HistoryEventSubType.RECEIVE, A_EUR, FVal(received['amount'])),
+    ]
+
+
+def test_swap_saved_without_its_fee_is_replaced_by_the_complete_trade(kraken: MockKraken) -> None:
+    """A query that lost only the older fee entry of a trade saved a swap that looks whole,
+    under an identifier of its own. The complete trade must not be added next to it."""
+    entries, trade_leg_index = _make_paged_ledger(103)
+    received, spent = entries[trade_leg_index][1], entries[trade_leg_index + 1][1]
+    fee = received | {'asset': 'KFEE', 'amount': '0.00', 'fee': '1.145'}
+    trade_time = int(received['time'])
+    received['time'], spent['time'], fee['time'] = (
+        str(trade_time + offset) for offset in (0.0006, 0.0004, -0.5)
+    )
+    for index, entry in enumerate((received, spent, fee), start=trade_leg_index - 1):
+        entries[index] = (f'L{index}', entry)  # the fee entry is the only one on the last page
+
+    _query_ledger_losing_the_last_page(kraken, entries)
+    swap_without_fee = [
+        (HistoryEventSubType.SPEND, A_BTC, -FVal(spent['amount'])),
+        (HistoryEventSubType.RECEIVE, A_EUR, FVal(received['amount'])),
+    ]
+    assert [swap[1:] for swap in _get_kraken_swaps(kraken)] == swap_without_fee
+
+    _query_paged_ledger(kraken, entries)
+    assert [swap[1:] for swap in _get_kraken_swaps(kraken)] == [
+        *swap_without_fee,
+        (HistoryEventSubType.FEE, A_KFEE, FVal('1.145')),
+    ]
+
+
+def test_customized_incomplete_swap_is_kept(kraken: MockKraken) -> None:
+    """A swap with a zero side that the user edited must survive the query of the complete
+    trade, which is then saved next to it."""
+    entries, _ = _make_paged_ledger(103)
+    _query_ledger_losing_the_last_page(kraken, entries)
+    incomplete_swap = _get_kraken_swaps(kraken)
+    with kraken.db.user_write() as write_cursor:
+        write_cursor.execute(
+            'INSERT INTO history_events_mappings(parent_identifier, name, value) VALUES(?, ?, ?)',
+            (
+                incomplete_swap[0][0],
+                HISTORY_MAPPING_KEY_STATE,
+                HistoryMappingState.CUSTOMIZED.serialize_for_db(),
+            ),
+        )
+
+    _query_paged_ledger(kraken, entries)
+    assert len(swaps := _get_kraken_swaps(kraken)) == 4
+    assert all(swap in swaps for swap in incomplete_swap)
+
+
+def test_dust_trade_with_a_zero_side_is_not_deleted(kraken: MockKraken) -> None:
+    """A trade whose other side rounds to zero has a single ledger entry and is a swap with
+    a zero side for good. Querying it again must leave it alone, also when a complete trade
+    is queried along with it."""
+    entries, trade_leg_index = _make_paged_ledger(103)
+    entries[trade_leg_index - 2][1].update(
+        {'refid': 'DUST-1', 'type': 'trade', 'asset': 'ZEUR', 'amount': '0.0001'},
+    )
+    _query_paged_ledger(kraken, entries)
+    assert len(swaps := _get_kraken_swaps(kraken)) == 4
+    assert [swap[2:] for swap in swaps].count((A_USD, ZERO)) == 1
+
+    with kraken.db.user_write() as write_cursor:
+        write_cursor.execute('DELETE FROM used_query_ranges')
+    with patch.object(
+        kraken.history_events_db,
+        'delete_events_and_track',
+        wraps=kraken.history_events_db.delete_events_and_track,
+    ) as delete_events:
+        _query_paged_ledger(kraken, entries)
+
+    assert delete_events.call_count == 0
+    assert _get_kraken_swaps(kraken) == swaps
 
 
 def test_kraken_connection_reset_does_not_notify_user(kraken: Kraken) -> None:
