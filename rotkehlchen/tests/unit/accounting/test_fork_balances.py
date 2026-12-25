@@ -749,12 +749,20 @@ def test_prefork_parent_debit_preserves_unaffected_lot(
 
 @pytest.mark.parametrize('wallet_based', [False, True])
 @pytest.mark.parametrize('destination_only', [True, False])
+@pytest.mark.parametrize('checkpoint_interval', [1, 10_000])
+@pytest.mark.parametrize('method', [CostBasisMethod.FIFO, CostBasisMethod.ACB])
+@pytest.mark.parametrize('both_on_btc', [True, False])
 def test_prefork_transfer_with_one_address_on_bch(
         database: DBHandler,
         wallet_based: bool,
         destination_only: bool,
+        both_on_btc: bool,
+        monkeypatch: pytest.MonkeyPatch,
+        checkpoint_interval: int,
+        method: CostBasisMethod,
 ) -> None:
-    """BCH sees just one side of the transfer already recorded between two BTC wallets."""
+    """One chain sees an owned transfer while the other sees only one side of it."""
+    monkeypatch.setattr('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', checkpoint_interval)  # noqa: E501
     add_accounting_rule(database, HistoryEventType.RECEIVE)
     add_accounting_rule(database, HistoryEventType.SPEND)
     sender = '1KAt6STtisWMMVo5XGdos9P7DBNNsFfjx7'
@@ -762,29 +770,56 @@ def test_prefork_transfer_with_one_address_on_bch(
     cash = 'bitcoincash:qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6a'
     buy, transfer, sale = (Timestamp(BTC_BCH_FORK_TS + n) for n in (-2, -1, 1))
     tx = BTCTxId('77' * 32)
-    _, _, duplicate, sale_id = run_cost_basis(database, [
-        history_event(buy, LOCATION_BITCOIN, HistoryEventType.RECEIVE, asset=A_BTC,
-                      amount=1, location_label=sender),
-        BitcoinEvent(
-            tx_ref=tx, sequence_index=0, timestamp=TimestampMS(transfer * 1000),
-            location=LOCATION_BITCOIN, location_label=sender,
-            event_type=HistoryEventType.TRANSFER, event_subtype=HistoryEventSubType.NONE,
-            asset=A_BTC, amount=FVal(1), notes=f'Transfer 1 BTC to {destination}',
+    buy_on_btc = both_on_btc or not destination_only
+    buy_id, _, single_id, sale_id = run_cost_basis(database, [
+        history_event(
+            buy, LOCATION_BITCOIN if buy_on_btc else LOCATION_BITCOIN_CASH,
+            HistoryEventType.RECEIVE, asset=A_BTC if buy_on_btc else A_BCH,
+            amount=1, location_label=sender,
         ),
         BitcoinEvent(
             tx_ref=tx, sequence_index=0, timestamp=TimestampMS(transfer * 1000),
-            location=LOCATION_BITCOIN_CASH, location_label=cash if destination_only else sender,
+            location=LOCATION_BITCOIN if both_on_btc else LOCATION_BITCOIN_CASH,
+            location_label=sender,
+            event_type=HistoryEventType.TRANSFER, event_subtype=HistoryEventSubType.NONE,
+            asset=A_BTC if both_on_btc else A_BCH, amount=FVal(1),
+            notes=(
+                f'Transfer 1 BTC to {destination}' if both_on_btc else f'Transfer 1 BCH to {cash}'
+            ),
+        ),
+        BitcoinEvent(
+            tx_ref=tx, sequence_index=0, timestamp=TimestampMS(transfer * 1000),
+            location=LOCATION_BITCOIN_CASH if both_on_btc else LOCATION_BITCOIN,
+            location_label=(cash if both_on_btc else destination) if destination_only else sender,
             event_type=HistoryEventType.RECEIVE if destination_only else HistoryEventType.SPEND,
-            event_subtype=HistoryEventSubType.NONE, asset=A_BCH, amount=FVal(1),
+            event_subtype=HistoryEventSubType.NONE, asset=A_BCH if both_on_btc else A_BTC,
+            amount=FVal(1),
         ),
         history_event(sale, LOCATION_BITCOIN_CASH, HistoryEventType.SPEND, asset=A_BCH,
                       amount=1, location_label=cash),
     ], {(A_BTC, buy): 100, (A_BTC, transfer): 150, (A_BCH, sale): 200},
-        wallet_based_cost_tracking=wallet_based)
-    summary = query_pnl_report_summary(database, HistoryEventFilterQuery.make())
-    assert summary['totals']['income_taxable_pnl'] == '100'
+        method=method, wallet_based_cost_tracking=wallet_based)
+    totals = query_pnl_report_summary(database, HistoryEventFilterQuery.make())['totals']
+    assert totals['income_taxable_pnl'] == '100'
+    assert totals['disposals_taxable_pnl'] == '100'
     with database.conn.read_ctx() as cursor:
-        assert cursor.execute(
-            'SELECT event_identifier, basis_removed, post_spend_basis_remaining '
-            'FROM event_cost_basis WHERE event_identifier IN (?, ?)', (duplicate, sale_id),
-        ).fetchall() == [(sale_id, '100', '0')]
+        if both_on_btc:
+            assert cursor.execute(
+                'SELECT 1 FROM event_cost_basis WHERE event_identifier=?', (single_id,),
+            ).fetchone() is None
+        removed, remaining, lots = cursor.execute(
+            'SELECT basis_removed, post_spend_basis_remaining, lots_consumed_json '
+            'FROM event_cost_basis WHERE event_identifier=?', (sale_id,),
+        ).fetchone()
+        assert (removed, remaining) == ('100', '0')
+        assert json.loads(lots)[0]['lot_id'] == str(buy_id)
+    if destination_only or both_on_btc:
+        btc_sale, = run_cost_basis(database, [
+            history_event(sale + 1, LOCATION_BITCOIN, HistoryEventType.SPEND, asset=A_BTC,
+                          amount=1, location_label=destination),
+        ], {(A_BTC, Timestamp(sale + 1)): 200})
+        with database.conn.read_ctx() as cursor:
+            assert cursor.execute(
+                'SELECT basis_removed, post_spend_basis_remaining FROM event_cost_basis '
+                'WHERE event_identifier=?', (btc_sale,),
+            ).fetchone() == ('100', '0')

@@ -16,7 +16,7 @@ of the PnL report are not applied.
 import json
 import logging
 import time
-from collections import Counter
+from collections import defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from decimal import getcontext, localcontext
@@ -249,46 +249,89 @@ COST_BASIS_ISSUE_KINDS: Final = (
 BASIS_TRANSFER_TRANSIT_LOCATION: Final = 'basis_transfer'
 
 
-def _exclude_shared_bitcoin_history(events: list[HistoryBaseEntry]) -> list[HistoryBaseEntry]:
-    """Count both sides of owned BTC transfers when matching shared pre-fork history.
+type _BitcoinEffect = tuple[TimestampMS, str | None, EventDirection, FVal, str | None]
 
-    Tracking only the recipient on BCH turns the same transaction into a plain receive.
-    Keep the original BTC event and skip a BCH event only if all its effects are present.
+
+class _SharedBitcoinTransfer(NamedTuple):
+    outgoing: HistoryBaseEntry
+    source: Bucket
+    incoming: HistoryBaseEntry
+    destination: Bucket
+
+
+def _exclude_shared_bitcoin_history(
+        events: list[HistoryBaseEntry],
+        transfers: dict[int, _SharedBitcoinTransfer],
+) -> list[HistoryBaseEntry]:
+    """Combine the owned address effects decoded on either side of the BTC/BCH fork.
+
+    When only BCH knows both addresses, move the lot between the BCH-only address and
+    the shared BTC address. The latter's surviving holdings pass to BCH at the fork.
     """
     cutoff = BTC_BCH_FORK_TS * 1000
     if not events or events[0].timestamp >= cutoff:
         return events
 
-    def effects(
-            event: HistoryBaseEntry,
-    ) -> list[tuple[TimestampMS, str | None, EventDirection, FVal, str | None]]:
+    def effects(event: HistoryBaseEntry) -> list[tuple[_BitcoinEffect, Bucket]]:
         tx_ref = event.tx_ref.lower() if isinstance(event, BitcoinEvent) and event.tx_ref else None
         return [
-            (event.timestamp, wallet_pool(bucket).location_label, direction, event.amount, tx_ref)
+            (
+                (event.timestamp, wallet_pool(bucket).location_label, direction, event.amount, tx_ref),  # noqa: E501
+                bucket,
+            )
             for bucket, direction in Bucket.from_event(event)
         ]
 
-    bitcoin = Counter(
-        effect
-        for event in events
-        if event.timestamp < cutoff and event.location == LOCATION_BITCOIN and
-        event.asset == A_BTC and event.location_label
-        for effect in effects(event)
-    )
+    bitcoin: defaultdict[_BitcoinEffect, list[tuple[HistoryBaseEntry, Bucket]]] = defaultdict(list)
+    for event in events:
+        if event.timestamp >= cutoff:
+            break
+        if event.location == LOCATION_BITCOIN and event.asset == A_BTC and event.location_label:
+            for key, bucket in effects(event):
+                bitcoin[key].append((event, bucket))
+
     if len(bitcoin) == 0:
         return events
 
-    filtered: list[HistoryBaseEntry] = []
+    excluded: set[int] = set()
     for event in events:
+        if event.timestamp >= cutoff:
+            break
         if (
-            event.timestamp < cutoff and event.location == LOCATION_BITCOIN_CASH and
-            event.asset == A_BCH and event.location_label and
-            (keys := effects(event)) and all(bitcoin[key] > 0 for key in keys)
+            event.location != LOCATION_BITCOIN_CASH or event.asset != A_BCH or
+            event.location_label is None or len(legs := effects(event)) == 0
         ):
-            bitcoin.subtract(keys)
             continue
-        filtered.append(event)
-    return filtered
+
+        if all(bitcoin.get(key) for key, _ in legs):
+            for key, _ in legs:
+                bitcoin[key].pop()
+            excluded.add(_leg_id(event))
+        elif (
+            len(legs) == 2 and isinstance(event, BitcoinEvent) and event.tx_ref and
+            event.event_type == HistoryEventType.TRANSFER
+        ):
+            (out_key, source), (in_key, destination) = legs
+            if bitcoin.get(in_key):
+                incoming, destination = bitcoin[in_key][-1]
+                if incoming.event_type != HistoryEventType.RECEIVE:
+                    continue
+                bitcoin[in_key].pop()
+                excluded.add(_leg_id(incoming))
+                transfers[_leg_id(event)] = _SharedBitcoinTransfer(
+                    event, source, incoming, destination,
+                )
+            elif bitcoin.get(out_key):
+                outgoing, source = bitcoin[out_key][-1]
+                if outgoing.event_type != HistoryEventType.SPEND:
+                    continue
+                bitcoin[out_key].pop()
+                excluded.add(_leg_id(outgoing))
+                transfers[_leg_id(event)] = _SharedBitcoinTransfer(
+                    outgoing, source, event, destination,
+                )
+
+    return [event for event in events if event.identifier not in excluded]
 
 
 def _global_pool(bucket: Bucket) -> Bucket:
@@ -578,6 +621,7 @@ class _CostBasisPass:
         } if settings.cost_basis_method == CostBasisMethod.ACB else {}
         self.acb_receipts: dict[Bucket, list[int]] = {}
         self.inherited_receipts: dict[Bucket, list[int]] = {}
+        self.prefork_transfers: dict[int, _SharedBitcoinTransfer] = {}
         self.prefork_btc_lots: dict[Bucket, dict[str, FVal]] = {}
         self.blocked_buckets: set[Bucket] = set()
         self.invalid_amount_event_ids: set[int] = set()
@@ -1998,6 +2042,7 @@ class _CostBasisPass:
                 lot_created_id=','.join(lot_ids),
                 basis_per_unit=basis / dest_amount,
                 basis_source=BasisSource.TRANSFER_IN,
+                acb_source_event_ids=(_leg_id(event),) if in_event is not None else None,
             )
 
     def _is_taxable_receive(
@@ -2881,6 +2926,17 @@ class _CostBasisPass:
                     self.receive(event, bucket, timestamp, is_stale, rule)
             else:
                 self.spend(event, bucket, timestamp, is_stale, rule)
+            return
+
+        if (shared := self.prefork_transfers.get(event.identifier)) is not None:
+            if (
+                shared.source not in self.blocked_buckets and
+                shared.destination not in self.blocked_buckets
+            ):
+                self.transfer(
+                    event=shared.outgoing, source=shared.source, destination=shared.destination,
+                    is_stale=is_stale, in_event=shared.incoming,
+                )
             return
 
         source = next((b for b, d in bucket_directions if d == EventDirection.OUT), None)
@@ -4253,8 +4309,10 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
             filter_query=event_filter,
         )
 
-        if A_BTC.identifier not in ignored_asset_ids:
-            raw_events = _exclude_shared_bitcoin_history(raw_events)
+        if A_BTC.identifier not in ignored_asset_ids and A_BCH.identifier not in ignored_asset_ids:
+            raw_events = _exclude_shared_bitcoin_history(
+                raw_events, cost_basis_pass.prefork_transfers,
+            )
 
         # A checkpoint contains the NFT lots but liquidity is denominated in pool
         # units. Include earlier position changes when determining withdrawal ratios.
@@ -4537,13 +4595,16 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
             if forks:
                 apply_forks(event.timestamp)
             if retained_acb and event.identifier is not None:
-                for bucket, direction, depleted in retained_acb.pop(event.identifier, ()):
-                    if direction == CostBasisDirection.RECEIVE.value:
-                        cost_basis_pass.track_acb_receipt(
-                            bucket, event.timestamp, event.identifier,
-                        )
-                    else:
-                        cost_basis_pass.track_acb_spend(bucket, depleted)
+                # A shared transfer processes both chains' rows at the BCH event.
+                retained_ids = (event.identifier,) if (
+                    shared := cost_basis_pass.prefork_transfers.get(event.identifier)
+                ) is None else (_leg_id(shared.outgoing), _leg_id(shared.incoming))
+                for retained_id in retained_ids:
+                    for bucket, direction, depleted in retained_acb.pop(retained_id, ()):
+                        if direction == CostBasisDirection.RECEIVE.value:
+                            cost_basis_pass.track_acb_receipt(bucket, event.timestamp, retained_id)
+                        else:
+                            cost_basis_pass.track_acb_spend(bucket, depleted)
             max_seen_ts = max(max_seen_ts, event.timestamp)
             if isinstance(event, EthWithdrawalEvent) and event.is_exit_or_blocknumber == 0:
                 lookahead = idx + 1
