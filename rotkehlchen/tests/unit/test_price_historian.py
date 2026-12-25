@@ -18,7 +18,7 @@ from rotkehlchen.chain.evm.decoding.velodrome.constants import (
     CPT_AERODROME,
     SLIPSTREAM_NFPM_ADDRESSES,
 )
-from rotkehlchen.chain.evm.types import string_to_evm_address
+from rotkehlchen.chain.evm.types import NodeName, WeightedNode, string_to_evm_address
 from rotkehlchen.chain.polygon_pos.constants import POLYGON_POS_POL_HARDFORK
 from rotkehlchen.constants import HOUR_IN_SECONDS
 from rotkehlchen.constants.assets import (
@@ -67,6 +67,7 @@ from rotkehlchen.types import (
     EVM_TOKEN_KINDS_TYPE,
     ChainID,
     Price,
+    SupportedBlockchain,
     Timestamp,
     TokenKind,
 )
@@ -894,9 +895,18 @@ def test_uniswap_v2_position_price_query(price_historian: PriceHistorian):
     assert price.is_close('3606838.214124')
 
 
-@pytest.mark.vcr(filter_query_parameters=['apikey', 'api_key'])
+@pytest.mark.vcr(match_on=['etherscan_matcher', 'rpc_body_matcher'])
 @pytest.mark.parametrize('mocked_price_queries', [mocked_prices])
-@pytest.mark.parametrize('ethereum_manager_connect_at_start', [(INFURA_ETH_NODE,)])
+@pytest.mark.parametrize('ethereum_manager_connect_at_start', [(WeightedNode(
+    node_info=NodeName(
+        name='dRPC',
+        endpoint='https://eth.drpc.org',
+        owned=True,
+        blockchain=SupportedBlockchain.ETHEREUM,
+    ),
+    active=True,
+    weight=ONE,
+),)])
 def test_uniswap_v3_position_price_query(price_historian: PriceHistorian):
     price = price_historian.query_uniswap_position_price(
         pool_token=EvmToken.initialize(

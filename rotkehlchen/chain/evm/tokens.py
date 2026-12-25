@@ -15,6 +15,7 @@ from rotkehlchen.assets.utils import (
     token_raw_value_decimals,
 )
 from rotkehlchen.balances.historical import HistoricalBalancesManager
+from rotkehlchen.chain.evm.decoding.uniswap.constants import CPT_UNISWAP_V3
 from rotkehlchen.chain.evm.proxies_inquirer import ProxyType
 from rotkehlchen.chain.evm.types import WeightedNode, asset_id_is_evm_token
 from rotkehlchen.constants import DEFAULT_BALANCE_LABEL, ONE, ZERO
@@ -1167,7 +1168,10 @@ class EvmTokens(ABC):  # noqa: B024
 
         # (address, collection address) -> number of the collection's token ids it owns
         owned_token_ids: Counter[tuple[ChecksumEvmAddress, ChecksumEvmAddress]] = Counter()
+        positions: set[Asset] = set()
         for address, token in ownership.owned:
+            if token.protocol == CPT_UNISWAP_V3:
+                positions.add(token)
             tokens_with_balance.add(token)
             addresses_to_balances[address][token] = ONE
             owned_token_ids[address, token.evm_address] += 1
@@ -1245,6 +1249,10 @@ class EvmTokens(ABC):  # noqa: B024
         assets_to_price: list[Asset] = list(tokens_with_balance)
         if len(extra_assets_to_price) != 0:
             assets_to_price.extend(extra_assets_to_price)
+
+        # A collection moves value from the position into the wallet. Refresh both together.
+        if len(positions) != 0:
+            Inquirer.remove_cache_prices_for_asset(positions, invalidate_inflight=True)
 
         token_price: dict[Asset, Price] = Inquirer.find_holding_prices(assets_to_price)
         # the price of the NFT module only fills in for a token without a price of its own, so
