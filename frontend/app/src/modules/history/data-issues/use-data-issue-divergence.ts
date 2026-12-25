@@ -109,13 +109,15 @@ export function useDataIssueDivergence(issue: MaybeRefOrGetter<DataIssue>): UseD
 
     const sameSession = captureSession();
     const searchKey = get(key);
-    store.setRepull(searchKey);
     store.setRunning(searchKey, true);
     try {
       await divergence.find(scope);
       if (!sameSession())
         return;
-      store.setResult(searchKey, get(divergence.result));
+      if (get(divergence.result)) {
+        store.setResult(searchKey, get(divergence.result));
+        store.setRepull(searchKey);
+      }
       store.setError(searchKey, get(divergence.error));
     }
     finally {

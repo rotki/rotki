@@ -1112,6 +1112,9 @@ class HistoricalBalancesManager:
 
         Protocol buckets are intentionally excluded: archive-node balance queries return the
         wallet balance held by the address, not balances custodied in DeFi protocol buckets.
+        A negative stop has no metric. When extending existing checkpoints to the stopping
+        second, compare the post-event balance instead of carrying the previous one forward.
+        A stop alone cannot establish a history and still yields no_checkpoints.
         """
         with self.db.conn.read_ctx() as cursor:
             events = [
@@ -1125,25 +1128,38 @@ class HistoricalBalancesManager:
                 )
                 for event_identifier, group_identifier, tx_ref, timestamp, metric_value, block_number in cursor.execute(  # noqa: E501
                     """
-                    SELECT em.event_identifier, he.group_identifier, cei.tx_ref, em.timestamp,
-                    em.metric_value, et.block_number
-                    FROM event_metrics em
-                    JOIN history_events he ON he.identifier = em.event_identifier
-                    LEFT JOIN chain_events_info cei ON cei.identifier = em.event_identifier
-                    LEFT JOIN evm_transactions et ON et.tx_hash = cei.tx_ref AND et.chain_id = ?
-                    WHERE em.metric_key = ? AND em.location = ? AND em.location_label = ?
-                    AND em.protocol IS NULL AND em.asset = ?
-                    AND (? IS NULL OR em.timestamp <= ?)
-                    ORDER BY em.timestamp, em.sequence_index, em.event_identifier, em.id
+                    WITH metrics AS (
+                        SELECT event_identifier, timestamp, metric_value, sequence_index, id
+                        FROM event_metrics
+                        WHERE metric_key = ?1 AND location = ?2 AND location_label = ?3
+                        AND protocol IS NULL AND asset = ?4 AND (?5 IS NULL OR timestamp <= ?5)
+                    ), checkpoints AS (
+                        SELECT * FROM metrics
+                        UNION ALL
+                        SELECT event_identifier, event_timestamp, negative_amount, NULL, NULL
+                        FROM bucket_processing_stops
+                        WHERE location = ?2 AND location_label = ?3 AND protocol = ''
+                        AND asset = ?4 AND issue_kind = ?6
+                        AND event_timestamp BETWEEN ?5 - 999 AND ?5
+                        AND EXISTS (SELECT 1 FROM metrics)
+                    )
+                    SELECT c.event_identifier, he.group_identifier, cei.tx_ref, c.timestamp,
+                    c.metric_value, et.block_number
+                    FROM checkpoints c
+                    JOIN history_events he ON he.identifier = c.event_identifier
+                    LEFT JOIN chain_events_info cei ON cei.identifier = c.event_identifier
+                    LEFT JOIN evm_transactions et ON et.tx_hash = cei.tx_ref AND et.chain_id = ?7
+                    ORDER BY c.timestamp, COALESCE(c.sequence_index, he.sequence_index),
+                        c.event_identifier, c.id
                     """,
                     (
-                        evm_chain.serialize_for_db(),
                         EventMetricKey.BALANCE.serialize(),
                         location,
                         address,
                         asset.resolve_swapped_for().identifier,
                         to_timestamp,
-                        to_timestamp,
+                        IssueKind.NEGATIVE_BALANCE,
+                        evm_chain.serialize_for_db(),
                     ),
                 )
             ]

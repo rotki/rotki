@@ -16,6 +16,7 @@ import { Cancelled, type TaskError, TaskFailed } from '@/modules/core/tasks/task
 import { HistoricalBalanceDivergenceResponse } from '@/modules/history/balances/types';
 import { IssueKind } from '@/modules/history/data-issues/constants';
 import { useDataIssueDivergence } from '@/modules/history/data-issues/use-data-issue-divergence';
+import { dataIssueDivergenceKey, useDataIssueDivergenceStore } from '@/modules/history/data-issues/use-data-issue-divergence-store';
 import { usePremiumStore } from '@/modules/premium/use-premium-store';
 
 const { enabled, nodes, fetchNodes, findDivergence, runTask, pin, requestNavigation, setHighlightTarget } = vi.hoisted(() => ({
@@ -261,6 +262,24 @@ describe('useDataIssueDivergence bounded wallet search with independent view ins
     expect(get(useDiagnostic(makeIssue()).boundaries)).toEqual(previous);
     expect(get(useDiagnostic(makeIssue({ tsEnd: 1720000000000 })).boundaries)).toEqual([]);
     expect(findDivergence).toHaveBeenCalledOnce();
+  });
+
+  it.each([TaskFailed({ message: 'Archive request failed' }), Cancelled({ message: 'cancelled' })])('should keep a refetched window invalidated after %s until a successful search', async (failure) => {
+    const issue = makeIssue({
+      autoRemediationAttempts: [{ divergence: HistoricalBalanceDivergenceResponse.parse(makeResult()), strategy: 'balance_divergence' }],
+    });
+    useDataIssueDivergenceStore().setRepull(dataIssueDivergenceKey(issue), 'updated');
+    const diagnostic = useDiagnostic(issue);
+    await flushPromises();
+    runTask.mockResolvedValueOnce(err(failure));
+    await diagnostic.search();
+    expect(runTask).toHaveBeenCalledOnce();
+    expect(get(diagnostic.error)).toBe(failure._tag === 'TaskFailed' ? 'Archive request failed' : undefined);
+    expect(get(useDiagnostic(issue).boundaries)).toEqual([]);
+    expect(get(diagnostic.repullState)).toBe('updated');
+    await diagnostic.search();
+    expect(get(diagnostic.repullState)).toBeUndefined();
+    expect(get(diagnostic.boundaries)).toHaveLength(1);
   });
 
   it.each([TaskFailed({ message: 'Archive request failed' }), Cancelled({ message: 'cancelled' })])('should preserve successful boundaries after a re-run ends with %s across reopened and pinned views', async (failure) => {

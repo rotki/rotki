@@ -18716,6 +18716,11 @@ Historical Balance Queries
     search. It assumes the mismatch persists once it begins. Transient mismatches that later
     resolve are outside the scope of the search.
 
+    If ``to_timestamp`` falls in the second when processing stopped on a negative balance,
+    the search includes the calculated balance after the stopping event as its final checkpoint.
+    This requires at least one earlier processed checkpoint. A first spend with no earlier
+    checkpoint still returns ``no_checkpoints``.
+
     .. note::
       This endpoint is only available when the accounting refactor feature flag is enabled
       (``ROTKI_ACCOUNTING_UPDATE=True``). It requires an archive node to be available for the

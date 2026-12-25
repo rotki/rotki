@@ -4414,13 +4414,11 @@ class RestAPI:
     @accounting_update_required('Data issues are disabled', response=True)
     def dismiss_data_issue(self, issue_id: int) -> Response:
         try:
-            result = self._serialize_data_issue(DataIssuesManager(
-                self.rotkehlchen.data.db,
-            ).dismiss(issue_id))
+            DataIssuesManager(self.rotkehlchen.data.db).dismiss(issue_id)
         except NotFoundError as e:
             return api_response(FailResult(str(e), HTTPStatus.NOT_FOUND, FailureCause.NOT_FOUND))
 
-        return api_response(OkResult(result))
+        return self.get_data_issue(issue_id)
 
     @accounting_update_required('Data issues are disabled', response=True)
     def resolve_data_issue_manually(
@@ -4430,9 +4428,9 @@ class RestAPI:
             disposition: str | None = None,
     ) -> Response:
         try:
-            result = self._serialize_data_issue(DataIssuesManager(
-                self.rotkehlchen.data.db,
-            ).resolve_manually(issue_id=issue_id, note=note, disposition=disposition))
+            DataIssuesManager(self.rotkehlchen.data.db).resolve_manually(
+                issue_id=issue_id, note=note, disposition=disposition,
+            )
         except NotFoundError as e:
             return api_response(FailResult(str(e), HTTPStatus.NOT_FOUND, FailureCause.NOT_FOUND))
         except InputError as e:
@@ -4442,13 +4440,13 @@ class RestAPI:
                 FailureCause.INVALID_INPUT,
             ))
 
-        return api_response(OkResult(result))
+        return self.get_data_issue(issue_id)
 
     @accounting_update_required('Data issues are disabled', response=True)
     def reopen_data_issue(self, issue_id: int) -> Response:
         database = self.rotkehlchen.data.db
         try:
-            issue = DataIssuesManager(database).reopen(issue_id)
+            DataIssuesManager(database).reopen(issue_id)
         except NotFoundError as e:
             return api_response(FailResult(str(e), HTTPStatus.NOT_FOUND, FailureCause.NOT_FOUND))
         except InputError as e:
@@ -4458,15 +4456,7 @@ class RestAPI:
                 FailureCause.INVALID_INPUT,
             ))
 
-        with database.conn.read_ctx() as cursor:
-            cost_basis_context = get_missing_cost_basis_contexts_for_issues(
-                cursor=cursor,
-                issues=(issue,),
-            ).get(issue.id)
-        return api_response(OkResult(self._serialize_data_issue(
-            issue=issue,
-            cost_basis_context=cost_basis_context,
-        )))
+        return self.get_data_issue(issue_id)
 
     @accounting_update_required('Data issues are disabled', response=True)
     def retry_data_issue_auto_remediation(self, issue_id: int) -> Response:

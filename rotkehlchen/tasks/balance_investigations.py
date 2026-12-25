@@ -100,14 +100,22 @@ def _evidence(
         revision: str,
         context: MissingCostBasisContext | None,
 ) -> tuple[Timestamp, str]:
-    """Only detection changes the cutoff. Live refreshes and resolution notes do not."""
+    """Only detection changes the cutoff. Live refreshes and resolution notes do not.
+
+    Distinguish comparisons using the stopping event from saved probes that carried
+    the preceding balance forward to the same timestamp.
+    """
     end = issue.ts_end
+    at_stop = issue.kind == IssueKind.NEGATIVE_BALANCE
     if context is not None:
-        stop = context['balance_stop']
-        end = (
-            stop['timestamp'] if stop and stop['applies_to_first_shortfall']
-            else context['first_shortfall']['timestamp']
-        )
+        if (stop := context['balance_stop']) and stop['applies_to_first_shortfall']:
+            end = stop['timestamp']
+            at_stop = True
+        else:
+            end = context['first_shortfall']['timestamp']
+    if at_stop:
+        revision = f'{revision}:negative_stop'
+
     evidence = issue.payload.copy()
     evidence.pop('resolution', None)
     payload = json.dumps(evidence, sort_keys=True).encode()

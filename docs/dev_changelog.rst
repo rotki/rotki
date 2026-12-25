@@ -16,6 +16,10 @@ endpoint accepts an optional ``issue_id`` for an exact comparison through the is
 including for resolved and dismissed issues. The ``data_issue_remediation`` progress message
 includes ``strategy`` and ``issue_id`` for these checks.
 
+Bounded searches ending at a negative balance stop now include the stopping event when
+earlier checkpoints exist. Dismiss, resolve and reopen responses omit stale comparisons
+just like the issue detail endpoint.
+
 The Graph delegation accounting
 -------------------------------
 
