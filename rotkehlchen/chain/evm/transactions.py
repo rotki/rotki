@@ -1675,19 +1675,19 @@ class EvmTransactions(ABC):  # noqa: B024
                     address_topic=address_topic,
                     scan=scan,
                 ):
-                    logs = raw_receipt_data['logs']
+                    logs = iter(raw_receipt_data['logs'])
                     if system_address is not None:
                         # EIP-7708 ETH transfers must not count towards the token spam threshold.
-                        logs = [
+                        logs = (
                             entry for entry in logs
                             if not isinstance(emitter := entry.get('address'), str) or
                             emitter.lower() != system_address
-                        ]
+                        )
 
                     detected_transfers = 0
                     # per receipt, since a contract's verdict depends on its recipients here
                     erc1155_verdicts: dict[ChecksumEvmAddress, bool] = {}
-                    for idx, log_entry in enumerate(logs):
+                    for log_entry in logs:
                         if len(log_entry['topics']) == 0:
                             continue
 
@@ -1717,7 +1717,7 @@ class EvmTransactions(ABC):  # noqa: B024
                             if log_address not in erc1155_verdicts:
                                 erc1155_verdicts[log_address] = self._is_spam_erc1155_receipt(
                                     address=log_address,
-                                    logs=logs,
+                                    logs=raw_receipt_data['logs'],
                                 )
                             if erc1155_verdicts[log_address] is False:
                                 return False
@@ -1742,9 +1742,8 @@ class EvmTransactions(ABC):  # noqa: B024
                         try:
                             token = EvmToken(identifier)
                         except UnknownAsset:
-                            # since we don't track the token, check if the logs after this
-                            # log event are transfer log events only.
-                            for following_log_entry in logs[idx + 1:]:
+                            # Count the remaining transfers only until the multisend threshold.
+                            for following_log_entry in logs:
                                 if (
                                     len(following_log_entry['topics']) == 0 or
                                     hexstring_to_bytes(following_log_entry['topics'][0]) != ERC20_OR_ERC721_TRANSFER  # noqa: E501

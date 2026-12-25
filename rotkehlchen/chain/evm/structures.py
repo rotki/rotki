@@ -34,14 +34,14 @@ class EvmTxReceipt:
         These logs use the ERC20 Transfer signature for ETH movements already handled via
         the transaction value and internal transfers.
         """
-        if self.chain_id != ChainID.ETHEREUM or not self.logs:
-            return self
+        if self.chain_id == ChainID.ETHEREUM:
+            for entry in self.logs:
+                if entry.address == SYSTEM_ADDRESS:
+                    return dataclasses.replace(
+                        self, logs=[log for log in self.logs if log.address != SYSTEM_ADDRESS],
+                    )
 
-        logs = [entry for entry in self.logs if entry.address != SYSTEM_ADDRESS]
-        if len(logs) == len(self.logs):
-            return self
-
-        return dataclasses.replace(self, logs=logs)
+        return self
 
 
 class EvmTransactionContext(NamedTuple):

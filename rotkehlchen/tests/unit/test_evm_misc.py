@@ -496,15 +496,21 @@ def test_spam_receipt_batching(
     assert [call.args[0] for call in single.call_args_list] == [hashes[i] for i in single_indices]
 
 
-@pytest.mark.parametrize('token_transfers', [0, MULTISEND_SPAM_THRESHOLD])
+@pytest.mark.parametrize(('token_transfers', 'only_spam'), [
+    (0, True),
+    (MULTISEND_SPAM_THRESHOLD, False),
+    (MULTISEND_SPAM_THRESHOLD + 1, True),
+])
 def test_spam_check_ignores_eip7708_logs(
         ethereum_manager: EthereumManager,
         token_transfers: int,
+        only_spam: bool,
 ) -> None:
     """ETH logs neither establish token activity nor count towards the multisend threshold."""
     inquirer = ethereum_manager.node_inquirer
     transfer = _erc20_transfer_log(address := make_evm_address())
-    logs = [transfer] * token_transfers + [dict(transfer, address=str(SYSTEM_ADDRESS).lower())]
+    system_log = dict(transfer, address=str(SYSTEM_ADDRESS).lower())
+    logs = iter([transfer] * token_transfers + [system_log])
     tx_hash = make_evm_tx_hash()
     with (
         patch.object(inquirer, 'get_blocknumber_by_time', return_value=1),
@@ -515,7 +521,10 @@ def test_spam_check_ignores_eip7708_logs(
             address=address,
             action='tokentx',
             end_ts=Timestamp(1700000000),
-        ) is (token_transfers == 0)
+        ) is only_spam
+
+    # Once the threshold is exceeded the rest of the receipt should stay unread.
+    assert list(logs) == ([system_log] if token_transfers > MULTISEND_SPAM_THRESHOLD else [])
 
 
 def test_spam_receipt_batch_nft_topics() -> None:
