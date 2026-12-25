@@ -1633,7 +1633,6 @@ def test_balancer_v2_multi_asset_exit_optimism(
         database,
         optimism_inquirer,
         optimism_transactions,
-        monkeypatch,
 ) -> None:
     """The owner of the exit also spends wstETH in a transaction sent by somebody else."""
     from rotkehlchen.chain.evm.accounting.structures import TxAccountingTreatment
@@ -1641,7 +1640,6 @@ def test_balancer_v2_multi_asset_exit_optimism(
     from rotkehlchen.tests.utils.cost_basis_report import add_accounting_rule, run_cost_basis
     from rotkehlchen.types import CostBasisMethod
 
-    monkeypatch.setenv('ROTKI_ACCOUNTING_UPDATE', 'True')
     tx_hash = deserialize_evm_tx_hash('0x08001487081e882e98f5f01b5fc9276bd21a6a1ee89e9ced0c1d750366852a9d')  # noqa: E501
     with database.conn.read_ctx() as cursor:
         tx, receipt = optimism_transactions.get_or_create_transaction(

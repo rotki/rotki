@@ -2,12 +2,11 @@ import { BigNumber } from '@rotki/common';
 import { RuiIconStub } from '@test/stubs/RuiIcon';
 import { mount, type VueWrapper } from '@vue/test-utils';
 import { describe, expect, it } from 'vitest';
-import AccountingSettingsDisplay, { type DisplayableAccountingSettings } from '@/modules/reports/AccountingSettingsDisplay.vue';
+import AccountingSettingsDisplay, { type DisplayableAccountingSettings } from '@/modules/settings/accounting/AccountingSettingsDisplay.vue';
 import { CostBasisMethod, LiquidityPoolProfitCalculationMethod } from '@/modules/settings/types/user-settings';
 
 function makeDisplaySettings(overrides: Partial<DisplayableAccountingSettings> = {}): DisplayableAccountingSettings {
   return {
-    calculatePastCostBasis: true,
     costBasisMethod: CostBasisMethod.FIFO,
     ethStakingTaxableAfterWithdrawalEnabled: true,
     includeCrypto2crypto: true,
@@ -47,7 +46,6 @@ describe('accountingSettingsDisplay', () => {
     expect(wrapper.get('[data-testid="setting-profit_currency"]').text()).toContain('EUR');
     expect(wrapper.text()).toContain('FIFO (account_settings.cost_basis_method_settings.labels.fifo)');
     expect(wrapper.get('[data-testid="setting-taxfree_after_period"]').text()).toContain('account_settings_display.days::2');
-    expect(wrapper.text()).toContain('account_settings_display.past_cost_basis');
     expect(wrapper.text()).not.toContain('account_settings_display.treat_eth2_as_eth');
     expect(wrapper.find('[data-testid="setting-negative_balance_dust_threshold"]').exists()).toBe(false);
 
@@ -71,7 +69,6 @@ describe('accountingSettingsDisplay', () => {
   it('should support optional fields and a zero taxfree period', () => {
     const wrapper = mountDisplay({
       accountingSettings: makeDisplaySettings({
-        calculatePastCostBasis: undefined,
         taxfreeAfterPeriod: 0,
         treatEth2AsEth: true,
       }),
@@ -80,7 +77,6 @@ describe('accountingSettingsDisplay', () => {
 
     expect(wrapper.get('[data-testid="pnl-setting-profit_currency"]').text()).toContain('EUR');
     expect(wrapper.get('[data-testid="pnl-setting-taxfree_after_period"]').text()).toContain('account_settings_display.no');
-    expect(wrapper.find('[data-testid="pnl-setting-calculate_past_cost_basis"]').exists()).toBe(false);
     expect(wrapper.get('[data-testid="pnl-setting-treat_eth2_as_eth"]').text()).toContain('account_settings_display.yes');
   });
 
@@ -124,13 +120,12 @@ describe('accountingSettingsDisplay', () => {
   });
 
   it('should use 3 desktop columns for 9 items to avoid an orphan row and keep 4 columns for 8 items', () => {
-    const eightItems = mountDisplay();
+    const eightItems = mountDisplay({ accountingSettings: makeDisplaySettings({ treatEth2AsEth: false }) });
     expect(eightItems.findAll('dl > div')).toHaveLength(8);
     expect(eightItems.get('dl').classes()).toContain('@3xl:grid-cols-4');
 
     const nineItems = mountDisplay({
       accountingSettings: makeDisplaySettings({
-        calculatePastCostBasis: undefined,
         negativeBalanceDustThreshold: new BigNumber('0.0001'),
         treatEth2AsEth: false,
       }),

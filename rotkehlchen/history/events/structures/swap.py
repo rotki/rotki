@@ -1,6 +1,5 @@
 from typing import TYPE_CHECKING, Any, Final, Literal, NotRequired, TypedDict
 
-from rotkehlchen.accounting.mixins.event import AccountingEventType
 from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.location_details import get_formatted_location_name
 from rotkehlchen.errors.serialization import DeserializationError
@@ -22,10 +21,6 @@ from rotkehlchen.types import AssetAmount, TimestampMS
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from more_itertools import peekable
-
-    from rotkehlchen.accounting.mixins.event import AccountingEventMixin
-    from rotkehlchen.accounting.pot import AccountingPot
     from rotkehlchen.assets.asset import Asset
     from rotkehlchen.fval import FVal
     from rotkehlchen.types import Price
@@ -202,19 +197,6 @@ class SwapEvent(HistoryBaseEntry):
 
     def __repr__(self) -> str:
         return f'SwapEvent({", ".join(self._history_base_entry_repr_fields())})'
-
-    # -- Methods of AccountingEventMixin
-
-    @staticmethod
-    def get_accounting_event_type() -> AccountingEventType:
-        return AccountingEventType.TRADE
-
-    def process(
-            self,
-            accounting: AccountingPot,
-            events_iterator: peekable[AccountingEventMixin],  # pylint: disable=unused-argument
-    ) -> int:
-        return accounting.events_accountant.process(self, events_iterator)
 
 
 def create_swap_events(

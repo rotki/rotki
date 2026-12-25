@@ -13,6 +13,7 @@ from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.chain.structures import TimestampOrBlockRange
 from rotkehlchen.constants import ONE
 from rotkehlchen.constants.assets import A_ETH
+from rotkehlchen.db.cache import DBCacheDynamic
 from rotkehlchen.db.eth2 import DBEth2
 from rotkehlchen.db.filtering import EthWithdrawalFilterQuery, HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
@@ -499,7 +500,11 @@ def test_query_no_withdrawals(
 
     with eth2.database.conn.read_ctx() as cursor:
         assert cursor.execute('SELECT COUNT(*) FROM history_events').fetchone()[0] == 0
-        assert cursor.execute('SELECT name FROM key_value_cache').fetchone()[0] == 'ethwithdrawalsts_0xc37b40ABdB939635068d3c5f13E7faF686F03B65'  # noqa: E501
+        assert database.get_dynamic_cache(
+            cursor=cursor,
+            name=DBCacheDynamic.WITHDRAWALS_TS,
+            address=ethereum_accounts[0],
+        ) is not None
 
 
 @pytest.mark.vcr(filter_query_parameters=['apikey'])

@@ -60,20 +60,7 @@ describe('modules::shell::use-route-search', () => {
     expect(get(searchEntries).map(entry => entry.labelKey)).toStrictEqual(['dashboard']);
   });
 
-  it('should hide data-issues from search when the accounting update is disabled', () => {
-    vi.stubEnv('VITE_ACCOUNTING_UPDATE', '');
-    set(routes, [
-      route('/history/events/', { labelKey: 'events', parent: '/history/' }),
-      route('/history/data-issues/[[tab]]', { labelKey: 'data-issues', parent: '/history/' }),
-    ]);
-
-    const { searchEntries } = useRouteSearch();
-
-    expect(get(searchEntries).map(entry => entry.labelKey)).toStrictEqual(['events']);
-  });
-
-  it('should include data-issues in search when the accounting update is enabled', () => {
-    vi.stubEnv('VITE_ACCOUNTING_UPDATE', 'true');
+  it('should include data-issues in search', () => {
     set(routes, [
       route('/history/events/', { labelKey: 'events', parent: '/history/' }),
       route('/history/data-issues/[[tab]]', { labelKey: 'data-issues', parent: '/history/' }),

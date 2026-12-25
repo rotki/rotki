@@ -3,7 +3,6 @@ from typing import TYPE_CHECKING
 from rotkehlchen.chain.evm.manager import CurveManagerMixin, EvmManager
 from rotkehlchen.chain.evm.types import string_to_evm_address
 
-from .accountant import PolygonPOSAccountingAggregator
 from .decoding.decoder import PolygonPOSTransactionDecoder
 from .tokens import PolygonPOSTokens
 from .transactions import PolygonPOSTransactions
@@ -44,10 +43,6 @@ class PolygonPOSManager(EvmManager, CurveManagerMixin):
                 transactions=transactions,
                 premium=premium,
                 monerium=monerium,
-            ),
-            accounting_aggregator=PolygonPOSAccountingAggregator(
-                node_inquirer=node_inquirer,
-                msg_aggregator=transactions.msg_aggregator,
             ),
         )
         self.node_inquirer: PolygonPOSInquirer  # just to make the type specific

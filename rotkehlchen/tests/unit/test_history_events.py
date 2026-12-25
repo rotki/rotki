@@ -2,7 +2,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from functools import partial
 from typing import TYPE_CHECKING, Literal
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 
@@ -352,7 +352,7 @@ def test_get_history_events_internal_skips_ignored_group_lookup(database: DBHand
     """get_history_events_internal discards ignored_group_identifiers, so it must not run the
     per-group `... IN (...) AND ignored=1` lookup.
 
-    On an unpaginated full-history fetch (the accounting pot) that lookup would otherwise
+    On an unpaginated full-history fetch that lookup would otherwise
     build a single IN(...) over every group the user has, exceeding SQLite's 32766 variable
     limit - and its result is thrown away anyway.
     """
@@ -809,6 +809,79 @@ def test_event_links_emptiness_cache_short_circuits_queries(database: DBHandler)
         ) == (1, 1)
 
 
+@pytest.mark.parametrize('treatment', [
+    TxAccountingTreatment.SWAP, TxAccountingTreatment.BASIS_TRANSFER,
+])
+@pytest.mark.parametrize('approval', [True, False])
+def test_query_missing_accounting_rules_pairing(
+        database: DBHandler,
+        treatment: TxAccountingTreatment,
+        approval: bool,
+) -> None:
+    """Only valid pairs consume a receive leg across approvals, and only swaps consume fees."""
+    events_db = DBHistoryEvents(database)
+    with database.user_write() as cursor:
+        DBAccountingRules(database).add_accounting_rule(
+            event_type=HistoryEventType.TRADE,
+            event_subtype=HistoryEventSubType.SPEND,
+            counterparty=None,
+            rule=BaseEventSettings(
+                taxable=True,
+                count_entire_amount_spend=False,
+                count_cost_basis_pnl=True,
+                accounting_treatment=treatment,
+            ),
+            links={},
+            write_cursor=cursor,
+        )
+        legs = [
+            (HistoryEventType.TRADE, HistoryEventSubType.SPEND, A_ETH),
+            (HistoryEventType.INFORMATIONAL, HistoryEventSubType.APPROVE, A_BAT)
+            if approval else (HistoryEventType.SPEND, HistoryEventSubType.NONE, A_BAT),
+            (HistoryEventType.TRADE, HistoryEventSubType.RECEIVE, A_DAI),
+            (HistoryEventType.TRADE, HistoryEventSubType.FEE, A_ETH),
+        ]
+        events_db.add_history_events(write_cursor=cursor, history=[
+            HistoryEvent(
+                group_identifier='pair',
+                sequence_index=idx,
+                timestamp=TimestampMS(1710000000000),
+                location=LOCATION_KRAKEN,
+                event_type=event_type,
+                event_subtype=event_subtype,
+                asset=asset,
+                amount=ONE,
+            ) for idx, (event_type, event_subtype, asset) in enumerate(legs)
+        ])
+        events = events_db.get_history_events_internal(
+            cursor=cursor,
+            filter_query=HistoryEventFilterQuery.make(order_by_rules=[('sequence_index', True)]),
+        )
+
+    processed = EventAccountingRuleStatus.PROCESSED
+    missing = EventAccountingRuleStatus.NOT_PROCESSED
+    fee_status = processed if treatment == TxAccountingTreatment.SWAP else missing
+    expected = [
+        EventAccountingRuleStatus.HAS_RULE,
+        processed if approval else missing,
+        processed if approval else missing,
+        fee_status if approval else missing,
+    ]
+    assert query_missing_accounting_rules(db=database, events=events) == expected
+    # A cached outgoing leg must still be considered if its counterpart was evicted.
+    database.processable_events_cache.clear()
+    assert events[0].identifier is not None
+    database.processable_events_cache.add(events[0].identifier, EventAccountingRuleStatus.HAS_RULE)
+    assert query_missing_accounting_rules(db=database, events=events[1:]) == expected[1:]
+
+    if not approval:  # Ignoring the unrelated spend makes the receive leg reachable.
+        with database.user_write() as cursor:
+            database.add_to_ignored_assets(cursor, A_BAT)
+        assert query_missing_accounting_rules(db=database, events=events[2:]) == [
+            processed, fee_status,
+        ]
+
+
 def test_query_missing_accounting_rules_skips_complete_and_cached_groups(
         database: DBHandler,
 ) -> None:
@@ -883,13 +956,8 @@ def test_query_missing_accounting_rules_skips_complete_and_cached_groups(
         )
     by_key = {(e.group_identifier, e.sequence_index): e for e in all_events}
 
-    accountant = MagicMock()
-    accountant.processable_events_cache = LRUCacheWithRemove(maxsize=100)
-    pot = MagicMock()
-    pot.events_accountant.evm_accounting_aggregators.get_accounting_callbacks.return_value = {}
-    pot_factory = MagicMock(return_value=pot)
+    database.processable_events_cache = LRUCacheWithRemove(maxsize=100)
 
-    # 1. Informational-only page skips pot_factory and DB completely
     read_ctx_calls = 0
     original_read_ctx = database.conn.read_ctx
 
@@ -903,12 +971,9 @@ def test_query_missing_accounting_rules_skips_complete_and_cached_groups(
     with patch.object(database.conn, 'read_ctx', counting_read_ctx):
         statuses = query_missing_accounting_rules(
             db=database,
-            accountant=accountant,
-            pot_factory=pot_factory,
             events=[by_key['info_grp', 0]],
         )
     assert statuses == [EventAccountingRuleStatus.PROCESSED]
-    assert pot_factory.call_count == 0
     assert read_ctx_calls == 0
 
     # 2. Complete single-event + incomplete swap group: 1 read_ctx, only swap_grp fetched
@@ -929,8 +994,6 @@ def test_query_missing_accounting_rules_skips_complete_and_cached_groups(
     ):
         statuses = query_missing_accounting_rules(
             db=database,
-            accountant=accountant,
-            pot_factory=pot_factory,
             events=[by_key['single_grp', 0], by_key['swap_grp', 1]],
         )
     assert read_ctx_calls == 1
@@ -1113,22 +1176,17 @@ def test_query_missing_accounting_rules_preserves_page_statuses_on_lru_eviction(
         )
     by_key = {(e.group_identifier, e.sequence_index): e for e in all_events}
 
-    accountant = MagicMock()
     # Smaller than large_grp (5 events) so resolving large_grp evicts earlier page entries.
-    accountant.processable_events_cache = LRUCacheWithRemove(maxsize=3)
+    database.processable_events_cache = LRUCacheWithRemove(maxsize=3)
     precached_event = by_key['precached_grp', 0]
     assert precached_event.identifier is not None
-    accountant.processable_events_cache.add(
+    database.processable_events_cache.add(
         precached_event.identifier,
         EventAccountingRuleStatus.PROCESSED,
     )
-    pot = MagicMock()
-    pot.events_accountant.evm_accounting_aggregators.get_accounting_callbacks.return_value = {}
 
     statuses = query_missing_accounting_rules(
         db=database,
-        accountant=accountant,
-        pot_factory=lambda: pot,
         events=[by_key['info_grp', 0], precached_event, by_key['large_grp', 0]],
     )
     assert statuses == [

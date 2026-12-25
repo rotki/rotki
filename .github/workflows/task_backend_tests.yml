@@ -36,7 +36,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        test-group: [ api, decoders, others, accounting ]
+        test-group: [ api, decoders, others ]
     permissions:
       contents: read
     steps:
@@ -125,10 +125,7 @@ jobs:
 
           export CASSETTES_DIR="$(pwd)/test-caching"
 
-          if [ "$MATRIX_JOB" == 'accounting' ]
-          then
-            ROTKI_ACCOUNTING_UPDATE=True uv run pytest $PYTEST_ARGS $COVERAGE_ARGS -n 6 -v -m accounting_update rotkehlchen/tests/
-          elif [ "$MATRIX_JOB" == 'api' ]
+          if [ "$MATRIX_JOB" == 'api' ]
           then
             uv run pytest $PYTEST_ARGS $COVERAGE_ARGS -n 6 -v rotkehlchen/tests/api
           elif [ "$MATRIX_JOB" == 'decoders' ]

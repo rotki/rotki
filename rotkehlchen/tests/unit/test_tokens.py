@@ -33,7 +33,6 @@ from rotkehlchen.db.constants import EVM_ACCOUNTS_DETAILS_TOKENS
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import InputError, RemoteError, RequestTooLargeError, TokenQueryFailed
-from rotkehlchen.feature_flags import ROTKI_ACCOUNTING_UPDATE
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.data_issues.observations import record_token_detection_observations
@@ -1343,12 +1342,10 @@ def test_erc1155_balances(
         ethereum_inquirer: EthereumInquirer,
         ethereum_accounts: list[ChecksumEvmAddress],
         database: DBHandler,
-        monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Each token id has its own amount in each account, in the decimals of the token. Ids with
-    no balance or whose contract does not answer are left out without failing the others. The
-    accounting update is told of the ones with no balance, but not of the ones without answer."""
-    monkeypatch.setenv(ROTKI_ACCOUNTING_UPDATE, 'True')
+    no balance or whose contract does not answer are left out without failing the others. Wallet
+    observations include zero balances and omit unanswered queries."""
     first, second = ethereum_accounts
     token_1 = _add_erc1155(database, '1')
     token_max = _add_erc1155(database, str(2 ** 256 - 1), address=token_1.evm_address)
@@ -1565,11 +1562,9 @@ def test_erc1155_detection_updates_cached_balances(
         ethereum_inquirer: EthereumInquirer,
         ethereum_accounts: list[ChecksumEvmAddress],
         database: DBHandler,
-        monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The detection replaces the cached balances of an address, so it has to save the ones of
     the ERC1155 tokens it queried and keep the ones it could not query."""
-    monkeypatch.setenv(ROTKI_ACCOUNTING_UPDATE, 'True')
     address = ethereum_accounts[0]
     held, sold, unknown = detected = [_add_erc1155(database, x) for x in ('1', '2', '3')]
     _add_receives(database, address, detected)
@@ -1691,17 +1686,12 @@ def test_superfluid_constant_flow_nfts_are_in_token_exceptions(
 
 
 @pytest.mark.parametrize('number_of_eth_accounts', [1])
-@pytest.mark.parametrize('accounting_update_enabled', [False, True])
-def test_balance_queries_observe_wallets_only_with_accounting_update(
+def test_balance_queries_observe_wallets(
         blockchain: ChainsAggregator,
         ethereum_accounts: list[ChecksumEvmAddress],
         database: DBHandler,
-        accounting_update_enabled: bool,
-        monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Only the accounting update reads the wallet observations, so the balance queries and
-    token detection must not write them while it is disabled."""
-    monkeypatch.setenv(ROTKI_ACCOUNTING_UPDATE, str(accounting_update_enabled))
+    """Balance queries and token detection record wallet observations."""
     with database.user_write() as write_cursor:
         database.save_tokens_for_address(
             write_cursor=write_cursor,
@@ -1736,7 +1726,7 @@ def test_balance_queries_observe_wallets_only_with_accounting_update(
             A_ETH.identifier: '1',
             dai.identifier: '5',
             A_OMG.identifier: '1',
-        } if accounting_update_enabled else {})
+        })
 
 
 @pytest.mark.parametrize('number_of_eth_accounts', [1])

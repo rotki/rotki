@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING, Any, Final, Literal
 from unittest.mock import MagicMock, patch
 
 import pytest
-from more_itertools import peekable
 from sqlcipher3 import dbapi2 as sqlcipher
 
 from rotkehlchen.accounting.cost_basis.liquidity_pools import (
@@ -31,7 +30,6 @@ from rotkehlchen.accounting.cost_basis.swap_lookahead import (
     IgnoredAwarePairLookup,
     can_start_pair,
 )
-from rotkehlchen.accounting.history_base_entries import EventsAccountant
 from rotkehlchen.api.rest import RestAPI
 from rotkehlchen.api.websockets.typedefs import WSMessageType
 from rotkehlchen.assets.asset import Asset
@@ -126,7 +124,11 @@ from rotkehlchen.tasks.events import (
     update_asset_movement_matched_event,
 )
 from rotkehlchen.tasks.historical_balances import Bucket, process_historical_balances
-from rotkehlchen.tests.utils.cost_basis_report import make_evm_event, run_cost_basis
+from rotkehlchen.tests.utils.cost_basis_report import (
+    make_evm_event,
+    process_event_batches,
+    run_cost_basis,
+)
 from rotkehlchen.tests.utils.ethereum import TEST_ADDR1, TEST_ADDR2
 from rotkehlchen.tests.utils.factories import make_evm_tx_hash
 from rotkehlchen.tests.utils.hyperliquid import query_history_events
@@ -154,7 +156,6 @@ if TYPE_CHECKING:
     from rotkehlchen.locations.types import LocationIdentifier
     from rotkehlchen.types import ChecksumEvmAddress, EVMTxHash
 
-pytestmark = pytest.mark.accounting_update
 
 # Base timestamp well above 86400 so Windows datetime.fromtimestamp(ts).astimezone()
 # does not fail with EINVAL (python/cpython#107078).
@@ -3428,6 +3429,46 @@ def test_ens_migration_skips_incomplete_swap(
         issue.payload['missing_or_excluded_reason'] == 'missing_counterpart_leg'
         for issue in issues
     )
+
+
+@pytest.mark.usefixtures('queried_prices')
+def test_aave_v2_supply_replay(database: DBHandler) -> None:
+    """Only withdrawals above the same wallet's remaining supply earn interest."""
+    def withdraw(at: int, amount: str, account: ChecksumEvmAddress = TEST_ADDR1) -> EvmEvent:
+        return _event(
+            at=at, amount=amount, asset=A_DAI, counterparty=CPT_AAVE_V2, location_label=account,
+            event_type=HistoryEventType.WITHDRAWAL,
+            event_subtype=HistoryEventSubType.REDEEM_WRAPPED,
+        )
+
+    _process(database=database, method=CostBasisMethod.FIFO, events=[
+        _event(at=1, amount='100', asset=A_DAI, event_type=HistoryEventType.RECEIVE),
+        _event(
+            at=2, amount='100', asset=A_DAI, counterparty=CPT_AAVE_V2,
+            event_type=HistoryEventType.DEPOSIT,
+            event_subtype=HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+        ),
+        withdraw(3, '40'), withdraw(4, '90', TEST_ADDR2),
+    ])
+    with database.user_write() as cursor:
+        history = DBHistoryEvents(database)
+        withdrawal_id = history.add_history_event(cursor, withdraw(5, '65'))
+        assert withdrawal_id is not None
+        history.add_history_event(cursor, withdraw(6, '2'))
+
+    assert process_balances_and_cost_basis(database, database.msg_aggregator) is True
+    assert _rows(database, 'realized_pnl')[-4:] == [(None,), (None,), ('5',), ('2',)]
+    assert query_pnl_report_summary(
+        database, HistoryEventFilterQuery.make(),
+    )['totals']['total_pnl'] == '7'
+    assert _rows(database) == _full_rebuild_rows(database)
+
+    _add_rule(
+        database, HistoryEventType.WITHDRAWAL, HistoryEventSubType.REDEEM_WRAPPED,
+        counterparty=CPT_AAVE_V2, taxable=False, event_ids=[withdrawal_id],
+    )
+    assert process_cost_basis(database, database.msg_aggregator) is True
+    assert _rows(database, 'realized_pnl')[-2:] == [(None,), ('2',)]
 
 
 @pytest.mark.usefixtures('queried_prices')
@@ -12041,31 +12082,6 @@ def test_lp_manual_metadata(database: DBHandler, metadata: dict[str, Any]) -> No
     assert group_liquidity_pool_operations(legs, set())[0].is_complete
 
 
-@pytest.mark.parametrize(('kind', 'subtype'), [
-    (HistoryEventType.RECEIVE, HistoryEventSubType.REWARD),
-    (HistoryEventType.LOSS, HistoryEventSubType.LIQUIDITY_PROVISION_LOSS),
-])
-def test_lp_legacy_inventory(
-        kind: HistoryEventType,
-        subtype: HistoryEventSubType,
-) -> None:
-    pot = MagicMock()
-    accountant = EventsAccountant(evm_accounting_aggregators=MagicMock(), pot=pot)
-    event = _event(1, '1', kind, subtype)
-    event.extra_data = {'lp_profit': {'task_id': 'lp', 'exit_event_id': 1}}
-    with patch.object(accountant.rules_manager, 'get_event_settings') as settings:
-        settings.return_value = (BaseEventSettings(
-            taxable=True, count_entire_amount_spend=False, count_cost_basis_pnl=True,
-            accounting_treatment=None,
-        ), None)
-        assert accountant.process(event, peekable([])) == 1
-        pot.add_asset_change_event.assert_not_called()
-        event.extra_data = {'lp_profit': {'protocol': 'curve'}}
-        assert accountant.process(event, peekable([])) == 1
-        pot.add_asset_change_event.assert_called_once()
-        assert pot.add_asset_change_event.call_args.kwargs['event'] is event
-
-
 def test_lp_swap_join_override_and_fees(database: DBHandler) -> None:
     _add_rule(
         database, HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
@@ -12557,6 +12573,25 @@ def test_lp_user_pool_separate_share_contract_cost_basis(database: DBHandler) ->
     )
 
 
+def _assert_non_taxable_graph_rewards(database: DBHandler, replay_from: TimestampMS) -> None:
+    """The protocol override applies both after a rule change and on incremental replay."""
+    _add_rule(
+        database, HistoryEventType.RECEIVE, HistoryEventSubType.REWARD,
+        counterparty=CPT_THEGRAPH, taxable=False,
+    )
+    for start in (None, replay_from):
+        if start is not None:
+            with database.user_write() as cursor:
+                mark_stale_from_ts(cursor, start)
+            assert process_historical_balances(database, database.msg_aggregator, from_ts=start)
+        assert process_cost_basis(database, database.msg_aggregator)
+        report = query_realized_pnl(database, HistoryEventFilterQuery.make(), group_by=None)
+        assert not report['stale']
+        assert report['num_unpriced_events'] == 0
+        assert FVal(report['total_realized_pnl']) == FVal(report['total_taxfree_pnl']) == ZERO
+        assert all(taxable == 0 for taxable, in _rows(database, 'is_taxable'))
+
+
 @pytest.mark.parametrize('auto_create', [False, True])
 def test_thegraph_partial_withdrawal(database: DBHandler, auto_create: bool) -> None:
     """Only the final excess is income. Preserve principal basis and isolate other accounts."""
@@ -12629,22 +12664,19 @@ def test_thegraph_partial_withdrawal(database: DBHandler, auto_create: bool) -> 
         assert process_balances_and_cost_basis(database, database.msg_aggregator)
         assert _spend_row(database, str(spend_id))[2] == FVal(30)  # 10 * 2 + 2 * 5
 
-        _add_rule(
-            database, HistoryEventType.RECEIVE, HistoryEventSubType.REWARD,
-            counterparty=CPT_THEGRAPH, taxable=False,
-        )
-        assert process_cost_basis(database, database.msg_aggregator)
-        assert all(taxable == 0 for taxable, in _rows(database, 'is_taxable'))
+        _assert_non_taxable_graph_rewards(database, _ts_ms(5))
         assert _spend_row(database, str(spend_id))[2] == FVal(30)
 
 
 @pytest.mark.parametrize('auto_create', [False, True])
+@pytest.mark.parametrize('incremental', [False, True], ids=['clean', 'incremental'])
 @pytest.mark.parametrize(('principal', 'expected_basis'), [
-    ('1000', 2055), ('900', 2255), (None, 55),
+    ('1000', 2050), ('900', 2250), (None, 50),
 ])
 def test_thegraph_migrated_principal(
         database: DBHandler,
         auto_create: bool,
+        incremental: bool,
         principal: str | None,
         expected_basis: int,
 ) -> None:
@@ -12672,36 +12704,35 @@ def test_thegraph_migrated_principal(
     ]
     with database.user_write() as cursor:
         database.set_settings(cursor, ModifiableDBSettings(auto_create_profit_events=auto_create))
-        ids = [DBHistoryEvents(database).add_history_event(cursor, event) for event in events]
 
     def price(from_asset: Asset, to_asset: Asset, timestamp: Timestamp) -> Price:
-        return Price(FVal({_ts(1): 2, _ts(3): 4, _ts(4): 3, _ts(6): 5}[timestamp]))
+        return Price(FVal({_ts(1): 2, _ts(3): 4, _ts(4): 3, _ts(6): 4}[timestamp]))
 
     with patch('rotkehlchen.tasks.cost_basis.PriceHistorian') as historian:
         historian.return_value.query_historical_price = price
-        assert process_balances_and_cost_basis(database, database.msg_aggregator)
+        process_event_batches(database, events, incremental)
+    income = [(_ts_ms(6), '20')]
+    if principal == '900':
+        income.insert(0, (_ts_ms(3), '400'))
     with database.conn.read_ctx() as cursor:
         assert cursor.execute(
-            'SELECT realized_pnl FROM event_cost_basis WHERE is_taxable=1 ORDER BY timestamp',
-        ).fetchall() == ([('400',), ('25',)] if principal == '900' else [('25',)])
+            'SELECT timestamp, realized_pnl FROM event_cost_basis WHERE is_taxable=1 '
+            'ORDER BY timestamp',
+        ).fetchall() == income
         assert cursor.execute(
             'SELECT kind FROM data_issues WHERE kind IN (?, ?)',
             (IssueKind.NEGATIVE_BALANCE.value, IssueKind.MISSING_COST_BASIS.value),
         ).fetchall() == []
         if principal is None:
             assert cursor.execute(
-                'SELECT basis_per_unit FROM event_cost_basis WHERE event_identifier=?', (ids[0],),
+                'SELECT basis_per_unit FROM event_cost_basis WHERE event_identifier=?',
+                (migration.identifier,),
             ).fetchall() == [('0',)]
-    assert _spend_row(database, str(ids[-1]))[2] == FVal(expected_basis)
+    assert _spend_row(database, str(events[-1].identifier))[2] == FVal(expected_basis)
     if principal == '900':
-        _add_rule(
-            database, HistoryEventType.RECEIVE, HistoryEventSubType.REWARD,
-            counterparty=CPT_THEGRAPH, taxable=False,
-        )
         with patch('rotkehlchen.tasks.cost_basis.PriceHistorian') as historian:
             historian.return_value.query_historical_price = price
-            assert process_cost_basis(database, database.msg_aggregator)
-        assert all(taxable == 0 for taxable, in _rows(database, 'is_taxable'))
+            _assert_non_taxable_graph_rewards(database, _ts_ms(3))
 
     for bucket, expected in (
         (Bucket(LOCATION_ETHEREUM, TEST_ADDR1, CPT_THEGRAPH, A_GRT.identifier),

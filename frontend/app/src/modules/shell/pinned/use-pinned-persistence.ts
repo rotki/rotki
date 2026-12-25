@@ -7,7 +7,6 @@ import { useSessionAuthStore } from '@/modules/auth/use-session-auth-store';
 import { useAreaVisibilityStore } from '@/modules/core/common/use-area-visibility-store';
 import { type PinnedName, PinnedNames, toPinned } from '@/modules/session/types';
 import { PINNED_DEFAULT_WIDTH } from '@/modules/shell/layout/sidebar-resize-constants';
-import { PINNED_PANELS } from '@/modules/shell/pinned/pinned-registry';
 
 interface PersistedPinnedTabs {
   /** Pinned panel names in tab order. Props are transient and never persisted. */
@@ -35,19 +34,6 @@ function isPinnedName(name: string): name is PinnedName {
   return pinnedNames.has(name);
 }
 
-/**
- * A panel survives a reload when it can rebuild itself from an empty payload and it still
- * exists in this build. Availability is resolved per call rather than once at import so a
- * flag-gated panel is not baked in at module load.
- */
-function isRestorable(name: string): name is PinnedName {
-  if (!isPinnedName(name))
-    return false;
-
-  const panel = PINNED_PANELS[name];
-  return panel.restorable !== false && (panel.available?.() ?? true);
-}
-
 /** Falls back to the default when the stored width is corrupt (e.g. `NaN`). */
 function validWidth(width: unknown): number {
   return typeof width === 'number' && Number.isFinite(width) ? width : PINNED_DEFAULT_WIDTH;
@@ -55,7 +41,7 @@ function validWidth(width: unknown): number {
 
 /** Restorable names from a stored value, guarding against a corrupt/legacy shape. */
 function restorableNamesFrom(stored: PersistedPinnedTabs | null | undefined): PinnedName[] {
-  return (Array.isArray(stored?.names) ? stored.names : []).filter(isRestorable);
+  return (Array.isArray(stored?.names) ? stored.names : []).filter(isPinnedName);
 }
 
 /** The stored active id if it is still among `names`, else the last tab (or null). */
@@ -67,8 +53,7 @@ function resolveActiveId(names: PinnedName[], storedActive: Nullable<PinnedName>
  * Persists the pinned rail's width and its open tabs (names + active id, never the transient
  * props), and restores them on load. The width is device-local; the tabs are stored per user
  * (see `tabsKeyFor`). Restore is non-intrusive: the tabs come back but the rail stays collapsed
- * until the user opens it (the indicator shows the count). Panels flagged `restorable: false` in
- * the registry (they need live context) are skipped. Call once from the app shell.
+ * until the user opens it (the indicator shows the count). Call once from the app shell.
  *
  * @remarks
  * Both are saved only while logged in: the store reset at logout empties the rail and restores the
@@ -107,7 +92,7 @@ export function usePinnedPersistence(): void {
     if (!get(logged))
       return;
 
-    const names = panels.map(panel => panel.name).filter(isRestorable);
+    const names = panels.map(panel => panel.name);
     set(persistedTabs, { activeId: resolveActiveId(names, active), names });
   });
 }

@@ -4,20 +4,16 @@ import shutil
 import sys
 import time
 from collections import defaultdict
-from contextlib import ExitStack
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Any, Final
-from unittest.mock import patch
 
 import pytest
 import requests
 
-from rotkehlchen.accounting.accountant import Accountant
 from rotkehlchen.config import default_data_directory
 from rotkehlchen.constants import ONE
 from rotkehlchen.constants.misc import USERSDIR_NAME
-from rotkehlchen.db.updates import RotkiDataUpdater
 from rotkehlchen.externalapis.alchemy import Alchemy
 from rotkehlchen.externalapis.birdeye import Birdeye
 from rotkehlchen.externalapis.coingecko import Coingecko
@@ -29,10 +25,9 @@ from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.manual_price_oracles import ManualCurrentOracle
 from rotkehlchen.inquirer import Inquirer
 from rotkehlchen.oracles.structures import CurrentPriceOracle
-from rotkehlchen.premium.premium import Premium
 from rotkehlchen.tests.utils.constants import CURRENT_PRICE_MOCK
 from rotkehlchen.tests.utils.inquirer import inquirer_inject_evm_managers_set_order
-from rotkehlchen.types import ApiKey, Timestamp
+from rotkehlchen.types import ApiKey
 from rotkehlchen.user_messages import MessagesAggregator
 from rotkehlchen.utils.misc import ts_now
 
@@ -100,39 +95,10 @@ def mocked_price_queries():
     return defaultdict(defaultdict)
 
 
-@pytest.fixture(name='accounting_initialize_parameters')
-def fixture_accounting_initialize_parameters():
-    """
-    If True initialize the DB parameters of the accountant and the events
-
-    Normally they are initialized at the start of process_history, but if the
-    test does not go there and is a unit test then we need to do it ourselves for the test
-    """
-    return False
-
-
 @pytest.fixture(name='initialize_accounting_rules')
 def fixture_initialize_accounting_rules() -> bool:
     """
-    If set to False then the fixtures that build the accountant from scratch won't load the
-    accounting rules to the database. It is the case for the rotkehlchen_api_server and its
-    variants.
-    """
-    return False
-
-
-@pytest.fixture(name='accountant_without_rules')
-def fixture_accountant_without_rules() -> bool:
-    """
-    If set to False the accountant fixture will be initialized without pre-loaded rules
-    """
-    return False
-
-
-@pytest.fixture(name='use_dummy_pot')
-def fixture_use_dummy_pot() -> bool:
-    """
-    If set to true then we will initialize the pot in accounting as a dummy pot
+    Whether to load the default accounting rules into the test database.
     """
     return False
 
@@ -247,77 +213,6 @@ def fixture_latest_accounting_rules_data(
         rules = _read_rules_from_file(jsonfile)
         parsed_rules.append((version, rules))
     return parsed_rules
-
-
-@pytest.fixture(name='accountant')
-def fixture_accountant(
-        price_historian,  # pylint: disable=unused-argument
-        database,
-        function_scope_messages_aggregator,
-        start_with_logged_in_user,
-        accounting_initialize_parameters,
-        blockchain,
-        start_with_valid_premium,
-        rotki_premium_credentials,
-        username,
-        latest_accounting_rules,
-        latest_accounting_rules_data,
-        accountant_without_rules,
-        use_dummy_pot,
-) -> Accountant | None:
-    if not start_with_logged_in_user:
-        return None
-
-    premium = None
-    if start_with_valid_premium:
-        premium = Premium(
-            credentials=rotki_premium_credentials,
-            username=username,
-            msg_aggregator=function_scope_messages_aggregator,
-            db=database,
-        )
-
-    # add accounting rules to the database
-    data_updater = RotkiDataUpdater(
-        msg_aggregator=function_scope_messages_aggregator,
-        user_db=database,
-    )
-
-    if accountant_without_rules is False:
-        for version, rules in latest_accounting_rules_data:
-            data_updater.update_accounting_rules(
-                data=rules,
-                version=version,
-            )
-
-    with ExitStack() as stack:
-        if use_dummy_pot:  # don't load ignored assets if dummy
-            stack.enter_context(patch.object(database, 'get_ignored_asset_ids', lambda _: set()))
-
-        with stack:
-            accountant = Accountant(
-                db=database,
-                chains_aggregator=blockchain,
-                msg_aggregator=function_scope_messages_aggregator,
-                premium=premium,
-            )
-
-        if use_dummy_pot:  # set the dummy behavior
-            accountant.pots[0].is_dummy_pot = use_dummy_pot
-
-    if accounting_initialize_parameters:
-        with accountant.db.conn.read_ctx() as cursor:
-            db_settings = accountant.db.get_settings(cursor)
-        for pot in accountant.pots:
-            pot.reset(
-                settings=db_settings,
-                start_ts=Timestamp(0),
-                end_ts=Timestamp(0),
-                report_id=1,
-            )
-        accountant.csvexporter.reset(start_ts=Timestamp(0), end_ts=Timestamp(0))
-
-    return accountant
 
 
 @pytest.fixture(name='should_mock_current_price_queries')

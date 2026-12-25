@@ -35,6 +35,8 @@ def run(
         end: Timestamp,
         method: str | None,
 ) -> None:
+    if engine not in ('history', 'checkpoint'):
+        raise ValueError(f'Unsupported replay worker: {engine}')
     result = Result()
     messages = MessagesAggregator()
     prices_path = root.parent / 'prices.json'
@@ -84,12 +86,7 @@ def run(
                 'SELECT asset FROM multiasset_mappings WHERE collection_id=240',
             )}
         with patch.object(PriceHistorian, '__new__', lambda _cls: prices):
-            if engine == 'legacy':
-                from tools.pnl_diff.legacy import run_legacy
-
-                run_legacy(db, start, end, result, prices)
-            else:
-                run_history(db, start, end, result, replay=engine == 'checkpoint')
+            run_history(db, start, end, result, replay=engine == 'checkpoint')
 
     held, dropped = messages.consume_held()
     result.details['messages'] = [

@@ -37,7 +37,7 @@ export class HistoryEventsPage {
   }
 
   async visit(): Promise<void> {
-    await RotkiApp.navigateTo(this.page, 'history');
+    await RotkiApp.navigateTo(this.page, 'history', 'history-events');
     // The route transition has no mode, so the previous page stays mounted while it fades out.
     await this.page.locator('[data-testid=history-events-container]').waitFor({ state: 'visible' });
     await expect(this.page.locator('main [data-testid=pill-bar]')).toHaveCount(1);

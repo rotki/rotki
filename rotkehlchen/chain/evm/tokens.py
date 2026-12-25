@@ -30,7 +30,6 @@ from rotkehlchen.errors.misc import (
     RequestTooLargeError,
 )
 from rotkehlchen.errors.serialization import DeserializationError
-from rotkehlchen.feature_flags import is_accounting_update_enabled
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.data_issues.observations import (
@@ -1220,27 +1219,25 @@ class EvmTokens(ABC):  # noqa: B024
         # Publish the queried token scope only now that every multicall chunk succeeded. The
         # queried list is the actual input of this query, so a token missing from the balances
         # was queried and found zero; a failed chunk would have raised above and written nothing.
-        # Only the accounting update reads the observations, so skip the write without it.
-        if is_accounting_update_enabled():
-            with self.db.user_write() as write_cursor:
-                for address, queried_tokens in addresses_to_tokens.items():
-                    amounts = {token.identifier: ZERO for token in queried_tokens}
-                    amounts.update({
-                        token.identifier: ZERO
-                        for holder, token in erc1155_result.balances if holder == address
-                    })
-                    amounts.update({
-                        token.identifier: balance
-                        for token, balance in addresses_to_balances.get(address, {}).items()
-                    })
-                    record_wallet_observations(
-                        write_cursor=write_cursor,
-                        blockchain=self.evm_inquirer.blockchain,
-                        address=address,
-                        amounts=amounts,
-                        observed_at=observed_at,
-                        source=ObservationSource.BALANCE_QUERY,
-                    )
+        with self.db.user_write() as write_cursor:
+            for address, queried_tokens in addresses_to_tokens.items():
+                amounts = {token.identifier: ZERO for token in queried_tokens}
+                amounts.update({
+                    token.identifier: ZERO
+                    for holder, token in erc1155_result.balances if holder == address
+                })
+                amounts.update({
+                    token.identifier: balance
+                    for token, balance in addresses_to_balances.get(address, {}).items()
+                })
+                record_wallet_observations(
+                    write_cursor=write_cursor,
+                    blockchain=self.evm_inquirer.blockchain,
+                    address=address,
+                    amounts=amounts,
+                    observed_at=observed_at,
+                    source=ObservationSource.BALANCE_QUERY,
+                )
 
         assets_to_price: list[Asset] = list(tokens_with_balance)
         if len(extra_assets_to_price) != 0:

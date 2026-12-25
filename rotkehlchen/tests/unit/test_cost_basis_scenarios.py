@@ -1,13 +1,10 @@
-"""Side-by-side parity tests comparing the legacy Accountant PnL report against
-materialized `event_cost_basis` + `query_realized_pnl()`.
-"""
+"""Regression tests for materialized cost basis and realized PnL."""
 import json
 from typing import TYPE_CHECKING, Any, Final
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 
-from rotkehlchen.accounting.accountant import Accountant
 from rotkehlchen.accounting.cost_basis.pnl import (
     RealizedPnlGroupBy,
     query_events_cost_basis,
@@ -59,7 +56,6 @@ if TYPE_CHECKING:
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.types import ChecksumEvmAddress, EVMTxHash
 
-pytestmark = pytest.mark.accounting_update
 
 BASE_TS: Final = 1_700_000_000
 UNIX_TS_THRESHOLD: Final = 1_000_000_000
@@ -331,22 +327,14 @@ def _pnl_filter(start_ts: Timestamp, end_ts: Timestamp) -> HistoryEventFilterQue
     )
 
 
-def _make_chains_aggregator_stub() -> MagicMock:
-    evm_manager = MagicMock()
-    evm_manager.accounting_aggregator.get_accounting_callbacks.return_value = {}
-    chains_aggregator = MagicMock()
-    chains_aggregator.get_evm_manager.return_value = evm_manager
-    return chains_aggregator
-
-
-def _run_new_pipeline(
+def _process_and_query_pnl(
         database: DBHandler,
         price_fn: Callable[[Asset, Asset, Timestamp], Price],
         start_ts: Timestamp,
         end_ts: Timestamp,
 ) -> dict[str, Any]:
-    with patch('rotkehlchen.tasks.cost_basis.PriceHistorian') as new_historian:
-        new_historian.return_value.query_historical_price = price_fn
+    with patch('rotkehlchen.tasks.cost_basis.PriceHistorian') as historian:
+        historian.return_value.query_historical_price = price_fn
         assert process_cost_basis(database, database.msg_aggregator) is True
     return query_realized_pnl(
         database=database,
@@ -355,52 +343,11 @@ def _run_new_pipeline(
     )
 
 
-def _execute_both_pipelines(
-        database: DBHandler,
-        price_fn: Callable[[Asset, Asset, Timestamp], Price],
-        start_ts: Timestamp,
-        end_ts: Timestamp,
-) -> tuple[tuple[FVal, FVal], dict[str, Any]]:
-    """Run both cost-basis and legacy Accountant passes against events already persisted in `database`."""  # noqa: E501
-    with (
-        patch('rotkehlchen.tasks.cost_basis.PriceHistorian') as new_historian,
-        patch('rotkehlchen.accounting.pot.PriceHistorian') as old_historian,
-    ):
-        new_historian.return_value.query_historical_price = price_fn
-        old_historian.return_value.query_historical_price = price_fn
-
-        assert process_cost_basis(database, database.msg_aggregator) is True
-        new_result = query_realized_pnl(
-            database=database,
-            filter_query=_pnl_filter(start_ts, end_ts),
-            group_by=RealizedPnlGroupBy.ASSET,
-        )
-
-        with database.conn.read_ctx() as cursor:
-            db_events = DBHistoryEvents(database).get_history_events_internal(
-                cursor=cursor,
-                filter_query=HistoryEventFilterQuery.make(
-                    from_ts=Timestamp(0),
-                    to_ts=end_ts,
-                    exclude_untracked_withdrawals=True,
-                ),
-                aggregate_by_group_ids=False,
-            )
-        db_events.sort(key=lambda x: (x.timestamp, x.group_identifier, x.sequence_index))
-        premium = MagicMock()
-        premium.is_active.return_value = True
-        accountant = Accountant(
-            db=database,
-            msg_aggregator=database.msg_aggregator,
-            chains_aggregator=_make_chains_aggregator_stub(),
-            premium=premium,
-        )
-        accountant.process_history(start_ts=start_ts, end_ts=end_ts, events=db_events)
-        old_pnls = accountant.pots[0].pnls
-        return (old_pnls.taxable, old_pnls.free), new_result
+def _totals(result: dict[str, Any]) -> tuple[FVal, FVal]:
+    return FVal(result['total_realized_pnl']), FVal(result['total_taxfree_pnl'])
 
 
-def _run_both_pipelines(
+def _run_scenario(
         database: DBHandler,
         events: list[HistoryBaseEntry],
         price_fn: Callable[[Asset, Asset, Timestamp], Price],
@@ -408,27 +355,14 @@ def _run_both_pipelines(
         end_ts: Timestamp,
         method: CostBasisMethod = CostBasisMethod.FIFO,
         **settings: Any,
-) -> tuple[tuple[FVal, FVal], dict[str, Any]]:
-    """Persist `events`, run legacy Accountant and new cost-basis + realized PnL query,
-    and return `((old_taxable, old_free), new_realized_pnl_result)`.
-    """
+) -> dict[str, Any]:
     _write_settings_and_events(database=database, events=events, method=method, **settings)
-    return _execute_both_pipelines(
+    return _process_and_query_pnl(
         database=database,
         price_fn=price_fn,
         start_ts=start_ts,
         end_ts=end_ts,
     )
-
-
-def _assert_pnl_parity(
-        old_totals: tuple[FVal, FVal],
-        new_result: dict[str, Any],
-) -> None:
-    old_taxable, old_free = old_totals
-    assert FVal(new_result['total_realized_pnl']) == old_taxable
-    assert FVal(new_result['total_taxfree_pnl']) == old_free
-    assert new_result['stale'] is False
 
 
 def _get_stale_from_ts(database: DBHandler) -> str | None:
@@ -446,11 +380,11 @@ def _get_latest_checkpoint_state(database: DBHandler) -> dict[str, Any]:
 
 
 @pytest.mark.parametrize('method', list(CostBasisMethod))
-def test_baseline_parity_across_cost_basis_methods(
+def test_baseline_across_cost_basis_methods(
         database: DBHandler,
         method: CostBasisMethod,
 ) -> None:
-    """Single-wallet buys, sells, swaps, fees, and basis transfers match old PnL across methods."""
+    """Single-wallet buys, sells, swaps, fees, and basis transfers across cost basis methods."""
     _add_rule(database, HistoryEventType.RECEIVE, taxable=False)
     _add_rule(database, HistoryEventType.SPEND)
     _add_rule(
@@ -520,7 +454,7 @@ def test_baseline_parity_across_cost_basis_methods(
         ),
     ]
 
-    old_totals, new_result = _run_both_pipelines(
+    result = _run_scenario(
         database=database,
         events=events,
         price_fn=price_fn,
@@ -530,12 +464,18 @@ def test_baseline_parity_across_cost_basis_methods(
         include_crypto2crypto=True,
         include_fees_in_cost_basis=True,
     )
-    _assert_pnl_parity(old_totals, new_result)
-    assert old_totals[0] > ZERO
+    assert result['stale'] is False
+    expected = {
+        CostBasisMethod.FIFO: 6100,
+        CostBasisMethod.LIFO: 5200,
+        CostBasisMethod.HIFO: 5100,
+        CostBasisMethod.ACB: 6000,
+    }
+    assert _totals(result) == (FVal(expected[method]), ZERO)
 
 
-def test_taxfree_after_period_parity(database: DBHandler) -> None:
-    """Taxable and tax-free gains under `taxfree_after_period` match old PnL."""
+def test_taxfree_after_period(database: DBHandler) -> None:
+    """Taxable and tax-free gains under `taxfree_after_period`."""
     _add_rule(database, HistoryEventType.RECEIVE, taxable=False)
     _add_rule(database, HistoryEventType.SPEND)
 
@@ -551,7 +491,7 @@ def test_taxfree_after_period_parity(database: DBHandler) -> None:
         _evm_event(at=2000, amount='1.5', event_type=HistoryEventType.SPEND),
     ]
 
-    old_totals, new_result = _run_both_pipelines(
+    result = _run_scenario(
         database=database,
         events=events,
         price_fn=price_fn,
@@ -560,9 +500,9 @@ def test_taxfree_after_period_parity(database: DBHandler) -> None:
         taxfree_after_period=1000,
     )
     # 1 ETH tax-free gain: 4000 - 1000 = 3000; 0.5 ETH taxable gain: 2000 - 1250 = 750.
-    assert old_totals == (FVal(750), FVal(3000))
-    _assert_pnl_parity(old_totals, new_result)
-    assert new_result['breakdown'] == [{
+    assert _totals(result) == (FVal(750), FVal(3000))
+    assert result['stale'] is False
+    assert result['breakdown'] == [{
         'group_key': 'ETH',
         'realized_pnl': '750',
         'taxfree_pnl': '3000',
@@ -572,8 +512,8 @@ def test_taxfree_after_period_parity(database: DBHandler) -> None:
     }]
 
 
-def test_taxable_receive_income_parity(database: DBHandler) -> None:
-    """Taxable receives (airdrops, staking, Kraken staking) realize income matching old PnL."""
+def test_taxable_receive_income(database: DBHandler) -> None:
+    """Taxable receives (airdrops, staking, Kraken staking) realize income."""
     _add_rule(database, HistoryEventType.RECEIVE, taxable=False)
     _add_rule(database, HistoryEventType.SPEND)
     _add_rule(database, HistoryEventType.RECEIVE, HistoryEventSubType.AIRDROP, taxable=True)
@@ -611,7 +551,7 @@ def test_taxable_receive_income_parity(database: DBHandler) -> None:
         ),
     ]
 
-    old_totals, new_result = _run_both_pipelines(
+    result = _run_scenario(
         database=database,
         events=events,
         price_fn=price_fn,
@@ -619,16 +559,16 @@ def test_taxable_receive_income_parity(database: DBHandler) -> None:
         end_ts=_ts(10),
     )
     # 1000 (airdrop) + 1000 (staking) + 2500 (disposal) + 800 (kraken staking) = 5300
-    assert old_totals == (FVal(5300), ZERO)
-    _assert_pnl_parity(old_totals, new_result)
+    assert _totals(result) == (FVal(5300), ZERO)
+    assert result['stale'] is False
 
 
 @pytest.mark.parametrize('include_fees_in_cost_basis', [False, True])
-def test_fiat_swap_fee_parity(
+def test_fiat_swap_fee(
         database: DBHandler,
         include_fees_in_cost_basis: bool,
 ) -> None:
-    """Swaps with fiat (USD) fees match old PnL whether fees are folded into basis or expensed."""
+    """USD swap fees have the same net cost whether added to basis or expensed."""
     _add_rule(
         database=database,
         event_type=HistoryEventType.TRADE,
@@ -648,7 +588,7 @@ def test_fiat_swap_fee_parity(
         *_kraken_swap(at=2, group_identifier='sell_eth', spend=(A_ETH, 1), receive=(A_USD, 3000), fee=(A_USD, 15)),  # noqa: E501
     ]
 
-    old_totals, new_result = _run_both_pipelines(
+    result = _run_scenario(
         database=database,
         events=events,
         price_fn=price_fn,
@@ -657,12 +597,12 @@ def test_fiat_swap_fee_parity(
         include_fees_in_cost_basis=include_fees_in_cost_basis,
     )
     # Either way, net PnL is (3000 - 2000) - 10 - 15 = 975.
-    assert old_totals == (FVal(975), ZERO)
-    _assert_pnl_parity(old_totals, new_result)
+    assert _totals(result) == (FVal(975), ZERO)
+    assert result['stale'] is False
 
 
-def test_fiat_asset_movement_fee_and_taxable_income_parity(database: DBHandler) -> None:
-    """Fiat AssetMovement FEEs and taxable fiat receives (e.g. interest) match old PnL."""
+def test_fiat_asset_movement_fee_and_taxable_income(database: DBHandler) -> None:
+    """Fiat AssetMovement FEEs and taxable fiat receives (e.g. interest)."""
     _add_rule(database, HistoryEventType.RECEIVE, HistoryEventSubType.INTEREST, taxable=True)
 
     price_fn = _price_lookup({
@@ -693,23 +633,23 @@ def test_fiat_asset_movement_fee_and_taxable_income_parity(database: DBHandler) 
         ),
     ]
 
-    old_totals, new_result = _run_both_pipelines(
+    result = _run_scenario(
         database=database,
         events=events,
         price_fn=price_fn,
         start_ts=_ts(1),
         end_ts=_ts(10),
     )
-    assert old_totals == (FVal(75), ZERO)
-    _assert_pnl_parity(old_totals, new_result)
+    assert _totals(result) == (FVal(75), ZERO)
+    assert result['stale'] is False
 
 
 @pytest.mark.parametrize('include_fees_in_cost_basis', [False, True])
-def test_kfee_swap_and_withdrawal_fees_parity(
+def test_kfee_swap_and_withdrawal_fees(
         database: DBHandler,
         include_fees_in_cost_basis: bool,
 ) -> None:
-    """Kraken KFEE fees match old PnL: folded into basis at $0.01/KFEE when
+    """Kraken KFEE fees are folded into basis at $0.01/KFEE when
     `include_fees_in_cost_basis=True`, and non-taxable (0 PnL, not unpriced) otherwise."""
     _add_rule(database, HistoryEventType.RECEIVE, taxable=False)
     _add_rule(
@@ -741,7 +681,7 @@ def test_kfee_swap_and_withdrawal_fees_parity(
         ),
     ]
 
-    old_totals, new_result = _run_both_pipelines(
+    result = _run_scenario(
         database=database,
         events=events,
         price_fn=price_fn,
@@ -751,13 +691,13 @@ def test_kfee_swap_and_withdrawal_fees_parity(
     )
     # 500 KFEE = $5 subtracted from proceeds when folded into basis => 995; else 1000.
     expected = FVal(995) if include_fees_in_cost_basis else FVal(1000)
-    assert old_totals == (expected, ZERO)
-    _assert_pnl_parity(old_totals, new_result)
-    assert new_result['num_unpriced_events'] == 0
+    assert _totals(result) == (expected, ZERO)
+    assert result['stale'] is False
+    assert result['num_unpriced_events'] == 0
 
 
-def test_fiat_swap_fee_in_non_profit_currency_parity(database: DBHandler) -> None:
-    """USD swap fees under EUR profit currency convert identically in both pipelines."""
+def test_fiat_swap_fee_in_non_profit_currency(database: DBHandler) -> None:
+    """USD swap fees under EUR profit currency convert to EUR."""
     _add_rule(
         database=database,
         event_type=HistoryEventType.TRADE,
@@ -778,7 +718,7 @@ def test_fiat_swap_fee_in_non_profit_currency_parity(database: DBHandler) -> Non
         *_kraken_swap(at=2, group_identifier='sell_eth_eur', spend=(A_ETH, 1), receive=(A_USD, 3000), fee=(A_USD, 20)),  # noqa: E501
     ]
 
-    old_totals, new_result = _run_both_pipelines(
+    result = _run_scenario(
         database=database,
         events=events,
         price_fn=price_fn,
@@ -788,11 +728,11 @@ def test_fiat_swap_fee_in_non_profit_currency_parity(database: DBHandler) -> Non
         include_fees_in_cost_basis=False,
     )
     # 900 EUR capital gain - 9 EUR buy fee - 18 EUR sell fee = 873 EUR
-    assert old_totals == (FVal(873), ZERO)
-    _assert_pnl_parity(old_totals, new_result)
+    assert _totals(result) == (FVal(873), ZERO)
+    assert result['stale'] is False
 
 
-def test_asset_movement_receive_never_taxable_and_fee_rule_override_parity(
+def test_asset_movement_receive_never_taxable_and_fee_rule_override(
         database: DBHandler,
 ) -> None:
     """AssetMovement deposits are never taxable income even with an EXCHANGE_TRANSFER rule,
@@ -824,18 +764,18 @@ def test_asset_movement_receive_never_taxable_and_fee_rule_override_parity(
         ),
     ]
 
-    old_totals, new_result = _run_both_pipelines(
+    result = _run_scenario(
         database=database,
         events=events,
         price_fn=price_fn,
         start_ts=_ts(1),
         end_ts=_ts(10),
     )
-    assert old_totals == (ZERO, ZERO)
-    _assert_pnl_parity(old_totals, new_result)
+    assert _totals(result) == (ZERO, ZERO)
+    assert result['stale'] is False
 
 
-def test_windowed_range_excludes_prior_taxable_income_and_splits_taxfree_fee_parity(
+def test_windowed_range_excludes_prior_taxable_income_and_splits_taxfree_fee(
         database: DBHandler,
 ) -> None:
     """Querying [start_ts, end_ts] excludes prior taxable income while keeping its lot basis,
@@ -860,7 +800,7 @@ def test_windowed_range_excludes_prior_taxable_income_and_splits_taxfree_fee_par
         ),
     ]
 
-    old_totals, new_result = _run_both_pipelines(
+    result = _run_scenario(
         database=database,
         events=events,
         price_fn=price_fn,
@@ -870,11 +810,11 @@ def test_windowed_range_excludes_prior_taxable_income_and_splits_taxfree_fee_par
     )
     # Prior airdrop is excluded from [1000, 3000].
     # 0.1 ETH fee @ 3000 from $1000 tax-free lot: -300 taxable expense, +200 tax-free gain.
-    assert old_totals == (FVal(-300), FVal(200))
-    _assert_pnl_parity(old_totals, new_result)
+    assert _totals(result) == (FVal(-300), FVal(200))
+    assert result['stale'] is False
 
 
-def test_asset_movement_fee_without_accounting_rule_parity(database: DBHandler) -> None:
+def test_asset_movement_fee_without_accounting_rule(database: DBHandler) -> None:
     """Crypto AssetMovement FEE defaults to taxable expense + cost-basis PnL even with no rule."""
     _add_rule(database, HistoryEventType.RECEIVE, taxable=False)
     price_fn = _price_lookup({
@@ -895,7 +835,7 @@ def test_asset_movement_fee_without_accounting_rule_parity(database: DBHandler) 
         ),
     ]
 
-    old_totals, new_result = _run_both_pipelines(
+    result = _run_scenario(
         database=database,
         events=events,
         price_fn=price_fn,
@@ -903,16 +843,16 @@ def test_asset_movement_fee_without_accounting_rule_parity(database: DBHandler) 
         end_ts=_ts(10),
     )
     # 0.1 ETH @ 3000 with basis 100: expense (-300) + capital gain (300 - 100 = 200) = -100.
-    assert old_totals == (FVal(-100), ZERO)
-    _assert_pnl_parity(old_totals, new_result)
+    assert _totals(result) == (FVal(-100), ZERO)
+    assert result['stale'] is False
 
 
 @pytest.mark.parametrize('taxable_after_withdrawal', [True, False])
-def test_eth2_block_and_withdrawal_parity(
+def test_eth2_block_and_withdrawal(
         database: DBHandler,
         taxable_after_withdrawal: bool,
 ) -> None:
-    """Tracked EthBlockEvent and distributing EthWithdrawalEvent match old PnL."""
+    """Tracked EthBlockEvent and distributing EthWithdrawalEvent."""
     _add_rule(database, HistoryEventType.SPEND)
     _setup_eth2_accounts_and_validators(database, [TEST_ADDR1], [_validator()])
 
@@ -926,7 +866,7 @@ def test_eth2_block_and_withdrawal_parity(
     events: list[HistoryBaseEntry] = [
         # Tracked block reward: always taxable (0.1 ETH @ 2000 = 200)
         _eth_block(at=t_block, amount='0.1', block_number=17_000_001),
-        # Untracked block reward: ignored in both pipelines
+        # Untracked block reward is ignored
         _eth_block(
             at=t_block, amount='0.5', fee_recipient=TEST_ADDR2,
             fee_recipient_tracked=False, block_number=17_000_002,
@@ -937,7 +877,7 @@ def test_eth2_block_and_withdrawal_parity(
         _evm_event(at=t_spend, amount='0.3', event_type=HistoryEventType.SPEND),
     ]
 
-    old_totals, new_result = _run_both_pipelines(
+    result = _run_scenario(
         database=database,
         events=events,
         price_fn=price_fn,
@@ -946,11 +886,11 @@ def test_eth2_block_and_withdrawal_parity(
         eth_staking_taxable_after_withdrawal_enabled=taxable_after_withdrawal,
     )
     expected = FVal(900) if taxable_after_withdrawal else FVal(400)
-    assert old_totals == (expected, ZERO)
-    _assert_pnl_parity(old_totals, new_result)
+    assert _totals(result) == (expected, ZERO)
+    assert result['stale'] is False
 
 
-def test_eth2_accumulating_validator_requested_partial_withdrawal_parity(
+def test_eth2_accumulating_validator_requested_partial_withdrawal(
         database: DBHandler,
 ) -> None:
     """A 0x02 accumulating validator's requested partial withdrawal is principal, not income."""
@@ -973,7 +913,7 @@ def test_eth2_accumulating_validator_requested_partial_withdrawal_parity(
         _evm_event(at=t_spend, amount='0.1', event_type=HistoryEventType.SPEND),
     ]
 
-    old_totals, new_result = _run_both_pipelines(
+    result = _run_scenario(
         database=database,
         events=events,
         price_fn=price_fn,
@@ -981,17 +921,17 @@ def test_eth2_accumulating_validator_requested_partial_withdrawal_parity(
         end_ts=_shappela(1000),
         eth_staking_taxable_after_withdrawal_enabled=True,
     )
-    assert old_totals == (FVal(300), ZERO)
-    _assert_pnl_parity(old_totals, new_result)
-    assert new_result['num_unpriced_events'] == 0
+    assert _totals(result) == (FVal(300), ZERO)
+    assert result['stale'] is False
+    assert result['num_unpriced_events'] == 0
 
 
 @pytest.mark.parametrize('taxable_after_withdrawal', [True, False])
-def test_eth2_accumulating_validator_skimming_withdrawal_parity(
+def test_eth2_accumulating_validator_skimming_withdrawal(
         database: DBHandler,
         taxable_after_withdrawal: bool,
 ) -> None:
-    """A 0x02 skimming withdrawal with no EIP-7002 request is taxable income in both pipelines,
+    """A 0x02 skimming withdrawal with no EIP-7002 request is taxable income,
     while a matched requested partial withdrawal on the same validator stays principal."""
     _setup_eth2_accounts_and_validators(
         database, [TEST_ADDR1], [_validator(validator_type=ValidatorType.ACCUMULATING)],
@@ -1009,7 +949,7 @@ def test_eth2_accumulating_validator_skimming_withdrawal_parity(
         _eth_withdrawal(at=t_partial, amount='5', group_identifier='eth2_partial'),
     ]
 
-    old_totals, new_result = _run_both_pipelines(
+    result = _run_scenario(
         database=database,
         events=events,
         price_fn=price_fn,
@@ -1018,14 +958,14 @@ def test_eth2_accumulating_validator_skimming_withdrawal_parity(
         eth_staking_taxable_after_withdrawal_enabled=taxable_after_withdrawal,
     )
     expected = FVal(100) if taxable_after_withdrawal else ZERO
-    assert old_totals == (expected, ZERO)
-    _assert_pnl_parity(old_totals, new_result)
-    assert new_result['num_unpriced_events'] == 0
+    assert _totals(result) == (expected, ZERO)
+    assert result['stale'] is False
+    assert result['num_unpriced_events'] == 0
 
 
-def test_eth2_bls_and_unknown_validator_withdrawal_parity(database: DBHandler) -> None:
-    """A validator still stored as BLS (0x00) books partial withdrawals as income just like
-    legacy, while a withdrawal for a validator missing from eth2_validators realizes nothing."""
+def test_eth2_bls_and_unknown_validator_withdrawal(database: DBHandler) -> None:
+    """A validator still stored as BLS (0x00) books partial withdrawals as income,
+    while a withdrawal for a validator missing from eth2_validators realizes nothing."""
     _setup_eth2_accounts_and_validators(
         database, [TEST_ADDR1], [_validator(validator_type=ValidatorType.BLS)],
     )
@@ -1041,7 +981,7 @@ def test_eth2_bls_and_unknown_validator_withdrawal_parity(database: DBHandler) -
         _eth_withdrawal(at=t_unknown, amount='0.1', validator_index=999),
     ]
 
-    old_totals, new_result = _run_both_pipelines(
+    result = _run_scenario(
         database=database,
         events=events,
         price_fn=price_fn,
@@ -1049,13 +989,13 @@ def test_eth2_bls_and_unknown_validator_withdrawal_parity(database: DBHandler) -
         end_ts=_shappela(1000),
         eth_staking_taxable_after_withdrawal_enabled=True,
     )
-    assert old_totals == (FVal(100), ZERO)
-    _assert_pnl_parity(old_totals, new_result)
-    assert new_result['num_unpriced_events'] == 0
+    assert _totals(result) == (FVal(100), ZERO)
+    assert result['stale'] is False
+    assert result['num_unpriced_events'] == 0
 
 
-def test_multi_bucket_intentional_divergence_vs_global_pot(database: DBHandler) -> None:
-    """Deliberate difference (#2438): new cost basis tracks lots per bucket, not globally."""
+def test_fifo_spends_from_the_same_wallet(database: DBHandler) -> None:
+    """Each wallet has its own FIFO queue (#2438)."""
     _add_rule(database, HistoryEventType.RECEIVE, taxable=False)
     _add_rule(database, HistoryEventType.SPEND)
 
@@ -1071,7 +1011,7 @@ def test_multi_bucket_intentional_divergence_vs_global_pot(database: DBHandler) 
         _evm_event(at=3, amount='1', event_type=HistoryEventType.SPEND, location_label=TEST_ADDR2),
     ]
 
-    old_totals, new_result = _run_both_pipelines(
+    result = _run_scenario(
         database=database,
         events=events,
         price_fn=price_fn,
@@ -1079,18 +1019,15 @@ def test_multi_bucket_intentional_divergence_vs_global_pot(database: DBHandler) 
         end_ts=_ts(10),
         method=CostBasisMethod.FIFO,
     )
-    # Global FIFO consumes wallet 1's $1000 lot (+3000);
-    # per-bucket FIFO consumes wallet 2's $3000 lot (+1000).
-    assert old_totals == (FVal(3000), ZERO)
-    assert FVal(new_result['total_realized_pnl']) == FVal(1000)
-    assert FVal(new_result['total_taxfree_pnl']) == ZERO
+    assert FVal(result['total_realized_pnl']) == FVal(1000)
+    assert FVal(result['total_taxfree_pnl']) == ZERO
 
 
 def test_eth_account_tracking_flip_invalidates_cost_basis_and_updates_pnl(
         database: DBHandler,
 ) -> None:
     """Adding or removing an ETH account after a pass marks cost basis stale from its earliest
-    EthBlockEvent/EthWithdrawalEvent and updates realized PnL to match legacy."""
+    EthBlockEvent/EthWithdrawalEvent and updates realized PnL."""
     _setup_eth2_accounts_and_validators(database, [], [_validator()])
 
     t_block, t_wd = _shappela(100), _shappela(200)
@@ -1110,9 +1047,9 @@ def test_eth_account_tracking_flip_invalidates_cost_basis_and_updates_pnl(
     )
 
     # Pass 1: TEST_ADDR1 untracked -> 0 income, not stale
-    old_totals, new_result = _execute_both_pipelines(database, price_fn, start_ts, end_ts)
-    assert old_totals == (ZERO, ZERO)
-    _assert_pnl_parity(old_totals, new_result)
+    result = _process_and_query_pnl(database, price_fn, start_ts, end_ts)
+    assert _totals(result) == (ZERO, ZERO)
+    assert result['stale'] is False
 
     # Add TEST_ADDR1 as tracked ETH account -> stale from earliest block/withdrawal event (t_block)
     _setup_eth2_accounts_and_validators(database, [TEST_ADDR1], [])
@@ -1123,9 +1060,9 @@ def test_eth_account_tracking_flip_invalidates_cost_basis_and_updates_pnl(
     )['stale'] is True
 
     # Pass 2: TEST_ADDR1 tracked -> 200 + 125 = 325 income, not stale
-    old_totals, new_result = _execute_both_pipelines(database, price_fn, start_ts, end_ts)
-    assert old_totals == (FVal(325), ZERO)
-    _assert_pnl_parity(old_totals, new_result)
+    result = _process_and_query_pnl(database, price_fn, start_ts, end_ts)
+    assert _totals(result) == (FVal(325), ZERO)
+    assert result['stale'] is False
 
     # Remove TEST_ADDR1 -> stale from earliest block/withdrawal event (t_block)
     with database.user_write() as write_cursor:
@@ -1141,9 +1078,9 @@ def test_eth_account_tracking_flip_invalidates_cost_basis_and_updates_pnl(
     )['stale'] is True
 
     # Pass 3: TEST_ADDR1 untracked again -> 0 income, not stale
-    old_totals, new_result = _execute_both_pipelines(database, price_fn, start_ts, end_ts)
-    assert old_totals == (ZERO, ZERO)
-    _assert_pnl_parity(old_totals, new_result)
+    result = _process_and_query_pnl(database, price_fn, start_ts, end_ts)
+    assert _totals(result) == (ZERO, ZERO)
+    assert result['stale'] is False
 
 
 def test_eth2_validator_changes_invalidate_cost_basis_and_update_pnl(
@@ -1168,9 +1105,9 @@ def test_eth2_validator_changes_invalidate_cost_basis_and_update_pnl(
     )
 
     # Pass 1: validator not in eth2_validators -> 0 income
-    old_totals, new_result = _execute_both_pipelines(database, price_fn, start_ts, end_ts)
-    assert old_totals == (ZERO, ZERO)
-    _assert_pnl_parity(old_totals, new_result)
+    result = _process_and_query_pnl(database, price_fn, start_ts, end_ts)
+    assert _totals(result) == (ZERO, ZERO)
+    assert result['stale'] is False
 
     # Add validator as 0x01 DISTRIBUTING -> stale from earliest withdrawal (t_wd)
     dbeth2 = DBEth2(database)
@@ -1182,9 +1119,9 @@ def test_eth2_validator_changes_invalidate_cost_basis_and_update_pnl(
     assert _get_stale_from_ts(database) == str(ts_sec_to_ms(t_wd))
 
     # Pass 2: 5 ETH @ 2000 = 10_000 distributing income
-    old_totals, new_result = _execute_both_pipelines(database, price_fn, start_ts, end_ts)
-    assert old_totals == (FVal(10_000), ZERO)
-    _assert_pnl_parity(old_totals, new_result)
+    result = _process_and_query_pnl(database, price_fn, start_ts, end_ts)
+    assert _totals(result) == (FVal(10_000), ZERO)
+    assert result['stale'] is False
 
     # Change validator_type 0x01 -> 0x02 ACCUMULATING -> stale from t_wd
     with database.user_write() as write_cursor:
@@ -1195,9 +1132,9 @@ def test_eth2_validator_changes_invalidate_cost_basis_and_update_pnl(
     assert _get_stale_from_ts(database) == str(ts_sec_to_ms(t_wd))
 
     # Pass 3: matched EIP-7002 partial withdrawal reclassified as principal -> 0 income
-    old_totals, new_result = _execute_both_pipelines(database, price_fn, start_ts, end_ts)
-    assert old_totals == (ZERO, ZERO)
-    _assert_pnl_parity(old_totals, new_result)
+    result = _process_and_query_pnl(database, price_fn, start_ts, end_ts)
+    assert _totals(result) == (ZERO, ZERO)
+    assert result['stale'] is False
 
     # Change validator_type back 0x02 -> 0x01 -> 10_000 income again
     with database.user_write() as write_cursor:
@@ -1205,16 +1142,16 @@ def test_eth2_validator_changes_invalidate_cost_basis_and_update_pnl(
             write_cursor=write_cursor,
             validators=[_validator(validator_type=ValidatorType.DISTRIBUTING, pubkey=pubkey)],
         )
-    old_totals, new_result = _execute_both_pipelines(database, price_fn, start_ts, end_ts)
-    assert old_totals == (FVal(10_000), ZERO)
-    _assert_pnl_parity(old_totals, new_result)
+    result = _process_and_query_pnl(database, price_fn, start_ts, end_ts)
+    assert _totals(result) == (FVal(10_000), ZERO)
+    assert result['stale'] is False
 
     # Delete validator -> stale from t_wd and PnL drops back to 0
     dbeth2.delete_validators([42])
     assert _get_stale_from_ts(database) == str(ts_sec_to_ms(t_wd))
-    old_totals, new_result = _execute_both_pipelines(database, price_fn, start_ts, end_ts)
-    assert old_totals == (ZERO, ZERO)
-    _assert_pnl_parity(old_totals, new_result)
+    result = _process_and_query_pnl(database, price_fn, start_ts, end_ts)
+    assert _totals(result) == (ZERO, ZERO)
+    assert result['stale'] is False
 
 
 @pytest.mark.parametrize(
@@ -1243,7 +1180,7 @@ def test_eth2_validator_changes_invalidate_cost_basis_and_update_pnl(
     ],
 )
 @pytest.mark.parametrize('taxable_after_withdrawal', [True, False])
-def test_eth2_non_accumulating_exit_and_large_withdrawal_parity(
+def test_eth2_non_accumulating_exit_and_large_withdrawal(
         database: DBHandler,
         validator_type: ValidatorType,
         withdrawal_amount: str,
@@ -1253,7 +1190,7 @@ def test_eth2_non_accumulating_exit_and_large_withdrawal_parity(
         taxable_after_withdrawal: bool,
 ) -> None:
     """0x01/0x00 profit exits (>32 ETH), slashing exits (<32 ETH), and large partial withdrawals
-    (>=32 ETH) preserve deposit basis and match legacy PnL."""
+    (>=32 ETH) preserve deposit basis."""
     _add_rule(database, HistoryEventType.RECEIVE, taxable=False)
     _add_rule(database, HistoryEventType.SPEND)
     _setup_eth2_accounts_and_validators(
@@ -1276,7 +1213,7 @@ def test_eth2_non_accumulating_exit_and_large_withdrawal_parity(
         _evm_event(at=t_spend, amount=withdrawal_amount, event_type=HistoryEventType.SPEND),
     ]
 
-    old_totals, new_result = _run_both_pipelines(
+    result = _run_scenario(
         database=database,
         events=events,
         price_fn=price_fn,
@@ -1285,9 +1222,9 @@ def test_eth2_non_accumulating_exit_and_large_withdrawal_parity(
         eth_staking_taxable_after_withdrawal_enabled=taxable_after_withdrawal,
     )
     expected = expected_taxable if taxable_after_withdrawal else expected_nontaxable
-    assert old_totals == (expected, ZERO)
-    _assert_pnl_parity(old_totals, new_result)
-    assert new_result['num_unpriced_events'] == 0
+    assert _totals(result) == (expected, ZERO)
+    assert result['stale'] is False
+    assert result['num_unpriced_events'] == 0
 
     if is_exit:
         with database.conn.read_ctx() as cursor:
@@ -1306,7 +1243,7 @@ def test_eth2_non_accumulating_exit_and_large_withdrawal_parity(
         assert spend_entries[0]['basis_remaining'] == '0'
 
 
-def test_eth2_distributing_exit_preserves_taxfree_holding_period_parity(
+def test_eth2_distributing_exit_preserves_taxfree_holding_period(
         database: DBHandler,
 ) -> None:
     """Returned principal on exit keeps its original acquisition timestamp for taxfree_after_period."""  # noqa: E501
@@ -1330,7 +1267,7 @@ def test_eth2_distributing_exit_preserves_taxfree_holding_period_parity(
         _evm_event(at=t_spend, amount='32.5', event_type=HistoryEventType.SPEND),
     ]
 
-    old_totals, new_result = _run_both_pipelines(
+    result = _run_scenario(
         database=database,
         events=events,
         price_fn=price_fn,
@@ -1341,12 +1278,12 @@ def test_eth2_distributing_exit_preserves_taxfree_holding_period_parity(
     )
     # 0.5 ETH exit reward (1250) + 0.5 ETH short-term gain (250) = 1500 taxable;
     # 32 ETH principal gain (32 * (3000 - 1000)) = 64_000 tax-free.
-    assert old_totals == (FVal(1500), FVal(64_000))
-    _assert_pnl_parity(old_totals, new_result)
+    assert _totals(result) == (FVal(1500), FVal(64_000))
+    assert result['stale'] is False
 
 
 @pytest.mark.parametrize('taxable_after_withdrawal', [True, False])
-def test_eth2_distributing_slashing_loss_unpriced_parity(
+def test_eth2_distributing_slashing_loss_unpriced(
         database: DBHandler,
         taxable_after_withdrawal: bool,
 ) -> None:
@@ -1370,12 +1307,12 @@ def test_eth2_distributing_slashing_loss_unpriced_parity(
         eth_staking_taxable_after_withdrawal_enabled=taxable_after_withdrawal,
     )
 
-    new_result = _run_new_pipeline(database, price_fn, _shappela(0), _shappela(1000))
-    assert FVal(new_result['total_realized_pnl']) == ZERO
-    assert new_result['num_unpriced_events'] == (1 if taxable_after_withdrawal else 0)
+    result = _process_and_query_pnl(database, price_fn, _shappela(0), _shappela(1000))
+    assert FVal(result['total_realized_pnl']) == ZERO
+    assert result['num_unpriced_events'] == (1 if taxable_after_withdrawal else 0)
 
 
-def test_eth2_accumulating_requested_partial_withdrawal_preserves_basis_parity(
+def test_eth2_accumulating_requested_partial_withdrawal_preserves_basis(
         database: DBHandler,
 ) -> None:
     """A 0x02 requested partial withdrawal carries the original deposit basis to the wallet."""
@@ -1402,7 +1339,7 @@ def test_eth2_accumulating_requested_partial_withdrawal_preserves_basis_parity(
         _evm_event(at=t_spend, amount='10', event_type=HistoryEventType.SPEND),
     ]
 
-    old_totals, new_result = _run_both_pipelines(
+    result = _run_scenario(
         database=database,
         events=events,
         price_fn=price_fn,
@@ -1411,8 +1348,8 @@ def test_eth2_accumulating_requested_partial_withdrawal_preserves_basis_parity(
         eth_staking_taxable_after_withdrawal_enabled=True,
     )
     # 0 income on withdrawal; spending 10 ETH @ 3000 uses $1000 deposit basis -> +20_000 gain.
-    assert old_totals == (FVal(20_000), ZERO)
-    _assert_pnl_parity(old_totals, new_result)
+    assert _totals(result) == (FVal(20_000), ZERO)
+    assert result['stale'] is False
 
 
 def test_eth2_accumulating_exit_with_skimming_and_consensus_rewards(
@@ -1450,7 +1387,7 @@ def test_eth2_accumulating_exit_with_skimming_and_consensus_rewards(
         _evm_event(at=t_spend, amount='69.5', event_type=HistoryEventType.SPEND),
     ]
 
-    old_totals, new_result = _run_both_pipelines(
+    result = _run_scenario(
         database=database,
         events=events,
         price_fn=price_fn,
@@ -1462,8 +1399,8 @@ def test_eth2_accumulating_exit_with_skimming_and_consensus_rewards(
     # Exit: excess = 67.5 - 64 = 3.5 ETH taxable @ 2500 = 8750 (skims already left the validator).
     # Spend 69.5 ETH @ 3000: 64 @ 1000 (+128k) + 2 @ 2000 (+2k) + 3.5 @ 2500 (+1.75k) = +131_750.
     # Total realized PnL = 4000 + 8750 + 131_750 = 144_500 == 69.5 * 3000 - 64 * 1000.
-    assert old_totals == (FVal(144_500), ZERO)
-    _assert_pnl_parity(old_totals, new_result)
+    assert _totals(result) == (FVal(144_500), ZERO)
+    assert result['stale'] is False
     with database.conn.read_ctx() as cursor:
         exit_row = cursor.execute(
             'SELECT cb.realized_pnl FROM event_cost_basis cb '
@@ -1475,7 +1412,7 @@ def test_eth2_accumulating_exit_with_skimming_and_consensus_rewards(
 
 
 @pytest.mark.parametrize('taxable_after_withdrawal', [True, False])
-def test_eth2_accumulating_exit_slashing_consolidate_and_different_depositor_parity(
+def test_eth2_accumulating_exit_slashing_consolidate_and_different_depositor(
         database: DBHandler,
         taxable_after_withdrawal: bool,
 ) -> None:
@@ -1525,7 +1462,7 @@ def test_eth2_accumulating_exit_slashing_consolidate_and_different_depositor_par
         ),
     ]
 
-    old_totals, new_result = _run_both_pipelines(
+    result = _run_scenario(
         database=database,
         events=events,
         price_fn=price_fn,
@@ -1536,8 +1473,8 @@ def test_eth2_accumulating_exit_slashing_consolidate_and_different_depositor_par
     # 4 ETH slashing loss consumes 4 ETH @ 1000 -> -4000 when taxable else 0.
     # Remaining 28 @ 1000 + 32 @ 2000 = 92_000 basis; proceeds 180_000 -> +88_000 capital gain.
     expected = FVal(84_000) if taxable_after_withdrawal else FVal(88_000)
-    assert old_totals == (expected, ZERO)
-    _assert_pnl_parity(old_totals, new_result)
+    assert _totals(result) == (expected, ZERO)
+    assert result['stale'] is False
 
     with database.conn.read_ctx() as cursor:
         row = cursor.execute(
@@ -1599,7 +1536,7 @@ def test_eth2_consolidated_source_exit_sweep_and_checkpoint_resume(database: DBH
         events=initial_events,
         eth_staking_taxable_after_withdrawal_enabled=True,
     )
-    _run_new_pipeline(database, price_fn, _shappela(0), _shappela(1000))
+    _process_and_query_pnl(database, price_fn, _shappela(0), _shappela(1000))
 
     # Append later events and resume incrementally from the terminal checkpoint.
     with database.user_write() as write_cursor:
@@ -1607,7 +1544,7 @@ def test_eth2_consolidated_source_exit_sweep_and_checkpoint_resume(database: DBH
             write_cursor=write_cursor,
             history=later_events,
         )
-    resumed_result = _run_new_pipeline(database, price_fn, _shappela(0), _shappela(1000))
+    resumed_result = _process_and_query_pnl(database, price_fn, _shappela(0), _shappela(1000))
 
     # Skim (1 * 2000 = 2000) + src_exit (0.1 * 2200 = 220) + tgt_exit (2.5 * 2500 = 6250)
     # + spend 35.6 @ 3000 (106_800) minus basis (32*1000 + 1*2000 + 0.1*2200 + 2.5*2500 = 40_470)
@@ -1626,7 +1563,7 @@ def test_eth2_consolidated_source_exit_sweep_and_checkpoint_resume(database: DBH
                 DBCacheStatic.STALE_COST_BASIS_FROM_TS.value,
             ),
         )
-    full_result = _run_new_pipeline(database, price_fn, _shappela(0), _shappela(1000))
+    full_result = _process_and_query_pnl(database, price_fn, _shappela(0), _shappela(1000))
     assert full_result == resumed_result
 
 
@@ -1679,9 +1616,9 @@ def test_eth2_exit_with_rewards_single_receive_row_and_incremental_replay(
         ],
         eth_staking_taxable_after_withdrawal_enabled=True,
     )
-    _run_new_pipeline(database, price_fn, start_ts, end_ts)
+    _process_and_query_pnl(database, price_fn, start_ts, end_ts)
 
-    # Append the subsequent spend and execute both pipelines.
+    # Append the subsequent spend and recalculate PnL.
     with database.user_write() as write_cursor:
         DBHistoryEvents(database).add_history_events(
             write_cursor=write_cursor,
@@ -1689,11 +1626,9 @@ def test_eth2_exit_with_rewards_single_receive_row_and_incremental_replay(
                 _evm_event(at=t_spend, amount=exit_amount, event_type=HistoryEventType.SPEND),
             ],
         )
-    old_totals, new_result = _execute_both_pipelines(database, price_fn, start_ts, end_ts)
-    assert FVal(new_result['total_realized_pnl']) == expected_pnl
-    assert new_result['stale'] is False
-    if validator_type == ValidatorType.DISTRIBUTING:
-        _assert_pnl_parity(old_totals, new_result)
+    result = _process_and_query_pnl(database, price_fn, start_ts, end_ts)
+    assert FVal(result['total_realized_pnl']) == expected_pnl
+    assert result['stale'] is False
 
     with database.conn.read_ctx() as cursor:
         exit_id = cursor.execute(
@@ -1724,8 +1659,8 @@ def test_eth2_exit_with_rewards_single_receive_row_and_incremental_replay(
             DBCacheStatic.STALE_COST_BASIS_FROM_TS,
             str(ts_sec_to_ms(t_spend)),
         )
-    replayed_result = _run_new_pipeline(database, price_fn, start_ts, end_ts)
-    assert replayed_result == new_result
+    replayed_result = _process_and_query_pnl(database, price_fn, start_ts, end_ts)
+    assert replayed_result == result
 
 
 def test_eth2_distributing_exit_overdeposited_drains_validator_before_spend_row(
@@ -1754,7 +1689,7 @@ def test_eth2_distributing_exit_overdeposited_drains_validator_before_spend_row(
         ],
         eth_staking_taxable_after_withdrawal_enabled=True,
     )
-    _run_new_pipeline(database, price_fn, _shappela(0), _shappela(1000))
+    _process_and_query_pnl(database, price_fn, _shappela(0), _shappela(1000))
 
     with database.conn.read_ctx() as cursor:
         row = cursor.execute(
@@ -1783,7 +1718,7 @@ def test_dbeth2_set_validator_exit_idempotent_does_not_mark_cost_basis_stale(
         events=[_eth_withdrawal(at=t_exit, amount='32.5', is_exit=False)],
         eth_staking_taxable_after_withdrawal_enabled=True,
     )
-    result = _run_new_pipeline(database, price_fn, start_ts, end_ts)
+    result = _process_and_query_pnl(database, price_fn, start_ts, end_ts)
     assert _get_stale_from_ts(database) is None
     assert result['stale'] is False
 
@@ -1798,7 +1733,7 @@ def test_dbeth2_set_validator_exit_idempotent_does_not_mark_cost_basis_stale(
     )['stale'] is True
 
     # Re-run cost basis so stale marker clears.
-    result = _run_new_pipeline(database, price_fn, start_ts, end_ts)
+    result = _process_and_query_pnl(database, price_fn, start_ts, end_ts)
     assert _get_stale_from_ts(database) is None
     assert result['stale'] is False
 
@@ -1836,7 +1771,7 @@ def test_eth2_deposit_from_blocked_bucket_does_not_update_validator_principal(
         ],
         eth_staking_taxable_after_withdrawal_enabled=True,
     )
-    _run_new_pipeline(database, price_fn, _shappela(0), _shappela(1000))
+    _process_and_query_pnl(database, price_fn, _shappela(0), _shappela(1000))
 
     state = _get_latest_checkpoint_state(database)
     assert '42' not in state['validator_principal']
@@ -1877,7 +1812,7 @@ def test_eth2_checkpoint_prunes_stale_consolidated_sources(
         ],
         eth_staking_taxable_after_withdrawal_enabled=True,
     )
-    _run_new_pipeline(database, price_fn, _shappela(0), _shappela(1000))
+    _process_and_query_pnl(database, price_fn, _shappela(0), _shappela(1000))
 
     state = _get_latest_checkpoint_state(database)
     assert 'validator_skimmed' not in state
@@ -1917,7 +1852,7 @@ def test_eth2_withdrawal_request_checkpoint_roundtrip_across_validator_upgrade(
         ],
         eth_staking_taxable_after_withdrawal_enabled=True,
     )
-    _run_new_pipeline(database, price_fn, start_ts, end_ts)
+    _process_and_query_pnl(database, price_fn, start_ts, end_ts)
 
     # Append withdrawal + spend and upgrade validator 0x01 -> 0x02; stale starts at t_wd (> t_req),
     # so Pass 2 resumes from the checkpoint at t_req.
@@ -1934,19 +1869,19 @@ def test_eth2_withdrawal_request_checkpoint_roundtrip_across_validator_upgrade(
             validators=[_validator(validator_type=ValidatorType.ACCUMULATING, pubkey=pubkey)],
         )
 
-    old_totals, new_result = _execute_both_pipelines(database, price_fn, start_ts, end_ts)
+    result = _process_and_query_pnl(database, price_fn, start_ts, end_ts)
     # 0 income on matched principal withdrawal; 10 ETH @ 3000 vs $1000 deposit basis -> +20_000.
-    assert old_totals == (FVal(20_000), ZERO)
-    _assert_pnl_parity(old_totals, new_result)
+    assert _totals(result) == (FVal(20_000), ZERO)
+    assert result['stale'] is False
     state = _get_latest_checkpoint_state(database)
     assert '42' not in state.get('validator_withdrawal_requests', {})
 
 
-def test_eth2_accumulating_same_timestamp_withdrawal_before_request_parity(
+def test_eth2_accumulating_same_timestamp_withdrawal_before_request(
         database: DBHandler,
 ) -> None:
     """When an EthWithdrawalEvent sorts before its matching EIP-7002 request at the exact same
-    timestamp, same-timestamp lookahead matches it as principal and preserves legacy parity."""
+    timestamp, same-timestamp lookahead matches it as principal."""
     _add_rule(database, HistoryEventType.RECEIVE, taxable=False)
     _add_rule(database, HistoryEventType.SPEND)
     _setup_eth2_accounts_and_validators(
@@ -1971,7 +1906,7 @@ def test_eth2_accumulating_same_timestamp_withdrawal_before_request_parity(
         _evm_event(at=t_spend, amount='10', event_type=HistoryEventType.SPEND),
     ]
 
-    old_totals, new_result = _run_both_pipelines(
+    result = _run_scenario(
         database=database,
         events=events,
         price_fn=price_fn,
@@ -1979,16 +1914,16 @@ def test_eth2_accumulating_same_timestamp_withdrawal_before_request_parity(
         end_ts=_shappela(1000),
         eth_staking_taxable_after_withdrawal_enabled=True,
     )
-    assert old_totals == (FVal(20_000), ZERO)
-    _assert_pnl_parity(old_totals, new_result)
-    assert new_result['num_unpriced_events'] == 0
+    assert _totals(result) == (FVal(20_000), ZERO)
+    assert result['stale'] is False
+    assert result['num_unpriced_events'] == 0
     state = _get_latest_checkpoint_state(database)
     assert '42' not in state.get('validator_withdrawal_requests', {})
 
 
-def test_matched_asset_movement_internal_transfer_parity(database: DBHandler) -> None:
-    """Stage 3 Fix #1 parity: a matched wallet<->exchange transfer carries over original lot
-    cost basis and acquisition timestamp matching legacy Accountant."""
+def test_matched_asset_movement_internal_transfer(database: DBHandler) -> None:
+    """A matched wallet<->exchange transfer carries over original lot
+    cost basis and acquisition timestamp."""
     from rotkehlchen.tasks.events import update_asset_movement_matched_event
 
     _add_rule(database, HistoryEventType.RECEIVE, taxable=False)
@@ -2047,20 +1982,20 @@ def test_matched_asset_movement_internal_transfer_parity(database: DBHandler) ->
         is_deposit=True,
     )
 
-    old_totals, new_result = _execute_both_pipelines(
+    result = _process_and_query_pnl(
         database=database,
         price_fn=price_fn,
         start_ts=Timestamp(t_buy - 10),
         end_ts=Timestamp(t_sell + 10),
     )
-    assert old_totals == (FVal(2000), ZERO)
-    _assert_pnl_parity(old_totals, new_result)
+    assert _totals(result) == (FVal(2000), ZERO)
+    assert result['stale'] is False
 
 
 @pytest.mark.parametrize('ignored_leg', ['spend', 'receive', 'fee'])
-def test_ignored_asset_in_swap_parity(database: DBHandler, ignored_leg: str) -> None:
-    """Stage 3 Fix #2 parity: if any leg of a swap uses an ignored asset, the entire swap group
-    is skipped in both legacy Accountant and new cost basis processing."""
+def test_ignored_asset_in_swap(database: DBHandler, ignored_leg: str) -> None:
+    """If any leg of a swap uses an ignored asset, the entire swap group
+    is skipped in cost basis processing."""
     from rotkehlchen.constants.assets import A_BTC
 
     _add_rule(database, HistoryEventType.RECEIVE, taxable=False)
@@ -2121,21 +2056,22 @@ def test_ignored_asset_in_swap_parity(database: DBHandler, ignored_leg: str) -> 
         ),
         _evm_event(at=t_sell, amount='1', asset=A_ETH, event_type=HistoryEventType.SPEND),
     ]
-    old_totals, new_result = _run_both_pipelines(
+    result = _run_scenario(
         database=database,
         events=events,
         price_fn=price_fn,
         start_ts=Timestamp(t_buy - 10),
         end_ts=Timestamp(t_sell + 10),
     )
-    _assert_pnl_parity(old_totals, new_result)
+    assert _totals(result) == (ZERO if ignored_leg == 'spend' else FVal(2000), ZERO)
+    assert result['stale'] is False
 
 
-def test_ignored_asset_in_swap_and_basis_transfer_with_evm_gas_fee_parity(
+def test_ignored_asset_in_swap_and_basis_transfer_with_evm_gas_fee(
         database: DBHandler,
 ) -> None:
     """EVM SPEND/FEE gas fees sharing group_identifier with an ignored-asset swap or
-    basis transfer still realize gas-fee PnL in both legacy Accountant and new cost basis (#12.1)."""  # noqa: E501
+    basis transfer still realize gas-fee PnL."""
     from rotkehlchen.chain.decoding.constants import CPT_GAS
     from rotkehlchen.constants.assets import A_BTC
 
@@ -2241,7 +2177,7 @@ def test_ignored_asset_in_swap_and_basis_transfer_with_evm_gas_fee_parity(
         ),
         _evm_event(at=t_sell, amount='0.5', asset=A_ETH, event_type=HistoryEventType.SPEND),
     ]
-    old_totals, new_result = _run_both_pipelines(
+    result = _run_scenario(
         database=database,
         events=events,
         price_fn=price_fn,
@@ -2252,5 +2188,5 @@ def test_ignored_asset_in_swap_and_basis_transfer_with_evm_gas_fee_parity(
     # Gas 2: 0.1 ETH @ 2500 (basis 100): -250 + 150 = -100
     # Sell:  0.5 ETH @ 3000 (basis 500): +1000
     # Total realized PnL = +800
-    assert old_totals == (FVal(800), ZERO)
-    _assert_pnl_parity(old_totals, new_result)
+    assert _totals(result) == (FVal(800), ZERO)
+    assert result['stale'] is False

@@ -1,12 +1,10 @@
 <script setup lang="ts">
 import type { HTMLAttributes } from 'vue';
 import { useI18n } from 'vue-i18n';
-import CalculatePastCostBasisSetting from '@/modules/settings/accounting/CalculatePastCostBasisSetting.vue';
 import CostBasisFeesSetting from '@/modules/settings/accounting/CostBasisFeesSetting.vue';
 import CostBasisMethodSetting from '@/modules/settings/accounting/CostBasisMethodSetting.vue';
 import LiquidityPoolProfitMethodSetting from '@/modules/settings/accounting/LiquidityPoolProfitMethodSetting.vue';
 import NegativeBalanceDustThresholdSetting from '@/modules/settings/accounting/NegativeBalanceDustThresholdSetting.vue';
-import UseAssetCollectionsInCostBasisSetting from '@/modules/settings/accounting/UseAssetCollectionsInCostBasisSetting.vue';
 import SettingsItem from '@/modules/settings/controls/SettingsItem.vue';
 import SettingCategory from '@/modules/settings/SettingCategory.vue';
 defineProps<
@@ -27,23 +25,11 @@ const { t } = useI18n({ useScope: 'global' });
       </template>
       <CostBasisMethodSetting />
     </SettingsItem>
-    <SettingsItem setting-key="calculatePastCostBasis">
-      <template #subtitle>
-        {{ t('accounting_settings.trade.descriptions.calculate_past_cost_basis') }}
-      </template>
-      <CalculatePastCostBasisSetting />
-    </SettingsItem>
     <SettingsItem setting-key="includeFeesInCostBasis">
       <template #subtitle>
         {{ t('accounting_settings.trade.descriptions.include_fees_in_cost_basis') }}
       </template>
       <CostBasisFeesSetting />
-    </SettingsItem>
-    <SettingsItem setting-key="useAssetCollectionsInCostBasis">
-      <template #subtitle>
-        {{ t('accounting_settings.trade.descriptions.use_asset_collections_in_cost_basis') }}
-      </template>
-      <UseAssetCollectionsInCostBasisSetting />
     </SettingsItem>
     <SettingsItem setting-key="lpProfitCalculationMethod">
       <template #subtitle>

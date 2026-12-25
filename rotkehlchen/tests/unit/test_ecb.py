@@ -469,7 +469,6 @@ def test_refresh_preserves_edited_ecb_rate(inquirer: Inquirer, tmp_path: Path) -
             assert query(eur, usd, FRIDAY) == FVal('1.6')
 
 
-@pytest.mark.accounting_update
 @pytest.mark.parametrize('use_clean_caching_directory', [True])
 @pytest.mark.parametrize('should_mock_price_queries', [False])
 @pytest.mark.parametrize('historical_price_oracles_order', [(HistoricalPriceOracle.DEFILLAMA,)])

@@ -5,11 +5,8 @@ from enum import auto
 from typing import TYPE_CHECKING, Any, TypedDict, TypeVar
 
 from rotkehlchen.accounting.constants import DEFAULT, EVENT_CATEGORY_MAPPINGS, EXCHANGE
-from rotkehlchen.accounting.mixins.event import AccountingEventMixin, AccountingEventType
 from rotkehlchen.assets.asset import Asset
-from rotkehlchen.chain.ethereum.constants import SHAPPELA_TIMESTAMP
 from rotkehlchen.chain.evm.decoding.compound.v3.constants import CPT_COMPOUND_V3
-from rotkehlchen.constants.assets import A_ETH2
 from rotkehlchen.errors.asset import UnknownAsset
 from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.exchanges.constants import ALL_SUPPORTED_EXCHANGES
@@ -37,9 +34,7 @@ from rotkehlchen.utils.misc import timestamp_to_date, ts_ms_to_sec
 from rotkehlchen.utils.mixins.enums import DBIntEnumMixIn
 
 if TYPE_CHECKING:
-    from more_itertools import peekable
 
-    from rotkehlchen.accounting.pot import AccountingPot
     from rotkehlchen.accounting.types import EventAccountingRuleStatus
     from rotkehlchen.db.constants import HistoryMappingState
     from rotkehlchen.db.settings import DBSettings
@@ -220,7 +215,7 @@ class HistoryBaseEntryData[
 
 class HistoryBaseEntry[
         ExtraDataType: 'dict[str, Any] | AssetMovementExtraData | None',
-](AccountingEventMixin, ABC):
+](ABC):
     """
     Intended to be the base class for all types of event. All trades, deposits,
     swaps etc. are going to be made up of multiple such entries.
@@ -403,17 +398,6 @@ class HistoryBaseEntry[
     @abstractmethod
     def entry_type(self) -> HistoryBaseEntryType:
         """The event category for this event"""
-
-    def get_type_identifier(self, **kwargs: Any) -> int:  # pylint: disable=unused-argument
-        """Get the type identifier for this event. Subclasses may accept additional arguments"""
-        return get_event_type_identifier(
-            event_type=self.event_type,
-            event_subtype=self.event_subtype,
-        )
-
-    def get_accounting_rule_key(self) -> int:
-        """Returns the unique key used for event-specific accounting rules."""
-        return hash(self.identifier)
 
     def serialize(self) -> dict[str, Any]:
         """Serialize the event alone for api"""
@@ -603,19 +587,11 @@ class HistoryBaseEntry[
     def get_timestamp_in_sec(self) -> Timestamp:
         return ts_ms_to_sec(self.timestamp)
 
-    # -- Methods of AccountingEventMixin
     def should_ignore(self, ignored_ids: set[str]) -> bool:
         return self.group_identifier in ignored_ids
 
     def get_timestamp(self) -> Timestamp:
         return self.get_timestamp_in_sec()
-
-    def get_identifier(self) -> str:
-        assert self.identifier is not None, 'Should never be called without identifier'
-        return str(self.identifier)
-
-    def get_assets(self) -> list[Asset]:
-        return [self.asset]
 
     def __hash__(self) -> int:
         if self.identifier is not None:
@@ -706,60 +682,3 @@ class HistoryEvent(HistoryBaseEntry):
     @classmethod
     def deserialize(cls: type[HistoryEvent], data: dict[str, Any]) -> HistoryEvent:
         return cls(**cls._deserialize_base_history_data(data))
-
-    # -- Methods of AccountingEventMixin
-
-    @staticmethod
-    def get_accounting_event_type() -> AccountingEventType:
-        return AccountingEventType.HISTORY_EVENT
-
-    def process(
-            self,
-            accounting: AccountingPot,
-            events_iterator: peekable[AccountingEventMixin],  # pylint: disable=unused-argument
-    ) -> int:
-        if self.location == LOCATION_KRAKEN and self.event_type == HistoryEventType.STAKING:
-            if self.event_subtype != HistoryEventSubType.REWARD:
-                return 1  # ignore asset movements between spot and staking
-
-            timestamp = self.get_timestamp_in_sec()
-            # This omits every acquisition event of `ETH2` if `eth_staking_taxable_after_withdrawal_enabled`  # noqa: E501
-            # setting is set to `True` until ETH2 withdrawals were enabled
-            if self.asset == A_ETH2 and accounting.settings.eth_staking_taxable_after_withdrawal_enabled is True and timestamp < SHAPPELA_TIMESTAMP:  # noqa: E501
-                return 1
-
-            # otherwise it's kraken staking
-            accounting.add_in_event(
-                event_type=AccountingEventType.STAKING,
-                notes=f'Kraken {self.asset.resolve_to_asset_with_symbol().symbol} staking',
-                location=self.location,
-                timestamp=timestamp,
-                asset=self.asset,
-                amount=self.amount,
-                taxable=True,
-            )
-            return 1
-
-        # else let the common logic process the events
-        return accounting.events_accountant.process(event=self, events_iterator=events_iterator)
-
-
-def get_event_type_identifier(
-        event_type: HistoryEventType,
-        event_subtype: HistoryEventSubType,
-        counterparty: str | None = None,
-        event_id: int | None = None,
-) -> int:
-    """Returns a unique hash identifier for an event type combination.
-
-    If event_id is provided, uses that directly. Otherwise, combines
-    event type, subtype, and counterparty.
-    """
-    if event_id is not None:
-        return hash(event_id)
-
-    key = f'{event_type.serialize()}{event_subtype.serialize()}'
-    if counterparty is not None:
-        key += counterparty
-
-    return hash(key)

@@ -74,8 +74,6 @@ from rotkehlchen.types import (
 )
 from rotkehlchen.utils.misc import timestamp_to_daystart_timestamp, ts_now, ts_sec_to_ms
 
-pytestmark = pytest.mark.accounting_update
-
 if TYPE_CHECKING:
     from rotkehlchen.api.server import APIServer
     from rotkehlchen.globaldb.handler import GlobalDBHandler
@@ -1352,14 +1350,10 @@ def test_find_onchain_erc1155_balance_divergence(rotkehlchen_api_server: APIServ
 
 
 @pytest.mark.parametrize('start_with_valid_premium', [True])
-@pytest.mark.parametrize('accounting_update_enabled', [True, False])
 def test_get_historical_asset_amounts_over_time(
         rotkehlchen_api_server: APIServer,
         setup_historical_data: None,
-        monkeypatch: pytest.MonkeyPatch,
-        accounting_update_enabled: bool,
 ) -> None:
-    monkeypatch.setenv('ROTKI_ACCOUNTING_UPDATE', str(accounting_update_enabled))
     db = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
     with db.user_write() as write_cursor:
         DBHistoryEvents(database=db).add_history_events(
@@ -2606,14 +2600,10 @@ def test_get_historical_asset_amounts_processing_required(
 
 
 @pytest.mark.parametrize('start_with_valid_premium', [True])
-@pytest.mark.parametrize('accounting_update_enabled', [True, False])
 def test_get_historical_asset_amounts_no_events(
         rotkehlchen_api_server: APIServer,
-        monkeypatch: pytest.MonkeyPatch,
-        accounting_update_enabled: bool,
 ) -> None:
-    """The graph returns 404 when no events exist, regardless of the accounting flag."""
-    monkeypatch.setenv('ROTKI_ACCOUNTING_UPDATE', str(accounting_update_enabled))
+    """The graph returns 404 when no events exist."""
     response = requests.post(
         api_url_for(
             rotkehlchen_api_server,

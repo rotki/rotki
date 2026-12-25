@@ -361,7 +361,7 @@ def test_failed_conflict_resolution_clears_cache(
     """A later invalid conflict must not leave statuses cached before an earlier rule changed."""
     _setup_conflict_tests(rotkehlchen_api_server, latest_accounting_rules_data)
     rotki = rotkehlchen_api_server.rest_api.rotkehlchen
-    rotki.accountant.processable_events_cache.add(
+    rotki.data.db.processable_events_cache.add(
         key=1,
         value=EventAccountingRuleStatus.NOT_PROCESSED,
     )
@@ -379,7 +379,7 @@ def test_failed_conflict_resolution_clears_cache(
         ]},
     )
     assert_error_response(response, contained_in_msg='event_type', status_code=HTTPStatus.CONFLICT)
-    assert rotki.accountant.processable_events_cache.get(1) is None
+    assert rotki.data.db.processable_events_cache.get(1) is None
     with rotki.data.db.conn.read_ctx() as cursor:
         cursor.execute('SELECT taxable FROM accounting_rules WHERE identifier=?', (1,))
         assert cursor.fetchone()[0] == 0  # the first remote rule was committed before the failure
@@ -494,31 +494,31 @@ def test_cache_invalidation(rotkehlchen_api_server: APIServer) -> None:
     database = rotki.data.db
 
     tx_hash = make_evm_tx_hash()
-    return_wrapped = EvmEvent(
+    deposit = EvmEvent(
         tx_ref=tx_hash,
         sequence_index=0,
         timestamp=TimestampMS(16433333000),
         location=LOCATION_ETHEREUM,
-        asset=A_CUSDC,
+        asset=A_USDC,
         amount=ONE,
         event_type=HistoryEventType.DEPOSIT,
-        event_subtype=HistoryEventSubType.DEPOSIT_ASSET,
+        event_subtype=HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
         counterparty=CPT_COMPOUND,
         notes='my notes',
     )
-    remove_asset = EvmEvent(
+    receive_wrapped = EvmEvent(
         tx_ref=tx_hash,
         sequence_index=1,
         timestamp=TimestampMS(16433333000),
         location=LOCATION_ETHEREUM,
-        asset=A_USDC,
+        asset=A_CUSDC,
         amount=ONE,
         event_type=HistoryEventType.RECEIVE,
         event_subtype=HistoryEventSubType.RECEIVE_WRAPPED,
         counterparty=CPT_COMPOUND,
         notes='my notes',
     )
-    events = store_and_retrieve_events([return_wrapped, remove_asset], database)
+    events = store_and_retrieve_events([deposit, receive_wrapped], database)
     response = requests.post(
         api_url_for(
             rotkehlchen_api_server,
@@ -539,7 +539,7 @@ def test_cache_invalidation(rotkehlchen_api_server: APIServer) -> None:
             'accountingrulesresource',
         ), json={
             'event_type': HistoryEventType.DEPOSIT.serialize(),
-            'event_subtype': HistoryEventSubType.DEPOSIT_ASSET.serialize(),
+            'event_subtype': HistoryEventSubType.DEPOSIT_FOR_WRAPPED.serialize(),
             'counterparty': CPT_COMPOUND,
             'taxable': {'value': True},
             'count_entire_amount_spend': {'value': True},
@@ -568,7 +568,7 @@ def test_cache_invalidation(rotkehlchen_api_server: APIServer) -> None:
         ), json={
             'identifier': 1,
             'event_type': HistoryEventType.DEPOSIT.serialize(),
-            'event_subtype': HistoryEventSubType.DEPOSIT_ASSET.serialize(),
+            'event_subtype': HistoryEventSubType.DEPOSIT_FOR_WRAPPED.serialize(),
             'counterparty': CPT_COMPOUND,
             'taxable': {'value': True},
             'count_entire_amount_spend': {'value': True},

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { useI18n } from 'vue-i18n';
-import { useLiquidityPoolProfitMethod } from '@/modules/reports/use-reports';
+import { useLiquidityPoolProfitMethod } from '@/modules/settings/accounting/use-cost-basis-method';
 import SettingSelect from '@/modules/settings/controls/SettingSelect.vue';
 
 const { t } = useI18n({ useScope: 'global' });

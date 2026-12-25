@@ -116,10 +116,12 @@ def test_tx_with_missing_token_account_info(mock_helius: Helius) -> None:
             cursor=cursor,
             filter_=SolanaTransactionsFilterQuery.make(),
         )) == 1
-        assert cursor.execute('SELECT * FROM key_value_cache').fetchall() == [
+        assert set(cursor.execute(
+            "SELECT name, value FROM key_value_cache WHERE name GLOB 'solana_token_account_*'",
+        )) == {
             ('solana_token_account_7SJn9dpze9RSDfczXyA6r7BqNeSPvaBwZLdMZr7o12QM', 'AV6VwqhnPSPJQU9i4xfHNscNkkm5GYSP4TajCKS4LAhh,AURYydfxJib1ZkTir1Jn1J9ECYUtjb6rKQVmtYaixWPP'),  # noqa: E501
             ('solana_token_account_413s6jiRbayD9didA4VnY8kQVgVBgkYNpYB2tyNf8sbh', '9T1koZp2PNJgspcx3G22yLiChBUfYzAjs2dhj2kgw2LZ,AURYydfxJib1ZkTir1Jn1J9ECYUtjb6rKQVmtYaixWPP'),  # noqa: E501
             ('solana_token_account_GdPeogNxRWAZtUj7ZHc7fUpBuGHJosdbukiT2krFtXm8', '9T1koZp2PNJgspcx3G22yLiChBUfYzAjs2dhj2kgw2LZ,EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'),  # noqa: E501
             ('solana_token_account_UdSeHSj26Sn7KY2mVYm2mBcmUA3Ci4kB5mxccHXYpSB', 'AV6VwqhnPSPJQU9i4xfHNscNkkm5GYSP4TajCKS4LAhh,EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'),  # noqa: E501
             ('solana_token_account_JCqbv7r3mtYhzruNFjc21X14fndDVBLMiaNQrsHVpWui', '2YM8LrJGRtsDcWeqsjX2EQwJfhArxyDdtDzgt7vrwwbV,6mJqqT5TMgveDvxzBt3hrjGkPV5VAj7tacxFCT3GebXh'),  # noqa: E501
-        ]
+        }

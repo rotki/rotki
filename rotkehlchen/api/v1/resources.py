@@ -1,5 +1,4 @@
 import json
-import sys
 from abc import ABC, abstractmethod
 from functools import wraps
 from http import HTTPStatus
@@ -24,11 +23,8 @@ from rotkehlchen.api.result import (
     request_field_failure,
 )
 from rotkehlchen.api.v1.common_resources import BaseMethodView
-from rotkehlchen.api.v1.parser import ignore_kwarg_parser, resource_parser
+from rotkehlchen.api.v1.parser import resource_parser
 from rotkehlchen.api.v1.schemas import (
-    AccountingReportDataSchema,
-    AccountingReportExportSchema,
-    AccountingReportsSchema,
     AccountingRuleConflictsPagination,
     AccountingRulesQuerySchema,
     AddLiquidityPoolSchema,
@@ -142,8 +138,6 @@ from rotkehlchen.api.v1.schemas import (
     HistoricalPricesPerAssetSchema,
     HistoryEventSchema,
     HistoryEventsDeletionSchema,
-    HistoryProcessingExportSchema,
-    HistoryProcessingSchema,
     IgnoredActionsModifySchema,
     IgnoredAssetsSchema,
     IntegerIdentifierSchema,
@@ -358,7 +352,6 @@ if TYPE_CHECKING:
         HistoryEventFilterQuery,
         InternalTxConflictsFilterQuery,
         NFTFilterQuery,
-        ReportDataFilterQuery,
         UserNotesFilterQuery,
     )
     from rotkehlchen.db.settings import ModifiableDBSettings
@@ -1930,70 +1923,6 @@ class MessagesResource(BaseMethodView):
         return self.rest_api.get_messages()
 
 
-class HistoryStatusResource(BaseMethodView):
-
-    @require_loggedin_user()
-    def get(self) -> Response:
-        return self.rest_api.get_history_status()
-
-
-class HistoryProcessingResource(BaseMethodView):
-
-    get_schema = HistoryProcessingSchema()
-
-    @require_loggedin_user()
-    @use_kwargs(get_schema, location='json_and_query')
-    def get(
-            self,
-            from_timestamp: Timestamp,
-            to_timestamp: Timestamp,
-            async_query: bool,
-    ) -> Response:
-        return self.rest_api.process_history(
-            from_timestamp=from_timestamp,
-            to_timestamp=to_timestamp,
-            async_query=async_query,
-        )
-
-
-class HistoryProcessingDebugResource(BaseMethodView):
-    post_schema = HistoryProcessingExportSchema()
-    upload_schema = AsyncFilePathSchema()
-
-    @require_loggedin_user()
-    @use_kwargs(post_schema, location='json_and_query')
-    def post(
-            self,
-            from_timestamp: Timestamp,
-            to_timestamp: Timestamp,
-            directory_path: Path | None,
-            async_query: bool,
-    ) -> Response:
-        return self.rest_api.get_history_debug(
-            from_timestamp=from_timestamp,
-            to_timestamp=to_timestamp,
-            directory_path=directory_path,
-            async_query=async_query,
-        )
-
-    if getattr(sys, 'frozen', False) is False:
-        @require_loggedin_user()
-        @use_kwargs(upload_schema, location='json')
-        def put(self, async_query: bool, filepath: Path) -> Response:
-            return self.rest_api.import_history_debug(
-                async_query=async_query,
-                filepath=filepath,
-            )
-
-        @require_loggedin_user()
-        @use_kwargs(upload_schema, location='form_and_file')
-        def patch(self, async_query: bool, filepath: Path) -> Response:
-            return self.rest_api.import_history_debug(
-                async_query=async_query,
-                filepath=filepath,
-            )
-
-
 class AccountingRulesImportResource(BaseMethodView):
     upload_schema = AsyncFilePathSchema()
 
@@ -2024,66 +1953,6 @@ class AccountingRulesExportResource(BaseMethodView):
             async_query=async_query,
             directory_path=directory_path,
         )
-
-
-class HistoryActionableItemsResource(BaseMethodView):
-    @require_loggedin_user()
-    def get(self) -> Response:
-        return self.rest_api.get_history_actionable_items()
-
-
-class AccountingReportsResource(BaseMethodView):
-
-    get_schema = AccountingReportsSchema(required_report_id=False)
-    delete_schema = AccountingReportsSchema(required_report_id=True)
-
-    @require_loggedin_user()
-    @use_kwargs(get_schema, location='view_args')
-    def get(self, report_id: int | None) -> Response:
-        return self.rest_api.get_pnl_reports(report_id=report_id)
-
-    @require_loggedin_user()
-    @use_kwargs(delete_schema, location='view_args')
-    def delete(self, report_id: int) -> Response:
-        return self.rest_api.purge_pnl_report_data(report_id=report_id)
-
-
-class AccountingReportDataResource(BaseMethodView):
-
-    post_schema = AccountingReportDataSchema()
-
-    @require_loggedin_user()
-    @ignore_kwarg_parser.use_kwargs(post_schema, location='json_and_query_and_view_args')
-    def post(self, filter_query: ReportDataFilterQuery) -> Response:
-        return self.rest_api.get_report_data(filter_query=filter_query)
-
-
-class AccountingReportExportResource(BaseMethodView):
-
-    get_schema = AccountingReportExportSchema()
-
-    @require_loggedin_user()
-    @use_kwargs(get_schema, location='json_and_query_and_view_args')
-    def get(self, report_id: int, directory_path: Path) -> Response:
-        return api_response(
-            self.rest_api.history_service.export_pnl_report_csv(
-                report_id=report_id,
-                directory_path=directory_path,
-            ),
-        )
-
-
-class AccountingReportDownloadResource(BaseMethodView):
-
-    get_schema = AccountingReportsSchema(required_report_id=True)
-
-    @require_loggedin_user()
-    @use_kwargs(get_schema, location='view_args')
-    def get(self, report_id: int) -> Response:
-        response = self.rest_api.history_service.download_pnl_report_csv(report_id=report_id)
-        if isinstance(response, Response):
-            return response
-        return api_response(response)
 
 
 class PeriodicDataResource(BaseMethodView):

@@ -110,8 +110,6 @@ from rotkehlchen.types import (
 )
 from rotkehlchen.utils.misc import ts_now
 
-pytestmark = pytest.mark.accounting_update
-
 if TYPE_CHECKING:
     from collections.abc import Generator
 

@@ -48,7 +48,6 @@ if TYPE_CHECKING:
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.tasks.manager import TaskManager
 
-pytestmark = pytest.mark.accounting_update
 POOL: Final = string_to_evm_address('0x14875ba4DD25d985876074C5ca6F9DcbCa20C80e')
 DECEMBER: Final = 1735516800000
 JANUARY: Final = 1738022400000

@@ -118,7 +118,6 @@ from rotkehlchen.tests.unit.decoders.test_curve_lend import (
     fixture_ethereum_vault_token,  # noqa: F401
     fixture_ethereum_vault_underlying_token,  # noqa: F401
 )
-from rotkehlchen.tests.unit.test_cost_basis import ONE_PRICE
 from rotkehlchen.tests.utils.constants import A_CNY, A_JPY
 from rotkehlchen.tests.utils.factories import make_evm_address
 from rotkehlchen.tests.utils.mock import MockResponse
@@ -3086,7 +3085,7 @@ def test_price_of_assets_in_collection(inquirer):
     - The price of the secondary asset (xDAI) is the same as the main asset price.
     """
     dai_price = inquirer.find_usd_price(A_DAI)
-    assert dai_price.is_close(ONE_PRICE, max_diff='0.01')
+    assert dai_price.is_close(Price(ONE), max_diff='0.01')
 
     xdai_price = inquirer.find_usd_price(A_XDAI)
     assert xdai_price == dai_price

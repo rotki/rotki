@@ -3,6 +3,7 @@ from typing import TYPE_CHECKING, Final
 
 import pytest
 
+from rotkehlchen.accounting.cost_basis.pnl import query_realized_pnl
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.chain.ethereum.modules.liquity.constants import CPT_LIQUITY
 from rotkehlchen.chain.ethereum.modules.makerdao.constants import CPT_DSR, CPT_VAULT
@@ -26,6 +27,7 @@ from rotkehlchen.tests.unit.accounting.parity.harness import (
     TAXFREE_DISABLED,
     ParityScenario,
     RuleSpec,
+    _pnl_filter,
     evm_event,
     run_parity_scenario,
     swap_group,
@@ -38,7 +40,6 @@ if TYPE_CHECKING:
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.history.events.structures.base import HistoryBaseEntry
 
-pytestmark = pytest.mark.accounting_update
 
 A_ADAI: Final = Asset('eip155:1/erc20:0x028171bCA77440897B824Ca71D1c56caC55b68A3')
 
@@ -52,13 +53,7 @@ def test_aave_v2_deposit_withdraw_profit(
         database: DBHandler,
         run_balance_pass: bool,
 ) -> None:
-    """Deposit 100 DAI to Aave v2 and withdraw 120 DAI (+20 DAI interest gain).
-
-    KNOWN_GAP: Legacy `Aavev2Accountant._process_withdraw` emits a synthetic +20 DAI
-    taxable gain on `WITHDRAWAL/REDEEM_WRAPPED`, whereas `process_cost_basis` has no
-    protocol accountant callbacks and `process_historical_balances` does not synthesize
-    profit events for wrapped rebasing receipt tokens (`DEPOSIT_FOR_WRAPPED`/`REDEEM_WRAPPED`).
-    """
+    """Deposit 100 DAI to Aave v2 and withdraw 120 DAI (+20 DAI interest gain)."""
     deposit_tx = make_evm_tx_hash()
     withdraw_tx = make_evm_tx_hash()
     events: list[HistoryBaseEntry] = [
@@ -121,20 +116,18 @@ def test_aave_v2_deposit_withdraw_profit(
         default_prices={A_DAI: Price(ONE), A_ADAI: Price(ONE)},
         settings={'auto_create_profit_events': True} if run_balance_pass else {},
         use_default_rules=True,
-        use_real_evm_accountants=True,
         run_balance_pass=run_balance_pass,
     )
     diff = run_parity_scenario(database, scenario)
-    diff.assert_expected_divergence(
-        reason=(
-            'KNOWN_GAP: Aavev2Accountant._process_withdraw emits synthetic +20 DAI '
-            'interest gain; unported in new cost_basis pipeline (and balance pass '
-            'does not synthesize profit for DEPOSIT_FOR_WRAPPED/REDEEM_WRAPPED)'
+    diff.assert_parity(
+        expected_taxable=FVal('20'),
+        check_remaining_lots=False,
+        remaining_lots_reason=(
+            'Legacy created an extra 20 DAI lot for interest already in the withdrawal.'
         ),
-        old_taxable=FVal('20'),
-        new_taxable=ZERO,
-        per_asset={A_DAI.identifier: (FVal('20'), ZERO, ZERO, ZERO)},
     )
+    assert diff.remaining_lots[A_DAI.identifier].new_qty == FVal('120')
+    assert diff.remaining_lots[A_DAI.identifier].new_basis == FVal('120')
 
 
 def test_aave_v2_borrow_payback_loss(database: DBHandler) -> None:
@@ -172,7 +165,6 @@ def test_aave_v2_borrow_payback_loss(database: DBHandler) -> None:
         events=events,
         default_prices={A_DAI: Price(ONE)},
         use_default_rules=True,
-        use_real_evm_accountants=True,
     )
     diff = run_parity_scenario(database, scenario)
     diff.assert_parity(
@@ -186,27 +178,25 @@ def test_aave_v2_borrow_payback_loss(database: DBHandler) -> None:
 
 
 @pytest.mark.parametrize(
-    ('run_balance_pass', 'sell_after', 'expected_taxable'),
+    ('run_balance_pass', 'sell_after', 'incremental', 'expected_taxable'),
     [
-        (False, False, ZERO),
-        (True, False, FVal('50')),
-        (True, True, FVal('155')),
+        (False, False, False, ZERO),
+        (True, False, False, FVal('50')),
+        (True, True, False, FVal('155')),
+        (True, True, True, FVal('155')),
     ],
-    ids=['no_balance_pass', 'balance_pass', 'balance_pass_and_sell'],
+    ids=['no_balance_pass', 'balance_pass', 'balance_pass_and_sell', 'incremental_sale'],
 )
 def test_protocol_deposit_withdraw_profit_with_balance_pass(
         database: DBHandler,
         run_balance_pass: bool,
         sell_after: bool,
+        incremental: bool,
         expected_taxable: FVal,
 ) -> None:
-    """Deposit 1000 DAI to MakerDAO DSR, withdraw 1050 DAI (+50 profit), and optionally sell.
-
-    Without `run_balance_pass`, legacy skips neutral `DEPOSIT_TO_PROTOCOL`/`WITHDRAW_FROM_PROTOCOL`
-    while new transfers 1000 DAI basis and adds 50 zero-basis DAI (remaining lots differ).
-    With `run_balance_pass=True`, `process_historical_balances` adds +50 DAI `RECEIVE/REWARD`
-    so both pipelines match on both PnL and subsequent sale (+50 reward + 1050 * 0.1 = +155).
-    """
+    """The DSR reward belongs to December even though the entire position sells in January."""
+    withdrawal = ts(1704067199)  # 2023-12-31 23:59:59 UTC
+    sale = ts(1704067200)
     events: list[HistoryBaseEntry] = [
         *swap_group(
             at=10,
@@ -226,7 +216,7 @@ def test_protocol_deposit_withdraw_profit_with_balance_pass(
             notes='Deposit 1000 DAI into MakerDAO DSR',
         ),
         evm_event(
-            at=30,
+            at=withdrawal,
             amount='1050',
             asset=A_DAI,
             event_type=HistoryEventType.WITHDRAWAL,
@@ -238,18 +228,18 @@ def test_protocol_deposit_withdraw_profit_with_balance_pass(
     prices = {
         (A_DAI, ts(10)): Price(ONE),
         (A_DAI, ts(20)): Price(ONE),
-        (A_DAI, ts(30)): Price(ONE),
+        (A_DAI, withdrawal): Price(ONE),
     }
     if sell_after:
         events.extend(swap_group(
-            at=40,
+            at=sale,
             group_id='sell-dai-after-dsr',
             location=LOCATION_ETHEREUM,
             location_label=DEFAULT_EVM_ADDRESS,
             spend=(A_DAI, '1050'),
             receive=(A_USD, '1155'),
         ))
-        prices[A_DAI, ts(40)] = Price(FVal('1.1'))
+        prices[A_DAI, sale] = Price(FVal('1.1'))
 
     scenario = ParityScenario(
         id=f'protocol_deposit_withdraw_profit[bp={run_balance_pass},sell={sell_after}]',
@@ -257,10 +247,9 @@ def test_protocol_deposit_withdraw_profit_with_balance_pass(
         prices=prices,
         settings={'auto_create_profit_events': True} if run_balance_pass else {},
         use_default_rules=True,
-        use_real_evm_accountants=True,
         run_balance_pass=run_balance_pass,
     )
-    diff = run_parity_scenario(database, scenario)
+    diff = run_parity_scenario(database, scenario, incremental=incremental)
     diff.assert_parity(
         expected_taxable=expected_taxable,
         expected_free=ZERO,
@@ -270,6 +259,16 @@ def test_protocol_deposit_withdraw_profit_with_balance_pass(
             '(1050 qty, 1000 basis) while legacy skips neutral events (1000 qty, 1000 basis)'
         ),
     )
+    if sell_after:
+        for start, end, expected in (
+            (ts(1672531200), withdrawal, 50),
+            (sale, ts(1735689599), 105),
+        ):
+            report = query_realized_pnl(database, _pnl_filter(start, end), group_by=None)
+            assert not report['stale']
+            assert report['num_unpriced_events'] == 0
+            assert FVal(report['total_realized_pnl']) == expected
+            assert FVal(report['total_taxfree_pnl']) == ZERO
 
 
 def test_makerdao_vault_generate_payback_loss(database: DBHandler) -> None:
@@ -309,7 +308,6 @@ def test_makerdao_vault_generate_payback_loss(database: DBHandler) -> None:
         events=events,
         default_prices={A_DAI: Price(ONE)},
         use_default_rules=True,
-        use_real_evm_accountants=True,
     )
     diff = run_parity_scenario(database, scenario)
     diff.assert_parity(
@@ -384,7 +382,6 @@ def test_thegraph_delegation_reward(
         default_prices={A_GRT: Price(ONE)},
         settings={'auto_create_profit_events': True} if run_balance_pass else {},
         use_default_rules=True,
-        use_real_evm_accountants=True,
         run_balance_pass=run_balance_pass,
     )
     diff = run_parity_scenario(database, scenario)

@@ -36,7 +36,6 @@ if TYPE_CHECKING:
     from rotkehlchen.api.server import APIServer
     from rotkehlchen.assets.asset import Asset
 
-pytestmark = pytest.mark.accounting_update
 
 T0 = Timestamp(1_700_000_000)
 T1 = Timestamp(1_700_010_000)

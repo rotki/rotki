@@ -1,1 +1,1 @@
-from .base import AssetAcquisitionEvent, CostBasisCalculator, CostBasisInfo  # noqa: F401
+from .base import AssetAcquisitionEvent, CostBasisInfo  # noqa: F401

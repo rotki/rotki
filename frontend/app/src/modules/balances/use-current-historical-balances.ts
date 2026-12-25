@@ -6,7 +6,6 @@ import { readonly, type Ref, watch } from 'vue';
 import { useAssetsStore } from '@/modules/assets/use-assets-store';
 import { useHistoricalBalancesApi } from '@/modules/balances/api/use-historical-balances-api';
 import { useHistoricalSnapshotStore } from '@/modules/balances/use-historical-snapshot-store';
-import { isAccountingUpdateEnabled } from '@/modules/core/common/feature-flags';
 import { logger } from '@/modules/core/common/logging/logging';
 import { useHistoricalBalanceProcessingStore } from '@/modules/history/balances/use-historical-balance-processing-store';
 import { useHistoricalBalances } from '@/modules/history/balances/use-historical-balances';
@@ -48,9 +47,6 @@ export const useCurrentHistoricalBalances = createSharedComposable((): UseCurren
   let latestRequest = 0;
 
   async function load(): Promise<void> {
-    if (!isAccountingUpdateEnabled())
-      return;
-
     const request = ++latestRequest;
     store.setLoading(true);
     store.setError(undefined);

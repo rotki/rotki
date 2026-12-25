@@ -62,6 +62,14 @@ Solana transaction sync
 
 * ``POST /api/(version)/blockchains/transactions`` now reports incomplete Solana queries through the existing HTTP 503 failure response. Sync logs and skips a signature after five null RPC responses or deserialization failures per account. Network errors and rate limits do not count toward this limit.
 
+History-based accounting
+------------------------
+
+* Historical balances, cost basis, liquidity pools, data issues and PnL no longer require a feature flag.
+* Use ``POST /api/(version)/history/events/pnl/summary`` and ``POST /api/(version)/history/events/pnl/export`` for reports. The saved-report endpoints under ``/reports`` and the old ``/history``, ``/history/status``, ``/history/actionable_items`` and ``/history/debug`` endpoints have been removed.
+* Event mappings no longer include the saved report field ``accounting_events_icons``.
+* Removed the ``calculate_past_cost_basis``, ``use_asset_collections_in_cost_basis``, ``pnl_csv_with_formulas`` and ``pnl_csv_have_summary`` settings and the ``pnl_events_limit`` and ``reports_lookup_limit`` premium capability fields.
+
 Liquidity Pool Accounting
 -------------------------
 
@@ -74,9 +82,9 @@ File exports
 ------------
 
 * Snapshot CSV exports require an absolute directory path without ``..`` components. Invalid paths return ``400``.
-* Asset ZIPs, accounting rules, history debug JSON and CSV exports now replace each file only after writing it successfully.
+* Asset ZIPs, accounting rules and CSV exports now replace each file only after writing it successfully.
 * ``PUT /api/(version)/history/skipped_external_events`` now replaces a previous export with an empty file when there are no skipped events.
-* ``POST /api/(version)/history/debug`` with ``directory_path`` and ``PUT /api/(version)/history/skipped_external_events`` return ``409`` when the file can't be replaced, for example if the directory is read-only. The previous file is kept.
+* ``PUT /api/(version)/history/skipped_external_events`` returns ``409`` when the file can't be replaced, for example if the directory is read-only. The previous file is kept.
 
 Asset icons
 -----------
@@ -239,8 +247,6 @@ Accounting Rules
 Realized PnL and Historical Balances
 ------------------------------------
 
-These endpoints are only available when the experimental accounting update is enabled.
-
 * **New Endpoint**: ``POST /api/(version)/history/events/pnl`` returns the realized PnL of the events matching a filter.
 * **New Endpoint**: ``POST /api/(version)/history/events/pnl/summary`` returns the totals, breakdowns, settings, rules and readiness shown in the PnL report. The ``unruled_event_groups`` list groups the events behind ``unruled_events_count`` by type, subtype and counterparty (up to 100 largest groups with up to 20 newest events each) and includes ``default_rule_count`` for the full type and subtype across counterparties before truncation.
 * **New Endpoint**: ``POST /api/(version)/history/events/pnl/export`` exports the PnL report.
@@ -253,8 +259,6 @@ These endpoints are only available when the experimental accounting update is en
 
 Data Issue Diagnostics and Repairs
 ----------------------------------
-
-These endpoints are only available when the experimental accounting update is enabled.
 
 * **New Endpoints**: ``/api/(version)/data_issues/diagnostics/``: ``GET health`` and ``issues``, ``POST bucket_trace``, ``transaction``, ``bridge_match`` and ``exchange_transfer_match``.
   The health response includes ``processing.cost_basis_pending`` even when the overall status reports a blocked or mismatched balance.

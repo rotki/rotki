@@ -2,9 +2,8 @@ import type { Collection } from '@/modules/core/common/collection';
 import type { HistoryEventEntry, HistoryEventRow } from '@/modules/history/events/schemas';
 import { get } from '@vueuse/shared';
 import { storeToRefs } from 'pinia';
-import { computed, type ComputedRef, type MaybeRefOrGetter, toValue, watch } from 'vue';
+import { computed, type MaybeRefOrGetter, toValue, watch } from 'vue';
 import { watchThrottled } from '@/modules/core/common/async/scoped-timers';
-import { isAccountingUpdateEnabled } from '@/modules/core/common/feature-flags';
 import { OverlayMode, useAccountingOverlay } from '@/modules/history/balances/use-accounting-overlay';
 import { provideAccountingOverlay } from '@/modules/history/balances/use-accounting-overlay-context';
 import { useAccountingOverlaySeries } from '@/modules/history/balances/use-accounting-overlay-series';
@@ -15,18 +14,11 @@ import { provideCostBasisOverlay } from '@/modules/history/cost-basis/use-cost-b
 /** How often, at most, a running pass makes the cost basis overlay fetch its pending events again. */
 const PROCESSING_REFRESH_THROTTLE_MS = 5000;
 
-interface UseHistoryEventsOverlayReturn {
-  /** Whether the build serves the overlay at all, i.e. whether to render its toggles. */
-  available: boolean;
-  enabled: ComputedRef<boolean>;
-}
-
 /**
  * The accounting overlays: the known balance after each event, or what each event cost or realized.
  *
  * Fetches by event identifier: bucket snapshots for events that carry an account, and the cost
- * basis for every event. Gated by VITE_ACCOUNTING_UPDATE (from the backend's
- * ROTKI_ACCOUNTING_UPDATE, see vite.config.ts), so it only appears where the backend serves it.
+ * basis for every event.
  *
  * `mode` rides the router query via `useHistoryEventsFilters`' `queryParamsOnly` rather than being
  * clobbered by pagination, and is NOT persisted across sessions: fresh navigation resets it to
@@ -40,12 +32,10 @@ interface UseHistoryEventsOverlayReturn {
 export function useHistoryEventsOverlay(
   mode: MaybeRefOrGetter<OverlayMode>,
   groups: MaybeRefOrGetter<Collection<HistoryEventRow>>,
-): UseHistoryEventsOverlayReturn {
-  const available = isAccountingUpdateEnabled();
+): void {
+  const enabled = computed<boolean>(() => toValue(mode) === OverlayMode.BALANCE);
 
-  const enabled = computed<boolean>(() => available && toValue(mode) === OverlayMode.BALANCE);
-
-  const costBasisEnabled = computed<boolean>(() => available && toValue(mode) === OverlayMode.COST_BASIS);
+  const costBasisEnabled = computed<boolean>(() => toValue(mode) === OverlayMode.COST_BASIS);
 
   const events = computed<HistoryEventEntry[]>(() => toValue(groups)
     .data
@@ -78,6 +68,4 @@ export function useHistoryEventsOverlay(
     if (get(costBasisEnabled))
       await costBasis.refreshProcessing();
   }, { throttle: PROCESSING_REFRESH_THROTTLE_MS });
-
-  return { available, enabled };
 }

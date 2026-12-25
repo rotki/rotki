@@ -74,13 +74,13 @@ describe('fromRequest', () => {
   });
 
   it('should carry the status, url and backend message of a failed response', async () => {
-    const failure = createStatusError(409, 'generic', { message: 'Report 3 does not exist' });
-    failure.request = '/api/1/reports/3';
+    const failure = createStatusError(409, 'generic', { message: 'Task 3 does not exist' });
+    failure.request = '/api/1/tasks/3';
 
     const result = await fromRequest(async () => Promise.reject(failure));
 
     expect(result).toStrictEqual({
-      error: RequestFailed({ cause: failure, failureCause: 'unknown', message: 'Report 3 does not exist', path: '/api/1/reports/3', status: 409 }),
+      error: RequestFailed({ cause: failure, failureCause: 'unknown', message: 'Task 3 does not exist', path: '/api/1/tasks/3', status: 409 }),
       ok: false,
     });
   });

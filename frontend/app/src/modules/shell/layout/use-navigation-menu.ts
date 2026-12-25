@@ -2,7 +2,6 @@ import type { RuiIcons } from '@rotki/ui-library';
 import type { RouteName, RouteNavMeta } from '@/types/router';
 import { computed, type ComputedRef } from 'vue';
 import { type RouteRecordNameGeneric, useRouter } from 'vue-router';
-import { ACCOUNTING_UPDATE_ROUTES, isAccountingUpdateEnabled } from '@/modules/core/common/feature-flags';
 
 interface MenuEntry {
   readonly name: RouteName;
@@ -35,9 +34,6 @@ interface MenuDivider {
 
 export type MenuItem = MenuNavItem | MenuNavGroup | MenuDivider;
 
-const HISTORY_ROUTE = '/history/';
-const HISTORY_EVENTS_ROUTE = '/history/events/';
-
 interface UseNavigationMenuReturn {
   menuItems: ComputedRef<MenuItem[]>;
 }
@@ -50,7 +46,6 @@ interface UseNavigationMenuReturn {
  */
 export function useNavigationMenu(): UseNavigationMenuReturn {
   const router = useRouter();
-  const dataIssuesEnabled = isAccountingUpdateEnabled();
 
   const isRouteName = (name: RouteRecordNameGeneric): name is RouteName =>
     name !== undefined && router.hasRoute(name);
@@ -72,7 +67,7 @@ export function useNavigationMenu(): UseNavigationMenuReturn {
    *
    * @remarks
    * Only the top-level list is ordered here, by section then order; children keep router order until
-   * `toEntry` sorts them. Routes in `ACCOUNTING_UPDATE_ROUTES` are omitted unless the feature flag is on.
+   * `toEntry` sorts them.
    */
   function collectEntries(): { topLevel: MenuEntry[]; childrenByParent: Map<string, MenuEntry[]> } {
     const childrenByParent = new Map<string, MenuEntry[]>();
@@ -82,9 +77,6 @@ export function useNavigationMenu(): UseNavigationMenuReturn {
       const nav = route.meta.nav;
       if (nav?.drawer === undefined || !isRouteName(route.name))
         continue;
-      if (ACCOUNTING_UPDATE_ROUTES.has(route.name) && !dataIssuesEnabled)
-        continue;
-
       const entry: MenuEntry = { name: route.name, nav };
       const siblings = nav.parent ? (childrenByParent.get(nav.parent) ?? []) : topLevel;
       siblings.push(entry);
@@ -98,15 +90,8 @@ export function useNavigationMenu(): UseNavigationMenuReturn {
 
   /**
    * Renders a top-level entry as a group when it has children, or as a plain item otherwise.
-   *
-   * @remarks
-   * History is the exception: with the accounting update disabled its data-issues child is filtered
-   * out, so it is emitted as a single item pointing at Events rather than an empty group.
    */
   function toEntry(entry: MenuEntry, children: MenuEntry[]): MenuNavItem | MenuNavGroup {
-    if (entry.name === HISTORY_ROUTE && !dataIssuesEnabled)
-      return { ...toItem(entry), path: pathOf(HISTORY_EVENTS_ROUTE) };
-
     if (children.length === 0)
       return toItem(entry);
 

@@ -3,7 +3,6 @@ from typing import TYPE_CHECKING
 from rotkehlchen.chain.evm.manager import EvmManager
 from rotkehlchen.chain.evm.types import string_to_evm_address
 
-from .accountant import ScrollAccountingAggregator
 from .decoding.decoder import ScrollTransactionDecoder
 from .tokens import ScrollTokens
 from .transactions import ScrollTransactions
@@ -44,10 +43,6 @@ class ScrollManager(EvmManager):
                 transactions=transactions,
                 premium=premium,
                 monerium=monerium,
-            ),
-            accounting_aggregator=ScrollAccountingAggregator(
-                node_inquirer=node_inquirer,
-                msg_aggregator=transactions.msg_aggregator,
             ),
         )
         self.node_inquirer: ScrollInquirer  # just to make the type specific

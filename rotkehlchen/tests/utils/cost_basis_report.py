@@ -1,4 +1,5 @@
 """Shared test builders for history-based PnL report summary and export tests."""
+from itertools import groupby
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
@@ -23,6 +24,7 @@ from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.locations.constants import LOCATION_ETHEREUM
 from rotkehlchen.tasks.cost_basis import process_cost_basis
+from rotkehlchen.tasks.historical_balances import process_historical_balances
 from rotkehlchen.tests.utils.ethereum import TEST_ADDR1
 from rotkehlchen.tests.utils.factories import make_evm_tx_hash
 from rotkehlchen.types import (
@@ -249,6 +251,25 @@ def assert_preloaded_parity(
             unprocessed_from_ts=unprocessed_from_ts,
         )
     assert preloaded == summary
+
+
+def process_event_batches(
+        database: DBHandler,
+        events: Sequence[HistoryBaseEntry],
+        incremental: bool,
+) -> None:
+    """Insert chronological events together or resume from a checkpoint after each timestamp."""
+    writer = DBHistoryEvents(database)
+    with patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', 1):
+        batches = groupby(events, key=lambda e: e.timestamp if incremental else None)
+        for timestamp, batch in batches:
+            with database.user_write() as cursor:
+                for event in batch:
+                    event.identifier = writer.add_history_event(cursor, event)
+            assert process_historical_balances(
+                database, database.msg_aggregator, from_ts=timestamp,
+            )
+            assert process_cost_basis(database, database.msg_aggregator)
 
 
 def run_cost_basis(

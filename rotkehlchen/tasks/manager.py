@@ -3,7 +3,6 @@ import random
 import threading
 from collections import defaultdict, deque
 from functools import wraps
-from types import MethodType
 from typing import TYPE_CHECKING, Final, Literal, NamedTuple, cast
 
 from rotkehlchen.accounting.cost_basis.matched_transfers import get_collections_stale_from_ts
@@ -48,7 +47,6 @@ from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.externalapis.google_calendar import GoogleCalendarAPI
-from rotkehlchen.feature_flags import is_accounting_update_enabled
 from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.data_issues.bucket_checks import detection_blocker
 from rotkehlchen.history.data_issues.constants import IssueKind
@@ -185,17 +183,6 @@ def _admitting_balance_work[**P, R](
     return wrapper
 
 
-def _maybe_process_liquidity_pool_profits(manager: TaskManager) -> list[Task] | None:
-    with manager.database.conn.read_ctx() as cursor:
-        if (
-            not manager.database.get_settings(cursor).auto_create_profit_events or
-            not lp_profit_processing_due(cursor) or
-            manager._is_lp_profit_backed_off(cursor)
-        ):
-            return None
-    return manager._schedule_lp_processing()
-
-
 class CCHistoQuery(NamedTuple):
     from_asset: AssetWithOracles
     to_asset: AssetWithOracles
@@ -260,18 +247,6 @@ class TaskManager:
         self.history_processing_coordinator = history_processing_coordinator
         self._balance_work_admission = threading.Lock()  # see _admitting_balance_work
 
-        accounting_tasks: list[SchedulerTask] = []
-        if is_accounting_update_enabled():
-            self._maybe_process_liquidity_pool_profits: SchedulerTask = MethodType(
-                _maybe_process_liquidity_pool_profits, self,
-            )
-            accounting_tasks = [
-                self._maybe_process_liquidity_pool_profits,
-                self._maybe_process_historical_balances,
-                self._maybe_run_data_issue_remediation,
-                self._maybe_detect_current_balance_mismatches,
-            ]
-
         self.potential_tasks: list[SchedulerTask] = [
             self._maybe_schedule_cryptocompare_query,
             self._maybe_schedule_xpub_derivation,
@@ -283,7 +258,10 @@ class TaskManager:
             self._maybe_check_premium_status,
             self._maybe_check_data_updates,
             self._maybe_update_snapshot_balances,
-            *accounting_tasks,
+            self._maybe_process_liquidity_pool_profits,
+            self._maybe_process_historical_balances,
+            self._maybe_run_data_issue_remediation,
+            self._maybe_detect_current_balance_mismatches,
             self._maybe_detect_evm_accounts,
             self._maybe_retry_failed_evm_detections,
             self._maybe_update_ilk_cache,
@@ -747,8 +725,7 @@ class TaskManager:
 
         Returns True when a run was started or one is already running, so a
         HISTORICAL_BALANCE_PROCESSING_COMPLETED message will follow. Returns False
-        when nothing started, because the feature is disabled, a PnL report is gathering
-        history, or data issue remediation is running.
+        when history is being fetched or data issue remediation is running.
         A running current balance detection is cancelled to let the run start.
         """
         return self._preempting_current_balance_detection(self._admit_manual_processing)
@@ -758,7 +735,6 @@ class TaskManager:
         if self.task_supervisor.has_task(HISTORICAL_BALANCE_PROCESSING_TASK_NAME):
             return True
         if (
-            is_accounting_update_enabled() is False or
             self.history_processing_coordinator.is_history_fetching() or
             self.task_supervisor.has_task(DATA_ISSUE_REMEDIATION_TASK_NAME)
         ):
@@ -829,7 +805,6 @@ class TaskManager:
             pool_address: ChecksumEvmAddress | None = None,
     ) -> list[Task] | None:
         if (
-            not is_accounting_update_enabled() or
             (chain_id is None) != (pool_address is None) or
             self.history_processing_coordinator.is_history_fetching() or
             self.task_supervisor.has_task(LP_PROFIT_TASK_ID)
@@ -852,15 +827,24 @@ class TaskManager:
         Returns True when a pass was started or one is already running (in which case
         cost basis is still wiped so the scheduler picks it up again), so a
         HISTORICAL_BALANCE_PROCESSING_COMPLETED message will follow. Returns False when
-        nothing started, because the feature is disabled, history is being fetched,
+        nothing started, because history is being fetched
         or data issue remediation is running.
         """
         return self._preempting_current_balance_detection(self._admit_cost_basis_reprocessing)
 
+    def _maybe_process_liquidity_pool_profits(self) -> list[Task] | None:
+        with self.database.conn.read_ctx() as cursor:
+            if (
+                not self.database.get_settings(cursor).auto_create_profit_events or
+                not lp_profit_processing_due(cursor) or
+                self._is_lp_profit_backed_off(cursor)
+            ):
+                return None
+        return self._schedule_lp_processing()
+
     @_admitting_balance_work
     def _admit_cost_basis_reprocessing(self) -> bool | None:
         if (
-            is_accounting_update_enabled() is False or
             self.history_processing_coordinator.is_history_fetching() or
             self.task_supervisor.has_task(DATA_ISSUE_REMEDIATION_TASK_NAME)
         ):

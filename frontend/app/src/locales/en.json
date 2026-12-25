@@ -223,21 +223,6 @@
         "lifo": "Last In, First Out"
       }
     },
-    "csv_export_settings": {
-      "descriptions": {
-        "export_csv_formulas": "Cells keep spreadsheet formulas, so totals recalculate when you edit the file.",
-        "have_csv_summary": "Adds a block of totals to the all-events CSV."
-      },
-      "labels": {
-        "export_csv_formulas": "Export formulas in the PnL CSV",
-        "have_csv_summary": "Add a summary of all events to the all-events CSV export"
-      },
-      "title": "PnL CSV export",
-      "titles": {
-        "export_csv_formulas": "Formulas",
-        "have_csv_summary": "Summary"
-      }
-    },
     "lp_profit_method_settings": {
       "descriptions": {
         "hybrid": "Compares token amounts when the same tokens come back in proportions within 5% of each other, and values otherwise. Pools with rebasing tokens always compare values.",
@@ -251,11 +236,6 @@
       }
     },
     "messages": {
-      "cost_basis": {
-        "disabled": "Successfully disabled past cost basis calculation",
-        "enabled": "Successfully enabled past cost basis calculation",
-        "error": "Failed to change cost basis calculation: {message}"
-      },
       "cost_basis_method": {
         "error": "Failed to change cost basis method to {method}: {message}",
         "success": "Successfully change cost basis method to {method}"
@@ -266,9 +246,7 @@
         "enabled": "Successfully enabled eth staking taxable after withdrawal setting",
         "error": "Failed to change eth staking taxable after withdrawal setting: {message}"
       },
-      "export_csv_formulas": "Error setting the option to include formulas in CSV export: {message}",
       "gas_costs": "Error setting Ethereum gas costs: {message}",
-      "have_csv_summary": "Error setting the option to include summary in CSV export: {message}",
       "include_fees_in_cost_basis": {
         "disabled": "Successfully disabled cost basis fees setting",
         "enabled": "Successfully enabled cost basis fees setting",
@@ -283,12 +261,7 @@
         "success": "Negative balance dust threshold set to {threshold}"
       },
       "tax_free": "Tax free period {enabled}",
-      "tax_free_period": "Tax free period set to {period} days",
-      "use_asset_collections_in_cost_basis": {
-        "disabled": "Successfully disabled asset collections cost basis",
-        "enabled": "Successfully enabled asset collections cost basis",
-        "error": "Failed to change asset collections cost basis setting: {message}"
-      }
+      "tax_free_period": "Tax free period set to {period} days"
     },
     "validation": {
       "tax_free_days": "Please enter the number of days",
@@ -306,7 +279,6 @@
     "lp_profit_calculation_method": "Liquidity pool profit",
     "negative_balance_dust_threshold": "Negative balance dust threshold",
     "no": "No",
-    "past_cost_basis": "Past cost basis calculated",
     "profit_currency": "Profit currency",
     "subtitle": "The settings this report was generated with",
     "summary": "{currency} · {method} · {taxfree}",
@@ -460,7 +432,6 @@
     },
     "trade": {
       "descriptions": {
-        "calculate_past_cost_basis": "Process events from before the report period too, so assets bought earlier and sold inside it have a cost basis.",
         "cost_basis_method": "Decides which earlier acquisitions a sale is matched against, which changes the realized PnL.",
         "eth_staking_taxable_after_withdrawal_enabled": "Staking events from before the Shanghai upgrade made withdrawals possible are skipped in reports.",
         "include_crypto2crypto": "Count swaps between two crypto assets as taxable trades. Turn this off where only sales to fiat are taxed.",
@@ -468,14 +439,12 @@
         "include_gas_costs": "Count Ethereum transaction fees as expenses in the PnL.",
         "lp_profit_calculation_method": "Decides how the profit or loss of withdrawing from a liquidity pool is calculated, which changes the realized PnL.",
         "negative_balance_dust_threshold": "Tiny negative balances up to this amount, caused by rounding, are treated as zero instead of stopping balance processing.",
-        "tax_free": "Sales of assets held longer than this are not taxed, as some jurisdictions allow.",
-        "use_asset_collections_in_cost_basis": "Assets rotki groups into one collection, like a token and its bridged versions, share one cost basis."
+        "tax_free": "Sales of assets held longer than this are not taxed, as some jurisdictions allow."
       },
       "hints": {
         "negative_balance_dust_threshold": "Set to 0 to disable. Accepts decimals or scientific notation (e.g. 1e-18)."
       },
       "labels": {
-        "calculate_past_cost_basis": "Calculate the cost basis from events before the report period",
         "cost_basis_method": "Cost basis method",
         "eth_staking_taxable_after_withdrawal_enabled": "Leave ETH staking events out of accounting until withdrawals were enabled",
         "include_crypto2crypto": "Include crypto-to-crypto trades in the PnL",
@@ -484,11 +453,9 @@
         "lp_profit_calculation_method": "LP profit method",
         "negative_balance_dust_threshold": "Maximum dust amount",
         "tax_free": "Apply a tax-free holding period",
-        "taxfree_after_period": "Tax-free after (days)",
-        "use_asset_collections_in_cost_basis": "Share cost basis across assets in the same collection"
+        "taxfree_after_period": "Tax-free after (days)"
       },
       "titles": {
-        "calculate_past_cost_basis": "Past cost basis",
         "cost_basis_method": "Cost basis method",
         "eth_staking_taxable_after_withdrawal_enabled": "ETH staking",
         "include_crypto2crypto": "Crypto-to-crypto trades",
@@ -496,8 +463,7 @@
         "include_gas_costs": "Gas costs",
         "lp_profit_calculation_method": "Liquidity pool profit",
         "negative_balance_dust_threshold": "Negative balance dust threshold",
-        "tax_free": "Tax-free period",
-        "use_asset_collections_in_cost_basis": "Asset collections"
+        "tax_free": "Tax-free period"
       }
     }
   },
@@ -907,32 +873,6 @@
         "missing_api_key": {
           "beaconchain": "{queryType} skipped: this query requires a Beaconcha.in API key. If you have one, you can add it in settings.",
           "default": "{queryType} skipped: a required API key is missing."
-        }
-      }
-    },
-    "reports": {
-      "csv_export": {
-        "message": {
-          "failure": "History export failed",
-          "success": "History exported to CSV successfully"
-        },
-        "title": "CSV Export"
-      },
-      "delete": {
-        "error": {
-          "description": "An unexpected response was received while deleting report history. This might indicate an issue with the reporting mechanism. Please check the logs for any error messages (you might have to enable debug logging first) and create an issue.",
-          "title": "An error has occurred deleting the report(s)."
-        }
-      },
-      "fetch": {
-        "error": {
-          "description": "An unexpected response was received while fetching report history. This might indicate an issue with the reporting mechanism. Please check the logs for any error messages (you might have to enable debug logging first) and create an issue.",
-          "title": "An error has occurred retrieving the processed report(s)."
-        }
-      },
-      "generate": {
-        "error": {
-          "description": "An unexpected response was received while generating the profit and loss report. This might indicate an issue with the generation mechanism. Please check the logs for any error messages (you might have to enable debug logging first) and create an issue."
         }
       }
     },
@@ -1827,16 +1767,6 @@
         "us": "United States (US)"
       }
     },
-    "profit_loss_event_type": {
-      "asset_movement": "Asset Movement",
-      "fee": "Fee",
-      "loan": "Loan",
-      "margin_position": "Margin Position",
-      "prefork_acquisition": "Prefork Acquisition",
-      "staking": "Staking",
-      "trade": "Trade",
-      "transaction_event": "Transaction Event"
-    },
     "trade_location": {
       "banks": "Banks",
       "bonds": "Bonds",
@@ -2529,17 +2459,13 @@
       "dismiss": "Dismiss",
       "done": "Done",
       "download": "Download",
-      "download_csv": "Download CSV",
       "edit": "Edit",
       "export": "Export",
       "export_csv": "Export CSV",
       "filter": "Filter",
-      "finish": "Finish",
-      "generate": "Generate",
       "import": "Import",
       "install": "Install",
       "more": "More actions",
-      "next": "Next",
       "no": "No",
       "ok": "OK",
       "proceed": "Proceed",
@@ -2719,18 +2645,6 @@
     "taxfree_hint": "{amount} of the gain or loss is tax free and not included here.",
     "taxfree_legend": "Held past the tax free period",
     "view_acquisition": "Go to the event that acquired this lot"
-  },
-  "cost_basis_table": {
-    "complete": "Complete",
-    "cost_basis": "Cost basis",
-    "headers": {
-      "amount": "Amount Sold",
-      "full_amount": "Total acquired by event",
-      "rate": "{currency} Rate",
-      "remaining_amount": "Remaining after selling",
-      "taxable": "Taxable"
-    },
-    "incomplete": "Incomplete"
   },
   "create_account": {
     "actions": {
@@ -3728,7 +3642,7 @@
         "title": "Balance trace"
       },
       "unavailable": {
-        "description": "The rotki backend is running without the accounting update, so it cannot compare balances. Start it with the accounting update enabled to use this page.",
+        "description": "This version of the backend cannot compare balances. Update rotki and try again.",
         "title": "Balance reconciliation is not available"
       },
       "view": {
@@ -4984,22 +4898,11 @@
     }
   },
   "generate": {
-    "all_time": "All time",
-    "custom_selection": "Custom",
     "labels": {
       "end_date": "End Date",
       "start_date": "Start Date"
     },
-    "older": "Older",
-    "period": "Period",
-    "sub_period": {
-      "all": "All"
-    },
-    "sub_period_label": "Quarter",
-    "summary_all_time": "Everything up to now",
     "validation": {
-      "empty_end_date": "End date cannot be empty",
-      "empty_start_date": "Start date cannot be empty",
       "end_after_start": "The end time should be after the start time."
     }
   },
@@ -5166,7 +5069,7 @@
       "empty_message": "If you expected balances on this day, your history events may not have been processed yet.",
       "failed": "Could not start processing: {message}",
       "message": "These balances are provisional because some history events have not been processed yet.",
-      "not_started": "Processing can't start while a profit and loss report is being generated. Try again once the report finishes.",
+      "not_started": "Another history task is running. Try again when it finishes.",
       "phase_balances": "Processing historical balances…",
       "phase_cost_basis": "Calculating cost basis…",
       "progress": "{current} of {total} events processed",
@@ -6423,7 +6326,6 @@
     "onchain_sub": {
       "send": "Send"
     },
-    "profit_loss_report": "Profit and Loss Report",
     "settings": "Settings",
     "settings_sub": {
       "account": "Account",
@@ -6839,7 +6741,6 @@
       "events": "events",
       "nfts": "NFTs",
       "notes": "notes",
-      "reports": "reports",
       "validators": "validators"
     },
     "reached": "You have reached your {plan} plan limit of {limit} {label}. {link} to add more.",
@@ -7110,9 +7011,7 @@
       "devices": "Devices",
       "eth_staked": "Staked ETH tracked",
       "eth_staked_value": "{amount} ETH",
-      "history_events": "History events",
-      "pnl_events": "PnL report events",
-      "reports": "Saved reports"
+      "history_events": "History events"
     },
     "manage_or_upgrade": "Manage or upgrade subscription",
     "status": {
@@ -7139,7 +7038,7 @@
           "title": "Graphs and statistics"
         },
         "limits": {
-          "description": "Bigger PnL reports and more history events.",
+          "description": "Access more history events.",
           "title": "Higher limits"
         },
         "matching": {
@@ -7179,18 +7078,21 @@
   },
   "price_form": {
     "date_non_empty": "The date of the price cannot be empty",
+    "edit_historic_price": "Update historic price",
     "from_asset": "Asset",
     "from_non_empty": "Pick the asset to price",
     "historic": {
       "hint": "1 {fromAsset} was worth {price} {toAsset}"
     },
+    "input_price": "Input price",
     "latest": {
       "hint": "1 {fromAsset} is worth {price} {toAsset}"
     },
+    "price_is_saved": "Price is saved",
     "price_non_empty": "The price cannot be empty",
+    "price_not_found": "Price not found",
     "to_asset": "Priced in",
-    "to_non_empty": "Pick the asset the price is in",
-    "update_price": "Update price"
+    "to_non_empty": "Pick the asset the price is in"
   },
   "price_management": {
     "add": {
@@ -7269,146 +7171,6 @@
       "move_up": "Move up"
     }
   },
-  "profit_loss_events": {
-    "cost_basis": {
-      "hide": "Hide Cost Basis",
-      "show": "Show Cost Basis"
-    },
-    "edit_historic_price": "Update historic price",
-    "edit_price_warning": "You will need to regenerate the report to see the updated price in the report events.",
-    "headers": {
-      "event": "Event",
-      "pnl_free": "Tax Free P/L",
-      "pnl_taxable": "Taxable P/L",
-      "tax_free_amount": "Tax Free Amount",
-      "taxable_amount": "Taxable Amount"
-    },
-    "same_action": "This events happen on the same action"
-  },
-  "profit_loss_overview": {
-    "empty": "No taxable or tax free profit or loss in this period.",
-    "headers": {
-      "tax_free_profit_loss": "Tax Free P/L",
-      "taxable_profit_loss": "Taxable P/L"
-    },
-    "title": "Overview"
-  },
-  "profit_loss_report": {
-    "actionable": {
-      "actions": {
-        "pin_section": "Pin Section",
-        "regenerate_report": "Regenerate report"
-      },
-      "issues_found": "{total} issues found with the generated report",
-      "missing_acquisitions": {
-        "asset_is_ignored": "This asset is ignored",
-        "headers": {
-          "found_amount": "Found Amount",
-          "missing_acquisitions": "Missing Acquisitions",
-          "missing_amount": "Missing Amount",
-          "total_missing": "Amount Missing"
-        },
-        "hint": "Some asset acquisitions are missing. You will need to figure out where you bought them and either import or manually create the relevant acquisition events",
-        "show_in_history_event": "Show in history event",
-        "title": "Missing Acquisitions ({total})",
-        "to": "to"
-      },
-      "missing_prices": {
-        "all_prices_filled": "All prices are filled",
-        "headers": {
-          "from_asset": "From Asset",
-          "to_asset": "To Asset"
-        },
-        "hint": "Some events are skipped because we cannot find prices for the related assets. You can help rotki by manually inputting the prices. The entries that you don't fill will keep being skipped.",
-        "if_sure": "If you are sure, ",
-        "input_price": "Input price",
-        "no_filled_prices": "No prices are filled",
-        "price_is_saved": "Price is saved",
-        "price_not_found": "Price not found",
-        "rate_limited_hint": "The price oracles rate limited rotki for {count} of these, so a price may still exist. Wait a while and regenerate the report before entering them manually.",
-        "refresh_price_hint": "Rate limiting detected when rotki tried to fetch the historical price. You can either fetch the historical price again manually, or input manual price.",
-        "regenerate_report_nudge": "click button below to re-generate the report.",
-        "skipped_all_events_confirmation": "Are you sure you want to skip all events whose asset price is missing?",
-        "title": "Missing Prices ({total})",
-        "total_skipped_prices": "{total} prices are skipped"
-      },
-      "overview_warning": "The totals below may overstate your gains. Use \"Show Issues\" to review and fix them.",
-      "overview_warning_acquisitions": "{count} disposal(s) with missing acquisition history",
-      "overview_warning_prices": "{count} missing price(s)",
-      "overview_warning_title": "This report has incomplete data:",
-      "show_issues": "Show Issues",
-      "skipped_no_rule": "{count} history events were excluded from this report because they have no accounting rule. They are marked with a warning icon in the History view. Assign a rule there to include them.",
-      "stale_details": "Missing price and missing acquisition details are only kept for the most recently generated report. Re-generate this report to inspect them."
-    },
-    "binance_markets_alert": "The following Binance exchange(s) do not have market pairs configured: \n{exchanges}.\n\n Please configure market pairs before generating a report.",
-    "cancel_generation": "Stop generating",
-    "csv_export_error": "There was an error with export",
-    "download_failed": "Download of report is not possible",
-    "error": {
-      "subtitle": "The report generation was not possible due to an error",
-      "title": "Profit and Loss Report Generation"
-    },
-    "generate_title": "Generate a report",
-    "go_to_exchanges": "Go to Exchange Settings",
-    "loading": "Please wait while your PnL report is loading",
-    "loading_hint": "Your report generation might take a while depending on the amount of trades and actions you performed during the selected period.",
-    "loading_message": "Please wait while your report is generated...",
-    "out_of_sync_alert": "Your history events data is out of sync. Please update your history events before generating a report.",
-    "processing_alert": "History events are currently being processed ({percentage}%). Please wait until processing is complete.",
-    "readiness": {
-      "blocked_badge": "{count} open issue | {count} open issues",
-      "blocked_hint": "Resolve or confirm open issues through the end of this period before relying on the report.",
-      "checklist_error": "Could not load open issues",
-      "hide_checklist": "Hide checklist",
-      "inverted_range": "This period starts after it ends, so its readiness cannot be checked.",
-      "load_error": "Could not check report readiness",
-      "loading_badge": "Checking readiness",
-      "loading_hint": "Checking cost basis status and open issues for this period.",
-      "ready_badge": "Report ready",
-      "ready_hint": "Cost basis is up to date with no open issues through the end of this period.",
-      "review_issues": "Review issues",
-      "showing_of_total": "Showing {shown} of {total} issues",
-      "stale_badge": "Cost basis outdated",
-      "stale_hint": "Cost basis calculations need to be updated to reflect recent changes.",
-      "stale_running_badge": "Updating cost basis",
-      "stale_running_hint": "Cost basis calculations are updating with recent changes.",
-      "unruled_events": "{count} unruled event | {count} unruled events",
-      "update_cost_basis": "Update cost basis",
-      "update_cost_basis_error": "Could not start cost basis update",
-      "view_confirmed": "Confirmed issues"
-    },
-    "report_period": "{start} to {end}",
-    "settings": "Accounting settings",
-    "sync_history": "Sync history now"
-  },
-  "profit_loss_reports": {
-    "columns": {
-      "created": "Created",
-      "period": "Period",
-      "taxable_profit_loss": "Taxable P/L",
-      "taxfree_profit_loss": "Tax Free P/L"
-    },
-    "debug": {
-      "export_data": "Export debug data",
-      "export_message": {
-        "title": "Export PnL report debug data"
-      },
-      "import_data": "Import debug data",
-      "import_data_dialog": {
-        "title": "Import PnL report debug data"
-      },
-      "import_message": {
-        "title": "Import PnL report debug data"
-      },
-      "title": "Debug"
-    },
-    "notification": {
-      "action": "See the report",
-      "message": "PnL report from {start} to {end} has been generated.",
-      "title": "PnL report has been generated"
-    },
-    "title": "Generated reports"
-  },
   "progress_screen": {
     "progress": "{progress} %"
   },
@@ -7454,14 +7216,6 @@
     "subtitle": "Choose which Ethereum addresses rotki queries for {module}",
     "title": "Queried addresses",
     "untracked": "No longer a tracked account"
-  },
-  "reports_table": {
-    "delete": "Delete report",
-    "delete_confirm": {
-      "message": "The report and its events are removed. Generating it again can take a while.",
-      "title": "Delete this report?"
-    },
-    "load": "Load report"
   },
   "request_queue": {
     "loading_active": "Loading ({active} active)",
@@ -8207,11 +7961,6 @@
       "online_events": {
         "refresh": "Refreshing {queryType}"
       },
-      "pnl_report": {
-        "export": "Exporting report data",
-        "generate": "Generating the report for {period}",
-        "import": "Importing report data"
-      },
       "prices": {
         "backfill": "Filling missing historical prices for {asset}",
         "daily": "Filling daily prices for {asset}",
@@ -8309,7 +8058,6 @@
       "nft_balances": "NFT balances",
       "online_events": "Online events",
       "other": "Other",
-      "pnl_report": "Profit & loss report",
       "prices": "Prices",
       "protocol_cache": "Protocol cache",
       "purge": "Purging data",

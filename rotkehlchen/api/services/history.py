@@ -1,30 +1,22 @@
 from __future__ import annotations
 
-import json
 import logging
 from collections import Counter, defaultdict
 from http import HTTPStatus
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal
 
-from flask import Response, send_file
 from sqlcipher3 import dbapi2 as sqlcipher
 
 from rotkehlchen.accounting.constants import EVENT_GROUPING_ORDER
-from rotkehlchen.accounting.debugimporter.json import DebugHistoryImporter
 from rotkehlchen.accounting.export.csv import CSVWriteError, dict_to_csv_file
-from rotkehlchen.accounting.export.report import export_pnl_report_csv_from_db
-from rotkehlchen.accounting.pot import AccountingPot
 from rotkehlchen.api.rest_helpers.downloads import (
     current_download_session,
     make_download_response,
     register_pending_download,
-    register_post_download_cleanup,
 )
 from rotkehlchen.api.result import ApiResult, FailResult, OkResult
 from rotkehlchen.assets.resolver import AssetResolver
 from rotkehlchen.chain.ethereum.constants import CPT_KRAKEN
-from rotkehlchen.chain.evm.accounting.aggregator import EVMAccountingAggregators
 from rotkehlchen.chain.structures import TimestampOrBlockRange
 from rotkehlchen.connections.types import connection_range_name
 from rotkehlchen.constants import HOUR_IN_SECONDS, ZERO
@@ -41,14 +33,11 @@ from rotkehlchen.db.locations import DBLocations
 from rotkehlchen.db.utils import get_query_chunks
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import (
-    AccountingError,
     APIKeyNotAvailable,
-    PnlReportAlreadyRunning,
     RemoteError,
 )
 from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.externalapis.gnosispay import init_gnosis_pay
-from rotkehlchen.externalapis.ipfs import redact_ipfs_gateway_url
 from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.events.structures.base import HistoryBaseEntryType
 from rotkehlchen.history.events.structures.eth2 import EthStakingEvent
@@ -69,27 +58,26 @@ from rotkehlchen.premium.premium import (
     UserLimitType,
     get_user_limit,
     has_premium_capability,
-    has_premium_check,
 )
 from rotkehlchen.serialization.serialize import PreSerializedList
 from rotkehlchen.tasks.bridges import process_bridge_transactions
 from rotkehlchen.types import (
-    EVM_CHAIN_IDS_WITH_TRANSACTIONS,
     EVM_CHAINS_WITH_TRANSACTIONS,
     ChecksumEvmAddress,
     HistoryEventQueryType,
     Timestamp,
 )
-from rotkehlchen.utils.atomic_export import atomic_text_export, export_path
+from rotkehlchen.utils.atomic_export import export_path
 from rotkehlchen.utils.misc import get_chunks, ts_ms_to_sec, ts_now
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+    from pathlib import Path
+
+    from flask import Response
 
     from rotkehlchen.accounting.types import (
         EventAccountingRuleStatus,
-        MissingAcquisition,
-        MissingPrice,
     )
     from rotkehlchen.assets.asset import Asset
     from rotkehlchen.chain.ethereum.modules.eth2.eth2 import Eth2
@@ -191,144 +179,6 @@ def _split_matched_group(
 class HistoryService:
     def __init__(self, rotkehlchen: Rotkehlchen) -> None:
         self.rotkehlchen = rotkehlchen
-
-    def process_history(
-            self,
-            from_timestamp: Timestamp,
-            to_timestamp: Timestamp,
-    ) -> ApiResult:
-        try:
-            report_id, error_or_empty = self.rotkehlchen.process_history(
-                start_ts=from_timestamp,
-                end_ts=to_timestamp,
-            )
-        except AccountingError as e:
-            return FailResult(
-                str(e),
-                HTTPStatus.CONFLICT,
-                FailureCause.CONFLICT,
-                result=e.report_id,
-            )
-        except PnlReportAlreadyRunning as e:
-            return FailResult(str(e), HTTPStatus.CONFLICT, FailureCause.CONFLICT)
-
-        return OkResult(report_id, message=error_or_empty)
-
-    def get_history_debug(
-            self,
-            from_timestamp: Timestamp,
-            to_timestamp: Timestamp,
-            directory_path: Path | None,
-    ) -> ApiResult:
-        try:
-            with self.rotkehlchen.pnl_report_run():  # shares the report's history manager
-                error_or_empty, events = self.rotkehlchen.history_querying_manager.get_history(
-                    start_ts=from_timestamp,
-                    end_ts=to_timestamp,
-                    has_premium=has_premium_check(self.rotkehlchen.premium),
-                )
-        except PnlReportAlreadyRunning as e:
-            return FailResult(str(e), HTTPStatus.CONFLICT, FailureCause.CONFLICT)
-
-        if error_or_empty != '':
-            return FailResult(error_or_empty, HTTPStatus.CONFLICT, FailureCause.CONFLICT)
-
-        with self.rotkehlchen.data.db.conn.read_ctx() as cursor:
-            settings = self.rotkehlchen.get_settings(cursor)
-            cache = self.rotkehlchen.data.db.get_cache_for_api(cursor)
-            ignored_ids = self.rotkehlchen.data.db.get_ignored_action_ids(cursor)
-        serialized_settings = settings.serialize() | cache
-        # The gateway's query may hold an access token, and users attach this to bug reports
-        serialized_settings['ipfs_gateway'] = redact_ipfs_gateway_url(settings.ipfs_gateway)
-        debug_info = {
-            'events': [entry.serialize_for_debug_import() for entry in events],
-            'settings': serialized_settings,
-            'ignored_events_ids': list(ignored_ids),
-            'pnl_settings': {
-                'from_timestamp': int(from_timestamp),
-                'to_timestamp': int(to_timestamp),
-            },
-        }
-        if directory_path is not None:
-            try:
-                with atomic_text_export(directory_path / 'pnl_debug.json') as f:
-                    json.dump(debug_info, f, indent=2)
-            except PermissionError as e:
-                return FailResult(str(e), HTTPStatus.CONFLICT, FailureCause.LOCAL_DB)
-            return OkResult(True)
-        return OkResult(debug_info)
-
-    def import_history_debug(self, filepath: Path) -> ApiResult:
-        try:
-            with self.rotkehlchen.pnl_report_run():  # shares the report's accountant
-                return self._import_history_debug(filepath)
-        except PnlReportAlreadyRunning as e:
-            return FailResult(str(e), HTTPStatus.CONFLICT, FailureCause.CONFLICT)
-
-    def _import_history_debug(self, filepath: Path) -> ApiResult:
-        json_importer = DebugHistoryImporter(self.rotkehlchen.data.db)
-        success, msg, data = json_importer.import_history_debug(filepath=filepath)
-
-        if success is False:
-            return FailResult(msg, HTTPStatus.CONFLICT, FailureCause.INVALID_INPUT)
-        log.debug('extracted %s events from %s', len(data['events']), filepath)
-        self.rotkehlchen.accountant.process_history(
-            start_ts=Timestamp(data['pnl_settings']['from_timestamp']),
-            end_ts=Timestamp(data['pnl_settings']['to_timestamp']),
-            events=data['events'],
-        )
-        return OkResult(True)
-
-    def get_history_actionable_items(self) -> ApiResult:
-        pot = self.rotkehlchen.accountant.pots[0]
-        missing_acquisitions: list[MissingAcquisition] = pot.cost_basis.missing_acquisitions
-        missing_prices: list[MissingPrice] = list(pot.cost_basis.missing_prices)
-
-        processed_missing_acquisitions = [entry.serialize() for entry in missing_acquisitions]
-        processed_missing_prices = [entry.serialize() for entry in missing_prices]
-        result = {
-            'report_id': pot.report_id,
-            'missing_acquisitions': processed_missing_acquisitions,
-            'missing_prices': processed_missing_prices,
-            'events_skipped_no_rule': pot.events_skipped_no_rule,
-        }
-        return OkResult(result)
-
-    def export_pnl_report_csv(
-            self,
-            report_id: int,
-            directory_path: Path | None,
-    ) -> ApiResult:
-        export_result, message = export_pnl_report_csv_from_db(
-            database=self.rotkehlchen.data.db,
-            premium=self.rotkehlchen.premium,
-            report_id=report_id,
-            directory_path=directory_path,
-        )
-        if export_result is None:
-            return FailResult(message, HTTPStatus.CONFLICT, FailureCause.CONFLICT)
-        return OkResult(export_result, message=message)
-
-    def download_pnl_report_csv(self, report_id: int) -> ApiResult | Response:
-        response = self.export_pnl_report_csv(report_id=report_id, directory_path=None)
-        if isinstance(response, FailResult):
-            return response
-
-        file_path = response.result['file_path']
-        try:
-            download_response = send_file(
-                path_or_file=file_path,
-                mimetype='application/zip',
-                as_attachment=True,
-                download_name='report.zip',
-            )
-            return register_post_download_cleanup(download_response, Path(file_path))
-        except FileNotFoundError:
-            return FailResult('No file was found', HTTPStatus.NOT_FOUND, FailureCause.NOT_FOUND)
-
-    def get_history_status(self) -> ApiResult:
-        result = self.rotkehlchen.get_history_query_status()
-        return OkResult(result)
 
     def get_history_status_summary(self) -> ApiResult:
         evm_where_str = ' OR '.join(['name LIKE ?'] * len(EVM_CHAINS_WITH_TRANSACTIONS))
@@ -510,20 +360,6 @@ class HistoryService:
                 identifiers={event.group_identifier for event in events},
             )
 
-        # The dummy pot is only needed when query_missing_accounting_rules misses its cache,
-        # so build it lazily to avoid the construction cost (settings reads + accounting
-        # machinery instantiation) on the common repeat/poll/back-pagination loads.
-        def build_dummy_pot() -> AccountingPot:
-            return AccountingPot(
-                database=self.rotkehlchen.data.db,
-                evm_accounting_aggregators=EVMAccountingAggregators([
-                    self.rotkehlchen.chains_aggregator.get_evm_manager(x).accounting_aggregator
-                    for x in EVM_CHAIN_IDS_WITH_TRANSACTIONS
-                ]),
-                msg_aggregator=self.rotkehlchen.msg_aggregator,
-                is_dummy_pot=True,
-            )
-
         result = {
             # entries are already serialized to JSON primitives, so wrap them to skip
             # the redundant process_result re-walk of the whole (potentially huge) list
@@ -532,9 +368,7 @@ class HistoryService:
                 aggregate_by_group_ids=aggregate_by_group_ids,
                 event_accounting_rule_statuses=query_missing_accounting_rules(
                     db=self.rotkehlchen.data.db,
-                    pot_factory=build_dummy_pot,
                     events=events,
-                    accountant=self.rotkehlchen.accountant,
                 ),
                 grouped_events_nums=grouped_events_nums,
                 mapping_states=event_mapping_states,

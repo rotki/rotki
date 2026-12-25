@@ -58,7 +58,6 @@ from rotkehlchen.errors.api import RotkehlchenPermissionError
 from rotkehlchen.errors.misc import DBUpgradeError
 from rotkehlchen.exchanges.coinbase import CB_EVENTS_PREFIX
 from rotkehlchen.externalapis.google_calendar import ROTKI_EVENT_ID_PROPERTY, GoogleCalendarAPI
-from rotkehlchen.feature_flags import ROTKI_ACCOUNTING_UPDATE
 from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.events.structures.base import HistoryBaseEntryType
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
@@ -5878,12 +5877,10 @@ def test_upgrade_db_53_to_54_unknown_location_restores_backup(user_data_dir, mes
     db.logout()
 
 
-@pytest.mark.parametrize('accounting_update_enabled', [False, True])
 def test_upgrade_db_53_to_54_margin_positions(
-        user_data_dir, messages_aggregator, tmp_path, monkeypatch, accounting_update_enabled,
+        user_data_dir, messages_aggregator, tmp_path,
 ):
     """Preserve distinct v53 rows and deduplicate subsequent BitMEX CSV imports."""
-    monkeypatch.setenv(ROTKI_ACCOUNTING_UPDATE, str(accounting_update_enabled))
     _use_prepared_db(user_data_dir, 'v50_rotkehlchen.db')
     db_v53 = _init_db_with_target_version(
         target_version=53,
@@ -5920,12 +5917,11 @@ def test_upgrade_db_53_to_54_margin_positions(
         resume_from_backup=False,
     )
     with database.conn.read_ctx() as cursor:
-        if accounting_update_enabled:
-            for key in (
-                DBCacheStatic.STALE_BALANCES_FROM_TS, DBCacheStatic.STALE_COST_BASIS_FROM_TS,
-            ):
-                stale_from = database.get_static_cache(cursor, key)
-                assert stale_from is not None and int(stale_from) <= 20000
+        for key in (
+            DBCacheStatic.STALE_BALANCES_FROM_TS, DBCacheStatic.STALE_COST_BASIS_FROM_TS,
+        ):
+            stale_from = database.get_static_cache(cursor, key)
+            assert stale_from is not None and int(stale_from) <= 20000
         assert cursor.execute(
             "SELECT timestamp, subtype, asset, amount FROM history_events WHERE type='margin' "
             'ORDER BY timestamp, sequence_index',

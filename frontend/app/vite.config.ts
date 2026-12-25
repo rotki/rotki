@@ -98,13 +98,6 @@ const previewProxy = e2eShard > 0
       '^/colibri/': { target: e2eProxyTarget },
     }
   : undefined;
-/*
- * The backend gates its accounting-update endpoints behind ROTKI_ACCOUNTING_UPDATE, so that one
- * shell var is mirrored into a VITE_ entry for import.meta.env. The check matches the backend's
- * `== 'True'` (feature_flags.py), so `=1` cannot enable the frontend while the backend stays off.
- */
-if (process.env.ROTKI_ACCOUNTING_UPDATE === 'True')
-  process.env.VITE_ACCOUNTING_UPDATE = 'true';
 
 /**
  * Hot-swap locale messages instead of losing the app state on every en.json edit.

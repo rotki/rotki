@@ -344,7 +344,6 @@ def test_history_events_db_deserialization(benchmark: Callable, database: DBHand
 
 
 @pytest.mark.benchmark
-@pytest.mark.accounting_update
 def test_historical_balances_processing(benchmark: Callable, database: DBHandler) -> None:
     """Historical balance bucket processing over `N_EVENTS` persisted events."""
     db = DBHistoryEvents(database)

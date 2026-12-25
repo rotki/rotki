@@ -33,8 +33,6 @@ from rotkehlchen.locations.constants import (
 from rotkehlchen.tests.utils.cost_basis_report import make_evm_event
 from rotkehlchen.types import Timestamp, TimestampMS
 
-pytestmark = pytest.mark.accounting_update
-
 if TYPE_CHECKING:
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.locations.types import LocationIdentifier

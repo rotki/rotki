@@ -6,10 +6,9 @@ import { get, set } from '@vueuse/shared';
 import { computed, ref, useId } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { SECONDS_PER_DAY } from '@/modules/core/common/constraints';
-import { useCostBasisMethod, useLiquidityPoolProfitMethod } from '@/modules/reports/use-reports';
+import { useCostBasisMethod, useLiquidityPoolProfitMethod } from '@/modules/settings/accounting/use-cost-basis-method';
 
-export type DisplayableAccountingSettings = Omit<BaseAccountingSettings, 'calculatePastCostBasis'> & {
-  calculatePastCostBasis?: boolean;
+export type DisplayableAccountingSettings = BaseAccountingSettings & {
   negativeBalanceDustThreshold?: BigNumber | string;
   treatEth2AsEth?: boolean;
 };
@@ -87,21 +86,12 @@ const items = computed<SettingDisplayItem[]>(() => {
     });
   }
 
-  entries.push({
-    data: formatTaxfreeValue(),
-    key: 'taxfree_after_period',
-    label: t('account_settings_display.tax_free_period'),
-  });
-
-  if (settings.calculatePastCostBasis !== undefined) {
-    entries.push({
-      data: settings.calculatePastCostBasis,
-      key: 'calculate_past_cost_basis',
-      label: t('account_settings_display.past_cost_basis'),
-    });
-  }
-
   entries.push(
+    {
+      data: formatTaxfreeValue(),
+      key: 'taxfree_after_period',
+      label: t('account_settings_display.tax_free_period'),
+    },
     {
       data: settings.includeCrypto2crypto,
       key: 'include_crypto2crypto',

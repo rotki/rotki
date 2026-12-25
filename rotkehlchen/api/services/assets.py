@@ -12,7 +12,6 @@ from marshmallow.exceptions import ValidationError
 from web3.exceptions import BadFunctionCallOutput
 
 from rotkehlchen.accounting.constants import (
-    ACCOUNTING_EVENTS_ICONS,
     EVENT_CATEGORY_DETAILS,
     EVENT_CATEGORY_GROUP_DETAILS,
     EVENT_CATEGORY_MAPPINGS,
@@ -1217,7 +1216,6 @@ class AssetsService:
                 group.serialize(): details.serialize()
                 for group, details in EVENT_CATEGORY_GROUP_DETAILS.items()
             },
-            'accounting_events_icons': ACCOUNTING_EVENTS_ICONS,
         }
         return OkResult(result)
 

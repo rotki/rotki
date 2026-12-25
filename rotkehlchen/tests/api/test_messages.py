@@ -11,7 +11,7 @@ from rotkehlchen.tests.utils.api import (
     assert_proper_response,
     assert_proper_sync_response_with_result,
 )
-from rotkehlchen.tests.utils.history import mock_history_processing_and_exchanges
+from rotkehlchen.tests.utils.history import mock_exchange_responses
 from rotkehlchen.user_messages import BadData
 
 if TYPE_CHECKING:
@@ -27,11 +27,11 @@ def test_query_messages(
     ) -> None:
     """Test that querying the messages endpoint returns notifications for the user"""
     rotki = rotkehlchen_api_server_with_exchanges.rest_api.rotkehlchen
-    setup = mock_history_processing_and_exchanges(rotki)
+    polo_patch, _ = mock_exchange_responses(rotki, remote_errors=False)
 
     # Query polo trades of to get them saved in the DB. This generates unknown
     # asset messages for the assets that can't be mapped during querying
-    with setup.polo_patch:
+    with polo_patch:
         response = requests.post(
             api_url_for(rotkehlchen_api_server_with_exchanges, 'exchangeeventsqueryresource'),
             json={'location': LOCATION_POLONIEX},

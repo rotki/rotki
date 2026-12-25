@@ -3,7 +3,6 @@ from typing import TYPE_CHECKING
 from rotkehlchen.chain.evm.manager import CurveManagerMixin, EvmManager
 from rotkehlchen.chain.evm.types import string_to_evm_address
 
-from .accountant import ArbitrumOneAccountingAggregator
 from .decoding.decoder import ArbitrumOneTransactionDecoder
 from .tokens import ArbitrumOneTokens
 from .transactions import ArbitrumOneTransactions
@@ -44,10 +43,6 @@ class ArbitrumOneManager(EvmManager, CurveManagerMixin):
                 transactions=transactions,
                 premium=premium,
                 monerium=monerium,
-            ),
-            accounting_aggregator=ArbitrumOneAccountingAggregator(
-                node_inquirer=node_inquirer,
-                msg_aggregator=transactions.msg_aggregator,
             ),
         )
         self.node_inquirer: ArbitrumOneInquirer  # just to make the type specific

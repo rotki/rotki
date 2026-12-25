@@ -14,7 +14,6 @@ const h = await vi.hoisted(async () => {
   };
 });
 
-vi.mock('@/modules/core/common/feature-flags', () => ({ isAccountingUpdateEnabled: (): boolean => true }));
 vi.mock('@/modules/balances/view/use-balance-view', () => ({
   useBalanceView: (): object => ({ available: h.available, isHistory: h.isHistory }),
 }));

@@ -1,5 +1,3 @@
-import type { Report } from '@/modules/reports/report-types';
-import { createMock } from '@test/utils/create-mock';
 import { get, set } from '@vueuse/core';
 import { createPinia, setActivePinia, storeToRefs } from 'pinia';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -33,7 +31,6 @@ describe('usePinnedPersistence', () => {
     localStorage.clear();
     scope = effectScope();
     signIn();
-    vi.stubEnv('VITE_ACCOUNTING_UPDATE', 'true');
   });
 
   afterEach(() => {
@@ -68,33 +65,17 @@ describe('usePinnedPersistence', () => {
     expect(get(store.showPinned)).toBe(false);
   });
 
-  it('should skip a non-restorable panel when restoring', () => {
+  it('should skip a removed panel when restoring', () => {
     localStorage.setItem(TABS_KEY, JSON.stringify({
-      activeId: PinnedNames.REPORT_ACTIONABLE_CARD,
-      names: [PinnedNames.REPORT_ACTIONABLE_CARD, PinnedNames.DATA_ISSUES],
+      activeId: 'report-actionable-card',
+      names: ['report-actionable-card', PinnedNames.DATA_ISSUES],
     }));
     const store = useAreaVisibilityStore();
 
     scope.run(() => usePinnedPersistence());
 
-    // Report needs a live report, so only data-issues is restored and becomes active.
     expect(get(store.pinnedPanels).map(panel => panel.name)).toEqual([PinnedNames.DATA_ISSUES]);
     expect(get(store.activePinnedId)).toBe(PinnedNames.DATA_ISSUES);
-  });
-
-  it('should skip a panel that this build does not have', () => {
-    vi.stubEnv('VITE_ACCOUNTING_UPDATE', '');
-    localStorage.setItem(TABS_KEY, JSON.stringify({
-      activeId: PinnedNames.DATA_ISSUES,
-      names: [PinnedNames.MATCH_ASSET_MOVEMENTS, PinnedNames.DATA_ISSUES],
-    }));
-    const store = useAreaVisibilityStore();
-
-    scope.run(() => usePinnedPersistence());
-
-    // A rail persisted by an accounting-update build must not bring the inbox back here.
-    expect(get(store.pinnedPanels).map(panel => panel.name)).toEqual([PinnedNames.MATCH_ASSET_MOVEMENTS]);
-    expect(get(store.activePinnedId)).toBe(PinnedNames.MATCH_ASSET_MOVEMENTS);
   });
 
   it('should ignore a stored value whose `names` is not an array, instead of throwing', () => {
@@ -139,17 +120,6 @@ describe('usePinnedPersistence', () => {
     const persisted = readTabs();
     expect(persisted.names).toEqual([PinnedNames.MATCH_ASSET_MOVEMENTS]);
     expect(persisted.activeId).toBe(PinnedNames.MATCH_ASSET_MOVEMENTS);
-  });
-
-  it('should not persist a non-restorable panel', async () => {
-    const store = useAreaVisibilityStore();
-    scope.run(() => usePinnedPersistence());
-
-    store.pinPanel({ name: PinnedNames.DATA_ISSUES, props: {} });
-    store.pinPanel({ name: PinnedNames.REPORT_ACTIONABLE_CARD, props: { isPinned: true, report: createMock<Report>() } });
-    await nextTick();
-
-    expect(readTabs().names).toEqual([PinnedNames.DATA_ISSUES]);
   });
 
   it('should persist the width when it changes', async () => {

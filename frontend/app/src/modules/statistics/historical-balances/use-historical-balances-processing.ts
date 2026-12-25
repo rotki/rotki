@@ -8,7 +8,7 @@ export const ProcessingState = {
   IDLE: 'idle',
   /** Started from the page or running in the background; waiting for the backend to report it finished. */
   RUNNING: 'running',
-  /** The backend could not start it, because a profit and loss report is gathering history. */
+  /** Another history task prevented processing from starting. */
   NOT_STARTED: 'not-started',
   /** Starting it failed; `failure` holds why. */
   FAILED: 'failed',

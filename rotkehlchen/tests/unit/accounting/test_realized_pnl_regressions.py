@@ -1,6 +1,5 @@
 """Realized PnL and inventory where legacy accounting missed or mispaired a leg."""
 import json
-from itertools import groupby
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
@@ -12,7 +11,6 @@ from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAcc
 from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.assets import A_3CRV, A_DAI, A_ETH, A_KSM, A_USD, A_YV1_3CRV
 from rotkehlchen.db.accounting_rules import DBAccountingRules
-from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.settings import ModifiableDBSettings
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.data_issues.constants import IssueKind
@@ -21,8 +19,7 @@ from rotkehlchen.history.data_issues.types import DataIssueFilters
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.history.price import PriceHistorian
 from rotkehlchen.locations.constants import LOCATION_KRAKEN
-from rotkehlchen.tasks.cost_basis import process_cost_basis
-from rotkehlchen.tasks.historical_balances import Bucket, process_historical_balances
+from rotkehlchen.tasks.historical_balances import Bucket
 from rotkehlchen.tests.unit.accounting.parity.harness import (
     TAXFREE_DISABLED,
     _load_cost_basis_rows,
@@ -32,6 +29,7 @@ from rotkehlchen.tests.unit.accounting.parity.harness import (
     ts,
     ts_ms,
 )
+from rotkehlchen.tests.utils.cost_basis_report import process_event_batches
 from rotkehlchen.tests.utils.factories import make_evm_tx_hash
 from rotkehlchen.types import CostBasisMethod, Price
 
@@ -41,10 +39,7 @@ if TYPE_CHECKING:
     from rotkehlchen.history.events.structures.base import HistoryBaseEntry
     from rotkehlchen.types import Timestamp
 
-pytestmark = [
-    pytest.mark.accounting_update,
-    pytest.mark.parametrize('incremental', [False, True], ids=['clean', 'incremental']),
-]
+pytestmark = pytest.mark.parametrize('incremental', [False, True], ids=['clean', 'incremental'])
 
 
 def _process(
@@ -85,21 +80,9 @@ def _process(
         assert to_asset == A_USD
         return Price(FVal(prices[from_asset, timestamp]))
 
-    with (
-        patch.object(PriceHistorian, '__new__') as historian,
-        patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', 1),
-    ):
+    with patch.object(PriceHistorian, '__new__') as historian:
         historian.return_value.query_historical_price.side_effect = price
-        writer = DBHistoryEvents(database)
-        batches = groupby(events, key=lambda e: e.timestamp if incremental else None)
-        for timestamp, batch in batches:
-            with database.user_write() as cursor:
-                for event in batch:
-                    event.identifier = writer.add_history_event(cursor, event)
-            assert process_historical_balances(
-                database, database.msg_aggregator, from_ts=timestamp,
-            )
-            assert process_cost_basis(database, database.msg_aggregator)
+        process_event_batches(database, events, incremental)
 
     return _load_cost_basis_rows(database)
 

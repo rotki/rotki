@@ -9,7 +9,6 @@ import pytest
 from rotkehlchen.accounting.cost_basis.base import (
     AssetAcquisitionEvent,
     AverageCostBasisMethod,
-    CostBasisCalculator,
     FIFOCostBasisMethod,
     HIFOCostBasisMethod,
     LIFOCostBasisMethod,
@@ -51,7 +50,6 @@ from rotkehlchen.tests.utils.factories import make_evm_tx_hash
 from rotkehlchen.types import CostBasisMethod, Price, Timestamp, TimestampMS
 
 if TYPE_CHECKING:
-    from rotkehlchen.accounting.types import MissingAcquisition
     from rotkehlchen.assets.asset import Asset
     from rotkehlchen.db.dbhandler import DBHandler
 
@@ -93,7 +91,7 @@ def test_calculate_spend_cost_basis_dust_shortfall_guarded(
             | AverageCostBasisMethod
         ],
 ) -> None:
-    """Dust shortfalls (<= threshold) clamp cleanly without MissingAcquisition or PnL drift."""
+    """Dust shortfalls (<= threshold) clamp cleanly without PnL drift."""
     manager = method_cls()
     manager.add_in_event(AssetAcquisitionEvent(
         amount=FVal('1'),
@@ -101,7 +99,6 @@ def test_calculate_spend_cost_basis_dust_shortfall_guarded(
         rate=Price(FVal('1000')),
         index=0,
     ))
-    missing: list[MissingAcquisition] = []
     settings = _make_settings(threshold=DEFAULT_NEGATIVE_BALANCE_DUST_THRESHOLD)
     spend_amount = FVal('1') + DUST_AMOUNT
 
@@ -109,14 +106,10 @@ def test_calculate_spend_cost_basis_dust_shortfall_guarded(
         spending_amount=spend_amount,
         spending_asset=A_ETH,
         timestamp=_ts(2),
-        missing_acquisitions=missing,
-        used_acquisitions=[],
         settings=settings,
-        timestamp_to_date=str,
     )
 
-    assert missing == []
-    assert info.is_complete is True
+    assert info.missing_amount == ZERO
     assert info.taxable_amount == spend_amount
     assert info.taxable_bought_cost == FVal('1000')
     assert info.taxfree_bought_cost == ZERO
@@ -138,7 +131,6 @@ def test_calculate_spend_cost_basis_taxfree_lot_dust_shortfall_stays_taxfree(
         rate=Price(FVal('1000')),
         index=0,
     ))
-    missing: list[MissingAcquisition] = []
     settings = _make_settings(
         threshold=DEFAULT_NEGATIVE_BALANCE_DUST_THRESHOLD,
         taxfree_after_period=86400,
@@ -149,14 +141,10 @@ def test_calculate_spend_cost_basis_taxfree_lot_dust_shortfall_stays_taxfree(
         spending_amount=spend_amount,
         spending_asset=A_ETH,
         timestamp=_ts(100_000),
-        missing_acquisitions=missing,
-        used_acquisitions=[],
         settings=settings,
-        timestamp_to_date=str,
     )
 
-    assert missing == []
-    assert info.is_complete is True
+    assert info.missing_amount == ZERO
     assert info.taxable_amount == ZERO
     assert info.taxable_bought_cost == ZERO
     assert info.taxfree_bought_cost == FVal('1000')
@@ -169,23 +157,18 @@ def test_calculate_spend_cost_basis_taxfree_lot_dust_shortfall_stays_taxfree(
 def test_calculate_spend_cost_basis_empty_bucket_dust_spend_no_div_zero(
         method_cls: type[FIFOCostBasisMethod | AverageCostBasisMethod],
 ) -> None:
-    """An entire dust spend against an empty pool succeeds without MissingAcquisition/ZeroDiv."""
+    """An entire dust spend against an empty pool succeeds without a shortfall."""
     manager = method_cls()
-    missing: list[MissingAcquisition] = []
     settings = _make_settings(threshold=DEFAULT_NEGATIVE_BALANCE_DUST_THRESHOLD)
 
     info = manager.calculate_spend_cost_basis(
         spending_amount=DUST_AMOUNT,
         spending_asset=A_ETH,
         timestamp=_ts(2),
-        missing_acquisitions=missing,
-        used_acquisitions=[],
         settings=settings,
-        timestamp_to_date=str,
     )
 
-    assert missing == []
-    assert info.is_complete is True
+    assert info.missing_amount == ZERO
     assert info.taxable_amount == DUST_AMOUNT
     assert info.taxable_bought_cost == ZERO
     assert info.taxfree_bought_cost == ZERO
@@ -220,140 +203,31 @@ def test_calculate_spend_cost_basis_threshold_boundaries(
         rate=Price(FVal('1000')),
         index=0,
     ))
-    missing: list[MissingAcquisition] = []
     settings = _make_settings(threshold=threshold)
 
     info = manager.calculate_spend_cost_basis(
         spending_amount=FVal('1') + shortfall,
         spending_asset=A_ETH,
         timestamp=_ts(2),
-        missing_acquisitions=missing,
-        used_acquisitions=[],
         settings=settings,
-        timestamp_to_date=str,
     )
 
-    if expect_missing:
-        assert len(missing) == 1
-        assert missing[0].missing_amount == shortfall
-        assert info.is_complete is False
-    else:
-        assert missing == []
-        assert info.is_complete is True
+    assert info.missing_amount == (shortfall if expect_missing else ZERO)
 
 
 def test_acb_empty_bucket_zero_threshold_records_missing() -> None:
-    """ACB empty-bucket fast path still records MissingAcquisition when threshold is ZERO."""
+    """ACB empty-bucket fast path still reports a shortfall when threshold is ZERO."""
     manager = AverageCostBasisMethod()
-    missing: list[MissingAcquisition] = []
     settings = _make_settings(threshold=ZERO)
 
     info = manager.calculate_spend_cost_basis(
         spending_amount=DUST_AMOUNT,
         spending_asset=A_ETH,
         timestamp=_ts(2),
-        missing_acquisitions=missing,
-        used_acquisitions=[],
         settings=settings,
-        timestamp_to_date=str,
     )
 
-    assert len(missing) == 1
-    assert missing[0].missing_amount == DUST_AMOUNT
-    assert info.is_complete is False
-
-
-def test_cost_basis_calculator_transfer_basis_and_reduce_asset_amount_dust(
-        database: DBHandler,
-) -> None:
-    """`transfer_basis` and `reduce_asset_amount` respect `negative_balance_dust_threshold`."""
-    calc = CostBasisCalculator(database=database, msg_aggregator=database.msg_aggregator)
-
-    # 1. Default threshold (1e-18): dust shortfall in transfer_basis is ignored
-    calc.reset(_make_settings(threshold=DEFAULT_NEGATIVE_BALANCE_DUST_THRESHOLD))
-    calc.get_events(A_DAI).acquisitions_manager.add_in_event(AssetAcquisitionEvent(
-        amount=FVal('10'),
-        timestamp=_ts(1),
-        rate=Price(FVal('1')),
-        index=0,
-    ))
-    transferred = calc.transfer_basis(
-        out_asset=A_DAI,
-        in_asset=A_ETH,
-        out_amount=FVal('10') + DUST_AMOUNT,
-        in_amount=FVal('1'),
-        timestamp=_ts(2),
-    )
-    assert calc.missing_acquisitions == []
-    assert transferred > ZERO
-
-    # 2. Empty source bucket with entire out_amount as dust: no MissingAcquisition, no ZeroDiv
-    transferred_empty = calc.transfer_basis(
-        out_asset=A_DAI,
-        in_asset=A_ETH,
-        out_amount=DUST_AMOUNT,
-        in_amount=DUST_AMOUNT,
-        timestamp=_ts(3),
-    )
-    assert calc.missing_acquisitions == []
-    assert transferred_empty == ZERO
-
-    # 3. Threshold == ZERO disables guard in transfer_basis
-    calc.reset(_make_settings(threshold=ZERO))
-    calc.get_events(A_DAI).acquisitions_manager.add_in_event(AssetAcquisitionEvent(
-        amount=FVal('10'),
-        timestamp=_ts(1),
-        rate=Price(FVal('1')),
-        index=0,
-    ))
-    calc.transfer_basis(
-        out_asset=A_DAI,
-        in_asset=A_ETH,
-        out_amount=FVal('10') + DUST_AMOUNT,
-        in_amount=FVal('1'),
-        timestamp=_ts(2),
-    )
-    assert len(calc.missing_acquisitions) == 1
-    assert calc.missing_acquisitions[0].missing_amount == DUST_AMOUNT
-
-    # 4. reduce_asset_amount: raised threshold 1e-8 guards 1e-9, catches 1e-6, empty dust is True
-    calc.reset(_make_settings(threshold=FVal('1e-8')))
-    assert calc.reduce_asset_amount(
-        originating_event_id=1,
-        asset=A_ETH,
-        amount=FVal('1e-9'),
-        timestamp=_ts(1),
-    ) is True
-    assert calc.missing_acquisitions == []
-
-    calc.get_events(A_ETH).acquisitions_manager.add_in_event(AssetAcquisitionEvent(
-        amount=FVal('1'),
-        timestamp=_ts(1),
-        rate=Price(FVal('1000')),
-        index=0,
-    ))
-    assert calc.reduce_asset_amount(
-        originating_event_id=2,
-        asset=A_ETH,
-        amount=FVal('1') + FVal('1e-9'),
-        timestamp=_ts(2),
-    ) is True
-    assert calc.missing_acquisitions == []
-
-    calc.get_events(A_ETH).acquisitions_manager.add_in_event(AssetAcquisitionEvent(
-        amount=FVal('1'),
-        timestamp=_ts(3),
-        rate=Price(FVal('1000')),
-        index=1,
-    ))
-    assert calc.reduce_asset_amount(
-        originating_event_id=3,
-        asset=A_ETH,
-        amount=FVal('1') + FVal('1e-6'),
-        timestamp=_ts(4),
-    ) is False
-    assert len(calc.missing_acquisitions) == 1
-    assert calc.missing_acquisitions[0].missing_amount == FVal('1e-6')
+    assert info.missing_amount == DUST_AMOUNT
 
 
 @pytest.mark.parametrize(
@@ -415,7 +289,6 @@ def test_record_missing_cost_basis_dust_shortfall_guard(
         host.record_issue.assert_not_called()
 
 
-@pytest.mark.accounting_update
 @pytest.mark.parametrize(
     ('threshold', 'shortfall', 'expect_recorded'),
     [
@@ -495,7 +368,6 @@ def test_matched_transfer_out_dust_shortfall_guard(
         host.record_issue.assert_not_called()
 
 
-@pytest.mark.accounting_update
 @pytest.mark.parametrize(
     ('threshold', 'shortfall', 'expect_recorded'),
     [
@@ -604,7 +476,6 @@ def _mock_price_historian(from_asset: Asset, to_asset: Asset, timestamp: Timesta
     raise NoPriceForGivenTimestamp(from_asset=from_asset, to_asset=A_USD, time=_ts(1))
 
 
-@pytest.mark.accounting_update
 def test_process_cost_basis_dust_disposal_and_threshold_reprocessing(
         database: DBHandler,
 ) -> None:
@@ -722,7 +593,6 @@ def test_process_cost_basis_dust_disposal_and_threshold_reprocessing(
         )) == []
 
 
-@pytest.mark.accounting_update
 def test_process_cost_basis_raised_threshold_and_matched_transfer_dust(
         database: DBHandler,
 ) -> None:
@@ -821,7 +691,6 @@ def test_process_cost_basis_raised_threshold_and_matched_transfer_dust(
     assert row[0] == f'{src_receive.identifier},{wallet_receive.identifier}'
 
 
-@pytest.mark.accounting_update
 def test_process_cost_basis_basis_transfer_dust_shortfall(
         database: DBHandler,
 ) -> None:
@@ -896,7 +765,6 @@ def test_process_cost_basis_basis_transfer_dust_shortfall(
     assert row[0] == f'{recv_eth.identifier},{bt_in.identifier}'
 
 
-@pytest.mark.accounting_update
 def test_process_cost_basis_scaled_basis_transfer_dust_conserves_lots_for_full_spend(
         database: DBHandler,
 ) -> None:

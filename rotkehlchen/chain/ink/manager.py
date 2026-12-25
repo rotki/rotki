@@ -2,7 +2,6 @@ from typing import TYPE_CHECKING
 
 from rotkehlchen.chain.evm.manager import EvmManager
 
-from .accountant import InkAccountingAggregator
 from .decoding.decoder import InkTransactionDecoder
 from .tokens import InkTokens
 from .transactions import InkTransactions
@@ -31,10 +30,6 @@ class InkManager(EvmManager):
                 ink_inquirer=node_inquirer,
                 transactions=transactions,
                 premium=premium,
-            ),
-            accounting_aggregator=InkAccountingAggregator(
-                node_inquirer=node_inquirer,
-                msg_aggregator=transactions.msg_aggregator,
             ),
         )
         self.node_inquirer: InkInquirer  # just to make the type specific

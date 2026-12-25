@@ -14,12 +14,10 @@ import { type SettingKey, useSetting } from '@/modules/settings/use-setting';
  * identifier missing here still works: it shows as a readable form of itself.
  */
 const LINKED_SETTING_TITLES: Partial<Record<string, MessageKey>> = {
-  calculate_past_cost_basis: msg.$t('accounting_settings.trade.titles.calculate_past_cost_basis'),
   eth_staking_taxable_after_withdrawal_enabled: msg.$t('accounting_settings.trade.titles.eth_staking_taxable_after_withdrawal_enabled'),
   include_crypto2crypto: msg.$t('accounting_settings.trade.titles.include_crypto2crypto'),
   include_fees_in_cost_basis: msg.$t('accounting_settings.trade.titles.include_fees_in_cost_basis'),
   include_gas_costs: msg.$t('accounting_settings.trade.titles.include_gas_costs'),
-  use_asset_collections_in_cost_basis: msg.$t('accounting_settings.trade.titles.use_asset_collections_in_cost_basis'),
 };
 
 export const useAccountingRuleMappings = createSharedComposable(() => {

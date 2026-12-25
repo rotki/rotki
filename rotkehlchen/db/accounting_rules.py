@@ -5,14 +5,12 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from more_itertools import peekable
 from sqlcipher3 import dbapi2 as sqlcipher
 
+from rotkehlchen.accounting.cost_basis.swap_lookahead import IgnoredAwarePairLookup
 from rotkehlchen.accounting.types import EventAccountingRuleStatus
-from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.chain.evm.accounting.structures import (
     BaseEventSettings,
-    EventsAccountantCallback,
     TxAccountingTreatment,
 )
 from rotkehlchen.chain.evm.decoding.thegraph.constants import CPT_THEGRAPH
@@ -29,7 +27,6 @@ from rotkehlchen.db.utils import get_query_chunks
 from rotkehlchen.errors.misc import InputError
 from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.exchanges.margin import margin_position_rule
-from rotkehlchen.feature_flags import is_accounting_update_enabled
 from rotkehlchen.history.events.structures.eth2 import EthStakingEvent
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
@@ -37,10 +34,8 @@ from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.utils.misc import get_chunks
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Sequence
 
-    from rotkehlchen.accounting.accountant import Accountant
-    from rotkehlchen.accounting.pot import AccountingPot
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.drivers.sqlite import DBCursor
     from rotkehlchen.history.events.structures.base import HistoryBaseEntry
@@ -87,8 +82,6 @@ class DBAccountingRules:
         pairs with the event after it, which is never earlier. Without either argument, as
         for an import or reset, everything is stale. The balances are not affected by the rules.
         """
-        if is_accounting_update_enabled() is False:
-            return
 
         if event_ids is None and len(event_keys) == 0:
             from_ts = 0
@@ -652,94 +645,6 @@ class DBAccountingRules:
         return True, ''
 
 
-def _events_to_consume(
-        cursor: DBCursor,
-        callbacks: dict[int, tuple[int, EventsAccountantCallback]],
-        events_iterator: peekable[tuple[tuple[Any, ...], HistoryBaseEntry]],
-        related_events: Sequence[HistoryBaseEntry],
-        next_event_index: int,
-        event: HistoryBaseEntry,
-        pot: AccountingPot,
-        event_specific_treatments: dict[int, str | None] | None = None,
-        generic_treatments: dict[tuple[str, str, str], str | None] | None = None,
-) -> list[tuple[int, int]]:
-    """
-    Returns a list of event identifiers processed after checking possible accounting
-    treatments and callbacks.
-    """
-    ids_processed: list[tuple[int, int]] = []
-    counterparty = getattr(event, 'counterparty', None)
-    if counterparty == CPT_GAS:  # avoid checking the case of gas in evm events
-        return ids_processed
-
-    cache_identifier, _, accounting_treatment = _resolve_accounting_treatment(
-        cursor=cursor,
-        event=event,
-        event_specific_treatments=event_specific_treatments,
-        generic_treatments=generic_treatments,
-    )
-    if accounting_treatment is not None:
-        if accounting_treatment == TxAccountingTreatment.LIQUIDITY_POOL:
-            # LP legs are processed independently and have no fixed number of paired events.
-            return ids_processed
-
-        if accounting_treatment == TxAccountingTreatment.SWAP:
-            _, peeked_event = events_iterator.peek((None, None))
-            if peeked_event is None or peeked_event.group_identifier != event.group_identifier:
-                log.error(f'Event with {event.group_identifier=} should have a SWAP IN event')
-                return ids_processed
-            _, next_event = next(events_iterator)
-            ids_processed.append((next_event.identifier, cache_identifier))  # type: ignore[arg-type]
-
-            while True:  # consume all related fee events
-                _, peeked_event = events_iterator.peek((None, None))
-                if peeked_event and peeked_event.group_identifier == event.group_identifier and peeked_event.event_subtype == HistoryEventSubType.FEE:  # noqa: E501
-                    _, next_event = next(events_iterator)
-                    ids_processed.append((next_event.identifier, cache_identifier))  # type: ignore[arg-type]
-                    continue
-
-                break
-
-        elif accounting_treatment == TxAccountingTreatment.BASIS_TRANSFER:
-            _, peeked_event = events_iterator.peek((None, None))
-            if peeked_event is None or peeked_event.group_identifier != event.group_identifier:
-                log.error(f'Event with {event.group_identifier=} should have a BASIS_TRANSFER paired event')  # noqa: E501
-                return ids_processed
-            _, next_event = next(events_iterator)
-            ids_processed.append((next_event.identifier, cache_identifier))  # type: ignore[arg-type]
-
-        return ids_processed
-
-    if isinstance(event, EvmEvent) is False:
-        return ids_processed  # only evm events have callbacks
-
-    # if there is no accounting treatment check for callbacks
-    if (callback_data := callbacks.get(cache_identifier)) is None:
-        return ids_processed
-
-    processed_events_num, callback = callback_data
-    if processed_events_num == 1:  # we know that this callback only processes the current event
-        return ids_processed
-
-    # count the number of events that will be processed if accounting ran
-    processed_events_num = callback(
-        pot=pot,
-        event=event,  # type: ignore[arg-type] # mypy doesn't recognize that this is an evm event
-        other_events=peekable(related_events[next_event_index:]),  # type: ignore[arg-type]  # mypy doesn't recognize that this is an evm event
-    )
-
-    for _ in range(processed_events_num - 1):  # -1 because we exclude the current event here
-        try:
-            _, next_event = next(events_iterator)
-        except StopIteration:
-            log.error('Failed to get an expected event from iterator during missing accounting rules check')  # noqa: E501
-            return ids_processed
-
-        ids_processed.append((next_event.identifier, cache_identifier))  # type: ignore
-
-    return ids_processed
-
-
 def _status_without_stored_rule(event: HistoryBaseEntry) -> EventAccountingRuleStatus:
     if margin_position_rule(
         event.event_type, event.event_subtype, event.group_identifier,
@@ -749,99 +654,31 @@ def _status_without_stored_rule(event: HistoryBaseEntry) -> EventAccountingRuleS
 
 
 def _resolve_accounting_treatment(
-        cursor: DBCursor,
         event: HistoryBaseEntry,
-        event_specific_treatments: dict[int, str | None] | None = None,
-        generic_treatments: dict[tuple[str, str, str], str | None] | None = None,
-) -> tuple[int, EventAccountingRuleStatus, TxAccountingTreatment | None]:
-    """Resolve accounting treatment for an event and return its cache identifier.
+        event_specific_treatments: dict[int, str | None],
+        generic_treatments: dict[tuple[str, str, str], str | None],
+) -> tuple[EventAccountingRuleStatus, TxAccountingTreatment | None]:
+    """Prefer event-specific rules, then the exact counterparty, then the default rule.
 
-    Rule precedence is:
-    1. Event-specific rule
-    2. Type/subtype with exact counterparty
-    3. Type/subtype with no counterparty
+    A rule with a null treatment still takes precedence over less specific rules.
     """
-    counterparty = getattr(event, 'counterparty', None)
-    event_type = event.event_type.serialize()
-    event_subtype = event.event_subtype.serialize()
-    cache_identifier = event.get_type_identifier()
-    accounting_outcome = EventAccountingRuleStatus.NOT_PROCESSED
-    missing = object()  # Differentiate between key exists but value is None and missing
-
-    if event_specific_treatments is not None and generic_treatments is not None:
-        prefetched_treatment: object | str | None = missing
-        if event.identifier is not None and (
-                prefetched_treatment := event_specific_treatments.get(event.identifier, missing)
-        ) is not missing:
-            cache_identifier = event.get_accounting_rule_key()
-            accounting_outcome = EventAccountingRuleStatus.HAS_RULE
-        else:
-            if counterparty is not None:
-                counterparty_key = (event_type, event_subtype, counterparty)
-                prefetched_treatment = generic_treatments.get(counterparty_key, missing)
-                if prefetched_treatment is not missing:
-                    accounting_outcome = EventAccountingRuleStatus.HAS_RULE
-            if accounting_outcome is EventAccountingRuleStatus.NOT_PROCESSED:
-                no_counterparty_key = (
-                    event_type,
-                    event_subtype,
-                    NO_ACCOUNTING_COUNTERPARTY,
-                )
-                prefetched_treatment = generic_treatments.get(no_counterparty_key, missing)
-                if prefetched_treatment is not missing:
-                    accounting_outcome = EventAccountingRuleStatus.HAS_RULE
-
-        if prefetched_treatment is missing:
-            return cache_identifier, _status_without_stored_rule(event), None
-        if prefetched_treatment is None:
-            return cache_identifier, accounting_outcome, None
-
-        assert isinstance(prefetched_treatment, str)
-        return (
-            cache_identifier,
-            accounting_outcome,
-            TxAccountingTreatment.deserialize_from_db(prefetched_treatment),
-        )
-
-    # 1. Event-specific rule
-    if (raw_treatment_row := cursor.execute(
-        'SELECT accounting_treatment FROM accounting_rules '
-        'JOIN accounting_rule_events ON accounting_rules.identifier = rule_id '
-        'WHERE event_id=?',
-        (event.identifier,),
-    ).fetchone()) is not None:
-        cache_identifier = event.get_accounting_rule_key()
-        accounting_outcome = EventAccountingRuleStatus.HAS_RULE
+    if event.identifier is not None and event.identifier in event_specific_treatments:
+        treatment = event_specific_treatments[event.identifier]
     else:
-        # 2. Type-based rule with counterparty
-        query_params: list[tuple[str, str, Any]] = []
-        if counterparty is None:
-            query_params.append((event_type, event_subtype, NO_ACCOUNTING_COUNTERPARTY))
-        else:
-            query_params.extend([
-                (event_type, event_subtype, counterparty),
-                # 3. Type-based rule without counterparty
-                (event_type, event_subtype, NO_ACCOUNTING_COUNTERPARTY),
-            ])
+        event_type = event.event_type.serialize()
+        event_subtype = event.event_subtype.serialize()
+        counterparty = getattr(event, 'counterparty', None)
+        key = (event_type, event_subtype, counterparty)
+        if counterparty is None or key not in generic_treatments:
+            key = (event_type, event_subtype, NO_ACCOUNTING_COUNTERPARTY)
+            if key not in generic_treatments:
+                return _status_without_stored_rule(event), None
 
-        for params in query_params:
-            if (raw_treatment_row := cursor.execute(
-                'SELECT accounting_treatment FROM accounting_rules '
-                'WHERE type=? AND subtype=? AND counterparty=? AND is_event_specific=0',
-                params,
-            ).fetchone()) is not None:
-                accounting_outcome = EventAccountingRuleStatus.HAS_RULE
-                break
-
-    if raw_treatment_row is None:
-        return cache_identifier, _status_without_stored_rule(event), None
-    if raw_treatment_row[0] is None:
-        return cache_identifier, accounting_outcome, None
+        treatment = generic_treatments[key]
 
     return (
-        cache_identifier,
-        accounting_outcome,
-        TxAccountingTreatment.deserialize_from_db(raw_treatment_row[0]),
+        EventAccountingRuleStatus.HAS_RULE,
+        TxAccountingTreatment.deserialize_from_db(treatment) if treatment is not None else None,
     )
 
 
@@ -888,23 +725,14 @@ def _is_always_processed_event(event: HistoryBaseEntry) -> bool:
 
 def query_missing_accounting_rules(
         db: DBHandler,
-        accountant: Accountant,
-        pot_factory: Callable[[], AccountingPot],
         events: Sequence[HistoryBaseEntry],
 ) -> list[EventAccountingRuleStatus]:
-    """
-    For a list of events returns a list of the same length with boolean values where True
-    means that the event won't be affected by any accounting rule or processed in accounting
-
-    pot_factory builds the (dummy) AccountingPot lazily so it is only constructed when the cache
-    fast path below misses. Building the pot is not free (it reads settings and instantiates the
-    accounting machinery) and is wasted work on the common repeat/poll/back-pagination loads.
-    """
+    """Return the accounting rule status of each event in page order."""
     # Fast path: if every event on the page is already resolved in the cache (repeat/poll/
     # back-pagination loads), return the cached statuses directly and skip re-querying and
     # re-deserializing all related events. Every change of the rules clears the cache, see
-    # Accountant.clear_processable_events_cache.
-    cached_statuses = [accountant.processable_events_cache.get(event.identifier) for event in events]  # type: ignore  # identifier is set for events loaded from the DB  # noqa: E501
+    # DBHandler.processable_events_cache.
+    cached_statuses = [db.processable_events_cache.get(event.identifier) for event in events]  # type: ignore  # identifier is set for events loaded from the DB
     if all(status is not None for status in cached_statuses):
         return cached_statuses  # type: ignore  # all entries are non-None here
 
@@ -926,7 +754,7 @@ def query_missing_accounting_rules(
     def _record_status(event_id: int | None, status: EventAccountingRuleStatus) -> None:
         if event_id is None:
             return
-        accountant.processable_events_cache.add(event_id, status)
+        db.processable_events_cache.add(event_id, status)
         if event_id in page_event_ids:
             resolved_statuses[event_id] = status
 
@@ -944,10 +772,7 @@ def query_missing_accounting_rules(
             for event in events
         ]
 
-    accounting_pot = pot_factory()
-    evm_accounting_aggregator = accounting_pot.events_accountant.evm_accounting_aggregators
     history_db = DBHistoryEvents(db)
-    callbacks = evm_accounting_aggregator.get_accounting_callbacks()
     page_events_by_group: dict[str, dict[int, HistoryBaseEntry]] = {}
     for event in events:
         if event.group_identifier in uncached_group_ids and event.identifier is not None:
@@ -979,7 +804,7 @@ def query_missing_accounting_rules(
 
         if len(incomplete_group_ids) != 0:
             # to know if an event will be processed or not in accounting we also need the related
-            # events since they might use callbacks or special treatments
+            # events since they might use special treatments
             for group_chunk in get_chunks(incomplete_group_ids, n=500):
                 related_events.extend(history_db.get_history_events_internal(
                     cursor=cursor,
@@ -994,61 +819,35 @@ def query_missing_accounting_rules(
             cursor=cursor,
             related_events=related_events,
         )
-        bindings_and_events_iterator = peekable(
-            zip([()] * len(related_events), related_events, strict=True),
+        lookup = None
+        if any(event_specific_treatments.values()) or any(generic_treatments.values()):
+            lookup = IgnoredAwarePairLookup(
+                events=related_events,
+                ignored_asset_ids=db.get_ignored_asset_ids(cursor),
+                treat_eth2_as_eth=db.get_setting(cursor, 'treat_eth2_as_eth'),
+            )
+
+    # Re-evaluate the whole group on a partial cache miss. An outgoing leg may still be
+    # cached after its receive leg or fees have been evicted.
+    paired_ids: set[int] = set()
+    for idx, event in enumerate(related_events):
+        if event.identifier in paired_ids or _is_always_processed_event(event):
+            _record_status(event.identifier, EventAccountingRuleStatus.PROCESSED)
+            continue
+        status, treatment = _resolve_accounting_treatment(
+            event=event,
+            event_specific_treatments=event_specific_treatments,
+            generic_treatments=generic_treatments,
         )
-        # index to keep the current event in the list of related events. It is used in the
-        # callbacks since we need to process events but we don't want to consume the current
-        # iterator
-        current_event_index = 0
-        for _, event in bindings_and_events_iterator:
-            if (cached_status := accountant.processable_events_cache.get(event.identifier)) is not None:  # type: ignore  # noqa: E501
-                if event.identifier in page_event_ids:
-                    resolved_statuses[event.identifier] = cached_status
-                current_event_index += 1
-                continue
+        _record_status(event.identifier, status)
+        if lookup is None or treatment not in (
+            TxAccountingTreatment.SWAP, TxAccountingTreatment.BASIS_TRANSFER,
+        ):
+            continue
 
-            if _is_always_processed_event(event):
-                _record_status(event.identifier, EventAccountingRuleStatus.PROCESSED)
-                current_event_index += 1
-                continue
-
-            # check the rule in the database
-            _, accounting_outcome, _ = _resolve_accounting_treatment(
-                cursor=cursor,
-                event=event,
-                event_specific_treatments=event_specific_treatments,
-                generic_treatments=generic_treatments,
-            )
-            _record_status(event.identifier, accounting_outcome)
-
-            # the current event in addition to have an accounting rule could have a callback that
-            # affects events that come after and is not enough to check the accounting rule
-            new_missing_accounting_rule = _events_to_consume(
-                cursor=cursor,
-                callbacks=callbacks,
-                events_iterator=bindings_and_events_iterator,
-                related_events=related_events,
-                next_event_index=current_event_index + 1,
-                event=event,
-                pot=accounting_pot,
-                event_specific_treatments=event_specific_treatments,
-                generic_treatments=generic_treatments,
-            )
-            if len(new_missing_accounting_rule) != 0:
-                current_event_index += len(new_missing_accounting_rule)
-                if accounting_outcome is EventAccountingRuleStatus.NOT_PROCESSED:  # we processed it in the callback so is not missing  # noqa: E501
-                    _record_status(
-                        event_id=event.identifier,
-                        status=EventAccountingRuleStatus.PROCESSED,
-                    )
-
-                # update information about the new events
-                for processed_event_id, _ in new_missing_accounting_rule:
-                    _record_status(
-                        event_id=processed_event_id,
-                        status=EventAccountingRuleStatus.PROCESSED,
-                    )
+        for paired_event in lookup.paired_events(idx, treatment):
+            if paired_event.identifier is not None:
+                paired_ids.add(paired_event.identifier)
 
     return [
         resolved_statuses.get(event.identifier, EventAccountingRuleStatus.NOT_PROCESSED)  # type: ignore
