@@ -222,16 +222,27 @@ class SuperfluidCommonDecoder(EvmDecoderInterface, ReloadableDecoderMixin):
         return DEFAULT_EVM_DECODING_OUTPUT
 
     def _decode_flow_updated(self, context: DecoderContext) -> EvmDecodingOutput:
-        if (
-            context.tx_log.topics[0] != FLOW_UPDATED_TOPIC or
-            not self.base.is_tracked(sender := bytes_to_address(context.tx_log.topics[2]))
-        ):
+        if not (topics := context.tx_log.topics) or topics[0] != FLOW_UPDATED_TOPIC:
             return DEFAULT_EVM_DECODING_OUTPUT
 
-        receiver = bytes_to_address(context.tx_log.topics[3])
+        if (
+            len(topics) != 4 or any(len(topic) != 32 for topic in topics[1:]) or
+            len(context.tx_log.data) < 32
+        ):
+            log.error('Malformed Superfluid FlowUpdated log in %s', context.transaction)
+            return DEFAULT_EVM_DECODING_OUTPUT
+
+        sender, receiver = bytes_to_address(topics[2]), bytes_to_address(topics[3])
+        if self.base.is_tracked(sender):
+            account = sender
+        elif self.base.is_tracked(receiver):
+            account = receiver
+        else:
+            return DEFAULT_EVM_DECODING_OUTPUT
+
         monthly_flow_rate = token_normalized_value(
             token=(super_token := self._get_or_create_super_token(
-                address=bytes_to_address(context.tx_log.topics[1]),
+                address=bytes_to_address(topics[1]),
             )),
             token_amount=int.from_bytes(context.tx_log.data[:32]),
         ) * MONTHLY_RATE_MULTIPLIER
@@ -242,7 +253,7 @@ class SuperfluidCommonDecoder(EvmDecoderInterface, ReloadableDecoderMixin):
             event_subtype=HistoryEventSubType.NONE,
             asset=super_token,
             amount=ZERO,
-            location_label=sender,
+            location_label=account,
             counterparty=CPT_SUPERFLUID,
             notes=(
                 f'Stop Superfluid {super_token.symbol} stream from {sender} to {receiver}'
