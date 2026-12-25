@@ -805,6 +805,7 @@ class MatchedTransferState:
             len({host.lots.pool_key(bucket) for bucket in match.endpoint_buckets.values()}) == 1
         } if not host.lots.settings.wallet_based_cost_tracking else set()
         self._event_positions: dict[int, int] = {}
+        self._skipped_endpoints: set[int] = set()
         # OUT legs that an IN leg recorded before them waits for, see `apply_in`.
         self._pending_out_ids: dict[int, AssetMovementMatch] = {}
         self._deferred_ins: dict[str, list[DeferredMatchIn]] = {}
@@ -831,6 +832,7 @@ class MatchedTransferState:
     def skip_endpoint(self, event_id: int) -> None:
         """An ignored swap suppresses this leg, so siblings must wait for fallback processing."""
         if (match := self._matches.get(event_id)) is not None:
+            self._skipped_endpoints.add(event_id)
             self._pooled_matches.discard(match.match_key)
 
     def index_events(self, events: Sequence[HistoryBaseEntry]) -> None:
@@ -880,16 +882,20 @@ class MatchedTransferState:
             timestamps.append(self._replaying_deferred_min_ts)
         return min(timestamps) if len(timestamps) != 0 else None
 
-    def _has_blocked_endpoint(
-            self,
-            match: AssetMovementMatch,
-            event_ids: Sequence[int],
-    ) -> bool:
-        """Whether any matched leg present in this pass targets a blocked bucket."""
+    def _has_blocked_endpoint(self, match: AssetMovementMatch) -> bool:
+        """Check every outstanding leg before committing either side of a transfer."""
+        if len(self._host.blocked_buckets) == len(self._skipped_endpoints) == 0:
+            return False
+
+        deferred = {
+            entry.event.identifier for entry in self._deferred_ins.get(match.match_key, ())
+        }
         return any(
-            ev_id in self._event_positions and
-            match.endpoint_buckets[ev_id] in self._host.blocked_buckets
-            for ev_id in event_ids
+            event_id in self._event_positions and
+            event_id not in self._visited_out_ids and
+            (event_id not in self._visited_in_ids or event_id in deferred) and
+            (event_id in self._skipped_endpoints or bucket in self._host.blocked_buckets)
+            for event_id, bucket in match.endpoint_buckets.items()
         )
 
     def _cleanup_finished_transit(self, match: AssetMovementMatch) -> None:
@@ -1017,27 +1023,7 @@ class MatchedTransferState:
             self._cleanup_finished_transit(match)
             return
 
-        deferred_in_ids = {
-            deferred.event.identifier
-            for deferred in self._deferred_ins.get(match.match_key, ())
-        }
-        if (
-            transit in self._host.blocked_buckets or
-            self._has_blocked_endpoint(
-                match=match,
-                event_ids=[
-                    out_id for out_id in match.out_ids
-                    if out_id not in self._visited_out_ids
-                ],
-            ) or
-            self._has_blocked_endpoint(
-                match=match,
-                event_ids=[
-                    in_id for in_id in match.in_ids
-                    if in_id not in self._visited_in_ids or in_id in deferred_in_ids
-                ],
-            )
-        ):
+        if transit in self._host.blocked_buckets or self._has_blocked_endpoint(match):
             self._host.blocked_buckets.add(transit)
             self._host.spend(event, source, timestamp, is_stale, rule)
             self._resume_deferred_ins(match, treat_eth2_as_eth=treat_eth2_as_eth)
@@ -1117,7 +1103,7 @@ class MatchedTransferState:
         ) != 0:
             self._pending_out_ids.update(dict.fromkeys(pending_out_ids, match))
             if match.match_key not in self._pooled_matches:
-                self._deferred_buckets[destination].add(match.match_key)
+                self._deferred_buckets[self._host.lots.pool_key(destination)].add(match.match_key)
                 self._deferred_ins.setdefault(match.match_key, []).append(DeferredMatchIn(
                     event=event,
                     destination=destination,
@@ -1128,7 +1114,7 @@ class MatchedTransferState:
                 ))
                 return
 
-            if self._has_blocked_endpoint(match, pending_out_ids):
+            if self._has_blocked_endpoint(match):
                 self._host.blocked_buckets.add(match.transit_bucket)
             elif (
                 destination not in self._host.blocked_buckets and
@@ -1224,6 +1210,8 @@ class MatchedTransferState:
                         bucket for bucket, _dir in self._host._event_buckets(fee, treat_eth2_as_eth)  # noqa: E501
                     )
 
+        # A deferred conversion blocks every wallet sharing the destination asset pool.
+        touched_buckets = {self._host.lots.pool_key(bucket) for bucket in touched_buckets}
         blocking_keys = set(self._deferred_group_ids.pop(event.identifier, ()))
         for bucket in touched_buckets:
             if (keys := self._deferred_buckets.get(bucket)) is not None:
@@ -1273,7 +1261,8 @@ class MatchedTransferState:
         self._match_waits_on.clear()
         for match_key, deferred_ins in self._deferred_ins.items():
             for deferred in deferred_ins:
-                self._deferred_buckets[deferred.destination].add(match_key)
+                pool = self._host.lots.pool_key(deferred.destination)
+                self._deferred_buckets[pool].add(match_key)
 
     def _resume_deferred_ins(
             self,

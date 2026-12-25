@@ -472,6 +472,33 @@ def test_global_sale_during_matched_transfer(
 
 
 @pytest.mark.parametrize('method', list(CostBasisMethod))
+@pytest.mark.parametrize('wallet_based', [False, True])
+def test_reverse_cross_asset_sale_before_future_purchase(
+        database: DBHandler,
+        method: CostBasisMethod,
+        wallet_based: bool,
+) -> None:
+    events = _init_cost_basis_db(database, method=method, wallet_based_cost_tracking=wallet_based)
+    with database.user_write() as cursor:
+        buy = _add_exchange_event(cursor, events, at=1, event_type=HistoryEventType.RECEIVE, asset=A_SAI)  # noqa: E501
+        receipt = _add_evm_event(cursor, events, at=2, event_type=HistoryEventType.RECEIVE, asset=A_DAI)  # noqa: E501
+        sale = _add_evm_event(cursor, events, at=3, event_type=HistoryEventType.SPEND, asset=A_DAI)
+        _add_exchange_event(cursor, events, at=4, event_type=HistoryEventType.RECEIVE, asset=A_DAI)
+        withdrawal = _add_asset_movement(
+            cursor, events, at=5, event_subtype=HistoryEventSubType.SPEND, asset=A_SAI,
+        )
+
+    update_asset_movement_matched_event(
+        events_db=events, asset_movement=withdrawal, fee_event=None, matched_event=receipt,
+        is_deposit=False,
+    )
+    run_cost_basis(database, price_map={(A_SAI, _ts(1)): 1, (A_DAI, _ts(3)): 2, (A_DAI, _ts(4)): 3})  # noqa: E501
+    assert _spend_row(database, str(sale.identifier)) == (
+        [(str(buy), FVal(1))], FVal(1), FVal(1), ZERO,
+    )
+
+
+@pytest.mark.parametrize('method', list(CostBasisMethod))
 @pytest.mark.parametrize('has_future_buy', [True, False])
 @pytest.mark.usefixtures('queried_prices')
 def test_global_reverse_dated_match_keeps_disposal_before_future_purchase(
@@ -633,6 +660,45 @@ def test_reverse_pooled_blocked_source_receives_once(database: DBHandler) -> Non
     )
     assert process_cost_basis(database, database.msg_aggregator)
     assert _spend_row(database, str(sale.identifier))[1:] == (FVal(3000), FVal(2000), ZERO)
+
+
+@pytest.mark.usefixtures('queried_prices')
+@pytest.mark.parametrize('blocked_first', [False, True])
+@pytest.mark.parametrize('wallet_based', [False, True])
+def test_reverse_match_with_blocked_sibling(
+        database: DBHandler,
+        blocked_first: bool,
+        wallet_based: bool,
+) -> None:
+    events = _init_cost_basis_db(database, wallet_based_cost_tracking=wallet_based)
+    with database.user_write() as cursor:
+        _add_exchange_event(cursor, events, at=1, event_type=HistoryEventType.RECEIVE)
+        _add_evm_event(
+            cursor, events, at=2, event_type=HistoryEventType.SPEND, amount='-1',
+            location_label=TEST_ADDR2,
+        )
+        tx = make_evm_tx_hash()
+        healthy = _add_evm_event(
+            cursor, events, at=3, event_type=HistoryEventType.RECEIVE, amount='0.5',
+            tx_ref=tx, sequence_index=int(blocked_first),
+        )
+        blocked = _add_evm_event(
+            cursor, events, at=3, event_type=HistoryEventType.RECEIVE, amount='0.5',
+            tx_ref=tx, sequence_index=int(not blocked_first), location_label=TEST_ADDR2,
+        )
+        withdrawal = _add_asset_movement(
+            cursor, events, at=4, event_subtype=HistoryEventSubType.SPEND,
+        )
+        assert withdrawal.identifier is not None
+        assert healthy.identifier is not None and blocked.identifier is not None
+        _link_match(cursor, withdrawal.identifier, healthy.identifier)
+        _link_match(cursor, withdrawal.identifier, blocked.identifier)
+        sale = _add_evm_event(cursor, events, at=5, event_type=HistoryEventType.SPEND, amount='0.5')  # noqa: E501
+
+    assert process_cost_basis(database, database.msg_aggregator)
+    assert _spend_row(database, str(sale.identifier)) == (
+        [(str(healthy.identifier), FVal('0.5'))], FVal(1500), FVal(1000), ZERO,
+    )
 
 
 @pytest.mark.usefixtures('queried_prices')
