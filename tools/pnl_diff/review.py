@@ -277,7 +277,7 @@ def review(args: argparse.Namespace) -> int:
         raise ValueError('Choose a listed case number for this run.')
     group = diff['groups'][args.case - 1]
     key = _KEY(group)
-    print(f"Coverage gaps: {diff['coverage']['before']!r} → {diff['coverage']['after']!r}")
+    print(f"Coverage gaps: {diff['coverage']['before']!r} -> {diff['coverage']['after']!r}")
     if diff['failures']:
         print(f"Inconclusive: {diff['failures']!r}")
     del diff
