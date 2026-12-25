@@ -1,3 +1,4 @@
+import json
 import typing
 from io import BytesIO
 from typing import TYPE_CHECKING, Any
@@ -24,6 +25,7 @@ from rotkehlchen.chain.evm.transactions import RECEIPTS_QUERY_BATCH_SIZE, _has_i
 from rotkehlchen.chain.evm.types import (
     EvmIndexer,
     NodeName,
+    ReceiptScan,
     WeightedNode,
     asset_id_is_evm_token,
     string_to_evm_address,
@@ -473,7 +475,8 @@ def test_spam_receipt_batching(
         patch.object(inquirer, 'get_blocknumber_by_time', return_value=1),
         patch.object(inquirer, 'get_token_transaction_hashes', return_value=[[], hashes]),
         patch.object(
-            inquirer, 'get_transaction_receipt', side_effect=receipts.__getitem__,
+            inquirer, 'get_transaction_receipt',
+            side_effect=lambda tx_hash, **_: receipts[tx_hash],
         ) as single,
         patch.object(inquirer, 'get_transaction_receipts', return_value=(
             [receipts[tx_hash] for tx_hash in hashes[1:-1]] if can_batch else None
@@ -488,7 +491,7 @@ def test_spam_receipt_batching(
     if active_at == 0:
         batch.assert_not_called()
     else:
-        batch.assert_called_once_with(tx_hashes=hashes[1:-1], batch_rejections=set())
+        batch.assert_called_once_with(tx_hashes=hashes[1:-1], scan=ReceiptScan())
 
     assert [call.args[0] for call in single.call_args_list] == [hashes[i] for i in single_indices]
 
@@ -515,7 +518,9 @@ def test_spam_receipt_batch_nft_topics() -> None:
     'duplicate', 'missing_logs', 'invalid_log', 'short_topic', 'short_sender', 'empty_logs',
     'unrelated_log', 'other_account', 'timeout', 'missing_receipt', 'rejected', 'rpc_rejected',
     'invalid_request', 'invalid_size', 'size_limit', 'bare_rejection', 'forbidden_batch',
-    'bad_address', 'bad_topic', 'wrong_log_hash', 'duplicate_log_index', None,
+    'bad_address', 'bad_topic', 'wrong_log_hash', 'duplicate_log_index', 'batch_not_found',
+    'forbidden_message', 'forbidden_error', 'forbidden_list', 'forbidden_size', 'echoed_hash',
+    'connect_timeout', None,
 ])
 def test_spam_receipt_batch_fallback(
         ethereum_manager: EthereumManager,
@@ -553,14 +558,25 @@ def test_spam_receipt_batch_fallback(
     ) -> list[dict[str, Any]] | dict[str, Any]:
         if failure == 'timeout':
             raise requests.ReadTimeout
-        if failure in ('rejected', 'forbidden_batch'):
+        if failure == 'connect_timeout':
+            raise requests.ConnectTimeout
+        if failure is not None and (body := {
+            'rejected': b'',
+            'forbidden_batch': b'{"error":{"message":"Batching disabled"}}',
+            'forbidden_message': b'{"message":"Batch requests not supported"}',
+            'forbidden_error': b'{"error":"Batch requests not supported"}',
+            'forbidden_list': b'[{"error":{"message":"Batch requests not supported"}}]',
+            'forbidden_size': (
+                b'{"error":{"message":"Batch size limit exceeded"}}' if len(calls) > 2 else None
+            ),
+        }.get(failure)) is not None:
             response = requests.Response()
             response.status_code = 400 if failure == 'rejected' else 403
-            response.raw = BytesIO(
-                b'' if failure == 'rejected' else b'{"error":{"message":"Batching disabled"}}',
-            )
+            response.raw = BytesIO(body)
             raise requests.HTTPError(response=response)
         if failure is not None and (message := {
+            'batch_not_found': 'transaction not found',
+            'echoed_hash': f'Invalid params for eth_getTransactionReceipt: {calls[0][1][0]}',
             'rpc_rejected': 'Batch requests not supported',
             'bare_rejection': 'This endpoint does not support batch',
             'invalid_request': 'Invalid request',
@@ -632,48 +648,183 @@ def test_spam_receipt_batch_fallback(
 
     if failure is None:
         expected = [page[0] for page in pages]
-    elif failure == 'size_limit':
+    elif failure in ('size_limit', 'forbidden_size'):
         expected = [*pages[0], pages[1][0]]
     elif failure in ('empty_logs', 'unrelated_log', 'other_account'):
         expected = [tx_hash for page in pages for tx_hash in (page[0], page[-1])]
     else:
         expected = hashes
     assert [call.args[1][0] for call in single.call_args_list] == [h.hex() for h in expected]
-    rejected = failure in ('rejected', 'rpc_rejected', 'bare_rejection', 'forbidden_batch')
+    rejected = failure in (
+        'rejected', 'rpc_rejected', 'bare_rejection', 'forbidden_batch',
+        'forbidden_message', 'forbidden_error', 'forbidden_list',
+    )
     assert batch.call_count == (1 if rejected else 2)
 
 
-@pytest.mark.parametrize('error', [403, 429, 'rpc_code', 'rpc_message'])
-def test_receipt_batch_rate_limit(ethereum_inquirer: EthereumInquirer, error: int | str) -> None:
-    """Genuine throttling must still cool down the node for individual calls."""
+@pytest.mark.parametrize('status', [200, 400, 403])
+def test_spam_receipt_batch_size(ethereum_manager: EthereumManager, status: int) -> None:
+    """The indexer yields groups of 10, 10, 10 and 3. Only retry the smaller batch."""
+    inquirer = ethereum_manager.node_inquirer
+    address = make_evm_address()
+    node = NodeName('test', 'http://node.invalid', True, SupportedBlockchain.ETHEREUM)
+    provider = HTTPProvider(node.endpoint)
+    inquirer.rpc_mapping[node] = RPCNode(Web3(provider), is_pruned=False, is_archive=True)
+    entries = [{
+        'hash': str(make_evm_tx_hash()),
+        'timeStamp': str(1700000000 + idx),
+        'blockNumber': str(18000000 + idx),
+    } for idx in range(33)]
+    transfer = _erc20_transfer_log(address)
+
+    def receipt(tx_hash: str) -> dict[str, Any]:
+        count = 1 if tx_hash == entries[-1]['hash'] else MULTISEND_SPAM_THRESHOLD + 1
+        return {'transactionHash': tx_hash, 'logs': [transfer] * count}
+
+    def batch_request(
+            calls: list[tuple[str, list[str]]],
+    ) -> list[dict[str, Any]] | dict[str, Any]:
+        if len(calls) <= 2:
+            return [
+                {'jsonrpc': '2.0', 'id': idx, 'result': receipt(params[0])}
+                for idx, (_, params) in enumerate(calls)
+            ]
+
+        if status == 200:
+            return {
+                'jsonrpc': '2.0', 'id': None,
+                'error': {'code': -32600, 'message': 'Batch size limit exceeded'},
+            }
+        response = requests.Response()
+        response.status_code = status
+        response.raw = BytesIO(b'{"error":{"message":"Batch size limit exceeded"}}')
+        raise requests.HTTPError(response=response)
+
+    with (
+        patch.object(
+            inquirer, '_get_configured_nodes', return_value=[WeightedNode(node, True, ONE)],
+        ),
+        patch.object(inquirer, 'get_blocknumber_by_time', return_value=1),
+        patch.object(inquirer.etherscan, '_query', return_value=entries),
+        patch.object(provider, 'make_request', side_effect=lambda method, params: {
+            'jsonrpc': '2.0', 'id': 1, 'result': receipt(params[0]),
+        }) as single,
+        patch.object(provider, 'make_batch_request', side_effect=batch_request) as batch,
+    ):
+        assert ethereum_manager.transactions.address_has_been_spammed(address) is False
+
+    assert [len(call.args[0]) for call in batch.call_args_list] == [9, 2]
+    assert single.call_count == 31
+    assert inquirer.get_runtime_state(node) is None
+
+
+@pytest.mark.parametrize('failure', [
+    'connection', 'timeout', 'rate_limit', 'batch_rate_limit', 'batch_400_rate_limit',
+])
+def test_spam_check_preserves_node_health(
+        ethereum_manager: EthereumManager,
+        failure: str,
+) -> None:
+    """A failed node is skipped for this scan only. A subsequent receipt query can use it."""
+    inquirer = ethereum_manager.node_inquirer
+    address = make_evm_address()
+    node = NodeName('test', 'http://node.invalid', True, SupportedBlockchain.ETHEREUM)
+    nodes = [WeightedNode(node, True, ONE)]
+    provider = HTTPProvider(node.endpoint)
+    rpc_node = RPCNode(Web3(provider), is_pruned=False, is_archive=True)
+    if failure != 'connection':
+        inquirer.rpc_mapping[node] = rpc_node
+
+    hashes = [make_evm_tx_hash() for _ in range(4)]
+    spam = {'logs': [_erc20_transfer_log(address)] * (MULTISEND_SPAM_THRESHOLD + 1)}
+    active = {'logs': [_erc20_transfer_log(address)]}
+
+    def indexer_receipt(receipt: dict[str, Any]) -> dict[str, Any]:
+        return {
+            'blockNumber': '0x1', 'cumulativeGasUsed': '0x1', 'gasUsed': '0x1',
+            'transactionIndex': '0x0',
+            'logs': [dict(entry, logIndex=hex(i)) for i, entry in enumerate(receipt['logs'])],
+        }
+
+    response = requests.Response()
+    if failure == 'batch_400_rate_limit':
+        response.status_code = 400
+        response.raw = BytesIO(b'{"error":{"code":429,"message":"Quota exceeded"}}')
+    else:
+        response.status_code = 429
+    throttled = requests.HTTPError(response=response)
+    batch_failure = failure.startswith('batch_')
+    with (
+        patch.object(inquirer, '_get_configured_nodes', return_value=nodes),
+        patch.object(inquirer, 'get_blocknumber_by_time', return_value=1),
+        patch.object(inquirer, 'get_token_transaction_hashes', return_value=[hashes]),
+        patch.object(inquirer, 'attempt_connect', return_value=(False, 'offline')) as connect,
+        patch.object(provider, 'make_request', side_effect=(
+            [{'jsonrpc': '2.0', 'id': 1, 'result': spam}] if batch_failure else {
+                'rate_limit': throttled,
+                'timeout': requests.ReadTimeout(),
+                'connection': AssertionError('not connected'),
+            }[failure]
+        )) as single,
+        patch.object(provider, 'make_batch_request', side_effect=throttled) as batch,
+        patch.object(inquirer, '_try_indexers', side_effect=[
+            indexer_receipt(active if tx_hash == hashes[-1] else spam)
+            for tx_hash in hashes[int(batch_failure):]
+        ]),
+    ):
+        assert ethereum_manager.transactions.address_has_been_spammed(address) is False
+        assert connect.call_count == int(failure == 'connection')
+        assert single.call_count == int(failure != 'connection')
+        assert batch.call_count == int(batch_failure)
+        assert node.name not in inquirer.failed_to_connect_nodes
+        assert inquirer.get_runtime_state(node) is None
+        if failure == 'connection':
+            inquirer.rpc_mapping[node] = rpc_node
+        assert inquirer.rpc_mapping[node] is rpc_node
+        single.side_effect = None
+        single.return_value = {'jsonrpc': '2.0', 'id': 2, 'result': active}
+        assert inquirer.get_transaction_receipt(hashes[-1]) == active
+        assert inquirer.get_runtime_state(node) is not None
+
+
+@pytest.mark.parametrize(('status', 'body'), [
+    (403, None),
+    (429, None),
+    (200, {'error': {'code': 429, 'message': 'Quota exceeded'}}),
+    (200, {'error': {'code': -32000, 'message': 'Rate limit exceeded'}}),
+    (400, {'error': {'code': 429, 'message': 'Quota exceeded'}}),
+    (400, {'error': {'code': -32000, 'message': 'Rate limit exceeded'}}),
+    (400, [
+        {'error': {'message': 'Batch size limit exceeded'}},
+        {'error': {'code': 429, 'message': 'Quota exceeded'}},
+    ]),
+])
+def test_receipt_batch_rate_limit(
+        ethereum_inquirer: EthereumInquirer,
+        status: int,
+        body: dict[str, Any] | list[dict[str, Any]] | None,
+) -> None:
+    """Outside spam scans, genuine throttling must still cool down the node."""
     node = NodeName('test', 'http://node.invalid', True, SupportedBlockchain.ETHEREUM)
     provider = HTTPProvider(node.endpoint)
     ethereum_inquirer.rpc_mapping[node] = RPCNode(Web3(provider), is_pruned=False, is_archive=True)
 
     def batch_request(_calls: Any) -> dict[str, Any]:
-        if isinstance(error, int):
-            response = requests.Response()
-            response.status_code = error
-            response.raw = BytesIO(b'Forbidden')
-            raise requests.HTTPError(response=response)
+        if status == 200:
+            assert isinstance(body, dict)
+            return {'jsonrpc': '2.0', 'id': None, **body}
 
-        return {
-            'jsonrpc': '2.0', 'id': None,
-            'error': {
-                'code': 429 if error == 'rpc_code' else -32000,
-                'message': 'Quota exceeded' if error == 'rpc_code' else 'Rate limit exceeded',
-            },
-        }
+        response = requests.Response()
+        response.status_code = status
+        response.raw = BytesIO(b'Forbidden' if body is None else json.dumps(body).encode())
+        raise requests.HTTPError(response=response)
 
-    rejected: set[Web3] = set()
     with patch.object(provider, 'make_batch_request', side_effect=batch_request):
         assert ethereum_inquirer.get_transaction_receipts(
             tx_hashes=[make_evm_tx_hash(), make_evm_tx_hash()],
             call_order=[WeightedNode(node, True, ONE)],
-            batch_rejections=rejected,
         ) is None
 
-    assert len(rejected) == 0
     assert ethereum_inquirer.is_node_in_cooldown(node)
 
 
@@ -725,7 +876,7 @@ def _is_spammed_by_erc1155(
     )}
     with (
         patch.object(manager.node_inquirer, 'get_blocknumber_by_time', return_value=1),
-        patch.object(manager.node_inquirer, 'get_transaction_receipt', side_effect=receipts.__getitem__),  # noqa: E501
+        patch.object(manager.node_inquirer, 'get_transaction_receipt', side_effect=lambda tx_hash, **_: receipts[tx_hash]),  # noqa: E501
         patch.object(manager.node_inquirer, 'get_token_transaction_hashes', side_effect=lambda action, **kwargs: iter([list(receipts) if action == 'token1155tx' else []])),  # noqa: E501
     ):
         return manager.transactions.address_has_been_spammed(make_evm_address())

@@ -62,6 +62,7 @@ from rotkehlchen.chain.evm.types import (
     DEFAULT_INDEXERS_ORDER,
     ETHERSCAN_PAID_TIER_ONLY_CHAINS,
     EvmIndexer,
+    ReceiptScan,
     RemoteDataQueryStatus,
     WeightedNode,
 )
@@ -150,18 +151,38 @@ BATCH_UNSUPPORTED_RE: Final = re.compile(
     r'\b(?:unsupported|does not support) batch(?:ing| requests?)?\b',
     re.IGNORECASE,
 )
-BATCH_SIZE_RE: Final = re.compile(r'\b(?:size|limit|more than|at most|maximum)\b', re.IGNORECASE)
+BATCH_SIZE_RE: Final = re.compile(
+    r'\bbatch(?:ing)?\b.*\b(?:size|limit|limited to|more than|at most|maximum|too large)\b|'
+    r'\b(?:maximum|at most|more than|too many)\b.*\bbatch\b',
+    re.IGNORECASE,
+)
 
 
 def _receipt_batch_message(response: object) -> str:
     """Keep echoed request data out of _query's rate-limit detection."""
     match response:
-        case {'error': {'code': 429}}:
+        case {'error': {'code': 429}} | {'code': 429}:
             return 'Rate limit exceeded'
-        case {'error': {'message': str(message)}}:
-            return message
+        case (
+            {'error': {'message': str(message)}} |
+            {'error': str(message)} |
+            {'message': str(message)} |
+            str(message)
+        ):
+            return re.sub(r'\b(?:0x)?[0-9a-fA-F]{64}\b', '<hash>', message)
         case _:
             return 'Invalid RPC error response'
+
+
+def _receipt_batch_http_messages(response: requests.Response) -> list[str]:
+    try:
+        body = response.json()
+    except requests.exceptions.JSONDecodeError:
+        return [_receipt_batch_message(response.text)]
+
+    if isinstance(body, list):
+        return [_receipt_batch_message(item) for item in body]
+    return [_receipt_batch_message(body)]
 
 
 def _valid_receipt_logs(logs: Any, tx_hash: str) -> bool:
@@ -769,10 +790,18 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
                 return True
         return False
 
-    def _query(self, method: Callable, call_order: Sequence[WeightedNode] | None = None, **kwargs: Any) -> Any:  # noqa: E501
+    def _query(
+            self,
+            method: Callable,
+            call_order: Sequence[WeightedNode] | None = None,
+            local_failures: dict[str, FailureCause] | None = None,
+            **kwargs: Any,
+    ) -> Any:
         """Queries evm related data by performing a query of the provided method to all given nodes
 
         The first node in the call order that gets a successful response returns.
+        With local_failures, respect existing cooldowns but keep new timeouts, connection
+        failures and rate limits within the caller's scan without changing shared node health.
         May raise:
         - RemoteError if none of the RPC nodes can get a result. Its cause is the one most
           worth acting on among the nodes that could have served the query, as picked by
@@ -802,6 +831,11 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
             node_info = weighted_node.node_info
             if node_info in self._removed_nodes:
                 continue
+            if local_failures is not None and (
+                failure := local_failures.get(self._endpoint_key(node_info))
+            ) is not None:
+                causes.add(failure)
+                continue
             if (rpc_node := self.rpc_mapping.get(node_info, None)) is None:
                 if node_info.name in self.failed_to_connect_nodes:
                     causes.add(FailureCause.NETWORK)
@@ -811,6 +845,9 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
                     success, _ = self.attempt_connect(node=node_info)
                     if success is False:
                         causes.add(FailureCause.NETWORK)
+                        if local_failures is not None:
+                            local_failures[self._endpoint_key(node_info)] = FailureCause.NETWORK
+                            continue
                         with self._nodes_lock:
                             if node_info not in self._removed_nodes:
                                 self.failed_to_connect_nodes.add(node_info.name)
@@ -858,16 +895,18 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
             except RequestTooLargeError:
                 gas_limit_error_seen = True
                 continue
-            except requests.Timeout as e:  # Add node to failed_to_connect_nodes to prevent repeatedly timing out on the same node.  # noqa: E501
+            except requests.Timeout as e:
                 log.warning(
-                    'Timed out while querying %s for %s: %s. '
-                    'Skipping this node in future queries.',
+                    'Timed out while querying %s for %s: %s.',
                     node_info.name,
                     method.__name__,
                     redact_url(node_info.endpoint, str(e)),
                 )
-                self.mark_node_failure(node_info, str(e))
                 causes.add(FailureCause.NETWORK)
+                if local_failures is not None:
+                    local_failures[self._endpoint_key(node_info)] = FailureCause.NETWORK
+                    continue
+                self.mark_node_failure(node_info, str(e))
                 with self._nodes_lock:
                     if node_info not in self._removed_nodes:
                         self.failed_to_connect_nodes.add(node_info.name)
@@ -894,15 +933,20 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
                 if any(x in error_str for x in GAS_LIMIT_ERROR_PATTERNS):
                     gas_limit_error_seen = True
                 elif _is_rate_limit_error(e):
-                    self.mark_node_rate_limited(node_info, str(e))
+                    if local_failures is None:
+                        self.mark_node_rate_limited(node_info, str(e))
+                    else:
+                        local_failures[self._endpoint_key(node_info)] = FailureCause.RATE_LIMITED
                     causes.add(FailureCause.RATE_LIMITED)
                 else:
-                    self.mark_node_failure(node_info, str(e))
+                    if local_failures is None:
+                        self.mark_node_failure(node_info, str(e))
                     causes.add(cause_of(e, FailureCause.NETWORK))
                 # Catch all possible errors here and just try next node call
                 continue
 
-            self.mark_node_success(node_info)
+            if local_failures is None:
+                self.mark_node_success(node_info)
             return result
 
         # no node in the call order list was successfully queried
@@ -1240,9 +1284,11 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
             tx_hash: EVMTxHash,
             call_order: Sequence[WeightedNode] | None = None,
             must_exist: bool = False,
+            scan: ReceiptScan | None = None,
     ) -> dict[str, Any] | None:
         return self._query(
             method=self._get_transaction_receipt,
+            local_failures=scan.failed_endpoints if scan is not None else None,
             call_order=call_order,
             tx_hash=tx_hash,
             must_exist=must_exist,
@@ -1252,6 +1298,7 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
             self,
             tx_hash: EVMTxHash,
             call_order: Sequence[WeightedNode] | None = None,
+            scan: ReceiptScan | None = None,
     ) -> dict[str, Any]:
         """Retrieves the transaction receipt for the tx_hash provided.
 
@@ -1262,6 +1309,7 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
             call_order=call_order,
             tx_hash=tx_hash,
             must_exist=True,
+            scan=scan,
         )
         if tx_receipt is None:
             raise RemoteError(
@@ -1274,7 +1322,7 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
             self,
             web3: Web3 | None,
             tx_hashes: Sequence[EVMTxHash],
-            batch_rejections: set[Web3] | None = None,
+            max_batch_sizes: dict[Web3, int] | None = None,
     ) -> list[dict[str, Any]]:
         """Queries the receipts for all tx_hashes from a single node in one batched
         JSON-RPC request and returns them in the order of the given hashes.
@@ -1300,44 +1348,51 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
                 for tx_hash in batched_hashes:
                     batch.add(web3.eth.get_transaction_receipt(tx_hash))  # type: ignore
                 results = batch.execute()
-        except requests.ReadTimeout as e:
+        except requests.Timeout as e:
             # Slow batches need not mean the node is unreachable for individual receipts.
             raise RemoteError(
                 f'Batched receipt query timed out on {self.chain_name}',
                 cause=FailureCause.NETWORK,
             ) from e
-        except requests.HTTPError as e:
-            if e.response is None or e.response.status_code not in (400, 403):
-                raise
-
-            try:
-                message = _receipt_batch_message(e.response.json())
-            except requests.exceptions.JSONDecodeError:
-                message = e.response.text
-
-            if e.response.status_code == 403 and not BATCH_UNSUPPORTED_RE.search(message):
-                raise  # preserve the normal cooldown for other forbidden requests
-            if batch_rejections is not None and BATCH_SIZE_RE.search(message) is None:
-                batch_rejections.add(web3)
-            raise RemoteError(
-                f'Receipt batch rejected on {self.chain_name} (HTTP {e.response.status_code})',
-                cause=FailureCause.UNSUPPORTED,
-            ) from e
         except TransactionNotFound:
             raise  # the node is missing a receipt. Handled by _query() as documented
-        except Web3RPCError as e:
-            message = _receipt_batch_message(e.rpc_response)
-            if (
-                batch_rejections is not None and
-                BATCH_UNSUPPORTED_RE.search(message) and
-                not BATCH_SIZE_RE.search(message)
-            ):
-                batch_rejections.add(web3)
+        except (requests.HTTPError, Web3RPCError) as e:
+            if isinstance(e, requests.HTTPError):
+                if e.response is None or e.response.status_code not in (400, 403):
+                    raise
+                status = e.response.status_code
+                messages = _receipt_batch_http_messages(e.response)
+                detail = f'HTTP {status}'
+                cause = FailureCause.UNSUPPORTED
+            else:
+                status = None
+                cause = FailureCause.REMOTE_REJECTED
+                detail = _receipt_batch_message(e.rpc_response)
+                messages = [detail]
+
+            if any(_is_rate_limit_error(message) for message in messages):
+                raise RemoteError(
+                    f'Rate limit exceeded querying {self.chain_name} receipts',
+                    cause=FailureCause.RATE_LIMITED,
+                ) from e
+
+            if status == 403 and not (messages and all(
+                BATCH_UNSUPPORTED_RE.search(message) or BATCH_SIZE_RE.search(message)
+                for message in messages
+            )):
+                raise  # preserve the normal cooldown for other forbidden requests
+
+            if max_batch_sizes is not None:
+                if any(BATCH_SIZE_RE.search(message) for message in messages):
+                    max_batch_sizes[web3] = len(batched_hashes) - 1
+                elif status == 400 or any(BATCH_UNSUPPORTED_RE.search(m) for m in messages):
+                    max_batch_sizes[web3] = 0
+
             raise RemoteError(
-                f'Batched receipt query failed on {self.chain_name}: {message}',
-                cause=FailureCause.REMOTE_REJECTED,
+                f'Batched receipt query failed on {self.chain_name}: {detail}',
+                cause=cause,
             ) from e
-        except (Web3Exception, KeyError, ValueError, TypeError, AttributeError) as e:
+        except (Web3Exception, KeyError, IndexError, ValueError, TypeError, AttributeError) as e:
             # Web3 formatting errors can include the entire receipt, including hashes with "429".
             raise RemoteError(
                 f'Invalid receipt batch on {self.chain_name} ({type(e).__name__})',
@@ -1376,7 +1431,7 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
             self,
             tx_hashes: Sequence[EVMTxHash],
             call_order: Sequence[WeightedNode] | None = None,
-            batch_rejections: set[Web3] | None = None,
+            scan: ReceiptScan | None = None,
     ) -> list[dict[str, Any]] | None:
         """Retrieves the receipts for the given tx hashes with a single batched JSON-RPC
         request per attempted node and returns them in the order of the given hashes.
@@ -1385,18 +1440,21 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
         support batching and old receipts may be missing from pruned nodes. Returns None
         if no such node exists or none of them could serve the full batch, in which case
         the caller should fall back to per-tx queries which can also use indexers and
-        handle single missing receipts. Pass the same batch_rejections set across pages
-        to skip nodes that returned HTTP 400 or explicitly rejected batching. A size
-        restriction leaves the node eligible for smaller batches on later pages.
+        handle single missing receipts. Reuse the scan across pages to skip rejected
+        batch sizes while still trying smaller requests on the same node.
         """
         if len(tx_hashes) == 0:
             return []
 
+        batch_size = len(tx_hashes) - tx_hashes.count(GENESIS_HASH) if scan is not None else 0
         web3_call_order = [
             node for node in (call_order if call_order is not None else self.default_call_order())
             if (rpc_node := self.rpc_mapping.get(node.node_info)) is not None and
             rpc_node.is_pruned is False and
-            (batch_rejections is None or rpc_node.rpc_client not in batch_rejections)
+            (scan is None or (
+                batch_size <= scan.max_batch_sizes.get(rpc_node.rpc_client, batch_size) and
+                self._endpoint_key(node.node_info) not in scan.failed_endpoints
+            ))
         ]
         if len(web3_call_order) == 0:
             return None
@@ -1406,7 +1464,8 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
                 method=self._get_transaction_receipts,
                 call_order=web3_call_order,
                 tx_hashes=tx_hashes,
-                batch_rejections=batch_rejections,
+                local_failures=scan.failed_endpoints if scan is not None else None,
+                max_batch_sizes=scan.max_batch_sizes if scan is not None else None,
             )
         except RemoteError:
             return None

@@ -29,7 +29,7 @@ from rotkehlchen.chain.evm.decoding.constants import (
     ERC1155_TRANSFER_BATCH,
     ERC1155_TRANSFER_SINGLE,
 )
-from rotkehlchen.chain.evm.types import EvmAccount, EvmIndexer
+from rotkehlchen.chain.evm.types import EvmAccount, EvmIndexer, ReceiptScan
 from rotkehlchen.chain.structures import TimestampOrBlockRange
 from rotkehlchen.concurrency import checkpoint
 from rotkehlchen.constants.resolver import evm_address_to_identifier
@@ -80,8 +80,6 @@ from rotkehlchen.utils.hexbytes import hexstring_to_bytes
 from rotkehlchen.utils.misc import address_to_bytes32, get_chunks, ts_now
 
 if TYPE_CHECKING:
-    from web3 import Web3
-
     from rotkehlchen.chain.evm.node_inquirer import EvmNodeInquirer, QueryEnd
     from rotkehlchen.chain.evm.structures import EvmTxReceipt
     from rotkehlchen.db.dbhandler import DBHandler
@@ -1573,13 +1571,13 @@ class EvmTransactions(ABC):  # noqa: B024
         - RemoteError if the transfers could not be checked.
         """
         end_ts = ts_now()  # shared so that its block is only looked up once
-        batch_rejections: set[Web3] = set()
+        scan = ReceiptScan()
         return all(
             self._has_only_spam_transfers(
                 address=address,
                 action=action,
                 end_ts=end_ts,
-                batch_rejections=batch_rejections,
+                scan=scan,
             ) for action in TOKEN_TRANSFER_RANGES
         )
 
@@ -1588,7 +1586,7 @@ class EvmTransactions(ABC):  # noqa: B024
             tx_hashes: list[EVMTxHash],
             action: TokenTransferAction,
             address_topic: str,
-            batch_rejections: set[Web3],
+            scan: ReceiptScan,
     ) -> Iterator[tuple[EVMTxHash, dict[str, Any]]]:
         """Check the first transfer before fetching a batch, since it may establish activity
         on its own. Keep the individual fallback lazy for the same reason.
@@ -1596,32 +1594,27 @@ class EvmTransactions(ABC):  # noqa: B024
         if not tx_hashes:
             return
 
-        yield tx_hashes[0], self.evm_inquirer.get_transaction_receipt(tx_hashes[0])
+        yield tx_hashes[0], self.evm_inquirer.get_transaction_receipt(tx_hashes[0], scan=scan)
         for chunk in get_chunks(tx_hashes[1:], n=RECEIPTS_QUERY_BATCH_SIZE):
             checkpoint()
             receipts = (
-                self.evm_inquirer.get_transaction_receipts(
-                    tx_hashes=chunk,
-                    batch_rejections=batch_rejections,
-                )
+                self.evm_inquirer.get_transaction_receipts(tx_hashes=chunk, scan=scan)
                 if len(chunk) > 1 else None
             )
-            if receipts is not None:
-                for tx_hash, receipt in zip(chunk, receipts, strict=True):
-                    yield tx_hash, (
-                        receipt if _has_indexed_transfer(receipt['logs'], action, address_topic)
-                        else self.evm_inquirer.get_transaction_receipt(tx_hash)
-                    )
-            else:
-                for tx_hash in chunk:
-                    yield tx_hash, self.evm_inquirer.get_transaction_receipt(tx_hash)
+            for idx, tx_hash in enumerate(chunk):
+                if receipts is not None and _has_indexed_transfer(
+                    receipts[idx]['logs'], action, address_topic,
+                ):
+                    yield tx_hash, receipts[idx]
+                else:
+                    yield tx_hash, self.evm_inquirer.get_transaction_receipt(tx_hash, scan=scan)
 
     def _has_only_spam_transfers(
             self,
             address: ChecksumEvmAddress,
             action: TokenTransferAction,
             end_ts: Timestamp,
-            batch_rejections: set[Web3] | None = None,
+            scan: ReceiptScan | None = None,
     ) -> bool:
         """
         Queries the token transfers of the given address until end_ts and returns True if it has
@@ -1632,8 +1625,8 @@ class EvmTransactions(ABC):  # noqa: B024
         May raise:
         - RemoteError if the transfers could not be checked.
         """
-        if batch_rejections is None:
-            batch_rejections = set()
+        if scan is None:
+            scan = ReceiptScan()
 
         address_topic = '0x' + address_to_bytes32(address).hex()
         cache_name = {
@@ -1672,7 +1665,7 @@ class EvmTransactions(ABC):  # noqa: B024
                     tx_hashes=token_tx_hashes,
                     action=action,
                     address_topic=address_topic,
-                    batch_rejections=batch_rejections,
+                    scan=scan,
                 ):
                     detected_transfers = 0
                     # per receipt, since a contract's verdict depends on its recipients here

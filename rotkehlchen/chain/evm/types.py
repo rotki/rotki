@@ -1,5 +1,5 @@
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum, auto
 from typing import TYPE_CHECKING, Any, Final, NamedTuple
 
@@ -20,6 +20,10 @@ from rotkehlchen.utils.redaction import redact_url
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
+
+    from web3 import Web3
+
+    from rotkehlchen.errors.cause import FailureCause
 
 
 def string_to_evm_address(value: str) -> ChecksumEvmAddress:
@@ -56,6 +60,14 @@ class NodeName(NamedTuple):
             'owned': self.owned,
             'blockchain': self.blockchain.serialize(),
         }
+
+
+@dataclass
+class ReceiptScan:
+    """Failures local to one address scan. Batch rejection still allows individual requests."""
+    failed_endpoints: dict[str, FailureCause] = field(default_factory=dict)
+    # Zero for nodes that reject all batches. A size rejection only rules out that size and up.
+    max_batch_sizes: dict[Web3, int] = field(default_factory=dict)
 
 
 @dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=True)
