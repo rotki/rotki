@@ -10,6 +10,7 @@ import pytest
 import requests
 
 from rotkehlchen.assets.asset import Asset, EvmToken, UnderlyingToken
+from rotkehlchen.chain.ethereum.modules.compound.constants import CPT_COMPOUND
 from rotkehlchen.chain.ethereum.oracles.uniswap import UniswapV2Oracle, UniswapV3Oracle
 from rotkehlchen.chain.evm.decoding.balancer.constants import BALANCER_CACHE_TYPE_MAPPING
 from rotkehlchen.chain.evm.decoding.uniswap.constants import CPT_UNISWAP_V2, CPT_UNISWAP_V3
@@ -1009,8 +1010,8 @@ def test_historical_price_underlying_tokens(globaldb: GlobalDBHandler) -> None:
     assert price == Price(FVal('67'))
 
 
-@pytest.mark.parametrize('protocol', list(BALANCER_CACHE_TYPE_MAPPING))
-def test_balancer_historical_price_uses_lp_price(
+@pytest.mark.parametrize('protocol', [*BALANCER_CACHE_TYPE_MAPPING, CPT_COMPOUND])
+def test_historical_share_price_ignores_underlying_weights(
         globaldb: GlobalDBHandler,
         fake_price_historian: PriceHistorian,
         protocol: str,
@@ -1039,6 +1040,21 @@ def test_balancer_historical_price_uses_lp_price(
             source=HistoricalPriceOracle.MANUAL,
         ))
     assert fake_price_historian.query_historical_price(token, A_USD, timestamp) == FVal(10)
+
+    _oracles_skip_without_reason(fake_price_historian)
+    globaldb.add_single_historical_price(HistoricalPrice(
+        from_asset=A_AAVE, to_asset=A_USD, price=Price(FVal(100)),
+        timestamp=(later := Timestamp(timestamp + DAY_IN_SECONDS)),
+        source=HistoricalPriceOracle.MANUAL,
+    ))
+    with pytest.raises(NoPriceForGivenTimestamp):
+        fake_price_historian.query_historical_price(token, A_USD, later)
+
+    globaldb.add_single_historical_price(HistoricalPrice(
+        from_asset=token, to_asset=A_USD, price=Price(FVal(12)), timestamp=later,
+        source=HistoricalPriceOracle.MANUAL,
+    ))
+    assert fake_price_historian.query_historical_price(token, A_USD, later) == FVal(12)
 
 
 def test_historical_price_underlying_tokens_unpriced_when_a_leg_is_missing(

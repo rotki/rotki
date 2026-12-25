@@ -11,12 +11,13 @@ from unittest.mock import patch
 import pytest
 
 from rotkehlchen.assets.asset import Asset
+from rotkehlchen.chain.ethereum.modules.compound.constants import CPT_COMPOUND
 from rotkehlchen.chain.ethereum.modules.makerdao.constants import CPT_DSR
 from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings
 from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V2
 from rotkehlchen.chain.evm.decoding.thegraph.constants import CPT_THEGRAPH
 from rotkehlchen.constants import ONE
-from rotkehlchen.constants.assets import A_DAI, A_ETH, A_GRT, A_GRT_ARB, A_USD
+from rotkehlchen.constants.assets import A_CDAI, A_DAI, A_ETH, A_GRT, A_GRT_ARB, A_USD
 from rotkehlchen.constants.misc import GLOBALDB_NAME, USERDB_NAME
 from rotkehlchen.db.accounting_rules import DBAccountingRules
 from rotkehlchen.db.cache import DBCacheStatic, mark_stale_from_ts
@@ -383,6 +384,66 @@ def test_pnl_bad_event_still_runs_both_workers(
     assert (output / 'history.json').exists() or 'history' in failure['workers']
     assert not (output / 'legacy_vs_history.json').exists()
     assert not any(path.is_dir() for path in output.iterdir())
+
+
+@REQUIRES_LEGACY
+@pytest.mark.parametrize('use_in_memory_globaldb', [False])
+def test_pnl_compound_redemption_basis(
+        database: DBHandler,
+        db_password: str,
+        tmp_path: Path,
+) -> None:
+    """Both engines can agree on a loss if a share is valued at the underlying unit price."""
+    _load_default_accounting_rules(database)
+    with GlobalDBHandler().conn.write_ctx() as cursor:
+        cursor.execute(
+            'INSERT OR REPLACE INTO underlying_tokens_list'
+            '(identifier, weight, parent_token_entry) VALUES(?, ?, ?)',
+            (A_DAI.identifier, '1', A_CDAI.identifier),
+        )
+    GlobalDBHandler.add_historical_prices([
+        HistoricalPrice(A_DAI, A_USD, HistoricalPriceOracle.MANUAL, ts(20), Price(ONE)),
+        HistoricalPrice(A_CDAI, A_USD, HistoricalPriceOracle.MANUAL, ts(20), Price(FVal('0.02'))),
+    ])
+    with database.user_write() as cursor:
+        database.set_settings(cursor, ModifiableDBSettings(
+            main_currency=A_USD.resolve_to_asset_with_oracles(),
+        ))
+        DBHistoryEvents(database).add_history_events(cursor, [
+            # Fund the purchase before the reporting year.
+            evm_event(
+                at=1672531199, amount='200', asset=A_USD, event_type=HistoryEventType.RECEIVE,
+            ),
+            *swap_group(
+                at=10, group_id='buy', location=LOCATION_ETHEREUM,
+                location_label=DEFAULT_EVM_ADDRESS,
+                spend=(A_USD, '200'), receive=(A_CDAI, '10000'),
+            ),
+            evm_event(
+                at=20, amount='5000', asset=A_CDAI, counterparty=CPT_COMPOUND,
+                event_type=HistoryEventType.SPEND,
+                event_subtype=HistoryEventSubType.RETURN_WRAPPED,
+                tx_ref=(tx_ref := make_evm_tx_hash()),
+            ),
+            evm_event(
+                at=20, amount='100', asset=A_DAI, counterparty=CPT_COMPOUND,
+                event_type=HistoryEventType.WITHDRAWAL,
+                event_subtype=HistoryEventSubType.REDEEM_WRAPPED, tx_ref=tx_ref, sequence_index=1,
+            ),
+            *swap_group(
+                at=30, group_id='sale', location=LOCATION_ETHEREUM,
+                location_label=DEFAULT_EVM_ADDRESS, spend=(A_DAI, '100'), receive=(A_USD, '110'),
+            ),
+        ])
+    run = _cli(
+        db_password, 'run', '--db', database.user_data_dir / USERDB_NAME,
+        '--global-db', GlobalDBHandler().filepath(), '--year', '2023',
+        '--out', (output := tmp_path / 'run'), '--check-replay',
+    )
+    assert run.returncode == 0, (run.stdout, run.stderr)
+    for engine in ('legacy', 'history', 'checkpoint'):
+        result = Result.load(output / f'{engine}.json')
+        assert result.total == result.assets[A_DAI.identifier] == Pnl(FVal(10))
 
 
 @REQUIRES_LEGACY

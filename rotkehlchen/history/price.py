@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Final, NamedTuple
 from rotkehlchen.api.websockets.typedefs import ProgressUpdateSubType, WSMessageType
 from rotkehlchen.assets.asset import Asset, EvmToken
 from rotkehlchen.assets.resolver import AssetResolver
+from rotkehlchen.chain.ethereum.modules.compound.constants import CPT_COMPOUND
 from rotkehlchen.chain.evm.decoding.balancer.constants import BALANCER_CACHE_TYPE_MAPPING
 from rotkehlchen.chain.evm.decoding.uniswap.constants import CPT_UNISWAP_V2, CPT_UNISWAP_V3
 from rotkehlchen.chain.evm.decoding.uniswap.v3.utils import query_uniswap_v3_position_price
@@ -393,9 +394,12 @@ class PriceHistorian:
 
                 return _price_or_miss(position_price, from_asset, to_asset, timestamp)
 
-            # Balancer and Beets components describe pool membership. Their weights do not
-            # represent the amount of each token backing one LP at a historical block.
-            if evm_token.protocol in BALANCER_CACHE_TYPE_MAPPING:
+            # Composition weights don't give the historical exchange rate of Compound v2
+            # cTokens or Balancer/Beets LP shares. Let the caller price the share itself.
+            if (
+                evm_token.protocol == CPT_COMPOUND or
+                evm_token.protocol in BALANCER_CACHE_TYPE_MAPPING
+            ):
                 return None
 
             if len(evm_token.underlying_tokens) != 0:
