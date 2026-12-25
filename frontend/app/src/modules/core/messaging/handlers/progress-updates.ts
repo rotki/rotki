@@ -21,7 +21,7 @@ export function createProgressUpdateHandler(t: ReturnType<typeof useI18n>['t']):
   function handleRemediationPhase(data: { issueId?: number; phase: 'running' | 'completed' }): void {
     if (typeof data.issueId === 'number')
       setInvestigation(data.phase === 'running' ? data.issueId : undefined);
-    if (data.phase === 'completed')
+    else if (data.phase === 'completed')
       notifyRemediationCompleted();
   }
 

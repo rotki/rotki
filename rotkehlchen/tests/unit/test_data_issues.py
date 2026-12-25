@@ -1746,3 +1746,19 @@ def test_write_issue_with_state_missing_parent_raises_stale_history_other_fk_pro
             ts_start=1_000,
             ts_end=2_000,
         )
+
+
+def test_balance_retries_preserve_transaction_comparison(database: DBHandler) -> None:
+    manager = DataIssuesManager(database)
+    issue_id = _write_negative_balance_issue(manager)
+    comparison = {'strategy': 'redecode_customized_transactions', 'transactions': [{'id': 1}]}
+    manager.append_auto_remediation_attempt(issue_id, comparison)
+    for timestamp in range(MAX_REMEDIATION_ATTEMPTS + 1):
+        manager.append_auto_remediation_attempt(issue_id, {
+            'strategy': 'balance_divergence', 'timestamp': timestamp, 'success': False,
+        })
+
+    attempts = manager.get_issue(issue_id).auto_remediation_attempts
+    assert len(attempts) == MAX_REMEDIATION_ATTEMPTS
+    assert attempts[0] == comparison
+    assert [a['timestamp'] for a in attempts[1:]] == list(range(2, MAX_REMEDIATION_ATTEMPTS + 1))

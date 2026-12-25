@@ -335,6 +335,9 @@ describe('createProgressUpdateHandler', () => {
       expect(store.investigating).toBe(45);
       await handler.handle({ issueId: 45, phase: 'completed', subtype });
       expect(store.investigating).toBeUndefined();
+      expect(store.remediationCompleted).toBe(0);
+      await handler.handle({ phase: 'completed', subtype });
+      expect(store.remediationCompleted).toBe(1);
     });
 
     it('should not bump the completion signal when remediation starts', async () => {

@@ -83,12 +83,15 @@ def processing_revision(
         *,
         manual: bool = False,
 ) -> str | None:
-    stale, modified, processed, pending = database.get_static_caches(cursor, (
+    stale, modified, processed, pending, incomplete = database.get_static_caches(cursor, (
         DBCacheStatic.STALE_BALANCES_FROM_TS,
         DBCacheStatic.STALE_BALANCES_MODIFICATION_TS,
         DBCacheStatic.LAST_HISTORICAL_BALANCE_PROCESSING_TS,
         DBCacheStatic.PENDING_DETECTION_FROM_TS,
+        DBCacheStatic.INCOMPLETE_BALANCE_METRICS,
     ))
+    if incomplete is not None:
+        return None
     if not manual and (stale is not None or processed is None or pending is not None):
         return None
 
@@ -311,16 +314,19 @@ class BalanceInvestigations:
                 del self._running[scope]
 
     def _candidates(self, deadline: float) -> Iterator[tuple[DataIssue, Search]]:
-        available = {}
+        available: dict[EVM_CHAIN_IDS_WITH_TRANSACTIONS_TYPE, bool] = {}
         selected = 0
         for issue_id, chain in _ranked_ids(self.db):
             checkpoint()
             if time.monotonic() >= deadline or self.chains.premium is None:
                 break
+            if available.get(chain) is False:
+                continue
+            node = self.chains.get_evm_manager(chain).node_inquirer
             if chain not in available:
-                node = self.chains.get_evm_manager(chain).node_inquirer
                 available[chain] = node.ensure_archive_node()
-            if not available[chain]:
+            if not available[chain] or not node.has_archive_node():
+                available[chain] = False
                 continue
             try:
                 with self.db.conn.read_snapshot_ctx() as cursor:
@@ -343,41 +349,47 @@ class BalanceInvestigations:
             if selected == BATCH_SIZE:
                 break
 
-    def _notify(self, issue_id: int, phase: str) -> None:
-        self.db.msg_aggregator.add_message(
-            message_type=WSMessageType.PROGRESS_UPDATES,
-            data={'subtype': str(ProgressUpdateSubType.DATA_ISSUE_REMEDIATION),
-                  'phase': phase, 'issue_id': issue_id, 'strategy': STRATEGY},
-        )
+    def _notify(self, phase: str, issue_id: int | None = None) -> None:
+        data: dict[str, Any] = {
+            'subtype': str(ProgressUpdateSubType.DATA_ISSUE_REMEDIATION),
+            'phase': phase, 'strategy': STRATEGY,
+        }
+        if issue_id is not None:
+            data['issue_id'] = issue_id
+        self.db.msg_aggregator.add_message(message_type=WSMessageType.PROGRESS_UPDATES, data=data)
 
     def run(self, blocked: Callable[[], bool]) -> None:
         deadline = time.monotonic() + INVESTIGATION_INTERVAL
-        for issue, scope in self._candidates(deadline):
-            if time.monotonic() >= deadline or blocked() or self.chains.premium is None:
-                break
-            if not self.chains.get_evm_manager(scope.chain).node_inquirer.has_archive_node():
-                continue
-            self._notify(issue.id, 'running')
-            try:
-                self._investigate(issue, scope, blocked)
-            except NotFoundError:
-                continue  # The issue was removed while the probe was running.
-            finally:
-                self._notify(issue.id, 'completed')
+        saved = False
+        try:
+            for issue, scope in self._candidates(deadline):
+                if time.monotonic() >= deadline or blocked() or self.chains.premium is None:
+                    break
+                self._notify('running', issue.id)
+                try:
+                    if self._investigate(issue, scope, blocked):
+                        saved = True
+                except NotFoundError:
+                    continue  # The issue was removed while the probe was running.
+                finally:
+                    self._notify('completed', issue.id)
+        finally:
+            if saved:
+                self._notify('completed')
 
     def _investigate(
             self,
             issue: DataIssue,
             scope: Search,
             blocked: Callable[[], bool],
-    ) -> None:
+    ) -> bool:
         attempt: dict[str, Any] = {
             'strategy': STRATEGY, 'revision': scope.revision, 'to_timestamp': scope.end,
         }
         try:
             result = self._probe(scope)
         except _ProbeInterrupted:
-            return  # A cancelled owner says nothing about archive availability.
+            return False  # A cancelled owner says nothing about archive availability.
         except (RemoteError, DeserializationError, InputError, UnknownAsset, WrongAssetType) as e:
             log.warning('Balance investigation failed for issue %s: %s', issue.id, e)
             attempt['success'] = False
@@ -390,11 +402,12 @@ class BalanceInvestigations:
             blocked() or self.chains.premium is None or
             not self.chains.get_evm_manager(scope.chain).node_inquirer.has_archive_node()
         ):
-            return
+            return False
 
         with self.db.user_write() as cursor:
             current = self.manager.get_issue(issue.id, cursor)
             if current != issue or self._scope(cursor, current) != scope:
-                return
+                return False
             attempt['timestamp'] = ts_now()
             self.manager.append_auto_remediation_attempt(issue.id, attempt)
+        return True

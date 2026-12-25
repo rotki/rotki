@@ -22,8 +22,9 @@ from rotkehlchen.history.data_issues.observations import (
 )
 from rotkehlchen.locations.constants import LOCATION_ETHEREUM, LOCATION_OPTIMISM
 from rotkehlchen.tasks.balance_investigations import BalanceInvestigations
+from rotkehlchen.tasks.historical_balances import _flush_metrics_batch, process_historical_balances
 from rotkehlchen.tests.unit.test_evm_indexer_order import DummyEvmNodeInquirer
-from rotkehlchen.types import ChainID, SupportedBlockchain, Timestamp
+from rotkehlchen.types import ChainID, SupportedBlockchain, Timestamp, TimestampMS
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -380,3 +381,62 @@ def test_saved_comparisons_share_history_snapshot(checks: BalanceInvestigations)
     assert issues[0].auto_remediation_attempts[0]['outcome'] == 'stale'
     for issue in issues[1:]:
         assert issue.auto_remediation_attempts[0]['divergence']['status'] == 'no_checkpoints'
+
+
+def test_manual_search_during_metrics_rebuild(checks: BalanceInvestigations) -> None:
+    issue_id = _add(checks, 1)
+    address = string_to_evm_address(checks.manager.get_issue(issue_id).location_label)
+
+    def search() -> None:
+        checks.search_issue(issue_id, ChainID.ETHEREUM, address, Asset('ETH'), Timestamp(2))
+
+    def rebuild(*args, **kwargs):
+        result = original(*args, **kwargs)
+        assert _flush_metrics_batch(checks.db, [], None, first_batch_written=False)
+        return result
+
+    original = HistoricalBalancesManager.find_onchain_balance_divergence
+    with patch.object(
+        HistoricalBalancesManager, 'find_onchain_balance_divergence',
+        autospec=True, side_effect=rebuild,
+    ) as probe:
+        with pytest.raises(InputError, match='changed during'):
+            search()
+        with pytest.raises(InputError, match='unavailable'):
+            search()
+        probe.assert_called_once()
+
+    assert process_historical_balances(checks.db, checks.db.msg_aggregator, TimestampMS(9000))
+    with checks.db.conn.read_ctx() as cursor:
+        assert checks.db.get_static_cache(cursor, DBCacheStatic.PENDING_DETECTION_FROM_TS) == 0
+    search()
+
+
+def test_archive_lost_during_batch(checks: BalanceInvestigations) -> None:
+    eligible = [_add(checks, i) for i in range(1, 11)]
+    for i in range(11, 21):
+        _add(checks, i, LOCATION_OPTIMISM)
+    managers = {chain: MagicMock() for chain in (ChainID.OPTIMISM, ChainID.ETHEREUM)}
+    node = managers[ChainID.OPTIMISM].node_inquirer
+    node.has_archive_node.side_effect = [True, False, False]
+    with (
+        patch.object(checks.chains, 'get_evm_manager', side_effect=managers.__getitem__),
+        patch.object(checks, '_probe', wraps=checks._probe) as probe,
+    ):
+        checks.run(lambda: False)
+    assert probe.call_count == 10
+    assert not checks.manager.get_issue(eligible[0]).auto_remediation_attempts
+    assert all(checks.manager.get_issue(i).auto_remediation_attempts for i in eligible[1:])
+
+
+def test_investigation_batch_notification(checks: BalanceInvestigations) -> None:
+    first, second = _add(checks, 1), _add(checks, 2)
+    with patch.object(checks.db.msg_aggregator, 'add_message') as notify:
+        checks.run(lambda: False)
+        checks.run(lambda: False)
+    messages = [call.kwargs['data'] for call in notify.call_args_list]
+    assert [(msg['phase'], msg.get('issue_id')) for msg in messages] == [
+        ('running', second), ('completed', second),
+        ('running', first), ('completed', first),
+        ('completed', None),
+    ]
