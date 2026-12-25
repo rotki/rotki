@@ -27,6 +27,7 @@ from rotkehlchen.chain.ethereum.modules.eth2.structures import (
     ValidatorType,
 )
 from rotkehlchen.chain.ethereum.modules.eth2.utils import ETH2_GENESIS_TIMESTAMP
+from rotkehlchen.chain.evm.constants import ZERO_ADDRESS
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.constants.assets import A_ETH
@@ -1258,9 +1259,28 @@ def test_invalid_produced_block_responses(eth2, database, rewards, metadata):
         ) is None
 
 
-@pytest.mark.parametrize('conflict', [True, False])
-def test_produced_block_recipient_agreement(eth2, database, conflict):
-    """Compare normalized recipients and require metadata to resolve conflicts."""
+@pytest.mark.parametrize(('fields', 'needs_metadata'), [
+    ({'fee_recipient': BLOCK_FEE_RECIPIENT}, False),
+    ({'priority_fees': {'recipient': {'address': BLOCK_FEE_RECIPIENT}}}, False),
+    ({
+        'fee_recipient': BLOCK_FEE_RECIPIENT.lower(),
+        'priority_fees': {'recipient': {'address': BLOCK_FEE_RECIPIENT}},
+    }, False),
+    ({
+        'fee_recipient': ZERO_ADDRESS,
+        'priority_fees': {'recipient': {'address': BLOCK_FEE_RECIPIENT}},
+    }, True),
+    ({
+        'fee_recipient': '',
+        'priority_fees': {'recipient': {'address': ZERO_ADDRESS}},
+    }, True),
+    ({
+        'fee_recipient': ZERO_ADDRESS,
+        'priority_fees': {'recipient': {'address': ''}},
+    }, True),
+])
+def test_produced_block_recipient_agreement(eth2, database, fields, needs_metadata):
+    """Compare normalized recipients and require metadata for malformed or conflicting fields."""
     beaconchain = eth2.beacon_inquirer.beaconchain
     with (
         patch.object(beaconchain, '_query_chunked_endpoint_with_cursor_pagination', return_value=[
@@ -1268,20 +1288,52 @@ def test_produced_block_recipient_agreement(eth2, database, conflict):
         ]),
         patch.object(beaconchain, '_query_block_rewards', return_value={
             'execution_reference': {'block': '22779700'},
-            'fee_recipient': make_evm_address() if conflict else BLOCK_FEE_RECIPIENT.lower(),
-            'priority_fees': {'amount': '1', 'recipient': {'address': BLOCK_FEE_RECIPIENT}},
+            'execution_layer_reward': '1',
             'mev': {'amount': '0', 'recipient': None},
-        }),
+            **fields,
+        }) as rewards,
         patch.object(beaconchain, '_query_block_data', return_value={
             'block': 22779700, 'timestamp': 1750833335, 'fee_recipient': BLOCK_FEE_RECIPIENT,
         }) as block,
     ):
-        beaconchain.get_and_store_produced_blocks(indices=[45555])
+        for _ in range(2):
+            beaconchain.get_and_store_produced_blocks(indices=[45555], update_cache=False)
 
-    assert block.call_count == int(conflict)
+    rewards.assert_called_once_with(22779700)
+    assert block.call_count == int(needs_metadata)
     with database.conn.read_ctx() as cursor:
         assert cursor.execute('SELECT location_label FROM history_events').fetchall() == [
             (BLOCK_FEE_RECIPIENT,),
+        ]
+
+
+@pytest.mark.parametrize('slots', [
+    (12000777, 12000776),
+    (12000776, 12000777),
+    (12000777, 12000776, 12000777),
+])
+def test_conflicting_proposal_slots(eth2, database, slots):
+    """Resolve conflicting duplicates before storing the first proposal, regardless of order."""
+    beaconchain = eth2.beacon_inquirer.beaconchain
+    with (
+        patch.object(beaconchain, '_query_chunked_endpoint_with_cursor_pagination', return_value=[
+            {'validator': {'index': 45555}, 'block': 22779700, 'slot': slot} for slot in slots
+        ]),
+        patch.object(beaconchain, '_query_block_rewards', return_value={
+            'fee_recipient': BLOCK_FEE_RECIPIENT,
+        }) as rewards,
+        patch.object(beaconchain, '_query_block_data', return_value={
+            'timestamp': 1750833335,
+        }) as block,
+    ):
+        for _ in range(2):
+            beaconchain.get_and_store_produced_blocks(indices=[45555], update_cache=False)
+
+    rewards.assert_called_once_with(22779700)
+    block.assert_called_once_with(22779700)
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute('SELECT timestamp FROM history_events').fetchall() == [
+            (1750833335000,),
         ]
 
 

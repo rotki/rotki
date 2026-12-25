@@ -738,12 +738,14 @@ class BeaconChain(ExternalServiceWithRecommendedApiKey):
 
         recipient = _fee_recipient(rewards.get('fee_recipient'))
         priority_recipient = _optional_object(rewards, 'priority_fees').get('recipient')
-        if isinstance(priority_recipient, dict):
-            priority_address = _fee_recipient(priority_recipient.get('address'))
-            if recipient is None:
+        if isinstance(priority_recipient, dict) and 'address' in priority_recipient:
+            priority_address = _fee_recipient(priority_recipient['address'])
+            if 'fee_recipient' not in rewards:
                 recipient = priority_address
-            elif priority_address is not None and priority_address != recipient:
-                recipient = None  # Only block metadata can resolve conflicting reward addresses.
+            elif priority_address != recipient:
+                recipient = None  # Both supplied addresses must be valid and agree.
+        elif priority_recipient is not None and not isinstance(priority_recipient, dict):
+            recipient = None
 
         reward_slot = _optional_object(rewards, 'consensus_reference').get('slot')
         now = ts_now()
@@ -823,14 +825,21 @@ class BeaconChain(ExternalServiceWithRecommendedApiKey):
         with self.db.conn.read_ctx() as cursor:
             ethereum_tracked_accounts = self.db.get_blockchain_accounts(cursor).get(SupportedBlockchain.ETHEREUM)  # noqa: E501
         try:
-            block_numbers = [
-                _proposal_block_number(entry.get('block')) if isinstance(entry, dict) else None
-                for entry in data
-            ]
-            unique_blocks = list({number for number in block_numbers if number is not None})
+            block_numbers: list[int | None] = []
+            slots: dict[int, int | None] = {}
+            for entry in data:
+                number = _proposal_block_number(entry.get('block')) if isinstance(entry, dict) else None  # noqa: E501
+                block_numbers.append(number)
+                if number is None:
+                    continue
+
+                slot = entry.get('slot')
+                if type(slot) is not int or slots.setdefault(number, slot) != slot:
+                    slots[number] = None  # No later duplicate can restore a disputed slot.
+
             with self.db.conn.read_ctx() as cursor:
                 known_blocks = {
-                    row[0] for chunk, placeholders in get_query_chunks(data=unique_blocks)
+                    row[0] for chunk, placeholders in get_query_chunks(data=list(slots))
                     for row in cursor.execute(
                         f'SELECT is_exit_or_blocknumber FROM eth_staking_events_info '
                         f'WHERE is_exit_or_blocknumber IN ({placeholders})',
@@ -860,7 +869,7 @@ class BeaconChain(ExternalServiceWithRecommendedApiKey):
                 try:
                     timestamp, fee_recipient = self._produced_block_metadata(
                         block_number=blocknumber,
-                        slot=entry.get('slot'),
+                        slot=slots[blocknumber],
                         rewards=rewards_data,
                     )
                     block_reward, mev_reward, producer_fee_recipient = _block_rewards(rewards_data)
