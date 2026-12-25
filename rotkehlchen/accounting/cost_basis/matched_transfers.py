@@ -816,8 +816,12 @@ class MatchedTransferState:
         self._deferred_group_ids: dict[int, set[str]] = {}
         self._visited_out_ids: set[int] = set()
         self._visited_in_ids: set[int] = set()
-        # A pooled receipt is final at arrival. Only the OUT rows still need the reserved
-        # lots. Keep uncovered quantities in sequence so a sibling cannot fill an earlier gap.
+        # Keep reverse receipts and their standalone replacements replayable until the
+        # last leg. Adding or removing a later block can change intervening disposals.
+        self._provisional: dict[str, TimestampMS] = {}
+        self.invalidated_match: AssetMovementMatch | None = None
+        self._standalone_matches: frozenset[str] = frozenset()
+        # Keep uncovered quantities in sequence so a sibling cannot fill an earlier gap.
         self._preclaimed: defaultdict[str, deque[tuple[FVal, ConsumedLot | None, int]]] = (
             defaultdict(deque)
         )
@@ -835,8 +839,13 @@ class MatchedTransferState:
             self._skipped_endpoints.add(event_id)
             self._pooled_matches.discard(match.match_key)
 
-    def index_events(self, events: Sequence[HistoryBaseEntry]) -> None:
+    def index_events(
+            self,
+            events: Sequence[HistoryBaseEntry],
+            standalone_matches: frozenset[str] = frozenset(),
+    ) -> None:
         """Record stream positions for legs participating in active matches."""
+        self._standalone_matches = standalone_matches
         if len(self._matches.by_event_id) == 0:
             return
         for idx, event in enumerate(events):
@@ -866,7 +875,10 @@ class MatchedTransferState:
     @property
     def has_pending(self) -> bool:
         """Whether any matched IN leg or intervening event is currently deferred."""
-        return len(self._pending_out_ids) != 0 or len(self._deferred_events) != 0
+        return (
+            len(self._pending_out_ids) != 0 or len(self._deferred_events) != 0 or
+            len(self._provisional) != 0
+        )
 
     @property
     def earliest_deferred_ts(self) -> TimestampMS | None:
@@ -876,6 +888,7 @@ class MatchedTransferState:
             for deferred_list in self._deferred_ins.values()
             for deferred in deferred_list
         ]
+        timestamps.extend(self._provisional.values())
         timestamps.extend(match.min_ts for match in self._pending_out_ids.values())
         timestamps.extend(deferred.event.timestamp for deferred in self._deferred_events)
         if self._replaying_deferred_min_ts is not None:
@@ -884,6 +897,8 @@ class MatchedTransferState:
 
     def _has_blocked_endpoint(self, match: AssetMovementMatch) -> bool:
         """Check every outstanding leg before committing either side of a transfer."""
+        if match.match_key in self._standalone_matches:
+            return True
         if len(self._host.blocked_buckets) == len(self._skipped_endpoints) == 0:
             return False
 
@@ -897,6 +912,15 @@ class MatchedTransferState:
             (event_id in self._skipped_endpoints or bucket in self._host.blocked_buckets)
             for event_id, bucket in match.endpoint_buckets.items()
         )
+
+    def _block_transit(self, match: AssetMovementMatch) -> None:
+        """A blocked match cannot keep any previously materialized early receipts."""
+        self._host.blocked_buckets.add(match.transit_bucket)
+        if (
+            match.match_key in self._provisional and
+            match.match_key not in self._standalone_matches
+        ):
+            self.invalidated_match = match
 
     def _cleanup_finished_transit(self, match: AssetMovementMatch) -> None:
         """Drop and unblock transit once every leg of `match` in this pass has finished."""
@@ -915,6 +939,7 @@ class MatchedTransferState:
             transit = match.transit_bucket
             self._host.lots.drop_bucket(transit)
             self._host.blocked_buckets.discard(transit)
+            self._provisional.pop(match.match_key, None)
             self._preclaimed.pop(match.match_key, None)
             self._reserved.pop(match.match_key, None)
             self._unallocated_out.pop(match.match_key, None)
@@ -967,6 +992,7 @@ class MatchedTransferState:
         """Use prior withdrawals first, then reserve the balance at the current pool price."""
         assert event.identifier is not None
         key = match.match_key
+        self._provisional[key] = match.min_ts
         amount = match.move_amount_for_in(event.identifier)
         allocated = min(amount, self._unallocated_out[key])
         self._unallocated_out[key] -= allocated
@@ -1012,13 +1038,13 @@ class MatchedTransferState:
         self._pending_out_ids.pop(event.identifier, None)
         transit = match.transit_bucket
         if source in self._host.blocked_buckets:
-            self._host.blocked_buckets.add(transit)
+            self._block_transit(match)
             self._resume_deferred_ins(match, treat_eth2_as_eth=treat_eth2_as_eth)
             self._cleanup_finished_transit(match)
             return
 
         if transit in self._host.blocked_buckets or self._has_blocked_endpoint(match):
-            self._host.blocked_buckets.add(transit)
+            self._block_transit(match)
             self._host.spend(event, source, timestamp, is_stale, rule)
             self._resume_deferred_ins(match, treat_eth2_as_eth=treat_eth2_as_eth)
             self._cleanup_finished_transit(match)
@@ -1102,7 +1128,9 @@ class MatchedTransferState:
             ],
         ) != 0:
             self._pending_out_ids.update(dict.fromkeys(pending_out_ids, match))
-            if match.match_key not in self._pooled_matches:
+            if match.match_key in self._standalone_matches:
+                self._provisional[match.match_key] = match.min_ts
+            elif match.match_key not in self._pooled_matches:
                 self._deferred_buckets[self._host.lots.pool_key(destination)].add(match.match_key)
                 self._deferred_ins.setdefault(match.match_key, []).append(DeferredMatchIn(
                     event=event,
@@ -1115,7 +1143,7 @@ class MatchedTransferState:
                 return
 
             if self._has_blocked_endpoint(match):
-                self._host.blocked_buckets.add(match.transit_bucket)
+                self._block_transit(match)
             elif (
                 destination not in self._host.blocked_buckets and
                 match.transit_bucket not in self._host.blocked_buckets
@@ -1146,7 +1174,7 @@ class MatchedTransferState:
         ):
             self._visited_out_ids.add(event.identifier)
             self._pending_out_ids.pop(event.identifier, None)
-            self._host.blocked_buckets.add(match.transit_bucket)  # it moved nothing into transit
+            self._block_transit(match)  # it moved nothing into transit
             self._resume_deferred_ins(match, treat_eth2_as_eth=treat_eth2_as_eth)
             self._cleanup_finished_transit(match)
         elif (
@@ -1157,7 +1185,7 @@ class MatchedTransferState:
             # Always block transit when an IN leg is skipped so any later OUT leg falls back
             # to a normal spend instead of dumping lots into an undrained transit bucket.
             # `_cleanup_finished_transit` drops and unblocks transit once all legs finish.
-            self._host.blocked_buckets.add(match.transit_bucket)
+            self._block_transit(match)
             self._cleanup_finished_transit(match)
 
     def _match_depends_on(self, start_key: str, target_key: str) -> bool:
@@ -1361,12 +1389,14 @@ class MatchedTransferState:
         transit = match.transit_bucket
         is_last_in = event.identifier == match.last_in_id
         if destination in self._host.blocked_buckets or transit in self._host.blocked_buckets:
-            self._host.blocked_buckets.add(transit)
+            self._block_transit(match)
             self._cleanup_finished_transit(match)
             if destination not in self._host.blocked_buckets:
                 self._host.receive(event, destination, timestamp, is_stale, rule)
             return
 
+        if self._resuming_match_key == match.match_key:
+            self._provisional[match.match_key] = match.min_ts
         move_amount = match.move_amount_for_in(event.identifier)
         # Never stretch same-asset lots beyond `move_amount` when `event.amount > move_amount`:
         # scaling is only valid for cross-asset pairs (e.g. MKR -> SKY) or unrecorded transit

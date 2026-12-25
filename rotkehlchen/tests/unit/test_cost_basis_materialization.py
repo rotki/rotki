@@ -758,6 +758,80 @@ def test_reverse_match_with_blocked_sibling(
     )
 
 
+@pytest.mark.parametrize('checkpoint_interval', [1, 10_000])
+@pytest.mark.parametrize('wallet_based', [False, True])
+@pytest.mark.parametrize(('intervening_sale', 'early_out'), [
+    (False, False), (True, False), (False, True),
+])
+def test_reverse_match_sibling_blocked_between_receipts(
+        database: DBHandler,
+        checkpoint_interval: int,
+        wallet_based: bool,
+        intervening_sale: bool,
+        early_out: bool,
+) -> None:
+    """A later block makes the healthy receipt standalone at its original position."""
+    method = CostBasisMethod.LIFO if intervening_sale else CostBasisMethod.FIFO
+    events = _init_cost_basis_db(database, method=method, wallet_based_cost_tracking=wallet_based)
+    with database.user_write() as cursor:
+        buy = _add_exchange_event(cursor, events, at=1, event_type=HistoryEventType.RECEIVE)
+        healthy = _add_evm_event(
+            cursor, events, at=2, event_type=HistoryEventType.RECEIVE, amount='0.5',
+        )
+        sale = _add_evm_event(
+            cursor, events, at=3 if intervening_sale else 7,
+            event_type=HistoryEventType.SPEND, amount='0.5',
+        )
+        _add_evm_event(
+            cursor, events, at=4, event_type=HistoryEventType.SPEND, amount='-1',
+            location_label=TEST_ADDR2,
+        )
+        blocked = _add_evm_event(
+            cursor, events, at=5, event_type=HistoryEventType.RECEIVE, amount='0.5',
+            location_label=TEST_ADDR2,
+        )
+        withdrawal = _add_asset_movement(
+            cursor, events, at=3 if early_out else 6, event_subtype=HistoryEventSubType.SPEND,
+        )
+        assert withdrawal.identifier is not None
+        assert healthy.identifier is not None and blocked.identifier is not None
+        _link_match(cursor, withdrawal.identifier, healthy.identifier)
+        _link_match(cursor, withdrawal.identifier, blocked.identifier)
+
+    prices: dict[tuple[Asset, Timestamp], int] = {
+        (A_ETH, _ts(1)): 1000, (A_ETH, _ts(2)): 2000, (A_ETH, _ts(3)): 5000,
+        (A_ETH, _ts(6)): 3000, (A_ETH, _ts(7)): 5000,
+    }
+    with (
+        patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', checkpoint_interval),
+        patch('rotkehlchen.tasks.cost_basis.COST_BASIS_BATCH_SIZE', 1),
+    ):
+        run_cost_basis(database, price_map=prices)
+        original = _rows(database)
+        with database.user_write() as cursor:
+            mark_stale_from_ts(cursor, from_ts=_ts_ms(4), include_balances=False)
+        run_cost_basis(database, price_map=prices)
+        assert _rows(database) == original
+
+    assert sale.identifier is not None
+    assert _rows_by_id(database, 'basis_source')[healthy.identifier] == ('price_oracle',)
+    assert _spend_row(database, str(sale.identifier))[:3] == (
+        [(str(healthy.identifier), FVal('0.5'))], FVal(1500), FVal(1000),
+    )
+    assert _spend_row(database, str(withdrawal.identifier))[0] == [(str(buy), FVal(1))]
+    assert _rows_by_id(database, 'post_spend_basis_remaining')[
+        withdrawal.identifier if intervening_sale else sale.identifier
+    ] == ('0',)
+    _assert_no_transit_buckets(database, terminal_only=True)
+
+    # Removing the invalid event must also undo the standalone fallback on replay.
+    with database.user_write() as cursor:
+        cursor.execute('DELETE FROM history_events WHERE timestamp=?', (_ts_ms(4),))
+        mark_stale_from_ts(cursor, from_ts=_ts_ms(4), include_balances=False)
+    run_cost_basis(database, price_map=prices)
+    assert _rows_by_id(database, 'basis_source')[healthy.identifier] == ('transfer_in',)
+
+
 @pytest.mark.usefixtures('queried_prices')
 @pytest.mark.parametrize('drain', [True, False])
 def test_reverse_pooled_acb_shortfall_at_arrival(database: DBHandler, drain: bool) -> None:

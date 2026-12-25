@@ -64,6 +64,7 @@ from rotkehlchen.accounting.cost_basis.lots import (
 )
 from rotkehlchen.accounting.cost_basis.matched_transfers import (
     ASSET_MOVEMENT_TRANSIT_LOCATION,
+    AssetMovementMatch,
     AssetMovementMatches,
     MatchedTransferState,
     get_global_collections_revision,
@@ -3999,6 +4000,20 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
     ``skip_if_running`` decorator returns None instead when another pass is running.
     """
     DBHistoryEvents(database).apply_manual_price_changes()
+    standalone: set[str] = set()
+    while True:
+        result = _process_cost_basis(database, msg_aggregator, standalone)
+        if isinstance(result, bool):
+            return result
+        standalone.add(result.match_key)
+
+
+def _process_cost_basis(
+        database: DBHandler,
+        msg_aggregator: MessagesAggregator,
+        standalone: set[str],
+) -> bool | AssetMovementMatch:
+    """Return a late-invalidated match for replay under the same processing lock."""
     collections_revision = get_global_collections_revision()
     with database.conn.read_ctx() as cursor:
         unprocessed_from_ts = get_unprocessed_from_ts(
@@ -4525,7 +4540,7 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
                 classification=LocalDbProblem(entry=UserMessageEntry.HISTORY_EVENT),
             )
 
-    cost_basis_pass.matched_transfers.index_events(events)
+    cost_basis_pass.matched_transfers.index_events(events, frozenset(standalone))
 
     log.debug(
         'Starting cost basis processing of %s events from_ts=%s start_ts=%s',
@@ -4644,6 +4659,12 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
                     reason=_interruption_reason(e),
                 )
                 break
+
+            if (invalidated := cost_basis_pass.matched_transfers.invalidated_match) is not None:
+                # A provisional receipt prevents checkpoints and caps batch progress at
+                # the first leg. Replaying from there replaces even already flushed rows.
+                record_failure = False
+                return invalidated
 
             events_since_interval += 1
             if idx % MIN_EVENTS_PROCESSED_TO_SLEEP == 0:
