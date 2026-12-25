@@ -6,7 +6,7 @@ import pytest
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.chain.evm.decoding.constants import ERC20_OR_ERC721_TRANSFER
-from rotkehlchen.chain.evm.decoding.extrafi.constants import REDEEM
+from rotkehlchen.chain.evm.decoding.extrafi.constants import DEPOSITED, REDEEM
 from rotkehlchen.chain.evm.decoding.extrafi.decoder import (
     CPT_EXTRAFI,
     EXTRAFI_FARMING_CONTRACT,
@@ -814,5 +814,102 @@ def test_extrafi_redemption_receipt(
         assert events[2].counterparty == CPT_EXTRAFI
         assert events[2].extra_data == {'reserve_index': 9}
         assert events[2].notes == f'Withdraw 2.5 {"ETH" if case == "native" else "WETH"} from Extrafi lend'  # noqa: E501
+    else:
+        assert [event.serialize() for event in events] == before
+
+
+@pytest.mark.parametrize('case', [
+    'wrapped', 'native', 'on behalf', 'direct', 'wrong spender', 'wrong asset',
+    'wrong recipient', 'wrong amount', 'missing mint', 'duplicate', 'prior deposit',
+    'bad data', 'bad topics', 'zero shares',
+])
+def test_extrafi_deposit_receipt(
+        optimism_transaction_decoder: OptimismTransactionDecoder,
+        case: str,
+) -> None:
+    """Only the payment to this reserve that matches its share mint funds the position."""
+    tx = replace(
+        make_ethereum_transaction(tx_hash=make_evm_tx_hash()),
+        chain_id=ChainID.OPTIMISM,
+        to_address=EXTRAFI_POOL_CONTRACT,
+    )
+    user = address_to_bytes32(tx.from_address)
+    owner = make_evm_address() if case == 'on behalf' else tx.from_address
+    pool = address_to_bytes32(EXTRAFI_POOL_CONTRACT)
+    amount = (8 * 10**18).to_bytes(32)
+    shares = (0 if case == 'zero shares' else 7 * 10**18).to_bytes(32)
+    payment = EvmTxReceiptLog(
+        log_index=1,
+        address=A_WETH_OPT.resolve_to_evm_token().evm_address,
+        data=amount,
+        topics=[
+            ERC20_OR_ERC721_TRANSFER,
+            pool if case == 'native' else user,
+            address_to_bytes32(receipt := make_evm_address()),
+        ],
+    )
+    mint = EvmTxReceiptLog(
+        log_index=3,
+        address=receipt,
+        data=shares,
+        topics=[ERC20_OR_ERC721_TRANSFER, bytes(32), user if case == 'direct' else pool],
+    )
+    deposit = EvmTxReceiptLog(
+        log_index=4,
+        address=EXTRAFI_POOL_CONTRACT,
+        data=amount if case == 'bad data' else user + amount + shares,
+        topics=[DEPOSITED, (9).to_bytes(32), address_to_bytes32(owner), bytes(32)],
+    )
+    if case == 'bad topics':
+        deposit.topics = [DEPOSITED]
+    logs = [payment, deposit]
+    if case != 'missing mint':
+        logs.insert(1, mint)
+    if case == 'prior deposit':
+        logs.insert(1, replace(deposit, log_index=2))
+
+    def spend(index: int, asset: Asset, recipient: ChecksumEvmAddress) -> EvmEvent:
+        return EvmEvent(
+            tx_ref=tx.tx_hash,
+            sequence_index=index,
+            timestamp=TimestampMS(0),
+            location=LOCATION_OPTIMISM,
+            event_type=HistoryEventType.SPEND,
+            event_subtype=HistoryEventSubType.NONE,
+            location_label=tx.from_address,
+            address=recipient,
+            amount=FVal(8),
+            asset=asset,
+        )
+
+    events = [spend(1, A_OP, make_evm_address()), spend(2, A_WETH_OPT, make_evm_address())]
+    if case == 'native':
+        events.append(spend(3, A_ETH, EXTRAFI_POOL_CONTRACT))
+    else:
+        events.append(spend(3, A_OP if case == 'wrong asset' else A_WETH_OPT, receipt))
+    if case == 'wrong amount':
+        events[-1].amount = FVal(7)
+    elif case == 'wrong spender':
+        payment.topics[1] = address_to_bytes32(make_evm_address())
+    elif case == 'wrong recipient':
+        mint.topics[2] = address_to_bytes32(make_evm_address())
+    elif case == 'duplicate':
+        events.append(spend(4, A_WETH_OPT, receipt))
+
+    before = [event.serialize() for event in events]
+    assert isinstance(decoder := optimism_transaction_decoder.decoders['Extrafi'], ExtrafiDecoder)
+    decoder._handle_pool_events(DecoderContext(
+        tx_log=deposit, transaction=tx, action_items=[], all_logs=logs, decoded_events=events,
+    ))
+    if case in ('wrapped', 'native', 'on behalf', 'direct'):
+        assert [event.serialize() for event in events[:2]] == before[:2]
+        assert events[2].event_type == HistoryEventType.DEPOSIT
+        assert events[2].event_subtype == HistoryEventSubType.DEPOSIT_TO_PROTOCOL
+        assert events[2].counterparty == CPT_EXTRAFI
+        assert events[2].extra_data == {'reserve_index': 9, 'reserve_owner': owner}
+        assert events[2].notes == (
+            f'Deposit 8 {"ETH" if case == "native" else "WETH"} into Extrafi lend' +
+            (f' on behalf of {owner}' if case == 'on behalf' else '')
+        )
     else:
         assert [event.serialize() for event in events] == before

@@ -96,6 +96,8 @@ from rotkehlchen.chain.ethereum.modules.eth2.structures import ValidatorType
 from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAccountingTreatment
 from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V2, CPT_AAVE_V3
 from rotkehlchen.chain.evm.decoding.aave.v3.constants import DEBT_TOKEN_SYMBOL_REGEX
+from rotkehlchen.chain.evm.decoding.extrafi.constants import CPT_EXTRAFI
+from rotkehlchen.chain.evm.decoding.extrafi.lending import ExtrafiReserve
 from rotkehlchen.chain.evm.decoding.spark.constants import CPT_SPARK
 from rotkehlchen.chain.evm.decoding.thegraph.constants import CPT_THEGRAPH
 from rotkehlchen.concurrency import TaskCancelledError, checkpoint
@@ -1633,7 +1635,7 @@ class _CostBasisPass:
                 if acb_source_event_ids is not None and len(acb_source_event_ids) > 0:
                     spend_metadata[ACB_SOURCE_EVENT_IDS] = acb_source_event_ids
                 depleted = (
-                    not isinstance(event, EthWithdrawalEvent) and
+                    acb_source_event_ids is None and not isinstance(event, EthWithdrawalEvent) and
                     self.lots.amount_remaining(bucket) == ZERO
                 )
                 if depleted:
@@ -1850,6 +1852,7 @@ class _CostBasisPass:
         source_basis_before = (
             self.lots.basis_remaining(source) if is_stale and source == destination else None
         )
+        acb_sources = self.lots.acb_sources(source) if row_source is not None else None
         moved, lot_ids, basis = self.move_lots(
             event=event,
             source=source,
@@ -1870,6 +1873,7 @@ class _CostBasisPass:
                 event=event,
                 bucket=source if row_source is None else row_source,
                 direction=CostBasisDirection.SPEND,
+                acb_source_event_ids=acb_sources,
                 lots_consumed=[entry.serialize() for entry in moved],
                 realized_pnl=ZERO,
                 basis_removed=basis,
@@ -1883,6 +1887,7 @@ class _CostBasisPass:
                 event=received,
                 bucket=destination if row_destination is None else row_destination,
                 direction=CostBasisDirection.RECEIVE,
+                acb_source_event_ids=acb_sources,
                 lot_created_id=','.join(lot_ids),
                 basis_per_unit=basis / dest_amount,
                 basis_source=BasisSource.TRANSFER_IN,
@@ -2796,6 +2801,22 @@ class _CostBasisPass:
                 )) > ZERO
             ):
                 self._withdraw_delegation(event, source, destination, reward, is_stale)
+            elif (
+                CPT_EXTRAFI in (source.protocol, destination.protocol) and
+                (reserve := ExtrafiReserve.from_event(event)) is not None
+            ):
+                # Keep the protocol and wallet on the public rows. Only the internal
+                # inventory has a pool per lending reserve, as with validator deposits.
+                internal = Bucket(
+                    reserve.location, reserve.account, f'{CPT_EXTRAFI}:{reserve.reserve_index}',
+                    reserve.wrapped_asset,
+                )
+                if source.protocol == CPT_EXTRAFI:
+                    self.transfer(event, internal, destination, is_stale, row_source=source)
+                else:
+                    self.transfer(event, source, internal, is_stale, row_destination=destination)
+                    assert event.identifier is not None
+                    self.lots.add_acb_sources(internal, (event.identifier,))
             else:
                 self.transfer(event, source, destination, is_stale)
 

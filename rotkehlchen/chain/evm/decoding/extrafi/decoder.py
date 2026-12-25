@@ -90,114 +90,122 @@ class ExtrafiCommonDecoder(EvmDecoderInterface, ReloadableCacheDecoderMixin):
         )
         self.extra_token_id = extra_token_identifier
 
-    def _decode_deposit_event(self, context: DecoderContext) -> EvmDecodingOutput:
-        on_behalf_of = bytes_to_address(context.tx_log.topics[2])
-        user = bytes_to_address(context.tx_log.data[0:32])
-        token_amount = int.from_bytes(context.tx_log.data[32:64])
-
-        for event in context.decoded_events:
-            if (
-                event.event_type == HistoryEventType.SPEND and
-                event.event_subtype == HistoryEventSubType.NONE and
-                event.location_label == user
-            ):
-                if asset_normalized_value(
-                    amount=token_amount,
-                    asset=(asset := event.asset.resolve_to_crypto_asset()),
-                ) != event.amount:
-                    continue
-
-                event.event_type = HistoryEventType.DEPOSIT
-                event.event_subtype = HistoryEventSubType.DEPOSIT_TO_PROTOCOL
-                event.counterparty = CPT_EXTRAFI
-                event.extra_data = {'reserve_index': int.from_bytes(context.tx_log.topics[1])}  # index of the extrafi position. Used to query for balances later  # noqa: E501
-                event.notes = f'Deposit {event.amount} {asset.symbol} into Extrafi lend'
-                if on_behalf_of != user:
-                    event.notes += f' on behalf of {on_behalf_of}'
-
-                break
-        else:
-            log.error(f'Failed to find deposit event for extrafi in {context.transaction}')
-
-        return DEFAULT_EVM_DECODING_OUTPUT
-
-    def _decode_withdrawal_event(self, context: DecoderContext) -> EvmDecodingOutput:
-        """Match a self-redemption to the reserve token burn and its underlying payout."""
+    def _lending_payment(
+            self,
+            context: DecoderContext,
+            *,
+            deposit: bool,
+    ) -> EvmEvent | None:
+        """Match a payment to the reserve that minted or burned this position's shares."""
         log_entry = context.tx_log
-        if (
-            len(log_entry.topics) != 4 or len(log_entry.data) != 64 or
-            any(len(topic) != 32 for topic in log_entry.topics[1:])
-        ):
-            log.error('Malformed Extrafi redemption in %s', context.transaction)
-            return DEFAULT_EVM_DECODING_OUTPUT
-
-        # A payment to a different recipient does not return the owner's principal to them.
-        if (recipient := log_entry.topics[3]) != log_entry.topics[2]:
-            return DEFAULT_EVM_DECODING_OUTPUT
-
         pool = address_to_bytes32(EXTRAFI_POOL_CONTRACT)
-        burns, payouts = set(), []
+        share_to: tuple[bytes, ...]
+        if deposit:
+            user = log_entry.data[:32]
+            amount, shares = log_entry.data[32:64], log_entry.data[64:]
+            share_from, share_to = bytes(32), (pool, log_entry.topics[2])
+            event_type = HistoryEventType.SPEND
+            wallet_topic, reserve_topic = 1, 2
+        else:
+            user = log_entry.topics[2]
+            amount, shares = log_entry.data[32:], log_entry.data[:32]
+            share_from, share_to = pool, (bytes(32),)
+            event_type = HistoryEventType.RECEIVE
+            wallet_topic, reserve_topic = 2, 1
+
+        if amount == bytes(32) or shares == bytes(32):
+            return None
+
+        reserves, payments = set(), []
         for entry in reversed(context.all_logs):
             if entry.log_index >= log_entry.log_index or not entry.topics:
                 continue
-            if entry.address == EXTRAFI_POOL_CONTRACT and entry.topics[0] == REDEEM:
-                break  # Only consider transfers since the previous redemption.
+            if entry.address == EXTRAFI_POOL_CONTRACT and entry.topics[0] in (DEPOSITED, REDEEM):
+                break  # Only consider transfers for the current operation.
             if len(entry.topics) != 3 or entry.topics[0] != ERC20_OR_ERC721_TRANSFER:
                 continue
             if (
-                entry.data == log_entry.data[:32] and
-                entry.topics[1] == pool and entry.topics[2] == bytes(32)
+                entry.data == shares and
+                entry.topics[1] == share_from and entry.topics[2] in share_to
             ):
-                burns.add(address_to_bytes32(entry.address))
-            elif (
-                entry.data == log_entry.data[32:] and
-                (entry.topics[2] == recipient or (
-                    entry.topics[2] == pool and
+                reserves.add(address_to_bytes32(entry.address))
+            elif entry.data == amount and (
+                entry.topics[wallet_topic] == user or (
+                    entry.topics[wallet_topic] == pool and
                     entry.address == self.node_inquirer.wrapped_native_token.evm_address
-                ))
+                )
             ):
-                payouts.append(entry)
+                payments.append(entry)
 
-        if len(matches := [entry for entry in payouts if entry.topics[1] in burns]) != 1:
-            log.error('Could not identify a unique Extrafi redemption in %s', context.transaction)
-            return DEFAULT_EVM_DECODING_OUTPUT
+        if len(matches := [p for p in payments if p.topics[reserve_topic] in reserves]) != 1:
+            return None
 
-        # The reserve pays WETH to the pool when the recipient requests native ETH.
-        if (transfer := matches[0]).topics[2] == pool:
-            sender = EXTRAFI_POOL_CONTRACT
+        # The pool wraps and unwraps ETH. Direct token payments go to or from the reserve.
+        if (payment := matches[0]).topics[wallet_topic] == pool:
+            other = EXTRAFI_POOL_CONTRACT
             asset_id = self.node_inquirer.native_token.identifier
         else:
-            sender = bytes_to_address(transfer.topics[1])
-            asset_id = evm_address_to_identifier(transfer.address, self.node_inquirer.chain_id)
+            other = bytes_to_address(payment.topics[reserve_topic])
+            asset_id = evm_address_to_identifier(payment.address, self.node_inquirer.chain_id)
 
-        user = bytes_to_address(recipient)
-        withdrawal = None
+        account = bytes_to_address(user)
+        result = None
         for event in context.decoded_events:
             if (
-                event.event_type == HistoryEventType.RECEIVE and
+                event.event_type == event_type and
                 event.event_subtype == HistoryEventSubType.NONE and
-                event.location_label == user and event.address == sender and
+                event.location_label == account and event.address == other and
                 event.asset.identifier == asset_id and event.amount == asset_normalized_value(
-                    amount=int.from_bytes(transfer.data),
+                    amount=int.from_bytes(amount),
                     asset=event.asset.resolve_to_crypto_asset(),
                 )
             ):
-                if withdrawal is not None:
-                    log.error('Ambiguous Extrafi withdrawal in %s', context.transaction)
-                    return DEFAULT_EVM_DECODING_OUTPUT
-                withdrawal = event
+                if result is not None:
+                    return None  # Two identical payments are ambiguous.
+                result = event
+        return result
 
-        if withdrawal is None:
-            log.error('Failed to find withdrawal event for extrafi in %s', context.transaction)
+    def _handle_pool_events(self, context: DecoderContext) -> EvmDecodingOutput:
+        log_entry = context.tx_log
+        if not log_entry.topics or log_entry.topics[0] not in (DEPOSITED, REDEEM):
             return DEFAULT_EVM_DECODING_OUTPUT
 
-        withdrawal.event_type = HistoryEventType.WITHDRAWAL
-        withdrawal.event_subtype = HistoryEventSubType.WITHDRAW_FROM_PROTOCOL
-        withdrawal.counterparty = CPT_EXTRAFI
-        withdrawal.extra_data = {
-            **(withdrawal.extra_data or {}), 'reserve_index': int.from_bytes(log_entry.topics[1]),
+        deposit = log_entry.topics[0] == DEPOSITED
+        if (
+            len(log_entry.topics) != 4 or len(log_entry.data) != (96 if deposit else 64) or
+            any(len(topic) != 32 for topic in log_entry.topics[1:])
+        ):
+            log.error('Malformed Extrafi lending event in %s', context.transaction)
+            return DEFAULT_EVM_DECODING_OUTPUT
+
+        # A payment to a different recipient does not return the owner's principal to them.
+        if not deposit and log_entry.topics[3] != log_entry.topics[2]:
+            return DEFAULT_EVM_DECODING_OUTPUT
+
+        if (event := self._lending_payment(context, deposit=deposit)) is None:
+            log.error('Could not identify a unique Extrafi payment in %s', context.transaction)
+            return DEFAULT_EVM_DECODING_OUTPUT
+
+        event.counterparty = CPT_EXTRAFI
+        event.extra_data = {
+            **(event.extra_data or {}), 'reserve_index': int.from_bytes(log_entry.topics[1]),
         }
-        withdrawal.notes = f'Withdraw {withdrawal.amount} {withdrawal.asset.symbol_or_name()} from Extrafi lend'  # noqa: E501
+        if deposit:
+            event.event_type = HistoryEventType.DEPOSIT
+            event.event_subtype = HistoryEventSubType.DEPOSIT_TO_PROTOCOL
+            owner = bytes_to_address(log_entry.topics[2])
+            if event.asset in (
+                self.node_inquirer.native_token, self.node_inquirer.wrapped_native_token,
+            ):
+                event.extra_data['reserve_owner'] = owner
+            event.notes = f'Deposit {event.amount} {event.asset.symbol_or_name()} into Extrafi lend'  # noqa: E501
+            if owner != event.location_label:
+                event.notes += f' on behalf of {owner}'
+        else:
+            event.event_type = HistoryEventType.WITHDRAWAL
+            event.event_subtype = HistoryEventSubType.WITHDRAW_FROM_PROTOCOL
+            event.notes = f'Withdraw {event.amount} {event.asset.symbol_or_name()} from Extrafi lend'  # noqa: E501
+
         return DEFAULT_EVM_DECODING_OUTPUT
 
     def _farm_name(self, vault_id: int) -> str:
@@ -206,14 +214,6 @@ class ExtrafiCommonDecoder(EvmDecoderInterface, ReloadableCacheDecoderMixin):
             evm_inquirer=self.node_inquirer,
         )
         return f'{token0.symbol_or_name()}-{token1.symbol_or_name()} farm'
-
-    def _handle_pool_events(self, context: DecoderContext) -> EvmDecodingOutput:
-        if context.tx_log.topics[0] == DEPOSITED:
-            return self._decode_deposit_event(context)
-        if context.tx_log.topics[0] == REDEEM:
-            return self._decode_withdrawal_event(context)
-
-        return DEFAULT_EVM_DECODING_OUTPUT
 
     def _handle_claim(self, context: DecoderContext) -> EvmDecodingOutput:
         """Handle claim events for the EXTRA token from the distributor"""
