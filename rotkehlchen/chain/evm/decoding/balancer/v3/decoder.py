@@ -7,7 +7,13 @@ from eth_abi import decode as decode_abi
 from rotkehlchen.assets.utils import asset_normalized_value
 from rotkehlchen.chain.decoding.types import CounterpartyDetails
 from rotkehlchen.chain.decoding.utils import maybe_reshuffle_events
-from rotkehlchen.chain.evm.constants import DEPOSIT_TOPIC_V2, WITHDRAW_TOPIC_V2, ZERO_ADDRESS
+from rotkehlchen.chain.evm.constants import (
+    DEPOSIT_TOPIC,
+    DEPOSIT_TOPIC_V2,
+    WITHDRAW_TOPIC_V2,
+    WITHDRAW_TOPIC_V3,
+    ZERO_ADDRESS,
+)
 from rotkehlchen.chain.evm.decoding.balancer.balancer_cache import (
     read_balancer_pools_and_gauges_from_cache,
 )
@@ -19,6 +25,7 @@ from rotkehlchen.chain.evm.decoding.balancer.constants import (
     BalancerCounterparty,
 )
 from rotkehlchen.chain.evm.decoding.balancer.decoder import BalancerCommonDecoder
+from rotkehlchen.chain.evm.decoding.constants import ERC20_OR_ERC721_TRANSFER
 from rotkehlchen.chain.evm.decoding.structures import (
     DEFAULT_EVM_DECODING_OUTPUT,
     FAILED_ENRICHMENT_OUTPUT,
@@ -33,10 +40,12 @@ from rotkehlchen.constants.resolver import evm_address_to_identifier
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.serialization.deserialize import deserialize_evm_address
-from rotkehlchen.utils.misc import bytes_to_address
+from rotkehlchen.utils.misc import address_to_bytes32, bytes_to_address
 
 from .constants import (
     BALANCER_V3_POOL_ABI,
+    BUFFER_UNWRAP_TOPIC,
+    BUFFER_WRAP_TOPIC,
     CPT_BALANCER_SWAP_V3,
     LIQUIDITY_ADDED_TOPIC,
     LIQUIDITY_AMOUNT_TOLERANCE,
@@ -120,6 +129,94 @@ class Balancerv3CommonDecoder(BalancerCommonDecoder):
         )
         return TransferEnrichmentOutput(matched_counterparty=self.counterparty)
 
+    def _buffered_transfer(
+            self,
+            context: DecoderContext,
+            wrapper: ChecksumEvmAddress,
+            shares: int,
+            owner: str | None,
+    ) -> tuple[ChecksumEvmAddress, int] | None:
+        """Match a vault buffer conversion to its LP leg and the provider's actual transfer.
+
+        A buffer can rebalance in the same transaction. The wrapper's own deposit or
+        withdrawal can therefore differ from what the liquidity provider paid or received.
+        """
+        if (
+            len(context.tx_log.topics) < 3 or len(context.tx_log.topics[2]) != 32 or
+            bytes_to_address(context.tx_log.topics[2]) != owner
+        ):
+            return None
+
+        joining = context.tx_log.topics[0] == LIQUIDITY_ADDED_TOPIC
+        topic = BUFFER_WRAP_TOPIC if joining else BUFFER_UNWRAP_TOPIC
+        amount = None
+        for entry in reversed(context.all_logs) if joining else context.all_logs:
+            if (
+                entry.address != VAULT_ADDRESS or not entry.topics or
+                (entry.log_index >= context.tx_log.log_index if joining else
+                 entry.log_index <= context.tx_log.log_index)
+            ):
+                continue
+            if entry.topics[0] in (LIQUIDITY_ADDED_TOPIC, LIQUIDITY_REMOVED_TOPIC):
+                break  # Other liquidity operations can have identical share amounts.
+            if (
+                entry.topics[0] != topic or len(entry.topics) != 2 or
+                len(entry.topics[1]) != 32 or len(entry.data) != 96 or
+                bytes_to_address(entry.topics[1]) != wrapper
+            ):
+                continue
+
+            raw_in, raw_out = int.from_bytes(entry.data[:32]), int.from_bytes(entry.data[32:64])
+            if (raw_out if joining else raw_in) != shares:
+                continue
+            if amount is not None:
+                return None  # Two conversions can supply the same number of shares.
+            amount = raw_in if joining else raw_out
+
+        if not amount:
+            return None
+
+        # The buffer log identifies shares, but does not name their underlying token.
+        # Require the matching ERC4626 cash flow before taking a wallet leg by amount.
+        vault = address_to_bytes32(VAULT_ADDRESS)
+        wrapper_topics = (
+            [DEPOSIT_TOPIC, vault, vault] if joining else
+            [WITHDRAW_TOPIC_V3, vault, vault, vault]
+        )
+        movements = [
+            entry.data[:32] for entry in context.all_logs if
+            entry.address == wrapper and entry.topics == wrapper_topics and len(entry.data) == 64
+        ]
+        if len(movements) != 1:
+            return None
+
+        # A lending market can pay the vault directly on an ERC4626 withdrawal.
+        transfers = [
+            entry for entry in context.all_logs if
+            len(entry.topics) == 3 and entry.topics[0] == ERC20_OR_ERC721_TRANSFER and
+            len(entry.data) == 32
+        ]
+        underlying = {
+            entry.address for entry in transfers if entry.data == movements[0] and (
+                entry.topics[1:] == [vault, address_to_bytes32(wrapper)] if joining else
+                entry.topics[2] == vault
+            )
+        }
+        if len(underlying) != 1:
+            return None
+
+        # An action item cannot distinguish two wallet transfers of the same token and amount.
+        token = underlying.pop()
+        matches = [
+            entry for entry in transfers if
+            entry.address == token and int.from_bytes(entry.data) == amount and
+            entry.topics[1 if joining else 2] == context.tx_log.topics[2]
+        ]
+        if len(matches) != 1 or matches[0].topics[2 if joining else 1] != vault:
+            return None
+
+        return token, amount
+
     def _decode_liquidity_event(self, context: DecoderContext) -> EvmDecodingOutput:
         """Decode liquidity events (inflow & outflow) for Balancer V3 pools."""
         if context.tx_log.topics[0] not in (LIQUIDITY_ADDED_TOPIC, LIQUIDITY_REMOVED_TOPIC):
@@ -176,16 +273,19 @@ class Balancerv3CommonDecoder(BalancerCommonDecoder):
             types=['uint256', 'uint256[]', 'uint256[]'],
             data=context.tx_log.data,
         )[1]
-        for token_address, amount_raw in zip(pool_tokens, amounts, strict=False):
-            if amount_raw == 0:
+        for token_address, pool_amount in zip(pool_tokens, amounts, strict=False):
+            if pool_amount == 0:
                 continue
 
-            # Match both wrapped and native tokens since
-            # pools may unwrap WETH to ETH and vice-versa
-            amount = asset_normalized_value(
-                amount=amount_raw,
-                asset=(token := self.base.get_or_create_evm_asset(deserialize_evm_address(token_address))),  # noqa: E501
-            )
+            # Discover the registered pool asset even if the wallet transfers its underlying.
+            token = self.base.get_or_create_evm_asset(address := deserialize_evm_address(token_address))  # noqa: E501
+            if (buffered := self._buffered_transfer(
+                context, address, pool_amount, pool_token_event.location_label,
+            )) is not None:
+                token = self.base.get_or_create_evm_asset(buffered[0])
+                amount = asset_normalized_value(amount=buffered[1], asset=token)
+            else:
+                amount = asset_normalized_value(amount=pool_amount, asset=token)
 
             # The deposit/withdrawal transfer may have been decoded before the
             # liquidity event (e.g. joins through the BatchRouter emit the token
@@ -196,6 +296,11 @@ class Balancerv3CommonDecoder(BalancerCommonDecoder):
                 if (
                     event.event_type == from_event_type and
                     event.event_subtype == HistoryEventSubType.NONE and
+                    (buffered is None or (
+                        event.address == VAULT_ADDRESS and
+                        event.location_label == pool_token_event.location_label and
+                        event.amount == amount
+                    )) and
                     # pool exit fees may leave the received transfer a few wei short
                     abs(event.amount - amount) < LIQUIDITY_AMOUNT_TOLERANCE and
                     (
@@ -222,6 +327,7 @@ class Balancerv3CommonDecoder(BalancerCommonDecoder):
                 from_event_subtype=HistoryEventSubType.NONE,
                 amount=amount,
                 asset=token,
+                location_label=pool_token_event.location_label if buffered is not None else None,
                 to_event_type=to_event_type,
                 to_event_subtype=to_event_subtype,
                 to_notes=to_notes_template.format(amount=amount, symbol=token.symbol),
