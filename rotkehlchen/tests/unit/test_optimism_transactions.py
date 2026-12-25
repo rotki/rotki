@@ -920,6 +920,9 @@ def test_add_transaction_by_hash_unresolved_fee(
     (321, {'l1Fee': '0x3e7'}, 321, 0, 1),  # the indexers repair it, no receipt needed
     (None, {'l1Fee': '0x3e7'}, 999, 1, 1),
     (None, {'blockNumber': 106757395, 'l1Fee': '0x3e7'}, 999, 1, 1),
+    (None, {
+        'blockNumber': 106757395, 'transactionHash': '0x' + '00' * 32, 'l1Fee': 999,
+    }, None, 2, 2),
     (None, {'blockNumber': 106757396, 'l1Fee': '0x3e7'}, None, 2, 2),
     (0, {'l1Fee': '0x3e7'}, 0, 0, 1),  # a zero from the indexers is a resolved fee
     (None, {}, None, 2, 2),  # still unresolved, so the second call retries
@@ -952,7 +955,10 @@ def test_existing_receipt_repairs_missing_l1_fee(
 
     with (
         patch.object(optimism_transactions.evm_inquirer, 'maybe_get_l1_fees', return_value=indexer_fee) as indexer_fee_query,  # noqa: E501
-        patch.object(optimism_transactions.evm_inquirer, 'get_transaction_receipt', return_value=receipt) as receipt_query,  # noqa: E501
+        patch.object(
+            optimism_transactions.evm_inquirer, 'get_transaction_receipt',
+            return_value={'transactionHash': str(tx_hash), **receipt},
+        ) as receipt_query,
         patch.object(optimism_transactions.evm_inquirer, 'get_transaction_by_hash') as transaction_query,  # noqa: E501
         optimism_transactions.database.conn.read_ctx() as cursor,
     ):

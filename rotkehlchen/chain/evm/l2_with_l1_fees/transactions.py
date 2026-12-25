@@ -129,6 +129,9 @@ class L2WithL1FeesTransactions(EvmTransactions, ABC):
             # deserializing the whole transaction would ask the indexers again.
             try:
                 receipt = self.evm_inquirer.get_transaction_receipt(tx_hash=tx_hash)
+                if deserialize_evm_tx_hash(receipt['transactionHash']) != tx_hash:
+                    raise DeserializationError('Receipt hash differs from the stored transaction')
+
                 if maybe_read_integer(
                     receipt, 'blockNumber', default_value=evm_tx.block_number,
                 ) != evm_tx.block_number:

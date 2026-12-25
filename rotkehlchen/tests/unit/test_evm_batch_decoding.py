@@ -427,6 +427,7 @@ def test_partial_import_during_rpc(
         assert DBEvmTx(database).get_receipt(cursor, tx.tx_hash, tx.chain_id) is None
 
 
+@pytest.mark.parametrize('with_receipt', [True, False])
 @pytest.mark.parametrize(('stored_fee', 'rpc_fee', 'rpc_block', 'expected_fee'), [
     (None, 123, 42, 123),
     (None, 0, 42, 0),
@@ -437,6 +438,7 @@ def test_partial_import_during_rpc(
 def test_concurrent_l1_fee_import(
         database: DBHandler,
         optimism_transaction_decoder: OptimismTransactionDecoder,
+        with_receipt: bool,
         stored_fee: int | None,
         rpc_fee: int,
         rpc_block: int,
@@ -458,7 +460,8 @@ def test_concurrent_l1_fee_import(
             db.add_transactions(
                 cursor, [L2WithL1FeesTransaction(**vars(tx), l1_fee=stored_fee)], None,
             )
-            db.add_or_ignore_receipt_data(cursor, tx.chain_id, receipt)
+            if with_receipt:
+                db.add_or_ignore_receipt_data(cursor, tx.chain_id, receipt)
 
     def fetch(tx_hash: bytes) -> tuple[EvmTransaction, dict[str, Any]]:
         assert tx_hash == tx.tx_hash
@@ -473,9 +476,17 @@ def test_concurrent_l1_fee_import(
         patch.object(decoder.evm_inquirer, 'get_transaction_by_hash', side_effect=fetch),
         patch.object(decoder.evm_inquirer, 'maybe_get_l1_fees') as indexer,
     ):
+        if not with_receipt and rpc_block != tx.block_number:
+            with pytest.raises(InputError, match='changed during receipt lookup'):
+                next(decoder._transaction_contexts([tx.tx_hash]))
+            with database.conn.read_ctx() as cursor:
+                assert db.get_receipt(cursor, tx.tx_hash, tx.chain_id) is None
+            return
+
         context = next(decoder._transaction_contexts([tx.tx_hash]))
 
     indexer.assert_not_called()
+    assert context.receipt.tx_hash == tx.tx_hash
     assert isinstance(context.transaction, L2WithL1FeesTransaction)
     assert context.transaction.block_number == 42
     assert context.transaction.l1_fee == expected_fee

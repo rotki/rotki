@@ -3,6 +3,7 @@ from abc import ABC
 from collections import defaultdict
 from collections.abc import Callable, Generator, Iterator, Sequence
 from contextlib import contextmanager, nullcontext
+from copy import copy
 from enum import IntEnum
 from functools import wraps
 from threading import Lock
@@ -29,6 +30,7 @@ from rotkehlchen.chain.evm.decoding.constants import (
     ERC1155_TRANSFER_BATCH,
     ERC1155_TRANSFER_SINGLE,
 )
+from rotkehlchen.chain.evm.l2_with_l1_fees.types import L2WithL1FeesTransaction
 from rotkehlchen.chain.evm.types import EvmAccount, EvmIndexer, ReceiptScan
 from rotkehlchen.chain.structures import TimestampOrBlockRange
 from rotkehlchen.concurrency import checkpoint
@@ -1844,6 +1846,22 @@ class EvmTransactions(ABC):  # noqa: B024
             stored = self.dbevmtx.get_transactions_with_receipts(
                 write_cursor, chain_id, [tx_hash],
             ).get(tx_hash)
+            # A partial import can have a resolved fee before its receipt arrives.
+            # Neither the transaction nor the receipt upsert should replace it.
+            if (
+                stored is None and isinstance(transaction, L2WithL1FeesTransaction) and
+                (saved := write_cursor.execute(
+                    'SELECT fees.l1_fee FROM evm_transactions AS tx '
+                    'JOIN optimism_transactions AS fees ON fees.tx_id=tx.identifier '
+                    'WHERE tx.chain_id=? AND tx.tx_hash=? AND tx.block_number=? '
+                    'AND fees.l1_fee IS NOT NULL',
+                    (chain_id.serialize_for_db(), tx_hash, transaction.block_number),
+                ).fetchone()) is not None
+            ):
+                transaction = copy(transaction)
+                transaction.l1_fee = int(saved[0])
+                raw_receipt_data = dict(raw_receipt_data, l1Fee=None)
+
             if stored is None or relevant_address is not None:
                 self.dbevmtx.add_transactions(
                     write_cursor=write_cursor,
