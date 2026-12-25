@@ -11,6 +11,9 @@ from rotkehlchen.accounting.cost_basis.report import (
     query_pnl_report_summary,
 )
 from rotkehlchen.balances.historical import HistoricalBalancesManager
+from rotkehlchen.chain.bitcoin.bch.manager import BitcoinCashManager
+from rotkehlchen.chain.bitcoin.btc.manager import BitcoinManager
+from rotkehlchen.chain.bitcoin.types import BitcoinTx
 from rotkehlchen.constants.assets import A_BCH, A_BSV, A_BTC, A_ETC, A_ETH
 from rotkehlchen.constants.timing import BCH_BSV_FORK_TS, BTC_BCH_FORK_TS, ETH_DAO_FORK_TS
 from rotkehlchen.db.cache import DBCacheStatic, mark_stale_from_ts
@@ -37,7 +40,7 @@ from rotkehlchen.tests.utils.cost_basis_report import (
     run_cost_basis,
 )
 from rotkehlchen.tests.utils.ethereum import TEST_ADDR1, TEST_ADDR2
-from rotkehlchen.types import BTCTxId, CostBasisMethod, Timestamp, TimestampMS
+from rotkehlchen.types import BTCAddress, BTCTxId, CostBasisMethod, Timestamp, TimestampMS
 
 if TYPE_CHECKING:
     from rotkehlchen.assets.asset import Asset
@@ -827,3 +830,68 @@ def test_prefork_transfer_with_one_address_on_bch(
                 'SELECT basis_removed, post_spend_basis_remaining FROM event_cost_basis '
                 'WHERE event_identifier=?', (btc_sale,),
             ).fetchone() == ('100', '0')
+
+
+@pytest.mark.parametrize('wallet_based', [False, True])
+@pytest.mark.parametrize('tracked', ['senders', 'recipients', 'mixed', 'senders_with_fee'])
+@pytest.mark.parametrize('full_on_btc', [False, True])
+def test_prefork_many_to_many(
+        database: DBHandler,
+        wallet_based: bool,
+        tracked: str,
+        full_on_btc: bool,
+) -> None:
+    """Different splits of the same payment preserve the basis at both recipients."""
+    add_accounting_rule(database, HistoryEventType.RECEIVE)
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    buy, transfer, sale = (Timestamp(BTC_BCH_FORK_TS + n) for n in (-2, -1, 1))
+    inputs = {
+        BTCAddress('1KAt6STtisWMMVo5XGdos9P7DBNNsFfjx7'): FVal(1),
+        BTCAddress('1BoatSLRHtKNngkdXEeobR76b53LETtpyT'): FVal(1),
+    }
+    outputs = {
+        BTCAddress('1BpEi6DfDAUFd7GtittLSdBeYJvcoaVggu'): FVal(1),
+        BTCAddress('1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa'): FVal(1),
+    }
+    fee = FVal('0.01') if tracked == 'senders_with_fee' else FVal(0)
+    tx = BitcoinTx('ab' * 32, transfer, 470000, 2 * fee, [], [])
+    btc, bch = BitcoinManager(database), BitcoinCashManager(database)
+    full, partial = (btc, bch) if full_on_btc else (bch, btc)
+    full.tracked_accounts_set = frozenset(inputs | outputs)
+    if tracked == 'mixed':
+        partial.tracked_accounts_set = frozenset((next(iter(inputs)), next(iter(outputs))))
+    else:
+        partial.tracked_accounts_set = frozenset(outputs if tracked == 'recipients' else inputs)
+    purchases = []
+    for address, amount in inputs.items():
+        manager = btc if address in btc.tracked_accounts_set else bch
+        purchases.append(history_event(
+            buy, manager.location, HistoryEventType.RECEIVE, asset=manager.asset,
+            amount=amount + fee, location_label=address,
+        ))
+
+    legs = []
+    for manager in (btc, bch):
+        fees, adjusted = manager._maybe_create_fee_events(
+            tx, {address: amount + fee for address, amount in inputs.items()},
+        )
+        decoded = manager._decode_many_to_many_transfers(tx, adjusted, outputs)
+        assert len(decoded) == (4 if manager is full else 3 if tracked == 'mixed' else 2)
+        for index, event in enumerate(fees + decoded):
+            event.sequence_index = index
+            legs.append(event)
+    *_, sale1, sale2 = run_cost_basis(database, [
+        *purchases,
+        *legs,
+        *(history_event(sale, LOCATION_BITCOIN_CASH, HistoryEventType.SPEND, asset=A_BCH,
+                        amount=1, location_label=address) for address in outputs),
+    ], {(A_BTC, buy): 100, (A_BTC, transfer): 150, (A_BCH, sale): 200},
+        wallet_based_cost_tracking=wallet_based)
+    totals = query_pnl_report_summary(database, HistoryEventFilterQuery.make())['totals']
+    assert FVal(totals['income_taxable_pnl']) == 200 * (1 + fee)
+    assert totals['disposals_taxable_pnl'] == '200'
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT basis_removed, post_spend_basis_remaining FROM event_cost_basis '
+            'WHERE event_identifier IN (?, ?) ORDER BY id', (sale1, sale2),
+        ).fetchall() == [('100', '0' if wallet_based else '100'), ('100', '0')]

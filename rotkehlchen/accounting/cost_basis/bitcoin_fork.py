@@ -7,19 +7,33 @@ from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.assets import A_BCH, A_BTC
 from rotkehlchen.constants.prices import BITCOIN_GENESIS_BLOCK_TS
 from rotkehlchen.constants.timing import BTC_BCH_FORK_TS
-from rotkehlchen.fval import FVal
 from rotkehlchen.history.events.structures.bitcoin_event import BitcoinEvent
-from rotkehlchen.history.events.structures.types import EventDirection, HistoryEventType
+from rotkehlchen.history.events.structures.types import (
+    EventDirection,
+    HistoryEventSubType,
+    HistoryEventType,
+)
 from rotkehlchen.locations.constants import LOCATION_BITCOIN, LOCATION_BITCOIN_CASH
 from rotkehlchen.tasks.historical_balances import Bucket
-from rotkehlchen.types import TimestampMS
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from rotkehlchen.accounting.cost_basis.lots import BucketLots, ConsumedLot
+    from rotkehlchen.fval import FVal
     from rotkehlchen.history.events.structures.base import HistoryBaseEntry
+    from rotkehlchen.types import TimestampMS
 
 
-type _BitcoinEffect = tuple[TimestampMS, str | None, EventDirection, FVal, str | None]
+type _Leg = tuple[HistoryBaseEntry, Bucket]
+
+
+class _BitcoinEffect(NamedTuple):
+    timestamp: TimestampMS
+    address: str | None
+    direction: EventDirection
+    tx_ref: str | None
+    fee: bool
 
 
 class SharedBitcoinTransfer(NamedTuple):
@@ -27,6 +41,46 @@ class SharedBitcoinTransfer(NamedTuple):
     source: Bucket
     incoming: HistoryBaseEntry
     destination: Bucket
+
+
+def _match_address_effects(
+        bitcoin: list[_Leg],
+        cash: list[_Leg],
+        tx_ref: str | None,
+) -> Iterator[tuple[int, _Leg]]:
+    """Match the total at one address before comparing individual decoded amounts.
+
+    For a shared transaction, a single external payment can represent several owned
+    transfers on the other chain. If both endpoints match, the BTC transfer already
+    covers them. Otherwise replace the one-sided BTC event with the split transfers.
+    """
+    if tx_ref and (len(bitcoin) > 1 or len(cash) > 1) and sum(
+        (event.amount for event, _ in bitcoin), start=ZERO,
+    ).is_close(sum((event.amount for event, _ in cash), start=ZERO), max_diff='1e-70'):
+        if all(event.event_type == HistoryEventType.TRANSFER for event, _ in bitcoin):
+            for event, _ in cash:
+                assert event.identifier is not None
+                yield event.identifier, bitcoin[0]
+            return
+
+        if all(event.event_type == HistoryEventType.TRANSFER for event, _ in cash):
+            standalone = [
+                leg for leg in bitcoin
+                if leg[0].event_type in (HistoryEventType.SPEND, HistoryEventType.RECEIVE)
+            ]
+            if len(standalone) == 1:
+                for event, _ in cash:
+                    assert event.identifier is not None
+                    yield event.identifier, standalone[0]
+                return
+
+    by_amount: defaultdict[FVal, list[_Leg]] = defaultdict(list)
+    for leg in bitcoin:
+        by_amount[leg[0].amount].append(leg)
+    for event, _ in cash:
+        if candidates := by_amount.get(event.amount):
+            assert event.identifier is not None
+            yield event.identifier, candidates.pop()
 
 
 def exclude_shared_bitcoin_history(
@@ -42,67 +96,62 @@ def exclude_shared_bitcoin_history(
     if not events or events[0].timestamp >= cutoff:
         return events
 
-    def effects(event: HistoryBaseEntry) -> list[tuple[_BitcoinEffect, Bucket]]:
-        tx_ref = event.tx_ref.lower() if isinstance(event, BitcoinEvent) and event.tx_ref else None
-        return [
-            (
-                (event.timestamp, wallet_pool(bucket).location_label, direction, event.amount, tx_ref),  # noqa: E501
-                bucket,
-            )
-            for bucket, direction in Bucket.from_event(event)
-        ]
-
-    bitcoin: defaultdict[_BitcoinEffect, list[tuple[HistoryBaseEntry, Bucket]]] = defaultdict(list)
+    bitcoin: defaultdict[_BitcoinEffect, list[_Leg]] = defaultdict(list)
+    cash: defaultdict[_BitcoinEffect, list[_Leg]] = defaultdict(list)
+    cash_events: dict[int, tuple[HistoryBaseEntry, list[Bucket]]] = {}
     for event in events:
         if event.timestamp >= cutoff:
             break
-        if event.location == LOCATION_BITCOIN and event.asset == A_BTC and event.location_label:
-            for key, bucket in effects(event):
-                bitcoin[key].append((event, bucket))
-
-    if len(bitcoin) == 0:
-        return events
-
-    excluded: set[int] = set()
-    for event in events:
-        if event.timestamp >= cutoff:
-            break
-        if (
-            event.location != LOCATION_BITCOIN_CASH or event.asset != A_BCH or
-            event.location_label is None or len(legs := effects(event)) == 0
-        ):
+        if not event.location_label:
+            continue
+        if event.location == LOCATION_BITCOIN and event.asset == A_BTC:
+            effects = bitcoin
+        elif event.location == LOCATION_BITCOIN_CASH and event.asset == A_BCH:
+            effects = cash
+        else:
             continue
 
-        assert event.identifier is not None
-        if all(bitcoin.get(key) for key, _ in legs):
-            for key, _ in legs:
-                bitcoin[key].pop()
-            excluded.add(event.identifier)
+        tx_ref = event.tx_ref.lower() if isinstance(event, BitcoinEvent) and event.tx_ref else None
+        legs = Bucket.from_event(event)
+        if effects is cash and legs:
+            assert event.identifier is not None
+            cash_events[event.identifier] = event, [bucket for bucket, _ in legs]
+        for bucket, direction in legs:
+            key = _BitcoinEffect(
+                event.timestamp, wallet_pool(bucket).location_label, direction, tx_ref,
+                event.event_subtype == HistoryEventSubType.FEE,
+            )
+            effects[key].append((event, bucket))
+
+    excluded: set[int] = set()
+    matched: defaultdict[int, dict[EventDirection, _Leg]] = defaultdict(dict)
+    for key in bitcoin.keys() & cash.keys():
+        for identifier, leg in _match_address_effects(bitcoin[key], cash[key], key.tx_ref):
+            matched[identifier][key.direction] = leg
+
+    for identifier, sides in matched.items():
+        event, buckets = cash_events[identifier]
+        if len(sides) == len(buckets):
+            excluded.add(identifier)
         elif (
-            len(legs) == 2 and isinstance(event, BitcoinEvent) and event.tx_ref and
+            len(buckets) == 2 and isinstance(event, BitcoinEvent) and event.tx_ref and
             event.event_type == HistoryEventType.TRANSFER
         ):
-            (out_key, source), (in_key, destination) = legs
-            if bitcoin.get(in_key):
-                incoming, destination = bitcoin[in_key][-1]
-                if incoming.event_type != HistoryEventType.RECEIVE:
-                    continue
-                bitcoin[in_key].pop()
-                assert incoming.identifier is not None
-                excluded.add(incoming.identifier)
-                transfers[event.identifier] = SharedBitcoinTransfer(
-                    event, source, incoming, destination,
-                )
-            elif bitcoin.get(out_key):
-                outgoing, source = bitcoin[out_key][-1]
-                if outgoing.event_type != HistoryEventType.SPEND:
-                    continue
-                bitcoin[out_key].pop()
-                assert outgoing.identifier is not None
-                excluded.add(outgoing.identifier)
-                transfers[event.identifier] = SharedBitcoinTransfer(
-                    outgoing, source, event, destination,
-                )
+            outgoing, source = sides.get(EventDirection.OUT, (event, buckets[0]))
+            incoming, destination = sides.get(EventDirection.IN, (event, buckets[1]))
+            if outgoing is not event and outgoing.event_type != HistoryEventType.SPEND:
+                continue
+            if incoming is not event and incoming.event_type != HistoryEventType.RECEIVE:
+                continue
+            for leg_event in (outgoing, incoming):
+                if leg_event is not event:
+                    assert leg_event.identifier is not None
+                    excluded.add(leg_event.identifier)
+            # A split leg must keep its own amount and event ID on both sides.
+            transfers[identifier] = SharedBitcoinTransfer(
+                outgoing if outgoing.amount == event.amount else event, source,
+                incoming if incoming.amount == event.amount else event, destination,
+            )
 
     return [event for event in events if event.identifier not in excluded]
 
