@@ -11904,6 +11904,89 @@ def test_lp_partial_exits_transit_and_replay(database: DBHandler) -> None:
         assert _rows(database, columns) == expected
 
 
+def test_lp_tiny_lot_allocation_order() -> None:
+    """Retain tiny lot quantities without changing the rounding of monetary amounts."""
+    weights = [
+        (('A', 0), FVal(2)), (('A', 1), FVal(2)),
+        (('B', 0), FVal('1e-12')), (('B', 1), FVal('1e-12')),
+    ]
+    with localcontext(prec=8):
+        for order in itertools.permutations(weights):
+            units = allocate_proportional_total(FVal(1), order, as_units=True)
+            assert sum(units, start=ZERO) == 1
+            assert dict(zip((key for key, _ in order), units, strict=True)) == {
+                ('A', 0): FVal('0.4999998'), ('A', 1): FVal('0.5'),
+                ('B', 0): FVal('1e-7'), ('B', 1): FVal('1e-7'),
+            }
+        assert allocate_proportional_total(FVal(1), weights) == [
+            FVal('0.5'), FVal('0.5'), ZERO, ZERO,
+        ]
+
+
+def test_lp_join_preserves_tiny_lot_cost(database: DBHandler) -> None:
+    """A small part of a deposit can carry substantial cost into a multi-asset mint."""
+    _add_rule(
+        database, HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+        accounting_treatment=TxAccountingTreatment.BASIS_TRANSFER,
+    )
+    with localcontext(prec=8):
+        ids = run_cost_basis(
+            database, [
+                _event(1, '3', HistoryEventType.RECEIVE, asset=A_DAI),
+                _event(2, '0.0000001', HistoryEventType.RECEIVE, asset=A_DAI),
+                _event(3, '2', HistoryEventType.RECEIVE, asset=A_USDC),
+                _event(
+                    4, '3.0000001', HistoryEventType.DEPOSIT,
+                    HistoryEventSubType.DEPOSIT_FOR_WRAPPED, asset=A_DAI,
+                    tx_ref=(tx := make_evm_tx_hash()), counterparty='curve',
+                ),
+                _event(
+                    4, '2', HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+                    asset=A_USDC, tx_ref=tx, sequence_index=1, counterparty='curve',
+                ),
+                _event(
+                    4, '2', HistoryEventType.RECEIVE, HistoryEventSubType.RECEIVE_WRAPPED,
+                    tx_ref=tx, sequence_index=2, counterparty='curve',
+                ),
+                _event(5, '2', HistoryEventType.SPEND),
+            ], price_map={(A_DAI, _ts(1)): 1, (A_DAI, _ts(2)): 30_000_000, (A_USDC, _ts(3)): 3},
+        )
+        consumed, _, basis, remaining = _spend_row(database, str(ids[-1]))
+        assert consumed == [
+            (str(ids[0]), FVal('0.9999999')),
+            (str(ids[1]), FVal('0.0000001')),
+            (str(ids[2]), FVal(1)),
+        ]
+        assert basis == 12 and remaining == ZERO
+
+
+@pytest.mark.parametrize('price', [None, 3])
+def test_lp_exit_preserves_tiny_lots(database: DBHandler, price: int | None) -> None:
+    """A positive source lot smaller than one unit of payout precision still carries its cost."""
+    _lp_exit_rule(database, TxAccountingTreatment.BASIS_TRANSFER)
+    with localcontext(prec=8):
+        ids = run_cost_basis(
+            database, [
+                _event(1, '3', HistoryEventType.RECEIVE),
+                _event(2, '0.0000001', HistoryEventType.RECEIVE),
+                *_lp_exit(3, burn='3.0000001'),
+                _event(4, '1', HistoryEventType.SPEND, asset=A_DAI),
+                _event(4, '2', HistoryEventType.SPEND, asset=A_USDC),
+            ], price_map={
+                (A_ETH, _ts(1)): 4, (A_ETH, _ts(2)): price,
+                (A_DAI, _ts(3)): 1, (A_USDC, _ts(3)): 1,
+            },
+        )
+        for i in (1, 2):
+            consumed, _, basis, remaining = _spend_row(database, str(ids[i + 4]))
+            assert consumed == [
+                (str(ids[0]), FVal(i) - (unit := FVal('0.0000001'))),
+                (str(ids[1]), unit),
+            ]
+            assert basis == i * (FVal(4) + (unit if price is not None else ZERO))
+            assert remaining == ZERO
+
+
 def test_lp_uncovered_burn(database: DBHandler) -> None:
     _lp_exit_rule(database, TxAccountingTreatment.BASIS_TRANSFER)
     ids = run_cost_basis(

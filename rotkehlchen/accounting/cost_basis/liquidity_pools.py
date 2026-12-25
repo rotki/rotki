@@ -176,8 +176,10 @@ def order_pool_cost_basis_events(
 def allocate_proportional_total(
         total: FVal,
         leg_values: Sequence[tuple[tuple[str, int], FVal]],
+        *,
+        as_units: bool = False,
 ) -> list[FVal]:
-    """Sum in canonical order and assign the rounding remainder to the smallest key."""
+    """Assign the remainder to the smallest key and preserve positive lot sizes for units."""
     order = sorted(range(len(leg_values)), key=lambda idx: leg_values[idx][0])
     denominator = sum((leg_values[idx][1] for idx in order), start=ZERO)
     if denominator <= ZERO:
@@ -195,6 +197,15 @@ def allocate_proportional_total(
         for _, value in leg_values
     ]
     amounts[order[0]] += total - sum((amounts[idx] for idx in order), start=ZERO)
+    if as_units and min(amounts) <= ZERO:
+        # A tiny lot can still carry basis. Give it one unit of the common scale from
+        # the largest slice, breaking ties in canonical order to keep totals reproducible.
+        largest = max(order, key=amounts.__getitem__)
+        unit = FVal(quantum)
+        for idx in order:
+            if amounts[idx] <= ZERO < leg_values[idx][1]:
+                amounts[largest] -= unit - amounts[idx]
+                amounts[idx] = unit
     return amounts
 
 
