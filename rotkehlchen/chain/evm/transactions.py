@@ -1,7 +1,7 @@
 import logging
 from abc import ABC
 from collections import defaultdict
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Iterator, Sequence
 from contextlib import contextmanager
 from enum import IntEnum
 from functools import wraps
@@ -29,7 +29,7 @@ from rotkehlchen.chain.evm.decoding.constants import (
     ERC1155_TRANSFER_BATCH,
     ERC1155_TRANSFER_SINGLE,
 )
-from rotkehlchen.chain.evm.types import EvmAccount, EvmIndexer
+from rotkehlchen.chain.evm.types import EvmAccount, EvmIndexer, ReceiptScan
 from rotkehlchen.chain.structures import TimestampOrBlockRange
 from rotkehlchen.concurrency import checkpoint
 from rotkehlchen.constants.resolver import evm_address_to_identifier
@@ -77,7 +77,7 @@ from rotkehlchen.types import (
     deserialize_evm_tx_hash,
 )
 from rotkehlchen.utils.hexbytes import hexstring_to_bytes
-from rotkehlchen.utils.misc import get_chunks, ts_now
+from rotkehlchen.utils.misc import address_to_bytes32, get_chunks, ts_now
 
 if TYPE_CHECKING:
     from rotkehlchen.chain.evm.node_inquirer import EvmNodeInquirer, QueryEnd
@@ -112,6 +112,32 @@ TOKEN_TRANSFER_RANGES: Final[dict[TokenTransferAction, EvmTxRangeType]] = {
     'tokennfttx': 'nfttxs',
     'token1155tx': 'erc1155txs',
 }
+
+
+def _has_indexed_transfer(
+        logs: list[dict[str, Any]],
+        action: TokenTransferAction,
+        address_topic: str,
+) -> bool:
+    """Check that the batch contains the kind of transfer the indexer found for this account."""
+    for entry in logs:
+        topics = entry['topics']
+        if action == 'token1155tx':
+            # TransferSingle and TransferBatch index the operator before the sender and recipient.
+            if (
+                len(topics) == 4 and
+                address_topic in topics[2:4] and
+                hexstring_to_bytes(topics[0]) in ERC1155_TRANSFER_TOPICS
+            ):
+                return True
+        elif (
+            len(topics) == (4 if action == 'tokennfttx' else 3) and
+            address_topic in topics[1:3] and
+            hexstring_to_bytes(topics[0]) == ERC20_OR_ERC721_TRANSFER
+        ):
+            return True
+
+    return False
 
 
 def _erc1155_log_token_ids(log_entry: dict[str, Any]) -> list[int] | None:
@@ -1545,17 +1571,50 @@ class EvmTransactions(ABC):  # noqa: B024
         - RemoteError if the transfers could not be checked.
         """
         end_ts = ts_now()  # shared so that its block is only looked up once
-        return (
-            self._has_only_spam_transfers(address=address, action='tokentx', end_ts=end_ts) and
-            self._has_only_spam_transfers(address=address, action='tokennfttx', end_ts=end_ts) and
-            self._has_only_spam_transfers(address=address, action='token1155tx', end_ts=end_ts)
+        scan = ReceiptScan()
+        return all(
+            self._has_only_spam_transfers(
+                address=address,
+                action=action,
+                end_ts=end_ts,
+                scan=scan,
+            ) for action in TOKEN_TRANSFER_RANGES
         )
+
+    def _iter_spam_check_receipts(
+            self,
+            tx_hashes: list[EVMTxHash],
+            action: TokenTransferAction,
+            address_topic: str,
+            scan: ReceiptScan,
+    ) -> Iterator[tuple[EVMTxHash, dict[str, Any]]]:
+        """Check the first transfer before fetching a batch, since it may establish activity
+        on its own. Keep the individual fallback lazy for the same reason.
+        """
+        if not tx_hashes:
+            return
+
+        yield tx_hashes[0], self.evm_inquirer.get_transaction_receipt(tx_hashes[0], scan=scan)
+        for chunk in get_chunks(tx_hashes[1:], n=RECEIPTS_QUERY_BATCH_SIZE):
+            checkpoint()
+            receipts = (
+                self.evm_inquirer.get_transaction_receipts(tx_hashes=chunk, scan=scan)
+                if len(chunk) > 1 else None
+            )
+            for idx, tx_hash in enumerate(chunk):
+                if receipts is not None and _has_indexed_transfer(
+                    receipts[idx]['logs'], action, address_topic,
+                ):
+                    yield tx_hash, receipts[idx]
+                else:
+                    yield tx_hash, self.evm_inquirer.get_transaction_receipt(tx_hash, scan=scan)
 
     def _has_only_spam_transfers(
             self,
             address: ChecksumEvmAddress,
             action: TokenTransferAction,
             end_ts: Timestamp,
+            scan: ReceiptScan | None = None,
     ) -> bool:
         """
         Queries the token transfers of the given address until end_ts and returns True if it has
@@ -1566,6 +1625,10 @@ class EvmTransactions(ABC):  # noqa: B024
         May raise:
         - RemoteError if the transfers could not be checked.
         """
+        if scan is None:
+            scan = ReceiptScan()
+
+        address_topic = '0x' + address_to_bytes32(address).hex()
         cache_name = {
             'tokentx': LAST_SPAM_TXS_CACHE,
             'tokennfttx': LAST_SPAM_NFT_TXS_CACHE,
@@ -1598,8 +1661,12 @@ class EvmTransactions(ABC):  # noqa: B024
                 action=action,
             ):
                 checkpoint()  # cancellation checkpoint at each pagination boundary
-                for tx_hash in token_tx_hashes:
-                    raw_receipt_data = self.evm_inquirer.get_transaction_receipt(tx_hash)
+                for tx_hash, raw_receipt_data in self._iter_spam_check_receipts(
+                    tx_hashes=token_tx_hashes,
+                    action=action,
+                    address_topic=address_topic,
+                    scan=scan,
+                ):
                     detected_transfers = 0
                     # per receipt, since a contract's verdict depends on its recipients here
                     erc1155_verdicts: dict[ChecksumEvmAddress, bool] = {}

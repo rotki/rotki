@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Final, Literal, NamedTuple
 from eth_utils import is_address, to_checksum_address
 from sqlcipher3 import dbapi2 as sqlcipher
 
+from rotkehlchen.accounting.constants import EVENT_CATEGORY_MAPPINGS, EXCHANGE
 from rotkehlchen.api.websockets.typedefs import (
     HistoricalBalanceProcessingPhase,
     ProgressUpdateSubType,
@@ -75,7 +76,10 @@ from rotkehlchen.history.data_issues.types import (
     RebasingTokenIssuePayload,
     UnmatchedBridgeIssuePayload,
 )
-from rotkehlchen.history.events.structures.base import is_protocol_liquidation_debt_settlement
+from rotkehlchen.history.events.structures.base import (
+    get_event_direction,
+    is_protocol_liquidation_debt_settlement,
+)
 from rotkehlchen.history.events.structures.evm_event import LP_OPERATION_EXTRA_DATA_KEY, EvmEvent
 from rotkehlchen.history.events.structures.onchain_event import OnchainEvent
 from rotkehlchen.history.events.structures.types import (
@@ -296,6 +300,26 @@ class BucketEffectRule(StrEnum):
 type BucketEffects = list[tuple[Bucket, Literal[EventDirection.IN, EventDirection.OUT]]]
 
 
+# After LP profit and The Graph overrides, these families only affect the wallet or
+# have no balance direction. Leave debt settlement and location-dependent categories
+# to the full classifier. Only the direction is shared, never the bound buckets.
+_WALLET_DIRECTIONS: Final[
+    dict[tuple[HistoryEventType, HistoryEventSubType], EventDirection | None]
+] = {
+    (event_type, subtype): get_event_direction(event_type, subtype, for_balance_tracking=True)
+    for event_type in (
+        HistoryEventType.RECEIVE,
+        HistoryEventType.SPEND,
+        HistoryEventType.TRADE,
+        HistoryEventType.MULTI_TRADE,
+        HistoryEventType.INFORMATIONAL,
+        HistoryEventType.EXCHANGE_ADJUSTMENT,
+    )
+    for subtype, categories in EVENT_CATEGORY_MAPPINGS[event_type].items()
+    if subtype != HistoryEventSubType.PAYBACK_DEBT and EXCHANGE not in categories
+}
+
+
 class Bucket(NamedTuple):
     """Represents a unique bucket for tracking historical balances.
 
@@ -390,7 +414,6 @@ class Bucket(NamedTuple):
             )
         event_key = (event.event_type, event.event_subtype)
         counterparty = getattr(event, 'counterparty', None)
-        address = getattr(event, 'address', None)
         if counterparty == CPT_THEGRAPH and event.amount == ZERO:
             return BucketEffectRule.NONE, []  # No evidence of a prior delegation.
 
@@ -413,6 +436,14 @@ class Bucket(NamedTuple):
                 ), EventDirection.IN),
             ]
 
+        if (direction := _WALLET_DIRECTIONS.get(event_key)) is not None:
+            if direction == EventDirection.NEUTRAL:
+                return BucketEffectRule.NO_BALANCE_DIRECTION, []
+            return BucketEffectRule.WALLET, [
+                (cls(location, location_label, wallet_protocol, asset), direction),
+            ]
+
+        address = getattr(event, 'address', None)
         if (  # Bitcoin/BCH events are plain HistoryEvents with no address column, so recover the
             # counterparty from the notes. Without it a transfer between two owned addresses
             # would only debit the sender bucket and never credit the receiver.

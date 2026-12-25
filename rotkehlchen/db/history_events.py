@@ -1102,6 +1102,58 @@ class DBHistoryEvents:
 
         return min_timestamp, len(base_updates) != 0
 
+    def reconcile_swap_fees(
+            self,
+            write_cursor: DBCursor,
+            history: list[HistoryBaseEntry],
+            fee_counts: dict[str, int],
+    ) -> list[HistoryBaseEntry]:
+        """Remove obsolete fees and rebates and return the events safe to refresh.
+
+        Only include groups with complete breakdowns in fee_counts. A grouped edit marks
+        both legs as customized even when the user removed the last fee, leaving no fee
+        row to check. Preserve the entire fee breakdown in that case.
+        """
+        customized_legs: dict[str, set[int]] = defaultdict(set)
+        protected = set()
+        obsolete = []
+        for chunk, placeholders in get_query_chunks(list(fee_counts), SQL_VARIABLE_CHUNK_SIZE - 4):
+            for identifier, group_id, index, customized in write_cursor.execute(
+                'SELECT h.identifier, h.group_identifier, h.sequence_index, m.parent_identifier '
+                'FROM history_events h LEFT JOIN history_events_mappings m '
+                'ON h.identifier=m.parent_identifier AND m.name=? AND m.value=? '
+                f'WHERE h.group_identifier IN ({placeholders}) '
+                'AND (m.parent_identifier IS NOT NULL OR h.subtype IN (?, ?))',
+                (
+                    HISTORY_MAPPING_KEY_STATE, HistoryMappingState.CUSTOMIZED.serialize_for_db(),
+                    *chunk, HistoryEventSubType.FEE.serialize(),
+                    HistoryEventSubType.CASHBACK.serialize(),
+                ),
+            ):
+                if customized is not None:
+                    customized_legs[group_id].add(index)
+                    if index >= 2 or len(customized_legs[group_id]) == 2:
+                        protected.add(group_id)
+                elif index >= 2 + fee_counts[group_id]:
+                    obsolete.append((group_id, identifier))
+
+        for ids, placeholders in get_query_chunks([
+            identifier for group_id, identifier in obsolete if group_id not in protected
+        ]):
+            self.delete_events_and_track(
+                write_cursor=write_cursor,
+                where_clause=f'WHERE identifier IN ({placeholders})',
+                where_bindings=tuple(ids),
+            )
+
+        if len(protected) == 0:
+            return history
+
+        return [
+            event for event in history
+            if event.sequence_index < 2 or event.group_identifier not in protected
+        ]
+
     def add_history_events(
             self,
             write_cursor: DBCursor,

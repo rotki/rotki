@@ -28,16 +28,15 @@ from rotkehlchen.exchanges.exchange import (
 from rotkehlchen.exchanges.regions import BybitRegion
 from rotkehlchen.exchanges.utils import SignatureGeneratorMixin
 from rotkehlchen.fval import FVal
-from rotkehlchen.history.deserialization import deserialize_price
 from rotkehlchen.history.events.structures.asset_movement import (
     AssetMovement,
     create_asset_movement_with_fee,
 )
+from rotkehlchen.history.events.structures.base import HistoryEvent
 from rotkehlchen.history.events.structures.swap import (
     SwapEvent,
-    create_swap_events,
+    create_swap_events_multi_fee,
     deserialize_trade_type_is_buy,
-    get_swap_spend_receive,
 )
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.history.events.utils import create_group_identifier_from_unique_id
@@ -45,7 +44,7 @@ from rotkehlchen.locations.constants import (
     LOCATION_BYBIT,
 )
 from rotkehlchen.logging import RotkehlchenLogsAdapter
-from rotkehlchen.serialization.deserialize import deserialize_fval
+from rotkehlchen.serialization.deserialize import deserialize_fval, deserialize_timestamp
 from rotkehlchen.types import (
     ApiKey,
     ApiSecret,
@@ -58,7 +57,7 @@ from rotkehlchen.utils.misc import combine_dicts, ts_ms_to_sec, ts_now, ts_now_i
 from rotkehlchen.utils.mixins.lockable import protect_with_lock
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterator, Sequence
 
     from rotkehlchen.assets.asset import AssetWithOracles
     from rotkehlchen.db.dbhandler import DBHandler
@@ -117,7 +116,20 @@ def bybit_symbol_to_base_quote(symbol: str) -> tuple[AssetWithOracles, AssetWith
     )
 
 
+def _history_windows(
+        start_ts: Timestamp,
+        end_ts: Timestamp,
+        window_seconds: int,
+) -> Iterator[tuple[int, int]]:
+    """Convert inclusive whole seconds to disjoint, inclusive millisecond windows."""
+    for start in range(start_ts, end_ts + 1, window_seconds):
+        yield start * 1000, min(start + window_seconds, end_ts + 1) * 1000 - 1
+
+
 class Bybit(ExchangeInterface, ExchangeWithRegion, SignatureGeneratorMixin):
+    # Only mark complete seconds as queried. A later fill in the live second is still possible.
+    history_query_delay_seconds = 1
+
     def __init__(
             self,
             name: str,
@@ -343,23 +355,55 @@ class Bybit(ExchangeInterface, ExchangeWithRegion, SignatureGeneratorMixin):
 
         return result
 
+    def _deserialize_spot_fees(
+            self,
+            order: dict[str, Any],
+            spend: AssetAmount,
+            receive: AssetAmount,
+    ) -> list[AssetAmount] | None:
+        """Return signed fees, or None if the breakdown cannot safely replace stored fees."""
+        details = order.get('cumFeeDetail')
+        if details not in (None, '', {}):
+            if not isinstance(details, dict) or not all(details):
+                log.error('Invalid fee details for Bybit order %s: %s', order['orderId'], details)
+                return None
+
+            entries = sorted(details.items())
+        elif (legacy_fee := order.get('cumExecFee')) not in (None, ''):
+            entries = [(order.get('feeCurrency'), legacy_fee)]
+        else:
+            return [] if details == {} else None
+
+        fees = []
+        try:
+            for symbol, value in entries:
+                if not (amount := deserialize_fval(value)).num.is_finite():
+                    raise DeserializationError(f'Invalid fee amount {value}')
+                if amount == ZERO:
+                    continue
+
+                # Legacy spot orders charge the received coin and rebate the spent coin.
+                if symbol in (None, ''):
+                    asset = spend.asset if amount < ZERO else receive.asset
+                else:
+                    asset = asset_from_bybit(symbol)
+                fees.append(AssetAmount(asset, amount))
+        except UnknownAsset as e:
+            self.send_unknown_asset_message(e.identifier, 'trade fee')
+            return None
+        except DeserializationError as e:
+            log.error('Failed to read fee for Bybit order %s: %s', order['orderId'], e)
+            return None
+
+        return fees
+
     def _query_trades(
             self,
             start_ts: Timestamp,
             end_ts: Timestamp,
             event_queue: HistoryEventQueue | None = None,
-    ) -> list[SwapEvent]:
-        """
-        Query trades from bybit in the spot category.
-        The API is limited to query trades up to two years into the past. We can query time ranges
-        but we don't know when to stop querying into the past. What this function does is iterate
-        over the 2 years period moving the queried frame in the maximum allowed time span, that is
-        one week:
-        [start_ts, start_ts + 1w] -> [start_ts + 1w, start_ts + 2w] ->...->[start_ts + n*w, end_ts]
-
-        Since we have a clear limit to stop querying what we do is use the startTime/endTime keys
-        to filter the data that we need.
-        """
+    ) -> list[SwapEvent | HistoryEvent]:
+        """Query finalized spot orders in windows of at most seven days."""
         events = []
         if self.is_unified_account is True:
             # unified account can query up to 2 years into the past
@@ -373,71 +417,88 @@ class Bybit(ExchangeInterface, ExchangeWithRegion, SignatureGeneratorMixin):
 
         if start_ts <= earliest_query_start_ts:
             start_ts = Timestamp(earliest_query_start_ts + 60 * 5)  # 5 minutes safety margin
-            lower_ts = start_ts
 
-        lower_ts, upper_ts = start_ts, Timestamp(start_ts + WEEK_IN_SECONDS)
-        while True:
-            # TODO: Use the execution/list endpoint for trades in order to handle fees.
-            # See https://github.com/orgs/rotki/projects/11?pane=issue&itemId=104934914
+        for start_ms, end_ms in _history_windows(start_ts, end_ts, WEEK_IN_SECONDS):
             raw_data = self._paginated_api_query(
                 endpoint='order/history',
                 options={
                     'category': 'spot',
-                    'startTime': str(ts_sec_to_ms(lower_ts)),
-                    'endTime': str(ts_sec_to_ms(upper_ts)),
+                    'startTime': str(start_ms),
+                    'endTime': str(end_ms),
                     'limit': PAGINATION_LIMIT,
                 },
             )
-            page_events: list[SwapEvent] = []
+            page_events: list[SwapEvent | HistoryEvent] = []
+            fee_counts: dict[str, int] = {}
             for raw_trade in raw_data:
-                if (order_status := raw_trade.get('orderStatus')) != 'Filled':
-                    log.debug(f'Skipping entry {raw_trade} with status {order_status}')
-                    continue  # api doesn't allow to filter by status in the classic spot
-
-                try:
-                    base_asset, quote_asset = bybit_symbol_to_base_quote(raw_trade['symbol'])
-                except (UnknownAsset, KeyError):
-                    log.error(f'Could not read assets from bybit trade {raw_trade}')
+                # A still-open partial fill can change before the order closes.
+                if raw_trade.get('orderStatus') not in ('Filled', 'PartiallyFilledCanceled'):
                     continue
 
                 try:
-                    spend, receive = get_swap_spend_receive(
-                        is_buy=deserialize_trade_type_is_buy(raw_trade['side']),
-                        base_asset=base_asset,
-                        quote_asset=quote_asset,
-                        amount=deserialize_fval(raw_trade['qty']),
-                        rate=deserialize_price(raw_trade['avgPrice' if raw_trade['orderType'] == 'Market' else 'price']),  # noqa: E501
+                    base_asset, quote_asset = bybit_symbol_to_base_quote(raw_trade['symbol'])
+                    # Spot market buys may specify qty in the quote currency. Both execution
+                    # totals are independent of marketUnit and include any price improvement.
+                    base = AssetAmount(base_asset, deserialize_fval(raw_trade['cumExecQty']))
+                    quote = AssetAmount(quote_asset, deserialize_fval(raw_trade['cumExecValue']))
+                    if any(
+                        not leg.amount.num.is_finite() or leg.amount <= ZERO
+                        for leg in (base, quote)
+                    ):
+                        raise DeserializationError('Expected positive execution totals')
+
+                    if not isinstance(side := raw_trade['side'], str):
+                        raise DeserializationError(f'Invalid order side {side}')
+                    if deserialize_trade_type_is_buy(side):
+                        spend, receive = quote, base
+                    else:
+                        spend, receive = base, quote
+
+                    timestamp = TimestampMS(deserialize_timestamp(raw_trade['updatedTime']))
+                    group_id = create_group_identifier_from_unique_id(
+                        location=self.location,
+                        unique_id=raw_trade['orderId'],
                     )
-                    page_events.extend(create_swap_events(
-                        timestamp=TimestampMS(int(raw_trade['updatedTime'])),
+                    if (fees := self._deserialize_spot_fees(raw_trade, spend, receive)) is None:
+                        fees = []  # Refresh the trade legs without touching the stored fees.
+                    else:
+                        fee_counts[group_id] = len(fees)
+
+                    swap = create_swap_events_multi_fee(
+                        timestamp=timestamp,
                         location=self.location,
                         spend=spend,
                         receive=receive,
                         location_label=self.name,
-                        group_identifier=create_group_identifier_from_unique_id(
-                            location=self.location,
-                            unique_id=raw_trade['orderId'],
-                        ),
-                    ))
-                except DeserializationError as e:
-                    log.error(f'{e} when reading rate for bybit trade {raw_trade}')
-                except KeyError as e:
-                    log.error(
-                        f'Failed to deserialize bybit trade {raw_trade} due to missing key {e}. '
-                        'Skipping...',
+                        group_identifier=group_id,
+                        fees=[(fee, None, None) for fee in fees if fee.amount > ZERO],
                     )
+                    page_events.extend(swap)
+                    # Keep all swap fees contiguous for accounting, then credit any rebates.
+                    for index, rebate in enumerate(
+                        (fee for fee in fees if fee.amount < ZERO), start=len(swap),
+                    ):
+                        page_events.append(HistoryEvent(
+                            group_identifier=group_id,
+                            sequence_index=index,
+                            timestamp=timestamp,
+                            location=self.location,
+                            location_label=self.name,
+                            event_type=HistoryEventType.RECEIVE,
+                            event_subtype=HistoryEventSubType.CASHBACK,
+                            asset=rebate.asset,
+                            amount=abs(rebate.amount),
+                            notes='Bybit spot trading fee rebate',
+                        ))
+                except UnknownAsset as e:
+                    self.send_unknown_asset_message(e.identifier, 'trade')
+                except (DeserializationError, KeyError, TypeError) as e:
+                    log.error('Failed to deserialize Bybit trade %s due to %s', raw_trade, e)
 
             if event_queue is None:
                 events.extend(page_events)
             else:
-                event_queue.flush(page_events)
-
-            lower_ts = Timestamp(lower_ts + WEEK_IN_SECONDS)
-            upper_ts = Timestamp(upper_ts + WEEK_IN_SECONDS)
-            if lower_ts >= end_ts:
-                break
-
-            upper_ts = min(upper_ts, end_ts)  # don't query more than needed in last iteration
+                event_queue.flush(page_events, update_existing=True, swap_fee_counts=fee_counts)
 
         return events
 
@@ -623,18 +684,17 @@ class Bybit(ExchangeInterface, ExchangeWithRegion, SignatureGeneratorMixin):
         # The API enforces a max 30-day window per request and defaults to the last 30 days
         # when no time range is given. Iterate in 30-day windows from the floor to end_ts.
         raw_data = []
-        window_start = Timestamp(max(start_ts, BYBIT_LAUNCH_TS))
-        while window_start < end_ts:
-            window_end = Timestamp(min(window_start + BYBIT_MAX_MOVEMENT_WINDOW, end_ts))
+        for start_ms, end_ms in _history_windows(
+            max(start_ts, BYBIT_LAUNCH_TS), end_ts, BYBIT_MAX_MOVEMENT_WINDOW,
+        ):
             raw_data.extend(self._paginated_api_query(
                 endpoint=endpoint,  # type: ignore  # mypy doesn't detect that the string is assigned once
                 options={
                     'limit': PAGINATION_LIMIT,
-                    'startTime': ts_sec_to_ms(window_start),
-                    'endTime': ts_sec_to_ms(window_end),
+                    'startTime': start_ms,
+                    'endTime': end_ms,
                 },
             ))
-            window_start = window_end
 
         movements = []
         for movement in raw_data:
@@ -684,9 +744,9 @@ class Bybit(ExchangeInterface, ExchangeWithRegion, SignatureGeneratorMixin):
             force_refresh: bool = False,
             event_queue: HistoryEventQueue | None = None,
     ) -> tuple[Sequence[HistoryBaseEntry], Timestamp]:
-        """Query deposits and withdrawals sequentially"""
+        """Query movements and spot orders for the same inclusive range."""
         self.first_connection()
-        events: list[AssetMovement | SwapEvent] = []
+        events: list[HistoryBaseEntry] = []
         for event_type in (HistoryEventType.DEPOSIT, HistoryEventType.WITHDRAWAL):
             source_events = self._query_deposits_withdrawals(
                 start_ts=start_ts,
