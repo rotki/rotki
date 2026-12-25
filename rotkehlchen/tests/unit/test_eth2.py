@@ -36,6 +36,7 @@ from rotkehlchen.db.eth2 import DBEth2
 from rotkehlchen.db.evmtx import DBEvmTx
 from rotkehlchen.db.filtering import HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
+from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.externalapis.beaconchain.service import BeaconChainQueryResponse
 from rotkehlchen.feature_flags import ROTKI_ACCOUNTING_UPDATE
@@ -1104,12 +1105,27 @@ def _staking_progress_frames(add_message_mock) -> list[dict]:
     ]
 
 
-@pytest.mark.parametrize('has_recipient', [True, False])
-def test_produced_blocks_query_rewards_once_per_new_block(eth2, database, has_recipient):
-    """The proposal slot and reward recipient suffice without a separate block request."""
+BLOCK_FEE_RECIPIENT: Final = '0x690B9A9E9aa1C9dB991C7721a92d351Db4FaC990'
+
+
+@pytest.mark.parametrize(('slot', 'reference', 'address', 'needs_metadata'), [
+    (12000776, None, BLOCK_FEE_RECIPIENT, False),
+    (12000776, {'slot': 12000776}, BLOCK_FEE_RECIPIENT, False),
+    (12000776, None, None, True),
+    (12000776, None, '', True),
+    (12000776, None, 'invalid', True),
+    (12000776, None, {}, True),
+    (12000777, {'slot': 12000776}, BLOCK_FEE_RECIPIENT, True),
+    (1, None, BLOCK_FEE_RECIPIENT, True),
+    (999999999, None, BLOCK_FEE_RECIPIENT, True),
+    (None, None, BLOCK_FEE_RECIPIENT, True),
+])
+def test_produced_blocks_query_rewards_once_per_new_block(
+        eth2, database, slot, reference, address, needs_metadata,
+):
+    """Only consistent post-merge slots and valid recipients can skip block metadata."""
     beaconchain = eth2.beacon_inquirer.beaconchain
-    recipient = make_evm_address()
-    proposal = {'validator': {'index': 45555}, 'block': 22779700, 'slot': 12000776}
+    proposal = {'validator': {'index': 45555}, 'block': 22779700, 'slot': slot}
     with (
         patch.object(
             beaconchain,
@@ -1118,28 +1134,96 @@ def test_produced_blocks_query_rewards_once_per_new_block(eth2, database, has_re
         ),
         patch.object(beaconchain, '_query_block_data', return_value={
             'timestamp': 1750833335,
-            'fee_recipient': recipient,
+            'fee_recipient': BLOCK_FEE_RECIPIENT,
         }) as block,
         patch.object(beaconchain, '_query_block_rewards', return_value={
             'priority_fees': {
                 'amount': '21063674879423491',
-                'recipient': {'address': recipient} if has_recipient else None,
+                'recipient': {'address': address} if address is not None else None,
             },
+            'consensus_reference': reference,
         }) as rewards,
     ):
         for _ in range(2):  # also skip the stored block on a refetch
             beaconchain.get_and_store_produced_blocks(indices=[45555], update_cache=False)
 
     rewards.assert_called_once_with(22779700)
-    if has_recipient:
-        block.assert_not_called()
-    else:
+    if needs_metadata:
         block.assert_called_once_with(22779700)
+    else:
+        block.assert_not_called()
 
     with database.conn.read_ctx() as cursor:
         assert cursor.execute('SELECT timestamp, location_label, amount FROM history_events').fetchall() == [  # noqa: E501
-            (1750833335000, recipient, '0.021063674879423491'),
+            (1750833335000, BLOCK_FEE_RECIPIENT, '0.021063674879423491'),
         ]
+
+
+@pytest.mark.parametrize('metadata', [
+    {'timestamp': 1750833335, 'fee_recipient': 'bad'},
+    {'timestamp': 1750833335},
+    {'timestamp': 9999999999, 'fee_recipient': BLOCK_FEE_RECIPIENT},
+    {'timestamp': 1, 'fee_recipient': BLOCK_FEE_RECIPIENT},
+    {'timestamp': 'unknown', 'fee_recipient': BLOCK_FEE_RECIPIENT},
+])
+def test_produced_blocks_invalid_metadata(eth2, database, metadata):
+    beaconchain = eth2.beacon_inquirer.beaconchain
+    with (
+        patch.object(beaconchain, '_query_chunked_endpoint_with_cursor_pagination', return_value=[
+            {'validator': {'index': 45555}, 'block': 22779700, 'slot': 12000776},
+        ]),
+        patch.object(beaconchain, '_query_block_rewards', return_value={'fee_recipient': ''}),
+        patch.object(beaconchain, '_query_block_data', return_value=metadata) as block,
+        pytest.raises(RemoteError, match='22779700') as exc,
+    ):
+        beaconchain.get_and_store_produced_blocks(indices=[45555])
+
+    block.assert_called_once_with(22779700)
+    assert exc.value.cause == FailureCause.BAD_DATA
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute('SELECT COUNT(*) FROM history_events').fetchone()[0] == 0
+
+
+@pytest.mark.parametrize('bad_block', ['unknown', True, 123.5, {}, -1, 2**63])
+def test_produced_blocks_invalid_number_preserves_earlier_events(eth2, database, bad_block):
+    beaconchain = eth2.beacon_inquirer.beaconchain
+    proposal = {'validator': {'index': 45555}, 'block': '22779700', 'slot': 12000776}
+    with (
+        patch.object(beaconchain, '_query_chunked_endpoint_with_cursor_pagination', return_value=[
+            proposal, dict(proposal, block=bad_block),
+        ]),
+        patch.object(beaconchain, '_query_block_rewards', return_value={
+            'fee_recipient': make_evm_address(),
+        }) as rewards,
+        pytest.raises(RemoteError, match='block number') as exc,
+    ):
+        beaconchain.get_and_store_produced_blocks(indices=[45555])
+
+    assert exc.value.cause == FailureCause.BAD_DATA
+    rewards.assert_called_once_with(22779700)
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT is_exit_or_blocknumber FROM eth_staking_events_info',
+        ).fetchall() == [(22779700,)]
+        assert database.get_dynamic_cache(
+            cursor, DBCacheDynamic.LAST_PRODUCED_BLOCKS_QUERY_TS, index=45555,
+        ) is None
+
+
+def test_invalid_proposal_triggers_indexer_fallback(eth2):
+    beaconchain = eth2.beacon_inquirer.beaconchain
+    with (
+        patch.object(beaconchain, 'has_api_key', return_value=True),
+        patch.object(beaconchain, '_query_chunked_endpoint_with_cursor_pagination', return_value=[
+            {'validator': {'index': 45555}, 'block': 'unknown'},
+        ]),
+        patch.object(eth2, '_get_and_store_produced_blocks_from_indexers') as fallback,
+    ):
+        eth2.get_and_store_produced_blocks(indices=[45555], update_cache=False)
+
+    fallback.assert_called_once()
+    assert fallback.call_args.kwargs['indices'] == [45555]
+    assert fallback.call_args.kwargs['update_cache'] is False
 
 
 def test_block_productions_report_progress_per_validator(eth2):

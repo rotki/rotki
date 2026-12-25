@@ -19,6 +19,7 @@ from rotkehlchen.chain.ethereum.modules.eth2.progress import (
 from rotkehlchen.chain.ethereum.modules.eth2.structures import ValidatorID
 from rotkehlchen.chain.ethereum.modules.eth2.utils import (
     ETH2_GENESIS_TIMESTAMP,
+    ETH2_MERGE_TIMESTAMP,
     SECONDS_PER_SLOT,
     calculate_query_chunks,
 )
@@ -30,6 +31,7 @@ from rotkehlchen.db.settings import CachedSettings
 from rotkehlchen.db.utils import get_query_chunks
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import APIKeyNotAvailable, RemoteError, cause_for_status
+from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.externalapis.interface import (
     ExternalServiceWithApiKey,
     ExternalServiceWithRecommendedApiKey,
@@ -46,6 +48,7 @@ from rotkehlchen.types import (
     ExternalService,
     SupportedBlockchain,
     Timestamp,
+    TimestampMS,
 )
 from rotkehlchen.user_messages import AuthFailure
 from rotkehlchen.utils.misc import (
@@ -78,6 +81,25 @@ BEACONCHAIN_VALIDATOR_LIMIT_CACHE_TTL: Final = 30 * DAY_IN_SECONDS
 # beaconcha.in only returns finalized proposals, so a block proposed shortly before the last
 # query may not have been returned by it. Re-query a little before it to not miss such blocks.
 PRODUCED_BLOCKS_REQUERY_MARGIN: Final = HOUR_IN_SECONDS
+
+
+def _proposal_block_number(value: object) -> int | None:
+    """Only bind positive SQLite integers. Report invalid entries in proposal order so
+    a bad block doesn't discard earlier valid proposals in the batch.
+    """
+    if isinstance(value, str) and re.fullmatch(r'[0-9]{1,19}', value):
+        value = int(value)
+    return value if type(value) is int and 0 < value < 2**63 else None
+
+
+def _fee_recipient(value: object) -> ChecksumEvmAddress | None:
+    if isinstance(value, str):
+        try:
+            return deserialize_evm_address(value)
+        except DeserializationError:
+            pass  # The other endpoint may still supply a valid address.
+
+    return None
 
 
 @dataclass(frozen=True)
@@ -632,6 +654,52 @@ class BeaconChain(ExternalServiceWithRecommendedApiKey):
             ))
         return groups
 
+    def _produced_block_metadata(
+            self,
+            block_number: int,
+            slot: object,
+            rewards: dict[str, Any],
+    ) -> tuple[TimestampMS, ChecksumEvmAddress]:
+        """Use the fixed post-merge slot time only when rewards corroborate it or omit
+        the slot. Otherwise fetch the execution block once for both fields.
+        """
+        recipient = _fee_recipient(rewards.get('fee_recipient'))
+        if (
+            recipient is None and
+            isinstance(fees := rewards.get('priority_fees'), dict) and
+            isinstance(priority_recipient := fees.get('recipient'), dict)
+        ):
+            recipient = _fee_recipient(priority_recipient.get('address'))
+
+        reference = rewards.get('consensus_reference')
+        reward_slot = reference.get('slot') if isinstance(reference, dict) else None
+        now = ts_now()
+        if (
+            recipient is not None and
+            type(slot) is int and
+            (reward_slot is None or (type(reward_slot) is int and reward_slot == slot))
+        ):
+            slot_timestamp = Timestamp(ETH2_GENESIS_TIMESTAMP + slot * SECONDS_PER_SLOT)
+            if ETH2_MERGE_TIMESTAMP <= slot_timestamp <= now:
+                return ts_sec_to_ms(slot_timestamp), recipient
+
+        block = self._query_block_data(block_number)
+        timestamp = block.get('timestamp') if isinstance(block, dict) else None
+        if type(timestamp) is not int or not ETH2_MERGE_TIMESTAMP <= timestamp <= now:
+            raise RemoteError(
+                f'Invalid beaconcha.in timestamp for block {block_number}: {timestamp!r}',
+                cause=FailureCause.BAD_DATA,
+            )
+
+        recipient = _fee_recipient(block.get('fee_recipient')) or recipient
+        if recipient is None:
+            raise RemoteError(
+                f'Missing or invalid beaconcha.in fee recipient for block {block_number}',
+                cause=FailureCause.BAD_DATA,
+            )
+
+        return ts_sec_to_ms(Timestamp(timestamp)), recipient
+
     def _get_and_store_produced_blocks(
             self,
             indices: list[int],
@@ -683,12 +751,11 @@ class BeaconChain(ExternalServiceWithRecommendedApiKey):
         with self.db.conn.read_ctx() as cursor:
             ethereum_tracked_accounts = self.db.get_blockchain_accounts(cursor).get(SupportedBlockchain.ETHEREUM)  # noqa: E501
         try:
-            block_numbers = list({
-                int(entry['block']) for entry in data if entry.get('block') is not None
-            })
+            block_numbers = [_proposal_block_number(entry.get('block')) for entry in data]
+            unique_blocks = list({number for number in block_numbers if number is not None})
             with self.db.conn.read_ctx() as cursor:
                 known_blocks = {
-                    row[0] for chunk, placeholders in get_query_chunks(data=block_numbers)
+                    row[0] for chunk, placeholders in get_query_chunks(data=unique_blocks)
                     for row in cursor.execute(
                         f'SELECT is_exit_or_blocknumber FROM eth_staking_events_info '
                         f'WHERE is_exit_or_blocknumber IN ({placeholders})',
@@ -696,15 +763,31 @@ class BeaconChain(ExternalServiceWithRecommendedApiKey):
                     )
                 }
 
-            for entry in self._entries_with_validator_progress(data, indices, progress):
-                if entry.get('block') is None or (blocknumber := int(entry['block'])) in known_blocks:  # noqa: E501
+            for entry, blocknumber in zip(
+                    self._entries_with_validator_progress(data, indices, progress),
+                    block_numbers,
+                    strict=True,
+            ):
+                if blocknumber is None:
+                    if entry.get('block') is None:  # missed proposal
+                        continue
+
+                    raise RemoteError(
+                        f"Invalid beaconcha.in block number {entry['block']!r} for "
+                        f"validator {entry.get('validator')}",
+                        cause=FailureCause.BAD_DATA,
+                    )
+
+                if blocknumber in known_blocks:
                     continue
 
                 rewards_data = self._query_block_rewards(blocknumber)
-                priority_fees = rewards_data.get('priority_fees', {})
-                priority_fees_recipient = (
-                    priority_fees.get('recipient', {}) if isinstance(priority_fees, dict) else {}
+                timestamp, fee_recipient = self._produced_block_metadata(
+                    block_number=blocknumber,
+                    slot=entry.get('slot'),
+                    rewards=rewards_data,
                 )
+                priority_fees = rewards_data.get('priority_fees', {})
                 mev_data = rewards_data.get('mev', {})
                 mev_recipient = mev_data.get('recipient', {}) if isinstance(mev_data, dict) else {}
                 block_reward = from_wei(deserialize_fval(
@@ -730,27 +813,6 @@ class BeaconChain(ExternalServiceWithRecommendedApiKey):
                     'beaconcha.in produced blocks',
                 ))
 
-                fee_recipient_raw = rewards_data.get('fee_recipient')
-                if fee_recipient_raw is None and isinstance(priority_fees_recipient, dict):
-                    fee_recipient_raw = priority_fees_recipient.get('address')
-
-                # Post-merge execution timestamps are fixed by the proposal slot.
-                slot = entry.get('slot')
-                if type(slot) is int and slot > 0 and fee_recipient_raw is not None:
-                    timestamp = ts_sec_to_ms(Timestamp(
-                        ETH2_GENESIS_TIMESTAMP + slot * SECONDS_PER_SLOT,
-                    ))
-                else:
-                    block_data = self._query_block_data(blocknumber)
-                    timestamp = ts_sec_to_ms(block_data['timestamp'])
-                    fee_recipient_raw = block_data.get('fee_recipient', fee_recipient_raw)
-
-                if fee_recipient_raw is None:
-                    raise RemoteError(
-                        'Beaconcha.in produced blocks response error. Missing fee recipient',
-                        cause=FailureCause.BAD_DATA,
-                    )
-                fee_recipient = deserialize_evm_address(fee_recipient_raw)
                 proposer_index = entry['validator']['index']
 
                 block_event = EthBlockEvent(

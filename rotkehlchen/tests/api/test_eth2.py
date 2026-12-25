@@ -125,7 +125,7 @@ def _prepare_clean_validators(rotkehlchen_api_server: APIServer) -> None:
 @pytest.mark.parametrize('ethereum_modules', [['eth2']])
 @pytest.mark.freeze_time('2025-06-23 08:00:00 GMT')
 @pytest.mark.parametrize('network_mocking', [False])
-@pytest.mark.usefixtures('force_beacon_rpc_fallback')
+@pytest.mark.usefixtures('force_beacon_rpc_fallback', 'beaconchain_proposal_clock')
 def test_staking_performance(
         rotkehlchen_api_server: APIServer,
         ethereum_accounts: list[ChecksumEvmAddress],

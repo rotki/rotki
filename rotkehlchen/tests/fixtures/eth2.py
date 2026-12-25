@@ -4,6 +4,14 @@ from rotkehlchen.chain.ethereum.modules.eth2.eth2 import Eth2
 from rotkehlchen.tests.utils.mock import patch_eth2_requests
 
 
+@pytest.fixture(name='beaconchain_proposal_clock')
+def fixture_beaconchain_proposal_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Full-history proposal recordings include finalized blocks through February 2026,
+    even when the staking report being tested ends years earlier.
+    """
+    monkeypatch.setattr('rotkehlchen.externalapis.beaconchain.service.ts_now', lambda: 1772323200)
+
+
 @pytest.fixture(name='eth2_mock_data')
 def fixture_eth2_mock_data():
     return {}
