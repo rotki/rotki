@@ -633,54 +633,54 @@ class PendleCommonDecoder(EvmDecoderInterface, ReloadableDecoderMixin):
         ))
 
     def _decode_redeem_interests(self, context: DecoderContext) -> EvmDecodingOutput:
-        """Decode a Pendle redeem interests transaction."""
-        if context.tx_log.topics[0] != REDEEM_TOPIC:
+        """Collapse a matching pair of SY transfers only when redeeming interest."""
+        if (
+                len(context.tx_log.topics) != 4 or
+                context.tx_log.topics[0] != REDEEM_TOPIC or
+                len(context.tx_log.data) != 64
+        ):
             return DEFAULT_EVM_DECODING_OUTPUT
 
-        amount_in = asset_normalized_value(
-            asset=(token_in := self.base.get_token_or_native(bytes_to_address(context.tx_log.topics[3]))),  # noqa: E501
-            amount=int.from_bytes(context.tx_log.data[:32]),
-        )
-        amount_out = asset_normalized_value(
-            asset=(token_out := self.base.get_or_create_evm_token(
+        receiver = bytes_to_address(context.tx_log.topics[2])
+        sy_amount = asset_normalized_value(
+            asset=(sy_token := self.base.get_or_create_evm_token(
                 address=context.tx_log.address,
                 protocol=CPT_PENDLE,
             )),
-            amount=int.from_bytes(context.tx_log.data[32:64]),
+            amount=int.from_bytes(context.tx_log.data[:32]),
         )
-        sy_in_event, sy_out_event = None, None
+        amount_out = asset_normalized_value(
+            asset=(token_out := self.base.get_token_or_native(bytes_to_address(context.tx_log.topics[3]))),  # noqa: E501
+            amount=int.from_bytes(context.tx_log.data[32:]),
+        )
+        sy_in, sy_out, payouts = [], [], []
         for event in context.decoded_events:
-            if event.asset == token_out and event.amount == amount_out:
-                if (
-                        event.event_type == HistoryEventType.RECEIVE and
-                        event.event_subtype == HistoryEventSubType.NONE
-                ):
-                    sy_in_event = event
+            if event.location_label != receiver or event.event_subtype != HistoryEventSubType.NONE:
+                continue
 
-                elif (
-                        event.event_type == HistoryEventType.SPEND and
-                        event.event_subtype == HistoryEventSubType.NONE
-                ):
-                    sy_out_event = event
-
+            if event.asset == sy_token and event.amount == sy_amount:
+                if event.event_type == HistoryEventType.RECEIVE:
+                    sy_in.append(event)
+                elif event.event_type == HistoryEventType.SPEND:
+                    sy_out.append(event)
             elif (
-                    event.asset == token_in and
-                    event.amount == amount_in and
-                    event.event_type == HistoryEventType.RECEIVE and
-                    event.event_subtype == HistoryEventSubType.NONE
+                    event.asset == token_out and
+                    event.amount == amount_out and
+                    event.event_type == HistoryEventType.RECEIVE
             ):
-                event.counterparty = CPT_PENDLE
-                event.event_type = HistoryEventType.WITHDRAWAL
-                event.event_subtype = HistoryEventSubType.WITHDRAW_FROM_PROTOCOL
-                event.notes = f'Withdraw {event.amount} {token_in.symbol} from Pendle'
+                payouts.append(event)
 
-        if not sy_in_event or not sy_out_event:
-            log.error(f'Failed to in & out events of sy token for Pendle redeem interests transaction {context.transaction}')  # noqa: E501
+        # Router exits also emit Redeem. Leave their transfers intact for the later router log.
+        if len(sy_in) != 1 or len(sy_out) != 1 or len(payouts) != 1:
             return DEFAULT_EVM_DECODING_OUTPUT
 
-        # these SY receive/spend events cancel each other out, so we remove them.
-        context.decoded_events.remove(sy_in_event)
-        context.decoded_events.remove(sy_out_event)
+        context.decoded_events.remove(sy_in[0])
+        context.decoded_events.remove(sy_out[0])
+        payout = payouts[0]
+        payout.counterparty = CPT_PENDLE
+        payout.event_type = HistoryEventType.WITHDRAWAL
+        payout.event_subtype = HistoryEventSubType.WITHDRAW_FROM_PROTOCOL
+        payout.notes = f'Withdraw {payout.amount} {token_out.symbol} from Pendle'
         return DEFAULT_EVM_DECODING_OUTPUT
 
     def reload_data(self) -> Mapping[ChecksumEvmAddress, tuple[Any, ...]] | None:
