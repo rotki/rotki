@@ -15,6 +15,7 @@ from rotkehlchen.accounting.cost_basis.base import (
     AverageCostBasisMethod,
     BaseCostBasisMethod,
     CostBasisEvents,
+    remaining_after_consumption,
 )
 from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.errors.serialization import DeserializationError
@@ -509,7 +510,7 @@ class BucketLots[K: Hashable]:
                 basis_per_unit=lot.rate if average_basis is None else average_basis,
                 taxable=False,
             ))
-            remaining -= used
+            remaining = remaining_after_consumption(remaining, used)
             manager.consume_result(used_amount=used, asset=asset, event=event)
             if not is_acb:
                 amount_removed += used

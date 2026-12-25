@@ -11923,6 +11923,102 @@ def test_lp_tiny_lot_allocation_order() -> None:
         ]
 
 
+def test_lp_allocation_reserves_units_for_every_positive_lot() -> None:
+    """One donor can run out of spare units before the last tiny lot is reached."""
+    weights = [
+        *((('A', i), FVal(1)) for i in range(4000)),
+        *((('B', i), FVal('1e-12')) for i in range(2501)),
+    ]
+    with localcontext(prec=8):
+        units = allocate_proportional_total(FVal(1), weights, as_units=True)
+        assert min(units) > ZERO
+        assert units[::-1] == allocate_proportional_total(FVal(1), weights[::-1], as_units=True)
+    assert sum(units, start=ZERO) == 1
+
+
+@pytest.mark.parametrize('total', ['0.99999998', '0.99999999'])
+def test_lp_outer_join_preserves_tiny_leg(database: DBHandler, total: str) -> None:
+    """Even a whole input leg below the common scale must contribute a positive lot."""
+    _add_rule(
+        database, HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+        accounting_treatment=TxAccountingTreatment.BASIS_TRANSFER,
+    )
+    with localcontext(prec=8):
+        ids = run_cost_basis(
+            database, [
+                _event(1, '3', HistoryEventType.RECEIVE, asset=A_DAI),
+                _event(2, '1', HistoryEventType.RECEIVE, asset=A_USDC),
+                _event(
+                    3, '3', HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+                    asset=A_DAI, tx_ref=(tx := make_evm_tx_hash()), counterparty='curve',
+                ),
+                _event(
+                    3, '1', HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+                    asset=A_USDC, tx_ref=tx, sequence_index=1, counterparty='curve',
+                ),
+                _event(
+                    3, total, HistoryEventType.RECEIVE, HistoryEventSubType.RECEIVE_WRAPPED,
+                    tx_ref=tx, sequence_index=2, counterparty='curve',
+                ),
+                _event(4, total, HistoryEventType.SPEND),
+            ], price_map={(A_DAI, _ts(1)): 1, (A_USDC, _ts(2)): '1e-8'},
+        )
+        consumed, _, basis, remaining = _spend_row(database, str(ids[-1]))
+        assert consumed == [
+            (str(ids[0]), FVal(total) - (unit := FVal('1e-8'))), (str(ids[1]), unit),
+        ]
+        assert basis == 3 and remaining == ZERO
+
+
+def test_lp_interleaved_sale_consumes_last_lot(database: DBHandler) -> None:
+    """Subtract across leg scales without dropping the final cost-bearing lot."""
+    _add_rule(
+        database, HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+        accounting_treatment=TxAccountingTreatment.BASIS_TRANSFER,
+    )
+    _add_rule(database, HistoryEventType.SPEND)
+    prices = {
+        (A_DAI, _ts(1)): 1, (A_USDC, _ts(2)): 27,
+        (A_DAI, _ts(3)): 30_000_000, (A_ETH, _ts(5)): 30,
+    }
+    with (
+        localcontext(prec=8),
+        patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', 1),
+    ):
+        ids = run_cost_basis(
+            database, [
+                _event(1, '3', HistoryEventType.RECEIVE, asset=A_DAI),
+                _event(2, '2', HistoryEventType.RECEIVE, asset=A_USDC),
+                _event(3, '1e-7', HistoryEventType.RECEIVE, asset=A_DAI),
+                _event(
+                    4, '3.0000001', HistoryEventType.DEPOSIT,
+                    HistoryEventSubType.DEPOSIT_FOR_WRAPPED, asset=A_DAI,
+                    tx_ref=(tx := make_evm_tx_hash()), counterparty='curve',
+                ),
+                _event(
+                    4, '2', HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+                    asset=A_USDC, tx_ref=tx, sequence_index=1, counterparty='curve',
+                ),
+                _event(
+                    4, '2', HistoryEventType.RECEIVE, HistoryEventSubType.RECEIVE_WRAPPED,
+                    tx_ref=tx, sequence_index=2, counterparty='curve',
+                ),
+                _event(5, '2', HistoryEventType.SPEND),
+            ], price_map=prices,
+        )
+        expected = ([
+            (str(ids[0]), FVal('0.19999999')),
+            (str(ids[1]), FVal('1.8')),
+            (str(ids[2]), FVal('1e-8')),
+        ], ZERO, FVal(60), ZERO)
+        assert _spend_row(database, str(ids[-1])) == expected
+        for stale_from in (_ts_ms(5), _ts_ms(4), _ts_ms(1)):
+            with database.user_write() as cursor:
+                mark_stale_from_ts(cursor, from_ts=stale_from, include_balances=False)
+            run_cost_basis(database, price_map=prices)
+            assert _spend_row(database, str(ids[-1])) == expected
+
+
 def test_lp_join_preserves_tiny_lot_cost(database: DBHandler) -> None:
     """A small part of a deposit can carry substantial cost into a multi-asset mint."""
     _add_rule(

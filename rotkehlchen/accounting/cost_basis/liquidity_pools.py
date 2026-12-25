@@ -2,7 +2,7 @@
 from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass
-from decimal import ROUND_DOWN, Decimal, getcontext
+from decimal import ROUND_DOWN, Decimal, getcontext, localcontext
 from operator import itemgetter
 from typing import TYPE_CHECKING, Final, Literal
 
@@ -189,23 +189,32 @@ def allocate_proportional_total(
     if total == ZERO:
         return [ZERO] * len(order)
 
-    # Different decimal scales can round intermediate sums differently across permutations.
-    # Limit each slice to the finest common scale at which even the full sum fits.
-    quantum = Decimal(1).scaleb(total.num.adjusted() - getcontext().prec + 1)
-    amounts = [
-        FVal((total * value / denominator).num.quantize(quantum, rounding=ROUND_DOWN))
-        for _, value in leg_values
-    ]
-    amounts[order[0]] += total - sum((amounts[idx] for idx in order), start=ZERO)
-    if as_units and min(amounts) <= ZERO:
-        # A tiny lot can still carry basis. Give it one unit of the common scale from
-        # the largest slice, breaking ties in canonical order to keep totals reproducible.
-        largest = max(order, key=amounts.__getitem__)
-        unit = FVal(quantum)
-        for idx in order:
-            if amounts[idx] <= ZERO < leg_values[idx][1]:
-                amounts[largest] -= unit - amounts[idx]
-                amounts[idx] = unit
+    # Use a common scale so permutations keep the same total. For units reserve
+    # at least one step per lot even in a context with very few significant digits.
+    precision = getcontext().prec
+    if as_units:
+        precision = max(precision, len(str(len(order))) + 1)
+    quantum = Decimal(1).scaleb(total.num.adjusted() - precision + 1)
+    shares = [(total * value / denominator).num for _, value in leg_values]
+    # A share just below a power of ten may round up before quantization.
+    with localcontext(prec=precision + len(str(len(order))) + 1):
+        amounts = [FVal(share.quantize(quantum, rounding=ROUND_DOWN)) for share in shares]
+        amounts[order[0]] += total - sum((amounts[idx] for idx in order), start=ZERO)
+        if as_units and min(amounts) <= ZERO:
+            unit = FVal(quantum)
+            needed = ZERO
+            for idx in order:
+                if amounts[idx] <= ZERO < leg_values[idx][1]:
+                    needed += unit - amounts[idx]
+                    amounts[idx] = unit
+
+            # Fund the shortfall in canonical tie order, keeping a step for each donor.
+            for idx in sorted(order, key=amounts.__getitem__, reverse=True):
+                if needed == ZERO:
+                    break
+                donated = min(needed, amounts[idx] - unit)
+                amounts[idx] -= donated
+                needed -= donated
     return amounts
 
 
