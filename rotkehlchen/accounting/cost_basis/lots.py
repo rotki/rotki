@@ -10,9 +10,11 @@ from rotkehlchen.accounting.cost_basis.base import (
     BaseCostBasisMethod,
     CostBasisEvents,
 )
+from rotkehlchen.chain.bitcoin.bch.utils import force_address_to_legacy_address
 from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.fval import FVal
+from rotkehlchen.locations.constants import LOCATION_BITCOIN_CASH
 from rotkehlchen.types import CostBasisMethod, Price, Timestamp
 
 if TYPE_CHECKING:
@@ -21,6 +23,7 @@ if TYPE_CHECKING:
     from rotkehlchen.assets.asset import Asset
     from rotkehlchen.db.settings import DBSettings
     from rotkehlchen.history.events.structures.base import HistoryBaseEntry
+    from rotkehlchen.tasks.historical_balances import Bucket
 
 
 # RECEIVE rows have no consumed lots. The JSON column can instead hold acquisition metadata.
@@ -187,6 +190,15 @@ class ConsumedLot(NamedTuple):
         if self.lot.basis_source is not None:
             result['basis_source'] = self.lot.basis_source.value
         return result
+
+
+def wallet_pool(bucket: Bucket) -> Bucket:
+    """Keep per-wallet pools separate while normalizing BCH CashAddr and legacy aliases."""
+    if bucket.location == LOCATION_BITCOIN_CASH and bucket.location_label:
+        return bucket._replace(
+            location_label=force_address_to_legacy_address(bucket.location_label),
+        )
+    return bucket
 
 
 def transfer_basis(moved: list[ConsumedLot]) -> tuple[list[str], FVal]:
@@ -489,6 +501,66 @@ class BucketLots[K: Hashable]:
         self.deposit_lots(destination, inherited)
         self.add_acb_sources(destination, self.acb_sources(source))
         return True
+
+    def sync_fork_lots(
+            self,
+            source: K,
+            destination: K,
+            genesis: Timestamp,
+            previous: dict[str, FVal],
+    ) -> bool:
+        """Merge only changes since an early fork snapshot, preserving child-side disposals.
+
+        The parent and child can both spend between snapshots. A parent withdrawal can
+        remove at most the quantity of that lot still present on the child.
+        """
+        source, destination = self.pool_key(source), self.pool_key(destination)
+        current: dict[str, FVal] = {}
+        additions: list[ConsumedLot] = []
+        manager = self._buckets[source]
+        # Only the opening snapshot carries the parent average. Later additions enter
+        # at their own rate, since the surviving parent lots are already in the child.
+        average = None if previous else self._average_basis(manager)
+        for lot in manager.get_acquisitions():
+            assert isinstance(lot, Lot)
+            if lot.timestamp < genesis:
+                continue
+
+            old = previous.get(lot.lot_id, ZERO)
+            total = current.get(lot.lot_id, ZERO) + lot.remaining_amount
+            current[lot.lot_id] = total
+            if total > old:
+                additions.append(ConsumedLot(
+                    lot, min(lot.remaining_amount, total - old),
+                    lot.rate if average is None else average, False,
+                ))
+
+        removed = {
+            key: amount - current.get(key, ZERO) for key, amount in previous.items()
+            if amount > current.get(key, ZERO)
+        }
+        previous.clear()
+        previous.update(current)
+        if removed and (child := self._buckets.get(destination)) is not None:
+            # Rebuild only on parent withdrawals. A child ACB pool keeps its own average.
+            child_average = self._average_basis(child)
+            retained = []
+            for lot in child.get_acquisitions():
+                assert isinstance(lot, Lot)
+                debit = min(lot.remaining_amount, removed.get(lot.lot_id, ZERO))
+                if debit:
+                    removed[lot.lot_id] -= debit
+                if lot.remaining_amount > debit:
+                    retained.append(ConsumedLot(
+                        lot, lot.remaining_amount - debit,
+                        lot.rate if child_average is None else child_average, False,
+                    ))
+            self.drop_bucket(destination)
+            self.deposit_lots(destination, retained)
+
+        if additions:
+            self.deposit_lots(destination, additions)
+        return bool(additions)
 
     def preview(
             self,

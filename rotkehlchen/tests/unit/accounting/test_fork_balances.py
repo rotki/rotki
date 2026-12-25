@@ -13,19 +13,22 @@ from rotkehlchen.accounting.cost_basis.report import (
 from rotkehlchen.balances.historical import HistoricalBalancesManager
 from rotkehlchen.constants.assets import A_BCH, A_BSV, A_BTC, A_ETC, A_ETH
 from rotkehlchen.constants.timing import BCH_BSV_FORK_TS, BTC_BCH_FORK_TS, ETH_DAO_FORK_TS
-from rotkehlchen.db.cache import DBCacheStatic
+from rotkehlchen.db.cache import DBCacheStatic, mark_stale_from_ts
 from rotkehlchen.db.filtering import HistoricalBalancesFilterQuery, HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.settings import DBSettings
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.data_issues.diagnostics import trace_bucket
+from rotkehlchen.history.events.structures.asset_movement import AssetMovement
 from rotkehlchen.history.events.structures.bitcoin_event import BitcoinEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.locations.constants import (
     LOCATION_BITCOIN,
     LOCATION_BITCOIN_CASH,
     LOCATION_ETHEREUM,
+    LOCATION_KRAKEN,
 )
+from rotkehlchen.tasks.events import update_asset_movement_matched_event
 from rotkehlchen.tasks.historical_balances import Bucket, process_historical_balances
 from rotkehlchen.tests.unit.accounting.parity.harness import history_event
 from rotkehlchen.tests.utils.cost_basis_report import (
@@ -527,3 +530,174 @@ def test_prefork_shared_bitcoin_income_deduplicated_in_both_modes(
     assert summary_with_distinct['totals']['income_taxable_pnl'] == '300'
     assert summary_with_distinct['totals']['basis_removed'] == '300'
     assert summary_with_distinct['totals']['disposals_taxable_pnl'] == '150'
+
+
+@pytest.mark.parametrize('db_settings', [
+    {'wallet_based_cost_tracking': False},
+    {'wallet_based_cost_tracking': True},
+])
+def test_prefork_matched_bitcoin_receipt(database: DBHandler) -> None:
+    """Matching the BTC receipt changes its type but not the shared chain transaction."""
+    add_accounting_rule(database, HistoryEventType.RECEIVE)
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    buy, sent, received, sale = (Timestamp(BTC_BCH_FORK_TS + n) for n in (-3, -2, -1, 1))
+    events = DBHistoryEvents(database)
+    address = '1BpEi6DfDAUFd7GtittLSdBeYJvcoaVggu'
+    withdrawal = AssetMovement(
+        timestamp=TimestampMS(sent * 1000), location=LOCATION_KRAKEN, location_label='kraken',
+        event_subtype=HistoryEventSubType.SPEND, asset=A_BTC, amount=FVal(1),
+        group_identifier='prefork-withdrawal',
+    )
+    btc, bch = (
+        BitcoinEvent(
+            tx_ref=BTCTxId('aa' * 32), sequence_index=0, timestamp=TimestampMS(received * 1000),
+            location=location, location_label=address, event_type=HistoryEventType.RECEIVE,
+            event_subtype=HistoryEventSubType.NONE, asset=asset, amount=FVal(1),
+        ) for asset, location in ((A_BTC, LOCATION_BITCOIN), (A_BCH, LOCATION_BITCOIN_CASH))
+    )
+    with database.user_write() as cursor:
+        withdrawal.identifier = events.add_history_event(cursor, withdrawal)
+        btc.identifier = events.add_history_event(cursor, btc)
+    update_asset_movement_matched_event(
+        events_db=events, asset_movement=withdrawal, fee_event=None, matched_event=btc,
+        is_deposit=False,
+    )
+    run_cost_basis(database, [
+        history_event(buy, LOCATION_KRAKEN, HistoryEventType.RECEIVE, asset=A_BTC, amount=1,
+                      location_label='kraken'),
+        bch,
+        history_event(sale, LOCATION_BITCOIN_CASH, HistoryEventType.SPEND, asset=A_BCH, amount=1,
+                      location_label=address),
+    ], {(A_BTC, buy): 100, (A_BTC, received): 150, (A_BCH, sale): 200})
+    summary = query_pnl_report_summary(database, HistoryEventFilterQuery.make())
+    assert summary['totals']['income_taxable_pnl'] == '100'
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            "SELECT basis_removed, post_spend_basis_remaining FROM event_cost_basis "
+            "WHERE asset='BCH' AND direction='spend'",
+        ).fetchone() == ('100', '0')
+
+
+@pytest.mark.parametrize('db_settings', [
+    {'wallet_based_cost_tracking': False},
+    {'wallet_based_cost_tracking': True},
+])
+@pytest.mark.parametrize(('method', 'expected'), [
+    (CostBasisMethod.FIFO, [('100', '300'), ('300', '0')]),
+    (CostBasisMethod.LIFO, [('300', '100'), ('100', '0')]),
+    (CostBasisMethod.ACB, [('200', '200'), ('200', '0')]),
+])
+def test_prefork_bch_spend_uses_shared_receipts(
+        database: DBHandler,
+        method: CostBasisMethod,
+        expected: list[tuple[str, str]],
+) -> None:
+    """Distinct BCH spends see the shared lots in order, without reducing BTC holdings."""
+    add_accounting_rule(database, HistoryEventType.RECEIVE)
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    shared, other, before, after = (Timestamp(BTC_BCH_FORK_TS + n) for n in (-3, -2, -1, 1))
+    address = '1BpEi6DfDAUFd7GtittLSdBeYJvcoaVggu'
+    run_cost_basis(database, [
+        history_event(shared, LOCATION_BITCOIN, HistoryEventType.RECEIVE, asset=A_BTC, amount=1,
+                      location_label=address),
+        history_event(shared, LOCATION_BITCOIN_CASH, HistoryEventType.RECEIVE, asset=A_BCH,
+                      amount=1, location_label=address),
+        history_event(other, LOCATION_BITCOIN_CASH, HistoryEventType.RECEIVE, asset=A_BCH,
+                      amount=1, location_label=address),
+        history_event(before, LOCATION_BITCOIN_CASH, HistoryEventType.SPEND, asset=A_BCH,
+                      amount=1, location_label=address),
+        history_event(after, LOCATION_BITCOIN_CASH, HistoryEventType.SPEND, asset=A_BCH,
+                      amount=1, location_label=address),
+        history_event(after, LOCATION_BITCOIN, HistoryEventType.SPEND, asset=A_BTC, amount=1,
+                      location_label=address),
+    ], {(A_BTC, shared): 100, (A_BTC, other): 300, (A_BCH, before): 400, (A_BCH, after): 400,
+        (A_BTC, after): 400}, method)
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            "SELECT basis_removed, post_spend_basis_remaining FROM event_cost_basis "
+            "WHERE asset='BCH' AND direction='spend' ORDER BY timestamp",
+        ).fetchall() == expected
+        assert cursor.execute(
+            "SELECT basis_removed, post_spend_basis_remaining FROM event_cost_basis "
+            "WHERE asset='BTC' AND direction='spend'",
+        ).fetchone() == ('100', '0')
+    summary = query_pnl_report_summary(database, HistoryEventFilterQuery.make())
+    assert summary['totals']['income_taxable_pnl'] == '400'
+
+
+@pytest.mark.parametrize('db_settings', [{'wallet_based_cost_tracking': True}])
+def test_bch_acb_price_issue_across_address_formats(database: DBHandler) -> None:
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    buy, missing, sale = (Timestamp(BTC_BCH_FORK_TS + n) for n in (1, 2, 3))
+    legacy = '1BpEi6DfDAUFd7GtittLSdBeYJvcoaVggu'
+    cash = 'bitcoincash:qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6a'
+    _, unpriced, sold = run_cost_basis(database, [
+        history_event(buy, LOCATION_BITCOIN_CASH, HistoryEventType.RECEIVE, asset=A_BCH,
+                      amount=1, location_label=legacy),
+        history_event(missing, LOCATION_BITCOIN_CASH, HistoryEventType.RECEIVE, asset=A_BCH,
+                      amount=1, location_label=cash),
+        history_event(sale, LOCATION_BITCOIN_CASH, HistoryEventType.SPEND, asset=A_BCH,
+                      amount=1, location_label=legacy),
+    ], {(A_BCH, buy): 100, (A_BCH, sale): 200}, CostBasisMethod.ACB)
+    dependencies = PnlPriceDependencies()
+    sale_filter = HistoryEventFilterQuery.make(from_ts=sale, location_labels=[legacy])
+    assert len(query_pnl_report_open_issue_ids(
+        database, sale_filter, price_dependencies=dependencies,
+    )) == 1
+    assert dependencies.impact(unpriced) == {
+        'direct': False, 'affected_events_count': 1, 'affected_event_ids': [sold],
+    }
+    assert query_pnl_report_summary(database, sale_filter)['totals']['basis_removed'] == '50'
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT location_label FROM event_cost_basis WHERE event_identifier=?', (unpriced,),
+        ).fetchone() == (cash,)
+
+
+@pytest.mark.parametrize('method', [CostBasisMethod.FIFO, CostBasisMethod.ACB])
+def test_prefork_bch_checkpoint_reconciles_later_btc_activity(
+        database: DBHandler,
+        method: CostBasisMethod,
+) -> None:
+    """Apply parent changes once after a BCH-only spend, including on checkpoint replay."""
+    buy, spend, debit, refill, sale = (Timestamp(BTC_BCH_FORK_TS + n) for n in (-4, -3, -2, -1, 1))
+    address = '1BpEi6DfDAUFd7GtittLSdBeYJvcoaVggu'
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    with patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', 1):
+        run_cost_basis(database, [
+            history_event(buy, LOCATION_BITCOIN, HistoryEventType.RECEIVE, asset=A_BTC,
+                          amount=2, location_label=address),
+            history_event(buy, LOCATION_BITCOIN_CASH, HistoryEventType.RECEIVE, asset=A_BCH,
+                          amount=2, location_label=address),
+            history_event(spend, LOCATION_BITCOIN_CASH, HistoryEventType.SPEND, asset=A_BCH,
+                          amount=1, location_label=address),
+            history_event(debit, LOCATION_BITCOIN, HistoryEventType.SPEND, asset=A_BTC,
+                          amount='0.5', location_label=address),
+            history_event(refill, LOCATION_BITCOIN, HistoryEventType.RECEIVE, asset=A_BTC,
+                          amount=1, location_label=address),
+            history_event(sale, LOCATION_BITCOIN_CASH, HistoryEventType.SPEND, asset=A_BCH,
+                          amount='1.5', location_label=address),
+        ], prices := {
+            (A_BTC, buy): 100, (A_BCH, spend): 200, (A_BTC, debit): 200,
+            (A_BTC, refill): 300, (A_BCH, sale): 400,
+        }, method)
+
+    def bch_spends() -> list[tuple[str, str]]:
+        with database.conn.read_ctx() as cursor:
+            return cursor.execute(
+                "SELECT basis_removed, post_spend_basis_remaining FROM event_cost_basis "
+                "WHERE asset='BCH' AND direction='spend' ORDER BY timestamp",
+            ).fetchall()
+
+    initial = bch_spends()
+    first, (removed, remaining) = initial
+    assert first == ('100', '100')
+    assert FVal(removed).is_close(FVal(350))
+    assert remaining == '0'
+    with database.user_write() as cursor:
+        assert cursor.execute(
+            'SELECT 1 FROM cost_basis_checkpoints WHERE timestamp=?', (debit * 1000,),
+        ).fetchone() is not None
+        mark_stale_from_ts(cursor, from_ts=debit * 1000, include_balances=False)
+    run_cost_basis(database, price_map=prices)
+    assert bch_spends() == initial

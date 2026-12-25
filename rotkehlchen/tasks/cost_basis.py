@@ -60,6 +60,7 @@ from rotkehlchen.accounting.cost_basis.lots import (
     Eth2ReceiveBreakdown,
     Eth2TransferSlice,
     transfer_basis,
+    wallet_pool,
 )
 from rotkehlchen.accounting.cost_basis.matched_transfers import (
     ASSET_MOVEMENT_TRANSIT_LOCATION,
@@ -106,6 +107,7 @@ from rotkehlchen.chain.evm.decoding.thegraph.constants import CPT_THEGRAPH
 from rotkehlchen.concurrency import TaskCancelledError, checkpoint
 from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.constants.assets import A_BCH, A_BTC, A_ETH2, A_KFEE
+from rotkehlchen.constants.prices import BITCOIN_GENESIS_BLOCK_TS
 from rotkehlchen.constants.timing import BTC_BCH_FORK_TS, HOUR_IN_SECONDS
 from rotkehlchen.db.cache import DBCacheStatic, invalidate_deleted_event_caches
 from rotkehlchen.db.constants import (
@@ -252,9 +254,9 @@ def _exclude_shared_bitcoin_history(events: list[HistoryBaseEntry]) -> list[Hist
     """Both BTC and BCH share the same pre-split chain history.
 
     BCH nodes also return the shared pre-fork transactions. Only skip those duplicates when the
-    corresponding BTC history is present so taxable events are recognized once in either mode
-    while fork inheritance supplies the BCH opening lots and BCH-only addresses or distinct
-    transactions stay intact.
+    corresponding BTC history is present. Match by movement direction because linking a
+    withdrawal reclassifies the BTC receipt. A distinct BCH spend draws from the shared
+    holdings early, with any later BTC changes reconciled at the fork.
     """
     cutoff = BTC_BCH_FORK_TS * 1000
     if not events or events[0].timestamp >= cutoff:
@@ -264,7 +266,7 @@ def _exclude_shared_bitcoin_history(events: list[HistoryBaseEntry]) -> list[Hist
         (
             event.timestamp,
             event.location_label,
-            event.event_type,
+            event.maybe_get_direction(for_balance_tracking=True),
             event.amount,
             event.tx_ref.lower() if isinstance(event, BitcoinEvent) and event.tx_ref else None,
         )
@@ -284,7 +286,7 @@ def _exclude_shared_bitcoin_history(events: list[HistoryBaseEntry]) -> list[Hist
             key = (
                 event.timestamp,
                 force_address_to_legacy_address(event.location_label),
-                event.event_type,
+                event.maybe_get_direction(for_balance_tracking=True),
                 event.amount,
                 event.tx_ref.lower() if isinstance(event, BitcoinEvent) and event.tx_ref else None,
             )
@@ -293,15 +295,6 @@ def _exclude_shared_bitcoin_history(events: list[HistoryBaseEntry]) -> list[Hist
                 continue
         filtered.append(event)
     return filtered
-
-
-def _wallet_pool(bucket: Bucket) -> Bucket:
-    """Keep per-wallet pools separate while normalizing BCH CashAddr and legacy aliases."""
-    if bucket.location == LOCATION_BITCOIN_CASH and bucket.location_label:
-        return bucket._replace(
-            location_label=force_address_to_legacy_address(bucket.location_label),
-        )
-    return bucket
 
 
 def _global_pool(bucket: Bucket) -> Bucket:
@@ -582,7 +575,7 @@ class _CostBasisPass:
         self.borrowing = Borrowing()
         self.lots = BucketLots[Bucket](
             settings,
-            pool_key=_wallet_pool if settings.wallet_based_cost_tracking else _global_pool,
+            pool_key=wallet_pool if settings.wallet_based_cost_tracking else _global_pool,
         )
         self.rows: list[CostBasisRow] = []
         # A partial spend leaves every price in the average, even for fully consumed lots.
@@ -591,6 +584,7 @@ class _CostBasisPass:
         } if settings.cost_basis_method == CostBasisMethod.ACB else {}
         self.acb_receipts: dict[Bucket, list[int]] = {}
         self.inherited_receipts: dict[Bucket, list[int]] = {}
+        self.prefork_btc_lots: dict[Bucket, dict[str, FVal]] = {}
         self.blocked_buckets: set[Bucket] = set()
         self.invalid_amount_event_ids: set[int] = set()
         self.issue_keys: dict[IssueKind, set[EventIssueKey]] = {
@@ -1585,6 +1579,17 @@ class _CostBasisPass:
         for fee_id, entry in fee_proceeds:
             self._swap_proceeds[fee_id] = entry
 
+    def sync_prefork_bitcoin(self, source: Bucket, child: Bucket) -> None:
+        """Make shared holdings available to a distinct BCH spend before the chain split."""
+        if not self.lots.sync_fork_lots(
+            source, child, BITCOIN_GENESIS_BLOCK_TS, self.prefork_btc_lots.setdefault(source, {}),
+        ):
+            return
+
+        if sources := self.acb_receipts.pop(source, None):
+            self.inherited_receipts.setdefault(child, []).extend(sources)
+            self.acb_receipts.setdefault(child, []).extend(sources)
+
     def track_acb_receipt(self, bucket: Bucket, timestamp: TimestampMS, event_id: int) -> None:
         if timestamp < self.acb_forks.get(bucket.asset, 0):
             self.acb_receipts.setdefault(self.lots.pool_key(bucket), []).append(event_id)
@@ -2185,6 +2190,15 @@ class _CostBasisPass:
         the rule counts the entire amount as spent. The lots are consumed in any case.
         """
         assert event.identifier is not None
+        if (
+            timestamp < BTC_BCH_FORK_TS and event.location == LOCATION_BITCOIN_CASH and
+            event.asset == A_BCH and A_BTC.identifier not in self.ignored_asset_ids
+        ):
+            child = self.lots.pool_key(bucket)
+            source = self.lots.pool_key(child._replace(location=LOCATION_BITCOIN, asset='BTC'))
+            if source not in self.blocked_buckets and self.lots.has_bucket(source):
+                self.sync_prefork_bitcoin(source, child)
+
         interest = self.borrowing.apply(event)
         swap_proceeds = self._swap_proceeds.pop(event.identifier, None)
         result = self.lots.spend(
@@ -2544,6 +2558,10 @@ class _CostBasisPass:
             'buckets': [[list(bucket), state] for bucket, state in buckets],
             'acb_receipts': list(self.acb_receipts.items()),
             'inherited_receipts': list(self.inherited_receipts.items()),
+            'prefork_btc_lots': [
+                (bucket, {key: str(amount) for key, amount in amounts.items()})
+                for bucket, amounts in self.prefork_btc_lots.items()
+            ],
             'blocked_buckets': [list(bucket) for bucket in self.blocked_buckets],
             'invalid_amount_event_ids': list(self.invalid_amount_event_ids),
             'events_since_interval': events_since_interval,
@@ -2569,6 +2587,10 @@ class _CostBasisPass:
         )
         self.acb_receipts = {Bucket(*k): v for k, v in state.get('acb_receipts', ())}
         self.inherited_receipts = {Bucket(*k): v for k, v in state.get('inherited_receipts', ())}
+        self.prefork_btc_lots = {
+            Bucket(*bucket): {key: FVal(amount) for key, amount in amounts.items()}
+            for bucket, amounts in state.get('prefork_btc_lots', ())
+        }
         self.blocked_buckets = set(starmap(Bucket, state['blocked_buckets']))
         self.invalid_amount_event_ids = set(state['invalid_amount_event_ids'])
         self.borrowing.principal = {
@@ -4475,8 +4497,6 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
         while forks and forks[0].timestamp <= through:
             fork = forks.pop(0)
             lots = cost_basis_pass.lots
-            # _exclude_shared_bitcoin_history already removed duplicate payments. A remaining
-            # BCH lot at the same address is distinct and must coexist with the inherited lots.
             for source in lots.buckets():
                 if source.asset != fork.parent:
                     continue
@@ -4484,9 +4504,17 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
                 child = fork.destination(source)
                 if (
                     child in cost_basis_pass.blocked_buckets or
-                    source in cost_basis_pass.blocked_buckets or
-                    lots.amount_remaining(source) == ZERO
+                    source in cost_basis_pass.blocked_buckets
                 ):
+                    continue
+
+                if source in cost_basis_pass.prefork_btc_lots:
+                    cost_basis_pass.sync_prefork_bitcoin(source, child)
+                    del cost_basis_pass.prefork_btc_lots[source]
+                    last_applied = fork.timestamp
+                    continue
+
+                if lots.amount_remaining(source) == ZERO:
                     continue
 
                 if lots.inherit_lots(source, child, fork.genesis):

@@ -34,6 +34,7 @@ from rotkehlchen.accounting.cost_basis.lots import (
     CostBasisDirection,
     Eth2ReceiveBreakdown,
     Eth2TransferSlice,
+    wallet_pool,
 )
 from rotkehlchen.accounting.cost_basis.pnl import (
     BUILTIN_RULE_FREE_ENTRY_TYPES,
@@ -45,6 +46,7 @@ from rotkehlchen.accounting.cost_basis.pnl import (
 from rotkehlchen.accounting.cost_basis.rules import CostBasisRules
 from rotkehlchen.accounting.cost_basis.swap_lookahead import event_buckets
 from rotkehlchen.assets.asset import Asset
+from rotkehlchen.chain.bitcoin.bch.utils import legacy_to_cash_address
 from rotkehlchen.chain.ethereum.modules.eth2.constants import CPT_ETH2
 from rotkehlchen.chain.evm.accounting.structures import TxAccountingTreatment
 from rotkehlchen.chain.evm.decoding.thegraph.constants import CPT_THEGRAPH
@@ -64,7 +66,7 @@ from rotkehlchen.history.events.structures.types import (
     HistoryEventSubType,
     HistoryEventType,
 )
-from rotkehlchen.locations.constants import LOCATION_KRAKEN
+from rotkehlchen.locations.constants import LOCATION_BITCOIN_CASH, LOCATION_KRAKEN
 from rotkehlchen.tasks.historical_balances import (
     HYPERCORE_BUCKET_PROTOCOL,
     Bucket,
@@ -1503,6 +1505,21 @@ def _iter_acb_pool_receipts(
     if isinstance(pool, Bucket):
         condition = 'location = ? AND location_label IS ? AND protocol IS ? AND asset = ?'
         bindings: tuple[str | None, ...] = pool
+        if (
+            pool.location == LOCATION_BITCOIN_CASH and pool.location_label and
+            (cash_address := legacy_to_cash_address(pool.location_label)) is not None
+        ):
+            # Keep original labels on history rows and seek all spellings via the bucket index.
+            cash = str(cash_address)
+            payload = cash.split(':', 1)[1]
+            condition = (
+                'location = ? AND location_label IN (?, ?, ?, ?, ?) '
+                'AND protocol IS ? AND asset = ?'
+            )
+            bindings = (
+                pool.location, pool.location_label, cash, cash.upper(), payload, payload.upper(),
+                pool.protocol, pool.asset,
+            )
     else:
         condition = 'asset = ? AND (protocol IS NULL OR protocol = ?)'
         bindings = (pool, HYPERCORE_BUCKET_PROTOCOL)
@@ -1583,7 +1600,7 @@ def _load_lot_lineage(
                 settings.wallet_based_cost_tracking or
                 bucket.protocol not in (None, HYPERCORE_BUCKET_PROTOCOL)
             ):
-                acb_batch[bucket].update(spend_ids)
+                acb_batch[wallet_pool(bucket)].update(spend_ids)
             else:
                 acb_batch[bucket.asset].update(spend_ids)
         pending.acb_spends.clear()
