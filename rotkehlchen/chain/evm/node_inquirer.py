@@ -144,6 +144,18 @@ log = RotkehlchenLogsAdapter(logger)
 MIN_NODES_CONFIRMING_REVERT: Final = 2
 
 
+def _valid_receipt_logs(logs: Any) -> bool:
+    """Check the log fields used by transfer detection before trusting a receipt batch."""
+    return isinstance(logs, list) and all(
+        isinstance(entry, dict) and
+        isinstance(entry.get('address'), str) and
+        isinstance(entry.get('data'), str) and
+        isinstance(topics := entry.get('topics'), list) and
+        all(isinstance(topic, str) for topic in topics)
+        for entry in logs
+    )
+
+
 def _is_contract_revert(error: ContractLogicError) -> bool:
     """Tell an on-chain revert from a provider error that web3 reports as a revert.
 
@@ -1230,6 +1242,7 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
             self,
             web3: Web3 | None,
             tx_hashes: Sequence[EVMTxHash],
+            batch_rejections: set[Web3] | None = None,
     ) -> list[dict[str, Any]]:
         """Queries the receipts for all tx_hashes from a single node in one batched
         JSON-RPC request and returns them in the order of the given hashes.
@@ -1255,6 +1268,20 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
                 for tx_hash in batched_hashes:
                     batch.add(web3.eth.get_transaction_receipt(tx_hash))  # type: ignore
                 results = batch.execute()
+        except requests.ReadTimeout as e:
+            # Slow batches need not mean the node is unreachable for individual receipts.
+            raise RemoteError(
+                f'Batched receipt query timed out on {self.chain_name}',
+                cause=FailureCause.NETWORK,
+            ) from e
+        except requests.HTTPError as e:
+            if (
+                batch_rejections is not None and
+                e.response is not None and
+                e.response.status_code == 400
+            ):
+                batch_rejections.add(web3)
+            raise
         except (Web3Exception, KeyError) as e:
             if isinstance(e, TransactionNotFound):
                 raise  # the node is missing a receipt. Handled by _query() as documented
@@ -1275,15 +1302,30 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
             )
 
         results_iter = iter(results)
-        return [
-            FAKE_GENESIS_TX_RECEIPT if tx_hash == GENESIS_HASH else process_result(next(results_iter))  # noqa: E501
-            for tx_hash in tx_hashes
-        ]
+        receipts = []
+        for tx_hash in tx_hashes:
+            if tx_hash == GENESIS_HASH:
+                receipts.append(FAKE_GENESIS_TX_RECEIPT)
+                continue
+
+            if (
+                not isinstance(result := next(results_iter), Mapping) or
+                (receipt := process_result(result)).get('transactionHash') != tx_hash.hex() or
+                not _valid_receipt_logs(receipt.get('logs'))
+            ):
+                raise RemoteError(
+                    f'Invalid batched {self.chain_name} receipt for {tx_hash!s}',
+                    cause=FailureCause.BAD_DATA,
+                )
+            receipts.append(receipt)
+
+        return receipts
 
     def get_transaction_receipts(
             self,
             tx_hashes: Sequence[EVMTxHash],
             call_order: Sequence[WeightedNode] | None = None,
+            batch_rejections: set[Web3] | None = None,
     ) -> list[dict[str, Any]] | None:
         """Retrieves the receipts for the given tx hashes with a single batched JSON-RPC
         request per attempted node and returns them in the order of the given hashes.
@@ -1292,7 +1334,8 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
         support batching and old receipts may be missing from pruned nodes. Returns None
         if no such node exists or none of them could serve the full batch, in which case
         the caller should fall back to per-tx queries which can also use indexers and
-        handle single missing receipts.
+        handle single missing receipts. Pass the same batch_rejections set across pages
+        to skip nodes that rejected a batch with HTTP 400 for the rest of the scan.
         """
         if len(tx_hashes) == 0:
             return []
@@ -1300,7 +1343,8 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
         web3_call_order = [
             node for node in (call_order if call_order is not None else self.default_call_order())
             if (rpc_node := self.rpc_mapping.get(node.node_info)) is not None and
-            rpc_node.is_pruned is False
+            rpc_node.is_pruned is False and
+            (batch_rejections is None or rpc_node.rpc_client not in batch_rejections)
         ]
         if len(web3_call_order) == 0:
             return None
@@ -1310,6 +1354,7 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
                 method=self._get_transaction_receipts,
                 call_order=web3_call_order,
                 tx_hashes=tx_hashes,
+                batch_rejections=batch_rejections,
             )
         except RemoteError:
             return None

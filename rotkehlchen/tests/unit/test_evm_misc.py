@@ -3,7 +3,9 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 import pytest
+import requests
 from eth_abi import encode as encode_abi
+from web3 import HTTPProvider, Web3
 
 from rotkehlchen.assets.asset import EvmToken
 from rotkehlchen.chain.evm.constants import EVM_ADDRESS_REGEX
@@ -24,6 +26,7 @@ from rotkehlchen.chain.evm.types import (
     asset_id_is_evm_token,
     string_to_evm_address,
 )
+from rotkehlchen.chain.mixins.rpc_nodes import RPCNode
 from rotkehlchen.constants import ONE
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import (
@@ -471,9 +474,77 @@ def test_spam_receipt_batching(
     if active_at == 0:
         batch.assert_not_called()
     else:
-        batch.assert_called_once_with(tx_hashes=hashes[1:-1])
+        batch.assert_called_once_with(tx_hashes=hashes[1:-1], batch_rejections=set())
 
     assert [call.args[0] for call in single.call_args_list] == [hashes[i] for i in single_indices]
+
+
+@pytest.mark.parametrize('failure', [
+    'duplicate', 'missing_logs', 'invalid_log', 'timeout', 'missing_receipt', 'rejected', None,
+])
+def test_spam_receipt_batch_fallback(
+        ethereum_manager: EthereumManager,
+        failure: str | None,
+) -> None:
+    """Only the last receipt establishes activity. Only an explicit rejection should
+    prevent trying another batch on the next page.
+    """
+    inquirer = ethereum_manager.node_inquirer
+    node = NodeName('test', 'http://node.invalid', True, SupportedBlockchain.ETHEREUM)
+    nodes = [WeightedNode(node, True, ONE)]
+    provider = HTTPProvider(node.endpoint)
+    inquirer.rpc_mapping[node] = RPCNode(Web3(provider), is_pruned=False, is_archive=True)
+    hashes = [make_evm_tx_hash() for _ in range(6)]
+    pages = [hashes[:3], hashes[3:]]
+    transfer = {
+        'topics': ['0x' + ERC20_OR_ERC721_TRANSFER.hex(), '0x' + '00' * 32, '0x' + '00' * 32],
+        'address': make_evm_address(),
+        'data': '0x',
+    }
+
+    def receipt(tx_hash: str) -> dict[str, Any]:
+        count = 1 if tx_hash == hashes[-1].hex() else MULTISEND_SPAM_THRESHOLD + 1
+        return {'transactionHash': tx_hash, 'logs': [transfer] * count}
+
+    def single_request(method: str, params: list[str]) -> dict[str, Any]:
+        assert method == 'eth_getTransactionReceipt'
+        return {'jsonrpc': '2.0', 'id': 1, 'result': receipt(params[0])}
+
+    def batch_request(calls: list[tuple[str, list[str]]]) -> list[dict[str, Any]]:
+        if failure == 'timeout':
+            raise requests.ReadTimeout
+        if failure == 'rejected':
+            response = requests.Response()
+            response.status_code = 400
+            raise requests.HTTPError(response=response)
+
+        results = [receipt(params[0]) for _, params in calls]
+        if failure == 'duplicate':
+            results[-1] = results[0]
+        elif failure == 'missing_logs':
+            del results[-1]['logs']
+        elif failure == 'invalid_log':
+            results[-1]['logs'] = [{'address': transfer['address']}]
+        responses = [
+            {'jsonrpc': '2.0', 'id': idx, 'result': result} for idx, result in enumerate(results)
+        ]
+        if failure == 'missing_receipt':
+            responses[-1]['result'] = None
+        return responses
+
+    with (
+        patch.object(inquirer, '_get_configured_nodes', return_value=nodes),
+        patch.object(inquirer, 'get_blocknumber_by_time', return_value=1),
+        patch.object(inquirer, 'get_token_transaction_hashes', return_value=pages),
+        patch.object(provider, 'make_request', side_effect=single_request) as single,
+        patch.object(provider, 'make_batch_request', side_effect=batch_request) as batch,
+        patch.object(inquirer, '_try_indexers', side_effect=AssertionError('unexpected indexer')),
+    ):
+        assert ethereum_manager.transactions.address_has_been_spammed(make_evm_address()) is False
+
+    expected = hashes if failure is not None else [page[0] for page in pages]
+    assert [call.args[1][0] for call in single.call_args_list] == [h.hex() for h in expected]
+    assert batch.call_count == (1 if failure == 'rejected' else 2)
 
 
 def _is_spammed_by_nft(

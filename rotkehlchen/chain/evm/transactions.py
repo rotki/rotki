@@ -80,6 +80,8 @@ from rotkehlchen.utils.hexbytes import hexstring_to_bytes
 from rotkehlchen.utils.misc import get_chunks, ts_now
 
 if TYPE_CHECKING:
+    from web3 import Web3
+
     from rotkehlchen.chain.evm.node_inquirer import EvmNodeInquirer, QueryEnd
     from rotkehlchen.chain.evm.structures import EvmTxReceipt
     from rotkehlchen.db.dbhandler import DBHandler
@@ -1545,15 +1547,20 @@ class EvmTransactions(ABC):  # noqa: B024
         - RemoteError if the transfers could not be checked.
         """
         end_ts = ts_now()  # shared so that its block is only looked up once
-        return (
-            self._has_only_spam_transfers(address=address, action='tokentx', end_ts=end_ts) and
-            self._has_only_spam_transfers(address=address, action='tokennfttx', end_ts=end_ts) and
-            self._has_only_spam_transfers(address=address, action='token1155tx', end_ts=end_ts)
+        batch_rejections: set[Web3] = set()
+        return all(
+            self._has_only_spam_transfers(
+                address=address,
+                action=action,
+                end_ts=end_ts,
+                batch_rejections=batch_rejections,
+            ) for action in TOKEN_TRANSFER_RANGES
         )
 
     def _iter_spam_check_receipts(
             self,
             tx_hashes: list[EVMTxHash],
+            batch_rejections: set[Web3],
     ) -> Iterator[tuple[EVMTxHash, dict[str, Any]]]:
         """Check the first transfer before fetching a batch, since it may establish activity
         on its own. Keep the individual fallback lazy for the same reason.
@@ -1565,7 +1572,10 @@ class EvmTransactions(ABC):  # noqa: B024
         for chunk in get_chunks(tx_hashes[1:], n=RECEIPTS_QUERY_BATCH_SIZE):
             checkpoint()
             receipts = (
-                self.evm_inquirer.get_transaction_receipts(tx_hashes=chunk)
+                self.evm_inquirer.get_transaction_receipts(
+                    tx_hashes=chunk,
+                    batch_rejections=batch_rejections,
+                )
                 if len(chunk) > 1 else None
             )
             if receipts is not None:
@@ -1579,6 +1589,7 @@ class EvmTransactions(ABC):  # noqa: B024
             address: ChecksumEvmAddress,
             action: TokenTransferAction,
             end_ts: Timestamp,
+            batch_rejections: set[Web3] | None = None,
     ) -> bool:
         """
         Queries the token transfers of the given address until end_ts and returns True if it has
@@ -1589,6 +1600,9 @@ class EvmTransactions(ABC):  # noqa: B024
         May raise:
         - RemoteError if the transfers could not be checked.
         """
+        if batch_rejections is None:
+            batch_rejections = set()
+
         cache_name = {
             'tokentx': LAST_SPAM_TXS_CACHE,
             'tokennfttx': LAST_SPAM_NFT_TXS_CACHE,
@@ -1621,7 +1635,10 @@ class EvmTransactions(ABC):  # noqa: B024
                 action=action,
             ):
                 checkpoint()  # cancellation checkpoint at each pagination boundary
-                for tx_hash, raw_receipt_data in self._iter_spam_check_receipts(token_tx_hashes):
+                for tx_hash, raw_receipt_data in self._iter_spam_check_receipts(
+                    tx_hashes=token_tx_hashes,
+                    batch_rejections=batch_rejections,
+                ):
                     detected_transfers = 0
                     # per receipt, since a contract's verdict depends on its recipients here
                     erc1155_verdicts: dict[ChecksumEvmAddress, bool] = {}
