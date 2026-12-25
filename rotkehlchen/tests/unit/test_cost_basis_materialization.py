@@ -805,10 +805,41 @@ def test_reverse_pooled_acb_price_inputs_stop_at_arrival(database: DBHandler, mi
         is_deposit=False,
     )
     run_cost_basis(database, price_map={(A_ETH, _ts(4 - missing_at)): 1000})
+    for at in (2, 4):
+        issues = query_pnl_report_open_issue_ids(
+            database, HistoryEventFilterQuery.make(from_ts=_ts(at), to_ts=_ts(at)),
+        )
+        assert len(issues) == (1 if missing_at == 1 else 0)
+
+
+@pytest.mark.parametrize('mixed', [False, True])
+def test_reverse_acb_withdrawal_after_drain(database: DBHandler, mixed: bool) -> None:
+    """The preclaimed half still depends on the drained average. New lots use the new pool."""
+    events = _init_cost_basis_db(database, method=CostBasisMethod.ACB)
+    with database.user_write() as cursor:
+        _add_exchange_event(cursor, events, at=1, event_type=HistoryEventType.RECEIVE)
+        _add_exchange_event(cursor, events, at=2, event_type=HistoryEventType.RECEIVE)
+        early = _add_evm_event(cursor, events, at=3, event_type=HistoryEventType.RECEIVE)
+        _add_evm_event(cursor, events, at=4, event_type=HistoryEventType.SPEND, amount='2')
+        if mixed:
+            _add_exchange_event(cursor, events, at=5, event_type=HistoryEventType.RECEIVE)
+        withdrawal = _add_asset_movement(
+            cursor, events, at=6, event_subtype=HistoryEventSubType.SPEND,
+            amount='2' if mixed else '1',
+        )
+        assert withdrawal.identifier is not None and early.identifier is not None
+        _link_match(cursor, withdrawal.identifier, early.identifier)
+        if mixed:
+            late = _add_evm_event(cursor, events, at=7, event_type=HistoryEventType.RECEIVE)
+            assert late.identifier is not None
+            _link_match(cursor, withdrawal.identifier, late.identifier)
+
+    run_cost_basis(database, price_map={(A_ETH, _ts(1)): 1000, (A_ETH, _ts(4)): 2000})
+    assert _spend_row(database, str(withdrawal.identifier))[2] == FVal(500)
     issues = query_pnl_report_open_issue_ids(
-        database, HistoryEventFilterQuery.make(from_ts=_ts(2), to_ts=_ts(2)),
+        database, HistoryEventFilterQuery.make(from_ts=_ts(6), to_ts=_ts(6)),
     )
-    assert len(issues) == (1 if missing_at == 1 else 0)
+    assert len(issues) == (2 if mixed else 1)
 
 
 @pytest.mark.parametrize('transfer_kind', ['owned_transfer', 'matched_transfer'])

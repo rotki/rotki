@@ -38,7 +38,7 @@ BASIS_DEPENDENCY_EVENT_IDS: Final = 'basis_dependency_event_ids'
 ACB_FORK_RECEIPTS: Final = 'acb_fork_receipts'
 # Stored on the first consumed-lot entry when an ACB spend empties the pool.
 ACB_POOL_DEPLETED: Final = 'acb_pool_depleted'
-# Spend events that funded an internal ACB pool, which has no rows of its own.
+# Pool snapshots funding a transfer. Early receipts can fix the average before withdrawal.
 ACB_SOURCE_EVENT_IDS: Final = 'acb_source_event_ids'
 # A pooled transfer uses the OUT snapshots or its own receipt position for early reservations.
 # These price inputs apply only to the transfer row, never to the pool after a drain.

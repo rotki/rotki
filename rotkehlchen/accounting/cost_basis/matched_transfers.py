@@ -818,7 +818,7 @@ class MatchedTransferState:
         self._visited_in_ids: set[int] = set()
         # A pooled receipt is final at arrival. Only the OUT rows still need the reserved
         # lots. Keep uncovered quantities in sequence so a sibling cannot fill an earlier gap.
-        self._preclaimed: defaultdict[str, deque[tuple[FVal, ConsumedLot | None]]] = (
+        self._preclaimed: defaultdict[str, deque[tuple[FVal, ConsumedLot | None, int]]] = (
             defaultdict(deque)
         )
         self._reserved: defaultdict[str, list[ConsumedLot]] = defaultdict(list)
@@ -923,19 +923,22 @@ class MatchedTransferState:
             self,
             match_key: str,
             amount: FVal,
-    ) -> tuple[list[ConsumedLot], FVal]:
+    ) -> tuple[list[ConsumedLot], FVal, list[int]]:
         """Attribute earlier receipts to this OUT without touching the pool a second time."""
         moved: list[ConsumedLot] = []
+        receipts: list[int] = []
         queue = self._preclaimed.get(match_key)
         while queue and amount > ZERO:
-            reserved, entry = queue.popleft()
+            reserved, entry, receipt_id = queue.popleft()
             used = min(amount, reserved)
             if entry is not None:
                 moved.append(entry._replace(amount=used))
+                if len(receipts) == 0 or receipts[-1] != receipt_id:
+                    receipts.append(receipt_id)
             if used < reserved:
-                queue.appendleft((reserved - used, entry))
+                queue.appendleft((reserved - used, entry, receipt_id))
             amount -= used
-        return moved, amount
+        return moved, amount, receipts
 
     def _fund_transit(
             self,
@@ -972,10 +975,10 @@ class MatchedTransferState:
 
         moved = self._fund_transit(match, destination, needed)
         for entry in moved:
-            self._preclaimed[key].append((entry.amount, entry))
+            self._preclaimed[key].append((entry.amount, entry, event.identifier))
             needed -= entry.amount
         if needed > ZERO:
-            self._preclaimed[key].append((needed, None))
+            self._preclaimed[key].append((needed, None, event.identifier))
         if moved:
             # The receipt's own row marks the pool snapshot before any later purchases.
             self._host.lots.add_acb_sources(match.transit_bucket, (event.identifier,))
@@ -1021,13 +1024,18 @@ class MatchedTransferState:
             self._cleanup_finished_transit(match)
             return
 
+        snapshots: list[int] = []
         transit_amount = match.transit_amount_for_out(event.identifier)
         if match.match_key in self._pooled_matches:
-            moved, remaining = self._consume_preclaimed_out(match.match_key, event.amount)
+            moved, remaining, snapshots = self._consume_preclaimed_out(
+                match.match_key, event.amount,
+            )
             if remaining > ZERO:
                 extra = self._fund_transit(match, source, remaining)
                 self._unallocated_out[match.match_key] += remaining
                 if extra:
+                    if snapshots:
+                        snapshots.append(event.identifier)
                     self._host.lots.add_acb_sources(transit, (event.identifier,))
                 moved.extend(extra)
         else:
@@ -1055,6 +1063,7 @@ class MatchedTransferState:
                 bucket=source,
                 direction=CostBasisDirection.SPEND,
                 lots_consumed=[entry.serialize() for entry in moved],
+                acb_source_event_ids=snapshots,
                 realized_pnl=ZERO,
                 basis_removed=basis,
                 post_spend_basis_remaining=self._host.lots.basis_remaining(source),

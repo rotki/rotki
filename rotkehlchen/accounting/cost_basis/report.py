@@ -1139,12 +1139,13 @@ class _IssueScope:
             if basis_dependency_event_ids:
                 self.record_price_sources(event_id, basis_dependency_event_ids)
             if is_acb and row_id > 0 and any('lot_id' in lot for lot in consumed_lots):
-                if entry_type == HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT:
-                    self.record_acb_sources(
-                        event_id,
-                        consumed_lots[0].get(ACB_SOURCE_EVENT_IDS, ()),
-                    )
-                else:
+                sources = consumed_lots[0].get(ACB_SOURCE_EVENT_IDS, ())
+                if sources:
+                    # An early receipt fixed part or all of this withdrawal's average.
+                    self.record_acb_sources(event_id, [i for i in sources if i != event_id])
+                if event_id in sources or (
+                    len(sources) == 0 and entry_type != HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT
+                ):
                     bucket = Bucket(location, location_label, protocol, asset)
                     self.acb_spends[bucket].add(row_id)
         else:
@@ -1576,7 +1577,7 @@ def _load_lot_lineage(
         price_dependencies=scope.price_dependencies,
     )
     visited_event_ids: set[int] = set()
-    visited_acb_out_ids: set[int] = set()
+    visited_acb_source_ids: set[int] = set()
     visited_acb_spends: set[int] = set()
     buckets = _BucketSet()
 
@@ -1604,12 +1605,12 @@ def _load_lot_lineage(
                 pending.record_upstream_receipt(event_id, lots_json, basis_source, is_acb)
 
         event_batch = pending.consumed_lot_event_ids - visited_event_ids
-        acb_out_batch = pending.acb_source_event_ids - visited_acb_out_ids
+        acb_source_batch = pending.acb_source_event_ids - visited_acb_source_ids
         pending.consumed_lot_event_ids.clear()
         pending.acb_source_event_ids.clear()
         visited_event_ids.update(event_batch)
-        visited_acb_out_ids.update(acb_out_batch)
-        for chunk, placeholders in get_query_chunks(data=sorted(event_batch | acb_out_batch)):
+        visited_acb_source_ids.update(acb_source_batch)
+        for chunk, placeholders in get_query_chunks(data=sorted(event_batch | acb_source_batch)):
             for (
                 row_id, event_id, location, label, protocol, asset, direction, lots_json,
                 basis_source,
@@ -1622,14 +1623,19 @@ def _load_lot_lineage(
                 buckets.add(location, label, protocol, asset)
                 if event_id in event_batch and direction == CostBasisDirection.RECEIVE.value:
                     pending.record_upstream_receipt(event_id, lots_json, basis_source, is_acb)
-                if (
-                    event_id in acb_out_batch and
-                    row_id not in visited_acb_spends and
-                    direction == CostBasisDirection.SPEND.value
+                if event_id not in acb_source_batch or row_id in visited_acb_spends:
+                    continue
+
+                # A reservation takes its average at the IN row, even in an OUT-only report.
+                if direction == CostBasisDirection.SPEND.value or (
+                    basis_source == BasisSource.TRANSFER_IN.value and
+                    event_id in _parse_receive_metadata(lots_json).get(TRANSFER_ACB_SOURCE_EVENT_IDS, ())  # noqa: E501
                 ):
                     pending.acb_spends[Bucket(location, label, protocol, asset)].add(row_id)
 
-    return buckets, visited_event_ids | visited_acb_out_ids, pending.pricing_dependency_event_ids
+    return (
+        buckets, visited_event_ids | visited_acb_source_ids, pending.pricing_dependency_event_ids,
+    )
 
 
 def _collect_open_data_issues(
