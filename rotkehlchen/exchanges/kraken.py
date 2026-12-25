@@ -608,8 +608,14 @@ class Kraken(ExchangeInterface, ExchangeWithExtras, SignatureGeneratorMixin):
         Kraken no longer reports a reliable total on full pages. Follow cursor.next
         until it is absent, keeping the time range fixed across requests.
         https://docs.kraken.com/api-reference/account-data/get-ledgers-info
+
+        Pages run newest first, so when paging stops early the last page fetched may hold
+        a trade whose older entries were on the page that was not fetched. Processing such
+        a trade alone gives a swap with a zero side, so an early stop also drops every
+        entry of the refids on the last page fetched.
         """
         entries: list[dict[str, Any]] = []
+        page: list[dict[str, Any]] = []
         params: dict[str, int | str] = {'start': start_ts, 'end': end_ts, 'with_cursor': 'true'}
         seen_cursors: set[str] = set()
         while True:
@@ -625,25 +631,28 @@ class Kraken(ExchangeInterface, ExchangeWithExtras, SignatureGeneratorMixin):
                     raise
 
                 log.error('Failed to fetch the next Kraken ledger page: %s', e)
-                return entries, True
+                break
 
-            entries.extend(ledger.values())
+            entries.extend(page := list(ledger.values()))
             if (cursor := response.get('cursor')) is None:
                 return entries, False
 
             if not isinstance(cursor, dict):
                 log.error('Invalid cursor in Kraken ledger response')
-                return entries, True
+                break
 
             if (token := cursor.get('next')) is None:
                 return entries, False
 
             if not isinstance(token, str) or token == '' or token in seen_cursors:
                 log.error('Invalid or repeated next cursor in Kraken ledger response')
-                return entries, True
+                break
 
             seen_cursors.add(token)
             params['cursor'] = token
+
+        split_refids = {entry.get('refid') for entry in page}
+        return [entry for entry in entries if entry.get('refid') not in split_refids], True
 
     def query_online_margin_history(
             self,

@@ -169,7 +169,7 @@ def test_kraken_invalid_ledger_cursor(kraken: Kraken, bad_cursor: object) -> Non
         entries, failed = kraken._query_ledgers(start_ts=Timestamp(0), end_ts=Timestamp(1))
 
     assert failed is True
-    assert entries == [{'refid': '1'}, {'refid': '2'}]
+    assert entries == [{'refid': '1'}]  # refid 2 may continue on the page that wasn't fetched
 
 
 def test_partial_history_query_saves_events_without_advancing_range(kraken: Kraken) -> None:
@@ -420,6 +420,31 @@ def test_dust_trade_with_a_zero_side_is_not_deleted(kraken: MockKraken) -> None:
     assert _get_kraken_swaps(kraken) == swaps
 
 
+def test_ledger_query_failure_drops_trades_split_by_the_failed_page(kraken: MockKraken) -> None:
+    """A page that fails after the trade's newer leg was fetched must not produce a swap with
+    a zero side. The entries of the last page fetched are dropped and no range is saved."""
+    entries, trade_leg_index = _make_paged_ledger(103)
+    assert trade_leg_index == 99  # the newer leg is on the page before the failing one
+    offsets, methods = _query_paged_ledger(kraken, entries, failing_offset=100)
+
+    assert offsets == [0, 50, 100]
+    assert 'QueryTrades' not in methods
+    with kraken.db.conn.read_ctx() as cursor:
+        assert kraken.db.get_used_query_range(
+            cursor,
+            f'{Location.KRAKEN!s}_history_events_{kraken.name}',
+        ) is None
+        events = DBHistoryEvents(kraken.db).get_history_events_internal(
+            cursor=cursor,
+            filter_query=HistoryEventFilterQuery.make(location=Location.KRAKEN),
+        )
+
+    assert not any(isinstance(event, SwapEvent) for event in events)
+    # the first page is kept and the second, whose refids may continue on the failed page, not
+    assert len(events) == KRAKEN_LEDGER_PAGE_SIZE
+    assert all(event.event_type == HistoryEventType.STAKING for event in events)
+
+
 def test_kraken_connection_reset_does_not_notify_user(kraken: Kraken) -> None:
     with patch.object(
         kraken,
@@ -530,7 +555,8 @@ def test_querying_balances(kraken):
 
 def test_querying_rate_limit_exhaustion(kraken, database):
     """Test that if kraken api rates limit us we don't get stuck in an infinite loop
-    and also that we return what we managed to retrieve until rate limit occurred.
+    and also that we return what we managed to retrieve until rate limit occurred,
+    except the last page fetched, whose trades may continue on the page that failed.
 
     Regression test for https://github.com/rotki/rotki/issues/3629
     """
@@ -544,6 +570,10 @@ def test_querying_rate_limit_exhaustion(kraken, database):
         if 'Ledgers' in url:
             if count == 0:
                 text = '{"result":{"ledger":{"L1":{"refid":"AOEXXV-61T63-AKPSJ0","time":1609950165.4497,"type":"trade","subtype":"","aclass":"currency","asset":"KFEE","amount":"0.00","fee":"1.145","balance":"0.00"},"L2":{"refid":"AOEXXV-61T63-AKPSJ0","time":1609950165.4492,"type":"trade","subtype":"","aclass":"currency","asset":"ZEUR","amount":"50","fee":"0.4429","balance":"500"},"L3":{"refid":"AOEXXV-61T63-AKPSJ0","time":1609950165.4486,"type":"trade","subtype":"","aclass":"currency","asset":"XETH","amount":"-0.1","fee":"0.0000000000","balance":1.1}},"count":null,"cursor":{"next":"page-2"}}}'  # noqa: E501
+                count += 1
+                return MockResponse(200, text)
+            if count == 1:
+                text = '{"result":{"ledger":{"L4":{"refid":"FTNBOR-4ALBP-5OMDTV","time":1609950100.1,"type":"trade","subtype":"","aclass":"currency","asset":"XETH","amount":"0.1","fee":"0","balance":"1.2"}},"count":null,"cursor":{"next":"page-3"}}}'  # noqa: E501
                 count += 1
                 return MockResponse(200, text)
             # else
