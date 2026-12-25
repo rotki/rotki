@@ -1412,7 +1412,15 @@ class _CostBasisPass:
                 assert fee_event.identifier is not None
                 if fee_event.amount == ZERO:
                     continue
-                if (fee_price := self.get_price(asset=fee_event.asset, timestamp=timestamp)) is not None:  # noqa: E501
+                fee_price = self.get_price(asset=fee_event.asset, timestamp=timestamp)
+                if fee_price is None and priced and fee_event.asset != A_KFEE:
+                    # Use the gross rate. The final swap rates already include the fees.
+                    if fee_event.asset == out_event.asset:
+                        fee_price = Price(base_total / out_event.amount)
+                    elif fee_event.asset == in_event.asset:
+                        fee_price = Price(base_total / in_event.amount)
+
+                if fee_price is not None:
                     fee_value = fee_event.amount * fee_price
                     total_fees += fee_value
                     if fee_value != ZERO or fee_event.amount < ZERO:
