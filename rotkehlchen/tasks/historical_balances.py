@@ -18,6 +18,7 @@ from rotkehlchen.api.websockets.typedefs import (
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.assets.types import AssetFlag
 from rotkehlchen.balances.dust import clamp_dust_negative_balance, is_dust_shortfall
+from rotkehlchen.chain.ethereum.modules.liquity.constants import CPT_LIQUITY, LIQUITY_TROVE_OWNER
 from rotkehlchen.chain.evm.decoding.compound.v3.constants import CPT_COMPOUND_V3
 from rotkehlchen.chain.evm.decoding.cowswap.constants import CPT_COWSWAP
 from rotkehlchen.chain.evm.decoding.curve.constants import CPT_CURVE
@@ -524,6 +525,17 @@ class Bucket(NamedTuple):
             counterparty not in (None, '') and
             (wallet_direction := event.maybe_get_direction(for_balance_tracking=True)) is not None
         ):
+            protocol_label = location_label
+            if (
+                counterparty == CPT_LIQUITY and location == LOCATION_ETHEREUM and
+                event.event_type == HistoryEventType.WITHDRAWAL and
+                event.event_subtype == HistoryEventSubType.WITHDRAW_FROM_PROTOCOL and
+                event.asset == A_ETH and
+                isinstance(owner := (event.extra_data or {}).get(LIQUITY_TROVE_OWNER), str) and
+                is_address(owner)
+            ):
+                protocol_label = to_checksum_address(owner)
+
             return BucketEffectRule.PROTOCOL_DEPOSIT_WITHDRAWAL, [
                 (cls(  # type: ignore[list-item]  # wallet_direction will not be neutral for dual bucket protocol events.
                     location=location,
@@ -533,7 +545,7 @@ class Bucket(NamedTuple):
                 ), wallet_direction),
                 (cls(
                     location=location,
-                    location_label=location_label,
+                    location_label=protocol_label,
                     protocol=counterparty,
                     asset=asset,
                 ), EventDirection.IN if wallet_direction == EventDirection.OUT else EventDirection.OUT),  # noqa: E501

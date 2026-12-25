@@ -10,13 +10,14 @@ from rotkehlchen.chain.evm.decoding.structures import (
     DecoderContext,
     EvmDecodingOutput,
 )
+from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.assets import A_ETH, A_LQTY, A_LUSD
 from rotkehlchen.errors.asset import UnknownAsset, WrongAssetType
 from rotkehlchen.history.events.structures.evm_event import LIQUITY_STAKING_DETAILS
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.logging import RotkehlchenLogsAdapter
-from rotkehlchen.utils.misc import bytes_to_address
+from rotkehlchen.utils.misc import address_to_bytes32, bytes_to_address
 
 from .constants import (
     ACTIVE_POOL,
@@ -25,7 +26,9 @@ from .constants import (
     CPT_LIQUITY,
     DEPLOY_USER_PROXY_LQTY_V2,
     DEPOSIT_LQTY_V2,
+    ETH_SENT,
     LIQUITY_STAKING,
+    LIQUITY_TROVE_OWNER,
     LIQUITY_V2_WRAPPER,
     LUSD_BORROWING_FEE_PAID,
     STABILITY_POOL,
@@ -33,10 +36,10 @@ from .constants import (
     STABILITY_POOL_GAIN_WITHDRAW,
     STABILITY_POOL_LQTY_PAID_TO_DEPOSITOR,
     STABILITY_POOL_LQTY_PAID_TO_FRONTEND,
-    STAKING_ETH_SENT,
     STAKING_LQTY_CHANGE,
     STAKING_LQTY_EVENTS,
     STAKING_REWARDS_ASSETS,
+    TROVE_UPDATED,
     WITHDRAW_LQTY_V2,
 )
 
@@ -132,6 +135,11 @@ class LiquityDecoder(EvmDecoderInterface):
                 event.event_subtype = HistoryEventSubType.WITHDRAW_FROM_PROTOCOL
                 event.counterparty = CPT_LIQUITY
                 event.notes = f'Withdraw {event.amount} {crypto_asset.symbol} collateral from liquity'  # noqa: E501
+
+        if post_decoding:
+            self._match_forwarded_collateral(
+                context.transaction, context.decoded_events, context.all_logs,
+            )
 
         maybe_reshuffle_events(  # make sure debt generation event comes before fee
             ordered_events=[debt_event, fee_event],
@@ -312,7 +320,7 @@ class LiquityDecoder(EvmDecoderInterface):
                     event.extra_data = extra_data
                     deposit_withdraw_event = event
             elif (
-                context.tx_log.topics[0] == STAKING_ETH_SENT and
+                context.tx_log.topics[0] == ETH_SENT and
                 event.asset in STAKING_REWARDS_ASSETS and
                 event.event_type == HistoryEventType.RECEIVE
             ):
@@ -479,6 +487,65 @@ class LiquityDecoder(EvmDecoderInterface):
             BORROWER_OPERATIONS: (self._decode_borrower_operations,),
             LIQUITY_V2_WRAPPER: (self._decode_liquity_v2_wrapper,),
         }
+
+    def _match_forwarded_collateral(
+            self,
+            transaction: EvmTransaction,
+            decoded_events: list[EvmEvent],
+            all_logs: list[EvmTxReceiptLog],
+    ) -> None:
+        """A proxy can send the borrower's collateral to a different tracked wallet."""
+        if (proxy := transaction.to_address) is None:
+            return
+
+        withdrawals = [
+            event for event in decoded_events if
+            event.counterparty == CPT_LIQUITY and
+            event.event_type == HistoryEventType.WITHDRAWAL and
+            event.event_subtype == HistoryEventSubType.WITHDRAW_FROM_PROTOCOL and
+            event.asset == A_ETH and event.address == proxy
+        ]
+        if (
+            len(withdrawals) != 1 or
+            (withdrawal := withdrawals[0]).location_label is None or
+            withdrawal.location_label == transaction.from_address or
+            not self.base.is_tracked(string_to_evm_address(withdrawal.location_label)) or
+            self.base.maybe_get_proxy_owner(proxy) != transaction.from_address
+        ):
+            return
+
+        # A pool balance update on its own does not identify a borrower or a payment.
+        borrower = address_to_bytes32(proxy)
+        trove_updated = paid = False
+        for tx_log in all_logs:
+            if not tx_log.topics:
+                continue
+
+            if tx_log.address == BORROWER_OPERATIONS and tx_log.topics[0] == TROVE_UPDATED:
+                if (
+                    trove_updated or tx_log.topics[1:] != [borrower] or
+                    len(tx_log.data) != 128 or
+                    int.from_bytes(tx_log.data[96:]) not in (1, 2)  # close or adjust
+                ):
+                    return
+                trove_updated = True
+            elif tx_log.address == ACTIVE_POOL and tx_log.topics[0] == ETH_SENT:
+                if (
+                    paid or len(tx_log.topics) != 1 or
+                    len(tx_log.data) != 64 or tx_log.data[:32] != borrower or
+                    asset_normalized_value(
+                        amount=int.from_bytes(tx_log.data[32:]),
+                        asset=self.eth,
+                    ) != withdrawal.amount
+                ):
+                    return
+                paid = True
+
+        if trove_updated and paid:
+            withdrawal.extra_data = {
+                **(withdrawal.extra_data or {}),
+                LIQUITY_TROVE_OWNER: transaction.from_address,
+            }
 
     def _handle_post_decoding(
             self,
