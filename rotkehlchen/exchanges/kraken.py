@@ -613,24 +613,35 @@ class Kraken(ExchangeInterface, ExchangeWithExtras, SignatureGeneratorMixin):
         a trade whose older entries were on the page that was not fetched. Processing such
         a trade alone gives a swap with a zero side, so an early stop also drops every
         entry of the refids on the last page fetched.
+
+        A page or cursor rotki can't read would stop every later query at the same place,
+        so the user is told about it. A failed request is only logged, since it may well
+        succeed on the next query.
         """
         entries: list[dict[str, Any]] = []
         page: list[dict[str, Any]] = []
         params: dict[str, int | str] = {'start': start_ts, 'end': end_ts, 'with_cursor': 'true'}
         seen_cursors: set[str] = set()
+        stop_reason: str | None = None
         while True:
             try:
                 response = self.api_query('Ledgers', params.copy())
-                if (
-                        not isinstance(response, dict) or
-                        not isinstance(ledger := response.get('ledger'), dict)
-                ):
-                    raise RemoteError('Invalid ledger page in Kraken response')
             except RemoteError as e:
                 if len(seen_cursors) == 0:
                     raise
 
                 log.error('Failed to fetch the next Kraken ledger page: %s', e)
+                break
+
+            if (
+                    not isinstance(response, dict) or
+                    not isinstance(ledger := response.get('ledger'), dict)
+            ):
+                if len(seen_cursors) == 0:
+                    raise RemoteError('Invalid ledger page in Kraken response')
+
+                log.error('Invalid ledger page in Kraken response')
+                stop_reason = 'Kraken returned a ledger page that rotki could not read'
                 break
 
             entries.extend(page := list(ledger.values()))
@@ -639,6 +650,7 @@ class Kraken(ExchangeInterface, ExchangeWithExtras, SignatureGeneratorMixin):
 
             if not isinstance(cursor, dict):
                 log.error('Invalid cursor in Kraken ledger response')
+                stop_reason = 'Kraken returned a ledger cursor that rotki could not follow'
                 break
 
             if (token := cursor.get('next')) is None:
@@ -646,10 +658,18 @@ class Kraken(ExchangeInterface, ExchangeWithExtras, SignatureGeneratorMixin):
 
             if not isinstance(token, str) or token == '' or token in seen_cursors:
                 log.error('Invalid or repeated next cursor in Kraken ledger response')
+                stop_reason = 'Kraken returned a ledger cursor that rotki could not follow'
                 break
 
             seen_cursors.add(token)
             params['cursor'] = token
+
+        if stop_reason is not None:
+            self.msg_aggregator.add_error(
+                f'Failed to query all kraken ledger entries between '
+                f'{timestamp_to_date(start_ts)} and {timestamp_to_date(end_ts)}. '
+                f'{stop_reason}. The kraken history stays incomplete until a query completes.',
+            )
 
         split_refids = {entry.get('refid') for entry in page}
         return [entry for entry in entries if entry.get('refid') not in split_refids], True

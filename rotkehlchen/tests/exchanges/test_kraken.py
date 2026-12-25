@@ -443,6 +443,47 @@ def test_ledger_query_failure_drops_trades_split_by_the_failed_page(kraken: Mock
     # the first page is kept and the second, whose refids may continue on the failed page, not
     assert len(events) == KRAKEN_LEDGER_PAGE_SIZE
     assert all(event.event_type == HistoryEventType.STAKING for event in events)
+    assert kraken.msg_aggregator.consume_errors() == []  # the next query may well succeed
+
+
+@pytest.mark.parametrize(('bad_page', 'kept', 'reason'), [
+    ({'ledger': [], 'count': None}, 0, 'a ledger page that rotki could not read'),
+    ({'count': None}, 0, 'a ledger page that rotki could not read'),
+    (  # the cursor repeats the one that led to this page
+        {'ledger': {'L50': {'refid': 'STAKE-50'}}, 'cursor': {'next': 'page-50'}},
+        50,
+        'a ledger cursor that rotki could not follow',
+    ),
+    (
+        {'ledger': {'L50': {'refid': 'STAKE-50'}}, 'cursor': 'page-100'},
+        50,
+        'a ledger cursor that rotki could not follow',
+    ),
+])
+def test_ledger_query_reports_paging_it_cannot_continue(
+        kraken: Kraken,
+        bad_page: dict[str, Any],
+        kept: int,
+        reason: str,
+) -> None:
+    """A page of an unknown shape or a cursor that can't be followed must stop the query as
+    incomplete and tell the user why, since every later query would stop at it too. The
+    last page fetched is dropped, as it may hold trades that continue past it."""
+    entries, _ = _make_paged_ledger(50)
+    with patch.object(kraken, 'api_query', side_effect=[
+        {'ledger': dict(entries), 'count': None, 'cursor': {'next': 'page-50'}},
+        bad_page,
+    ]):
+        result, with_errors = kraken._query_ledgers(
+            start_ts=Timestamp(0),
+            end_ts=Timestamp(1_800_000_000),
+        )
+
+    assert with_errors is True
+    assert result == [entry for _, entry in entries[:kept]]
+    assert len(errors := kraken.msg_aggregator.consume_errors()) == 1
+    assert 'Failed to query all kraken ledger entries' in errors[0]
+    assert reason in errors[0]
 
 
 def test_kraken_connection_reset_does_not_notify_user(kraken: Kraken) -> None:
