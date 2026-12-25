@@ -68,7 +68,6 @@ from rotkehlchen.accounting.cost_basis.lots import (
     transfer_basis,
 )
 from rotkehlchen.accounting.cost_basis.matched_transfers import (
-    AssetMovementMatch,
     AssetMovementMatches,
     MatchedTransferState,
     get_global_collections_revision,
@@ -3998,15 +3997,15 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
         result = _process_cost_basis(database, msg_aggregator, standalone)
         if isinstance(result, bool):
             return result
-        standalone[result.match_key] = result.min_ts
+        standalone.update(result)
 
 
 def _process_cost_basis(
         database: DBHandler,
         msg_aggregator: MessagesAggregator,
         standalone: dict[str, TimestampMS],
-) -> bool | AssetMovementMatch:
-    """Return a late-invalidated match for replay under the same processing lock."""
+) -> bool | dict[str, TimestampMS]:
+    """Return late-invalidated matches for replay under the same processing lock."""
     collections_revision = get_global_collections_revision()
     with database.conn.read_ctx() as cursor:
         unprocessed_from_ts = get_unprocessed_from_ts(
@@ -4659,7 +4658,7 @@ def _process_cost_basis(
                         else:
                             cost_basis_pass.track_acb_spend(bucket, depleted)
 
-            if (invalidated := cost_basis_pass.matched_transfers.invalidated_match) is not None:
+            if invalidated := cost_basis_pass.matched_transfers.invalidated_matches:
                 record_failure = False
                 return invalidated
 

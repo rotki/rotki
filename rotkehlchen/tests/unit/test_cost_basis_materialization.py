@@ -117,6 +117,7 @@ from rotkehlchen.tasks.cost_basis import (
     COST_BASIS_PROCESSING_RETRY,
     COST_BASIS_RATE_LIMIT_RETRY,
     _CostBasisPass,
+    _process_cost_basis,
     _Rules,
     get_cost_basis_stalled_info,
     process_balances_and_cost_basis,
@@ -543,6 +544,44 @@ def test_global_blocked_destination_replays_withdrawal(
         mark_stale_from_ts(cursor, from_ts=invalid.timestamp, include_balances=False)
     assert process_cost_basis(database, database.msg_aggregator)
     assert _rows(database) == original
+
+
+@pytest.mark.usefixtures('queried_prices')
+@pytest.mark.parametrize('checkpoint_interval', [1, 10_000])
+def test_batch_blocked_destination(
+        database: DBHandler,
+        monkeypatch: pytest.MonkeyPatch,
+        checkpoint_interval: int,
+) -> None:
+    """A single block invalidates all pending previews, leaving completed matches intact."""
+    monkeypatch.setattr(
+        'rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', checkpoint_interval,
+    )
+    events = _init_cost_basis_db(database)
+    with database.user_write() as cursor:
+        _add_exchange_event(cursor, events, at=1, event_type=HistoryEventType.RECEIVE, amount='21')
+        matches = [(
+            _add_asset_movement(cursor, events, at=2, event_subtype=HistoryEventSubType.SPEND),
+            _add_evm_event(
+                cursor, events, at=3 if i == 0 else 5, event_type=HistoryEventType.RECEIVE,
+            ),
+        ) for i in range(21)]
+        _add_evm_event(cursor, events, at=4, event_type=HistoryEventType.SPEND, amount='-1')
+        sale = _add_evm_event(
+            cursor, events, at=6, event_type=HistoryEventType.SPEND, location_label=TEST_ADDR2,
+        )
+    for withdrawal, receipt in matches:
+        update_asset_movement_matched_event(
+            events_db=events, asset_movement=withdrawal, fee_event=None, matched_event=receipt,
+            is_deposit=False,
+        )
+    with patch(
+        'rotkehlchen.tasks.cost_basis._process_cost_basis', wraps=_process_cost_basis,
+    ) as run:
+        assert process_cost_basis(database, database.msg_aggregator)
+        assert run.call_count == 2
+    assert _spend_row(database, str(sale.identifier))[2:] == (FVal(1000), ZERO)
+    assert _rows(database) == _full_rebuild_rows(database)
 
 
 @pytest.mark.usefixtures('queried_prices')

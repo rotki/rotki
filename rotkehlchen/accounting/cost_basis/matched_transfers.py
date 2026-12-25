@@ -852,7 +852,7 @@ class MatchedTransferState:
         self._deferred_group_ids: dict[int, set[str]] = {}
         self._visited_out_ids: set[int] = set()
         self._visited_in_ids: set[int] = set()
-        self.invalidated_match: AssetMovementMatch | None = None
+        self.invalidated_matches: dict[str, TimestampMS] = {}
         self._standalone_matches: frozenset[str] = frozenset()
         self._match_waits_on: defaultdict[str, set[str]] = defaultdict(set)
         self._pending_resumes: deque[AssetMovementMatch] = deque()
@@ -943,17 +943,31 @@ class MatchedTransferState:
             for event_id, bucket in match.endpoint_buckets.items()
         )
 
-    def _block_transit(self, match: AssetMovementMatch) -> None:
-        """Replay early receipts and pooled withdrawals that only previewed their lots."""
-        self._host.blocked_buckets.add(match.transit_bucket)
+    def _needs_replay(self, match: AssetMovementMatch) -> bool:
+        """Early receipts and pooled withdrawals have already affected the shared pool."""
         if match.match_key in self._standalone_matches:
-            return
+            return False
 
-        if self._progress[match.match_key].provisional_from is not None or (
+        state = self._progress.get(match.match_key)
+        return (state is not None and state.provisional_from is not None) or (
             match.match_key in self._pooled_matches and
             self._host.lots.has_bucket(match.transit_bucket)
-        ):
-            self.invalidated_match = match
+        )
+
+    def _block_transit(self, match: AssetMovementMatch) -> None:
+        """Collect every pending match affected by the block before restarting the pass."""
+        self._host.blocked_buckets.add(match.transit_bucket)
+        if not self._needs_replay(match):
+            return
+
+        # The triggering leg may already be marked visited. For siblings, only outstanding
+        # endpoints can invalidate a previously applied preview.
+        if len(self.invalidated_matches) == 0:
+            self.invalidated_matches.update(
+                (other.match_key, other.min_ts) for other in self._matches.unique
+                if self._needs_replay(other) and self._has_blocked_endpoint(other)
+            )
+        self.invalidated_matches[match.match_key] = match.min_ts
 
     def _cleanup_finished_transit(self, match: AssetMovementMatch) -> None:
         """Drop and unblock transit once every leg of `match` in this pass has finished."""
