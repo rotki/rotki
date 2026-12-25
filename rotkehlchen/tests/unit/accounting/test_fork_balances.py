@@ -7,13 +7,14 @@ import pytest
 from rotkehlchen.accounting.cost_basis.lots import BucketLots
 from rotkehlchen.accounting.cost_basis.price_impact import PnlPriceDependencies
 from rotkehlchen.accounting.cost_basis.report import (
+    load_cost_basis_event_rows,
     query_pnl_report_open_issue_ids,
     query_pnl_report_summary,
 )
 from rotkehlchen.balances.historical import HistoricalBalancesManager
 from rotkehlchen.chain.bitcoin.bch.manager import BitcoinCashManager
 from rotkehlchen.chain.bitcoin.btc.manager import BitcoinManager
-from rotkehlchen.chain.bitcoin.types import BitcoinTx
+from rotkehlchen.chain.bitcoin.types import BitcoinTx, BtcTxIO, BtcTxIODirection
 from rotkehlchen.constants.assets import A_BCH, A_BSV, A_BTC, A_ETC, A_ETH
 from rotkehlchen.constants.timing import (
     BCH_BSV_FORK_TS,
@@ -839,61 +840,97 @@ def test_prefork_transfer_with_one_address_on_bch(
 
 
 @pytest.mark.parametrize('wallet_based', [False, True])
-@pytest.mark.parametrize('mixed_on_btc', [False, True])
-@pytest.mark.parametrize('recipient_only', [False, True])
+@pytest.mark.parametrize('reverse_chains', [False, True])
+@pytest.mark.parametrize(('first', 'second', 'outgoing'), [
+    ('AB', 'A', False),
+    ('AB', 'B', False),
+    ('ABC', 'AB', False),
+    ('AB', 'BC', False),
+    ('AB', 'BC', True),
+])
 def test_prefork_mixed_bitcoin_payment(
         database: DBHandler,
         wallet_based: bool,
-        mixed_on_btc: bool,
-        recipient_only: bool,
+        reverse_chains: bool,
+        first: str,
+        second: str,
+        outgoing: bool,
 ) -> None:
-    """Neither chain knows all participants. Only half the output is new income."""
+    """A and optionally C each fund half a unit at B. Only the other half is external.
+
+    Both chains can see the same transfer, or each can see a different one. Reversing
+    the payment also checks the disposed quantity when B is the sender.
+    """
     add_accounting_rule(database, HistoryEventType.RECEIVE)
     add_accounting_rule(database, HistoryEventType.SPEND)
     transfer = Timestamp(BTC_BCH_FORK_TS - MONTH_IN_SECONDS)
     buy, sale = Timestamp(transfer - 1), Timestamp(BTC_BCH_FORK_TS + 1)
-    inputs = {
-        BTCAddress('1KAt6STtisWMMVo5XGdos9P7DBNNsFfjx7'): FVal(1),
-        BTCAddress('1BoatSLRHtKNngkdXEeobR76b53LETtpyT'): FVal(1),
+    addresses = {
+        'A': BTCAddress('1KAt6STtisWMMVo5XGdos9P7DBNNsFfjx7'),
+        'B': BTCAddress('1BpEi6DfDAUFd7GtittLSdBeYJvcoaVggu'),
+        'C': BTCAddress('1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH'),
     }
-    outputs = {
-        BTCAddress('1BpEi6DfDAUFd7GtittLSdBeYJvcoaVggu'): FVal(1),
-        BTCAddress('1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa'): FVal(1),
-    }
-    sender, recipient = next(iter(inputs)), next(iter(outputs))
     btc, bch = BitcoinManager(database), BitcoinCashManager(database)
-    mixed, single = (btc, bch) if mixed_on_btc else (bch, btc)
-    mixed.tracked_accounts_set = frozenset((sender, recipient))
-    single.tracked_accounts_set = frozenset((recipient if recipient_only else sender,))
-    owner = btc if sender in btc.tracked_accounts_set else bch
-    tx = BitcoinTx('ab' * 32, transfer, 470000, FVal(0), [], [])
-    legs = []
-    for manager in (btc, bch):
-        for index, event in enumerate(manager._decode_many_to_many_transfers(tx, inputs, outputs)):
-            event.sequence_index = index
-            legs.append(event)
-    *_, sold = run_cost_basis(database, [
-        history_event(buy, owner.location, HistoryEventType.RECEIVE, asset=owner.asset,
-                      amount=1, location_label=sender),
-        *legs,
-        history_event(sale, LOCATION_BITCOIN_CASH, HistoryEventType.SPEND, asset=A_BCH,
-                      amount=1, location_label=recipient),
+    for manager, tracked in zip(
+        (bch, btc) if reverse_chains else (btc, bch), (first, second), strict=True,
+    ):
+        manager.tracked_accounts_set = frozenset(addresses[key] for key in tracked)
+    owned = btc.tracked_accounts_set | bch.tracked_accounts_set
+    # C's transfer comes first and has the same amount as A's.
+    inputs = {addresses[key]: FVal(1) for key in 'CA' if addresses[key] in owned}
+    amount = len(inputs)
+    inputs[BTCAddress('1BoatSLRHtKNngkdXEeobR76b53LETtpyT')] = FVal(amount)
+    outputs = {
+        addresses['B']: FVal(amount),
+        BTCAddress('1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa'): FVal(amount),
+    }
+    if outgoing:
+        inputs, outputs = outputs, inputs
+
+    purchases = []
+    for address, value in inputs.items():
+        if address in owned:
+            owner = btc if address in btc.tracked_accounts_set else bch
+            purchases.append(history_event(
+                buy, owner.location, HistoryEventType.RECEIVE, asset=owner.asset,
+                amount=value, location_label=address,
+            ))
+    tx = BitcoinTx(
+        'ab' * 32, transfer, 470000, FVal(0),
+        [BtcTxIO(value, None, address, BtcTxIODirection.INPUT, i)
+         for i, (address, value) in enumerate(inputs.items())],
+        [BtcTxIO(value, None, address, BtcTxIODirection.OUTPUT, i)
+         for i, (address, value) in enumerate(outputs.items())],
+    )
+    run_cost_basis(database, [
+        *purchases, *btc.decode_transaction(tx), *bch.decode_transaction(tx),
+        *(history_event(sale, LOCATION_BITCOIN_CASH, HistoryEventType.SPEND, asset=A_BCH,
+                        amount=value, location_label=address)
+          for address, value in outputs.items() if address in owned),
     ], {(A_BTC, buy): 100, (A_BTC, transfer): 150, (A_BCH, sale): 200},
         wallet_based_cost_tracking=wallet_based)
     report = query_pnl_report_summary(database, HistoryEventFilterQuery.make())
-    assert report['totals']['income_taxable_pnl'] == '175'
-    assert report['totals']['disposals_taxable_pnl'] == '100'
+    assert report['totals']['income_taxable_pnl'] == str(175 * amount)
+    assert report['totals']['disposals_taxable_pnl'] == str(100 * amount)
     assert report['totals']['num_unpriced_events'] == 0
     assert report['health']['open_data_issues']['total'] == 0
     assert sum(
         FVal(asset['amount_disposed'])
         for account in report['breakdowns']['by_account'] for asset in account['assets']
-    ) == FVal('1.5')
+    ) == FVal('1.5') * amount
     with database.conn.read_ctx() as cursor:
-        assert cursor.execute(
+        rows = load_cost_basis_event_rows(cursor, HistoryEventFilterQuery.make())
+        external = HistoryEventType.SPEND if outgoing else HistoryEventType.RECEIVE
+        assert [
+            row.amount for row in rows
+            if row.timestamp_ms == transfer * 1000 and row.event_type == external
+        ] == [FVal('0.5') * amount]
+        sales = cursor.execute(
             'SELECT basis_removed, post_spend_basis_remaining FROM event_cost_basis '
-            'WHERE event_identifier=?', (sold,),
-        ).fetchone() == ('125', '0')
+            'WHERE timestamp=? ORDER BY id', (sale * 1000,),
+        ).fetchall()
+        assert sum(FVal(basis) for basis, _ in sales) == 125 * amount
+        assert sales[-1][1] == '0'
 
 
 @pytest.mark.parametrize('wallet_based', [False, True])

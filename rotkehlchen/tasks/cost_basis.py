@@ -56,6 +56,7 @@ from rotkehlchen.accounting.cost_basis.lots import (
     ETH2_REWARD_BASIS_PER_UNIT,
     POOL_FEES,
     POSITION_DISPOSAL_AMOUNT,
+    PREFORK_PAYMENT_AMOUNT,
     SWAP_OUT_EVENT_ID,
     TRANSFER_ACB_SOURCE_EVENT_IDS,
     UNCOVERED_TAXABLE,
@@ -529,6 +530,7 @@ class _CostBasisPass:
         self.inherited_receipts: dict[Bucket, list[int]] = {}
         self.acb_resets: set[Bucket] = set()
         self.prefork_transfers: dict[int, SharedBitcoinTransfer] = {}
+        self.prefork_payment_amounts: dict[int, FVal] = {}
         self.prefork_btc_lots: dict[Bucket, dict[str, FVal]] = {}
         self.blocked_buckets: set[Bucket] = set()
         self.invalid_amount_event_ids: set[int] = set()
@@ -1668,9 +1670,12 @@ class _CostBasisPass:
     ) -> None:
         assert event.identifier is not None
         lots_json: str | None
+        payment_amount = self.prefork_payment_amounts.get(event.identifier)
         if direction == CostBasisDirection.RECEIVE:
             assert lots_consumed is None
             metadata: dict[str, int | str | Sequence[int] | list[str]] = {}
+            if payment_amount is not None:
+                metadata[PREFORK_PAYMENT_AMOUNT] = str(payment_amount)
             if self._consume_acb_reset(bucket):
                 metadata[ACB_POOL_RESET] = True
             if acb_pool_depleted:
@@ -1710,6 +1715,8 @@ class _CostBasisPass:
             ):
                 self._suppressed_profit_exits.add(event.identifier)
             spend_metadata: dict[str, int | bool | str | Sequence[int] | Sequence[str]] = {}
+            if payment_amount is not None:
+                spend_metadata[PREFORK_PAYMENT_AMOUNT] = str(payment_amount)
             if position_disposal_amount is not None:
                 spend_metadata[POSITION_DISPOSAL_AMOUNT] = str(position_disposal_amount)
             if pool_fees != ZERO:
@@ -4335,7 +4342,9 @@ def _process_cost_basis(
 
         if A_BTC.identifier not in ignored_asset_ids and A_BCH.identifier not in ignored_asset_ids:
             raw_events = exclude_shared_bitcoin_history(
-                raw_events, cost_basis_pass.prefork_transfers,
+                events=raw_events,
+                transfers=cost_basis_pass.prefork_transfers,
+                payment_amounts=cost_basis_pass.prefork_payment_amounts,
             )
 
         # A checkpoint contains the NFT lots but liquidity is denominated in pool

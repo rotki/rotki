@@ -74,6 +74,8 @@ ETH2_REWARD_BASIS_PER_UNIT: Final = 'eth2_reward_basis_per_unit'
 # A position's taxable quantity can differ from the wallet movement, e.g. the disposed NFT
 # fraction on a liquidity withdrawal or only the interest on a loan repayment.
 POSITION_DISPOSAL_AMOUNT: Final = 'position_disposal_amount'
+# The external part of a pre-fork BTC/BCH payment when neither chain saw every transfer.
+PREFORK_PAYMENT_AMOUNT: Final = 'prefork_payment_amount'
 POOL_FEES: Final = 'pool_fees'
 SPEND_METADATA_KEYS: Final = frozenset({
     SWAP_OUT_EVENT_ID,
@@ -83,6 +85,7 @@ SPEND_METADATA_KEYS: Final = frozenset({
     BASIS_TRANSFER_IN_EVENT_ID,
     UNCOVERED_TAXABLE,
     POSITION_DISPOSAL_AMOUNT,
+    PREFORK_PAYMENT_AMOUNT,
     POOL_FEES,
     ETH2_PRINCIPAL_AMOUNT,
     ETH2_PRINCIPAL_BASIS,

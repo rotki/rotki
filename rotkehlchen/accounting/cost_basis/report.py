@@ -27,6 +27,7 @@ from rotkehlchen.accounting.cost_basis.lots import (
     ETH2_REWARD_AMOUNT,
     ETH2_REWARD_BASIS_PER_UNIT,
     POSITION_DISPOSAL_AMOUNT,
+    PREFORK_PAYMENT_AMOUNT,
     SPEND_METADATA_KEYS,
     SWAP_OUT_EVENT_ID,
     TRANSFER_ACB_SOURCE_EVENT_IDS,
@@ -325,6 +326,7 @@ def _extract_eth2_receive_breakdown(metadata: Mapping[str, Any]) -> Eth2ReceiveB
 
 class _SpendMetadata(NamedTuple):
     lots: list[dict[str, Any]]
+    payment_amount: FVal | None = None
     swap_out_event_id: int | None = None
     basis_dependency_event_ids: tuple[int, ...] = ()
     counts_cost_basis: bool | None = None
@@ -355,6 +357,7 @@ def _parse_spend_lots(raw_json: str | None) -> _SpendMetadata:
         lots = lots[1:]
     return _SpendMetadata(
         lots=lots,
+        payment_amount=_extract_fval_field(first, PREFORK_PAYMENT_AMOUNT),
         swap_out_event_id=_extract_int_field(first, SWAP_OUT_EVENT_ID),
         basis_dependency_event_ids=tuple(first.get(BASIS_DEPENDENCY_EVENT_IDS, ())),
         counts_cost_basis=_extract_bool_field(first, COUNTS_COST_BASIS),
@@ -368,6 +371,7 @@ def _parse_spend_lots(raw_json: str | None) -> _SpendMetadata:
 
 
 class _ReceiveMetadata(NamedTuple):
+    payment_amount: FVal | None = None
     pool_basis: FVal | None = None
     basis_dependency_event_ids: tuple[int, ...] = ()
     swap_out_event_id: int | None = None
@@ -394,6 +398,7 @@ def _parse_receive_fields(raw_json: str | None) -> _ReceiveMetadata:
     else:
         acb_source_event_ids = None if raw_acb_sources is None else ()
     return _ReceiveMetadata(
+        payment_amount=_extract_fval_field(metadata, PREFORK_PAYMENT_AMOUNT),
         pool_basis=_extract_fval_field(metadata, 'pool_basis'),
         basis_dependency_event_ids=tuple(metadata.get(BASIS_DEPENDENCY_EVENT_IDS, ())),
         swap_out_event_id=_extract_int_field(metadata, SWAP_OUT_EVENT_ID),
@@ -477,6 +482,7 @@ def iter_cost_basis_event_rows(
         if raw[12] == CostBasisDirection.SPEND.value:
             pool_basis = None
             spend_meta = _parse_spend_lots(raw[16])
+            payment_amount = spend_meta.payment_amount
             lots_consumed = spend_meta.lots
             swap_out_event_id = spend_meta.swap_out_event_id
             basis_dependency_event_ids = spend_meta.basis_dependency_event_ids
@@ -491,6 +497,7 @@ def iter_cost_basis_event_rows(
             eth2_receive_breakdown = None
         else:
             recv_meta = _parse_receive_fields(raw[16])
+            payment_amount = recv_meta.payment_amount
             pool_basis = recv_meta.pool_basis
             lots_consumed = []
             counts_cost_basis = counts_entire_amount_spend = None
@@ -515,7 +522,7 @@ def iter_cost_basis_event_rows(
             location_label=raw[8],
             protocol=raw[9],
             asset_id=raw[10],
-            amount=FVal(raw[11]),
+            amount=FVal(raw[11]) if payment_amount is None else payment_amount,
             direction=raw[12],
             lot_created_id=raw[13],
             basis_per_unit=raw[14],
@@ -2000,6 +2007,8 @@ class _SummaryAggregator:
                 basis_dependency_event_ids = row.basis_dependency_event_ids
             elif row.lots_consumed_or_json:
                 spend_meta = _parse_spend_lots(row.lots_consumed_or_json)
+                if spend_meta.payment_amount is not None:
+                    row = row._replace(amount_or_raw=spend_meta.payment_amount)
                 consumed_lots = spend_meta.lots
                 swap_out_event_id = spend_meta.swap_out_event_id
                 basis_dependency_event_ids = spend_meta.basis_dependency_event_ids
@@ -2013,6 +2022,8 @@ class _SummaryAggregator:
                 position_disposal_amount = spend_meta.position_disposal_amount
         elif isinstance(row.lots_consumed_or_json, str):
             recv_meta = _parse_receive_fields(row.lots_consumed_or_json)
+            if recv_meta.payment_amount is not None:
+                row = row._replace(amount_or_raw=recv_meta.payment_amount)
             basis_dependency_event_ids = recv_meta.basis_dependency_event_ids
             swap_out_event_id = recv_meta.swap_out_event_id
             acb_source_event_ids = recv_meta.acb_source_event_ids
