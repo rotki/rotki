@@ -28,11 +28,13 @@ from rotkehlchen.constants import DEFAULT_BALANCE_LABEL, ZERO
 from rotkehlchen.constants.assets import A_ETH
 from rotkehlchen.constants.prices import ZERO_PRICE
 from rotkehlchen.db.cache import DBCacheDynamic
+from rotkehlchen.db.constants import HISTORY_MAPPING_KEY_STATE, HistoryMappingState
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.settings import CachedSettings
 from rotkehlchen.errors.asset import UnknownAsset
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import (
+    DataIntegrityError,
     NotERC20Conformant,
     RecoverableRemoteError,
     RemoteError,
@@ -431,7 +433,7 @@ class ZksyncLiteManager(ChainManagerWithTransactions[ChecksumEvmAddress], ChainW
     def _deserialize_zksync_transaction(
             self,
             entry: dict[str, Any],
-            concerning_address: ChecksumEvmAddress,
+            concerning_address: ChecksumEvmAddress | None,
     ) -> ZKSyncLiteTransaction | None:
         from_address = None
         to_address = None
@@ -544,6 +546,10 @@ class ZksyncLiteManager(ChainManagerWithTransactions[ChecksumEvmAddress], ChainW
                 f'Could not deserialize zksync lite transaction {entry} due to {error}',
             )
         else:
+            if from_address is None:
+                log.error('Missing account for zkSync Lite %s transaction %s', tx_type, tx_hash)
+                return None
+
             return ZKSyncLiteTransaction(
                 tx_hash=tx_hash,
                 tx_type=tx_type,
@@ -598,10 +604,10 @@ class ZksyncLiteManager(ChainManagerWithTransactions[ChecksumEvmAddress], ChainW
     def query_single_transaction(
             self,
             tx_hash: EVMTxHash,
-            concerning_address: ChecksumEvmAddress,
+            concerning_address: ChecksumEvmAddress | None,
+            save: bool = True,
     ) -> ZKSyncLiteTransaction | None:
-        """Queries zksync lite api for a single transaction, saves it
-        in the DB and returns it if existing
+        """Fetch a transaction. A redecode saves it with the replacement events instead.
 
         In case of error returns None and logs the error.
         """
@@ -619,8 +625,13 @@ class ZksyncLiteManager(ChainManagerWithTransactions[ChecksumEvmAddress], ChainW
             log.error(f'Could not deserialize {tx_hash!s} transaction. Got None')
             return None
 
-        with self.database.user_write() as write_cursor:
-            self._add_zksynctxs_db(write_cursor=write_cursor, transactions=[tx])
+        if tx.tx_hash != tx_hash:
+            log.error('Requested zkSync Lite transaction %s but got %s', tx_hash, tx.tx_hash)
+            return None
+
+        if save:
+            with self.database.user_write() as write_cursor:
+                self._add_zksynctxs_db(write_cursor=write_cursor, transactions=[tx])
 
         return tx
 
@@ -628,11 +639,13 @@ class ZksyncLiteManager(ChainManagerWithTransactions[ChecksumEvmAddress], ChainW
             self,
             write_cursor: DBCursor,
             transactions: Iterable[ZKSyncLiteTransaction],
+            replace: bool = False,
     ) -> None:
+        conflict_action = 'REPLACE' if replace else 'IGNORE'
         for transaction in transactions:
             try:
                 write_cursor.execute(
-                    'INSERT OR IGNORE INTO zksynclite_transactions(tx_hash, type, timestamp, '
+                    f'INSERT OR {conflict_action} INTO zksynclite_transactions(tx_hash, type, timestamp, '  # noqa: E501
                     'block_number, from_address, to_address, asset, amount, fee) '
                     'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)',
                     transaction.serialize_for_db(),
@@ -648,6 +661,9 @@ class ZksyncLiteManager(ChainManagerWithTransactions[ChecksumEvmAddress], ChainW
                         transaction.swap_data.serialize_for_db(identifier),  # type: ignore  # swap_data exists for swap
                     )
             except IntegrityError as e:
+                if replace:
+                    raise DataIntegrityError(f'Could not replace zkSync Lite transaction {transaction.tx_hash!s}') from e  # noqa: E501
+
                 log.error(f'Did not add zksync transaction {transaction} to the DB due to {e!s}')
                 continue
 
@@ -887,16 +903,80 @@ class ZksyncLiteManager(ChainManagerWithTransactions[ChecksumEvmAddress], ChainW
 
         return dict(balances)
 
+    @staticmethod
+    def redecode_status(
+            cursor: DBCursor,
+            group_identifier: str,
+            delete_customized: bool,
+    ) -> Literal['new', 'preserve', 'replace']:
+        """A single edit or asset movement match protects every event in the group."""
+        if (row := cursor.execute(
+            'SELECT M.value FROM history_events H LEFT JOIN history_events_mappings M '
+            'ON H.identifier=M.parent_identifier AND M.name=? AND M.value IN (?, ?) '
+            'WHERE H.group_identifier=? AND H.location=? ORDER BY M.value DESC LIMIT 1',
+            (
+                HISTORY_MAPPING_KEY_STATE,
+                HistoryMappingState.MATCHED.serialize_for_db(),
+                None if delete_customized else HistoryMappingState.CUSTOMIZED.serialize_for_db(),
+                group_identifier,
+                LOCATION_ZKSYNC_LITE,
+            ),
+        ).fetchone()) is None:
+            return 'new'
+
+        return 'preserve' if row[0] is not None else 'replace'
+
     def decode_transaction(
             self,
             transaction: ZKSyncLiteTransaction,
             tracked_addresses: Sequence[ChecksumEvmAddress],
-    ) -> None:
-        """Decodes a zksync lite transaction, creating any events that may be needed for it"""
+            replace_transaction: bool = False,
+            delete_customized: bool = False,
+    ) -> bool:
+        """Save decoded events atomically. Return False for a protected transaction."""
+        group_identifier = ZKL_IDENTIFIER.format(tx_hash=str(transaction.tx_hash))
+        dbevents = DBHistoryEvents(self.database)
+        with self.database.user_write() as write_cursor:
+            # Check again under the write lock in case an event changed during the lookup.
+            if (status := self.redecode_status(
+                cursor=write_cursor,
+                group_identifier=group_identifier,
+                delete_customized=delete_customized,
+            )) != 'preserve':
+                if replace_transaction:
+                    self._add_zksynctxs_db(write_cursor, [transaction], replace=True)
+
+                if status == 'replace':
+                    dbevents.delete_events_and_track(
+                        write_cursor=write_cursor,
+                        where_clause='WHERE group_identifier=? AND location=?',
+                        where_bindings=(group_identifier, LOCATION_ZKSYNC_LITE),
+                    )
+
+                events = self._decode_events(transaction, tracked_addresses, group_identifier)
+                if replace_transaction and status == 'replace' and len(events) == 0:
+                    raise DataIntegrityError(f'No replacement events for zkSync Lite transaction {transaction.tx_hash!s}')  # noqa: E501
+
+                for event in events:
+                    if dbevents.add_history_event(write_cursor, event) is None:
+                        raise DataIntegrityError(f'Could not save events for zkSync Lite transaction {transaction.tx_hash!s}')  # noqa: E501
+
+            write_cursor.execute(
+                'UPDATE zksynclite_transactions SET is_decoded=1 WHERE tx_hash=?',
+                (transaction.tx_hash,),
+            )
+
+        return status != 'preserve'
+
+    @staticmethod
+    def _decode_events(
+            transaction: ZKSyncLiteTransaction,
+            tracked_addresses: Sequence[ChecksumEvmAddress],
+            group_identifier: str,
+    ) -> list[EvmEvent]:
         target = None
         tracked_from = transaction.from_address in tracked_addresses
         tracked_to = transaction.to_address in tracked_addresses
-        group_identifier = ZKL_IDENTIFIER.format(tx_hash=str(transaction.tx_hash))
         events = []
         bridge_extra_data: dict[str, BridgeExtraData] | None = None
         event_data: list[tuple[int, HistoryEventType, HistoryEventSubType, Asset, FVal, ChecksumEvmAddress, ChecksumEvmAddress | None, str]] = []  # noqa: E501
@@ -1093,26 +1173,17 @@ class ZksyncLiteManager(ChainManagerWithTransactions[ChecksumEvmAddress], ChainW
                 counterparty=events[0].counterparty,  # the bridge for a bridging fee, nothing otherwise  # noqa: E501
             ))
 
-        # save it in the DB and mark the zksync lite transaction as decoded
-        dbevents = DBHistoryEvents(self.database)
-        with self.database.user_write() as write_cursor:
-            for event in events:
-                dbevents.add_history_event(write_cursor, event)
-
-            write_cursor.execute(
-                'UPDATE zksynclite_transactions SET is_decoded=? WHERE tx_hash=?',
-                (1, transaction.tx_hash),
-            )
+        return events
 
     def decode_undecoded_transactions(
             self,
             force_redecode: bool,
             send_ws_notifications: bool = False,
     ) -> int:
-        """Decodes undecoded zksync lite transactions. If force redecode is True
-        then all transactions are redecoded. If send_ws_notifications is True then the decoding
-        progress is broadcasted via websocket messages.
-        Returns the number of decoded transactions (not events in transactions)
+        """Return the number decoded, excluding protected transactions.
+
+        A forced pass also considers previously decoded transactions. Websocket progress
+        counts all transactions checked, including the ones that keep their events.
         """
         queryfilter, bindings = '', ()
         if not force_redecode:
@@ -1126,14 +1197,10 @@ class ZksyncLiteManager(ChainManagerWithTransactions[ChecksumEvmAddress], ChainW
             tracked_addresses = self.database.get_blockchain_accounts(cursor).zksync_lite
 
         total_transactions = len(transactions)
+        decoded_count = 0
         for tx_index, transaction in enumerate(transactions):
-            with self.database.user_write() as write_cursor:  # delete old tx events
-                write_cursor.execute(
-                    'DELETE FROM history_events WHERE group_identifier=?',
-                    (ZKL_IDENTIFIER.format(tx_hash=str(transaction.tx_hash)),),
-                )
-
-            self.decode_transaction(transaction, tracked_addresses)
+            if self.decode_transaction(transaction, tracked_addresses):
+                decoded_count += 1
 
             if send_ws_notifications and tx_index % 10 == 0:
                 self.database.msg_aggregator.add_message(
@@ -1157,4 +1224,4 @@ class ZksyncLiteManager(ChainManagerWithTransactions[ChecksumEvmAddress], ChainW
                 },
             )
 
-        return len(transactions)
+        return decoded_count
