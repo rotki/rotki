@@ -24,6 +24,7 @@ from rotkehlchen.chain.ethereum.modules.eth2.utils import (
     calculate_query_chunks,
 )
 from rotkehlchen.concurrency import cancellable_sleep
+from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.timing import DAY_IN_SECONDS, HOUR_IN_SECONDS
 from rotkehlchen.db.cache import DBCacheDynamic, DBCacheStatic
 from rotkehlchen.db.history_events import DBHistoryEvents
@@ -67,6 +68,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
 
     from rotkehlchen.db.dbhandler import DBHandler
+    from rotkehlchen.fval import FVal
     from rotkehlchen.user_messages import MessagesAggregator
 
 from .constants import BEACONCHAIN_READ_TIMEOUT, BEACONCHAIN_ROOT_URL, MAX_WAIT_SECS
@@ -92,6 +94,28 @@ def _proposal_block_number(value: object) -> int | None:
     return value if type(value) is int and 0 < value < 2**63 else None
 
 
+def _proposal_validator_index(entry: object) -> int | None:
+    if (
+        isinstance(entry, dict) and
+        isinstance(validator := entry.get('validator'), dict) and
+        type(index := validator.get('index')) is int and
+        0 <= index < 2**63
+    ):
+        return index
+
+    return None
+
+
+def _optional_object(data: dict[str, Any], key: str) -> dict[str, Any]:
+    """Absent and null reward sections are optional, other non-objects are malformed."""
+    if (value := data.get(key)) is None:
+        return {}
+    if not isinstance(value, dict):
+        raise DeserializationError(f'Expected an object for {key}')
+
+    return value
+
+
 def _fee_recipient(value: object) -> ChecksumEvmAddress | None:
     if isinstance(value, str):
         try:
@@ -100,6 +124,39 @@ def _fee_recipient(value: object) -> ChecksumEvmAddress | None:
             pass  # The other endpoint may still supply a valid address.
 
     return None
+
+
+def _block_rewards(
+        rewards: dict[str, Any],
+) -> tuple[FVal, FVal, ChecksumEvmAddress | None]:
+    """Deserialize execution and MEV rewards. A nonzero MEV reward needs a recipient."""
+    priority_fees = _optional_object(rewards, 'priority_fees')
+    mev = _optional_object(rewards, 'mev')
+    block_reward = from_wei(deserialize_fval(
+        priority_fees.get(
+            'amount',
+            rewards.get('execution_layer_reward', rewards.get('total', 0)),
+        ),
+        'block_reward',
+        'beaconcha.in produced blocks',
+    ))
+    mev_reward = from_wei(deserialize_fval(
+        mev.get('amount', rewards.get('mev_reward', rewards.get('relay_reward', 0))),
+        'mev_reward',
+        'beaconcha.in produced blocks',
+    ))
+    if rewards.get('relay') is not None:
+        address = _optional_object(rewards, 'relay').get('producer_fee_recipient')
+    else:
+        address = _optional_object(mev, 'recipient').get('address')
+
+    if address is None and mev_reward == ZERO:
+        return block_reward, mev_reward, None
+
+    if (recipient := _fee_recipient(address)) is None:
+        raise DeserializationError('Missing or invalid MEV recipient')
+
+    return block_reward, mev_reward, recipient
 
 
 @dataclass(frozen=True)
@@ -412,8 +469,14 @@ class BeaconChain(ExternalServiceWithRecommendedApiKey):
 
             response = self._query_with_paging(endpoint=endpoint, data=request_data)
             result = response.data
-            data.extend(result)  # type: ignore[arg-type]  # is a list here
-            if not isinstance(result, list) or (cursor := response.next_cursor) in (None, ''):
+            if not isinstance(result, list):
+                raise RemoteError(
+                    f'Expected a list from beaconcha.in {endpoint}',
+                    cause=FailureCause.BAD_DATA,
+                )
+
+            data.extend(result)
+            if (cursor := response.next_cursor) in (None, ''):
                 break
 
         return data
@@ -596,22 +659,25 @@ class BeaconChain(ExternalServiceWithRecommendedApiKey):
             data: list[dict[str, Any]],
             indices: list[int],
             progress: StakingEventsProgress | None,
-    ) -> Iterator[dict[str, Any]]:
-        """Yield the proposal entries in the order given. With a progress, a validator counts
-        as processed once its last entry is, and one with no entries right away.
-
-        May raise:
-        - KeyError if an entry has no validator index
+    ) -> Iterator[tuple[dict[str, Any], int]]:
+        """Validate proposals in order so an invalid entry cannot discard earlier events.
+        A validator counts as processed once its last entry is, or right away if absent.
         """
-        if progress is None:
-            yield from data
-            return
+        validators = [_proposal_validator_index(entry) for entry in data]
+        last_entry_of: dict[int | None, int] = {}
+        if progress is not None:
+            last_entry_of = {index: idx for idx, index in enumerate(validators)}
+            progress.advance(len(set(indices) - last_entry_of.keys()))
 
-        last_entry_of = {entry['validator']['index']: idx for idx, entry in enumerate(data)}
-        progress.advance(len(set(indices) - last_entry_of.keys()))
-        for idx, entry in enumerate(data):
-            yield entry
-            if last_entry_of[entry['validator']['index']] == idx:
+        for idx, (entry, index) in enumerate(zip(data, validators, strict=True)):
+            if index is None:
+                raise RemoteError(
+                    f'Invalid beaconcha.in proposal or validator at position {idx}',
+                    cause=FailureCause.BAD_DATA,
+                )
+
+            yield entry, index
+            if progress is not None and last_entry_of[index] == idx:
                 progress.advance()
 
     def _produced_blocks_query_groups(
@@ -663,16 +729,23 @@ class BeaconChain(ExternalServiceWithRecommendedApiKey):
         """Use the fixed post-merge slot time only when rewards corroborate it or omit
         the slot. Otherwise fetch the execution block once for both fields.
         """
-        recipient = _fee_recipient(rewards.get('fee_recipient'))
-        if (
-            recipient is None and
-            isinstance(fees := rewards.get('priority_fees'), dict) and
-            isinstance(priority_recipient := fees.get('recipient'), dict)
-        ):
-            recipient = _fee_recipient(priority_recipient.get('address'))
+        if not isinstance(rewards, dict):
+            raise DeserializationError('Expected a rewards object')
 
-        reference = rewards.get('consensus_reference')
-        reward_slot = reference.get('slot') if isinstance(reference, dict) else None
+        execution = _optional_object(rewards, 'execution_reference')
+        if 'block' in execution and _proposal_block_number(execution['block']) != block_number:
+            raise DeserializationError(f"Unexpected rewards block {execution['block']!r}")
+
+        recipient = _fee_recipient(rewards.get('fee_recipient'))
+        priority_recipient = _optional_object(rewards, 'priority_fees').get('recipient')
+        if isinstance(priority_recipient, dict):
+            priority_address = _fee_recipient(priority_recipient.get('address'))
+            if recipient is None:
+                recipient = priority_address
+            elif priority_address is not None and priority_address != recipient:
+                recipient = None  # Only block metadata can resolve conflicting reward addresses.
+
+        reward_slot = _optional_object(rewards, 'consensus_reference').get('slot')
         now = ts_now()
         if (
             recipient is not None and
@@ -684,19 +757,18 @@ class BeaconChain(ExternalServiceWithRecommendedApiKey):
                 return ts_sec_to_ms(slot_timestamp), recipient
 
         block = self._query_block_data(block_number)
-        timestamp = block.get('timestamp') if isinstance(block, dict) else None
+        if not isinstance(block, dict):
+            raise DeserializationError('Expected a block metadata object')
+        if 'block' in block and _proposal_block_number(block['block']) != block_number:
+            raise DeserializationError(f"Unexpected metadata block {block['block']!r}")
+
+        timestamp = block.get('timestamp')
         if type(timestamp) is not int or not ETH2_MERGE_TIMESTAMP <= timestamp <= now:
-            raise RemoteError(
-                f'Invalid beaconcha.in timestamp for block {block_number}: {timestamp!r}',
-                cause=FailureCause.BAD_DATA,
-            )
+            raise DeserializationError(f'Invalid timestamp {timestamp!r}')
 
         recipient = _fee_recipient(block.get('fee_recipient')) or recipient
         if recipient is None:
-            raise RemoteError(
-                f'Missing or invalid beaconcha.in fee recipient for block {block_number}',
-                cause=FailureCause.BAD_DATA,
-            )
+            raise DeserializationError('Missing or invalid fee recipient')
 
         return ts_sec_to_ms(Timestamp(timestamp)), recipient
 
@@ -751,7 +823,10 @@ class BeaconChain(ExternalServiceWithRecommendedApiKey):
         with self.db.conn.read_ctx() as cursor:
             ethereum_tracked_accounts = self.db.get_blockchain_accounts(cursor).get(SupportedBlockchain.ETHEREUM)  # noqa: E501
         try:
-            block_numbers = [_proposal_block_number(entry.get('block')) for entry in data]
+            block_numbers = [
+                _proposal_block_number(entry.get('block')) if isinstance(entry, dict) else None
+                for entry in data
+            ]
             unique_blocks = list({number for number in block_numbers if number is not None})
             with self.db.conn.read_ctx() as cursor:
                 known_blocks = {
@@ -763,7 +838,7 @@ class BeaconChain(ExternalServiceWithRecommendedApiKey):
                     )
                 }
 
-            for entry, blocknumber in zip(
+            for (entry, proposer_index), blocknumber in zip(
                     self._entries_with_validator_progress(data, indices, progress),
                     block_numbers,
                     strict=True,
@@ -774,7 +849,7 @@ class BeaconChain(ExternalServiceWithRecommendedApiKey):
 
                     raise RemoteError(
                         f"Invalid beaconcha.in block number {entry['block']!r} for "
-                        f"validator {entry.get('validator')}",
+                        f'validator {proposer_index}',
                         cause=FailureCause.BAD_DATA,
                     )
 
@@ -782,38 +857,18 @@ class BeaconChain(ExternalServiceWithRecommendedApiKey):
                     continue
 
                 rewards_data = self._query_block_rewards(blocknumber)
-                timestamp, fee_recipient = self._produced_block_metadata(
-                    block_number=blocknumber,
-                    slot=entry.get('slot'),
-                    rewards=rewards_data,
-                )
-                priority_fees = rewards_data.get('priority_fees', {})
-                mev_data = rewards_data.get('mev', {})
-                mev_recipient = mev_data.get('recipient', {}) if isinstance(mev_data, dict) else {}
-                block_reward = from_wei(deserialize_fval(
-                    priority_fees.get(
-                        'amount',
-                        rewards_data.get('execution_layer_reward', rewards_data.get('total', 0)),
-                    ) if isinstance(priority_fees, dict) else rewards_data.get(
-                        'execution_layer_reward',
-                        rewards_data.get('total', 0),
-                    ),
-                    'block_reward',
-                    'beaconcha.in produced blocks',
-                ))
-                mev_reward = from_wei(deserialize_fval(
-                    mev_data.get(
-                        'amount',
-                        rewards_data.get('mev_reward', rewards_data.get('relay_reward', 0)),
-                    ) if isinstance(mev_data, dict) else rewards_data.get(
-                        'mev_reward',
-                        rewards_data.get('relay_reward', 0),
-                    ),
-                    'mev_reward',
-                    'beaconcha.in produced blocks',
-                ))
-
-                proposer_index = entry['validator']['index']
+                try:
+                    timestamp, fee_recipient = self._produced_block_metadata(
+                        block_number=blocknumber,
+                        slot=entry.get('slot'),
+                        rewards=rewards_data,
+                    )
+                    block_reward, mev_reward, producer_fee_recipient = _block_rewards(rewards_data)
+                except DeserializationError as e:
+                    raise RemoteError(
+                        f'Invalid beaconcha.in data for block {blocknumber}: {e!s}',
+                        cause=FailureCause.BAD_DATA,
+                    ) from e
 
                 block_event = EthBlockEvent(
                     validator_index=proposer_index,
@@ -825,15 +880,6 @@ class BeaconChain(ExternalServiceWithRecommendedApiKey):
                     is_mev_reward=False,
                 )
                 mev_event = None
-                producer_fee_recipient = None
-
-                if (relay := rewards_data.get('relay')) is not None:
-                    producer_fee_recipient = deserialize_evm_address(
-                        relay['producer_fee_recipient'],
-                    )
-                elif (mev_recipient_raw := mev_recipient.get('address')) is not None:
-                    producer_fee_recipient = deserialize_evm_address(mev_recipient_raw)
-
                 if producer_fee_recipient is not None and not (producer_fee_recipient == fee_recipient and mev_reward == block_reward):  # beaconchain can report mev + relay even if just relayer is used but no extra tx is made # noqa: E501
                     mev_event = EthBlockEvent(
                         validator_index=proposer_index,
