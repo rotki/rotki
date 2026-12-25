@@ -164,16 +164,28 @@ def _receipt_batch_message(response: object) -> str:
             return 'Invalid RPC error response'
 
 
-def _valid_receipt_logs(logs: Any) -> bool:
-    """Check the log fields used by transfer detection before trusting a receipt batch."""
-    return isinstance(logs, list) and all(
-        isinstance(entry, dict) and
-        isinstance(entry.get('address'), str) and
-        isinstance(entry.get('data'), str) and
-        isinstance(topics := entry.get('topics'), list) and
-        all(isinstance(topic, str) and LOG_TOPIC_RE.fullmatch(topic) for topic in topics)
-        for entry in logs
-    )
+def _valid_receipt_logs(logs: Any, tx_hash: str) -> bool:
+    """Check log identity before counting transfers. Some nodes omit per-log metadata."""
+    if not isinstance(logs, list):
+        return False
+
+    indices: set[int] = set()
+    for entry in logs:
+        if (
+            not isinstance(entry, dict) or
+            entry.get('transactionHash', tx_hash) != tx_hash or
+            not isinstance(entry.get('address'), str) or
+            not isinstance(entry.get('data'), str) or
+            not isinstance(topics := entry.get('topics'), list) or
+            not all(isinstance(topic, str) and LOG_TOPIC_RE.fullmatch(topic) for topic in topics)
+        ):
+            return False
+        if 'logIndex' in entry:
+            if type(index := entry['logIndex']) is not int or index < 0 or index in indices:
+                return False
+            indices.add(index)
+
+    return True
 
 
 def _is_contract_revert(error: ContractLogicError) -> bool:
@@ -1346,10 +1358,11 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
                 receipts.append(FAKE_GENESIS_TX_RECEIPT)
                 continue
 
+            expected = tx_hash.hex()
             if (
                 not isinstance(result := next(results_iter), Mapping) or
-                (receipt := process_result(result)).get('transactionHash') != tx_hash.hex() or
-                not _valid_receipt_logs(receipt.get('logs'))
+                (receipt := process_result(result)).get('transactionHash') != expected or
+                not _valid_receipt_logs(receipt.get('logs'), expected)
             ):
                 raise RemoteError(
                     f'Invalid {self.chain_name} receipt at batch index {len(receipts)}',

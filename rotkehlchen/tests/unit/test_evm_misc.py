@@ -515,7 +515,7 @@ def test_spam_receipt_batch_nft_topics() -> None:
     'duplicate', 'missing_logs', 'invalid_log', 'short_topic', 'short_sender', 'empty_logs',
     'unrelated_log', 'other_account', 'timeout', 'missing_receipt', 'rejected', 'rpc_rejected',
     'invalid_request', 'invalid_size', 'size_limit', 'bare_rejection', 'forbidden_batch',
-    'bad_address', 'bad_topic', None,
+    'bad_address', 'bad_topic', 'wrong_log_hash', 'duplicate_log_index', None,
 ])
 def test_spam_receipt_batch_fallback(
         ethereum_manager: EthereumManager,
@@ -537,7 +537,12 @@ def test_spam_receipt_batch_fallback(
 
     def receipt(tx_hash: str) -> dict[str, Any]:
         count = 1 if tx_hash == hashes[-1].hex() else MULTISEND_SPAM_THRESHOLD + 1
-        return {'transactionHash': tx_hash, 'logs': [transfer] * count}
+        return {
+            'transactionHash': tx_hash,
+            'logs': [
+                dict(transfer, transactionHash=tx_hash, logIndex=hex(i)) for i in range(count)
+            ],
+        }
 
     def single_request(method: str, params: list[str]) -> dict[str, Any]:
         assert method == 'eth_getTransactionReceipt'
@@ -572,6 +577,10 @@ def test_spam_receipt_batch_fallback(
         results = [receipt(params[0]) for _, params in calls]
         if failure == 'duplicate':
             results[-1] = results[0]
+        elif failure == 'wrong_log_hash':
+            results[-1]['logs'] = results[0]['logs']
+        elif failure == 'duplicate_log_index':
+            results[-1]['logs'] = [results[-1]['logs'][0]] * (MULTISEND_SPAM_THRESHOLD + 1)
         elif failure == 'missing_logs':
             del results[-1]['logs']
         elif failure == 'invalid_log':
