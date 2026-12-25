@@ -1577,6 +1577,7 @@ class _CostBasisPass:
         """Make shared holdings available to a distinct BCH spend before the chain split."""
         if not self.lots.sync_fork_lots(
             source, child, BITCOIN_GENESIS_BLOCK_TS, self.prefork_btc_lots.setdefault(source, {}),
+            child_asset=A_BCH,
         ):
             return
 

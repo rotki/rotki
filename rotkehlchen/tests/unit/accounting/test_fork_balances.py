@@ -704,10 +704,22 @@ def test_prefork_bch_checkpoint_reconciles_later_btc_activity(
 
 
 @pytest.mark.parametrize('wallet_based', [False, True])
+@pytest.mark.parametrize('checkpoint_interval', [1, 10_000])
+@pytest.mark.parametrize(('child_spend', 'sale_amount', 'basis'), [
+    ('0.25', '1.25', '325'),
+    ('0.75', '0.75', '225'),
+    ('1', '0.5', '150'),
+])
 def test_prefork_parent_debit_preserves_unaffected_lot(
         database: DBHandler,
         wallet_based: bool,
+        monkeypatch: pytest.MonkeyPatch,
+        checkpoint_interval: int,
+        child_spend: str,
+        sale_amount: str,
+        basis: str,
 ) -> None:
+    monkeypatch.setattr('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', checkpoint_interval)  # noqa: E501
     first, second, spend, debit, sale = (Timestamp(BTC_BCH_FORK_TS + n) for n in (-4, -3, -2, -1, 1))  # noqa: E501
     address = '1BpEi6DfDAUFd7GtittLSdBeYJvcoaVggu'
     add_accounting_rule(database, HistoryEventType.SPEND)
@@ -717,11 +729,13 @@ def test_prefork_parent_debit_preserves_unaffected_lot(
         history_event(second, LOCATION_BITCOIN, HistoryEventType.RECEIVE, asset=A_BTC,
                       amount=1, location_label=address),
         history_event(spend, LOCATION_BITCOIN_CASH, HistoryEventType.SPEND, asset=A_BCH,
-                      amount='0.25', location_label=address),
+                      amount=child_spend, location_label=address),
         history_event(debit, LOCATION_BITCOIN, HistoryEventType.SPEND, asset=A_BTC,
                       amount='0.5', location_label=address),
+        history_event(debit, LOCATION_BITCOIN_CASH, HistoryEventType.SPEND, asset=A_BCH,
+                      amount='0.5', location_label=address),
         history_event(sale, LOCATION_BITCOIN_CASH, HistoryEventType.SPEND, asset=A_BCH,
-                      amount='1.25', location_label=address),
+                      amount=sale_amount, location_label=address),
     ], {
         (A_BTC, first): 100, (A_BTC, second): 300, (A_BTC, spend): 400,
         (A_BTC, debit): 400, (A_BCH, sale): 400,
@@ -730,7 +744,7 @@ def test_prefork_parent_debit_preserves_unaffected_lot(
         assert cursor.execute(
             'SELECT basis_removed, post_spend_basis_remaining FROM event_cost_basis '
             'WHERE event_identifier=?', (sale_id,),
-        ).fetchone() == ('325', '0')
+        ).fetchone() == (basis, '0')
 
 
 @pytest.mark.parametrize('wallet_based', [False, True])

@@ -516,11 +516,12 @@ class BucketLots[K: Hashable]:
             destination: K,
             genesis: Timestamp,
             previous: dict[str, FVal],
+            child_asset: Asset,
     ) -> bool:
         """Merge only changes since an early fork snapshot, preserving child-side disposals.
 
-        The parent and child can both spend between snapshots. A parent withdrawal can
-        remove at most the quantity of that lot still present on the child.
+        Debit matching lots first. If the child has already used some of those units,
+        charge only the outstanding amount against its remaining lots in method order.
         """
         source, destination = self.pool_key(source), self.pool_key(destination)
         current: dict[str, FVal] = {}
@@ -565,6 +566,8 @@ class BucketLots[K: Hashable]:
                     ))
             self.drop_bucket(destination)
             self.deposit_lots(destination, retained)
+            if (outstanding := sum(removed.values(), start=ZERO)) > ZERO:
+                self.extract(destination, child_asset, outstanding)
 
         if additions:
             self.deposit_lots(destination, additions)
