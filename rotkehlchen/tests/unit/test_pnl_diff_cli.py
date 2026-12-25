@@ -211,8 +211,11 @@ def test_pnl_diff_isolated_capture_replay(
         database: DBHandler,
         db_password: str,
         tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """An earlier DSR deposit changes basis. After splitting the withdrawal, totals still tie."""
+    # Exercise redirected CLI output with a Windows code page on every platform.
+    monkeypatch.setenv('PYTHONIOENCODING', 'cp1252')
     _load_default_accounting_rules(database)
     sale = swap_group(
         at=40, group_id='sale', location=LOCATION_ETHEREUM, location_label=DEFAULT_EVM_ADDRESS,
