@@ -68,16 +68,9 @@ const costBasisMethodLabel = computed<string | null>(() => {
 const liquidityPoolProfitMethodLabel = computed<string | undefined>(() =>
   get(liquidityPoolProfitMethodData).find(item => item.identifier === accountingSettings.lpProfitCalculationMethod)?.label);
 
-const items = computed<SettingDisplayItem[]>(() => {
+const costBasisItems = computed<SettingDisplayItem[]>(() => {
   const settings = accountingSettings;
-  const entries: SettingDisplayItem[] = [
-    {
-      data: settings.profitCurrency || '',
-      key: 'profit_currency',
-      label: t('account_settings_display.profit_currency'),
-    },
-  ];
-
+  const entries: SettingDisplayItem[] = [];
   const methodLabel = get(costBasisMethodLabel);
   if (methodLabel) {
     entries.push({
@@ -109,6 +102,20 @@ const items = computed<SettingDisplayItem[]>(() => {
     });
   }
 
+  return entries;
+});
+
+const items = computed<SettingDisplayItem[]>(() => {
+  const settings = accountingSettings;
+  const entries: SettingDisplayItem[] = [
+    {
+      data: settings.profitCurrency || '',
+      key: 'profit_currency',
+      label: t('account_settings_display.profit_currency'),
+    },
+    ...get(costBasisItems),
+  ];
+
   entries.push(
     {
       data: settings.includeCrypto2crypto,
@@ -116,7 +123,7 @@ const items = computed<SettingDisplayItem[]>(() => {
       label: t('account_settings_display.crypto2crypto'),
     },
     {
-      data: !!settings.includeFeesInCostBasis,
+      data: settings.includeFeesInCostBasis || false,
       key: 'include_fees_in_cost_basis',
       label: t('account_settings_display.cost_basis_fees'),
     },

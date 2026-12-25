@@ -12,6 +12,7 @@ import { dataIssuesRoute } from '@/modules/history/data-issues/transforms';
 import PnlAccountAssets from '@/modules/history/pnl/components/PnlAccountAssets.vue';
 import PnlActionLink from '@/modules/history/pnl/components/PnlActionLink.vue';
 import PnlTransfersNote from '@/modules/history/pnl/components/PnlTransfersNote.vue';
+import { useAccountMoneyColumns } from '@/modules/history/pnl/components/use-account-money-columns';
 import { SettingsHighlightIds } from '@/modules/settings/setting-highlight-ids';
 import LocationIcon from '@/modules/shell/components/display/LocationIcon.vue';
 
@@ -38,12 +39,10 @@ const issuesRoute = computed(() => dataIssuesRoute({
   ...(filter?.toTimestamp !== undefined ? { [DataIssuesPnlScopeKeys.END]: String(filter.toTimestamp) } : {}),
 }));
 
-const amounts = ['proceeds', 'basisRemoved', 'totalPnl'] as const;
+const moneyColumns = useAccountMoneyColumns();
 const cols = computed<DataTableColumn<PnlAccount>[]>(() => [
   { key: 'location', label: t('history.pnl.cost_basis.account') },
-  { align: 'end', key: 'proceeds', label: t('history.pnl.breakdown.columns.proceeds') },
-  { align: 'end', key: 'basisRemoved', label: t('history.pnl.breakdown.columns.cost_basis') },
-  { align: 'end', key: 'totalPnl', label: t('history.pnl.breakdown.columns.total_pnl') },
+  ...get(moneyColumns),
 ]);
 
 function toggle(key: string): void {
@@ -143,15 +142,14 @@ watch(rows, (accounts) => {
         </div>
       </template>
       <template
-        v-for="field in amounts"
-        :key="field"
-        #[`item.${field}`]="{ row }"
+        v-for="column in moneyColumns"
+        :key="column.key"
+        #[`item.${column.key}`]="{ row }"
       >
         <FiatDisplay
-          :value="row[field]"
+          :value="row[column.key]"
           :currency="summary.profitCurrency"
-          :pnl="field === 'totalPnl'"
-          :class="{ 'font-semibold': field === 'basisRemoved' }"
+          v-bind="column.display"
         />
       </template>
       <template #item.expand="{ row }">
@@ -177,14 +175,14 @@ watch(rows, (accounts) => {
             {{ t('history.pnl.breakdown.period_total') }}
           </td>
           <td
-            v-for="field in amounts"
-            :key="field"
+            v-for="column in moneyColumns"
+            :key="column.key"
             class="px-3 py-2 text-right"
           >
             <FiatDisplay
-              :value="summary.totals[field]"
+              :value="summary.totals[column.key]"
               :currency="summary.profitCurrency"
-              :pnl="field === 'totalPnl'"
+              :pnl="column.display.pnl"
             />
           </td>
           <td />

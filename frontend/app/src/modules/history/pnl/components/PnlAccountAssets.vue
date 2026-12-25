@@ -2,12 +2,14 @@
 import type { RouteLocationRaw } from 'vue-router';
 import type { PnlAccount, PnlSummaryFilter } from '@/modules/history/pnl/types';
 import { type DataTableColumn, RuiChip, RuiDataTable, type TablePaginationData } from '@rotki/ui-library';
+import { get } from '@vueuse/shared';
 import { computed, ref } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { AssetAmountDisplay, FiatDisplay } from '@/modules/assets/amount-display/components';
 import AssetDetails from '@/modules/assets/AssetDetails.vue';
 import { buildCostBasisEventsRoute } from '@/modules/history/pnl/components/pnl-breakdown-helpers';
 import PnlActionLink from '@/modules/history/pnl/components/PnlActionLink.vue';
+import { useAccountMoneyColumns } from '@/modules/history/pnl/components/use-account-money-columns';
 
 type AccountAsset = PnlAccount['assets'][number];
 
@@ -19,13 +21,11 @@ const { account, currency, filter } = defineProps<{
 
 const { t } = useI18n({ useScope: 'global' });
 const pagination = ref<TablePaginationData>({ limit: 10, page: 1, total: account.assets.length });
-const amounts = ['proceeds', 'basisRemoved', 'totalPnl'] as const;
+const moneyColumns = useAccountMoneyColumns();
 const cols = computed<DataTableColumn<AccountAsset>[]>(() => [
   { key: 'asset', label: t('common.asset') },
   { align: 'end', key: 'amountDisposed', label: t('history.pnl.cost_basis.amount_disposed') },
-  { align: 'end', key: 'proceeds', label: t('history.pnl.breakdown.columns.proceeds') },
-  { align: 'end', key: 'basisRemoved', label: t('history.pnl.breakdown.columns.cost_basis') },
-  { align: 'end', key: 'totalPnl', label: t('history.pnl.breakdown.columns.total_pnl') },
+  ...get(moneyColumns),
   { align: 'end', key: 'actions', label: '' },
 ]);
 
@@ -87,15 +87,14 @@ function eventsRoute(row: AccountAsset): RouteLocationRaw {
         />
       </template>
       <template
-        v-for="field in amounts"
-        :key="field"
-        #[`item.${field}`]="{ row }"
+        v-for="column in moneyColumns"
+        :key="column.key"
+        #[`item.${column.key}`]="{ row }"
       >
         <FiatDisplay
-          :value="row[field]"
+          :value="row[column.key]"
           :currency="currency"
-          :pnl="field === 'totalPnl'"
-          :class="{ 'font-semibold': field === 'basisRemoved' }"
+          v-bind="column.display"
         />
       </template>
       <template #item.actions="{ row }">
