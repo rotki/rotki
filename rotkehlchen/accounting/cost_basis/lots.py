@@ -33,6 +33,8 @@ if TYPE_CHECKING:
 BASIS_DEPENDENCY_EVENT_IDS: Final = 'basis_dependency_event_ids'
 # The first spend after a fork anchors the inherited receipts for the entire pool.
 ACB_FORK_RECEIPTS: Final = 'acb_fork_receipts'
+# Reconciliation has no history row. The next row starts a new average.
+ACB_POOL_RESET: Final = 'acb_pool_reset'
 # A spend or a transfer fee can empty the ACB pool. Receipts store metadata as an object.
 ACB_POOL_DEPLETED: Final = 'acb_pool_depleted'
 ACB_POOL_DEPLETED_SQL: Final = (

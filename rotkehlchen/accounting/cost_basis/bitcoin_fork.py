@@ -156,12 +156,18 @@ def exclude_shared_bitcoin_history(
     return [event for event in events if event.identifier not in excluded]
 
 
+class BitcoinLotChanges(NamedTuple):
+    added: bool
+    debited: list[ConsumedLot]
+    depleted: bool
+
+
 def sync_bitcoin_lots(
         lots: BucketLots[Bucket],
         source: Bucket,
         destination: Bucket,
         previous: dict[str, FVal],
-) -> bool:
+) -> BitcoinLotChanges:
     """Apply changes since the last BTC snapshot without undoing BCH-only spends.
 
     Only the opening snapshot carries the BTC average. New lots enter at their own
@@ -186,29 +192,34 @@ def sync_bitcoin_lots(
     }
     previous.clear()
     previous.update(current)
-    if removed and lots.has_bucket(destination):
-        _apply_bitcoin_debits(lots, destination, removed)
+    debited = _apply_bitcoin_debits(lots, destination, removed) if (
+        removed and lots.has_bucket(destination)
+    ) else []
+    depleted = bool(debited) and lots.amount_remaining(destination) == ZERO
     if additions:
         lots.deposit_lots(destination, additions)
-    return bool(additions)
+    return BitcoinLotChanges(bool(additions), debited, depleted)
 
 
 def _apply_bitcoin_debits(
         lots: BucketLots[Bucket],
         destination: Bucket,
         removed: dict[str, FVal],
-) -> None:
+) -> list[ConsumedLot]:
     """Debit matching lots first, then use cost basis order for units BCH already spent."""
     retained = []
+    moved = []
     for entry in lots.snapshot(destination):
         key = entry.lot.lot_id
         debit = min(entry.amount, removed.get(key, ZERO))
         if debit > ZERO:
             removed[key] -= debit
+            moved.append(entry._replace(amount=debit))
         if entry.amount > debit:
             retained.append(entry._replace(amount=entry.amount - debit))
 
     lots.drop_bucket(destination)
     lots.deposit_lots(destination, retained)
     if (outstanding := sum(removed.values(), start=ZERO)) > ZERO:
-        lots.extract(destination, A_BCH, outstanding)
+        moved.extend(lots.extract(destination, A_BCH, outstanding))
+    return moved

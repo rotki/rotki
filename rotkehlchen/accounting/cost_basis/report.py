@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple
 from rotkehlchen.accounting.cost_basis.lots import (
     ACB_FORK_RECEIPTS,
     ACB_POOL_DEPLETED_SQL,
+    ACB_POOL_RESET,
     ACB_SOURCE_EVENT_IDS,
     BASIS_DEPENDENCY_EVENT_IDS,
     BASIS_TRANSFER_IN_EVENT_ID,
@@ -1483,7 +1484,9 @@ def _acb_pool_query(pool: Bucket, last_row_id: int) -> tuple[str, tuple[Any, ...
     query = (
         'SELECT id, direction, event_identifier, lots_consumed_json, basis_source, '
         f'{ACB_POOL_DEPLETED_SQL}, '
-        f"json_extract(lots_consumed_json, '$[0].{ACB_FORK_RECEIPTS}') "
+        f"json_extract(lots_consumed_json, '$[0].{ACB_FORK_RECEIPTS}'), "
+        f"CASE WHEN asset='BCH' THEN coalesce(json_extract(lots_consumed_json, "
+        f"'$[0].{ACB_POOL_RESET}'), json_extract(lots_consumed_json, '$.{ACB_POOL_RESET}')) END "
         'FROM event_cost_basis '
         f'WHERE {condition} '
         'AND method = ? AND id <= ? ORDER BY id DESC'
@@ -1504,11 +1507,13 @@ def _iter_acb_pool_receipts(
     """
     remaining_spends = len(spend_row_ids)
     next_spend: int | None = None
+    reset_before_row = False
     for (
-        row_id, direction, event_id, lots_json, basis_source, depleted, inherited,
+        row_id, direction, event_id, lots_json, basis_source, depleted, inherited, reset,
     ) in read_cursor.execute(*_acb_pool_query(pool, max(spend_row_ids))):
-        if depleted:
+        if depleted or reset_before_row:
             next_spend = None
+        reset_before_row = reset
         if direction == CostBasisDirection.SPEND.value or row_id in spend_row_ids:
             if row_id in spend_row_ids:
                 # Chain pool snapshots instead of linking every receipt to every later spend.

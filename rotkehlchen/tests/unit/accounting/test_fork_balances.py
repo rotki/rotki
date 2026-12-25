@@ -895,3 +895,122 @@ def test_prefork_many_to_many(
             'SELECT basis_removed, post_spend_basis_remaining FROM event_cost_basis '
             'WHERE event_identifier IN (?, ?) ORDER BY id', (sale1, sale2),
         ).fetchall() == [('100', '0' if wallet_based else '100'), ('100', '0')]
+
+
+@pytest.mark.parametrize('btc_transfer', [False, True])
+@pytest.mark.parametrize('buy_after_spend', [False, True])
+@pytest.mark.parametrize('checkpoint_interval', [1, 10_000])
+def test_prefork_replacement_transfer(
+        database: DBHandler,
+        btc_transfer: bool,
+        buy_after_spend: bool,
+        checkpoint_interval: int,
+        monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An owned transfer moves the remaining BCH basis even if BTC spent a different lot."""
+    monkeypatch.setattr(
+        'rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', checkpoint_interval,
+    )
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    first, second, spend, transfer, sale = (
+        Timestamp(BTC_BCH_FORK_TS + n) for n in (-5, -2 if buy_after_spend else -4, -3, -1, 1)
+    )
+    sender = '1KAt6STtisWMMVo5XGdos9P7DBNNsFfjx7'
+    destination = '1BpEi6DfDAUFd7GtittLSdBeYJvcoaVggu'
+    tx = BTCTxId('77' * 32)
+    _, replacement, *_, sale1, sale2 = run_cost_basis(database, [
+        *(history_event(at, LOCATION_BITCOIN, HistoryEventType.RECEIVE, asset=A_BTC,
+                        amount=1, location_label=sender) for at in (first, second)),
+        history_event(spend, LOCATION_BITCOIN_CASH, HistoryEventType.SPEND, asset=A_BCH,
+                      amount=1, location_label=sender),
+        BitcoinEvent(
+            tx_ref=tx, sequence_index=0, timestamp=TimestampMS(transfer * 1000),
+            location=LOCATION_BITCOIN, location_label=sender,
+            event_type=HistoryEventType.TRANSFER if btc_transfer else HistoryEventType.SPEND,
+            event_subtype=HistoryEventSubType.NONE, asset=A_BTC, amount=FVal('0.5'),
+            notes=f'Transfer 0.5 BTC to {destination}' if btc_transfer else None,
+        ),
+        BitcoinEvent(
+            tx_ref=tx, sequence_index=0, timestamp=TimestampMS(transfer * 1000),
+            location=LOCATION_BITCOIN_CASH, location_label=sender,
+            event_type=HistoryEventType.TRANSFER, event_subtype=HistoryEventSubType.NONE,
+            asset=A_BCH, amount=FVal('0.5'), notes=f'Transfer 0.5 BCH to {destination}',
+        ),
+        *(history_event(sale, LOCATION_BITCOIN_CASH, HistoryEventType.SPEND, asset=A_BCH,
+                        amount='0.5', location_label=address)
+          for address in (sender, destination)),
+    ], prices := {
+        (A_BTC, first): 100, (A_BTC, second): 300, (A_BTC, spend): 400, (A_BCH, sale): 400,
+    }, wallet_based_cost_tracking=True)
+
+    def check_sales() -> None:
+        with database.conn.read_ctx() as cursor:
+            assert cursor.execute(
+                'SELECT basis_removed, post_spend_basis_remaining, '
+                "json_extract(lots_consumed_json, '$[0].lot_id') FROM event_cost_basis "
+                'WHERE event_identifier IN (?, ?)', (sale1, sale2),
+            ).fetchall() == [('150', '0', str(replacement))] * 2
+
+    check_sales()
+    with database.user_write() as cursor:
+        mark_stale_from_ts(cursor, from_ts=transfer * 1000, include_balances=False)
+    run_cost_basis(database, price_map=prices)
+    check_sales()
+
+
+@pytest.mark.parametrize('wallet_based', [False, True])
+@pytest.mark.parametrize('drained', [False, True])
+@pytest.mark.parametrize('checkpoint_interval', [1, 10_000])
+@pytest.mark.parametrize('refill_before_fork', [False, True])
+def test_prefork_acb_drain(
+        database: DBHandler,
+        wallet_based: bool,
+        drained: bool,
+        refill_before_fork: bool,
+        checkpoint_interval: int,
+        monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only a full reconciliation drain ends the previous average's price dependencies."""
+    monkeypatch.setattr(
+        'rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', checkpoint_interval,
+    )
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    buy, spend, debit, refill, sale = (
+        Timestamp(BTC_BCH_FORK_TS + n) for n in (-4, -3, -2, -1 if refill_before_fork else 1, 2)
+    )
+    address = '1BpEi6DfDAUFd7GtittLSdBeYJvcoaVggu'
+    missing, *_, sold = run_cost_basis(database, [
+        history_event(buy, LOCATION_BITCOIN, HistoryEventType.RECEIVE, asset=A_BTC,
+                      amount=1, location_label=address),
+        history_event(spend, LOCATION_BITCOIN_CASH, HistoryEventType.SPEND, asset=A_BCH,
+                      amount='0.5', location_label=address),
+        *(history_event(debit, location, HistoryEventType.SPEND, asset=asset,
+                        amount='0.5' if drained else '0.25', location_label=address)
+          for location, asset in ((LOCATION_BITCOIN, A_BTC), (LOCATION_BITCOIN_CASH, A_BCH))),
+        history_event(refill, LOCATION_BITCOIN_CASH, HistoryEventType.RECEIVE, asset=A_BCH,
+                      amount=1, location_label=address),
+        history_event(sale, LOCATION_BITCOIN_CASH, HistoryEventType.SPEND, asset=A_BCH,
+                      amount=1, location_label=address),
+    ], prices := {
+        (A_BTC, spend): 200, (A_BTC, debit): 200, (A_BCH, sale): 400,
+        (A_BTC if refill_before_fork else A_BCH, refill): 300,
+    }, CostBasisMethod.ACB, wallet_based_cost_tracking=wallet_based)
+    sale_filter = HistoryEventFilterQuery.make(from_ts=sale)
+
+    def check_sale() -> None:
+        dependencies = PnlPriceDependencies()
+        assert len(query_pnl_report_open_issue_ids(
+            database, sale_filter, price_dependencies=dependencies,
+        )) == int(not drained)
+        assert dependencies.impact(missing) == (None if drained else {
+            'direct': False, 'affected_events_count': 1, 'affected_event_ids': [sold],
+        })
+        assert query_pnl_report_summary(database, sale_filter)['totals']['basis_removed'] == (
+            '300' if drained else '240'
+        )
+
+    check_sale()
+    with database.user_write() as cursor:
+        mark_stale_from_ts(cursor, from_ts=refill * 1000, include_balances=False)
+    run_cost_basis(database, price_map=prices)
+    check_sale()
