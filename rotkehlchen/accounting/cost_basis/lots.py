@@ -11,20 +11,17 @@ from rotkehlchen.accounting.cost_basis.base import (
     BaseCostBasisMethod,
     CostBasisEvents,
 )
-from rotkehlchen.chain.bitcoin.bch.utils import force_address_to_legacy_address
 from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.fval import FVal
-from rotkehlchen.locations.constants import LOCATION_BITCOIN_CASH
 from rotkehlchen.types import CostBasisMethod, Price, Timestamp
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Iterable, Iterator
 
     from rotkehlchen.assets.asset import Asset
     from rotkehlchen.db.settings import DBSettings
     from rotkehlchen.history.events.structures.base import HistoryBaseEntry
-    from rotkehlchen.tasks.historical_balances import Bucket
 
 
 # RECEIVE rows have no consumed lots. The JSON column can instead hold acquisition metadata.
@@ -36,8 +33,12 @@ if TYPE_CHECKING:
 BASIS_DEPENDENCY_EVENT_IDS: Final = 'basis_dependency_event_ids'
 # The first spend after a fork anchors the inherited receipts for the entire pool.
 ACB_FORK_RECEIPTS: Final = 'acb_fork_receipts'
-# Stored on the first consumed-lot entry when an ACB spend empties the pool.
+# A spend or a transfer fee can empty the ACB pool. Receipts store metadata as an object.
 ACB_POOL_DEPLETED: Final = 'acb_pool_depleted'
+ACB_POOL_DEPLETED_SQL: Final = (
+    f"coalesce(json_extract(lots_consumed_json, '$[0].{ACB_POOL_DEPLETED}'), "
+    f"json_extract(lots_consumed_json, '$.{ACB_POOL_DEPLETED}'))"
+)
 # Pool snapshots funding a transfer. Early receipts can fix the average before withdrawal.
 ACB_SOURCE_EVENT_IDS: Final = 'acb_source_event_ids'
 # A pooled transfer uses the OUT snapshots or its own receipt position for early reservations.
@@ -196,15 +197,6 @@ class ConsumedLot(NamedTuple):
         if self.lot.basis_source is not None:
             result['basis_source'] = self.lot.basis_source.value
         return result
-
-
-def wallet_pool(bucket: Bucket) -> Bucket:
-    """Keep per-wallet pools separate while normalizing BCH CashAddr and legacy aliases."""
-    if bucket.location == LOCATION_BITCOIN_CASH and bucket.location_label:
-        return bucket._replace(
-            location_label=force_address_to_legacy_address(bucket.location_label),
-        )
-    return bucket
 
 
 def transfer_basis(moved: list[ConsumedLot]) -> tuple[list[str], FVal]:
@@ -510,68 +502,15 @@ class BucketLots[K: Hashable]:
         self.add_acb_sources(destination, self.acb_sources(source))
         return True
 
-    def sync_fork_lots(
-            self,
-            source: K,
-            destination: K,
-            genesis: Timestamp,
-            previous: dict[str, FVal],
-            child_asset: Asset,
-    ) -> bool:
-        """Merge only changes since an early fork snapshot, preserving child-side disposals.
-
-        Debit matching lots first. If the child has already used some of those units,
-        charge only the outstanding amount against its remaining lots in method order.
-        """
-        source, destination = self.pool_key(source), self.pool_key(destination)
-        current: dict[str, FVal] = {}
-        additions: list[ConsumedLot] = []
-        manager = self._buckets[source]
-        # Only the opening snapshot carries the parent average. Later additions enter
-        # at their own rate, since the surviving parent lots are already in the child.
-        average = None if previous else self._average_basis(manager)
+    def snapshot(self, bucket: K, *, use_average: bool = True) -> Iterator[ConsumedLot]:
+        """Yield remaining quantities in heap order without consuming or reordering lots."""
+        manager = self._buckets[self.pool_key(bucket)]
+        average = self._average_basis(manager) if use_average else None
         for lot in manager.get_acquisitions():
             assert isinstance(lot, Lot)
-            if lot.timestamp < genesis:
-                continue
-
-            old = previous.get(lot.lot_id, ZERO)
-            total = current.get(lot.lot_id, ZERO) + lot.remaining_amount
-            current[lot.lot_id] = total
-            if total > old:
-                additions.append(ConsumedLot(
-                    lot, min(lot.remaining_amount, total - old),
-                    lot.rate if average is None else average, False,
-                ))
-
-        removed = {
-            key: amount - current.get(key, ZERO) for key, amount in previous.items()
-            if amount > current.get(key, ZERO)
-        }
-        previous.clear()
-        previous.update(current)
-        if removed and (child := self._buckets.get(destination)) is not None:
-            # Rebuild only on parent withdrawals. A child ACB pool keeps its own average.
-            child_average = self._average_basis(child)
-            retained = []
-            for lot in child.get_acquisitions():
-                assert isinstance(lot, Lot)
-                debit = min(lot.remaining_amount, removed.get(lot.lot_id, ZERO))
-                if debit > ZERO:
-                    removed[lot.lot_id] -= debit
-                if lot.remaining_amount > debit:
-                    retained.append(ConsumedLot(
-                        lot, lot.remaining_amount - debit,
-                        lot.rate if child_average is None else child_average, False,
-                    ))
-            self.drop_bucket(destination)
-            self.deposit_lots(destination, retained)
-            if (outstanding := sum(removed.values(), start=ZERO)) > ZERO:
-                self.extract(destination, child_asset, outstanding)
-
-        if additions:
-            self.deposit_lots(destination, additions)
-        return bool(additions)
+            yield ConsumedLot(
+                lot, lot.remaining_amount, lot.rate if average is None else average, False,
+            )
 
     def preview(
             self,
@@ -701,10 +640,10 @@ class BucketLots[K: Hashable]:
             covered: FVal,
             fee: FVal,
             exclude_receipts: frozenset[int],
-    ) -> None:
-        """Reduce the live pool by the fee without restoring lots sold since withdrawal."""
+    ) -> bool:
+        """Reduce live quantity by the fee. Return whether this emptied the average-cost pool."""
         if fee <= ZERO:
-            return
+            return False
 
         origins = {(entry.lot.lot_id, entry.lot.index) for entry in moved}
         live = self.extract(
@@ -726,6 +665,11 @@ class BucketLots[K: Hashable]:
             self.deposit_lots(
                 bucket, live, ratio=(available - fee) / available, receipt_id=event.identifier,
             )
+
+        return (
+            available > ZERO and self.settings.cost_basis_method == CostBasisMethod.ACB and
+            self.amount_remaining(bucket) == ZERO
+        )
 
     def deposit_lots(
             self,

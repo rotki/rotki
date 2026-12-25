@@ -1069,13 +1069,14 @@ def _iter_lot_disposals_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
             )
 
 
-def _summary_row_label(ctx: _ExportContext, section: str, key: str) -> str:
+def _summary_row_label(ctx: _ExportContext, section: str, item: Mapping[str, Any]) -> str:
+    key = str(item['key'])
     if section == 'by_category':
         return _sanitize_csv_text(_CATEGORY_LABELS.get(key, key))
     if section == 'by_asset':
         return ctx.resolve_asset_symbol(key)
     if section == 'by_account':
-        location, account = json.loads(key)
+        location, account = item['location'], item['location_label']
         path = ctx.resolve_location_path(LocationIdentifier(location))
         return f'{path} > {account}' if account else path
     if section == 'by_location':
@@ -1094,7 +1095,7 @@ def _iter_summary_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
             yield (
                 section,
                 _sanitize_csv_text(key),
-                _summary_row_label(ctx, section, key),
+                _summary_row_label(ctx, section, item),
                 str(item['num_events']),
                 str(item['num_unpriced_events']),
                 str(item['proceeds']),

@@ -7,6 +7,7 @@ import pytest
 
 from rotkehlchen.accounting.cost_basis.lots import CostBasisDirection
 from rotkehlchen.accounting.cost_basis.pnl import RealizedPnlGroupBy, query_realized_pnl
+from rotkehlchen.accounting.cost_basis.pools import pool_key_for
 from rotkehlchen.accounting.cost_basis.price_impact import PnlPriceDependencies
 from rotkehlchen.accounting.cost_basis.report import (
     DEFAULT_PNL_EXPORT_FILES,
@@ -16,6 +17,7 @@ from rotkehlchen.accounting.cost_basis.report import (
     UNKNOWN_MONTH_KEY,
     PnlEventCategory,
     PnlRuleScope,
+    _acb_pool_query,
     _month_key_utc,
     classify_pnl_event_category,
     format_rule_label,
@@ -72,6 +74,7 @@ from rotkehlchen.locations.constants import (
     LOCATION_KRAKEN,
     LOCATION_OPTIMISM,
 )
+from rotkehlchen.tasks.historical_balances import Bucket
 from rotkehlchen.tests.unit.test_cost_basis_materialization import (
     run_balancer_exit,
     run_curve_lifecycle,
@@ -6283,13 +6286,13 @@ def test_lp_curve_summary_2025(database: DBHandler) -> None:
     _assert_breakdowns_reconcile(summary)
 
 
-@pytest.mark.parametrize('drain_before_arrival', [True, False])
+@pytest.mark.parametrize(('drain', 'received'), [(True, '1'), (True, '0.99'), (False, '1')])
 def test_global_acb_pooled_receipt_does_not_reconnect_price_dependency_after_drain(
         database: DBHandler,
-        drain_before_arrival: bool,
+        drain: bool,
+        received: str,
 ) -> None:
-    """In global ACB mode a pooled matched receipt adds no quantity or cost, so draining the
-    global pool before arrival ends the old price dependency instead of reconnecting it."""
+    """Draining the pool by sale or by the final transfer fee ends old price dependencies."""
     add_nontaxable_receive_rule(database)
     add_accounting_rule(database, _T.SPEND)
 
@@ -6312,16 +6315,16 @@ def test_global_acb_pooled_receipt_does_not_reconnect_price_dependency_after_dra
                 group_identifier='acb-drain-out',
             ),
         )
-        if drain_before_arrival:
+        if drain:
             events_db.add_history_event(
                 write_cursor=write_cursor,
                 event=make_evm_event(
-                    t3, _T.SPEND, amount='1', asset=A_ETH, location_label=TEST_ADDR1,
+                    t3, _T.SPEND, amount=received, asset=A_ETH, location_label=TEST_ADDR1,
                 ),
             )
         in_id = events_db.add_history_event(
             write_cursor=write_cursor,
-            event=make_evm_event(t4, _T.RECEIVE, amount='1', asset=A_ETH, location_label=TEST_ADDR2),  # noqa: E501
+            event=make_evm_event(t4, _T.RECEIVE, amount=received, asset=A_ETH, location_label=TEST_ADDR2),  # noqa: E501
         )
         events_db.add_history_event(
             write_cursor=write_cursor,
@@ -6364,7 +6367,7 @@ def test_global_acb_pooled_receipt_does_not_reconnect_price_dependency_after_dra
     )
     summary = query_pnl_report_summary(database, sale_filter)
     assert_preloaded_parity(database, sale_filter, summary)
-    if drain_before_arrival:
+    if drain:
         assert summary['totals']['basis_removed'] == '1000'
         assert summary['totals']['taxable_pnl'] == '1000'
         assert issue_ids == set()
@@ -6393,16 +6396,10 @@ def test_global_acb_pooled_receipt_does_not_reconnect_price_dependency_after_dra
 def test_global_acb_lookup_uses_asset_method_index(database: DBHandler) -> None:
     """Global ACB lineage walks must seek via the asset-leading index rather than scanning
     unrelated assets by method."""
+    pool = pool_key_for(wallet_based=False)(Bucket(LOCATION_ETHEREUM, TEST_ADDR1, None, 'ETH'))
+    query, bindings = _acb_pool_query(pool, last_row_id=1000)
     with database.conn.read_ctx() as cursor:
         plan = ' '.join(
-            row[3]
-            for row in cursor.execute(
-                'EXPLAIN QUERY PLAN '
-                'SELECT id, direction, event_identifier, lots_consumed_json, basis_source '
-                'FROM event_cost_basis '
-                'WHERE asset = ? AND (protocol IS NULL OR protocol = ?) '
-                'AND method = ? AND id <= ? ORDER BY id DESC',
-                ('ETH', 'hypercore', CostBasisMethod.ACB.serialize(), 1000),
-            )
+            row[3] for row in cursor.execute(f'EXPLAIN QUERY PLAN {query}', bindings)
         )
     assert 'idx_event_cost_basis_asset_method' in plan

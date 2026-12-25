@@ -88,8 +88,8 @@ COST_BASIS_SETTINGS: Final = (
     'treat_eth2_as_eth',
     'negative_balance_dust_threshold',
 )
-# Previous accounting-update builds materialized per-wallet lots without a scope setting.
-COST_BASIS_CALCULATION_VERSION: Final = 2
+# Rebuild earlier transfer and fork lots, including ACB receipts missing fee depletion.
+COST_BASIS_CALCULATION_VERSION: Final = 3
 HISTORICAL_BALANCES_CALCULATION_VERSION: Final = 1
 LINKABLE_ACCOUNTING_PROPERTIES = Literal[
     'taxable',

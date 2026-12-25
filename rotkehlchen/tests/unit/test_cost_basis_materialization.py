@@ -498,6 +498,54 @@ def test_global_sale_during_matched_transfer(
 
 
 @pytest.mark.usefixtures('queried_prices')
+@pytest.mark.parametrize('checkpoint_interval', [1, 10_000])
+def test_global_blocked_destination_replays_withdrawal(
+        database: DBHandler,
+        checkpoint_interval: int,
+        monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Adding or removing a block in transit changes which lot the next sale consumes."""
+    monkeypatch.setattr(
+        'rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', checkpoint_interval,
+    )
+    events = _init_cost_basis_db(database)
+    with database.user_write() as cursor:
+        first = _add_exchange_event(cursor, events, at=1, event_type=HistoryEventType.RECEIVE)
+        second = _add_evm_event(
+            cursor, events, at=2, event_type=HistoryEventType.RECEIVE, location_label=TEST_ADDR2,
+        )
+        withdrawal = _add_asset_movement(
+            cursor, events, at=3, event_subtype=HistoryEventSubType.SPEND,
+        )
+        receipt = _add_evm_event(cursor, events, at=5, event_type=HistoryEventType.RECEIVE)
+        sale = _add_evm_event(
+            cursor, events, at=6, event_type=HistoryEventType.SPEND, location_label=TEST_ADDR2,
+        )
+    update_asset_movement_matched_event(
+        events_db=events, asset_movement=withdrawal, fee_event=None, matched_event=receipt,
+        is_deposit=False,
+    )
+    assert process_cost_basis(database, database.msg_aggregator)
+    original = _rows(database)
+    assert _spend_row(database, str(sale.identifier))[0] == [(str(first), FVal(1))]
+
+    with database.user_write() as cursor:
+        invalid = _add_evm_event(
+            cursor, events, at=4, event_type=HistoryEventType.SPEND, amount='-1',
+        )
+    assert process_cost_basis(database, database.msg_aggregator)
+    assert _spend_row(database, str(sale.identifier)) == (
+        [(str(second.identifier), FVal(1))], FVal(-1800), FVal(3000), ZERO,
+    )
+    assert _rows(database) == _full_rebuild_rows(database)
+    with database.user_write() as cursor:
+        cursor.execute('DELETE FROM history_events WHERE identifier=?', (invalid.identifier,))
+        mark_stale_from_ts(cursor, from_ts=invalid.timestamp, include_balances=False)
+    assert process_cost_basis(database, database.msg_aggregator)
+    assert _rows(database) == original
+
+
+@pytest.mark.usefixtures('queried_prices')
 def test_split_transfer_fee_checkpoint(database: DBHandler) -> None:
     """A second receipt cannot shrink the first receipt's repriced units after replay."""
     events = _init_cost_basis_db(database, method=CostBasisMethod.HIFO)

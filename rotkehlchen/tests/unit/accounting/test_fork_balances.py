@@ -710,7 +710,9 @@ def test_prefork_bch_checkpoint_reconciles_later_btc_activity(
     ('0.75', '0.75', '225'),
     ('1', '0.5', '150'),
 ])
+@pytest.mark.parametrize('buy_after_spend', [False, True])
 def test_prefork_parent_debit_preserves_unaffected_lot(
+        buy_after_spend: bool,
         database: DBHandler,
         wallet_based: bool,
         monkeypatch: pytest.MonkeyPatch,
@@ -720,7 +722,9 @@ def test_prefork_parent_debit_preserves_unaffected_lot(
         basis: str,
 ) -> None:
     monkeypatch.setattr('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', checkpoint_interval)  # noqa: E501
-    first, second, spend, debit, sale = (Timestamp(BTC_BCH_FORK_TS + n) for n in (-4, -3, -2, -1, 1))  # noqa: E501
+    first, second, spend, debit, sale = (
+        Timestamp(BTC_BCH_FORK_TS + n) for n in (-5, -2 if buy_after_spend else -4, -3, -1, 1)
+    )
     address = '1BpEi6DfDAUFd7GtittLSdBeYJvcoaVggu'
     add_accounting_rule(database, HistoryEventType.SPEND)
     *_, sale_id = run_cost_basis(database, [

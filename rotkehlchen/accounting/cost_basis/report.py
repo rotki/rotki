@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple
 
 from rotkehlchen.accounting.cost_basis.lots import (
     ACB_FORK_RECEIPTS,
-    ACB_POOL_DEPLETED,
+    ACB_POOL_DEPLETED_SQL,
     ACB_SOURCE_EVENT_IDS,
     BASIS_DEPENDENCY_EVENT_IDS,
     BASIS_TRANSFER_IN_EVENT_ID,
@@ -34,7 +34,6 @@ from rotkehlchen.accounting.cost_basis.lots import (
     CostBasisDirection,
     Eth2ReceiveBreakdown,
     Eth2TransferSlice,
-    wallet_pool,
 )
 from rotkehlchen.accounting.cost_basis.pnl import (
     BUILTIN_RULE_FREE_ENTRY_TYPES,
@@ -43,10 +42,10 @@ from rotkehlchen.accounting.cost_basis.pnl import (
     get_unprocessed_from_ts,
     with_pnl_timestamp_bounds,
 )
+from rotkehlchen.accounting.cost_basis.pools import pool_filter, pool_key_for
 from rotkehlchen.accounting.cost_basis.rules import CostBasisRules
 from rotkehlchen.accounting.cost_basis.swap_lookahead import event_buckets
 from rotkehlchen.assets.asset import Asset
-from rotkehlchen.chain.bitcoin.bch.utils import legacy_to_cash_address
 from rotkehlchen.chain.ethereum.modules.eth2.constants import CPT_ETH2
 from rotkehlchen.chain.evm.accounting.structures import TxAccountingTreatment
 from rotkehlchen.chain.evm.decoding.thegraph.constants import CPT_THEGRAPH
@@ -66,9 +65,8 @@ from rotkehlchen.history.events.structures.types import (
     HistoryEventSubType,
     HistoryEventType,
 )
-from rotkehlchen.locations.constants import LOCATION_BITCOIN_CASH, LOCATION_KRAKEN
+from rotkehlchen.locations.constants import LOCATION_KRAKEN
 from rotkehlchen.tasks.historical_balances import (
-    HYPERCORE_BUCKET_PROTOCOL,
     Bucket,
     _get_wallet_protocol,
     get_single_exchange_labels,
@@ -1480,9 +1478,22 @@ def _prepare_constrained_filter(
     return ' '.join(query_parts), bindings
 
 
+def _acb_pool_query(pool: Bucket, last_row_id: int) -> tuple[str, tuple[Any, ...]]:
+    condition, bindings = pool_filter(pool)
+    query = (
+        'SELECT id, direction, event_identifier, lots_consumed_json, basis_source, '
+        f'{ACB_POOL_DEPLETED_SQL}, '
+        f"json_extract(lots_consumed_json, '$[0].{ACB_FORK_RECEIPTS}') "
+        'FROM event_cost_basis '
+        f'WHERE {condition} '
+        'AND method = ? AND id <= ? ORDER BY id DESC'
+    )
+    return query, (*bindings, CostBasisMethod.ACB.serialize(), last_row_id)
+
+
 def _iter_acb_pool_receipts(
         read_cursor: DBCursor,
-        pool: Bucket | str,
+        pool: Bucket,
         spend_row_ids: set[int],
         price_dependencies: PnlPriceDependencies | None,
 ) -> Iterator[tuple[int, str | None, str | None]]:
@@ -1491,44 +1502,14 @@ def _iter_acb_pool_receipts(
     A spend depends on every receipt since the preceding drain, not just its consumed lots.
     A drain takes effect after its own spend, so that spend can still use the old pool.
     """
-    if isinstance(pool, Bucket):
-        condition = 'location = ? AND location_label IS ? AND protocol IS ? AND asset = ?'
-        bindings: tuple[str | None, ...] = pool
-        if (
-            pool.location == LOCATION_BITCOIN_CASH and pool.location_label and
-            (cash_address := legacy_to_cash_address(pool.location_label)) is not None
-        ):
-            # Keep original labels on history rows and seek all spellings via the bucket index.
-            cash = str(cash_address)
-            payload = cash.split(':', 1)[1]
-            condition = (
-                'location = ? AND location_label IN (?, ?, ?, ?, ?) '
-                'AND protocol IS ? AND asset = ?'
-            )
-            bindings = (
-                pool.location, pool.location_label, cash, cash.upper(), payload, payload.upper(),
-                pool.protocol, pool.asset,
-            )
-    else:
-        condition = 'asset = ? AND (protocol IS NULL OR protocol = ?)'
-        bindings = (pool, HYPERCORE_BUCKET_PROTOCOL)
-
     remaining_spends = len(spend_row_ids)
     next_spend: int | None = None
     for (
         row_id, direction, event_id, lots_json, basis_source, depleted, inherited,
-    ) in read_cursor.execute(
-        'SELECT id, direction, event_identifier, lots_consumed_json, basis_source, '
-        f"json_extract(lots_consumed_json, '$[0].{ACB_POOL_DEPLETED}'), "
-        f"json_extract(lots_consumed_json, '$[0].{ACB_FORK_RECEIPTS}') "
-        'FROM event_cost_basis '
-        f'WHERE {condition} '
-        'AND method = ? AND id <= ? ORDER BY id DESC',
-        (*bindings, CostBasisMethod.ACB.serialize(), max(spend_row_ids)),
-    ):
+    ) in read_cursor.execute(*_acb_pool_query(pool, max(spend_row_ids))):
+        if depleted:
+            next_spend = None
         if direction == CostBasisDirection.SPEND.value or row_id in spend_row_ids:
-            if depleted:
-                next_spend = None
             if row_id in spend_row_ids:
                 # Chain pool snapshots instead of linking every receipt to every later spend.
                 # Negative row IDs keep snapshots distinct from positive history event IDs.
@@ -1581,17 +1562,12 @@ def _load_lot_lineage(
     visited_acb_spends: set[int] = set()
     buckets = _BucketSet()
 
+    pool_key = pool_key_for(settings.wallet_based_cost_tracking)
     while pending.acb_spends or pending.consumed_lot_event_ids or pending.acb_source_event_ids:
         # Walk a shared asset's receipt history only once across all spending wallets.
-        acb_batch: defaultdict[Bucket | str, set[int]] = defaultdict(set)
+        acb_batch: defaultdict[Bucket, set[int]] = defaultdict(set)
         for bucket, spend_ids in pending.acb_spends.items():
-            if (
-                settings.wallet_based_cost_tracking or
-                bucket.protocol not in (None, HYPERCORE_BUCKET_PROTOCOL)
-            ):
-                acb_batch[wallet_pool(bucket)].update(spend_ids)
-            else:
-                acb_batch[bucket.asset].update(spend_ids)
+            acb_batch[pool_key(bucket)].update(spend_ids)
         pending.acb_spends.clear()
         for pool, spend_ids in acb_batch.items():
             visited_acb_spends.update(spend_ids)

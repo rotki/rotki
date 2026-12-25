@@ -173,10 +173,12 @@ class _StubHost:
             basis_dependency_event_ids: Sequence[int] = (),
             acb_source_event_ids: Sequence[int] | None = None,
             transfer_acb_source_event_ids: Sequence[int] = (),
+            acb_pool_depleted: bool = False,
     ) -> None:
         del (
             acb_source_event_ids,
             transfer_acb_source_event_ids,
+            acb_pool_depleted,
             basis_dependency_event_ids,
             bucket,
             lot_created_id,
