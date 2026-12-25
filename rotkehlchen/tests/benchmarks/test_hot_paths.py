@@ -8,6 +8,7 @@ Run explicitly with:
 Kept pytest-codspeed compatible: only the plain `benchmark` fixture API is
 used, so switching/adding `pytest-codspeed` later is a drop-in.
 """
+import logging
 from typing import TYPE_CHECKING
 
 import pytest
@@ -31,6 +32,7 @@ from rotkehlchen.locations.constants import (
 )
 from rotkehlchen.serialization.deserialize import deserialize_evm_tx_hash
 from rotkehlchen.tasks.historical_balances import process_historical_balances
+from rotkehlchen.tests.utils.ethereum import txreceipt_to_data
 from rotkehlchen.tests.utils.factories import make_evm_tx_hash
 from rotkehlchen.types import (
     ChainID,
@@ -61,17 +63,20 @@ def _address_topic(address: ChecksumEvmAddress) -> bytes:
 def _make_decodable_transactions(
         from_address: ChecksumEvmAddress,
         to_address: ChecksumEvmAddress,
+        count: int = N_DECODE_TXS,
+        log_counts: tuple[int, ...] = (3,),
 ) -> list[tuple[EvmTransaction, EvmTxReceipt]]:
     """Build representative ERC20-transfer transactions decoded fully offline.
 
-    Each transaction carries a gas fee plus three USDT Transfer logs between two tracked
+    Each transaction carries a gas fee plus USDT Transfer logs between two tracked
     accounts, the most common shape the decoder processes. Both endpoints are tracked so the
     transfer-decoding path actually emits events instead of bailing out early.
     """
     from_topic, to_topic = _address_topic(from_address), _address_topic(to_address)
     transactions = []
-    for idx in range(N_DECODE_TXS):
-        tx_hash = deserialize_evm_tx_hash(idx.to_bytes(32, 'big'))
+    for idx in range(count):
+        # Hash zero would trigger the genesis account scan.
+        tx_hash = deserialize_evm_tx_hash((idx + 1).to_bytes(32, 'big'))
         transactions.append((
             EvmTransaction(
                 tx_hash=tx_hash,
@@ -100,7 +105,7 @@ def _make_decodable_transactions(
                         address=USDT_ADDRESS,
                         topics=[ERC20_OR_ERC721_TRANSFER, from_topic, to_topic],
                     )
-                    for log_idx in range(3)
+                    for log_idx in range(log_counts[idx % len(log_counts)])
                 ],
             ),
         ))
@@ -246,6 +251,61 @@ def test_transaction_decoding(
             )
 
     benchmark(run)
+
+
+@pytest.mark.benchmark
+@pytest.mark.parametrize('use_clean_caching_directory', [True])
+@pytest.mark.parametrize('ethereum_accounts', [[
+    '0x4bBa290826C253BD854121346c370a9886d1bC26',
+    '0x38C3f1Ab36BdCa29133d8AF7A19811D10B6CA3FC',
+]])
+@pytest.mark.parametrize('operation', ['read', 'redecode'])
+def test_bulk_transaction_decoding(
+        benchmark: Callable,
+        database: DBHandler,
+        ethereum_accounts: list[ChecksumEvmAddress],
+        ethereum_transaction_decoder: EthereumTransactionDecoder,
+        operation: str,
+) -> None:
+    """Measure DB retrieval separately from the entire redecode, including event writes."""
+    decoder = ethereum_transaction_decoder
+    db = DBEvmTx(database)
+    tx_data = _make_decodable_transactions(
+        from_address=ethereum_accounts[0],
+        to_address=ethereum_accounts[1],
+        count=100,
+        log_counts=(1, 1, 1, 1, 1, 0, 2, 3, 6, 14),
+    )
+    hashes = [tx.tx_hash for tx, _ in tx_data]
+    with database.user_write() as cursor:
+        db.add_transactions(cursor, [tx for tx, _ in tx_data], relevant_address=None)
+        for tx, receipt in tx_data:
+            db.add_or_ignore_receipt_data(cursor, tx.chain_id, txreceipt_to_data(receipt))
+
+    def read() -> None:
+        # The comparison runner copies this benchmark to the base checkout too.
+        if hasattr(decoder, '_transaction_contexts'):
+            for _ in decoder._transaction_contexts(hashes):
+                pass
+        else:
+            for tx_hash in hashes:
+                with database.conn.read_ctx() as cursor:
+                    decoder._load_transaction_context(cursor, tx_hash)
+
+    def redecode() -> None:
+        decoder.decode_transaction_hashes(ignore_cache=True, tx_hashes=hashes)
+
+    previous = logging.root.manager.disable
+    logging.disable(logging.INFO)
+    try:
+        redecode()  # every timed iteration replaces existing events
+        with database.conn.read_ctx() as cursor:
+            assert cursor.execute('SELECT COUNT(*) FROM history_events').fetchone()[0] == sum(
+                1 + len(receipt.logs) for _, receipt in tx_data
+            )
+        benchmark(read if operation == 'read' else redecode)
+    finally:
+        logging.disable(previous)
 
 
 @pytest.mark.benchmark

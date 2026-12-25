@@ -6,7 +6,7 @@ from rotkehlchen.constants import ZERO
 if TYPE_CHECKING:
     from rotkehlchen.assets.asset import Asset
     from rotkehlchen.fval import FVal
-    from rotkehlchen.types import ChainID, ChecksumEvmAddress, EVMTxHash
+    from rotkehlchen.types import ChainID, ChecksumEvmAddress, EvmTransaction, EVMTxHash
 
 
 @dataclasses.dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
@@ -25,6 +25,11 @@ class EvmTxReceipt:
     status: bool  # False if the transaction failed
     tx_type: int
     logs: list[EvmTxReceiptLog] = dataclasses.field(default_factory=list)
+
+
+class EvmTransactionContext(NamedTuple):
+    transaction: EvmTransaction
+    receipt: EvmTxReceipt
 
 
 class SwapData(NamedTuple):
