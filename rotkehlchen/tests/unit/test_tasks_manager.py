@@ -3126,3 +3126,24 @@ def test_scheduler_reprocesses_cost_basis_when_global_collection_changes(
                     'INSERT OR IGNORE INTO multiasset_mappings(collection_id, asset) VALUES (?, ?)',  # noqa: E501
                     [*saved_weth_mappings, *saved_btc_mappings],
                 )
+
+
+def test_interrupted_balance_rebuild_takes_priority(task_manager: TaskManager) -> None:
+    db = task_manager.database
+    with db.user_write() as cursor:
+        cursor.execute('DELETE FROM key_value_cache WHERE name=?', (
+            DBCacheStatic.STALE_BALANCES_FROM_TS.value,
+        ))
+        for name in (
+            DBCacheStatic.LAST_HISTORICAL_BALANCE_PROCESSING_TS,
+            DBCacheStatic.LAST_COST_BASIS_PROCESSING_TS,
+            DBCacheStatic.INCOMPLETE_BALANCE_METRICS,
+        ):
+            db.set_static_cache(cursor, name, ts_now())
+
+    with patch.object(task_manager.task_supervisor, 'spawn_and_track') as spawn_task:
+        assert task_manager._maybe_detect_current_balance_mismatches(force=True) is None
+        spawn_task.assert_not_called()
+        assert task_manager._maybe_process_historical_balances() == [spawn_task.return_value]
+        assert spawn_task.call_args.kwargs['skip_balances'] is False
+        assert spawn_task.call_args.kwargs['from_ts'] is None

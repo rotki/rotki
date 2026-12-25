@@ -23,7 +23,9 @@ from rotkehlchen.history.data_issues.observations import (
 from rotkehlchen.locations.constants import LOCATION_ETHEREUM, LOCATION_OPTIMISM
 from rotkehlchen.tasks.balance_investigations import BalanceInvestigations
 from rotkehlchen.tasks.historical_balances import _flush_metrics_batch, process_historical_balances
+from rotkehlchen.tests.unit.test_data_issues import _add_history_event
 from rotkehlchen.tests.unit.test_evm_indexer_order import DummyEvmNodeInquirer
+from rotkehlchen.tests.utils.reconciliation import track_blockchain_account
 from rotkehlchen.types import ChainID, SupportedBlockchain, Timestamp, TimestampMS
 
 if TYPE_CHECKING:
@@ -440,3 +442,82 @@ def test_investigation_batch_notification(checks: BalanceInvestigations) -> None
         ('running', first), ('completed', first),
         ('completed', None),
     ]
+
+
+@pytest.mark.parametrize('action', ['resolve_manually', 'dismiss'])
+def test_closed_shortfall_keeps_stop_comparison(
+        checks: BalanceInvestigations,
+        action: str,
+) -> None:
+    track_blockchain_account(checks.db, address := f'0x{1:040}')
+    stop_id = _add_history_event(checks.db, ts=1000)
+    event_id = _add_history_event(checks.db, group_identifier='shortfall', ts=2000)
+    issue_id = checks.manager.write_issue(
+        kind=IssueKind.MISSING_COST_BASIS, location=LOCATION_ETHEREUM,
+        location_label=address, protocol=None, asset='ETH', ts_start=2000, ts_end=2000,
+        payload={
+            'event_identifier': event_id, 'group_identifier': 'shortfall',
+            'requested_amount': '2', 'covered_amount': '1',
+            'uncovered_amount': '1', 'fallback_basis': '0',
+        },
+    )
+    with checks.db.user_write() as cursor:
+        cursor.execute('DELETE FROM key_value_cache WHERE name=?', (
+            DBCacheStatic.STALE_BALANCES_FROM_TS.value,
+        ))
+        cursor.execute(
+            'INSERT INTO bucket_processing_stops(location, location_label, asset, '
+            'event_identifier, event_timestamp, derived_balance_before_event, negative_amount) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?)',
+            (LOCATION_ETHEREUM, address, 'ETH', stop_id, 1000, '0', '-1'),
+        )
+    checks.run(lambda: False)
+    getattr(checks.manager, action)(issue_id)
+    with checks.db.conn.read_snapshot_ctx() as cursor:
+        issue = checks.manager.get_issue(issue_id, cursor)
+        checks.hide_stale_results(cursor, (issue,), {})
+    attempt, = issue.auto_remediation_attempts
+    assert attempt['to_timestamp'] == 1
+    assert attempt['divergence']['status'] == 'no_checkpoints'
+
+    with checks.db.user_write() as cursor:
+        cursor.execute('DELETE FROM bucket_processing_stops')
+    with checks.db.conn.read_snapshot_ctx() as cursor:
+        checks.hide_stale_results(cursor, (issue,), {})
+    assert attempt['outcome'] == 'stale'
+
+
+@pytest.mark.parametrize('exclusion', ['disabled', 'untracked', 'ignored'])
+def test_explicit_search_on_excluded_wallet(checks: BalanceInvestigations, exclusion: str) -> None:
+    issue_id = _add(checks, 1)
+    address = string_to_evm_address(checks.manager.get_issue(issue_id).location_label)
+    if exclusion == 'untracked':
+        with checks.db.user_write() as cursor:
+            cursor.execute('DELETE FROM blockchain_accounts')
+    with (
+        patch('rotkehlchen.tasks.balance_investigations.are_queries_disabled',
+              return_value=exclusion == 'disabled'),
+        patch.object(checks.db, 'get_ignored_asset_ids',
+                     return_value={'ETH'} if exclusion == 'ignored' else set()),
+    ):
+        checks.run(lambda: False)
+        assert not checks.manager.get_issue(issue_id).auto_remediation_attempts
+        assert checks.search_issue(
+            issue_id, ChainID.ETHEREUM, address, Asset('ETH'), Timestamp(2),
+        ).status == 'no_checkpoints'
+
+
+def test_owned_archive_first() -> None:
+    node = DummyEvmNodeInquirer()
+    public, owned = [
+        WeightedNode(node_info=NodeName(
+            name=name, endpoint=name, owned=is_owned, blockchain=SupportedBlockchain.ETHEREUM,
+        ), active=True, weight=ONE)
+        for name, is_owned in (('1RPC', False), ('My Node', True))
+    ]
+    for entry in (public, owned):
+        node.rpc_mapping[entry.node_info] = RPCNode(MagicMock(), is_archive=True, is_pruned=False)
+    with patch.object(node, '_get_configured_nodes', return_value=[public, owned]):
+        assert node.get_archive_call_order() == [owned, public]
+        node.mark_node_rate_limited(owned.node_info, '429')
+        assert node.get_archive_call_order() == [public]

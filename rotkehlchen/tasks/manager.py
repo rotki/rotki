@@ -884,13 +884,17 @@ class TaskManager:
         if self.task_supervisor.has_task(HISTORICAL_BALANCE_PROCESSING_TASK_NAME):
             return True
         with self.database.conn.read_ctx() as cursor:
-            stale_from_ts, last_processing_ts = self.database.get_static_caches(
+            stale_from_ts, last_processing_ts, incomplete = self.database.get_static_caches(
                 cursor=cursor,
                 names=(
                     DBCacheStatic.STALE_BALANCES_FROM_TS,
                     DBCacheStatic.LAST_HISTORICAL_BALANCE_PROCESSING_TS,
+                    DBCacheStatic.INCOMPLETE_BALANCE_METRICS,
                 ),
             )
+        if incomplete is not None:
+            self._spawn_historical_balance_processing(from_ts=None)
+            return True
         self._spawn_historical_balance_processing(
             from_ts=TimestampMS(int(stale_from_ts)) if stale_from_ts is not None else None,
             skip_balances=self._are_historical_balances_fresh(
@@ -983,6 +987,7 @@ class TaskManager:
             (
                 stale_from_ts,
                 last_processing_ts,
+                incomplete,
                 stale_cost_basis_from_ts,
                 cost_basis_modification_ts,
                 last_cost_basis_processing_ts,
@@ -993,6 +998,7 @@ class TaskManager:
                 names=(
                     DBCacheStatic.STALE_BALANCES_FROM_TS,
                     DBCacheStatic.LAST_HISTORICAL_BALANCE_PROCESSING_TS,
+                    DBCacheStatic.INCOMPLETE_BALANCE_METRICS,
                     DBCacheStatic.STALE_COST_BASIS_FROM_TS,
                     DBCacheStatic.STALE_COST_BASIS_MODIFICATION_TS,
                     DBCacheStatic.LAST_COST_BASIS_PROCESSING_TS,
@@ -1005,6 +1011,9 @@ class TaskManager:
                 if last_cost_basis_processing_ts is not None
                 else None
             )
+
+        if incomplete is not None:
+            return self._spawn_historical_balance_processing(from_ts=None)
 
         last_cost_basis_attempt_ts = max(
             int(last_cost_basis_processing_ts or 0),
@@ -1147,16 +1156,22 @@ class TaskManager:
             return None
 
         with self.database.conn.read_ctx() as cursor:
-            stale_from_ts, last_processing_ts, pending_from_ts = self.database.get_static_caches(
+            (
+                stale_from_ts, last_processing_ts, incomplete, pending_from_ts,
+            ) = self.database.get_static_caches(
                 cursor=cursor,
                 names=(
                     DBCacheStatic.STALE_BALANCES_FROM_TS,
                     DBCacheStatic.LAST_HISTORICAL_BALANCE_PROCESSING_TS,
+                    DBCacheStatic.INCOMPLETE_BALANCE_METRICS,
                     DBCacheStatic.PENDING_DETECTION_FROM_TS,
                 ),
             )
 
-        if detection_blocker(stale_from_ts, last_processing_ts) is not None:
+        if (
+            incomplete is not None or
+            detection_blocker(stale_from_ts, last_processing_ts) is not None
+        ):
             return None
 
         from_ts: TimestampMS | None = None  # None is a full comparison

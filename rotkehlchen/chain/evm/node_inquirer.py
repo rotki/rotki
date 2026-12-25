@@ -679,11 +679,12 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
     def get_archive_call_order(self) -> list[WeightedNode]:
         """Only connected archive nodes outside their rate-limit cooldown can serve probes."""
         with self._nodes_lock:
-            return [
+            available = [
                 entry for entry in self._get_configured_nodes()
                 if (rpc := self.rpc_mapping.get(entry.node_info)) is not None and
                 rpc.is_archive and not self.is_node_in_cooldown(entry.node_info)
             ]
+        return sorted(available, key=lambda entry: not entry.node_info.owned)
 
     def ensure_archive_node(self) -> bool:
         """Give discovery a bounded head start and back off unreachable endpoints.

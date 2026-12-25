@@ -102,6 +102,9 @@ def _evidence(
         issue: DataIssue,
         revision: str,
         context: MissingCostBasisContext | None,
+        *,
+        archived_end: int | None = None,
+        stop_timestamp: int | None = None,
 ) -> tuple[Timestamp, str]:
     """Only detection changes the cutoff. Live refreshes and resolution notes do not.
 
@@ -110,7 +113,10 @@ def _evidence(
     """
     end = issue.ts_end
     at_stop = issue.kind == IssueKind.NEGATIVE_BALANCE
-    if context is not None:
+    if archived_end is not None:
+        end = archived_end * 1000
+        at_stop = stop_timestamp is not None and stop_timestamp // 1000 == archived_end
+    elif context is not None:
         if (stop := context['balance_stop']) and stop['applies_to_first_shortfall']:
             end = stop['timestamp']
             at_stop = True
@@ -208,7 +214,11 @@ class BalanceInvestigations:
             (not manual and issue.state not in (IssueState.OPEN, IssueState.UNRESOLVED)) or
             issue.kind not in KINDS or issue.protocol or
             (chain := CHAINS.get(LocationIdentifier(issue.location))) is None or
-            (revision := processing_revision(self.db, cursor, manual=manual)) is None or
+            (revision := processing_revision(self.db, cursor, manual=manual)) is None
+        ):
+            return None
+
+        if not manual and (
             are_queries_disabled(blockchain := chain.to_blockchain(), issue.location_label) or
             cursor.execute(
                 'SELECT 1 FROM blockchain_accounts WHERE blockchain=? AND account=?',
@@ -270,8 +280,25 @@ class BalanceInvestigations:
             return
 
         revision = processing_revision(self.db, cursor)
+        # Closed shortfalls lose their open-bucket context. Keep the original search
+        # cutoff and verify any negative stop against the same snapshot in one query.
+        closed = {
+            issue.id for issue, _ in comparisons
+            if issue.kind == IssueKind.MISSING_COST_BASIS and
+            issue.state in (IssueState.RESOLVED, IssueState.DISMISSED)
+        }
+        stops = dict(cursor.execute(
+            'SELECT d.id, s.event_timestamp FROM data_issues d '
+            'JOIN bucket_processing_stops s USING(location, location_label, protocol, asset) '
+            'WHERE d.id IN (SELECT value FROM json_each(?)) AND s.issue_kind=?',
+            (json.dumps(list(closed)), IssueKind.NEGATIVE_BALANCE),
+        )) if closed else {}
         for issue, attempt in comparisons:
-            if revision is None or _evidence(issue, revision, contexts.get(issue.id)) != (
+            if revision is None or _evidence(
+                issue, revision, contexts.get(issue.id),
+                archived_end=attempt.get('to_timestamp') if issue.id in closed else None,
+                stop_timestamp=stops.get(issue.id),
+            ) != (
                 attempt.get('to_timestamp'), attempt.get('revision'),
             ):
                 del attempt['divergence']

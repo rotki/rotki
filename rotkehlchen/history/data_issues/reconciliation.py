@@ -560,13 +560,16 @@ def get_reconciliation_report(  # one branch per scope rule
 
     with database.conn.read_ctx() as cursor:
         ignored_assets = database.get_ignored_asset_ids(cursor)
-        stale_from_ts, last_processing_ts = database.get_static_caches(
+        stale_from_ts, last_processing_ts, incomplete = database.get_static_caches(
             cursor=cursor,
             names=(
                 DBCacheStatic.STALE_BALANCES_FROM_TS,
                 DBCacheStatic.LAST_HISTORICAL_BALANCE_PROCESSING_TS,
+                DBCacheStatic.INCOMPLETE_BALANCE_METRICS,
             ),
         )
+        if incomplete is not None:
+            stale_from_ts = Timestamp(0)
         stale = stale_from_ts is not None
         tracked_accounts = _read_tracked_accounts(cursor)
         metrics = _read_latest_metrics(
