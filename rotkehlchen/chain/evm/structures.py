@@ -1,12 +1,14 @@
 import dataclasses
 from typing import TYPE_CHECKING, NamedTuple
 
+from rotkehlchen.chain.evm.constants import SYSTEM_ADDRESS
 from rotkehlchen.constants import ZERO
+from rotkehlchen.types import ChainID
 
 if TYPE_CHECKING:
     from rotkehlchen.assets.asset import Asset
     from rotkehlchen.fval import FVal
-    from rotkehlchen.types import ChainID, ChecksumEvmAddress, EvmTransaction, EVMTxHash
+    from rotkehlchen.types import ChecksumEvmAddress, EvmTransaction, EVMTxHash
 
 
 @dataclasses.dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
@@ -25,6 +27,21 @@ class EvmTxReceipt:
     status: bool  # False if the transaction failed
     tx_type: int
     logs: list[EvmTxReceiptLog] = dataclasses.field(default_factory=list)
+
+    def without_system_logs(self) -> EvmTxReceipt:
+        """Exclude EIP-7708 logs from token decoding while preserving the original receipt.
+
+        These logs use the ERC20 Transfer signature for ETH movements already handled via
+        the transaction value and internal transfers.
+        """
+        if self.chain_id != ChainID.ETHEREUM or not self.logs:
+            return self
+
+        logs = [entry for entry in self.logs if entry.address != SYSTEM_ADDRESS]
+        if len(logs) == len(self.logs):
+            return self
+
+        return dataclasses.replace(self, logs=logs)
 
 
 class EvmTransactionContext(NamedTuple):
