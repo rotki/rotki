@@ -90,6 +90,7 @@ class HistoryEventQueue:
             cursor_update: HistoryQueryProgressUpdate | None = None,
             queried_until_ts: Timestamp | None = None,
             update_existing: bool = False,
+            swap_fee_counts: dict[str, int] | None = None,
     ) -> None:
         """Atomically persist queued events, cursor progress and a safe range boundary.
 
@@ -103,9 +104,14 @@ class HistoryEventQueue:
         saved_events = 0
         with self.database.user_write() as write_cursor:
             if len(events_to_write) != 0:
-                saved_events = DBHistoryEvents(self.database).add_history_events(
+                events_db = DBHistoryEvents(self.database)
+                saved_events = events_db.add_history_events(
                     write_cursor=write_cursor,
-                    history=events_to_write,
+                    history=events_db.reconcile_swap_fees(
+                        write_cursor=write_cursor,
+                        history=events_to_write,
+                        fee_counts=swap_fee_counts,
+                    ) if swap_fee_counts else events_to_write,
                     update_existing=update_existing,
                 )
             if cursor_update is not None:
@@ -263,6 +269,8 @@ class ExchangeWithRegion(ExchangeWithExtras):
 
 class ExchangeWithoutApiSecret(CacheableMixIn, LockableQueryMixIn):
     """Base class for exchanges that don't necessarily require a secret key."""
+
+    history_query_delay_seconds: int = 0
 
     def __init__(
             self,
@@ -501,7 +509,7 @@ class ExchangeWithoutApiSecret(CacheableMixIn, LockableQueryMixIn):
                 cursor=cursor,
                 location_string=location_string,
                 start_ts=Timestamp(0),
-                end_ts=ts_now(),
+                end_ts=Timestamp(ts_now() - self.history_query_delay_seconds),
             )
 
         try:
