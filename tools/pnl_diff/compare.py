@@ -114,9 +114,13 @@ def _coverage(before: Result, after: Result) -> dict[str, Any]:
         coverage[side] = result.gaps.copy()
         if (unpriced := sum(entry.pnl is None for entry in result.entries)) > 0:
             coverage[side].setdefault('unpriced_events', unpriced)
-    for name in ('price_misses', 'issues', 'lp_gaps', 'provisional_disposals'):
-        if name == 'provisional_disposals' and (
-            name not in before.details or name not in after.details
+    for name in (
+        'price_misses', 'issues', 'lp_gaps', 'provisional_disposals',
+        'ambiguous_provisional_disposals',
+    ):
+        if name in ('provisional_disposals', 'ambiguous_provisional_disposals') and (
+            'provisional_disposals' not in before.details or
+            'provisional_disposals' not in after.details
         ):
             continue  # Older captures and legacy results lack per-lot coverage.
         if name == 'lp_gaps' and (name in before.details) != (name in after.details):

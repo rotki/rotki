@@ -27,6 +27,7 @@ from rotkehlchen.exchanges.data_structures import MarginPosition
 from rotkehlchen.exchanges.margin import margin_events
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import GlobalDBHandler
+from rotkehlchen.history.events.structures.eth2 import EthDepositEvent, EthWithdrawalEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.history.types import HistoricalPrice, HistoricalPriceOracle
 from rotkehlchen.locations.constants import (
@@ -46,9 +47,11 @@ from rotkehlchen.tests.unit.accounting.parity.harness import (
     history_event,
     swap_group,
     ts,
+    ts_ms,
 )
 from rotkehlchen.tests.utils.cost_basis_report import (
     add_accounting_rule,
+    add_eth2_validators,
     add_nontaxable_receive_rule,
 )
 from rotkehlchen.tests.utils.database import _use_prepared_db
@@ -707,6 +710,87 @@ def test_pnl_unpriced_receipt_through_transfer(database: DBHandler, tmp_path: Pa
                         'SELECT post_spend_basis_remaining FROM event_cost_basis '
                         'WHERE event_identifier=?', (sales[1],),
                     ).fetchone() == ('5',)
+
+
+@pytest.mark.parametrize('source', ['validator', 'delegation', 'uncovered'])
+def test_unpriced_withdrawal_reward(
+        database: DBHandler,
+        tmp_path: Path,
+        source: str,
+) -> None:
+    """Trace the reward across the report boundary without pricing the returned principal."""
+    add_nontaxable_receive_rule(database)
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    items: list[HistoryBaseEntry]
+    if source == 'delegation':
+        add_accounting_rule(
+            database, HistoryEventType.RECEIVE, HistoryEventSubType.REWARD, CPT_THEGRAPH,
+        )
+        asset, principal, reward = A_GRT, 100, 5
+        items = [
+            evm_event(10, principal, HistoryEventType.RECEIVE, asset=asset),
+            evm_event(
+                20, principal, HistoryEventType.STAKING, HistoryEventSubType.DEPOSIT_ASSET,
+                asset=asset, counterparty=CPT_THEGRAPH,
+            ),
+            evm_event(
+                30, principal + reward, HistoryEventType.STAKING, HistoryEventSubType.REMOVE_ASSET,
+                asset=asset, counterparty=CPT_THEGRAPH,
+            ),
+        ]
+    else:
+        add_eth2_validators(database, withdrawal_address=DEFAULT_EVM_ADDRESS)
+        asset, principal, reward = A_ETH, 32, 1
+        items = [] if source == 'uncovered' else [
+            evm_event(10, principal, HistoryEventType.RECEIVE),
+            EthDepositEvent(
+                tx_ref=make_evm_tx_hash(), validator_index=42, sequence_index=0,
+                timestamp=ts_ms(20), amount=FVal(principal), depositor=DEFAULT_EVM_ADDRESS,
+            ),
+        ]
+        items.append(EthWithdrawalEvent(
+            validator_index=42, timestamp=ts_ms(30), amount=FVal(principal + reward),
+            withdrawal_address=DEFAULT_EVM_ADDRESS, is_exit=True,
+        ))
+
+    with database.user_write() as cursor:
+        database.set_settings(cursor, ModifiableDBSettings(
+            main_currency=A_USD.resolve_to_asset_with_oracles(),
+            eth_staking_taxable_after_withdrawal_enabled=True,
+            auto_create_profit_events=False,
+        ))
+        events = DBHistoryEvents(database)
+        receipt = [events.add_history_event(cursor, item) for item in items][-1]
+        first, second = [events.add_history_event(cursor, evm_event(
+            at=at, amount=amount, event_type=HistoryEventType.SPEND, asset=asset,
+        )) for at, amount in ((40, principal), (50, reward))]
+
+    prices = FrozenPrices(tmp_path / 'prices.json')
+    prices.quotes = {
+        (asset.identifier, 'USD', ts(at)): price
+        for at, price in ((10, '1000'), (20, '1000'), (30, None), (40, '2500'), (50, '2500'))
+    }
+    database.invalidate_outdated_historical_balances()
+    database.invalidate_outdated_cost_basis()
+    with (
+        patch('rotkehlchen.tasks.cost_basis.PriceHistorian', return_value=prices),
+        patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', 1),
+    ):
+        for replay in (False, True):
+            history.run_history(database, ts(35), ts(60), result := Result(), replay=replay)
+            assert not result.failures
+            if replay:
+                assert result.details['checkpoint_available'] is not None
+            if source == 'uncovered':
+                assert result.details['provisional_disposals'] == []
+                assert result.details['ambiguous_provisional_disposals'] == [
+                    (first, asset.identifier, receipt), (second, asset.identifier, receipt),
+                ]
+            else:
+                assert result.details['provisional_disposals'] == [
+                    (second, asset.identifier, receipt, str(reward)),
+                ]
+                assert 'ambiguous_provisional_disposals' not in result.gaps
 
 
 @pytest.mark.parametrize('method', [

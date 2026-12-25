@@ -112,6 +112,18 @@ For FIFO, LIFO and HIFO, this follows direct lot IDs through transfers and acros
 the start of the report. It requires a zero-cost receipt with an open missing-price
 issue. A known zero price or absent acquisition alone does not qualify.
 
+For mixed validator and delegation withdrawals, only the reward creates a new
+lot at the withdrawal price. If uncovered principal and reward share a lot ID,
+the stored spend cannot distinguish their quantities. The review lists those
+spends separately as ambiguous. Each `details.ambiguous_provisional_disposals`
+row contains the disposal ID, asset identifier and receipt ID. It omits the
+unverifiable quantity.
+
+The standalone list checks the digest of `history.json` in the capture or replay
+manifest. It needs no database snapshots or password. A failed worker, saved
+processing failures or a changed report makes the review inconclusive (exit 2).
+Keep the original snapshots for replay and the other review modes.
+
 The coverage count is per disposal. Each row of `details.provisional_disposals`
 in `history.json` or `checkpoint.json` contains the disposal event ID, disposed
 asset identifier, receipt event ID and quantity. A disposal can have multiple
