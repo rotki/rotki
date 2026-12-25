@@ -147,7 +147,7 @@ log = RotkehlchenLogsAdapter(logger)
 MIN_NODES_CONFIRMING_REVERT: Final = 2
 LOG_TOPIC_RE: Final = re.compile(r'0x[0-9a-fA-F]{64}')
 BATCH_UNSUPPORTED_RE: Final = re.compile(
-    r'\bbatch(?:ing| requests?)? (?:is |are )?(?:not supported|disabled)\b|'
+    r'\bbatch(?:ing| requests?)? (?:is |are )?(?:not supported|not allowed|disabled)\b|'
     r'\b(?:unsupported|does not support) batch(?:ing| requests?)?\b',
     re.IGNORECASE,
 )
@@ -194,6 +194,7 @@ def _valid_receipt_logs(logs: Any, tx_hash: str) -> bool:
     for entry in logs:
         if (
             not isinstance(entry, dict) or
+            entry.get('removed', False) is not False or
             entry.get('transactionHash', tx_hash) != tx_hash or
             not isinstance(entry.get('address'), str) or
             not isinstance(entry.get('data'), str) or
@@ -376,6 +377,7 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
     """
     methods_that_query_past_data = (
         '_get_transaction_receipt',
+        '_get_spam_check_receipt',
         '_get_transaction_by_hash',
         '_get_logs',
     )
@@ -941,6 +943,8 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
                 else:
                     if local_failures is None:
                         self.mark_node_failure(node_info, str(e))
+                    elif isinstance(e, requests.ConnectionError):
+                        local_failures[self._endpoint_key(node_info)] = FailureCause.NETWORK
                     causes.add(cause_of(e, FailureCause.NETWORK))
                 # Catch all possible errors here and just try next node call
                 continue
@@ -1279,6 +1283,27 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
 
         return process_result(tx_receipt)
 
+    def _get_spam_check_receipt(
+            self,
+            web3: Web3 | None,
+            tx_hash: EVMTxHash,
+            must_exist: bool,
+    ) -> dict[str, Any] | None:
+        """Reject removed logs before _query accepts the result, so it can try another node."""
+        receipt = self._get_transaction_receipt(web3, tx_hash, must_exist)
+        if receipt is None:
+            return None
+
+        if not isinstance(logs := receipt.get('logs'), list) or any(
+            not isinstance(entry, dict) or entry.get('removed', False) is not False
+            for entry in logs
+        ):
+            raise RemoteError(
+                f'Invalid or removed log in {self.chain_name} transaction receipt',
+                cause=FailureCause.BAD_DATA,
+            )
+        return receipt
+
     def maybe_get_transaction_receipt(
             self,
             tx_hash: EVMTxHash,
@@ -1287,7 +1312,7 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
             scan: ReceiptScan | None = None,
     ) -> dict[str, Any] | None:
         return self._query(
-            method=self._get_transaction_receipt,
+            method=self._get_transaction_receipt if scan is None else self._get_spam_check_receipt,
             local_failures=scan.failed_endpoints if scan is not None else None,
             call_order=call_order,
             tx_hash=tx_hash,
@@ -1352,6 +1377,15 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
             # Slow batches need not mean the node is unreachable for individual receipts.
             raise RemoteError(
                 f'Batched receipt query timed out on {self.chain_name}',
+                cause=FailureCause.NETWORK,
+            ) from e
+        except requests.ConnectionError as e:
+            if max_batch_sizes is None:
+                raise
+            # A gateway may reset only batched requests. Let a single lookup test connectivity.
+            max_batch_sizes[web3] = 0
+            raise RemoteError(
+                f'Connection failed during {self.chain_name} receipt batch',
                 cause=FailureCause.NETWORK,
             ) from e
         except TransactionNotFound:

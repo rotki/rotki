@@ -520,14 +520,15 @@ def test_spam_receipt_batch_nft_topics() -> None:
     'invalid_request', 'invalid_size', 'size_limit', 'bare_rejection', 'forbidden_batch',
     'bad_address', 'bad_topic', 'wrong_log_hash', 'duplicate_log_index', 'batch_not_found',
     'forbidden_message', 'forbidden_error', 'forbidden_list', 'forbidden_size', 'echoed_hash',
-    'connect_timeout', None,
+    'connect_timeout', 'batch_reset', 'removed_log', 'removed_single', 'removed_recovered',
+    'not_allowed', None,
 ])
 def test_spam_receipt_batch_fallback(
         ethereum_manager: EthereumManager,
         failure: str | None,
 ) -> None:
-    """Only the last receipt establishes activity. Only an explicit rejection should
-    prevent trying another batch on the next page.
+    """Only the last receipt establishes activity. A reset or explicit batch rejection
+    prevents another batch on the next page.
     """
     inquirer = ethereum_manager.node_inquirer
     address = make_evm_address()
@@ -540,8 +541,13 @@ def test_spam_receipt_batch_fallback(
     pages = [hashes[:4], hashes[4:]]
     transfer = _erc20_transfer_log(address)
 
+    removed_single = failure in ('removed_single', 'removed_recovered')
+    removed_batch = failure == 'removed_log' or removed_single
+
     def receipt(tx_hash: str) -> dict[str, Any]:
-        count = 1 if tx_hash == hashes[-1].hex() else MULTISEND_SPAM_THRESHOLD + 1
+        count = MULTISEND_SPAM_THRESHOLD + 1
+        if tx_hash == hashes[-1].hex():
+            count = MULTISEND_SPAM_THRESHOLD if removed_batch else 1
         return {
             'transactionHash': tx_hash,
             'logs': [
@@ -551,17 +557,26 @@ def test_spam_receipt_batch_fallback(
 
     def single_request(method: str, params: list[str]) -> dict[str, Any]:
         assert method == 'eth_getTransactionReceipt'
-        return {'jsonrpc': '2.0', 'id': 1, 'result': receipt(params[0])}
+        result = receipt(params[0])
+        if removed_single and params[0] == hashes[-1].hex():
+            logs = result['logs']
+            logs.append(dict(logs[-1], removed=True, logIndex=hex(len(logs))))
+        return {'jsonrpc': '2.0', 'id': 1, 'result': result}
 
     def batch_request(
             calls: list[tuple[str, list[str]]],
     ) -> list[dict[str, Any]] | dict[str, Any]:
         if failure == 'timeout':
             raise requests.ReadTimeout
+        if failure == 'batch_reset':
+            raise requests.ConnectionError('Connection reset by peer')
         if failure == 'connect_timeout':
             raise requests.ConnectTimeout
         if failure is not None and (body := {
             'rejected': b'',
+            'not_allowed': (
+                b'{"error":{"code":-32600,"message":"Batch requests are not allowed"}}'
+            ),
             'forbidden_batch': b'{"error":{"message":"Batching disabled"}}',
             'forbidden_message': b'{"message":"Batch requests not supported"}',
             'forbidden_error': b'{"error":"Batch requests not supported"}',
@@ -593,6 +608,9 @@ def test_spam_receipt_batch_fallback(
         results = [receipt(params[0]) for _, params in calls]
         if failure == 'duplicate':
             results[-1] = results[0]
+        elif removed_batch:
+            logs = results[-1]['logs']
+            logs.append(dict(logs[-1], removed=True, logIndex=hex(len(logs))))
         elif failure == 'wrong_log_hash':
             results[-1]['logs'] = results[0]['logs']
         elif failure == 'duplicate_log_index':
@@ -633,9 +651,21 @@ def test_spam_receipt_batch_fallback(
         patch.object(inquirer, 'get_token_transaction_hashes', return_value=pages),
         patch.object(provider, 'make_request', side_effect=single_request) as single,
         patch.object(provider, 'make_batch_request', side_effect=batch_request) as batch,
-        patch.object(inquirer, '_try_indexers', side_effect=AssertionError('unexpected indexer')),
+        patch.object(inquirer, '_try_indexers') as indexer,
     ):
-        assert ethereum_manager.transactions.address_has_been_spammed(address) is False
+        if failure == 'removed_single':
+            indexer.side_effect = RemoteError('offline', cause=FailureCause.NETWORK)
+            with pytest.raises(RemoteError):
+                ethereum_manager.transactions.address_has_been_spammed(address)
+        else:
+            if failure == 'removed_recovered':
+                indexer.return_value = {
+                    **receipt(hashes[-1].hex()),
+                    'blockNumber': '0x1', 'cumulativeGasUsed': '0x1', 'gasUsed': '0x1',
+                    'transactionIndex': '0x0',
+                }
+            assert ethereum_manager.transactions.address_has_been_spammed(address) is False
+        assert indexer.call_count == int(removed_single)
 
     with inquirer.database.conn.read_ctx() as cursor:
         assert inquirer.database.get_dynamic_cache(
@@ -657,7 +687,7 @@ def test_spam_receipt_batch_fallback(
     assert [call.args[1][0] for call in single.call_args_list] == [h.hex() for h in expected]
     rejected = failure in (
         'rejected', 'rpc_rejected', 'bare_rejection', 'forbidden_batch',
-        'forbidden_message', 'forbidden_error', 'forbidden_list',
+        'forbidden_message', 'forbidden_error', 'forbidden_list', 'not_allowed', 'batch_reset',
     )
     assert batch.call_count == (1 if rejected else 2)
 
@@ -719,7 +749,8 @@ def test_spam_receipt_batch_size(ethereum_manager: EthereumManager, status: int)
 
 
 @pytest.mark.parametrize('failure', [
-    'connection', 'timeout', 'rate_limit', 'batch_rate_limit', 'batch_400_rate_limit',
+    'connection', 'disconnected', 'timeout', 'rate_limit', 'batch_rate_limit',
+    'batch_400_rate_limit', 'batch_disconnected',
 ])
 def test_spam_check_preserves_node_health(
         ethereum_manager: EthereumManager,
@@ -754,19 +785,24 @@ def test_spam_check_preserves_node_health(
         response.status_code = 429
     throttled = requests.HTTPError(response=response)
     batch_failure = failure.startswith('batch_')
+    single_responses: list[dict[str, Any] | Exception] = []
+    if batch_failure:
+        single_responses.append({'jsonrpc': '2.0', 'id': 1, 'result': spam})
+    if failure in ('disconnected', 'batch_disconnected'):
+        single_responses.append(requests.ConnectionError())
+    elif failure == 'timeout':
+        single_responses.append(requests.ReadTimeout())
+    elif failure == 'rate_limit':
+        single_responses.append(throttled)
     with (
         patch.object(inquirer, '_get_configured_nodes', return_value=nodes),
         patch.object(inquirer, 'get_blocknumber_by_time', return_value=1),
         patch.object(inquirer, 'get_token_transaction_hashes', return_value=[hashes]),
         patch.object(inquirer, 'attempt_connect', return_value=(False, 'offline')) as connect,
-        patch.object(provider, 'make_request', side_effect=(
-            [{'jsonrpc': '2.0', 'id': 1, 'result': spam}] if batch_failure else {
-                'rate_limit': throttled,
-                'timeout': requests.ReadTimeout(),
-                'connection': AssertionError('not connected'),
-            }[failure]
-        )) as single,
-        patch.object(provider, 'make_batch_request', side_effect=throttled) as batch,
+        patch.object(provider, 'make_request', side_effect=single_responses) as single,
+        patch.object(provider, 'make_batch_request', side_effect=(
+            requests.ConnectionError() if failure == 'batch_disconnected' else throttled
+        )) as batch,
         patch.object(inquirer, '_try_indexers', side_effect=[
             indexer_receipt(active if tx_hash == hashes[-1] else spam)
             for tx_hash in hashes[int(batch_failure):]
@@ -774,7 +810,7 @@ def test_spam_check_preserves_node_health(
     ):
         assert ethereum_manager.transactions.address_has_been_spammed(address) is False
         assert connect.call_count == int(failure == 'connection')
-        assert single.call_count == int(failure != 'connection')
+        assert single.call_count == len(single_responses)
         assert batch.call_count == int(batch_failure)
         assert node.name not in inquirer.failed_to_connect_nodes
         assert inquirer.get_runtime_state(node) is None
