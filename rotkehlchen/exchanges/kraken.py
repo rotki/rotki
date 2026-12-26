@@ -26,9 +26,12 @@ from rotkehlchen.constants import (
 )
 from rotkehlchen.constants.assets import A_ETH2, A_KFEE, A_USD
 from rotkehlchen.db.constants import (
+    HISTORY_MAPPING_KEY_STATE,
     KRAKEN_ACCOUNT_TYPE_KEY,
     KRAKEN_FUTURES_API_KEY_KEY,
     KRAKEN_FUTURES_API_SECRET_KEY,
+    SQL_VARIABLE_CHUNK_SIZE,
+    HistoryMappingState,
 )
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.settings import CachedSettings
@@ -49,6 +52,7 @@ from rotkehlchen.history.events.structures.asset_movement import (
 )
 from rotkehlchen.history.events.structures.base import (
     HistoryBaseEntry,
+    HistoryBaseEntryType,
     HistoryEvent,
     HistoryEventSubType,
     HistoryEventType,
@@ -72,6 +76,7 @@ from rotkehlchen.types import (
 )
 from rotkehlchen.utils.misc import (
     combine_dicts,
+    get_chunks,
     pairwise,
     timestamp_to_date,
     ts_ms_to_sec,
@@ -604,42 +609,78 @@ class Kraken(ExchangeInterface, ExchangeWithExtras, SignatureGeneratorMixin):
         Kraken no longer reports a reliable total on full pages. Follow cursor.next
         until it is absent, keeping the time range fixed across requests.
         https://docs.kraken.com/api-reference/account-data/get-ledgers-info
+
+        Pages run newest first, so when paging stops early the last page fetched may hold
+        a trade whose older entries were on the page that was not fetched. Processing such
+        a trade alone gives a swap with a zero side, so an early stop also drops every
+        entry of the refids on the last page fetched.
+
+        A page or cursor rotki can't read would stop every later query at the same place,
+        so the user is told about it. A failed request is only logged, since it may well
+        succeed on the next query.
         """
         entries: list[dict[str, Any]] = []
+        page: list[dict[str, Any]] = []
         params: dict[str, int | str] = {'start': start_ts, 'end': end_ts, 'with_cursor': 'true'}
         seen_cursors: set[str] = set()
+        stop_reason: str | None = None
         while True:
             try:
                 response = self.api_query('Ledgers', params.copy())
-                if (
-                        not isinstance(response, dict) or
-                        not isinstance(ledger := response.get('ledger'), dict)
-                ):
-                    raise RemoteError('Invalid ledger page in Kraken response')
             except RemoteError as e:
                 if len(seen_cursors) == 0:
                     raise
 
                 log.error('Failed to fetch the next Kraken ledger page: %s', e)
-                return entries, True
+                break
 
-            entries.extend(ledger.values())
+            if (
+                    not isinstance(response, dict) or
+                    not isinstance(ledger := response.get('ledger'), dict) or
+                    any(
+                        not isinstance(entry, dict) or
+                        not isinstance(entry.get('refid'), str) or
+                        entry.get('time') is None
+                        for entry in ledger.values()
+                    )
+            ):
+                if len(seen_cursors) == 0:
+                    raise RemoteError('Invalid ledger page in Kraken response')
+
+                log.error('Invalid ledger page in Kraken response')
+                stop_reason = 'Kraken returned a ledger page that rotki could not read'
+                break
+
+            if ledger:
+                entries.extend(page := list(ledger.values()))
             if (cursor := response.get('cursor')) is None:
                 return entries, False
 
             if not isinstance(cursor, dict):
                 log.error('Invalid cursor in Kraken ledger response')
-                return entries, True
+                stop_reason = 'Kraken returned a ledger cursor that rotki could not follow'
+                break
 
             if (token := cursor.get('next')) is None:
                 return entries, False
 
             if not isinstance(token, str) or token == '' or token in seen_cursors:
                 log.error('Invalid or repeated next cursor in Kraken ledger response')
-                return entries, True
+                stop_reason = 'Kraken returned a ledger cursor that rotki could not follow'
+                break
 
             seen_cursors.add(token)
             params['cursor'] = token
+
+        if stop_reason is not None:
+            self.msg_aggregator.add_error(
+                f'Failed to query all Kraken ledger entries between '
+                f'{timestamp_to_date(start_ts)} and {timestamp_to_date(end_ts)}. '
+                f'{stop_reason}. The next sync will retry this period.',
+            )
+
+        split_refids = {entry['refid'] for entry in page}
+        return [entry for entry in entries if entry['refid'] not in split_refids], True
 
     def query_online_margin_history(
             self,
@@ -895,6 +936,94 @@ class Kraken(ExchangeInterface, ExchangeWithExtras, SignatureGeneratorMixin):
 
         return swap_events + unconverted_adjustments, Timestamp(max_ts)
 
+    def _save_ledger_events(
+            self,
+            event_queue: HistoryEventQueue,
+            events: list[HistoryBaseEntry],
+            trade_events: list[HistoryEvent],
+    ) -> None:
+        """Replace partial swaps in the same transaction that saves the full ledger.
+
+        A swap ID uses the refid and the timestamp of the earliest known leg. A lost
+        page can change the ID or leave a zero side under the correct ID. A genuine
+        dust trade still has a zero side after a complete fetch and needs no repair.
+        """
+        sides = (HistoryEventSubType.SPEND, HistoryEventSubType.RECEIVE)
+        complete: set[str] = set()
+        zero_sided: set[str] = set()
+        for event in events:
+            if isinstance(event, SwapEvent):
+                complete.add(event.group_identifier)
+                if event.amount == ZERO and event.event_subtype in sides:
+                    zero_sided.add(event.group_identifier)
+
+        if len(complete := complete - zero_sided) == 0:
+            event_queue.flush(events)
+            return
+
+        timestamps_by_refid: defaultdict[str, set[TimestampMS]] = defaultdict(set)
+        for trade_event in trade_events:
+            timestamps_by_refid[trade_event.group_identifier].add(trade_event.timestamp)
+
+        replacements: dict[str, str] = {}
+        for refid, timestamps in timestamps_by_refid.items():
+            identifiers = {
+                create_group_identifier_from_unique_id(
+                    location=self.location,
+                    unique_id=f'{refid}{timestamp}',
+                ) for timestamp in timestamps
+            }
+            if len(matches := identifiers & complete) == 1:
+                replacement, = matches
+                replacements.update(dict.fromkeys(identifiers, replacement))
+
+        protected: set[str] = set()
+        incomplete: set[str] = set()
+        with self.db.user_write() as write_cursor:
+            for chunk in get_chunks(list(replacements), n=SQL_VARIABLE_CHUNK_SIZE):
+                for group_id, has_zero_side, customized in write_cursor.execute(
+                    'SELECT he.group_identifier, MAX(he.subtype IN (?, ?) AND he.amount=?), '
+                    'MAX(hem.parent_identifier IS NOT NULL) FROM history_events he '
+                    'LEFT JOIN history_events_mappings hem ON hem.parent_identifier=he.identifier '
+                    'AND hem.name=? AND hem.value=? '
+                    f'WHERE he.group_identifier IN ({",".join("?" * len(chunk))}) '
+                    'GROUP BY he.group_identifier HAVING MIN(he.entry_type=? AND he.location=? '
+                    'AND he.location_label IS ?)',
+                    (
+                        *(side.serialize() for side in sides), str(ZERO),
+                        HISTORY_MAPPING_KEY_STATE,
+                        HistoryMappingState.CUSTOMIZED.serialize_for_db(),
+                        *chunk, HistoryBaseEntryType.SWAP_EVENT.serialize_for_db(),
+                        self.location.serialize_for_db(), self.name,
+                    ),
+                ):
+                    if group_id == (replacement := replacements[group_id]) and not has_zero_side:
+                        continue
+                    if customized:
+                        protected.add(replacement)
+                    else:
+                        incomplete.add(group_id)
+
+            for chunk in get_chunks([
+                group_id for group_id in incomplete if replacements[group_id] not in protected
+            ], n=SQL_VARIABLE_CHUNK_SIZE):
+                self.history_events_db.delete_events_and_track(
+                    write_cursor=write_cursor,
+                    where_clause=f'WHERE group_identifier IN ({",".join("?" * len(chunk))})',
+                    where_bindings=tuple(chunk),
+                )
+
+            # flush nests a savepoint. A failed insert must roll back the preceding deletion.
+            event_queue.flush([
+                event for event in events if event.group_identifier not in protected
+            ] if protected else events)
+
+        if protected:
+            self.msg_aggregator.add_warning(
+                f'Kraken sync kept customized swaps for {self.name} and skipped their '
+                f'replacements. Review the affected trades in history ({len(protected)}).',
+            )
+
     def process_kraken_raw_events(
             self,
             events: list[dict[str, Any]],
@@ -945,6 +1074,7 @@ class Kraken(ExchangeInterface, ExchangeWithExtras, SignatureGeneratorMixin):
             start_ts: Timestamp,
             end_ts: Timestamp,
             force_refresh: bool = False,
+            event_queue: HistoryEventQueue | None = None,
     ) -> tuple[Sequence[HistoryBaseEntry], Timestamp]:
         """Query Kraken's ledger to retrieve events and transform them to our
         internal representation of history events.
@@ -952,8 +1082,8 @@ class Kraken(ExchangeInterface, ExchangeWithExtras, SignatureGeneratorMixin):
         May raise:
         - RemoteError if request to kraken fails for whatever reason
 
-        Returns a tuple containing a list of events found
-        and the last successfully queried timestamp.
+        Return pending events and the last successfully queried timestamp. With a queue,
+        flush batches requiring swap repairs atomically and omit them from the result.
         """
         log.debug(f'Querying kraken ledger entries from {start_ts} to {end_ts}')
         try:
@@ -993,9 +1123,14 @@ class Kraken(ExchangeInterface, ExchangeWithExtras, SignatureGeneratorMixin):
 
         swap_events, _ = self.process_kraken_trades(
             trade_events=trade_events,
-            adjustments=adjustment_events,
+            # Adjustments pair across refids, so a partial ledger can split a pair.
+            adjustments=[] if with_errors else adjustment_events,
         )
         final_events.extend(swap_events)
+        if event_queue is not None and trade_events:
+            self._save_ledger_events(event_queue, final_events, trade_events)
+            final_events = []
+
         return final_events, start_ts if with_errors else end_ts
 
     def query_online_history_events_into_queue(
@@ -1007,6 +1142,7 @@ class Kraken(ExchangeInterface, ExchangeWithExtras, SignatureGeneratorMixin):
         events, actual_end_ts = self.query_online_history_events(
             start_ts=start_ts,
             end_ts=end_ts,
+            event_queue=event_queue,
         )
         event_queue.flush(events)
         return actual_end_ts

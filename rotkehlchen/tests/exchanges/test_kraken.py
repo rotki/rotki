@@ -8,7 +8,7 @@ from http import HTTPStatus
 from http.client import RemoteDisconnected
 from pathlib import Path
 from threading import Event
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import _patch, call, patch
 from uuid import uuid4
 
@@ -31,6 +31,7 @@ from rotkehlchen.constants.assets import (
     A_ETH,
     A_ETH2,
     A_GRT,
+    A_KFEE,
     A_KSM,
     A_USD,
     A_USDC,
@@ -38,6 +39,7 @@ from rotkehlchen.constants.assets import (
 )
 from rotkehlchen.constants.limits import FREE_HISTORY_EVENTS_LIMIT
 from rotkehlchen.constants.resolver import strethaddress_to_identifier
+from rotkehlchen.db.constants import HISTORY_MAPPING_KEY_STATE, HistoryMappingState
 from rotkehlchen.db.custom_assets import DBCustomAssets
 from rotkehlchen.db.filtering import HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
@@ -45,7 +47,7 @@ from rotkehlchen.db.settings import ModifiableDBSettings
 from rotkehlchen.errors.asset import UnknownAsset
 from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.errors.serialization import DeserializationError
-from rotkehlchen.exchanges.kraken import Kraken
+from rotkehlchen.exchanges.kraken import Kraken, KrakenApiMethod
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.events.structures.asset_movement import create_asset_movement_with_fee
 from rotkehlchen.history.events.structures.base import HistoryBaseEntryType, HistoryEvent
@@ -161,13 +163,13 @@ def test_kraken_ledger_pagination(kraken: Kraken, total: int) -> None:
 def test_kraken_invalid_ledger_cursor(kraken: Kraken, bad_cursor: object) -> None:
     """A stalled or malformed cursor must not mark an incomplete range as synced."""
     with patch.object(kraken, 'api_query', side_effect=[
-        {'ledger': {'L1': {'refid': '1'}}, 'cursor': {'next': 'repeat'}},
-        {'ledger': {'L2': {'refid': '2'}}, 'cursor': bad_cursor},
+        {'ledger': {'L1': {'refid': '1', 'time': 2}}, 'cursor': {'next': 'repeat'}},
+        {'ledger': {'L2': {'refid': '2', 'time': 1}}, 'cursor': bad_cursor},
     ]):
         entries, failed = kraken._query_ledgers(start_ts=Timestamp(0), end_ts=Timestamp(1))
 
     assert failed is True
-    assert entries == [{'refid': '1'}, {'refid': '2'}]
+    assert entries == [{'refid': '1', 'time': 2}]
 
 
 def test_partial_history_query_saves_events_without_advancing_range(kraken: Kraken) -> None:
@@ -185,7 +187,7 @@ def test_partial_history_query_saves_events_without_advancing_range(kraken: Krak
     )
     with (
         patch.object(kraken, 'api_query', side_effect=[
-            {'ledger': {'L1': {}}, 'cursor': {'next': 'page-2'}},
+            {'ledger': {'L1': {'refid': 'a', 'time': 100}}, 'cursor': {'next': 'page-2'}},
             RemoteError('Failed to fetch the second page'),
         ]),
         patch.object(kraken, 'process_kraken_raw_events', return_value=([event], set())),
@@ -201,6 +203,360 @@ def test_partial_history_query_saves_events_without_advancing_range(kraken: Krak
             'SELECT COUNT(*) FROM used_query_ranges WHERE name=?',
             (f'{Location.KRAKEN!s}_history_events_{kraken.name}',),
         ).fetchone()[0] == 0
+
+
+KRAKEN_LEDGER_PAGE_SIZE = 50
+
+
+def _make_paged_ledger(total: int) -> tuple[list[tuple[str, dict[str, Any]]], int]:
+    """Build `total` ledger entries newest first, as Kraken pages them, with the two legs
+    of trade TRADE-1 on either side of the boundary of the last page.
+
+    Returns the entries and the index of the trade's first (newer) leg.
+    """
+    trade_leg_index = (total - 1) // KRAKEN_LEDGER_PAGE_SIZE * KRAKEN_LEDGER_PAGE_SIZE - 1
+    entries: list[tuple[str, dict[str, Any]]] = []
+    for index in range(total):
+        entry = {
+            'aclass': 'currency',
+            'fee': '0',
+            'balance': '1',
+            'time': str(1_700_000_000 - index * 60),
+            'subtype': '',
+        }
+        if index == trade_leg_index:
+            entry |= {
+                'refid': 'TRADE-1',
+                'type': 'trade',
+                'asset': 'ZEUR',
+                'amount': '100',
+            }
+        elif index == trade_leg_index + 1:
+            entry |= {
+                'refid': 'TRADE-1',
+                'type': 'trade',
+                'asset': 'XXBT',
+                'amount': '-0.01',
+                'time': str(1_700_000_000 - trade_leg_index * 60 - 0.0005),
+            }
+        else:
+            entry |= {
+                'refid': f'STAKE-{index}',
+                'type': 'staking',
+                'asset': 'XETH',
+                'amount': '0.001',
+            }
+        entries.append((f'L{index}', entry))
+
+    return entries, trade_leg_index
+
+
+def _query_paged_ledger(
+        kraken: MockKraken,
+        entries: list[tuple[str, dict[str, Any]]],
+        failing_offset: int | None = None,
+) -> tuple[list[int], list[str]]:
+    """Run a Kraken history query against `entries`, served the way Kraken pages Ledgers
+    with cursors: pages of 50 entries, each but the last naming the cursor of the next.
+
+    Returns the offset of each requested Ledgers page and every API method called.
+    """
+    offsets: list[int] = []
+    methods: list[str] = []
+    mock_api_query = kraken.api_query
+
+    def api_query(method: KrakenApiMethod, req: dict | None = None) -> dict:
+        methods.append(method)
+        if method != 'Ledgers':
+            return mock_api_query(method, req)
+
+        assert req is not None
+        offsets.append(offset := int(req.get('cursor', 'page-0').removeprefix('page-')))
+        if offset == failing_offset:
+            raise RemoteError('Kraken remote error')
+
+        page: dict[str, Any] = {
+            'ledger': dict(entries[offset:offset + KRAKEN_LEDGER_PAGE_SIZE]),
+            'count': None,
+        }
+        if offset + KRAKEN_LEDGER_PAGE_SIZE < len(entries):
+            page['cursor'] = {'next': f'page-{offset + KRAKEN_LEDGER_PAGE_SIZE}'}
+        return page
+
+    with (
+        patch('rotkehlchen.exchanges.exchange.ts_now', return_value=Timestamp(1_800_000_000)),
+        patch.object(kraken, 'api_query', side_effect=api_query),
+    ):
+        kraken.query_history_events()
+
+    return offsets, methods
+
+
+def _query_ledger_losing_the_last_page(
+        kraken: MockKraken,
+        entries: list[tuple[str, dict[str, Any]]],
+) -> None:
+    """Run a Kraken history query the way it went before Kraken's count change was
+    handled: the last page was never fetched and the rest was saved as a partial result."""
+    lost = len(entries) % KRAKEN_LEDGER_PAGE_SIZE or KRAKEN_LEDGER_PAGE_SIZE
+    with patch.object(
+        kraken,
+        '_query_ledgers',
+        return_value=([entry for _, entry in entries[:-lost]], True),
+    ):
+        kraken.query_history_events()
+
+
+def _get_kraken_swaps(kraken: MockKraken) -> list[tuple[int, HistoryEventSubType, Asset, FVal]]:
+    """The identifier, subtype, asset and amount of each saved Kraken swap event"""
+    with kraken.db.conn.read_ctx() as cursor:
+        events = DBHistoryEvents(kraken.db).get_history_events_internal(
+            cursor=cursor,
+            filter_query=HistoryEventFilterQuery.make(location=Location.KRAKEN),
+        )
+
+    return [
+        (event.identifier, event.event_subtype, event.asset, event.amount)  # type: ignore[misc]  # events read from the DB have an identifier
+        for event in events if isinstance(event, SwapEvent)
+    ]
+
+
+@pytest.mark.parametrize('legs_in_same_millisecond', [False, True])
+def test_swap_saved_with_a_zero_side_is_replaced_by_the_complete_trade(
+        kraken: MockKraken,
+        legs_in_same_millisecond: bool,
+) -> None:
+    """A query that lost the older leg of a trade saved a swap with a zero side. Once the
+    whole trade is queried, that swap must give way to the complete one, whether it was
+    saved under the same identifier (same leg timestamps) or under one of its own."""
+    entries, trade_leg_index = _make_paged_ledger(103)
+    received, spent = entries[trade_leg_index][1], entries[trade_leg_index + 1][1]
+    if legs_in_same_millisecond:
+        spent['time'] = received['time']
+
+    _query_ledger_losing_the_last_page(kraken, entries)
+    assert [swap[1:] for swap in _get_kraken_swaps(kraken)] == [
+        (HistoryEventSubType.SPEND, A_USD, ZERO),
+        (HistoryEventSubType.RECEIVE, A_EUR, FVal(received['amount'])),
+    ]
+
+    _query_paged_ledger(kraken, entries)
+    assert [swap[1:] for swap in _get_kraken_swaps(kraken)] == [
+        (HistoryEventSubType.SPEND, A_BTC, -FVal(spent['amount'])),
+        (HistoryEventSubType.RECEIVE, A_EUR, FVal(received['amount'])),
+    ]
+
+
+def test_swap_saved_without_its_fee_is_replaced_by_the_complete_trade(kraken: MockKraken) -> None:
+    """A query that lost only the older fee entry of a trade saved a swap that looks whole,
+    under an identifier of its own. The complete trade must not be added next to it."""
+    entries, trade_leg_index = _make_paged_ledger(103)
+    received, spent = entries[trade_leg_index][1], entries[trade_leg_index + 1][1]
+    fee = received | {'asset': 'KFEE', 'amount': '0.00', 'fee': '1.145'}
+    trade_time = int(received['time'])
+    received['time'], spent['time'], fee['time'] = (
+        str(trade_time + offset) for offset in (0.0006, 0.0004, -0.5)
+    )
+    for index, entry in enumerate((received, spent, fee), start=trade_leg_index - 1):
+        entries[index] = (f'L{index}', entry)  # the fee entry is the only one on the last page
+
+    _query_ledger_losing_the_last_page(kraken, entries)
+    swap_without_fee = [
+        (HistoryEventSubType.SPEND, A_BTC, -FVal(spent['amount'])),
+        (HistoryEventSubType.RECEIVE, A_EUR, FVal(received['amount'])),
+    ]
+    assert [swap[1:] for swap in _get_kraken_swaps(kraken)] == swap_without_fee
+
+    _query_paged_ledger(kraken, entries)
+    assert [swap[1:] for swap in _get_kraken_swaps(kraken)] == [
+        *swap_without_fee,
+        (HistoryEventSubType.FEE, A_KFEE, FVal('1.145')),
+    ]
+
+
+def test_failed_kraken_swap_replacement_keeps_previous_rows(kraken: MockKraken) -> None:
+    """A failed insert must roll back deletion of the previous swap."""
+    entries, _ = _make_paged_ledger(103)
+    _query_ledger_losing_the_last_page(kraken, entries)
+    assert len(previous := _get_kraken_swaps(kraken)) == 2
+
+    with (
+        patch.object(
+            DBHistoryEvents, 'add_history_events',
+            side_effect=DeserializationError('Cannot save replacement'),
+        ),
+        pytest.raises(DeserializationError, match='Cannot save replacement'),
+    ):
+        _query_paged_ledger(kraken, entries)
+    assert _get_kraken_swaps(kraken) == previous
+    _query_paged_ledger(kraken, entries)
+    assert [row[2:] for row in _get_kraken_swaps(kraken)] == [
+        (A_BTC, FVal('0.01')), (A_EUR, FVal(100)),
+    ]
+
+
+def test_kraken_swap_repair_only_on_save(kraken: MockKraken) -> None:
+    """Fetching a replacement without saving it must leave the saved swap alone."""
+    entries, _ = _make_paged_ledger(103)
+    _query_ledger_losing_the_last_page(kraken, entries)
+    assert len(previous := _get_kraken_swaps(kraken)) == 2
+    with patch.object(kraken, '_query_ledgers', return_value=(
+        [entry for _, entry in entries], False,
+    )):
+        events, _ = kraken.query_online_history_events(Timestamp(0), Timestamp(1_800_000_000))
+    assert len([event for event in events if isinstance(event, SwapEvent)]) == 2
+    assert _get_kraken_swaps(kraken) == previous
+
+
+def test_kraken_does_not_replace_another_accounts_trade(kraken: MockKraken) -> None:
+    """A matching ID does not authorize deleting rows from a different account."""
+    entries, _ = _make_paged_ledger(103)
+    _query_ledger_losing_the_last_page(kraken, entries)
+    assert len(previous := _get_kraken_swaps(kraken)) == 2
+    with kraken.db.user_write() as cursor:
+        cursor.execute(
+            "UPDATE history_events SET location_label='second' WHERE entry_type=?",
+            (HistoryBaseEntryType.SWAP_EVENT.serialize_for_db(),),
+        )
+
+    _query_paged_ledger(kraken, entries)
+    assert len(swaps := _get_kraken_swaps(kraken)) == 4
+    assert all(swap in swaps for swap in previous)
+
+
+@pytest.mark.parametrize('same_timestamp', [False, True])
+def test_customized_incomplete_swap_is_kept(kraken: MockKraken, same_timestamp: bool) -> None:
+    """Preserve user edits without importing a second copy of the same trade."""
+    entries, index = _make_paged_ledger(103)
+    if same_timestamp:
+        entries[index + 1][1]['time'] = entries[index][1]['time']
+    _query_ledger_losing_the_last_page(kraken, entries)
+    incomplete_swap = _get_kraken_swaps(kraken)
+    with kraken.db.user_write() as write_cursor:
+        write_cursor.execute(
+            'INSERT INTO history_events_mappings(parent_identifier, name, value) VALUES(?, ?, ?)',
+            (
+                incomplete_swap[0][0],
+                HISTORY_MAPPING_KEY_STATE,
+                HistoryMappingState.CUSTOMIZED.serialize_for_db(),
+            ),
+        )
+
+    _query_paged_ledger(kraken, entries)
+    assert _get_kraken_swaps(kraken) == incomplete_swap
+    warnings = kraken.msg_aggregator.consume_warnings()
+    assert any('customized' in warning and 'Kraken' in warning for warning in warnings)
+
+
+def test_dust_trade_with_a_zero_side_is_not_deleted(kraken: MockKraken) -> None:
+    """A trade whose other side rounds to zero has a single ledger entry and is a swap with
+    a zero side for good. Querying it again must leave it alone, also when a complete trade
+    is queried along with it."""
+    entries, trade_leg_index = _make_paged_ledger(103)
+    entries[trade_leg_index - 2][1].update(
+        {'refid': 'DUST-1', 'type': 'trade', 'asset': 'ZEUR', 'amount': '0.0001'},
+    )
+    _query_paged_ledger(kraken, entries)
+    assert len(swaps := _get_kraken_swaps(kraken)) == 4
+    assert [swap[2:] for swap in swaps].count((A_USD, ZERO)) == 1
+
+    with kraken.db.user_write() as write_cursor:
+        write_cursor.execute('DELETE FROM used_query_ranges')
+    with patch.object(
+        kraken.history_events_db,
+        'delete_events_and_track',
+        wraps=kraken.history_events_db.delete_events_and_track,
+    ) as delete_events:
+        _query_paged_ledger(kraken, entries)
+
+    assert delete_events.call_count == 0
+    assert _get_kraken_swaps(kraken) == swaps
+
+
+def test_kraken_defers_adjustments_until_paging_completes(kraken: MockKraken) -> None:
+    """Adjustment pairs can have different refids on opposite sides of a page boundary."""
+    entries, _ = _make_paged_ledger(103)
+    entries[49][1].update({'type': 'adjustment', 'asset': 'XETH', 'amount': '1'})
+    entries[50][1].update({'type': 'adjustment', 'asset': 'XDAO', 'amount': '-2'})
+
+    _query_paged_ledger(kraken, entries, failing_offset=100)
+    _query_paged_ledger(kraken, entries)
+    with kraken.db.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT COUNT(*) FROM history_events WHERE type=?',
+            (HistoryEventType.ADJUSTMENT.serialize(),),
+        ).fetchone()[0] == 0
+    assert len(_get_kraken_swaps(kraken)) == 4
+
+
+def test_ledger_query_failure_drops_trades_split_by_the_failed_page(kraken: MockKraken) -> None:
+    """A page that fails after the trade's newer leg was fetched must not produce a swap with
+    a zero side. The entries of the last page fetched are dropped and no range is saved."""
+    entries, trade_leg_index = _make_paged_ledger(103)
+    assert trade_leg_index == 99  # the newer leg is on the page before the failing one
+    offsets, methods = _query_paged_ledger(kraken, entries, failing_offset=100)
+
+    assert offsets == [0, 50, 100]
+    assert 'QueryTrades' not in methods
+    with kraken.db.conn.read_ctx() as cursor:
+        assert kraken.db.get_used_query_range(
+            cursor,
+            f'{Location.KRAKEN!s}_history_events_{kraken.name}',
+        ) is None
+        events = DBHistoryEvents(kraken.db).get_history_events_internal(
+            cursor=cursor,
+            filter_query=HistoryEventFilterQuery.make(location=Location.KRAKEN),
+        )
+
+    assert not any(isinstance(event, SwapEvent) for event in events)
+    # the first page is kept and the second, whose refids may continue on the failed page, not
+    assert len(events) == KRAKEN_LEDGER_PAGE_SIZE
+    assert all(event.event_type == HistoryEventType.STAKING for event in events)
+    assert kraken.msg_aggregator.consume_errors() == []  # the next query may well succeed
+
+
+@pytest.mark.parametrize(('bad_page', 'kept', 'reason'), [
+    ({'ledger': [], 'count': None}, 0, 'a ledger page that rotki could not read'),
+    ({'count': None}, 0, 'a ledger page that rotki could not read'),
+    ({'ledger': {'L50': None}}, 0, 'a ledger page that rotki could not read'),
+    ({'ledger': {'L50': {'refid': []}}}, 0, 'a ledger page that rotki could not read'),
+    ({'ledger': {'L50': {'time': 100}}}, 0, 'a ledger page that rotki could not read'),
+    ({'ledger': {'L50': {'refid': 'a'}}}, 0, 'a ledger page that rotki could not read'),
+    (  # the cursor repeats the one that led to this page
+        {'ledger': {'L50': {'refid': 'STAKE-50', 'time': 100}}, 'cursor': {'next': 'page-50'}},
+        50,
+        'a ledger cursor that rotki could not follow',
+    ),
+    (
+        {'ledger': {'L50': {'refid': 'STAKE-50', 'time': 100}}, 'cursor': 'page-100'},
+        50,
+        'a ledger cursor that rotki could not follow',
+    ),
+])
+def test_ledger_query_reports_paging_it_cannot_continue(
+        kraken: Kraken,
+        bad_page: dict[str, Any],
+        kept: int,
+        reason: str,
+) -> None:
+    """A page of an unknown shape or a cursor that can't be followed must stop the query as
+    incomplete and tell the user why, since every later query would stop at it too. The
+    last page fetched is dropped, as it may hold trades that continue past it."""
+    entries, _ = _make_paged_ledger(50)
+    with patch.object(kraken, 'api_query', side_effect=[
+        {'ledger': dict(entries), 'count': None, 'cursor': {'next': 'page-50'}},
+        bad_page,
+    ]):
+        result, with_errors = kraken._query_ledgers(
+            start_ts=Timestamp(0),
+            end_ts=Timestamp(1_800_000_000),
+        )
+
+    assert with_errors is True
+    assert result == [entry for _, entry in entries[:kept]]
+    assert len(errors := kraken.msg_aggregator.consume_errors()) == 1
+    assert 'Failed to query all Kraken ledger entries' in errors[0]
+    assert reason in errors[0]
 
 
 def test_kraken_connection_reset_does_not_notify_user(kraken: Kraken) -> None:
@@ -313,7 +669,8 @@ def test_querying_balances(kraken):
 
 def test_querying_rate_limit_exhaustion(kraken, database):
     """Test that if kraken api rates limit us we don't get stuck in an infinite loop
-    and also that we return what we managed to retrieve until rate limit occurred.
+    and also that we return what we managed to retrieve until rate limit occurred,
+    except the last page fetched, whose trades may continue on the page that failed.
 
     Regression test for https://github.com/rotki/rotki/issues/3629
     """
@@ -327,6 +684,10 @@ def test_querying_rate_limit_exhaustion(kraken, database):
         if 'Ledgers' in url:
             if count == 0:
                 text = '{"result":{"ledger":{"L1":{"refid":"AOEXXV-61T63-AKPSJ0","time":1609950165.4497,"type":"trade","subtype":"","aclass":"currency","asset":"KFEE","amount":"0.00","fee":"1.145","balance":"0.00"},"L2":{"refid":"AOEXXV-61T63-AKPSJ0","time":1609950165.4492,"type":"trade","subtype":"","aclass":"currency","asset":"ZEUR","amount":"50","fee":"0.4429","balance":"500"},"L3":{"refid":"AOEXXV-61T63-AKPSJ0","time":1609950165.4486,"type":"trade","subtype":"","aclass":"currency","asset":"XETH","amount":"-0.1","fee":"0.0000000000","balance":1.1}},"count":null,"cursor":{"next":"page-2"}}}'  # noqa: E501
+                count += 1
+                return MockResponse(200, text)
+            if count == 1:
+                text = '{"result":{"ledger":{"L4":{"refid":"FTNBOR-4ALBP-5OMDTV","time":1609950100.1,"type":"trade","subtype":"","aclass":"currency","asset":"XETH","amount":"0.1","fee":"0","balance":"1.2"}},"count":null,"cursor":{"next":"page-3"}}}'  # noqa: E501
                 count += 1
                 return MockResponse(200, text)
             # else

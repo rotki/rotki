@@ -2,7 +2,7 @@
 Changelog
 =========
 
-* :bug:`14048` Kraken history now syncs completely when a query returns 50 or more ledger entries. Previously, rotki repeatedly queried the same period and could miss older entries or show trades with a zero amount on one side.
+* :bug:`14048` Kraken history now syncs beyond 50 ledger entries and retries interrupted queries. Refreshing history repairs incomplete swaps when the full trade is available. If you edited the swap, rotki keeps your changes and asks you to review it.
 * :bug:`-` Uniswap V3 and V4 positions on Ethereum now keep their balance and liquidity value when you enable the NFT module, even if a collection price was cached earlier.
 * :bug:`13939` Balance snapshots now use the global NFT setting so the snapshot list and graph no longer subtract NFT values twice. If you saved a snapshot in rotki 1.44.0 through 1.44.3 with "Exclude NFTs from net worth" checked, open it under Statistics > Snapshots and save the proposed correction. If the editor reports a mismatch, reconcile the location totals before saving.
 * :bug:`-` Balancer and Aura pool tokens are now priced from the pools' on-chain balances, since the Balancer API stopped working after the protocol's wind-down. Before, they showed no value and every balance refresh waited for the API to time out.
