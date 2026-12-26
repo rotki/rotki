@@ -1,4 +1,5 @@
 import logging
+from bisect import bisect_right
 from typing import TYPE_CHECKING, Any
 
 from rotkehlchen.assets.utils import token_normalized_value
@@ -20,6 +21,7 @@ from .constants import (
     FARM_TOKEN_ID,
     GRAIN_TOKEN_ID,
     HARVEST_GRAIN_CLAIM,
+    HARVEST_MIGRATED,
     HARVEST_REWARD_POOLS,
 )
 
@@ -40,12 +42,27 @@ class HarvestFinanceDecoder(MerkleClaimDecoderInterface):
         if (
             len(context.tx_log.topics) != 2 or
             len(context.tx_log.topics[1]) != 32 or
+            context.tx_log.topics[1][:12] != bytes(12) or
             (topic := context.tx_log.topics[0]) not in (STAKED, WITHDRAWN, REWARD_PAID_TOPIC_V2) or
             len(context.tx_log.data) != 32 or
             (raw_amount := int.from_bytes(context.tx_log.data)) == 0 or
             not self.base.is_tracked(user := bytes_to_address(context.tx_log.topics[1]))
         ):
             return DEFAULT_EVM_DECODING_OUTPUT
+
+        if topic == STAKED:
+            # migrateStakeFor emits Staked for shares the pool already holds. The
+            # same contract emits Migrated immediately after it with the new amount.
+            idx = bisect_right(
+                context.all_logs, context.tx_log.log_index, key=lambda x: x.log_index,
+            )
+            if (
+                idx < len(context.all_logs) and
+                (entry := context.all_logs[idx]).address == context.tx_log.address and
+                entry.topics == [HARVEST_MIGRATED, context.tx_log.topics[1]] and
+                entry.data[32:] == context.tx_log.data
+            ):
+                return DEFAULT_EVM_DECODING_OUTPUT
 
         asset_id = FARM_TOKEN_ID if topic == REWARD_PAID_TOPIC_V2 else share_id
         direction = HistoryEventType.SPEND if topic == STAKED else HistoryEventType.RECEIVE
