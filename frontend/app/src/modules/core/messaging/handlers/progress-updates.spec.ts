@@ -1,4 +1,3 @@
-import type { ProgressUpdateResultData } from '../types/status-types';
 import { Blockchain } from '@rotki/common';
 import { mockT } from '@test/i18n';
 import { createMock } from '@test/utils/create-mock';
@@ -7,7 +6,7 @@ import { createPinia, setActivePinia } from 'pinia';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createProgressUpdateHandler } from '@/modules/core/messaging/handlers/progress-updates';
 import { SocketMessageProgressUpdateSubType } from '@/modules/core/messaging/types/base';
-import { HistoricalBalanceProcessingPhase } from '@/modules/core/messaging/types/status-types';
+import { HistoricalBalanceProcessingPhase, ProgressUpdateResultData } from '@/modules/core/messaging/types/status-types';
 import { useHistoricalBalanceProcessingStore } from '@/modules/history/balances/use-historical-balance-processing-store';
 import { useDataIssueRemediationStore } from '@/modules/history/data-issues/use-data-issue-remediation-store';
 import { OnlineHistoryEventsQueryType } from '@/modules/history/events/schemas';
@@ -336,7 +335,21 @@ describe('createProgressUpdateHandler', () => {
       await handler.handle({ issueId: 45, phase: 'completed', subtype });
       expect(store.investigating).toBeUndefined();
       expect(store.remediationCompleted).toBe(0);
+      expect(store.investigationsCompleted).toBe(0);
       await handler.handle({ phase: 'completed', subtype });
+      expect(store.remediationCompleted).toBe(1);
+    });
+
+    it('should finish a balance check on its batch completion even if the last issue update was lost', async () => {
+      const handler = createProgressUpdateHandler(mockT);
+      const store = useDataIssueRemediationStore();
+      const subtype = SocketMessageProgressUpdateSubType.DATA_ISSUE_REMEDIATION;
+      await handler.handle({ issueId: 45, phase: 'running', subtype });
+      await handler.handle({ phase: 'completed', subtype });
+      expect(store.investigating).toBe(45);
+      await handler.handle(ProgressUpdateResultData.parse({ phase: 'completed', strategy: 'balance_divergence', subtype }));
+      expect(store.investigating).toBeUndefined();
+      expect(store.investigationsCompleted).toBe(1);
       expect(store.remediationCompleted).toBe(1);
     });
 

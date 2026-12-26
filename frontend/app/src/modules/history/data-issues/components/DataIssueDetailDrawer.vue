@@ -61,7 +61,7 @@ function onEscape(event: KeyboardEvent): void {
   <RuiNavigationDrawer
     v-model="open"
     below-app-bar
-    width="570px"
+    width="min(570px, 100vw)"
     temporary
     :aria-label="t('data_issues.detail.title')"
     :stateless="!!review || modalOpen"

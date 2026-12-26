@@ -1192,6 +1192,7 @@ CREATE INDEX IF NOT EXISTS idx_event_metrics_balances_latest ON event_metrics(me
 CREATE INDEX IF NOT EXISTS idx_event_cost_basis_bucket ON event_cost_basis(location, location_label, asset);
 CREATE INDEX IF NOT EXISTS idx_event_cost_basis_timestamp_sequence ON event_cost_basis(timestamp, sequence_index);
 CREATE INDEX IF NOT EXISTS idx_event_cost_basis_method ON event_cost_basis(method);
+CREATE INDEX IF NOT EXISTS idx_event_cost_basis_asset_method ON event_cost_basis(asset, method);
 CREATE INDEX IF NOT EXISTS idx_data_issues_state ON data_issues(state);
 CREATE INDEX IF NOT EXISTS idx_data_issues_kind_state ON data_issues(kind, state);
 CREATE INDEX IF NOT EXISTS idx_data_issues_location_label_asset ON data_issues(location, location_label, asset);

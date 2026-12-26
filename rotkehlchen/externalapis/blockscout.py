@@ -1,5 +1,4 @@
 import logging
-import sys
 import threading
 from json.decoder import JSONDecodeError
 from typing import TYPE_CHECKING, Any, Final, Literal, overload
@@ -30,7 +29,7 @@ from rotkehlchen.externalapis.interface import ExternalServiceWithRecommendedApi
 from rotkehlchen.externalapis.utils import get_earliest_ts, read_integer
 from rotkehlchen.history.events.structures.eth2 import EthWithdrawalEvent
 from rotkehlchen.logging import RotkehlchenLogsAdapter
-from rotkehlchen.serialization.deserialize import deserialize_fval, deserialize_int
+from rotkehlchen.serialization.deserialize import deserialize_int
 from rotkehlchen.types import (
     BLOCKSCOUT_SUPPORTED_CHAINS,
     SUPPORTED_CHAIN_IDS,
@@ -87,6 +86,21 @@ BLOCKSCOUT_INCOMPLETE_RANGES_PER_CHAIN: Final = 50
 
 logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
+
+
+def _withdrawal_integer(data: dict[str, Any], key: str) -> int:
+    """The API returns both JSON integers and decimal strings, including for wei."""
+    value = data.get(key)
+    if isinstance(value, str) and value.isascii() and value.isdecimal() and len(value) <= 78:
+        value = int(value)
+
+    if (
+        not isinstance(value, int) or isinstance(value, bool) or
+        not 0 <= value < (2**256 if key == 'amount' else 2**63)
+    ):
+        raise DeserializationError(f'Invalid Blockscout withdrawal {key}')
+
+    return value
 
 
 class Blockscout(ExternalServiceWithRecommendedApiKey, EtherscanLikeApi):
@@ -762,20 +776,20 @@ class Blockscout(ExternalServiceWithRecommendedApiKey, EtherscanLikeApi):
         May raise:
         - RemoteError if blockscout query fails
         - DeserializationError if we can't decode the response
-        - KeyError if the response from blockscout does not contain expected keys
         """
         extra_args: dict[str, Any] = {}
+        last_index = None
         dbevents = DBHistoryEvents(self.db)
-        last_known_withdrawal_idx, index_to_write, ts_to_write = sys.maxsize, None, Timestamp(0)
-        withdrawals: list[EthWithdrawalEvent] = []
+        index_to_write, ts_to_write = None, Timestamp(0)
         touched_indices = set()
         with self.db.conn.read_ctx() as cursor:
-            if (idx_result := self.db.get_dynamic_cache(
+            known_index = self.db.get_dynamic_cache(
                 cursor=cursor,
                 name=DBCacheDynamic.WITHDRAWALS_IDX,
                 address=address,
-            )) is not None:
-                last_known_withdrawal_idx = idx_result
+            )
+        if known_index is not None and (not isinstance(known_index, int) or known_index < 0):
+            raise DeserializationError('Invalid saved withdrawal index')
 
         while True:
             result = self._query_v2(
@@ -785,78 +799,101 @@ class Blockscout(ExternalServiceWithRecommendedApiKey, EtherscanLikeApi):
                 encoded_args=address,
                 extra_args=extra_args,
             )
-            if len(result['items']) == 0:
-                log.debug(f'Could not find withdrawals for address {address}')
+            if not isinstance(items := result.get('items'), list):
+                raise DeserializationError('Invalid Blockscout withdrawals page')
+
+            if not items:
+                if known_index is not None:
+                    raise BlockscoutIncompleteResponse(
+                        'Blockscout withdrawals are behind the saved withdrawal index',
+                    )
                 break
 
-            if index_to_write is None:
-                index_to_write = result['items'][0]['index']
-                ts_to_write = iso8601ts_to_timestamp(result['items'][0]['timestamp'])
+            withdrawals: list[EthWithdrawalEvent] = []
+            reached_known = False
+            for entry in items:
+                if not isinstance(entry, dict):
+                    raise DeserializationError('Invalid Blockscout withdrawal entry')
 
-            withdrawals = []
-            for entry in result['items']:
-                if entry['index'] >= last_known_withdrawal_idx:
-                    break  # found a known one
+                index = _withdrawal_integer(entry, 'index')
+                if last_index is None:
+                    if known_index is not None and index < known_index:
+                        raise BlockscoutIncompleteResponse(
+                            'Blockscout withdrawals are behind the saved withdrawal index',
+                        )
+                elif index >= last_index:
+                    raise BlockscoutIncompleteResponse(
+                        'Blockscout withdrawal indices did not decrease',
+                    )
 
-                try:
-                    validator_index = int(entry['validator_index'])
-                    touched_indices.add(validator_index)
-                    withdrawals.append(EthWithdrawalEvent(
-                        validator_index=validator_index,
-                        timestamp=ts_sec_to_ms(iso8601ts_to_timestamp(entry['timestamp'])),
-                        amount=from_wei(deserialize_fval(
-                            value=entry['amount'],
-                            name='withdrawal amount',
-                            location='blockscout staking withdrawals query',
-                        )),
-                        withdrawal_address=address,
-                        is_exit=False,  # is figured out later in a periodic task
-                    ))
-                except (ValueError, KeyError) as e:
-                    msg = str(e)
-                    if isinstance(e, KeyError):
-                        msg = f'missing key {msg}'
+                last_index = index
+                if known_index is not None and index <= known_index:
+                    reached_known = True
+                    continue  # Validate the order of the rest of the page before advancing.
 
-                    msg = f'Failed to deserialize an ETH withdrawal from blockscout due to {msg}'
-                    log.error(f'{msg}. Entry: {entry}')
-                    raise DeserializationError(msg) from e
+                if 'receiver' in entry and (
+                    not isinstance(receiver := entry['receiver'], dict) or
+                    not isinstance(target := receiver.get('hash'), str) or
+                    target.lower() != address.lower()
+                ):
+                    raise DeserializationError('Mismatched Blockscout withdrawal receiver')
 
-            else:  # did not stop due to finding known index
+                if not isinstance(date := entry.get('timestamp'), str):
+                    raise DeserializationError('Invalid Blockscout withdrawal timestamp')
+
+                timestamp = iso8601ts_to_timestamp(date)
+                if index_to_write is None:
+                    index_to_write, ts_to_write = index, timestamp
+
+                touched_indices.add(
+                    validator_index := _withdrawal_integer(entry, 'validator_index'),
+                )
+                withdrawals.append(EthWithdrawalEvent(
+                    validator_index=validator_index,
+                    timestamp=ts_sec_to_ms(timestamp),
+                    amount=from_wei(_withdrawal_integer(entry, 'amount')),
+                    withdrawal_address=address,
+                    is_exit=False,  # figured out later in a periodic task
+                ))
+
+            if withdrawals:
                 with self.db.user_write() as write_cursor:
                     dbevents.add_history_events(write_cursor, history=withdrawals)
-                if (next_params := result['next_page_params']) is None:
-                    break  # got no more pages
 
-                extra_args = {'index': next_params['index']}
-                # before blockscout v12 items_count is a cursor to send back. v12 omits it
-                if (items_count := next_params.get('items_count')) is not None:
-                    extra_args['items_count'] = items_count
-                continue
+            if reached_known or (
+                'next_page_params' in result and result['next_page_params'] is None
+            ):
+                break
 
-            # if we get here it means we found a known index so we break out
-            if len(withdrawals) != 0:
-                with self.db.user_write() as write_cursor:
-                    dbevents.add_history_events(write_cursor, history=withdrawals)
-            break
+            if not isinstance(params := result.get('next_page_params'), dict):
+                raise DeserializationError('Invalid Blockscout withdrawal pagination')
+
+            cursor_index = _withdrawal_integer(params, 'index')
+            if 'index' in extra_args and cursor_index >= extra_args['index']:
+                raise BlockscoutIncompleteResponse('Blockscout withdrawal cursor did not decrease')
+
+            extra_args = {'index': cursor_index}
+            # Before Blockscout v12 items_count is a cursor to send back. v12 omits it.
+            if params.get('items_count') is not None:
+                extra_args['items_count'] = _withdrawal_integer(params, 'items_count')
+
+        if index_to_write is None:
+            return set()
+
+        with self.db.user_write() as write_cursor:
+            self.db.set_dynamic_cache(
+                write_cursor=write_cursor, name=DBCacheDynamic.WITHDRAWALS_IDX,
+                value=index_to_write, address=address,
+            )
+            self.db.set_dynamic_cache(
+                write_cursor=write_cursor, name=DBCacheDynamic.WITHDRAWALS_TS,
+                value=ts_to_write, address=address,
+            )
 
         with self.db.conn.read_ctx() as cursor:
-            cursor.execute('SELECT validator_index from eth2_validators WHERE validator_index IS NOT NULL')  # noqa: E501
-            tracked_indices = {x[0] for x in cursor}
-
-        if index_to_write is not None:  # let's also update index if needed
-            with self.db.user_write() as write_cursor:
-                self.db.set_dynamic_cache(
-                    write_cursor=write_cursor,
-                    name=DBCacheDynamic.WITHDRAWALS_IDX,
-                    value=index_to_write,
-                    address=address,
-                )
-                self.db.set_dynamic_cache(
-                    write_cursor=write_cursor,
-                    name=DBCacheDynamic.WITHDRAWALS_TS,
-                    value=ts_to_write,
-                    address=address,
-                )
+            tracked_indices = {row[0] for row in cursor.execute(
+                'SELECT validator_index FROM eth2_validators WHERE validator_index IS NOT NULL',
+            )}
 
         return touched_indices - tracked_indices
 

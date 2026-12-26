@@ -11,6 +11,7 @@ interface UseBlockchainBalancesApiReturn {
   refreshBlockchainBalances: (payload: FetchBlockchainBalancePayload) => Promise<PendingTask>;
   queryXpubBalances: (payload: FetchBlockchainBalancePayload) => Promise<PendingTask>;
   fetchDetectedTokens: (chain: string, addresses: string[] | null) => Promise<EvmTokensRecord>;
+  detectUniswapV3Positions: (chain: string, address: string) => Promise<PendingTask>;
   fetchDetectedTokensTask: (chain: string, addresses: string[]) => Promise<PendingTask>;
   deleteModuleData: (module?: Nullable<PurgeableModule>) => Promise<boolean>;
 }
@@ -56,6 +57,16 @@ export function useBlockchainBalancesApi(): UseBlockchainBalancesApiReturn {
     return PendingTaskSchema.parse(response);
   };
 
+  const detectUniswapV3Positions = async (chain: string, address: string): Promise<PendingTask> => {
+    const response = await api.post<PendingTask>(`/blockchains/${chain}/uniswap/v3/positions/detect`, {
+      address,
+      asyncQuery: true,
+    }, {
+      validStatuses: VALID_WITH_PARAMS_SESSION_AND_EXTERNAL_SERVICE,
+    });
+    return PendingTaskSchema.parse(response);
+  };
+
   const fetchDetectedTokensTask = async (chain: string, addresses: string[]): Promise<PendingTask> => {
     const response = await api.post<PendingTask>(
       `/blockchains/${chain}/tokens/detect`,
@@ -91,6 +102,7 @@ export function useBlockchainBalancesApi(): UseBlockchainBalancesApiReturn {
 
   return {
     deleteModuleData,
+    detectUniswapV3Positions,
     fetchDetectedTokens,
     fetchDetectedTokensTask,
     queryBlockchainBalances,

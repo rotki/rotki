@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any, Final, cast
 from sqlcipher3 import dbapi2 as sqlcipher
 
 from rotkehlchen.assets.asset import Asset
-from rotkehlchen.constants.assets import A_ETH, A_ETH2
+from rotkehlchen.constants.assets import A_BTC, A_ETH, A_ETH2
 from rotkehlchen.db.cache import mark_stale_from_ts
 from rotkehlchen.db.filtering import DataIssuesFilterQuery
 from rotkehlchen.db.utils import get_query_chunks
@@ -29,6 +29,7 @@ from rotkehlchen.history.data_issues.types import (
     DataIssueFilters,
     DataIssuePayload,
 )
+from rotkehlchen.history.forks import is_prefork_bch
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.types import TimestampMS
 from rotkehlchen.utils.misc import ts_now
@@ -178,8 +179,13 @@ def _with_remediation_attempt(
     return history
 
 
-def _price_asset_override(event_asset: str, bucket_asset: str) -> str | None:
-    """PriceHistorian uses ETH for ETH2 and the original token for migrated assets.
+def _price_asset_override(
+        event_asset: str,
+        bucket_asset: str,
+        location: str,
+        timestamp: TimestampMS,
+) -> str | None:
+    """Return the historical price source when it differs from the wallet asset.
 
     Only follow a confirmed migration. Re-decoding can reuse the same event ID for a
     different asset in the same transaction before the next cost basis pass.
@@ -187,7 +193,7 @@ def _price_asset_override(event_asset: str, bucket_asset: str) -> str | None:
     if event_asset == A_ETH2.identifier:
         return A_ETH.identifier if bucket_asset == A_ETH2.identifier else None
     if event_asset == bucket_asset:
-        return None
+        return A_BTC.identifier if is_prefork_bch(location, event_asset, timestamp) else None
 
     try:
         if Asset(event_asset).resolve_swapped_for().identifier == bucket_asset:
@@ -217,7 +223,7 @@ def _row_to_data_issue(
             ):
                 joined_group = None  # The history ID may have been reused before reprocessing.
             else:
-                price_asset = _price_asset_override(event_asset, row[5])
+                price_asset = _price_asset_override(event_asset, row[5], row[2], event_timestamp)
     resolved_group = joined_group if joined_group is not None else payload.get('group_identifier')
     event_identifier = row[6] if row[6] is not None else payload.get('event_identifier')
     return DataIssue(

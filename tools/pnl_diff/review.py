@@ -1,4 +1,5 @@
 """Private evidence for one discrepancy and independent expectations for future runs."""
+import hashlib
 import json
 from datetime import UTC, datetime
 from operator import itemgetter
@@ -17,6 +18,7 @@ from tools.pnl_diff.expectations import (
 from tools.pnl_diff.prices import FrozenPrices
 from tools.pnl_diff.result import Result
 from tools.pnl_diff.snapshot import (
+    FORMAT_VERSION,
     REVIEW_DB_NAME,
     open_user,
     read_manifest,
@@ -44,6 +46,10 @@ def add_review_options(parser: argparse.ArgumentParser) -> None:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--case', type=int, help='Inspect this numbered legacy vs history group')
     mode.add_argument('--check', action='store_true', help='Check all independent expectations')
+    mode.add_argument(
+        '--provisional', action='store_true',
+        help='List numeric history disposals that consumed unpriced receipts',
+    )
     parser.add_argument('--asset', help='List groups for this asset identifier')
     parser.add_argument('--counterparty', help='List groups for this counterparty')
     parser.add_argument('--kind', help='List groups with this event type/subtype')
@@ -110,7 +116,8 @@ def _source_events(
         root: Path,
         group: dict[str, Any],
         currency: str,
-) -> set[int]:
+) -> dict[int, tuple[str, str | None]]:
+    """Return all source legs by ID, excluding transactions printed for context."""
     asset, _, identifier = _KEY(group)
     source = args.run / REVIEW_DB_NAME
     with (
@@ -147,33 +154,96 @@ def _source_events(
             if price_key in prices.quotes:
                 price = prices.quotes[price_key]
                 print(f'    Recorded quote in {currency}: {price or "missing"}')
-    return {row[0] for row in original}
+    return {row[0]: (f'{row[5]}/{row[6]}', row[9]) for row in original}
 
 
 def _show_rules(
         group: dict[str, Any],
         rules: list[dict[str, Any]],
-        sources: set[int],
+        sources: dict[int, tuple[str, str | None]],
 ) -> None:
-    """Include reward rules even if a non-taxable reward produced no contribution."""
+    """A different leg can determine pairing without producing a contribution for this asset."""
     entries = [*group['before_entries'], *group['after_entries']]
-    kinds = {(row['kind'], row['counterparty']) for row in entries}
+    kinds = set(sources.values())
+    kinds.update((row['kind'], row['counterparty']) for row in entries)
     for kind, counterparty in tuple(kinds):
         kinds.add((kind, None))
         if counterparty is not None:
             kinds.update((('receive/reward', counterparty), ('receive/reward', None)))
     for rule in rules:
+        events = ''
         if (event_ids := rule['event_ids']) is not None:
-            if sources.isdisjoint(event_ids):
+            if not (matched := sources.keys() & event_ids):
                 continue
             scope = 'Event override'
+            events = f' events={sorted(matched)}'
         elif (rule['kind'], rule['counterparty']) in kinds:
             scope = 'Related rule'
         else:
             continue
-        setting = f" via {rule['linked_setting']}" if rule['linked_setting'] else ''
+        links = rule.get('links') or {'taxable': rule.get('linked_setting')}
+        fields = []
+        for field in ('taxable', 'count_cost_basis_pnl', 'count_entire_amount_spend'):
+            if field in rule:
+                setting = f' via {link}' if (link := links.get(field)) else ''
+                fields.append(f'{field}={rule[field]}{setting}')
+        # A recorded null is an explicit absence of treatment. Older reports omitted it.
+        treatment = rule.get('accounting_treatment', 'not recorded') or 'none'
         print(f"{scope} #{rule['id']} {rule['kind']} {rule['counterparty']!r} "
-              f"taxable={rule['taxable']}{setting}")
+              f"{' '.join(fields)} treatment={treatment}{events}")
+
+
+def _provisional_details(directory: Path, manifest: dict[str, Any]) -> dict[str, Any]:
+    """This read-only list uses only history.json and its capture or replay manifest."""
+    if (directory / 'failure.json').exists():
+        raise ValueError('This run had a worker failure. Choose a completed run.')
+    if not isinstance(manifest, dict) or manifest.get('version') != FORMAT_VERSION:
+        raise ValueError('Unsupported PnL run format.')
+    files = manifest.get('replay_files' if 'baseline_files' in manifest else 'files')
+    data = (directory / 'history.json').read_bytes()
+    if (
+        not isinstance(files, dict) or
+        files.get('history.json') != hashlib.sha256(data).hexdigest()
+    ):
+        raise ValueError('The history.json report differs from the saved manifest.')
+    history = json.loads(data)
+    if failures := history['failures']:
+        raise ValueError('Incomplete PnL history. ' + ' '.join(failures))
+    return history['details']
+
+
+def _show_provisional(
+        details: dict[str, Any],
+        limit: int,
+        asset: str | None,
+        events: set[int] | None = None,
+) -> None:
+    if (links := details.get('provisional_disposals')) is None:
+        if events is None:
+            raise ValueError('Direct lot tracing requires a current FIFO, LIFO or HIFO report.')
+        return
+
+    count = 0
+    for spend, identifier, receipt, amount in links:
+        if (asset and identifier != asset) or (events is not None and spend not in events):
+            continue
+        count += 1
+        if count <= limit:
+            print(f'  Provisional PnL for disposal {spend} uses {amount} {identifier!r} '
+                  f'from unpriced receipt {receipt}')
+    if events is None or count > limit:
+        print(f'{count} matching unpriced receipt {"link" if count == 1 else "links"}.')
+    uncertain = 0
+    for spend, identifier, receipt in details.get('ambiguous_provisional_disposals', ()):
+        if (asset and identifier != asset) or (events is not None and spend not in events):
+            continue
+        uncertain += 1
+        if count + uncertain <= limit:
+            print(f'  Ambiguous disposal {spend} of {identifier!r}. Principal and unpriced '
+                  f'reward share receipt {receipt}. Reward quantity unknown.')
+    if uncertain:
+        print(f'{uncertain} ambiguous {"link" if uncertain == 1 else "links"} '
+              'with shared principal and reward lot IDs.')
 
 
 def _evidence(
@@ -200,6 +270,9 @@ def _evidence(
                   f"amount {quantity}, {_pnl(row['pnl'])}")
             if row.get('unit_price') is not None:
                 print(f"    Report unit price {row['unit_price']}")
+    _show_provisional(
+        details, args.limit, group['asset'], {e['event_id'] for e in group['after_entries']},
+    )
     if group['group'] in details['changed_profit_groups']:
         print('The balance pass created or changed profit entries in this group.')
     issues = [row for row in details['issues'] if (
@@ -259,8 +332,14 @@ def review(args: argparse.Namespace) -> int:
         args.asset, args.kind, args.change, args.counterparty, args.unreviewed,
     )):
         raise ValueError('Use list filters only when listing cases.')
+    if args.provisional and any((args.kind, args.change, args.counterparty, args.unreviewed)):
+        raise ValueError('Only --asset can filter provisional disposals.')
     directory = args.run.resolve()
-    replay = 'baseline_files' in _read(directory / 'manifest.json')
+    run_manifest = _read(directory / 'manifest.json')
+    if args.provisional:
+        _show_provisional(_provisional_details(directory, run_manifest), args.limit, args.asset)
+        return 0
+    replay = 'baseline_files' in run_manifest
     root = directory.parent if replay else directory
     manifest = read_manifest(root)
     if root != directory:
@@ -277,7 +356,7 @@ def review(args: argparse.Namespace) -> int:
         raise ValueError('Choose a listed case number for this run.')
     group = diff['groups'][args.case - 1]
     key = _KEY(group)
-    print(f"Coverage gaps: {diff['coverage']['before']!r} → {diff['coverage']['after']!r}")
+    print(f"Coverage gaps: {diff['coverage']['before']!r} -> {diff['coverage']['after']!r}")
     if diff['failures']:
         print(f"Inconclusive: {diff['failures']!r}")
     del diff

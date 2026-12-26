@@ -18,7 +18,7 @@ const POLL_INTERVAL = 10_000;
  * history sync, a historical balance processing or a current balance detection (so the inbox
  * reflects freshly detected issues, or the all-clear shield, without waiting for the poll or a
  * manual refresh), and the end of an auto-remediation run, which is what resolves or re-states
- * the rows.
+ * the rows. Balance investigations update the evidence in the list alone.
  *
  * All are gated on activation, because under `<KeepAlive>` a hidden panel keeps its reactivity
  * live. A completion that arrives while hidden is not dropped: it is recorded and caught up the
@@ -27,6 +27,7 @@ const POLL_INTERVAL = 10_000;
 export function useDataIssuesPanelPolling(
   hasRemediatingRows: MaybeRefOrGetter<boolean>,
   reload: () => Promise<void>,
+  refreshList: () => Promise<void>,
 ): void {
   const { syncCompleted } = useSyncCompleted();
   const {
@@ -34,7 +35,7 @@ export function useDataIssuesPanelPolling(
     historicalBalanceProcessingCompleted,
     historicalBalanceProcessingFailed,
   } = storeToRefs(useHistoricalBalanceProcessingStore());
-  const { remediationCompleted } = storeToRefs(useDataIssueRemediationStore());
+  const { investigationsCompleted, remediationCompleted } = storeToRefs(useDataIssueRemediationStore());
   const inboxStore = useDataIssuesInboxStore();
   const { issuesInvalidated } = storeToRefs(inboxStore);
   const { pause, resume } = useIntervalFn(() => {
@@ -56,12 +57,15 @@ export function useDataIssuesPanelPolling(
 
   watch(() => toValue(hasRemediatingRows), syncPolling);
 
-  watch(syncCompleted, () => {
+  function refreshWhenActive(refresh: () => Promise<void>): void {
     if (get(active))
-      startPromise(reload());
+      startPromise(refresh());
     else
       set(pendingRefresh, true);
-  });
+  }
+
+  watch(investigationsCompleted, () => refreshWhenActive(refreshList));
+  watch(syncCompleted, () => refreshWhenActive(reload));
 
   watch([
     historicalBalanceProcessingCompleted,
@@ -69,12 +73,7 @@ export function useDataIssuesPanelPolling(
     currentBalanceDetectionCompleted,
     remediationCompleted,
     issuesInvalidated,
-  ], () => {
-    if (get(active))
-      startPromise(reload());
-    else
-      set(pendingRefresh, true);
-  });
+  ], () => refreshWhenActive(reload));
 
   onActivated(() => {
     set(active, true);

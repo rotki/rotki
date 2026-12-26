@@ -3728,6 +3728,30 @@ class RestAPI:
         return api_response(response_data)
 
     @async_api_call()
+    def detect_uniswap_v3_positions(
+            self,
+            blockchain: SUPPORTED_EVM_CHAINS_TYPE,
+            address: ChecksumEvmAddress,
+    ) -> ApiResult:
+        chains = self.rotkehlchen.chains_aggregator
+        if address not in chains.get_active_addresses(blockchain):
+            return FailResult(
+                f'Account {address} must be tracked and enabled on {blockchain!s}.',
+                HTTPStatus.CONFLICT,
+                FailureCause.INVALID_INPUT,
+            )
+
+        manager: EvmManager = chains.get_chain_manager(blockchain)
+        try:
+            count = manager.tokens.detect_uniswap_v3_positions(address)
+        except InputError as e:
+            return FailResult(str(e), HTTPStatus.CONFLICT, FailureCause.INVALID_INPUT)
+        except (RemoteError, BadFunctionCallOutput, DeserializationError) as e:
+            return FailResult(str(e), HTTPStatus.BAD_GATEWAY, cause_of(e, FailureCause.BAD_DATA))
+
+        return OkResult({'count': count})
+
+    @async_api_call()
     def detect_evm_tokens(
             self,
             only_cache: bool,

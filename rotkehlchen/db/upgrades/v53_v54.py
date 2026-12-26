@@ -1120,6 +1120,10 @@ CREATE TABLE IF NOT EXISTS event_cost_basis (
         write_cursor.execute(
             'CREATE INDEX IF NOT EXISTS idx_event_cost_basis_method ON event_cost_basis(method)',
         )
+        write_cursor.execute(
+            'CREATE INDEX IF NOT EXISTS idx_event_cost_basis_asset_method '
+            'ON event_cost_basis(asset, method)',
+        )
         write_cursor.execute("""
 CREATE TABLE IF NOT EXISTS cost_basis_checkpoints (
     timestamp INTEGER NOT NULL PRIMARY KEY,

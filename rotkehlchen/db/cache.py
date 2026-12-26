@@ -76,6 +76,8 @@ class DBCacheStatic(Enum):
     # A change forces a full rebuild so previously merged or split NULL-labeled exchange rows
     # stay equivalent to a cold rebuild.
     HISTORICAL_BALANCE_SINGLE_EXCHANGE_LABELS: Final = 'historical_balance_single_exchange_labels'
+    # Effective replacements used to detect a redirected or removed token upgrade.
+    HISTORICAL_BALANCE_ASSET_REPLACEMENTS: Final = 'historical_balance_asset_replacements'
     # Cost basis counterparts of the three balance markers above. They are separate so that
     # a cost basis method change only invalidates cost basis and not balances.
     STALE_COST_BASIS_FROM_TS: Final = 'stale_cost_basis_from_ts'

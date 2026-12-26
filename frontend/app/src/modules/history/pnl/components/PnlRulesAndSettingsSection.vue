@@ -107,6 +107,7 @@ const displaySettings = computed<DisplayableAccountingSettings>(() => ({
   profitCurrency: settings.mainCurrency,
   taxfreeAfterPeriod: settings.taxfreeAfterPeriod,
   treatEth2AsEth: settings.treatEth2AsEth,
+  walletBasedCostTracking: settings.walletBasedCostTracking,
 }));
 
 const eventOverridesCount = computed<number>(() =>

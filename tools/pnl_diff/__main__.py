@@ -89,7 +89,7 @@ def _calculate(
         password: str,
 ) -> Result | _WorkerFailure:
     """Give each worker disposable copies. The password travels only over a pipe."""
-    print(f'Running {engine}…', flush=True)
+    print(f'Running {engine}...', flush=True)
     with tempfile.TemporaryDirectory(dir=output) as temp:
         root = Path(temp)
         for folder, name in (('user', USERDB_NAME), (GLOBALDIR_NAME, GLOBALDB_NAME)):
@@ -141,6 +141,20 @@ def _setup(args: argparse.Namespace) -> tuple[Path, Path, Path, dict[str, Any]]:
     if output.exists():
         raise ValueError(f'Output already exists. Choose a new directory or label. {output}')
     return source, reference, output, manifest
+
+
+def _checkpoint_note(checkpoint: Result) -> str:
+    """Keep local timestamps in checkpoint.json and report what the replay exercised."""
+    if checkpoint.failures:
+        return 'The incremental pass failed. Check checkpoint.json before comparing results.'
+    available = checkpoint.details.get('checkpoint_available')
+    if (used := checkpoint.details.get('checkpoint_used')) is not None:
+        if available is not None and used < available:
+            return 'The incremental pass restored an earlier cost basis checkpoint.'
+        return 'The incremental pass restored the latest available cost basis checkpoint.'
+    if available is None:
+        return 'No earlier cost basis checkpoint was available for the incremental pass.'
+    return 'A cost basis checkpoint was available but the incremental pass did not use one.'
 
 
 def _compare_run(args: argparse.Namespace) -> int:
@@ -232,10 +246,8 @@ def _compare_run(args: argparse.Namespace) -> int:
         gaps |= checked['exit_code'] == 2
     if checkpoint is not None:
         report('history_vs_checkpoint', history, checkpoint)
-        if checkpoint.details.get('checkpoint_available') is None:
-            note = 'No earlier cost basis checkpoint was available for the incremental pass.'
-            print(note)
-            summaries.append(f'  {note}')
+        print(note := _checkpoint_note(checkpoint))
+        summaries.append(f'  {note}')
 
     summaries.extend([
         '', '## Explanations, fixes and follow-ups', '',

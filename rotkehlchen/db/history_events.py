@@ -25,7 +25,8 @@ from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V2
 from rotkehlchen.chain.evm.decoding.monerium.constants import CPT_MONERIUM
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.constants import HOUR_IN_SECONDS, ZERO
-from rotkehlchen.constants.assets import A_ETH, A_ETH2
+from rotkehlchen.constants.assets import A_BCH, A_BTC, A_ETH, A_ETH2
+from rotkehlchen.constants.timing import BTC_BCH_FORK_TS
 from rotkehlchen.db.cache import (
     IGNORED_CUSTOMIZED_EVENT_DUPLICATE_PREFIX,
     DBCacheDynamic,
@@ -143,6 +144,12 @@ logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
 
 NOTES_ADDRESS_MARKER_RE = re.compile(r'\b(?:to|from)\b\s+(.+)$')
+
+_PROTECTED_EVENT_BINDINGS: Final = (
+    HISTORY_MAPPING_KEY_STATE,
+    HistoryMappingState.CUSTOMIZED.serialize_for_db(),
+    HistoryMappingState.MATCHED.serialize_for_db(),
+)
 
 HISTORY_EVENT_INSERT_COLUMNS: Final = (
     'entry_type, group_identifier, sequence_index, timestamp, location, '
@@ -663,11 +670,18 @@ class DBHistoryEvents:
             if A_ETH.identifier in assets:  # PriceHistorian also uses ETH prices for ETH2 events.
                 assets.append(A_ETH2.identifier)
             placeholders = ','.join('?' * len(assets))
-            row = write_cursor.execute(
-                f'SELECT MIN(timestamp) FROM history_events '
-                f'WHERE asset IN ({placeholders}) AND timestamp >= ?',
-                (*assets, window_start_ms),
-            ).fetchone()
+            query = (
+                'SELECT MIN(timestamp) FROM history_events '
+                f'WHERE asset IN ({placeholders}) AND timestamp >= ?'
+            )
+            bindings: list[str | int] = [*assets, window_start_ms]
+            if A_BTC.identifier in assets and window_start_ms < (cutoff := BTC_BCH_FORK_TS * 1000):
+                # BCH wallets can contain pre-fork Bitcoin history with no BTC rows.
+                query += ' OR (asset=? AND location=? AND timestamp >= ? AND timestamp < ?)'
+                bindings.extend((
+                    A_BCH.identifier, LOCATION_BITCOIN_CASH, window_start_ms, cutoff,
+                ))
+            row = write_cursor.execute(query, bindings).fetchone()
 
         if row is not None and row[0] is not None:
             mark_stale_from_ts(
@@ -1101,6 +1115,58 @@ class DBHistoryEvents:
             write_cursor.executemany(f'{update_str} WHERE identifier=?', rows)
 
         return min_timestamp, len(base_updates) != 0
+
+    def reconcile_swap_fees(
+            self,
+            write_cursor: DBCursor,
+            history: list[HistoryBaseEntry],
+            fee_counts: dict[str, int],
+    ) -> list[HistoryBaseEntry]:
+        """Remove obsolete fees and rebates and return the events safe to refresh.
+
+        Only include groups with complete breakdowns in fee_counts. A grouped edit marks
+        both legs as customized even when the user removed the last fee, leaving no fee
+        row to check. Preserve the entire fee breakdown in that case.
+        """
+        customized_legs: dict[str, set[int]] = defaultdict(set)
+        protected = set()
+        obsolete = []
+        for chunk, placeholders in get_query_chunks(list(fee_counts), SQL_VARIABLE_CHUNK_SIZE - 4):
+            for identifier, group_id, index, customized in write_cursor.execute(
+                'SELECT h.identifier, h.group_identifier, h.sequence_index, m.parent_identifier '
+                'FROM history_events h LEFT JOIN history_events_mappings m '
+                'ON h.identifier=m.parent_identifier AND m.name=? AND m.value=? '
+                f'WHERE h.group_identifier IN ({placeholders}) '
+                'AND (m.parent_identifier IS NOT NULL OR h.subtype IN (?, ?))',
+                (
+                    HISTORY_MAPPING_KEY_STATE, HistoryMappingState.CUSTOMIZED.serialize_for_db(),
+                    *chunk, HistoryEventSubType.FEE.serialize(),
+                    HistoryEventSubType.CASHBACK.serialize(),
+                ),
+            ):
+                if customized is not None:
+                    customized_legs[group_id].add(index)
+                    if index >= 2 or len(customized_legs[group_id]) == 2:
+                        protected.add(group_id)
+                elif index >= 2 + fee_counts[group_id]:
+                    obsolete.append((group_id, identifier))
+
+        for ids, placeholders in get_query_chunks([
+            identifier for group_id, identifier in obsolete if group_id not in protected
+        ]):
+            self.delete_events_and_track(
+                write_cursor=write_cursor,
+                where_clause=f'WHERE identifier IN ({placeholders})',
+                where_bindings=tuple(ids),
+            )
+
+        if len(protected) == 0:
+            return history
+
+        return [
+            event for event in history
+            if event.sequence_index < 2 or event.group_identifier not in protected
+        ]
 
     def add_history_events(
             self,
@@ -2252,16 +2318,17 @@ class DBHistoryEvents:
           in that transaction is customized or matched.
         Custom events without an associated blockchain transaction are unaffected.
         """
-        events_to_keep_num = write_cursor.execute(
-            'SELECT COUNT(*) FROM history_events_mappings WHERE name=? AND value IN (?, ?)',
-            (customized_bindings := (
-                HISTORY_MAPPING_KEY_STATE,
-                HistoryMappingState.CUSTOMIZED.serialize_for_db(),
-                HistoryMappingState.MATCHED.serialize_for_db(),
-            )),
-        ).fetchone()[0]
+        has_protected_events = write_cursor.execute(
+            'SELECT 1 FROM history_events_mappings WHERE name=? AND value IN (?, ?) LIMIT 1',
+            _PROTECTED_EVENT_BINDINGS,
+        ).fetchone() is not None
         if is_bitcoin_location(location):
-            join_or_where = 'WHERE'
+            # A redecode only replaces events with a transaction reference. Address removal
+            # also clears legacy address history without one.
+            join_or_where = (
+                'INNER JOIN chain_events_info C ON H.identifier=C.identifier AND'
+                if customized_handling == 'preserve_transactions' else 'WHERE'
+            )
             base_bindings: tuple = ()
         elif is_evm_location(location):
             join_or_where = (
@@ -2286,18 +2353,21 @@ class DBHistoryEvents:
         base_query = f'SELECT H.identifier from history_events H {join_or_where} H.location = ?'
         bindings: tuple = (*base_bindings, location)
         filter_conditions = ''
-        if events_to_keep_num != 0:
+        if has_protected_events:
             if customized_handling == 'preserve_transactions':
-                filter_conditions += (
-                    ' AND group_identifier NOT IN ('
-                    'SELECT H2.group_identifier FROM history_events H2 '
-                    'INNER JOIN history_events_mappings M ON H2.identifier = M.parent_identifier '
+                base_query += (
+                    ' AND C.tx_ref NOT IN (SELECT C2.tx_ref FROM history_events_mappings M '
+                    'JOIN history_events H2 ON H2.identifier=M.parent_identifier '
+                    'JOIN chain_events_info C2 ON C2.identifier=H2.identifier '
                     'WHERE H2.location=? AND M.name=? AND M.value IN (?, ?))'
                 )
-                bindings += (location, *customized_bindings)
+                bindings += (location, *_PROTECTED_EVENT_BINDINGS)
             else:
-                filter_conditions += ' AND identifier NOT IN (SELECT parent_identifier FROM history_events_mappings WHERE name=? AND value IN (?, ?))'  # noqa: E501
-                bindings += customized_bindings
+                filter_conditions += (
+                    ' AND identifier NOT IN (SELECT parent_identifier '
+                    'FROM history_events_mappings WHERE name=? AND value IN (?, ?))'
+                )
+                bindings += _PROTECTED_EVENT_BINDINGS
         if address is not None:
             filter_conditions += ' AND location_label = ?'
             bindings += (address,)
@@ -2358,14 +2428,10 @@ class DBHistoryEvents:
             f'(SELECT identifier FROM {tx_table}{tx_where}) AND value=?'
         )
         bindings: tuple = (*tx_where_bindings, TX_DECODED)
-        if (write_cursor.execute(
-            'SELECT COUNT(*) FROM history_events_mappings WHERE name=? AND value IN (?, ?)',
-            (customized_bindings := (
-                HISTORY_MAPPING_KEY_STATE,
-                HistoryMappingState.CUSTOMIZED.serialize_for_db(),
-                HistoryMappingState.MATCHED.serialize_for_db(),
-            )),
-        ).fetchone()[0]) != 0:
+        if write_cursor.execute(
+            'SELECT 1 FROM history_events_mappings WHERE name=? AND value IN (?, ?) LIMIT 1',
+            _PROTECTED_EVENT_BINDINGS,
+        ).fetchone() is not None:
             query += (
                 f' AND tx_id NOT IN ('
                 f'SELECT DISTINCT T.identifier FROM {tx_table} T '
@@ -2374,51 +2440,55 @@ class DBHistoryEvents:
                 f'INNER JOIN history_events_mappings M ON C.identifier = M.parent_identifier '
                 f'WHERE H.location=? AND M.name=? AND M.value IN (?, ?))'
             )
-            bindings += (*join_bindings, location, *customized_bindings)
+            bindings += (*join_bindings, location, *_PROTECTED_EVENT_BINDINGS)
 
         write_cursor.execute(query, bindings)
 
     @staticmethod
-    def _get_customized_exclusions_for_tx_refs(
+    def has_only_customized_events(
             cursor: DBCursor,
-            tx_refs: Sequence[EVMTxHash | BTCTxId | Signature],
+            tx_ref: bytes,
             location: LocationIdentifier,
-            customized_handling: Literal['preserve_events', 'preserve_transactions'],
-    ) -> list[int] | list[str]:
-        """Return customized event identifiers or group identifiers to preserve for tx deletions.
+    ) -> bool:
+        """An address purge retains just the edits. A subsequent sync must fill in siblings."""
+        return cursor.execute(
+            'SELECT 1 FROM chain_events_info C '
+            'CROSS JOIN history_events H ON H.identifier=C.identifier '
+            'LEFT JOIN history_events_mappings M ON M.parent_identifier=C.identifier '
+            'AND M.name=? AND M.value IN (?, ?) WHERE C.tx_ref=? AND H.location=? '
+            'AND (M.value IS NULL OR M.value=?) LIMIT 1',
+            (*_PROTECTED_EVENT_BINDINGS, tx_ref, location, HistoryMappingState.MATCHED.serialize_for_db()),  # noqa: E501
+        ).fetchone() is None
 
-        The lookup is scoped to the provided tx refs only, instead of scanning all customized
-        events for the location.
+    @staticmethod
+    def get_protected_tx_refs(
+            cursor: DBCursor,
+            tx_refs: Sequence[bytes],
+            location: LocationIdentifier,
+            delete_customized: bool = False,
+    ) -> set[bytes]:
+        """Get the requested transaction references with edited or matched events.
+
+        A transaction can span groups, and several transactions can share a block group.
+        Start from the requested references so a single refresh does not scan all edits.
+        Resetting customizations does not authorize removal of asset movement matches.
         """
-        placeholders = ', '.join(['?'] * len(tx_refs))
-        customized_bindings = (
-            location,
-            HISTORY_MAPPING_KEY_STATE,
-            HistoryMappingState.CUSTOMIZED.serialize_for_db(),
+        bindings = (
+            (HISTORY_MAPPING_KEY_STATE, None, HistoryMappingState.MATCHED.serialize_for_db())
+            if delete_customized else _PROTECTED_EVENT_BINDINGS
         )
-        select_field = (
-            'group_identifier'
-            if customized_handling == 'preserve_transactions'
-            else 'identifier'
-        )
-        tx_ref_bindings: list[Any]
-        if location == LOCATION_SOLANA:
-            tx_ref_bindings = [x.to_bytes() for x in tx_refs]  # type: ignore[union-attr]  # solana signatures
-        elif is_bitcoin_location(location):
-            tx_ref_bindings = [bytes.fromhex(x) for x in tx_refs]  # type: ignore[arg-type]  # bitcoin tx ids
-        else:
-            tx_ref_bindings = list(tx_refs)  # evm tx hashes
+        protected: set[bytes] = set()
+        for chunk, placeholders in get_query_chunks(tx_refs):
+            protected.update(row[0] for row in cursor.execute(
+                'SELECT C.tx_ref FROM chain_events_info C '
+                'CROSS JOIN history_events H ON H.identifier=C.identifier '
+                'CROSS JOIN history_events_mappings M ON M.parent_identifier=C.identifier '
+                f'WHERE C.tx_ref IN ({placeholders}) AND H.location=? '
+                'AND M.name=? AND M.value IN (?, ?)',
+                (*chunk, location, *bindings),
+            ))
 
-        query = (
-            f'SELECT DISTINCT h.{select_field} FROM history_events h '
-            'INNER JOIN chain_events_info c ON h.identifier = c.identifier '
-            'INNER JOIN history_events_mappings m ON h.identifier = m.parent_identifier '
-            f'WHERE c.tx_ref IN ({placeholders}) AND h.location = ? '
-            'AND m.name = ? AND m.value = ?'
-        )
-        bindings = (*tx_ref_bindings, *customized_bindings)
-
-        return [row[0] for row in cursor.execute(query, bindings)]
+        return protected
 
     def delete_events_by_tx_ref(
             self,
@@ -2426,81 +2496,50 @@ class DBHistoryEvents:
             tx_refs: Sequence[EVMTxHash | BTCTxId | Signature],
             location: LocationIdentifier,
             customized_handling: Literal['delete', 'preserve_events', 'preserve_transactions'] = 'preserve_events',  # noqa: E501
-    ) -> None:
-        """Delete all relevant (by transaction hash) history events.
+    ) -> set[bytes]:
+        """Delete events for the given transactions on this chain.
 
-        customized_handling controls how customized events affect deletion:
-        - 'delete': delete all events including customized ones.
-        - 'preserve_events': keep only individual customized events, delete siblings.
-        - 'preserve_transactions': keep all events in a transaction when any event
-          in that transaction is customized.
-        Custom events without an associated blockchain transaction are unaffected.
-
-        The tx refs are chunked, so this is safe for an arbitrary number of transactions,
-        such as the full history redecode that follows a transaction query cache reset.
+        'delete' replaces all events. 'preserve_events' keeps individual edits.
+        'preserve_transactions' skips transactions with any edited or matched event.
+        Return the skipped transaction references so callers can skip their new events too.
         """
-        for chunk, placeholders in get_query_chunks(
-            data=tx_refs,
-            # Each chunk binds its own customized exclusions on top of the tx refs,
-            # so only use half the budget for the refs themselves.
-            chunk_size=SQL_VARIABLE_CHUNK_SIZE // 2,
-        ):
-            self._delete_events_by_tx_ref_chunk(
+        skipped: set[bytes] = set()
+        for chunk in batched(tx_refs, SQL_VARIABLE_CHUNK_SIZE, strict=False):
+            refs = [bytes.fromhex(x) if isinstance(x, str) else bytes(x) for x in chunk]
+            if customized_handling == 'preserve_transactions':
+                protected = self.get_protected_tx_refs(
+                    cursor=write_cursor,
+                    tx_refs=refs,
+                    location=location,
+                )
+                skipped.update(protected)
+                if len(refs := [ref for ref in refs if ref not in protected]) == 0:
+                    continue
+
+            placeholders = ','.join('?' * len(refs))
+            # A pre-fork bitcoin transaction or an EVM hash can appear on multiple chains.
+            where = (
+                'WHERE location=? AND identifier IN (SELECT identifier FROM chain_events_info '
+                f'WHERE tx_ref IN ({placeholders}))'
+            )
+            bindings: tuple = (location, *refs)
+            if customized_handling == 'preserve_events':
+                where += (
+                    ' AND NOT EXISTS (SELECT 1 FROM history_events_mappings M '
+                    'WHERE M.parent_identifier=history_events.identifier '
+                    'AND M.name=? AND M.value=?)'
+                )
+                bindings += (
+                    HISTORY_MAPPING_KEY_STATE, HistoryMappingState.CUSTOMIZED.serialize_for_db(),
+                )
+
+            self.delete_events_and_track(
                 write_cursor=write_cursor,
-                tx_refs=chunk,
-                placeholders=placeholders,
-                location=location,
-                customized_handling=customized_handling,
+                where_clause=where,
+                where_bindings=bindings,
             )
 
-    def _delete_events_by_tx_ref_chunk(
-            self,
-            write_cursor: DBCursor,
-            tx_refs: Sequence[EVMTxHash | BTCTxId | Signature],
-            placeholders: str,
-            location: LocationIdentifier,
-            customized_handling: Literal['delete', 'preserve_events', 'preserve_transactions'],
-    ) -> None:
-        """Delete the events of a single chunk of tx refs. See delete_events_by_tx_ref."""
-        tx_ref_bindings: list[str | bytes]
-        if location == LOCATION_SOLANA:
-            tx_ref_bindings = [x.to_bytes() for x in tx_refs]  # type: ignore[union-attr]  # hashes will be solana signatures
-        elif is_bitcoin_location(location):
-            tx_ref_bindings = [bytes.fromhex(x) for x in tx_refs]  # type: ignore[arg-type]  # hashes will be bitcoin tx ids
-        else:
-            tx_ref_bindings = list(tx_refs)  # type: ignore  # different type of elements in the list
-
-        # Scoped to the location since a tx ref is not unique across chains: bitcoin and
-        # bitcoin cash share the id of every transaction made before the fork, and the same
-        # hash can appear on more than one EVM chain. Without it, redecoding one chain would
-        # delete the events another chain decoded from its own transaction, which is
-        # unrecoverable while that transaction stays marked as decoded.
-        where_str = (
-            f'WHERE location=? AND identifier IN (SELECT identifier FROM chain_events_info '
-            f'WHERE tx_ref IN ({placeholders}))'
-        )
-        bindings: list[str | bytes] = [location, *tx_ref_bindings]
-
-        if customized_handling != 'delete' and (
-            length := len(exclusions := self._get_customized_exclusions_for_tx_refs(
-                cursor=write_cursor,
-                tx_refs=tx_refs,
-                location=location,
-                customized_handling=customized_handling,
-            ))
-        ) != 0:
-            exclusion_placeholders = ', '.join(['?'] * length)
-            if customized_handling == 'preserve_transactions':
-                where_str += f' AND group_identifier NOT IN ({exclusion_placeholders})'
-            else:  # preserve_events
-                where_str += f' AND identifier NOT IN ({exclusion_placeholders})'
-            bindings.extend(exclusions)  # type: ignore[arg-type]  # identifiers or group ids
-
-        self.delete_events_and_track(
-            write_cursor=write_cursor,
-            where_clause=where_str,
-            where_bindings=tuple(bindings),
-        )
+        return skipped
 
     @staticmethod
     @overload
@@ -2563,9 +2602,9 @@ class DBHistoryEvents:
             )
         else:
             cursor.execute(
-                'SELECT A.parent_identifier, A.value FROM history_events_mappings A JOIN '
-                f'history_events_mappings B ON A.parent_identifier=B.parent_identifier AND {where_str}'  # noqa: E501
-                'JOIN history_events C ON C.identifier=A.parent_identifier AND C.location=?',
+                'SELECT A.parent_identifier, A.value FROM history_events_mappings A '
+                'JOIN history_events C ON C.identifier=A.parent_identifier '
+                f'WHERE {where_str} AND C.location=?',
                 (*bindings, location),
             )
 

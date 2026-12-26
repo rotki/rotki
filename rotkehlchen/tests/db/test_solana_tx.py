@@ -5,7 +5,7 @@ import pytest
 from rotkehlchen.chain.solana.types import SolanaInstruction, SolanaTransaction
 from rotkehlchen.constants.assets import A_SOL
 from rotkehlchen.constants.misc import ONE
-from rotkehlchen.db.constants import TX_DECODED
+from rotkehlchen.db.constants import HISTORY_MAPPING_KEY_STATE, TX_DECODED, HistoryMappingState
 from rotkehlchen.db.filtering import (
     SolanaTransactionsFilterQuery,
     SolanaTransactionsNotDecodedFilterQuery,
@@ -143,6 +143,43 @@ def test_existing_solana_transaction_is_redecoded_for_new_address(
             'SELECT COUNT(*) FROM solana_tx_mappings WHERE tx_id=? AND value=?',
             (tx_id, TX_DECODED),
         ).fetchone()[0] == 1
+
+
+@pytest.mark.parametrize('state', [HistoryMappingState.CUSTOMIZED, HistoryMappingState.MATCHED])
+def test_new_solana_mapping_preserves_payment(database: DBHandler, state: HistoryMappingState) -> None:  # noqa: E501
+    """A second address mapping must not remove an existing match or edit."""
+    transactions, first, second, _ = create_test_solana_transactions()
+    tx = transactions[0]
+    with database.user_write() as cursor:
+        (dbtx := DBSolanaTx(database)).add_transactions(cursor, [tx], relevant_address=first)
+        cursor.execute(
+            'INSERT INTO solana_tx_mappings(tx_id, value) VALUES(?, ?)',
+            (tx_id := tx.get_or_query_db_id(cursor), TX_DECODED),
+        )
+        saved = DBHistoryEvents(database).add_history_event(
+            write_cursor=cursor,
+            event=SolanaEvent(
+                tx_ref=tx.signature,
+                sequence_index=0,
+                timestamp=TimestampMS(tx.block_time * 1000),
+                event_type=HistoryEventType.SPEND,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_SOL,
+                amount=ONE,
+                location_label=first,
+            ),
+            mapping_values={HISTORY_MAPPING_KEY_STATE: state},
+        )
+        dbtx.add_transactions(cursor, [tx], relevant_address=second)
+        assert set(cursor.execute(
+            'SELECT address FROM solanatx_address_mappings WHERE tx_id=?', (tx_id,),
+        )) == {(first,), (second,)}
+        assert list(cursor.execute(
+            'SELECT identifier FROM chain_events_info WHERE tx_ref=?', (tx.signature.to_bytes(),),
+        )) == [(saved,)]
+        assert list(cursor.execute(
+            'SELECT value FROM solana_tx_mappings WHERE tx_id=?', (tx_id,),
+        )) == [(TX_DECODED,)]
 
 
 def test_first_solana_mapping_keeps_events_already_referencing_address(

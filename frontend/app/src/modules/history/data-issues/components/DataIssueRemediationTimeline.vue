@@ -52,11 +52,11 @@ function getResultText(item: RemediationTimelineItem): string | undefined {
 
 <template>
   <div data-testid="data-issue-timeline">
-    <ol class="flex flex-col gap-3">
+    <ol class="flex flex-col gap-3 pl-0">
       <li
         v-for="(item, index) in items"
         :key="index"
-        class="flex items-start gap-3"
+        class="grid grid-cols-[auto_minmax(0,1fr)] items-start gap-x-3 gap-y-2"
       >
         <RuiIcon
           class="mt-0.5"
@@ -64,7 +64,7 @@ function getResultText(item: RemediationTimelineItem): string | undefined {
           :name="isFailure(item) ? 'lu-circle-x' : item.success ? 'lu-circle-check' : 'lu-circle-dot'"
           :color="isFailure(item) ? 'error' : item.success ? 'success' : 'secondary'"
         />
-        <div class="flex min-w-0 grow flex-col">
+        <div class="flex min-w-0 flex-col">
           <span class="text-body-2 font-medium">
             {{ getStrategyLabel(item.strategy) }}
           </span>
@@ -108,10 +108,12 @@ function getResultText(item: RemediationTimelineItem): string | undefined {
             class="text-caption text-rui-text-secondary"
             :timestamp="item.timestamp"
           />
-          <slot
-            v-if="index === latestInvestigation"
-            name="divergence"
-          />
+        </div>
+        <div
+          v-if="index === latestInvestigation"
+          class="col-span-full"
+        >
+          <slot name="divergence" />
         </div>
       </li>
     </ol>

@@ -3,6 +3,7 @@ import { RuiButton, RuiIcon, RuiProgress } from '@rotki/ui-library';
 import { useI18n } from 'vue-i18n';
 import { useTokenDetectionUi } from '@/modules/balances/blockchain/use-token-detection-ui';
 import DateDisplay from '@/modules/shell/components/display/DateDisplay.vue';
+import UniswapV3Detection from './UniswapV3Detection.vue';
 
 const { address, loading, chains } = defineProps<{
   address: string;
@@ -62,4 +63,9 @@ const { t } = useI18n({ useScope: 'global' });
       </span>
     </span>
   </RuiButton>
+  <UniswapV3Detection
+    :address="address"
+    :chains="chains"
+    :disabled="loading || detectingTokens"
+  />
 </template>

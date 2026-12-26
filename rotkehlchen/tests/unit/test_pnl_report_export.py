@@ -43,6 +43,11 @@ from rotkehlchen.assets.asset import Asset
 from rotkehlchen.chain.accounts import BlockchainAccountData
 from rotkehlchen.chain.ethereum.modules.eth2.constants import CPT_ETH2
 from rotkehlchen.chain.ethereum.modules.eth2.structures import ValidatorDetails, ValidatorType
+from rotkehlchen.chain.ethereum.modules.harvest_finance.constants import (
+    CPT_HARVEST_FINANCE,
+    FARM_TOKEN_ID,
+    HARVEST_AUTO_STAKE,
+)
 from rotkehlchen.chain.evm.accounting.structures import TxAccountingTreatment
 from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V2
 from rotkehlchen.chain.evm.decoding.thegraph.constants import CPT_THEGRAPH
@@ -156,6 +161,27 @@ def _export_and_parse(
         )
         for file_kind in files
     }
+
+
+@pytest.mark.parametrize('wallet_based', [False, True])
+def test_wallet_based_cost_tracking_export(
+        database: DBHandler,
+        tmp_path: Path,
+        wallet_based: bool,
+) -> None:
+    _run_usd_cost_basis(
+        database=database,
+        events=[make_evm_event(JAN_10_2024, HistoryEventType.RECEIVE)],
+        price_map={(A_ETH, JAN_10_2024): 100},
+        wallet_based_cost_tracking=wallet_based,
+    )
+    summary = query_pnl_report_summary(database, HistoryEventFilterQuery.make())
+    assert summary['settings']['wallet_based_cost_tracking'] is wallet_based
+    kind = PnlExportFile.RULES_AND_SETTINGS
+    _, rows = _export_and_parse(database, tmp_path, [kind])[kind]
+    assert len(rows) == summary['export_counts'][kind.value]
+    settings = {row['key']: row['value'] for row in rows if row['section'] == 'setting'}
+    assert settings['wallet_based_cost_tracking'] == str(wallet_based).lower()
 
 
 def _assert_subset(row: Mapping[str, str], expected: Mapping[str, str]) -> None:
@@ -492,6 +518,11 @@ def test_export_all_five_csvs_columns_values_and_enrichment(
     assert not any(row['section'] == 'by_tax_schedule' for row in sum_rows)
     by_section_key = {(row['section'], row['key']): row for row in sum_rows}
     assert by_section_key['by_asset', A_ETH.identifier]['label'] == 'ETH'
+    accounts = {
+        tuple(json.loads(row['key'])): row for row in sum_rows if row['section'] == 'by_account'
+    }
+    assert accounts['ethereum', TEST_ADDR1]['label'].endswith(f' > {TEST_ADDR1}')
+    assert accounts['ethereum', TEST_ADDR2]['taxable_pnl_usd'] == '800'
     assert by_section_key['by_location', 'ethereum']['label'] == 'Blockchains > EVM Chains > Ethereum Mainnet'  # noqa: E501
     assert by_section_key['by_category', 'staking_reward']['label'] == 'Staking Reward'
     grand = [row for row in sum_rows if row['section'] == 'grand_total']
@@ -984,6 +1015,11 @@ def test_eth2_slashing_exit_loss_and_principal_transfer_reconcile(
         database, deposit_amount='32', exit_amount='30', exit_price='2500',
     )
     summary = query_pnl_report_summary(database=database, filter_query=HistoryEventFilterQuery.make())  # noqa: E501
+    account, = summary['breakdowns']['by_account']
+    asset, = account['assets']
+    assert asset['event_location_label'] == TEST_ADDR1
+    assert asset['amount_disposed'] == '2'
+    assert asset['basis_removed'] == '2000'
     parsed = _export_and_parse(
         database,
         tmp_path / 'full',
@@ -3304,6 +3340,9 @@ def test_borrowing_expense_export(database: DBHandler, tmp_path: Path) -> None:
             (A_ETH, FEB_15_2024): '1200',
         },
     )
+    summary = query_pnl_report_summary(database, HistoryEventFilterQuery.make())
+    account, = summary['breakdowns']['by_account']
+    assert account['assets'][0]['amount_disposed'] == '0'  # Expense only
     parsed = _export_and_parse(
         database, tmp_path, {PnlExportFile.PNL_EVENTS, PnlExportFile.LOT_DISPOSALS},
     )
@@ -3316,6 +3355,41 @@ def test_borrowing_expense_export(database: DBHandler, tmp_path: Path) -> None:
         'expense_usd': '1200',
         'taxable_pnl_usd': '-1200',
     })
+
+
+@pytest.mark.parametrize('taxable', [True, False])
+def test_harvest_profit_sharing_rule(database: DBHandler, tmp_path: Path, taxable: bool) -> None:
+    """Show the rule and units of the inferred reward on an unsplit exit."""
+    rule_id = add_accounting_rule(
+        database, HistoryEventType.RECEIVE, HistoryEventSubType.REWARD,
+        counterparty=CPT_HARVEST_FINANCE, taxable=taxable,
+    )
+    farm = Asset(FARM_TOKEN_ID)
+    stake = make_evm_event(
+        FEB_15_2024, HistoryEventType.STAKING, '6', HistoryEventSubType.DEPOSIT_ASSET, farm,
+        counterparty=CPT_HARVEST_FINANCE, address=HARVEST_AUTO_STAKE,
+    )
+    stake.extra_data = {'harvest_shares_before': '0', 'harvest_shares_after': str(4 * 10**18)}
+    _run_usd_cost_basis(database, [
+        make_evm_event(JAN_10_2024, HistoryEventType.RECEIVE, '6', asset=farm),
+        stake,
+        make_evm_event(MAR_20_2024, HistoryEventType.STAKING, '8',
+                       HistoryEventSubType.REMOVE_ASSET, farm,
+                       counterparty=CPT_HARVEST_FINANCE, address=HARVEST_AUTO_STAKE),
+    ], {(farm, JAN_10_2024): 2, (farm, MAR_20_2024): 5}, auto_create_profit_events=False)
+    summary = query_pnl_report_summary(
+        database=database, filter_query=HistoryEventFilterQuery.make(),
+    )
+    assert [(rule['identifier'], rule['matched_events'], rule['pnl_impact'])
+            for rule in summary['applied_rules']] == [(rule_id, 1, '10' if taxable else '0')]
+    events_file = (
+        PnlExportFile.PNL_EVENTS if taxable else PnlExportFile.ACQUISITIONS_AND_TRANSFERS
+    )
+    parsed = _export_and_parse(database, tmp_path, {events_file})
+    assert [
+        row['amount'] for row in parsed[events_file][1]
+        if row['rule_applied'] == f'receive/reward ({CPT_HARVEST_FINANCE})'
+    ] == ['2']
 
 
 @pytest.mark.parametrize('taxable', [True, False])

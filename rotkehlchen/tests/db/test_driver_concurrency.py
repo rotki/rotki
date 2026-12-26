@@ -17,13 +17,13 @@ from rotkehlchen.db.drivers.sqlite import DBConnection, DBConnectionType
 WORKERS = 5
 ITERATIONS = 20
 
-# Runs a long statement on the shared user connection while another thread opens
-# transactions and garbage collections pause all the threads.
+# Start a transaction during a long statement while garbage collections pause all threads.
 LONG_STATEMENT_SCRIPT = """
 import gc
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 from rotkehlchen.db.drivers.sqlite import DBConnection, DBConnectionType
 from rotkehlchen.logging import TRACE, add_logging_level
@@ -37,48 +37,40 @@ conn = DBConnection(
 with conn.write_ctx() as cursor:
     cursor.execute('CREATE TABLE t(id INTEGER PRIMARY KEY)')
 
-started, finished = threading.Event(), threading.Event()
-errors = []
-writes_during_statement = 0
-threading.excepthook = lambda args: errors.append(repr(args.exc_value))
+ready = threading.Barrier(2, timeout=10)
+
+
+def wait_for_writer():
+    # SQLite already holds the connection mutex when it evaluates the first row.
+    ready.wait()
+    return 1
 
 
 def run_long_statement():
-    try:
-        with conn.read_ctx() as cursor:
-            started.set()
-            cursor.execute(
-                'WITH RECURSIVE c(x) AS '
-                '(SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 2000000) '
-                'SELECT COUNT(*) FROM c',
-            ).fetchone()
-    finally:  # also stops the writer when the statement fails
-        started.set()
-        finished.set()
+    with conn.read_ctx() as cursor:
+        cursor.execute(
+            'WITH RECURSIVE c(x) AS '
+            '(SELECT wait_for_writer() UNION ALL SELECT x + 1 FROM c WHERE x < 2000000) '
+            'SELECT COUNT(*) FROM c',
+        ).fetchone()
 
 
 def write():
-    global writes_during_statement
-    started.wait()
-    while True:
-        last_write = finished.is_set()
-        with getattr(conn, sys.argv[1])() as cursor:
-            cursor.execute('INSERT INTO t DEFAULT VALUES')
-        if last_write:
-            return
-        writes_during_statement += 1
+    ready.wait()
+    with getattr(conn, sys.argv[1])() as cursor:
+        cursor.execute('INSERT INTO t DEFAULT VALUES')
 
 
-threads = [threading.Thread(target=target, daemon=True) for target in (run_long_statement, write)]
-for thread in threads:
-    thread.start()
-while any(thread.is_alive() for thread in threads):
-    gc.collect()
-    time.sleep(0.01)  # let the long statement make progress between pauses
-if errors:
-    sys.exit(f'a thread failed: {errors}')
-if writes_during_statement == 0:
-    sys.exit('no transaction was opened while the long statement ran')
+conn._conn.create_function('wait_for_writer', 0, wait_for_writer)
+with ThreadPoolExecutor(max_workers=2) as pool:
+    reader = pool.submit(run_long_statement)
+    writer = pool.submit(write)
+    while not (reader.done() and writer.done()):
+        gc.collect()
+        time.sleep(0.01)  # let the long statement make progress between pauses
+    reader.result()
+    writer.result()
+conn.close()
 print('finished')
 """
 
@@ -176,7 +168,8 @@ def test_transaction_during_long_statement_does_not_deadlock(context: str) -> No
         [sys.executable, '-c', LONG_STATEMENT_SCRIPT, context],
         capture_output=True,
         text=True,
-        check=True,
+        check=False,
         timeout=60,
     )
+    assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == 'finished'

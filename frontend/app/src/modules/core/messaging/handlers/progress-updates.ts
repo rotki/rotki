@@ -13,16 +13,21 @@ import { createPriceProgressHandlers } from './progress-updates-prices';
 export function createProgressUpdateHandler(t: ReturnType<typeof useI18n>['t']): MessageHandler<ProgressUpdateResultData> {
   const { handleProtocolCacheUpdates, handleUndecodedTransactions } = createDecodeProgressHandlers();
   const { handleDailyPrices, handleMultiplePrices, handleStatsPrices } = createPriceProgressHandlers();
-  const { notifyRemediationCompleted, setInvestigation } = useDataIssueRemediationStore();
+  const { notifyInvestigationsCompleted, notifyRemediationCompleted, setInvestigation } = useDataIssueRemediationStore();
   const { reportHistoricalBalancesProgress } = useHistoricalBalancesProgress();
   const { isStakingQueryProgress, reportStakingQueryProgress } = useStakingQueryProgress();
 
   /** Track an individual balance check, then refresh the inbox when evidence is saved. */
-  function handleRemediationPhase(data: { issueId?: number; phase: 'running' | 'completed' }): void {
-    if (typeof data.issueId === 'number')
+  function handleRemediationPhase(data: { issueId?: number; phase: 'running' | 'completed'; strategy?: string }): void {
+    if (typeof data.issueId === 'number') {
       setInvestigation(data.phase === 'running' ? data.issueId : undefined);
-    else if (data.phase === 'completed')
-      notifyRemediationCompleted();
+    }
+    else if (data.phase === 'completed') {
+      if (data.strategy === 'balance_divergence')
+        notifyInvestigationsCompleted();
+      else
+        notifyRemediationCompleted();
+    }
   }
 
   return createConditionalHandler<ProgressUpdateResultData>(async (data) => {

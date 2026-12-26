@@ -68,22 +68,23 @@ const costBasisMethodLabel = computed<string | null>(() => {
 const liquidityPoolProfitMethodLabel = computed<string | undefined>(() =>
   get(liquidityPoolProfitMethodData).find(item => item.identifier === accountingSettings.lpProfitCalculationMethod)?.label);
 
-const items = computed<SettingDisplayItem[]>(() => {
+const costBasisItems = computed<SettingDisplayItem[]>(() => {
   const settings = accountingSettings;
-  const entries: SettingDisplayItem[] = [
-    {
-      data: settings.profitCurrency || '',
-      key: 'profit_currency',
-      label: t('account_settings_display.profit_currency'),
-    },
-  ];
-
+  const entries: SettingDisplayItem[] = [];
   const methodLabel = get(costBasisMethodLabel);
   if (methodLabel) {
     entries.push({
       data: methodLabel,
       key: 'cost_basis_method',
       label: t('account_settings_display.cost_basis_method'),
+    });
+  }
+
+  if (settings.walletBasedCostTracking !== undefined) {
+    entries.push({
+      data: settings.walletBasedCostTracking,
+      key: 'wallet_based_cost_tracking',
+      label: t('account_settings_display.wallet_based_cost_tracking'),
     });
   }
 
@@ -100,6 +101,20 @@ const items = computed<SettingDisplayItem[]>(() => {
       label: t('account_settings_display.past_cost_basis'),
     });
   }
+
+  return entries;
+});
+
+const items = computed<SettingDisplayItem[]>(() => {
+  const settings = accountingSettings;
+  const entries: SettingDisplayItem[] = [
+    {
+      data: settings.profitCurrency || '',
+      key: 'profit_currency',
+      label: t('account_settings_display.profit_currency'),
+    },
+    ...get(costBasisItems),
+  ];
 
   entries.push(
     {

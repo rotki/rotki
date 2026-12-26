@@ -48,7 +48,7 @@ interface UseDataIssueDivergenceReturn {
 export function useDataIssueDivergence(issue: MaybeRefOrGetter<DataIssue>): UseDataIssueDivergenceReturn {
   const { getChainName, getEvmChainName, matchChain } = useSupportedChains();
   const store = useDataIssueDivergenceStore();
-  const { errors, results, running } = storeToRefs(store);
+  const { activeActions, errors, results } = storeToRefs(store);
   const key = computed<string>(() => dataIssueDivergenceKey(toValue(issue)));
   const { premium } = storeToRefs(usePremiumStore());
   const { investigating } = storeToRefs(useDataIssueRemediationStore());
@@ -99,10 +99,11 @@ export function useDataIssueDivergence(issue: MaybeRefOrGetter<DataIssue>): UseD
     return get(premium) && get(available) && selectedChain ? [selectedChain] : [];
   });
   const hasArchive = hasArchiveNode(chain);
-  const loading = computed<boolean>(() => get(investigating) === toValue(issue).id || get(divergence.loading) || get(running).has(get(key)));
+  const loading = computed<boolean>(() => get(investigating) === toValue(issue).id || get(divergence.loading)
+    || get(activeActions).get(toValue(issue).id) === 'search');
   const archiveUnavailable = computed<boolean>(() => get(unavailable).includes(get(chain) ?? ''));
   const missingArchive = computed<boolean>(() => get(premium) && !get(archiveUnavailable) && get(available) && !get(checkingArchive) && !get(hasArchive));
-  const repullState = computed<RepullState | undefined>(() => store.repulls.get(get(key)));
+  const repullState = computed<RepullState | undefined>(() => store.repullState(toValue(issue)));
   const canSearch = computed<boolean>(() => get(premium) && get(available) && !get(checkingArchive)
     && get(hasArchive) && !get(loading)
     && get(repullState) !== 'repulling');
@@ -117,7 +118,8 @@ export function useDataIssueDivergence(issue: MaybeRefOrGetter<DataIssue>): UseD
     const sameSession = captureSession();
     const searchKey = get(key);
     const previous = get(divergence.result);
-    store.setRunning(searchKey, true);
+    const { id } = toValue(issue);
+    store.setActiveAction(id, 'search');
     try {
       await divergence.find(scope);
       if (!sameSession())
@@ -131,7 +133,7 @@ export function useDataIssueDivergence(issue: MaybeRefOrGetter<DataIssue>): UseD
     }
     finally {
       if (sameSession())
-        store.setRunning(searchKey, false);
+        store.setActiveAction(id);
     }
   }
 

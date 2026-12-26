@@ -10,6 +10,7 @@ import pytest
 from more_itertools import peekable
 from sqlcipher3 import dbapi2 as sqlcipher
 
+from rotkehlchen.accounting.cost_basis.eth2 import validator_eth2_bucket
 from rotkehlchen.accounting.cost_basis.liquidity_pools import (
     allocate_proportional_total,
     group_liquidity_pool_operations,
@@ -26,7 +27,10 @@ from rotkehlchen.accounting.cost_basis.pnl import (
     query_events_cost_basis,
     query_realized_pnl,
 )
-from rotkehlchen.accounting.cost_basis.report import query_pnl_report_summary
+from rotkehlchen.accounting.cost_basis.report import (
+    query_pnl_report_open_issue_ids,
+    query_pnl_report_summary,
+)
 from rotkehlchen.accounting.cost_basis.swap_lookahead import (
     IgnoredAwarePairLookup,
     can_start_pair,
@@ -34,14 +38,23 @@ from rotkehlchen.accounting.cost_basis.swap_lookahead import (
 from rotkehlchen.accounting.history_base_entries import EventsAccountant
 from rotkehlchen.api.rest import RestAPI
 from rotkehlchen.api.websockets.typedefs import WSMessageType
-from rotkehlchen.assets.asset import Asset
+from rotkehlchen.assets.asset import Asset, CryptoAsset
+from rotkehlchen.assets.resolver import AssetResolver
+from rotkehlchen.assets.types import AssetType
 from rotkehlchen.assets.utils import get_or_create_evm_token
 from rotkehlchen.chain.accounts import BlockchainAccountData
 from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.chain.ethereum.constants import SHAPPELA_TIMESTAMP
+from rotkehlchen.chain.ethereum.modules.eigenlayer.constants import CPT_EIGENLAYER
 from rotkehlchen.chain.ethereum.modules.ens.constants import CPT_ENS
 from rotkehlchen.chain.ethereum.modules.eth2.constants import CPT_ETH2
 from rotkehlchen.chain.ethereum.modules.eth2.structures import ValidatorDetails, ValidatorType
+from rotkehlchen.chain.ethereum.modules.harvest_finance.constants import (
+    CPT_HARVEST_FINANCE,
+    FARM_TOKEN_ID,
+    HARVEST_AUTO_STAKE,
+)
+from rotkehlchen.chain.ethereum.modules.liquity.constants import CPT_LIQUITY, LIQUITY_TROVE_OWNER
 from rotkehlchen.chain.ethereum.modules.makerdao.constants import CPT_VAULT
 from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAccountingTreatment
 from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V2, CPT_AAVE_V3
@@ -79,7 +92,7 @@ from rotkehlchen.db.eth2 import DBEth2
 from rotkehlchen.db.filtering import HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.liquidity_pools import DBLiquidityPools
-from rotkehlchen.db.settings import ModifiableDBSettings
+from rotkehlchen.db.settings import DBSettings, ModifiableDBSettings
 from rotkehlchen.db.updates import RotkiDataUpdater
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import RemoteError, StaleHistoryError, remote_error_for_status
@@ -114,12 +127,14 @@ from rotkehlchen.tasks.cost_basis import (
     COST_BASIS_PROCESSING_RETRY,
     COST_BASIS_RATE_LIMIT_RETRY,
     _CostBasisPass,
+    _process_cost_basis,
     _Rules,
     get_cost_basis_stalled_info,
     process_balances_and_cost_basis,
     process_cost_basis,
 )
 from rotkehlchen.tasks.events import (
+    MANUALLY_MATCHABLE_ASSET_MAP,
     MATCHED_ASSET_MOVEMENT_KEY,
     SKY_ASSET,
     _get_assets_in_collection,
@@ -413,14 +428,29 @@ def test_spend_consumes_lots_in_method_order(
 
 
 @pytest.mark.parametrize('method', list(CostBasisMethod))
+@pytest.mark.parametrize(('location_label', 'address', 'counterparty'), [
+    (TEST_ADDR1, TEST_ADDR2, None),
+    (TEST_ADDR2, TEST_ADDR1, CPT_EIGENLAYER),
+])
 @pytest.mark.usefixtures('queried_prices')
+@pytest.mark.parametrize('db_settings', [{'wallet_based_cost_tracking': True}])
 def test_transfer_between_owned_accounts_keeps_the_lot(
         database: DBHandler,
         method: CostBasisMethod,
+        location_label: ChecksumEvmAddress,
+        address: ChecksumEvmAddress,
+        counterparty: str | None,
 ) -> None:
     received, transferred, spent = _process(database=database, method=method, events=[
         _event(at=1, amount='2', event_type=HistoryEventType.RECEIVE),
-        _event(at=6, amount='2', event_type=HistoryEventType.TRANSFER, address=TEST_ADDR2),
+        _event(
+            at=6,
+            amount='2',
+            event_type=HistoryEventType.TRANSFER,
+            location_label=location_label,
+            address=address,
+            counterparty=counterparty,
+        ),
         _event(at=7, amount='1', event_type=HistoryEventType.SPEND, location_label=TEST_ADDR2),
     ])
     assert _spend_row(database, transferred) == (
@@ -436,11 +466,863 @@ def test_transfer_between_owned_accounts_keeps_the_lot(
     assert _spend_row(database, spent) == ([(received, FVal(1))], FVal(500), FVal(1000), FVal(1000))  # noqa: E501
 
 
+@pytest.mark.parametrize(('method', 'expected_basis'), [
+    (CostBasisMethod.FIFO, 1000),
+    (CostBasisMethod.LIFO, 3000),
+    (CostBasisMethod.HIFO, 3000),
+    (CostBasisMethod.ACB, 2000),
+])
+@pytest.mark.usefixtures('queried_prices')
+@pytest.mark.parametrize(('sold', 'received'), [('1', '1'), ('0.5', '0.99'), ('1', '0.99')])
+def test_global_sale_during_matched_transfer(
+        database: DBHandler,
+        method: CostBasisMethod,
+        expected_basis: int,
+        sold: str,
+        received: str,
+) -> None:
+    """A fee on arrival reduces quantity without hiding lots during the transfer."""
+    events = _init_cost_basis_db(database, method=method)
+    with database.user_write() as cursor:
+        _add_exchange_event(cursor, events, at=1, event_type=HistoryEventType.RECEIVE)
+        _add_evm_event(cursor, events, at=2, event_type=HistoryEventType.RECEIVE)
+        move = _add_asset_movement(cursor, events, at=3, event_subtype=HistoryEventSubType.SPEND)
+        sale = _add_evm_event(
+            cursor, events, at=4, event_type=HistoryEventType.SPEND, amount=sold,
+        )
+        arrival = _add_evm_event(
+            cursor, events, at=5, event_type=HistoryEventType.RECEIVE, amount=received,
+        )
+        remainder = None
+        if FVal(sold) < FVal(received):
+            remainder = _add_evm_event(
+                cursor, events, at=6, event_type=HistoryEventType.SPEND,
+                amount=str(FVal(received) - FVal(sold)),
+            )
+        last = _add_evm_event(
+            cursor, events, at=7, event_type=HistoryEventType.SPEND,
+            amount=received if sold == '1' else '1',
+        )
+
+    update_asset_movement_matched_event(
+        events_db=events, asset_movement=move, fee_event=None, matched_event=arrival,
+        is_deposit=False,
+    )
+    assert process_cost_basis(database, database.msg_aggregator)
+    first_basis = FVal(expected_basis) * FVal(sold)
+    assert _spend_row(database, str(sale.identifier))[2] == first_basis
+    total = first_basis
+    if remainder is not None:
+        remainder_basis = _spend_row(database, str(remainder.identifier))[2]
+        if method != CostBasisMethod.ACB:
+            assert remainder_basis.is_close(FVal(expected_basis) - first_basis)
+        total += remainder_basis
+    _, _, removed, remaining = _spend_row(database, str(last.identifier))
+    assert (total + removed).is_close(FVal(4000))
+    assert remaining == ZERO
+    assert query_pnl_report_open_issue_ids(database, HistoryEventFilterQuery.make()) == set()
+
+
+@pytest.mark.usefixtures('queried_prices')
+@pytest.mark.parametrize('checkpoint_interval', [1, 10_000])
+def test_global_blocked_destination_replays_withdrawal(
+        database: DBHandler,
+        checkpoint_interval: int,
+        monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Adding or removing a block in transit changes which lot the next sale consumes."""
+    monkeypatch.setattr(
+        'rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', checkpoint_interval,
+    )
+    events = _init_cost_basis_db(database)
+    with database.user_write() as cursor:
+        first = _add_exchange_event(cursor, events, at=1, event_type=HistoryEventType.RECEIVE)
+        second = _add_evm_event(
+            cursor, events, at=2, event_type=HistoryEventType.RECEIVE, location_label=TEST_ADDR2,
+        )
+        withdrawal = _add_asset_movement(
+            cursor, events, at=3, event_subtype=HistoryEventSubType.SPEND,
+        )
+        receipt = _add_evm_event(cursor, events, at=5, event_type=HistoryEventType.RECEIVE)
+        sale = _add_evm_event(
+            cursor, events, at=6, event_type=HistoryEventType.SPEND, location_label=TEST_ADDR2,
+        )
+    update_asset_movement_matched_event(
+        events_db=events, asset_movement=withdrawal, fee_event=None, matched_event=receipt,
+        is_deposit=False,
+    )
+    assert process_cost_basis(database, database.msg_aggregator)
+    original = _rows(database)
+    assert _spend_row(database, str(sale.identifier))[0] == [(str(first), FVal(1))]
+
+    with database.user_write() as cursor:
+        invalid = _add_evm_event(
+            cursor, events, at=4, event_type=HistoryEventType.SPEND, amount='-1',
+        )
+    assert process_cost_basis(database, database.msg_aggregator)
+    assert _spend_row(database, str(sale.identifier)) == (
+        [(str(second.identifier), FVal(1))], FVal(-1800), FVal(3000), ZERO,
+    )
+    assert _rows(database) == _full_rebuild_rows(database)
+    with database.user_write() as cursor:
+        cursor.execute('DELETE FROM history_events WHERE identifier=?', (invalid.identifier,))
+        mark_stale_from_ts(cursor, from_ts=invalid.timestamp, include_balances=False)
+    assert process_cost_basis(database, database.msg_aggregator)
+    assert _rows(database) == original
+
+
+@pytest.mark.usefixtures('queried_prices')
+@pytest.mark.parametrize('checkpoint_interval', [1, 10_000])
+def test_batch_blocked_destination(
+        database: DBHandler,
+        monkeypatch: pytest.MonkeyPatch,
+        checkpoint_interval: int,
+) -> None:
+    """A single block invalidates all pending previews, leaving completed matches intact."""
+    monkeypatch.setattr(
+        'rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', checkpoint_interval,
+    )
+    events = _init_cost_basis_db(database)
+    with database.user_write() as cursor:
+        _add_exchange_event(cursor, events, at=1, event_type=HistoryEventType.RECEIVE, amount='21')
+        matches = [(
+            _add_asset_movement(cursor, events, at=2, event_subtype=HistoryEventSubType.SPEND),
+            _add_evm_event(
+                cursor, events, at=3 if i == 0 else 5, event_type=HistoryEventType.RECEIVE,
+            ),
+        ) for i in range(21)]
+        _add_evm_event(cursor, events, at=4, event_type=HistoryEventType.SPEND, amount='-1')
+        sale = _add_evm_event(
+            cursor, events, at=6, event_type=HistoryEventType.SPEND, location_label=TEST_ADDR2,
+        )
+    for withdrawal, receipt in matches:
+        update_asset_movement_matched_event(
+            events_db=events, asset_movement=withdrawal, fee_event=None, matched_event=receipt,
+            is_deposit=False,
+        )
+    with patch(
+        'rotkehlchen.tasks.cost_basis._process_cost_basis', wraps=_process_cost_basis,
+    ) as run:
+        assert process_cost_basis(database, database.msg_aggregator)
+        assert run.call_count == 2
+    assert _spend_row(database, str(sale.identifier))[2:] == (FVal(1000), ZERO)
+    assert _rows(database) == _full_rebuild_rows(database)
+
+
+@pytest.mark.usefixtures('queried_prices')
+@pytest.mark.parametrize('method', list(CostBasisMethod))
+def test_split_transfer_fee_checkpoint(database: DBHandler, method: CostBasisMethod) -> None:
+    """A second receipt cannot shrink the first receipt's repriced units after replay."""
+    events = _init_cost_basis_db(database, method=method)
+    with database.user_write() as cursor:
+        _add_exchange_event(cursor, events, at=1, event_type=HistoryEventType.RECEIVE, amount='2')
+        withdrawal = _add_asset_movement(
+            cursor, events, at=2, event_subtype=HistoryEventSubType.SPEND, amount='2',
+        )
+        assert withdrawal.identifier is not None
+        for at in (3, 4):
+            receipt = _add_evm_event(
+                cursor, events, at=at, event_type=HistoryEventType.RECEIVE, amount='0.9',
+            )
+            assert receipt.identifier is not None
+            _link_match(cursor, withdrawal.identifier, receipt.identifier)
+        sale = _add_evm_event(cursor, events, at=5, event_type=HistoryEventType.SPEND, amount='0.9')  # noqa: E501
+
+    with patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', 1):
+        assert process_cost_basis(database, database.msg_aggregator)
+    assert _spend_row(database, str(sale.identifier))[2].is_close(FVal(1000))
+    original = _rows(database)
+    with database.user_write() as cursor:
+        assert cursor.execute(
+            'SELECT 1 FROM cost_basis_checkpoints WHERE timestamp=?', (_ts_ms(4),),
+        ).fetchone() is not None
+        mark_stale_from_ts(cursor, from_ts=_ts_ms(4), include_balances=False)
+    assert process_cost_basis(database, database.msg_aggregator)
+    assert _rows(database) == original
+
+
+@pytest.mark.parametrize('method', list(CostBasisMethod))
+@pytest.mark.parametrize('wallet_based', [False, True])
+def test_reverse_cross_asset_sale_before_future_purchase(
+        database: DBHandler,
+        method: CostBasisMethod,
+        wallet_based: bool,
+) -> None:
+    events = _init_cost_basis_db(database, method=method, wallet_based_cost_tracking=wallet_based)
+    with database.user_write() as cursor:
+        buy = _add_exchange_event(cursor, events, at=1, event_type=HistoryEventType.RECEIVE, asset=A_SAI)  # noqa: E501
+        receipt = _add_evm_event(cursor, events, at=2, event_type=HistoryEventType.RECEIVE, asset=A_DAI)  # noqa: E501
+        sale = _add_evm_event(cursor, events, at=3, event_type=HistoryEventType.SPEND, asset=A_DAI)
+        _add_exchange_event(cursor, events, at=4, event_type=HistoryEventType.RECEIVE, asset=A_DAI)
+        withdrawal = _add_asset_movement(
+            cursor, events, at=5, event_subtype=HistoryEventSubType.SPEND, asset=A_SAI,
+        )
+
+    update_asset_movement_matched_event(
+        events_db=events, asset_movement=withdrawal, fee_event=None, matched_event=receipt,
+        is_deposit=False,
+    )
+    run_cost_basis(database, price_map={(A_SAI, _ts(1)): 1, (A_DAI, _ts(3)): 2, (A_DAI, _ts(4)): 3})  # noqa: E501
+    assert _spend_row(database, str(sale.identifier)) == (
+        [(str(buy), FVal(1))], FVal(1), FVal(1), ZERO,
+    )
+
+
+@pytest.mark.parametrize('method', list(CostBasisMethod))
+@pytest.mark.parametrize('has_future_buy', [True, False])
+@pytest.mark.usefixtures('queried_prices')
+def test_global_reverse_dated_match_keeps_disposal_before_future_purchase(
+        database: DBHandler,
+        method: CostBasisMethod,
+        has_future_buy: bool,
+) -> None:
+    """In global mode a reverse-dated match keeps disposals in chronological order so a sale
+    cannot consume a later acquisition, and the delayed OUT leg does not report a false deficit."""
+    events = _init_cost_basis_db(database, method=method)
+    with database.user_write() as cursor:
+        first_buy = _add_exchange_event(cursor, events, at=1, event_type=HistoryEventType.RECEIVE)
+        arrival = _add_evm_event(cursor, events, at=2, event_type=HistoryEventType.RECEIVE)
+        sale = _add_evm_event(cursor, events, at=3, event_type=HistoryEventType.SPEND)
+        if has_future_buy:
+            _add_exchange_event(cursor, events, at=4, event_type=HistoryEventType.RECEIVE)
+        withdrawal = _add_asset_movement(
+            cursor, events, at=5, event_subtype=HistoryEventSubType.SPEND,
+        )
+
+    update_asset_movement_matched_event(
+        events_db=events,
+        asset_movement=withdrawal,
+        fee_event=None,
+        matched_event=arrival,
+        is_deposit=False,
+    )
+    assert process_cost_basis(database, database.msg_aggregator)
+    assert _spend_row(database, str(sale.identifier)) == (
+        [(str(first_buy), FVal(1))],
+        FVal(1000),  # sold at 2,000 against the only pre-sale lot at 1,000
+        FVal(1000),
+        ZERO,
+    )
+    assert withdrawal.identifier is not None and arrival.identifier is not None
+    assert _spend_row(database, str(withdrawal.identifier))[:3] == (
+        [(str(first_buy), FVal(1))],
+        ZERO,
+        FVal(1000),
+    )
+    assert _spend_row(database, str(withdrawal.identifier))[3] == (
+        FVal(4000) if has_future_buy else ZERO
+    )
+    assert _rows_by_id(database, 'lot_created_id, basis_per_unit, basis_source')[
+        arrival.identifier
+    ] == (str(first_buy), '1000', 'transfer_in')
+    assert query_pnl_report_open_issue_ids(database, HistoryEventFilterQuery.make()) == set()
+
+
+@pytest.mark.parametrize('method', list(CostBasisMethod))
+@pytest.mark.usefixtures('queried_prices')
+def test_reverse_transfer_fee_keeps_purchase_order(database: DBHandler, method: CostBasisMethod) -> None:  # noqa: E501
+    events = _init_cost_basis_db(database, method=method)
+    with database.user_write() as cursor:
+        buy = _add_exchange_event(cursor, events, at=1, event_type=HistoryEventType.RECEIVE)
+        receipt = _add_evm_event(
+            cursor, events, at=2, event_type=HistoryEventType.RECEIVE, amount='0.99',
+        )
+        sale = _add_evm_event(
+            cursor, events, at=3, event_type=HistoryEventType.SPEND, amount='0.99',
+        )
+        _add_exchange_event(cursor, events, at=4, event_type=HistoryEventType.RECEIVE)
+        withdrawal = _add_asset_movement(
+            cursor, events, at=5, event_subtype=HistoryEventSubType.SPEND,
+        )
+        last = _add_exchange_event(cursor, events, at=6, event_type=HistoryEventType.SPEND)
+
+    update_asset_movement_matched_event(
+        events_db=events, asset_movement=withdrawal, fee_event=None, matched_event=receipt,
+        is_deposit=False,
+    )
+    assert process_cost_basis(database, database.msg_aggregator)
+    consumed, pnl, basis, remaining = _spend_row(database, str(sale.identifier))
+    assert consumed == [(str(buy), FVal('0.99'))]
+    assert pnl.is_close(FVal(980))
+    assert basis.is_close(FVal(1000))
+    assert remaining == ZERO
+    assert _spend_row(database, str(last))[2:] == (FVal(4000), ZERO)
+
+
+@pytest.mark.usefixtures('queried_prices')
+@pytest.mark.parametrize('covered', [False, True])
+def test_reverse_split_fee_excludes_earlier_receipt(database: DBHandler, covered: bool) -> None:
+    """The first net receipt cannot fund its sibling, including when it has zero basis."""
+    events = _init_cost_basis_db(database)
+    with database.user_write() as cursor:
+        if covered:
+            _add_exchange_event(cursor, events, at=1, event_type=HistoryEventType.RECEIVE)
+        first = _add_evm_event(
+            cursor, events, at=2, event_type=HistoryEventType.RECEIVE, amount='0.9',
+        )
+        buy = _add_exchange_event(cursor, events, at=3, event_type=HistoryEventType.RECEIVE)
+        second = _add_evm_event(
+            cursor, events, at=4, event_type=HistoryEventType.RECEIVE, amount='0.9',
+        )
+        withdrawal = _add_asset_movement(
+            cursor, events, at=5, event_subtype=HistoryEventSubType.SPEND, amount='2',
+        )
+        assert withdrawal.identifier is not None
+        assert first.identifier is not None and second.identifier is not None
+        _link_match(cursor, withdrawal.identifier, first.identifier)
+        _link_match(cursor, withdrawal.identifier, second.identifier)
+        sale = _add_evm_event(
+            cursor, events, at=6, event_type=HistoryEventType.SPEND, amount='0.9',
+        )
+
+    assert process_cost_basis(database, database.msg_aggregator)
+    assert _rows_by_id(database, 'lot_created_id')[second.identifier] == (str(buy),)
+    _, _, removed, remaining = _spend_row(database, str(sale.identifier))
+    assert removed.is_close(FVal(1000 if covered else 0))
+    assert remaining.is_close(FVal(2000))
+
+
+@pytest.mark.usefixtures('queried_prices')
+def test_pooled_checkpoint_with_uncovered_first_withdrawal(database: DBHandler) -> None:
+    events = _init_cost_basis_db(database)
+    with database.user_write() as cursor:
+        first = _add_evm_event(cursor, events, at=1, event_type=HistoryEventType.SPEND)
+        _add_exchange_event(cursor, events, at=2, event_type=HistoryEventType.RECEIVE, amount='2')
+        deposit = _add_asset_movement(
+            cursor, events, at=3, event_subtype=HistoryEventSubType.RECEIVE, amount='2',
+        )
+        second = _add_evm_event(cursor, events, at=4, event_type=HistoryEventType.SPEND)
+        _add_exchange_event(cursor, events, at=5, event_type=HistoryEventType.RECEIVE)
+        sale = _add_exchange_event(cursor, events, at=6, event_type=HistoryEventType.SPEND, amount='3')  # noqa: E501
+        assert deposit.identifier is not None
+        assert first.identifier is not None and second.identifier is not None
+        _link_match(cursor, deposit.identifier, first.identifier)
+        _link_match(cursor, deposit.identifier, second.identifier)
+
+    with patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', 1):
+        assert process_cost_basis(database, database.msg_aggregator)
+    assert _spend_row(database, str(sale))[2:] == (FVal(6000), FVal(5000))
+    original = _rows(database)
+    with database.user_write() as cursor:
+        assert cursor.execute(
+            'SELECT 1 FROM cost_basis_checkpoints WHERE timestamp=?', (_ts_ms(3),),
+        ).fetchone() is not None
+        mark_stale_from_ts(write_cursor=cursor, from_ts=_ts_ms(3), include_balances=False)
+    assert process_cost_basis(database, database.msg_aggregator)
+    assert _rows(database) == original
+    assert _rows(database) == _full_rebuild_rows(database)
+
+
+@pytest.mark.usefixtures('queried_prices')
+def test_reverse_pooled_blocked_source_receives_once(database: DBHandler) -> None:
+    events = _init_cost_basis_db(database)
+    with database.user_write() as cursor:
+        _add_exchange_event(cursor, events, at=1, event_type=HistoryEventType.SPEND, amount='-1')
+        receipt = _add_evm_event(cursor, events, at=3, event_type=HistoryEventType.RECEIVE)
+        withdrawal = _add_asset_movement(
+            cursor, events, at=4, event_subtype=HistoryEventSubType.SPEND,
+        )
+        sale = _add_evm_event(cursor, events, at=5, event_type=HistoryEventType.SPEND)
+
+    update_asset_movement_matched_event(
+        events_db=events, asset_movement=withdrawal, fee_event=None, matched_event=receipt,
+        is_deposit=False,
+    )
+    assert process_cost_basis(database, database.msg_aggregator)
+    assert _spend_row(database, str(sale.identifier))[1:] == (FVal(3000), FVal(2000), ZERO)
+
+
+@pytest.mark.usefixtures('queried_prices')
+@pytest.mark.parametrize('blocked_first', [False, True])
+@pytest.mark.parametrize('wallet_based', [False, True])
+def test_reverse_match_with_blocked_sibling(
+        database: DBHandler,
+        blocked_first: bool,
+        wallet_based: bool,
+) -> None:
+    events = _init_cost_basis_db(database, wallet_based_cost_tracking=wallet_based)
+    with database.user_write() as cursor:
+        _add_exchange_event(cursor, events, at=1, event_type=HistoryEventType.RECEIVE)
+        _add_evm_event(
+            cursor, events, at=2, event_type=HistoryEventType.SPEND, amount='-1',
+            location_label=TEST_ADDR2,
+        )
+        tx = make_evm_tx_hash()
+        healthy = _add_evm_event(
+            cursor, events, at=3, event_type=HistoryEventType.RECEIVE, amount='0.5',
+            tx_ref=tx, sequence_index=int(blocked_first),
+        )
+        blocked = _add_evm_event(
+            cursor, events, at=3, event_type=HistoryEventType.RECEIVE, amount='0.5',
+            tx_ref=tx, sequence_index=int(not blocked_first), location_label=TEST_ADDR2,
+        )
+        withdrawal = _add_asset_movement(
+            cursor, events, at=4, event_subtype=HistoryEventSubType.SPEND,
+        )
+        assert withdrawal.identifier is not None
+        assert healthy.identifier is not None and blocked.identifier is not None
+        _link_match(cursor, withdrawal.identifier, healthy.identifier)
+        _link_match(cursor, withdrawal.identifier, blocked.identifier)
+        sale = _add_evm_event(cursor, events, at=5, event_type=HistoryEventType.SPEND, amount='0.5')  # noqa: E501
+
+    assert process_cost_basis(database, database.msg_aggregator)
+    assert _spend_row(database, str(sale.identifier)) == (
+        [(str(healthy.identifier), FVal('0.5'))], FVal(1500), FVal(1000), ZERO,
+    )
+
+
+@pytest.mark.parametrize('checkpoint_interval', [1, 10_000])
+@pytest.mark.parametrize('wallet_based', [False, True])
+@pytest.mark.parametrize(('intervening_sale', 'early_out'), [
+    (False, False), (True, False), (False, True),
+])
+def test_reverse_match_sibling_blocked_between_receipts(
+        database: DBHandler,
+        checkpoint_interval: int,
+        wallet_based: bool,
+        intervening_sale: bool,
+        early_out: bool,
+) -> None:
+    """A later block makes the healthy receipt standalone at its original position."""
+    method = CostBasisMethod.LIFO if intervening_sale else CostBasisMethod.FIFO
+    events = _init_cost_basis_db(database, method=method, wallet_based_cost_tracking=wallet_based)
+    with database.user_write() as cursor:
+        buy = _add_exchange_event(cursor, events, at=1, event_type=HistoryEventType.RECEIVE)
+        healthy = _add_evm_event(
+            cursor, events, at=2, event_type=HistoryEventType.RECEIVE, amount='0.5',
+        )
+        sale = _add_evm_event(
+            cursor, events, at=3 if intervening_sale else 7,
+            event_type=HistoryEventType.SPEND, amount='0.5',
+        )
+        _add_evm_event(
+            cursor, events, at=4, event_type=HistoryEventType.SPEND, amount='-1',
+            location_label=TEST_ADDR2,
+        )
+        blocked = _add_evm_event(
+            cursor, events, at=5, event_type=HistoryEventType.RECEIVE, amount='0.5',
+            location_label=TEST_ADDR2,
+        )
+        withdrawal = _add_asset_movement(
+            cursor, events, at=3 if early_out else 6, event_subtype=HistoryEventSubType.SPEND,
+        )
+        assert withdrawal.identifier is not None
+        assert healthy.identifier is not None and blocked.identifier is not None
+        _link_match(cursor, withdrawal.identifier, healthy.identifier)
+        _link_match(cursor, withdrawal.identifier, blocked.identifier)
+
+    prices: dict[tuple[Asset, Timestamp], int] = {
+        (A_ETH, _ts(1)): 1000, (A_ETH, _ts(2)): 2000, (A_ETH, _ts(3)): 5000,
+        (A_ETH, _ts(6)): 3000, (A_ETH, _ts(7)): 5000,
+    }
+    with (
+        patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', checkpoint_interval),
+        patch('rotkehlchen.tasks.cost_basis.COST_BASIS_BATCH_SIZE', 1),
+    ):
+        run_cost_basis(database, price_map=prices)
+        original = _rows(database)
+        with database.user_write() as cursor:
+            mark_stale_from_ts(cursor, from_ts=_ts_ms(4), include_balances=False)
+        run_cost_basis(database, price_map=prices)
+        assert _rows(database) == original
+
+    assert sale.identifier is not None
+    assert _rows_by_id(database, 'basis_source')[healthy.identifier] == ('price_oracle',)
+    assert _spend_row(database, str(sale.identifier))[:3] == (
+        [(str(healthy.identifier), FVal('0.5'))], FVal(1500), FVal(1000),
+    )
+    assert _spend_row(database, str(withdrawal.identifier))[0] == [(str(buy), FVal(1))]
+    assert _rows_by_id(database, 'post_spend_basis_remaining')[
+        withdrawal.identifier if intervening_sale else sale.identifier
+    ] == ('0',)
+    _assert_no_transit_buckets(database, terminal_only=True)
+
+    # Removing the invalid event must also undo the standalone fallback on replay.
+    with database.user_write() as cursor:
+        cursor.execute('DELETE FROM history_events WHERE timestamp=?', (_ts_ms(4),))
+        mark_stale_from_ts(cursor, from_ts=_ts_ms(4), include_balances=False)
+    run_cost_basis(database, price_map=prices)
+    assert _rows_by_id(database, 'basis_source')[healthy.identifier] == ('transfer_in',)
+
+
+@pytest.mark.usefixtures('queried_prices')
+@pytest.mark.parametrize('drain', [True, False])
+def test_reverse_pooled_acb_shortfall_at_arrival(database: DBHandler, drain: bool) -> None:
+    events = _init_cost_basis_db(database, method=CostBasisMethod.ACB)
+    with database.user_write() as cursor:
+        _add_exchange_event(
+            cursor, events, at=1, event_type=HistoryEventType.RECEIVE, amount='0.5',
+        )
+        receipt = _add_evm_event(cursor, events, at=2, event_type=HistoryEventType.RECEIVE)
+        sale = _add_evm_event(
+            cursor, events, at=3, event_type=HistoryEventType.SPEND,
+            amount='1' if drain else '0.5',
+        )
+        withdrawal = _add_asset_movement(
+            cursor, events, at=4, event_subtype=HistoryEventSubType.SPEND,
+        )
+        _add_exchange_event(cursor, events, at=5, event_type=HistoryEventType.RECEIVE)
+        _add_exchange_event(cursor, events, at=6, event_type=HistoryEventType.SPEND)
+
+    update_asset_movement_matched_event(
+        events_db=events, asset_movement=withdrawal, fee_event=None, matched_event=receipt,
+        is_deposit=False,
+    )
+    assert process_cost_basis(database, database.msg_aggregator)
+    assert _spend_row(database, str(sale.identifier))[2] == FVal(500 if drain else 250)
+    for at, expected in ((3, 1), (6, 0 if drain else 1)):
+        summary = query_pnl_report_summary(
+            database, HistoryEventFilterQuery.make(from_ts=_ts(at), to_ts=_ts(at)),
+        )
+        assert summary['health']['open_data_issues']['total'] == expected
+
+
+@pytest.mark.parametrize('missing_at', [1, 3])
+def test_reverse_pooled_acb_price_inputs_stop_at_arrival(database: DBHandler, missing_at: int) -> None:  # noqa: E501
+    events = _init_cost_basis_db(database, method=CostBasisMethod.ACB)
+    with database.user_write() as cursor:
+        _add_exchange_event(cursor, events, at=1, event_type=HistoryEventType.RECEIVE)
+        receipt = _add_evm_event(cursor, events, at=2, event_type=HistoryEventType.RECEIVE)
+        _add_exchange_event(cursor, events, at=3, event_type=HistoryEventType.RECEIVE)
+        withdrawal = _add_asset_movement(
+            cursor, events, at=4, event_subtype=HistoryEventSubType.SPEND,
+        )
+    update_asset_movement_matched_event(
+        events_db=events, asset_movement=withdrawal, fee_event=None, matched_event=receipt,
+        is_deposit=False,
+    )
+    run_cost_basis(database, price_map={(A_ETH, _ts(4 - missing_at)): 1000})
+    for at in (2, 4):
+        issues = query_pnl_report_open_issue_ids(
+            database, HistoryEventFilterQuery.make(from_ts=_ts(at), to_ts=_ts(at)),
+        )
+        assert len(issues) == (1 if missing_at == 1 else 0)
+
+
+@pytest.mark.parametrize('mixed', [False, True])
+def test_reverse_acb_withdrawal_after_drain(database: DBHandler, mixed: bool) -> None:
+    """The preclaimed half still depends on the drained average. New lots use the new pool."""
+    events = _init_cost_basis_db(database, method=CostBasisMethod.ACB)
+    with database.user_write() as cursor:
+        _add_exchange_event(cursor, events, at=1, event_type=HistoryEventType.RECEIVE)
+        _add_exchange_event(cursor, events, at=2, event_type=HistoryEventType.RECEIVE)
+        early = _add_evm_event(cursor, events, at=3, event_type=HistoryEventType.RECEIVE)
+        _add_evm_event(cursor, events, at=4, event_type=HistoryEventType.SPEND, amount='2')
+        if mixed:
+            _add_exchange_event(cursor, events, at=5, event_type=HistoryEventType.RECEIVE)
+        withdrawal = _add_asset_movement(
+            cursor, events, at=6, event_subtype=HistoryEventSubType.SPEND,
+            amount='2' if mixed else '1',
+        )
+        assert withdrawal.identifier is not None and early.identifier is not None
+        _link_match(cursor, withdrawal.identifier, early.identifier)
+        if mixed:
+            late = _add_evm_event(cursor, events, at=7, event_type=HistoryEventType.RECEIVE)
+            assert late.identifier is not None
+            _link_match(cursor, withdrawal.identifier, late.identifier)
+
+    run_cost_basis(database, price_map={(A_ETH, _ts(1)): 1000, (A_ETH, _ts(4)): 2000})
+    assert _spend_row(database, str(withdrawal.identifier))[2] == FVal(500)
+    issues = query_pnl_report_open_issue_ids(
+        database, HistoryEventFilterQuery.make(from_ts=_ts(6), to_ts=_ts(6)),
+    )
+    assert len(issues) == (2 if mixed else 1)
+
+
+@pytest.mark.parametrize('transfer_kind', ['owned_transfer', 'matched_transfer'])
+@pytest.mark.parametrize('wallet_based', [False, True])
+@pytest.mark.usefixtures('queried_prices')
+def test_global_uncovered_transfer_creates_zero_cost_lot_and_surfaces_issue(
+        database: DBHandler,
+        transfer_kind: Literal['owned_transfer', 'matched_transfer'],
+        wallet_based: bool,
+) -> None:
+    """Uncovered transfers in global mode create a zero-cost lot for the shortfall, preserve
+    FIFO acquisition order, and link the sale-only report to the missing-cost-basis issue."""
+    events = _init_cost_basis_db(database, method=CostBasisMethod.FIFO)
+    with database.user_write() as cursor:
+        database.set_settings(cursor, ModifiableDBSettings(
+            wallet_based_cost_tracking=wallet_based,
+        ))
+        if transfer_kind == 'owned_transfer':
+            transfer_event = _event(
+                at=1, amount='1', event_type=HistoryEventType.TRANSFER, address=TEST_ADDR2,
+            )
+            missing_id = events.add_history_event(cursor, transfer_event)
+            zero_lot_id = missing_id
+        else:
+            withdrawal = _add_asset_movement(
+                cursor, events, at=1, event_subtype=HistoryEventSubType.SPEND,
+            )
+            arrival = _add_evm_event(
+                cursor, events, at=2, event_type=HistoryEventType.RECEIVE,
+                location_label=TEST_ADDR2,
+            )
+            missing_id = withdrawal.identifier
+            zero_lot_id = arrival.identifier
+        _add_evm_event(
+            cursor, events, at=3, event_type=HistoryEventType.RECEIVE, location_label=TEST_ADDR2,
+        )
+        sale = _add_evm_event(
+            cursor, events, at=4, event_type=HistoryEventType.SPEND, location_label=TEST_ADDR2,
+        )
+
+    if transfer_kind == 'matched_transfer':
+        update_asset_movement_matched_event(
+            events_db=events,
+            asset_movement=withdrawal,
+            fee_event=None,
+            matched_event=arrival,
+            is_deposit=False,
+        )
+
+    assert process_cost_basis(database, database.msg_aggregator)
+    assert zero_lot_id is not None and missing_id is not None
+    # Sale at 4,000 consumes the earlier zero-cost lot (0 basis, +4,000 PnL), leaving the
+    # later 2,000 lot untouched in the pool.
+    assert _spend_row(database, str(sale.identifier)) == (
+        [(str(zero_lot_id), FVal(1))],
+        FVal(4000),
+        ZERO,
+        FVal(2000),
+    )
+    sale_only_summary = query_pnl_report_summary(
+        database,
+        HistoryEventFilterQuery.make(from_ts=_ts(4)),
+    )
+    assert sale_only_summary['health']['open_data_issues'] == {
+        'total': 1,
+        'by_kind': {IssueKind.MISSING_COST_BASIS.value: 1},
+    }
+
+
+@pytest.mark.usefixtures('queried_prices')
+def test_global_partial_uncovered_transfer_keeps_covered_lot_once(database: DBHandler) -> None:
+    """In global mode a partially covered transfer keeps the covered quantity in the pool once
+    and adds a zero-cost lot only for the uncovered remainder."""
+    events = _init_cost_basis_db(database, method=CostBasisMethod.FIFO)
+    with database.user_write() as cursor:
+        first_buy = _add_exchange_event(
+            cursor, events, at=1, event_type=HistoryEventType.RECEIVE, amount='0.4',
+        )
+        withdrawal = _add_asset_movement(
+            cursor, events, at=2, event_subtype=HistoryEventSubType.SPEND, amount='1',
+        )
+        arrival = _add_evm_event(
+            cursor, events, at=3, event_type=HistoryEventType.RECEIVE, amount='1',
+        )
+        second_buy = _add_evm_event(
+            cursor, events, at=3, event_type=HistoryEventType.RECEIVE, amount='1',
+            tx_ref=arrival.tx_ref, sequence_index=1,
+        )
+        sale = _add_evm_event(
+            cursor, events, at=4, event_type=HistoryEventType.SPEND, amount='1',
+        )
+
+    update_asset_movement_matched_event(
+        events_db=events,
+        asset_movement=withdrawal,
+        fee_event=None,
+        matched_event=arrival,
+        is_deposit=False,
+    )
+    assert process_cost_basis(database, database.msg_aggregator)
+    assert arrival.identifier is not None and second_buy.identifier is not None
+    assert _spend_row(database, str(sale.identifier)) == (
+        [(str(first_buy), FVal('0.4')), (str(arrival.identifier), FVal('0.6'))],
+        FVal(3600),  # 4,000 proceeds - 400 basis
+        FVal(400),
+        FVal(2000),  # only second_buy (1 ETH @ 2,000) remains
+    )
+
+
+@pytest.mark.usefixtures('queried_prices')
+@pytest.mark.parametrize(('method', 'initial_amount', 'removed', 'remaining'), [
+    (CostBasisMethod.ACB, '0', 1000, 1000),
+    (CostBasisMethod.ACB, '0.4', 1200, 1200),
+    (CostBasisMethod.FIFO, '0.4', 400, 2000),
+    (CostBasisMethod.LIFO, '0.4', 2000, 400),
+    (CostBasisMethod.HIFO, '0.4', 2000, 400),
+])
+def test_global_split_receipts_before_withdrawal(
+        database: DBHandler,
+        method: CostBasisMethod,
+        initial_amount: str,
+        removed: int,
+        remaining: int,
+) -> None:
+    """A shortfall on the first receipt must not consume the second receipt's covered lots."""
+    events = _init_cost_basis_db(database, method=method)
+    with database.user_write() as cursor:
+        first_lots = []
+        if initial_amount != '0':
+            first_lots.append(str(_add_exchange_event(
+                cursor, events, at=1, event_type=HistoryEventType.RECEIVE, amount=initial_amount,
+            )))
+        first = _add_evm_event(cursor, events, at=2, event_type=HistoryEventType.RECEIVE)
+        purchase = _add_exchange_event(cursor, events, at=3, event_type=HistoryEventType.RECEIVE)
+        second = _add_evm_event(cursor, events, at=4, event_type=HistoryEventType.RECEIVE)
+        withdrawal = _add_asset_movement(
+            cursor, events, at=5, event_subtype=HistoryEventSubType.SPEND, amount='2',
+        )
+        assert withdrawal.identifier is not None
+        assert first.identifier is not None and second.identifier is not None
+        _link_match(cursor, withdrawal.identifier, first.identifier)
+        _link_match(cursor, withdrawal.identifier, second.identifier)
+        sale = _add_evm_event(cursor, events, at=6, event_type=HistoryEventType.SPEND)
+
+    assert process_cost_basis(database, database.msg_aggregator)
+    assert _spend_row(database, str(sale.identifier))[2:] == (FVal(removed), FVal(remaining))
+    receipts = _rows_by_id(database, 'lot_created_id, basis_per_unit')
+    first_lots.append(str(first.identifier))  # The uncovered part is a zero-cost lot.
+    assert receipts[first.identifier] == (
+        ','.join(first_lots), '0' if initial_amount == '0' else '400',
+    )
+    assert receipts[second.identifier] == (
+        str(purchase), str(removed) if method == CostBasisMethod.ACB else '2000',
+    )
+
+
+@pytest.mark.usefixtures('queried_prices')
+def test_global_multi_out_matched_transfer_allocates_distinct_lots(database: DBHandler) -> None:
+    """Sibling OUT legs of a pooled many-to-one match must claim distinct lots in preview."""
+    events = _init_cost_basis_db(database, method=CostBasisMethod.FIFO)
+    with database.user_write() as cursor:
+        buy1 = _add_evm_event(
+            cursor, events, at=1, event_type=HistoryEventType.RECEIVE, location_label=TEST_ADDR1,
+        )
+        buy2 = _add_evm_event(
+            cursor, events, at=2, event_type=HistoryEventType.RECEIVE, location_label=TEST_ADDR2,
+        )
+        shared_tx = make_evm_tx_hash()
+        out1 = _add_evm_event(
+            cursor, events, at=3, event_type=HistoryEventType.SPEND, location_label=TEST_ADDR1,
+            tx_ref=shared_tx, sequence_index=0,
+        )
+        out2 = _add_evm_event(
+            cursor, events, at=3, event_type=HistoryEventType.SPEND, location_label=TEST_ADDR2,
+            tx_ref=shared_tx, sequence_index=1,
+        )
+        deposit = _add_asset_movement(
+            cursor, events, at=4, amount='2', event_subtype=HistoryEventSubType.RECEIVE,
+        )
+        sale = _add_exchange_event(
+            cursor, events, at=5, amount='2', event_type=HistoryEventType.SPEND,
+        )
+        assert (
+            buy1.identifier is not None and buy2.identifier is not None and
+            out1.identifier is not None and out2.identifier is not None and
+            deposit.identifier is not None
+        )
+        _link_match(cursor, deposit.identifier, out1.identifier)
+        _link_match(cursor, deposit.identifier, out2.identifier)
+
+    assert process_cost_basis(database, database.msg_aggregator)
+    assert _spend_row(database, str(out1.identifier))[:3] == (
+        [(str(buy1.identifier), FVal(1))],
+        ZERO,
+        FVal(1000),
+    )
+    assert _spend_row(database, str(out2.identifier))[:3] == (
+        [(str(buy2.identifier), FVal(1))],
+        ZERO,
+        FVal(3000),
+    )
+    assert _rows_by_id(database, 'lot_created_id, basis_per_unit, basis_source')[
+        deposit.identifier
+    ] == (f'{buy1.identifier},{buy2.identifier}', '2000', 'transfer_in')
+    # The shared pool still holds both lots for the later disposal.
+    assert _spend_row(database, str(sale)) == (
+        [(str(buy1.identifier), FVal(1)), (str(buy2.identifier), FVal(1))],
+        FVal(6000),  # 2 * 5,000 - (1,000 + 3,000)
+        FVal(4000),
+        ZERO,
+    )
+
+
+@pytest.mark.usefixtures('queried_prices')
+def test_wallet_tracking_switch_rebuilds_matched_transfer_lots(database: DBHandler) -> None:
+    """Global FIFO sells both old units. Per-wallet FIFO leaves the transferred one untouched."""
+    events = _init_cost_basis_db(database, taxfree_after_period=4)
+    with database.user_write() as cursor:
+        assert database.get_settings(cursor).wallet_based_cost_tracking is False
+        first = _add_exchange_event(
+            cursor, events, at=1, event_type=HistoryEventType.RECEIVE, amount='2',
+        )
+        move = _add_asset_movement(cursor, events, at=2, event_subtype=HistoryEventSubType.SPEND)
+        arrival = _add_evm_event(cursor, events, at=3, event_type=HistoryEventType.RECEIVE)
+        second = _add_exchange_event(cursor, events, at=4, event_type=HistoryEventType.RECEIVE)
+        sale = _add_exchange_event(
+            cursor, events, at=7, event_type=HistoryEventType.SPEND, amount='2',
+        )
+        wallet_sale = _add_evm_event(cursor, events, at=8, event_type=HistoryEventType.SPEND)
+
+    update_asset_movement_matched_event(
+        events_db=events, asset_movement=move, fee_event=None, matched_event=arrival,
+        is_deposit=False,
+    )
+    for enabled in (False, True, False):
+        with database.user_write() as cursor:
+            database.set_settings(cursor, ModifiableDBSettings(wallet_based_cost_tracking=enabled))
+        assert _rows(database) == []
+        assert process_cost_basis(database, database.msg_aggregator)
+        assert _spend_row(database, str(sale))[2] == FVal(5000 if enabled else 2000)
+        assert wallet_sale.identifier is not None
+        assert _spend_row(database, str(wallet_sale.identifier))[0] == [
+            (str(first if enabled else second), FVal(1)),
+        ]
+        with database.conn.read_ctx() as cursor:
+            assert cursor.execute(
+                'SELECT location_label, realized_pnl, taxfree_pnl FROM event_cost_basis '
+                'WHERE event_identifier=?', (sale,),
+            ).fetchone() == (('kraken', '-2500', '500') if enabled else ('kraken', '0', '1000'))
+
+
+@pytest.mark.parametrize('method', list(CostBasisMethod))
+@pytest.mark.usefixtures('queried_prices')
+def test_forwarded_liquity_withdrawal_keeps_basis(
+        database: DBHandler,
+        method: CostBasisMethod,
+) -> None:
+    """The collateral lot moves to the wallet paid by the borrower's proxy."""
+    withdrawal = _event(
+        at=3, amount='3', event_type=HistoryEventType.WITHDRAWAL,
+        event_subtype=HistoryEventSubType.WITHDRAW_FROM_PROTOCOL,
+        location_label=TEST_ADDR2, counterparty=CPT_LIQUITY,
+    )
+    withdrawal.extra_data = {LIQUITY_TROVE_OWNER: TEST_ADDR1}
+    received, _, released, spent = _process(database=database, method=method, events=[
+        _event(at=1, amount='8', event_type=HistoryEventType.RECEIVE),
+        _event(
+            at=2, amount='8', event_type=HistoryEventType.DEPOSIT,
+            event_subtype=HistoryEventSubType.DEPOSIT_TO_PROTOCOL, counterparty=CPT_LIQUITY,
+        ),
+        withdrawal,
+        _event(at=7, amount='1', event_type=HistoryEventType.SPEND, location_label=TEST_ADDR2),
+    ])
+    assert _spend_row(database, released) == (
+        [(received, FVal(3))], ZERO, FVal(3000), FVal(5000),
+    )
+    assert _spend_row(database, spent) == (
+        [(received, FVal(1))], FVal(500), FVal(1000), FVal(2000),
+    )
+
+    result = _rows(database)
+    with database.user_write() as cursor:
+        mark_stale_from_ts(write_cursor=cursor, from_ts=withdrawal.timestamp)
+    assert process_cost_basis(database, database.msg_aggregator) is True
+    assert _rows(database) == result
+
+
 @pytest.mark.parametrize(('method', 'consumed_lot', 'pnl'), [
     (CostBasisMethod.FIFO, 0, 3000),  # the lot received at 1 is the first one acquired
     (CostBasisMethod.LIFO, 1, 1000),
 ])
 @pytest.mark.usefixtures('queried_prices')
+@pytest.mark.parametrize('db_settings', [
+    {'wallet_based_cost_tracking': False},
+    {'wallet_based_cost_tracking': True},
+])
 def test_transferred_lot_keeps_its_acquisition_order(
         database: DBHandler,
         method: CostBasisMethod,
@@ -1772,6 +2654,7 @@ def test_swap_fees_follow_include_fees_in_cost_basis(database: DBHandler) -> Non
     )
 
 
+@pytest.mark.parametrize('db_settings', [{'wallet_based_cost_tracking': True}])
 def test_eth2_pre_shapella_staking_reward_follows_withdrawal_setting(
         database: DBHandler,
 ) -> None:
@@ -3432,6 +4315,7 @@ def test_ens_migration_skips_incomplete_swap(
 
 @pytest.mark.usefixtures('queried_prices')
 @pytest.mark.parametrize('protocol', [CPT_AAVE_V2, CPT_VAULT])
+@pytest.mark.parametrize('db_settings', [{'wallet_based_cost_tracking': True}])
 def test_borrowing_expense_replay(database: DBHandler, protocol: str) -> None:
     """Principal survives checkpoints, further draws and wallet transfers."""
     def debt(at: int, amount: str, borrow: bool, vault: int = 1) -> EvmEvent:
@@ -3552,6 +4436,7 @@ def test_split_borrowing_expense(
 @pytest.mark.parametrize(('protocol', 'delegated_draw'), [
     (CPT_VAULT, False), (CPT_AAVE_V2, False), (CPT_AAVE_V2, True),
 ])
+@pytest.mark.parametrize('db_settings', [{'wallet_based_cost_tracking': True}])
 def test_borrowing_across_wallets(
         database: DBHandler,
         protocol: str,
@@ -4840,6 +5725,7 @@ def test_mid_pass_interruption_and_cancel_resolve_earlier_fixed_issues(
 
 
 @pytest.mark.usefixtures('queried_prices')
+@pytest.mark.parametrize('db_settings', [{'wallet_based_cost_tracking': True}])
 def test_matched_transfer_edit_delete_ignore_unignore_invalidates_counterpart(
         database: DBHandler,
 ) -> None:
@@ -5619,6 +6505,7 @@ def _full_rebuild_rows(database: DBHandler) -> list[tuple[Any, ...]]:
     ],
 )
 @pytest.mark.usefixtures('queried_prices')
+@pytest.mark.parametrize('db_settings', [{'wallet_based_cost_tracking': True}])
 def test_asset_movement_retroactive_match_and_incremental_replay(
         database: DBHandler,
         scenario: str,
@@ -5734,6 +6621,7 @@ def test_asset_movement_retroactive_match_and_incremental_replay(
 
 
 @pytest.mark.usefixtures('queried_prices')
+@pytest.mark.parametrize('db_settings', [{'wallet_based_cost_tracking': True}])
 def test_asset_movement_match_reverse_timestamp_and_uncovered_remainder(
         database: DBHandler,
 ) -> None:
@@ -5785,6 +6673,7 @@ def test_asset_movement_match_reverse_timestamp_and_uncovered_remainder(
     ['source', 'destination_before', 'destination_between', 'destination_reverse'],
 )
 @pytest.mark.usefixtures('queried_prices')
+@pytest.mark.parametrize('db_settings', [{'wallet_based_cost_tracking': True}])
 def test_asset_movement_match_blocked_bucket_falls_back_on_healthy_side(
         database: DBHandler,
         blocked_side: str,
@@ -5900,6 +6789,7 @@ def test_asset_movement_match_one_to_many_repeating_ratio_has_no_dust_or_spuriou
 
 @pytest.mark.parametrize('ignored_leg', ['out', 'in'])
 @pytest.mark.usefixtures('queried_prices')
+@pytest.mark.parametrize('db_settings', [{'wallet_based_cost_tracking': True}])
 def test_asset_movement_match_skips_component_when_leg_action_is_ignored(
         database: DBHandler,
         ignored_leg: str,
@@ -5949,12 +6839,14 @@ def test_asset_movement_match_skips_component_when_leg_action_is_ignored(
 
 
 @pytest.mark.usefixtures('queried_prices')
+@pytest.mark.parametrize('wallet_based', [False, True])
 def test_asset_movement_match_adding_or_removing_leg_invalidates_spanning_checkpoint(
         database: DBHandler,
+        wallet_based: bool,
 ) -> None:
     """Adding or removing a second OUT leg on an existing many-to-1 match (without changing
     min(component)) changes the transit bucket key and steps back past spanning checkpoints."""
-    dbevents = _init_cost_basis_db(database)
+    dbevents = _init_cost_basis_db(database, wallet_based_cost_tracking=wallet_based)
     with database.user_write() as write_cursor:
         buy1 = _add_evm_event(
             write_cursor, dbevents, at=1, event_type=HistoryEventType.RECEIVE,
@@ -5980,8 +6872,8 @@ def test_asset_movement_match_adding_or_removing_leg_invalidates_spanning_checkp
         )
 
     assert exchange_deposit.identifier is not None and out2.identifier is not None
-    # Pass 1: only (exchange_deposit, out1) is matched; 1 ETH out -> 2 ETH in carries 1 ETH
-    # without stretching buy1's quantity, so selling 2 ETH consumes 1 ETH @ 1000 + 1 ETH missing.
+    # Only out1 is matched. In global FIFO the standalone out2 spends buy1 before arrival.
+    # Per-wallet tracking spends buy2 instead. Neither mode stretches 1 ETH into 2 ETH.
     update_asset_movement_matched_event(
         events_db=dbevents,
         asset_movement=exchange_deposit,
@@ -5993,12 +6885,13 @@ def test_asset_movement_match_adding_or_removing_leg_invalidates_spanning_checkp
     with patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', 1):
         assert process_cost_basis(database, database.msg_aggregator) is True
 
-    assert _spend_row(database, str(kraken_spend_id)) == (
-        [(str(buy1.identifier), FVal(1))],
-        FVal(2000),  # 2 * 1500 - 1000
-        FVal(1000),
-        FVal(0),
+    single_match = (
+        [(str(buy1.identifier if wallet_based else buy2.identifier), FVal(1))],
+        FVal(2000) if wallet_based else ZERO,
+        FVal(1000 if wallet_based else 3000),
+        ZERO,
     )
+    assert _spend_row(database, str(kraken_spend_id)) == single_match
 
     # Pass 2: add (exchange_deposit, out2) while marking only t=6 stale; min(component) is
     # unchanged, so only the full-membership transit key forces stepping back past t=6.
@@ -6025,15 +6918,12 @@ def test_asset_movement_match_adding_or_removing_leg_invalidates_spanning_checkp
     with patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', 1):
         assert process_cost_basis(database, database.msg_aggregator) is True
 
-    assert _spend_row(database, str(kraken_spend_id)) == (
-        [(str(buy1.identifier), FVal(1))],
-        FVal(2000),
-        FVal(1000),
-        FVal(0),
-    )
+    assert _spend_row(database, str(kraken_spend_id)) == single_match
+    assert _rows(database) == _full_rebuild_rows(database)
 
 
 @pytest.mark.usefixtures('queried_prices')
+@pytest.mark.parametrize('db_settings', [{'wallet_based_cost_tracking': True}])
 def test_asset_movement_match_reverse_one_to_many_blocked_sibling_falls_back_cleanly(
         database: DBHandler,
 ) -> None:
@@ -6100,6 +6990,7 @@ def test_asset_movement_match_reverse_one_to_many_blocked_sibling_falls_back_cle
     ],
 )
 @pytest.mark.usefixtures('queried_prices')
+@pytest.mark.parametrize('db_settings', [{'wallet_based_cost_tracking': True}])
 def test_matched_leg_mutation_marks_earlier_leg_stale_and_rewrites(
         database: DBHandler,
         order: str,
@@ -6217,6 +7108,7 @@ def test_matched_leg_mutation_marks_earlier_leg_stale_and_rewrites(
 
 
 @pytest.mark.parametrize('checkpoint_interval', [1, 10_000])
+@pytest.mark.parametrize('db_settings', [{'wallet_based_cost_tracking': True}])
 @pytest.mark.usefixtures('queried_prices')
 def test_asset_movement_match_reverse_timestamp_keeps_source_and_destination_order(
         database: DBHandler,
@@ -6752,6 +7644,7 @@ def test_reverse_match_intersecting_deferrals_keep_chronological_order(
 
 @pytest.mark.parametrize('checkpoint_interval', [1, 10_000])
 @pytest.mark.usefixtures('queried_prices')
+@pytest.mark.parametrize('db_settings', [{'wallet_based_cost_tracking': True}])
 def test_reverse_match_nested_chained_resumes_preserve_tail_order(
         database: DBHandler,
         checkpoint_interval: int,
@@ -6821,6 +7714,7 @@ def test_reverse_match_nested_chained_resumes_preserve_tail_order(
 
 
 @pytest.mark.usefixtures('queried_prices')
+@pytest.mark.parametrize('db_settings', [{'wallet_based_cost_tracking': True}])
 def test_reverse_match_nested_one_to_many_completes_earlier_in_before_later_in(
         database: DBHandler,
 ) -> None:
@@ -6997,6 +7891,7 @@ def test_one_to_many_reverse_match_unlink_or_purge_marks_earlier_receipt_stale(
 
 
 @pytest.mark.usefixtures('queried_prices')
+@pytest.mark.parametrize('db_settings', [{'wallet_based_cost_tracking': True}])
 def test_spanning_match_pullback_clamps_to_checkpoint_start_ts(
         database: DBHandler,
 ) -> None:
@@ -7197,6 +8092,44 @@ def test_asset_movement_match_rejects_dual_bucket_protocol_endpoint(
     incremental_rows = _rows(database)
     with patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', 1):
         assert incremental_rows == _full_rebuild_rows(database)
+
+
+@pytest.mark.parametrize('method', list(CostBasisMethod))
+def test_consolidation_moves_every_source_lot(
+        database: DBHandler,
+        method: CostBasisMethod,
+) -> None:
+    """A validator consolidation moves the whole inventory even if its total rounds down."""
+    with database.conn.read_ctx() as cursor:
+        accounting = _CostBasisPass(
+            settings=DBSettings(cost_basis_method=method),
+            rules=_Rules(database=database, cursor=cursor),
+            from_ts=None,
+            stored_basis={},
+            validator_types={10: ValidatorType.DISTRIBUTING, 20: ValidatorType.ACCUMULATING},
+        )
+    source, target = validator_eth2_bucket(10), validator_eth2_bucket(20)
+    accounting.lots.obtain(
+        source, '1', FVal(32), FVal(10), Timestamp(1),
+        order=2 if method == CostBasisMethod.LIFO else 0,
+    )
+    accounting.lots.obtain(source, '2', FVal('1e-80'), FVal(2), Timestamp(2), order=1)
+    event = make_evm_event(
+        timestamp=Timestamp(3),
+        event_type=HistoryEventType.INFORMATIONAL,
+        event_subtype=HistoryEventSubType.CONSOLIDATE,
+        amount='0',
+        counterparty=CPT_ETH2,
+    )
+    event.identifier = 3
+    event.extra_data = {'source_validator_index': 10, 'target_validator_index': 20}
+    assert accounting.eth2.handle_informational_event(event, is_stale=True)
+    assert accounting.lots.amount_remaining(source) == ZERO
+    assert accounting.lots.basis_remaining(source) == ZERO
+    assert accounting.lots.basis_remaining(target) == FVal(320)
+    assert accounting.restore_checkpoint(accounting.serialize_checkpoint()) is not None
+    accounting.lots.spend(target, A_ETH, FVal(32), Timestamp(4))
+    assert accounting.lots.amount_remaining(target) == FVal('1e-80')
 
 
 @pytest.mark.usefixtures('queried_prices')
@@ -7410,6 +8343,7 @@ def test_ignore_unignore_matched_leg_marks_earlier_leg_stale_immediately(
     ],
 )
 @pytest.mark.usefixtures('queried_prices')
+@pytest.mark.parametrize('db_settings', [{'wallet_based_cost_tracking': True}])
 def test_reverse_timestamp_deferred_replay_preserves_acquisition_order(
         database: DBHandler,
         method: CostBasisMethod,
@@ -7573,6 +8507,98 @@ def test_matched_transfer_asset_compatibility_rules(
         expected_basis_per_unit, expected_source,
     )
     assert _spend_row(database, str(sale_ev.identifier))[1] == expected_sale_pnl
+
+
+@pytest.mark.parametrize('use_clean_caching_directory', [True])
+@pytest.mark.parametrize('later_upgrade', [False, True])
+@pytest.mark.parametrize('compatible', ['original', 'current', 'unrelated'])
+def test_matched_transfer_after_asset_upgrades(
+        database: DBHandler,
+        later_upgrade: bool,
+        compatible: str,
+) -> None:
+    """A transfer matched on the original assets still carries basis into the current bucket."""
+    dbevents = _init_cost_basis_db(database)
+    for identifier, target in (
+        ('version-three', None),
+        ('version-two', None if later_upgrade else 'version-three'),
+        ('version-one', 'version-two'),
+        ('other-network', None),
+    ):
+        GlobalDBHandler.add_asset(CryptoAsset.initialize(
+            identifier=identifier,
+            name=identifier,
+            symbol=identifier,
+            asset_type=AssetType.OWN_CHAIN,
+            swapped_for=CryptoAsset(target) if target is not None else None,
+        ))
+
+    with database.user_write() as write_cursor:
+        database.add_asset_identifiers(write_cursor, [
+            'version-one', 'version-two', 'version-three', 'other-network',
+        ])
+        _add_exchange_event(
+            write_cursor, dbevents, at=1, event_type=HistoryEventType.RECEIVE,
+            asset=(source := Asset('version-one')),
+        )
+        movement = _add_asset_movement(
+            write_cursor, dbevents, at=2, event_subtype=HistoryEventSubType.SPEND, asset=source,
+        )
+        receipt = _add_evm_event(
+            write_cursor, dbevents, at=3, event_type=HistoryEventType.RECEIVE,
+            asset=(destination := Asset('other-network')),
+        )
+        sale = _add_evm_event(
+            write_cursor, dbevents, at=4, event_type=HistoryEventType.SPEND, asset=destination,
+        )
+
+    update_asset_movement_matched_event(
+        events_db=dbevents, asset_movement=movement, fee_event=None,
+        matched_event=receipt, is_deposit=False,
+    )
+    pair = (
+        {source, Asset('version-two'), destination} if compatible == 'original' else
+        {Asset('version-three'), destination} if compatible == 'current' else set()
+    )
+    with (
+        patch.dict(MANUALLY_MATCHABLE_ASSET_MAP, dict.fromkeys(pair, pair)),
+        patch('rotkehlchen.tasks.cost_basis.PriceHistorian') as historian,
+    ):
+        historian.return_value.query_historical_price.side_effect = (
+            lambda from_asset, to_asset, timestamp: Price(FVal({
+                _ts(1): 5, _ts(2): 5, _ts(3): 8, _ts(4): 10,
+            }[timestamp]))
+        )
+        if later_upgrade:
+            assert process_historical_balances(database, database.msg_aggregator) is True
+            assert process_cost_basis(database, database.msg_aggregator) is True
+            with GlobalDBHandler().conn.write_ctx() as cursor:
+                cursor.execute(
+                    "UPDATE common_asset_details SET swapped_for='version-three' "
+                    "WHERE identifier='version-two'",
+                )
+            AssetResolver.clean_memory_cache(identifier='version-two')
+
+        assert process_historical_balances(database, database.msg_aggregator) is True
+        assert process_cost_basis(database, database.msg_aggregator) is True
+
+    with database.conn.read_ctx() as cursor:
+        snapshot = database.get_static_cache(cursor, DBCacheStatic.COST_BASIS_MATCH_SNAPSHOT)
+        assert snapshot is not None
+        if compatible == 'unrelated':
+            assert json.loads(snapshot) == {}
+        else:
+            assert 'version-three' in snapshot and 'version-two' not in snapshot
+
+    assert receipt.identifier is not None and movement.identifier is not None
+    rows = _rows_by_id(database, 'asset, basis_per_unit, basis_source')
+    assert rows[movement.identifier][0] == 'version-three'
+    assert rows[receipt.identifier] == (
+        'other-network',
+        '8' if compatible == 'unrelated' else '5',
+        'price_oracle' if compatible == 'unrelated' else 'transfer_in',
+    )
+    assert _spend_row(database, str(sale.identifier))[1] == FVal(2 if compatible == 'unrelated' else 5)  # noqa: E501
 
 
 @pytest.mark.usefixtures('queried_prices')
@@ -7813,6 +8839,7 @@ def test_outdated_calculation_version_wipes_empty_tables_with_cache_markers(
 
 
 @pytest.mark.usefixtures('queried_prices')
+@pytest.mark.parametrize('db_settings', [{'wallet_based_cost_tracking': True}])
 def test_displaced_asset_movement_match_marks_earlier_leg_stale_immediately(
         database: DBHandler,
 ) -> None:
@@ -10265,6 +11292,7 @@ def test_restoring_displaced_event_recomputes_ignored_from_current_settings(
 
 
 @pytest.mark.usefixtures('queried_prices')
+@pytest.mark.parametrize('db_settings', [{'wallet_based_cost_tracking': True}])
 def test_matched_transfer_uncovered_out_records_missing_cost_basis(
         database: DBHandler,
 ) -> None:
@@ -11904,6 +12932,190 @@ def test_lp_partial_exits_transit_and_replay(database: DBHandler) -> None:
         assert _rows(database, columns) == expected
 
 
+def test_lp_tiny_lot_allocation_order() -> None:
+    """Retain tiny lot quantities without changing the rounding of monetary amounts."""
+    weights = [
+        (('A', 0), FVal(2)), (('A', 1), FVal(2)),
+        (('B', 0), FVal('1e-12')), (('B', 1), FVal('1e-12')),
+    ]
+    with localcontext(prec=8):
+        for order in itertools.permutations(weights):
+            units = allocate_proportional_total(FVal(1), order, as_units=True)
+            assert sum(units, start=ZERO) == 1
+            assert dict(zip((key for key, _ in order), units, strict=True)) == {
+                ('A', 0): FVal('0.4999998'), ('A', 1): FVal('0.5'),
+                ('B', 0): FVal('1e-7'), ('B', 1): FVal('1e-7'),
+            }
+        assert allocate_proportional_total(FVal(1), weights) == [
+            FVal('0.5'), FVal('0.5'), ZERO, ZERO,
+        ]
+
+
+def test_lp_allocation_reserves_units_for_every_positive_lot() -> None:
+    """One donor can run out of spare units before the last tiny lot is reached."""
+    weights = [
+        *((('A', i), FVal(1)) for i in range(4000)),
+        *((('B', i), FVal('1e-12')) for i in range(2501)),
+    ]
+    with localcontext(prec=8):
+        units = allocate_proportional_total(FVal(1), weights, as_units=True)
+        assert min(units) > ZERO
+        assert units[::-1] == allocate_proportional_total(FVal(1), weights[::-1], as_units=True)
+    assert sum(units, start=ZERO) == 1
+
+
+@pytest.mark.parametrize('total', ['0.99999998', '0.99999999'])
+def test_lp_outer_join_preserves_tiny_leg(database: DBHandler, total: str) -> None:
+    """Even a whole input leg below the common scale must contribute a positive lot."""
+    _add_rule(
+        database, HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+        accounting_treatment=TxAccountingTreatment.BASIS_TRANSFER,
+    )
+    with localcontext(prec=8):
+        ids = run_cost_basis(
+            database, [
+                _event(1, '3', HistoryEventType.RECEIVE, asset=A_DAI),
+                _event(2, '1', HistoryEventType.RECEIVE, asset=A_USDC),
+                _event(
+                    3, '3', HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+                    asset=A_DAI, tx_ref=(tx := make_evm_tx_hash()), counterparty='curve',
+                ),
+                _event(
+                    3, '1', HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+                    asset=A_USDC, tx_ref=tx, sequence_index=1, counterparty='curve',
+                ),
+                _event(
+                    3, total, HistoryEventType.RECEIVE, HistoryEventSubType.RECEIVE_WRAPPED,
+                    tx_ref=tx, sequence_index=2, counterparty='curve',
+                ),
+                _event(4, total, HistoryEventType.SPEND),
+            ], price_map={(A_DAI, _ts(1)): 1, (A_USDC, _ts(2)): '1e-8'},
+        )
+        consumed, _, basis, remaining = _spend_row(database, str(ids[-1]))
+        assert consumed == [
+            (str(ids[0]), FVal(total) - (unit := FVal('1e-8'))), (str(ids[1]), unit),
+        ]
+        assert basis == 3 and remaining == ZERO
+
+
+@pytest.mark.parametrize('partial', [False, True])
+def test_lp_interleaved_sale_consumes_last_lot(database: DBHandler, partial: bool) -> None:
+    """Subtract across leg scales without dropping the final cost-bearing lot."""
+    _add_rule(
+        database, HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+        accounting_treatment=TxAccountingTreatment.BASIS_TRANSFER,
+    )
+    _add_rule(database, HistoryEventType.SPEND)
+    prices = {
+        (A_DAI, _ts(1)): 1, (A_USDC, _ts(2)): 27,
+        (A_DAI, _ts(3)): 30_000_000, (A_ETH, _ts(5)): 30, (A_ETH, _ts(6)): 30,
+    }
+    with (
+        localcontext(prec=8),
+        patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', 1),
+    ):
+        ids = run_cost_basis(
+            database, [
+                _event(1, '3', HistoryEventType.RECEIVE, asset=A_DAI),
+                _event(2, '2', HistoryEventType.RECEIVE, asset=A_USDC),
+                _event(3, '1e-7', HistoryEventType.RECEIVE, asset=A_DAI),
+                _event(
+                    4, '3.0000001', HistoryEventType.DEPOSIT,
+                    HistoryEventSubType.DEPOSIT_FOR_WRAPPED, asset=A_DAI,
+                    tx_ref=(tx := make_evm_tx_hash()), counterparty='curve',
+                ),
+                _event(
+                    4, '2', HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+                    asset=A_USDC, tx_ref=tx, sequence_index=1, counterparty='curve',
+                ),
+                _event(
+                    4, '2', HistoryEventType.RECEIVE, HistoryEventSubType.RECEIVE_WRAPPED,
+                    tx_ref=tx, sequence_index=2, counterparty='curve',
+                ),
+                *([_event(5, '0.2', HistoryEventType.SPEND)] if partial else []),
+                _event(6, '1.8' if partial else '2', HistoryEventType.SPEND),
+            ], price_map=prices,
+        )
+        expected = ([
+            (str(ids[1]), FVal('1.79999999')),
+            (str(ids[2]), FVal('1e-8')),
+        ], FVal(-3), FVal(57), ZERO) if partial else ([
+            (str(ids[0]), FVal('0.19999999')),
+            (str(ids[1]), FVal('1.8')),
+            (str(ids[2]), FVal('1e-8')),
+        ], ZERO, FVal(60), ZERO)
+        assert _spend_row(database, str(ids[-1])) == expected
+        for stale_from in (_ts_ms(6), _ts_ms(5), _ts_ms(4), _ts_ms(1)):
+            with database.user_write() as cursor:
+                mark_stale_from_ts(cursor, from_ts=stale_from, include_balances=False)
+            run_cost_basis(database, price_map=prices)
+            assert _spend_row(database, str(ids[-1])) == expected
+
+
+def test_lp_join_preserves_tiny_lot_cost(database: DBHandler) -> None:
+    """A small part of a deposit can carry substantial cost into a multi-asset mint."""
+    _add_rule(
+        database, HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+        accounting_treatment=TxAccountingTreatment.BASIS_TRANSFER,
+    )
+    with localcontext(prec=8):
+        ids = run_cost_basis(
+            database, [
+                _event(1, '3', HistoryEventType.RECEIVE, asset=A_DAI),
+                _event(2, '0.0000001', HistoryEventType.RECEIVE, asset=A_DAI),
+                _event(3, '2', HistoryEventType.RECEIVE, asset=A_USDC),
+                _event(
+                    4, '3.0000001', HistoryEventType.DEPOSIT,
+                    HistoryEventSubType.DEPOSIT_FOR_WRAPPED, asset=A_DAI,
+                    tx_ref=(tx := make_evm_tx_hash()), counterparty='curve',
+                ),
+                _event(
+                    4, '2', HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+                    asset=A_USDC, tx_ref=tx, sequence_index=1, counterparty='curve',
+                ),
+                _event(
+                    4, '2', HistoryEventType.RECEIVE, HistoryEventSubType.RECEIVE_WRAPPED,
+                    tx_ref=tx, sequence_index=2, counterparty='curve',
+                ),
+                _event(5, '2', HistoryEventType.SPEND),
+            ], price_map={(A_DAI, _ts(1)): 1, (A_DAI, _ts(2)): 30_000_000, (A_USDC, _ts(3)): 3},
+        )
+        consumed, _, basis, remaining = _spend_row(database, str(ids[-1]))
+        assert consumed == [
+            (str(ids[0]), FVal('0.9999999')),
+            (str(ids[1]), FVal('0.0000001')),
+            (str(ids[2]), FVal(1)),
+        ]
+        assert basis == 12 and remaining == ZERO
+
+
+@pytest.mark.parametrize('price', [None, 3])
+def test_lp_exit_preserves_tiny_lots(database: DBHandler, price: int | None) -> None:
+    """A positive source lot smaller than one unit of payout precision still carries its cost."""
+    _lp_exit_rule(database, TxAccountingTreatment.BASIS_TRANSFER)
+    with localcontext(prec=8):
+        ids = run_cost_basis(
+            database, [
+                _event(1, '3', HistoryEventType.RECEIVE),
+                _event(2, '0.0000001', HistoryEventType.RECEIVE),
+                *_lp_exit(3, burn='3.0000001'),
+                _event(4, '1', HistoryEventType.SPEND, asset=A_DAI),
+                _event(4, '2', HistoryEventType.SPEND, asset=A_USDC),
+            ], price_map={
+                (A_ETH, _ts(1)): 4, (A_ETH, _ts(2)): price,
+                (A_DAI, _ts(3)): 1, (A_USDC, _ts(3)): 1,
+            },
+        )
+        for i in (1, 2):
+            consumed, _, basis, remaining = _spend_row(database, str(ids[i + 4]))
+            assert consumed == [
+                (str(ids[0]), FVal(i) - (unit := FVal('0.0000001'))),
+                (str(ids[1]), unit),
+            ]
+            assert basis == i * (FVal(4) + (unit if price is not None else ZERO))
+            assert remaining == ZERO
+
+
 def test_lp_uncovered_burn(database: DBHandler) -> None:
     _lp_exit_rule(database, TxAccountingTreatment.BASIS_TRANSFER)
     ids = run_cost_basis(
@@ -12557,7 +13769,225 @@ def test_lp_user_pool_separate_share_contract_cost_basis(database: DBHandler) ->
     )
 
 
+def _harvest_stake(at: int, amount: int, previous: int = 0) -> EvmEvent:
+    """A synthetic 1:1 AutoStake deposit with its before and after share counts."""
+    event = _event(
+        at, str(amount), HistoryEventType.STAKING, HistoryEventSubType.DEPOSIT_ASSET,
+        asset=Asset(FARM_TOKEN_ID), counterparty=CPT_HARVEST_FINANCE, address=HARVEST_AUTO_STAKE,
+    )
+    event.extra_data = {
+        'harvest_shares_before': str(previous * 10**18),
+        'harvest_shares_after': str((previous + amount) * 10**18),
+    }
+    return event
+
+
 @pytest.mark.parametrize('auto_create', [False, True])
+@pytest.mark.parametrize('case', [
+    'missing_first', 'missing_middle', 'no_evidence', 'invalid', 'plain_stake', 'plain_exit',
+])
+def test_harvest_unverified_stake(database: DBHandler, auto_create: bool, case: str) -> None:
+    """A missing deposit must not turn its principal into a reward on full or scoped replay."""
+    farm = Asset(FARM_TOKEN_ID)
+    _add_rule(database, HistoryEventType.RECEIVE, HistoryEventSubType.REWARD)
+    events = [_event(1, '6', HistoryEventType.RECEIVE, asset=farm)]
+    if case in ('plain_stake', 'plain_exit'):
+        events.append(_harvest_stake(2, 3))
+        stake = _event(
+            4, '3', HistoryEventType.SPEND if case == 'plain_stake' else HistoryEventType.RECEIVE,
+            asset=farm, address=HARVEST_AUTO_STAKE,
+        )
+    else:
+        stake = _harvest_stake(4, 3, previous=3)
+        if case == 'no_evidence':
+            stake.extra_data = None
+        elif case == 'invalid':
+            stake.extra_data = {'harvest_shares_before': '0', 'harvest_shares_after': 'invalid'}
+        elif case == 'missing_middle':
+            events.append(_harvest_stake(2, 1))
+    events.extend((
+        stake,
+        _event(5, '8', HistoryEventType.STAKING, HistoryEventSubType.REMOVE_ASSET,
+               asset=farm, counterparty=CPT_HARVEST_FINANCE, address=HARVEST_AUTO_STAKE),
+    ))
+    with database.user_write() as cursor:
+        database.set_settings(cursor, ModifiableDBSettings(auto_create_profit_events=auto_create))
+        DBHistoryEvents(database).add_history_events(cursor, events)
+
+    for start in (None, _ts_ms(5)):
+        assert process_historical_balances(database, database.msg_aggregator, from_ts=start)
+        with database.conn.read_ctx() as cursor:
+            assert list(cursor.execute(
+                'SELECT type, subtype, amount FROM history_events WHERE timestamp>=?',
+                (_ts_ms(5),),
+            )) == [('staking', 'remove asset', '8')]
+            assert cursor.execute(
+                'SELECT COUNT(*) FROM data_issues WHERE kind=?',
+                (IssueKind.NEGATIVE_BALANCE.value,),
+            ).fetchone() == (1,)
+
+    trace = trace_bucket(
+        database, Bucket(LOCATION_ETHEREUM, TEST_ADDR1, CPT_HARVEST_FINANCE, FARM_TOKEN_ID),
+    )
+    assert trace['rows'][-1]['status'] == 'stop'
+
+    run_cost_basis(database, price_map={(farm, _ts(1)): 2, (farm, _ts(5)): 5})
+    assert _rows(database, 'timestamp, direction, basis_source, is_taxable')[-1] == (
+        _ts_ms(5), 'receive', 'transfer_in', 0,
+    )
+
+
+@pytest.mark.parametrize('auto_create', [False, True])
+@pytest.mark.parametrize('method', list(CostBasisMethod))
+def test_harvest_profit_sharing_exit(
+        database: DBHandler,
+        auto_create: bool,
+        method: CostBasisMethod,
+) -> None:
+    """A full FARM exit returns both deposits and prices only the increase."""
+    farm = Asset(FARM_TOKEN_ID)
+    _add_rule(database, HistoryEventType.RECEIVE, HistoryEventSubType.REWARD)
+    events = [
+        _event(1, '3', HistoryEventType.RECEIVE, asset=farm),
+        _harvest_stake(2, 3),
+        _event(3, '3', HistoryEventType.RECEIVE, asset=farm),
+        _harvest_stake(4, 3, previous=3),
+        _event(5, '8', HistoryEventType.STAKING, HistoryEventSubType.REMOVE_ASSET,
+               asset=farm, counterparty=CPT_HARVEST_FINANCE, address=HARVEST_AUTO_STAKE),
+        _event(6, '8', HistoryEventType.SPEND, asset=farm),
+    ]
+    with database.user_write() as cursor:
+        database.set_settings(cursor, ModifiableDBSettings(
+            auto_create_profit_events=auto_create, cost_basis_method=method,
+        ))
+        events_db = DBHistoryEvents(database)
+        ids = [events_db.add_history_event(cursor, event) for event in events]
+
+    def price(from_asset: Asset, to_asset: Asset, timestamp: Timestamp) -> Price:
+        return Price(FVal({_ts(1): 2, _ts(3): 4, _ts(5): 5, _ts(6): 7}[timestamp]))
+
+    with patch('rotkehlchen.tasks.cost_basis.PriceHistorian') as historian:
+        historian.return_value.query_historical_price = price
+        for start in (None, _ts_ms(5)):
+            if start is not None:
+                with database.user_write() as cursor:
+                    mark_stale_from_ts(write_cursor=cursor, from_ts=start)
+            assert process_balances_and_cost_basis(
+                database, database.msg_aggregator, from_ts=start,
+            )
+            with database.conn.read_ctx() as cursor:
+                assert cursor.execute(
+                    'SELECT amount FROM history_events WHERE identifier=?', (ids[4],),
+                ).fetchone() == ('6' if auto_create else '8',)
+                assert cursor.execute(
+                    'SELECT realized_pnl FROM event_cost_basis WHERE is_taxable=1',
+                ).fetchall() == [('10',)]
+                assert cursor.execute(
+                    'SELECT COUNT(*) FROM data_issues WHERE kind IN (?, ?)',
+                    (IssueKind.NEGATIVE_BALANCE.value, IssueKind.MISSING_COST_BASIS.value),
+                ).fetchone() == (0,)
+            assert _spend_row(database, str(ids[-1]))[2] == FVal(28)  # 3 * 2 + 3 * 4 + 2 * 5
+
+    trace = trace_bucket(
+        database, Bucket(LOCATION_ETHEREUM, TEST_ADDR1, CPT_HARVEST_FINANCE, FARM_TOKEN_ID),
+    )
+    assert trace['rows'][-1]['balance_after'] == '0'
+    assert trace['summary']['stored_balance_mismatches'] == 0
+
+
+@pytest.mark.parametrize('method', list(CostBasisMethod))
+def test_harvest_full_exit_rounding(database: DBHandler, method: CostBasisMethod) -> None:
+    """A rounded full exit moves all the basis even when the transfer is one wei short."""
+    farm = Asset(FARM_TOKEN_ID)
+    _, _, payout, sale = run_cost_basis(database, [
+        _event(1, '3', HistoryEventType.RECEIVE, asset=farm),
+        _harvest_stake(2, 3),
+        _event(3, (amount := '2.999999999999999999'), HistoryEventType.STAKING,
+               HistoryEventSubType.REMOVE_ASSET, asset=farm, counterparty=CPT_HARVEST_FINANCE,
+               address=HARVEST_AUTO_STAKE),
+        _event(4, amount, HistoryEventType.SPEND, asset=farm),
+    ], {(farm, _ts(1)): 2, (farm, _ts(4)): 4}, method=method)
+    assert _spend_row(database, str(payout))[2:] == (FVal(6), ZERO)
+    assert _spend_row(database, str(sale))[2].is_close(FVal(6), max_diff='1e-70')
+
+    assert process_historical_balances(database, database.msg_aggregator)
+    trace = trace_bucket(
+        database, Bucket(LOCATION_ETHEREUM, TEST_ADDR1, CPT_HARVEST_FINANCE, FARM_TOKEN_ID),
+    )
+    assert trace['rows'][-1]['balance_after'] == '0'
+    assert trace['summary']['stored_balance_mismatches'] == 0
+
+
+def test_harvest_missing_reward_price(database: DBHandler) -> None:
+    """Missing FARM prices affect only the earned units, including on incremental recalculation."""
+    farm = Asset(FARM_TOKEN_ID)
+    _add_rule(database, HistoryEventType.RECEIVE, HistoryEventSubType.REWARD)
+    prices = {(farm, _ts(1)): 2, (farm, _ts(4)): 7}
+    _, _, payout, sale = run_cost_basis(database, [
+        _event(1, '6', HistoryEventType.RECEIVE, asset=farm),
+        _harvest_stake(2, 6),
+        _event(3, '8', HistoryEventType.STAKING, HistoryEventSubType.REMOVE_ASSET,
+               asset=farm, counterparty=CPT_HARVEST_FINANCE, address=HARVEST_AUTO_STAKE),
+        _event(4, '8', HistoryEventType.SPEND, asset=farm),
+    ], prices, auto_create_profit_events=False)
+    manager = DataIssuesManager(database)
+    filters = DataIssueFilters(kind=IssueKind.MISSING_PRICE, state=IssueState.OPEN)
+    assert [(issue.event_identifier, issue.payload['amount']) for issue in manager.list_issues(
+        filters,
+    )] == [(payout, '2')]
+    assert _spend_row(database, str(sale))[2] == FVal(12)
+
+    with database.user_write() as cursor:
+        mark_stale_from_ts(write_cursor=cursor, from_ts=_ts_ms(3))
+    prices[farm, _ts(3)] = 5
+    run_cost_basis(database, price_map=prices)
+    assert manager.list_issues(filters) == []
+    assert _spend_row(database, str(sale))[2] == FVal(22)
+
+
+@pytest.mark.parametrize('auto_create', [False, True])
+@pytest.mark.parametrize('case', ['missing', 'other_account', 'already_exited', 'rounding'])
+def test_harvest_exit_without_stake(
+        database: DBHandler,
+        auto_create: bool,
+        case: str,
+) -> None:
+    """The contract burns every share on exit. A later exit needs another deposit."""
+    farm = Asset(FARM_TOKEN_ID)
+    events: list[EvmEvent] = []
+    if case != 'missing':
+        events.extend((
+            _event(1, '3', HistoryEventType.RECEIVE, asset=farm),
+            _harvest_stake(2, 3),
+        ))
+        if case in ('already_exited', 'rounding'):
+            events.append(_event(
+                3, '2.999999999999999999' if case == 'rounding' else '3',
+                HistoryEventType.STAKING, HistoryEventSubType.REMOVE_ASSET,
+                asset=farm, counterparty=CPT_HARVEST_FINANCE, address=HARVEST_AUTO_STAKE,
+            ))
+
+    events.append(_event(
+        4, '4', HistoryEventType.STAKING, HistoryEventSubType.REMOVE_ASSET,
+        asset=farm, counterparty=CPT_HARVEST_FINANCE, address=HARVEST_AUTO_STAKE,
+        location_label=TEST_ADDR2 if case == 'other_account' else TEST_ADDR1,
+    ))
+    with database.user_write() as cursor:
+        database.set_settings(cursor, ModifiableDBSettings(auto_create_profit_events=auto_create))
+        DBHistoryEvents(database).add_history_events(cursor, events)
+
+    assert process_historical_balances(database, database.msg_aggregator)
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT type, subtype, amount FROM history_events ORDER BY timestamp DESC LIMIT 1',
+        ).fetchone() == ('staking', 'remove asset', '4')
+        assert cursor.execute(
+            'SELECT COUNT(*) FROM data_issues WHERE kind=?', (IssueKind.NEGATIVE_BALANCE.value,),
+        ).fetchone() == (1,)
+
+
+@pytest.mark.parametrize('auto_create', [False, True])
+@pytest.mark.parametrize('db_settings', [{'wallet_based_cost_tracking': True}])
 def test_thegraph_partial_withdrawal(database: DBHandler, auto_create: bool) -> None:
     """Only the final excess is income. Preserve principal basis and isolate other accounts."""
     events_db = DBHistoryEvents(database)
@@ -12810,6 +14240,7 @@ def test_inconsistent_acb_checkpoint_replays_from_valid_state(
         _, tiny_id, _ = _process(
             database=database,
             method=CostBasisMethod.ACB,
+            wallet_based_cost_tracking=True,
             events=[
                 _event(at=1, amount='1', event_type=HistoryEventType.RECEIVE),
                 _event(at=2, amount='1e-80', event_type=HistoryEventType.RECEIVE),

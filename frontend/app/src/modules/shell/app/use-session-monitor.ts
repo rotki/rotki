@@ -2,6 +2,7 @@ import { startPromise } from '@shared/utils';
 import { onScopeDispose } from 'vue';
 import { useTokenDetectionOrchestrator } from '@/modules/balances/blockchain/use-token-detection-orchestrator';
 import { logger } from '@/modules/core/common/logging/logging';
+import { useBalanceInvestigationRecovery } from '@/modules/history/data-issues/use-data-issues-auto-reload';
 import { useMonitorWatchers } from '@/modules/shell/app/use-monitor-watchers';
 import { useBalanceRefreshScheduler } from './schedulers/use-balance-refresh-scheduler';
 import { useEvmStatusScheduler } from './schedulers/use-evm-status-scheduler';
@@ -26,7 +27,7 @@ export interface SessionMonitor {
  * session. Callers start and stop it through `useMonitorService`.
  */
 export function useSessionMonitor(): SessionMonitor {
-  const { connect, disconnect, setConnectionEnabled } = useWebsocketConnection();
+  const { connect, connected, disconnect, setConnectionEnabled } = useWebsocketConnection();
 
   const taskScheduler = useTaskPollingScheduler();
   const periodicScheduler = usePeriodicPollingScheduler();
@@ -35,6 +36,7 @@ export function useSessionMonitor(): SessionMonitor {
   const passwordCheckScheduler = usePasswordCheckScheduler();
 
   useMonitorWatchers();
+  useBalanceInvestigationRecovery(connected);
   useTokenDetectionOrchestrator();
 
   const schedulers = [taskScheduler, periodicScheduler, balanceScheduler, evmStatusScheduler, passwordCheckScheduler];

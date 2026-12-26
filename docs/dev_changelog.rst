@@ -7,6 +7,42 @@ This changelog documents API changes, schema modifications, and other developer-
 Unreleased
 ==========
 
+Uniswap V3 position detection
+-----------------------------
+
+Added ``POST /api/1/blockchains/<blockchain>/uniswap/v3/positions/detect`` with a required
+``address`` and optional ``async_query``. Returns the number of directly held position NFTs
+in ``result.count`` and updates the account's detected positions without importing history.
+
+Customized event duplicates
+---------------------------
+
+The automatic cleanup endpoint now preserves every event in a group listed in
+``manual_review_group_ids``, including exact matches in that group. The request
+and response formats are unchanged.
+
+Wallet-based cost tracking
+--------------------------
+
+``GET /settings`` and ``PUT /settings`` support the boolean ``wallet_based_cost_tracking``
+(default ``false``). The history-based PnL summary and ``rules_and_settings.csv`` include
+this setting. Changing it rebuilds cost basis while preserving historical balances.
+The summary API and CSV include a ``by_account`` breakdown. In the API, each account
+includes an ``assets`` list with disposed quantities, proceeds, basis removed, total
+PnL and an indicator for unpriced events.
+
+For Bitcoin Cash wallet history before the BTC/BCH split, missing price issues keep
+the BCH wallet and return ``BTC`` as ``price_asset``. Editing a historical BTC price
+also triggers recalculation of the affected pre-fork BCH transactions.
+
+The Graph delegation accounting
+-------------------------------
+
+Historical balance diagnostics now report ``delegation_migration`` for GRT transferred from
+Ethereum to Arbitrum. Migrations recognize rewards above known principal and skip the Ethereum
+debit when the delegation is unknown. The PnL summary and CSV exports attribute inferred delegation rewards
+to the applicable ``receive/reward`` rule.
+
 Automatic balance investigations
 --------------------------------
 
@@ -21,14 +57,6 @@ return HTTP 409 while balance metrics are partially rebuilt.
 Bounded searches ending at a negative balance stop now include the stopping event when
 earlier checkpoints exist. Dismiss, resolve and reopen responses omit stale comparisons
 just like the issue detail endpoint.
-
-The Graph delegation accounting
--------------------------------
-
-Historical balance diagnostics now report ``delegation_migration`` for GRT transferred from
-Ethereum to Arbitrum. Migrations recognize rewards above known principal and skip the Ethereum
-debit when the delegation is unknown. The PnL summary and CSV exports attribute inferred delegation rewards
-to the applicable ``receive/reward`` rule.
 
 Balance reconciliation
 ----------------------
@@ -291,6 +319,7 @@ Other New Endpoints
 * **New Endpoint**: ``GET /api/(version)/blockchains/solana/stake/accounts`` returns the stake accounts of the tracked solana addresses.
 * **New Endpoint**: ``GET /api/(version)/blockchains/hyperliquid/stake/summary`` returns the staked HYPE of the tracked hyperliquid addresses.
 * **Changed Endpoint**: ``PUT /api/(version)/history/events/match/asset_movements`` accepts ``external``, which resolves the movement as going to or coming from an untracked address.
+* **Changed Endpoint**: ``PUT /api/(version)/blockchains/transactions/decode`` rejects the request with ``409`` before refreshing any transactions if one has a match or, unless ``delete_custom`` is set, customized events.
 
 New Websocket Messages
 ----------------------

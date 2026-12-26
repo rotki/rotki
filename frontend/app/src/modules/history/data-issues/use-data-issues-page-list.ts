@@ -285,7 +285,7 @@ export function useDataIssuesPageList(mainPage: MaybeRefOrGetter<boolean>): UseD
       pause();
   });
 
-  useDataIssuesAutoReload(reloadAll);
+  useDataIssuesAutoReload(reloadAll, refresh);
 
   const { detect, detectFailure, detecting } = useDataIssuesDetection(reloadAll);
 

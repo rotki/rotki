@@ -11,10 +11,17 @@ import { ref } from 'vue';
  */
 export const useDataIssueRemediationStore = defineStore('history/data-issue-remediation', () => {
   const investigating = ref<number>();
+  const investigationsCompleted = ref<number>(0);
   const remediationCompleted = ref<number>(0);
 
   function setInvestigation(issueId?: number): void {
     set(investigating, issueId);
+  }
+
+  /** A batch changes the evidence on existing issues, leaving counts and reports intact. */
+  function notifyInvestigationsCompleted(): void {
+    setInvestigation();
+    set(investigationsCompleted, get(investigationsCompleted) + 1);
   }
 
   function notifyRemediationCompleted(): void {
@@ -23,9 +30,11 @@ export const useDataIssueRemediationStore = defineStore('history/data-issue-reme
 
   return {
     investigating,
+    investigationsCompleted,
+    remediationCompleted,
+    notifyInvestigationsCompleted,
     notifyRemediationCompleted,
     setInvestigation,
-    remediationCompleted,
   };
 });
 

@@ -36,8 +36,13 @@ accounting flag inside the workers.
   event through the report end stale. It finishes pending work and seeds missing
   materializations first, so an older pending edit cannot widen the replay window.
   Small histories may have no earlier checkpoint. Check `checkpoint.json` for
-  `seeded`, `replay_from_ms` and `checkpoint_available`. An available checkpoint
-  can still be bypassed if the engine needs to replay an earlier transfer.
+  `details.seeded` and `details.replay_from_ms`. The latest candidate at that
+  boundary is `details.checkpoint_available`. The timestamp the incremental pass
+  actually restored is `details.checkpoint_used`. Both are Unix milliseconds.
+  A transfer can force the engine to step back to an earlier checkpoint or to
+  proceed without one (`null`). The summary reports which path ran. Equal results
+  without a restore do not exercise checkpoint recovery. Older runs without
+  `checkpoint_used` only record availability.
 
 **Keep the entire run private.** It contains an encrypted copy of the user database,
 a global database, plaintext financial data, group identifiers, prices and possibly
@@ -85,6 +90,7 @@ reintroduce a legacy bug. Both engines can also agree on a bad input.
 ```sh
 uv run python -m tools.pnl_diff review --run "$RUN/candidate" --change new
 uv run python -m tools.pnl_diff review --run "$RUN" --unreviewed --kind trade/spend
+uv run python -m tools.pnl_diff review --run "$RUN" --provisional --limit 20
 uv run python -m tools.pnl_diff review --run "$RUN" --case 1
 uv run python -m tools.pnl_diff review --run "$RUN" --case 1 --record
 uv run python -m tools.pnl_diff review --run "$RUN/candidate" --check
@@ -96,13 +102,43 @@ Numbers stay fixed when filtering but can change between runs. For a selected ca
 the tool opens the encrypted source data read-only. When an upgrade ran, it uses
 the copy taken after migration and before profit processing, so migrated settlements
 and locations match the report. It shows the original legs, earlier transactions,
-recorded quotes, related taxability rules, event overrides,
-accounting contributions, generated profit changes and relevant gaps. The rules
-include related rewards even when they produced no realized row. Protocol callbacks
-can apply their own logic. Earlier rows provide context and do not establish
+recorded quotes, event overrides, accounting contributions, generated profit
+changes and relevant gaps. It lists related rules for every leg in the original
+group, including the other side of a redemption and rewards with no realized row.
+Compare the outgoing leg's treatment and cost flags as well as taxability.
+A related rule does not establish that the engine paired two legs. Protocol
+callbacks can apply their own logic. Older reports show `treatment=not recorded`
+when they saved only taxability. Earlier rows provide context and do not establish
 which acquisition lots were used. Increase `--prior` or supply `--context-asset ETH`
 when investigating inherited ETC basis. A recorded quote can come from either
 worker. The legacy report can also use prices implied by a swap.
+
+Use `--provisional` to find numeric history results that depend on an unpriced
+receipt, even when both engines agree. Filter by `--asset` if needed. Each link
+shows the disposal, amount consumed in the disposed asset and original receipt.
+For FIFO, LIFO and HIFO, this follows direct lot IDs through transfers and across
+the start of the report. It requires a zero-cost receipt with an open missing-price
+issue. A known zero price or absent acquisition alone does not qualify.
+
+For mixed validator and delegation withdrawals, only the reward creates a new
+lot at the withdrawal price. If uncovered principal and reward share a lot ID,
+the stored spend cannot distinguish their quantities. The review lists those
+spends separately as ambiguous. Each `details.ambiguous_provisional_disposals`
+row contains the disposal ID, asset identifier and receipt ID. It omits the
+unverifiable quantity.
+
+The standalone list checks the digest of `history.json` in the capture or replay
+manifest. It needs no database snapshots or password. A failed worker, saved
+processing failures or a changed report makes the review inconclusive (exit 2).
+Keep the original snapshots for replay and the other review modes.
+
+The coverage count is per disposal. Each row of `details.provisional_disposals`
+in `history.json` or `checkpoint.json` contains the disposal event ID, disposed
+asset identifier, receipt event ID and quantity. A disposal can have multiple
+links. The trace leaves all amounts unchanged. It does not cover indirect swap
+pricing dependencies or average-cost pools. ACB spreads the missing basis over
+the pool and an individual lot quantity would be misleading. Replay older FIFO,
+LIFO or HIFO captures to populate the trace.
 
 With `--record`, enter the **independently expected** taxable and tax-free amounts
 for this asset in this group, in the profit currency, then explain the calculation.

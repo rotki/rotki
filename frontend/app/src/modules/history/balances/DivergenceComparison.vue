@@ -39,7 +39,7 @@ const diverged = computed<DivergenceBoundaryEvent | undefined>(() => boundaries.
 /** With both events there is a window to search, and it carries their block numbers. */
 const hasWindow = computed<boolean>(() => !!get(matching) && !!get(diverged));
 
-const gridColumns = computed<string>(() => `auto repeat(${boundaries.length}, minmax(0, 1fr))`);
+const gridColumns = computed<string>(() => `auto repeat(${boundaries.length}, minmax(min-content, 1fr))`);
 const fullRow = { gridColumn: '1 / -1' };
 
 /** One precision for every amount, so the columns line up and no value is rounded away. */
@@ -88,7 +88,7 @@ function decimalsFor(...amounts: BigNumber[]): number | undefined {
     </p>
 
     <div
-      class="grid items-center gap-x-4 gap-y-2"
+      class="-m-1.5 grid items-center gap-x-4 gap-y-2 overflow-x-auto p-1.5"
       :style="{ gridTemplateColumns: gridColumns }"
     >
       <span

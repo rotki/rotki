@@ -54,9 +54,7 @@ from rotkehlchen.chain.evm.decoding.velodrome.constants import CPT_AERODROME, CP
 from rotkehlchen.chain.evm.decoding.woo_fi.constants import CPT_WOO_FI
 from rotkehlchen.chain.evm.node_inquirer import _query_web3_get_logs, construct_event_filter_params
 from rotkehlchen.chain.evm.types import (
-    EvmIndexer,
     NodeName,
-    SerializableChainIndexerOrder,
     WeightedNode,
     string_to_evm_address,
 )
@@ -1511,6 +1509,44 @@ def test_concurrent_price_queries_hit_oracle_once(inquirer: Inquirer) -> None:
 
 
 @pytest.mark.parametrize('should_mock_current_price_queries', [False])
+def test_forced_price_supersedes_pending_query(inquirer: Inquirer) -> None:
+    """A forced query fetches immediately and an older reply cannot overwrite its price."""
+    started, release = threading.Event(), threading.Event()
+    results: list[Price] = []
+    errors: list[BaseException] = []
+
+    def oracle_query(
+            from_assets: list[Asset],
+            to_asset: Asset,
+            ignore_cache: bool = False,
+            **kwargs: Any,
+    ) -> dict[Asset, tuple[Price, CurrentPriceOracle]]:
+        if not ignore_cache:
+            started.set()
+            assert release.wait(timeout=10)
+        return _cache_and_return_price(
+            from_assets, to_asset, Price(FVal(2 if ignore_cache else 1)),
+        )
+
+    with (
+        mock.patch.object(Inquirer, '_query_oracle_instances', side_effect=oracle_query),
+        mock.patch.object(Inquirer, '_wait_inflight_price', side_effect=AssertionError),
+    ):
+        thread = _start_price_threads(inquirer, 1, results, errors)[0]
+        try:
+            assert started.wait(timeout=10)
+            assert inquirer.find_usd_price(A_ETH, ignore_cache=True) == 2
+        finally:
+            release.set()
+            thread.join(timeout=10)
+
+    assert errors == []
+    assert results == [Price(ONE)]
+    assert (cached := Inquirer.get_cached_current_price_entry((A_ETH, A_USD))) is not None
+    assert cached.price == 2
+
+
+@pytest.mark.parametrize('should_mock_current_price_queries', [False])
 def test_price_cached_between_cache_check_and_claim_is_not_queried_again(
         inquirer: Inquirer,
 ) -> None:
@@ -2917,21 +2953,31 @@ def test_find_beefy_finance_reward_pool_vault_price(ethereum_inquirer: EthereumI
     assert inquirer_defi.find_usd_price(vault_token) == FVal('185.4')
 
 
-@pytest.mark.vcr(filter_query_parameters=['apikey'], match_on=['uri', 'method', 'body'])
-@pytest.mark.parametrize('db_settings', [{
-    'evm_indexers_order': SerializableChainIndexerOrder(order={
-        ChainID.OPTIMISM: [EvmIndexer.BLOCKSCOUT, EvmIndexer.ETHERSCAN, EvmIndexer.ROUTESCAN],
-        ChainID.BASE: [EvmIndexer.BLOCKSCOUT, EvmIndexer.ETHERSCAN, EvmIndexer.ROUTESCAN],
-    }),  # Use the order the VCR was originally recorded with
-}])
+@pytest.mark.vcr(
+    match_on=['etherscan_matcher', 'rpc_body_matcher'],
+    filter_headers=['Cookie', 'X-API-Key'],
+)
+@pytest.mark.parametrize((
+    'arbitrum_one_manager_connect_at_start',
+    'base_manager_connect_at_start',
+    'optimism_manager_connect_at_start',
+    'binance_sc_manager_connect_at_start',
+), [tuple(
+    (WeightedNode(node_info=node, active=True, weight=ONE),) for node in (
+        NodeName('Arb1', 'https://arb1.arbitrum.io/rpc', True, SupportedBlockchain.ARBITRUM_ONE),
+        NodeName('Base', 'https://mainnet.base.org', True, SupportedBlockchain.BASE),
+        NodeName('OP', 'https://mainnet.optimism.io', True, SupportedBlockchain.OPTIMISM),
+        NodeName('BSC', 'https://bsc-dataseed.binance.org', True, SupportedBlockchain.BINANCE_SC),
+    )
+)], ids=['public-rpc'])
 @pytest.mark.parametrize('use_clean_caching_directory', [True])
 @pytest.mark.parametrize('should_mock_current_price_queries', [False])
 def test_find_uniswap_v3_position_price(
         database: DBHandler,
         inquirer_defi: Inquirer,
-        allow_optimism_routescan: None,
 ) -> None:
-    """Test that we get the correct price for Uniswap V3 position NFTs in all supported chains."""
+    """Value active liquidity and claimable tokens on each supported Uniswap V3 chain."""
+    inquirer_defi.set_oracles_order([CurrentPriceOracle.DEFILLAMA])
 
     def get_position_price(
             token_address: ChecksumEvmAddress,
@@ -2951,38 +2997,38 @@ def test_find_uniswap_v3_position_price(
 
     assert get_position_price(
         token_address=string_to_evm_address('0xC36442b4a4522E871399CD717aBDD847Ab11FE88'),
-        token_id='907907',
+        token_id='1428219',
         chain_id=ChainID.ETHEREUM,
-    ).is_close(FVal('3.99903'), max_diff='1e-5')
+    ).is_close(FVal('6910.39741'), max_diff='1e-5')
 
     assert get_position_price(
         token_address=string_to_evm_address('0xC36442b4a4522E871399CD717aBDD847Ab11FE88'),
-        token_id='4085191',
+        token_id='5811571',
         chain_id=ChainID.ARBITRUM_ONE,
-    ).is_close(FVal('26.70596'), max_diff='1e-5')
+    ).is_close(FVal('99.19091'), max_diff='1e-5')
 
     assert get_position_price(
         token_address=string_to_evm_address('0x03a520b32C04BF3bEEf7BEb72E919cf822Ed34f1'),
-        token_id='4318421',
+        token_id='7038079',
         chain_id=ChainID.BASE,
-    ).is_close(FVal('498.01916'), max_diff='1e-5')
+    ).is_close(FVal('5060.85681'), max_diff='1e-5')
 
     assert get_position_price(
         token_address=string_to_evm_address('0xC36442b4a4522E871399CD717aBDD847Ab11FE88'),
-        token_id='2387839',
+        token_id='3020522',
         chain_id=ChainID.POLYGON_POS,
-    ).is_close(FVal('641.52847'), max_diff='1e-5')
+    ).is_close(FVal('3194.57429'), max_diff='1e-5')
 
     assert get_position_price(
         token_address=string_to_evm_address('0xC36442b4a4522E871399CD717aBDD847Ab11FE88'),
-        token_id='929877',
+        token_id='1151657',
         chain_id=ChainID.OPTIMISM,
-    ).is_close(FVal('1010.99591'), max_diff='1e-5')
+    ).is_close(FVal('345.29325'), max_diff='1e-5')
     assert get_position_price(
         token_address=string_to_evm_address('0x7b8A01B39D58278b5DE7e48c8449c9f4F5170613'),
-        token_id='188693',
+        token_id='3024647',
         chain_id=ChainID.BINANCE_SC,
-    ).is_close(FVal('7219.93640'), max_diff='1e-5')
+    ).is_close(FVal('995.61779'), max_diff='1e-5')
 
 
 @pytest.mark.vcr(filter_query_parameters=['apikey'])

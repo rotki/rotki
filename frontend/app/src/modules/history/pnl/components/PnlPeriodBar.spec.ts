@@ -61,6 +61,8 @@ describe('pnl period bar', () => {
     expect(wrapper.find('[data-testid="pnl-older-year-2021"]').exists()).toBe(true);
     expect(wrapper.get('[data-testid="pnl-period-summary"]').text()).toContain('Jan 1, 2025 – Dec 31, 2025 · UTC · FIFO · USD');
 
+    expect(mountBar({ walletBased: true }).text()).toContain('history.pnl.cost_basis.wallet');
+    expect(mountBar({ walletBased: false }).text()).toContain('history.pnl.cost_basis.global');
     const withoutMethod = mountBar({ method: undefined, profitCurrency: undefined });
     expect(withoutMethod.get('[data-testid="pnl-period-summary"]').text()).not.toContain('FIFO');
   });

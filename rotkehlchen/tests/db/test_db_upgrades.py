@@ -5297,6 +5297,7 @@ def test_upgrade_db_53_to_54(
             'idx_event_cost_basis_bucket',
             'idx_event_cost_basis_timestamp_sequence',
             'idx_event_cost_basis_method',
+            'idx_event_cost_basis_asset_method',
         ):
             assert index_exists(cursor=cursor, name=index_name)
         assert cursor.execute(  # created with the text location of v54

@@ -248,6 +248,7 @@ const HistoricalBalanceProcessingDataWithSubtype = HistoricalBalanceProcessingDa
 const DataIssueRemediationDataWithSubtype = z.object({
   issueId: z.number().optional(),
   phase: z.enum(['running', 'completed']),
+  strategy: z.string().optional(),
   subtype: z.literal(SocketMessageProgressUpdateSubType.DATA_ISSUE_REMEDIATION),
 });
 

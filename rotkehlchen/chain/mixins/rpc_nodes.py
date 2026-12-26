@@ -109,7 +109,7 @@ class NodeRuntimeState:
     consecutive_failures: int = 0
 
 
-def _is_rate_limit_error(exc: Exception) -> bool:
+def _is_rate_limit_error(exc: Exception | str) -> bool:
     """Returns True when exc indicates the provider is rate-limiting us."""
     if isinstance(exc, requests.exceptions.HTTPError) and exc.response is not None:
         return exc.response.status_code in (429, 403)

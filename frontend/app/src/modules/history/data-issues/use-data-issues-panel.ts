@@ -96,7 +96,7 @@ export function useDataIssuesPanel(panelFilters: MaybeRefOrGetter<Filters>): Use
     return selected ? get(rows).find(row => row.issue.id === selected.id)?.spamAssessment : undefined;
   });
 
-  useDataIssuesPanelPolling(hasRemediatingRows, reloadAll);
+  useDataIssuesPanelPolling(hasRemediatingRows, reloadAll, refreshList);
 
   /**
    * Opens the resolve dialog on the issue whose card was acted on.

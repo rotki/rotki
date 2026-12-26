@@ -16,7 +16,7 @@ export type PnlBreakdownTab = typeof PnlBreakdownTab[keyof typeof PnlBreakdownTa
 
 export interface BreakdownTabConfig {
   columnLabelKey: MessageKey;
-  field: keyof PnlBreakdowns;
+  field: Exclude<keyof PnlBreakdowns, 'byAccount'>;
   tab: PnlBreakdownTab;
   tabLabelKey: MessageKey;
   testId: string;
@@ -198,6 +198,7 @@ export interface CostBasisEventsRouteOptions {
   eventTypes?: string[];
   fromTimestamp?: number;
   location?: string;
+  locationLabel?: string;
   toTimestamp?: number;
 }
 
@@ -210,6 +211,7 @@ export function buildCostBasisEventsRoute({
   eventTypes,
   fromTimestamp,
   location,
+  locationLabel,
   toTimestamp,
 }: CostBasisEventsRouteOptions): RouteLocationRaw {
   const query: Record<string, string | string[]> = {
@@ -226,6 +228,8 @@ export function buildCostBasisEventsRoute({
     query[HistoryEventFilterKeys.ASSET] = asset;
   if (location !== undefined)
     query[HistoryEventFilterKeys.LOCATION] = location;
+  if (locationLabel)
+    query.locationLabels = locationLabel;
   if (eventTypes !== undefined)
     query[HistoryEventFilterKeys.EVENT_TYPE] = eventTypes;
   if (eventSubtype !== undefined)

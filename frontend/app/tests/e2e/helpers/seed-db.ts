@@ -120,20 +120,34 @@ export function seedHistoricPrices(
 /**
  * Seeds tracked blockchain accounts into the user's encrypted DB.
  *
- * The account filter's options are the tracked addresses, so a filter test only needs the
- * accounts to exist, not their balances. Writing the rows directly avoids adding accounts
- * through the UI, which would pull in RPC mocking and a balance query for each one.
+ * @remarks
+ * For a fresh profile, `disableQueries` sets the entire disabled chain queries setting to
+ * these accounts so login skips their balance and transaction queries.
  */
 export function seedBlockchainAccounts(
   username: string,
   accounts: string[],
-  blockchain: string = 'ETH',
-  password: string = '1234',
+  { blockchain = 'ETH', disableQueries = false, password = '1234' }: {
+    blockchain?: string;
+    disableQueries?: boolean;
+    password?: string;
+  } = {},
 ): void {
-  seedUserDatabase(username, accounts.map(account => ({
+  const inserts: SeedInsert[] = accounts.map(account => ({
     table: 'blockchain_accounts',
     columns: ['blockchain', 'account'],
     values: [blockchain, account],
-    conflict: 'ignore' as const,
-  })), password);
+    conflict: 'ignore',
+  }));
+
+  if (disableQueries && accounts.length > 0) {
+    inserts.push({
+      table: 'settings',
+      columns: ['name', 'value'],
+      values: ['disabled_chain_queries', JSON.stringify({ [blockchain.toLowerCase()]: accounts })],
+      conflict: 'replace',
+    });
+  }
+
+  seedUserDatabase(username, inserts, password);
 }

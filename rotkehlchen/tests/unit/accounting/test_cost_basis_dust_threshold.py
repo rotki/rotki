@@ -723,6 +723,7 @@ def test_process_cost_basis_dust_disposal_and_threshold_reprocessing(
 
 
 @pytest.mark.accounting_update
+@pytest.mark.parametrize('db_settings', [{'wallet_based_cost_tracking': True}])
 def test_process_cost_basis_raised_threshold_and_matched_transfer_dust(
         database: DBHandler,
 ) -> None:

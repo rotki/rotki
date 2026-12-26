@@ -1,7 +1,17 @@
+import freezegun.api
 import pytest
 
 from rotkehlchen.chain.ethereum.modules.eth2.eth2 import Eth2
 from rotkehlchen.tests.utils.mock import patch_eth2_requests
+
+
+@pytest.fixture(name='beaconchain_proposal_clock')
+def fixture_beaconchain_proposal_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Full-history proposals can postdate the frozen report period. Keep the service
+    clock fixed at the actual test start so newly recorded finalized blocks are valid.
+    """
+    now = int(freezegun.api.real_time())
+    monkeypatch.setattr('rotkehlchen.externalapis.beaconchain.service.ts_now', lambda: now)
 
 
 @pytest.fixture(name='eth2_mock_data')

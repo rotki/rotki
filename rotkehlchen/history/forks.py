@@ -18,6 +18,14 @@ if TYPE_CHECKING:
 FORK_SEQUENCE_INDEX: Final = -1
 
 
+def is_prefork_bch(location: str, asset: str, timestamp: TimestampMS) -> bool:
+    """BCH nodes return Bitcoin chain history before the split, priced in BTC."""
+    return (
+        location == LOCATION_BITCOIN_CASH and asset == 'BCH' and
+        timestamp < BTC_BCH_FORK_TS * 1000
+    )
+
+
 class AssetFork(NamedTuple):
     timestamp: TimestampMS
     genesis: Timestamp

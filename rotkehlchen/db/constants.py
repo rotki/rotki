@@ -44,6 +44,7 @@ class InternalTxSource(DBIntEnumMixIn):
 
 # -- history_events_mappings values --
 HISTORY_MAPPING_KEY_STATE: Final = 'state'
+HISTORY_MAPPING_KEY_MEV_SEQUENCE: Final = 'mev_original_sequence'
 LP_PROFIT_EXTRA_DATA_KEY: Final = 'lp_profit'
 LP_PROFIT_STALE_FLAG: Final = 'lp_profit_stale'
 
@@ -81,6 +82,7 @@ COST_BASIS_SETTINGS: Final = (
     'include_fees_in_cost_basis',
     'eth_staking_taxable_after_withdrawal_enabled',
     'cost_basis_method',
+    'wallet_based_cost_tracking',
     'lp_profit_calculation_method',
     'taxfree_after_period',
     'main_currency',

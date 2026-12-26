@@ -68,6 +68,16 @@ describe('accountingSettingsDisplay', () => {
     expect(disabled.get('[data-testid="setting-taxfree_after_period"]').text()).toContain('account_settings_display.no');
   });
 
+  it.each([true, false])('should show wallet-based cost tracking as %s from the report', (enabled) => {
+    const wrapper = mountDisplay({
+      accountingSettings: makeDisplaySettings({ walletBasedCostTracking: enabled }),
+      testIdPrefix: 'pnl-setting',
+    });
+    expect(wrapper.get('[data-testid="pnl-setting-wallet_based_cost_tracking"]').text()).toContain(
+      enabled ? 'account_settings_display.yes' : 'account_settings_display.no',
+    );
+  });
+
   it('should support optional fields and a zero taxfree period', () => {
     const wrapper = mountDisplay({
       accountingSettings: makeDisplaySettings({

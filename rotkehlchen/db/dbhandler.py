@@ -346,6 +346,9 @@ class DBHandler:
         # tracks, in memory, which chains may have transactions pending receipt fetching or
         # decoding so the periodic scheduler can skip its full-table "is there work?" scans
         self.pending_txs_tracker = PendingTransactionsTracker()
+        # Writers that can replace an already stored EVM transaction, its authorizations
+        # or its fee invalidate outstanding decode batches before committing.
+        self.evm_transaction_generation = 0
         self.password = password
         try:
             self._connect()
@@ -930,7 +933,13 @@ class DBHandler:
             return
 
         with self.conn.write_ctx() as write_cursor:
-            if self.get_static_cache(
+            # Before the setting existed all results were per-wallet, even though the
+            # calculation version is unchanged. Record the default and rebuild them once.
+            write_cursor.execute(
+                'INSERT OR IGNORE INTO settings(name, value) VALUES(?, ?)',
+                ('wallet_based_cost_tracking', str(DBSettings.wallet_based_cost_tracking)),
+            )
+            if write_cursor.rowcount == 0 and self.get_static_cache(
                 cursor=write_cursor,
                 name=DBCacheStatic.COST_BASIS_CALCULATION_VERSION,
             ) == str(COST_BASIS_CALCULATION_VERSION):
@@ -970,7 +979,11 @@ class DBHandler:
         )
         previous_settings = (
             self.get_settings(write_cursor)
-            if is_accounting_update_enabled() or settings.lp_profit_calculation_method is not None
+            if (
+                is_accounting_update_enabled() or
+                settings.lp_profit_calculation_method is not None or
+                settings.wallet_based_cost_tracking is not None
+            )
             else None
         )
         settings_dict = settings.serialize()
@@ -1077,6 +1090,7 @@ class DBHandler:
             DBCacheStatic.STALE_BALANCES_MODIFICATION_TS,
             DBCacheStatic.HISTORICAL_BALANCES_CALCULATION_VERSION,
             DBCacheStatic.HISTORICAL_BALANCE_SINGLE_EXCHANGE_LABELS,
+            DBCacheStatic.HISTORICAL_BALANCE_ASSET_REPLACEMENTS,
             DBCacheStatic.STALE_COST_BASIS_FROM_TS,
             DBCacheStatic.STALE_COST_BASIS_MODIFICATION_TS,
             DBCacheStatic.COST_BASIS_PASS_PROCESSED_TS,
@@ -1110,6 +1124,7 @@ class DBHandler:
                 DBCacheStatic.STALE_BALANCES_MODIFICATION_TS,
                 DBCacheStatic.HISTORICAL_BALANCES_CALCULATION_VERSION,
                 DBCacheStatic.HISTORICAL_BALANCE_SINGLE_EXCHANGE_LABELS,
+                DBCacheStatic.HISTORICAL_BALANCE_ASSET_REPLACEMENTS,
                 DBCacheStatic.STALE_COST_BASIS_FROM_TS,
                 DBCacheStatic.STALE_COST_BASIS_MODIFICATION_TS,
                 DBCacheStatic.COST_BASIS_PASS_PROCESSED_TS,

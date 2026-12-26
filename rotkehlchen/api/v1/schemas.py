@@ -52,6 +52,7 @@ from rotkehlchen.chain.ethereum.modules.lido_csm.constants import LidoCsmStaking
 from rotkehlchen.chain.ethereum.modules.nft.structures import NftLpHandling
 from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAccountingTreatment
 from rotkehlchen.chain.evm.decoding.ens.utils import is_valid_ens_name
+from rotkehlchen.chain.evm.decoding.uniswap.v3.constants import UNISWAP_V3_NFT_MANAGER_ADDRESSES
 from rotkehlchen.chain.evm.names import maybe_resolve_name
 from rotkehlchen.chain.evm.nft_metadata import STORED_IMAGE_RE
 from rotkehlchen.chain.evm.types import EvmIndexer, SerializableChainIndexerOrder
@@ -2049,6 +2050,7 @@ class ModifiableSettingsSchema(Schema):
     auto_create_calendar_reminders = fields.Boolean(load_default=None)
     auto_create_profit_events = fields.Boolean(load_default=None)
     use_asset_collections_in_cost_basis = fields.Boolean(load_default=None)
+    wallet_based_cost_tracking = fields.Boolean(load_default=None)
     ask_user_upon_size_discrepancy = fields.Boolean(load_default=None)
     auto_detect_tokens = fields.Boolean(load_default=None)
     csv_export_delimiter = EmptyAsNoneStringField(
@@ -2191,6 +2193,7 @@ class ModifiableSettingsSchema(Schema):
             suppress_missing_key_msg_services=data['suppress_missing_key_msg_services'],
             auto_create_profit_events=data['auto_create_profit_events'],
             use_asset_collections_in_cost_basis=data['use_asset_collections_in_cost_basis'],
+            wallet_based_cost_tracking=data['wallet_based_cost_tracking'],
             internal_txs_to_repull=data['internal_txs_to_repull'],
             internal_tx_conflict_repull_frequency=data['internal_tx_conflict_repull_frequency'],
             mcp_privacy_mode=data['mcp_privacy_mode'],
@@ -4284,6 +4287,14 @@ class RpcNodeListDeleteSchema(Schema):
     def __init__(self, dbhandler: DBHandler) -> None:
         super().__init__()
         self.dbhandler = dbhandler
+
+
+class DetectUniswapV3PositionsSchema(AsyncQueryArgumentSchema):
+    address = EvmAddressField(required=True)
+    blockchain = BlockchainField(
+        required=True,
+        allow_only=[chain.to_blockchain() for chain in UNISWAP_V3_NFT_MANAGER_ADDRESSES],
+    )
 
 
 class DetectTokensSchema(
