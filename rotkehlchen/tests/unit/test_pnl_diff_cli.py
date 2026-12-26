@@ -281,6 +281,8 @@ def test_pnl_diff_isolated_capture_replay(
     checkpoint = json.loads((output / 'history_vs_checkpoint.json').read_text())
     assert checkpoint['different'] is False
     assert checkpoint['failures'] == []
+    assert Result.load(output / 'checkpoint.json').details['checkpoint_used'] is None
+    assert 'No earlier cost basis checkpoint was available' in run.stdout
     assert 'sale' not in (output / 'summary.md').read_text()
 
     review = _cli(
@@ -690,11 +692,24 @@ def test_pnl_review_migrated_group(
         read_manifest(output)
 
 
-@pytest.mark.parametrize('pending', ['balances', 'cost_basis', 'neither'])
-def test_pnl_replay_settles_pending_work(
-        database: DBHandler,
-        pending: str,
+@pytest.mark.parametrize(('available', 'used', 'message'), [
+    (None, None, 'No earlier cost basis checkpoint was available'),
+    (20, None, 'did not use one'),
+    (20, 10, 'restored an earlier cost basis checkpoint'),
+    (20, 20, 'restored the latest available cost basis checkpoint'),
+])
+def test_pnl_checkpoint_summary(
+        available: int | None,
+        used: int | None,
+        message: str,
 ) -> None:
+    result = Result(details={'checkpoint_available': available, 'checkpoint_used': used})
+    assert message in cli._checkpoint_note(result)
+    result.failures.append('incomplete')
+    assert 'incremental pass failed' in cli._checkpoint_note(result)
+
+
+def _prepare_replay_events(database: DBHandler) -> None:
     _load_default_accounting_rules(database)
     with database.user_write() as cursor:
         database.set_settings(cursor, ModifiableDBSettings(auto_create_profit_events=False))
@@ -706,6 +721,14 @@ def test_pnl_replay_settles_pending_work(
         ])
     database.invalidate_outdated_historical_balances()
     database.invalidate_outdated_cost_basis()
+
+
+@pytest.mark.parametrize('pending', ['balances', 'cost_basis', 'neither'])
+def test_pnl_replay_settles_pending_work(
+        database: DBHandler,
+        pending: str,
+) -> None:
+    _prepare_replay_events(database)
     with (
         patch('rotkehlchen.tasks.cost_basis.PriceHistorian') as prices,
         patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', 1),
@@ -725,9 +748,60 @@ def test_pnl_replay_settles_pending_work(
         assert replay.details['seeded'] is (pending != 'neither')
         assert replay.details['replay_from_ms'] == ts(30) * 1000
         assert 0 < replay.details['checkpoint_available'] <= replay.details['replay_from_ms']
+        assert replay.details['checkpoint_used'] == replay.details['checkpoint_available']
     with database.conn.read_ctx() as cursor:
         for key in (DBCacheStatic.STALE_BALANCES_FROM_TS, DBCacheStatic.STALE_COST_BASIS_FROM_TS):
             assert database.get_static_cache(cursor, key) is None
+
+
+@pytest.mark.parametrize(('case', 'expected'), [
+    ('other_method', None),
+    ('orphan', 20),
+    ('no_checkpoint', None),
+])
+def test_pnl_replay_records_the_accepted_checkpoint(
+        database: DBHandler,
+        case: str,
+        expected: int | None,
+) -> None:
+    _prepare_replay_events(database)
+    with (
+        patch('rotkehlchen.tasks.cost_basis.PriceHistorian') as prices,
+        patch(
+            'rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL',
+            10 if case == 'no_checkpoint' else 1,
+        ),
+    ):
+        prices.return_value.query_historical_price.return_value = Price(ONE)
+        history._process(database, initial := Result())
+        assert not initial.failures
+        if case == 'other_method':
+            with database.user_write() as cursor:
+                state = json.loads(cursor.execute(
+                    'SELECT state FROM cost_basis_checkpoints WHERE timestamp=?',
+                    (ts(30) * 1000,),
+                ).fetchone()[0])
+                state['method'] = 'lifo' if state['method'] == 'fifo' else 'fifo'
+                cursor.execute(
+                    'UPDATE cost_basis_checkpoints SET state=? WHERE timestamp=?',
+                    (json.dumps(state), ts(30) * 1000),
+                )
+
+        # A deserialized checkpoint can still be rejected by the transfer match check.
+        with patch(
+            'rotkehlchen.accounting.cost_basis.matched_transfers.'
+            'AssetMovementMatches.check_checkpoint',
+            side_effect=[(None, True), (None, False)] if case == 'orphan' else [],
+        ) as validate:
+            history._replay(database, ts(40), replay := Result())
+
+    assert not replay.failures
+    assert replay.details['seeded'] is False
+    assert validate.call_count == (2 if case == 'orphan' else 0)
+    assert replay.details['checkpoint_available'] == (
+        None if case == 'no_checkpoint' else ts(30) * 1000
+    )
+    assert replay.details['checkpoint_used'] == (None if expected is None else ts(expected) * 1000)
 
 
 @pytest.mark.parametrize('use_in_memory_globaldb', [False])
@@ -780,7 +854,7 @@ def test_pnl_incomplete_processing(
     monkeypatch.setattr(
         history, 'process_historical_balances', lambda *a, **kw: failed_stage != 'balances',
     )
-    monkeypatch.setattr(history, 'process_cost_basis', lambda *a: False)
+    monkeypatch.setattr(history, 'process_cost_basis', lambda *a, **kw: False)
     result = Result()
     history._process(database, result)
     assert result.failures == [

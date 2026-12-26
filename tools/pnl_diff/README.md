@@ -36,8 +36,13 @@ accounting flag inside the workers.
   event through the report end stale. It finishes pending work and seeds missing
   materializations first, so an older pending edit cannot widen the replay window.
   Small histories may have no earlier checkpoint. Check `checkpoint.json` for
-  `seeded`, `replay_from_ms` and `checkpoint_available`. An available checkpoint
-  can still be bypassed if the engine needs to replay an earlier transfer.
+  `details.seeded` and `details.replay_from_ms`. The latest candidate at that
+  boundary is `details.checkpoint_available`. The timestamp the incremental pass
+  actually restored is `details.checkpoint_used`. Both are Unix milliseconds.
+  A transfer can force the engine to step back to an earlier checkpoint or to
+  proceed without one (`null`). The summary reports which path ran. Equal results
+  without a restore do not exercise checkpoint recovery. Older runs without
+  `checkpoint_used` only record availability.
 
 **Keep the entire run private.** It contains an encrypted copy of the user database,
 a global database, plaintext financial data, group identifiers, prices and possibly

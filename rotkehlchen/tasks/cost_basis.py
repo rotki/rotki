@@ -183,7 +183,7 @@ from rotkehlchen.utils.misc import ts_ms_to_sec, ts_now, ts_sec_to_ms
 from rotkehlchen.utils.mixins.lockable import skip_if_running
 
 if TYPE_CHECKING:
-    from collections.abc import Generator, Mapping, Sequence
+    from collections.abc import Callable, Generator, Mapping, Sequence
 
     from rotkehlchen.accounting.cost_basis.lots import SpendResult
     from rotkehlchen.chain.aggregator import ChainsAggregator
@@ -3793,13 +3793,19 @@ def _earliest_straddling_group_ts(
 
 
 @skip_if_running
-def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) -> bool:
+def process_cost_basis(
+        database: DBHandler,
+        msg_aggregator: MessagesAggregator,
+        *,
+        on_checkpoint_restored: Callable[[TimestampMS], None] | None = None,
+) -> bool:
     """Materialize the cost basis of the history events that are stale.
 
     Processes everything on the first pass, and afterwards only from the stale marker forward.
     Rows of another cost basis method mean the method changed, which redoes everything. A pass
     that only redoes a part starts from the last checkpoint of the lots before that part, so
-    it reads and replays only the events after the checkpoint.
+    it reads and replays only the events after the checkpoint. Notify the optional observer
+    once a checkpoint has passed validation, including the transfer match check.
 
     Returns True on completion, or False after a concurrent deletion or transient price
     failure. The stale marker is kept so the next pass redoes the affected range. The
@@ -4010,6 +4016,8 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
                     continue
 
                 start_ts = candidate_start_ts
+                if on_checkpoint_restored is not None:
+                    on_checkpoint_restored(start_ts)
                 if restored_events_since_interval > 0:
                     restored_terminal_ts = start_ts
                     events_since_interval = restored_events_since_interval
