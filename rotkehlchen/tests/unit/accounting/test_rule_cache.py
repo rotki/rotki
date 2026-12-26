@@ -7,17 +7,18 @@ from rotkehlchen.tests.fixtures import accounting
 
 
 @pytest.mark.parametrize(('in_ci', 'first_file', 'needs_download'), [
-    (False, '{"accounting_rules": []}', False),
-    (True, '{"accounting_rules": []}', False),
+    (False, b'{"accounting_rules": []}', False),
+    (True, b'{"accounting_rules": []}', False),
     (True, None, True),
-    (True, '{', True),
-    (True, '{"accounting_rules": null}', True),
+    (True, b'{', True),
+    (True, b'\xff', True),
+    (True, b'{"accounting_rules": null}', True),
 ])
 def test_accounting_rules_cache(
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
         in_ci: bool,
-        first_file: str | None,
+        first_file: bytes | None,
         needs_download: bool,
 ) -> None:
     """Reuse restored rules and repair only the missing or invalid version."""
@@ -33,7 +34,7 @@ def test_accounting_rules_cache(
         (rules_dir / f'v{version}.json').write_text('{"accounting_rules": []}', encoding='utf-8')
     rules_file = rules_dir / 'v1.json'
     if first_file is not None:
-        rules_file.write_text(first_file, encoding='utf-8')
+        rules_file.write_bytes(first_file)
 
     with (
         patch.object(Path, 'home', return_value=tmp_path),

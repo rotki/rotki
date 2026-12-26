@@ -214,7 +214,7 @@ def _ensure_accounting_rules(version: int) -> Path:
     rules_file.parent.mkdir(exist_ok=True, parents=True)
     try:
         _read_rules_from_file(rules_file)
-    except (OSError, json.JSONDecodeError, KeyError, TypeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError):
         _download_rules_file(version=version, rules_file=rules_file)
 
     return rules_file
