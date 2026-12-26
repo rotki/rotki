@@ -19,6 +19,7 @@ from rotkehlchen.api.websockets.typedefs import (
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.assets.types import AssetFlag
 from rotkehlchen.balances.dust import clamp_dust_negative_balance, is_dust_shortfall
+from rotkehlchen.chain.ethereum.modules.eigenlayer.constants import CPT_EIGENLAYER
 from rotkehlchen.chain.evm.decoding.compound.v3.constants import CPT_COMPOUND_V3
 from rotkehlchen.chain.evm.decoding.cowswap.constants import CPT_COWSWAP
 from rotkehlchen.chain.evm.decoding.curve.constants import CPT_CURVE
@@ -574,6 +575,16 @@ class Bucket(NamedTuple):
             event_key in DUAL_BUCKET_TRANSFER_EVENTS and
             address is not None
         ):
+            # EigenLayer marks native receipts as transfers but keeps the recipient as the label.
+            if (
+                counterparty == CPT_EIGENLAYER and
+                event.event_subtype == HistoryEventSubType.NONE and
+                location == LOCATION_ETHEREUM and
+                event.asset == A_ETH and
+                location_label is not None
+            ):
+                location_label, address = address, location_label
+
             return BucketEffectRule.OWNED_ADDRESS_TRANSFER, [
                 (cls(
                     location=location,
