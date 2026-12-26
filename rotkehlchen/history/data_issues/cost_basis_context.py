@@ -15,20 +15,27 @@ correlates active ``missing_cost_basis`` issues per canonical bucket key
 Drive each lookup from the target buckets. Reversing the join scans json_each once per issue.
 """
 import json
+from itertools import groupby
+from operator import itemgetter
 from typing import TYPE_CHECKING, Any, Final
 
+from rotkehlchen.constants import ZERO
+from rotkehlchen.db.cache import DBCacheStatic
 from rotkehlchen.db.event_metrics import BALANCE_REPLAY_SEQUENCE
+from rotkehlchen.fval import FVal
 from rotkehlchen.history.data_issues.bucket_state import BucketKey, make_bucket_key
 from rotkehlchen.history.data_issues.constants import OPEN_ISSUE_STATES, IssueKind
 from rotkehlchen.history.data_issues.types import (
     CostBasisBalanceMismatch,
     CostBasisBalanceStop,
+    CostBasisRebaseReconciliation,
     CostBasisShortfallSummary,
     MissingCostBasisContext,
     MissingCostBasisGroup,
     MissingCostBasisSummary,
 )
 from rotkehlchen.locations.types import LocationIdentifier
+from rotkehlchen.types import EventMetricKey
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Sequence
@@ -267,6 +274,92 @@ def get_missing_cost_basis_contexts(
     }
 
 
+def _rebase_reconciliations(
+        cursor: DBCursor,
+        issues: Sequence[DataIssue],
+) -> dict[int, CostBasisRebaseReconciliation]:
+    """Compare open shortfalls with the one wallet measurement at their timestamp.
+
+    The balance pass reconciles only after the last movement at a timestamp, which can
+    even span several blocks. A measurement is shared by the affected issues, including
+    rows outside the requested page. It cannot assign an acquisition to a particular spend.
+    """
+    targets = {
+        (issue.location, issue.location_label, issue.asset, issue.ts_start)
+        for issue in issues if issue.location_label and not issue.protocol
+    }
+    if len(targets) == 0:
+        return {}
+
+    # Start with exact indexed metric lookups. Only matched timestamps need a search
+    # for sibling shortfalls. Discard stale, incomplete and ambiguous measurements.
+    rows = cursor.execute(
+        'WITH targets(location, label, asset, ts) AS ('
+        "SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'), "
+        "json_extract(value, '$[2]'), json_extract(value, '$[3]') FROM json_each(?)"
+        '), measurements AS ('
+        'SELECT m.id, m.location, m.location_label, m.asset, m.timestamp, m.event_identifier, '
+        'm.metric_value, m.sequence_index FROM targets t CROSS JOIN event_metrics m '
+        'ON m.metric_key=? AND m.location=t.location AND m.location_label=t.label '
+        'AND m.protocol IS NULL AND m.asset=t.asset AND m.timestamp=t.ts '
+        'WHERE NOT EXISTS (SELECT 1 FROM key_value_cache WHERE name IN (?, ?) '
+        'AND CAST(value AS INTEGER)<=t.ts) '
+        'AND NOT EXISTS (SELECT 1 FROM key_value_cache WHERE name=?) '
+        'GROUP BY m.location, m.location_label, m.asset, m.timestamp HAVING COUNT(*)=1'
+        ') SELECT m.id, m.event_identifier, m.timestamp, m.metric_value, d.id, d.payload_json, '
+        f'({BALANCE_REPLAY_SEQUENCE}, he.identifier)<=(m.sequence_index, m.event_identifier) '
+        'FROM measurements m CROSS JOIN history_events he ON he.timestamp=m.timestamp '
+        'CROSS JOIN data_issues d INDEXED BY idx_data_issues_event_identifier '
+        'ON d.event_identifier=he.identifier AND d.location=m.location '
+        "AND d.location_label=m.location_label AND d.protocol='' AND d.asset=m.asset "
+        'AND d.ts_start=m.timestamp AND d.kind=? '
+        f'AND d.state IN ({_OPEN_STATE_PLACEHOLDERS}) '
+        'WHERE EXISTS (SELECT 1 FROM event_metrics b WHERE b.event_identifier=m.event_identifier '
+        'AND b.metric_key=? AND b.location=m.location AND b.location_label=m.location_label '
+        'AND b.protocol IS NULL AND b.asset=m.asset AND b.timestamp=m.timestamp '
+        'AND b.sequence_index=m.sequence_index) '
+        'ORDER BY m.id',
+        (
+            json.dumps(list(targets)), EventMetricKey.REBASE_YIELD.serialize(),
+            DBCacheStatic.STALE_BALANCES_FROM_TS.value,
+            DBCacheStatic.STALE_COST_BASIS_FROM_TS.value,
+            DBCacheStatic.INCOMPLETE_BALANCE_METRICS.value,
+            IssueKind.MISSING_COST_BASIS.value, *_OPEN_STATE_VALUES,
+            EventMetricKey.BALANCE.serialize(),
+        ),
+    )
+    result: dict[int, CostBasisRebaseReconciliation] = {}
+    for (_, event_id, timestamp, delta), group in groupby(rows, key=itemgetter(0, 1, 2, 3)):
+        # A spend with no known block can follow the last verified balance. Keep
+        # it in the group so even a one-row page withholds the partial comparison.
+        shortfalls = {
+            row[4]: _extract_uncovered_amount(row[5]) if row[6] else None for row in group
+        }
+        try:
+            adjustment = FVal(delta)
+            amounts = [FVal(amount) for amount in shortfalls.values() if amount is not None]
+        except ValueError:
+            continue  # Malformed legacy quantities cannot support a comparison.
+        if (
+            len(amounts) != len(shortfalls) or not adjustment.num.is_finite() or
+            any(not amount.num.is_finite() or amount <= ZERO for amount in amounts)
+        ):
+            continue
+
+        uncovered = sum(amounts, ZERO)
+        reconciliation = CostBasisRebaseReconciliation(
+            event_identifier=event_id,
+            timestamp=timestamp,
+            adjustment=str(adjustment),
+            uncovered_amount=str(uncovered),
+            unexplained_amount=str(max(ZERO, uncovered - max(ZERO, adjustment))),
+            shortfalls_count=len(shortfalls),
+        )
+        for issue_id in shortfalls:
+            result[issue_id] = reconciliation
+    return result
+
+
 def get_missing_cost_basis_contexts_for_issues(
         cursor: DBCursor,
         issues: Sequence[DataIssue],
@@ -288,9 +381,12 @@ def get_missing_cost_basis_contexts_for_issues(
     if len(missing_keys) != 0:
         bucket_contexts.update(get_missing_cost_basis_contexts(cursor, missing_keys))
 
+    reconciliations = _rebase_reconciliations(cursor, active_basis_issues)
     result: dict[int, MissingCostBasisContext] = {}
     for issue in active_basis_issues:
         if (context := bucket_contexts.get(_bucket_key_for_issue(issue))) is not None:
+            if (measurement := reconciliations.get(issue.id)) is not None:
+                context = {**context, 'rebase_reconciliation': measurement}
             result[issue.id] = context
     return result
 

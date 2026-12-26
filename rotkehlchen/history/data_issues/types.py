@@ -138,10 +138,21 @@ class CostBasisBalanceMismatch(TypedDict):
     observed_at: int
 
 
+class CostBasisRebaseReconciliation(TypedDict):
+    """One balance adjustment and the active wallet shortfalls at the same timestamp."""
+    event_identifier: int
+    timestamp: int
+    adjustment: str
+    uncovered_amount: str
+    unexplained_amount: str
+    shortfalls_count: int
+
+
 class MissingCostBasisContext(TypedDict):
     """Bucket-level root-cause context attached to an active missing_cost_basis issue."""
     first_shortfall: CostBasisShortfallSummary
     open_issues_count: int
+    rebase_reconciliation: NotRequired[CostBasisRebaseReconciliation]
     balance_stop: CostBasisBalanceStop | None
     balance_mismatch: CostBasisBalanceMismatch | None
 

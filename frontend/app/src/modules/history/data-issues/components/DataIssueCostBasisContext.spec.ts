@@ -1,10 +1,10 @@
-import type { DataIssue } from '@/modules/history/data-issues/schemas';
 import { createTestingPinia } from '@pinia/testing';
 import { bigNumberify } from '@rotki/common';
 import { mount } from '@vue/test-utils';
 import { describe, expect, it, vi } from 'vitest';
 import DataIssueCostBasisContext from '@/modules/history/data-issues/components/DataIssueCostBasisContext.vue';
 import { IssueKind, IssueSeverity, IssueState } from '@/modules/history/data-issues/constants';
+import { type DataIssue, MissingCostBasisContext } from '@/modules/history/data-issues/schemas';
 
 function makeIssue(overrides: Partial<DataIssue> = {}): DataIssue {
   return {
@@ -42,6 +42,44 @@ function mountContext(issue: DataIssue): ReturnType<typeof mount> {
 }
 
 describe('dataIssueCostBasisContext', () => {
+  it.each([1, 2])('should show one provisional balance adjustment for %i shortfalls at the same time', (count) => {
+    const timestamp = 1_759_800_000_000;
+    const issue = makeIssue({
+      missingCostBasisContext: MissingCostBasisContext.parse({
+        balanceMismatch: null,
+        balanceStop: null,
+        firstShortfall: { eventIdentifier: 1, issueId: 5259, timestamp, uncoveredAmount: '0.75' },
+        openIssuesCount: count,
+        rebaseReconciliation: {
+          adjustment: '0.50',
+          eventIdentifier: 2,
+          shortfallsCount: count,
+          timestamp,
+          uncoveredAmount: count === 1 ? '0.75' : '1.75',
+          unexplainedAmount: count === 1 ? '0.25' : '1.25',
+        },
+      }),
+    });
+    const text = mountContext(issue).get('[data-testid=data-issue-rebase-reconciliation]').text();
+    expect(text).toContain('data_issues.cost_basis.rebase.provisional');
+    expect(text).toContain('0.5');
+    expect(text).toContain(count === 1 ? '0.75' : '1.75');
+    expect(text).toContain(count === 1 ? '0.25' : '1.25');
+    expect(text.includes('data_issues.cost_basis.rebase.shared')).toBe(count > 1);
+  });
+
+  it('should render no adjustment without a measured balance', () => {
+    const issue = makeIssue({
+      missingCostBasisContext: {
+        balanceMismatch: null,
+        balanceStop: null,
+        firstShortfall: { eventIdentifier: 1, issueId: 5259, timestamp: 1_759_800_000_000, uncoveredAmount: bigNumberify('1') },
+        openIssuesCount: 1,
+      },
+    });
+    expect(mountContext(issue).find('[data-testid=data-issue-rebase-reconciliation]').exists()).toBe(false);
+  });
+
   it('should render the negative-balance stop alert and emit open-issue for its issue id', async () => {
     const issue = makeIssue({
       missingCostBasisContext: {

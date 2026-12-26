@@ -64,6 +64,36 @@ function isOutsideReport(timestampMs: number): boolean {
 
 <template>
   <template v-if="context">
+    <RuiAlert
+      v-if="context.rebaseReconciliation"
+      type="info"
+      class="mt-1"
+      data-testid="data-issue-rebase-reconciliation"
+    >
+      <div class="flex flex-col gap-2 text-xs">
+        <p class="font-medium text-rui-text">
+          {{ t('data_issues.cost_basis.rebase.title') }}
+        </p>
+        <p v-if="context.rebaseReconciliation.shortfallsCount > 1">
+          {{ t('data_issues.cost_basis.rebase.shared', { count: formatCount(context.rebaseReconciliation.shortfallsCount) }) }}
+        </p>
+        <dl class="grid grid-cols-[1fr_auto] gap-x-3 gap-y-1">
+          <dt>{{ t('data_issues.cost_basis.rebase.uncovered') }}</dt>
+          <dd class="text-right">
+            <ValueDisplay :value="context.rebaseReconciliation.uncoveredAmount" />
+          </dd>
+          <dt>{{ t('data_issues.cost_basis.rebase.adjustment') }}</dt>
+          <dd class="text-right">
+            <ValueDisplay :value="context.rebaseReconciliation.adjustment" />
+          </dd>
+          <dt>{{ t('data_issues.cost_basis.rebase.unexplained') }}</dt>
+          <dd class="text-right">
+            <ValueDisplay :value="context.rebaseReconciliation.unexplainedAmount" />
+          </dd>
+        </dl>
+        <p>{{ t('data_issues.cost_basis.rebase.provisional') }}</p>
+      </div>
+    </RuiAlert>
     <p
       v-if="stop && stop.issueId === null && !stop.groupIdentifier"
       class="text-xs text-rui-text-secondary"

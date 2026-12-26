@@ -3339,6 +3339,14 @@
       "no_divergence_hint": "Recorded balances matched through the last available checkpoint. Check incoming transfers between that checkpoint and the uncovered spend, as well as acquisitions and accounting rules.",
       "other_corrections": "Other corrections for this event",
       "outside_report": "Outside report period",
+      "rebase": {
+        "adjustment": "Balance adjustment",
+        "provisional": "The on-chain balance cannot tell when you acquired the units or what they cost. P&L stays provisional. This check adds no income.",
+        "shared": "These totals cover {count} open shortfalls for this wallet and asset at the same time. Count the adjustment only once.",
+        "title": "Rebasing token balance check",
+        "uncovered": "Units without cost basis",
+        "unexplained": "Minimum unexplained units"
+      },
       "review_balance_mismatch": "Review balance mismatch",
       "review_first_shortfall": "Review first shortfall",
       "review_negative_balance": "Review negative balance",

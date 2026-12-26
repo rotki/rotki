@@ -107,6 +107,14 @@ export const MissingCostBasisContext = z.object({
   balanceStop: CostBasisBalanceStop.nullable(),
   firstShortfall: CostBasisShortfallSummary,
   openIssuesCount: z.number(),
+  rebaseReconciliation: z.object({
+    adjustment: NumericString,
+    eventIdentifier: z.number(),
+    shortfallsCount: z.number(),
+    timestamp: z.number(),
+    uncoveredAmount: NumericString,
+    unexplainedAmount: NumericString,
+  }).optional(),
 });
 
 export type MissingCostBasisContext = z.infer<typeof MissingCostBasisContext>;
