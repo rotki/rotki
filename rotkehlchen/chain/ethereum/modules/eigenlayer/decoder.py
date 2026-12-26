@@ -213,6 +213,9 @@ class EigenlayerDecoder(CliqueAirdropDecoderInterface, ReloadableDecoderMixin):
         return DEFAULT_EVM_DECODING_OUTPUT
 
     def decode_eigenpod_manager_events(self, context: DecoderContext) -> EvmDecodingOutput:
+        if not context.tx_log.topics:
+            return DEFAULT_EVM_DECODING_OUTPUT
+
         if context.tx_log.topics[0] == POD_DEPLOYED:
             return self.decode_eigenpod_creation(context)
         elif context.tx_log.topics[0] == POD_SHARES_UPDATED:
@@ -221,11 +224,17 @@ class EigenlayerDecoder(CliqueAirdropDecoderInterface, ReloadableDecoderMixin):
         return DEFAULT_EVM_DECODING_OUTPUT
 
     def decode_eigenpod_shares_updated(self, context: DecoderContext) -> EvmDecodingOutput:
-        if not self.base.is_tracked(owner := bytes_to_address(context.tx_log.topics[1])):
+        if (
+            len(context.tx_log.topics) != 2 or len(context.tx_log.topics[1]) != 32 or
+            context.tx_log.topics[1][:12] != bytes(12) or len(context.tx_log.data) != 32 or
+            not self.base.is_tracked(owner := bytes_to_address(context.tx_log.topics[1]))
+        ):
             return DEFAULT_EVM_DECODING_OUTPUT
 
-        shares_delta = int.from_bytes(context.tx_log.data[0:32])
-        notes = f'{"Restake" if shares_delta > 0 else "Unstake"} {from_wei(shares_delta)} ETH'
+        if (delta := int.from_bytes(context.tx_log.data, signed=True)) == 0:
+            notes = 'No change in restaked ETH'
+        else:
+            notes = f'{"Restake" if delta > 0 else "Unstake"} {from_wei(abs(delta))} ETH'
         if context.transaction.from_address != owner:
             notes += f' for {owner}'
         event = self.base.make_event_from_transaction(
@@ -274,23 +283,75 @@ class EigenlayerDecoder(CliqueAirdropDecoderInterface, ReloadableDecoderMixin):
 
         return DEFAULT_EVM_DECODING_OUTPUT
 
+    def _redemptions_for_request(
+            self,
+            context: DecoderContext,
+            pod_owner: ChecksumEvmAddress,
+            amount: FVal,
+    ) -> tuple[int, int]:
+        """Match one batch of redemptions to the following router request."""
+        pod = next((
+            address for address, owner in self.eigenpod_owner_mapping.items() if owner == pod_owner
+        ), None)
+        emitter = None
+        partial = full = partial_gwei = full_gwei = 0
+        # Receipt logs are ordered by log index. Skip later batches without scanning them.
+        stop = bisect_left(context.all_logs, context.tx_log.log_index, key=lambda x: x.log_index)
+        for i in reversed(range(stop)):
+            if not (entry := context.all_logs[i]).topics:
+                continue
+            if (
+                entry.address == context.tx_log.address and
+                entry.topics[0] == DELAYED_WITHDRAWALS_CREATED
+            ):
+                break  # Even another owner's request ends the preceding batch.
+
+            if (
+                entry.topics[0] not in (PARTIAL_WITHDRAWAL_REDEEMED, FULL_WITHDRAWAL_REDEEMED) or
+                len(entry.topics) != 2 or entry.topics[1] != context.tx_log.data[32:64] or
+                len(entry.data) != 96 or (gwei := int.from_bytes(entry.data[64:])) == 0 or
+                (pod is not None and entry.address != pod) or
+                self.eigenpod_owner_mapping.get(entry.address, pod_owner) != pod_owner
+            ):
+                continue
+
+            if emitter is not None and entry.address != emitter:
+                return 0, 0  # No deployment on file and multiple possible pods.
+
+            emitter = entry.address
+            if entry.topics[0] == PARTIAL_WITHDRAWAL_REDEEMED:
+                partial += 1
+                partial_gwei += gwei
+            else:
+                full += 1
+                full_gwei += gwei
+
+        # Partials pay in full, but full exits can queue part of the amount as principal.
+        if not from_gwei(partial_gwei) <= amount <= from_gwei(partial_gwei + full_gwei):
+            return 0, 0
+
+        return partial, full
+
     def decode_eigenpod_delayed_withdrawals_created(self, context: DecoderContext) -> EvmDecodingOutput:  # noqa: E501
+        if (
+            len(context.tx_log.topics) != 1 or len(context.tx_log.data) != 128 or
+            context.tx_log.data[:12] != bytes(12) or context.tx_log.data[32:44] != bytes(12) or
+            (amount := from_wei(int.from_bytes(context.tx_log.data[64:96]))) == ZERO
+        ):
+            return DEFAULT_EVM_DECODING_OUTPUT
+
         pod_owner = bytes_to_address(context.tx_log.data[0:32])
         recipient = bytes_to_address(context.tx_log.data[32:64])
         if not self.base.any_tracked([pod_owner, recipient]):
             return DEFAULT_EVM_DECODING_OUTPUT
 
-        amount = from_wei(int.from_bytes(context.tx_log.data[64:96]))
-        partial_withdrawals_redeemed, full_withdrawals_redeemed = 0, 0
-        for log_entry in context.all_logs:
-            if log_entry.topics[0] == PARTIAL_WITHDRAWAL_REDEEMED:
-                partial_withdrawals_redeemed += 1
-            elif log_entry.topics[0] == FULL_WITHDRAWAL_REDEEMED:
-                full_withdrawals_redeemed += 1
-
         notes = f'Start a delayed withdrawal of {amount} ETH from Eigenlayer'
-        if partial_withdrawals_redeemed != 0 or full_withdrawals_redeemed != 0:
-            notes += f' by processing {partial_withdrawals_redeemed} partial and {full_withdrawals_redeemed} full beaconchain withdrawals'  # noqa: E501
+        if pod_owner == recipient:
+            partial, full = self._redemptions_for_request(context, pod_owner, amount)
+            if partial or full:
+                notes += (
+                    f' by processing {partial} partial and {full} full beaconchain withdrawals'
+                )
         event = self.base.make_event_from_transaction(
             transaction=context.transaction,
             tx_log=context.tx_log,
@@ -804,11 +865,19 @@ class EigenlayerDecoder(CliqueAirdropDecoderInterface, ReloadableDecoderMixin):
         return EvmDecodingOutput(events=[event])
 
     def _decode_finalize_checkpoint(self, context: DecoderContext) -> EvmDecodingOutput:
-        total_shares_delta = from_wei(int.from_bytes(context.tx_log.data))
-        if total_shares_delta >= 0:
-            action = f'add {total_shares_delta} ETH for'
+        if (
+            len(context.tx_log.topics) != 2 or len(context.tx_log.topics[1]) != 32 or
+            context.tx_log.topics[1][:24] != bytes(24) or len(context.tx_log.data) != 32
+        ):
+            return DEFAULT_EVM_DECODING_OUTPUT
+
+        notes = 'Finalize an eigenpod checkpoint'
+        if (delta := from_wei(int.from_bytes(context.tx_log.data, signed=True))) == ZERO:
+            notes += ' with no change in restaked ETH'
         else:
-            action = f'remove {-total_shares_delta} ETH from'
+            action = f'add {delta} ETH for' if delta > ZERO else f'remove {-delta} ETH from'
+            notes += f' and {action} restaking across all validators'
+
         event = self.base.make_event_from_transaction(
             transaction=context.transaction,
             tx_log=context.tx_log,
@@ -817,7 +886,7 @@ class EigenlayerDecoder(CliqueAirdropDecoderInterface, ReloadableDecoderMixin):
             asset=A_ETH,
             amount=ZERO,
             location_label=context.transaction.from_address,
-            notes=f'Finalize an eigenpod checkpoint and {action} restaking across all validators',
+            notes=notes,
             counterparty=CPT_EIGENLAYER,
             address=context.tx_log.address,
         )
@@ -842,6 +911,9 @@ class EigenlayerDecoder(CliqueAirdropDecoderInterface, ReloadableDecoderMixin):
         return EvmDecodingOutput(events=[event])
 
     def decode_eigenpod_events(self, context: DecoderContext) -> EvmDecodingOutput:
+        if not context.tx_log.topics:
+            return DEFAULT_EVM_DECODING_OUTPUT
+
         if context.tx_log.topics[0] == CHECKPOINT_CREATED:
             return self._decode_start_checkpoint(context)
         elif context.tx_log.topics[0] == CHECKPOINT_FINALIZED:
