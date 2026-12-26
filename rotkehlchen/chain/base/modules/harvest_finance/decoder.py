@@ -2,7 +2,6 @@ from typing import TYPE_CHECKING, Any
 
 from rotkehlchen.assets.utils import token_normalized_value
 from rotkehlchen.chain.decoding.types import CounterpartyDetails
-from rotkehlchen.chain.decoding.utils import maybe_reshuffle_events
 from rotkehlchen.chain.ethereum.modules.harvest_finance.constants import CPT_HARVEST_FINANCE
 from rotkehlchen.chain.evm.constants import DEPOSIT_TOPIC, WITHDRAW_TOPIC_V3, ZERO_ADDRESS
 from rotkehlchen.chain.evm.decoding.interfaces import EvmDecoderInterface
@@ -100,10 +99,12 @@ class HarvestFinanceDecoder(EvmDecoderInterface):
             payment.event_subtype = HistoryEventSubType.REDEEM_WRAPPED
             payment.notes = f'Withdraw {assets_text} from Harvest Finance'
 
-        maybe_reshuffle_events(
-            ordered_events=[payment, shares] if deposit else [shares, payment],
-            events_list=context.decoded_events,
-        )
+        # Keep the original slots used to identify edits when re-decoding.
+        outgoing, incoming = (payment, shares) if deposit else (shares, payment)
+        if outgoing.sequence_index > incoming.sequence_index:
+            outgoing.sequence_index, incoming.sequence_index = (
+                incoming.sequence_index, outgoing.sequence_index,
+            )
         return DEFAULT_EVM_DECODING_OUTPUT
 
     def addresses_to_decoders(self) -> dict[ChecksumEvmAddress, tuple[Any, ...]]:
