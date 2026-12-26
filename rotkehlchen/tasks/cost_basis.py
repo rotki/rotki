@@ -2167,8 +2167,8 @@ class _CostBasisPass:
         for position in move.positions:
             bucket = reserve(position)
             sources.extend(self.lots.acb_sources(bucket))
-            if (amount := self.lots.amount_remaining(bucket)) > ZERO:
-                moved.extend(self.lots.extract(bucket, event.asset, amount, event))
+            moved.extend(self.lots.extract(bucket, event.asset, None, event))
+            self.lots.drop_bucket(bucket)  # A completed router index is never reused.
 
         lot_ids, basis = self._deposit_moved_lots(
             destination, moved, event.amount, event.amount, event,

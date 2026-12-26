@@ -438,6 +438,15 @@ def test_eigenpod_pending_requests(
             )
         assert restored == ([1720100200001] if start is not None else [])
         with database.conn.read_ctx() as cursor:
+            # All requests have been paid, including the final one after a partial claim.
+            checkpoint = cursor.execute(
+                'SELECT state FROM cost_basis_checkpoints ORDER BY timestamp DESC LIMIT 1',
+            ).fetchone()
+            assert checkpoint is not None
+            assert all(
+                not (bucket[2] or '').startswith('eigenlayer:delayed:')
+                for bucket, _ in json.loads(checkpoint[0])['buckets']
+            )
             consumed = json.loads(cursor.execute(
                 "SELECT lots_consumed_json FROM event_cost_basis "
                 "WHERE event_identifier=? AND direction='spend'", (sale,),
