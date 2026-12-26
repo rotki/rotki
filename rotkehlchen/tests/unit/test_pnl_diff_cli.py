@@ -409,6 +409,32 @@ def test_pnl_bad_event_still_runs_both_workers(
     assert not any(path.is_dir() for path in output.iterdir())
 
 
+def test_legacy_price_failure_redirected_output(
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Redirecting a diagnostic on Windows must not lose a non-Latin trade identifier."""
+    monkeypatch.setenv('PYTHONIOENCODING', 'cp1252')
+    report = Result()
+    report.details['price_failures'] = [{
+        'group': (group := '取引-3'), 'location': 'kraken', 'event_id': 123,
+        'asset': 'SOL', 'timestamp_ms': 10000, 'from_asset': 'ETH', 'to_asset': 'USD',
+        'time': 10, 'processed': 0, 'before_period': False,
+    }]
+    report.save(tmp_path / 'legacy.json')
+    snapshot.write_json(tmp_path / 'manifest.json', {
+        'version': snapshot.FORMAT_VERSION,
+        'files': fingerprints(tmp_path, ('legacy.json',)),
+    })
+    result = _cli('', 'review', '--run', tmp_path, '--legacy-price-failures', '--asset', 'SOL')
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        f"  {group!a} at 'kraken', source 123 'SOL' at 10000 ms [no rows]",
+        "    Missing 'ETH' to 'USD' at 10 s",
+        '1 matching legacy price failure.',
+    ]
+
+
 @REQUIRES_LEGACY
 @pytest.mark.parametrize('quoted', [False, True])
 @pytest.mark.parametrize('later_sale', [False, True])
