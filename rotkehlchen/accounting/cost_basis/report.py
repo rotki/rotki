@@ -1649,19 +1649,25 @@ def query_unpriced_basis(
     if len(rows) == 0:
         return result
 
-    # Start with missing prices. Force an event lookup instead of an asset-wide scan per
-    # issue, retaining the asset check for events with several cost rows.
     # A matched withdrawal can carry a later-dated purchase into an earlier sale.
+    # Lookup by event, keeping the asset check for events with several cost rows.
+    # A missing swap or fee quote is recorded on the payment, not its receipt.
+    unpriced_inputs: set[int] = set()
     for event_id, created, raw_metadata in cursor.execute(
-        'SELECT b.event_identifier, b.lot_created_id, b.lots_consumed_json FROM data_issues i '
-        'JOIN event_cost_basis b ON b.event_identifier=i.event_identifier AND +b.asset=i.asset '
-        'WHERE i.kind=? AND i.state IN (?, ?, ?) '
-        'AND b.direction=? AND b.basis_source=? AND b.lot_created_id IS NOT NULL',
+        'SELECT i.event_identifier, b.lot_created_id, b.lots_consumed_json FROM data_issues i '
+        'LEFT JOIN event_cost_basis b ON b.event_identifier=i.event_identifier '
+        'AND +b.asset=i.asset AND b.direction=? AND b.basis_source=? '
+        'AND b.lot_created_id IS NOT NULL '
+        'WHERE i.kind=? AND i.state IN (?, ?, ?) AND i.event_identifier IS NOT NULL',
         (
-            IssueKind.MISSING_PRICE.value, *OPEN_ISSUE_STATES,
             CostBasisDirection.RECEIVE.value, BasisSource.ZERO_COST.value,
+            IssueKind.MISSING_PRICE.value, *OPEN_ISSUE_STATES,
         ),
     ):
+        if created is None:
+            unpriced_inputs.add(event_id)
+            continue
+
         if ETH2_REWARD_AMOUNT in (metadata := _parse_receive_metadata(raw_metadata)):
             # An exit may also move priced principal or create uncovered principal under
             # the same ID as the unpriced reward. Never claim an exact split for that ID.
@@ -1671,6 +1677,23 @@ def query_unpriced_basis(
             result.lots.add(lot_id)
         else:
             result.lots.add(created)
+
+    # Swap legs always share a group. Check only those groups and require an
+    # actual pricing dependency so another swap in the transaction stays priced.
+    for chunk, placeholders in get_query_chunks(data=sorted(unpriced_inputs)):
+        for created, raw_metadata in cursor.execute(
+            'SELECT b.lot_created_id, b.lots_consumed_json FROM history_events h '
+            'JOIN event_cost_basis b ON b.event_identifier=h.identifier '
+            'WHERE h.group_identifier IN (SELECT group_identifier FROM history_events '
+            f'WHERE identifier IN ({placeholders})) AND b.direction=? '
+            'AND b.basis_source!=? AND b.lot_created_id IS NOT NULL '
+            'AND b.lots_consumed_json IS NOT NULL',
+            (*chunk, CostBasisDirection.RECEIVE.value, BasisSource.TRANSFER_IN.value),
+        ):
+            if not unpriced_inputs.isdisjoint(
+                _parse_receive_metadata(raw_metadata).get(BASIS_DEPENDENCY_EVENT_IDS, ()),
+            ):
+                result.lots.add(created)
 
     if len(result.lots) == 0 or settings.cost_basis_method != CostBasisMethod.ACB:
         return result

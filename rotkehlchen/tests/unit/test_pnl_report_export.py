@@ -93,6 +93,7 @@ from rotkehlchen.tests.utils.cost_basis_report import (
     add_accounting_rule,
     add_nontaxable_receive_rule,
     make_evm_event,
+    make_swap_events,
     run_cost_basis,
 )
 from rotkehlchen.tests.utils.ethereum import TEST_ADDR1, TEST_ADDR2
@@ -1566,6 +1567,111 @@ def test_export_provisional_transfer(
                     incremental = (parsed, sender, wallet)
                 else:
                     assert (parsed, sender, wallet) == incremental
+
+
+@pytest.mark.parametrize('method', list(CostBasisMethod))
+@pytest.mark.parametrize(('swap_price', 'fee_price', 'include_fees', 'gain', 'provisional'), [
+    (None, None, True, '30', True),
+    (None, '2', True, '28', True),
+    ('10', None, True, '20', True),
+    ('10', None, False, '20', False),
+    ('10', '0', True, '20', False),
+    ('10', '2', True, '18', False),
+])
+def test_provisional_swap_basis(
+        database: DBHandler,
+        tmp_path: Path,
+        method: CostBasisMethod,
+        swap_price: str | None,
+        fee_price: str | None,
+        include_fees: bool,
+        gain: str,
+        provisional: bool,
+) -> None:
+    """Only prices used for the acquired ETH count, even if the original BTC had no quote."""
+    add_accounting_rule(
+        database, HistoryEventType.TRADE, HistoryEventSubType.SPEND,
+        accounting_treatment=TxAccountingTreatment.SWAP,
+    )
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    *_, receipt, _, sale = _run_usd_cost_basis(
+        database, [
+            make_evm_event(JAN_01_2024, HistoryEventType.RECEIVE, asset=A_BTC),
+            make_evm_event(JAN_01_2024, HistoryEventType.RECEIVE, asset=A_GRT),
+            *make_swap_events(
+                JAN_10_2024, spend=(A_BTC, '1'), receive=(A_ETH, '1'), fee=(A_GRT, '1'),
+            ),
+            make_evm_event(DEC_31_2024, HistoryEventType.SPEND),
+        ], {
+            (A_GRT, JAN_01_2024): '2',
+            (A_BTC, JAN_10_2024): swap_price,
+            (A_GRT, JAN_10_2024): fee_price,
+            (A_ETH, DEC_31_2024): '30',
+        }, method, include_fees_in_cost_basis=include_fees, auto_create_profit_events=False,
+    )
+    parsed = _export_and_parse(
+        database, tmp_path, (PnlExportFile.PNL_EVENTS, PnlExportFile.LOT_DISPOSALS),
+        filter_query=HistoryEventFilterQuery.make(from_ts=DEC_31_2024),
+    )
+    _, (disposal,) = parsed[PnlExportFile.PNL_EVENTS]
+    _, (lot,) = parsed[PnlExportFile.LOT_DISPOSALS]
+    assert disposal['event_id'] == lot['disposal_event_id'] == str(sale)
+    assert disposal['total_pnl_usd'] == lot['total_pnl_usd'] == gain
+    pooled = method == CostBasisMethod.ACB
+    status = 'provisional_pool' if pooled else 'provisional'
+    assert disposal['basis_status'] == lot['basis_status'] == (status if provisional else '')
+    assert disposal['unpriced_basis_amount'] == ('1' if provisional and not pooled else '')
+    assert disposal['unpriced_basis_event_ids'] == (
+        str(receipt) if provisional and not pooled else ''
+    )
+
+
+@pytest.mark.parametrize('method', [CostBasisMethod.FIFO, CostBasisMethod.ACB])
+def test_provisional_swap_fee_in_batch(
+        database: DBHandler,
+        tmp_path: Path,
+        method: CostBasisMethod,
+) -> None:
+    """Only the first of two swaps paid the unpriced fee. Backfilling it clears the warning."""
+    add_accounting_rule(
+        database, HistoryEventType.TRADE, HistoryEventSubType.SPEND,
+        accounting_treatment=TxAccountingTreatment.SWAP,
+    )
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    prices = {
+        (A_BTC, JAN_01_2024): '10', (A_GRT, JAN_01_2024): '2',
+        (A_BTC, JAN_10_2024): '10', (A_ETH, DEC_31_2024): '30', (A_USDC, DEC_31_2024): '1',
+    }
+    *_, sale, other = _run_usd_cost_basis(
+        database, [
+            make_evm_event(JAN_01_2024, HistoryEventType.RECEIVE, amount='2', asset=A_BTC),
+            make_evm_event(JAN_01_2024, HistoryEventType.RECEIVE, asset=A_GRT),
+            *make_swap_events(
+                JAN_10_2024, spend=(A_BTC, '1'), receive=(A_ETH, '1'), fee=(A_GRT, '1'),
+                tx_ref=(tx_hash := make_evm_tx_hash()),
+            ),
+            *make_swap_events(
+                JAN_10_2024, spend=(A_BTC, '1'), receive=(A_USDC, '10'),
+                tx_ref=tx_hash, sequence_start=3,
+            ),
+            make_evm_event(DEC_31_2024, HistoryEventType.SPEND),
+            make_evm_event(DEC_31_2024, HistoryEventType.SPEND, amount='10', asset=A_USDC),
+        ], prices, method, include_fees_in_cost_basis=True, auto_create_profit_events=False,
+    )
+    for corrected in (False, True):
+        if corrected:
+            prices[A_GRT, JAN_10_2024] = '2'
+            with database.user_write() as cursor:
+                mark_stale_from_ts(cursor, TimestampMS(JAN_10_2024 * 1000), include_balances=False)
+            run_cost_basis(database, price_map=prices)
+        _, rows = _export_and_parse(
+            database, tmp_path, (PnlExportFile.PNL_EVENTS,),
+            filter_query=HistoryEventFilterQuery.make(from_ts=DEC_31_2024),
+        )[PnlExportFile.PNL_EVENTS]
+        status = 'provisional_pool' if method == CostBasisMethod.ACB else 'provisional'
+        assert {
+            int(row['event_id']): (row['total_pnl_usd'], row['basis_status']) for row in rows
+        } == {sale: ('18', '') if corrected else ('20', status), other: ('0', '')}
 
 
 @pytest.mark.parametrize('method', [

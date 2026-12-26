@@ -15115,6 +15115,8 @@ Export the PnL report of history events
 
    The CSV files for PnL events and lot disposals include a ``basis_status`` column. A numeric
    gain can depend on an acquisition whose price is still missing, even before the selected period.
+   This includes missing prices for a swap or a fee included in the acquisition cost. If the fee
+   is expensed separately, its missing price does not mark the acquired asset's cost as provisional.
    An empty cell means no such dependency was identified. Check ``tax_status`` and the report's
    data issues separately for unpriced disposals and missing acquisitions.
 
