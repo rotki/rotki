@@ -15,6 +15,7 @@ from rotkehlchen.accounting.cost_basis.base import (
     AverageCostBasisMethod,
     BaseCostBasisMethod,
     CostBasisEvents,
+    remaining_after_consumption,
 )
 from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.errors.serialization import DeserializationError
@@ -133,6 +134,16 @@ class CostBasisDirection(StrEnum):
     SPEND = auto()
 
 
+def _serialize_quantity(amount: FVal) -> str:
+    """Preserve partial lots wider than the active context across reports and checkpoints.
+
+    FVal.__str__ normalizes the decimal, which rounds it to the current precision.
+    """
+    if '.' in (text := format(amount.num, 'f')):
+        text = text.rstrip('0').rstrip('.')
+    return '0' if text == '-0' else text
+
+
 @dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
 class Lot(AssetAcquisitionEvent):
     """An acquisition with an identity that survives a move to another bucket.
@@ -150,8 +161,8 @@ class Lot(AssetAcquisitionEvent):
             self.lot_id,
             self.timestamp,
             self.index,
-            str(self.amount),
-            str(self.remaining_amount),
+            _serialize_quantity(self.amount),
+            _serialize_quantity(self.remaining_amount),
             str(self.rate),
         ]
         if self.basis_source is not None:
@@ -183,7 +194,7 @@ class ConsumedLot(NamedTuple):
         result: dict[str, str | int | bool] = {
             'lot_id': self.lot.lot_id,
             'acquired_at': self.lot.timestamp,
-            'amount_consumed': str(self.amount),
+            'amount_consumed': _serialize_quantity(self.amount),
             'basis_per_unit': str(self.basis_per_unit),
             'taxable': self.taxable,
         }
@@ -280,7 +291,7 @@ class BucketLots[K: Hashable]:
                 for lot in manager.get_acquisitions()
             ],
             'acb': (
-                [str(manager.current_amount), str(manager.current_total_acb)]
+                [_serialize_quantity(manager.current_amount), str(manager.current_total_acb)]
                 if isinstance(manager, AverageCostBasisMethod) else None
             ),
             **(
@@ -509,7 +520,7 @@ class BucketLots[K: Hashable]:
                 basis_per_unit=lot.rate if average_basis is None else average_basis,
                 taxable=False,
             ))
-            remaining -= used
+            remaining = remaining_after_consumption(remaining, used)
             manager.consume_result(used_amount=used, asset=asset, event=event)
             if not is_acb:
                 amount_removed += used

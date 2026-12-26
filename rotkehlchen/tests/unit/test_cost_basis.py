@@ -1,5 +1,6 @@
 import csv
 import tempfile
+from decimal import localcontext
 from itertools import zip_longest
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -530,6 +531,20 @@ def test_reduce_asset_amount_exact(accountant: Accountant):
     assert cost_basis.reduce_asset_amount(None, asset, FVal(2), Timestamp(0))
     acquisitions_num = len(asset_events.acquisitions_manager)
     assert acquisitions_num == 0, 'all buys should be used'
+
+
+def test_reduce_asset_amount_interleaved_scales(accountant: Accountant) -> None:
+    """A reduction spanning different pool leg scales consumes the last lot too."""
+    cost_basis = accountant.pots[0].cost_basis
+    manager = cost_basis.get_events(A_BTC).acquisitions_manager
+    for index, amount in enumerate(('0.19999999', '1.8', '1e-8')):
+        manager.add_in_event(AssetAcquisitionEvent(
+            amount=FVal(amount), timestamp=Timestamp(index), rate=Price(ONE), index=index,
+        ))
+
+    with localcontext(prec=8):
+        assert cost_basis.reduce_asset_amount(None, A_BTC, FVal(2), Timestamp(3))
+        assert len(manager) == 0
 
 
 def test_reduce_asset_amount_not_bought(accountant: Accountant):

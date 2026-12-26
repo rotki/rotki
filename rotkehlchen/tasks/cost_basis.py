@@ -916,7 +916,7 @@ class _CostBasisPass:
 
         quantities = allocate_proportional_total(ONE - fraction, [
             ((entry.lot.lot_id, index), entry.amount) for index, entry in enumerate(previous)
-        ])
+        ], as_units=True)
         for entry, quantity in zip(previous, quantities, strict=True):
             self.lots.obtain(
                 bucket, entry.lot.lot_id, quantity,
@@ -959,7 +959,7 @@ class _CostBasisPass:
 
         self._retain_position_lots(bucket, previous, fraction)
         for lot, quantity, fee in zip(
-            additions, allocate_proportional_total(fraction, weights),
+            additions, allocate_proportional_total(fraction, weights, as_units=True),
             allocate_proportional_total(transfer.fees, weights), strict=True,
         ):
             self.lots.obtain(
@@ -986,7 +986,7 @@ class _CostBasisPass:
         timestamp = ts_ms_to_sec(anchor.timestamp)
         released_amounts = allocate_proportional_total(fraction, [
             ((lot.lot.lot_id, index), lot.amount) for index, lot in enumerate(moved)
-        ])
+        ], as_units=True)
         removed = []
         for lot, released_amount in zip(moved, released_amounts, strict=True):
             # Every acquisition contributes the same fraction. The remaining
@@ -1279,7 +1279,7 @@ class _CostBasisPass:
 
         amounts = (
             [receipt.amount] if len(transfer.inputs) == 1
-            else allocate_proportional_total(receipt.amount, transfer.weights)
+            else allocate_proportional_total(receipt.amount, transfer.weights, as_units=True)
         )
         allocations = transfer.allocations.pop(_leg_id(receipt), ())
         destination = self._pool_bucket(receipt)
@@ -1304,7 +1304,7 @@ class _CostBasisPass:
             )
             if (missing := input_amount - sum((lot.amount for lot in moved), start=ZERO)) > ZERO:
                 sizes.append(((str(receipt.identifier), len(moved)), missing))
-            quantities = allocate_proportional_total(amount, sizes)
+            quantities = allocate_proportional_total(amount, sizes, as_units=True)
             lot_fees = allocate_proportional_total(fee, sizes)
             total += fee
             for i, entry in enumerate(moved):

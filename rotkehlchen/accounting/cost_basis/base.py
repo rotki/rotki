@@ -4,7 +4,7 @@ from abc import ABC, abstractmethod
 from collections import defaultdict
 from copy import copy
 from dataclasses import dataclass, field
-from decimal import Decimal, getcontext
+from decimal import Decimal, getcontext, localcontext
 from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, overload
 
 from rotkehlchen.accounting.types import MissingAcquisition, MissingPrice
@@ -36,6 +36,21 @@ log = RotkehlchenLogsAdapter(logger)
 
 _DECIMAL_ZERO: Final = Decimal(0)
 _ACB_CHECKPOINT_REL_TOL: Final = FVal('1e-70')
+
+
+def remaining_after_consumption(amount: FVal, used: FVal) -> FVal:
+    """Subtract quantities exactly when consecutive lots use different decimal scales."""
+    if amount == used:
+        return ZERO
+
+    remainder = amount.num - used.num
+    if amount.num - remainder == used.num and remainder + used.num == amount.num:
+        return FVal._from_decimal(remainder)
+
+    # A rounded remainder can end the spend before the final lot is reached.
+    exponent = min(int(amount.num.as_tuple().exponent), int(used.num.as_tuple().exponent))
+    with localcontext(prec=amount.num.adjusted() - exponent + 1):
+        return amount - used
 
 
 def _split_decimal_to_precision(value: Decimal) -> tuple[Decimal, ...]:
@@ -277,8 +292,9 @@ class BaseCostBasisMethod(ABC):
             f'but it was {used_amount} for {asset if event is None else event}'
         )
 
-        self._acquisitions_heap[0].acquisition_event.remaining_amount -= used_amount
-        if self._acquisitions_heap[0].acquisition_event.remaining_amount == ZERO:
+        lot = self._acquisitions_heap[0].acquisition_event
+        lot.remaining_amount = remaining_after_consumption(lot.remaining_amount, used_amount)
+        if lot.remaining_amount == ZERO:
             heapq.heappop(self._acquisitions_heap)
 
     def calculate_spend_cost_basis(
@@ -353,7 +369,9 @@ class BaseCostBasisMethod(ABC):
                 # stop iterating since we found all acquisitions to satisfy this spend
                 break
 
-            remaining_sold_amount -= acquisition_event.remaining_amount
+            remaining_sold_amount = remaining_after_consumption(
+                remaining_sold_amount, acquisition_event.remaining_amount,
+            )
             acquisition_rate = acquisition_event.rate if average_cost_basis is None else average_cost_basis  # noqa: E501
             acquisition_cost = acquisition_rate * acquisition_event.remaining_amount
             taxable = True
@@ -1059,7 +1077,9 @@ class CostBasisCalculator(CustomizableDateMixin):
                 # stop iterating since we found all acquisitions to satisfy reduction
                 break
 
-            remaining_amount -= acquisition_event.remaining_amount
+            remaining_amount = remaining_after_consumption(
+                remaining_amount, acquisition_event.remaining_amount,
+            )
             asset_events.acquisitions_manager.consume_result(
                 used_amount=acquisition_event.remaining_amount,
                 asset=asset,
