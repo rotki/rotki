@@ -1,7 +1,7 @@
 import logging
 from abc import ABC
 from collections import defaultdict
-from collections.abc import Callable, Generator, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
 from contextlib import contextmanager, nullcontext
 from copy import copy
 from enum import IntEnum
@@ -119,7 +119,7 @@ TOKEN_TRANSFER_RANGES: Final[dict[TokenTransferAction, EvmTxRangeType]] = {
 
 
 def _has_indexed_transfer(
-        logs: list[dict[str, Any]],
+        logs: Iterable[dict[str, Any]],
         action: TokenTransferAction,
         address_topic: str,
 ) -> bool:
@@ -1585,6 +1585,23 @@ class EvmTransactions(ABC):  # noqa: B024
             ) for action in TOKEN_TRANSFER_RANGES
         )
 
+    def _token_logs(
+            self,
+            receipt: dict[str, Any],
+            action: TokenTransferAction,
+    ) -> Iterator[dict[str, Any]]:
+        """Exclude EIP-7708 ETH transfers from both batch validation and spam counting."""
+        logs = iter(receipt['logs'])
+        if self.evm_inquirer.chain_id != ChainID.ETHEREUM or action == 'token1155tx':
+            return logs
+
+        system_address = str(SYSTEM_ADDRESS).lower()
+        return (
+            entry for entry in logs
+            if not isinstance(emitter := entry.get('address'), str) or
+            emitter.lower() != system_address
+        )
+
     def _iter_spam_check_receipts(
             self,
             tx_hashes: list[EVMTxHash],
@@ -1607,7 +1624,7 @@ class EvmTransactions(ABC):  # noqa: B024
             )
             for idx, tx_hash in enumerate(chunk):
                 if receipts is not None and _has_indexed_transfer(
-                    receipts[idx]['logs'], action, address_topic,
+                    self._token_logs(receipts[idx], action), action, address_topic,
                 ):
                     yield tx_hash, receipts[idx]
                 else:
@@ -1649,10 +1666,6 @@ class EvmTransactions(ABC):  # noqa: B024
             )) is not None:
                 start_ts = Timestamp(result)
 
-        system_address = (
-            str(SYSTEM_ADDRESS).lower()
-            if self.evm_inquirer.chain_id == ChainID.ETHEREUM and action != 'token1155tx' else None
-        )
         checked_tokens = set()
         with self.database.conn.read_ctx() as cursor:
             ignored_assets = self.database.get_ignored_asset_ids(cursor)
@@ -1675,15 +1688,7 @@ class EvmTransactions(ABC):  # noqa: B024
                     address_topic=address_topic,
                     scan=scan,
                 ):
-                    logs = iter(raw_receipt_data['logs'])
-                    if system_address is not None:
-                        # EIP-7708 ETH transfers must not count towards the token spam threshold.
-                        logs = (
-                            entry for entry in logs
-                            if not isinstance(emitter := entry.get('address'), str) or
-                            emitter.lower() != system_address
-                        )
-
+                    logs = self._token_logs(raw_receipt_data, action)
                     detected_transfers = 0
                     # per receipt, since a contract's verdict depends on its recipients here
                     erc1155_verdicts: dict[ChecksumEvmAddress, bool] = {}

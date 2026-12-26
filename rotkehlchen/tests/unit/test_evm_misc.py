@@ -552,7 +552,7 @@ def test_spam_receipt_batch_nft_topics() -> None:
     'bad_address', 'bad_topic', 'wrong_log_hash', 'duplicate_log_index', 'batch_not_found',
     'forbidden_message', 'forbidden_error', 'forbidden_list', 'forbidden_size', 'echoed_hash',
     'connect_timeout', 'batch_reset', 'removed_log', 'removed_single', 'removed_recovered',
-    'not_allowed', None,
+    'system_log', 'not_allowed', None,
 ])
 def test_spam_receipt_batch_fallback(
         ethereum_manager: EthereumManager,
@@ -589,6 +589,9 @@ def test_spam_receipt_batch_fallback(
     def single_request(method: str, params: list[str]) -> dict[str, Any]:
         assert method == 'eth_getTransactionReceipt'
         result = receipt(params[0])
+        if failure == 'system_log':
+            logs = result['logs']
+            logs.append(dict(logs[-1], address=SYSTEM_ADDRESS, logIndex=hex(len(logs))))
         if removed_single and params[0] == hashes[-1].hex():
             logs = result['logs']
             logs.append(dict(logs[-1], removed=True, logIndex=hex(len(logs))))
@@ -659,6 +662,8 @@ def test_spam_receipt_batch_fallback(
             results[-1]['logs'] = [entry]
         elif failure == 'empty_logs':
             results[-1]['logs'] = []
+        elif failure == 'system_log':
+            results[-1]['logs'] = [dict(results[-1]['logs'][0], address=SYSTEM_ADDRESS)]
         elif failure is not None and (replacement := {
             'short_topic': (0, '0x01'),
             'short_sender': (1, '0x01'),
@@ -711,7 +716,7 @@ def test_spam_receipt_batch_fallback(
         expected = [page[0] for page in pages]
     elif failure in ('size_limit', 'forbidden_size'):
         expected = [*pages[0], pages[1][0]]
-    elif failure in ('empty_logs', 'unrelated_log', 'other_account'):
+    elif failure in ('empty_logs', 'system_log', 'unrelated_log', 'other_account'):
         expected = [tx_hash for page in pages for tx_hash in (page[0], page[-1])]
     else:
         expected = hashes
