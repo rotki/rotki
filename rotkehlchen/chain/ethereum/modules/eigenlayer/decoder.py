@@ -262,6 +262,9 @@ class EigenlayerDecoder(CliqueAirdropDecoderInterface, ReloadableDecoderMixin):
         return EvmDecodingOutput(events=[event], reload_decoders={'Eigenlayer'})
 
     def decode_eigenpod_delayed_withdrawals(self, context: DecoderContext) -> EvmDecodingOutput:
+        if not context.tx_log.topics:
+            return DEFAULT_EVM_DECODING_OUTPUT
+
         if context.tx_log.topics[0] == DELAYED_WITHDRAWALS_CREATED:
             return self.decode_eigenpod_delayed_withdrawals_created(context)
         elif context.tx_log.topics[0] == DELAYED_WITHDRAWALS_CLAIMED:
@@ -301,28 +304,93 @@ class EigenlayerDecoder(CliqueAirdropDecoderInterface, ReloadableDecoderMixin):
         return EvmDecodingOutput(events=[event])
 
     def decode_eigenpod_delayed_withdrawals_claimed(self, context: DecoderContext) -> EvmDecodingOutput:  # noqa: E501
-        if not self.base.is_tracked(recipient := bytes_to_address(context.tx_log.data[0:32])):
+        if (
+            len(context.tx_log.topics) != 1 or
+            len(context.tx_log.data) != 96 or
+            context.tx_log.data[:12] != bytes(12) or
+            not self.base.is_tracked(recipient := bytes_to_address(context.tx_log.data[:32])) or
+            (amount := from_wei(int.from_bytes(context.tx_log.data[32:64]))) == ZERO
+        ):
             return DEFAULT_EVM_DECODING_OUTPUT
 
-        amount = from_wei(int.from_bytes(context.tx_log.data[32:64]))
-        for event in context.decoded_events:
-            if (
-                    event.event_type == HistoryEventType.RECEIVE and
-                    event.asset == A_ETH and
-                    event.location_label == recipient and
-                    event.amount == amount
-            ):  # not sure if TRANSFER/NONE is best match here but
-                # since withdrawals are already tracked by validator index
-                # at this point we need to make it into an event that counts
-                # as transfer between accounts to avoid double counting
-                event.event_type = HistoryEventType.TRANSFER
-                event.event_subtype = HistoryEventSubType.NONE
-                event.notes = f'Withdraw {event.amount} ETH from Eigenlayer delayed withdrawals'
-                event.counterparty = CPT_EIGENLAYER
-
-        log.error(f'Did not find matching eigenlayer ETH transfer for delayed withdrawal claim in {context.transaction.tx_hash!s}. Skipping')  # noqa: E501
+        if not self._match_native_payout(
+            context, context.tx_log.address, recipient, amount, delayed=True,
+        ):
+            log.error(
+                'Did not find matching EigenLayer ETH transfer for delayed withdrawal claim in %s',
+                context.transaction.tx_hash,
+            )
 
         return DEFAULT_EVM_DECODING_OUTPUT
+
+    @staticmethod
+    def _match_native_payout(
+            context: DecoderContext,
+            payer: ChecksumEvmAddress,
+            recipient: ChecksumEvmAddress,
+            amount: FVal,
+            *,
+            delayed: bool = False,
+    ) -> bool:
+        """Reclassify one payout to avoid counting the same validator withdrawal twice."""
+        for event in context.decoded_events:
+            if (
+                event.event_type == HistoryEventType.RECEIVE and
+                event.event_subtype == HistoryEventSubType.NONE and
+                event.counterparty is None and
+                event.asset == A_ETH and
+                event.address == payer and
+                event.location_label == recipient and
+                event.amount == amount
+            ):
+                event.event_type = HistoryEventType.TRANSFER
+                event.counterparty = CPT_EIGENLAYER
+                event.notes = f'Withdraw {amount} ETH from Eigenlayer'
+                if delayed:
+                    event.notes += ' delayed withdrawals'
+                return True
+
+        return False
+
+    def _beacon_payout(
+            self,
+            context: DecoderContext,
+    ) -> tuple[ChecksumEvmAddress, ChecksumEvmAddress, FVal] | None:
+        """The pod pays before the old completion log and after the slashing-era log.
+        Stop at the next completion in the same direction when processing a batch.
+        """
+        forward = context.tx_log.topics[0] == SLASHING_WITHDRAWAL_COMPLETED
+        for entry in context.all_logs if forward else reversed(context.all_logs):
+            if (
+                not entry.topics or
+                (forward and entry.log_index <= context.tx_log.log_index) or
+                (not forward and entry.log_index >= context.tx_log.log_index)
+            ):
+                continue
+
+            if (
+                entry.address == EIGENLAYER_DELEGATION and
+                entry.topics[0] in (WITHDRAWAL_COMPLETED, SLASHING_WITHDRAWAL_COMPLETED)
+            ):
+                break
+
+            if (
+                entry.topics[0] == RESTAKED_BEACON_CHAIN_ETH_WITHDRAWN and
+                len(entry.topics) == 2 and
+                len(entry.topics[1]) == len(entry.data) == 32 and
+                entry.topics[1][:12] == bytes(12)
+            ):
+                recipient = bytes_to_address(entry.topics[1])
+                # The slashing-era manager withdraws to the staker from their own pod.
+                if (
+                    forward and
+                    self.eigenpod_owner_mapping.get(entry.address, recipient) != recipient
+                ):
+                    continue
+
+                return entry.address, recipient, from_wei(int.from_bytes(entry.data))
+
+        return None
 
     def _decode_withdrawal_completed(self, context: DecoderContext) -> EvmDecodingOutput:
         """Processes a withdrawal completed event.
@@ -376,32 +444,28 @@ class EigenlayerDecoder(CliqueAirdropDecoderInterface, ReloadableDecoderMixin):
 
                 withdrawal_strategy = withdrawal_event.extra_data.get('strategy')
                 matched_transfer = False
-                for event in context.decoded_events:  # and now match the transfer
-                    if (
-                            event.event_type != HistoryEventType.RECEIVE or
-                            event.event_subtype != HistoryEventSubType.NONE or
-                            event.asset != withdrawal_event.asset
-                    ):
-                        continue
-
-                    if withdrawal_strategy == BEACON_ETH_STRATEGY:
-                        # natively restaked ETH is sent by the user's eigenpod. Since
-                        # these withdrawals are already tracked by validator index count
-                        # it as a transfer between accounts to avoid double counting
-                        event.event_type = HistoryEventType.TRANSFER
-                        event.counterparty = CPT_EIGENLAYER
-                        event.notes = f'Withdraw {event.amount} ETH from Eigenlayer'
-                        matched_transfer = True
-                        break
-
-                    if event.address == withdrawal_strategy:  # strategy sends it
-                        # not checking amount as it can differ due to rebasing in some assets
-                        event.event_type = HistoryEventType.WITHDRAWAL
-                        event.event_subtype = HistoryEventSubType.WITHDRAW_FROM_PROTOCOL
-                        event.counterparty = CPT_EIGENLAYER
-                        event.notes = f'Withdraw {event.amount} {event.asset.resolve_to_asset_with_symbol().symbol} from Eigenlayer'  # noqa: E501
-                        matched_transfer = True
-                        break
+                if withdrawal_strategy == BEACON_ETH_STRATEGY:
+                    if (payout := self._beacon_payout(context)) is not None:
+                        payer, recipient, amount = payout
+                        if recipient == withdrawal_event.extra_data.get('withdrawer', recipient):
+                            if self.base.is_tracked(recipient):
+                                self._match_native_payout(context, payer, recipient, amount)
+                            # The pod proves payment even if internal transfers are missing.
+                            matched_transfer = True
+                else:
+                    for event in context.decoded_events:
+                        if (
+                            event.event_type == HistoryEventType.RECEIVE and
+                            event.event_subtype == HistoryEventSubType.NONE and
+                            event.asset == withdrawal_event.asset and
+                            event.address == withdrawal_strategy
+                        ):  # Token amounts can differ due to rebasing.
+                            event.event_type = HistoryEventType.WITHDRAWAL
+                            event.event_subtype = HistoryEventSubType.WITHDRAW_FROM_PROTOCOL
+                            event.counterparty = CPT_EIGENLAYER
+                            event.notes = f'Withdraw {event.amount} {event.asset.resolve_to_asset_with_symbol().symbol} from Eigenlayer'  # noqa: E501
+                            matched_transfer = True
+                            break
 
                 if not matched_transfer:
                     # The post-slashing contracts emit WithdrawalCompleted before the token
@@ -506,27 +570,12 @@ class EigenlayerDecoder(CliqueAirdropDecoderInterface, ReloadableDecoderMixin):
 
         Returns the withdrawn asset if the transfer was found and transformed, None otherwise.
         """
-        for tx_log in context.all_logs:
-            if (
-                    len(tx_log.topics) == 2 and
-                    tx_log.topics[0] == RESTAKED_BEACON_CHAIN_ETH_WITHDRAWN and
-                    self.base.is_tracked(recipient := bytes_to_address(tx_log.topics[1]))
+        if (payout := self._beacon_payout(context)) is not None:
+            payer, recipient, amount = payout
+            if self.base.is_tracked(recipient) and self._match_native_payout(
+                context, payer, recipient, amount,
             ):
-                amount = from_wei(int.from_bytes(tx_log.data[0:32]))
-                for event in context.decoded_events:
-                    if (
-                            event.event_type == HistoryEventType.RECEIVE and
-                            event.event_subtype == HistoryEventSubType.NONE and
-                            event.asset == A_ETH and
-                            event.amount == amount and
-                            event.location_label == recipient
-                    ):
-                        # counted as a transfer between accounts since these withdrawals
-                        # are already tracked by validator index
-                        event.event_type = HistoryEventType.TRANSFER
-                        event.counterparty = CPT_EIGENLAYER
-                        event.notes = f'Withdraw {amount} ETH from Eigenlayer'
-                        return A_ETH.resolve_to_asset_with_symbol()
+                return A_ETH.resolve_to_asset_with_symbol()
 
         strategies = {tx_log.address for tx_log in context.all_logs if len(tx_log.topics) != 0 and tx_log.topics[0] == EXCHANGE_RATE_EMITTED}  # noqa: E501
         for tx_log in context.all_logs:
@@ -690,13 +739,19 @@ class EigenlayerDecoder(CliqueAirdropDecoderInterface, ReloadableDecoderMixin):
 
     def decode_delegation(self, context: DecoderContext) -> EvmDecodingOutput:
         """Decode events that delegate shares increase or decrease of an asset to an operator"""
+        if not context.tx_log.topics:
+            return DEFAULT_EVM_DECODING_OUTPUT
+
         if context.tx_log.topics[0] == OPERATOR_SHARES_INCREASED:
             verb, preposition = 'Delegate', 'to'
         elif context.tx_log.topics[0] == OPERATOR_SHARES_DECREASED:
             verb, preposition = 'Undelegate', 'from'
         elif context.tx_log.topics[0] in (WITHDRAWAL_QUEUED, SLASHING_WITHDRAWAL_QUEUED):
             return self._decode_withdrawal_queued(context)
-        elif context.tx_log.topics[0] in (WITHDRAWAL_COMPLETED, SLASHING_WITHDRAWAL_COMPLETED):
+        elif (
+            context.tx_log.topics[0] in (WITHDRAWAL_COMPLETED, SLASHING_WITHDRAWAL_COMPLETED) and
+            len(context.tx_log.topics) == 1 and len(context.tx_log.data) == 32
+        ):
             return self._decode_withdrawal_completed(context)
         else:
             return DEFAULT_EVM_DECODING_OUTPUT
