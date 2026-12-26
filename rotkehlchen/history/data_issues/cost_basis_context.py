@@ -299,23 +299,25 @@ def _rebase_reconciliations(
         "json_extract(value, '$[2]'), json_extract(value, '$[3]') FROM json_each(?)"
         '), measurements AS ('
         'SELECT m.id, m.location, m.location_label, m.asset, m.timestamp, m.event_identifier, '
-        'm.metric_value FROM targets t CROSS JOIN event_metrics m '
+        'm.metric_value, m.sequence_index FROM targets t CROSS JOIN event_metrics m '
         'ON m.metric_key=? AND m.location=t.location AND m.location_label=t.label '
         'AND m.protocol IS NULL AND m.asset=t.asset AND m.timestamp=t.ts '
         'WHERE NOT EXISTS (SELECT 1 FROM key_value_cache WHERE name IN (?, ?) '
         'AND CAST(value AS INTEGER)<=t.ts) '
         'AND NOT EXISTS (SELECT 1 FROM key_value_cache WHERE name=?) '
         'GROUP BY m.location, m.location_label, m.asset, m.timestamp HAVING COUNT(*)=1'
-        ') SELECT m.id, m.event_identifier, m.timestamp, m.metric_value, d.id, d.payload_json '
-        'FROM measurements m CROSS JOIN history_events h ON h.timestamp=m.timestamp '
+        ') SELECT m.id, m.event_identifier, m.timestamp, m.metric_value, d.id, d.payload_json, '
+        f'({BALANCE_REPLAY_SEQUENCE}, he.identifier)<=(m.sequence_index, m.event_identifier) '
+        'FROM measurements m CROSS JOIN history_events he ON he.timestamp=m.timestamp '
         'CROSS JOIN data_issues d INDEXED BY idx_data_issues_event_identifier '
-        'ON d.event_identifier=h.identifier AND d.location=m.location '
+        'ON d.event_identifier=he.identifier AND d.location=m.location '
         "AND d.location_label=m.location_label AND d.protocol='' AND d.asset=m.asset "
         'AND d.ts_start=m.timestamp AND d.kind=? '
         f'AND d.state IN ({_OPEN_STATE_PLACEHOLDERS}) '
         'WHERE EXISTS (SELECT 1 FROM event_metrics b WHERE b.event_identifier=m.event_identifier '
         'AND b.metric_key=? AND b.location=m.location AND b.location_label=m.location_label '
-        'AND b.protocol IS NULL AND b.asset=m.asset AND b.timestamp=m.timestamp) '
+        'AND b.protocol IS NULL AND b.asset=m.asset AND b.timestamp=m.timestamp '
+        'AND b.sequence_index=m.sequence_index) '
         'ORDER BY m.id',
         (
             json.dumps(list(targets)), EventMetricKey.REBASE_YIELD.serialize(),
@@ -328,7 +330,11 @@ def _rebase_reconciliations(
     )
     result: dict[int, CostBasisRebaseReconciliation] = {}
     for (_, event_id, timestamp, delta), group in groupby(rows, key=itemgetter(0, 1, 2, 3)):
-        shortfalls = {row[4]: _extract_uncovered_amount(row[5]) for row in group}
+        # A spend with no known block can follow the last verified balance. Keep
+        # it in the group so even a one-row page withholds the partial comparison.
+        shortfalls = {
+            row[4]: _extract_uncovered_amount(row[5]) if row[6] else None for row in group
+        }
         try:
             adjustment = FVal(delta)
             amounts = [FVal(amount) for amount in shortfalls.values() if amount is not None]

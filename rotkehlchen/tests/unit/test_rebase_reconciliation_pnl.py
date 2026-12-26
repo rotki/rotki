@@ -298,3 +298,64 @@ def test_rebase_transfer_and_checkpoint(database: DBHandler) -> None:
             'SELECT basis_removed FROM event_cost_basis WHERE event_identifier=?',
             (entries[-1].identifier,),
         ).fetchone() == ('20',)
+
+
+@pytest.mark.accounting_update
+@pytest.mark.parametrize('missing_parent', [True, False])
+def test_rebase_measurement_covers_all_shortfalls(
+        database: DBHandler,
+        missing_parent: bool,
+) -> None:
+    """A later spend at the same timestamp may have no block to verify its balance."""
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    entries = [
+        make_evm_event(
+            Timestamp(1), HistoryEventType.SPEND, '1', asset=A_STETH,
+            sequence_index=0 if missing_parent else 7,
+        ),
+        make_evm_event(Timestamp(1), HistoryEventType.SPEND, '2', asset=A_STETH),
+        make_evm_event(Timestamp(2), HistoryEventType.RECEIVE, '3', asset=A_STETH),
+    ]
+    db = DBHistoryEvents(database)
+    with database.user_write() as cursor:
+        _add_test_evm_transactions(database, cursor, [
+            (entry.tx_ref, ts_ms_to_sec(entry.timestamp), idx)
+            for idx, entry in enumerate(entries, start=10) if not missing_parent or idx != 11
+        ])
+        for entry in entries:
+            entry.identifier = db.add_history_event(cursor, entry)
+
+    chains = MagicMock()
+    lookup = chains.get_evm_manager.return_value.node_inquirer.get_historical_token_balance
+    lookup.return_value = FVal(0)
+    with patch.object(
+        GlobalDBHandler, 'get_asset_ids_with_flag', return_value=frozenset({A_STETH.identifier}),
+    ):
+        assert process_historical_balances(
+            database, database.msg_aggregator, chains_aggregator=chains,
+        )
+        run_cost_basis(
+            database, price_map={(A_STETH, Timestamp(1)): 10, (A_STETH, Timestamp(2)): 12},
+        )
+
+    # The next timestamp can clear a stop. Its balance cannot complete the earlier check.
+    assert [call.kwargs['block_number'] for call in lookup.call_args_list] == (
+        [10, 12] if missing_parent else [11]
+    )
+    issues = [
+        issue for issue in DataIssuesManager(database).list_issues()
+        if issue.kind == IssueKind.MISSING_COST_BASIS
+    ]
+    assert len(issues) == 2
+    with database.conn.read_ctx() as cursor:
+        for issue in issues:
+            context = get_missing_cost_basis_contexts_for_issues(cursor, [issue])[issue.id]
+            if missing_parent:
+                assert 'rebase_reconciliation' not in context
+            else:
+                # The earlier block has the higher raw sequence index.
+                assert context.get('rebase_reconciliation') == {
+                    'event_identifier': entries[1].identifier, 'timestamp': 1000,
+                    'adjustment': '3', 'uncovered_amount': '3', 'unexplained_amount': '0',
+                    'shortfalls_count': 2,
+                }
