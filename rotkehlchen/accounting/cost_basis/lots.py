@@ -155,6 +155,15 @@ class Lot(AssetAcquisitionEvent):
     """
     lot_id: str
     basis_source: BasisSource | None = None
+    # Transfers can split an acquisition into lots with different unit costs.
+    # Only use their arrival order when both heap priority and timestamp tie.
+    arrival: int = 0
+
+    def __lt__(self, other: Any) -> bool:
+        if isinstance(other, Lot) and self.timestamp == other.timestamp:
+            return self.arrival < other.arrival
+
+        return super().__lt__(other)
 
     def serialize_state(self) -> list[str | int]:
         state: list[str | int] = [
@@ -167,12 +176,17 @@ class Lot(AssetAcquisitionEvent):
         ]
         if self.basis_source is not None:
             state.append(self.basis_source.value)
+        if self.arrival:
+            state.append(self.arrival)
         return state
 
     @classmethod
     def from_state(cls, state: list[str | int]) -> Lot:
         lot_id, timestamp, index, amount, remaining_amount, rate, *extra = state
+        # Legacy checkpoints end after the rate or the optional string source.
+        arrival = int(extra.pop()) if extra and isinstance(extra[-1], int) else 0
         lot = cls(
+            arrival=arrival,
             amount=FVal(amount),
             timestamp=Timestamp(int(timestamp)),
             rate=Price(FVal(rate)),
@@ -303,8 +317,8 @@ class BucketLots[K: Hashable]:
     def restore_state(self, next_order: int, buckets: list[tuple[K, dict[str, Any]]]) -> None:
         """Replace the lots with ones serialized by `serialize_state`.
 
-        Raises DeserializationError if a serialized ACB bucket has totals inconsistent with its
-        lots, leaving the current state untouched.
+        Raises DeserializationError for inconsistent ACB totals or an ambiguous FIFO/LIFO
+        order, leaving the current state untouched.
         """
         restored: BucketLots[K] = BucketLots(self.settings)
         restored._next_order = next_order
@@ -316,8 +330,15 @@ class BucketLots[K: Hashable]:
             manager = restored._for_write(bucket)
             is_acb = isinstance(manager, AverageCostBasisMethod)
             total_amount = total_basis = ZERO
+            seen: set[tuple[int, Timestamp, int]] = set()
             for lot_state in state['lots']:
                 lot = Lot.from_state(lot_state)
+                if self.settings.cost_basis_method in (CostBasisMethod.FIFO, CostBasisMethod.LIFO):
+                    key = (lot.index, lot.timestamp, lot.arrival)
+                    if key in seen:
+                        # Old checkpoints lack the arrival order. Replay from an earlier one.
+                        raise DeserializationError('Inconsistent checkpoint: ambiguous lot order')
+                    seen.add(key)
                 manager.add_in_event(lot, order=lot.index)
                 if not is_acb:
                     total_amount += lot.remaining_amount
@@ -365,6 +386,14 @@ class BucketLots[K: Hashable]:
         self._next_order += count
         return order
 
+    def _reserve_arrivals(self, count: int) -> int:
+        """Break ties for inherited lots, leaving other methods' priorities unchanged."""
+        if self.settings.cost_basis_method == CostBasisMethod.FIFO:
+            return self.reserve_order(count) + 1
+        if self.settings.cost_basis_method == CostBasisMethod.LIFO:
+            return -(self.reserve_order(count) + count)
+        return 0
+
     def obtain(
             self,
             bucket: K,
@@ -376,18 +405,22 @@ class BucketLots[K: Hashable]:
             basis_source: BasisSource | None = None,
     ) -> None:
         """Add a new lot to the bucket, at `order` if given or after every lot added before it."""
+        arrival = 0
         if order is None:
-            lot_order = self._next_order
-            self._next_order += 1
+            lot_order = self.reserve_order()
         else:
             lot_order = order
             if order >= self._next_order:
                 self._next_order = order + 1
+            else:
+                # A pool can return several slices with the same original acquisition index.
+                arrival = self._reserve_arrivals(1)
         lot = Lot(
             amount=amount,
             timestamp=timestamp,
             rate=Price(basis_per_unit),
             index=lot_order,
+            arrival=arrival,
             lot_id=lot_id,
             basis_source=basis_source,
         )
@@ -483,6 +516,11 @@ class BucketLots[K: Hashable]:
         if not inherited:
             return False
 
+        if self.settings.cost_basis_method in (CostBasisMethod.FIFO, CostBasisMethod.LIFO):
+            # Heap iteration does not order siblings. Restore each tie's precedence before
+            # deposit_lots assigns arrival numbers for the new bucket.
+            inherited.sort(key=lambda entry: entry.lot.arrival)
+
         self.deposit_lots(destination, inherited)
         self.add_acb_sources(destination, self.acb_sources(source))
         return True
@@ -552,7 +590,10 @@ class BucketLots[K: Hashable]:
         destination_manager = self._for_write(destination)
         is_acb = isinstance(destination_manager, AverageCostBasisMethod)
         amount_added = basis_added = ZERO
-        for entry in moved:
+        # Within a batch the source heap already put the first slice to consume first.
+        # Across batches FIFO prefers earlier arrivals and LIFO prefers later ones.
+        first = self._reserve_arrivals(len(moved))
+        for offset, entry in enumerate(moved):
             lot_amount = entry.amount * ratio
             lot_rate = Price(entry.basis_per_unit / ratio)
             destination_manager.add_in_event(Lot(
@@ -561,6 +602,7 @@ class BucketLots[K: Hashable]:
                 rate=lot_rate,
                 index=entry.lot.index,
                 lot_id=entry.lot.lot_id,
+                arrival=first + offset if first else 0,
                 basis_source=entry.lot.basis_source,
             ), order=entry.lot.index)
             if not is_acb:
