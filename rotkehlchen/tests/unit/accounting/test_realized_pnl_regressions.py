@@ -20,7 +20,11 @@ from rotkehlchen.history.data_issues.manager import DataIssuesManager
 from rotkehlchen.history.data_issues.types import DataIssueFilters
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.history.price import PriceHistorian
-from rotkehlchen.locations.constants import LOCATION_KRAKEN
+from rotkehlchen.locations.constants import (
+    LOCATION_ARBITRUM_ONE,
+    LOCATION_ETHEREUM,
+    LOCATION_KRAKEN,
+)
 from rotkehlchen.tasks.cost_basis import process_cost_basis
 from rotkehlchen.tasks.historical_balances import Bucket, process_historical_balances
 from rotkehlchen.tests.unit.accounting.parity.harness import (
@@ -68,6 +72,8 @@ def _process(
         (HistoryEventType.RECEIVE, HistoryEventSubType.NONE, None, False),
         (HistoryEventType.SPEND, HistoryEventSubType.NONE, None, True),
         (HistoryEventType.TRADE, HistoryEventSubType.SPEND, TxAccountingTreatment.SWAP, True),
+        (HistoryEventType.DEPOSIT, HistoryEventSubType.BRIDGE,
+         TxAccountingTreatment.BASIS_TRANSFER, False),
         (HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
          TxAccountingTreatment.BASIS_TRANSFER, False),
         (HistoryEventType.STAKING, HistoryEventSubType.REWARD, None, True),
@@ -160,6 +166,62 @@ def test_swap_skips_approval(database: DBHandler, incremental: bool, complete: b
     assert _inventory(database, before_sale=True) == [(A_DAI.identifier, FVal(5), FVal(50))]
     assert FVal(rows[-1]['basis_removed']) == FVal(50)
     _assert_pnl(database, 2, FVal(20))
+    _assert_pnl(database, 3, FVal(10))
+    assert _inventory(database) == []
+
+
+@pytest.mark.parametrize('with_approval', [False, True])
+def test_swap_approval_preserves_bridged_lot(
+        database: DBHandler,
+        incremental: bool,
+        with_approval: bool,
+) -> None:
+    """An allowance between swap legs must leave both halves of a split lot unchanged."""
+    events: list[HistoryBaseEntry] = [
+        evm_event(0, 50, HistoryEventType.RECEIVE, asset=A_DAI),
+        evm_event(1, 50, HistoryEventType.TRADE, HistoryEventSubType.SPEND,
+                  asset=A_DAI, tx_ref=(tx_ref := make_evm_tx_hash())),
+    ]
+    if with_approval:
+        events.append(evm_event(
+            1, FVal(2 ** 256 - 1) / 10 ** 18, HistoryEventType.INFORMATIONAL,
+            HistoryEventSubType.APPROVE, asset=A_DAI, tx_ref=tx_ref, sequence_index=1,
+        ))
+    events.extend([
+        (receipt := evm_event(1, 5, HistoryEventType.TRADE, HistoryEventSubType.RECEIVE,
+                              tx_ref=tx_ref, sequence_index=2)),
+        evm_event(2, 3, HistoryEventType.DEPOSIT, HistoryEventSubType.BRIDGE,
+                  group_identifier='bridge'),
+        evm_event(2, 3, HistoryEventType.WITHDRAWAL, HistoryEventSubType.BRIDGE,
+                  location=LOCATION_ARBITRUM_ONE, group_identifier='bridge', sequence_index=1),
+        evm_event(3, 2, HistoryEventType.SPEND),
+        evm_event(3, 3, HistoryEventType.SPEND, location=LOCATION_ARBITRUM_ONE),
+    ])
+    rows = _process(database, events, {
+        (A_DAI, ts(0)): 1, (A_DAI, ts(1)): 1, (A_ETH, ts(1)): 9,
+        (A_ETH, ts(2)): 40, (A_ETH, ts(3)): 12,
+    }, incremental)
+
+    assert len(rows) == 7
+    assert DataIssuesManager(database).list_issues(
+        DataIssueFilters(kind=IssueKind.INCOMPLETE_SWAP),
+    ) == []
+    assert sorted(_inventory(database, before_sale=True)) == [
+        (A_ETH.identifier, FVal(2), FVal(20)),
+        (A_ETH.identifier, FVal(3), FVal(30)),
+    ]
+    sales = {row['location']: row for row in rows if row['timestamp'] == ts_ms(3)}
+    for location, amount in ((LOCATION_ETHEREUM, 2), (LOCATION_ARBITRUM_ONE, 3)):
+        sale = sales[location]
+        lot, = json.loads(sale['lots_consumed_json'])
+        assert lot['lot_id'] == str(receipt.identifier)
+        assert lot['acquired_at'] == ts(1)
+        assert FVal(lot['amount_consumed']) == FVal(amount)
+        assert FVal(sale['basis_removed']) == FVal(amount * 10)
+        assert FVal(sale['realized_pnl']) == FVal(amount * 2)
+
+    _assert_pnl(database, 1, ZERO)
+    _assert_pnl(database, 2, ZERO)
     _assert_pnl(database, 3, FVal(10))
     assert _inventory(database) == []
 

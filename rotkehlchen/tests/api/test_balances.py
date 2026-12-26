@@ -15,7 +15,7 @@ from rotkehlchen.balances.manual import ManuallyTrackedBalance
 from rotkehlchen.chain.aggregator import CHAIN_TO_BALANCE_PROTOCOLS
 from rotkehlchen.chain.ethereum.modules.liquity.constants import CPT_LIQUITY
 from rotkehlchen.chain.ethereum.modules.makerdao.vaults import MakerdaoVault
-from rotkehlchen.chain.evm.types import string_to_evm_address
+from rotkehlchen.chain.evm.types import NodeName, WeightedNode, string_to_evm_address
 from rotkehlchen.concurrency import result_of, spawn
 from rotkehlchen.constants import DEFAULT_BALANCE_LABEL, ONE, ZERO
 from rotkehlchen.constants.assets import (
@@ -194,14 +194,8 @@ def assert_all_balances(
             assert {x.location for x in location_data} == expected_locations | {LOCATION_TOTAL}
 
 
-# Use real current price querying in this test since it's very extensive
-# and we can make sure that we can query current prices properly in the real app
 @pytest.mark.freeze_time('2026-06-05 04:27:20 GMT', tick=True)
-# the balance sources are queried in parallel, so whether a source finds an asset's price
-# already in the cache or asks the oracle for it again is a race. The cassette holds every
-# request that can come out of it and playback repeats are allowed for the ones that can
-# be made twice.
-@pytest.mark.vcr(allow_playback_repeats=True)
+@pytest.mark.vcr
 @pytest.mark.parametrize('should_mock_current_price_queries', [False])
 @pytest.mark.parametrize('number_of_eth_accounts', [2])
 @pytest.mark.parametrize('btc_accounts', [[UNIT_BTC_ADDRESS1, UNIT_BTC_ADDRESS2]])
@@ -215,7 +209,6 @@ def test_query_all_balances(
 
     Test that balances from various sources are returned. Such as exchanges,
     blockchain and manually tracked balances"""
-    async_query = random.choice([False, True])
     # Disable caching of query results
     rotki = rotkehlchen_api_server_with_exchanges.rest_api.rotkehlchen
     rotki.chains_aggregator.cache_ttl_secs = 0
@@ -233,6 +226,9 @@ def test_query_all_balances(
             balance_type=BalanceType.ASSET,
         )],
     )
+    # Fetch shared prices before the exchanges and chains race to batch them with other assets.
+    Inquirer.find_holding_prices([A_BTC, A_ETH])
+
     # Test that all balances request saves data on a fresh account
     with ExitStack() as stack:
         setup.enter_all_patches(stack)
@@ -240,12 +236,12 @@ def test_query_all_balances(
             api_url_for(
                 rotkehlchen_api_server_with_exchanges,
                 'allbalancesresource',
-            ), json={'async_query': async_query},
+            ), json={'async_query': True},
         )
         outcome = assert_proper_response_with_result(
             response=response,
             rotkehlchen_api_server=rotkehlchen_api_server_with_exchanges,
-            async_query=async_query,
+            async_query=True,
         )
 
     # the mocked exchange balances hold assets rotki can't map, and nothing else goes wrong
@@ -760,24 +756,45 @@ def test_protocol_balances_all_chains(rotkehlchen_api_server: APIServer) -> None
     assert len(CHAIN_TO_BALANCE_PROTOCOLS) == mock_query_protocols_with_balance.call_count
 
 
-@pytest.mark.vcr(filter_query_parameters=['apikey'])
+@pytest.mark.vcr(match_on=['etherscan_matcher', 'rpc_body_matcher'])
+@pytest.mark.parametrize('db_settings', [{'main_currency': A_USD}], ids=['usd'])
+@pytest.mark.parametrize('arbitrum_one_manager_connect_at_start', [(WeightedNode(
+    node_info=NodeName(
+        name='Blast',
+        endpoint='https://arbitrum-one.public.blastapi.io',
+        owned=True,
+        blockchain=SupportedBlockchain.ARBITRUM_ONE,
+    ),
+    active=True,
+    weight=ONE,
+),)], ids=['archive'])
 @pytest.mark.parametrize('should_mock_current_price_queries', [False])
 @pytest.mark.parametrize('number_of_eth_accounts', [0])
 @pytest.mark.parametrize('arbitrum_one_accounts', [['0x706A70067BE19BdadBea3600Db0626859Ff25D74']])
 def test_uniswap_v3_v4_balances(
         arbitrum_one_accounts: list[ChecksumEvmAddress],
         rotkehlchen_api_server: APIServer,
+        monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Check that Uniswap V3 and V4 LP balances are properly detected via the erc721 token
     detection logic (using history event processing).
     """
     rotki = rotkehlchen_api_server.rest_api.rotkehlchen
+    node = rotki.chains_aggregator.arbitrum_one.node_inquirer
+    # The V3 position has since been emptied. Pin the contract reads to when it earned fees.
+    call_contract = node.call_contract
+
+    def call_at_snapshot(**kwargs: Any) -> Any:
+        kwargs['block_identifier'] = 417_000_000
+        return call_contract(**kwargs)
+
+    monkeypatch.setattr(node, 'call_contract', call_at_snapshot)
     for tx_hash in (
         '0x0ca4942007ea1e93a7b979da6066bb9b5ac25c14ebd8a8a4002bd03c339c0606',
         '0xe2b6233758c84618e8f08c8df0782e45b3ba4a012c8d5fe0b4281fae7cbcce50',
     ):
         get_decoded_events_of_transaction(
-            evm_inquirer=rotki.chains_aggregator.arbitrum_one.node_inquirer,
+            evm_inquirer=node,
             tx_hash=deserialize_evm_tx_hash(tx_hash),
         )
 
@@ -808,6 +825,8 @@ def test_uniswap_v3_v4_balances(
     result = assert_proper_sync_response_with_result(response)
     asset_balances = result['per_account']['arbitrum_one'][user_address]['assets']
     assert asset_balances[v3_nft]['uniswap-v3']['amount'] == '1'
+    # At the recorded prices, $14.52 of liquidity plus $1.08 in fees, rounded to cents.
+    assert FVal(asset_balances[v3_nft]['uniswap-v3']['value']).is_close('15.60', max_diff='0.005')
     assert asset_balances[v4_nft]['uniswap-v4']['amount'] == '1'
 
 

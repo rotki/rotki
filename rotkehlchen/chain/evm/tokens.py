@@ -1,4 +1,5 @@
 import logging
+import sys
 from abc import ABC
 from collections import Counter, defaultdict, deque
 from dataclasses import dataclass
@@ -1008,6 +1009,54 @@ class EvmTokens(ABC):  # noqa: B024
             evm_address_to_identifier(manager, chain_id, TokenKind.ERC721, '*'),
         )
 
+    def _query_uniswap_v3_positions(
+            self,
+            manager: EvmContract,
+            address: ChecksumEvmAddress,
+    ) -> list[int] | None:
+        """Return None if the enumeration is incomplete or ownership changed during a scan."""
+        count = manager.call(
+            node_inquirer=self.evm_inquirer,
+            method_name='balanceOf',
+            arguments=[address],
+        )
+        if count > sys.maxsize:  # An invalid uint256 balance would overflow len(range(count)).
+            return None
+
+        position_ids: list[int] = []
+        for indices in get_chunks(range(count), n=NFT_CALLS_CHUNK_SIZE):
+            batch = self.evm_inquirer.multicall_specific(
+                contract=manager,
+                method_name='tokenOfOwnerByIndex',
+                arguments=[[address, i] for i in indices],
+            )
+            if len(batch) != len(indices):
+                return None
+
+            position_ids.extend(entry[0] for entry in batch)
+
+        if len(set(position_ids)) != count:
+            return None
+
+        # A transfer out followed by a transfer in can move an unseen position to an
+        # index already read. Even a single multicall may be split across RPC requests.
+        for ids in get_chunks(position_ids, n=NFT_CALLS_CHUNK_SIZE):
+            checks = self.evm_inquirer.multicall(calls=[
+                (manager.address, manager.encode('balanceOf', [address])),
+                *((manager.address, manager.encode('ownerOf', [token_id])) for token_id in ids),
+            ])
+            if (
+                len(checks) != 1 + len(ids) or
+                manager.decode(checks[0], 'balanceOf', [address])[0] != count or
+                any(
+                    manager.decode(output, 'ownerOf', [token_id])[0] != address
+                    for token_id, output in zip(ids, checks[1:], strict=True)
+                )
+            ):
+                return None
+
+        return position_ids
+
     def detect_uniswap_v3_positions(self, address: ChecksumEvmAddress) -> int:
         """Enumerate directly held position NFTs only on explicit request.
 
@@ -1019,24 +1068,17 @@ class EvmTokens(ABC):  # noqa: B024
             address=UNISWAP_V3_NFT_MANAGER_ADDRESSES[chain_id],
             abi=self.evm_inquirer.contracts.erc721_abi,
         )
-        count = manager.call(
-            node_inquirer=self.evm_inquirer,
-            method_name='balanceOf',
-            arguments=[address],
-        )
-        position_ids: set[int] = set()
-        for indices in get_chunks(range(count), n=NFT_CALLS_CHUNK_SIZE):
-            position_ids.update(entry[0] for entry in self.evm_inquirer.multicall_specific(
-                contract=manager,
-                method_name='tokenOfOwnerByIndex',
-                arguments=[[address, i] for i in indices],
-            ))
-
-        if len(position_ids) != count:
+        if (position_ids := self._query_uniswap_v3_positions(manager, address)) is None:
             raise RemoteError(
                 f'Incomplete Uniswap V3 position list for {address}. Please retry.',
                 cause=FailureCause.BAD_DATA,
             )
+
+        disabled = CachedSettings().get_settings().disabled_chain_queries.get(
+            self.evm_inquirer.blockchain,
+        )
+        if disabled is not None and (len(disabled) == 0 or address in disabled):
+            raise InputError('Queries for this account were disabled during the position lookup.')
 
         positions = [get_or_create_evm_token(
             userdb=self.db,
@@ -1069,7 +1111,7 @@ class EvmTokens(ABC):  # noqa: B024
                 tokens=positions,
             )
 
-        return count
+        return len(position_ids)
 
     def detect_tokens(
             self,
@@ -1262,7 +1304,10 @@ class EvmTokens(ABC):  # noqa: B024
 
         # (address, collection address) -> number of the collection's token ids it owns
         owned_token_ids: Counter[tuple[ChecksumEvmAddress, ChecksumEvmAddress]] = Counter()
+        positions: set[Asset] = set()
         for address, token in ownership.owned:
+            if token.protocol == CPT_UNISWAP_V3:
+                positions.add(token)
             tokens_with_balance.add(token)
             addresses_to_balances[address][token] = ONE
             owned_token_ids[address, token.evm_address] += 1
@@ -1340,6 +1385,10 @@ class EvmTokens(ABC):  # noqa: B024
         assets_to_price: list[Asset] = list(tokens_with_balance)
         if len(extra_assets_to_price) != 0:
             assets_to_price.extend(extra_assets_to_price)
+
+        # A collection moves value from the position into the wallet. Refresh both together.
+        if len(positions) != 0:
+            Inquirer.remove_cache_prices_for_asset(positions, invalidate_inflight=True)
 
         token_price: dict[Asset, Price] = Inquirer.find_holding_prices(assets_to_price)
         # the price of the NFT module only fills in for a token without a price of its own, so

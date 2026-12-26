@@ -4501,6 +4501,86 @@ def test_summary_attributes_fiat_swap_out_rule_from_its_fee(
     assert fee_summary['applied_rules'] == []
 
 
+@pytest.mark.parametrize(('selling', 'fee_quote', 'expected'), [
+    (True, None, '1960'), (True, 2100, '1958'), (True, 0, '2000'),
+    (False, None, '480'), (False, 2100, '479'), (False, 0, '500'),
+])
+def test_swap_fee_uses_trade_value_when_its_own_quote_is_missing(
+        database: DBHandler,
+        selling: bool,
+        fee_quote: int | None,
+        expected: str,
+) -> None:
+    """A 0.02 ETH fee on a 2 ETH trade for $4000 has an implied value of $40."""
+    add_nontaxable_receive_rule(database)
+    _add_swap_rule(database)
+    add_accounting_rule(database, _T.SPEND)
+    trade = make_swap_events(
+        timestamp=TS_2025_JAN,
+        spend=(A_ETH, '2') if selling else (A_USD, '4000'),
+        receive=(A_USD, '4000') if selling else (A_ETH, '2'),
+        fee=(A_ETH, '0.02'),
+    )
+    if selling:
+        trade.insert(0, make_evm_event(TS_2024_JUN, _T.RECEIVE, amount='3'))
+    else:
+        trade.append(make_evm_event(TS_2025_FEB, _T.SPEND))
+
+    run_cost_basis(
+        database=database,
+        events=trade,
+        main_currency=A_USD,
+        include_fees_in_cost_basis=True,
+        price_map={
+            (A_ETH, TS_2024_JUN): 1000,
+            (A_ETH, TS_2025_JAN): fee_quote,
+            (A_ETH, TS_2025_FEB): 2500,
+        },
+    )
+    filters = HistoryEventFilterQuery.make(from_ts=TS_2025_JAN if selling else TS_2025_FEB)
+    summary = query_pnl_report_summary(database, filters)
+    assert_preloaded_parity(database, filters, summary)
+    assert summary['totals']['taxable_pnl'] == expected
+    assert summary['health']['open_data_issues']['total'] == 0
+
+
+@pytest.mark.parametrize(('fee_asset', 'amount'), [(A_ETH, '0.01'), (A_DAI, '20')])
+def test_unquoted_swap_fee_uses_the_other_crypto_leg(
+        database: DBHandler,
+        fee_asset: Asset,
+        amount: str,
+) -> None:
+    """One external quote values both the swap and the fee. The later spend uses half the lot."""
+    add_nontaxable_receive_rule(database)
+    _add_swap_rule(database)
+    add_accounting_rule(database, _T.SPEND)
+    run_cost_basis(
+        database=database,
+        events=[
+            make_evm_event(TS_2024_JUN, _T.RECEIVE, amount='2'),
+            *make_swap_events(
+                timestamp=TS_2025_JAN,
+                spend=(A_ETH, '1'),
+                receive=(A_DAI, '2000'),
+                fee=(fee_asset, amount),
+            ),
+            make_evm_event(TS_2025_FEB, _T.SPEND, amount='1000', asset=A_DAI),
+        ],
+        include_fees_in_cost_basis=True,
+        price_map={
+            (A_ETH, TS_2024_JUN): 1000,
+            (A_ETH, TS_2025_JAN): None if fee_asset == A_ETH else 2000,
+            (A_DAI, TS_2025_JAN): None if fee_asset == A_DAI else 1,
+            (A_DAI, TS_2025_FEB): '1.5',
+        },
+    )
+    filters = HistoryEventFilterQuery.make(from_ts=TS_2025_FEB)
+    summary = query_pnl_report_summary(database, filters)
+    assert_preloaded_parity(database, filters, summary)
+    assert summary['totals']['taxable_pnl'] == '490'
+    assert summary['health']['open_data_issues']['total'] == 0
+
+
 def test_summary_capitalized_unpriced_swap_fee_flags_missing_price_and_follows_lot(
         database: DBHandler,
 ) -> None:

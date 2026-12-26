@@ -14,6 +14,13 @@ Added ``POST /api/1/blockchains/<blockchain>/uniswap/v3/positions/detect`` with 
 ``address`` and optional ``async_query``. Returns the number of directly held position NFTs
 in ``result.count`` and updates the account's detected positions without importing history.
 
+Customized event duplicates
+---------------------------
+
+The automatic cleanup endpoint now preserves every event in a group listed in
+``manual_review_group_ids``, including exact matches in that group. The request
+and response formats are unchanged.
+
 The Graph delegation accounting
 -------------------------------
 
@@ -283,6 +290,7 @@ Other New Endpoints
 * **New Endpoint**: ``GET /api/(version)/blockchains/solana/stake/accounts`` returns the stake accounts of the tracked solana addresses.
 * **New Endpoint**: ``GET /api/(version)/blockchains/hyperliquid/stake/summary`` returns the staked HYPE of the tracked hyperliquid addresses.
 * **Changed Endpoint**: ``PUT /api/(version)/history/events/match/asset_movements`` accepts ``external``, which resolves the movement as going to or coming from an untracked address.
+* **Changed Endpoint**: ``PUT /api/(version)/blockchains/transactions/decode`` rejects the request with ``409`` before refreshing any transactions if one has a match or, unless ``delete_custom`` is set, customized events.
 
 New Websocket Messages
 ----------------------

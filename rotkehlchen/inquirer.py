@@ -31,6 +31,7 @@ from rotkehlchen.chain.arbitrum_one.modules.umami.constants import CPT_UMAMI
 from rotkehlchen.chain.arbitrum_one.modules.umami.utils import get_umami_vault_token_price
 from rotkehlchen.chain.ethereum.defi.price import handle_defi_price_query
 from rotkehlchen.chain.ethereum.modules.across.constants import ACROSS_HUB_POOL_ABI, HUB_POOL
+from rotkehlchen.chain.ethereum.modules.compound.utils import is_compound_v2_share
 from rotkehlchen.chain.ethereum.modules.kiln.utils import get_kiln_receipt_token_price
 from rotkehlchen.chain.ethereum.modules.yearn.constants import (
     CPT_YEARN_STAKING,
@@ -80,7 +81,10 @@ from rotkehlchen.chain.evm.decoding.quickswap.constants import CPT_QUICKSWAP_V3,
 from rotkehlchen.chain.evm.decoding.quickswap.v3.utils import get_quickswap_v3_position_price
 from rotkehlchen.chain.evm.decoding.quickswap.v4.utils import get_quickswap_v4_position_price
 from rotkehlchen.chain.evm.decoding.uniswap.constants import CPT_UNISWAP_V3, CPT_UNISWAP_V4
-from rotkehlchen.chain.evm.decoding.uniswap.v3.utils import get_uniswap_v3_position_price
+from rotkehlchen.chain.evm.decoding.uniswap.v3.utils import (
+    get_uniswap_v3_position_price,
+    get_uniswap_v3_position_prices,
+)
 from rotkehlchen.chain.evm.decoding.uniswap.v4.price import get_uniswap_v4_position_price
 from rotkehlchen.chain.evm.decoding.velodrome.constants import CPT_AERODROME, CPT_VELODROME
 from rotkehlchen.chain.evm.decoding.velodrome.utils import get_slipstream_position_price
@@ -389,7 +393,9 @@ def get_underlying_asset_price(token: EvmToken) -> tuple[Price | None, CurrentPr
     if price is not None:
         return price, oracle
 
-    if len(token.underlying_tokens) != 0:
+    # A cToken's weight identifies its underlying, not the exchange rate. The
+    # latest-price endpoint also saves this result in the historical cache.
+    if len(token.underlying_tokens) != 0 and not is_compound_v2_share(token):
         usd_price = ZERO
         for underlying_token in token.underlying_tokens:
             underlying_asset = EvmToken(underlying_token.get_identifier(parent_chain=token.chain_id))  # noqa: E501
@@ -630,11 +636,26 @@ class Inquirer:
         return cache
 
     @staticmethod
-    def remove_cache_prices_for_asset(assets_to_invalidate: set[Asset]) -> None:
-        """Deletes all prices cache that contains any asset in the possible pairs."""
-        for asset_pair in Inquirer._cached_current_price.snapshot_keys():  # snapshot to avoid mutating the map while iterating it  # noqa: E501
-            if asset_pair[0] in assets_to_invalidate or asset_pair[1] in assets_to_invalidate:
-                Inquirer._cached_current_price.remove(asset_pair)
+    def remove_cache_prices_for_asset(
+            assets_to_invalidate: set[Asset],
+            invalidate_inflight: bool = False,
+    ) -> None:
+        """Drop cached pairs and optionally retire pending reads of an older snapshot."""
+        with Inquirer._inflight_prices_lock:
+            if invalidate_inflight:
+                for key in list(Inquirer._inflight_prices):
+                    if key[0] in assets_to_invalidate or key[1] in assets_to_invalidate:
+                        Inquirer._inflight_prices.pop(key).event.set()
+            elif (claimed := getattr(_inflight_queries, 'claimed', None)) is not None:
+                # A late zero quote must not clear a newer price.
+                assets_to_invalidate = {
+                    asset for asset in assets_to_invalidate
+                    if asset not in claimed or not claimed[asset].event.is_set()
+                }
+
+            for asset_pair in Inquirer._cached_current_price.snapshot_keys():
+                if asset_pair[0] in assets_to_invalidate or asset_pair[1] in assets_to_invalidate:
+                    Inquirer._cached_current_price.remove(asset_pair)
 
     @staticmethod
     def set_oracles_order(oracles: Sequence[CurrentPriceOracle]) -> None:
@@ -679,7 +700,17 @@ class Inquirer:
         the collection main asset. Storing extra entries for the other collection members would
         therefore never be read and only evict useful entries from the LRU.
         """
-        Inquirer._cached_current_price.add(cache_key, cached_price)
+        # A wallet refresh may have retired this query while it priced the underlying
+        # assets. Check and publish under the same lock as invalidation.
+        if (
+            (claimed := getattr(_inflight_queries, 'claimed', None)) is not None and
+            (entry := claimed.get(cache_key[0])) is not None
+        ):
+            with Inquirer._inflight_prices_lock:
+                if not entry.event.is_set():
+                    Inquirer._cached_current_price.add(cache_key, cached_price)
+        else:
+            Inquirer._cached_current_price.add(cache_key, cached_price)
 
     @staticmethod
     def _try_oracle_price_query(
@@ -837,8 +868,11 @@ class Inquirer:
         For non-USD target currencies, converts the USD prices to the target currency.
         """
         usd_found_prices, found_prices, assets_without_special_price, eur_collection_assets = {}, {}, [], []  # noqa: E501
+        positions: dict[ChainID, list[EvmToken]] = {}
         for from_asset in from_assets:
-            if from_asset == A_BSQ:
+            if isinstance(from_asset, EvmToken) and from_asset.protocol == CPT_UNISWAP_V3:
+                positions.setdefault(from_asset.chain_id, []).append(from_asset)
+            elif from_asset == A_BSQ:
                 # BSQ is defined as 100 satohis but can be traded. Before we were using an api
                 # to query the BSQ market but it isn't available anymore so we assume BTC_PER_BSQ
                 # to obtain a price based on BTC price.
@@ -852,6 +886,31 @@ class Inquirer:
                 usd_found_prices[from_asset] = price_and_oracle
             else:
                 assets_without_special_price.append(from_asset)
+
+        for chain_id, tokens in positions.items():
+            if len(tokens) == 1:
+                if (quote := Inquirer._maybe_get_evm_token_usd_price(tokens[0])) is not None:
+                    usd_found_prices[tokens[0]] = quote
+                else:
+                    assets_without_special_price.append(tokens[0])
+                continue
+
+            prices = get_uniswap_v3_position_prices(
+                evm_inquirer=Inquirer.get_evm_manager(chain_id=chain_id).node_inquirer,
+                tokens=tokens,
+                price_func=Inquirer.find_usd_price,
+            )
+
+            missing: set[Asset] = set()
+            for token in tokens:
+                if (price := prices.get(token, ZERO_PRICE)) == ZERO_PRICE:
+                    assets_without_special_price.append(token)
+                    missing.add(token)
+                else:
+                    usd_found_prices[token] = price, CurrentPriceOracle.BLOCKCHAIN
+
+            if len(missing) != 0:
+                Inquirer.remove_cache_prices_for_asset(missing)
 
         if to_asset == A_USD:
             found_prices = usd_found_prices
@@ -953,6 +1012,8 @@ class Inquirer:
             price_result, oracle = get_underlying_asset_price(asset)
 
         if price_result is None or price_result == ZERO_PRICE:
+            if asset.protocol == CPT_UNISWAP_V3:  # zero after collection won't overwrite the cache
+                Inquirer.remove_cache_prices_for_asset({asset})
             return None
 
         Inquirer.set_cached_price(
@@ -1082,6 +1143,7 @@ class Inquirer:
             unpriced_assets: list[Asset],
             to_asset: Asset,
             skip_onchain: bool,
+            ignore_cache: bool,
             generation: int,
     ) -> tuple[
         dict[Asset, tuple[Price, CurrentPriceOracle]],
@@ -1101,6 +1163,9 @@ class Inquirer:
         Claiming happens after normalization so that collection members share a key, as they
         share a cache entry. The lock is held only to claim, never across a query. An entry past
         its deadline is taken over by the first call to claim it, so only one waiter re-queries.
+
+        A forced query skips both the cache and the wait, superseding any earlier claim.
+        It still registers its own claim so a wallet refresh can retire its cache writes.
 
         A nested call (a price handler pricing a component asset while its outer call is still
         running) never waits and queries everything directly. Waiting could block on a result
@@ -1122,18 +1187,25 @@ class Inquirer:
                 return cached, list(unpriced_assets), claimed, waiting
 
             for asset in unpriced_assets:
-                if (cache := Inquirer.get_cached_current_price_entry(cache_key=(asset, to_asset))) is not None:  # noqa: E501
+                if (
+                    not ignore_cache and
+                    (cache := Inquirer.get_cached_current_price_entry(cache_key=(asset, to_asset))) is not None  # noqa: E501
+                ):
                     cached[asset] = cache.price, cache.oracle
                     continue
 
-                to_query.append(asset)
                 key = (asset, to_asset, skip_onchain)
-                if (entry := Inquirer._inflight_prices.get(key)) is not None and entry.deadline > now:  # noqa: E501
-                    if not nested:
-                        waiting[asset] = entry
-                        to_query.pop()
-                    continue  # a nested call queries it directly without owning it
+                if (entry := Inquirer._inflight_prices.get(key)) is not None:
+                    if not ignore_cache and entry.deadline > now:
+                        if nested:
+                            to_query.append(asset)  # query directly without owning it
+                        else:
+                            waiting[asset] = entry
+                        continue
 
+                    entry.event.set()  # retire the previous owner before taking over
+
+                to_query.append(asset)
                 Inquirer._inflight_prices[key] = claimed[asset] = InflightPrice(
                     deadline=now + INFLIGHT_PRICE_WAIT_SECS,
                 )
@@ -1155,7 +1227,7 @@ class Inquirer:
             for asset, entry in claimed.items():
                 if Inquirer._inflight_prices.get(key := (asset, to_asset, skip_onchain)) is entry:
                     del Inquirer._inflight_prices[key]
-                entry.result = found_prices.get(asset)
+                    entry.result = found_prices.get(asset)
                 entry.event.set()
 
     @staticmethod
@@ -1179,6 +1251,7 @@ class Inquirer:
             unpriced_assets: list[Asset],
             to_asset: Asset,
             skip_onchain: bool,
+            ignore_cache: bool,
     ) -> dict[Asset, tuple[Price, CurrentPriceOracle]]:
         """Query the prices of unpriced_assets, sharing one query per price with any other
         call pricing the same asset at the same time. The first call queries and the others
@@ -1199,10 +1272,13 @@ class Inquirer:
                 unpriced_assets=unpriced_assets,
                 to_asset=to_asset,
                 skip_onchain=skip_onchain,
+                ignore_cache=ignore_cache,
                 generation=generation,
             )
             found_prices.update(cached)
             queried_prices: dict[Asset, tuple[Price, CurrentPriceOracle]] = {}
+            previous_claims = getattr(_inflight_queries, 'claimed', None)
+            _inflight_queries.claimed = claimed
             _inflight_queries.count, _inflight_queries.generation = depth + 1, generation
             try:
                 if len(to_query) != 0:
@@ -1210,8 +1286,10 @@ class Inquirer:
                         unpriced_assets=to_query,
                         to_asset=to_asset,
                         skip_onchain=skip_onchain,
+                        ignore_cache=ignore_cache,
                     )
             finally:
+                _inflight_queries.claimed = previous_claims
                 _inflight_queries.count = depth
                 Inquirer._release_inflight_prices(
                     claimed=claimed,
@@ -1254,19 +1332,12 @@ class Inquirer:
             ignore_cache=ignore_cache,
         )
         if len(unpriced_assets) != 0:
-            if ignore_cache:  # a fresh price was asked for, so don't share anyone else's
-                found_prices.update(Inquirer._query_unpriced_assets(
-                    unpriced_assets=unpriced_assets,
-                    to_asset=to_asset,
-                    skip_onchain=skip_onchain,
-                    ignore_cache=True,
-                ))
-            else:
-                found_prices.update(Inquirer._query_coalesced_prices(
-                    unpriced_assets=unpriced_assets,
-                    to_asset=to_asset,
-                    skip_onchain=skip_onchain,
-                ))
+            found_prices.update(Inquirer._query_coalesced_prices(
+                unpriced_assets=unpriced_assets,
+                to_asset=to_asset,
+                skip_onchain=skip_onchain,
+                ignore_cache=ignore_cache,
+            ))
 
         # Only include the assets that were originally requested.
         unneeded_replacements = set()
@@ -1872,6 +1943,7 @@ class Inquirer:
                 timestamp=timestamp,
                 max_seconds_distance=DAY_IN_SECONDS,
                 same_day=True,
+                include_current=False,
             )
 
         ecb = Inquirer()._ecb

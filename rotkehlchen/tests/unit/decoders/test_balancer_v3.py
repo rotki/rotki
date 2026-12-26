@@ -3,16 +3,27 @@ from typing import TYPE_CHECKING
 from unittest.mock import patch
 
 import pytest
+from eth_abi import encode as encode_abi
 
 from rotkehlchen.assets.asset import Asset
+from rotkehlchen.assets.utils import get_or_create_evm_token
 from rotkehlchen.chain.decoding.constants import CPT_GAS
-from rotkehlchen.chain.evm.constants import ZERO_ADDRESS
+from rotkehlchen.chain.evm.constants import DEPOSIT_TOPIC, WITHDRAW_TOPIC_V3, ZERO_ADDRESS
 from rotkehlchen.chain.evm.decoding.balancer.constants import CPT_BALANCER_V3
 from rotkehlchen.chain.evm.decoding.balancer.snapshot import ensure_balancer_snapshot
-from rotkehlchen.chain.evm.decoding.balancer.v3.constants import VAULT_ADDRESS
+from rotkehlchen.chain.evm.decoding.balancer.v3.constants import (
+    BUFFER_UNWRAP_TOPIC,
+    BUFFER_WRAP_TOPIC,
+    LIQUIDITY_ADDED_TOPIC,
+    LIQUIDITY_REMOVED_TOPIC,
+    VAULT_ADDRESS,
+)
+from rotkehlchen.chain.evm.decoding.constants import ERC20_OR_ERC721_TRANSFER
+from rotkehlchen.chain.evm.decoding.structures import DecoderContext
+from rotkehlchen.chain.evm.structures import EvmTxReceiptLog
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.constants import ZERO
-from rotkehlchen.constants.assets import A_ETH, A_XDAI
+from rotkehlchen.constants.assets import A_DAI, A_ETH, A_USDC, A_XDAI
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.cache import globaldb_set_general_cache_values
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
@@ -27,12 +38,20 @@ from rotkehlchen.locations.constants import (
 from rotkehlchen.tests.unit.test_types import LEGACY_TESTS_INDEXER_ORDER
 from rotkehlchen.tests.utils.decoders import patch_decoder_should_update_protocol_caches
 from rotkehlchen.tests.utils.ethereum import get_decoded_events_of_transaction
+from rotkehlchen.tests.utils.factories import (
+    make_ethereum_event,
+    make_ethereum_transaction,
+    make_evm_address,
+    make_evm_tx_hash,
+)
 from rotkehlchen.types import (
     CacheType,
+    ChainID,
     ChecksumEvmAddress,
     TimestampMS,
     deserialize_evm_tx_hash,
 )
+from rotkehlchen.utils.misc import address_to_bytes32
 
 if TYPE_CHECKING:
     from rotkehlchen.chain.arbitrum_one.node_inquirer import ArbitrumOneInquirer
@@ -631,3 +650,174 @@ def test_gauge_withdrawal(
         counterparty=CPT_BALANCER_V3,
         address=string_to_evm_address('0x70DB188E5953f67a4B16979a2ceA26248b315401'),
     )]
+
+
+@pytest.mark.parametrize('join', [True, False])
+@pytest.mark.parametrize('mismatch', [
+    None, 'vault', 'shares', 'owner', 'recipient', 'token', 'direction', 'short',
+    'amount', 'duplicate', 'missing', 'ambiguous', 'crossed', 'internal', 'unconfirmed',
+    'late_wrapper', 'unrelated_transfer', 'other_buffer', 'other_liquidity', 'empty_wrapper',
+])
+def test_buffered_liquidity(
+        database,
+        ethereum_transaction_decoder,
+        ethereum_accounts,
+        join: bool,
+        mismatch: str | None,
+) -> None:
+    """The pool sees wrapper shares while the wallet pays or receives the underlying."""
+    decoder = ethereum_transaction_decoder.decoders['Balancerv3']
+    tx = make_ethereum_transaction(tx_hash=make_evm_tx_hash())
+    owner = ethereum_accounts[0]
+    user_word = address_to_bytes32(owner)
+    vault_word = address_to_bytes32(VAULT_ADDRESS)
+    other = address_to_bytes32(make_evm_address())
+    pool, wrapper = [get_or_create_evm_token(
+        userdb=database, evm_address=make_evm_address(), chain_id=ChainID.ETHEREUM,
+        symbol=symbol, name=symbol, decimals=18,
+    ) for symbol in ('TestPool', 'TestVault')]
+    token = A_USDC.resolve_to_evm_token()
+    liquidity = EvmTxReceiptLog(
+        log_index=5, address=VAULT_ADDRESS,
+        topics=[
+            LIQUIDITY_ADDED_TOPIC if join else LIQUIDITY_REMOVED_TOPIC,
+            address_to_bytes32(pool.evm_address),
+            other if mismatch == 'owner' else user_word, bytes(32),
+        ],
+        data=encode_abi(
+            ['uint256', 'uint256[]', 'uint256[]'],
+            [10**20, [shares := 4 * 10**18, 10**18], [0, 0]],
+        ),
+    )
+    underlying = 5_250_000
+    amounts = [underlying + int(mismatch == 'amount'), shares + int(mismatch == 'shares')]
+    buffer = EvmTxReceiptLog(
+        log_index=4 if join else 9,
+        address=make_evm_address() if mismatch == 'vault' else VAULT_ADDRESS,
+        topics=[
+            BUFFER_WRAP_TOPIC if join != (mismatch == 'direction') else BUFFER_UNWRAP_TOPIC,
+            address_to_bytes32(wrapper.evm_address),
+        ],
+        data=b'' if mismatch == 'short' else encode_abi(
+            ['uint256', 'uint256', 'bytes32'],
+            [*(amounts if join else reversed(amounts)), bytes(32)],
+        ),
+    )
+    transfer = EvmTxReceiptLog(
+        log_index=1 if join else 10,
+        address=make_evm_address() if mismatch == 'token' else token.evm_address,
+        topics=[ERC20_OR_ERC721_TRANSFER, *(
+            (user_word, vault_word) if join else (vault_word, user_word)
+        )], data=underlying.to_bytes(32),
+    )
+    if mismatch == 'recipient':
+        transfer.topics[1 if join else 2] = other
+    # The vault rebalances the wrapper for a different amount than the user's transfer.
+    internal = EvmTxReceiptLog(
+        log_index=2 if join else 7,
+        address=token.evm_address,
+        topics=[ERC20_OR_ERC721_TRANSFER, *(
+            (vault_word, address_to_bytes32(wrapper.evm_address)) if join else (other, vault_word)
+        )],
+        data=(underlying - 10 + int(mismatch == 'internal')).to_bytes(32),
+    )
+    movement = EvmTxReceiptLog(
+        log_index=3 if join else 8,
+        address=wrapper.evm_address,
+        topics=[DEPOSIT_TOPIC, vault_word, vault_word] if join else [
+            WITHDRAW_TOPIC_V3, vault_word, vault_word, vault_word,
+        ],
+        data=encode_abi(['uint256', 'uint256'], [underlying - 10, shares - 10**12]),
+    )
+    logs = (
+        [transfer, internal, movement, buffer, liquidity] if join else
+        [liquidity, internal, movement, buffer, transfer]
+    )
+    if mismatch == 'duplicate':
+        logs.insert(1, buffer)
+    elif mismatch == 'crossed':
+        logs.insert(4 if join else 1, EvmTxReceiptLog(
+            log_index=4 if join else 6, address=VAULT_ADDRESS,
+            topics=liquidity.topics, data=liquidity.data,
+        ))
+    elif mismatch == 'ambiguous':
+        logs.append(EvmTxReceiptLog(
+            log_index=8, address=token.evm_address, data=transfer.data,
+            topics=[ERC20_OR_ERC721_TRANSFER, *(
+                (user_word, other) if join else (other, user_word)
+            )],
+        ))
+    elif mismatch == 'empty_wrapper':
+        internal.data = bytes(32)
+        movement.data = bytes(64)
+    elif mismatch == 'late_wrapper':
+        movement.log_index = 12
+        logs.remove(movement)
+        logs.append(movement)
+    elif mismatch == 'unrelated_transfer':
+        internal.log_index = 12
+        logs.remove(internal)
+        logs.append(internal)
+    elif mismatch == 'other_buffer':
+        if join:
+            transfer.log_index = 0
+        internal.log_index -= 1
+        movement.log_index -= 1
+        logs.insert(3, EvmTxReceiptLog(
+            log_index=buffer.log_index - 1, address=VAULT_ADDRESS,
+            topics=[buffer.topics[0], other], data=buffer.data,
+        ))
+    elif mismatch == 'other_liquidity':
+        transfer.log_index = 0 if join else 12
+        logs.insert(1 if join else 4, EvmTxReceiptLog(
+            log_index=1 if join else 11, address=VAULT_ADDRESS,
+            topics=liquidity.topics, data=liquidity.data,
+        ))
+    elif mismatch == 'missing':
+        logs.remove(transfer)
+    elif mismatch == 'unconfirmed':
+        logs.remove(movement)
+
+    events = [make_ethereum_event(
+        index=3, tx_ref=tx.tx_hash, location_label=owner, asset=pool, address=ZERO_ADDRESS,
+        event_type=HistoryEventType.RECEIVE if join else HistoryEventType.SPEND,
+    )]
+    if join:
+        events.insert(0, spend := make_ethereum_event(
+            index=1, tx_ref=tx.tx_hash, location_label=owner, asset=token, address=VAULT_ADDRESS,
+            event_type=HistoryEventType.SPEND,
+        ))
+        spend.amount = FVal('5.25')
+    dai = A_DAI.resolve_to_evm_token()
+    with patch.object(decoder.node_inquirer, 'call_contract', side_effect=[
+        [wrapper.evm_address, dai.evm_address],
+    ]) as query:
+        result = decoder._decode_liquidity_event(DecoderContext(
+            tx_log=liquidity, all_logs=logs, decoded_events=events,
+            transaction=tx, action_items=[],
+        ))
+
+    assert result.matched_counterparty == CPT_BALANCER_V3
+    assert any(item.asset == dai for item in result.action_items)
+    if mismatch is not None:
+        assert all(item.asset != token for item in result.action_items)
+        if join:
+            assert spend.event_type == HistoryEventType.SPEND
+            assert spend.event_subtype == HistoryEventSubType.NONE
+        return
+
+    assert all(item.asset != wrapper for item in result.action_items)
+    if join:
+        assert spend.event_type == HistoryEventType.DEPOSIT
+        assert spend.event_subtype == HistoryEventSubType.DEPOSIT_FOR_WRAPPED
+        assert spend.counterparty == CPT_BALANCER_V3
+        assert spend.notes == 'Deposit 5.25 USDC to a Balancer v3 pool'
+    else:
+        action, = [item for item in result.action_items if item.asset == token]
+        assert action.amount == FVal('5.25')
+        assert action.location_label == owner
+        assert action.to_event_type == HistoryEventType.WITHDRAWAL
+        assert action.to_event_subtype == HistoryEventSubType.REDEEM_WRAPPED
+        assert action.to_counterparty == CPT_BALANCER_V3
+        assert action.to_notes == 'Withdraw 5.25 USDC from a Balancer v3 pool'
+    query.assert_called_once()

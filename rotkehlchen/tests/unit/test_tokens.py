@@ -1149,6 +1149,41 @@ def test_erc721_token_ownership_verification(
         assert user_tokens[user_address][0] == [A_DAI, token_7776]
 
 
+@pytest.mark.parametrize('number_of_eth_accounts', [1])
+def test_uniswap_v3_inconsistent_enumeration(
+        tokens: EthereumTokens,
+        ethereum_accounts: list[ChecksumEvmAddress],
+) -> None:
+    """Transfers can change an index already read, even when the NFT count stays the same."""
+    with (
+        patch('rotkehlchen.chain.evm.tokens.NFT_CALLS_CHUNK_SIZE', 2),
+        patch.object(tokens.evm_inquirer, 'call_contract', return_value=3) as balance,
+        patch.object(tokens.evm_inquirer, 'multicall_specific') as query,
+        patch.object(tokens.evm_inquirer, 'multicall') as verify,
+    ):
+        owner = bytes.fromhex((address := ethereum_accounts[0])[2:]).rjust(32, b'\x00')
+        three = (3).to_bytes(32)
+        query.side_effect = [[(1,), (2,)], [(3,)]]
+        verify.side_effect = [[three, owner, owner], [three, owner]]
+        assert tokens.detect_uniswap_v3_positions(address) == 3
+        cached, _ = tokens.detect_tokens(True, [address])[address]
+        assert cached is not None and len(cached) == 3
+
+        for count, batches, checks in (
+                (3, [[(1,)], [(2,), (4,)]], []),  # short batch followed by extra result
+                (3, [[(1,), (2,)], [(4,)]], [[three, bytes(32), owner]]),
+                (3, [[(1,), (2,)], [(4,)]], [[three, owner]]),
+                (2, [[(1,), (2,)]], [[three, owner, owner]]),
+                (2 ** 256 - 1, [], []),
+        ):
+            balance.return_value = count
+            query.side_effect = batches
+            verify.side_effect = checks
+            with pytest.raises(RemoteError, match='Incomplete Uniswap V3'):
+                tokens.detect_uniswap_v3_positions(address)
+            assert tokens.detect_tokens(True, [address])[address][0] == cached
+
+
 def test_erc721_detection_appends_only_missing_uniswap_positions(
         tokens: EthereumTokens,
         ethereum_accounts: list[ChecksumEvmAddress],

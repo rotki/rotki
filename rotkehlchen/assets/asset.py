@@ -266,11 +266,11 @@ class Asset:
         )
 
     def resolve_swapped_for(self) -> Asset:
-        """Returns swapped_for asset if set, otherwise returns self."""
-        resolved = self.resolve()
-        if isinstance(resolved, CryptoAsset) and resolved.swapped_for is not None:
-            return resolved.swapped_for
-        return self
+        """Follow successive token upgrades to the current asset for balance tracking."""
+        if (target := AssetResolver.get_asset_replacement(self.identifier)) is None:
+            return self
+
+        return Asset(target).resolve_to_crypto_asset()
 
     def symbol_or_name(self) -> str:
         """

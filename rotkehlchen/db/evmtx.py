@@ -19,7 +19,7 @@ from rotkehlchen.chain.evm.decoding.erc4337.constants import (
     USER_OPERATION_EVENT,
 )
 from rotkehlchen.chain.evm.decoding.safe.constants import SAFE_EXECUTION_SUCCESS
-from rotkehlchen.chain.evm.structures import EvmTxReceipt, EvmTxReceiptLog
+from rotkehlchen.chain.evm.structures import EvmTransactionContext, EvmTxReceipt, EvmTxReceiptLog
 from rotkehlchen.chain.evm.types import EvmAccount, string_to_evm_address
 from rotkehlchen.chain.gnosis.constants import GNOSIS_GENESIS
 from rotkehlchen.chain.ink.constants import INK_GENESIS
@@ -44,7 +44,6 @@ from rotkehlchen.db.filtering import (
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.utils import get_query_chunks
 from rotkehlchen.errors.serialization import DeserializationError
-from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.locations.chains import (
     location_from_chain_id,
 )
@@ -76,7 +75,7 @@ logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Sequence, ValuesView
 
     from rotkehlchen.db.drivers.sqlite import DBCursor
     from rotkehlchen.types import EvmTxRangeType
@@ -144,6 +143,7 @@ class DBEvmTx(DBCommonTx[ChecksumEvmAddress, EvmTransaction, EVMTxHash, EvmTrans
               nonce)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """
+        self.db.evm_transaction_generation += 1
         newly_inserted: list[EVMTxHash] = []
         dirty_chains: set[ChainID] = set()
         transactions_to_redecode: defaultdict[
@@ -181,15 +181,16 @@ class DBEvmTx(DBCommonTx[ChecksumEvmAddress, EvmTransaction, EVMTxHash, EvmTrans
             ):
                 transactions_to_redecode[tx.chain_id][row_id] = tx.tx_hash
 
-            if row_id is not None and tx.authorization_list is not None:
+            if row_id is not None and tx.authorization_list:
+                # The schema allows one row per transaction. Keep the final authorization
+                # used by the delegation decoder, including a possible revocation.
+                authorization = tx.authorization_list[-1]
                 self.db.write_tuples(
                     write_cursor=write_cursor,
                     tuple_type='evm_transactions_authorization',
-                    query='INSERT OR IGNORE INTO evm_transactions_authorizations(tx_id, nonce, delegated_address) VALUES (?, ?, ?)',  # noqa: E501
-                    tuples=[
-                        (row_id, auth.nonce, auth.delegated_address)
-                        for auth in tx.authorization_list
-                    ],
+                    query='INSERT OR REPLACE INTO evm_transactions_authorizations'
+                          '(tx_id, nonce, delegated_address) VALUES (?, ?, ?)',
+                    tuples=[(row_id, authorization.nonce, authorization.delegated_address)],
                 )
 
         for redecode_chain_id, transactions in transactions_to_redecode.items():
@@ -209,7 +210,7 @@ class DBEvmTx(DBCommonTx[ChecksumEvmAddress, EvmTransaction, EVMTxHash, EvmTrans
             transactions: dict[int, EVMTxHash],
             chain_id: SUPPORTED_CHAIN_IDS,
     ) -> None:
-        """Clear decoded state in bulk, excluding transactions with customized events."""
+        """Clear decoded state in bulk, excluding transactions with edited or matched events."""
         if len(transactions) == 0:
             return
 
@@ -225,25 +226,14 @@ class DBEvmTx(DBCommonTx[ChecksumEvmAddress, EvmTransaction, EVMTxHash, EvmTrans
 
         location = location_from_chain_id(chain_id)
         dbevents = DBHistoryEvents(self.db)
-        decoded_tx_hashes = [transactions[tx_id] for tx_id in decoded_tx_ids]
-        customized_group_ids: set[str] = set()
-        for tx_hash_chunk, _ in get_query_chunks(decoded_tx_hashes):
-            customized_group_ids.update(str(group_identifier) for group_identifier in (
-                dbevents._get_customized_exclusions_for_tx_refs(
-                    cursor=write_cursor,
-                    tx_refs=tx_hash_chunk,
-                    location=location,
-                    customized_handling='preserve_transactions',
-                )
-            ))
-
+        protected = dbevents.get_protected_tx_refs(
+            cursor=write_cursor,
+            tx_refs=[transactions[tx_id] for tx_id in decoded_tx_ids],
+            location=location,
+        )
         transactions_to_redecode = {
-            tx_id: transactions[tx_id]
-            for tx_id in decoded_tx_ids
-            if EvmEvent._calculate_group_identifier(
-                tx_ref=transactions[tx_id],
-                location=location,
-            ) not in customized_group_ids
+            tx_id: tx_hash for tx_id in decoded_tx_ids
+            if (tx_hash := transactions[tx_id]) not in protected
         }
         if len(transactions_to_redecode) == 0:
             return
@@ -393,18 +383,10 @@ class DBEvmTx(DBCommonTx[ChecksumEvmAddress, EvmTransaction, EVMTxHash, EvmTrans
         """
         query, bindings = filter_.prepare()
         query, bindings = self._form_evm_transaction_dbquery(query, bindings)
-        grouped_transactions: dict[int, tuple[Any, ...]] = {}  # Group results by transaction identifier  # noqa: E501
-        for result in cursor.execute(query, bindings):
-            if (tx_identifier := result[12]) not in grouped_transactions:  # Store base transaction data + empty auth list  # noqa: E501
-                grouped_transactions[tx_identifier] = (*result[:self.AUTHORIZATION_DATA_START_INDEX], [])  # noqa: E501
-
-            if (nonce := result[self.AUTHORIZATION_DATA_START_INDEX]) is not None:  # add authorizations if they exist  # noqa: E501
-                grouped_transactions[tx_identifier][self.AUTHORIZATION_DATA_START_INDEX].append((nonce, result[self.AUTHORIZATION_DATA_START_INDEX + 1]))  # (nonce, delegated_address)  # noqa: E501
-
         evm_transactions = []
-        for tx_data in grouped_transactions.values():
+        for row, authorizations in self._group_transactions(cursor.execute(query, bindings)):
             try:
-                evm_transactions.append(self._build_evm_transaction(tx_data[:-1], tx_data[-1]))
+                evm_transactions.append(self._build_evm_transaction(row, authorizations))
             except DeserializationError as e:
                 self.db.msg_aggregator.add_error(
                     f'Error deserializing evm transaction from the DB. '
@@ -414,6 +396,66 @@ class DBEvmTx(DBCommonTx[ChecksumEvmAddress, EvmTransaction, EVMTxHash, EvmTrans
                 continue
 
         return evm_transactions
+
+    def _group_transactions(
+            self,
+            rows: DBCursor,
+    ) -> ValuesView[tuple[tuple[Any, ...], list[tuple[int, ChecksumEvmAddress]]]]:
+        """Keep the first row per transaction and collect any joined authorizations."""
+        grouped: dict[int, tuple[tuple[Any, ...], list[tuple[int, ChecksumEvmAddress]]]] = {}
+        for row in rows:
+            if (tx_id := row[12]) not in grouped:
+                grouped[tx_id] = (row, [])
+
+            if (nonce := row[self.AUTHORIZATION_DATA_START_INDEX]) is not None:
+                grouped[tx_id][1].append((nonce, row[self.AUTHORIZATION_DATA_START_INDEX + 1]))
+
+        return grouped.values()
+
+    def get_transactions_with_receipts(
+            self,
+            cursor: DBCursor,
+            chain_id: ChainID,
+            tx_hashes: Sequence[EVMTxHash],
+    ) -> dict[EVMTxHash, EvmTransactionContext]:
+        """Load a bounded batch of local transactions with receipts from one snapshot.
+
+        Join only the receipt header to the chain-specific query. Joining logs here would
+        repeat the entire transaction input for each topic and multiply authorization rows.
+        """
+        query, bindings = self._form_evm_transaction_dbquery(
+            f'WHERE evm_transactions.chain_id=? AND evm_transactions.tx_hash IN '
+            f'({",".join(["?"] * len(tx_hashes))})',
+            [chain_id.serialize_for_db(), *tx_hashes],
+        )
+        rows = cursor.execute(
+            f'SELECT tx.*, r.contract_address, r.status, r.type FROM ({query}) AS tx '
+            'JOIN evmtx_receipts AS r ON r.tx_id=tx.identifier',
+            bindings,
+        )
+        result = {}
+        receipts = {}
+        for row, authorizations in self._group_transactions(rows):
+            try:
+                tx = self._build_evm_transaction(row, authorizations)
+            except (DeserializationError, ValueError):
+                # Let the single read report corrupt rows when their turn comes.
+                continue
+
+            receipt = EvmTxReceipt(
+                tx_hash=tx.tx_hash,
+                chain_id=chain_id,
+                contract_address=row[-3],
+                status=bool(row[-2]),
+                tx_type=row[-1],
+            )
+            receipts[tx.db_id] = receipt
+            result[tx.tx_hash] = EvmTransactionContext(tx, receipt)
+
+        if receipts:
+            self._load_receipt_logs(cursor, receipts)
+
+        return result
 
     @staticmethod
     def delete_query_ranges(
@@ -438,6 +480,7 @@ class DBEvmTx(DBCommonTx[ChecksumEvmAddress, EvmTransaction, EVMTxHash, EvmTrans
     ) -> None:
         """Deletes evm transaction related data from the DB.
         Either all data, data related to a single chain or a single chain/tx_hash only"""
+        self.db.evm_transaction_generation += 1
         delete_query = 'DELETE FROM evm_transactions'
         delete_bindings = ()
         if chain is not None:
@@ -611,41 +654,39 @@ class DBEvmTx(DBCommonTx[ChecksumEvmAddress, EvmTransaction, EVMTxHash, EvmTrans
             tx_type=result[3],
         )
 
-        logs_data: dict[int, tuple[int, bytes, str]] = {}
-        topics_by_log: dict[int, list[bytes]] = {}
-        for log_id, log_index, data, address, topic in cursor.execute(
-            'SELECT L.identifier, L.log_index, L.data, L.address, T.topic '
+        self._load_receipt_logs(cursor, {tx_id: tx_receipt})
+        return tx_receipt
+
+    @staticmethod
+    def _load_receipt_logs(cursor: DBCursor, receipts: dict[int, EvmTxReceipt]) -> None:
+        """Stream ordered topics directly into their logs. (tx_id, log_index) is unique."""
+        for tx_id, log_index, data, address, topic in cursor.execute(
+            'SELECT L.tx_id, L.log_index, L.data, L.address, T.topic '
             'FROM evmtx_receipt_logs AS L '
             'LEFT JOIN evmtx_receipt_log_topics AS T ON L.identifier=T.log '
-            'WHERE L.tx_id=? ORDER BY L.log_index, T.topic_index ASC',
-            (tx_id,),
+            f'WHERE L.tx_id IN ({",".join(["?"] * len(receipts))}) '
+            'ORDER BY L.tx_id, L.log_index, T.topic_index',
+            tuple(receipts),
         ):
-            if log_id not in logs_data:
-                logs_data[log_id] = (log_index, data, address)
-                topics_by_log[log_id] = []
-            if topic is not None:
-                topics_by_log[log_id].append(topic)
-
-        for log_id, (log_index, data, address) in logs_data.items():
-            tx_receipt_log = EvmTxReceiptLog(
-                log_index=log_index,
-                data=data,
-                address=string_to_evm_address(address),
-            )
-            tx_receipt_log.topics = topics_by_log[log_id]
-            if (
-                len(tx_receipt_log.topics) == 0 and
-                tx_receipt_log.address not in (
-                    CONSOLIDATION_REQUEST_CONTRACT,
-                    WITHDRAWAL_REQUEST_CONTRACT,
+            receipt = receipts[tx_id]
+            if topic is None and address not in (
+                CONSOLIDATION_REQUEST_CONTRACT,
+                WITHDRAWAL_REQUEST_CONTRACT,
+            ):
+                log.debug(
+                    'Ignoring anonymous tx log in %s at %s', receipt.tx_hash, receipt.chain_id,
                 )
-            ):  # skip anonymous logs unless they are from specific addresses whose decoders properly handle it.  # noqa: E501
-                log.debug(f'Ignoring anonymous tx log in {tx_hash!s} at {chain_id}')
                 continue
 
-            tx_receipt.logs.append(tx_receipt_log)
+            if not receipt.logs or receipt.logs[-1].log_index != log_index:
+                receipt.logs.append(EvmTxReceiptLog(
+                    log_index=log_index,
+                    data=data,
+                    address=string_to_evm_address(address),
+                ))
 
-        return tx_receipt
+            if topic is not None:
+                receipt.logs[-1].topics.append(topic)
 
     def delete_transactions(
             self,
@@ -722,6 +763,7 @@ class DBEvmTx(DBCommonTx[ChecksumEvmAddress, EvmTransaction, EVMTxHash, EvmTrans
             if genesis_tx_id is not None:
                 tx_ids.append(genesis_tx_id)
 
+        self.db.evm_transaction_generation += 1
         # Now delete all relevant transactions. By deleting all relevant transactions all tables
         # are cleared thanks to cascading (except for history_events which was cleared above)
         write_cursor.executemany(

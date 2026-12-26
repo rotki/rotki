@@ -49,8 +49,9 @@ def test_detect_uniswap_v3_positions(
     _, timestamp = tokens.detect_tokens(only_cache=True, addresses=base_accounts)[address]
     with (
         patch.object(tokens.evm_inquirer, 'call_contract', return_value=2) as balance_of,
-        patch.object(tokens.evm_inquirer, 'multicall', return_value=[
-            (123).to_bytes(32), (456).to_bytes(32),
+        patch.object(tokens.evm_inquirer, 'multicall', side_effect=[
+            [(123).to_bytes(32), (456).to_bytes(32)],
+            [(2).to_bytes(32), *([bytes.fromhex(address[2:]).rjust(32, b'\x00')] * 2)],
         ]) as multicall,
     ):
         task_id = assert_ok_async_response(requests.post(
@@ -62,7 +63,8 @@ def test_detect_uniswap_v3_positions(
     assert balance_of.call_args.kwargs['contract_address'] == UNISWAP_V3_NFT_MANAGER_ADDRESSES[ChainID.BASE]  # noqa: E501
     assert balance_of.call_args.kwargs['method_name'] == 'balanceOf'
     assert balance_of.call_args.kwargs['arguments'] == [address]
-    assert len(multicall.call_args.args[0]) == 2
+    assert len(multicall.call_args_list[0].args[0]) == 2
+    assert len(multicall.call_args.kwargs['calls']) == 3
     cached, updated = tokens.detect_tokens(only_cache=True, addresses=base_accounts)[address]
     assert updated == timestamp
     assert cached is not None and A_WETH_BASE in cached
@@ -89,6 +91,23 @@ def test_detect_uniswap_v3_positions(
             contained_in_msg='Incomplete Uniswap V3',
             status_code=HTTPStatus.BAD_GATEWAY,
         )
+        assert set(tokens.detect_tokens(True, base_accounts)[address][0] or []) == set(cached)
+
+    def disable_during_query(**_kwargs: object) -> int:
+        CachedSettings().update_entry(
+            'disabled_chain_queries',
+            {SupportedBlockchain.BASE: frozenset()},
+        )
+        return 0
+
+    with patch.object(tokens.evm_inquirer, 'call_contract', side_effect=disable_during_query):
+        try:
+            assert_error_response(
+                requests.post(url, json={'address': address}),
+                status_code=HTTPStatus.CONFLICT,
+            )
+        finally:
+            CachedSettings().update_entry('disabled_chain_queries', {})
         assert set(tokens.detect_tokens(True, base_accounts)[address][0] or []) == set(cached)
 
     with (

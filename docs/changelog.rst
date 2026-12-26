@@ -3,6 +3,7 @@ Changelog
 =========
 
 * :feature:`-` You can search for Uniswap V3 positions on a single blockchain account even if its transaction history is incomplete.
+* :bug:`14006` Bybit spot trades now use the amounts actually bought and sold, including partially filled orders that were later canceled. Fees appear separately. Re-pull Bybit events for the affected dates to correct previously imported trades. Manually edited events are preserved.
 * :feature:`13784` The accounting settings now let you choose how the profit or loss of withdrawing from a liquidity pool is calculated under the experimental accounting update: by value, by token amounts, or a mix of both. Realized PnL shows the method it used.
 * :feature:`12238` The cost basis details of a disposal in the history events now show the location and account where each lot was acquired.
 * :feature:`8811` Minting an NFT on Zora is now decoded as a mint on Ethereum, Optimism, Base and Arbitrum One, with the ETH you paid as the cost of the NFT.
@@ -10,6 +11,7 @@ Changelog
 * :feature:`3560` The NFT gallery now groups your NFTs by collection. Each collection shows its value, how many NFTs you hold of it and its share of the value of all your NFTs, and opens to list its NFTs. The gallery also shows the total value of your NFTs, how many of an ERC1155 token you hold, and "No price" for an NFT without one. Without premium the gallery shows your most valuable NFTs instead of the first ones it found, and the totals and collections still count all the NFTs you hold.
 * :feature:`7375` The cloud sync icon turns red when automatic premium backups have failed for more than a day while this database has changes that are in no backup. Its tooltip and menu say since when backups are failing and what to do about it. If the rotki server can't be reached or rejects your API key, rotki now also reports the failed backup instead of skipping it silently.
 * :bug:`13992` Outstanding Lido withdrawals now appear in balances after your first request or when you receive a withdrawal receipt from another account.
+* :bug:`-` Uniswap V3 position values now include the tokens you can collect, even after you remove all liquidity. These amounts can include both accrued fees and withdrawn principal.
 * :bug:`-` Uniswap, QuickSwap and Slipstream liquidity positions now count toward net worth even when you exclude NFTs. Cached balances retain their liquidity values, and collection floor prices no longer replace missing position prices.
 * :bug:`13993` Lido withdrawal receipts and Fluid vault NFTs no longer add extra value to your portfolio from NFT sales or collection floor prices.
 * :bug:`-` When the Docker image runs with a session key, an account creation that fails, or one under a name that already exists, no longer leaves a session behind. A premium API secret with non-ASCII characters is now reported as invalid instead of breaking the account creation.

@@ -635,6 +635,7 @@ class HistoryService:
         prices_from_db = GlobalDBHandler.get_historical_prices(
             query_data=query_data,  # type: ignore[arg-type]
             max_seconds_distance=HOUR_IN_SECONDS,
+            include_current=False,
         )
         missing_prices: list[tuple[Asset, Timestamp]] = []
         cached_db_prices: defaultdict[Asset, defaultdict[Timestamp, FVal]] = defaultdict(lambda: defaultdict(lambda: ZERO))  # noqa: E501

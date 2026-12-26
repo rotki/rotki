@@ -14,7 +14,7 @@ from operator import itemgetter
 from typing import TYPE_CHECKING, Any, Final, NamedTuple
 from weakref import WeakKeyDictionary
 
-from rotkehlchen.accounting.cost_basis.lots import BasisSource, CostBasisDirection
+from rotkehlchen.accounting.cost_basis.lots import BasisSource, CostBasisDirection, sum_lot_amounts
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAccountingTreatment
 from rotkehlchen.constants import ZERO
@@ -392,6 +392,22 @@ def _compute_in_move_amounts(
     return in_move_amounts
 
 
+def _compatible_match_assets(
+        entries: Sequence[tuple[Asset, TimestampMS]],
+        collection_cache: dict[str, tuple[Asset, ...]],
+) -> bool:
+    """Every endpoint must accept all the other assets at its own timestamp."""
+    assets = {asset for asset, _ in entries}
+    return len(assets) == 1 or all(
+        assets.issubset(get_match_compatible_assets(
+            asset=asset,
+            timestamp=timestamp,
+            collection_cache=collection_cache,
+        ))
+        for asset, timestamp in entries
+    )
+
+
 def _build_validated_match(
         component: Sequence[int],
         endpoints: Mapping[int, HistoryBaseEntry],
@@ -453,22 +469,31 @@ def _build_validated_match(
         return None
 
     is_cross_asset = len({asset for asset, _ts in component_endpoint_assets}) > 1
-    if is_cross_asset:
-        common_compatible: frozenset[Asset] | None = None
-        for endpoint_asset, endpoint_ts in component_endpoint_assets:
-            compatible = get_match_compatible_assets(
-                asset=endpoint_asset,
-                timestamp=endpoint_ts,
-                collection_cache=collection_cache,
-            )
-            common_compatible = (
-                compatible if common_compatible is None else common_compatible & compatible
-            )
-        if common_compatible is None or any(
-            endpoint_asset not in common_compatible
-            for endpoint_asset, _ts in component_endpoint_assets
+    if is_cross_asset and not _compatible_match_assets(
+        component_endpoint_assets,
+        collection_cache,
+    ):
+        # A later token upgrade can remove an endpoint from the group that matched
+        # the transfer. Check the original units together, keeping the current buckets.
+        original = []
+        for event_id, bucket in endpoint_buckets_ordered:
+            endpoint = endpoints[event_id]
+            if (
+                endpoint.asset.identifier != bucket.asset and
+                endpoint.asset.resolve_swapped_for().identifier != bucket.asset
+            ):
+                return None
+
+            original.append((endpoint.asset, endpoint.timestamp))
+
+        if original == component_endpoint_assets or not _compatible_match_assets(
+            original,
+            collection_cache,
         ):
             return None
+
+        out_entries = [(i, amount, endpoints[i].asset) for i, amount, _ in out_entries]
+        in_entries = [(key, i, amount, endpoints[i].asset) for key, i, amount, _ in in_entries]
 
     # Normalize mixed-unit OUT legs into a common transit unit before pooling them in transit,
     # or fall back to standalone treatment when no reliable fixed conversion rate exists.
@@ -637,7 +662,7 @@ _MATCH_CACHE: WeakKeyDictionary[DBConnection, _CachedAssetMovementMatches] = Wea
 
 
 def get_global_collections_revision() -> str:
-    """Return a deterministic digest of GlobalDB asset collection mappings.
+    """Return a deterministic digest of asset collections and upgrades.
 
     Covers every mutation path (asset updates, resets, and direct edits) so cached match
     validation and early-return checks detect collection membership changes.
@@ -660,7 +685,7 @@ def get_or_load_asset_movement_matches(
     lightweight aggregate fingerprint on `history_event_links`), endpoint edits/deletes (via
     `COST_BASIS_MATCH_CACHE_VERSION`), match-eligibility state (`treat_eth2_as_eth`,
     `tracked_eth_accounts`, `ignored_asset_ids`, and `ignored_actions`), and GlobalDB asset
-    collection mappings (`collections_revision`).
+    collection mappings and upgrades (`collections_revision`).
     """
     link_type_db = HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db()
     cache_version = database.get_static_cache(
@@ -944,7 +969,7 @@ class MatchedTransferState:
         if moved:
             self._host.lots.add_acb_sources(transit, (event.identifier,))
         if is_stale:
-            if (covered := sum((entry.amount for entry in moved), start=ZERO)) < event.amount:
+            if (covered := sum_lot_amounts(moved)) < event.amount:
                 self._host.record_missing_cost_basis(
                     event=event,
                     bucket=source,

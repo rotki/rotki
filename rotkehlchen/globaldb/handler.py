@@ -7,6 +7,7 @@ from pathlib import Path
 from string import ascii_lowercase, ascii_uppercase
 from threading import Lock
 from time import perf_counter
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, cast, overload
 
 import rsqlite
@@ -29,6 +30,7 @@ from rotkehlchen.assets.types import (
     AssetFlag,
     AssetType,
 )
+from rotkehlchen.chain.ethereum.modules.compound.utils import is_compound_v2_share
 from rotkehlchen.chain.evm.constants import DEFAULT_TOKEN_DECIMALS
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.chain.structures import EvmTokenDetectionData
@@ -207,6 +209,7 @@ class GlobalDBHandler:
     _price_misses_last_prune_ts: int  # when expired misses were last deleted by this process
     _manual_current_prices_cache: LRUCacheWithRemove[str, tuple[GlobalDBState, ManualPrice | None]]
     _collections_revision_cache: tuple[GlobalDBState, str] | None = None
+    _asset_replacements: tuple[GlobalDBState, MappingProxyType[str, str]] | None = None
 
     def __new__(   # noqa: PYI034  # singleton is an exception
             cls,
@@ -243,6 +246,7 @@ class GlobalDBHandler:
         GlobalDBHandler.__instance._price_misses_last_prune_ts = 0
         GlobalDBHandler.__instance._manual_current_prices_cache = LRUCacheWithRemove(maxsize=4096)
         GlobalDBHandler.__instance._collections_revision_cache = None
+        GlobalDBHandler.__instance._asset_replacements = None
 
         global_dir = data_dir / GLOBALDIR_NAME
         global_dir.mkdir(parents=True, exist_ok=True)
@@ -290,6 +294,7 @@ class GlobalDBHandler:
     def cleanup(self) -> None:
         self._manual_current_prices_cache.clear()
         self._collections_revision_cache = None
+        self._asset_replacements = None
         self.conn.close()
         if self._packaged_db_conn is not None:
             self._packaged_db_conn.close()
@@ -1476,9 +1481,12 @@ class GlobalDBHandler:
             max_seconds_distance: int,
             sources: tuple[HistoricalPriceOracle, ...] | None = None,
             same_day: bool = False,
+            *,
+            include_current: bool = True,
     ) -> HistoricalPrice | None:
         """Gets the price around a particular timestamp
 
+        Without explicit sources, include_current controls manual current-only overrides.
         With same_day, limit the search window to the UTC day containing timestamp.
         If no price can be found returns None
         """
@@ -1499,6 +1507,9 @@ class GlobalDBHandler:
             placeholders = ', '.join(['?'] * amount)
             querystr += f' AND source_type IN ({placeholders}) '
             querylist.extend(source_entry.serialize_for_db() for source_entry in sources)
+        elif not include_current:
+            querystr += ' AND source_type != ?'
+            querylist.append(HistoricalPriceOracle.MANUAL_CURRENT.serialize_for_db())
 
         # pick the row closest to the target timestamp first, then break ties by
         # source preference (manual first, then configured oracle order)
@@ -1530,10 +1541,13 @@ class GlobalDBHandler:
             max_seconds_distance: int,
             source: HistoricalPriceOracle | None = None,
             same_day: bool = False,
+            *,
+            include_current: bool = True,
     ) -> list[HistoricalPrice | None]:
         """Given a list of from/to/timestamp data to query returns all values
         that could be found in the DB and None for those that could not be found.
 
+        Without an explicit source, include_current controls manual current-only overrides.
         Uses O(log N) nearest-timestamp index lookups on each side of every unique
         `(from_asset, to_asset, timestamp)` so dense historical caches never scan
         or materialize unrequested rows in SQLite or Python.
@@ -1545,6 +1559,9 @@ class GlobalDBHandler:
 
         serialized_source = source.serialize_for_db() if source is not None else None
         if serialized_source is None:
+            current_filter = '' if include_current else (
+                f"AND source_type != '{HistoricalPriceOracle.MANUAL_CURRENT.serialize_for_db()}' "
+            )
             daily_sources = (
                 f"'{HistoricalPriceOracle.XRATESCOM.serialize_for_db()}',"
                 f"'{HistoricalPriceOracle.ECB.serialize_for_db()}'"
@@ -1553,6 +1570,7 @@ class GlobalDBHandler:
                 'SELECT from_asset, to_asset, source_type, timestamp, price '
                 'FROM price_history '
                 'WHERE from_asset=? AND to_asset=? AND timestamp BETWEEN ? AND ? '
+                f'{current_filter}'
                 f'AND (timestamp < ? OR source_type NOT IN ({daily_sources})) '
                 f'ORDER BY timestamp ASC, {DEFAULT_PRICE_ORDER}, source_type ASC LIMIT 1'
             )
@@ -1562,9 +1580,11 @@ class GlobalDBHandler:
                 'WHERE from_asset=? AND to_asset=? AND timestamp = ('
                 '    SELECT timestamp FROM price_history '
                 '    WHERE from_asset=? AND to_asset=? AND timestamp BETWEEN ? AND ? '
+                f'    {current_filter}'
                 f'    AND (timestamp >= ? OR source_type NOT IN ({daily_sources})) '
                 '    ORDER BY timestamp DESC LIMIT 1'
-                f') AND (timestamp >= ? OR source_type NOT IN ({daily_sources})) '
+                f') {current_filter}'
+                f'AND (timestamp >= ? OR source_type NOT IN ({daily_sources})) '
                 f'ORDER BY {DEFAULT_PRICE_ORDER}, source_type ASC LIMIT 1'
             )
         else:
@@ -1690,38 +1710,52 @@ class GlobalDBHandler:
 
     @staticmethod
     def add_historical_prices(entries: list[HistoricalPrice]) -> None:
-        """Adds the given historical price entries in the DB
+        """Cache quotes and invalidate fallback valuations when new cToken prices arrive."""
+        insert = (
+            'INSERT OR IGNORE INTO price_history'
+            '(from_asset, to_asset, source_type, timestamp, price) VALUES (?, ?, ?, ?, ?)'
+        )
+        regular, shares = [], []
+        for entry in entries:
+            if (
+                entry.source != HistoricalPriceOracle.MANUAL_CURRENT and
+                is_compound_v2_share(entry.from_asset)
+            ):
+                shares.append(entry)
+            else:
+                regular.append(entry.serialize_for_db())
 
-        If any addition causes a DB error it's skipped and an error is logged
-        """
-        try:
-            with GlobalDBHandler().conn.write_ctx() as write_cursor:
-                write_cursor.executemany(
-                    """INSERT OR IGNORE INTO price_history(
-                    from_asset, to_asset, source_type, timestamp, price
-                    ) VALUES (?, ?, ?, ?, ?)
-                    """, [x.serialize_for_db() for x in entries],
-                )
-        except rsqlite.IntegrityError as e:
-            # roll back any of the executemany that may have gone in
-            log.error(
-                f'One of the given historical price entries caused a DB error. {e!s}. '
-                f'Will attempt to input them one by one',
-            )
-
-            with GlobalDBHandler().conn.write_ctx() as write_cursor:
-                for entry in entries:
+        with GlobalDBHandler().conn.write_ctx() as write_cursor:
+            try:
+                write_cursor.executemany(insert, regular)
+            except rsqlite.IntegrityError as e:
+                # INSERT OR IGNORE makes retrying already inserted rows safe.
+                log.error('Retrying historical price entries individually after DB error: %s', e)
+                for row in regular:
                     try:
-                        write_cursor.execute(
-                            """INSERT OR IGNORE INTO price_history(
-                            from_asset, to_asset, source_type, timestamp, price
-                            ) VALUES (?, ?, ?, ?, ?)
-                            """, entry.serialize_for_db(),
-                        )
+                        write_cursor.execute(insert, row)
                     except rsqlite.IntegrityError as entry_error:
-                        log.error(
-                            f'Failed to add {entry!s} due to {entry_error!s}. Skipping entry addition',  # noqa: E501
-                        )
+                        log.error('Failed to cache historical price %s: %s', row, entry_error)
+
+            # A redemption can use the amount received when no share quote is available.
+            # Only a new quote can change that basis. Each profile replays from the earliest
+            # affected point, so one notification per pair is enough for the entire batch.
+            changed: dict[tuple[Asset, Asset], Timestamp] = {}
+            for entry in shares:
+                try:
+                    write_cursor.execute(insert, entry.serialize_for_db())
+                except rsqlite.IntegrityError as e:
+                    log.error('Failed to cache historical price %s: %s', entry, e)
+                    continue
+
+                if write_cursor.rowcount > 0:
+                    key = (entry.from_asset, entry.to_asset)
+                    changed[key] = min(entry.timestamp, changed.get(key, entry.timestamp))
+
+            for (from_asset, to_asset), timestamp in changed.items():
+                GlobalDBHandler._record_price_change(
+                    write_cursor, from_asset, to_asset, timestamp,
+                )
 
     @staticmethod
     def add_single_historical_price(entry: HistoricalPrice) -> bool:
@@ -1764,7 +1798,7 @@ class GlobalDBHandler:
     ) -> None:
         """Record that a historical price changed, for every profile to pick up.
 
-        All profiles share manual and ECB prices, while the cost basis
+        All profiles share manual, ECB and cToken prices, while the cost basis
         computed with them is stored per profile, which may not be logged in. Each change gets
         an id that is strictly greater than every earlier one, even within the same millisecond,
         so a profile that has seen every change up to an id never misses a later one.
@@ -2772,6 +2806,15 @@ class GlobalDBHandler:
                     parent_token_identifier=identifier,
                 )
 
+            if (
+                not use_packaged_db and asset_data[8] is not None and
+                asset_data[0] not in GlobalDBHandler().get_asset_replacements()
+            ):
+                # A circular replacement would recursively construct CryptoAsset
+                # before its own entry could be added to the resolver cache.
+                asset_data = list(asset_data)
+                asset_data[8] = None
+
             return deserialize_generic_asset_from_db(
                 asset_type=asset_type,
                 asset_data=asset_data,
@@ -2860,9 +2903,47 @@ class GlobalDBHandler:
 
         return normalized_id[0]
 
+    def get_asset_replacements(self) -> MappingProxyType[str, str]:
+        """Resolve the sparse upgrade graph without recursively loading crypto assets.
+
+        A cycle has no current version. Leave every asset leading into one under
+        its own identifier so the next balance pass can retain those metrics.
+        """
+        state = self.get_change_state()
+        if (
+            state is not None and
+            (cached := self._asset_replacements) is not None and
+            cached[0] == state
+        ):
+            return cached[1]
+
+        with self.conn.read_ctx() as cursor:
+            direct = dict(cursor.execute(
+                'SELECT c.identifier, a.identifier FROM common_asset_details c '
+                'JOIN assets a ON a.identifier = c.swapped_for WHERE c.swapped_for IS NOT NULL',
+            ))
+
+        replacements: dict[str, str] = {}
+        for source, replacement in direct.items():
+            target = replacement
+            seen = {source}
+            while target not in seen:
+                if target not in direct:
+                    replacements[source] = target
+                    break
+
+                seen.add(target)
+                target = direct[target]
+
+        result = MappingProxyType(replacements)
+        if state is not None and state == self.get_change_state():
+            self._asset_replacements = (state, result)
+
+        return result
+
     @staticmethod
     def get_collections_revision() -> str:
-        """Memoize the collection digest until the next GlobalDB write."""
+        """Memoize the collection and asset replacement digest until the next GlobalDB write."""
         instance = GlobalDBHandler()
         state = instance.get_change_state()
         if (
@@ -2881,6 +2962,8 @@ class GlobalDBHandler:
                 'ORDER BY mm.collection_id, mm.asset',
             ):
                 digest.update(f'{collection_id}:{asset_id}\n'.encode())
+        for identifier, target in sorted(instance.get_asset_replacements().items()):
+            digest.update(f'upgrade:{identifier}:{target}\n'.encode())
         revision = digest.hexdigest()
 
         if state is not None and state == instance.get_change_state():

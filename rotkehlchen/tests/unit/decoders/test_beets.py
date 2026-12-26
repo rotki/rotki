@@ -3,6 +3,7 @@ import pytest
 from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.chain.evm.constants import ZERO_ADDRESS
 from rotkehlchen.chain.evm.decoding.balancer.constants import CPT_BEETS_V2, CPT_BEETS_V3
+from rotkehlchen.chain.evm.decoding.constants import ERC20_OR_ERC721_TRANSFER
 from rotkehlchen.chain.sonic.modules.ws.constants import CPT_WS
 from rotkehlchen.constants.assets import A_S, A_WS
 from rotkehlchen.fval import FVal
@@ -14,7 +15,8 @@ from rotkehlchen.locations.constants import (
 )
 from rotkehlchen.tests.utils.ethereum import get_decoded_events_of_transaction
 from rotkehlchen.tests.utils.sonic import SONIC_MAINNET_NODE
-from rotkehlchen.types import TimestampMS, deserialize_evm_tx_hash
+from rotkehlchen.types import ChainID, TimestampMS, deserialize_evm_tx_hash
+from rotkehlchen.utils.misc import address_to_bytes32
 
 SONIC_JOIN_TX = '0x7a9c32f90fa234cd657c5203d4fb82d0f0f7697a610536d60e9a4e89932b1ad6'
 SONIC_EXIT_TX = '0xe9de55d23662c884d1af17cea9d1ba5893398bc031b8000dc8e7f00c13d9cc83'
@@ -473,11 +475,18 @@ def test_beets_v2_swap(sonic_inquirer, sonic_accounts):
 @pytest.mark.parametrize('sonic_accounts', [['0x5FadCB810A04bB94D7fFb7902E4dc67e43ef0701']])
 def test_beets_v3_exit(sonic_inquirer, sonic_accounts):
     """A Beets v3 pool exit through the BatchRouter."""
-    events, _ = get_decoded_events_of_transaction(
+    events, decoder = get_decoded_events_of_transaction(
         evm_inquirer=sonic_inquirer,
         tx_hash=(tx_hash := deserialize_evm_tx_hash(SONIC_EXIT_TX)),
     )
     user = sonic_accounts[0]
+    with decoder.database.conn.read_ctx() as cursor:
+        receipt = decoder.transactions.dbevmtx.get_receipt(cursor, tx_hash, ChainID.SONIC)
+        assert receipt is not None
+    transfer, = [
+        entry for entry in receipt.logs if entry.address == WS_ADDRESS and
+        entry.topics == [ERC20_OR_ERC721_TRANSFER, address_to_bytes32(SONIC_VAULT), address_to_bytes32(user)]  # noqa: E501
+    ]
     assert events[0] == EvmEvent(
         tx_ref=tx_hash,
         sequence_index=0,
@@ -492,7 +501,7 @@ def test_beets_v3_exit(sonic_inquirer, sonic_accounts):
     )
     assert [event for event in events if event.counterparty == CPT_BEETS_V3] == [EvmEvent(
         tx_ref=tx_hash,
-        sequence_index=14,
+        sequence_index=4,
         timestamp=timestamp,
         location=LOCATION_SONIC,
         event_type=HistoryEventType.SPEND,
@@ -505,7 +514,20 @@ def test_beets_v3_exit(sonic_inquirer, sonic_accounts):
         address=ZERO_ADDRESS,
     ), EvmEvent(
         tx_ref=tx_hash,
-        sequence_index=15,
+        sequence_index=5,
+        timestamp=timestamp,
+        location=LOCATION_SONIC,
+        event_type=HistoryEventType.WITHDRAWAL,
+        event_subtype=HistoryEventSubType.REDEEM_WRAPPED,
+        asset=A_WS,
+        amount=(underlying := FVal(int.from_bytes(transfer.data)) / 10**18),
+        location_label=user,
+        notes=f'Withdraw {underlying} wS from a Beets v3 pool',
+        counterparty=CPT_BEETS_V3,
+        address=SONIC_VAULT,
+    ), EvmEvent(
+        tx_ref=tx_hash,
+        sequence_index=6,
         timestamp=timestamp,
         location=LOCATION_SONIC,
         event_type=HistoryEventType.WITHDRAWAL,

@@ -346,6 +346,9 @@ class DBHandler:
         # tracks, in memory, which chains may have transactions pending receipt fetching or
         # decoding so the periodic scheduler can skip its full-table "is there work?" scans
         self.pending_txs_tracker = PendingTransactionsTracker()
+        # Writers that can replace an already stored EVM transaction, its authorizations
+        # or its fee invalidate outstanding decode batches before committing.
+        self.evm_transaction_generation = 0
         self.password = password
         try:
             self._connect()
@@ -1077,6 +1080,7 @@ class DBHandler:
             DBCacheStatic.STALE_BALANCES_MODIFICATION_TS,
             DBCacheStatic.HISTORICAL_BALANCES_CALCULATION_VERSION,
             DBCacheStatic.HISTORICAL_BALANCE_SINGLE_EXCHANGE_LABELS,
+            DBCacheStatic.HISTORICAL_BALANCE_ASSET_REPLACEMENTS,
             DBCacheStatic.STALE_COST_BASIS_FROM_TS,
             DBCacheStatic.STALE_COST_BASIS_MODIFICATION_TS,
             DBCacheStatic.COST_BASIS_PASS_PROCESSED_TS,
@@ -1110,6 +1114,7 @@ class DBHandler:
                 DBCacheStatic.STALE_BALANCES_MODIFICATION_TS,
                 DBCacheStatic.HISTORICAL_BALANCES_CALCULATION_VERSION,
                 DBCacheStatic.HISTORICAL_BALANCE_SINGLE_EXCHANGE_LABELS,
+                DBCacheStatic.HISTORICAL_BALANCE_ASSET_REPLACEMENTS,
                 DBCacheStatic.STALE_COST_BASIS_FROM_TS,
                 DBCacheStatic.STALE_COST_BASIS_MODIFICATION_TS,
                 DBCacheStatic.COST_BASIS_PASS_PROCESSED_TS,

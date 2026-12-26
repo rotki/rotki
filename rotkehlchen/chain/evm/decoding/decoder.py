@@ -2,10 +2,11 @@ import logging
 import operator
 import time
 from abc import ABC, abstractmethod
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import suppress
+from copy import deepcopy
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 
 from eth_abi import decode as decode_abi
 from eth_abi.exceptions import DecodingError
@@ -30,7 +31,7 @@ from rotkehlchen.chain.decoding.constants import CPT_GAS, MIN_LOGS_PROCESSED_TO_
 from rotkehlchen.chain.decoding.decoder import TransactionDecoder
 from rotkehlchen.chain.decoding.types import CounterpartyDetails, DecodingRulesBase
 from rotkehlchen.chain.decoding.utils import decode_safely, maybe_reshuffle_events
-from rotkehlchen.chain.evm.constants import ZERO_ADDRESS
+from rotkehlchen.chain.evm.constants import GENESIS_HASH, ZERO_ADDRESS
 from rotkehlchen.chain.evm.decoding.balancer.snapshot import (
     balancer_snapshot_addresses,
     import_balancer_snapshot_for_activity,
@@ -104,7 +105,9 @@ from rotkehlchen.chain.evm.decoding.weth.constants import (
     CHAINS_WITHOUT_NATIVE_ETH,
 )
 from rotkehlchen.chain.evm.decoding.weth.decoder import WethDecoder
+from rotkehlchen.chain.evm.l2_with_l1_fees.types import L2WithL1FeesTransaction
 from rotkehlchen.chain.evm.smart_accounts import executed_by_smart_account
+from rotkehlchen.chain.evm.structures import EvmTransactionContext
 from rotkehlchen.chain.evm.token_query_failures import (
     TokenQueryFailures,
     track_token_query_failures,
@@ -151,7 +154,13 @@ from rotkehlchen.types import (
     TokenKind,
 )
 from rotkehlchen.user_messages import Internal, NetworkFailure
-from rotkehlchen.utils.misc import address_to_bytes32, bytes_to_address, from_wei, ts_now
+from rotkehlchen.utils.misc import (
+    address_to_bytes32,
+    bytes_to_address,
+    from_wei,
+    get_chunks,
+    ts_now,
+)
 
 from .constants import (
     CPT_ACCOUNT_DELEGATION,
@@ -175,7 +184,7 @@ from .structures import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Iterator, Sequence
 
     from rotkehlchen.assets.asset import AssetWithOracles, EvmToken
     from rotkehlchen.chain.evm.node_inquirer import EvmNodeInquirer, EvmNodeInquirerWithProxies
@@ -192,6 +201,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
+# Larger batches save little time and retain large receipts for longer.
+TRANSACTION_READ_BATCH_SIZE: Final = 50
 ZERO_ADDRESS_TOPIC: Final = address_to_bytes32(ZERO_ADDRESS)
 
 
@@ -246,11 +257,6 @@ class EvmDecodingRules(DecodingRulesBase):
             all_counterparties=self.all_counterparties | other.all_counterparties,
             addresses_to_counterparties=self.addresses_to_counterparties | other.addresses_to_counterparties,  # noqa: E501
         )
-
-
-class EvmTransactionContext(NamedTuple):
-    transaction: EvmTransaction
-    receipt: EvmTxReceipt
 
 
 class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRules, 'EvmDecoderInterface', 'EVMTxHash', 'EvmEvent', EvmTransactionContext, 'BaseEvmDecoderTools', DBEvmTx, EvmEventFilterQuery, EvmTransactionsNotDecodedFilterQuery], ABC):  # noqa: E501
@@ -820,6 +826,7 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
         else:
             tx_id = transaction.db_id
 
+        tx_receipt = tx_receipt.without_system_logs()
         self._maybe_import_balancer_snapshot(tx_receipt)
         self.base.reset_sequence_counter(tx_receipt)
         self._nft_spam_verdicts.clear()
@@ -1479,6 +1486,7 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
 
         for idx, action_item in enumerate(action_items):
             if (
+                    (action_item.match_log_index is None or action_item.match_log_index == tx_log.log_index) and  # noqa: E501
                     (action_item.asset is None or action_item.asset == found_token) and
                     action_item.from_event_type == transfer.event_type and
                     action_item.from_event_subtype == transfer.event_subtype and
@@ -1816,9 +1824,48 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
                 },
             )
 
+    def _transaction_contexts(self, tx_hashes: list[EVMTxHash]) -> Iterator[EvmTransactionContext]:
+        """Resolve misses, genesis and fee repairs at their position in the decode loop."""
+        if len(tx_hashes) == 1:
+            yield self._load_transaction_context(cursor=None, tx_hash=tx_hashes[0])
+            return
+
+        conn = self.database.conn
+        for batch in get_chunks(tx_hashes, n=TRANSACTION_READ_BATCH_SIZE):
+            generation = self.database.evm_transaction_generation
+            # A writer may have invalidated the batch but not committed its changes yet.
+            if conn.write_task_ident is not None or conn.savepoint_task_ident is not None:
+                prefetched = {}
+            else:
+                with conn.read_snapshot_ctx() as cursor:
+                    prefetched = self.transactions.dbevmtx.get_transactions_with_receipts(
+                        cursor=cursor,
+                        chain_id=self.evm_inquirer.chain_id,
+                        tx_hashes=batch,
+                    )
+
+            counts = Counter(batch) if len(prefetched) < len(batch) else None
+            for tx_hash in batch:
+                if (
+                    tx_hash == GENESIS_HASH or
+                    generation != self.database.evm_transaction_generation or
+                    (context := prefetched.get(tx_hash)) is None or (
+                        isinstance(context.transaction, L2WithL1FeesTransaction) and
+                        context.transaction.l1_fee is None
+                    )
+                ):
+                    yield self._load_transaction_context(cursor=None, tx_hash=tx_hash)
+                elif counts is not None and counts[tx_hash] > 1:
+                    # Decoders may mutate the receipt. Keep the original for the last occurrence.
+                    counts[tx_hash] -= 1
+                    yield deepcopy(context)
+                else:
+                    del prefetched[tx_hash]
+                    yield context
+
     def _load_transaction_context(
             self,
-            cursor: DBCursor,
+            cursor: DBCursor | None,
             tx_hash: EVMTxHash,
     ) -> EvmTransactionContext:
         try:
@@ -1848,7 +1895,10 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
         )
 
     def _make_event_filter_query(self, tx_ref: EVMTxHash) -> EvmEventFilterQuery:
-        return EvmEventFilterQuery.make(tx_hashes=[tx_ref])
+        return EvmEventFilterQuery.make(
+            tx_hashes=[tx_ref],
+            location=location_from_chain_id(self.evm_inquirer.chain_id),
+        )
 
     def _chain_specific_decoder_initialization(
             self,
