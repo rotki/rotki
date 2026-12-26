@@ -31,6 +31,7 @@ from rotkehlchen.chain.arbitrum_one.modules.umami.constants import CPT_UMAMI
 from rotkehlchen.chain.arbitrum_one.modules.umami.utils import get_umami_vault_token_price
 from rotkehlchen.chain.ethereum.defi.price import handle_defi_price_query
 from rotkehlchen.chain.ethereum.modules.across.constants import ACROSS_HUB_POOL_ABI, HUB_POOL
+from rotkehlchen.chain.ethereum.modules.compound.utils import is_compound_v2_share
 from rotkehlchen.chain.ethereum.modules.kiln.utils import get_kiln_receipt_token_price
 from rotkehlchen.chain.ethereum.modules.yearn.constants import (
     CPT_YEARN_STAKING,
@@ -392,7 +393,9 @@ def get_underlying_asset_price(token: EvmToken) -> tuple[Price | None, CurrentPr
     if price is not None:
         return price, oracle
 
-    if len(token.underlying_tokens) != 0:
+    # A cToken's weight identifies its underlying, not the exchange rate. The
+    # latest-price endpoint also saves this result in the historical cache.
+    if len(token.underlying_tokens) != 0 and not is_compound_v2_share(token):
         usd_price = ZERO
         for underlying_token in token.underlying_tokens:
             underlying_asset = EvmToken(underlying_token.get_identifier(parent_chain=token.chain_id))  # noqa: E501
@@ -1940,6 +1943,7 @@ class Inquirer:
                 timestamp=timestamp,
                 max_seconds_distance=DAY_IN_SECONDS,
                 same_day=True,
+                include_current=False,
             )
 
         ecb = Inquirer()._ecb

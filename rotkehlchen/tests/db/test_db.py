@@ -2782,9 +2782,11 @@ def test_invalidate_outdated_historical_balances_skips_fresh_db(database: DBHand
 
 @pytest.mark.accounting_update
 @pytest.mark.parametrize('via_backup', [False, True])
+@pytest.mark.parametrize('missing_wallet_setting', [False, True])
 def test_invalidate_outdated_cost_basis_rebuilds_once(
         database: DBHandler,
         via_backup: bool,
+        missing_wallet_setting: bool,
 ) -> None:
     """Invalidate outdated rows on login or restore and preserve current rows on later logins."""
     dbevents = DBHistoryEvents(database)
@@ -2813,10 +2815,16 @@ def test_invalidate_outdated_cost_basis_rebuilds_once(
             'DELETE FROM key_value_cache WHERE name = ?',
             (DBCacheStatic.STALE_COST_BASIS_FROM_TS.value,),
         )
+        if missing_wallet_setting:
+            # Unreleased per-wallet results use the same calculation version as pooled results.
+            write_cursor.execute("DELETE FROM settings WHERE name='wallet_based_cost_tracking'")
         database.set_static_cache(
             write_cursor=write_cursor,
             name=DBCacheStatic.COST_BASIS_CALCULATION_VERSION,
-            value=str(COST_BASIS_CALCULATION_VERSION - 1),
+            value=str(
+                COST_BASIS_CALCULATION_VERSION if missing_wallet_setting else
+                COST_BASIS_CALCULATION_VERSION - 1,
+            ),
         )
 
     last_write_ts_before = Timestamp(1_000)

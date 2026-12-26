@@ -6,6 +6,7 @@ from rotkehlchen.accounting.cost_basis.lots import (
     CostBasisDirection,
     Eth2ReceiveBreakdown,
     Eth2TransferSlice,
+    sum_lot_amounts,
 )
 from rotkehlchen.chain.ethereum.modules.eth2.constants import (
     CPT_ETH2,
@@ -325,13 +326,14 @@ class Eth2StakingCostBasis:
             (lot_amount := self._host.lots.amount_remaining(source_bucket)) > ZERO
         ):
             acb_sources = self._host.lots.acb_sources(source_bucket)
-            moved = self._host.lots.transfer(
+            # The rounded quantity can be smaller than the sum of all remaining lots.
+            moved = self._host.lots.extract(
                 source=source_bucket,
-                destination=target_bucket,
                 asset=A_ETH,
-                amount=lot_amount,
+                amount=None,
                 event=event,
             )
+            self._host.lots.deposit_lots(target_bucket, moved)
             self._host.lots.add_acb_sources(target_bucket, acb_sources)
             if not is_stale:
                 return
@@ -493,7 +495,7 @@ class Eth2StakingCostBasis:
                 total_requested = loss_eth + move_amount
                 total_covered = (
                     (loss_eth - loss_result.uncovered_amount) +
-                    sum((entry.amount for entry in moved), start=ZERO)
+                    sum_lot_amounts(moved)
                 )
                 if total_requested > total_covered:
                     self._host.record_missing_cost_basis(
@@ -540,7 +542,7 @@ class Eth2StakingCostBasis:
 
             transferred_lot_ids = tuple(dict.fromkeys(entry.lot.lot_id for entry in moved))
             drained_amount = (
-                sum((entry.amount for entry in drained.consumed), start=ZERO)
+                sum_lot_amounts(drained.consumed)
                 if drained is not None else ZERO
             )
             eth2_cleanup = (

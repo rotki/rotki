@@ -16,6 +16,7 @@ of the PnL report are not applied.
 import json
 import logging
 import time
+from collections import defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from decimal import getcontext, localcontext
@@ -66,6 +67,8 @@ from rotkehlchen.accounting.cost_basis.lots import (
     CostBasisDirection,
     Eth2ReceiveBreakdown,
     Eth2TransferSlice,
+    scale_transferred_lots,
+    sum_lot_amounts,
     transfer_basis,
 )
 from rotkehlchen.accounting.cost_basis.matched_transfers import (
@@ -107,9 +110,12 @@ from rotkehlchen.chain.ethereum.constants import SHAPPELA_TIMESTAMP
 from rotkehlchen.chain.ethereum.modules.ens.constants import CPT_ENS
 from rotkehlchen.chain.ethereum.modules.eth2.constants import UNKNOWN_VALIDATOR_INDEX
 from rotkehlchen.chain.ethereum.modules.eth2.structures import ValidatorType
+from rotkehlchen.chain.ethereum.modules.harvest_finance.staking import harvest_exit_principals
 from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAccountingTreatment
 from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V2, CPT_AAVE_V3
 from rotkehlchen.chain.evm.decoding.aave.v3.constants import DEBT_TOKEN_SYMBOL_REGEX
+from rotkehlchen.chain.evm.decoding.extrafi.constants import CPT_EXTRAFI
+from rotkehlchen.chain.evm.decoding.extrafi.lending import ExtrafiReserve
 from rotkehlchen.chain.evm.decoding.spark.constants import CPT_SPARK
 from rotkehlchen.chain.evm.decoding.thegraph.constants import CPT_THEGRAPH
 from rotkehlchen.concurrency import TaskCancelledError, checkpoint
@@ -177,12 +183,14 @@ from rotkehlchen.tasks.events import (
 )
 from rotkehlchen.tasks.historical_balances import (
     MIN_EVENTS_PROCESSED_TO_SLEEP,
+    STAKING_REWARD_PROTOCOLS,
     Bucket,
     _get_wallet_protocol,
-    delegation_reward,
     get_single_exchange_labels,
+    is_harvest_exit,
     process_historical_balances,
     resolve_bucket_asset_ids,
+    staking_reward,
     write_event_rows,
 )
 from rotkehlchen.tasks.liquidity_pool_profit import (
@@ -201,7 +209,7 @@ from rotkehlchen.utils.misc import ts_ms_to_sec, ts_now, ts_sec_to_ms
 from rotkehlchen.utils.mixins.lockable import skip_if_running
 
 if TYPE_CHECKING:
-    from collections.abc import Generator, Mapping, Sequence
+    from collections.abc import Callable, Generator, Mapping, Sequence
 
     from rotkehlchen.accounting.cost_basis.lots import SpendResult
     from rotkehlchen.chain.aggregator import ChainsAggregator
@@ -254,6 +262,7 @@ COST_BASIS_ISSUE_KINDS: Final = (
 
 # Guard digits for repeating unit rates, so valuing the full lot recovers its allocated total.
 _POOL_RATE_PRECISION: Final = getcontext().prec + 4
+_EXTRAFI_RESERVE_PREFIX: Final = f'{CPT_EXTRAFI}:'
 
 
 def _pool_unit_basis(total: FVal, amount: FVal) -> FVal:
@@ -521,6 +530,8 @@ class _CostBasisPass:
             settings,
             pool_key=pool_key_for(settings.wallet_based_cost_tracking),
         )
+        self.harvest_principals: dict[int, FVal] = {}
+        self._extrafi_reserves: defaultdict[Bucket, set[Bucket]] = defaultdict(set)
         self.rows: list[CostBasisRow] = []
         # A partial spend leaves every price in the average, even for fully consumed lots.
         self.acb_forks = {
@@ -947,7 +958,7 @@ class _CostBasisPass:
 
         quantities = allocate_proportional_total(ONE - fraction, [
             ((entry.lot.lot_id, index), entry.amount) for index, entry in enumerate(previous)
-        ])
+        ], as_units=True)
         for entry, quantity in zip(previous, quantities, strict=True):
             self.lots.obtain(
                 bucket, entry.lot.lot_id, quantity,
@@ -990,7 +1001,7 @@ class _CostBasisPass:
 
         self._retain_position_lots(bucket, previous, fraction)
         for lot, quantity, fee in zip(
-            additions, allocate_proportional_total(fraction, weights),
+            additions, allocate_proportional_total(fraction, weights, as_units=True),
             allocate_proportional_total(transfer.fees, weights), strict=True,
         ):
             self.lots.obtain(
@@ -1017,7 +1028,7 @@ class _CostBasisPass:
         timestamp = ts_ms_to_sec(anchor.timestamp)
         released_amounts = allocate_proportional_total(fraction, [
             ((lot.lot.lot_id, index), lot.amount) for index, lot in enumerate(moved)
-        ])
+        ], as_units=True)
         removed = []
         for lot, released_amount in zip(moved, released_amounts, strict=True):
             # Every acquisition contributes the same fraction. The remaining
@@ -1259,7 +1270,7 @@ class _CostBasisPass:
             transfer.allocate_debit(_leg_id(event), moved)
             if is_stale:
                 self.record_missing_cost_basis(
-                    event, bucket, event.amount, sum((lot.amount for lot in moved), start=ZERO),
+                    event, bucket, event.amount, sum_lot_amounts(moved),
                 )
                 self.add_row(
                     event, bucket, CostBasisDirection.SPEND, realized_pnl=ZERO,
@@ -1301,7 +1312,7 @@ class _CostBasisPass:
             for rank, leg in enumerate(transfer.inputs):
                 moved = transfer.debits[_leg_id(leg)]
                 basis = sum((lot.amount * lot.basis_per_unit for lot in moved), start=ZERO)
-                if basis <= ZERO or sum((lot.amount for lot in moved), start=ZERO) < leg.amount:
+                if basis <= ZERO or sum_lot_amounts(moved) < leg.amount:
                     transfer.weights = self._pool_market_values(transfer.inputs)
                     if not transfer.weights:
                         return
@@ -1310,7 +1321,7 @@ class _CostBasisPass:
 
         amounts = (
             [receipt.amount] if len(transfer.inputs) == 1
-            else allocate_proportional_total(receipt.amount, transfer.weights)
+            else allocate_proportional_total(receipt.amount, transfer.weights, as_units=True)
         )
         allocations = transfer.allocations.pop(_leg_id(receipt), ())
         destination = self._pool_bucket(receipt)
@@ -1333,9 +1344,9 @@ class _CostBasisPass:
                 if transfer.position is not None and transfer.position.fraction is not None
                 else leg.amount
             )
-            if (missing := input_amount - sum((lot.amount for lot in moved), start=ZERO)) > ZERO:
+            if (missing := input_amount - sum_lot_amounts(moved)) > ZERO:
                 sizes.append(((str(receipt.identifier), len(moved)), missing))
-            quantities = allocate_proportional_total(amount, sizes)
+            quantities = allocate_proportional_total(amount, sizes, as_units=True)
             lot_fees = allocate_proportional_total(fee, sizes)
             total += fee
             for i, entry in enumerate(moved):
@@ -1443,7 +1454,15 @@ class _CostBasisPass:
                 assert fee_event.identifier is not None
                 if fee_event.amount == ZERO:
                     continue
-                if (fee_price := self.get_price(asset=fee_event.asset, timestamp=timestamp)) is not None:  # noqa: E501
+                fee_price = self.get_price(asset=fee_event.asset, timestamp=timestamp)
+                if fee_price is None and priced and fee_event.asset != A_KFEE:
+                    # Use the gross rate. The final swap rates already include the fees.
+                    if fee_event.asset == out_event.asset:
+                        fee_price = Price(base_total / out_event.amount)
+                    elif fee_event.asset == in_event.asset:
+                        fee_price = Price(base_total / in_event.amount)
+
+                if fee_price is not None:
                     fee_value = fee_event.amount * fee_price
                     total_fees += fee_value
                     if fee_value != ZERO or fee_event.amount < ZERO:
@@ -1587,6 +1606,68 @@ class _CostBasisPass:
                 self.inherited_receipts.setdefault(recipient, []).extend(sources)
                 self.acb_receipts.setdefault(recipient, []).extend(sources)
         return moved
+
+    def _transfer_shared_bitcoin(self, shared: SharedBitcoinTransfer, is_stale: bool) -> None:
+        """Reproduce the decoder's proportional transfers, with one row per original payment."""
+        if len(shared.outgoing) == len(shared.incoming) == 1:
+            self.transfer(
+                event=shared.outgoing[0].event, source=shared.outgoing[0].bucket,
+                destination=shared.incoming[0].bucket, in_event=shared.incoming[0].event,
+                is_stale=is_stale,
+            )
+            return
+
+        sources = []
+        lot_ids: list[list[str]] = [[] for _ in shared.incoming]
+        basis = [ZERO] * len(shared.incoming)
+        remaining = [leg.event.amount for leg in shared.incoming]
+        for index, sender in enumerate(shared.outgoing):
+            event = sender.event
+            if not (
+                sender.bucket.asset == 'BTC' and
+                self.lots.pool_key(sender.bucket) in self.prefork_btc_lots
+            ):
+                sources.append(_leg_id(event))
+
+            # Assign the rounding remainder to the last leg on each side.
+            amounts = allocate_proportional_total(
+                event.amount,
+                [(('', i), value) for i, value in enumerate(remaining)],
+                as_units=True,
+            )
+            spent = []
+            for i, (recipient, amount) in enumerate(zip(shared.incoming, amounts, strict=True)):
+                received = remaining[i] if index == len(shared.outgoing) - 1 else amount
+                moved, ids, value = self.move_lots(
+                    event=event, source=sender.bucket, destination=recipient.bucket,
+                    move_amount=amount, dest_amount=received, received=recipient.event,
+                )
+                spent.extend(moved)
+                lot_ids[i].extend(ids)
+                basis[i] += value
+                remaining[i] -= received
+
+            if is_stale:
+                if (covered := sum_lot_amounts(spent)) < event.amount:
+                    self.record_missing_cost_basis(
+                        event=event, bucket=sender.bucket, requested_amount=event.amount,
+                        covered_amount=covered,
+                    )
+                self.add_row(
+                    event=event, bucket=sender.bucket, direction=CostBasisDirection.SPEND,
+                    lots_consumed=[entry.serialize() for entry in spent], realized_pnl=ZERO,
+                    basis_removed=transfer_basis(spent)[1],
+                    post_spend_basis_remaining=self.lots.basis_remaining(sender.bucket),
+                )
+
+        if is_stale:
+            for i, recipient in enumerate(shared.incoming):
+                self.add_row(
+                    event=recipient.event, bucket=recipient.bucket,
+                    direction=CostBasisDirection.RECEIVE, lot_created_id=','.join(lot_ids[i]),
+                    basis_per_unit=basis[i] / recipient.event.amount,
+                    basis_source=BasisSource.TRANSFER_IN, acb_source_event_ids=sources,
+                )
 
     def _consume_acb_reset(self, bucket: Bucket) -> bool:
         """The first row after a drain without a spend row starts a new average."""
@@ -1747,7 +1828,7 @@ class _CostBasisPass:
                 if acb_source_event_ids is not None and len(acb_source_event_ids) > 0:
                     spend_metadata[ACB_SOURCE_EVENT_IDS] = acb_source_event_ids
                 depleted = (
-                    not isinstance(event, EthWithdrawalEvent) and
+                    acb_source_event_ids is None and not isinstance(event, EthWithdrawalEvent) and
                     self.lots.amount_remaining(bucket) == ZERO
                 )
                 if depleted:
@@ -1763,6 +1844,15 @@ class _CostBasisPass:
                 ])
             else:
                 lots_json = json.dumps([spend_metadata])
+        if (
+            bucket.protocol == CPT_EXTRAFI and post_spend_basis_remaining is not None and
+            (reserves := self._extrafi_reserves.get(bucket))
+        ):
+            # The public row includes the other reserves and any unassigned lots.
+            post_spend_basis_remaining = sum(
+                (self.lots.basis_remaining(reserve) for reserve in sorted(reserves)),
+                start=self.lots.basis_remaining(bucket),
+            )
         rate_str: str | None
         if basis_per_unit is None:
             rate_str = None
@@ -1804,29 +1894,25 @@ class _CostBasisPass:
             record_missing_for: tuple[HistoryBaseEntry, Bucket] | None = None,
     ) -> tuple[list[str], FVal]:
         """Deposit extracted lots into `destination`, adding a zero-basis lot for any shortfall."""
-        ratio = (
-            ONE if dest_amount == source_amount or source_amount <= ZERO
-            else dest_amount / source_amount
-        )
+        converted, missing = scale_transferred_lots(moved, source_amount, dest_amount)
         self.lots.deposit_lots(
-            destination=destination, moved=moved, ratio=ratio, receipt_id=received.identifier,
+            destination=destination, moved=converted, receipt_id=received.identifier,
         )
         lot_ids, basis = transfer_basis(moved)
-        covered = sum((entry.amount for entry in moved), start=ZERO)
-        if (unknown_amount := source_amount - covered) > ZERO:
+        if missing > ZERO:
             if record_missing_for is not None:
                 spend_event, issue_bucket = record_missing_for
                 self.record_missing_cost_basis(
                     event=spend_event,
                     bucket=issue_bucket,
                     requested_amount=source_amount,
-                    covered_amount=covered,
+                    covered_amount=sum_lot_amounts(moved),
                 )
             lot_ids.append(lot_id := str(received.identifier))
             self.lots.obtain(
                 bucket=destination,
                 lot_id=lot_id,
-                amount=unknown_amount * ratio,
+                amount=missing,
                 receipt_id=received.identifier,
                 basis_per_unit=ZERO,
                 timestamp=ts_ms_to_sec(received.timestamp),
@@ -1853,7 +1939,7 @@ class _CostBasisPass:
         ):
             moved = self.lots.preview(source, move_amount)
             lot_ids, basis = transfer_basis(moved)
-            covered = sum((entry.amount for entry in moved), start=ZERO)
+            covered = sum_lot_amounts(moved)
             if (unknown_amount := move_amount - covered) > ZERO:
                 if is_stale:
                     self.record_missing_cost_basis(
@@ -1896,7 +1982,7 @@ class _CostBasisPass:
         )
         return moved, lot_ids, basis
 
-    def _withdraw_delegation(
+    def _withdraw_stake(
             self,
             event: HistoryBaseEntry,
             source: Bucket,
@@ -1997,7 +2083,10 @@ class _CostBasisPass:
         source_basis_before = (
             self.lots.basis_remaining(source) if is_stale and source == destination else None
         )
-        acb_sources: Sequence[int] | None = (_leg_id(event),) if in_event is not None else None
+        reserve_sources = self.lots.acb_sources(source) if row_source is not None else None
+        acb_sources: Sequence[int] | None = (
+            (_leg_id(event),) if in_event is not None else reserve_sources
+        )
         if (
             source.asset == 'BTC' and destination.asset == 'BCH' and
             event.timestamp < BTC_BCH_FORK_TS * 1000 and
@@ -2025,6 +2114,7 @@ class _CostBasisPass:
                 event=event,
                 bucket=source if row_source is None else row_source,
                 direction=CostBasisDirection.SPEND,
+                acb_source_event_ids=reserve_sources,
                 lots_consumed=[entry.serialize() for entry in moved],
                 realized_pnl=ZERO,
                 basis_removed=(
@@ -2466,7 +2556,7 @@ class _CostBasisPass:
         )
         self._claimed_pair_ids.add(in_event.identifier)
         if is_stale:
-            if (covered := sum((entry.amount for entry in moved), start=ZERO)) < event.amount:
+            if (covered := sum_lot_amounts(moved)) < event.amount:
                 self.record_missing_cost_basis(
                     event=event,
                     bucket=source,
@@ -2630,6 +2720,10 @@ class _CostBasisPass:
             buckets=[(Bucket(*bucket), lots) for bucket, lots in state['buckets']],
         )
         self.acb_resets = set(starmap(Bucket, state.get('acb_resets', ())))
+        self._extrafi_reserves.clear()
+        for bucket in self.lots.buckets():
+            if bucket.protocol is not None and bucket.protocol.startswith(_EXTRAFI_RESERVE_PREFIX):
+                self._extrafi_reserves[bucket._replace(protocol=CPT_EXTRAFI)].add(bucket)
         self.acb_receipts = {Bucket(*k): v for k, v in state.get('acb_receipts', ())}
         self.inherited_receipts = {Bucket(*k): v for k, v in state.get('inherited_receipts', ())}
         self.prefork_btc_lots = {
@@ -2832,7 +2926,8 @@ class _CostBasisPass:
             # Commit purchases before the debit so BCH can use replacement lots even
             # when the surviving event was decoded on the other chain.
             if shared is not None:
-                self._sync_active_bitcoin_pool(shared.source)
+                for leg in shared.outgoing:
+                    self._sync_active_bitcoin_pool(leg.bucket)
             elif event.asset == A_BTC:
                 for bucket, direction in bucket_directions:
                     if direction == EventDirection.OUT:
@@ -2879,6 +2974,14 @@ class _CostBasisPass:
             return
 
         if len(bucket_directions) == 0:
+            return
+
+        if shared is not None:
+            if all(
+                leg.bucket not in self.blocked_buckets
+                for leg in (*shared.outgoing, *shared.incoming)
+            ):
+                self._transfer_shared_bitcoin(shared, is_stale)
             return
 
         if len(bucket_directions) == 1:
@@ -2941,17 +3044,6 @@ class _CostBasisPass:
                 self.spend(event, bucket, timestamp, is_stale, rule)
             return
 
-        if shared is not None:
-            if (
-                shared.source not in self.blocked_buckets and
-                shared.destination not in self.blocked_buckets
-            ):
-                self.transfer(
-                    event=shared.outgoing, source=shared.source, destination=shared.destination,
-                    is_stale=is_stale, in_event=shared.incoming,
-                )
-            return
-
         source = next((b for b, d in bucket_directions if d == EventDirection.OUT), None)
         destination = next((b for b, d in bucket_directions if d == EventDirection.IN), None)
         if (
@@ -2991,14 +3083,37 @@ class _CostBasisPass:
                         basis_per_unit=ZERO,
                         basis_source=BasisSource.TRANSFER_IN,
                     )
+            elif source.protocol in STAKING_REWARD_PROTOCOLS and self.lots.has_bucket(source):
+                principal = self.lots.amount_remaining(source)
+                if (reward := staking_reward(
+                    event, source, principal, self.settings.negative_balance_dust_threshold,
+                    self.harvest_principals,
+                )) > ZERO:
+                    self._withdraw_stake(event, source, destination, reward, is_stale)
+                elif principal > event.amount and is_harvest_exit(event, source):
+                    self.transfer(
+                        event, source, destination, is_stale,
+                        in_event=event, transfer_amount=principal,
+                    )
+                else:
+                    self.transfer(event, source, destination, is_stale)
             elif (
-                source.protocol == CPT_THEGRAPH and self.lots.has_bucket(source) and
-                (reward := delegation_reward(
-                    event, source, self.lots.amount_remaining(source),
-                    self.settings.negative_balance_dust_threshold,
-                )) > ZERO
+                CPT_EXTRAFI in (source.protocol, destination.protocol) and
+                (reserve := ExtrafiReserve.from_event(event)) is not None
             ):
-                self._withdraw_delegation(event, source, destination, reward, is_stale)
+                # Keep the protocol and wallet on the public rows. Only the internal
+                # inventory has a pool per lending reserve, as with validator deposits.
+                internal = Bucket(
+                    reserve.location, reserve.account,
+                    f'{_EXTRAFI_RESERVE_PREFIX}{reserve.reserve_index}', reserve.wrapped_asset,
+                )
+                if source.protocol == CPT_EXTRAFI:
+                    self.transfer(event, internal, destination, is_stale, row_source=source)
+                else:
+                    self._extrafi_reserves[destination].add(internal)
+                    self.transfer(event, source, internal, is_stale, row_destination=destination)
+                    assert event.identifier is not None
+                    self.lots.add_acb_sources(internal, (event.identifier,))
             else:
                 self.transfer(event, source, destination, is_stale)
 
@@ -3999,13 +4114,19 @@ def _earliest_straddling_group_ts(
 
 
 @skip_if_running
-def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) -> bool:
+def process_cost_basis(
+        database: DBHandler,
+        msg_aggregator: MessagesAggregator,
+        *,
+        on_checkpoint_restored: Callable[[TimestampMS], None] | None = None,
+) -> bool:
     """Materialize the cost basis of the history events that are stale.
 
     Processes everything on the first pass, and afterwards only from the stale marker forward.
     Rows of another cost basis method mean the method changed, which redoes everything. A pass
     that only redoes a part starts from the last checkpoint of the lots before that part, so
-    it reads and replays only the events after the checkpoint.
+    it reads and replays only the events after the checkpoint. Notify the optional observer
+    once a checkpoint has passed validation, including the transfer match check.
 
     Returns True on completion, or False after a concurrent deletion or transient price
     failure. The stale marker is kept so the next pass redoes the affected range. The
@@ -4014,7 +4135,9 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
     DBHistoryEvents(database).apply_manual_price_changes()
     standalone: dict[str, TimestampMS] = {}
     while True:
-        result = _process_cost_basis(database, msg_aggregator, standalone)
+        result = _process_cost_basis(
+            database, msg_aggregator, standalone, on_checkpoint_restored,
+        )
         if isinstance(result, bool):
             return result
         standalone.update(result)
@@ -4024,6 +4147,7 @@ def _process_cost_basis(
         database: DBHandler,
         msg_aggregator: MessagesAggregator,
         standalone: dict[str, TimestampMS],
+        on_checkpoint_restored: Callable[[TimestampMS], None] | None,
 ) -> bool | dict[str, TimestampMS]:
     """Return late-invalidated matches for replay under the same processing lock."""
     collections_revision = get_global_collections_revision()
@@ -4234,6 +4358,8 @@ def _process_cost_basis(
                     continue
 
                 start_ts = candidate_start_ts
+                if on_checkpoint_restored is not None:
+                    on_checkpoint_restored(start_ts)
                 if restored_events_since_interval > 0:
                     restored_terminal_ts = start_ts
                     events_since_interval = restored_events_since_interval
@@ -4342,6 +4468,7 @@ def _process_cost_basis(
 
         if A_BTC.identifier not in ignored_asset_ids and A_BCH.identifier not in ignored_asset_ids:
             raw_events = exclude_shared_bitcoin_history(
+                cursor=cursor,
                 events=raw_events,
                 transfers=cost_basis_pass.prefork_transfers,
                 payment_amounts=cost_basis_pass.prefork_payment_amounts,
@@ -4499,6 +4626,7 @@ def _process_cost_basis(
         events=events,
         treat_eth2_as_eth=treat_eth2_as_eth,
     )
+    cost_basis_pass.harvest_principals = harvest_exit_principals(database, swapped_asset_ids)
     fiat_asset_ids: dict[str, bool] = {}
     for ev in events:
         asset_id = ev.asset.identifier
@@ -4668,10 +4796,10 @@ def _process_cost_basis(
                 break
 
             if retained_acb and event.identifier is not None:
-                # A shared transfer processes both chains' rows at the BCH event.
+                # A shared transfer processes both rows at the surviving event.
                 retained_ids = (event.identifier,) if (
                     shared := cost_basis_pass.prefork_transfers.get(event.identifier)
-                ) is None else (_leg_id(shared.outgoing), _leg_id(shared.incoming))
+                ) is None else shared.event_ids()
                 for retained_id in retained_ids:
                     for bucket, direction, depleted in retained_acb.pop(retained_id, ()):
                         cost_basis_pass.acb_resets.discard(cost_basis_pass.lots.pool_key(bucket))

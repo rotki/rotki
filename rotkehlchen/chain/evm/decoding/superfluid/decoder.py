@@ -1,6 +1,9 @@
 import logging
 from typing import TYPE_CHECKING, Any, Final
 
+from eth_abi import decode as decode_abi
+from eth_abi.exceptions import DecodingError
+
 from rotkehlchen.assets.asset import EvmToken, UnderlyingToken
 from rotkehlchen.assets.utils import (
     asset_normalized_value,
@@ -222,19 +225,45 @@ class SuperfluidCommonDecoder(EvmDecoderInterface, ReloadableDecoderMixin):
         return DEFAULT_EVM_DECODING_OUTPUT
 
     def _decode_flow_updated(self, context: DecoderContext) -> EvmDecodingOutput:
-        if (
-            context.tx_log.topics[0] != FLOW_UPDATED_TOPIC or
-            not self.base.is_tracked(sender := bytes_to_address(context.tx_log.topics[2]))
-        ):
+        if not (topics := context.tx_log.topics) or topics[0] != FLOW_UPDATED_TOPIC:
             return DEFAULT_EVM_DECODING_OUTPUT
 
-        receiver = bytes_to_address(context.tx_log.topics[3])
-        monthly_flow_rate = token_normalized_value(
+        if (
+            len(topics) != 4 or any(
+                len(topic) != 32 or topic[:12] != bytes(12) or topic == bytes(32)
+                for topic in topics[1:]
+            )
+        ):
+            log.error('Malformed Superfluid FlowUpdated log in %s', context.transaction)
+            return DEFAULT_EVM_DECODING_OUTPUT
+
+        sender, receiver = bytes_to_address(topics[2]), bytes_to_address(topics[3])
+        if self.base.is_tracked(sender):
+            account = sender
+        elif self.base.is_tracked(receiver):
+            account = receiver
+        else:
+            return DEFAULT_EVM_DECODING_OUTPUT
+
+        try:
+            raw_rate, _, _, _ = decode_abi(
+                ['int96', 'int256', 'int256', 'bytes'], context.tx_log.data,
+            )
+        except (DecodingError, OverflowError) as e:
+            log.error('Invalid Superfluid flow in %s due to %s', context.transaction, e)
+            return DEFAULT_EVM_DECODING_OUTPUT
+
+        # A single stream is nonnegative. Only the aggregate account rates can be negative.
+        if raw_rate < 0:
+            log.error('Negative Superfluid flow rate in %s', context.transaction)
+            return DEFAULT_EVM_DECODING_OUTPUT
+
+        flow_rate = token_normalized_value(
             token=(super_token := self._get_or_create_super_token(
-                address=bytes_to_address(context.tx_log.topics[1]),
+                address=bytes_to_address(topics[1]),
             )),
-            token_amount=int.from_bytes(context.tx_log.data[:32]),
-        ) * MONTHLY_RATE_MULTIPLIER
+            token_amount=raw_rate,
+        )
         return EvmDecodingOutput(events=[self.base.make_event_from_transaction(
             transaction=context.transaction,
             tx_log=context.tx_log,
@@ -242,12 +271,18 @@ class SuperfluidCommonDecoder(EvmDecoderInterface, ReloadableDecoderMixin):
             event_subtype=HistoryEventSubType.NONE,
             asset=super_token,
             amount=ZERO,
-            location_label=sender,
+            location_label=account,
             counterparty=CPT_SUPERFLUID,
+            extra_data={
+                'sender': sender,
+                'receiver': receiver,
+                'flow_rate_per_second': str(flow_rate),
+            },
             notes=(
                 f'Stop Superfluid {super_token.symbol} stream from {sender} to {receiver}'
-                if monthly_flow_rate == ZERO else
-                f'Start Superfluid stream of {monthly_flow_rate} {super_token.symbol} per month from {sender} to {receiver}'  # noqa: E501
+                if flow_rate == ZERO else
+                f'Set Superfluid stream of {flow_rate * MONTHLY_RATE_MULTIPLIER} '
+                f'{super_token.symbol} per month from {sender} to {receiver}'
             ),
         )])
 

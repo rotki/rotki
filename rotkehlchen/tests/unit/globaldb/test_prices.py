@@ -1,14 +1,21 @@
 from contextlib import closing
+from typing import TYPE_CHECKING
 
+import pytest
 import rsqlite
 
-from rotkehlchen.constants import DAY_IN_SECONDS
-from rotkehlchen.constants.assets import A_BAL, A_BTC, A_ETH, A_USD
+from rotkehlchen.assets.asset import Asset
+from rotkehlchen.constants import DAY_IN_SECONDS, ONE
+from rotkehlchen.constants.assets import A_BAL, A_BTC, A_CDAI, A_DAI, A_ETH, A_USD
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.schema import DB_SCRIPT_CREATE_TABLES
+from rotkehlchen.history.price import PriceHistorian
 from rotkehlchen.history.types import HistoricalPrice, HistoricalPriceOracle
 from rotkehlchen.tests.utils.constants import A_EUR
 from rotkehlchen.types import Price, Timestamp
+
+if TYPE_CHECKING:
+    from rotkehlchen.globaldb.handler import GlobalDBHandler
 
 
 def test_create_globaldb_from_scratch() -> None:
@@ -153,6 +160,62 @@ def test_get_historical_price(globaldb, historical_price_test_data):  # pylint: 
         max_seconds_distance=3600,
     )
     assert price_entry is None
+
+
+@pytest.mark.parametrize('offset', [-60, 60])
+def test_historical_lookups_exclude_current_overrides(
+        globaldb: GlobalDBHandler,
+        offset: int,
+) -> None:
+    """Match the historical lookup on both sides of a current-only override."""
+    current = HistoricalPrice(
+        A_CDAI, A_USD, HistoricalPriceOracle.MANUAL_CURRENT,
+        (now := Timestamp(100)), Price(FVal('0.025')),
+    )
+    historical = HistoricalPrice(
+        A_CDAI, A_USD, HistoricalPriceOracle.MANUAL,
+        Timestamp(now + offset), Price(FVal('0.02')),
+    )
+    globaldb.add_historical_prices([historical, current])
+    queries = [(A_CDAI, A_USD, now)]
+    assert PriceHistorian.get_cached_prices([(A_CDAI, now)], A_USD, 60) == [
+        historical._replace(timestamp=now),
+    ]
+    assert PriceHistorian.get_cached_prices([(A_CDAI, now)], A_USD, 59) == [None]
+    assert globaldb.get_historical_price(
+        A_CDAI, A_USD, now, 60, include_current=False,
+    ) == historical
+    assert globaldb.get_historical_price(A_CDAI, A_USD, now, 59, include_current=False) is None
+    assert globaldb.get_historical_prices(queries, 60) == [current]
+    assert globaldb.get_historical_price(A_CDAI, A_USD, now, 60) == current
+    assert globaldb.get_historical_prices(queries, 0, current.source) == [current]
+    assert globaldb.get_historical_price(A_CDAI, A_USD, now, 0, (current.source,)) == current
+
+
+@pytest.mark.parametrize('bad_entry', [False, True])
+def test_compound_share_cache_changes(globaldb: GlobalDBHandler, bad_entry: bool) -> None:
+    """Track only newly cached share prices, including the per-row retry of a bad batch."""
+    entries = [
+        HistoricalPrice(
+            A_CDAI, A_USD, HistoricalPriceOracle.DEFILLAMA, Timestamp(300), Price(FVal('0.02')),
+        ),
+        HistoricalPrice(
+            A_CDAI, A_USD, HistoricalPriceOracle.DEFILLAMA, Timestamp(200), Price(FVal('0.018')),
+        ),
+        HistoricalPrice(
+            A_CDAI, A_USD, HistoricalPriceOracle.MANUAL_CURRENT, Timestamp(100), Price(ONE),
+        ),
+        HistoricalPrice(A_DAI, A_USD, HistoricalPriceOracle.DEFILLAMA, Timestamp(200), Price(ONE)),
+    ]
+    if bad_entry:
+        entries.append(entries[0]._replace(from_asset=Asset('unknown-asset')))
+
+    globaldb.add_historical_prices(entries)
+    changes, _ = globaldb.get_manual_price_changes(-1)
+    assert len(changes) == 1
+    assert changes[0][1:] == (A_CDAI.identifier, A_USD.identifier, 200)
+    globaldb.add_historical_prices(entries)
+    assert globaldb.get_manual_price_changes(changes[0][0])[0] == []
 
 
 def test_historical_price_lookup_uses_pair_timestamp_index(globaldb) -> None:

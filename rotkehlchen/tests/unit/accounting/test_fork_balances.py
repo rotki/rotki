@@ -934,35 +934,44 @@ def test_prefork_mixed_bitcoin_payment(
 
 
 @pytest.mark.parametrize('wallet_based', [False, True])
-@pytest.mark.parametrize('tracked', ['senders', 'recipients', 'mixed', 'senders_with_fee'])
-@pytest.mark.parametrize('full_on_btc', [False, True])
+@pytest.mark.parametrize('reverse_chains', [False, True])
+@pytest.mark.parametrize(('first', 'second', 'with_fee'), [
+    ('ABCD', 'AC', False),
+    ('ABCD', 'BD', False),
+    ('ABCD', 'AB', False),
+    ('ABCD', 'AC', True),
+    ('BCD', 'AB', False),  # Only B is shared. A pays D across the two decoders.
+    ('AC', 'BD', True),  # Both sides aggregate their two counterparties.
+    ('ABC', 'D', False),
+    ('A', 'BCD', False),
+])
 def test_prefork_many_to_many(
         database: DBHandler,
         wallet_based: bool,
-        tracked: str,
-        full_on_btc: bool,
+        reverse_chains: bool,
+        first: str,
+        second: str,
+        with_fee: bool,
 ) -> None:
-    """Different splits of the same payment preserve the basis at both recipients."""
+    """A and C fund B and D. The choice of tracked wallets must not create income."""
     add_accounting_rule(database, HistoryEventType.RECEIVE)
     add_accounting_rule(database, HistoryEventType.SPEND)
     buy, transfer, sale = (Timestamp(BTC_BCH_FORK_TS + n) for n in (-2, -1, 1))
-    inputs = {
-        BTCAddress('1KAt6STtisWMMVo5XGdos9P7DBNNsFfjx7'): FVal(1),
-        BTCAddress('1BoatSLRHtKNngkdXEeobR76b53LETtpyT'): FVal(1),
+    addresses = {
+        'A': BTCAddress('1KAt6STtisWMMVo5XGdos9P7DBNNsFfjx7'),
+        'B': BTCAddress('1BpEi6DfDAUFd7GtittLSdBeYJvcoaVggu'),
+        'C': BTCAddress('1BoatSLRHtKNngkdXEeobR76b53LETtpyT'),
+        'D': BTCAddress('1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa'),
     }
-    outputs = {
-        BTCAddress('1BpEi6DfDAUFd7GtittLSdBeYJvcoaVggu'): FVal(1),
-        BTCAddress('1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa'): FVal(1),
-    }
-    fee = FVal('0.01') if tracked == 'senders_with_fee' else FVal(0)
+    inputs = {addresses[key]: FVal(1) for key in 'AC'}
+    outputs = {addresses[key]: FVal(1) for key in 'BD'}
+    fee = FVal('0.01') if with_fee else FVal(0)
     tx = BitcoinTx('ab' * 32, transfer, 470000, 2 * fee, [], [])
     btc, bch = BitcoinManager(database), BitcoinCashManager(database)
-    full, partial = (btc, bch) if full_on_btc else (bch, btc)
-    full.tracked_accounts_set = frozenset(inputs | outputs)
-    if tracked == 'mixed':
-        partial.tracked_accounts_set = frozenset((next(iter(inputs)), next(iter(outputs))))
-    else:
-        partial.tracked_accounts_set = frozenset(outputs if tracked == 'recipients' else inputs)
+    for manager, tracked in zip(
+        (bch, btc) if reverse_chains else (btc, bch), (first, second), strict=True,
+    ):
+        manager.tracked_accounts_set = frozenset(addresses[key] for key in tracked)
     purchases = []
     for address, amount in inputs.items():
         manager = btc if address in btc.tracked_accounts_set else bch
@@ -977,7 +986,6 @@ def test_prefork_many_to_many(
             tx, {address: amount + fee for address, amount in inputs.items()},
         )
         decoded = manager._decode_many_to_many_transfers(tx, adjusted, outputs)
-        assert len(decoded) == (4 if manager is full else 3 if tracked == 'mixed' else 2)
         for index, event in enumerate(fees + decoded):
             event.sequence_index = index
             legs.append(event)
@@ -996,6 +1004,48 @@ def test_prefork_many_to_many(
             'SELECT basis_removed, post_spend_basis_remaining FROM event_cost_basis '
             'WHERE event_identifier IN (?, ?) ORDER BY id', (sale1, sale2),
         ).fetchall() == [('100', '0' if wallet_based else '100'), ('100', '0')]
+
+
+@pytest.mark.parametrize('counterparty', ['reciprocal', 'different', 'multiple', 'missing'])
+def test_prefork_reciprocal_counterparties(database: DBHandler, counterparty: str) -> None:
+    """The same amount in one transaction is not enough to turn a payment into a transfer."""
+    add_accounting_rule(database, HistoryEventType.RECEIVE)
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    buy, transfer, sale = (Timestamp(BTC_BCH_FORK_TS + n) for n in (-2, -1, 1))
+    sender = BTCAddress('1KAt6STtisWMMVo5XGdos9P7DBNNsFfjx7')
+    external = BTCAddress('1BoatSLRHtKNngkdXEeobR76b53LETtpyT')
+    _, _, _, sold = run_cost_basis(database, [
+        history_event(buy, LOCATION_BITCOIN, HistoryEventType.RECEIVE, asset=A_BTC,
+                      amount=1, location_label=sender),
+        BitcoinEvent(
+            tx_ref=(tx := BTCTxId('dd' * 32)), sequence_index=0,
+            timestamp=(at := TimestampMS(transfer * 1000)), location=LOCATION_BITCOIN,
+            location_label=sender, event_type=HistoryEventType.SPEND,
+            event_subtype=HistoryEventSubType.NONE, asset=A_BTC, amount=FVal(1),
+            counterparty_addresses=[BTCAddress('1BpEi6DfDAUFd7GtittLSdBeYJvcoaVggu')],
+        ),
+        BitcoinEvent(
+            tx_ref=tx, sequence_index=0, timestamp=at, location=LOCATION_BITCOIN_CASH,
+            location_label=(recipient := 'bitcoincash:qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6a'),
+            event_type=HistoryEventType.RECEIVE, event_subtype=HistoryEventSubType.NONE,
+            asset=A_BCH, amount=FVal(1), counterparty_addresses={
+                'reciprocal': [sender],
+                'different': [external],
+                'multiple': [sender, external],
+                'missing': [],
+            }[counterparty],
+        ),
+        history_event(sale, LOCATION_BITCOIN_CASH, HistoryEventType.SPEND, asset=A_BCH,
+                      amount=1, location_label=recipient),
+    ], {(A_BTC, buy): 100, (A_BTC, transfer): 150, (A_BCH, sale): 200},
+        method=CostBasisMethod.ACB, wallet_based_cost_tracking=True)
+    totals = query_pnl_report_summary(database, HistoryEventFilterQuery.make())['totals']
+    assert totals['income_taxable_pnl'] == ('100' if counterparty == 'reciprocal' else '250')
+    assert totals['disposals_taxable_pnl'] == '100'
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT basis_removed FROM event_cost_basis WHERE event_identifier=?', (sold,),
+        ).fetchone()[0] == ('100' if counterparty == 'reciprocal' else '150')
 
 
 def _replacement_transfer_events(

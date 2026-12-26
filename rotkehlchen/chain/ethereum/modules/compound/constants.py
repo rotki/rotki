@@ -21,6 +21,8 @@ from rotkehlchen.constants.assets import (
     A_YFI,
     A_ZRX,
 )
+from rotkehlchen.constants.resolver import evm_address_to_identifier
+from rotkehlchen.types import ChainID
 
 if TYPE_CHECKING:
     from rotkehlchen.types import ChecksumEvmAddress
@@ -49,3 +51,6 @@ CTOKEN_MAPPING: dict[ChecksumEvmAddress, Asset] = {
     string_to_evm_address('0x80a2AE356fc9ef4305676f7a3E2Ed04e12C33946'): A_YFI,
     string_to_evm_address('0xB3319f5D18Bc0D84dD1b4825Dcde5d5f7266d407'): A_ZRX,
 }  # information from https://docs.compound.finance/v2/
+CTOKEN_IDENTIFIERS: Final = frozenset(
+    evm_address_to_identifier(address, ChainID.ETHEREUM) for address in CTOKEN_MAPPING
+)

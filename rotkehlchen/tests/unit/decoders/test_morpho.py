@@ -1,12 +1,18 @@
+from copy import copy
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import pytest
 
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.assets.utils import get_evm_token
+from rotkehlchen.chain.base.modules.morpho.decoder import MorphoDecoder
 from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.chain.evm.constants import ZERO_ADDRESS
 from rotkehlchen.chain.evm.decoding.morpho.constants import CPT_MORPHO
+from rotkehlchen.chain.evm.decoding.weth.constants import CPT_WETH
+from rotkehlchen.chain.evm.decoding.weth.decoder import WETH_WITHDRAW_TOPIC
+from rotkehlchen.chain.evm.structures import EvmTxReceiptLog
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.constants.assets import A_ETH, A_USDC, A_USDT, A_WETH_BASE
 from rotkehlchen.fval import FVal
@@ -22,14 +28,17 @@ from rotkehlchen.locations.constants import (
 )
 from rotkehlchen.tests.unit.decoders.test_zerox import A_BASE_USDC
 from rotkehlchen.tests.utils.ethereum import get_decoded_events_of_transaction
+from rotkehlchen.tests.utils.factories import make_ethereum_transaction, make_evm_address
 from rotkehlchen.types import (
     CacheType,
     ChainID,
     TimestampMS,
     deserialize_evm_tx_hash,
 )
+from rotkehlchen.utils.misc import address_to_bytes32
 
 if TYPE_CHECKING:
+    from rotkehlchen.chain.base.decoding.decoder import BaseTransactionDecoder
     from rotkehlchen.chain.base.node_inquirer import BaseInquirer
     from rotkehlchen.chain.ethereum.node_inquirer import EthereumInquirer
     from rotkehlchen.types import ChecksumEvmAddress
@@ -885,3 +894,131 @@ def test_morpho_deposit_native_polygon(
         counterparty=CPT_MORPHO,
         address=ZERO_ADDRESS,
     )]
+
+
+@pytest.mark.parametrize('base_accounts', [[make_evm_address()]])
+@pytest.mark.parametrize('case', [
+    'unwrap', 'missing_log', 'wrong_wrapper', 'wrong_withdrawer', 'wrong_amount',
+    'different_owner', 'partial_match', 'duplicate_receipt', 'duplicate_log', 'short_data',
+    'native_input', 'previous_unwrap', 'wrong_target',
+])
+def test_morpho_bundler_unwrap(
+        base_transaction_decoder: BaseTransactionDecoder,
+        base_accounts: list[ChecksumEvmAddress],
+        case: str,
+) -> None:
+    """Only a verified unwrap of the remaining vault proceeds should debit WETH and credit ETH."""
+    assert isinstance(decoder := base_transaction_decoder.decoders['Morpho'], MorphoDecoder)
+    transaction = replace(
+        make_ethereum_transaction(),
+        chain_id=ChainID.BASE,
+        from_address=(user := base_accounts[0]),
+        to_address=(bundler := next(iter(decoder.bundlers))),
+        value=int(case == 'native_input'),
+    )
+    weth = A_WETH_BASE.resolve_to_evm_token()
+    receipt = EvmEvent(
+        tx_ref=transaction.tx_hash,
+        sequence_index=1,
+        timestamp=TimestampMS(0),
+        location=LOCATION_BASE,
+        event_type=HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=A_ETH,
+        amount=FVal(4),
+        location_label=make_evm_address() if case == 'different_owner' else user,
+        address=bundler,
+    )
+    vault_events = [
+        EvmEvent(
+            tx_ref=transaction.tx_hash,
+            sequence_index=idx,
+            timestamp=TimestampMS(0),
+            location=LOCATION_BASE,
+            event_type=event_type,
+            event_subtype=event_subtype,
+            asset=weth,
+            amount=FVal(amount),
+            location_label=user,
+            counterparty=CPT_MORPHO,
+            address=make_evm_address(),
+        ) for idx, (event_type, event_subtype, amount) in enumerate((
+            (HistoryEventType.WITHDRAWAL, HistoryEventSubType.REDEEM_WRAPPED, 2),
+            (HistoryEventType.WITHDRAWAL, HistoryEventSubType.REDEEM_WRAPPED, 5),
+            (HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED, 2 if case == 'partial_match' else 3),  # noqa: E501
+        ), start=2)
+    ]
+    withdraw = EvmTxReceiptLog(
+        log_index=10,
+        address=make_evm_address() if case == 'wrong_wrapper' else weth.evm_address,
+        topics=[
+            WETH_WITHDRAW_TOPIC,
+            address_to_bytes32(make_evm_address() if case == 'wrong_withdrawer' else bundler),
+        ],
+        data=(4 * 10**18 + int(case == 'wrong_amount')).to_bytes(32, 'big'),
+    )
+    if case == 'previous_unwrap':
+        vault_events.append(EvmEvent(
+            tx_ref=transaction.tx_hash,
+            sequence_index=5,
+            timestamp=TimestampMS(0),
+            location=LOCATION_BASE,
+            event_type=HistoryEventType.SPEND,
+            event_subtype=HistoryEventSubType.RETURN_WRAPPED,
+            asset=weth,
+            amount=FVal(4),
+            location_label=user,
+            counterparty=CPT_WETH,
+            address=weth.evm_address,
+        ))
+    elif case == 'wrong_target':
+        transaction = replace(transaction, to_address=(target := make_evm_address()))
+        receipt.address = target
+        withdraw.topics[1] = address_to_bytes32(target)
+    elif case == 'short_data':
+        withdraw = replace(withdraw, data=withdraw.data[1:])
+
+    events = [receipt, *vault_events]
+    logs = [withdraw] if case != 'missing_log' else []
+    if case == 'duplicate_receipt':
+        events.append(copy(receipt))
+        events[-1].sequence_index = 5
+    elif case == 'duplicate_log':
+        logs.append(replace(withdraw, log_index=11))
+
+    result = decoder._remove_unneeded_bundler_events(transaction, events, logs)
+    if case != 'unwrap':
+        assert result == (events if case == 'wrong_target' else vault_events)
+        assert receipt.event_type == HistoryEventType.RECEIVE
+        return
+
+    assert sorted(result, key=lambda event: event.sequence_index) == [
+        *vault_events, EvmEvent(
+            tx_ref=transaction.tx_hash,
+            sequence_index=5,
+            timestamp=TimestampMS(0),
+            location=LOCATION_BASE,
+            event_type=HistoryEventType.SPEND,
+            event_subtype=HistoryEventSubType.RETURN_WRAPPED,
+            asset=weth,
+            amount=FVal(4),
+            location_label=user,
+            address=weth.evm_address,
+            counterparty=CPT_WETH,
+            notes='Unwrap 4 WETH',
+        ), EvmEvent(
+            tx_ref=transaction.tx_hash,
+            sequence_index=6,
+            timestamp=TimestampMS(0),
+            location=LOCATION_BASE,
+            event_type=HistoryEventType.WITHDRAWAL,
+            event_subtype=HistoryEventSubType.REDEEM_WRAPPED,
+            asset=A_ETH,
+            amount=FVal(4),
+            location_label=user,
+            address=bundler,
+            counterparty=CPT_WETH,
+            notes='Receive 4 ETH',
+        ),
+    ]
+    assert decoder._remove_unneeded_bundler_events(transaction, result, logs) == result

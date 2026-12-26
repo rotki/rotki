@@ -13,7 +13,6 @@ from rotkehlchen.chain.evm.decoding.monerium.constants import CPT_MONERIUM
 from rotkehlchen.chain.evm.types import NodeName, string_to_evm_address
 from rotkehlchen.chain.gnosis.modules.gnosis_pay.constants import CPT_GNOSIS_PAY
 from rotkehlchen.chain.mixins.rpc_nodes import NodeStatus
-from rotkehlchen.chain.zksync_lite.constants import ZKL_IDENTIFIER
 from rotkehlchen.concurrency import exception_of, spawn, wait
 from rotkehlchen.db.bitcointx import DBBitcoinTx
 from rotkehlchen.db.cache import DBCacheDynamic, DBCacheStatic
@@ -52,7 +51,11 @@ from rotkehlchen.externalapis.gnosispay import GnosisPay
 from rotkehlchen.externalapis.monerium import Monerium
 from rotkehlchen.externalapis.utils import notify_reauthentication_required
 from rotkehlchen.locations.chains import location_from_chain
-from rotkehlchen.locations.constants import LOCATION_BITCOIN, LOCATION_BITCOIN_CASH
+from rotkehlchen.locations.constants import (
+    LOCATION_BITCOIN,
+    LOCATION_BITCOIN_CASH,
+    LOCATION_ZKSYNC_LITE,
+)
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.premium.premium import (
     GNOSIS_PAY_CAPABILITY,
@@ -597,6 +600,25 @@ class TransactionsService:
             delete_custom: bool,
             custom_indexers_order: list[EvmIndexer] | None = None,
     ) -> ApiResult:
+        # Check the whole request before refetching or deleting any saved transactions.
+        with self.rotkehlchen.data.db.conn.read_ctx() as cursor:
+            if protected := DBHistoryEvents.get_protected_tx_refs(
+                cursor=cursor,
+                tx_refs=[bytes(ref) for ref in tx_refs],
+                location=location_from_chain(chain),
+                delete_customized=delete_custom,
+            ):
+                blocked = next(ref for ref in tx_refs if bytes(ref) in protected)
+                return FailResult(
+                    f'Cannot redecode transaction {blocked!s} with ' + (
+                        'matched events. Remove the match first.' if delete_custom else
+                        'customized or matched events. Review the edits and matches first.'
+                    ),
+                    HTTPStatus.CONFLICT,
+                    FailureCause.INVALID_INPUT,
+                    result=False,
+                )
+
         failure: FailResult | None = None
         indexer_order_customized = (
             CachedSettings().evm_indexers_order_override_var.set(tuple(custom_indexers_order))
@@ -1438,31 +1460,41 @@ class TransactionsService:
             )
 
     def _decode_given_evmlike_tx(self, tx_ref: EVMTxHash, delete_custom: bool) -> None:
-        with self.rotkehlchen.data.db.user_write() as write_cursor:
-            concerning_address = write_cursor.execute(
-                'DELETE FROM zksynclite_transactions WHERE tx_hash=? RETURNING from_address',
-                (tx_ref,),
-            ).fetchone()
-            deleted_event_data = write_cursor.execute(
-                'DELETE FROM history_events WHERE group_identifier=? RETURNING location_label',
-                (ZKL_IDENTIFIER.format(tx_hash=str(tx_ref)),),
-            ).fetchone()
-            if deleted_event_data is not None:
-                concerning_address = deleted_event_data[0]
+        manager = self.rotkehlchen.chains_aggregator.zksync_lite
+        protected_error = f'Cannot redecode zkSync Lite transaction {tx_ref!s} with customized or matched events'  # noqa: E501
+        with self.rotkehlchen.data.db.conn.read_ctx() as cursor:
+            if manager.redecode_status(
+                cursor=cursor,
+                tx_hash=tx_ref,
+                delete_customized=delete_custom,
+            ) == 'preserve':
+                raise InputError(protected_error)
 
-        if (transaction := self.rotkehlchen.chains_aggregator.zksync_lite.query_single_transaction(
+            concerning_address = cursor.execute(
+                'SELECT from_address FROM zksynclite_transactions WHERE tx_hash=? UNION ALL '
+                'SELECT H.location_label FROM chain_events_info C '
+                'CROSS JOIN history_events H ON H.identifier=C.identifier '
+                'WHERE C.tx_ref=? AND H.location=? AND H.location_label IS NOT NULL LIMIT 1',
+                (tx_ref, tx_ref, LOCATION_ZKSYNC_LITE),
+            ).fetchone()
+
+        if (transaction := manager.query_single_transaction(
             tx_hash=tx_ref,
-            concerning_address=concerning_address,
+            concerning_address=concerning_address[0] if concerning_address is not None else None,
+            save=False,
         )) is None:
             raise RemoteError(
                 f'Failed to fetch transaction {tx_ref!s} from the zksync lite API',
                 cause=FailureCause.NOT_FOUND,
             )
 
-        self.rotkehlchen.chains_aggregator.zksync_lite.decode_transaction(
+        if manager.decode_transaction(
             transaction=transaction,
             tracked_addresses=self.rotkehlchen.chains_aggregator.accounts.zksync_lite,
-        )
+            replace_transaction=True,
+            delete_customized=delete_custom,
+        ) is False:
+            raise InputError(protected_error)
 
     def _decode_given_solana_tx(self, tx_ref: Signature, delete_custom: bool) -> None:
         with self.rotkehlchen.data.db.user_write() as write_cursor:

@@ -44,6 +44,7 @@ class InternalTxSource(DBIntEnumMixIn):
 
 # -- history_events_mappings values --
 HISTORY_MAPPING_KEY_STATE: Final = 'state'
+HISTORY_MAPPING_KEY_MEV_SEQUENCE: Final = 'mev_original_sequence'
 LP_PROFIT_EXTRA_DATA_KEY: Final = 'lp_profit'
 LP_PROFIT_STALE_FLAG: Final = 'lp_profit_stale'
 
@@ -88,8 +89,9 @@ COST_BASIS_SETTINGS: Final = (
     'treat_eth2_as_eth',
     'negative_balance_dust_threshold',
 )
-# Rebuild shared BTC/BCH lots and checkpointed averages missing reconciliation drains.
-COST_BASIS_CALCULATION_VERSION: Final = 4
+# Keep both versions at 1 until history-based accounting ships. After release, bump the
+# affected version when previously stored balances or cost basis need recomputing.
+COST_BASIS_CALCULATION_VERSION: Final = 1
 HISTORICAL_BALANCES_CALCULATION_VERSION: Final = 1
 LINKABLE_ACCOUNTING_PROPERTIES = Literal[
     'taxable',

@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING, Final
 from rotkehlchen.chain.solana.rpc import Pubkey, Signature
 from rotkehlchen.chain.solana.types import SolanaInstruction, SolanaTransaction
 from rotkehlchen.db.cache import DBCacheDynamic
-from rotkehlchen.db.constants import HISTORY_MAPPING_KEY_STATE, TX_DECODED, HistoryMappingState
+from rotkehlchen.db.constants import TX_DECODED
 from rotkehlchen.db.dbtx import DBCommonTx
 from rotkehlchen.db.filtering import (
     SolanaTransactionsFilterQuery,
@@ -140,25 +140,18 @@ class DBSolanaTx(DBCommonTx[SolanaAddress, SolanaTransaction, Signature, SolanaT
             tx_id: int,
             signature: Signature,
     ) -> None:
-        """Clear a decoded Solana transaction unless it has customized events."""
+        """Clear a decoded Solana transaction unless it has edited or matched events."""
         if write_cursor.execute(
             'SELECT 1 FROM solana_tx_mappings WHERE tx_id=? AND value=?',
             (tx_id, TX_DECODED),
-        ).fetchone() is None or write_cursor.execute(
-            'SELECT 1 FROM history_events h '
-            'INNER JOIN chain_events_info c ON h.identifier=c.identifier '
-            'INNER JOIN history_events_mappings m ON h.identifier=m.parent_identifier '
-            'WHERE c.tx_ref=? AND h.location=? AND m.name=? AND m.value=?',
-            (
-                signature.to_bytes(),
-                LOCATION_SOLANA,
-                HISTORY_MAPPING_KEY_STATE,
-                HistoryMappingState.CUSTOMIZED.serialize_for_db(),
-            ),
-        ).fetchone() is not None:
+        ).fetchone() is None or (history := DBHistoryEvents(self.db)).get_protected_tx_refs(
+            cursor=write_cursor,
+            tx_refs=[signature.to_bytes()],
+            location=LOCATION_SOLANA,
+        ):
             return
 
-        DBHistoryEvents(self.db).delete_events_by_tx_ref(
+        history.delete_events_by_tx_ref(
             write_cursor=write_cursor,
             tx_refs=[signature],
             location=LOCATION_SOLANA,

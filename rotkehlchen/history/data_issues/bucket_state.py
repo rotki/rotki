@@ -1,9 +1,10 @@
+import json
 from collections.abc import Callable, Hashable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from rotkehlchen.constants.assets import A_ETH, A_ETH2
-from rotkehlchen.db.cache import mark_stale_from_ts
+from rotkehlchen.db.cache import DBCacheStatic, mark_stale_from_ts
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.data_issues.constants import IssueKind
@@ -280,12 +281,19 @@ def invalidate_swapped_asset_identities(
     Only the global DB's swapped assets are examined, so this stays cheap: normally the set is
     empty or tiny.
     """
-    with GlobalDBHandler().conn.read_ctx() as cursor:
-        swapped = [
-            row[0] for row in cursor.execute(
-                'SELECT identifier FROM common_asset_details WHERE swapped_for IS NOT NULL',
-            )
-        ]
+    swapped = GlobalDBHandler().get_asset_replacements()
+    # A corrected or removed upgrade leaves metrics under the former target,
+    # which need not be a source in the new mapping.
+    snapshot = json.dumps(dict(swapped), sort_keys=True)
+    key = DBCacheStatic.HISTORICAL_BALANCE_ASSET_REPLACEMENTS.value
+    previous = write_cursor.execute(
+        'SELECT value FROM key_value_cache WHERE name = ?', (key,),
+    ).fetchone()
+    if previous is None or previous[0] != snapshot:
+        write_cursor.execute(
+            'INSERT OR REPLACE INTO key_value_cache(name, value) VALUES(?, ?)', (key, snapshot),
+        )
+
     affected = [
         asset for asset in swapped
         if write_cursor.execute(
@@ -299,7 +307,7 @@ def invalidate_swapped_asset_identities(
             (asset,),
         ).fetchone() is not None
     ]
-    if len(affected) == 0:
+    if not affected and (previous is None or previous[0] == snapshot):
         return False
 
     for statement in (

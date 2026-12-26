@@ -4,10 +4,12 @@ from copy import copy
 from typing import TYPE_CHECKING, Final, NamedTuple
 
 from rotkehlchen.accounting.cost_basis.pools import wallet_pool
+from rotkehlchen.chain.bitcoin.bch.utils import force_address_to_legacy_address
 from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.assets import A_BCH, A_BTC
 from rotkehlchen.constants.prices import BITCOIN_GENESIS_BLOCK_TS
 from rotkehlchen.constants.timing import BTC_BCH_FORK_TS
+from rotkehlchen.db.utils import get_query_chunks
 from rotkehlchen.history.events.structures.bitcoin_event import BitcoinEvent
 from rotkehlchen.history.events.structures.types import (
     EventDirection,
@@ -21,6 +23,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
     from rotkehlchen.accounting.cost_basis.lots import BucketLots, ConsumedLot
+    from rotkehlchen.db.drivers.sqlite import DBCursor
     from rotkehlchen.fval import FVal
     from rotkehlchen.history.events.structures.base import HistoryBaseEntry
     from rotkehlchen.types import TimestampMS
@@ -45,10 +48,13 @@ class _BitcoinEffect(NamedTuple):
 
 
 class SharedBitcoinTransfer(NamedTuple):
-    outgoing: HistoryBaseEntry
-    source: Bucket
-    incoming: HistoryBaseEntry
-    destination: Bucket
+    outgoing: tuple[_Leg, ...]
+    incoming: tuple[_Leg, ...]
+
+    def event_ids(self) -> Iterator[int]:
+        for leg in (*self.outgoing, *self.incoming):
+            assert leg.event.identifier is not None
+            yield leg.event.identifier
 
 
 def _match_address_effects(
@@ -115,7 +121,91 @@ def _match_address_effects(
             yield leg.event.identifier, candidates.pop()
 
 
+def _reciprocal_payments(
+        cursor: DBCursor,
+        bitcoin: dict[_BitcoinEffect, list[_Leg]],
+        cash: dict[_BitcoinEffect, list[_Leg]],
+) -> Iterator[SharedBitcoinTransfer]:
+    """Pair a payment when each chain tracks only one end of the transfer.
+
+    A many-to-many decoder groups external payments by owner. Match a whole group
+    only when both sides name every opposite address and agree on the total.
+    """
+    payments: defaultdict[tuple[TimestampMS, str, bool], list[_Leg]] = defaultdict(list)
+    for effects, other in ((bitcoin, cash), (cash, bitcoin)):
+        for key, legs in effects.items():
+            if key in other or not key.tx_ref or key.fee:
+                continue
+
+            for leg in legs:
+                if (
+                    leg.event.event_type in (HistoryEventType.SPEND, HistoryEventType.RECEIVE) and
+                    leg.event.event_subtype == HistoryEventSubType.NONE and leg.event.amount > ZERO
+                ):
+                    from_btc = (leg.event.event_type == HistoryEventType.SPEND) == (effects is bitcoin)  # noqa: E501
+                    payments[key.timestamp, key.tx_ref, from_btc].append(leg)
+
+    candidates = [
+        group for group in payments.values()
+        if any(leg.event.asset != group[0].event.asset for leg in group)
+    ]
+    counterparties: defaultdict[int, set[str]] = defaultdict(set)
+    for ids, placeholders in get_query_chunks([
+        leg.event.identifier for group in candidates for leg in group
+    ]):
+        for identifier, address in cursor.execute(
+            f'SELECT event_identifier, address FROM bitcoin_events_addresses '
+            f'WHERE event_identifier IN ({placeholders})', ids,
+        ):
+            counterparties[identifier].add(force_address_to_legacy_address(address))
+
+    for group in candidates:
+        yield from _match_reciprocal_group(group, counterparties)
+
+
+def _match_reciprocal_group(
+        group: list[_Leg],
+        counterparties: dict[int, set[str]],
+) -> Iterator[SharedBitcoinTransfer]:
+    """Require one unambiguous outgoing and incoming record for every address pair."""
+    spends: dict[tuple[str, str], int | None] = {}
+    receipts: dict[tuple[str, str], int | None] = {}
+    legs = {}
+    for leg in group:
+        identifier = leg.event.identifier
+        assert identifier is not None
+        if (owner := wallet_pool(leg.bucket).location_label) is None:
+            continue
+
+        legs[identifier] = leg
+        for other in counterparties.get(identifier, ()):
+            if leg.event.event_type == HistoryEventType.SPEND:
+                spends[owner, other] = None if (owner, other) in spends else identifier
+            else:
+                receipts[other, owner] = None if (other, owner) in receipts else identifier
+
+    addresses = {i: frozenset(counterparties.get(i, ())) for i in legs}
+    pairs: defaultdict[
+        tuple[frozenset[str], frozenset[str]], list[tuple[int, int]],
+    ] = defaultdict(list)
+    for edge, sender in spends.items():
+        if sender is not None and (recipient := receipts.get(edge)) is not None:
+            pairs[addresses[recipient], addresses[sender]].append((sender, recipient))
+
+    for (sources, targets), links in pairs.items():
+        if len(links) != len(sources) * len(targets):
+            continue
+
+        outgoing = tuple(legs[i] for i in sorted({i for i, _ in links}))
+        incoming = tuple(legs[i] for i in sorted({i for _, i in links}))
+        if sum((leg.event.amount for leg in outgoing), start=ZERO).is_close(
+            sum((leg.event.amount for leg in incoming), start=ZERO), max_diff=_SPLIT_TOLERANCE,
+        ):
+            yield SharedBitcoinTransfer(outgoing, incoming)
+
+
 def exclude_shared_bitcoin_history(
+        cursor: DBCursor,
         events: list[HistoryBaseEntry],
         transfers: dict[int, SharedBitcoinTransfer],
         payment_amounts: dict[int, FVal],
@@ -162,7 +252,15 @@ def exclude_shared_bitcoin_history(
                 event, bucket, addresses[1 - index] if is_transfer else None,
             ))
 
+    if len(bitcoin) == 0 or len(cash) == 0:
+        return events
+
     excluded: set[int] = set()
+    for transfer in _reciprocal_payments(cursor, bitcoin, cash):
+        first, *remaining = transfer.event_ids()
+        transfers[first] = transfer
+        excluded.update(remaining)
+
     matched: defaultdict[int, dict[EventDirection, _Leg]] = defaultdict(dict)
     for key in bitcoin.keys() & cash.keys():
         for identifier, leg in _match_address_effects(bitcoin[key], cash[key], key.tx_ref):
@@ -194,9 +292,11 @@ def exclude_shared_bitcoin_history(
                 ) - event.amount
                 shared = event  # A split transfer keeps its own amount and ID on both sides.
 
+            parent_leg = _Leg(shared, leg.bucket, None)
+            child_leg = _Leg(event, buckets[1 if outgoing else 0], None)
             transfers[identifier] = (
-                SharedBitcoinTransfer(shared, leg.bucket, event, buckets[1]) if outgoing else
-                SharedBitcoinTransfer(event, buckets[0], shared, leg.bucket)
+                SharedBitcoinTransfer((parent_leg,), (child_leg,)) if outgoing else
+                SharedBitcoinTransfer((child_leg,), (parent_leg,))
             )
 
     result = []
