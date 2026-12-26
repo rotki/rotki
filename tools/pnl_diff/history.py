@@ -255,10 +255,11 @@ def run_history(
                 for lot in event.lots_consumed:
                     if (
                         not lot.get('moved') and
-                        (source := missing_receipts.get(lot.get('lot_id'))) is not None
+                        isinstance(lot_id := lot.get('lot_id'), str) and
+                        (source := missing_receipts.get(lot_id)) is not None
                     ):
                         key = (event.event_identifier, event.asset_id, source)
-                        if lot['lot_id'] in shared_ids:
+                        if lot_id in shared_ids:
                             ambiguous[key] = None
                         else:
                             provisional[key] += FVal(lot['amount_consumed'])
