@@ -52,6 +52,7 @@ from rotkehlchen.history.events.structures.asset_movement import (
 )
 from rotkehlchen.history.events.structures.base import (
     HistoryBaseEntry,
+    HistoryBaseEntryType,
     HistoryEvent,
     HistoryEventSubType,
     HistoryEventType,
@@ -635,7 +636,13 @@ class Kraken(ExchangeInterface, ExchangeWithExtras, SignatureGeneratorMixin):
 
             if (
                     not isinstance(response, dict) or
-                    not isinstance(ledger := response.get('ledger'), dict)
+                    not isinstance(ledger := response.get('ledger'), dict) or
+                    any(
+                        not isinstance(entry, dict) or
+                        not isinstance(entry.get('refid'), str) or
+                        entry.get('time') is None
+                        for entry in ledger.values()
+                    )
             ):
                 if len(seen_cursors) == 0:
                     raise RemoteError('Invalid ledger page in Kraken response')
@@ -644,7 +651,8 @@ class Kraken(ExchangeInterface, ExchangeWithExtras, SignatureGeneratorMixin):
                 stop_reason = 'Kraken returned a ledger page that rotki could not read'
                 break
 
-            entries.extend(page := list(ledger.values()))
+            if ledger:
+                entries.extend(page := list(ledger.values()))
             if (cursor := response.get('cursor')) is None:
                 return entries, False
 
@@ -666,13 +674,13 @@ class Kraken(ExchangeInterface, ExchangeWithExtras, SignatureGeneratorMixin):
 
         if stop_reason is not None:
             self.msg_aggregator.add_error(
-                f'Failed to query all kraken ledger entries between '
+                f'Failed to query all Kraken ledger entries between '
                 f'{timestamp_to_date(start_ts)} and {timestamp_to_date(end_ts)}. '
-                f'{stop_reason}. The kraken history stays incomplete until a query completes.',
+                f'{stop_reason}. The next sync will retry this period.',
             )
 
-        split_refids = {entry.get('refid') for entry in page}
-        return [entry for entry in entries if entry.get('refid') not in split_refids], True
+        split_refids = {entry['refid'] for entry in page}
+        return [entry for entry in entries if entry['refid'] not in split_refids], True
 
     def query_online_margin_history(
             self,
@@ -928,45 +936,36 @@ class Kraken(ExchangeInterface, ExchangeWithExtras, SignatureGeneratorMixin):
 
         return swap_events + unconverted_adjustments, Timestamp(max_ts)
 
-    def _delete_incomplete_swaps(
+    def _save_ledger_events(
             self,
+            event_queue: HistoryEventQueue,
+            events: list[HistoryBaseEntry],
             trade_events: list[HistoryEvent],
-            swap_events: Sequence[SwapEvent | HistoryEvent],
     ) -> None:
-        """Delete the swaps that earlier queries saved for trades they saw only part of.
+        """Replace partial swaps in the same transaction that saves the full ledger.
 
-        A swap is saved under its trade's refid and the timestamp of the earliest ledger
-        entry that was processed. A query that lost the older entries of a trade, as every
-        query of several pages did while Kraken's count broke the paging, saved the rest as
-        a swap with a zero side or without its fee, and under an identifier of its own if
-        the entries it had were newer by a millisecond or more. That swap stays next to the
-        complete one, or keeps it from being inserted where both have the same identifier.
-
-        For each trade of `swap_events` that has both sides, this deletes what is saved
-        under the refid with the timestamp of any other entry of the trade, and what is
-        saved under the trade's own identifier if that has a zero side. A swap the user
-        customized is kept, and so is a trade that still has a zero side, which is how a
-        dust trade looks.
+        A swap ID uses the refid and the timestamp of the earliest known leg. A lost
+        page can change the ID or leave a zero side under the correct ID. A genuine
+        dust trade still has a zero side after a complete fetch and needs no repair.
         """
         sides = (HistoryEventSubType.SPEND, HistoryEventSubType.RECEIVE)
         complete: set[str] = set()
         zero_sided: set[str] = set()
-        for event in swap_events:
-            if not isinstance(event, SwapEvent):
-                continue
-
-            complete.add(event.group_identifier)
-            if event.amount == ZERO and event.event_subtype in sides:
-                zero_sided.add(event.group_identifier)
+        for event in events:
+            if isinstance(event, SwapEvent):
+                complete.add(event.group_identifier)
+                if event.amount == ZERO and event.event_subtype in sides:
+                    zero_sided.add(event.group_identifier)
 
         if len(complete := complete - zero_sided) == 0:
+            event_queue.flush(events)
             return
 
         timestamps_by_refid: defaultdict[str, set[TimestampMS]] = defaultdict(set)
         for trade_event in trade_events:
             timestamps_by_refid[trade_event.group_identifier].add(trade_event.timestamp)
 
-        candidates: set[str] = set()
+        replacements: dict[str, str] = {}
         for refid, timestamps in timestamps_by_refid.items():
             identifiers = {
                 create_group_identifier_from_unique_id(
@@ -974,52 +973,55 @@ class Kraken(ExchangeInterface, ExchangeWithExtras, SignatureGeneratorMixin):
                     unique_id=f'{refid}{timestamp}',
                 ) for timestamp in timestamps
             }
-            if not identifiers.isdisjoint(complete):
-                candidates |= identifiers
+            if len(matches := identifiers & complete) == 1:
+                replacement, = matches
+                replacements.update(dict.fromkeys(identifiers, replacement))
 
+        protected: set[str] = set()
         incomplete: set[str] = set()
-        with self.db.conn.read_ctx() as cursor:
-            for chunk in get_chunks(list(candidates), n=SQL_VARIABLE_CHUNK_SIZE):
-                incomplete.update(
-                    group_identifier for group_identifier, has_zero_side in cursor.execute(
-                        'SELECT group_identifier, MAX(subtype IN (?, ?) AND amount=?) '
-                        'FROM history_events '
-                        f'WHERE group_identifier IN ({",".join("?" * len(chunk))}) '
-                        'GROUP BY group_identifier',
-                        (*(side.serialize() for side in sides), str(ZERO), *chunk),
-                    ) if group_identifier not in complete or has_zero_side == 1
-                )
-
-        if len(incomplete) == 0:
-            return
-
-        deleted = 0
         with self.db.user_write() as write_cursor:
-            for chunk in get_chunks(list(incomplete), n=SQL_VARIABLE_CHUNK_SIZE):
-                placeholders = ','.join('?' * len(chunk))
-                customized = {row[0] for row in write_cursor.execute(
-                    'SELECT DISTINCT he.group_identifier FROM history_events he '
-                    'JOIN history_events_mappings hem ON hem.parent_identifier=he.identifier '
-                    f'WHERE hem.name=? AND hem.value=? AND he.group_identifier IN ({placeholders})',  # noqa: E501
+            for chunk in get_chunks(list(replacements), n=SQL_VARIABLE_CHUNK_SIZE):
+                for group_id, has_zero_side, customized in write_cursor.execute(
+                    'SELECT he.group_identifier, MAX(he.subtype IN (?, ?) AND he.amount=?), '
+                    'MAX(hem.parent_identifier IS NOT NULL) FROM history_events he '
+                    'LEFT JOIN history_events_mappings hem ON hem.parent_identifier=he.identifier '
+                    'AND hem.name=? AND hem.value=? '
+                    f'WHERE he.group_identifier IN ({",".join("?" * len(chunk))}) '
+                    'GROUP BY he.group_identifier HAVING MIN(he.entry_type=? AND he.location=? '
+                    'AND he.location_label IS ?)',
                     (
+                        *(side.serialize() for side in sides), str(ZERO),
                         HISTORY_MAPPING_KEY_STATE,
                         HistoryMappingState.CUSTOMIZED.serialize_for_db(),
-                        *chunk,
+                        *chunk, HistoryBaseEntryType.SWAP_EVENT.serialize_for_db(),
+                        self.location.serialize_for_db(), self.name,
                     ),
-                )}
-                if len(to_delete := [x for x in chunk if x not in customized]) == 0:
-                    continue
+                ):
+                    if group_id == (replacement := replacements[group_id]) and not has_zero_side:
+                        continue
+                    if customized:
+                        protected.add(replacement)
+                    else:
+                        incomplete.add(group_id)
 
-                deleted += self.history_events_db.delete_events_and_track(
+            for chunk in get_chunks([
+                group_id for group_id in incomplete if replacements[group_id] not in protected
+            ], n=SQL_VARIABLE_CHUNK_SIZE):
+                self.history_events_db.delete_events_and_track(
                     write_cursor=write_cursor,
-                    where_clause=f'WHERE group_identifier IN ({",".join("?" * len(to_delete))})',
-                    where_bindings=tuple(to_delete),
+                    where_clause=f'WHERE group_identifier IN ({",".join("?" * len(chunk))})',
+                    where_bindings=tuple(chunk),
                 )
 
-        if deleted != 0:
-            log.info(
-                'Deleted %s events of Kraken swaps that earlier queries saved incomplete',
-                deleted,
+            # flush nests a savepoint. A failed insert must roll back the preceding deletion.
+            event_queue.flush([
+                event for event in events if event.group_identifier not in protected
+            ] if protected else events)
+
+        if protected:
+            self.msg_aggregator.add_warning(
+                f'Kraken sync kept customized swaps for {self.name} and skipped their '
+                f'replacements. Review the affected trades in history ({len(protected)}).',
             )
 
     def process_kraken_raw_events(
@@ -1072,6 +1074,7 @@ class Kraken(ExchangeInterface, ExchangeWithExtras, SignatureGeneratorMixin):
             start_ts: Timestamp,
             end_ts: Timestamp,
             force_refresh: bool = False,
+            event_queue: HistoryEventQueue | None = None,
     ) -> tuple[Sequence[HistoryBaseEntry], Timestamp]:
         """Query Kraken's ledger to retrieve events and transform them to our
         internal representation of history events.
@@ -1079,8 +1082,8 @@ class Kraken(ExchangeInterface, ExchangeWithExtras, SignatureGeneratorMixin):
         May raise:
         - RemoteError if request to kraken fails for whatever reason
 
-        Returns a tuple containing a list of events found
-        and the last successfully queried timestamp.
+        Return the events and the last successfully queried timestamp. When a queue
+        is supplied, save the events there and return an empty list.
         """
         log.debug(f'Querying kraken ledger entries from {start_ts} to {end_ts}')
         try:
@@ -1120,10 +1123,14 @@ class Kraken(ExchangeInterface, ExchangeWithExtras, SignatureGeneratorMixin):
 
         swap_events, _ = self.process_kraken_trades(
             trade_events=trade_events,
-            adjustments=adjustment_events,
+            # Adjustments pair across refids, so a partial ledger can split a pair.
+            adjustments=[] if with_errors else adjustment_events,
         )
-        self._delete_incomplete_swaps(trade_events=trade_events, swap_events=swap_events)
         final_events.extend(swap_events)
+        if event_queue is not None:
+            self._save_ledger_events(event_queue, final_events, trade_events)
+            final_events = []
+
         return final_events, start_ts if with_errors else end_ts
 
     def query_online_history_events_into_queue(
@@ -1132,11 +1139,11 @@ class Kraken(ExchangeInterface, ExchangeWithExtras, SignatureGeneratorMixin):
             end_ts: Timestamp,
             event_queue: HistoryEventQueue,
     ) -> Timestamp:
-        events, actual_end_ts = self.query_online_history_events(
+        _, actual_end_ts = self.query_online_history_events(
             start_ts=start_ts,
             end_ts=end_ts,
+            event_queue=event_queue,
         )
-        event_queue.flush(events)
         return actual_end_ts
 
     def history_event_from_kraken(

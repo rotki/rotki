@@ -163,13 +163,13 @@ def test_kraken_ledger_pagination(kraken: Kraken, total: int) -> None:
 def test_kraken_invalid_ledger_cursor(kraken: Kraken, bad_cursor: object) -> None:
     """A stalled or malformed cursor must not mark an incomplete range as synced."""
     with patch.object(kraken, 'api_query', side_effect=[
-        {'ledger': {'L1': {'refid': '1'}}, 'cursor': {'next': 'repeat'}},
-        {'ledger': {'L2': {'refid': '2'}}, 'cursor': bad_cursor},
+        {'ledger': {'L1': {'refid': '1', 'time': 2}}, 'cursor': {'next': 'repeat'}},
+        {'ledger': {'L2': {'refid': '2', 'time': 1}}, 'cursor': bad_cursor},
     ]):
         entries, failed = kraken._query_ledgers(start_ts=Timestamp(0), end_ts=Timestamp(1))
 
     assert failed is True
-    assert entries == [{'refid': '1'}]  # refid 2 may continue on the page that wasn't fetched
+    assert entries == [{'refid': '1', 'time': 2}]
 
 
 def test_partial_history_query_saves_events_without_advancing_range(kraken: Kraken) -> None:
@@ -187,7 +187,7 @@ def test_partial_history_query_saves_events_without_advancing_range(kraken: Krak
     )
     with (
         patch.object(kraken, 'api_query', side_effect=[
-            {'ledger': {'L1': {}}, 'cursor': {'next': 'page-2'}},
+            {'ledger': {'L1': {'refid': 'a', 'time': 100}}, 'cursor': {'next': 'page-2'}},
             RemoteError('Failed to fetch the second page'),
         ]),
         patch.object(kraken, 'process_kraken_raw_events', return_value=([event], set())),
@@ -374,10 +374,62 @@ def test_swap_saved_without_its_fee_is_replaced_by_the_complete_trade(kraken: Mo
     ]
 
 
-def test_customized_incomplete_swap_is_kept(kraken: MockKraken) -> None:
-    """A swap with a zero side that the user edited must survive the query of the complete
-    trade, which is then saved next to it."""
+def test_failed_kraken_swap_replacement_keeps_previous_rows(kraken: MockKraken) -> None:
+    """A failed insert must roll back deletion of the previous swap."""
     entries, _ = _make_paged_ledger(103)
+    _query_ledger_losing_the_last_page(kraken, entries)
+    assert len(previous := _get_kraken_swaps(kraken)) == 2
+
+    with (
+        patch.object(
+            DBHistoryEvents, 'add_history_events',
+            side_effect=DeserializationError('Cannot save replacement'),
+        ),
+        pytest.raises(DeserializationError, match='Cannot save replacement'),
+    ):
+        _query_paged_ledger(kraken, entries)
+    assert _get_kraken_swaps(kraken) == previous
+    _query_paged_ledger(kraken, entries)
+    assert [row[2:] for row in _get_kraken_swaps(kraken)] == [
+        (A_BTC, FVal('0.01')), (A_EUR, FVal(100)),
+    ]
+
+
+def test_kraken_swap_repair_only_on_save(kraken: MockKraken) -> None:
+    """Fetching a replacement without saving it must leave the saved swap alone."""
+    entries, _ = _make_paged_ledger(103)
+    _query_ledger_losing_the_last_page(kraken, entries)
+    assert len(previous := _get_kraken_swaps(kraken)) == 2
+    with patch.object(kraken, '_query_ledgers', return_value=(
+        [entry for _, entry in entries], False,
+    )):
+        events, _ = kraken.query_online_history_events(Timestamp(0), Timestamp(1_800_000_000))
+    assert len([event for event in events if isinstance(event, SwapEvent)]) == 2
+    assert _get_kraken_swaps(kraken) == previous
+
+
+def test_kraken_does_not_replace_another_accounts_trade(kraken: MockKraken) -> None:
+    """A matching ID does not authorize deleting rows from a different account."""
+    entries, _ = _make_paged_ledger(103)
+    _query_ledger_losing_the_last_page(kraken, entries)
+    assert len(previous := _get_kraken_swaps(kraken)) == 2
+    with kraken.db.user_write() as cursor:
+        cursor.execute(
+            "UPDATE history_events SET location_label='second' WHERE entry_type=?",
+            (HistoryBaseEntryType.SWAP_EVENT.serialize_for_db(),),
+        )
+
+    _query_paged_ledger(kraken, entries)
+    assert len(swaps := _get_kraken_swaps(kraken)) == 4
+    assert all(swap in swaps for swap in previous)
+
+
+@pytest.mark.parametrize('same_timestamp', [False, True])
+def test_customized_incomplete_swap_is_kept(kraken: MockKraken, same_timestamp: bool) -> None:
+    """Preserve user edits without importing a second copy of the same trade."""
+    entries, index = _make_paged_ledger(103)
+    if same_timestamp:
+        entries[index + 1][1]['time'] = entries[index][1]['time']
     _query_ledger_losing_the_last_page(kraken, entries)
     incomplete_swap = _get_kraken_swaps(kraken)
     with kraken.db.user_write() as write_cursor:
@@ -391,8 +443,9 @@ def test_customized_incomplete_swap_is_kept(kraken: MockKraken) -> None:
         )
 
     _query_paged_ledger(kraken, entries)
-    assert len(swaps := _get_kraken_swaps(kraken)) == 4
-    assert all(swap in swaps for swap in incomplete_swap)
+    assert _get_kraken_swaps(kraken) == incomplete_swap
+    warnings = kraken.msg_aggregator.consume_warnings()
+    assert any('customized' in warning and 'Kraken' in warning for warning in warnings)
 
 
 def test_dust_trade_with_a_zero_side_is_not_deleted(kraken: MockKraken) -> None:
@@ -418,6 +471,22 @@ def test_dust_trade_with_a_zero_side_is_not_deleted(kraken: MockKraken) -> None:
 
     assert delete_events.call_count == 0
     assert _get_kraken_swaps(kraken) == swaps
+
+
+def test_kraken_defers_adjustments_until_paging_completes(kraken: MockKraken) -> None:
+    """Adjustment pairs can have different refids on opposite sides of a page boundary."""
+    entries, _ = _make_paged_ledger(103)
+    entries[49][1].update({'type': 'adjustment', 'asset': 'XETH', 'amount': '1'})
+    entries[50][1].update({'type': 'adjustment', 'asset': 'XDAO', 'amount': '-2'})
+
+    _query_paged_ledger(kraken, entries, failing_offset=100)
+    _query_paged_ledger(kraken, entries)
+    with kraken.db.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT COUNT(*) FROM history_events WHERE type=?',
+            (HistoryEventType.ADJUSTMENT.serialize(),),
+        ).fetchone()[0] == 0
+    assert len(_get_kraken_swaps(kraken)) == 4
 
 
 def test_ledger_query_failure_drops_trades_split_by_the_failed_page(kraken: MockKraken) -> None:
@@ -449,13 +518,17 @@ def test_ledger_query_failure_drops_trades_split_by_the_failed_page(kraken: Mock
 @pytest.mark.parametrize(('bad_page', 'kept', 'reason'), [
     ({'ledger': [], 'count': None}, 0, 'a ledger page that rotki could not read'),
     ({'count': None}, 0, 'a ledger page that rotki could not read'),
+    ({'ledger': {'L50': None}}, 0, 'a ledger page that rotki could not read'),
+    ({'ledger': {'L50': {'refid': []}}}, 0, 'a ledger page that rotki could not read'),
+    ({'ledger': {'L50': {'time': 100}}}, 0, 'a ledger page that rotki could not read'),
+    ({'ledger': {'L50': {'refid': 'a'}}}, 0, 'a ledger page that rotki could not read'),
     (  # the cursor repeats the one that led to this page
-        {'ledger': {'L50': {'refid': 'STAKE-50'}}, 'cursor': {'next': 'page-50'}},
+        {'ledger': {'L50': {'refid': 'STAKE-50', 'time': 100}}, 'cursor': {'next': 'page-50'}},
         50,
         'a ledger cursor that rotki could not follow',
     ),
     (
-        {'ledger': {'L50': {'refid': 'STAKE-50'}}, 'cursor': 'page-100'},
+        {'ledger': {'L50': {'refid': 'STAKE-50', 'time': 100}}, 'cursor': 'page-100'},
         50,
         'a ledger cursor that rotki could not follow',
     ),
@@ -482,7 +555,7 @@ def test_ledger_query_reports_paging_it_cannot_continue(
     assert with_errors is True
     assert result == [entry for _, entry in entries[:kept]]
     assert len(errors := kraken.msg_aggregator.consume_errors()) == 1
-    assert 'Failed to query all kraken ledger entries' in errors[0]
+    assert 'Failed to query all Kraken ledger entries' in errors[0]
     assert reason in errors[0]
 
 
