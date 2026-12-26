@@ -1082,8 +1082,8 @@ class Kraken(ExchangeInterface, ExchangeWithExtras, SignatureGeneratorMixin):
         May raise:
         - RemoteError if request to kraken fails for whatever reason
 
-        Return the events and the last successfully queried timestamp. When a queue
-        is supplied, save the events there and return an empty list.
+        Return pending events and the last successfully queried timestamp. With a queue,
+        flush batches requiring swap repairs atomically and omit them from the result.
         """
         log.debug(f'Querying kraken ledger entries from {start_ts} to {end_ts}')
         try:
@@ -1127,7 +1127,7 @@ class Kraken(ExchangeInterface, ExchangeWithExtras, SignatureGeneratorMixin):
             adjustments=[] if with_errors else adjustment_events,
         )
         final_events.extend(swap_events)
-        if event_queue is not None:
+        if event_queue is not None and trade_events:
             self._save_ledger_events(event_queue, final_events, trade_events)
             final_events = []
 
@@ -1139,11 +1139,12 @@ class Kraken(ExchangeInterface, ExchangeWithExtras, SignatureGeneratorMixin):
             end_ts: Timestamp,
             event_queue: HistoryEventQueue,
     ) -> Timestamp:
-        _, actual_end_ts = self.query_online_history_events(
+        events, actual_end_ts = self.query_online_history_events(
             start_ts=start_ts,
             end_ts=end_ts,
             event_queue=event_queue,
         )
+        event_queue.flush(events)
         return actual_end_ts
 
     def history_event_from_kraken(
