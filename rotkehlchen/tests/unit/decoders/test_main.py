@@ -11,7 +11,7 @@ from rotkehlchen.chain.decoding.utils import maybe_reshuffle_events
 from rotkehlchen.chain.ethereum.constants import CPT_KRAKEN
 from rotkehlchen.chain.ethereum.decoding.decoder import EthereumTransactionDecoder
 from rotkehlchen.chain.ethereum.transactions import EthereumTransactions
-from rotkehlchen.chain.evm.constants import GENESIS_HASH, ZERO_ADDRESS
+from rotkehlchen.chain.evm.constants import GENESIS_HASH, SYSTEM_ADDRESS, ZERO_ADDRESS
 from rotkehlchen.chain.evm.decoding.constants import (
     ERC20_OR_ERC721_APPROVE,
     ERC20_OR_ERC721_TRANSFER,
@@ -27,6 +27,7 @@ from rotkehlchen.db.l2withl1feestx import DBL2WithL1FeesTx
 from rotkehlchen.errors.misc import InputError, NotERC20Conformant
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.cache import globaldb_set_general_cache_values
+from rotkehlchen.history.data_issues.transaction_diagnostics import inspect_transaction
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.locations.chains import (
@@ -37,7 +38,11 @@ from rotkehlchen.locations.constants import (
 )
 from rotkehlchen.tasks.assets import MULTISEND_SPAM_THRESHOLD
 from rotkehlchen.tests.utils.constants import A_OPTIMISM_USDT
-from rotkehlchen.tests.utils.ethereum import INFURA_ETH_NODE, get_decoded_events_of_transaction
+from rotkehlchen.tests.utils.ethereum import (
+    INFURA_ETH_NODE,
+    get_decoded_events_of_transaction,
+    txreceipt_to_data,
+)
 from rotkehlchen.tests.utils.factories import (
     make_ethereum_event,
     make_evm_address,
@@ -973,8 +978,18 @@ def test_token_resolved_only_for_transfer_logs(
                 address=non_token_emitter,
                 topics=[hexstring_to_bytes('0x' + 'ab' * 32)],
             ),
-            EvmTxReceiptLog(  # a transfer to the tracked user -> must resolve its token
+            EvmTxReceiptLog(  # an internal ETH transfer using the same topic as the token
                 log_index=73,
+                data=(10**18).to_bytes(32),
+                address=SYSTEM_ADDRESS,
+                topics=[
+                    ERC20_OR_ERC721_TRANSFER,
+                    address_to_bytes32(non_token_emitter),
+                    address_to_bytes32(user_address),
+                ],
+            ),
+            EvmTxReceiptLog(  # a transfer to the tracked user -> must resolve its token
+                log_index=74,
                 data=hexstring_to_bytes('0x000000000000000000000000000000000000000000000000000000000243de35'),
                 address=tether_address,
                 topics=[
@@ -998,8 +1013,69 @@ def test_token_resolved_only_for_transfer_logs(
         )
 
     resolved_addresses = {call.kwargs['evm_address'] for call in get_token_mock.call_args_list}
-    assert tether_address in resolved_addresses  # transfer log resolved its token
-    assert non_token_emitter not in resolved_addresses  # non-transfer log did not
+    assert resolved_addresses == {tether_address}
+
+
+@pytest.mark.parametrize('ethereum_accounts', [['0xC6392aD8A14794eA57D237D12017E7295bea2363']])
+def test_eip7708_eth_transfer(
+        database: DBHandler,
+        ethereum_accounts: list[ChecksumEvmAddress],
+        ethereum_transaction_decoder: EthereumTransactionDecoder,
+) -> None:
+    """Replay a Sepolia transfer through the Ethereum decoder. Its ETH log looks like ERC20."""
+    tx = EvmTransaction(
+        tx_hash=deserialize_evm_tx_hash('0xe1ce880a74ac6dd5dc917d7acffdcfd1ae17c1b92ef082d2ef1a0816c2137f1f'),
+        chain_id=ChainID.ETHEREUM,
+        timestamp=Timestamp(1798213164),
+        block_number=12410564,
+        from_address=ethereum_accounts[0],
+        to_address=(recipient := string_to_evm_address('0xC761C33005065Bc42FFC0cf152D2F3E07263e7Ec')),  # noqa: E501
+        value=25000000000000000,
+        gas=25200,
+        gas_price=30000000000,
+        gas_used=21000,
+        input_data=b'',
+        nonce=2437511,
+    )
+    receipt = EvmTxReceipt(
+        tx_hash=tx.tx_hash,
+        chain_id=tx.chain_id,
+        contract_address=None,
+        status=True,
+        tx_type=0,
+        logs=[EvmTxReceiptLog(
+            log_index=0,
+            data=tx.value.to_bytes(32),
+            address=string_to_evm_address('0xffffFFFfFFffffffffffffffFfFFFfffFFFfFFfE'),
+            topics=[
+                ERC20_OR_ERC721_TRANSFER,
+                address_to_bytes32(tx.from_address),
+                address_to_bytes32(recipient),
+            ],
+        )],
+    )
+    with database.user_write() as cursor:
+        db = DBEvmTx(database)
+        db.add_transactions(cursor, [tx], relevant_address=tx.from_address)
+        db.add_or_ignore_receipt_data(cursor, tx.chain_id, txreceipt_to_data(receipt))
+
+    with patch.object(
+        ethereum_transaction_decoder.evm_inquirer, 'multicall_2', return_value=[(True, b'')] * 3,
+    ) as multicall:
+        events = ethereum_transaction_decoder.decode_and_get_transaction_hashes(
+            ignore_cache=False, tx_hashes=[tx.tx_hash],
+        )
+
+    multicall.assert_not_called()
+    assert [(e.event_type, e.event_subtype, e.asset, e.amount) for e in events] == [
+        (HistoryEventType.SPEND, HistoryEventSubType.FEE, A_ETH, FVal('0.00063')),
+        (HistoryEventType.SPEND, HistoryEventSubType.NONE, A_ETH, FVal('0.025')),
+    ]
+    result = inspect_transaction(database, events[0].group_identifier)
+    assert result is not None
+    assert result['transaction_metadata']['logs'][0]['address'] == SYSTEM_ADDRESS
+    assert result['receipt_comparison']['unvalued_token_transfers'] == []
+    assert result['receipt_comparison']['discrepancies'] == []
 
 
 @pytest.mark.parametrize(('ethereum_accounts', 'optimism_accounts', 'chain'), [

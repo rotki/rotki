@@ -826,6 +826,7 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
         else:
             tx_id = transaction.db_id
 
+        tx_receipt = tx_receipt.without_system_logs()
         self._maybe_import_balancer_snapshot(tx_receipt)
         self.base.reset_sequence_counter(tx_receipt)
         self._nft_spam_verdicts.clear()

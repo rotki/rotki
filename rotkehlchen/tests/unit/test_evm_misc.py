@@ -10,7 +10,7 @@ from eth_abi import encode as encode_abi
 from web3 import HTTPProvider, Web3
 
 from rotkehlchen.assets.asset import EvmToken
-from rotkehlchen.chain.evm.constants import EVM_ADDRESS_REGEX, LAST_SPAM_TXS_CACHE
+from rotkehlchen.chain.evm.constants import EVM_ADDRESS_REGEX, LAST_SPAM_TXS_CACHE, SYSTEM_ADDRESS
 from rotkehlchen.chain.evm.contracts import EvmContract
 from rotkehlchen.chain.evm.decoding.constants import (
     ERC20_OR_ERC721_TRANSFER,
@@ -496,6 +496,37 @@ def test_spam_receipt_batching(
     assert [call.args[0] for call in single.call_args_list] == [hashes[i] for i in single_indices]
 
 
+@pytest.mark.parametrize(('token_transfers', 'only_spam'), [
+    (0, True),
+    (MULTISEND_SPAM_THRESHOLD, False),
+    (MULTISEND_SPAM_THRESHOLD + 1, True),
+])
+def test_spam_check_ignores_eip7708_logs(
+        ethereum_manager: EthereumManager,
+        token_transfers: int,
+        only_spam: bool,
+) -> None:
+    """ETH logs neither establish token activity nor count towards the multisend threshold."""
+    inquirer = ethereum_manager.node_inquirer
+    transfer = _erc20_transfer_log(address := make_evm_address())
+    system_log = dict(transfer, address=str(SYSTEM_ADDRESS).lower())
+    logs = iter([transfer] * token_transfers + [system_log])
+    tx_hash = make_evm_tx_hash()
+    with (
+        patch.object(inquirer, 'get_blocknumber_by_time', return_value=1),
+        patch.object(inquirer, 'get_token_transaction_hashes', return_value=[[tx_hash]]),
+        patch.object(inquirer, 'get_transaction_receipt', return_value={'logs': logs}),
+    ):
+        assert ethereum_manager.transactions._has_only_spam_transfers(
+            address=address,
+            action='tokentx',
+            end_ts=Timestamp(1700000000),
+        ) is only_spam
+
+    # Once the threshold is exceeded the rest of the receipt should stay unread.
+    assert list(logs) == ([system_log] if token_transfers > MULTISEND_SPAM_THRESHOLD else [])
+
+
 def test_spam_receipt_batch_nft_topics() -> None:
     """The indexed account must be the sender or recipient, not the operator or token id."""
     account = '0x' + address_to_bytes32(make_evm_address()).hex()
@@ -521,7 +552,7 @@ def test_spam_receipt_batch_nft_topics() -> None:
     'bad_address', 'bad_topic', 'wrong_log_hash', 'duplicate_log_index', 'batch_not_found',
     'forbidden_message', 'forbidden_error', 'forbidden_list', 'forbidden_size', 'echoed_hash',
     'connect_timeout', 'batch_reset', 'removed_log', 'removed_single', 'removed_recovered',
-    'not_allowed', None,
+    'system_log', 'not_allowed', None,
 ])
 def test_spam_receipt_batch_fallback(
         ethereum_manager: EthereumManager,
@@ -558,6 +589,9 @@ def test_spam_receipt_batch_fallback(
     def single_request(method: str, params: list[str]) -> dict[str, Any]:
         assert method == 'eth_getTransactionReceipt'
         result = receipt(params[0])
+        if failure == 'system_log':
+            logs = result['logs']
+            logs.append(dict(logs[-1], address=SYSTEM_ADDRESS, logIndex=hex(len(logs))))
         if removed_single and params[0] == hashes[-1].hex():
             logs = result['logs']
             logs.append(dict(logs[-1], removed=True, logIndex=hex(len(logs))))
@@ -628,6 +662,8 @@ def test_spam_receipt_batch_fallback(
             results[-1]['logs'] = [entry]
         elif failure == 'empty_logs':
             results[-1]['logs'] = []
+        elif failure == 'system_log':
+            results[-1]['logs'] = [dict(results[-1]['logs'][0], address=SYSTEM_ADDRESS)]
         elif failure is not None and (replacement := {
             'short_topic': (0, '0x01'),
             'short_sender': (1, '0x01'),
@@ -680,7 +716,7 @@ def test_spam_receipt_batch_fallback(
         expected = [page[0] for page in pages]
     elif failure in ('size_limit', 'forbidden_size'):
         expected = [*pages[0], pages[1][0]]
-    elif failure in ('empty_logs', 'unrelated_log', 'other_account'):
+    elif failure in ('empty_logs', 'system_log', 'unrelated_log', 'other_account'):
         expected = [tx_hash for page in pages for tx_hash in (page[0], page[-1])]
     else:
         expected = hashes
