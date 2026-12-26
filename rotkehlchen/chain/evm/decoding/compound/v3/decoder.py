@@ -16,7 +16,7 @@ from rotkehlchen.chain.evm.decoding.structures import (
 )
 from rotkehlchen.chain.evm.decoding.weth.constants import CPT_WETH
 from rotkehlchen.constants.assets import A_ETH
-from rotkehlchen.constants.misc import ZERO
+from rotkehlchen.constants.misc import ONE, ZERO
 from rotkehlchen.constants.resolver import evm_address_to_identifier
 from rotkehlchen.errors.asset import UnknownAsset, WrongAssetType
 from rotkehlchen.globaldb.handler import GlobalDBHandler
@@ -49,6 +49,15 @@ logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
 
 
+def _is_valid_base_log(tx_log: EvmTxReceiptLog) -> bool:
+    """Supply, Withdraw and the associated Transfer have two addresses and a nonzero amount."""
+    return (
+        len(tx_log.topics) == 3 and
+        all(len(topic) == 32 and topic[:12] == bytes(12) for topic in tx_log.topics[1:]) and
+        len(tx_log.data) == 32 and tx_log.data != bytes(32)
+    )
+
+
 class Compoundv3CommonDecoder(EvmDecoderInterface):
 
     def __init__(
@@ -68,25 +77,22 @@ class Compoundv3CommonDecoder(EvmDecoderInterface):
         self.rewards_address = rewards_address
         self.bulker_address = bulker_address
         self.wrapped_native_counterparty = wrapped_native_counterparty
-        self.underlying_tokens: dict[EvmToken, EvmToken | None] = {}
 
-    def _get_compound_underlying_token(self, compound_token: EvmToken) -> EvmToken | None:
-        """Get the underlying token for a compound token."""
-        if compound_token not in self.underlying_tokens:
-            if len(compound_token.underlying_tokens) == 0:
-                log.debug('No underlying tokens found for %s', compound_token)
-                self.underlying_tokens[compound_token] = None
-            else:
-                try:  # if not in cached mapping, fetch from DB and add it
-                    self.underlying_tokens[compound_token] = EvmToken(evm_address_to_identifier(
-                        address=compound_token.underlying_tokens[0].address,
-                        chain_id=self.node_inquirer.chain_id,
-                        token_type=compound_token.underlying_tokens[0].token_kind,
-                    ))
-                except (WrongAssetType, UnknownAsset) as e:
-                    log.error('Could not derive underlying token from %s: %s', compound_token, e)
+    @staticmethod
+    def _get_compound_underlying_token(compound_token: EvmToken) -> EvmToken | None:
+        # The market instance bound to the decoder can predate an asset update. Only the
+        # shared resolver cache is invalidated when an underlying mapping changes.
+        try:
+            if (
+                len(tokens := compound_token.resolve_to_evm_token().underlying_tokens) != 1 or
+                tokens[0].weight != ONE
+            ):
+                return None
 
-        return self.underlying_tokens.get(compound_token)  # return from cached mapping
+            return Asset(tokens[0].get_identifier(compound_token.chain_id)).resolve_to_evm_token()
+        except (WrongAssetType, UnknownAsset) as e:
+            log.error('Could not derive underlying token from %s: %s', compound_token, e)
+            return None
 
     def decode_reward_claim(self, context: DecoderContext) -> EvmDecodingOutput:
         """Decode a compound v3 reward claiming"""
@@ -134,169 +140,108 @@ class Compoundv3CommonDecoder(EvmDecoderInterface):
                 break
         return decoded_events
 
-    def _decode_supply_or_repay_event(
+    def _decode_base_movement(
             self,
             context: DecoderContext,
             compound_token: EvmToken,
     ) -> EvmDecodingOutput:
-        """Decode a compound v3 supply or repay event. Takes decoder context and
-        the compound v3 wrapped token of the supplied/withdrawn underlying token."""
-        if (underlying_token := self._get_compound_underlying_token(compound_token)) is None:
+        """Match a Comet supply or withdrawal with its base asset and any share mint or burn."""
+        if (underlying := self._get_compound_underlying_token(compound_token)) is None:
             log.error(
-                f'At compound v3 supply/withdraw decoding of tx '
-                f'{context.transaction.tx_hash!s} the underlying token was not found.',
+                'Missing or ambiguous Compound v3 underlying for %s in %s',
+                compound_token, context.transaction.tx_hash,
             )
             return DEFAULT_EVM_DECODING_OUTPUT
 
-        receiving_ctoken = False
-        for tx_log in context.all_logs:
-            if (
-                tx_log.address == compound_token.evm_address and
-                tx_log.topics[0] == ERC20_OR_ERC721_TRANSFER and
-                bytes_to_address(tx_log.topics[1]) == ZERO_ADDRESS and  # from
-                bytes_to_address(tx_log.topics[2]) == bytes_to_address(context.tx_log.topics[2])  # to  # noqa: E501
-            ):
-                receiving_ctoken = True
-                break
-
-        may_wrap_eth = underlying_token.symbol == 'WETH' and self.node_inquirer.native_token == A_ETH  # noqa: E501
-        amount = asset_normalized_value(
-            amount=int.from_bytes(context.tx_log.data),
-            asset=underlying_token,
+        supply = context.tx_log.topics[0] == COMPOUND_V3_SUPPLY
+        direction = HistoryEventType.SPEND if supply else HistoryEventType.RECEIVE
+        amount = asset_normalized_value(int.from_bytes(context.tx_log.data), underlying)
+        wallet = bytes_to_address(context.tx_log.topics[1 if supply else 2])
+        share_owner = context.tx_log.topics[2 if supply else 1]
+        via_bulker = (
+            wallet == self.bulker_address and
+            self.node_inquirer.native_token == A_ETH and
+            underlying == self.node_inquirer.wrapped_native_token
         )
-        paired_event, action_from_event_type, action_to_event_subtype, action_to_notes, asset_matches, compound_token_matches, underlying_asset_symbol = None, None, None, None, False, False, ''  # noqa: E501
+        if via_bulker:
+            wallet = bytes_to_address(share_owner)
+
         for event in context.decoded_events:
-            if event.asset == underlying_token:
-                asset_matches = True
-                underlying_asset_symbol = underlying_token.symbol
-                compound_token_matches = event.address == compound_token.evm_address
-            elif may_wrap_eth:
-                asset_matches = True
-                underlying_asset_symbol = 'ETH'
-                compound_token_matches = event.address == self.bulker_address
-
             if (
-                    event.event_type == HistoryEventType.SPEND and
-                    event.event_subtype == HistoryEventSubType.NONE and
-                    asset_matches and amount == event.amount and
-                    compound_token_matches
+                event.event_type == direction and
+                event.event_subtype == HistoryEventSubType.NONE and
+                event.amount == amount and
+                event.location_label == wallet and
+                event.asset == (A_ETH if via_bulker else underlying) and
+                event.address == (
+                    self.bulker_address if via_bulker else compound_token.evm_address
+                )
             ):
-                event.counterparty = CPT_COMPOUND_V3
-                if receiving_ctoken:
-                    event.event_type = HistoryEventType.DEPOSIT
-                    event.event_subtype = HistoryEventSubType.DEPOSIT_FOR_WRAPPED
-                    event.notes = f'Deposit {amount} {underlying_asset_symbol} into Compound v3'
-                    paired_event = event
-                    action_from_event_type = HistoryEventType.RECEIVE
-                    action_to_event_subtype = HistoryEventSubType.RECEIVE_WRAPPED
-                    action_to_notes = f'Receive {{amount}} {compound_token.symbol} from Compound v3'  # {amount} to be replaced in post decoding  # noqa: E501
-                else:
-                    event.event_type = HistoryEventType.SPEND
-                    event.event_subtype = HistoryEventSubType.PAYBACK_DEBT
-                    event.notes = f'Repay {amount} {underlying_asset_symbol} on Compound v3'
-
-                break
-        else:  # did not break/find anything
-            log.error(
-                'At compound v3 supply/withdraw decoding of tx '
-                f'{context.transaction.tx_hash!s} the action item data was not found.',
-            )
-            return DEFAULT_EVM_DECODING_OUTPUT
-
-        # create an action item for the receive of the cTokens. It's possible that
-        # there is no cToken received if you just supply collateral to the COMET contract
-        action_items = []
-        if paired_event is not None and action_from_event_type is not None:
-            action_items.append(ActionItem(
-                action='transform',
-                from_event_type=action_from_event_type,
-                from_event_subtype=HistoryEventSubType.NONE,
-                asset=compound_token,
-                to_event_subtype=action_to_event_subtype,
-                to_notes=action_to_notes,
-                to_counterparty=CPT_COMPOUND_V3,
-                paired_events_data=((paired_event,), True),
-            ))
-
-        return EvmDecodingOutput(action_items=action_items)
-
-    def _decode_withdraw_or_borrow_event(
-            self,
-            context: DecoderContext,
-            compound_token: EvmToken,
-    ) -> EvmDecodingOutput:
-        """Decode a compound v3 withdraw or borrow event. Takes decoder context and
-        the compound v3 wrapped token of the withdrawn/borrowed underlying token."""
-        if (underlying_token := self._get_compound_underlying_token(compound_token)) is None:
-            log.error(
-                f'At compound v3 supply/withdraw decoding of tx '
-                f'{context.transaction.tx_hash!s} the underlying token was not found.',
-            )
-            return DEFAULT_EVM_DECODING_OUTPUT
-
-        may_wrap_eth = underlying_token.symbol == 'WETH' and self.node_inquirer.native_token == A_ETH  # noqa: E501
-        sending_ctoken = False
-        for tx_log in context.all_logs:
-            if (
-                    tx_log.address == compound_token.evm_address and
-                    tx_log.topics[0] == ERC20_OR_ERC721_TRANSFER and
-                    (  # check the from sender matches
-                        (send_from_address := bytes_to_address(tx_log.topics[1])) == bytes_to_address(context.tx_log.topics[2]) or  # noqa: E501
-                        (may_wrap_eth and send_from_address == bytes_to_address(context.tx_log.topics[1]))  # noqa: E501
-                    ) and
-                bytes_to_address(tx_log.topics[2]) == ZERO_ADDRESS  # to
-            ):
-                sending_ctoken = True
-                break
-
-        paired_event, action_from_event_type, action_to_event_subtype, action_to_notes, asset_matches, compound_token_matches = None, None, None, None, False, False  # noqa: E501
-        for event in context.decoded_events:
-            if event.asset == underlying_token:
-                asset_matches = True
-                compound_token_matches = event.address == compound_token.evm_address
-            elif may_wrap_eth:
-                asset_matches = True
-                compound_token_matches = event.address == self.bulker_address
-
-            if (
-                    event.event_type == HistoryEventType.RECEIVE and
-                    event.event_subtype == HistoryEventSubType.NONE and
-                    asset_matches and compound_token_matches
-            ):
-                if sending_ctoken:
-                    event.event_type = HistoryEventType.WITHDRAWAL
-                    event.event_subtype = HistoryEventSubType.REDEEM_WRAPPED
-                    event.notes = f'Withdraw {event.amount} {event.asset.symbol_or_name()} from Compound v3'  # noqa: E501
-                    paired_event = event
-                    action_from_event_type = HistoryEventType.SPEND
-                    action_to_event_subtype = HistoryEventSubType.RETURN_WRAPPED
-                    action_to_notes = f'Return {{amount}} {compound_token.symbol} to Compound v3'  # {amount} to be replaced in post decoding  # noqa: E501
-                else:
-                    event.event_subtype = HistoryEventSubType.GENERATE_DEBT
-                    event.notes = f'Borrow {event.amount} {event.asset.symbol_or_name()} from Compound v3'  # noqa: E501
-
-                event.counterparty = CPT_COMPOUND_V3
                 break
         else:
             log.error(
-                f'Could not find any compound v3 withdraw or borrow event in tx '
-                f'{context.transaction.tx_hash!s}.',
+                'Missing Compound v3 %s of %s %s in %s',
+                direction, amount, underlying, context.transaction.tx_hash,
             )
+            return DEFAULT_EVM_DECODING_OUTPUT
 
-        action_items = []  # also create an action item for the spend of the cTokens
-        if paired_event is not None and action_from_event_type is not None:
-            action_items.append(ActionItem(
-                action='transform',
-                from_event_type=action_from_event_type,
-                from_event_subtype=HistoryEventSubType.NONE,
-                asset=compound_token,
-                to_event_subtype=action_to_event_subtype,
-                to_notes=action_to_notes,
-                to_counterparty=CPT_COMPOUND_V3,
-                paired_events_data=((paired_event,), False),
-            ))
+        # Comet emits shares immediately after Supply or Withdraw. A later transferBase
+        # can mint or burn for the same owner without another Supply or Withdraw log.
+        share_log_index = None
+        for tx_log in context.all_logs:
+            if tx_log.log_index <= context.tx_log.log_index:
+                continue
+            if (
+                tx_log.log_index == context.tx_log.log_index + 1 and
+                tx_log.address == compound_token.evm_address and tx_log.topics and
+                tx_log.topics[0] == ERC20_OR_ERC721_TRANSFER
+            ):
+                if not _is_valid_base_log(tx_log):
+                    return DEFAULT_EVM_DECODING_OUTPUT
+                if (
+                    tx_log.topics[2 if supply else 1] == share_owner and
+                    tx_log.topics[1 if supply else 2] == bytes(32)
+                ):
+                    share_log_index = tx_log.log_index
+            break
 
-        return EvmDecodingOutput(action_items=action_items)
+        symbol = event.asset.symbol_or_name()
+        event.counterparty = CPT_COMPOUND_V3
+        if share_log_index is None:
+            if supply:
+                event.event_subtype = HistoryEventSubType.PAYBACK_DEBT
+                event.notes = f'Repay {amount} {symbol} on Compound v3'
+            else:
+                event.event_subtype = HistoryEventSubType.GENERATE_DEBT
+                event.notes = f'Borrow {amount} {symbol} from Compound v3'
+            return DEFAULT_EVM_DECODING_OUTPUT
+
+        if supply:
+            event.event_type = HistoryEventType.DEPOSIT
+            event.event_subtype = HistoryEventSubType.DEPOSIT_FOR_WRAPPED
+            event.notes = f'Deposit {amount} {symbol} into Compound v3'
+        else:
+            event.event_type = HistoryEventType.WITHDRAWAL
+            event.event_subtype = HistoryEventSubType.REDEEM_WRAPPED
+            event.notes = f'Withdraw {amount} {symbol} from Compound v3'
+
+        return EvmDecodingOutput(action_items=[ActionItem(
+            action='transform',
+            from_event_type=HistoryEventType.RECEIVE if supply else HistoryEventType.SPEND,
+            from_event_subtype=HistoryEventSubType.NONE,
+            asset=compound_token,
+            to_event_subtype=(
+                HistoryEventSubType.RECEIVE_WRAPPED if supply else
+                HistoryEventSubType.RETURN_WRAPPED
+            ),
+            to_notes=(
+                f'Receive {{amount}} {compound_token.symbol} from Compound v3' if supply else
+                f'Return {{amount}} {compound_token.symbol} to Compound v3'
+            ),
+            to_counterparty=CPT_COMPOUND_V3,
+            match_log_index=share_log_index,
+            paired_events_data=((event,), supply),
+        )])
 
     def _decode_collateral_movement(
             self,
@@ -536,6 +481,12 @@ class Compoundv3CommonDecoder(EvmDecoderInterface):
             compound_token: EvmToken,
     ) -> EvmDecodingOutput:
         """Decode a compound v3 token movement"""
+        if len(context.tx_log.topics) < 3 or (
+            context.tx_log.topics[0] in (COMPOUND_V3_SUPPLY, WITHDRAW_TOPIC) and
+            not _is_valid_base_log(context.tx_log)
+        ):
+            return DEFAULT_EVM_DECODING_OUTPUT
+
         if context.tx_log.topics[0] in {COMPOUND_V3_ABSORB_COLLATERAL, COMPOUND_V3_ABSORB_DEBT}:
             return self._decode_absorb(context=context, compound_token=compound_token)
 
@@ -550,13 +501,8 @@ class Compoundv3CommonDecoder(EvmDecoderInterface):
         ):
             return DEFAULT_EVM_DECODING_OUTPUT
 
-        if context.tx_log.topics[0] == COMPOUND_V3_SUPPLY:
-            return self._decode_supply_or_repay_event(
-                context=context,
-                compound_token=compound_token,
-            )
-        elif context.tx_log.topics[0] == WITHDRAW_TOPIC:
-            return self._decode_withdraw_or_borrow_event(
+        if context.tx_log.topics[0] in (COMPOUND_V3_SUPPLY, WITHDRAW_TOPIC):
+            return self._decode_base_movement(
                 context=context,
                 compound_token=compound_token,
             )

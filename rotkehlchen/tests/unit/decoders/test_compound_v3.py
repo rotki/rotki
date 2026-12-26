@@ -1,30 +1,42 @@
 from collections import defaultdict
-from typing import TYPE_CHECKING
+from copy import copy
+from typing import TYPE_CHECKING, Final
+from unittest.mock import Mock
 
 import pytest
 
 from rotkehlchen.assets.asset import Asset
+from rotkehlchen.assets.resolver import AssetResolver
 from rotkehlchen.chain.arbitrum_one.modules.compound.v3.constants import (
     COMPOUND_BULKER_ADDRESS as ARBITRUM_BULKER_ADDRESS,
 )
 from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.chain.ethereum.modules.compound.v3.constants import COMPOUND_REWARDS_ADDRESS
-from rotkehlchen.chain.evm.constants import ZERO_ADDRESS
-from rotkehlchen.chain.evm.decoding.compound.v3.constants import CPT_COMPOUND_V3
+from rotkehlchen.chain.evm.constants import WITHDRAW_TOPIC, ZERO_ADDRESS
+from rotkehlchen.chain.evm.decoding.compound.v3.constants import (
+    COMPOUND_V3_SUPPLY,
+    CPT_COMPOUND_V3,
+)
+from rotkehlchen.chain.evm.decoding.constants import ERC20_OR_ERC721_TRANSFER
+from rotkehlchen.chain.evm.decoding.structures import DecoderContext
 from rotkehlchen.chain.evm.decoding.weth.constants import CPT_WETH
+from rotkehlchen.chain.evm.structures import EvmTxReceiptLog
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.chain.optimism.modules.compound.v3.constants import (
     COMPOUND_BULKER_ADDRESS as OPTIMISM_BULKER_ADDRESS,
 )
+from rotkehlchen.chain.optimism.modules.compound.v3.decoder import Compoundv3Decoder
 from rotkehlchen.chain.polygon_pos.modules.wmatic.constants import CPT_WMATIC
 from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.assets import (
     A_COMP,
     A_ETH,
+    A_OP,
     A_POL,
     A_USDC,
     A_WBTC,
     A_WETH,
+    A_WETH_OPT,
     A_WPOL,
 )
 from rotkehlchen.db.history_events import DBHistoryEvents
@@ -52,19 +64,200 @@ from rotkehlchen.tests.unit.decoders.test_paraswap import A_BRIDGED_USDC
 from rotkehlchen.tests.unit.decoders.test_zerox import A_BASE_USDC
 from rotkehlchen.tests.unit.test_types import LEGACY_TESTS_INDEXER_ORDER
 from rotkehlchen.tests.utils.ethereum import get_decoded_events_of_transaction
-from rotkehlchen.tests.utils.factories import make_evm_tx_hash
+from rotkehlchen.tests.utils.factories import make_evm_address, make_evm_tx_hash
 from rotkehlchen.types import (
+    ChainID,
     EventMetricKey,
     TimestampMS,
     deserialize_evm_tx_hash,
 )
+from rotkehlchen.utils.misc import address_to_bytes32
 
 if TYPE_CHECKING:
     from rotkehlchen.chain.ethereum.decoding.decoder import EthereumTransactionDecoder
     from rotkehlchen.chain.ethereum.node_inquirer import EthereumInquirer
     from rotkehlchen.chain.polygon_pos.node_inquirer import PolygonPOSInquirer
     from rotkehlchen.db.dbhandler import DBHandler
+    from rotkehlchen.globaldb.handler import GlobalDBHandler
     from rotkehlchen.types import ChecksumEvmAddress
+
+
+OPTIMISM_CWETH: Final = string_to_evm_address('0xE36A30D249f7761327fd973001A32010b521b6Fd')
+
+
+def _optimism_decoder() -> Compoundv3Decoder:
+    return Compoundv3Decoder(
+        evm_inquirer=Mock(
+            chain_id=ChainID.OPTIMISM, native_token=A_ETH, wrapped_native_token=A_WETH_OPT,
+        ),
+        base_tools=Mock(any_tracked=Mock(return_value=True)),
+        msg_aggregator=Mock(),
+    )
+
+
+@pytest.mark.parametrize('supply', [True, False])
+@pytest.mark.parametrize('native', [True, False])
+@pytest.mark.parametrize('following', ['shares', 'another movement', 'independent transfer'])
+def test_compound_v3_underlying_update(
+        globaldb: GlobalDBHandler,
+        supply: bool,
+        native: bool,
+        following: str,
+) -> None:
+    """A registered decoder must pick up a repaired market without restarting the app."""
+    with globaldb.conn.write_ctx() as cursor:
+        cursor.execute(
+            'DELETE FROM underlying_tokens_list WHERE parent_token_entry=?',
+            (identifier := f'eip155:10/erc20:{OPTIMISM_CWETH}',),
+        )
+    AssetResolver.clean_memory_cache(identifier)
+    decoder = _optimism_decoder()
+    decode, token = decoder.addresses_to_decoders()[OPTIMISM_CWETH]
+    account = address_to_bytes32(user := make_evm_address())
+    participant = address_to_bytes32(OPTIMISM_BULKER_ADDRESS) if native else account
+    zero = address_to_bytes32(ZERO_ADDRESS)
+    movement = EvmTxReceiptLog(
+        log_index=2, address=OPTIMISM_CWETH, data=(raw := (2 * 10**18).to_bytes(32)),
+        topics=(
+            [COMPOUND_V3_SUPPLY, participant, account] if supply else
+            [WITHDRAW_TOPIC, account, participant]
+        ),
+    )
+    shares = EvmTxReceiptLog(
+        log_index=3, address=OPTIMISM_CWETH, data=raw,
+        topics=[
+            ERC20_OR_ERC721_TRANSFER, zero if supply else account, account if supply else zero,
+        ],
+    )
+    event = EvmEvent(
+        tx_ref=(tx_hash := make_evm_tx_hash()), sequence_index=4, timestamp=TimestampMS(1000),
+        location=LOCATION_OPTIMISM, location_label=user,
+        event_type=HistoryEventType.SPEND if supply else HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.NONE, asset=A_ETH if native else A_WETH_OPT,
+        amount=FVal(2), address=OPTIMISM_BULKER_ADDRESS if native else OPTIMISM_CWETH,
+    )
+    other_asset = copy(event)
+    other_asset.sequence_index, other_asset.asset = 1, A_OP
+    other_amount = copy(event)
+    other_amount.sequence_index, other_amount.amount = 2, FVal(1)
+    other_wallet = copy(event)
+    other_wallet.sequence_index, other_wallet.location_label = 3, make_evm_address()
+    # A previous operation minted or burned shares for the same wallet. A repayment or
+    # borrow can also be followed by a separate deposit or redemption in this transaction.
+    previous = copy(shares)
+    previous.log_index = 1
+    logs = [previous, movement]
+    if following != 'shares':
+        later = copy(movement)
+        if following == 'independent transfer':
+            # transferBase emits its own burn and mint without a Supply or Withdraw.
+            later.topics = [ERC20_OR_ERC721_TRANSFER, address_to_bytes32(make_evm_address()), zero]
+        later.log_index, shares.log_index = 3, 4
+        logs.append(later)
+    logs.append(shares)
+    context = DecoderContext(
+        tx_log=movement, transaction=Mock(tx_hash=tx_hash),
+        decoded_events=[other_asset, other_amount, other_wallet, event], action_items=[],
+        all_logs=logs,
+    )
+    assert not decode(context, token).action_items
+    assert all(
+        item.event_subtype == HistoryEventSubType.NONE for item in context.decoded_events
+    )
+
+    with globaldb.conn.write_ctx() as cursor:
+        cursor.execute(
+            'INSERT INTO underlying_tokens_list(identifier, weight, parent_token_entry) '
+            'VALUES (?, ?, ?)', (A_WETH_OPT.identifier, '1.0', identifier),
+        )
+    AssetResolver.clean_memory_cache(identifier)
+    result = decode(context, token)
+    assert all(
+        unrelated.event_subtype == HistoryEventSubType.NONE
+        for unrelated in (other_asset, other_amount, other_wallet)
+    )
+    if following != 'shares':
+        assert not result.action_items
+        assert event.event_subtype == (
+            HistoryEventSubType.PAYBACK_DEBT if supply else HistoryEventSubType.GENERATE_DEBT
+        )
+        return
+
+    action, = result.action_items
+    assert action.asset == token
+    assert action.match_log_index == shares.log_index
+    assert action.to_event_subtype == (
+        HistoryEventSubType.RECEIVE_WRAPPED if supply else HistoryEventSubType.RETURN_WRAPPED
+    )
+    assert event.event_type == (
+        HistoryEventType.DEPOSIT if supply else HistoryEventType.WITHDRAWAL
+    )
+    assert event.event_subtype == (
+        HistoryEventSubType.DEPOSIT_FOR_WRAPPED if supply else HistoryEventSubType.REDEEM_WRAPPED
+    )
+
+
+@pytest.mark.parametrize('case', [
+    'no topics', 'missing owner', 'extra topic', 'bad padding', 'short amount',
+    'zero shares', 'short shares', 'bad mint', 'multiple tokens', 'partial weight',
+])
+def test_compound_v3_invalid_base_evidence(globaldb: GlobalDBHandler, case: str) -> None:
+    """Incomplete movement or market data must not change an ordinary transfer."""
+    decoder = _optimism_decoder()
+    decode, token = decoder.addresses_to_decoders()[OPTIMISM_CWETH]
+    if case in ('multiple tokens', 'partial weight'):
+        with globaldb.conn.write_ctx() as cursor:
+            cursor.execute(
+                "UPDATE underlying_tokens_list SET weight='0.5' WHERE parent_token_entry=?",
+                (token.identifier,),
+            )
+            if case == 'multiple tokens':
+                cursor.execute(
+                    'INSERT INTO underlying_tokens_list(identifier, weight, parent_token_entry) '
+                    "VALUES (?, '0.5', ?)", (A_OP.identifier, token.identifier),
+                )
+        AssetResolver.clean_memory_cache(token.identifier)
+
+    account = address_to_bytes32(user := make_evm_address())
+    movement = EvmTxReceiptLog(
+        log_index=1, address=OPTIMISM_CWETH, data=(raw := (2 * 10**18).to_bytes(32)),
+        topics=[COMPOUND_V3_SUPPLY, account, account],
+    )
+    shares = EvmTxReceiptLog(
+        log_index=2, address=OPTIMISM_CWETH, data=raw,
+        topics=[ERC20_OR_ERC721_TRANSFER, bytes(32), account],
+    )
+    if case == 'no topics':
+        movement.topics.clear()
+    elif case == 'missing owner':
+        movement.topics.pop()
+    elif case == 'extra topic':
+        movement.topics.append(bytes(32))
+    elif case == 'bad padding':
+        movement.topics[1] = b'\x01' + account[1:]
+    elif case == 'short amount':
+        movement.data = raw[1:]
+    elif case == 'zero shares':
+        shares.data = bytes(32)
+    elif case == 'short shares':
+        shares.data = raw[1:]
+    elif case == 'bad mint':
+        shares.topics[1] = b'\x01' + bytes(31)
+
+    event = EvmEvent(
+        tx_ref=(tx_hash := make_evm_tx_hash()), sequence_index=1, timestamp=TimestampMS(1000),
+        location=LOCATION_OPTIMISM, location_label=user,
+        event_type=HistoryEventType.SPEND, event_subtype=HistoryEventSubType.NONE,
+        asset=A_WETH_OPT, amount=FVal(2), address=OPTIMISM_CWETH,
+    )
+    result = decode(DecoderContext(
+        tx_log=movement, transaction=Mock(tx_hash=tx_hash), decoded_events=[event],
+        action_items=[], all_logs=[movement, shares],
+    ), token)
+    assert not result.action_items
+    assert event.event_type == HistoryEventType.SPEND
+    assert event.event_subtype == HistoryEventSubType.NONE
+    assert event.counterparty is None
 
 
 def _bucket_balance_changes(events: list[EvmEvent]) -> dict[tuple[str | None, str], FVal]:

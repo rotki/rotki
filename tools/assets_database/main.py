@@ -25,6 +25,7 @@ Args:
 Example command:
 python -m tools.assets_database.main --start-db-path /<path to last release's db>/global.db --target-version 28 --assets-branch develop --update-mode all
 """  # noqa: E501
+from collections import Counter
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
@@ -34,6 +35,7 @@ from rotkehlchen.db.constants import UpdateType
 from rotkehlchen.db.dbhandler import DBHandler
 from rotkehlchen.db.updates import RotkiDataUpdater
 from rotkehlchen.globaldb.asset_updates.manager import ASSETS_VERSION_KEY, AssetsUpdater
+from rotkehlchen.logging import TRACE, add_logging_level
 from rotkehlchen.user_messages import MessagesAggregator
 
 from .utils import clean_folder, parse_args, prepare_globaldb
@@ -45,17 +47,30 @@ if TYPE_CHECKING:
 
 
 def _print_collected_messages(msg_aggregator: MessagesAggregator, stage: str) -> None:
-    warnings = msg_aggregator.consume_warnings()
-    errors = msg_aggregator.consume_errors()
-    if len(warnings) == 0 and len(errors) == 0:
+    held, dropped = msg_aggregator.consume_held()
+    counts: Counter[str] = Counter()
+    lines = []
+    for message in held:
+        if message['type'] != 'user_message':
+            continue
+
+        data = message['data']
+        counts[verbosity := data['verbosity']] += (count := message['count'])
+        suffix = f' ({count} occurrences)' if count > 1 else ''
+        lines.append(f'[{stage}] {verbosity.upper()}: {data["value"]}{suffix}')
+
+    if len(lines) == 0 and dropped == 0:
         print(f'[{stage}] No warnings or errors reported by updater')
         return
 
-    print(f'[{stage}] Updater messages: {len(warnings)} warning(s), {len(errors)} error(s)')
-    for warning in warnings:
-        print(f'[{stage}] WARNING: {warning}')
-    for error in errors:
-        print(f'[{stage}] ERROR: {error}')
+    print(
+        f'[{stage}] Updater messages: {counts["warning"]} warning(s), '
+        f'{counts["error"]} error(s)',
+    )
+    for line in lines:
+        print(line)
+    if dropped > 0:
+        print(f'[{stage}] {dropped} message(s) dropped')
 
 
 def populate_db_with_assets(globaldb: GlobalDBHandler, args: argparse.Namespace) -> None:
@@ -110,7 +125,7 @@ def populate_db_with_assets(globaldb: GlobalDBHandler, args: argparse.Namespace)
     _print_collected_messages(msg_aggregator, stage='assets')
 
 
-def populate_location_mappings():
+def populate_location_mappings() -> None:
     """Apply remote updates to query mappings for assets"""
     msg_aggregator = MessagesAggregator()
     with TemporaryDirectory() as tmp_dir:
@@ -137,6 +152,7 @@ def populate_location_mappings():
 
 
 def main() -> None:
+    add_logging_level('TRACE', TRACE)
     args = parse_args()
     globaldb, target_directory = prepare_globaldb(args)
 

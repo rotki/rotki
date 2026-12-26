@@ -5,6 +5,7 @@ from unittest.mock import patch
 import pytest
 import requests
 
+from rotkehlchen.api.websockets.typedefs import UserMessageEntry
 from rotkehlchen.assets.asset import Asset, EvmToken
 from rotkehlchen.assets.types import AssetData, AssetType
 from rotkehlchen.chain.evm.types import string_to_evm_address
@@ -22,6 +23,8 @@ from rotkehlchen.tests.api.test_assets_updates import mock_asset_updates
 from rotkehlchen.tests.utils.messages import consume_warnings
 from rotkehlchen.tests.utils.mock import MockResponse
 from rotkehlchen.types import ChainID, HyperliquidTokenAddress, Timestamp, TokenKind
+from rotkehlchen.user_messages import LocalDbProblem, MessagesAggregator
+from tools.assets_database.main import _print_collected_messages
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -762,3 +765,33 @@ def test_asset_update_deletions_invalidate_price_misses(
     ) == {expected_miss}
     with globaldb.conn.read_ctx() as cursor:
         assert cursor.execute('PRAGMA foreign_key_check(historical_price_misses)').fetchall() == []
+
+
+def test_packaging_messages(capsys: pytest.CaptureFixture[str]) -> None:
+    """The assets tool reports grouped diagnostics once and drains them between runs."""
+    messages = MessagesAggregator()
+    classification = LocalDbProblem(entry=UserMessageEntry.ASSET_UPDATE)
+    messages.add_warning('First warning', classification=classification)
+    messages.add_warning('Latest warning', classification=classification)
+    messages.add_error('Failed to store asset', classification=classification)
+    _print_collected_messages(messages, stage='assets')
+    output = capsys.readouterr().out
+    assert '[assets] Updater messages: 2 warning(s), 1 error(s)' in output
+    assert '[assets] WARNING: Latest warning (2 occurrences)' in output
+    assert '[assets] ERROR: Failed to store asset' in output
+
+    _print_collected_messages(messages, stage='remote')
+    assert capsys.readouterr().out == '[remote] No warnings or errors reported by updater\n'
+
+
+def test_packaging_dropped_messages(capsys: pytest.CaptureFixture[str]) -> None:
+    messages = MessagesAggregator()
+    with patch('rotkehlchen.user_messages.MAX_HELD_USER_MESSAGES', 0):
+        messages.add_error(
+            'Failed to store asset',
+            classification=LocalDbProblem(entry=UserMessageEntry.ASSET_UPDATE),
+        )
+    _print_collected_messages(messages, stage='assets')
+    output = capsys.readouterr().out
+    assert '1 message(s) dropped' in output
+    assert 'No warnings or errors' not in output
