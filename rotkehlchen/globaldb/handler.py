@@ -2862,7 +2862,7 @@ class GlobalDBHandler:
 
     @staticmethod
     def get_collections_revision() -> str:
-        """Memoize the collection digest until the next GlobalDB write."""
+        """Memoize the collection and asset replacement digest until the next GlobalDB write."""
         instance = GlobalDBHandler()
         state = instance.get_change_state()
         if (
@@ -2881,6 +2881,11 @@ class GlobalDBHandler:
                 'ORDER BY mm.collection_id, mm.asset',
             ):
                 digest.update(f'{collection_id}:{asset_id}\n'.encode())
+            for identifier, target in cursor.execute(
+                'SELECT identifier, swapped_for FROM common_asset_details '
+                'WHERE swapped_for IS NOT NULL ORDER BY identifier',
+            ):
+                digest.update(f'upgrade:{identifier}:{target}\n'.encode())
         revision = digest.hexdigest()
 
         if state is not None and state == instance.get_change_state():

@@ -34,7 +34,9 @@ from rotkehlchen.accounting.cost_basis.swap_lookahead import (
 from rotkehlchen.accounting.history_base_entries import EventsAccountant
 from rotkehlchen.api.rest import RestAPI
 from rotkehlchen.api.websockets.typedefs import WSMessageType
-from rotkehlchen.assets.asset import Asset
+from rotkehlchen.assets.asset import Asset, CryptoAsset
+from rotkehlchen.assets.resolver import AssetResolver
+from rotkehlchen.assets.types import AssetType
 from rotkehlchen.assets.utils import get_or_create_evm_token
 from rotkehlchen.chain.accounts import BlockchainAccountData
 from rotkehlchen.chain.decoding.constants import CPT_GAS
@@ -120,6 +122,7 @@ from rotkehlchen.tasks.cost_basis import (
     process_cost_basis,
 )
 from rotkehlchen.tasks.events import (
+    MANUALLY_MATCHABLE_ASSET_MAP,
     MATCHED_ASSET_MOVEMENT_KEY,
     SKY_ASSET,
     _get_assets_in_collection,
@@ -7573,6 +7576,98 @@ def test_matched_transfer_asset_compatibility_rules(
         expected_basis_per_unit, expected_source,
     )
     assert _spend_row(database, str(sale_ev.identifier))[1] == expected_sale_pnl
+
+
+@pytest.mark.parametrize('use_clean_caching_directory', [True])
+@pytest.mark.parametrize('later_upgrade', [False, True])
+@pytest.mark.parametrize('compatible', ['original', 'current', 'unrelated'])
+def test_matched_transfer_after_asset_upgrades(
+        database: DBHandler,
+        later_upgrade: bool,
+        compatible: str,
+) -> None:
+    """A transfer matched on the original assets still carries basis into the current bucket."""
+    dbevents = _init_cost_basis_db(database)
+    for identifier, target in (
+        ('version-three', None),
+        ('version-two', None if later_upgrade else 'version-three'),
+        ('version-one', 'version-two'),
+        ('other-network', None),
+    ):
+        GlobalDBHandler.add_asset(CryptoAsset.initialize(
+            identifier=identifier,
+            name=identifier,
+            symbol=identifier,
+            asset_type=AssetType.OWN_CHAIN,
+            swapped_for=CryptoAsset(target) if target is not None else None,
+        ))
+
+    with database.user_write() as write_cursor:
+        database.add_asset_identifiers(write_cursor, [
+            'version-one', 'version-two', 'version-three', 'other-network',
+        ])
+        _add_exchange_event(
+            write_cursor, dbevents, at=1, event_type=HistoryEventType.RECEIVE,
+            asset=(source := Asset('version-one')),
+        )
+        movement = _add_asset_movement(
+            write_cursor, dbevents, at=2, event_subtype=HistoryEventSubType.SPEND, asset=source,
+        )
+        receipt = _add_evm_event(
+            write_cursor, dbevents, at=3, event_type=HistoryEventType.RECEIVE,
+            asset=(destination := Asset('other-network')),
+        )
+        sale = _add_evm_event(
+            write_cursor, dbevents, at=4, event_type=HistoryEventType.SPEND, asset=destination,
+        )
+
+    update_asset_movement_matched_event(
+        events_db=dbevents, asset_movement=movement, fee_event=None,
+        matched_event=receipt, is_deposit=False,
+    )
+    pair = (
+        {source, Asset('version-two'), destination} if compatible == 'original' else
+        {Asset('version-three'), destination} if compatible == 'current' else set()
+    )
+    with (
+        patch.dict(MANUALLY_MATCHABLE_ASSET_MAP, dict.fromkeys(pair, pair)),
+        patch('rotkehlchen.tasks.cost_basis.PriceHistorian') as historian,
+    ):
+        historian.return_value.query_historical_price.side_effect = (
+            lambda from_asset, to_asset, timestamp: Price(FVal({
+                _ts(1): 5, _ts(2): 5, _ts(3): 8, _ts(4): 10,
+            }[timestamp]))
+        )
+        if later_upgrade:
+            assert process_historical_balances(database, database.msg_aggregator) is True
+            assert process_cost_basis(database, database.msg_aggregator) is True
+            with GlobalDBHandler().conn.write_ctx() as cursor:
+                cursor.execute(
+                    "UPDATE common_asset_details SET swapped_for='version-three' "
+                    "WHERE identifier='version-two'",
+                )
+            AssetResolver.clean_memory_cache(identifier='version-two')
+
+        assert process_historical_balances(database, database.msg_aggregator) is True
+        assert process_cost_basis(database, database.msg_aggregator) is True
+
+    with database.conn.read_ctx() as cursor:
+        snapshot = database.get_static_cache(cursor, DBCacheStatic.COST_BASIS_MATCH_SNAPSHOT)
+        assert snapshot is not None
+        if compatible == 'unrelated':
+            assert json.loads(snapshot) == {}
+        else:
+            assert 'version-three' in snapshot and 'version-two' not in snapshot
+
+    assert receipt.identifier is not None and movement.identifier is not None
+    rows = _rows_by_id(database, 'asset, basis_per_unit, basis_source')
+    assert rows[movement.identifier][0] == 'version-three'
+    assert rows[receipt.identifier] == (
+        'other-network',
+        '8' if compatible == 'unrelated' else '5',
+        'price_oracle' if compatible == 'unrelated' else 'transfer_in',
+    )
+    assert _spend_row(database, str(sale.identifier))[1] == FVal(2 if compatible == 'unrelated' else 5)  # noqa: E501
 
 
 @pytest.mark.usefixtures('queried_prices')
