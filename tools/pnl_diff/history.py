@@ -57,7 +57,8 @@ def _process(
         db: DBHandler,
         result: Result,
         from_ts: TimestampMS | None = None,
-) -> None:
+) -> TimestampMS | None:
+    """Return the checkpoint this pass used, if any."""
     with db.conn.read_ctx() as cursor:
         generate = db.get_settings(cursor).auto_create_profit_events and (
             from_ts is None or lp_profit_processing_due(cursor)
@@ -69,21 +70,32 @@ def _process(
         result.gap('unmatched_lp_exits', len(lp.unmatched_exposures))
         if lp.processed_revision is None:
             result.failures.append('Liquidity pool processing did not finish.')
-            return
+            return None
 
     # Splitting a withdrawal creates a reward and keeps the stale marker for the
     # scheduler's next pass. Let it settle once on our isolated copy as well.
     for _ in range(2):
         if process_historical_balances(db, db.msg_aggregator, from_ts=from_ts) is not True:
             result.failures.append('Historical balance processing did not finish.')
-            return
+            return None
         with db.conn.read_ctx() as cursor:
             stale = db.get_static_cache(cursor, DBCacheStatic.STALE_BALANCES_FROM_TS)
         if stale is None:
             break
         from_ts = TimestampMS(int(stale))
-    if process_cost_basis(db, db.msg_aggregator) is not True:
+    used: TimestampMS | None = None
+
+    def record_restore(timestamp: TimestampMS) -> None:
+        nonlocal used
+        used = timestamp
+
+    if process_cost_basis(
+        database=db,
+        msg_aggregator=db.msg_aggregator,
+        on_checkpoint_restored=record_restore,
+    ) is not True:
         result.failures.append('Cost basis processing did not finish.')
+    return used
 
 
 def _replay(db: DBHandler, end: Timestamp, result: Result) -> None:
@@ -118,7 +130,7 @@ def _replay(db: DBHandler, end: Timestamp, result: Result) -> None:
         result.details['checkpoint_available'] = cursor.execute(
             'SELECT MAX(timestamp) FROM cost_basis_checkpoints WHERE timestamp <= ?', (from_ts,),
         ).fetchone()[0]
-    _process(db, result, from_ts=from_ts)
+    result.details['checkpoint_used'] = _process(db, result, from_ts=from_ts)
 
 
 def _read_report(
