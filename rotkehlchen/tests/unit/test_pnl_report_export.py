@@ -56,7 +56,7 @@ from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.assets import A_BTC, A_ETH, A_EUR, A_GRT, A_KFEE, A_USD, A_USDC
 from rotkehlchen.constants.timing import DAY_IN_SECONDS as DAY
 from rotkehlchen.db.addressbook import DBAddressbook
-from rotkehlchen.db.cache import DBCacheStatic
+from rotkehlchen.db.cache import DBCacheStatic, mark_stale_from_ts
 from rotkehlchen.db.constants import COST_BASIS_CALCULATION_VERSION, COST_BASIS_SETTINGS
 from rotkehlchen.db.eth2 import DBEth2
 from rotkehlchen.db.filtering import (
@@ -79,13 +79,21 @@ from rotkehlchen.history.events.structures.types import HistoryEventSubType, His
 from rotkehlchen.locations.constants import LOCATION_ETHEREUM, LOCATION_KRAKEN
 from rotkehlchen.tasks.cost_basis import process_cost_basis
 from rotkehlchen.tasks.events import update_asset_movement_matched_event
+from rotkehlchen.tests.unit.accounting.parity.harness import (
+    asset_movement,
+    evm_event,
+    history_event,
+    ts,
+)
 from rotkehlchen.tests.unit.test_cost_basis_materialization import (
     run_balancer_exit,
     run_curve_lifecycle,
 )
 from rotkehlchen.tests.utils.cost_basis_report import (
     add_accounting_rule,
+    add_nontaxable_receive_rule,
     make_evm_event,
+    make_swap_events,
     run_cost_basis,
 )
 from rotkehlchen.tests.utils.ethereum import TEST_ADDR1, TEST_ADDR2
@@ -404,6 +412,7 @@ def test_export_all_five_csvs_columns_values_and_enrichment(
         'proceeds_usd', 'basis_consumed_usd', 'cost_basis_usd', 'expense_usd',
         'taxable_pnl_usd', 'taxfree_pnl_usd', 'total_pnl_usd', 'tax_status', 'lots_count',
         'basis_source', 'rule_applied', 'data_issues', 'tx_hash', 'explorer_url', 'notes',
+        'basis_status', 'unpriced_basis_amount', 'unpriced_basis_event_ids',
     ]
     assert len(pnl_rows) == summary['export_counts']['pnl_events'] == 4
     by_id = {row['event_id']: row for row in pnl_rows}
@@ -474,7 +483,7 @@ def test_export_all_five_csvs_columns_values_and_enrichment(
         'holding_days',
         'basis_per_unit_usd', 'cost_basis_usd', 'proceeds_usd', 'expense_usd',
         'taxable_pnl_usd', 'taxfree_pnl_usd', 'total_pnl_usd',
-        'tax_status', 'method',
+        'tax_status', 'method', 'basis_status',
     ]
     assert len(lot_rows) == summary['export_counts']['lot_disposals'] == 2
     lot_by_disp = {row['disposal_event_id']: row for row in lot_rows}
@@ -1462,6 +1471,298 @@ def test_paired_swap_fee_overrides_fee_rule_and_reconciles_under_non_terminating
     assert abs(FVal(fee_lots[1]['taxable_pnl_usd']) - FVal('-3')) <= FVal('1e-70')
     assert FVal(fee_lots[1]['taxable_pnl_usd']) == FVal(fee_lots[1]['total_pnl_usd'])
     _assert_lot_totals_reconcile(pnl_by_id[str(fee_id)], fee_lots, total_pnl_tol=FVal('1e-70'))
+
+
+@pytest.mark.parametrize('method', [CostBasisMethod.FIFO, CostBasisMethod.ACB])
+@pytest.mark.parametrize(('purchase_at', 'withdrawal_at', 'deposit_at', 'sale_at'), [
+    (10, 20, 30, 40), (30, 40, 10, 20),
+])
+def test_export_provisional_transfer(
+        database: DBHandler,
+        tmp_path: Path,
+        method: CostBasisMethod,
+        purchase_at: int,
+        withdrawal_at: int,
+        deposit_at: int,
+        sale_at: int,
+) -> None:
+    """A filtered export must still trace the purchase across a match and a checkpoint."""
+    add_nontaxable_receive_rule(database)
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    withdrawal, = asset_movement(
+        at=withdrawal_at, location=LOCATION_KRAKEN, location_label='kraken',
+        subtype=HistoryEventSubType.SPEND, asset=A_ETH, amount='6',
+    )
+    deposit = evm_event(at=deposit_at, amount='6', event_type=HistoryEventType.RECEIVE)
+    with database.user_write() as cursor:
+        events = DBHistoryEvents(database)
+        receipt = events.add_history_event(cursor, history_event(
+            at=purchase_at, location=LOCATION_KRAKEN, location_label='kraken',
+            event_type=HistoryEventType.RECEIVE, amount='10',
+        ))
+        withdrawal.identifier = events.add_history_event(cursor, withdrawal)
+        deposit.identifier = events.add_history_event(cursor, deposit)
+        sale = events.add_history_event(cursor, evm_event(
+            at=sale_at, amount='4', event_type=HistoryEventType.SPEND,
+        ))
+    update_asset_movement_matched_event(
+        events_db=events, asset_movement=withdrawal, fee_event=None,
+        matched_event=deposit, is_deposit=False,
+    )
+    prices = {(A_ETH, ts(sale_at)): '7.5'}
+    with patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', 1):
+        _run_usd_cost_basis(
+            database, [], prices, method, wallet_based_cost_tracking=True,
+            auto_create_profit_events=False,
+        )
+        # A reverse-dated match has no safe checkpoint until the withdrawal is processed.
+        if withdrawal_at < sale_at:
+            with database.conn.read_ctx() as cursor:
+                assert cursor.execute(
+                    'SELECT COUNT(*) FROM cost_basis_checkpoints WHERE timestamp BETWEEN ? AND ?',
+                    (ts(withdrawal_at) * 1000, ts(sale_at) * 1000),
+                ).fetchone()[0] > 0
+
+        for price, expected in ((None, '30'), ('0', '30'), ('5', '10')):
+            if price is not None:
+                prices[A_ETH, ts(purchase_at)] = price
+            incremental = None
+            for earliest in (ts(sale_at) if price is None else ts(purchase_at), 0):
+                with database.user_write() as cursor:
+                    mark_stale_from_ts(
+                        cursor, TimestampMS(earliest * 1000), include_balances=False,
+                    )
+                run_cost_basis(database, price_map=prices)
+                parsed = _export_and_parse(
+                    database, tmp_path, (PnlExportFile.PNL_EVENTS, PnlExportFile.LOT_DISPOSALS),
+                    filter_query=HistoryEventFilterQuery.make(
+                        from_ts=ts(sale_at), to_ts=ts(sale_at),
+                    ),
+                )
+                _, (disposal,) = parsed[PnlExportFile.PNL_EVENTS]
+                _, (lot,) = parsed[PnlExportFile.LOT_DISPOSALS]
+                assert disposal['event_id'] == lot['disposal_event_id'] == str(sale)
+                assert disposal['total_pnl_usd'] == lot['total_pnl_usd'] == expected
+                pooled = method == CostBasisMethod.ACB
+                status = 'provisional_pool' if pooled else 'provisional'
+                assert disposal['basis_status'] == lot['basis_status'] == (
+                    status if price is None else ''
+                )
+                assert disposal['unpriced_basis_amount'] == (
+                    '4' if price is None and not pooled else ''
+                )
+                assert disposal['unpriced_basis_event_ids'] == (
+                    str(receipt) if price is None and not pooled else ''
+                )
+                with database.conn.read_ctx() as cursor:
+                    remaining = dict(cursor.execute(
+                        'SELECT event_identifier, post_spend_basis_remaining '
+                        'FROM event_cost_basis WHERE event_identifier IN (?, ?)',
+                        (withdrawal.identifier, sale),
+                    ))
+                sender, wallet = remaining[withdrawal.identifier], remaining[sale]
+                assert FVal(sender) == (20 if price == '5' else 0)
+                assert FVal(wallet).is_close(10 if price == '5' else 0, max_diff='1e-70')
+                if earliest != 0:
+                    incremental = (parsed, sender, wallet)
+                else:
+                    assert (parsed, sender, wallet) == incremental
+
+
+@pytest.mark.parametrize('method', list(CostBasisMethod))
+@pytest.mark.parametrize(('swap_price', 'fee_price', 'include_fees', 'gain', 'provisional'), [
+    (None, None, True, '30', True),
+    (None, '2', True, '28', True),
+    ('10', None, True, '20', True),
+    ('10', None, False, '20', False),
+    ('10', '0', True, '20', False),
+    ('10', '2', True, '18', False),
+])
+def test_provisional_swap_basis(
+        database: DBHandler,
+        tmp_path: Path,
+        method: CostBasisMethod,
+        swap_price: str | None,
+        fee_price: str | None,
+        include_fees: bool,
+        gain: str,
+        provisional: bool,
+) -> None:
+    """Only prices used for the acquired ETH count, even if the original BTC had no quote."""
+    add_accounting_rule(
+        database, HistoryEventType.TRADE, HistoryEventSubType.SPEND,
+        accounting_treatment=TxAccountingTreatment.SWAP,
+    )
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    *_, receipt, _, sale = _run_usd_cost_basis(
+        database, [
+            make_evm_event(JAN_01_2024, HistoryEventType.RECEIVE, asset=A_BTC),
+            make_evm_event(JAN_01_2024, HistoryEventType.RECEIVE, asset=A_GRT),
+            *make_swap_events(
+                JAN_10_2024, spend=(A_BTC, '1'), receive=(A_ETH, '1'), fee=(A_GRT, '1'),
+            ),
+            make_evm_event(DEC_31_2024, HistoryEventType.SPEND),
+        ], {
+            (A_GRT, JAN_01_2024): '2',
+            (A_BTC, JAN_10_2024): swap_price,
+            (A_GRT, JAN_10_2024): fee_price,
+            (A_ETH, DEC_31_2024): '30',
+        }, method, include_fees_in_cost_basis=include_fees, auto_create_profit_events=False,
+    )
+    parsed = _export_and_parse(
+        database, tmp_path, (PnlExportFile.PNL_EVENTS, PnlExportFile.LOT_DISPOSALS),
+        filter_query=HistoryEventFilterQuery.make(from_ts=DEC_31_2024),
+    )
+    _, (disposal,) = parsed[PnlExportFile.PNL_EVENTS]
+    _, (lot,) = parsed[PnlExportFile.LOT_DISPOSALS]
+    assert disposal['event_id'] == lot['disposal_event_id'] == str(sale)
+    assert disposal['total_pnl_usd'] == lot['total_pnl_usd'] == gain
+    pooled = method == CostBasisMethod.ACB
+    status = 'provisional_pool' if pooled else 'provisional'
+    assert disposal['basis_status'] == lot['basis_status'] == (status if provisional else '')
+    assert disposal['unpriced_basis_amount'] == ('1' if provisional and not pooled else '')
+    assert disposal['unpriced_basis_event_ids'] == (
+        str(receipt) if provisional and not pooled else ''
+    )
+
+
+@pytest.mark.parametrize('method', [CostBasisMethod.FIFO, CostBasisMethod.ACB])
+def test_provisional_swap_fee_in_batch(
+        database: DBHandler,
+        tmp_path: Path,
+        method: CostBasisMethod,
+) -> None:
+    """Only the first of two swaps paid the unpriced fee. Backfilling it clears the warning."""
+    add_accounting_rule(
+        database, HistoryEventType.TRADE, HistoryEventSubType.SPEND,
+        accounting_treatment=TxAccountingTreatment.SWAP,
+    )
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    prices = {
+        (A_BTC, JAN_01_2024): '10', (A_GRT, JAN_01_2024): '2',
+        (A_BTC, JAN_10_2024): '10', (A_ETH, DEC_31_2024): '30', (A_USDC, DEC_31_2024): '1',
+    }
+    *_, sale, other = _run_usd_cost_basis(
+        database, [
+            make_evm_event(JAN_01_2024, HistoryEventType.RECEIVE, amount='2', asset=A_BTC),
+            make_evm_event(JAN_01_2024, HistoryEventType.RECEIVE, asset=A_GRT),
+            *make_swap_events(
+                JAN_10_2024, spend=(A_BTC, '1'), receive=(A_ETH, '1'), fee=(A_GRT, '1'),
+                tx_ref=(tx_hash := make_evm_tx_hash()),
+            ),
+            *make_swap_events(
+                JAN_10_2024, spend=(A_BTC, '1'), receive=(A_USDC, '10'),
+                tx_ref=tx_hash, sequence_start=3,
+            ),
+            make_evm_event(DEC_31_2024, HistoryEventType.SPEND),
+            make_evm_event(DEC_31_2024, HistoryEventType.SPEND, amount='10', asset=A_USDC),
+        ], prices, method, include_fees_in_cost_basis=True, auto_create_profit_events=False,
+    )
+    for corrected in (False, True):
+        if corrected:
+            prices[A_GRT, JAN_10_2024] = '2'
+            with database.user_write() as cursor:
+                mark_stale_from_ts(cursor, TimestampMS(JAN_10_2024 * 1000), include_balances=False)
+            run_cost_basis(database, price_map=prices)
+        _, rows = _export_and_parse(
+            database, tmp_path, (PnlExportFile.PNL_EVENTS,),
+            filter_query=HistoryEventFilterQuery.make(from_ts=DEC_31_2024),
+        )[PnlExportFile.PNL_EVENTS]
+        status = 'provisional_pool' if method == CostBasisMethod.ACB else 'provisional'
+        assert {
+            int(row['event_id']): (row['total_pnl_usd'], row['basis_status']) for row in rows
+        } == {sale: ('18', '') if corrected else ('20', status), other: ('0', '')}
+
+
+@pytest.mark.parametrize('method', [
+    CostBasisMethod.FIFO, CostBasisMethod.LIFO, CostBasisMethod.HIFO,
+])
+def test_provisional_disposal_mixed_lots(
+        database: DBHandler,
+        tmp_path: Path,
+        method: CostBasisMethod,
+) -> None:
+    """A missing quote, a known zero price and a shortfall require distinct evidence."""
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    missing, priced, known_zero, sale = _run_usd_cost_basis(
+        database, [
+            make_evm_event(JAN_01_2024, HistoryEventType.RECEIVE, amount='2'),
+            make_evm_event(JAN_10_2024, HistoryEventType.RECEIVE, amount='3'),
+            make_evm_event(FEB_15_2024, HistoryEventType.RECEIVE, amount='1'),
+            make_evm_event(DEC_31_2024, HistoryEventType.SPEND, amount='7'),
+        ], {
+            (A_ETH, JAN_10_2024): '5', (A_ETH, FEB_15_2024): '0', (A_ETH, DEC_31_2024): '10',
+        }, method,
+    )
+    for kind in (PnlExportFile.LOT_DISPOSALS, PnlExportFile.PNL_EVENTS):
+        _, rows = _export_and_parse(
+            database, tmp_path, [kind],
+            filter_query=HistoryEventFilterQuery.make(from_ts=DEC_31_2024),
+        )[kind]
+        if kind == PnlExportFile.PNL_EVENTS:
+            assert len(rows) == 1
+            _assert_subset(rows[0], {
+                'event_id': str(sale), 'total_pnl_usd': '55', 'basis_status': 'provisional',
+                'unpriced_basis_amount': '2', 'unpriced_basis_event_ids': str(missing),
+            })
+        else:
+            assert {row['acquired_event_id']: row['basis_status'] for row in rows} == {
+                str(missing): 'provisional', str(priced): '', str(known_zero): '',
+                'missing_lot': '',
+            }
+
+
+def test_provisional_pool_ends_at_depletion(database: DBHandler, tmp_path: Path) -> None:
+    """The first priced lot also uses the unpriced receipt in its average."""
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    _run_usd_cost_basis(
+        database,
+        [
+            make_evm_event(at, kind, amount='1') for at, kind in (
+                (JAN_01_2024, HistoryEventType.RECEIVE),
+                (JAN_10_2024, HistoryEventType.RECEIVE),
+                (FEB_15_2024, HistoryEventType.SPEND),
+                (MAR_20_2024, HistoryEventType.SPEND),
+                (JUN_01_2024, HistoryEventType.RECEIVE),
+                (DEC_31_2024, HistoryEventType.SPEND),
+            )
+        ], {
+            (A_ETH, JAN_01_2024): '10', (A_ETH, FEB_15_2024): '20', (A_ETH, MAR_20_2024): '20',
+            (A_ETH, JUN_01_2024): '10', (A_ETH, DEC_31_2024): '20',
+        }, CostBasisMethod.ACB,
+    )
+    _, rows = _export_and_parse(
+        database, tmp_path, [PnlExportFile.PNL_EVENTS],
+        filter_query=HistoryEventFilterQuery.make(from_ts=FEB_15_2024),
+    )[PnlExportFile.PNL_EVENTS]
+    assert [(row['total_pnl_usd'], row['basis_status']) for row in rows] == [
+        ('15', 'provisional_pool'), ('15', 'provisional_pool'), ('10', ''),
+    ]
+
+
+@pytest.mark.parametrize('covered', [True, False])
+def test_provisional_exit_reward(database: DBHandler, tmp_path: Path, covered: bool) -> None:
+    """Principal can share an acquisition ID with the unpriced reward on an uncovered exit."""
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    *_, exit_id = _run_eth2_exit(
+        database, deposit_amount='32' if covered else '0', exit_amount='33', exit_price=None,
+    )
+    run_cost_basis(
+        database, [make_evm_event(MAR_20_2024, HistoryEventType.SPEND, amount='33')],
+        price_map={(A_ETH, MAR_20_2024): '3000'},
+    )
+    parsed = _export_and_parse(
+        database, tmp_path, [PnlExportFile.PNL_EVENTS, PnlExportFile.LOT_DISPOSALS],
+        filter_query=HistoryEventFilterQuery.make(from_ts=MAR_20_2024),
+    )
+    _, (sale,) = parsed[PnlExportFile.PNL_EVENTS]
+    _, lots = parsed[PnlExportFile.LOT_DISPOSALS]
+    assert sale['basis_status'] == ('provisional' if covered else 'provisional_shared')
+    assert sale['unpriced_basis_amount'] == ('1' if covered else '')
+    assert sale['unpriced_basis_event_ids'] == str(exit_id)
+    assert [row['basis_status'] for row in lots] == (
+        ['', 'provisional'] if covered else ['provisional_shared', 'provisional_shared']
+    )
 
 
 def test_zero_cost_acquisition_surfaces_acquired_basis_source_and_data_issue(

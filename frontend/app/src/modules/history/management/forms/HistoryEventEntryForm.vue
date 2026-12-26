@@ -1,9 +1,8 @@
 <script setup lang="ts">
-import type { EventEntryKind } from '@/modules/history/management/forms/event-entry-form';
 import { HistoryEventEntryType } from '@rotki/common';
 import { RuiDivider, RuiTextArea, RuiTextField } from '@rotki/ui-library';
 import { get } from '@vueuse/shared';
-import { computed } from 'vue';
+import { computed, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import LocationSelector from '@/modules/balances/LocationSelector.vue';
 import CounterpartyInput from '@/modules/history/events/mapping/CounterpartyInput.vue';
@@ -12,6 +11,7 @@ import EventLocationLabel from '@/modules/history/management/forms/common/EventL
 import EvmLocation from '@/modules/history/management/forms/common/EvmLocation.vue';
 import ExchangeLocationLabel from '@/modules/history/management/forms/common/ExchangeLocationLabel.vue';
 import TxRefField from '@/modules/history/management/forms/common/TxRefField.vue';
+import { type EventEntryKind, isOrdinaryEvmTransfer } from '@/modules/history/management/forms/event-entry-form';
 import HistoryEventAssetPriceForm from '@/modules/history/management/forms/HistoryEventAssetPriceForm.vue';
 import HistoryEventTypeForm from '@/modules/history/management/forms/HistoryEventTypeForm.vue';
 import { type EventEntryFormData, useEventEntryForm } from '@/modules/history/management/forms/use-event-entry-form';
@@ -48,6 +48,23 @@ const { state } = form;
 
 const isInformationalEvent = computed<boolean>(() => state.eventType === 'informational');
 
+const isTransfer = computed<boolean>(() => isOrdinaryEvmTransfer(state));
+const addressesSwapped = computed<boolean>(() => {
+  if (
+    data.type !== 'edit'
+    || data.event.entryType !== HistoryEventEntryType.EVM_EVENT
+    || data.event.counterparty
+    || (data.event.eventSubtype && data.event.eventSubtype !== 'none')
+  ) {
+    return false;
+  }
+
+  if (data.event.eventType === 'receive')
+    return get(isTransfer);
+
+  return data.event.eventType === 'transfer' && state.eventType === 'receive' && state.eventSubtype === 'none' && !state.counterparty;
+});
+
 const txRefLabel = computed<string>(() => {
   if (get(isEvm))
     return t('common.tx_hash');
@@ -60,6 +77,12 @@ function touchEventType(): void {
   form.touch('eventType');
   form.touch('eventSubtype');
 }
+
+// Only swap live edits within one event. A receive stores its recipient in locationLabel.
+watch([() => data, addressesSwapped], ([current, swapped], [previous, wasSwapped]) => {
+  if (current === previous && swapped !== wasSwapped)
+    [state.locationLabel, state.address] = [state.address, state.locationLabel];
+});
 
 defineExpose({
   errorCount: form.errorCount,
@@ -132,6 +155,13 @@ defineExpose({
       class="mb-4"
       @touch="touchEventType()"
     />
+    <p
+      v-if="addressesSwapped"
+      class="text-rui-text-secondary text-sm mb-3"
+      role="status"
+    >
+      {{ isTransfer ? t('transactions.events.form.transfer.from_receive') : t('transactions.events.form.transfer.from_transfer') }}
+    </p>
 
     <HistoryEventAssetPriceForm
       v-if="isBitcoin"
@@ -166,6 +196,7 @@ defineExpose({
       v-if="hasAddress"
       v-model:location-label="state.locationLabel"
       v-model:address="state.address"
+      :transfer="isTransfer"
       :location="state.location"
       :error-messages="{
         locationLabel: form.errors('locationLabel'),

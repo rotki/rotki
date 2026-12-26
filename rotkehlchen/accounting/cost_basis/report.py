@@ -45,6 +45,7 @@ from rotkehlchen.accounting.cost_basis.pnl import (
     with_pnl_timestamp_bounds,
 )
 from rotkehlchen.accounting.cost_basis.pools import pool_filter, pool_key_for
+from rotkehlchen.accounting.cost_basis.price_impact import PnlPriceDependencies
 from rotkehlchen.accounting.cost_basis.rules import CostBasisRules
 from rotkehlchen.accounting.cost_basis.swap_lookahead import event_buckets
 from rotkehlchen.assets.asset import Asset
@@ -80,7 +81,6 @@ from rotkehlchen.types import CostBasisMethod, TimestampMS
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping, Sequence
 
-    from rotkehlchen.accounting.cost_basis.price_impact import PnlPriceDependencies
     from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings
     from rotkehlchen.db.accounting_rules import RuleInformation
     from rotkehlchen.db.dbhandler import DBHandler
@@ -1629,6 +1629,109 @@ def _load_lot_lineage(
     return (
         buckets, visited_event_ids | visited_acb_source_ids, pending.pricing_dependency_event_ids,
     )
+
+
+@dataclass(slots=True)
+class UnpricedBasis:
+    """Evidence of an open acquisition price gap, independent of the numeric fallback."""
+    lots: set[str] = field(default_factory=set)
+    shared: set[str] = field(default_factory=set)
+    pooled_spends: set[int] = field(default_factory=set)
+
+
+def query_unpriced_basis(
+        cursor: DBCursor,
+        rows: Sequence[CostBasisEventRow],
+        settings: DBSettings,
+) -> UnpricedBasis:
+    """Trace provisional costs across period boundaries without repricing a disposal."""
+    result = UnpricedBasis()
+    if len(rows) == 0:
+        return result
+
+    # A matched withdrawal can carry a later-dated purchase into an earlier sale.
+    # Lookup by event, keeping the asset check for events with several cost rows.
+    # A missing swap or fee quote is recorded on the payment, not its receipt.
+    unpriced_inputs: set[int] = set()
+    for event_id, created, raw_metadata in cursor.execute(
+        'SELECT i.event_identifier, b.lot_created_id, b.lots_consumed_json FROM data_issues i '
+        'LEFT JOIN event_cost_basis b ON b.event_identifier=i.event_identifier '
+        'AND +b.asset=i.asset AND b.direction=? AND b.basis_source=? '
+        'AND b.lot_created_id IS NOT NULL '
+        'WHERE i.kind=? AND i.state IN (?, ?, ?) AND i.event_identifier IS NOT NULL',
+        (
+            CostBasisDirection.RECEIVE.value, BasisSource.ZERO_COST.value,
+            IssueKind.MISSING_PRICE.value, *OPEN_ISSUE_STATES,
+        ),
+    ):
+        if created is None:
+            unpriced_inputs.add(event_id)
+            continue
+
+        if ETH2_REWARD_AMOUNT in (metadata := _parse_receive_metadata(raw_metadata)):
+            # An exit may also move priced principal or create uncovered principal under
+            # the same ID as the unpriced reward. Never claim an exact split for that ID.
+            lot_id = str(event_id)
+            if lot_id in metadata.get(ETH2_PRINCIPAL_LOT_IDS, ()):
+                result.shared.add(lot_id)
+            result.lots.add(lot_id)
+        else:
+            result.lots.add(created)
+
+    # Swap legs always share a group. Check only those groups and require an
+    # actual pricing dependency so another swap in the transaction stays priced.
+    for chunk, placeholders in get_query_chunks(data=sorted(unpriced_inputs)):
+        for created, raw_metadata in cursor.execute(
+            'SELECT b.lot_created_id, b.lots_consumed_json FROM history_events h '
+            'JOIN event_cost_basis b ON b.event_identifier=h.identifier '
+            'WHERE h.group_identifier IN (SELECT group_identifier FROM history_events '
+            f'WHERE identifier IN ({placeholders})) AND b.direction=? '
+            'AND b.basis_source!=? AND b.lot_created_id IS NOT NULL '
+            'AND b.lots_consumed_json IS NOT NULL',
+            (*chunk, CostBasisDirection.RECEIVE.value, BasisSource.TRANSFER_IN.value),
+        ):
+            if not unpriced_inputs.isdisjoint(
+                _parse_receive_metadata(raw_metadata).get(BASIS_DEPENDENCY_EVENT_IDS, ()),
+            ):
+                result.lots.add(created)
+
+    if len(result.lots) == 0 or settings.cost_basis_method != CostBasisMethod.ACB:
+        return result
+
+    # ACB consumes the pool average even when the displayed lot has a known price.
+    # Trace the existing pool snapshots once for all missing receipts, without the
+    # per-issue preview limit used in the inbox.
+    dependencies = PnlPriceDependencies()
+    scope = _IssueScope(price_dependencies=dependencies)
+    for row in rows:
+        if (
+            row.direction != CostBasisDirection.SPEND.value or not row.is_taxable or
+            row.realized_pnl is None or row.counts_cost_basis is False or
+            len(row.lots_consumed) == 0
+        ):
+            continue
+
+        dependencies.basis_spend_ids.add(row.event_identifier)
+        scope.record_cost_basis_row(
+            row_id=row.row_id, event_id=row.event_identifier,
+            location=row.location, location_label=row.location_label, protocol=row.protocol,
+            asset=row.asset_id, direction=row.direction, lot_created_id=row.lot_created_id,
+            basis_source=row.basis_source, entry_type=row.entry_type, is_acb=True,
+            consumed_lots=row.lots_consumed,
+            basis_dependency_event_ids=row.basis_dependency_event_ids,
+            acb_source_event_ids=row.acb_source_event_ids,
+        )
+    _load_lot_lineage(cursor, scope, settings=settings)
+    pending = {int(lot_id) for lot_id in result.lots if lot_id.isascii() and lot_id.isdigit()}
+    seen = set()
+    while pending:
+        source = pending.pop()
+        seen.add(source)
+        pending.update(
+            target for target in dependencies.lot_consumers.get(source, ()) if target not in seen
+        )
+    result.pooled_spends = seen & dependencies.basis_spend_ids
+    return result
 
 
 def _collect_open_data_issues(

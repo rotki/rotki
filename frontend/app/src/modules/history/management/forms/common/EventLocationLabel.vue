@@ -12,12 +12,13 @@ import AccountDisplay from '@/modules/shell/components/display/AccountDisplay.vu
 
 interface Props {
   location: string;
+  isSender?: boolean;
   errorMessages: string[];
 }
 
 const modelValue = defineModel<string>({ required: true });
 
-const { location } = defineProps<Props & /* @vue-ignore */ ForwardedProps<typeof RuiAutoComplete, Props, 'blur'>>();
+const { isSender, location } = defineProps<Props & /* @vue-ignore */ ForwardedProps<typeof RuiAutoComplete, Props, 'blur'>>();
 
 const emit = defineEmits<{
   blur: [];
@@ -78,7 +79,7 @@ function filterAddress(item: string, queryText: string): boolean {
     clearable
     custom-value
     data-testid="location-label"
-    :label="t('transactions.events.form.account_address.label')"
+    :label="isSender ? t('transactions.events.form.transfer.sender') : t('transactions.events.form.account_address.label')"
     :error-messages="errorMessages"
     auto-select-first
     @blur="emit('blur')"

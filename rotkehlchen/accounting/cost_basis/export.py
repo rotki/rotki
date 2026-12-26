@@ -59,6 +59,7 @@ from rotkehlchen.accounting.cost_basis.report import (
     PnlEventCategory,
     PnlExportFile,
     PnlRuleScope,
+    UnpricedBasis,
     classify_pnl_event_category,
     get_disposal_lots_and_amount,
     get_eth2_nontaxable_slashing_loss,
@@ -72,6 +73,7 @@ from rotkehlchen.accounting.cost_basis.report import (
     load_cost_basis_event_rows,
     parse_incomplete_swap_leg_ids,
     query_pnl_report_summary,
+    query_unpriced_basis,
     resolve_cost_basis_row_rule,
     resolve_effective_rule_label,
 )
@@ -439,6 +441,7 @@ class _ExportContext:
     explorers: Mapping[SUPPORTED_EVM_EVMLIKE_CHAINS_TYPE, str]
     lot_acquisitions: Mapping[str, _LotAcquisitionInfo]
     open_event_issues: Mapping[int, str]
+    unpriced_basis: UnpricedBasis
     raw_symbol_cache: dict[str, str] = field(default_factory=dict)
     symbol_cache: dict[str, str] = field(default_factory=dict)
     fiat_cache: dict[str, bool] = field(default_factory=dict)
@@ -448,6 +451,44 @@ class _ExportContext:
     ts_ms_cache: dict[int, tuple[str, str]] = field(default_factory=dict)
     sanitized_cache: dict[str, str] = field(default_factory=dict)
     rule_cache: dict[int, tuple[RuleInformation | None, bool]] = field(default_factory=dict)
+
+    def disposal_basis(
+            self,
+            row: CostBasisEventRow,
+            lots: Sequence[dict[str, Any]],
+    ) -> tuple[str, str, str]:
+        """Return status, attributable units and original acquisition IDs for numeric PnL."""
+        if row.event_identifier in self.unpriced_basis.pooled_spends:
+            return 'provisional_pool', '', ''
+        if row.method == _ACB_METHOD or len(self.unpriced_basis.lots) == 0:
+            return '', '', ''
+
+        amount = ZERO
+        sources = set()
+        for lot in lots:
+            if (
+                not lot.get('moved') and isinstance(lot_id := lot.get('lot_id'), str) and
+                lot_id in self.unpriced_basis.lots
+            ):
+                sources.add(lot_id)
+                amount += FVal(lot['amount_consumed'])
+
+        if len(sources) == 0:
+            return '', '', ''
+        ids = _sanitize_csv_text(','.join(sorted(sources)))
+        if not sources.isdisjoint(self.unpriced_basis.shared):
+            return 'provisional_shared', '', ids
+        return 'provisional', str(amount), ids
+
+    def lot_basis_status(self, row: CostBasisEventRow, lot_id: str) -> str:
+        if row.method == _ACB_METHOD:
+            return (
+                'provisional_pool' if row.event_identifier in self.unpriced_basis.pooled_spends
+                else ''
+            )
+        if lot_id in self.unpriced_basis.shared:
+            return 'provisional_shared'
+        return 'provisional' if lot_id in self.unpriced_basis.lots else ''
 
     def format_ts_and_date(self, ts_sec: int) -> tuple[str, str]:
         if (cached := self.ts_cache.get(ts_sec)) is not None:
@@ -874,6 +915,11 @@ def _iter_pnl_events_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
                 resolve_effective_rule_label(row, rule_info, rule_ignored=rule_ignored),
             ),
             *trailing,
+            *(
+                ctx.disposal_basis(row, disposal_lots)
+                if counts_basis and not is_receive and realized_val is not None
+                else ('', '', '')
+            ),
         )
 
 
@@ -1066,6 +1112,7 @@ def _iter_lot_disposals_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
                 str(lot_total_pnl),
                 lot_tax_status,
                 row.method,
+                '' if lot is None else ctx.lot_basis_status(row, str(lot['lot_id'])),
             )
 
 
@@ -1461,7 +1508,8 @@ _CSV_SPEC: Final[dict[
             'unit_price_{ccy}', 'proceeds_{ccy}', 'basis_consumed_{ccy}', 'cost_basis_{ccy}',
             'expense_{ccy}', 'taxable_pnl_{ccy}', 'taxfree_pnl_{ccy}', 'total_pnl_{ccy}',
             'tax_status', 'lots_count', 'basis_source', 'rule_applied',
-            *_COMMON_SUFFIX_HEADERS,
+            *_COMMON_SUFFIX_HEADERS, 'basis_status', 'unpriced_basis_amount',
+            'unpriced_basis_event_ids',
         ),
         _iter_pnl_events_rows,
     ),
@@ -1474,7 +1522,7 @@ _CSV_SPEC: Final[dict[
             'holding_days',
             'basis_per_unit_{ccy}', 'cost_basis_{ccy}', 'proceeds_{ccy}', 'expense_{ccy}',
             'taxable_pnl_{ccy}', 'taxfree_pnl_{ccy}', 'total_pnl_{ccy}',
-            'tax_status', 'method',
+            'tax_status', 'method', 'basis_status',
         ),
         _iter_lot_disposals_rows,
     ),
@@ -1753,6 +1801,11 @@ def export_pnl_report(
             }
             if need_event_rows else {}
         )
+        unpriced_basis = (
+            query_unpriced_basis(cursor, rows, settings)
+            if requested & {PnlExportFile.LOT_DISPOSALS, PnlExportFile.PNL_EVENTS}
+            else UnpricedBasis()
+        )
         if PnlExportFile.LOT_DISPOSALS in requested:
             disposal_lot_ids = {
                 lot['lot_id']
@@ -1793,6 +1846,7 @@ def export_pnl_report(
         explorers=explorers,
         lot_acquisitions=lot_acquisitions,
         open_event_issues=open_event_issues,
+        unpriced_basis=unpriced_basis,
     )
     bundle_name = _make_export_bundle_name(filter_query=filter_query, ccy=ccy, method=method)
 

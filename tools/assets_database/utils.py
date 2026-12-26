@@ -10,10 +10,7 @@ import requests
 from rotkehlchen.constants.misc import GLOBALDB_NAME, GLOBALDIR_NAME
 from rotkehlchen.db.settings import CachedSettings
 from rotkehlchen.globaldb.handler import GlobalDBHandler
-from rotkehlchen.logging import TRACE, add_logging_level
 from rotkehlchen.user_messages import MessagesAggregator
-
-add_logging_level('TRACE', TRACE)
 
 
 def parse_args() -> argparse.Namespace:
