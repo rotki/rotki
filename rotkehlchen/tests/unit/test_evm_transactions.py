@@ -1,12 +1,14 @@
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from itertools import count
+from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal, cast
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
+from rotkehlchen.api.services.transactions import TransactionsService
 from rotkehlchen.api.websockets.typedefs import TransactionStatusStep, WSMessageType
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.chain.accounts import BlockchainAccountData
@@ -30,6 +32,7 @@ from rotkehlchen.concurrency import exception_of, spawn, wait
 from rotkehlchen.constants.assets import A_ETH
 from rotkehlchen.constants.misc import ONE
 from rotkehlchen.constants.timing import DAY_IN_SECONDS, HOUR_IN_SECONDS
+from rotkehlchen.db.cache import DBCacheStatic
 from rotkehlchen.db.constants import (
     HISTORY_MAPPING_KEY_STATE,
     TX_DECODED,
@@ -51,6 +54,7 @@ from rotkehlchen.fval import FVal
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.locations.constants import LOCATION_ETHEREUM
+from rotkehlchen.tasks.internal_tx_conflicts import _repull_internal_tx_data
 from rotkehlchen.tests.fixtures.messages import MockRotkiNotifier
 from rotkehlchen.tests.utils.decoders import patch_decoder_reload_data
 from rotkehlchen.tests.utils.ethereum import (
@@ -782,6 +786,251 @@ def test_query_and_save_internal_transactions_returns_only_new_hashes(
         )
 
     assert queried_hashes == [new_parent_tx.tx_hash]
+
+
+@pytest.mark.accounting_update
+@pytest.mark.parametrize('case', [
+    'fresh', 'legacy', 'call', 'empty', 'wrong hash', 'wrong trace', 'missing trace',
+    'wrong gas', 'wrong recipient', 'wrong value', 'duplicate', 'both call types',
+    'partial', 'complete', 'customized', 'matched', 'malformed', 'partial gas', 'account query',
+    'zero delegate', 'zero collision', 'missing call ID', 'duplicate calls', 'wrong call hash',
+    'broken call', 'unexplained omission', 'partial account query', 'gas correction',
+    'missing timestamp', 'non-record', 'malformed gas', 'invalid trace', 'reindexed call',
+    'one of two', 'trace overflow',
+])
+def test_refresh_filtered_delegatecalls(
+        database: DBHandler,
+        ethereum_manager: EthereumManager,
+        case: str,
+) -> None:
+    """Only explicit evidence for every removed row can invalidate previously decoded history."""
+    parent = make_ethereum_transaction(tx_hash=make_evm_tx_hash(), timestamp=Timestamp(50))
+    dbevmtx = DBEvmTx(database)
+    proxy, implementation, recipient = make_evm_address(), make_evm_address(), make_evm_address()
+    cached = EvmInternalTransaction(
+        parent_tx_hash=parent.tx_hash, chain_id=ChainID.ETHEREUM, trace_id=1,
+        from_address=proxy, to_address=implementation, value=10 ** 18, gas=50000, gas_used=4000,
+    )
+    if case == 'one of two':
+        recipient = implementation
+    ordinary = cached._replace(trace_id=2, to_address=recipient)
+    mapping = {
+        'customized': HistoryMappingState.CUSTOMIZED, 'matched': HistoryMappingState.MATCHED,
+    }
+    two_cached = case in (
+        'complete', 'partial', 'unexplained omission', 'partial account query', 'one of two',
+    )
+    with database.user_write() as cursor:
+        dbevmtx.add_transactions(cursor, [parent], relevant_address=proxy)
+        dbevmtx.add_or_ignore_receipt_data(cursor, ChainID.ETHEREUM, _make_receipt_data(parent.tx_hash))  # noqa: E501
+        parent_id = cursor.execute(
+            'SELECT identifier FROM evm_transactions WHERE tx_hash=?', (parent.tx_hash,),
+        ).fetchone()[0]
+        if case != 'fresh':
+            dbevmtx.add_evm_internal_transactions(
+                cursor, [cached, ordinary] if two_cached else [cached],
+                relevant_address=None,
+            )
+            event_id = DBHistoryEvents(database).add_history_event(
+                write_cursor=cursor,
+                event=EvmEvent(
+                    tx_ref=parent.tx_hash, sequence_index=1,
+                    timestamp=TimestampMS(parent.timestamp * 1000), location=LOCATION_ETHEREUM,
+                    event_type=HistoryEventType.SPEND, event_subtype=HistoryEventSubType.NONE,
+                    asset=A_ETH, amount=ONE, location_label=proxy, address=implementation,
+                ),
+                mapping_values=(
+                    {HISTORY_MAPPING_KEY_STATE: mapping[case]} if case in mapping else None
+                ),
+            )
+            cursor.execute(
+                'INSERT INTO evm_tx_mappings(tx_id, value) VALUES(?, ?)', (parent_id, TX_DECODED),
+            )
+            cursor.execute(
+                'DELETE FROM key_value_cache WHERE name IN (?, ?)',
+                (DBCacheStatic.STALE_BALANCES_FROM_TS.value, DBCacheStatic.STALE_COST_BASIS_FROM_TS.value),  # noqa: E501
+            )
+
+    raw = {
+        'callType': 'delegatecall', 'traceId': '1', 'timeStamp': str(parent.timestamp),
+        'hash': str(parent.tx_hash), 'blockNumber': '1', 'from': proxy, 'to': implementation,
+        'value': str(cached.value), 'gas': str(cached.gas), 'gasUsed': str(cached.gas_used),
+    }
+    overrides: dict[str, dict[str, str]] = {
+        'call': {'callType': 'call'}, 'wrong hash': {'hash': str(make_evm_tx_hash())},
+        'wrong trace': {'traceId': '9'}, 'wrong gas': {'gasUsed': '3999'},
+        'wrong recipient': {'to': recipient}, 'wrong value': {'value': '1'},
+        'malformed': {'from': 'invalid'}, 'partial gas': {'gasUsed': '0'},
+    }
+    raw.update(overrides.get(case, {}))
+    if case == 'missing trace':
+        del raw['traceId']
+    response: list[Any] = [] if case == 'empty' else [raw]
+    if case == 'missing timestamp':
+        del raw['timeStamp']
+    elif case == 'reindexed call':
+        response = [raw | {'callType': 'call', 'traceId': '2'}]
+    elif case == 'one of two':
+        response = [raw | {'callType': 'call'}]
+    elif case == 'trace overflow':
+        response.append(raw | {'callType': 'call', 'traceId': str(2 ** 63)})
+    elif case == 'non-record':
+        response.append(None)
+    elif case in ('malformed gas', 'invalid trace'):
+        call = raw | {'callType': 'call', 'traceId': '2', 'to': recipient}
+        call['gas' if case == 'malformed gas' else 'traceId'] = 'bad'
+        response.append(call)
+    elif case == 'duplicate':
+        response.append(raw.copy())
+    elif case == 'zero delegate':
+        response.append(raw | {'traceId': '2', 'value': '0'})
+    elif case == 'zero collision':
+        response.append(raw | {'callType': 'call', 'value': '0'})
+    elif case == 'gas correction':
+        response = [
+            raw | {'callType': 'call', 'gasUsed': '4200'},
+            raw | {'traceId': '2', 'to': recipient},
+        ]
+    elif case in (
+        'both call types', 'partial', 'complete', 'missing call ID', 'duplicate calls',
+        'wrong call hash', 'broken call', 'unexplained omission', 'partial account query',
+    ):
+        call = raw | {'callType': 'call', 'traceId': '2', 'to': recipient}
+        if case == 'both call types':
+            call['traceId'] = '1'
+        elif case == 'partial':
+            call['traceId'] = '3'
+        elif case == 'missing call ID':
+            del call['traceId']
+        elif case == 'duplicate calls':
+            response.append(call | {'to': make_evm_address()})
+        elif case == 'wrong call hash':
+            call['transactionHash'] = str(make_evm_tx_hash())
+        elif case == 'broken call':
+            del call['to']
+        elif case == 'unexplained omission':
+            response.clear()
+        response.append(call)
+
+    repair = case in ('legacy', 'complete', 'zero delegate')
+    reject = not repair and case not in ('fresh', 'call', 'gas correction', 'reindexed call')
+    inquirer = ethereum_manager.node_inquirer
+    with (
+        patch.object(inquirer.etherscan, '_query', return_value=response),
+        patch.object(inquirer, '_try_indexers_with_name', side_effect=lambda func: (
+            func(inquirer.etherscan), EvmIndexer.ETHERSCAN,
+        )),
+        pytest.raises(DataIntegrityError) if reject else nullcontext(),
+    ):
+        ethereum_manager.transactions._query_and_save_internal_transactions_for_parent_hash(
+            parent_tx_hash=parent.tx_hash,
+            address=proxy if case in ('account query', 'partial account query') else None,
+        )
+
+    with database.conn.read_ctx() as cursor:
+        stored = cursor.execute(
+            'SELECT trace_id, to_address FROM evm_internal_transactions '
+            'WHERE parent_tx=? ORDER BY trace_id', (parent_id,),
+        ).fetchall()
+        retained_id = 2 if case == 'reindexed call' else 1
+        assert stored == (
+            ([] if repair or case == 'fresh' else [(retained_id, implementation)]) +
+            ([(2, recipient)] if two_cached else [])
+        )
+        if case == 'fresh':
+            return
+        assert cursor.execute(
+            'SELECT gas_used FROM evm_internal_transactions WHERE parent_tx=? AND trace_id=?',
+            (parent_id, retained_id),
+        ).fetchone() == (None if repair else ('4200' if case == 'gas correction' else '4000',))
+        assert (cursor.execute(
+            'SELECT 1 FROM history_events WHERE identifier=?', (event_id,),
+        ).fetchone() is None) is repair
+        assert (cursor.execute(
+            'SELECT 1 FROM evm_tx_mappings WHERE tx_id=? AND value=?', (parent_id, TX_DECODED),
+        ).fetchone() is None) is repair
+        for key in (DBCacheStatic.STALE_BALANCES_FROM_TS, DBCacheStatic.STALE_COST_BASIS_FROM_TS):
+            assert database.get_static_cache(cursor, key) == (
+                str(parent.timestamp * 1000) if repair else None
+            )
+
+
+@pytest.mark.parametrize('flow', ['conflict', 'api'])
+@pytest.mark.parametrize('response', ['complete', 'different trace', 'missing delegatecall'])
+def test_refresh_parent_with_filtered_traces(
+        database: DBHandler,
+        ethereum_manager: EthereumManager,
+        flow: str,
+        response: str,
+) -> None:
+    """Check all rows before replacing the parent. A real forwarding call can look identical."""
+    tx = make_ethereum_transaction(tx_hash=make_evm_tx_hash())
+    assert tx.to_address is not None
+    original = EvmInternalTransaction(
+        parent_tx_hash=tx.tx_hash, chain_id=ChainID.ETHEREUM, trace_id=1,
+        from_address=tx.to_address, to_address=make_evm_address(),
+        value=tx.value, gas=50000, gas_used=45000,
+    )
+    other = original._replace(trace_id=2, to_address=make_evm_address())
+    dbevmtx = DBEvmTx(database)
+    with database.user_write() as cursor:
+        dbevmtx.add_transactions(cursor, [tx], relevant_address=tx.from_address)
+        dbevmtx.add_or_ignore_receipt_data(
+            cursor, ChainID.ETHEREUM, _make_receipt_data(tx.tx_hash),
+        )
+        dbevmtx.add_evm_internal_transactions(cursor, [original, other], relevant_address=None)
+
+    with database.conn.read_ctx() as cursor:
+        assert [row[2] for row in cursor.execute((
+            Path(__file__).resolve().parents[3] / 'tools/scripts/find_possible_delegatecalls.sql'
+        ).read_text(encoding='utf8'))] == [1, 2]
+
+    raw = {
+        'callType': 'delegatecall', 'traceId': '1', 'timeStamp': str(tx.timestamp),
+        'blockNumber': '1', 'from': tx.to_address, 'to': original.to_address,
+        'value': str(tx.value), 'gas': '50000', 'gasUsed': '45000',
+    }
+    call = raw | {
+        'callType': 'call', 'traceId': '3' if response == 'different trace' else '2',
+        'to': other.to_address,
+    }
+    partial = response != 'complete'
+    rotki = MagicMock()
+    rotki.data.db = database
+    rotki.chains_aggregator.get_chain_manager.return_value = ethereum_manager
+    inquirer = ethereum_manager.node_inquirer
+    with (
+        patch.object(
+            inquirer.etherscan, '_query',
+            return_value=[call] if response == 'missing delegatecall' else [raw, call],
+        ),
+        patch.object(inquirer, '_try_indexers_with_name', side_effect=lambda func: (
+            func(inquirer.etherscan), EvmIndexer.ETHERSCAN,
+        )),
+        patch.object(
+            inquirer, 'get_transaction_by_hash', return_value=(tx, _make_receipt_data(tx.tx_hash)),
+        ),
+        patch.object(TransactionsService, '_services_without_credentials', return_value=set()),
+        pytest.raises(DataIntegrityError) if partial else nullcontext(),
+        patch.object(
+            ethereum_manager.transactions_decoder, 'decode_and_get_transaction_hashes',
+            return_value=[],
+        ) as decode,
+    ):
+        if flow == 'conflict':
+            assert _repull_internal_tx_data(
+                database, rotki.chains_aggregator, ChainID.ETHEREUM, tx.tx_hash,
+            ) is False
+        else:
+            TransactionsService(rotki)._decode_given_evm_tx(
+                SupportedBlockchain.ETHEREUM, tx.tx_hash, delete_custom=False,
+            )
+
+    assert decode.call_count == int(flow == 'api' and not partial)
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT trace_id FROM evm_internal_transactions ORDER BY trace_id',
+        ).fetchall() == ([(1,), (2,)] if partial else [(2,)])
 
 
 def test_empty_repull_blocked_when_db_has_internals(

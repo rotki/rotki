@@ -50,6 +50,10 @@ def add_review_options(parser: argparse.ArgumentParser) -> None:
         '--provisional', action='store_true',
         help='List numeric history disposals that consumed unpriced receipts',
     )
+    mode.add_argument(
+        '--legacy-price-failures', action='store_true',
+        help='List legacy events interrupted by a missing quote, including zero differences',
+    )
     parser.add_argument('--asset', help='List groups for this asset identifier')
     parser.add_argument('--counterparty', help='List groups for this counterparty')
     parser.add_argument('--kind', help='List groups with this event type/subtype')
@@ -193,23 +197,47 @@ def _show_rules(
               f"{' '.join(fields)} treatment={treatment}{events}")
 
 
-def _provisional_details(directory: Path, manifest: dict[str, Any]) -> dict[str, Any]:
-    """This read-only list uses only history.json and its capture or replay manifest."""
+def _report_details(
+        directory: Path,
+        manifest: dict[str, Any],
+        legacy: bool,
+) -> dict[str, Any]:
+    """Only the requested report and its digest are needed for a read-only list."""
     if (directory / 'failure.json').exists():
         raise ValueError('This run had a worker failure. Choose a completed run.')
     if not isinstance(manifest, dict) or manifest.get('version') != FORMAT_VERSION:
         raise ValueError('Unsupported PnL run format.')
-    files = manifest.get('replay_files' if 'baseline_files' in manifest else 'files')
-    data = (directory / 'history.json').read_bytes()
-    if (
-        not isinstance(files, dict) or
-        files.get('history.json') != hashlib.sha256(data).hexdigest()
-    ):
-        raise ValueError('The history.json report differs from the saved manifest.')
-    history = json.loads(data)
-    if failures := history['failures']:
-        raise ValueError('Incomplete PnL history. ' + ' '.join(failures))
-    return history['details']
+    if 'baseline_files' in manifest:
+        files = manifest.get('baseline_files' if legacy else 'replay_files')
+        if legacy:
+            directory = directory.parent  # Replays reuse the capture's legacy report.
+    else:
+        files = manifest.get('files')
+    name = 'legacy.json' if legacy else 'history.json'
+    data = (directory / name).read_bytes()
+    if not isinstance(files, dict) or files.get(name) != hashlib.sha256(data).hexdigest():
+        raise ValueError(f'The {name} report differs from the saved manifest.')
+    report = json.loads(data)
+    if failures := report['failures']:
+        raise ValueError(f'Incomplete PnL report in {name}. ' + ' '.join(failures))
+    return report['details']
+
+
+def _show_legacy_price_failures(details: dict[str, Any], limit: int, asset: str | None) -> None:
+    if (failures := details.get('price_failures')) is None:
+        raise ValueError('This capture predates legacy price failure tracing.')
+    count = 0
+    for row in failures:
+        if asset and asset not in (row['asset'], row['from_asset'], row['to_asset']):
+            continue
+        count += 1
+        if count <= limit:
+            status = f"partial, rows={row['processed']}" if row['processed'] else 'no rows'
+            period = ', before period' if row['before_period'] else ''
+            print(f"  {row['group']!r} at {row['location']!r}, source {row['event_id']} "
+                  f"{row['asset']!r} at {row['timestamp_ms']} ms [{status}{period}]")
+            print(f"    Missing {row['from_asset']!r} to {row['to_asset']!r} at {row['time']} s")
+    print(f'{count} matching legacy price {"failure" if count == 1 else "failures"}.')
 
 
 def _show_provisional(
@@ -332,12 +360,18 @@ def review(args: argparse.Namespace) -> int:
         args.asset, args.kind, args.change, args.counterparty, args.unreviewed,
     )):
         raise ValueError('Use list filters only when listing cases.')
-    if args.provisional and any((args.kind, args.change, args.counterparty, args.unreviewed)):
-        raise ValueError('Only --asset can filter provisional disposals.')
+    if (args.provisional or args.legacy_price_failures) and any((
+        args.kind, args.change, args.counterparty, args.unreviewed,
+    )):
+        raise ValueError('Only --asset can filter price diagnostics.')
     directory = args.run.resolve()
     run_manifest = _read(directory / 'manifest.json')
-    if args.provisional:
-        _show_provisional(_provisional_details(directory, run_manifest), args.limit, args.asset)
+    if args.provisional or args.legacy_price_failures:
+        details = _report_details(directory, run_manifest, legacy=args.legacy_price_failures)
+        if args.provisional:
+            _show_provisional(details, args.limit, args.asset)
+        else:
+            _show_legacy_price_failures(details, args.limit, args.asset)
         return 0
     replay = 'baseline_files' in run_manifest
     root = directory.parent if replay else directory

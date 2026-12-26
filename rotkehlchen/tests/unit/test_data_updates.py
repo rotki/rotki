@@ -9,9 +9,10 @@ from unittest.mock import MagicMock, patch
 import pytest
 from packaging.version import Version
 
+from rotkehlchen.accounting.cost_basis.rules import CostBasisRules
 from rotkehlchen.assets.asset import EvmToken
 from rotkehlchen.assets.spam_assets import update_spam_assets as real_update_spam_assets
-from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings
+from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAccountingTreatment
 from rotkehlchen.chain.evm.constants import ZERO_ADDRESS
 from rotkehlchen.chain.evm.types import NodeName, WeightedNode
 from rotkehlchen.chain.mixins.rpc_nodes import RPCManagerMixin, RPCNode, SolanaNodeCapabilities
@@ -21,8 +22,10 @@ from rotkehlchen.constants.resolver import evm_address_to_identifier
 from rotkehlchen.db.accounting_rules import DBAccountingRules
 from rotkehlchen.db.addressbook import DBAddressbook
 from rotkehlchen.db.cache import DBCacheStatic
+from rotkehlchen.db.constants import ConflictType
 from rotkehlchen.db.filtering import AccountingRulesFilterQuery, AddressbookFilterQuery
-from rotkehlchen.db.unresolved_conflicts import ConflictType
+from rotkehlchen.db.history_events import DBHistoryEvents
+from rotkehlchen.db.unresolved_conflicts import DBRemoteConflicts
 from rotkehlchen.db.updates import (
     PENDING_RPC_NODES_UPDATE,
     SPAM_ASSETS_UPDATE_BATCH_SIZE,
@@ -40,7 +43,7 @@ from rotkehlchen.locations.types import deserialize_location_identifier
 from rotkehlchen.tasks.manager import TaskManager
 from rotkehlchen.tasks.utils import prefetch_scheduler_task_timestamps
 from rotkehlchen.tests.api.test_connector_asset_mappings import NUM_PACKAGED_ASSETS_MAPPINGS
-from rotkehlchen.tests.utils.factories import make_evm_address
+from rotkehlchen.tests.utils.factories import make_ethereum_event, make_evm_address
 from rotkehlchen.tests.utils.messages import consume_warnings
 from rotkehlchen.tests.utils.mock import MockResponse
 from rotkehlchen.types import (
@@ -1375,6 +1378,313 @@ def test_accounting_rules_updates(data_updater: RotkiDataUpdater) -> None:
             'counterparty': 'test_counterparty',
         },
     ]
+
+
+@pytest.mark.parametrize('edit', ['none', 'flags', 'link'])
+@pytest.mark.parametrize('existing_profile', [True, False])
+@pytest.mark.parametrize('db_settings', [{'include_crypto2crypto': False}])
+def test_accounting_rule_default_upgrade(
+        data_updater: RotkiDataUpdater,
+        edit: str,
+        existing_profile: bool,
+) -> None:
+    """An ordinary remote update must preserve both type-level edits and event overrides."""
+    database = data_updater.user_db
+    rules = DBAccountingRules(database)
+    old = {
+        'event_type': (kind := HistoryEventType.WITHDRAWAL).serialize(),
+        'event_subtype': (subtype := HistoryEventSubType.REDEEM_WRAPPED).serialize(),
+        'counterparty': None, 'taxable': False, 'count_cost_basis_pnl': False,
+        'count_entire_amount_spend': False, 'accounting_treatment': None,
+    }
+    new = old | {'accounting_treatment': 'basis transfer'}
+
+    def apply(version: int, data: dict[str, Any]) -> None:
+        def fetch(url: str, is_json: bool) -> dict[str, Any]:
+            assert is_json
+            return {'accounting_rules': [old if url.endswith('/v1.json') else data]}
+
+        with patch('rotkehlchen.db.updates.query_file', side_effect=fetch):
+            assert data_updater.update_single(
+                UpdateType.ACCOUNTING_RULES, version - 1, version, {},
+            )
+
+    if existing_profile:  # Existing installations have the version but no recorded default.
+        rules.add_accounting_rule(
+            event_type=kind, event_subtype=subtype, counterparty=None, links={},
+            rule=BaseEventSettings(False, False, False),
+        )
+        with database.user_write() as cursor:
+            cursor.execute(
+                'INSERT OR REPLACE INTO settings(name, value) VALUES (?, ?)',
+                (UpdateType.ACCOUNTING_RULES.serialize(), 1),
+            )
+    else:
+        apply(1, old)
+
+    original = CostBasisRules(database).resolve_info(None, kind, subtype)
+    assert original is not None
+    if edit != 'none':
+        rules.update_accounting_rule(
+            identifier=original.identifier, event_type=kind, event_subtype=subtype,
+            counterparty=None,
+            rule=BaseEventSettings(
+                taxable=edit == 'flags', count_entire_amount_spend=False,
+                count_cost_basis_pnl=edit == 'flags',
+                accounting_treatment=TxAccountingTreatment.SWAP if edit == 'flags' else None,
+            ),
+            links={'taxable': 'include_crypto2crypto'} if edit == 'link' else {},
+        )
+    with database.user_write() as cursor:
+        event_id = DBHistoryEvents(database).add_history_event(cursor, make_ethereum_event(
+            index=1, event_type=kind, event_subtype=subtype,
+        ))
+    assert event_id is not None
+    override_id = rules.add_accounting_rule(
+        event_type=kind, event_subtype=subtype, counterparty=None, event_ids=[event_id],
+        rule=BaseEventSettings(True, True, True), links={},
+    )
+    for _ in range(2):
+        apply(2, new)
+        with database.conn.read_ctx() as cursor:
+            assert data_updater._check_for_last_version(cursor, UpdateType.ACCOUNTING_RULES) == 2
+            assert list(cursor.execute('SELECT local_id FROM unresolved_remote_conflicts')) == (
+                [] if edit == 'none' else [(original.identifier,)]
+            )
+
+    database.disconnect()
+    database._connect()
+    effective = CostBasisRules(database)
+    override = effective.resolve_info(event_id, kind, subtype)
+    assert override is not None and override.identifier == override_id
+    current = effective.resolve_info(None, kind, subtype)
+    assert current is not None
+    if edit == 'none':
+        assert current.rule.accounting_treatment == TxAccountingTreatment.BASIS_TRANSFER
+        assert current.links == {}
+    elif edit == 'flags':
+        assert current.rule.taxable and current.rule.count_cost_basis_pnl
+        assert current.rule.accounting_treatment == TxAccountingTreatment.SWAP
+    else:
+        assert current.links == {'taxable': 'include_crypto2crypto'}
+        assert current.rule.accounting_treatment is None
+
+    # Only the newest remote choice should be offered if another update arrives.
+    apply(3, new | {'count_cost_basis_pnl': True})
+    if edit != 'none':
+        with database.conn.read_ctx() as cursor:
+            conflict, = cursor.execute(
+                'SELECT local_id, remote_data FROM unresolved_remote_conflicts',
+            )
+            assert conflict[0] == original.identifier
+            assert json.loads(conflict[1])['count_cost_basis_pnl'] is True
+        DBRemoteConflicts(database).solve_accounting_rule_conflicts([
+            (original.identifier, 'remote'),
+        ])
+
+    current = CostBasisRules(database).resolve_info(None, kind, subtype)
+    assert current is not None and current.rule.count_cost_basis_pnl
+    assert current.rule.accounting_treatment == TxAccountingTreatment.BASIS_TRANSFER
+    assert current.links == {}
+
+
+@pytest.mark.parametrize('db_settings', [{'include_crypto2crypto': False}])
+def test_accounting_rule_default_links(data_updater: RotkiDataUpdater) -> None:
+    """Compare raw flags even when the linked setting currently yields a different value."""
+    database = data_updater.user_db
+    original = ACCOUNTING_RULES_DATA['accounting_rules'][0]
+    updated = original | {'links': {'taxable': 'include_gas_costs'}}
+    data_updater.update_accounting_rules([original], version=1)
+    data_updater.update_accounting_rules([updated], version=2)
+    rules = DBAccountingRules(database)
+    (current,), _ = rules.query_rules(AccountingRulesFilterQuery.make())
+    assert current.links == updated['links']
+    assert current.rule.count_cost_basis_pnl
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute('SELECT 1 FROM unresolved_remote_conflicts').fetchone() is None
+
+    # A decision to keep the local rule survives re-delivery of the same default.
+    rules.update_accounting_rule(
+        identifier=current.identifier, event_type=current.event_key[0],
+        event_subtype=current.event_key[1], counterparty=current.event_key[2],
+        rule=BaseEventSettings(False, False, False), links={},
+    )
+    data_updater.update_accounting_rules([original], version=3)
+    with database.conn.read_ctx() as cursor:
+        assert list(cursor.execute('SELECT local_id FROM unresolved_remote_conflicts')) == [
+            (current.identifier,),
+        ]
+    DBRemoteConflicts(database).solve_accounting_rule_conflicts([(current.identifier, 'local')])
+    data_updater.update_accounting_rules([original], version=3)
+    (kept,), _ = rules.query_rules(AccountingRulesFilterQuery.make())
+    assert kept.links == {} and not kept.rule.taxable
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute('SELECT 1 FROM unresolved_remote_conflicts').fetchone() is None
+
+    with (
+        patch.object(data_updater, '_get_remote_info_json', return_value={
+            'accounting_rules': {'latest': 1},
+        }),
+        patch('rotkehlchen.db.updates.query_file', return_value={'accounting_rules': [updated]}),
+    ):
+        data_updater.reset_accounting_rules()
+    (reset,), _ = rules.query_rules(AccountingRulesFilterQuery.make())
+    assert reset.links == updated['links']
+    data_updater.update_accounting_rules([original], version=2)
+    (advanced,), _ = rules.query_rules(AccountingRulesFilterQuery.make())
+    assert advanced.links == original['links']
+    assert not advanced.rule.count_cost_basis_pnl
+
+
+def test_accounting_rule_default_recovery(data_updater: RotkiDataUpdater) -> None:
+    """An incomplete previous release cannot prove which flags are safe to overwrite."""
+    database = data_updater.user_db
+    original = ACCOUNTING_RULES_DATA['accounting_rules'][1]
+    incoming = original | {'accounting_treatment': 'basis transfer'}
+    data_updater.update_accounting_rules([original], version=1)
+    with database.user_write() as cursor:
+        cursor.execute(
+            'DELETE FROM key_value_cache WHERE name=?',
+            (DBCacheStatic.ACCOUNTING_RULE_DEFAULTS.value,),
+        )
+        cursor.execute(
+            'INSERT OR REPLACE INTO settings(name, value) VALUES (?, ?)',
+            (UpdateType.ACCOUNTING_RULES.serialize(), 2),
+        )
+    for missing in ({}, {'accounting_rules': [{'event_type': 'spend'}]}):
+        with patch('rotkehlchen.db.updates.query_file', side_effect=[
+            {'accounting_rules': [incoming]}, {'accounting_rules': [original]}, missing,
+        ]):
+            assert not data_updater.update_single(UpdateType.ACCOUNTING_RULES, 2, 3, {})
+
+        with database.conn.read_ctx() as cursor:
+            assert data_updater._check_for_last_version(cursor, UpdateType.ACCOUNTING_RULES) == 2
+            assert cursor.execute('SELECT accounting_treatment FROM accounting_rules').fetchone() == (None,)  # noqa: E501
+            assert database.get_static_cache(
+                cursor, DBCacheStatic.ACCOUNTING_RULE_DEFAULTS,
+            ) is None
+
+
+@pytest.mark.parametrize('change', ['edit', 'import', 'renumber', 'same key'])
+def test_accounting_conflict_tracks_rule_key(data_updater: RotkiDataUpdater, change: str) -> None:
+    """An old remote choice must never overwrite a different rule that reused the local ID."""
+    rules = DBAccountingRules(data_updater.user_db)
+    local_id = rules.add_accounting_rule(
+        event_type=HistoryEventType.SPEND,
+        event_subtype=HistoryEventSubType.RETURN_WRAPPED,
+        counterparty='test_counterparty',
+        rule=BaseEventSettings(True, False, False), links={},
+    )
+    data_updater.update_accounting_rules([ACCOUNTING_RULES_DATA['accounting_rules'][1]], 1)
+    with data_updater.user_db.conn.read_ctx() as cursor:
+        assert list(cursor.execute('SELECT local_id FROM unresolved_remote_conflicts')) == [
+            (local_id,),
+        ]
+
+    if change in ('edit', 'same key'):
+        rules.update_accounting_rule(
+            identifier=local_id, event_type=HistoryEventType.SPEND,
+            event_subtype=HistoryEventSubType.RETURN_WRAPPED,
+            counterparty='other' if change == 'edit' else 'test_counterparty',
+            rule=BaseEventSettings(True, False, True), links={},
+        )
+    else:
+        original = rules.get_accounting_rules_and_properties()['accounting_rules'][local_id]
+        imported = {local_id: original | {'counterparty': 'other'}}
+        if change == 'renumber':
+            imported[local_id + 1] = original
+
+        assert rules.import_accounting_rules(imported, {}) == (True, '')
+
+    with data_updater.user_db.conn.read_ctx() as cursor:
+        assert list(cursor.execute('SELECT local_id FROM unresolved_remote_conflicts')) == {
+            'edit': [],
+            'import': [],
+            'renumber': [(local_id + 1,)],
+            'same key': [(local_id,)],
+        }[change]
+
+    DBRemoteConflicts(data_updater.user_db).solve_all_conflicts('remote')
+    with data_updater.user_db.conn.read_ctx() as cursor:
+        assert dict(cursor.execute('SELECT counterparty, taxable FROM accounting_rules')) == {
+            'edit': {'other': True},
+            'import': {'other': True},
+            'renumber': {'other': True, 'test_counterparty': False},
+            'same key': {'test_counterparty': False},
+        }[change]
+
+
+@pytest.mark.parametrize('bad_update', [
+    {'accounting_treatment': False},
+    {'accounting_treatment': []},
+    {'accounting_treatment': ''},
+])
+def test_invalid_accounting_treatment(data_updater: RotkiDataUpdater, bad_update: dict) -> None:
+    """Only an explicit null can remove a published treatment."""
+    database = data_updater.user_db
+    original = ACCOUNTING_RULES_DATA['accounting_rules'][1] | {'accounting_treatment': 'swap'}
+    with patch('rotkehlchen.db.updates.query_file', return_value={'accounting_rules': [original]}):
+        assert data_updater.update_single(UpdateType.ACCOUNTING_RULES, 0, 1, {})
+
+    with (
+        patch('rotkehlchen.db.updates.query_file', return_value={
+            'accounting_rules': [original | bad_update],
+        }),
+        patch.object(data_updater, '_get_remote_info_json', return_value={
+            'accounting_rules': {'latest': 1},
+        }),
+    ):
+        assert not data_updater.update_single(UpdateType.ACCOUNTING_RULES, 1, 2, {})
+        with pytest.raises(RemoteError):
+            data_updater.reset_accounting_rules()
+
+    (current,), _ = DBAccountingRules(database).query_rules(AccountingRulesFilterQuery.make())
+    assert current.rule.accounting_treatment == TxAccountingTreatment.SWAP
+    with database.conn.read_ctx() as cursor:
+        assert data_updater._check_for_last_version(cursor, UpdateType.ACCOUNTING_RULES) == 1
+
+
+@pytest.mark.parametrize('limits', [
+    {'1': []},
+    {'1': {'min_version': 'invalid'}},
+    {'1': {'max_version': False}},
+])
+def test_invalid_historical_accounting_limits(
+        data_updater: RotkiDataUpdater,
+        limits: dict,
+) -> None:
+    """Invalid earlier limits must leave the baseline unknown and the update pending."""
+    with (
+        patch('rotkehlchen.db.updates.query_file', return_value=ACCOUNTING_RULES_DATA),
+        patch.object(data_updater, '_get_remote_info_json', return_value={
+            'accounting_rules': {'latest': 2, 'limits': limits},
+        }),
+    ):
+        assert not data_updater.update_single(UpdateType.ACCOUNTING_RULES, 1, 2, limits)
+        with pytest.raises(RemoteError):
+            data_updater.reset_accounting_rules()
+
+    with data_updater.user_db.conn.read_ctx() as cursor:
+        assert data_updater.user_db.get_static_cache(
+            cursor, DBCacheStatic.ACCOUNTING_RULE_DEFAULTS,
+        ) is None
+        assert cursor.execute('SELECT 1 FROM accounting_rules').fetchone() is None
+
+
+@pytest.mark.parametrize('metadata', [
+    {},
+    {'accounting_rules': {'latest': True}},
+    {'accounting_rules': {'latest': 1, 'limits': []}},
+])
+def test_reset_invalid_accounting_metadata(data_updater: RotkiDataUpdater, metadata: dict) -> None:
+    with (
+        patch.object(data_updater, '_get_remote_info_json', return_value=metadata),
+        patch('rotkehlchen.db.updates.query_file', return_value=ACCOUNTING_RULES_DATA) as fetch,
+        pytest.raises(RemoteError),
+    ):
+        data_updater.reset_accounting_rules()
+
+    fetch.assert_not_called()
 
 
 def test_reset_accounting_rules(data_updater: RotkiDataUpdater) -> None:

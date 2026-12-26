@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any, Final
 
 from rotkehlchen.constants import ZERO
 from rotkehlchen.db.cache import DBCacheStatic
+from rotkehlchen.db.event_metrics import BALANCE_REPLAY_SEQUENCE
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.data_issues.bucket_state import BucketKey, make_bucket_key
 from rotkehlchen.history.data_issues.constants import OPEN_ISSUE_STATES, IssueKind
@@ -118,10 +119,10 @@ def get_missing_cost_basis_contexts(
         '    SELECT '
         '        d.location, d.location_label, d.protocol, d.asset, '
         '        d.id, d.event_identifier, d.ts_start, d.payload_json, '
-        '        he.sequence_index, '
+        f'        {BALANCE_REPLAY_SEQUENCE} AS sequence_index, '
         '        ROW_NUMBER() OVER ('
         '            PARTITION BY d.location, d.location_label, d.protocol, d.asset '
-        '            ORDER BY d.ts_start, he.sequence_index, '
+        f'            ORDER BY d.ts_start, {BALANCE_REPLAY_SEQUENCE}, '
         '                     he.identifier, d.id'
         '        ) AS rn, '
         '        COUNT(*) OVER ('
@@ -177,7 +178,7 @@ def get_missing_cost_basis_contexts(
         'SELECT '
         '    s.location, s.location_label, s.protocol, s.asset, '
         '    s.event_identifier, s.event_timestamp, s.negative_amount, '
-        '    he.group_identifier, he.sequence_index, '
+        f'    he.group_identifier, {BALANCE_REPLAY_SEQUENCE}, '
         '    ('
         '        SELECT d.id FROM data_issues d '
         '        WHERE d.kind = ? '

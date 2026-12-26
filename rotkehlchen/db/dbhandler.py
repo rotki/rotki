@@ -36,6 +36,11 @@ from rotkehlchen.chain.bitcoin.xpub import (
     deserialize_derivation_path_for_db,
     deserialize_xpub_type_from_db,
 )
+from rotkehlchen.chain.ethereum.modules.eigenlayer.constants import (
+    CPT_EIGENLAYER,
+    EIGENPOD_DELAYED_WITHDRAWAL_ROUTER,
+    EIGENPOD_MANAGER,
+)
 from rotkehlchen.chain.evm.liquidity_positions import POSITION_PREFIXES
 from rotkehlchen.chain.evm.types import NodeName, WeightedNode
 from rotkehlchen.chain.gnosis.constants import BRIDGE_QUERIED_ADDRESS_PREFIX
@@ -171,6 +176,7 @@ from rotkehlchen.locations.chains import (
 from rotkehlchen.locations.constants import (
     LOCATION_BINANCE,
     LOCATION_BINANCEUS,
+    LOCATION_ETHEREUM,
     LOCATION_EXTERNAL,
     LOCATION_KRAKEN,
     LOCATION_SOLANA,
@@ -1081,6 +1087,7 @@ class DBHandler:
     @staticmethod
     def _deserialize_static_cache_value(name: DBCacheStatic, value: str) -> Timestamp | str:
         if name in (  # Return string for these cache entries, timestamp for all others
+            DBCacheStatic.ACCOUNTING_RULE_DEFAULTS,
             DBCacheStatic.DOCKER_DEVICE_INFO,
             DBCacheStatic.GNOSIS_PAY_SAFE_MIGRATION,
             DBCacheStatic.MONERIUM_OAUTH_CREDENTIALS,
@@ -1114,6 +1121,7 @@ class DBHandler:
             self,
             cursor: DBCursor,
             name: Literal[
+                DBCacheStatic.ACCOUNTING_RULE_DEFAULTS,
                 DBCacheStatic.CURRENT_BALANCE_DETECTION_CURSOR,
                 DBCacheStatic.DOCKER_DEVICE_INFO,
                 DBCacheStatic.ETHERSCAN_API_KEY_TIER,
@@ -2162,11 +2170,16 @@ class DBHandler:
         min_ts: int | None = None
         event_ids: list[int] = []
         for chunk, placeholders in get_query_chunks(data=list(dict.fromkeys(group_identifiers))):
-            for event_id, event_ts in write_cursor.execute(
-                f'SELECT identifier, timestamp FROM history_events '
-                f'WHERE group_identifier IN ({placeholders})',
-                chunk,
+            for event_id, event_ts, address in write_cursor.execute(
+                f'SELECT h.identifier, h.timestamp, c.address FROM history_events h '
+                f'LEFT JOIN chain_events_info c ON c.identifier=h.identifier '
+                f'AND c.counterparty=? AND h.location=? '
+                f'WHERE h.group_identifier IN ({placeholders})',
+                (CPT_EIGENLAYER, LOCATION_ETHEREUM, *chunk),
             ):
+                # Ignoring deployment or queue evidence changes historical wallet effects.
+                if address in (EIGENPOD_MANAGER, EIGENPOD_DELAYED_WITHDRAWAL_ROUTER):
+                    include_balances = True
                 event_ids.append(event_id)
                 if min_ts is None or event_ts < min_ts:
                     min_ts = event_ts

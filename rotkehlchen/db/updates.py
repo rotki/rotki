@@ -4,7 +4,7 @@ import json
 import logging
 import os
 from itertools import batched
-from typing import TYPE_CHECKING, Any, Final, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, get_args
 
 import requests
 import rsqlite
@@ -15,15 +15,13 @@ from sqlcipher3 import dbapi2 as sqlcipher  # pylint: disable=no-name-in-module
 from rotkehlchen.api.websockets.typedefs import UserMessageRecord, WSMessageType
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.assets.spam_assets import update_spam_assets
-from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAccountingTreatment
 from rotkehlchen.chain.evm.types import NodeName
 from rotkehlchen.concurrency import checkpoint
 from rotkehlchen.db.accounting_rules import DBAccountingRules
 from rotkehlchen.db.addressbook import DBAddressbook
 from rotkehlchen.db.cache import DBCacheStatic
-from rotkehlchen.db.filtering import AccountingRulesFilterQuery
 from rotkehlchen.db.settings import CachedSettings
-from rotkehlchen.db.unresolved_conflicts import ConflictType, DBRemoteConflicts
+from rotkehlchen.db.unresolved_conflicts import DBRemoteConflicts, build_rule_from_remote_data
 from rotkehlchen.errors.asset import UnknownAsset
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import InputError, RemoteError, cause_for_undecodable_body
@@ -55,10 +53,17 @@ if TYPE_CHECKING:
 
     from rotkehlchen.accounting.accountant import Accountant
     from rotkehlchen.chain.aggregator import ChainsAggregator
+    from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings
     from rotkehlchen.db.dbhandler import DBCursor, DBHandler
     from rotkehlchen.user_messages import MessagesAggregator
 
-from .constants import NO_ACCOUNTING_COUNTERPARTY, UpdateType
+from .constants import (
+    LINKABLE_ACCOUNTING_PROPERTIES,
+    LINKABLE_ACCOUNTING_SETTINGS_NAME,
+    NO_ACCOUNTING_COUNTERPARTY,
+    ConflictType,
+    UpdateType,
+)
 
 logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
@@ -84,26 +89,61 @@ PENDING_RPC_NODES_UPDATE: Final = 'pending_rpc_nodes_update'
 SPAM_ASSETS_UPDATE_BATCH_SIZE: Final = 10
 
 
-def _deserialize_accounting_rule(
-        rule_data: dict[str, Any],
-) -> tuple[HistoryEventType, HistoryEventSubType, str, BaseEventSettings]:
-    """Deserialize a single accounting rule entry coming from the remote data repo.
+class _RemoteRule(NamedTuple):
+    event_type: HistoryEventType
+    event_subtype: HistoryEventSubType
+    counterparty: str
+    settings: BaseEventSettings
+    data: dict[str, Any]
 
-    May raise:
-    - KeyError: if an expected key is missing from the remote data.
-    - DeserializationError: if a value can not be deserialized.
-    """
-    return (
-        HistoryEventType.deserialize(rule_data['event_type']),
-        HistoryEventSubType.deserialize(rule_data['event_subtype']),
-        rule_data['counterparty'] if rule_data['counterparty'] is not None else NO_ACCOUNTING_COUNTERPARTY,  # noqa: E501
-        BaseEventSettings(
-            taxable=rule_data['taxable'],
-            count_entire_amount_spend=rule_data['count_entire_amount_spend'],
-            count_cost_basis_pnl=rule_data['count_cost_basis_pnl'],
-            accounting_treatment=TxAccountingTreatment.deserialize(rule_data['accounting_treatment']) if rule_data['accounting_treatment'] else None,  # noqa: E501
-        ),
-    )
+    @property
+    def properties(self) -> tuple[Any, ...]:
+        """Compare stored flags and links separately from their effective setting values."""
+        return (*self.settings.serialize_for_db(), self.data.get('links', {}))
+
+
+def _accounting_rules_by_key(
+        data: list[dict[str, Any]],
+) -> dict[tuple[str, str, str], _RemoteRule]:
+    """The last published definition of each type-level rule wins."""
+    if not isinstance(data, list):
+        raise RemoteError('Invalid accounting rules list', cause=FailureCause.BAD_DATA)
+
+    rules = {}
+    for entry in data:
+        checkpoint()
+        try:
+            if (
+                not isinstance(entry, dict) or
+                not isinstance(entry['counterparty'], str | None) or
+                not isinstance(links := entry.get('links', {}), dict) or
+                any(not isinstance(entry[prop], bool) for prop in get_args(LINKABLE_ACCOUNTING_PROPERTIES)) or  # noqa: E501
+                any(
+                    prop not in get_args(LINKABLE_ACCOUNTING_PROPERTIES) or
+                    name not in get_args(LINKABLE_ACCOUNTING_SETTINGS_NAME)
+                    for prop, name in links.items()
+                )
+            ):
+                raise DeserializationError('Invalid accounting rule properties')
+
+            rule = _RemoteRule(
+                event_type=HistoryEventType.deserialize(entry['event_type']),
+                event_subtype=HistoryEventSubType.deserialize(entry['event_subtype']),
+                counterparty=entry['counterparty'] if entry['counterparty'] is not None else NO_ACCOUNTING_COUNTERPARTY,  # noqa: E501
+                settings=build_rule_from_remote_data(entry),
+                data=entry,
+            )
+        except (KeyError, DeserializationError) as e:
+            # Missing definitions could make an older default look authoritative.
+            raise RemoteError(
+                f'Failed to read remote accounting rule due to {e!s}', cause=FailureCause.BAD_DATA,
+            ) from e
+
+        rules[
+            rule.event_type.serialize(), rule.event_subtype.serialize(), rule.counterparty,
+        ] = rule
+
+    return rules
 
 
 class RotkiDataUpdater:
@@ -215,6 +255,9 @@ class RotkiDataUpdater:
             # At this point we can apply the update. Type ignore is due to different sigs of data
             checkpoint()
             try:
+                if update_type == UpdateType.ACCOUNTING_RULES and from_version > 0:
+                    self._seed_accounting_defaults(from_version, limits)
+
                 self.update_type_mappings[update_type](updated_data, update_version)  # type: ignore
             except REMOTE_UPDATE_ERRORS:
                 log.exception(
@@ -350,79 +393,152 @@ class RotkiDataUpdater:
                 new_default_nodes,
             )
 
+    def _seed_accounting_defaults(self, version: int, limits: dict[str, dict]) -> None:
+        """For profiles predating the cache, recover published defaults once before updating.
+        Never assume that the rules currently stored by the user are the original defaults.
+        """
+        with self.user_db.conn.read_ctx() as cursor:
+            if self.user_db.get_static_cache(cursor, DBCacheStatic.ACCOUNTING_RULE_DEFAULTS) is not None:  # noqa: E501
+                return
+
+        _, previous = self._fetch_accounting_rules(version, limits)
+        with self.user_db.conn.write_ctx() as cursor:
+            cursor.execute(
+                'INSERT OR IGNORE INTO key_value_cache(name, value) VALUES (?, ?)',
+                (
+                    DBCacheStatic.ACCOUNTING_RULE_DEFAULTS.value,
+                    json.dumps([rule.data for rule in previous.values()]),
+                ),
+            )
+
     def update_accounting_rules(
             self,
             data: list[dict[str, Any]],
             version: int,
-            force_updates: bool = True,
+            force_updates: bool = False,
     ) -> None:
-        """
-        Add remote rules to the user database. In case of conflict we notify the user sending
-        a ws message unless this is a forced update.
-
-        The issue with not using forced updates is that we can't replace/edit older rules other
-        than just updating them until this accounting rule updating methodology is rethought.
-        https://github.com/orgs/rotki/projects/11?pane=issue&itemId=96831912
-
-        So at the moment the only way to update a rule is to just rewrite it with different
-        attributes and have it update.
-        TODO: This is hacky. At the moment it's always force updating.
-        """
-        log.info(f'Applying update for accounting rules to v{version}')
+        """Advance untouched defaults and offer conflicting updates for review."""
+        log.info('Applying update for accounting rules to v%s', version)
         rules_db = DBAccountingRules(self.user_db)
         serialized_type = ConflictType.ACCOUNTING_RULE.serialize_for_db()
         conflicts = []
-        for rule_data in data:
-            checkpoint()
-            try:
-                event_type, event_subtype, counterparty, rule = _deserialize_accounting_rule(rule_data)  # noqa: E501
-            except (KeyError, DeserializationError) as e:
-                log.error(f'Failed to read key {e} while iterating new accounting rules')
-                continue
+        incoming = _accounting_rules_by_key(data)
+        with self.user_db.user_write() as cursor:
+            defaults = _accounting_rules_by_key(json.loads(self.user_db.get_static_cache(
+                cursor, DBCacheStatic.ACCOUNTING_RULE_DEFAULTS,
+            ) or '[]'))
+            for key, remote in incoming.items():
+                checkpoint()
+                row = cursor.execute(
+                    'SELECT identifier, taxable, count_entire_amount_spend, count_cost_basis_pnl, '
+                    'accounting_treatment, (SELECT json_group_object(property_name, setting_name) '
+                    'FROM linked_rules_properties WHERE accounting_rule=a.identifier) '
+                    'FROM accounting_rules AS a WHERE type=? AND subtype=? AND counterparty=? '
+                    'AND is_event_specific=0', key,
+                ).fetchone()
+                if row is None:
+                    rules_db.add_accounting_rule(
+                        write_cursor=cursor, event_type=remote.event_type,
+                        event_subtype=remote.event_subtype, counterparty=remote.counterparty,
+                        rule=remote.settings, links=remote.data.get('links', {}),
+                    )
+                    continue
 
-            try:
-                rules_db.add_accounting_rule(
-                    event_type=event_type,
-                    event_subtype=event_subtype,
-                    counterparty=counterparty,
-                    rule=rule,
-                    links=rule_data.get('links', {}),
-                    force_update=force_updates,
-                )
-            except InputError as e:
-                # there is a conflict in the rule. Notify the frontend about it
-                rules, _ = rules_db.query_rules_and_serialize(
-                    filter_query=AccountingRulesFilterQuery.make(
-                        event_types=[event_type],
-                        event_subtypes=[event_subtype],
-                        counterparties=[counterparty],
-                    ),
-                )
-                if len(rules) == 1:  # can be either 0 or 1
-                    conflicts.append((
-                        rules[0]['identifier'],
-                        json.dumps(rule_data),
-                        serialized_type,
-                    ))
+                local = (*row[1:5], json.loads(row[5]))
+                previous = defaults.get(key)
+                if (
+                    not force_updates and local != remote.properties and
+                    previous is not None and previous.properties == remote.properties
+                ):
+                    continue  # Keep a pending conflict or a decision to retain the local rule.
 
-                log.debug(f'Failed to add accounting rule {rule_data} due to {e}')
-                continue
+                cursor.execute(
+                    'DELETE FROM unresolved_remote_conflicts WHERE type=? AND local_id=?',
+                    (serialized_type, row[0]),
+                )
+                if local == remote.properties:
+                    continue
+
+                if not force_updates and (previous is None or local != previous.properties):
+                    conflicts.append((row[0], json.dumps(remote.data), serialized_type))
+                    continue
+
+                rules_db.update_accounting_rule(
+                    cursor=cursor, identifier=row[0], event_type=remote.event_type,
+                    event_subtype=remote.event_subtype, counterparty=remote.counterparty,
+                    rule=remote.settings, links=remote.data.get('links', {}),
+                )
+
+            if conflicts:
+                DBRemoteConflicts.save_conflicts(cursor, conflicts)
+
+            defaults.update(incoming)
+            self.user_db.set_static_cache(
+                write_cursor=cursor, name=DBCacheStatic.ACCOUNTING_RULE_DEFAULTS,
+                value=json.dumps([rule.data for rule in defaults.values()]),
+            )
 
         self._clear_cached_accounting_rule_statuses()
-        if len(conflicts) == 0:
-            return
-
-        checkpoint()
-        conflicts_db = DBRemoteConflicts(self.user_db)
-        conflicts_db.save_conflicts(conflicts=conflicts)
-        self.msg_aggregator.add_message(
-            message_type=WSMessageType.ACCOUNTING_RULE_CONFLICT,
-            data={'num_of_conflicts': len(conflicts)},
-        )
+        if conflicts:
+            self.msg_aggregator.add_message(
+                message_type=WSMessageType.ACCOUNTING_RULE_CONFLICT,
+                data={'num_of_conflicts': len(conflicts)},
+            )
 
     def _clear_cached_accounting_rule_statuses(self) -> None:
         if self.accountant is not None:
             self.accountant.clear_processable_events_cache()
+
+    def _fetch_accounting_rules(
+            self,
+            latest_version: int,
+            limits: dict[str, dict],
+    ) -> tuple[int, dict[tuple[str, str, str], _RemoteRule]]:
+        """Fetch all applicable rules before acquiring the write lock."""
+        applied_version, rules_data = 0, []
+        for update_version in range(1, latest_version + 1):  # replay every applicable version
+            checkpoint()
+            if not isinstance(version_info := limits.get(str(update_version), {}), dict):
+                raise RemoteError(
+                    f'Invalid accounting rule limits for v{update_version}',
+                    cause=FailureCause.BAD_DATA,
+                )
+            try:
+                if (
+                    (min_version := version_info.get('min_version')) is not None and
+                    pversion.parse(min_version) > self.version
+                ):
+                    break  # all later versions are also unavailable for this rotki version
+                if (
+                    (max_version := version_info.get('max_version')) is not None and
+                    pversion.parse(max_version) < self.version
+                ):
+                    continue
+            except (TypeError, InvalidVersion) as e:
+                raise RemoteError(
+                    f'Invalid accounting rule limits for v{update_version}: {e!s}',
+                    cause=FailureCause.BAD_DATA,
+                ) from e
+
+            file_url = f'https://raw.githubusercontent.com/rotki/data/{self.branch}/updates/{UpdateType.ACCOUNTING_RULES.value}/v{update_version}.json'
+            remote = query_file(file_url, True)  # RemoteError here aborts before any DB change
+            if not isinstance(remote, dict) or not isinstance(
+                data := remote.get(UpdateType.ACCOUNTING_RULES.value), list,
+            ):
+                raise RemoteError(
+                    f'Invalid accounting rules in {file_url}', cause=FailureCause.BAD_DATA,
+                )
+
+            rules_data.extend(data)
+            applied_version = update_version
+
+        if len(rules_data) == 0:  # do not wipe the user's rules if we got nothing to restore
+            raise RemoteError(
+                'Did not receive any accounting rules from the data repo',
+                cause=FailureCause.BAD_DATA,
+            )
+
+        return applied_version, _accounting_rules_by_key(rules_data)
 
     def reset_accounting_rules(self) -> None:
         """Reset all of the user's accounting rules to rotki's current defaults.
@@ -437,52 +553,16 @@ class RotkiDataUpdater:
         - RemoteError: if the rotki data repo could not be reached or returned no rules. The
         user's existing rules are left untouched in that case.
         """
-        info = self._get_remote_info_json()[UpdateType.ACCOUNTING_RULES.value]
-        latest_version, limits = info['latest'], info.get('limits', {})
-        applied_version, rules_data = 0, []
-        for update_version in range(1, latest_version + 1):  # replay every applicable version
-            checkpoint()
-            version_info = limits.get(str(update_version), {})
-            if (
-                (min_version := version_info.get('min_version')) is not None and
-                pversion.parse(min_version) > self.version
-            ):
-                break  # all later versions are also unavailable for this rotki version
-            if (
-                (max_version := version_info.get('max_version')) is not None and
-                pversion.parse(max_version) < self.version
-            ):
-                continue
+        if (
+            not isinstance(metadata := self._get_remote_info_json(), dict) or
+            not isinstance(info := metadata.get(UpdateType.ACCOUNTING_RULES.value), dict) or
+            type(info.get('latest')) is not int or
+            not isinstance(limits := info.get('limits', {}), dict)
+        ):
+            raise RemoteError('Invalid accounting rule metadata', cause=FailureCause.BAD_DATA)
 
-            file_url = f'https://raw.githubusercontent.com/rotki/data/{self.branch}/updates/{UpdateType.ACCOUNTING_RULES.value}/v{update_version}.json'
-            remote = query_file(file_url, True)  # RemoteError here aborts before any DB change
-            if (data := remote.get(UpdateType.ACCOUNTING_RULES.value)) is None:
-                log.error('Remote update %s does not contain accounting_rules key', file_url)
-                continue
+        applied_version, defaults = self._fetch_accounting_rules(info['latest'], limits)
 
-            rules_data.extend(data)
-            applied_version = update_version
-
-        if len(rules_data) == 0:  # do not wipe the user's rules if we got nothing to restore
-            raise RemoteError(
-                'Did not receive any accounting rules from the data repo',
-                cause=FailureCause.BAD_DATA,
-            )
-
-        # Deserialize everything before touching the DB so the write transaction below stays as
-        # lean as possible and we hold the db lock for as little time as we can.
-        deserialized_rules = []
-        for rule_data in rules_data:
-            checkpoint()
-            try:
-                event_type, event_subtype, counterparty, rule = _deserialize_accounting_rule(rule_data)  # noqa: E501
-            except (KeyError, DeserializationError) as e:
-                log.error('Failed to read key %s while resetting accounting rules', e)
-                continue
-
-            deserialized_rules.append((event_type, event_subtype, counterparty, rule, rule_data.get('links', {})))  # noqa: E501
-
-        # Everything is fetched and ready. Atomically swap the user's rules for the defaults.
         checkpoint()
         rules_db = DBAccountingRules(self.user_db)
         with self.user_db.conn.write_ctx() as write_cursor:
@@ -497,16 +577,19 @@ class RotkiDataUpdater:
                 'INSERT OR REPLACE INTO settings(name, value) VALUES (?, ?)',
                 (UpdateType.ACCOUNTING_RULES.serialize(), applied_version),
             )
-            for event_type, event_subtype, counterparty, rule, links in deserialized_rules:
+            for remote in defaults.values():
                 rules_db.add_accounting_rule(
                     write_cursor=write_cursor,
-                    event_type=event_type,
-                    event_subtype=event_subtype,
-                    counterparty=counterparty,
-                    rule=rule,
-                    links=links,
-                    force_update=True,
+                    event_type=remote.event_type,
+                    event_subtype=remote.event_subtype,
+                    counterparty=remote.counterparty,
+                    rule=remote.settings,
+                    links=remote.data.get('links', {}),
                 )
+            self.user_db.set_static_cache(
+                write_cursor=write_cursor, name=DBCacheStatic.ACCOUNTING_RULE_DEFAULTS,
+                value=json.dumps([rule.data for rule in defaults.values()]),
+            )
 
         self._clear_cached_accounting_rule_statuses()
 

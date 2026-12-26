@@ -21,6 +21,7 @@ from rotkehlchen.db.constants import (
     LINKABLE_ACCOUNTING_PROPERTIES,
     LINKABLE_ACCOUNTING_SETTINGS_NAME,
     NO_ACCOUNTING_COUNTERPARTY,
+    ConflictType,
 )
 from rotkehlchen.db.filtering import AccountingRulesFilterQuery, HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
@@ -309,8 +310,8 @@ class DBAccountingRules:
                 'DELETE FROM linked_rules_properties WHERE accounting_rule=?',
                 (rule_id,))
             write_cursor.execute(
-                'DELETE FROM unresolved_remote_conflicts WHERE local_id=?',
-                (rule_id,),
+                'DELETE FROM unresolved_remote_conflicts WHERE type=? AND local_id=?',
+                (ConflictType.ACCOUNTING_RULE.serialize_for_db(), rule_id),
             )
             write_cursor.execute(
                 'DELETE FROM accounting_rules WHERE identifier=?',
@@ -332,6 +333,7 @@ class DBAccountingRules:
             links: dict[LINKABLE_ACCOUNTING_PROPERTIES, LINKABLE_ACCOUNTING_SETTINGS_NAME],
             identifier: int,
             event_ids: list[int] | None = None,
+            cursor: DBCursor | None = None,
     ) -> None:
         """
         Edit accounting rule properties (type, subtype, counterparty) for the rule with the
@@ -339,27 +341,35 @@ class DBAccountingRules:
         May raise:
         - InputError: if no event gets updated
         """
-        with self.db.conn.write_ctx() as write_cursor:
+        cursor_ctx = (
+            contextlib.nullcontext(cursor) if cursor is not None else self.db.conn.write_ctx()
+        )
+        key = (
+            event_type.serialize(),
+            event_subtype.serialize(),
+            counterparty if counterparty is not None else NO_ACCOUNTING_COUNTERPARTY,
+        )
+        with cursor_ctx as write_cursor:
             if (previous := write_cursor.execute(
-                'SELECT type, subtype, is_event_specific FROM accounting_rules WHERE identifier=?',
+                'SELECT type, subtype, counterparty, is_event_specific FROM accounting_rules '
+                'WHERE identifier=?',
                 (identifier,),
-            ).fetchone()) is not None and not previous[2]:
+            ).fetchone()) is not None and not previous[3]:
                 self.mark_cost_basis_stale(write_cursor=write_cursor, event_keys=[
                     (HistoryEventType.deserialize(previous[0]), HistoryEventSubType.deserialize(previous[1])),  # noqa: E501
                     (event_type, event_subtype),
                 ])
+                if previous[:3] != key:  # The old remote choice no longer applies to this rule.
+                    write_cursor.execute(
+                        'DELETE FROM unresolved_remote_conflicts WHERE type=? AND local_id=?',
+                        (ConflictType.ACCOUNTING_RULE.serialize_for_db(), identifier),
+                    )
             try:
                 write_cursor.execute(
                     'UPDATE accounting_rules SET type=?, subtype=?, counterparty=?, taxable=?, '
                     'count_entire_amount_spend=?, count_cost_basis_pnl=?, '
                     'accounting_treatment=? WHERE identifier=?',
-                    (
-                        event_type.serialize(),
-                        event_subtype.serialize(),
-                        counterparty if counterparty is not None else NO_ACCOUNTING_COUNTERPARTY,
-                        *rule.serialize_for_db(),
-                        identifier,
-                    ),
+                    (*key, *rule.serialize_for_db(), identifier),
                 )
             except sqlcipher.IntegrityError as e:  # pylint: disable=no-member
                 raise InputError(
@@ -378,7 +388,7 @@ class DBAccountingRules:
                     'INSERT OR REPLACE INTO accounting_rule_events(rule_id, event_id) VALUES (?, ?)',  # noqa: E501
                     ((identifier, event_id) for event_id in event_ids),
                 )
-            if previous is not None and previous[2]:
+            if previous is not None and previous[3]:
                 self.mark_cost_basis_stale(write_cursor=write_cursor, event_ids=[
                     row[0] for row in write_cursor.execute(
                         'SELECT event_id FROM accounting_rule_events WHERE rule_id=?',
@@ -604,6 +614,13 @@ class DBAccountingRules:
         try:
             with self.db.conn.write_ctx() as write_cursor:
                 self.mark_cost_basis_stale(write_cursor)
+                # Imports can reuse identifiers or renumber a rule via the unique type-level key.
+                pending = list(write_cursor.execute(
+                    'SELECT c.identifier, a.type, a.subtype, a.counterparty '
+                    'FROM unresolved_remote_conflicts c LEFT JOIN accounting_rules a '
+                    'ON a.identifier=c.local_id AND a.is_event_specific=0 WHERE c.type=?',
+                    (ConflictType.ACCOUNTING_RULE.serialize_for_db(),),
+                ))
                 write_cursor.executemany(
                     'INSERT OR REPLACE INTO accounting_rules(identifier, type, subtype, '
                     'counterparty, taxable, count_entire_amount_spend, count_cost_basis_pnl, '
@@ -620,6 +637,21 @@ class DBAccountingRules:
                         for identifier, rule_info in accounting_rules.items()
                     ],
                 )
+
+                for conflict_id, *key in pending:
+                    if (row := write_cursor.execute(
+                        'SELECT identifier FROM accounting_rules WHERE type=? AND subtype=? '
+                        'AND counterparty=? AND is_event_specific=0', key,
+                    ).fetchone()) is None:
+                        write_cursor.execute(
+                            'DELETE FROM unresolved_remote_conflicts WHERE identifier=?',
+                            (conflict_id,),
+                        )
+                    else:
+                        write_cursor.execute(
+                            'UPDATE unresolved_remote_conflicts SET local_id=? WHERE identifier=?',
+                            (row[0], conflict_id),
+                        )
 
                 event_entries: list[tuple[int, int]] = []
                 for identifier, rule_info in accounting_rules.items():

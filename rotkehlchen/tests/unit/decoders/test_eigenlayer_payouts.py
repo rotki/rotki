@@ -98,6 +98,7 @@ def test_eigenlayer_delayed_claim(
         assert receipt.counterparty == CPT_EIGENLAYER
         assert receipt.notes == 'Withdraw 2 ETH from Eigenlayer delayed withdrawals'
         assert receipt.location_label == user and receipt.address == router
+        assert receipt.extra_data == {'delayed_withdrawals_completed': 1}
     elif case in ('empty', 'anonymous', 'bad_padding', 'truncated'):
         error.assert_not_called()
     elif case == 'missing':

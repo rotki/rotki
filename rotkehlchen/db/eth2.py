@@ -6,6 +6,10 @@ from typing import TYPE_CHECKING, Final, Literal
 from sqlcipher3 import dbapi2 as sqlcipher
 
 from rotkehlchen.api.v1.types import IncludeExcludeFilterData
+from rotkehlchen.chain.ethereum.modules.eigenlayer.constants import (
+    CPT_EIGENLAYER,
+    EIGENPOD_MANAGER,
+)
 from rotkehlchen.chain.ethereum.modules.eth2.constants import CPT_ETH2, MIN_EFFECTIVE_BALANCE
 from rotkehlchen.chain.ethereum.modules.eth2.structures import (
     ValidatorDetails,
@@ -314,11 +318,11 @@ class DBEth2:
         )
 
     @staticmethod
-    def _mark_cost_basis_stale_for_validators(
+    def _mark_withdrawals_stale_for_validators(
             write_cursor: DBCursor,
             validator_indices: Collection[int],
     ) -> None:
-        """Mark materialized cost basis stale from the earliest withdrawal of the given validators."""  # noqa: E501
+        """Replay withdrawals when the validator type or ownership evidence changes."""
         if is_accounting_update_enabled() is False or len(validator_indices) == 0:
             return
 
@@ -333,7 +337,15 @@ class DBEth2:
             ).fetchone()) is not None
         ]
         if (min_ts := min((ts for ts in timestamps if ts is not None), default=None)) is not None:
-            mark_stale_from_ts(write_cursor=write_cursor, from_ts=min_ts, include_balances=False)
+            # Only EigenPod eligibility depends on the validator as well as tracked addresses.
+            mark_stale_from_ts(
+                write_cursor=write_cursor,
+                from_ts=min_ts,
+                include_balances=write_cursor.execute(
+                    'SELECT 1 FROM chain_events_info WHERE counterparty=? AND address=? LIMIT 1',
+                    (CPT_EIGENLAYER, EIGENPOD_MANAGER),
+                ).fetchone() is not None,
+            )
 
     def add_or_update_validators(
             self,
@@ -361,7 +373,10 @@ class DBEth2:
                     if getattr(db_validator, attr) != (new_value := getattr(validator, attr)):
                         if attr == 'validator_type':
                             new_value = new_value.serialize_for_db()
-                        if attr in ('validator_type', 'validator_index'):
+                        if attr in (
+                            'validator_type', 'validator_index', 'ownership_proportion',
+                            'withdrawal_address',
+                        ):
                             affected_validator_indices.update(
                                 idx for idx in (
                                     db_validator.validator_index,
@@ -382,7 +397,7 @@ class DBEth2:
                 if validator.validator_index is not None:
                     affected_validator_indices.add(validator.validator_index)
 
-        self._mark_cost_basis_stale_for_validators(
+        self._mark_withdrawals_stale_for_validators(
             write_cursor=write_cursor,
             validator_indices=affected_validator_indices,
         )
@@ -402,12 +417,14 @@ class DBEth2:
                 f'that is not in the database',
             )
 
+        self._mark_withdrawals_stale_for_validators(write_cursor, [validator_index])
+
     def invalidate_withdrawals_derived_data(self, address: ChecksumEvmAddress) -> None:
         """Drop everything derived from whether the given address' withdrawals count as ours.
 
-        Withdrawals to an untracked address are filtered out of history, accounting and
-        validator performance at query time, but the data derived from them is stored, so
-        tracking or untracking the address has to drop it.
+        Withdrawal visibility depends on the tracked accounts. Historical balances and
+        cost basis also use verified EigenPods, so changing an owner's tracking status
+        requires replay from that deployment.
 
         Called on every ethereum account modification, whether or not the eth2 module is
         active, since what it invalidates is queried independently of the module and would
@@ -423,8 +440,17 @@ class DBEth2:
             )
             DBHistoryEvents(self.db).mark_events_stale_by_query(
                 write_cursor=write_cursor,
-                query='SELECT timestamp FROM history_events WHERE entry_type=? AND location_label=?',  # noqa: E501
-                bindings=(HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT.serialize_for_db(), address),
+                query=(
+                    'SELECT timestamp FROM history_events WHERE entry_type=? AND location_label=? '
+                    'UNION ALL SELECT h.timestamp FROM history_events h '
+                    'JOIN chain_events_info c ON c.identifier=h.identifier '
+                    'WHERE h.location_label=? AND h.subtype=? AND c.counterparty=? AND c.address=?'
+                ),
+                bindings=(
+                    HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT.serialize_for_db(), address,
+                    address, HistoryEventSubType.CREATE.serialize(),
+                    CPT_EIGENLAYER, EIGENPOD_MANAGER,
+                ),
             )
 
     def delete_validators(self, validator_indices: list[int]) -> None:

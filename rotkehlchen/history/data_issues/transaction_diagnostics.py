@@ -11,12 +11,14 @@ checks the recorded wallet effects against historical archive node balances.
 from collections import defaultdict
 from typing import TYPE_CHECKING, Any, Final, NamedTuple
 
+from rotkehlchen.accounting.eigenlayer import get_accounting_events, get_eigenpod_group_effects
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.chain.arbitrum_one.constants import ARB_RETRYABLE_TX, TICKET_CREATED
 from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.chain.evm.decoding.constants import ERC20_OR_ERC721_TRANSFER
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.constants import ZERO
+from rotkehlchen.constants.assets import A_ETH
 from rotkehlchen.db.constants import HistoryEventLinkType, HistoryMappingState
 from rotkehlchen.db.evmtx import DBEvmTx
 from rotkehlchen.db.filtering import (
@@ -77,6 +79,9 @@ from rotkehlchen.types import ChainID
 from rotkehlchen.utils.misc import bytes_to_address, ts_sec_to_ms
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from rotkehlchen.accounting.eigenlayer import EigenpodMove
     from rotkehlchen.chain.evm.manager import EvmManager
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.drivers.sqlite import DBCursor
@@ -106,6 +111,7 @@ def _receipt_transfers(
         database: DBHandler,
         transaction: EvmTransaction,
         tracked: set[ChecksumEvmAddress],
+        native_pods: set[str],
 ) -> tuple[dict[AccountAsset, FVal], list[dict[str, Any]], list[str], dict[str, Any]]:
     """Net movement per (tracked account, asset) that the saved receipt shows, the token
     transfers that could not be valued, and caveats about what the receipt can't show."""
@@ -170,9 +176,9 @@ def _receipt_transfers(
             if value == 0:
                 continue
             amount = FVal(value) / FVal(10 ** 18)
-            if from_address in tracked:
+            if from_address in tracked or from_address in native_pods:
                 net[from_address, native] -= amount
-            if to_address is not None and to_address in tracked:
+            if to_address is not None and (to_address in tracked or to_address in native_pods):
                 net[to_address, native] += amount
 
         for log in receipt.without_system_logs().logs:
@@ -216,6 +222,7 @@ def _bucket_asset(identifier: str, treat_eth2_as_eth: bool) -> str:
 def _decoded_wallet_effects(
         events: list[HistoryBaseEntry],
         treat_eth2_as_eth: bool,
+        eigenpod_moves: Mapping[int, EigenpodMove],
 ) -> dict[AccountAsset, FVal]:
     """Net wallet effect per (account, asset) of the decoded events, gas fees excluded.
 
@@ -226,7 +233,9 @@ def _decoded_wallet_effects(
     for event in events:
         if getattr(event, 'counterparty', None) == CPT_GAS:
             continue
-        for bucket, direction in Bucket.from_event(event, treat_eth2_as_eth=treat_eth2_as_eth):
+        for bucket, direction in Bucket.from_event(
+            event, treat_eth2_as_eth=treat_eth2_as_eth, eigenpod_moves=eigenpod_moves,
+        ):
             if bucket.protocol is not None or bucket.location_label is None:
                 continue
             net[bucket.location_label, bucket.asset] += (
@@ -281,19 +290,19 @@ def compare_onchain_balance_changes(
                 location, address, ts_sec_to_ms(timestamp),
             ),
         )]
-        events = DBHistoryEvents(database).get_history_events_internal(
-            cursor=cursor,
-            filter_query=HistoryEventFilterQuery.make(
-                identifiers=identifiers,
-                exclude_ignored_assets=True,
-                exclude_untracked_withdrawals=True,
-            ),
-        ) if identifiers else []
+        events, eigenpods = get_accounting_events(
+            cursor, DBHistoryEvents(database),
+            HistoryEventFilterQuery.make(identifiers=identifiers, exclude_ignored_assets=True),
+            include_eigenpods=node.chain_id == ChainID.ETHEREUM and asset == A_ETH,
+        ) if identifiers else ([], None)
 
     amounts: dict[str, FVal] = defaultdict(lambda: ZERO)
     treat_eth2_as_eth = CachedSettings().get_entry('treat_eth2_as_eth') is True
     for event in events:
-        for bucket, direction in Bucket.from_event(event, treat_eth2_as_eth=treat_eth2_as_eth):
+        for bucket, direction in Bucket.from_event(
+            event, treat_eth2_as_eth=treat_eth2_as_eth,
+            eigenpod_moves=eigenpods.moves if eigenpods else None,
+        ):
             if (
                 bucket.protocol is None and bucket.location_label == address and
                 bucket.asset == asset.identifier
@@ -337,6 +346,7 @@ def inspect_transaction(database: DBHandler, group_identifier: str) -> dict[str,
         single_exchange_labels = get_single_exchange_labels(cursor=cursor, database=database)
         mapping_states = get_mapping_states(cursor=cursor, events=events)
         processing_state = get_processing_state(cursor=cursor, database=database)
+        moves, native_pods = get_eigenpod_group_effects(cursor, DBHistoryEvents(database), events)
 
     serialized_events = []
     net_by_bucket: dict[Bucket, FVal] = defaultdict(lambda: ZERO)
@@ -345,6 +355,7 @@ def inspect_transaction(database: DBHandler, group_identifier: str) -> dict[str,
             event=event,
             treat_eth2_as_eth=treat_eth2_as_eth,
             single_exchange_labels=single_exchange_labels,
+            eigenpod_moves=moves,
         )
         serialized_events.append(serialize_event_summary(
             event=event,
@@ -356,6 +367,7 @@ def inspect_transaction(database: DBHandler, group_identifier: str) -> dict[str,
             event=event,
             treat_eth2_as_eth=treat_eth2_as_eth,
             single_exchange_labels=single_exchange_labels,
+            eigenpod_moves=moves,
         ):
             net_by_bucket[bucket] += event.amount if direction == EventDirection.IN else -event.amount  # noqa: E501
 
@@ -397,11 +409,14 @@ def inspect_transaction(database: DBHandler, group_identifier: str) -> dict[str,
         database=database,
         transaction=transactions[0],
         tracked=tracked,
+        native_pods=native_pods,
     )
     observed: dict[AccountAsset, FVal] = defaultdict(lambda: ZERO)
     for (account, asset), amount in observed_raw.items():  # match the bucket asset identity
         observed[account, _bucket_asset(asset, treat_eth2_as_eth)] += amount
-    decoded = _decoded_wallet_effects(events=events, treat_eth2_as_eth=treat_eth2_as_eth)
+    decoded = _decoded_wallet_effects(
+        events=events, treat_eth2_as_eth=treat_eth2_as_eth, eigenpod_moves=moves,
+    )
     discrepancies = []
     for key in sorted({*observed, *decoded}):
         account, asset = key

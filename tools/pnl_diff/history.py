@@ -168,10 +168,12 @@ def _unpriced_receipts(cursor: DBCursor, through: int) -> tuple[dict[str, int], 
     """Identify unpriced acquisitions, including rewards mixed with a principal transfer."""
     receipts: dict[str, int] = {}
     shared_ids = set()
+    # Unary + keeps the asset check but prevents SQLite from scanning every receipt
+    # of that asset for each issue. The event ID narrows the lookup to the relevant rows.
     for created, event_id, raw_metadata in cursor.execute(
         'SELECT b.lot_created_id, b.event_identifier, b.lots_consumed_json FROM data_issues i '
         'JOIN event_cost_basis b ON b.event_identifier=i.event_identifier '
-        'AND b.asset=i.asset WHERE i.kind=? AND i.state IN (?, ?, ?) AND i.ts_start<=? '
+        'AND +b.asset=i.asset WHERE i.kind=? AND i.state IN (?, ?, ?) AND i.ts_start<=? '
         'AND b.direction=? AND b.basis_source=? AND b.lot_created_id IS NOT NULL',
         (
             IssueKind.MISSING_PRICE.value, *OPEN_ISSUE_STATES, through,

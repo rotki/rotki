@@ -1,4 +1,4 @@
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 from rotkehlchen.types import EventMetricKey
 
@@ -6,6 +6,17 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from rotkehlchen.db.drivers.sqlite import DBCursor
+
+# SQL against history_events he. A fork opening can reuse a parent event identifier
+# but has sequence -1 and belongs to the fork instant.
+BALANCE_REPLAY_SEQUENCE: Final = f"""COALESCE((
+    SELECT pos.sequence_index FROM event_metrics pos
+    WHERE pos.event_identifier = he.identifier AND pos.timestamp = he.timestamp
+        AND pos.sequence_index >= 0 AND pos.metric_key IN (
+            '{EventMetricKey.BALANCE.serialize()}', '{EventMetricKey.REPLAY_POSITION.serialize()}'
+        )
+    LIMIT 1
+), he.sequence_index)"""
 
 
 def latest_balance_metrics(

@@ -17,6 +17,11 @@ logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
 
 
+def is_valid_eigenpod_address_topic(topic: bytes) -> bool:
+    """A pod deployment identifies both the pod and owner by padded, nonzero addresses."""
+    return len(topic) == 32 and topic[:12] == bytes(12) and topic != bytes(32)
+
+
 def get_eigenpods_to_owners_mapping(db: DBHandler) -> dict[ChecksumEvmAddress, ChecksumEvmAddress]:
     """Read stored events and get the deployed eigenpods to owners mappings"""
     with db.conn.read_ctx() as cursor:

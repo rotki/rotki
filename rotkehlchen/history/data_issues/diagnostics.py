@@ -13,26 +13,31 @@ import logging
 import re
 import unicodedata
 from collections import Counter, defaultdict
-from itertools import starmap
+from itertools import groupby, starmap
+from operator import attrgetter
 from typing import TYPE_CHECKING, Any, Final, Literal
 
 from eth_utils import is_checksum_address
 
 from rotkehlchen.accounting.cost_basis.pnl import get_unprocessed_from_ts
 from rotkehlchen.accounting.cost_basis.report import query_pnl_report_open_issue_ids
+from rotkehlchen.accounting.eigenlayer import get_accounting_events, get_eigenpod_group_effects
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.assets.resolver import AssetResolver
 from rotkehlchen.assets.types import AssetFlag
 from rotkehlchen.balances.dust import clamp_dust_negative_balance
+from rotkehlchen.balances.ordering import order_balance_events
 from rotkehlchen.chain.ethereum.modules.harvest_finance.staking import harvest_exit_principals
 from rotkehlchen.chain.evm.decoding.thegraph.constants import CPT_THEGRAPH
 from rotkehlchen.constants import ZERO
-from rotkehlchen.constants.assets import A_GRT, A_GRT_ARB
+from rotkehlchen.constants.assets import A_ETH, A_GRT, A_GRT_ARB
 from rotkehlchen.db.cache import DBCacheStatic
 from rotkehlchen.db.constants import TX_DECODED, HistoryMappingState
+from rotkehlchen.db.event_metrics import BALANCE_REPLAY_SEQUENCE
 from rotkehlchen.db.filtering import DataIssuesFilterQuery, HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.settings import CachedSettings
+from rotkehlchen.db.utils import get_query_chunks
 from rotkehlchen.errors.asset import UnknownAsset, WrongAssetType
 from rotkehlchen.feature_flags import is_accounting_update_enabled
 from rotkehlchen.fval import FVal
@@ -55,7 +60,7 @@ from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.history.events.structures.types import EventDirection
 from rotkehlchen.history.forks import FORK_SEQUENCE_INDEX
 from rotkehlchen.locations.chains import EVM_LOCATIONS, location_to_chain_id
-from rotkehlchen.locations.constants import LOCATION_ARBITRUM_ONE
+from rotkehlchen.locations.constants import LOCATION_ARBITRUM_ONE, LOCATION_ETHEREUM
 from rotkehlchen.locations.types import LocationIdentifier
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.tasks.historical_balances import (
@@ -71,6 +76,7 @@ from rotkehlchen.utils.misc import ts_now
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
 
+    from rotkehlchen.accounting.eigenlayer import EigenpodMove
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.drivers.sqlite import DBCursor
     from rotkehlchen.history.data_issues.types import DataIssue
@@ -203,12 +209,14 @@ def serialize_effects(
         event: HistoryBaseEntry,
         treat_eth2_as_eth: bool,
         single_exchange_labels: Mapping[str, str] | None = None,
+        eigenpod_moves: Mapping[int, EigenpodMove] | None = None,
 ) -> dict[str, Any]:
     """The rule deciding the event's balance effects and the signed effect on each bucket."""
     rule, effects = Bucket.effects_with_rule(
         event=event,
         treat_eth2_as_eth=treat_eth2_as_eth,
         single_exchange_labels=single_exchange_labels,
+        eigenpod_moves=eigenpod_moves,
     )
     return {
         'rule': rule.value,
@@ -498,6 +506,39 @@ def _get_stored_metrics(
     return stored, opening
 
 
+def _order_trace_events(
+        database: DBHandler,
+        cursor: DBCursor,
+        events: list[HistoryBaseEntry],
+) -> None:
+    """A filtered trace may lack other assets that prevented a timestamp from being sorted.
+
+    Prefer the recorded replay order. Before the first pass, sort using known parents.
+    """
+    if database.get_static_cache(
+        cursor, DBCacheStatic.LAST_HISTORICAL_BALANCE_PROCESSING_TS,
+    ) is None:
+        order_balance_events(database, events)
+        return
+
+    tied: list[int | None] = []
+    for _, same_time in groupby(events, key=attrgetter('timestamp')):
+        if len(batch := list(same_time)) > 1:
+            tied.extend(event.identifier for event in batch)
+
+    if tied:
+        positions: dict[int | None, int] = {}
+        for chunk, placeholders in get_query_chunks(data=tied):
+            positions.update(cursor.execute(
+                f'SELECT he.identifier, {BALANCE_REPLAY_SEQUENCE} FROM history_events he '
+                f'WHERE he.identifier IN ({placeholders})', chunk,
+            ))
+        events.sort(key=lambda event: (
+            event.timestamp, positions.get(event.identifier, event.sequence_index),
+            event.identifier,
+        ))
+
+
 def _trace_rows(
         database: DBHandler,
         bucket: Bucket,
@@ -536,13 +577,12 @@ def _trace_rows(
         location=location,
         assets=assets,
         exclude_ignored_assets=True,
-        exclude_untracked_withdrawals=True,
     )
     with database.conn.read_ctx() as cursor:
         single_exchange_labels = get_single_exchange_labels(cursor=cursor, database=database)
-        events = DBHistoryEvents(database).get_history_events_internal(
-            cursor=cursor,
-            filter_query=event_filter,
+        events, eigenpods = get_accounting_events(
+            cursor, DBHistoryEvents(database), event_filter,
+            include_eigenpods=location == LOCATION_ETHEREUM and A_ETH in assets,
         )
         stored, opening = _get_stored_metrics(cursor=cursor, bucket=bucket)
         stop = get_bucket_stops(cursor).get(make_bucket_key(
@@ -552,6 +592,7 @@ def _trace_rows(
             asset=bucket.asset,
         ))
         mapping_states = get_mapping_states(cursor=cursor, events=events)
+        _order_trace_events(database, cursor, events)
 
     rows: list[dict[str, Any]] = []
     balance, stopped, awaiting_rebase = ZERO, False, False
@@ -567,6 +608,7 @@ def _trace_rows(
             event=event,
             treat_eth2_as_eth=treat_eth2_as_eth,
             single_exchange_labels=single_exchange_labels,
+            eigenpod_moves=eigenpods.moves,
         )
         for effect_bucket, direction in effects:
             if effect_bucket != bucket or (
@@ -895,6 +937,7 @@ def _explain_bucket_stop_issue(
     with database.conn.read_ctx() as cursor:
         single_exchange_labels = get_single_exchange_labels(cursor=cursor, database=database)
         mapping_states = get_mapping_states(cursor=cursor, events=group_events)
+        moves, _ = get_eigenpod_group_effects(cursor, DBHistoryEvents(database), group_events)
     explanation['trigger_event'] = serialize_event_summary(
         event=trigger,
         mapping_states=mapping_states.get(event_identifier, ()),
@@ -902,6 +945,7 @@ def _explain_bucket_stop_issue(
         event=trigger,
         treat_eth2_as_eth=treat_eth2_as_eth,
         single_exchange_labels=single_exchange_labels,
+        eigenpod_moves=moves,
     )
     explanation['same_transaction_effects_on_bucket'] = [
         {
@@ -917,6 +961,7 @@ def _explain_bucket_stop_issue(
             event=event,
             treat_eth2_as_eth=treat_eth2_as_eth,
             single_exchange_labels=single_exchange_labels,
+            eigenpod_moves=moves,
         ),)
         for effect_bucket, direction in effects
         if effect_bucket == bucket

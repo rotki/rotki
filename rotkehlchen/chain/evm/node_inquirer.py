@@ -2774,6 +2774,7 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
             action: Literal['txlistinternal'],
             period_or_hash: TimestampOrBlockRange | EVMTxHash | None = None,
             tx_timestamp: Timestamp | None = None,
+            parent_traces: list[dict[str, Any]] | None = None,
     ) -> tuple[Iterator[list[EvmInternalTransaction]], EvmIndexer]:
         ...
 
@@ -2784,6 +2785,7 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
             action: Literal['txlist'],
             period_or_hash: TimestampOrBlockRange | EVMTxHash | None = None,
             tx_timestamp: Timestamp | None = None,
+            parent_traces: list[dict[str, Any]] | None = None,
     ) -> tuple[Iterator[list[EvmTransaction]], EvmIndexer]:
         ...
 
@@ -2793,6 +2795,7 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
             action: Literal['txlist', 'txlistinternal'],
             period_or_hash: TimestampOrBlockRange | EVMTxHash | None = None,
             tx_timestamp: Timestamp | None = None,
+            parent_traces: list[dict[str, Any]] | None = None,
     ) -> tuple[Iterator[list[EvmTransaction]] | Iterator[list[EvmInternalTransaction]], EvmIndexer]:  # noqa: E501
         """Like get_transactions(), but also returns the indexer used."""
         if action == 'txlistinternal':
@@ -2803,6 +2806,7 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
                     period_or_hash=period_or_hash,
                     action='txlistinternal',
                     tx_timestamp=tx_timestamp,
+                    parent_traces=parent_traces,
                 ),
             )
 

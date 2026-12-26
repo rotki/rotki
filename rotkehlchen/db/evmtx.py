@@ -9,6 +9,7 @@ from rotkehlchen.chain.arbitrum_one.constants import ARBITRUM_ONE_GENESIS
 from rotkehlchen.chain.base.constants import BASE_GENESIS
 from rotkehlchen.chain.binance_sc.constants import BINANCE_SC_GENESIS
 from rotkehlchen.chain.ethereum.constants import ETHEREUM_GENESIS
+from rotkehlchen.chain.ethereum.modules.eigenlayer.constants import EIGENPOD_MANAGER, POD_DEPLOYED
 from rotkehlchen.chain.ethereum.modules.eth2.constants import (
     CONSOLIDATION_REQUEST_CONTRACT,
     WITHDRAWAL_REQUEST_CONTRACT,
@@ -47,6 +48,7 @@ from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.locations.chains import (
     location_from_chain_id,
 )
+from rotkehlchen.locations.constants import LOCATION_ETHEREUM
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.serialization.deserialize import (
     deserialize_evm_address,
@@ -611,7 +613,7 @@ class DBEvmTx(DBCommonTx[ChecksumEvmAddress, EvmTransaction, EVMTxHash, EvmTrans
                     tx_id,
                     log_entry['logIndex'],
                     hexstring_to_bytes(log_entry['data']),
-                    deserialize_evm_address(log_entry['address']),
+                    (address := deserialize_evm_address(log_entry['address'])),
                 ),
             )
             log_id = write_cursor.lastrowid
@@ -621,6 +623,22 @@ class DBEvmTx(DBCommonTx[ChecksumEvmAddress, EvmTransaction, EVMTxHash, EvmTrans
                     hexstring_to_bytes(topic),
                     idx,
                 ))
+            if (
+                address == EIGENPOD_MANAGER and chain_id == ChainID.ETHEREUM and status == 1 and
+                len(log_entry['topics']) == 3 and
+                hexstring_to_bytes(log_entry['topics'][0]) == POD_DEPLOYED
+            ):
+                # Backfilling a receipt can verify a deployment whose events already exist.
+                DBHistoryEvents(self.db).mark_events_stale_by_query(
+                    write_cursor=write_cursor,
+                    query=(
+                        'SELECT h.timestamp FROM history_events h '
+                        'JOIN chain_events_info c ON c.identifier=h.identifier '
+                        'WHERE c.tx_ref=? AND c.address=? AND h.location=?'
+                    ),
+                    bindings=(tx_hash_b, address, LOCATION_ETHEREUM),
+                )
+
         if len(topic_tuples) != 0:
             write_cursor.executemany(
                 'INSERT INTO evmtx_receipt_log_topics (log, topic, topic_index) '
