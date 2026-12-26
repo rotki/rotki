@@ -7,6 +7,7 @@ The order in which lots are consumed is still decided by the same FIFO/LIFO/HIFO
 """
 from collections.abc import Hashable
 from dataclasses import dataclass
+from decimal import ROUND_DOWN, Decimal, getcontext, localcontext
 from enum import StrEnum, auto
 from typing import TYPE_CHECKING, Any, Final, NamedTuple
 
@@ -190,6 +191,60 @@ class ConsumedLot(NamedTuple):
         if self.lot.basis_source is not None:
             result['basis_source'] = self.lot.basis_source.value
         return result
+
+
+def scale_transferred_lots(
+        moved: list[ConsumedLot],
+        source_amount: FVal,
+        destination_amount: FVal,
+) -> tuple[list[ConsumedLot], FVal]:
+    """Return converted lots and the destination units without a source lot.
+
+    Multiplying each amount by a rounded ratio can leave dust even with one lot.
+    Allocate the shortfall alongside the known lots. Keep one common decimal scale
+    so consuming the lots in a different order still exhausts the exact total.
+    """
+    if source_amount <= ZERO:
+        return moved, ZERO
+    if not moved:
+        return [], destination_amount
+
+    amounts = [entry.amount for entry in moved]
+    unknown = max(ZERO, source_amount - sum(amounts, start=ZERO))
+    if source_amount == destination_amount:
+        return moved, unknown
+
+    if unknown > ZERO:
+        amounts.append(unknown)
+
+    if len(amounts) == 1:
+        converted = [destination_amount]
+    else:
+        # Even at reduced precision the largest slice can fund one step per tiny lot.
+        digits = len(str(len(amounts)))
+        precision = max(getcontext().prec, 2 * digits + 1)
+        step = Decimal(1).scaleb(destination_amount.num.adjusted() - precision + 1)
+        with localcontext(prec=precision + digits + 1):
+            converted = [
+                FVal(max(step, (destination_amount * value / source_amount).num.quantize(
+                    step, rounding=ROUND_DOWN,
+                ))) for value in amounts
+            ]
+            largest = max(range(len(amounts)), key=amounts.__getitem__)
+            converted[largest] += destination_amount - sum(converted, start=ZERO)
+
+    missing = converted.pop() if unknown > ZERO else ZERO
+    # Dividing the cost of each lot by its rounded share can give two equal rates
+    # different priorities in the HIFO heap, changing which holding period applies.
+    totals: dict[FVal, tuple[FVal, FVal]] = {}
+    for entry, amount in zip(moved, converted, strict=True):
+        before, after = totals.get(entry.basis_per_unit, (ZERO, ZERO))
+        totals[entry.basis_per_unit] = (before + entry.amount, after + amount)
+    rates = {rate: rate * before / after for rate, (before, after) in totals.items()}
+    return [
+        entry._replace(amount=amount, basis_per_unit=rates[entry.basis_per_unit])
+        for entry, amount in zip(moved, converted, strict=True)
+    ], missing
 
 
 class SpendResult(NamedTuple):
@@ -580,9 +635,12 @@ class BucketLots[K: Hashable]:
         assets, e.g. a token and its wrapped version. The lots are scaled to it, so that their
         total basis stays the same.
         """
-        ratio = ONE if destination_amount is None else destination_amount / amount
         moved = self.extract(source=source, asset=asset, amount=amount, event=event)
-        self.deposit_lots(destination=destination, moved=moved, ratio=ratio)
+        converted = moved
+        if destination_amount is not None and destination_amount != amount:
+            converted, _ = scale_transferred_lots(moved, amount, destination_amount)
+
+        self.deposit_lots(destination=destination, moved=converted)
         return moved
 
     def add_acb_sources(self, bucket: K, event_ids: Iterable[int]) -> None:

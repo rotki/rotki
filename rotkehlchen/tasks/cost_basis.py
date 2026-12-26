@@ -57,6 +57,7 @@ from rotkehlchen.accounting.cost_basis.lots import (
     CostBasisDirection,
     Eth2ReceiveBreakdown,
     Eth2TransferSlice,
+    scale_transferred_lots,
 )
 from rotkehlchen.accounting.cost_basis.matched_transfers import (
     AssetMovementMatches,
@@ -1690,27 +1691,23 @@ class _CostBasisPass:
             record_missing_for: tuple[HistoryBaseEntry, Bucket] | None = None,
     ) -> tuple[list[str], FVal]:
         """Deposit extracted lots into `destination`, adding a zero-basis lot for any shortfall."""
-        ratio = (
-            ONE if dest_amount == source_amount or source_amount <= ZERO
-            else dest_amount / source_amount
-        )
-        self.lots.deposit_lots(destination=destination, moved=moved, ratio=ratio)
+        converted, missing = scale_transferred_lots(moved, source_amount, dest_amount)
+        self.lots.deposit_lots(destination=destination, moved=converted)
         lot_ids = list(dict.fromkeys(entry.lot.lot_id for entry in moved))
-        covered = sum((entry.amount for entry in moved), start=ZERO)
-        if (unknown_amount := source_amount - covered) > ZERO:
+        if missing > ZERO:
             if record_missing_for is not None:
                 spend_event, issue_bucket = record_missing_for
                 self.record_missing_cost_basis(
                     event=spend_event,
                     bucket=issue_bucket,
                     requested_amount=source_amount,
-                    covered_amount=covered,
+                    covered_amount=sum((entry.amount for entry in moved), start=ZERO),
                 )
             lot_ids.append(lot_id := str(received.identifier))
             self.lots.obtain(
                 bucket=destination,
                 lot_id=lot_id,
-                amount=unknown_amount * ratio,
+                amount=missing,
                 basis_per_unit=ZERO,
                 timestamp=ts_ms_to_sec(received.timestamp),
                 order=self.next_lot_order(),
