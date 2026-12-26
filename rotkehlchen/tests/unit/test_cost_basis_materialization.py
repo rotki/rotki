@@ -10,6 +10,7 @@ import pytest
 from more_itertools import peekable
 from sqlcipher3 import dbapi2 as sqlcipher
 
+from rotkehlchen.accounting.cost_basis.eth2 import validator_eth2_bucket
 from rotkehlchen.accounting.cost_basis.liquidity_pools import (
     allocate_proportional_total,
     group_liquidity_pool_operations,
@@ -39,9 +40,11 @@ from rotkehlchen.assets.utils import get_or_create_evm_token
 from rotkehlchen.chain.accounts import BlockchainAccountData
 from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.chain.ethereum.constants import SHAPPELA_TIMESTAMP
+from rotkehlchen.chain.ethereum.modules.eigenlayer.constants import CPT_EIGENLAYER
 from rotkehlchen.chain.ethereum.modules.ens.constants import CPT_ENS
 from rotkehlchen.chain.ethereum.modules.eth2.constants import CPT_ETH2
 from rotkehlchen.chain.ethereum.modules.eth2.structures import ValidatorDetails, ValidatorType
+from rotkehlchen.chain.ethereum.modules.liquity.constants import CPT_LIQUITY, LIQUITY_TROVE_OWNER
 from rotkehlchen.chain.ethereum.modules.makerdao.constants import CPT_VAULT
 from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAccountingTreatment
 from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V2, CPT_AAVE_V3
@@ -79,7 +82,7 @@ from rotkehlchen.db.eth2 import DBEth2
 from rotkehlchen.db.filtering import HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.liquidity_pools import DBLiquidityPools
-from rotkehlchen.db.settings import ModifiableDBSettings
+from rotkehlchen.db.settings import DBSettings, ModifiableDBSettings
 from rotkehlchen.db.updates import RotkiDataUpdater
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import RemoteError, StaleHistoryError, remote_error_for_status
@@ -413,14 +416,28 @@ def test_spend_consumes_lots_in_method_order(
 
 
 @pytest.mark.parametrize('method', list(CostBasisMethod))
+@pytest.mark.parametrize(('location_label', 'address', 'counterparty'), [
+    (TEST_ADDR1, TEST_ADDR2, None),
+    (TEST_ADDR2, TEST_ADDR1, CPT_EIGENLAYER),
+])
 @pytest.mark.usefixtures('queried_prices')
 def test_transfer_between_owned_accounts_keeps_the_lot(
         database: DBHandler,
         method: CostBasisMethod,
+        location_label: ChecksumEvmAddress,
+        address: ChecksumEvmAddress,
+        counterparty: str | None,
 ) -> None:
     received, transferred, spent = _process(database=database, method=method, events=[
         _event(at=1, amount='2', event_type=HistoryEventType.RECEIVE),
-        _event(at=6, amount='2', event_type=HistoryEventType.TRANSFER, address=TEST_ADDR2),
+        _event(
+            at=6,
+            amount='2',
+            event_type=HistoryEventType.TRANSFER,
+            location_label=location_label,
+            address=address,
+            counterparty=counterparty,
+        ),
         _event(at=7, amount='1', event_type=HistoryEventType.SPEND, location_label=TEST_ADDR2),
     ])
     assert _spend_row(database, transferred) == (
@@ -434,6 +451,42 @@ def test_transfer_between_owned_accounts_keeps_the_lot(
         columns='location_label, direction, lot_created_id, basis_per_unit, basis_source',
     )[2] == (TEST_ADDR2, 'receive', received, '1000', 'transfer_in')
     assert _spend_row(database, spent) == ([(received, FVal(1))], FVal(500), FVal(1000), FVal(1000))  # noqa: E501
+
+
+@pytest.mark.parametrize('method', list(CostBasisMethod))
+@pytest.mark.usefixtures('queried_prices')
+def test_forwarded_liquity_withdrawal_keeps_basis(
+        database: DBHandler,
+        method: CostBasisMethod,
+) -> None:
+    """The collateral lot moves to the wallet paid by the borrower's proxy."""
+    withdrawal = _event(
+        at=3, amount='3', event_type=HistoryEventType.WITHDRAWAL,
+        event_subtype=HistoryEventSubType.WITHDRAW_FROM_PROTOCOL,
+        location_label=TEST_ADDR2, counterparty=CPT_LIQUITY,
+    )
+    withdrawal.extra_data = {LIQUITY_TROVE_OWNER: TEST_ADDR1}
+    received, _, released, spent = _process(database=database, method=method, events=[
+        _event(at=1, amount='8', event_type=HistoryEventType.RECEIVE),
+        _event(
+            at=2, amount='8', event_type=HistoryEventType.DEPOSIT,
+            event_subtype=HistoryEventSubType.DEPOSIT_TO_PROTOCOL, counterparty=CPT_LIQUITY,
+        ),
+        withdrawal,
+        _event(at=7, amount='1', event_type=HistoryEventType.SPEND, location_label=TEST_ADDR2),
+    ])
+    assert _spend_row(database, released) == (
+        [(received, FVal(3))], ZERO, FVal(3000), FVal(5000),
+    )
+    assert _spend_row(database, spent) == (
+        [(received, FVal(1))], FVal(500), FVal(1000), FVal(2000),
+    )
+
+    result = _rows(database)
+    with database.user_write() as cursor:
+        mark_stale_from_ts(write_cursor=cursor, from_ts=withdrawal.timestamp)
+    assert process_cost_basis(database, database.msg_aggregator) is True
+    assert _rows(database) == result
 
 
 @pytest.mark.parametrize(('method', 'consumed_lot', 'pnl'), [
@@ -7199,6 +7252,44 @@ def test_asset_movement_match_rejects_dual_bucket_protocol_endpoint(
         assert incremental_rows == _full_rebuild_rows(database)
 
 
+@pytest.mark.parametrize('method', list(CostBasisMethod))
+def test_consolidation_moves_every_source_lot(
+        database: DBHandler,
+        method: CostBasisMethod,
+) -> None:
+    """A validator consolidation moves the whole inventory even if its total rounds down."""
+    with database.conn.read_ctx() as cursor:
+        accounting = _CostBasisPass(
+            settings=DBSettings(cost_basis_method=method),
+            rules=_Rules(database=database, cursor=cursor),
+            from_ts=None,
+            stored_basis={},
+            validator_types={10: ValidatorType.DISTRIBUTING, 20: ValidatorType.ACCUMULATING},
+        )
+    source, target = validator_eth2_bucket(10), validator_eth2_bucket(20)
+    accounting.lots.obtain(
+        source, '1', FVal(32), FVal(10), Timestamp(1),
+        order=2 if method == CostBasisMethod.LIFO else 0,
+    )
+    accounting.lots.obtain(source, '2', FVal('1e-80'), FVal(2), Timestamp(2), order=1)
+    event = make_evm_event(
+        timestamp=Timestamp(3),
+        event_type=HistoryEventType.INFORMATIONAL,
+        event_subtype=HistoryEventSubType.CONSOLIDATE,
+        amount='0',
+        counterparty=CPT_ETH2,
+    )
+    event.identifier = 3
+    event.extra_data = {'source_validator_index': 10, 'target_validator_index': 20}
+    assert accounting.eth2.handle_informational_event(event, is_stale=True)
+    assert accounting.lots.amount_remaining(source) == ZERO
+    assert accounting.lots.basis_remaining(source) == ZERO
+    assert accounting.lots.basis_remaining(target) == FVal(320)
+    assert accounting.restore_checkpoint(accounting.serialize_checkpoint()) is not None
+    accounting.lots.spend(target, A_ETH, FVal(32), Timestamp(4))
+    assert accounting.lots.amount_remaining(target) == FVal('1e-80')
+
+
 @pytest.mark.usefixtures('queried_prices')
 def test_reverse_match_defers_eth2_consolidate_after_deposit(
         database: DBHandler,
@@ -11902,6 +11993,190 @@ def test_lp_partial_exits_transit_and_replay(database: DBHandler) -> None:
             mark_stale_from_ts(cursor, from_ts=0, include_balances=False)
         run_cost_basis(database, price_map=prices)
         assert _rows(database, columns) == expected
+
+
+def test_lp_tiny_lot_allocation_order() -> None:
+    """Retain tiny lot quantities without changing the rounding of monetary amounts."""
+    weights = [
+        (('A', 0), FVal(2)), (('A', 1), FVal(2)),
+        (('B', 0), FVal('1e-12')), (('B', 1), FVal('1e-12')),
+    ]
+    with localcontext(prec=8):
+        for order in itertools.permutations(weights):
+            units = allocate_proportional_total(FVal(1), order, as_units=True)
+            assert sum(units, start=ZERO) == 1
+            assert dict(zip((key for key, _ in order), units, strict=True)) == {
+                ('A', 0): FVal('0.4999998'), ('A', 1): FVal('0.5'),
+                ('B', 0): FVal('1e-7'), ('B', 1): FVal('1e-7'),
+            }
+        assert allocate_proportional_total(FVal(1), weights) == [
+            FVal('0.5'), FVal('0.5'), ZERO, ZERO,
+        ]
+
+
+def test_lp_allocation_reserves_units_for_every_positive_lot() -> None:
+    """One donor can run out of spare units before the last tiny lot is reached."""
+    weights = [
+        *((('A', i), FVal(1)) for i in range(4000)),
+        *((('B', i), FVal('1e-12')) for i in range(2501)),
+    ]
+    with localcontext(prec=8):
+        units = allocate_proportional_total(FVal(1), weights, as_units=True)
+        assert min(units) > ZERO
+        assert units[::-1] == allocate_proportional_total(FVal(1), weights[::-1], as_units=True)
+    assert sum(units, start=ZERO) == 1
+
+
+@pytest.mark.parametrize('total', ['0.99999998', '0.99999999'])
+def test_lp_outer_join_preserves_tiny_leg(database: DBHandler, total: str) -> None:
+    """Even a whole input leg below the common scale must contribute a positive lot."""
+    _add_rule(
+        database, HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+        accounting_treatment=TxAccountingTreatment.BASIS_TRANSFER,
+    )
+    with localcontext(prec=8):
+        ids = run_cost_basis(
+            database, [
+                _event(1, '3', HistoryEventType.RECEIVE, asset=A_DAI),
+                _event(2, '1', HistoryEventType.RECEIVE, asset=A_USDC),
+                _event(
+                    3, '3', HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+                    asset=A_DAI, tx_ref=(tx := make_evm_tx_hash()), counterparty='curve',
+                ),
+                _event(
+                    3, '1', HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+                    asset=A_USDC, tx_ref=tx, sequence_index=1, counterparty='curve',
+                ),
+                _event(
+                    3, total, HistoryEventType.RECEIVE, HistoryEventSubType.RECEIVE_WRAPPED,
+                    tx_ref=tx, sequence_index=2, counterparty='curve',
+                ),
+                _event(4, total, HistoryEventType.SPEND),
+            ], price_map={(A_DAI, _ts(1)): 1, (A_USDC, _ts(2)): '1e-8'},
+        )
+        consumed, _, basis, remaining = _spend_row(database, str(ids[-1]))
+        assert consumed == [
+            (str(ids[0]), FVal(total) - (unit := FVal('1e-8'))), (str(ids[1]), unit),
+        ]
+        assert basis == 3 and remaining == ZERO
+
+
+@pytest.mark.parametrize('partial', [False, True])
+def test_lp_interleaved_sale_consumes_last_lot(database: DBHandler, partial: bool) -> None:
+    """Subtract across leg scales without dropping the final cost-bearing lot."""
+    _add_rule(
+        database, HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+        accounting_treatment=TxAccountingTreatment.BASIS_TRANSFER,
+    )
+    _add_rule(database, HistoryEventType.SPEND)
+    prices = {
+        (A_DAI, _ts(1)): 1, (A_USDC, _ts(2)): 27,
+        (A_DAI, _ts(3)): 30_000_000, (A_ETH, _ts(5)): 30, (A_ETH, _ts(6)): 30,
+    }
+    with (
+        localcontext(prec=8),
+        patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', 1),
+    ):
+        ids = run_cost_basis(
+            database, [
+                _event(1, '3', HistoryEventType.RECEIVE, asset=A_DAI),
+                _event(2, '2', HistoryEventType.RECEIVE, asset=A_USDC),
+                _event(3, '1e-7', HistoryEventType.RECEIVE, asset=A_DAI),
+                _event(
+                    4, '3.0000001', HistoryEventType.DEPOSIT,
+                    HistoryEventSubType.DEPOSIT_FOR_WRAPPED, asset=A_DAI,
+                    tx_ref=(tx := make_evm_tx_hash()), counterparty='curve',
+                ),
+                _event(
+                    4, '2', HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+                    asset=A_USDC, tx_ref=tx, sequence_index=1, counterparty='curve',
+                ),
+                _event(
+                    4, '2', HistoryEventType.RECEIVE, HistoryEventSubType.RECEIVE_WRAPPED,
+                    tx_ref=tx, sequence_index=2, counterparty='curve',
+                ),
+                *([_event(5, '0.2', HistoryEventType.SPEND)] if partial else []),
+                _event(6, '1.8' if partial else '2', HistoryEventType.SPEND),
+            ], price_map=prices,
+        )
+        expected = ([
+            (str(ids[1]), FVal('1.79999999')),
+            (str(ids[2]), FVal('1e-8')),
+        ], FVal(-3), FVal(57), ZERO) if partial else ([
+            (str(ids[0]), FVal('0.19999999')),
+            (str(ids[1]), FVal('1.8')),
+            (str(ids[2]), FVal('1e-8')),
+        ], ZERO, FVal(60), ZERO)
+        assert _spend_row(database, str(ids[-1])) == expected
+        for stale_from in (_ts_ms(6), _ts_ms(5), _ts_ms(4), _ts_ms(1)):
+            with database.user_write() as cursor:
+                mark_stale_from_ts(cursor, from_ts=stale_from, include_balances=False)
+            run_cost_basis(database, price_map=prices)
+            assert _spend_row(database, str(ids[-1])) == expected
+
+
+def test_lp_join_preserves_tiny_lot_cost(database: DBHandler) -> None:
+    """A small part of a deposit can carry substantial cost into a multi-asset mint."""
+    _add_rule(
+        database, HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+        accounting_treatment=TxAccountingTreatment.BASIS_TRANSFER,
+    )
+    with localcontext(prec=8):
+        ids = run_cost_basis(
+            database, [
+                _event(1, '3', HistoryEventType.RECEIVE, asset=A_DAI),
+                _event(2, '0.0000001', HistoryEventType.RECEIVE, asset=A_DAI),
+                _event(3, '2', HistoryEventType.RECEIVE, asset=A_USDC),
+                _event(
+                    4, '3.0000001', HistoryEventType.DEPOSIT,
+                    HistoryEventSubType.DEPOSIT_FOR_WRAPPED, asset=A_DAI,
+                    tx_ref=(tx := make_evm_tx_hash()), counterparty='curve',
+                ),
+                _event(
+                    4, '2', HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+                    asset=A_USDC, tx_ref=tx, sequence_index=1, counterparty='curve',
+                ),
+                _event(
+                    4, '2', HistoryEventType.RECEIVE, HistoryEventSubType.RECEIVE_WRAPPED,
+                    tx_ref=tx, sequence_index=2, counterparty='curve',
+                ),
+                _event(5, '2', HistoryEventType.SPEND),
+            ], price_map={(A_DAI, _ts(1)): 1, (A_DAI, _ts(2)): 30_000_000, (A_USDC, _ts(3)): 3},
+        )
+        consumed, _, basis, remaining = _spend_row(database, str(ids[-1]))
+        assert consumed == [
+            (str(ids[0]), FVal('0.9999999')),
+            (str(ids[1]), FVal('0.0000001')),
+            (str(ids[2]), FVal(1)),
+        ]
+        assert basis == 12 and remaining == ZERO
+
+
+@pytest.mark.parametrize('price', [None, 3])
+def test_lp_exit_preserves_tiny_lots(database: DBHandler, price: int | None) -> None:
+    """A positive source lot smaller than one unit of payout precision still carries its cost."""
+    _lp_exit_rule(database, TxAccountingTreatment.BASIS_TRANSFER)
+    with localcontext(prec=8):
+        ids = run_cost_basis(
+            database, [
+                _event(1, '3', HistoryEventType.RECEIVE),
+                _event(2, '0.0000001', HistoryEventType.RECEIVE),
+                *_lp_exit(3, burn='3.0000001'),
+                _event(4, '1', HistoryEventType.SPEND, asset=A_DAI),
+                _event(4, '2', HistoryEventType.SPEND, asset=A_USDC),
+            ], price_map={
+                (A_ETH, _ts(1)): 4, (A_ETH, _ts(2)): price,
+                (A_DAI, _ts(3)): 1, (A_USDC, _ts(3)): 1,
+            },
+        )
+        for i in (1, 2):
+            consumed, _, basis, remaining = _spend_row(database, str(ids[i + 4]))
+            assert consumed == [
+                (str(ids[0]), FVal(i) - (unit := FVal('0.0000001'))),
+                (str(ids[1]), unit),
+            ]
+            assert basis == i * (FVal(4) + (unit if price is not None else ZERO))
+            assert remaining == ZERO
 
 
 def test_lp_uncovered_burn(database: DBHandler) -> None:

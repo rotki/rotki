@@ -4,6 +4,9 @@ from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.constants.assets import A_ETH, A_LUSD
 
 CPT_LIQUITY: Final = 'liquity'
+LIQUITY_TROVE_OWNER: Final = 'liquity_trove_owner'
+
+TROVE_UPDATED: Final = b'\xc3w\reN\xd3:\xee\xa6\xbf\x11\xac\x8e\xf0]\x02\xa6\xa0N\xd4hm\xd2\xf6$\xd8S\xbb\xecC\xcc\x8b'  # noqa: E501
 
 BALANCE_UPDATE: Final = b'\xca#+Z\xbb\x98\x8cT\x0b\x95\x9f\xf6\xc3\xbf\xae>\x97\xff\xf9d\xfd\t\x8cP\x8f\x96\x13\xc0\xa6\xbf\x1a\x80'  # noqa: E501
 ACTIVE_POOL: Final = string_to_evm_address('0xDf9Eb223bAFBE5c5271415C75aeCD68C21fE3D7F')
@@ -16,9 +19,9 @@ STABILITY_POOL_LQTY_PAID_TO_DEPOSITOR: Final = b'&\x08\xb9\x86\xa6\xac\x0flb\x9c
 STABILITY_POOL_LQTY_PAID_TO_FRONTEND: Final = b'\xcd,\xdc\x1aJ\xf7\x10Q9N\x9co\xac\xd9\xa2f\xb2\xac[\xd6]!\x9ap\x1e\xed\xa0\t\xf4v\x82\xbf'  # noqa: E501
 STABILITY_POOL_EVENTS: Final = {STABILITY_POOL_GAIN_WITHDRAW, STABILITY_POOL_LQTY_PAID_TO_DEPOSITOR, STABILITY_POOL_LQTY_PAID_TO_FRONTEND}  # noqa: E501
 STAKING_LQTY_CHANGE: Final = b'9\xdf\x0eR\x86\xa3\xef/B\xa0\xbfR\xf3,\xfe,X\xe5\xb0@_G\xfeQ/,$9\xe4\xcf\xe2\x04'  # noqa: E501
-STAKING_ETH_SENT: Final = b'a\t\xe2U\x9d\xfavj\xae\xc7\x11\x83Q\xd4\x8aR?\nAW\xf4\x9c\x8dht\x9c\x8a\xc4\x13\x18\xad\x12'  # noqa: E501
+ETH_SENT: Final = b'a\t\xe2U\x9d\xfavj\xae\xc7\x11\x83Q\xd4\x8aR?\nAW\xf4\x9c\x8dht\x9c\x8a\xc4\x13\x18\xad\x12'  # noqa: E501
 
-STAKING_LQTY_EVENTS: Final = {STAKING_LQTY_CHANGE, STAKING_ETH_SENT}
+STAKING_LQTY_EVENTS: Final = {STAKING_LQTY_CHANGE, ETH_SENT}
 LUSD_BORROWING_FEE_PAID: Final = b'\xa5\\_H\xfd)H*\xd5_KY\xbf\x07\x0c\xd1\xac\x1aq2\xa3\x1fz\x13n\xbe\x88w\xae7\xe1\xff'  # noqa: E501
 STAKING_REWARDS_ASSETS: Final = {A_ETH, A_LUSD}
 

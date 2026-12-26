@@ -10,6 +10,7 @@ from rotkehlchen.chain.ethereum.modules.makerdao.constants import (
     MAKERDAO_LABEL,
 )
 from rotkehlchen.chain.ethereum.modules.makerdao.sai.constants import CPT_SAI
+from rotkehlchen.chain.evm.constants import MINT_TOPIC_V2
 from rotkehlchen.chain.evm.decoding.constants import ERC20_OR_ERC721_TRANSFER
 from rotkehlchen.chain.evm.decoding.interfaces import EvmDecoderInterface
 from rotkehlchen.chain.evm.decoding.structures import (
@@ -39,7 +40,6 @@ if TYPE_CHECKING:
     from rotkehlchen.user_messages import MessagesAggregator
 
 POOLED_ETHER_ADDRESS = string_to_evm_address('0xf53AD2c6851052A81B42133467480961B2321C09')
-PETH_MINT_EVENT_TOPIC = b'\x0fg\x98\xa5`y:T\xc3\xbc\xfe\x86\xa9<\xde\x1es\x08}\x94L\x0e\xa2\x05D\x13}A!9h\x85'  # noqa: E501
 SAI_CDP_MIGRATION_TOPIC = b'\n\t\x94\xe6\x12<i3\xeeu\x98\x86\x90WW\xde\xfe"\xc1\xf5\xd0<\xd1\xee1\\\xb6\xbd\xe8\xd1\x1a\xe8'  # noqa: E501
 MAKERDAO_SAITUB_CONTRACT = string_to_evm_address('0x448a5065aeBB8E423F0896E6c5D525C040f59af3')
 MAKERDAO_SAITAP_CONTRACT = string_to_evm_address('0xBda109309f9FafA6Dd6A9CB9f1Df4085B27Ee8eF')
@@ -370,7 +370,7 @@ class MakerdaosaiDecoder(EvmDecoderInterface):
                 # check for PETH mint event to match the deposit
                 for log in context.all_logs:
                     if (
-                        log.topics[0] == PETH_MINT_EVENT_TOPIC and
+                        log.topics[0] == MINT_TOPIC_V2 and
                         log.address == POOLED_ETHER_ADDRESS and
                         # checks that the amount to be deposited matches the amount of PETH minted
                         int.from_bytes(log.data[:32]) == int.from_bytes(context.tx_log.topics[2])
@@ -435,7 +435,7 @@ class MakerdaosaiDecoder(EvmDecoderInterface):
         An example of such transaction is:
         https://etherscan.io/tx/0x5a7849ab4b7f7de2b005deddef24a094387c248c3bcb06066109bd7852c1d8af
         """
-        if context.tx_log.topics[0] == PETH_MINT_EVENT_TOPIC:
+        if context.tx_log.topics[0] == MINT_TOPIC_V2:
             owner = bytes_to_address(context.tx_log.topics[1])
             amount_raw = int.from_bytes(context.tx_log.data[:32])
             amount = asset_normalized_value(amount=amount_raw, asset=self.peth)

@@ -1,7 +1,6 @@
 from abc import ABC
 
 from rotkehlchen.assets.utils import token_normalized_value
-from rotkehlchen.chain.decoding.utils import maybe_reshuffle_events
 from rotkehlchen.chain.evm.constants import DEPOSIT_TOPIC, WITHDRAW_TOPIC_V3, ZERO_ADDRESS
 from rotkehlchen.chain.evm.decoding.interfaces import EvmDecoderInterface
 from rotkehlchen.chain.evm.decoding.structures import (
@@ -80,6 +79,28 @@ class DirectErc4626Decoder(EvmDecoderInterface, ABC):
         if payment is None or shares is None:
             return DEFAULT_EVM_DECODING_OUTPUT
 
+        # The legacy accountant consumes the next event as the other leg. Keep
+        # the original sequence slots and only move this vault's approvals.
+        outgoing, incoming = (payment, shares) if deposit else (shares, payment)
+        first, last = sorted((outgoing.sequence_index, incoming.sequence_index))
+        approvals = []
+        for event in context.decoded_events:
+            if not first < event.sequence_index < last:
+                continue
+
+            if (
+                event.event_type != HistoryEventType.INFORMATIONAL or
+                event.event_subtype != HistoryEventSubType.APPROVE or
+                event.location_label != user or event.address != log.address or
+                event.asset != payment.asset or event.counterparty is not None
+            ):
+                return DEFAULT_EVM_DECODING_OUTPUT
+
+            approvals.append(event)
+
+        for approval in sorted(approvals, key=lambda x: x.sequence_index):
+            approval.sequence_index, first = first, approval.sequence_index
+        outgoing.sequence_index, incoming.sequence_index = first, last
         counterparty, = self.counterparties()
         payment.counterparty = shares.counterparty = counterparty.identifier
         assets_text = f'{payment.amount} {payment.asset.symbol_or_name()}'
@@ -97,8 +118,4 @@ class DirectErc4626Decoder(EvmDecoderInterface, ABC):
             payment.event_subtype = HistoryEventSubType.REDEEM_WRAPPED
             payment.notes = f'Withdraw {assets_text} from {counterparty.label}'
 
-        maybe_reshuffle_events(
-            ordered_events=[payment, shares] if deposit else [shares, payment],
-            events_list=context.decoded_events,
-        )
         return DEFAULT_EVM_DECODING_OUTPUT

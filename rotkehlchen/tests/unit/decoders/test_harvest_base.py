@@ -184,3 +184,72 @@ def test_harvest_base_requires_both_transfers(
     before = [event.serialize() for event in events]
     base_transaction_decoder.decode_by_address_rules(context, strict=True)
     assert [event.serialize() for event in events] == before
+
+
+@pytest.mark.parametrize('deposit', [True, False])
+@pytest.mark.parametrize('reversed_order', [True, False])
+def test_harvest_base_preserves_transfer_indices(
+        database: DBHandler,
+        base_transaction_decoder: BaseTransactionDecoder,
+        base_accounts: list[ChecksumEvmAddress],
+        deposit: bool,
+        reversed_order: bool,
+) -> None:
+    """The original log positions identify customized events when decoding again."""
+    with database.conn.read_ctx() as cursor:
+        base_transaction_decoder.base.refresh_tracked_accounts(cursor)
+
+    context = _vault_context(
+        database, base_accounts[0], next(iter(HARVEST_MOONWELL_VAULTS)), deposit,
+    )
+    received, spent = context.decoded_events
+    context.tx_log.log_index = 14
+    spent.sequence_index, received.sequence_index = (9, 4) if reversed_order else (4, 9)
+    unrelated = copy(received)
+    unrelated.address = make_evm_address()
+    unrelated.sequence_index = 12
+    context.decoded_events.append(unrelated)
+    before = unrelated.serialize()
+    base_transaction_decoder.decode_by_address_rules(context, strict=True)
+    assert spent.counterparty == received.counterparty == CPT_HARVEST_FINANCE
+    assert (spent.sequence_index, received.sequence_index) == (4, 9)
+    assert unrelated.serialize() == before
+
+
+@pytest.mark.parametrize('approval', [True, False])
+def test_vault_intervening_event(
+        database: DBHandler,
+        base_transaction_decoder: BaseTransactionDecoder,
+        base_accounts: list[ChecksumEvmAddress],
+        approval: bool,
+) -> None:
+    """An approval can move before the pair. A competing receipt must not inherit its basis."""
+    with database.conn.read_ctx() as cursor:
+        base_transaction_decoder.base.refresh_tracked_accounts(cursor)
+
+    context = _vault_context(
+        database, base_accounts[0], next(iter(HARVEST_MOONWELL_VAULTS)), deposit=True,
+    )
+    received, spent = context.decoded_events
+    context.tx_log.log_index = 14
+    spent.sequence_index, received.sequence_index = 4, 9
+    between = copy(spent)
+    between.event_type = HistoryEventType.INFORMATIONAL if approval else HistoryEventType.RECEIVE
+    if approval:
+        between.event_subtype = HistoryEventSubType.APPROVE
+    between.sequence_index = 6
+    unrelated = copy(received)
+    unrelated.address = make_evm_address()
+    unrelated.sequence_index = 12
+    context.decoded_events.extend((between, unrelated))
+    before = [event.serialize() for event in context.decoded_events]
+    base_transaction_decoder.decode_by_address_rules(context, strict=True)
+    if not approval:
+        assert [event.serialize() for event in context.decoded_events] == before
+        return
+
+    assert (between.sequence_index, spent.sequence_index, received.sequence_index) == (4, 6, 9)
+    assert between.event_subtype == HistoryEventSubType.APPROVE
+    assert between.counterparty is None
+    assert spent.counterparty == received.counterparty == CPT_HARVEST_FINANCE
+    assert unrelated.serialize() == before[-1]

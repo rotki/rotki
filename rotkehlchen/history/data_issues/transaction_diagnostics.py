@@ -175,7 +175,7 @@ def _receipt_transfers(
             if to_address is not None and to_address in tracked:
                 net[to_address, native] += amount
 
-        for log in receipt.logs:
+        for log in receipt.without_system_logs().logs:
             if len(log.topics) != 3 or log.topics[0] != ERC20_OR_ERC721_TRANSFER:
                 continue  # four topics is an ERC721 transfer, not a fungible amount
             from_address = bytes_to_address(log.topics[1])

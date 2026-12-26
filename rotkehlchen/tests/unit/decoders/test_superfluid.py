@@ -3,11 +3,17 @@ from typing import TYPE_CHECKING
 import pytest
 
 from rotkehlchen.assets.asset import Asset
-from rotkehlchen.assets.utils import get_single_underlying_token
+from rotkehlchen.assets.utils import get_or_create_evm_token, get_single_underlying_token
 from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.chain.evm.constants import ZERO_ADDRESS
 from rotkehlchen.chain.evm.decoding.safe.constants import CPT_SAFE_MULTISIG
-from rotkehlchen.chain.evm.decoding.superfluid.constants import CPT_SUPERFLUID
+from rotkehlchen.chain.evm.decoding.structures import DecoderContext
+from rotkehlchen.chain.evm.decoding.superfluid.constants import (
+    CFA_V1_ADDRESSES,
+    CPT_SUPERFLUID,
+    FLOW_UPDATED_TOPIC,
+)
+from rotkehlchen.chain.evm.structures import EvmTxReceiptLog
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.constants.assets import A_ETH, A_WXDAI, A_XDAI
 from rotkehlchen.constants.misc import ZERO
@@ -23,6 +29,11 @@ from rotkehlchen.locations.constants import (
     LOCATION_OPTIMISM,
 )
 from rotkehlchen.tests.utils.ethereum import get_decoded_events_of_transaction
+from rotkehlchen.tests.utils.factories import (
+    make_ethereum_transaction,
+    make_evm_address,
+    make_evm_tx_hash,
+)
 from rotkehlchen.tests.utils.optimism import OPTIMISM_MAINNET_NODE
 from rotkehlchen.types import (
     CacheType,
@@ -31,12 +42,15 @@ from rotkehlchen.types import (
     TimestampMS,
     deserialize_evm_tx_hash,
 )
+from rotkehlchen.utils.misc import address_to_bytes32
 
 if TYPE_CHECKING:
     from rotkehlchen.chain.arbitrum_one.node_inquirer import ArbitrumOneInquirer
+    from rotkehlchen.chain.ethereum.decoding.decoder import EthereumTransactionDecoder
     from rotkehlchen.chain.ethereum.node_inquirer import EthereumInquirer
     from rotkehlchen.chain.gnosis.node_inquirer import GnosisInquirer
     from rotkehlchen.chain.optimism.node_inquirer import OptimismInquirer
+    from rotkehlchen.db.dbhandler import DBHandler
 
 
 def _setup_super_token_cache(
@@ -312,7 +326,12 @@ def test_start_stream(
         asset=Asset(f'eip155:42161/erc20:{super_token_address}'),
         amount=ZERO,
         location_label=user_address,
-        notes=f'Start Superfluid stream of 43.799999999998248 USDCx per month from {user_address} to 0x706A70067BE19BdadBea3600Db0626859Ff25D74',  # noqa: E501
+        notes=f'Set Superfluid stream of 43.799999999998248 USDCx per month from {user_address} to 0x706A70067BE19BdadBea3600Db0626859Ff25D74',  # noqa: E501
+        extra_data={
+            'sender': user_address,
+            'receiver': '0x706A70067BE19BdadBea3600Db0626859Ff25D74',
+            'flow_rate_per_second': '0.000016666666666666',
+        },
         counterparty=CPT_SUPERFLUID,
     )]
 
@@ -349,5 +368,91 @@ def test_stop_stream(
         amount=ZERO,
         location_label=user_address,
         notes=f'Stop Superfluid USDCx stream from {user_address} to 0x706A70067BE19BdadBea3600Db0626859Ff25D74',  # noqa: E501
+        extra_data={
+            'sender': user_address,
+            'receiver': '0x706A70067BE19BdadBea3600Db0626859Ff25D74',
+            'flow_rate_per_second': '0',
+        },
         counterparty=CPT_SUPERFLUID,
     )]
+
+
+@pytest.mark.parametrize('number_of_eth_accounts', [2])
+@pytest.mark.parametrize(('tracked', 'stopped'), [
+    ('receiver', False), ('receiver', True), ('sender', False), ('sender', True),
+    ('both', False), ('both', True), ('neither', False), ('neither', True),
+    ('missing recipient', False), ('truncated rate', False), ('truncated data', False),
+    ('negative', False), ('overflow', False), ('zero address', False),
+])
+def test_superfluid_flow_participants(
+        database: DBHandler,
+        ethereum_transaction_decoder: EthereumTransactionDecoder,
+        ethereum_accounts: list[ChecksumEvmAddress],
+        tracked: str,
+        stopped: bool,
+) -> None:
+    """A stream creates one informational event when either endpoint is tracked."""
+    with database.conn.read_ctx() as cursor:
+        ethereum_transaction_decoder.base.refresh_tracked_accounts(cursor)
+
+    sender = make_evm_address() if tracked in ('receiver', 'neither') else ethereum_accounts[0]
+    receiver = ethereum_accounts[1] if tracked in ('receiver', 'both') else make_evm_address()
+    token = get_or_create_evm_token(
+        userdb=database,
+        evm_address=make_evm_address(),
+        chain_id=ChainID.ETHEREUM,
+        name='Example Super Token',
+        symbol='TESTx',
+        decimals=18,
+        protocol=CPT_SUPERFLUID,
+    )
+    rate = 0 if stopped else 10**12
+    if tracked == 'negative':
+        rate = -1
+    elif tracked == 'overflow':
+        rate = 2**95
+    log = EvmTxReceiptLog(
+        log_index=1,
+        address=CFA_V1_ADDRESSES[ChainID.ETHEREUM],
+        topics=[
+            FLOW_UPDATED_TOPIC, address_to_bytes32(token.evm_address),
+            address_to_bytes32(sender), address_to_bytes32(receiver),
+        ],
+        data=b''.join(x.to_bytes(32, signed=True) for x in (rate, -rate, rate, 128, 0)),
+    )
+    if tracked == 'missing recipient':
+        log.topics.pop()
+    elif tracked == 'truncated rate':
+        log.data = log.data[:16]
+    elif tracked == 'truncated data':
+        log.data = log.data[:32]
+    elif tracked == 'zero address':
+        log.topics[3] = bytes(32)
+    output = ethereum_transaction_decoder.decode_by_address_rules(DecoderContext(
+        tx_log=log,
+        transaction=make_ethereum_transaction(tx_hash=make_evm_tx_hash()),
+        action_items=[],
+        all_logs=[log],
+        decoded_events=[],
+    ), strict=True)
+    if tracked not in ('receiver', 'sender', 'both'):
+        assert not output.events
+        return
+
+    assert output.events is not None
+    event, = output.events
+    assert event.location_label == (receiver if tracked == 'receiver' else sender)
+    assert event.event_type == HistoryEventType.INFORMATIONAL
+    assert event.event_subtype == HistoryEventSubType.NONE
+    assert event.asset == token
+    assert event.amount == ZERO
+    assert event.counterparty == CPT_SUPERFLUID
+    assert event.extra_data == {
+        'sender': sender,
+        'receiver': receiver,
+        'flow_rate_per_second': '0' if stopped else '0.000001',
+    }
+    assert event.notes == (
+        f'Stop Superfluid TESTx stream from {sender} to {receiver}' if stopped else
+        f'Set Superfluid stream of 2.628 TESTx per month from {sender} to {receiver}'
+    )

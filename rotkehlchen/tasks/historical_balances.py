@@ -19,9 +19,17 @@ from rotkehlchen.api.websockets.typedefs import (
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.assets.types import AssetFlag
 from rotkehlchen.balances.dust import clamp_dust_negative_balance, is_dust_shortfall
+from rotkehlchen.chain.ethereum.modules.eigenlayer.constants import CPT_EIGENLAYER
+from rotkehlchen.chain.ethereum.modules.liquity.constants import CPT_LIQUITY, LIQUITY_TROVE_OWNER
 from rotkehlchen.chain.evm.decoding.compound.v3.constants import CPT_COMPOUND_V3
 from rotkehlchen.chain.evm.decoding.cowswap.constants import CPT_COWSWAP
 from rotkehlchen.chain.evm.decoding.curve.constants import CPT_CURVE
+from rotkehlchen.chain.evm.decoding.extrafi.constants import CPT_EXTRAFI
+from rotkehlchen.chain.evm.decoding.extrafi.lending import (
+    ExtrafiPrincipal,
+    ExtrafiReserve,
+    is_native_lending_event,
+)
 from rotkehlchen.chain.evm.decoding.quickswap.constants import (
     CPT_QUICKSWAP_V3,
     CPT_QUICKSWAP_V4,
@@ -555,6 +563,17 @@ class Bucket(NamedTuple):
             counterparty not in (None, '') and
             (wallet_direction := event.maybe_get_direction(for_balance_tracking=True)) is not None
         ):
+            protocol_label = location_label
+            if (
+                counterparty == CPT_LIQUITY and location == LOCATION_ETHEREUM and
+                event.event_type == HistoryEventType.WITHDRAWAL and
+                event.event_subtype == HistoryEventSubType.WITHDRAW_FROM_PROTOCOL and
+                event.asset == A_ETH and
+                isinstance(owner := (event.extra_data or {}).get(LIQUITY_TROVE_OWNER), str) and
+                is_address(owner)
+            ):
+                protocol_label = to_checksum_address(owner)
+
             return BucketEffectRule.PROTOCOL_DEPOSIT_WITHDRAWAL, [
                 (cls(  # type: ignore[list-item]  # wallet_direction will not be neutral for dual bucket protocol events.
                     location=location,
@@ -564,9 +583,12 @@ class Bucket(NamedTuple):
                 ), wallet_direction),
                 (cls(
                     location=location,
-                    location_label=location_label,
+                    location_label=protocol_label,
                     protocol=counterparty,
-                    asset=asset,
+                    asset=(
+                        reserve.wrapped_asset if counterparty == CPT_EXTRAFI and
+                        (reserve := ExtrafiReserve.from_event(event)) is not None else asset
+                    ),
                 ), EventDirection.IN if wallet_direction == EventDirection.OUT else EventDirection.OUT),  # noqa: E501
             ]
 
@@ -574,6 +596,16 @@ class Bucket(NamedTuple):
             event_key in DUAL_BUCKET_TRANSFER_EVENTS and
             address is not None
         ):
+            # EigenLayer marks native receipts as transfers but keeps the recipient as the label.
+            if (
+                counterparty == CPT_EIGENLAYER and
+                event.event_subtype == HistoryEventSubType.NONE and
+                location == LOCATION_ETHEREUM and
+                event.asset == A_ETH and
+                location_label is not None
+            ):
+                location_label, address = address, location_label
+
             return BucketEffectRule.OWNED_ADDRESS_TRANSFER, [
                 (cls(
                     location=location,
@@ -1156,6 +1188,7 @@ def process_historical_balances(
                 yield event, directions
             return
 
+        extrafi: ExtrafiPrincipal | None = None
         expected_modification_ts = modification_ts_at_start
         split_rewards: defaultdict[int, list[int]] = defaultdict(list)
         for timestamp, same_time in groupby(prepared_events, key=lambda pair: pair[0].timestamp):
@@ -1165,6 +1198,9 @@ def process_historical_balances(
             while (current := next(pending, None)) is not None:
                 event, directions = current
                 assert event.identifier is not None
+                lending_event = event if is_native_lending_event(event) else None
+                if lending_event is not None and extrafi is None:
+                    extrafi = ExtrafiPrincipal(database, from_ts)
                 if directions and (adjustment := _maybe_add_profit_event(
                     database=database,
                     event=event,
@@ -1174,6 +1210,7 @@ def process_historical_balances(
                     negative_balance_dust_threshold=negative_balance_dust_threshold,
                     expected_modification_ts=expected_modification_ts,
                     split_rewards=split_rewards.get(event.identifier, ()),
+                    extrafi=extrafi,
                 )) is not None:
                     reward, expected_modification_ts = adjustment
                     if reward is not event:
@@ -1192,6 +1229,11 @@ def process_historical_balances(
 
                     directions = classify(reward)
 
+                if (
+                    extrafi is not None and lending_event is not None and
+                    lending_event.event_type != HistoryEventType.RECEIVE
+                ):
+                    extrafi.record(lending_event)
                 yield event, directions
 
     try:
@@ -1910,6 +1952,7 @@ def _maybe_add_profit_event(
         bucket_directions: BucketEffects,
         expected_modification_ts: str | None,
         split_rewards: Sequence[int] = (),
+        extrafi: ExtrafiPrincipal | None = None,
 ) -> tuple[OnchainEvent, str | None] | None:
     """Return the reward and updated history marker, if yield was earned.
 
@@ -1928,6 +1971,14 @@ def _maybe_add_profit_event(
     for bucket, direction in bucket_directions:
         if (current_balance := bucket_balances.get(bucket, ZERO)) < ZERO:
             continue
+
+        if (
+            bucket.protocol == CPT_EXTRAFI and direction == EventDirection.OUT and
+            is_native_lending_event(event)
+        ):
+            if extrafi is None or (principal := extrafi.available(event)) is None:
+                continue
+            current_balance = principal
 
         if (
             direction == EventDirection.OUT and
@@ -1955,16 +2006,22 @@ def _maybe_add_profit_event(
                 cursor=write_cursor,
                 name=DBCacheStatic.STALE_BALANCES_MODIFICATION_TS,
             ) != expected_modification_ts or
-            write_cursor.execute(
-                'SELECT 1 FROM history_events WHERE identifier=? AND group_identifier=? '
+            (row := write_cursor.execute(
+                'SELECT EXISTS(SELECT 1 FROM history_events_mappings '
+                'WHERE parent_identifier=he.identifier AND name=? AND value=?) '
+                'FROM history_events he WHERE identifier=? AND group_identifier=? '
                 'AND type=? AND subtype=? AND asset=? AND timestamp=?',
                 (
+                    HISTORY_MAPPING_KEY_STATE, HistoryMappingState.CUSTOMIZED.serialize_for_db(),
                     event.identifier, event.group_identifier, event.event_type.serialize(),
                     event.event_subtype.serialize(), event.asset.identifier, event.timestamp,
                 ),
-            ).fetchone() is None
+            ).fetchone()) is None
         ):
             raise StaleHistoryError
+
+        if row[0]:  # Keep a customized withdrawal intact and surface its shortfall normally.
+            return None
 
         # Reordering can consume more principal after a split. Only rewards already
         # split off this withdrawal in this replay are exempt from the duplicate check.

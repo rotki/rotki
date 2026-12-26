@@ -42,6 +42,8 @@ class ActionItem:
     # In those cases the notes should also be formatted to have an amount as format string since at
     # action item matching this format will populate the note with the actual amount
     amount_error_tolerance: FVal | None = None
+    # When a decoder has identified the exact transfer, equal payments must not consume it.
+    match_log_index: int | None = None
 
 
 @dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)

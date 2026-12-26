@@ -55,7 +55,7 @@ def test_gains_vault(
     )
     share = get_or_create_evm_token(
         userdb=database, evm_address=vault, chain_id=chain,
-        name='Example vault share', symbol='SHARE', decimals=18,
+        name='Example vault share', symbol='SHARE', decimals=asset.decimals,
     )
     assert asset.decimals is not None and share.decimals is not None
     amount = ((6 if deposit else 7) * 10**asset.decimals).to_bytes(32)
@@ -116,7 +116,8 @@ def test_gains_vault(
     storage.assert_not_called()  # No fallback beacon lookup for a known vault.
     assert spent.location_label == received.location_label == TEST_ADDR1
     assert (spent.amount, received.amount) == ((6, 5) if deposit else (5, 7))
-    assert spent.sequence_index + 1 == received.sequence_index
+    # Approval precedes the pair. Without one, the receipt has no log at index 1.
+    assert [event.sequence_index for event in events] == ([0, 1, 2, 3] if deposit else [0, 1, 3])
     if deposit:
         assert len(events) == 4
         assert events[1].event_subtype == HistoryEventSubType.APPROVE

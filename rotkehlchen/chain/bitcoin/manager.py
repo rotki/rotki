@@ -25,7 +25,6 @@ from rotkehlchen.chain.manager import ChainManagerWithTransactions
 from rotkehlchen.constants.misc import ZERO
 from rotkehlchen.db.bitcointx import DBBitcoinTx
 from rotkehlchen.db.history_events import DBHistoryEvents
-from rotkehlchen.db.utils import get_query_chunks
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import RemoteError, UnableToDecryptRemoteData
 from rotkehlchen.errors.serialization import DeserializationError
@@ -67,7 +66,6 @@ class BitcoinCommonManager(ChainManagerWithTransactions[BTCAddress]):
             database: DBHandler,
             blockchain: Literal[SupportedBlockchain.BITCOIN, SupportedBlockchain.BITCOIN_CASH],
             asset: Asset,
-            group_identifier_prefix: str,
             cache_key: Literal[DBCacheDynamic.LAST_BTC_TX_BLOCK, DBCacheDynamic.LAST_BCH_TX_BLOCK],
             api_callbacks: list[BtcApiCallback],
     ) -> None:
@@ -83,7 +81,6 @@ class BitcoinCommonManager(ChainManagerWithTransactions[BTCAddress]):
         self.blockchain = blockchain
         self.location = location_from_chain(self.blockchain)
         self.asset = asset
-        self.group_identifier_prefix = group_identifier_prefix
         self.cache_key = cache_key
         self.api_callbacks = api_callbacks
         self.dbtx = DBBitcoinTx(database)
@@ -485,17 +482,13 @@ class BitcoinCommonManager(ChainManagerWithTransactions[BTCAddress]):
                 # events collide with the stale ones under
                 # UNIQUE(group_identifier, sequence_index). Inserting without purging first
                 # keeps outdated rows and silently drops the corrected ones.
-                dbevents.delete_events_by_tx_ref(
+                if preserved := dbevents.delete_events_by_tx_ref(
                     write_cursor=write_cursor,
                     tx_refs=list(decoded_tx_ids),
                     location=self.location,
                     customized_handling='preserve_transactions',
-                )
-                if len(customized := self._get_customized_group_identifiers(
-                    cursor=write_cursor,
-                    tx_ids=decoded_tx_ids,
-                )) != 0:  # these were kept above, so don't try to write over them
-                    events = [x for x in events if x.group_identifier not in customized]
+                ):
+                    events = [x for x in events if bytes.fromhex(x.tx_ref) not in preserved]
 
                 dbevents.add_history_events(write_cursor=write_cursor, history=events)
                 self.dbtx.set_decoded(
@@ -576,31 +569,6 @@ class BitcoinCommonManager(ChainManagerWithTransactions[BTCAddress]):
                 location=self.location,
                 tx_ids=list(tx_ids),
             )
-
-    def _get_customized_group_identifiers(
-            self,
-            cursor: DBCursor,
-            tx_ids: set[BTCTxId],
-    ) -> set[str]:
-        """Get the group identifiers of the given txs that still have events in the DB.
-        Only called right after purging their events, so anything still present was
-        deliberately preserved for containing a customized event.
-
-        Chunked since a full history redecode passes every tx of every queried address.
-        """
-        customized: set[str] = set()
-        for chunk, placeholders in get_query_chunks(
-            data=[f'{self.group_identifier_prefix}{tx_id}' for tx_id in tx_ids],
-        ):
-            customized.update(
-                row[0] for row in cursor.execute(
-                    f'SELECT DISTINCT group_identifier FROM history_events '
-                    f'WHERE group_identifier IN ({placeholders})',
-                    chunk,
-                )
-            )
-
-        return customized
 
     def _process_raw_tx_lists(
             self,
