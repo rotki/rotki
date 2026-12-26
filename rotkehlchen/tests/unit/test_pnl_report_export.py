@@ -1473,51 +1473,60 @@ def test_paired_swap_fee_overrides_fee_rule_and_reconciles_under_non_terminating
 
 
 @pytest.mark.parametrize('method', [CostBasisMethod.FIFO, CostBasisMethod.ACB])
+@pytest.mark.parametrize(('purchase_at', 'withdrawal_at', 'deposit_at', 'sale_at'), [
+    (10, 20, 30, 40), (30, 40, 10, 20),
+])
 def test_export_provisional_transfer(
         database: DBHandler,
         tmp_path: Path,
         method: CostBasisMethod,
+        purchase_at: int,
+        withdrawal_at: int,
+        deposit_at: int,
+        sale_at: int,
 ) -> None:
     """A filtered export must still trace the purchase across a match and a checkpoint."""
     add_nontaxable_receive_rule(database)
     add_accounting_rule(database, HistoryEventType.SPEND)
     withdrawal, = asset_movement(
-        at=20, location=LOCATION_KRAKEN, location_label='kraken',
+        at=withdrawal_at, location=LOCATION_KRAKEN, location_label='kraken',
         subtype=HistoryEventSubType.SPEND, asset=A_ETH, amount='6',
     )
-    deposit = evm_event(at=30, amount='6', event_type=HistoryEventType.RECEIVE)
+    deposit = evm_event(at=deposit_at, amount='6', event_type=HistoryEventType.RECEIVE)
     with database.user_write() as cursor:
         events = DBHistoryEvents(database)
         receipt = events.add_history_event(cursor, history_event(
-            at=10, location=LOCATION_KRAKEN, location_label='kraken',
+            at=purchase_at, location=LOCATION_KRAKEN, location_label='kraken',
             event_type=HistoryEventType.RECEIVE, amount='10',
         ))
         withdrawal.identifier = events.add_history_event(cursor, withdrawal)
         deposit.identifier = events.add_history_event(cursor, deposit)
         sale = events.add_history_event(cursor, evm_event(
-            at=40, amount='4', event_type=HistoryEventType.SPEND,
+            at=sale_at, amount='4', event_type=HistoryEventType.SPEND,
         ))
     update_asset_movement_matched_event(
         events_db=events, asset_movement=withdrawal, fee_event=None,
         matched_event=deposit, is_deposit=False,
     )
-    prices = {(A_ETH, ts(40)): '7.5'}
+    prices = {(A_ETH, ts(sale_at)): '7.5'}
     with patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', 1):
         _run_usd_cost_basis(
             database, [], prices, method, wallet_based_cost_tracking=True,
             auto_create_profit_events=False,
         )
-        with database.conn.read_ctx() as cursor:
-            assert cursor.execute(
-                'SELECT COUNT(*) FROM cost_basis_checkpoints WHERE timestamp BETWEEN ? AND ?',
-                (ts(20) * 1000, ts(40) * 1000),
-            ).fetchone()[0] > 0
+        # A reverse-dated match has no safe checkpoint until the withdrawal is processed.
+        if withdrawal_at < sale_at:
+            with database.conn.read_ctx() as cursor:
+                assert cursor.execute(
+                    'SELECT COUNT(*) FROM cost_basis_checkpoints WHERE timestamp BETWEEN ? AND ?',
+                    (ts(withdrawal_at) * 1000, ts(sale_at) * 1000),
+                ).fetchone()[0] > 0
 
         for price, expected in ((None, '30'), ('0', '30'), ('5', '10')):
             if price is not None:
-                prices[A_ETH, ts(10)] = price
+                prices[A_ETH, ts(purchase_at)] = price
             incremental = None
-            for earliest in (ts(40) if price is None else ts(10), 0):
+            for earliest in (ts(sale_at) if price is None else ts(purchase_at), 0):
                 with database.user_write() as cursor:
                     mark_stale_from_ts(
                         cursor, TimestampMS(earliest * 1000), include_balances=False,
@@ -1525,7 +1534,9 @@ def test_export_provisional_transfer(
                 run_cost_basis(database, price_map=prices)
                 parsed = _export_and_parse(
                     database, tmp_path, (PnlExportFile.PNL_EVENTS, PnlExportFile.LOT_DISPOSALS),
-                    filter_query=HistoryEventFilterQuery.make(from_ts=ts(35)),
+                    filter_query=HistoryEventFilterQuery.make(
+                        from_ts=ts(sale_at), to_ts=ts(sale_at),
+                    ),
                 )
                 _, (disposal,) = parsed[PnlExportFile.PNL_EVENTS]
                 _, (lot,) = parsed[PnlExportFile.LOT_DISPOSALS]
@@ -1543,11 +1554,12 @@ def test_export_provisional_transfer(
                     str(receipt) if price is None and not pooled else ''
                 )
                 with database.conn.read_ctx() as cursor:
-                    ((sender,), (wallet,)) = cursor.execute(
-                        'SELECT post_spend_basis_remaining FROM event_cost_basis '
-                        'WHERE event_identifier IN (?, ?) ORDER BY timestamp',
+                    remaining = dict(cursor.execute(
+                        'SELECT event_identifier, post_spend_basis_remaining '
+                        'FROM event_cost_basis WHERE event_identifier IN (?, ?)',
                         (withdrawal.identifier, sale),
-                    )
+                    ))
+                sender, wallet = remaining[withdrawal.identifier], remaining[sale]
                 assert FVal(sender) == (20 if price == '5' else 0)
                 assert FVal(wallet).is_close(10 if price == '5' else 0, max_diff='1e-70')
                 if earliest != 0:

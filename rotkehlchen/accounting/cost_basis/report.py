@@ -1651,13 +1651,14 @@ def query_unpriced_basis(
 
     # Start with missing prices. Force an event lookup instead of an asset-wide scan per
     # issue, retaining the asset check for events with several cost rows.
+    # A matched withdrawal can carry a later-dated purchase into an earlier sale.
     for event_id, created, raw_metadata in cursor.execute(
         'SELECT b.event_identifier, b.lot_created_id, b.lots_consumed_json FROM data_issues i '
         'JOIN event_cost_basis b ON b.event_identifier=i.event_identifier AND +b.asset=i.asset '
-        'WHERE i.kind=? AND i.state IN (?, ?, ?) AND i.ts_start<=? '
+        'WHERE i.kind=? AND i.state IN (?, ?, ?) '
         'AND b.direction=? AND b.basis_source=? AND b.lot_created_id IS NOT NULL',
         (
-            IssueKind.MISSING_PRICE.value, *OPEN_ISSUE_STATES, max(r.timestamp_ms for r in rows),
+            IssueKind.MISSING_PRICE.value, *OPEN_ISSUE_STATES,
             CostBasisDirection.RECEIVE.value, BasisSource.ZERO_COST.value,
         ),
     ):
