@@ -292,8 +292,9 @@ class BaseCostBasisMethod(ABC):
             f'but it was {used_amount} for {asset if event is None else event}'
         )
 
-        self._acquisitions_heap[0].acquisition_event.remaining_amount -= used_amount
-        if self._acquisitions_heap[0].acquisition_event.remaining_amount == ZERO:
+        lot = self._acquisitions_heap[0].acquisition_event
+        lot.remaining_amount = remaining_after_consumption(lot.remaining_amount, used_amount)
+        if lot.remaining_amount == ZERO:
             heapq.heappop(self._acquisitions_heap)
 
     def calculate_spend_cost_basis(
@@ -1076,7 +1077,9 @@ class CostBasisCalculator(CustomizableDateMixin):
                 # stop iterating since we found all acquisitions to satisfy reduction
                 break
 
-            remaining_amount -= acquisition_event.remaining_amount
+            remaining_amount = remaining_after_consumption(
+                remaining_amount, acquisition_event.remaining_amount,
+            )
             asset_events.acquisitions_manager.consume_result(
                 used_amount=acquisition_event.remaining_amount,
                 asset=asset,

@@ -11970,7 +11970,8 @@ def test_lp_outer_join_preserves_tiny_leg(database: DBHandler, total: str) -> No
         assert basis == 3 and remaining == ZERO
 
 
-def test_lp_interleaved_sale_consumes_last_lot(database: DBHandler) -> None:
+@pytest.mark.parametrize('partial', [False, True])
+def test_lp_interleaved_sale_consumes_last_lot(database: DBHandler, partial: bool) -> None:
     """Subtract across leg scales without dropping the final cost-bearing lot."""
     _add_rule(
         database, HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
@@ -11979,7 +11980,7 @@ def test_lp_interleaved_sale_consumes_last_lot(database: DBHandler) -> None:
     _add_rule(database, HistoryEventType.SPEND)
     prices = {
         (A_DAI, _ts(1)): 1, (A_USDC, _ts(2)): 27,
-        (A_DAI, _ts(3)): 30_000_000, (A_ETH, _ts(5)): 30,
+        (A_DAI, _ts(3)): 30_000_000, (A_ETH, _ts(5)): 30, (A_ETH, _ts(6)): 30,
     }
     with (
         localcontext(prec=8),
@@ -12003,16 +12004,20 @@ def test_lp_interleaved_sale_consumes_last_lot(database: DBHandler) -> None:
                     4, '2', HistoryEventType.RECEIVE, HistoryEventSubType.RECEIVE_WRAPPED,
                     tx_ref=tx, sequence_index=2, counterparty='curve',
                 ),
-                _event(5, '2', HistoryEventType.SPEND),
+                *([_event(5, '0.2', HistoryEventType.SPEND)] if partial else []),
+                _event(6, '1.8' if partial else '2', HistoryEventType.SPEND),
             ], price_map=prices,
         )
         expected = ([
+            (str(ids[1]), FVal('1.79999999')),
+            (str(ids[2]), FVal('1e-8')),
+        ], FVal(-3), FVal(57), ZERO) if partial else ([
             (str(ids[0]), FVal('0.19999999')),
             (str(ids[1]), FVal('1.8')),
             (str(ids[2]), FVal('1e-8')),
         ], ZERO, FVal(60), ZERO)
         assert _spend_row(database, str(ids[-1])) == expected
-        for stale_from in (_ts_ms(5), _ts_ms(4), _ts_ms(1)):
+        for stale_from in (_ts_ms(6), _ts_ms(5), _ts_ms(4), _ts_ms(1)):
             with database.user_write() as cursor:
                 mark_stale_from_ts(cursor, from_ts=stale_from, include_balances=False)
             run_cost_basis(database, price_map=prices)
