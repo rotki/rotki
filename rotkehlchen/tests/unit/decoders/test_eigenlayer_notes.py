@@ -11,6 +11,7 @@ from rotkehlchen.chain.ethereum.modules.eigenlayer.constants import (
     EIGENPOD_MANAGER,
     FULL_WITHDRAWAL_REDEEMED,
     PARTIAL_WITHDRAWAL_REDEEMED,
+    POD_DEPLOYED,
     POD_SHARES_UPDATED,
 )
 from rotkehlchen.chain.ethereum.modules.eigenlayer.decoder import EigenlayerDecoder
@@ -296,3 +297,45 @@ def test_eigenlayer_malformed_deltas(
         assert ethereum_transaction_decoder.decode_by_address_rules(context, strict=True).events is None  # noqa: E501
     else:
         assert decoder.decode_eigenpod_events(context).events is None
+
+
+@pytest.mark.parametrize('case', [
+    'missing', 'extra', 'short', 'bad pod', 'bad owner', 'zero pod', 'data',
+])
+def test_eigenlayer_invalid_deployment(
+        database: DBHandler,
+        ethereum_transaction_decoder: EthereumTransactionDecoder,
+        ethereum_accounts: list[ChecksumEvmAddress],
+        case: str,
+) -> None:
+    """The decoder and the withdrawal filter must reject the same invalid deployment logs."""
+    with database.conn.read_ctx() as cursor:
+        ethereum_transaction_decoder.base.refresh_tracked_accounts(cursor)
+
+    topics = [
+        POD_DEPLOYED,
+        address_to_bytes32(make_evm_address()),
+        address_to_bytes32(ethereum_accounts[0]),
+    ]
+    if case == 'missing':
+        topics.pop()
+    elif case == 'extra':
+        topics.append(bytes(32))
+    elif case == 'short':
+        topics[1] = topics[1][12:]
+    elif case == 'bad pod':
+        topics[1] = b'\x01' + topics[1][1:]
+    elif case == 'bad owner':
+        topics[2] = b'\x01' + topics[2][1:]
+    elif case == 'zero pod':
+        topics[1] = bytes(32)
+
+    log = EvmTxReceiptLog(
+        log_index=1, address=EIGENPOD_MANAGER, topics=topics,
+        data=bytes(32) if case == 'data' else b'',
+    )
+    result = ethereum_transaction_decoder.decode_by_address_rules(DecoderContext(
+        tx_log=log, transaction=make_ethereum_transaction(tx_hash=make_evm_tx_hash()),
+        action_items=[], all_logs=[log], decoded_events=[],
+    ), strict=True)
+    assert result.events is None

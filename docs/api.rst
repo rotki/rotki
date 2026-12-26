@@ -17542,10 +17542,17 @@ seconds). Every diagnosis includes a ``processing`` object with ``last_processin
 none), ``revision`` (changes whenever events change) and ``observed_at_ts_s``.
 
 A bucket is one ``(location, location_label, protocol, asset)`` balance. Each balance effect
-reports the ``rule`` that produced it: ``wallet``, ``owned_address_transfer``,
-``protocol_deposit_withdrawal``, ``protocol_liquidation``, ``delegation_migration``, or one of
-the rules that produce no effect such as ``no_balance_direction``, ``ignored_cowswap_escrow``,
-``ignored_exchange_transfer`` and ``ignored_exchange_internal_staking``.
+reports the ``rule`` that produced it. Rules include ``wallet``, ``owned_address_transfer``,
+``protocol_deposit_withdrawal``, ``protocol_liquidation``, ``delegation_migration`` and
+``eigenpod_queue``. Rules that produce no effect include ``no_balance_direction``,
+``ignored_cowswap_escrow``, ``ignored_exchange_transfer`` and ``ignored_exchange_internal_staking``.
+
+For a verified EigenPod, ``eigenpod_queue`` moves ETH from the pod to a pending balance
+with the pod address as ``location_label`` and ``eigenlayer`` as ``protocol``. An exact claim
+releases the completed requests to the owner's Ethereum wallet. The request indices
+must be consecutive from zero and the recipient must be the owner. A claim can cover
+several requests and does not create another reward. The pod remains separate from
+the set of tracked wallets unless the user explicitly tracks it.
 
 For The Graph, ``delegation_migration`` moves delegated GRT from Ethereum to the Arbitrum
 delegator. Withdrawals and migrations debit only the known principal and count any excess

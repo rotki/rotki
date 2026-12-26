@@ -7,6 +7,16 @@ This changelog documents API changes, schema modifications, and other developer-
 Unreleased
 ==========
 
+EigenPod withdrawals
+--------------------
+
+Balance diagnostics now use the ``eigenpod_queue`` rule for verified delayed withdrawals.
+EigenLayer request events remain informational and now carry the actual ETH amount,
+``extra_data.recipient`` and the zero-based ``extra_data.delayed_withdrawal_index``.
+The matching transfer records the cumulative ``extra_data.delayed_withdrawals_completed``.
+Re-decode the affected router calls to populate these fields on older events. Preserve
+customizations and rebuild balances and cost basis from the earliest affected withdrawal.
+
 Uniswap V3 position detection
 -----------------------------
 

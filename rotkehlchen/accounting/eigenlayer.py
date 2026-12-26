@@ -9,6 +9,7 @@ from rotkehlchen.chain.ethereum.modules.eigenlayer.constants import (
     EIGENPOD_MANAGER,
     POD_DEPLOYED,
 )
+from rotkehlchen.chain.ethereum.modules.eigenlayer.utils import is_valid_eigenpod_address_topic
 from rotkehlchen.constants.assets import A_ETH
 from rotkehlchen.constants.misc import ZERO
 from rotkehlchen.db.constants import HISTORY_MAPPING_KEY_STATE, HistoryMappingState
@@ -164,10 +165,8 @@ def get_verified_eigenpods(cursor: DBCursor) -> dict[str, _Pod]:
         ),
     ):
         if (
-            all(
-                len(topic) == 32 and topic[:12] == bytes(12) and topic != bytes(32)
-                for topic in (pod_topic, owner_topic)
-            ) and
+            is_valid_eigenpod_address_topic(pod_topic) and
+            is_valid_eigenpod_address_topic(owner_topic) and
             bytes_to_address(owner_topic) == owner
         ):
             pods[bytes_to_address(pod_topic)] = _Pod(owner=owner, deployed=timestamp)
