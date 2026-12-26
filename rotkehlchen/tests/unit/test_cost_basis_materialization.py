@@ -44,6 +44,7 @@ from rotkehlchen.chain.ethereum.modules.eigenlayer.constants import CPT_EIGENLAY
 from rotkehlchen.chain.ethereum.modules.ens.constants import CPT_ENS
 from rotkehlchen.chain.ethereum.modules.eth2.constants import CPT_ETH2
 from rotkehlchen.chain.ethereum.modules.eth2.structures import ValidatorDetails, ValidatorType
+from rotkehlchen.chain.ethereum.modules.liquity.constants import CPT_LIQUITY, LIQUITY_TROVE_OWNER
 from rotkehlchen.chain.ethereum.modules.makerdao.constants import CPT_VAULT
 from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAccountingTreatment
 from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V2, CPT_AAVE_V3
@@ -450,6 +451,42 @@ def test_transfer_between_owned_accounts_keeps_the_lot(
         columns='location_label, direction, lot_created_id, basis_per_unit, basis_source',
     )[2] == (TEST_ADDR2, 'receive', received, '1000', 'transfer_in')
     assert _spend_row(database, spent) == ([(received, FVal(1))], FVal(500), FVal(1000), FVal(1000))  # noqa: E501
+
+
+@pytest.mark.parametrize('method', list(CostBasisMethod))
+@pytest.mark.usefixtures('queried_prices')
+def test_forwarded_liquity_withdrawal_keeps_basis(
+        database: DBHandler,
+        method: CostBasisMethod,
+) -> None:
+    """The collateral lot moves to the wallet paid by the borrower's proxy."""
+    withdrawal = _event(
+        at=3, amount='3', event_type=HistoryEventType.WITHDRAWAL,
+        event_subtype=HistoryEventSubType.WITHDRAW_FROM_PROTOCOL,
+        location_label=TEST_ADDR2, counterparty=CPT_LIQUITY,
+    )
+    withdrawal.extra_data = {LIQUITY_TROVE_OWNER: TEST_ADDR1}
+    received, _, released, spent = _process(database=database, method=method, events=[
+        _event(at=1, amount='8', event_type=HistoryEventType.RECEIVE),
+        _event(
+            at=2, amount='8', event_type=HistoryEventType.DEPOSIT,
+            event_subtype=HistoryEventSubType.DEPOSIT_TO_PROTOCOL, counterparty=CPT_LIQUITY,
+        ),
+        withdrawal,
+        _event(at=7, amount='1', event_type=HistoryEventType.SPEND, location_label=TEST_ADDR2),
+    ])
+    assert _spend_row(database, released) == (
+        [(received, FVal(3))], ZERO, FVal(3000), FVal(5000),
+    )
+    assert _spend_row(database, spent) == (
+        [(received, FVal(1))], FVal(500), FVal(1000), FVal(2000),
+    )
+
+    result = _rows(database)
+    with database.user_write() as cursor:
+        mark_stale_from_ts(write_cursor=cursor, from_ts=withdrawal.timestamp)
+    assert process_cost_basis(database, database.msg_aggregator) is True
+    assert _rows(database) == result
 
 
 @pytest.mark.parametrize(('method', 'consumed_lot', 'pnl'), [
