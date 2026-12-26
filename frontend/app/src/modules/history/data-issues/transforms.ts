@@ -44,6 +44,8 @@ export function humanizeStrategy(strategy: string): string {
  * {@link humanizeStrategy}.
  */
 export function strategyMessageKey(strategy: string): MessageKey | undefined {
+  if (strategy === 'balance_divergence')
+    return msg.$t('data_issues.detail.checked_balances');
   return strategy === 'redecode_customized_transactions'
     ? msg.$t('data_issues.detail.checked_customizations')
     : undefined;
@@ -322,6 +324,7 @@ function toTimelineItem(attempt: AutoRemediationAttempt): RemediationTimelineIte
     attribution: attempt.attribution,
     changedTransactionCount: attempt.changedTransactionCount,
     customizedTransactionCount: attempt.customizedTransactionCount,
+    outcome: attempt.outcome,
     result: attempt.result,
     strategy: attempt.strategy,
     success: attempt.success,

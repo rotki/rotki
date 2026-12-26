@@ -11,6 +11,7 @@ import requests
 
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.constants.assets import A_DAI, A_ETH, A_ETH2
+from rotkehlchen.db.cache import DBCacheStatic
 from rotkehlchen.db.settings import ModifiableDBSettings
 from rotkehlchen.history.data_issues.bucket_checks import (
     BALANCE_CHECK_MAX_AGE,
@@ -838,6 +839,14 @@ def test_reconciliation_reports_processing_while_detection_is_blocked(
     idle_report = _report(rotkehlchen_api_server)
     assert idle_report['processing'] is False
     assert idle_report['check_blocker'] == 'never_processed'
+
+    db = task_manager.database
+    with db.user_write() as cursor:
+        db.set_static_cache(cursor, DBCacheStatic.LAST_HISTORICAL_BALANCE_PROCESSING_TS, ts_now())
+        db.set_static_cache(cursor, DBCacheStatic.INCOMPLETE_BALANCE_METRICS, ts_now())
+    interrupted = _report(rotkehlchen_api_server)
+    assert interrupted['stale'] is True
+    assert interrupted['check_blocker'] == 'stale'
 
     monkeypatch.setattr(task_manager, 'is_current_balance_detection_blocked', lambda: True)
     busy_report = _report(rotkehlchen_api_server)

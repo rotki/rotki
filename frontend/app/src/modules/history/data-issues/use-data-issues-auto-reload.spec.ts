@@ -14,10 +14,10 @@ vi.mock('@/modules/shell/sync-progress/use-sync-completed', () => ({
   useSyncCompleted: (): Record<string, unknown> => ({ syncCompleted }),
 }));
 
-function mountView(reload: () => Promise<void>): ReturnType<typeof mount> {
+function mountView(reload: () => Promise<void>, refreshList?: () => Promise<void>): ReturnType<typeof mount> {
   return mount(defineComponent({
     setup() {
-      useDataIssuesAutoReload(reload);
+      useDataIssuesAutoReload(reload, refreshList);
       return (): unknown => h('div');
     },
   }));
@@ -27,6 +27,21 @@ describe('useDataIssuesAutoReload', () => {
   beforeEach(() => {
     setActivePinia(createPinia());
     set(syncCompleted, false);
+  });
+
+  it('should refresh only the list when balance checks save evidence', async () => {
+    const reload = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+    const refreshList = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+    mountView(reload, refreshList);
+    const reloadReport = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+    mountView(reloadReport);
+
+    useDataIssueRemediationStore().notifyInvestigationsCompleted();
+    await nextTick();
+
+    expect(refreshList).toHaveBeenCalledOnce();
+    expect(reload).not.toHaveBeenCalled();
+    expect(reloadReport).not.toHaveBeenCalled();
   });
 
   it('should reload when a sync completes', async () => {

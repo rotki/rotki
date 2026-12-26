@@ -98,6 +98,7 @@ from rotkehlchen.tasks.data_issues import (
 )
 from rotkehlchen.tasks.events import process_asset_movements
 from rotkehlchen.tasks.manager import (
+    BALANCE_INVESTIGATION_TASK_NAME,
     CURRENT_BALANCE_DETECTION_TASK_NAME,
     CURRENT_BALANCE_DETECTION_TIME_BUDGET,
     DATA_ISSUE_REMEDIATION_TASK_NAME,
@@ -165,6 +166,7 @@ def test_potential_maybe_schedule_task(task_manager: TaskManager):
         expected_tasks.remove('_maybe_process_historical_balances')
         expected_tasks.remove('_maybe_run_data_issue_remediation')
         expected_tasks.remove('_maybe_detect_current_balance_mismatches')
+        expected_tasks.remove('_maybe_investigate_balances')
 
     assert expected_tasks == tasks
     assert [function.__name__ for function in task_manager.priority_tasks_queue] == [
@@ -572,14 +574,18 @@ def test_trigger_cost_basis_reprocessing_wipes_and_respects_running_and_freshnes
         from_ts=TimestampMS(0),
     ),
 ])
+@pytest.mark.parametrize('task_name', [
+    CURRENT_BALANCE_DETECTION_TASK_NAME, BALANCE_INVESTIGATION_TASK_NAME,
+])
 def test_requested_processing_cancels_a_running_balance_detection(
+        task_name: str,
         task_manager: TaskManager,
         start_processing: Callable[[TaskManager], bool],
 ) -> None:
     """The detection must have stopped before processing starts rewriting its balances."""
     detection = task_manager.task_supervisor.spawn_and_track(
         after_seconds=None,
-        task_name=CURRENT_BALANCE_DETECTION_TASK_NAME,
+        task_name=task_name,
         exception_is_error=True,
         method=cancellable_sleep,
         seconds=10,
@@ -3120,3 +3126,24 @@ def test_scheduler_reprocesses_cost_basis_when_global_collection_changes(
                     'INSERT OR IGNORE INTO multiasset_mappings(collection_id, asset) VALUES (?, ?)',  # noqa: E501
                     [*saved_weth_mappings, *saved_btc_mappings],
                 )
+
+
+def test_interrupted_balance_rebuild_takes_priority(task_manager: TaskManager) -> None:
+    db = task_manager.database
+    with db.user_write() as cursor:
+        cursor.execute('DELETE FROM key_value_cache WHERE name=?', (
+            DBCacheStatic.STALE_BALANCES_FROM_TS.value,
+        ))
+        for name in (
+            DBCacheStatic.LAST_HISTORICAL_BALANCE_PROCESSING_TS,
+            DBCacheStatic.LAST_COST_BASIS_PROCESSING_TS,
+            DBCacheStatic.INCOMPLETE_BALANCE_METRICS,
+        ):
+            db.set_static_cache(cursor, name, ts_now())
+
+    with patch.object(task_manager.task_supervisor, 'spawn_and_track') as spawn_task:
+        assert task_manager._maybe_detect_current_balance_mismatches(force=True) is None
+        spawn_task.assert_not_called()
+        assert task_manager._maybe_process_historical_balances() == [spawn_task.return_value]
+        assert spawn_task.call_args.kwargs['skip_balances'] is False
+        assert spawn_task.call_args.kwargs['from_ts'] is None

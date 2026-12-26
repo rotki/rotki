@@ -57,11 +57,11 @@ function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
   return { promise, resolve };
 }
 
-function mountRepull(start?: number, busy = false): ReturnType<typeof mount> {
+function mountRepull(start?: number, busy = false, saved = false): ReturnType<typeof mount> {
   const chain = start === undefined ? 'arbitrum_one' : 'optimism';
-  const issue = createMock<DataIssue>({ asset: 'ETH', kind: 'negative_balance', location: chain, locationLabel: address, tsEnd: 1800000000000 });
+  const issue = createMock<DataIssue>({ autoRemediationAttempts: [], asset: 'ETH', id: 7, kind: 'negative_balance', location: chain, locationLabel: address, tsEnd: 1800000000000 });
   const event = { blockNumber: 42, difference: '1', eventIdentifier: 1, groupIdentifier: null, onchainBalance: '1', timestamp: 1700000000, trackedBalance: '0', txHash: null };
-  useDataIssueDivergenceStore().setResult(dataIssueDivergenceKey(issue), HistoricalBalanceDivergenceResponse.parse({
+  const divergence = HistoricalBalanceDivergenceResponse.parse({
     address,
     asset: 'ETH',
     firstDiverged: event,
@@ -71,7 +71,11 @@ function mountRepull(start?: number, busy = false): ReturnType<typeof mount> {
     status: start === undefined ? 'diverged_from_start' : 'diverged',
     tolerance: '0',
     totalEvents: 2,
-  }));
+  });
+  if (saved)
+    issue.autoRemediationAttempts.push({ divergence, strategy: 'balance_divergence', timestamp: 1800000001 });
+  else
+    useDataIssueDivergenceStore().setResult(dataIssueDivergenceKey(issue), divergence);
   return mount(DataIssueDivergenceRepull, {
     global: {
       stubs: {
@@ -102,6 +106,13 @@ describe('divergence transaction re-pull', () => {
     hasPendingTransactions.mockResolvedValue(false);
     decodeTransactions.mockResolvedValue({ taskId: 1 });
     decode.mockResolvedValue(ok(true));
+  });
+
+  it('should offer the saved automatic window without a manual search', async () => {
+    const wrapper = mountRepull(1699999954, false, true);
+    await wrapper.get(submit).trigger('click');
+    await flushPromises();
+    expect(refetch).toHaveBeenCalledWith({ address, chain: 'optimism', fromTimestamp: 1699999954, toTimestamp: 1700000000 });
   });
 
   it.each([
@@ -256,8 +267,11 @@ describe('divergence transaction re-pull', () => {
     await flushPromises();
     expect(wrapper.get(submit).attributes('disabled')).toBeDefined();
     expect(wrapper.get(adjust).attributes('disabled')).toBeDefined();
+    const refreshed = mountRepull(undefined, false, true);
+    expect(refreshed.get(submit).attributes('disabled')).toBeDefined();
     finish();
     await flushPromises();
+    expect(refreshed.get(submit).attributes('disabled')).toBeUndefined();
     expect(wrapper.text()).toContain('data_issues.detail.divergence_repull.failed');
     expect(wrapper.get(submit).attributes('disabled')).toBeUndefined();
   });

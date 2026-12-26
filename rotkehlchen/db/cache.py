@@ -66,6 +66,8 @@ class DBCacheStatic(Enum):
     # Timestamp when events were last modified. Used to detect concurrent modifications
     # during historical balance processing.
     STALE_BALANCES_MODIFICATION_TS: Final = 'stale_balances_modification_ts'
+    # Present from the first committed metrics batch until the stops are finalized.
+    INCOMPLETE_BALANCE_METRICS: Final = 'incomplete_balance_metrics'
     LAST_HISTORICAL_BALANCE_PROCESSING_TS: Final = 'last_historical_balance_processing_ts'
     # The `HISTORICAL_BALANCES_CALCULATION_VERSION` that stored historical balances were
     # computed with

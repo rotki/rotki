@@ -1050,6 +1050,59 @@ def test_historical_balance_series_keeps_emptied_points(
 
 @pytest.mark.parametrize('start_with_valid_premium', [True])
 @pytest.mark.parametrize('have_decoders', [True])
+def test_investigate_negative_stop(rotkehlchen_api_server: APIServer) -> None:
+    """An untracked deposit of 10 offsets the withdrawal on chain, masking the stop."""
+    rotki = rotkehlchen_api_server.rest_api.rotkehlchen
+    db = rotki.data.db
+    track_blockchain_account(db, address := make_evm_address())
+    with db.user_write() as cursor:
+        DBHistoryEvents(database=db).add_history_events(
+            write_cursor=cursor,
+            history=[
+                EvmEvent(
+                    tx_ref=make_evm_tx_hash(),
+                    sequence_index=0,
+                    timestamp=TimestampMS((START_TS + idx) * 1000 + 123),
+                    location=LOCATION_ETHEREUM,
+                    event_type=kind,
+                    event_subtype=HistoryEventSubType.NONE,
+                    asset=A_ETH,
+                    amount=FVal(amount),
+                    location_label=address,
+                )
+                for idx, (kind, amount) in enumerate((
+                    (HistoryEventType.RECEIVE, 5), (HistoryEventType.SPEND, 10),
+                ))
+            ],
+        )
+    process_historical_balances(database=db, msg_aggregator=db.msg_aggregator)
+    with db.user_write() as cursor:
+        cursor.execute('DELETE FROM key_value_cache WHERE name=?', (
+            DBCacheStatic.PENDING_DETECTION_FROM_TS.value,
+        ))
+        issue_id, event_id = cursor.execute(
+            'SELECT id, event_identifier FROM data_issues WHERE kind=? AND location_label=?',
+            (IssueKind.NEGATIVE_BALANCE, address),
+        ).fetchone()
+
+    node = rotki.chains_aggregator.ethereum.node_inquirer
+    assert rotki.task_manager is not None
+    with (
+        patch.object(node, 'has_archive_node', return_value=True),
+        patch.object(node, 'get_blocknumber_by_time', side_effect=lambda ts: ts - START_TS + 1),
+        patch.object(node, 'query_archive_balance', return_value=FVal(5)),
+    ):
+        rotki.task_manager.balance_investigations.run(lambda: False)
+
+    attempt, = DataIssuesManager(db).get_issue(issue_id).auto_remediation_attempts
+    assert attempt['outcome'] == 'diverged'
+    assert attempt['divergence']['first_diverged']['event_identifier'] == event_id
+    assert attempt['divergence']['first_diverged']['tracked_balance'] == '-5'
+    assert attempt['divergence']['last_matching']['tracked_balance'] == '5'
+
+
+@pytest.mark.parametrize('start_with_valid_premium', [True])
+@pytest.mark.parametrize('have_decoders', [True])
 def test_find_onchain_historical_balance_divergence(
         rotkehlchen_api_server: APIServer,
 ) -> None:
@@ -1138,6 +1191,71 @@ def test_find_onchain_historical_balance_divergence(
     assert result['first_diverged']['group_identifier'] != result['first_diverged']['tx_hash']
     assert [probe['event']['block_number'] for probe in result['probes']] == [7, 1, 4, 5]
     assert balance_mock.call_count == 4
+
+    track_blockchain_account(db, user_address)
+    with db.user_write() as cursor:
+        cursor.execute('DELETE FROM key_value_cache WHERE name IN (?, ?)', (
+            DBCacheStatic.STALE_BALANCES_FROM_TS.value,
+            DBCacheStatic.PENDING_DETECTION_FROM_TS.value,
+        ))
+        db.set_static_cache(
+            cursor, DBCacheStatic.LAST_HISTORICAL_BALANCE_PROCESSING_TS, Timestamp(42),
+        )
+    issue_id = DataIssuesManager(db).write_issue(
+        kind=IssueKind.CURRENT_BALANCE_MISMATCH,
+        location=LOCATION_ETHEREUM,
+        location_label=user_address,
+        asset=A_ETH.identifier,
+        protocol=None,
+        payload={'derived_balance': '8', 'observed_balance': '9', 'delta': '1',
+                 'queried_at_ts': START_TS + 7, 'latest_event_identifier': None},
+        ts_start=START_TS * 1000, ts_end=(START_TS + 7) * 1000,
+    )
+    url = api_url_for(rotkehlchen_api_server, 'onchainhistoricalbalancedivergenceresource')
+    payload = {
+        'evm_chain': 'ethereum', 'address': user_address, 'asset': A_ETH.identifier,
+        'issue_id': issue_id, 'to_timestamp': START_TS + 7,
+    }
+    with (
+        patch.object(node_inquirer, 'has_archive_node', return_value=True),
+        patch.object(node_inquirer, 'query_archive_balance', return_value=FVal('8.000000001')),
+    ):
+        checked = assert_proper_sync_response_with_result(requests.post(url, json=payload))
+        assert checked['status'] == 'diverged_from_start'
+        assert checked['tolerance'] == '0'
+        stale = requests.post(url, json={**payload, 'to_timestamp': START_TS + 6})
+        assert stale.status_code == HTTPStatus.CONFLICT
+        assert 'Refresh the issue' in stale.json()['message']
+
+        assert rotki.task_manager is not None
+        rotki.task_manager.balance_investigations.run(lambda: False)
+
+    detail_url = api_url_for(rotkehlchen_api_server, 'dataissueresource', issue_id=issue_id)
+    detail = assert_proper_sync_response_with_result(requests.get(detail_url))
+    attempt, = detail['auto_remediation_attempts']
+    assert attempt['divergence'] == checked
+    assert detail['state'] == IssueState.OPEN
+    with db.user_write() as cursor:
+        db.set_static_cache(cursor, DBCacheStatic.STALE_BALANCES_FROM_TS, '0')
+    detail = assert_proper_sync_response_with_result(requests.get(detail_url))
+    attempt, = detail['auto_remediation_attempts']
+    assert attempt['outcome'] == 'stale'
+    assert 'divergence' not in attempt
+    for endpoint in (
+        'dataissuedismissresource', 'dataissuereopenresource',
+        'dataissueresolvemanuallyresource', 'dataissuereopenresource',
+    ):
+        updated = assert_proper_sync_response_with_result(requests.patch(
+            api_url_for(rotkehlchen_api_server, endpoint, issue_id=issue_id),
+            json={'note': 'Checked'} if endpoint == 'dataissueresolvemanuallyresource' else {},
+        ))
+        attempt, = updated['auto_remediation_attempts']
+        assert attempt['outcome'] == 'stale'
+        assert 'divergence' not in attempt
+    with db.user_write() as cursor:
+        cursor.execute('DELETE FROM key_value_cache WHERE name=?', (
+            DBCacheStatic.STALE_BALANCES_FROM_TS.value,
+        ))
 
     with (
         patch.object(node_inquirer, 'has_archive_node', return_value=True),

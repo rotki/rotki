@@ -2,11 +2,12 @@ import logging
 from collections import defaultdict
 from itertools import groupby
 from operator import itemgetter
-from typing import TYPE_CHECKING, Literal, NamedTuple
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 from rotkehlchen.accounting.constants import EVENT_CATEGORY_MAPPINGS
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.balances.dust import clamp_dust_negative_balance
+from rotkehlchen.concurrency import checkpoint
 from rotkehlchen.constants import DAY_IN_MILLISECONDS, ZERO
 from rotkehlchen.db.cache import DBCacheStatic
 from rotkehlchen.db.event_metrics import latest_balance_metrics
@@ -94,6 +95,18 @@ class HistoricalBalanceDivergenceEvent(NamedTuple):
     onchain_balance: FVal
     difference: FVal
 
+    def serialize(self) -> dict[str, Any]:
+        return {
+            'event_identifier': self.event_identifier,
+            'group_identifier': self.group_identifier,
+            'tx_hash': None if self.tx_hash is None else str(self.tx_hash),
+            'timestamp': self.timestamp,
+            'block_number': self.block_number,
+            'tracked_balance': str(self.tracked_balance),
+            'onchain_balance': str(self.onchain_balance),
+            'difference': str(self.difference),
+        }
+
 
 class HistoricalBalanceDivergenceProbe(NamedTuple):
     event_index: int
@@ -117,6 +130,22 @@ class HistoricalBalanceDivergenceResult(NamedTuple):
     first_diverged: HistoricalBalanceDivergenceEvent | None
     last_matching: HistoricalBalanceDivergenceEvent | None
     probes: list[HistoricalBalanceDivergenceProbe]
+
+    def serialize(self) -> dict[str, Any]:
+        return {
+            'status': self.status,
+            'location': self.location,
+            'address': self.address,
+            'asset': self.asset.identifier,
+            'total_events': self.total_events,
+            'tolerance': str(self.tolerance),
+            'first_diverged': self.first_diverged.serialize() if self.first_diverged else None,
+            'last_matching': self.last_matching.serialize() if self.last_matching else None,
+            'probes': [
+                {'event_index': p.event_index, 'matches': p.matches, 'event': p.event.serialize()}
+                for p in self.probes
+            ],
+        }
 
 
 class _TrackedBalanceEvent(NamedTuple):
@@ -784,6 +813,7 @@ class HistoricalBalancesManager:
             token: EvmToken | None,
             tolerance: FVal,
     ) -> HistoricalBalanceDivergenceProbe:
+        checkpoint()
         if block_number is None:
             block_number = evm_manager.node_inquirer.get_blocknumber_by_time(
                 ts=timestamp,
@@ -1082,6 +1112,9 @@ class HistoricalBalancesManager:
 
         Protocol buckets are intentionally excluded: archive-node balance queries return the
         wallet balance held by the address, not balances custodied in DeFi protocol buckets.
+        A negative stop has no metric. When extending existing checkpoints to the stopping
+        second, compare the post-event balance instead of carrying the previous one forward.
+        A stop alone cannot establish a history and still yields no_checkpoints.
         """
         with self.db.conn.read_ctx() as cursor:
             events = [
@@ -1095,25 +1128,38 @@ class HistoricalBalancesManager:
                 )
                 for event_identifier, group_identifier, tx_ref, timestamp, metric_value, block_number in cursor.execute(  # noqa: E501
                     """
-                    SELECT em.event_identifier, he.group_identifier, cei.tx_ref, em.timestamp,
-                    em.metric_value, et.block_number
-                    FROM event_metrics em
-                    JOIN history_events he ON he.identifier = em.event_identifier
-                    LEFT JOIN chain_events_info cei ON cei.identifier = em.event_identifier
-                    LEFT JOIN evm_transactions et ON et.tx_hash = cei.tx_ref AND et.chain_id = ?
-                    WHERE em.metric_key = ? AND em.location = ? AND em.location_label = ?
-                    AND em.protocol IS NULL AND em.asset = ?
-                    AND (? IS NULL OR em.timestamp <= ?)
-                    ORDER BY em.timestamp, em.sequence_index, em.event_identifier, em.id
+                    WITH metrics AS (
+                        SELECT event_identifier, timestamp, metric_value, sequence_index, id
+                        FROM event_metrics
+                        WHERE metric_key = ?1 AND location = ?2 AND location_label = ?3
+                        AND protocol IS NULL AND asset = ?4 AND (?5 IS NULL OR timestamp <= ?5)
+                    ), checkpoints AS (
+                        SELECT * FROM metrics
+                        UNION ALL
+                        SELECT event_identifier, event_timestamp, negative_amount, NULL, NULL
+                        FROM bucket_processing_stops
+                        WHERE location = ?2 AND location_label = ?3 AND protocol = ''
+                        AND asset = ?4 AND issue_kind = ?6
+                        AND event_timestamp BETWEEN ?5 - 999 AND ?5
+                        AND EXISTS (SELECT 1 FROM metrics)
+                    )
+                    SELECT c.event_identifier, he.group_identifier, cei.tx_ref, c.timestamp,
+                    c.metric_value, et.block_number
+                    FROM checkpoints c
+                    JOIN history_events he ON he.identifier = c.event_identifier
+                    LEFT JOIN chain_events_info cei ON cei.identifier = c.event_identifier
+                    LEFT JOIN evm_transactions et ON et.tx_hash = cei.tx_ref AND et.chain_id = ?7
+                    ORDER BY c.timestamp, COALESCE(c.sequence_index, he.sequence_index),
+                        c.event_identifier, c.id
                     """,
                     (
-                        evm_chain.serialize_for_db(),
                         EventMetricKey.BALANCE.serialize(),
                         location,
                         address,
                         asset.resolve_swapped_for().identifier,
                         to_timestamp,
-                        to_timestamp,
+                        IssueKind.NEGATIVE_BALANCE,
+                        evm_chain.serialize_for_db(),
                     ),
                 )
             ]

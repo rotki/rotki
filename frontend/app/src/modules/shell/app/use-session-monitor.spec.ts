@@ -5,6 +5,7 @@ import { setActivePinia } from 'pinia';
 import { afterEach, assert, beforeEach, describe, expect, it, vi } from 'vitest';
 import { effectScope, ref } from 'vue';
 import { useMainStore } from '@/modules/core/common/use-main-store';
+import { useDataIssueRemediationStore } from '@/modules/history/data-issues/use-data-issue-remediation-store';
 
 const mockConnect = vi.fn();
 const mockDisconnect = vi.fn();
@@ -121,6 +122,16 @@ describe('useSessionMonitor', () => {
 
     expect(mockConnect).toHaveBeenCalledOnce();
     expect(mockMonitor).toHaveBeenCalledOnce();
+  });
+
+  it('should refresh an interrupted balance investigation when the session socket reopens', () => {
+    const store = useDataIssueRemediationStore();
+    set(mockConnected, true);
+    store.setInvestigation(42);
+    set(mockConnected, false);
+    expect(store.investigating).toBeUndefined();
+    set(mockConnected, true);
+    expect(store.investigationsCompleted).toBe(1);
   });
 
   it('should re-arm websocket reconnection on start', async () => {

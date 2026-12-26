@@ -33,7 +33,7 @@ const {
 const { boundaries, clear, error, find, loading, navigate, result, summary, summaryInFooter } = useBalanceDivergence();
 const { getChainName } = useSupportedChains();
 
-const { hasArchiveNode, loading: archiveLoading } = useArchiveNodes(chainOptions);
+const { hasArchiveNode, loading: archiveLoading, unavailable } = useArchiveNodes(chainOptions);
 const selectedChainHasArchive = hasArchiveNode(modelSelectedChain);
 
 const selectedChainName = computed<string>(() => {
@@ -116,7 +116,13 @@ watch([modelSelectedAsset, modelSelectedChain, modelSelectedLocationLabel, fromT
       </div>
 
       <RuiAlert
-        v-if="missingArchiveNode"
+        v-if="missingArchiveNode && unavailable.includes(modelSelectedChain ?? '')"
+        type="warning"
+        data-testid="balance-divergence-unavailable"
+        :description="t('balance_divergence.unavailable', { chain: selectedChainName })"
+      />
+      <RuiAlert
+        v-else-if="missingArchiveNode"
         type="warning"
         data-testid="balance-divergence-missing-archive"
       >

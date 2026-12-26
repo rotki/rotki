@@ -7,7 +7,7 @@ import { computed, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { noSubmit, useForm } from '@/modules/core/form/use-form';
 import { captureSession } from '@/modules/core/session/session-lifecycle';
-import { dataIssueDivergenceKey, type RepullState, useDataIssueDivergenceStore } from '@/modules/history/data-issues/use-data-issue-divergence-store';
+import { dataIssueDivergenceKey, latestBalanceCheck, type RepullState, useDataIssueDivergenceStore } from '@/modules/history/data-issues/use-data-issue-divergence-store';
 import { type RepullingBlockchainFormState, repullingBlockchainSchema } from '@/modules/history/events/tx/repulling-forms';
 import { useHistoryTransactions } from '@/modules/history/events/tx/use-history-transactions';
 import DateTimeRangePicker from '@/modules/shell/components/inputs/DateTimeRangePicker.vue';
@@ -25,10 +25,13 @@ const store = useDataIssueDivergenceStore();
 const { repullingTransactions } = useHistoryTransactions();
 
 const key = computed<string>(() => dataIssueDivergenceKey(issue));
-const state = computed<RepullState | undefined>(() => store.repulls.get(get(key)));
+const state = computed<RepullState | undefined>(() => store.repullState(issue));
 const disabled = computed<boolean>(() => busy || get(state) === 'repulling');
+const comparison = computed(() => store.results.get(get(key)) ?? latestBalanceCheck(issue)?.divergence);
 const suggested = computed<RepullingBlockchainFormState | undefined>(() => {
-  const result = store.results.get(get(key));
+  if (get(state) === 'updated')
+    return undefined;
+  const result = get(comparison);
   if (!result?.firstDiverged || !issue.locationLabel)
     return undefined;
 
@@ -96,7 +99,8 @@ async function repull(): Promise<void> {
 
   const sameSession = captureSession();
   const requestKey = get(key);
-  store.setRepull(requestKey, 'repulling');
+  const { id } = issue;
+  store.setActiveAction(id, 'repulling');
   let outcome: RepullState;
   try {
     outcome = await refetchAndDecode(payload, sameSession);
@@ -106,6 +110,7 @@ async function repull(): Promise<void> {
   }
   if (!sameSession())
     return;
+  store.setActiveAction(id);
   if (outcome === 'updated')
     store.setResult(requestKey, undefined);
   store.setRepull(requestKey, outcome);

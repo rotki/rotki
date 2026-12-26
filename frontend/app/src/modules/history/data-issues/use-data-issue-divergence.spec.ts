@@ -1,20 +1,26 @@
 import type { z } from 'zod';
 import type { useHistoricalBalancesApi } from '@/modules/balances/api/use-historical-balances-api';
-import type { HistoricalBalanceDivergenceResponse } from '@/modules/history/balances/types';
-import type { DataIssue } from '@/modules/history/data-issues/schemas';
 import type { PinnedNames, PinnedPanelProps } from '@/modules/session/types';
 import { bigNumberify } from '@rotki/common';
 import { createMock } from '@test/utils/create-mock';
 import { mockUseTaskHandler } from '@test/utils/mocks/task-runner';
-import { flushPromises } from '@vue/test-utils';
+import { flushPromises, mount } from '@vue/test-utils';
 import { get, set } from '@vueuse/core';
 import { createPinia, setActivePinia } from 'pinia';
 import { err, ok, type Result } from 'plainfp/result';
 import { afterEach, assert, beforeEach, describe, expect, it, vi } from 'vitest';
 import { effectScope, ref } from 'vue';
+import { beginSession, endSession } from '@/modules/core/session/session-lifecycle';
 import { Cancelled, type TaskError, TaskFailed } from '@/modules/core/tasks/task-result';
-import { IssueKind } from '@/modules/history/data-issues/constants';
+import { HistoricalBalanceDivergenceResponse } from '@/modules/history/balances/types';
+import DataIssueBalanceDivergence from '@/modules/history/data-issues/components/DataIssueBalanceDivergence.vue';
+import { IssueKind, IssueState } from '@/modules/history/data-issues/constants';
+import { AutoRemediationAttempt, type DataIssue } from '@/modules/history/data-issues/schemas';
 import { useDataIssueDivergence } from '@/modules/history/data-issues/use-data-issue-divergence';
+import { dataIssueDivergenceKey, useDataIssueDivergenceStore } from '@/modules/history/data-issues/use-data-issue-divergence-store';
+import { useDataIssueRemediationStore } from '@/modules/history/data-issues/use-data-issue-remediation-store';
+import { useBalanceInvestigationRecovery } from '@/modules/history/data-issues/use-data-issues-auto-reload';
+import { usePremiumStore } from '@/modules/premium/use-premium-store';
 
 const { enabled, nodes, fetchNodes, findDivergence, runTask, pin, requestNavigation, setHighlightTarget } = vi.hoisted(() => ({
   enabled: { value: true },
@@ -61,15 +67,16 @@ vi.mock('@/modules/core/common/use-supported-chains', () => ({
 
 vi.mock('@/modules/settings/api/use-evm-nodes-api', () => ({
   useEvmNodesApi: (chain: string): object => ({
-    fetchEvmNodes: async (): Promise<{ isArchive: boolean }[]> => {
+    fetchEvmNodes: async (): Promise<{ active: boolean; isArchive: boolean; weight: number }[]> => {
       fetchNodes(chain);
-      return [{ isArchive: nodes.archive }];
+      return [{ active: true, isArchive: nodes.archive, weight: 1 }];
     },
   }),
 }));
 
 function makeIssue(overrides: Partial<DataIssue> = {}): DataIssue {
   return createMock<DataIssue>({
+    autoRemediationAttempts: [],
     asset: 'ETH',
     kind: IssueKind.NEGATIVE_BALANCE,
     location: 'ethereum',
@@ -117,6 +124,7 @@ describe('useDataIssueDivergence bounded wallet search with independent view ins
   beforeEach(() => {
     scope = effectScope();
     setActivePinia(createPinia());
+    usePremiumStore().premium = true;
     vi.clearAllMocks();
     findDivergence.mockResolvedValue({ taskId: 1 });
     runTask.mockReset();
@@ -137,6 +145,7 @@ describe('useDataIssueDivergence bounded wallet search with independent view ins
       address: '0x0000000000000000000000000000000000000001',
       asset: 'ETH',
       evmChain: 'ethereum',
+      issueId: 7,
       toTimestamp: 1710000000,
     });
   });
@@ -166,6 +175,74 @@ describe('useDataIssueDivergence bounded wallet search with independent view ins
     expect(findDivergence).not.toHaveBeenCalled();
   });
 
+  it('should restore persisted boundaries without issuing another search', async () => {
+    const diagnostic = useDiagnostic(makeIssue({
+      autoRemediationAttempts: [{ divergence: HistoricalBalanceDivergenceResponse.parse(makeResult()), strategy: 'balance_divergence' }],
+    }));
+    await flushPromises();
+    expect(get(diagnostic.boundaries)[0]?.event.eventIdentifier).toBe(123);
+    expect(findDivergence).not.toHaveBeenCalled();
+  });
+
+  it('should show a closed shortfall’s saved cutoff until a manual search checks the issue end', async () => {
+    const issue = makeIssue({
+      autoRemediationAttempts: [AutoRemediationAttempt.parse({
+        divergence: makeResult({ firstDiverged: null, status: 'no_divergence' }),
+        strategy: 'balance_divergence',
+        toTimestamp: 1,
+      })],
+      kind: IssueKind.MISSING_COST_BASIS,
+      missingCostBasisContext: undefined,
+      state: IssueState.RESOLVED,
+      tsEnd: 2000,
+    });
+    const wrapper = mount(DataIssueBalanceDivergence, {
+      global: {
+        stubs: {
+          DateDisplay: { props: ['timestamp'], template: '<span>{{ timestamp }}</span>' },
+          DivergenceComparison: true,
+          DivergenceOutcome: true,
+          I18nT: { template: '<span><slot name="date" /></span>' },
+          RuiTooltip: { template: '<span><slot /></span>' },
+        },
+      },
+      props: { issue },
+    });
+    await flushPromises();
+    const tooltip = wrapper.get('[data-testid="data-issue-divergence-scope"]');
+    const search = wrapper.get('[data-testid="data-issue-find-divergence"]');
+    expect(tooltip.text()).toBe('1000');
+    runTask.mockResolvedValueOnce(err(Cancelled({ message: 'cancelled' })));
+    await search.trigger('click');
+    await flushPromises();
+    expect(tooltip.text()).toBe('1000');
+    await search.trigger('click');
+    await flushPromises();
+    expect(findDivergence).toHaveBeenCalledWith(expect.objectContaining({ toTimestamp: 2 }));
+    expect(tooltip.text()).toBe('2000');
+  });
+
+  it('should skip node discovery and searches on free profiles', async () => {
+    usePremiumStore().premium = false;
+    const diagnostic = useDiagnostic(makeIssue());
+    await flushPromises();
+    expect(get(diagnostic.canSearch)).toBe(false);
+    await diagnostic.search();
+    expect(fetchNodes).not.toHaveBeenCalled();
+    expect(findDivergence).not.toHaveBeenCalled();
+  });
+
+  it('should discard a search that finished after the profile changed', async () => {
+    const first = useDiagnostic(makeIssue());
+    await flushPromises();
+    const search = first.search();
+    endSession();
+    beginSession();
+    await search;
+    expect(runTask).toHaveBeenCalledOnce();
+    expect(get(useDiagnostic(makeIssue()).boundaries)).toEqual([]);
+  });
+
   it('should block queries without an archive node', async () => {
     nodes.archive = false;
     const diagnostic = useDiagnostic(makeIssue());
@@ -177,7 +254,38 @@ describe('useDataIssueDivergence bounded wallet search with independent view ins
     expect(findDivergence).not.toHaveBeenCalled();
   });
 
-  it('should prevent duplicate searches and share running state with a later view', async () => {
+  it('should allow a new search after losing the last automatic completion while offline', async () => {
+    const connected = ref<boolean>(true);
+    scope.run(() => useBalanceInvestigationRecovery(connected));
+    const store = useDataIssueRemediationStore();
+    const first = useDiagnostic(makeIssue());
+    await flushPromises();
+    store.setInvestigation(7);
+    expect(get(first.canSearch)).toBe(false);
+
+    set(connected, false);
+    expect(store.investigating).toBeUndefined();
+    expect(store.investigationsCompleted).toBe(0);
+    set(connected, true);
+    expect(store.investigationsCompleted).toBe(1);
+
+    const reopened = useDiagnostic(makeIssue({
+      autoRemediationAttempts: [AutoRemediationAttempt.parse({
+        divergence: makeResult({ firstDiverged: null, status: 'no_divergence' }),
+        strategy: 'balance_divergence',
+      })],
+    }));
+    await flushPromises();
+    expect(get(reopened.status)).toBe('no_divergence');
+    expect(get(reopened.canSearch)).toBe(true);
+    await reopened.search();
+    expect(findDivergence).toHaveBeenCalledOnce();
+    set(connected, false);
+    set(connected, true);
+    expect(store.investigationsCompleted).toBe(1);
+  });
+
+  it('should prevent duplicate searches when reconnecting loads a newly saved check', async () => {
     let finish = (): void => {};
     runTask.mockImplementationOnce(async () => new Promise((resolve) => {
       finish = (): void => resolve(ok(makeResult()));
@@ -185,7 +293,18 @@ describe('useDataIssueDivergence bounded wallet search with independent view ins
     const first = useDiagnostic(makeIssue());
     await flushPromises();
     const search = first.search();
-    const second = useDiagnostic(makeIssue());
+    const connected = ref<boolean>(true);
+    scope.run(() => useBalanceInvestigationRecovery(connected));
+    useDataIssueRemediationStore().setInvestigation(7);
+    set(connected, false);
+    set(connected, true);
+    const second = useDiagnostic(makeIssue({
+      autoRemediationAttempts: [AutoRemediationAttempt.parse({
+        divergence: makeResult({ firstDiverged: null, status: 'no_divergence' }),
+        strategy: 'balance_divergence',
+        timestamp: 1710000002,
+      })],
+    }));
     await flushPromises();
     try {
       expect(get(first.loading)).toBe(true);
@@ -199,6 +318,8 @@ describe('useDataIssueDivergence bounded wallet search with independent view ins
       await search;
     }
     expect(get(second.loading)).toBe(false);
+    expect(get(second.canSearch)).toBe(true);
+    expect(get(second.status)).toBe('no_divergence');
   });
 
   it('should pin the issue before navigating to a checkpoint', async () => {
@@ -226,6 +347,24 @@ describe('useDataIssueDivergence bounded wallet search with independent view ins
     expect(get(useDiagnostic(makeIssue()).boundaries)).toEqual(previous);
     expect(get(useDiagnostic(makeIssue({ tsEnd: 1720000000000 })).boundaries)).toEqual([]);
     expect(findDivergence).toHaveBeenCalledOnce();
+  });
+
+  it.each([TaskFailed({ message: 'Archive request failed' }), Cancelled({ message: 'cancelled' })])('should keep a refetched window invalidated after %s until a successful search', async (failure) => {
+    const issue = makeIssue({
+      autoRemediationAttempts: [{ divergence: HistoricalBalanceDivergenceResponse.parse(makeResult()), strategy: 'balance_divergence' }],
+    });
+    useDataIssueDivergenceStore().setRepull(dataIssueDivergenceKey(issue), 'updated');
+    const diagnostic = useDiagnostic(issue);
+    await flushPromises();
+    runTask.mockResolvedValueOnce(err(failure));
+    await diagnostic.search();
+    expect(runTask).toHaveBeenCalledOnce();
+    expect(get(diagnostic.error)).toBe(failure._tag === 'TaskFailed' ? 'Archive request failed' : undefined);
+    expect(get(useDiagnostic(issue).boundaries)).toEqual([]);
+    expect(get(diagnostic.repullState)).toBe('updated');
+    await diagnostic.search();
+    expect(get(diagnostic.repullState)).toBeUndefined();
+    expect(get(diagnostic.boundaries)).toHaveLength(1);
   });
 
   it.each([TaskFailed({ message: 'Archive request failed' }), Cancelled({ message: 'cancelled' })])('should preserve successful boundaries after a re-run ends with %s across reopened and pinned views', async (failure) => {

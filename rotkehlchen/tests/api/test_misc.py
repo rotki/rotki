@@ -786,6 +786,7 @@ def test_rpc_api_reconciles_connections(
         blockchain=SupportedBlockchain.OPTIMISM,
     )
     database.add_rpc_node(WeightedNode(node_info=old, active=True, weight=FVal(1)))
+    inquirer.invalidate_nodes_cache()
     node = next(
         entry for entry in database.get_rpc_nodes(old.blockchain) if entry.node_info == old
     )

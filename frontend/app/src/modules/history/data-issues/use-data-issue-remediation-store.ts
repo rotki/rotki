@@ -10,15 +10,31 @@ import { ref } from 'vue';
  * A counter rather than a boolean, so two runs ending back to back both reload.
  */
 export const useDataIssueRemediationStore = defineStore('history/data-issue-remediation', () => {
+  const investigating = ref<number>();
+  const investigationsCompleted = ref<number>(0);
   const remediationCompleted = ref<number>(0);
+
+  function setInvestigation(issueId?: number): void {
+    set(investigating, issueId);
+  }
+
+  /** A batch changes the evidence on existing issues, leaving counts and reports intact. */
+  function notifyInvestigationsCompleted(): void {
+    setInvestigation();
+    set(investigationsCompleted, get(investigationsCompleted) + 1);
+  }
 
   function notifyRemediationCompleted(): void {
     set(remediationCompleted, get(remediationCompleted) + 1);
   }
 
   return {
-    notifyRemediationCompleted,
+    investigating,
+    investigationsCompleted,
     remediationCompleted,
+    notifyInvestigationsCompleted,
+    notifyRemediationCompleted,
+    setInvestigation,
   };
 });
 

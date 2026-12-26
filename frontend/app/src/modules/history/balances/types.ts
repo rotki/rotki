@@ -134,6 +134,7 @@ export const HistoricalBalanceDivergenceResponse = z.object({
 export type HistoricalBalanceDivergenceResponse = z.infer<typeof HistoricalBalanceDivergenceResponse>;
 
 export interface HistoricalBalanceDivergencePayload {
+  issueId?: number;
   evmChain: string;
   address: string;
   asset: string;

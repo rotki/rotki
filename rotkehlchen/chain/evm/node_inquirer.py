@@ -69,10 +69,10 @@ from rotkehlchen.chain.evm.types import (
 from rotkehlchen.chain.mixins.rpc_nodes import EVMRPCMixin, RPCNode, _is_rate_limit_error
 from rotkehlchen.chain.optimism.constants import OP_BEDROCK_BLOCK
 from rotkehlchen.chain.structures import TimestampOrBlockRange
-from rotkehlchen.concurrency import checkpoint
+from rotkehlchen.concurrency import checkpoint, wait
 from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.constants.resolver import tokenid_to_collectible_id
-from rotkehlchen.constants.timing import TOKEN_QUERY_FAILURE_COOLDOWN
+from rotkehlchen.constants.timing import HOUR_IN_SECONDS, TOKEN_QUERY_FAILURE_COOLDOWN
 from rotkehlchen.db.evmtx import DBEvmTx
 from rotkehlchen.db.settings import CachedSettings
 from rotkehlchen.errors.cause import FailureCause
@@ -741,18 +741,46 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
             ) from e
 
     def has_archive_node(self) -> bool:
-        """Check if any connected RPC node is an archive node."""
-        # iterate a snapshot: spawned connect tasks insert into the mapping concurrently
-        return any(rpc_node.is_archive for rpc_node in list(self.rpc_mapping.values()))
+        return bool(self.get_archive_call_order())
 
     def get_archive_call_order(self) -> list[WeightedNode]:
-        """Get connected archive nodes for historical queries."""
-        return [
-            WeightedNode(node_info=node, active=True, weight=ONE)
-            # iterate a snapshot: spawned connect tasks insert into the mapping concurrently
-            for node, rpc_node in list(self.rpc_mapping.items())
-            if rpc_node.is_archive
-        ]
+        """Only connected archive nodes outside their rate-limit cooldown can serve probes."""
+        with self._nodes_lock:
+            available = [
+                entry for entry in self._get_configured_nodes()
+                if (rpc := self.rpc_mapping.get(entry.node_info)) is not None and
+                rpc.is_archive and not self.is_node_in_cooldown(entry.node_info)
+            ]
+        return sorted(available, key=lambda entry: not entry.node_info.owned)
+
+    def ensure_archive_node(self) -> bool:
+        """Give discovery a bounded head start and back off unreachable endpoints.
+
+        Background connection failures do not necessarily populate failed_to_connect_nodes.
+        Reserve the retry window when scheduling so slow or failed attempts also respect it.
+        """
+        if self.has_archive_node():
+            return True
+
+        prefix = self._connect_task_prefix(self.chain_name)
+        if not self.task_supervisor.has_task(prefix):
+            now = ts_now()
+            candidates = [
+                entry for entry in self._get_configured_nodes()
+                if entry.node_info not in self.rpc_mapping and
+                entry.node_info.name not in self.failed_to_connect_nodes and
+                self._archive_retry_after.get(entry.node_info, 0) <= now and
+                not self.is_node_in_cooldown(entry.node_info) and
+                self.database.get_rpc_node_capabilities(entry.node_info)[0] is not False
+            ]
+            if candidates:
+                for entry in candidates:
+                    self._archive_retry_after[entry.node_info] = now + HOUR_IN_SECONDS
+                self.connect_to_multiple_nodes(candidates)
+
+        wait(self.task_supervisor.running_tasks(prefix), timeout=1)
+        checkpoint()
+        return self.has_archive_node()
 
     def _have_archive(self, web3: Web3) -> bool:
         """Returns a boolean representing if node is an archive one."""

@@ -1,10 +1,32 @@
 import type { RemediationTimelineItem } from '@/modules/history/data-issues/types';
 import { createDecodingComparison } from '@test/fixtures/decoding-comparison';
 import { shallowMount } from '@vue/test-utils';
-import { describe, expect, it } from 'vitest';
+import { createPinia, setActivePinia } from 'pinia';
+import { beforeEach, describe, expect, it } from 'vitest';
 import DataIssueRemediationTimeline from '@/modules/history/data-issues/components/DataIssueRemediationTimeline.vue';
 
 describe('dataIssueRemediationTimeline', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+  });
+
+  it('should show one actionable comparison for the latest balance check alongside earlier checks', () => {
+    const wrapper = shallowMount(DataIssueRemediationTimeline, {
+      props: {
+        items: [
+          { outcome: 'stale', strategy: 'balance_divergence' },
+          { outcome: 'diverged', strategy: 'balance_divergence' },
+          { result: 'redecoding_failed', strategy: 'redecode_customized_transactions' },
+        ],
+      },
+      slots: { divergence: '<div data-testid="timeline-comparison" />' },
+    });
+    expect(wrapper.text()).toContain('balance_divergence.status.diverged');
+    expect(wrapper.text()).toContain('balance_divergence.stale');
+    expect(wrapper.text()).toContain('data_issues.detail.redecoding_failed');
+    expect(wrapper.findAll('[data-testid=timeline-comparison]')).toHaveLength(1);
+  });
+
   it('should explain when current decoding would change customized transactions', () => {
     const wrapper = shallowMount(DataIssueRemediationTimeline, {
       props: {

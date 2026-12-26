@@ -1023,6 +1023,9 @@ def process_historical_balances(
     """
     log.debug(f'Starting historical balance processing from_ts={from_ts}')
     with database.user_write() as write_cursor:
+        if database.get_static_cache(write_cursor, DBCacheStatic.INCOMPLETE_BALANCE_METRICS) is not None:  # noqa: E501
+            # An interrupted pass may have removed checkpoints before this pass's cutoff.
+            from_ts = None
         if invalidate_swapped_asset_identities(write_cursor):
             # The metrics of the old identity were dropped, so a scoped pass would start in the
             # middle of a history whose earlier events are not represented under the new
@@ -1506,6 +1509,10 @@ def _finalize_processing(
     """
     with database.user_write() as write_cursor:
         replace_bucket_stops(write_cursor=write_cursor, stops=stopped_buckets, from_ts=from_ts)
+        write_cursor.execute(
+            'DELETE FROM key_value_cache WHERE name=?',
+            (DBCacheStatic.INCOMPLETE_BALANCE_METRICS.value,),
+        )
         database.set_static_cache(
             write_cursor=write_cursor,
             name=DBCacheStatic.LAST_HISTORICAL_BALANCE_PROCESSING_TS,
@@ -1590,6 +1597,10 @@ def _write_metrics_batch(
 ) -> None:
     """Write metrics batch to DB, deleting old entries on first write."""
     if not first_batch_written:
+        write_cursor.execute(
+            'INSERT OR REPLACE INTO key_value_cache(name, value) VALUES (?, ?)',
+            (DBCacheStatic.INCOMPLETE_BALANCE_METRICS.value, ts_now()),
+        )
         if from_ts is not None:
             write_cursor.execute(
                 'DELETE FROM event_metrics WHERE metric_key IN (?, ?) AND timestamp >= ?',

@@ -1,15 +1,19 @@
-import { watchImmediate } from '@vueuse/core';
+import { startPromise } from '@shared/utils';
+import { useTimeoutFn, watchImmediate } from '@vueuse/core';
 import { get, set } from '@vueuse/shared';
-import { computed, type ComputedRef, type MaybeRefOrGetter, readonly, type Ref, ref, shallowRef, toValue } from 'vue';
+import { computed, type ComputedRef, type MaybeRefOrGetter, onWatcherCleanup, readonly, type Ref, ref, shallowReadonly, shallowRef, toValue } from 'vue';
 import { useEvmNodesApi } from '@/modules/settings/api/use-evm-nodes-api';
 
+const RETRY_DELAY_MS = 30000;
+
 interface ArchiveProbe {
-  chain: string;
   hasArchive: boolean;
+  retryIn?: number;
 }
 
 interface UseArchiveNodesReturn {
   loading: Readonly<Ref<boolean>>;
+  unavailable: Readonly<Ref<string[]>>;
   hasArchiveNode: (chain: MaybeRefOrGetter<string | undefined>) => ComputedRef<boolean>;
 }
 
@@ -22,30 +26,63 @@ interface UseArchiveNodesReturn {
 export function useArchiveNodes(chains: MaybeRefOrGetter<string[]>): UseArchiveNodesReturn {
   const chainsWithArchiveNode = ref<string[]>([]);
   const loading = shallowRef<boolean>(false);
+  const unavailable = ref<string[]>([]);
 
-  async function refresh(list: string[]): Promise<void> {
-    if (list.length === 0) {
-      set(chainsWithArchiveNode, []);
-      return;
-    }
+  async function probe(chain: string): Promise<ArchiveProbe> {
+    const nodes = (await useEvmNodesApi(chain).fetchEvmNodes())
+      .filter(node => node.active && (node.owned || node.weight > 0) && node.isArchive);
+    const hasArchive = nodes.some(node => node.runtimeStatus !== 'cooling_down');
+    if (hasArchive || nodes.length === 0)
+      return { hasArchive };
 
-    set(loading, true);
-    try {
-      const results = await Promise.allSettled(
-        list.map(async (chain): Promise<ArchiveProbe> => ({
-          chain,
-          hasArchive: (await useEvmNodesApi(chain).fetchEvmNodes()).some(node => node.isArchive),
-        })),
-      );
-      set(chainsWithArchiveNode, results
-        .filter((result): result is PromiseFulfilledResult<ArchiveProbe> =>
-          result.status === 'fulfilled' && result.value.hasArchive)
-        .map(result => result.value.chain));
-    }
-    finally {
-      set(loading, false);
-    }
+    const retryIn = Math.min(...nodes.map(({ cooldownUntil }) => {
+      const remaining = (cooldownUntil ?? 0) * 1000 - Date.now();
+      return remaining > 0 ? remaining : RETRY_DELAY_MS;
+    }));
+    return { hasArchive, retryIn };
   }
+
+  watchImmediate(() => toValue(chains), (list) => {
+    let disposed = false;
+    onWatcherCleanup(() => {
+      disposed = true;
+    });
+
+    set(unavailable, []);
+    set(chainsWithArchiveNode, []);
+    set(loading, list.length > 0);
+
+    async function monitor(chain: string): Promise<void> {
+      const delay = shallowRef<number>(RETRY_DELAY_MS);
+      const { start, stop } = useTimeoutFn(() => startPromise(refresh()), delay, { immediate: false });
+      onWatcherCleanup(stop);
+
+      async function refresh(): Promise<void> {
+        const result = await probe(chain).catch((): ArchiveProbe => ({ hasArchive: false, retryIn: RETRY_DELAY_MS }));
+        if (disposed)
+          return;
+
+        if (result.retryIn !== undefined) {
+          if (!get(unavailable).includes(chain))
+            set(unavailable, [...get(unavailable), chain]);
+          set(delay, result.retryIn);
+          start();
+          return;
+        }
+
+        set(unavailable, get(unavailable).filter(item => item !== chain));
+        if (result.hasArchive)
+          set(chainsWithArchiveNode, [...get(chainsWithArchiveNode), chain]);
+      }
+
+      await refresh();
+    }
+
+    startPromise(Promise.all(list.map(monitor)).then(() => {
+      if (!disposed)
+        set(loading, false);
+    }));
+  });
 
   function hasArchiveNode(chain: MaybeRefOrGetter<string | undefined>): ComputedRef<boolean> {
     return computed<boolean>(() => {
@@ -54,10 +91,9 @@ export function useArchiveNodes(chains: MaybeRefOrGetter<string[]>): UseArchiveN
     });
   }
 
-  watchImmediate(() => toValue(chains), refresh);
-
   return {
     hasArchiveNode,
     loading: readonly(loading),
+    unavailable: shallowReadonly(unavailable),
   };
 }

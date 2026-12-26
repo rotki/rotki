@@ -5626,6 +5626,7 @@ class OnchainWalletSchema(AsyncQueryArgumentSchema):
 
 
 class OnchainHistoricalBalanceDivergenceSchema(OnchainWalletSchema):
+    issue_id = fields.Integer(load_default=None, strict=True, validate=validate.Range(min=1))
     tolerance = AmountField(load_default=ZERO)
     from_timestamp = TimestampField(load_default=None, allow_none=True)
     to_timestamp = TimestampField(load_default=None, allow_none=True)

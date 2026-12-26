@@ -11,6 +11,7 @@ import DataIssueKindChip from '@/modules/history/data-issues/components/DataIssu
 import DataIssueStateChip from '@/modules/history/data-issues/components/DataIssueStateChip.vue';
 import DataIssueTableAsset from '@/modules/history/data-issues/components/DataIssueTableAsset.vue';
 import { canResolveManually, IssueKind } from '@/modules/history/data-issues/constants';
+import { useBalanceCheckLabel } from '@/modules/history/data-issues/use-balance-check-label';
 import { costBasisLeadKind, costBasisTargetIssueId } from '@/modules/history/data-issues/use-data-issue-cost-basis-context';
 import { useIssueEventRoute } from '@/modules/history/data-issues/use-issue-retry-state';
 import HistoryEventAccount from '@/modules/history/events/HistoryEventAccount.vue';
@@ -84,6 +85,7 @@ function costBasisContextBadge(issue: DataIssue): { label: string; targetIssueId
   return undefined;
 }
 
+const { issueCheckLabel } = useBalanceCheckLabel();
 const headers = computed<DataTableColumn<DataIssue>[]>(() => report?.pricesOnly
   ? [
       { cellClass: 'max-w-50', key: 'asset', label: t('common.asset') },
@@ -131,6 +133,13 @@ const headers = computed<DataTableColumn<DataIssue>[]>(() => report?.pricesOnly
         v-if="!costBasisOnly && !report?.pricesOnly"
         :kind="row.kind"
       />
+      <div
+        v-if="issueCheckLabel(row)"
+        class="text-caption text-rui-text-secondary"
+        data-testid="data-issue-investigation"
+      >
+        {{ issueCheckLabel(row) }}
+      </div>
       <div
         v-if="costBasisContextBadge(row)"
         class="flex flex-col items-start"

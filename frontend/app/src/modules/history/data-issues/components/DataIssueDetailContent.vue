@@ -55,6 +55,8 @@ const content = useTemplateRef<HTMLDivElement>('content');
 
 const timeline = computed<RemediationTimelineItem[]>(() => (issue ? toTimelineItems(issue) : []));
 
+const hasInvestigation = computed<boolean>(() => issue?.autoRemediationAttempts.some(attempt => attempt.strategy === 'balance_divergence') ?? false);
+
 watch([content, () => focusOnOpen], ([element, focus]) => {
   if (!element || !focus)
     return;
@@ -119,8 +121,6 @@ watch([content, () => focusOnOpen], ([element, focus]) => {
         @remediate="emit('remediate', $event)"
       />
 
-      <AccountingAssistant :context="{ id: issue.id, kind: issue.kind }" />
-
       <DataIssuePriceEvents
         v-if="issue.missingPriceImpact"
         :key="`${issue.id}-${issue.missingPriceImpact.direct}-${issue.missingPriceImpact.affectedEventIds.join(',')}`"
@@ -130,6 +130,7 @@ watch([content, () => focusOnOpen], ([element, focus]) => {
       />
 
       <DataIssueBalanceDivergence
+        v-if="!hasInvestigation"
         :key="dataIssueDivergenceKey(issue)"
         :issue="issue"
         :busy="busy"
@@ -153,9 +154,19 @@ watch([content, () => focusOnOpen], ([element, focus]) => {
         <DataIssueRemediationTimeline
           :items="timeline"
           @review="emit('review', $event)"
-        />
+        >
+          <template #divergence>
+            <DataIssueBalanceDivergence
+              :key="dataIssueDivergenceKey(issue)"
+              :issue="issue"
+              :busy="busy"
+              @navigate="emit('close')"
+            />
+          </template>
+        </DataIssueRemediationTimeline>
       </section>
 
+      <AccountingAssistant :context="{ id: issue.id, kind: issue.kind }" />
       <DataIssueAuditSection :issue="issue" />
     </div>
 

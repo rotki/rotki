@@ -43,6 +43,21 @@ Ethereum to Arbitrum. Migrations recognize rewards above known principal and ski
 debit when the delegation is unknown. The PnL summary and CSV exports attribute inferred delegation rewards
 to the applicable ``receive/reward`` rule.
 
+Automatic balance investigations
+--------------------------------
+
+Data issues can now include a ``balance_divergence`` attempt with the saved on-chain comparison.
+The latest comparison for each strategy is retained independently. The on-chain divergence
+endpoint accepts an optional ``issue_id`` for an exact comparison through the issue cutoff,
+including for resolved and dismissed issues. The ``data_issue_remediation`` progress message
+includes ``strategy`` and ``issue_id`` for these checks. A batch that saves attempts sends
+one final ``completed`` message without an issue ID to refresh the inbox. Issue searches
+return HTTP 409 while balance metrics are partially rebuilt.
+
+Bounded searches ending at a negative balance stop now include the stopping event when
+earlier checkpoints exist. Dismiss, resolve and reopen responses omit stale comparisons
+just like the issue detail endpoint.
+
 Balance reconciliation
 ----------------------
 

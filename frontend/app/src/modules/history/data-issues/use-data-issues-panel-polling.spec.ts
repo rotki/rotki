@@ -4,6 +4,7 @@ import { createPinia, setActivePinia } from 'pinia';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { defineComponent, h, KeepAlive, type Ref, ref, shallowRef } from 'vue';
 import { useHistoricalBalanceProcessingStore } from '@/modules/history/balances/use-historical-balance-processing-store';
+import { useDataIssueRemediationStore } from '@/modules/history/data-issues/use-data-issue-remediation-store';
 import { useDataIssuesInboxStore } from '@/modules/history/data-issues/use-data-issues-inbox-store';
 import { useDataIssuesPanelPolling } from '@/modules/history/data-issues/use-data-issues-panel-polling';
 
@@ -19,14 +20,18 @@ const POLL_INTERVAL = 10_000;
  * Mounts the composable inside a `<KeepAlive>` so it is deactivated rather than
  * unmounted when hidden, which is how the panel actually behaves.
  */
-function mountPanel(hasRemediatingRows: Ref<boolean>, reload: () => Promise<void>): {
+function mountPanel(
+  hasRemediatingRows: Ref<boolean>,
+  reload: () => Promise<void>,
+  refreshList: () => Promise<void> = reload,
+): {
   show: (visible: boolean) => Promise<void>;
   unmount: () => void;
 } {
   const Panel = defineComponent({
     name: 'Panel',
     setup() {
-      useDataIssuesPanelPolling(hasRemediatingRows, reload);
+      useDataIssuesPanelPolling(hasRemediatingRows, reload, refreshList);
       return (): unknown => h('div');
     },
   });
@@ -58,6 +63,28 @@ describe('useDataIssuesPanelPolling', () => {
 
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it('should refresh only visible rows for new evidence and defer hidden panel updates', async () => {
+    const reload = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+    const refreshList = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+    const panel = mountPanel(ref<boolean>(false), reload, refreshList);
+    const store = useDataIssueRemediationStore();
+
+    store.notifyInvestigationsCompleted();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(refreshList).toHaveBeenCalledOnce();
+    expect(reload).not.toHaveBeenCalled();
+
+    await panel.show(false);
+    store.notifyInvestigationsCompleted();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(refreshList).toHaveBeenCalledOnce();
+    expect(reload).not.toHaveBeenCalled();
+
+    await panel.show(true);
+    expect(reload).toHaveBeenCalledOnce();
+    panel.unmount();
   });
 
   it('should not poll while nothing is auto-remediating', async () => {

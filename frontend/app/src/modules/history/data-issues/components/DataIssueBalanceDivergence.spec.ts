@@ -40,6 +40,8 @@ const { state, diagnostic, boundary } = await vi.hoisted(async () => {
   return {
     boundary,
     diagnostic: {
+      archiveUnavailable: computed<boolean>(() => false),
+      premium: ref<boolean>(true),
       available: computed<boolean>(() => get(state.available)),
       boundaries: computed<DivergenceBoundaryEvent[]>(() => get(state.boundaries)),
       canSearch: computed<boolean>(() => get(state.canSearch)),
@@ -94,6 +96,7 @@ function mountDiagnostic(busy = false): ReturnType<typeof mount> {
 describe('dataIssueBalanceDivergence detail-panel diagnostic', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    set(diagnostic.premium, true);
     set(state.available, true);
     set(state.canSearch, true);
     set(state.loading, false);
@@ -104,6 +107,13 @@ describe('dataIssueBalanceDivergence detail-panel diagnostic', () => {
     set(state.summaryInFooter, false);
     set(state.status, undefined);
     set(diagnostic.error, undefined);
+  });
+
+  it('should explain why free profiles cannot run the check', () => {
+    set(diagnostic.premium, false);
+    const wrapper = mountDiagnostic();
+    expect(wrapper.text()).toContain('balance_divergence.premium');
+    expect(wrapper.find('[data-testid=data-issue-find-divergence]').exists()).toBe(false);
   });
 
   it('should state the issue time as the search bound and start diagnosis from the detail-panel action', async () => {

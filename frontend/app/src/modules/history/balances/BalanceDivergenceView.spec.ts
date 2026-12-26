@@ -14,11 +14,16 @@ const mockFetchLocationLabels = vi.fn();
 const mockRequestNavigation = vi.fn();
 const mockSetHighlightTarget = vi.fn();
 
-const { archiveState } = vi.hoisted(() => ({ archiveState: { hasArchive: true } }));
+const { archiveState } = vi.hoisted(() => ({ archiveState: { cooling: false, hasArchive: true } }));
 
 vi.mock('@/modules/settings/api/use-evm-nodes-api', () => ({
   useEvmNodesApi: (): object => ({
-    fetchEvmNodes: async (): Promise<{ isArchive: boolean }[]> => [{ isArchive: archiveState.hasArchive }],
+    fetchEvmNodes: async (): Promise<{ active: boolean; weight: number; isArchive: boolean; runtimeStatus?: string }[]> => [{
+      active: true,
+      isArchive: archiveState.hasArchive,
+      runtimeStatus: archiveState.cooling ? 'cooling_down' : 'ready',
+      weight: 1,
+    }],
   }),
 }));
 
@@ -177,6 +182,7 @@ function mountView(): VueWrapper {
 
 describe('balanceDivergenceView.vue', () => {
   beforeEach(() => {
+    archiveState.cooling = false;
     archiveState.hasArchive = true;
     taskControl.failure = null;
     mockFetchLocationLabels.mockResolvedValue(undefined);
@@ -215,6 +221,16 @@ describe('balanceDivergenceView.vue', () => {
       highlightedAccountingEvent: 101,
       targetGroupIdentifier: `1${'a'.repeat(64)}`,
     });
+  });
+
+  it('should show a temporary warning during archive cooldown', async () => {
+    archiveState.cooling = true;
+    const wrapper = mountView();
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid=balance-divergence-unavailable]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid=balance-divergence-missing-archive]').exists()).toBe(false);
+    expect(wrapper.get('[data-testid=find-divergence]').attributes('disabled')).toBeDefined();
   });
 
   it('should block the search and link to rpc settings when the selected chain has no archive node', async () => {
