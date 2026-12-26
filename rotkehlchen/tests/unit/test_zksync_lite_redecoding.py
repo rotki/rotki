@@ -88,16 +88,31 @@ def _service(manager: ZksyncLiteManager, tx: ZKSyncLiteTransaction) -> Transacti
     return TransactionsService(rotki)
 
 
+def _regroup_payment(manager: ZksyncLiteManager, tx: ZKSyncLiteTransaction) -> None:
+    """An asset movement match can move the payment away from the original fee."""
+    payment = _events(manager, tx)[0]
+    with manager.database.user_write() as cursor:
+        cursor.execute(
+            'UPDATE history_events SET group_identifier=? WHERE identifier=?',
+            (f'regrouped_{payment.identifier}', payment.identifier),
+        )
+
+
+@pytest.mark.parametrize('regrouped', [False, True])
 @pytest.mark.parametrize('state', [HistoryMappingState.CUSTOMIZED, HistoryMappingState.MATCHED])
 @pytest.mark.parametrize('force', [False, True])
 def test_bulk_redecode_keeps_protected_group(
         zksync_lite_manager: ZksyncLiteManager,
         state: HistoryMappingState,
         force: bool,
+        regrouped: bool,
 ) -> None:
     manager = zksync_lite_manager
     protected = _save_transfer(manager, state)
     ordinary = _save_transfer(manager, None)
+    if regrouped:
+        _regroup_payment(manager, protected)
+        _regroup_payment(manager, ordinary)
     if not force:  # Existing events can outlive a refetched transaction's decoded marker.
         with manager.database.user_write() as cursor:
             cursor.execute('UPDATE zksynclite_transactions SET is_decoded=0')
@@ -111,6 +126,7 @@ def test_bulk_redecode_keeps_protected_group(
             before[0 if state == HistoryMappingState.MATCHED else 1].identifier: [state],
         }
     assert count == 1
+    assert len(_events(manager, ordinary)) == 2
     assert _events(manager, ordinary)[1].notes == 'Transfer fee of 0.001 ETH'
     assert manager.decode_undecoded_transactions(force_redecode=False) == 0
 
@@ -131,7 +147,8 @@ def test_redecode_saved_zksync_lite_transfer(
         found: bool,
 ) -> None:
     manager = zksync_lite_manager
-    before = _events(manager, tx := _save_transfer(manager, state))
+    _regroup_payment(manager, tx := _save_transfer(manager, state))
+    before = _events(manager, tx)
     with (
         patch.object(manager, '_query_api', return_value={'tx': {}} if found else {}) as query,
         patch.object(manager, '_deserialize_zksync_transaction', return_value=(
@@ -152,7 +169,7 @@ def test_redecode_saved_zksync_lite_transfer(
         assert isinstance(result, FailResult)
         assert result.status == HTTPStatus.CONFLICT
         assert result.cause == FailureCause.INVALID_INPUT
-        assert 'customized or matched' in result.message
+        assert ('matched' if delete_custom else 'customized or matched') in result.message
         assert saved == before
     elif not found:
         assert isinstance(result, FailResult)
@@ -306,3 +323,73 @@ def test_query_zksync_lite_full_exit(
     else:
         assert tx is None
         assert manager.get_db_transactions() == []
+
+
+@pytest.mark.parametrize('fault', ['response', 'transaction', 'op', 'block', 'time', 'orders'])
+def test_malformed_zksync_replacement(
+        zksync_lite_manager: ZksyncLiteManager,
+        fault: str,
+) -> None:
+    manager = zksync_lite_manager
+    manager.id_to_token[0] = manager.eth
+    before = _events(manager, tx := _save_transfer(manager, None))
+    entry = {
+        'txHash': str(tx.tx_hash),
+        'blockNumber': 'bad' if fault == 'block' else 34,
+        'createdAt': None if fault == 'time' else '2022-01-01T00:00:00Z',
+        'op': None if fault == 'op' else {
+            'type': 'Swap',
+            'feeToken': 0,
+            'fee': '100000',
+            'orders': [{'tokenSell': 0, 'amount': '1'}] * (1 if fault == 'orders' else 2),
+        },
+    }
+    with patch.object(manager, '_query_api', return_value=(
+        [] if fault == 'response' else {'tx': [] if fault == 'transaction' else entry}
+    )):
+        result = _service(manager, tx).decode_given_transactions(
+            chain=SupportedBlockchain.ZKSYNC_LITE,
+            tx_refs=[tx.tx_hash],
+            delete_custom=False,
+        )
+
+    assert isinstance(result, FailResult)
+    assert 'Failed to fetch transaction' in result.message
+    assert manager.get_db_transactions() == [tx]
+    assert _events(manager, tx) == before
+
+
+def test_repeated_key_change_decode(zksync_lite_manager: ZksyncLiteManager) -> None:
+    """Decoding a fee more than once must preserve the original transaction."""
+    manager = zksync_lite_manager
+    tx = replace(
+        _save_transfer(manager, None),
+        tx_type=ZKSyncLiteTXType.CHANGEPUBKEY,
+        asset=A_DAI,
+        amount=FVal(0),
+        to_address=None,
+    )
+    for _ in range(2):
+        assert manager.decode_transaction(tx, [tx.from_address], replace_transaction=True)
+        assert manager.get_db_transactions() == [tx]
+        fee, = _events(manager, tx)
+        assert fee.amount == tx.fee == FVal('0.001')
+        assert fee.notes == 'Spend 0.001 DAI to ChangePubKey'
+
+
+def test_redecode_does_not_replace_another_payment(zksync_lite_manager: ZksyncLiteManager) -> None:
+    manager = zksync_lite_manager
+    tx = _save_transfer(manager, None)
+    other = _save_transfer(manager, None)
+    group = _events(manager, tx)[0].group_identifier
+    payment = _events(manager, other)[0]
+    with manager.database.user_write() as cursor:
+        cursor.execute(
+            'UPDATE history_events SET group_identifier=?, sequence_index=8 WHERE identifier=?',
+            (group, payment.identifier),
+        )
+
+    before = _events(manager, other)
+    assert manager.decode_transaction(tx, [tx.from_address])
+    assert _events(manager, other) == before
+    assert len(_events(manager, tx)) == 2

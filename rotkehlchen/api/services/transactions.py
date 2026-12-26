@@ -13,7 +13,6 @@ from rotkehlchen.chain.evm.decoding.monerium.constants import CPT_MONERIUM
 from rotkehlchen.chain.evm.types import NodeName, string_to_evm_address
 from rotkehlchen.chain.gnosis.modules.gnosis_pay.constants import CPT_GNOSIS_PAY
 from rotkehlchen.chain.mixins.rpc_nodes import NodeStatus
-from rotkehlchen.chain.zksync_lite.constants import ZKL_IDENTIFIER
 from rotkehlchen.concurrency import exception_of, spawn, wait
 from rotkehlchen.db.bitcointx import DBBitcoinTx
 from rotkehlchen.db.cache import DBCacheDynamic, DBCacheStatic
@@ -1447,16 +1446,17 @@ class TransactionsService:
         with self.rotkehlchen.data.db.conn.read_ctx() as cursor:
             if manager.redecode_status(
                 cursor=cursor,
-                group_identifier=(group_identifier := ZKL_IDENTIFIER.format(tx_hash=str(tx_ref))),
+                tx_hash=tx_ref,
                 delete_customized=delete_custom,
             ) == 'preserve':
                 raise InputError(protected_error)
 
             concerning_address = cursor.execute(
                 'SELECT from_address FROM zksynclite_transactions WHERE tx_hash=? UNION ALL '
-                'SELECT location_label FROM history_events WHERE group_identifier=? '
-                'AND location=? AND location_label IS NOT NULL LIMIT 1',
-                (tx_ref, group_identifier, LOCATION_ZKSYNC_LITE),
+                'SELECT H.location_label FROM chain_events_info C '
+                'CROSS JOIN history_events H ON H.identifier=C.identifier '
+                'WHERE C.tx_ref=? AND H.location=? AND H.location_label IS NOT NULL LIMIT 1',
+                (tx_ref, tx_ref, LOCATION_ZKSYNC_LITE),
             ).fetchone()
 
         if (transaction := manager.query_single_transaction(
