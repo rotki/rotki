@@ -26,6 +26,7 @@ from rotkehlchen.errors.misc import (
     IndexerRangeNotCovered,
     RemoteError,
 )
+from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.externalapis.blockscout import (
     BLOCKSCOUT_INCOMPLETE_RANGE_COOLDOWN,
     BLOCKSCOUT_INCOMPLETE_RANGES_PER_CHAIN,
@@ -965,6 +966,80 @@ def test_withdrawals_retry_incomplete_page(blockscout: Blockscout, database: DBH
 
     with database.conn.read_ctx() as cursor:
         assert cursor.execute('SELECT COUNT(*) FROM history_events').fetchone()[0] == 3
+
+
+@pytest.mark.parametrize('case', [
+    'null_items', 'null_row', 'null_index', 'bool_index', 'fractional_index', 'negative_index',
+    'null_validator', 'fractional_validator', 'null_timestamp', 'negative_amount',
+    'wrong_receiver', 'out_of_order', 'repeated_page', 'repeated_cursor', 'broken_cursor',
+    'empty_continuation',
+])
+def test_withdrawals_invalid_page(blockscout: Blockscout, database: DBHandler, case: str) -> None:
+    """A broken or stalled page must leave the saved range available to retry."""
+    with patch.object(blockscout, '_query_v2', return_value=_withdrawal_page(10)):
+        blockscout.query_withdrawals(address := make_evm_address())
+
+    pages = [page := _withdrawal_page(12, 11, 10)]
+    entry = page['items'][0]
+    match case:
+        case 'null_items':
+            page['items'] = None
+        case 'null_row':
+            page['items'][0] = None
+        case 'null_index' | 'bool_index' | 'fractional_index' | 'negative_index':
+            page['items'][1]['index'] = {
+                'null_index': None, 'bool_index': True, 'fractional_index': 11.5,
+                'negative_index': -1,
+            }[case]
+        case 'null_validator' | 'fractional_validator':
+            entry['validator_index'] = None if case == 'null_validator' else 12.5
+        case 'null_timestamp':
+            entry['timestamp'] = None
+        case 'negative_amount':
+            entry['amount'] = '-1'
+        case 'wrong_receiver':
+            entry['receiver'] = {'hash': make_evm_address()}
+        case 'out_of_order':
+            pages = [_withdrawal_page(12, 10, 11)]
+        case 'repeated_page':
+            pages = [_withdrawal_page(12, more=True), _withdrawal_page(12, 11, 10)]
+        case 'repeated_cursor':
+            second = _withdrawal_page(11, more=True)
+            second['next_page_params']['index'] = 12
+            pages = [_withdrawal_page(12, more=True), second, _withdrawal_page(10)]
+        case 'broken_cursor':
+            pages = [_withdrawal_page(12, more=True)]
+            pages[0]['next_page_params'] = []
+        case 'empty_continuation':
+            pages = [_withdrawal_page(12, more=True), _withdrawal_page()]
+
+    with (
+        patch.object(blockscout, '_query_v2', side_effect=pages),
+        pytest.raises((DeserializationError, RemoteError), match='withdrawal'),
+    ):
+        blockscout.query_withdrawals(address)
+    with database.conn.read_ctx() as cursor:
+        assert database.get_dynamic_cache(
+            cursor, DBCacheDynamic.WITHDRAWALS_IDX, address=address,
+        ) == 10
+        assert database.get_dynamic_cache(
+            cursor, DBCacheDynamic.WITHDRAWALS_TS, address=address,
+        ) == 1_704_844_800
+
+
+def test_withdrawals_decimal_indices(blockscout: Blockscout, database: DBHandler) -> None:
+    """String and integer representations of a withdrawal index refer to the same payment."""
+    with patch.object(blockscout, '_query_v2', return_value=_withdrawal_page(10)):
+        blockscout.query_withdrawals(address := make_evm_address())
+    page = _withdrawal_page(11, 10)
+    for entry in page['items']:
+        entry['index'] = str(entry['index'])
+    with patch.object(blockscout, '_query_v2', return_value=page):
+        assert blockscout.query_withdrawals(address) == {11}
+    with database.conn.read_ctx() as cursor:
+        assert database.get_dynamic_cache(
+            cursor, DBCacheDynamic.WITHDRAWALS_IDX, address=address,
+        ) == 11
 
 
 @pytest.mark.parametrize('sends_items_count', [True, False])
