@@ -132,23 +132,26 @@ class ExtrafiCommonDecoder(EvmDecoderInterface, ReloadableCacheDecoderMixin):
             return DEFAULT_EVM_DECODING_OUTPUT
 
         # A payment to a different recipient does not return the owner's principal to them.
-        if (recipient := log_entry.topics[3]) != log_entry.topics[2]:
+        if (
+            (recipient := log_entry.topics[3]) != log_entry.topics[2] or
+            log_entry.data[:32] == bytes(32) or log_entry.data[32:] == bytes(32)
+        ):
             return DEFAULT_EVM_DECODING_OUTPUT
 
         pool = address_to_bytes32(EXTRAFI_POOL_CONTRACT)
-        burns, payouts = set(), []
+        burns, payouts = [], []
         for entry in reversed(context.all_logs):
             if entry.log_index >= log_entry.log_index or not entry.topics:
                 continue
-            if entry.address == EXTRAFI_POOL_CONTRACT and entry.topics[0] == REDEEM:
-                break  # Only consider transfers since the previous redemption.
+            if entry.address == EXTRAFI_POOL_CONTRACT and entry.topics[0] in (DEPOSITED, REDEEM):
+                break  # Only consider transfers for the current operation.
             if len(entry.topics) != 3 or entry.topics[0] != ERC20_OR_ERC721_TRANSFER:
                 continue
             if (
                 entry.data == log_entry.data[:32] and
                 entry.topics[1] == pool and entry.topics[2] == bytes(32)
             ):
-                burns.add(address_to_bytes32(entry.address))
+                burns.append(entry)
             elif (
                 entry.data == log_entry.data[32:] and
                 (entry.topics[2] == recipient or (
@@ -158,7 +161,11 @@ class ExtrafiCommonDecoder(EvmDecoderInterface, ReloadableCacheDecoderMixin):
             ):
                 payouts.append(entry)
 
-        if len(matches := [entry for entry in payouts if entry.topics[1] in burns]) != 1:
+        # The reserve burns the pool's shares before paying out the underlying.
+        if len(burns) != 1 or len(matches := [
+            entry for entry in payouts if entry.log_index > burns[0].log_index and
+            entry.topics[1] == address_to_bytes32(burns[0].address)
+        ]) != 1:
             log.error('Could not identify a unique Extrafi redemption in %s', context.transaction)
             return DEFAULT_EVM_DECODING_OUTPUT
 
@@ -208,6 +215,9 @@ class ExtrafiCommonDecoder(EvmDecoderInterface, ReloadableCacheDecoderMixin):
         return f'{token0.symbol_or_name()}-{token1.symbol_or_name()} farm'
 
     def _handle_pool_events(self, context: DecoderContext) -> EvmDecodingOutput:
+        if not context.tx_log.topics:
+            return DEFAULT_EVM_DECODING_OUTPUT
+
         if context.tx_log.topics[0] == DEPOSITED:
             return self._decode_deposit_event(context)
         if context.tx_log.topics[0] == REDEEM:
