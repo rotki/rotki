@@ -7,7 +7,7 @@ The order in which lots are consumed is still decided by the same FIFO/LIFO/HIFO
 """
 from collections.abc import Hashable
 from dataclasses import dataclass
-from decimal import ROUND_DOWN, Decimal, getcontext, localcontext
+from decimal import ROUND_DOWN, Decimal, Inexact, getcontext, localcontext
 from enum import StrEnum, auto
 from typing import TYPE_CHECKING, Any, Final, NamedTuple
 
@@ -23,7 +23,7 @@ from rotkehlchen.fval import FVal
 from rotkehlchen.types import CostBasisMethod, Price, Timestamp
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Sequence
 
     from rotkehlchen.assets.asset import Asset
     from rotkehlchen.db.settings import DBSettings
@@ -193,6 +193,24 @@ class ConsumedLot(NamedTuple):
         return result
 
 
+def sum_lot_amounts(lots: Sequence[ConsumedLot]) -> FVal:
+    """Sum source quantities without rounding small slices out of a covered transfer."""
+    if len(lots) <= 1:
+        return lots[0].amount if lots else ZERO
+
+    with localcontext() as ctx:
+        ctx.prec *= 2
+        ctx.traps[Inexact] = True
+        try:
+            return FVal._from_decimal(sum((entry.amount.num for entry in lots), ZERO.num))
+        except Inexact:
+            # Allow for the widest exponent gap and a carry when many slices are summed.
+            ctx.prec = max(entry.amount.num.adjusted() for entry in lots) - min(
+                int(entry.amount.num.as_tuple().exponent) for entry in lots
+            ) + len(str(len(lots))) + 1
+            return FVal._from_decimal(sum((entry.amount.num for entry in lots), ZERO.num))
+
+
 def scale_transferred_lots(
         moved: list[ConsumedLot],
         source_amount: FVal,
@@ -209,11 +227,11 @@ def scale_transferred_lots(
     if not moved:
         return [], destination_amount
 
-    amounts = [entry.amount for entry in moved]
-    unknown = max(ZERO, source_amount - sum(amounts, start=ZERO))
+    unknown = max(ZERO, source_amount - sum_lot_amounts(moved))
     if source_amount == destination_amount:
         return moved, unknown
 
+    amounts = [entry.amount for entry in moved]
     if unknown > ZERO:
         amounts.append(unknown)
 
@@ -470,7 +488,7 @@ class BucketLots[K: Hashable]:
             basis_per_unit=matched.event.rate if average_basis is None else average_basis,
             taxable=matched.taxable,
         ) for matched in info.matched_acquisitions if matched.amount > ZERO]
-        covered = sum((entry.amount for entry in consumed), start=ZERO)
+        covered = sum_lot_amounts(consumed)
         if isinstance(manager, AverageCostBasisMethod):
             if manager.current_amount == ZERO:
                 self._acb_sources.pop(bucket, None)

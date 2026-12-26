@@ -4,7 +4,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from rotkehlchen.accounting.cost_basis.lots import BasisSource, BucketLots
+from rotkehlchen.accounting.cost_basis.lots import BasisSource, BucketLots, scale_transferred_lots
 from rotkehlchen.accounting.cost_basis.rules import CostBasisRules
 from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.constants.assets import A_DAI, A_USDC
@@ -152,3 +152,46 @@ def test_scaled_transfer_preserves_equal_hifo_rates() -> None:
     assert entry.lot.lot_id == 'older'
     assert entry.taxable is False
     assert result.basis_removed == FVal(3)
+
+
+@pytest.mark.parametrize('method', [CostBasisMethod.FIFO, CostBasisMethod.LIFO])
+@pytest.mark.parametrize('count', [9, 10])
+def test_scaled_transfer_tiny_source_lots(method: CostBasisMethod, count: int) -> None:
+    """A missing slice must be independent of the order in which the source lots are added."""
+    lots = BucketLots[str](DBSettings(cost_basis_method=method))
+    lots.obtain('src', 'large', ONE, ONE, Timestamp(1))
+    for idx in range(count):
+        lots.obtain('src', str(idx), FVal('1e-78'), ONE, Timestamp(idx + 2))
+
+    moved = lots.extract('src', A_DAI, total := ONE + FVal('1e-77'))
+    converted, missing = scale_transferred_lots(moved, total, FVal(9))
+    assert missing == (ZERO if count == 10 else FVal('1e-77'))
+    lots.deposit_lots('dst', converted)
+    result = lots.spend('dst', A_USDC, FVal(9), Timestamp(12))
+    assert result.uncovered_amount == missing
+    assert len(result.consumed) == 1 + count
+
+
+def test_spend_tiny_source_lots() -> None:
+    """An exact fill must not be flagged as missing cost basis after a one-to-one move."""
+    lots = BucketLots[str](DBSettings(cost_basis_method=CostBasisMethod.FIFO))
+    lots.obtain('src', 'large', ONE, ONE, Timestamp(1))
+    for idx in range(10):
+        lots.obtain('src', str(idx), FVal('1e-78'), ONE, Timestamp(idx + 2))
+
+    lots.transfer('src', 'dst', A_DAI, total := ONE + FVal('1e-77'))
+    result = lots.spend('dst', A_USDC, total, Timestamp(12))
+    assert len(result.consumed) == 11
+    assert result.uncovered_amount == ZERO
+
+
+def test_unscaled_transfer_with_wide_exponent_gap() -> None:
+    """A remainder wider than twice the active precision can still be partially covered."""
+    lots = BucketLots[str](DBSettings(cost_basis_method=CostBasisMethod.FIFO))
+    lots.obtain('src', 'large', ONE, ONE, Timestamp(1))
+    lots.obtain('src', 'small', FVal('1e-20'), ONE, Timestamp(2))
+    with localcontext(prec=8):
+        moved = lots.extract('src', A_DAI, total := FVal('1.00000000000000000002'))
+        converted, missing = scale_transferred_lots(moved, total, total)
+        assert converted == moved
+        assert missing == FVal('1e-20')
