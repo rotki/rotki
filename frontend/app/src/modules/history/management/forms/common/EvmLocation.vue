@@ -27,6 +27,7 @@ const { t } = useI18n({ useScope: 'global' });
     <EventLocationLabel
       v-model="locationLabel"
       :is-sender="transfer"
+      :required="transfer"
       :location="location"
       :error-messages="errorMessages.locationLabel"
       @blur="emit('blur', 'locationLabel')"
@@ -36,6 +37,7 @@ const { t } = useI18n({ useScope: 'global' });
       v-model="address"
       clearable
       data-testid="address"
+      :required="transfer"
       :label="transfer ? t('transactions.events.form.transfer.recipient') : t('transactions.events.form.contract_address.label')"
       :error-messages="errorMessages.address"
       @blur="emit('blur', 'address')"

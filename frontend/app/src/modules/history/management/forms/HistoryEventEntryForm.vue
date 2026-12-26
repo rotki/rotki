@@ -49,12 +49,21 @@ const { state } = form;
 const isInformationalEvent = computed<boolean>(() => state.eventType === 'informational');
 
 const isTransfer = computed<boolean>(() => isOrdinaryEvmTransfer(state));
-const fromReceive = computed<boolean>(() => get(isTransfer)
-  && data.type === 'edit'
-  && data.event.entryType === HistoryEventEntryType.EVM_EVENT
-  && data.event.eventType === 'receive'
-  && (!data.event.eventSubtype || data.event.eventSubtype === 'none')
-  && !data.event.counterparty);
+const addressesSwapped = computed<boolean>(() => {
+  if (
+    data.type !== 'edit'
+    || data.event.entryType !== HistoryEventEntryType.EVM_EVENT
+    || data.event.counterparty
+    || (data.event.eventSubtype && data.event.eventSubtype !== 'none')
+  ) {
+    return false;
+  }
+
+  if (data.event.eventType === 'receive')
+    return get(isTransfer);
+
+  return data.event.eventType === 'transfer' && state.eventType === 'receive' && state.eventSubtype === 'none' && !state.counterparty;
+});
 
 const txRefLabel = computed<string>(() => {
   if (get(isEvm))
@@ -70,8 +79,8 @@ function touchEventType(): void {
 }
 
 // Only swap live edits within one event. A receive stores its recipient in locationLabel.
-watch([() => data, fromReceive], ([current, incoming], [previous, wasIncoming]) => {
-  if (current === previous && incoming !== wasIncoming)
+watch([() => data, addressesSwapped], ([current, swapped], [previous, wasSwapped]) => {
+  if (current === previous && swapped !== wasSwapped)
     [state.locationLabel, state.address] = [state.address, state.locationLabel];
 });
 
@@ -147,11 +156,11 @@ defineExpose({
       @touch="touchEventType()"
     />
     <p
-      v-if="fromReceive"
+      v-if="addressesSwapped"
       class="text-rui-text-secondary text-sm mb-3"
       role="status"
     >
-      {{ t('transactions.events.form.transfer.from_receive') }}
+      {{ isTransfer ? t('transactions.events.form.transfer.from_receive') : t('transactions.events.form.transfer.from_transfer') }}
     </p>
 
     <HistoryEventAssetPriceForm

@@ -706,6 +706,41 @@ describe('forms/HistoryEventEntryForm.vue, an evm event', () => {
       }));
     });
 
+    it('should credit the recipient when changing a transfer into a receive', async () => {
+      await edit('transfer');
+      await pick('receive');
+      expect(wrapper.get('[role=status]').text()).toContain('transactions.events.form.transfer.from_transfer');
+      expect((await wrapper.vm.save()).ok).toBe(true);
+      expect(editHistoryEventMock).toHaveBeenCalledWith(expect.objectContaining({
+        address: sender,
+        eventType: 'receive',
+        locationLabel: recipient,
+      }));
+    });
+
+    it('should keep a corrected receiving account when returning to the transfer', async () => {
+      await edit('transfer');
+      await pick('receive');
+      const corrected = '0x4444444444444444444444444444444444444444';
+      await wrapper.get('[data-testid=location-label] input').setValue(corrected);
+      await pick('transfer');
+      expect(wrapper.text()).not.toContain('transactions.events.form.transfer.from_transfer');
+      expect((await wrapper.vm.save()).ok).toBe(true);
+      expect(editHistoryEventMock).toHaveBeenCalledWith(expect.objectContaining({
+        address: corrected,
+        eventType: 'transfer',
+        locationLabel: sender,
+      }));
+    });
+
+    it('should keep the stored order when reclassifying a protocol transfer', async () => {
+      await edit('transfer', { counterparty: 'uniswap-v3' });
+      await pick('receive');
+      expect(wrapper.text()).not.toContain('transactions.events.form.transfer.from_transfer');
+      expect(wrapper.get<HTMLInputElement>('[data-testid=location-label] input').element.value).toBe(sender);
+      expect(wrapper.get<HTMLInputElement>('[data-testid=address] input').element.value).toBe(recipient);
+    });
+
     it('should keep manual changes to both addresses when switching back and forth', async () => {
       await edit('receive');
       await pick('transfer');
