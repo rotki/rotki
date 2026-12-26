@@ -290,6 +290,12 @@ class AssetResolver:
         return asset_type
 
     @staticmethod
+    def get_asset_replacement(identifier: str) -> str | None:
+        """Return the terminal replacement even if a cached intermediate asset has changed."""
+        normalized = AssetResolver.check_existence(identifier)
+        return AssetResolver._globaldb.get_asset_replacements().get(normalized)
+
+    @staticmethod
     def check_existence(identifier: str, query_packaged_db: bool = True) -> str:
         """Check that an asset with the given identifier exists and return normalized identifier
 
