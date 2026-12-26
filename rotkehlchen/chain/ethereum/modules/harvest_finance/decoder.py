@@ -17,8 +17,10 @@ from rotkehlchen.utils.misc import bytes_to_address
 
 from .constants import (
     CPT_HARVEST_FINANCE,
+    FARM_STAKED,
     FARM_TOKEN_ID,
     GRAIN_TOKEN_ID,
+    HARVEST_AUTO_STAKE,
     HARVEST_GRAIN_CLAIM,
     HARVEST_REWARD_POOLS,
 )
@@ -37,13 +39,34 @@ class HarvestFinanceDecoder(MerkleClaimDecoderInterface):
             context: DecoderContext,
             share_id: str,
     ) -> EvmDecodingOutput:
+        log_entry = context.tx_log
         if (
-            len(context.tx_log.topics) != 2 or
-            len(context.tx_log.topics[1]) != 32 or
-            (topic := context.tx_log.topics[0]) not in (STAKED, WITHDRAWN, REWARD_PAID_TOPIC_V2) or
-            len(context.tx_log.data) != 32 or
-            (raw_amount := int.from_bytes(context.tx_log.data)) == 0 or
-            not self.base.is_tracked(user := bytes_to_address(context.tx_log.topics[1]))
+            len(log_entry.topics) != 2 or
+            len(log_entry.topics[1]) != 32 or
+            log_entry.topics[1][:12] != bytes(12)
+        ):
+            return DEFAULT_EVM_DECODING_OUTPUT
+
+        topic, data = log_entry.topics[0], log_entry.data
+        if log_entry.address == HARVEST_AUTO_STAKE:
+            if topic == FARM_STAKED and len(data) == 160:
+                # The transfer pays FARM. The shares are internal to AutoStake.
+                if (
+                    (rate := int.from_bytes(data[64:96])) == 0 or
+                    (shares := int.from_bytes(data[32:64])) == 0 or
+                    int.from_bytes(data[:32]) * 10**18 // rate != shares
+                ):
+                    return DEFAULT_EVM_DECODING_OUTPUT
+
+                topic = STAKED
+            elif topic != WITHDRAWN or len(data) != 32:
+                return DEFAULT_EVM_DECODING_OUTPUT
+        elif topic not in (STAKED, WITHDRAWN, REWARD_PAID_TOPIC_V2) or len(data) != 32:
+            return DEFAULT_EVM_DECODING_OUTPUT
+
+        if (
+            (raw_amount := int.from_bytes(data[:32])) == 0 or
+            not self.base.is_tracked(user := bytes_to_address(log_entry.topics[1]))
         ):
             return DEFAULT_EVM_DECODING_OUTPUT
 
@@ -55,7 +78,7 @@ class HarvestFinanceDecoder(MerkleClaimDecoderInterface):
                 event.event_type == direction and
                 event.event_subtype == HistoryEventSubType.NONE and
                 event.counterparty is None and
-                event.address == context.tx_log.address and
+                event.address == log_entry.address and
                 event.location_label == user and
                 event.asset.identifier == asset_id and
                 event.amount == token_normalized_value(raw_amount, event.asset.resolve_to_evm_token())  # noqa: E501
@@ -88,6 +111,7 @@ class HarvestFinanceDecoder(MerkleClaimDecoderInterface):
 
     def addresses_to_decoders(self) -> dict[ChecksumEvmAddress, tuple[Any, ...]]:
         return {
+            HARVEST_AUTO_STAKE: (self._decode_staking_pool, FARM_TOKEN_ID),
             HARVEST_GRAIN_CLAIM: (
                 self._decode_merkle_claim,
                 CPT_HARVEST_FINANCE,  # counterparty

@@ -159,12 +159,13 @@ from rotkehlchen.tasks.events import (
 )
 from rotkehlchen.tasks.historical_balances import (
     MIN_EVENTS_PROCESSED_TO_SLEEP,
+    STAKING_REWARD_PROTOCOLS,
     Bucket,
     _get_wallet_protocol,
-    delegation_reward,
     get_single_exchange_labels,
     process_historical_balances,
     resolve_bucket_asset_ids,
+    staking_reward,
     write_event_rows,
 )
 from rotkehlchen.tasks.liquidity_pool_profit import (
@@ -1749,7 +1750,7 @@ class _CostBasisPass:
         )
         return moved, lot_ids, basis
 
-    def _withdraw_delegation(
+    def _withdraw_stake(
             self,
             event: HistoryBaseEntry,
             source: Bucket,
@@ -2789,13 +2790,14 @@ class _CostBasisPass:
                         basis_source=BasisSource.TRANSFER_IN,
                     )
             elif (
-                source.protocol == CPT_THEGRAPH and self.lots.has_bucket(source) and
-                (reward := delegation_reward(
+                source.protocol in STAKING_REWARD_PROTOCOLS and
+                self.lots.has_bucket(source) and
+                (reward := staking_reward(
                     event, source, self.lots.amount_remaining(source),
                     self.settings.negative_balance_dust_threshold,
                 )) > ZERO
             ):
-                self._withdraw_delegation(event, source, destination, reward, is_stale)
+                self._withdraw_stake(event, source, destination, reward, is_stale)
             else:
                 self.transfer(event, source, destination, is_stale)
 

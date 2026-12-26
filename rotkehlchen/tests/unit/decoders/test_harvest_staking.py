@@ -5,7 +5,9 @@ import pytest
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.chain.ethereum.modules.harvest_finance.constants import (
     CPT_HARVEST_FINANCE,
+    FARM_STAKED,
     FARM_TOKEN_ID,
+    HARVEST_AUTO_STAKE,
     HARVEST_REWARD_POOLS,
 )
 from rotkehlchen.chain.evm.constants import REWARD_PAID_TOPIC_V2
@@ -135,3 +137,82 @@ def test_harvest_reward_matching(
         assert events[0].notes == 'Claim 3 FARM from Harvest Finance'
     else:
         assert [event.serialize() for event in events] == before
+
+
+@pytest.mark.parametrize('case', [
+    'deposit', 'exit', 'zero', 'wrong_user', 'wrong_asset', 'wrong_amount', 'wrong_direction',
+    'wrong_pool', 'reward', 'ordinary_stake', 'truncated', 'extra_word', 'bad_exit', 'no_user',
+    'non_address', 'bad_shares', 'no_shares', 'no_rate', 'duplicate', 'classified',
+])
+def test_harvest_profit_sharing(
+        database: DBHandler,
+        ethereum_transaction_decoder: EthereumTransactionDecoder,
+        ethereum_accounts: list[ChecksumEvmAddress],
+        case: str,
+) -> None:
+    """AutoStake issues internal shares and sends a single combined payment on exit."""
+    with database.conn.read_ctx() as cursor:
+        ethereum_transaction_decoder.base.refresh_tracked_accounts(cursor)
+
+    tx = make_ethereum_transaction(tx_hash=make_evm_tx_hash())
+    user = ethereum_accounts[0]
+    pool = next(iter(HARVEST_REWARD_POOLS)) if case == 'wrong_pool' else HARVEST_AUTO_STAKE
+    withdraw = case in ('exit', 'bad_exit', 'reward')
+    topic = {
+        'ordinary_stake': STAKED,
+        'exit': WITHDRAWN,
+        'bad_exit': WITHDRAWN,
+        'reward': REWARD_PAID_TOPIC_V2,
+    }.get(case, FARM_STAKED)
+    amount = 0 if case == 'zero' else 8 if withdraw else 6
+    words = [amount * 10**18]
+    if topic == FARM_STAKED:
+        # A rate of 1.5 FARM per share gives 4 shares for a payment of 6 FARM.
+        words.extend((
+            (0 if case == 'no_shares' else 3 if case == 'bad_shares' else 4) * 10**18,
+            0 if case == 'no_rate' else 15 * 10**17, 15 * 10**17, 6 * 10**18,
+        ))
+    if case == 'truncated':
+        words.pop()
+    elif case in ('extra_word', 'bad_exit'):
+        words.append(0)
+    topics = [topic]
+    if case != 'no_user':
+        topics.append(address_to_bytes32(user))
+        if case == 'non_address':
+            topics[1] = b'X' + topics[1][1:]
+
+    log = EvmTxReceiptLog(
+        log_index=3, address=pool, topics=topics,
+        data=b''.join(word.to_bytes(32) for word in words),
+    )
+    events = [
+        make_evm_event(
+            tx.timestamp,
+            HistoryEventType.RECEIVE if withdraw or case == 'wrong_direction' else HistoryEventType.SPEND,  # noqa: E501
+            '4' if case == 'wrong_amount' else str(amount),
+            asset=Asset(next(iter(HARVEST_REWARD_POOLS.values())) if case == 'wrong_asset' else FARM_TOKEN_ID),  # noqa: E501
+            location_label=make_evm_address() if case == 'wrong_user' else user,
+            counterparty='other' if case == 'classified' else None,
+            address=pool, sequence_index=i, tx_ref=tx.tx_hash,
+        ) for i in range(2 if case == 'duplicate' else 1)
+    ]
+    before = [event.serialize() for event in events]
+    ethereum_transaction_decoder.decode_by_address_rules(DecoderContext(
+        tx_log=log, transaction=tx, action_items=[], all_logs=[log], decoded_events=events,
+    ), strict=True)
+
+    if case not in ('deposit', 'exit'):
+        assert [event.serialize() for event in events] == before
+        return
+
+    assert len(events) == 1
+    assert (event := events[0]).counterparty == CPT_HARVEST_FINANCE
+    assert event.event_type == HistoryEventType.STAKING
+    assert event.event_subtype == (
+        HistoryEventSubType.REMOVE_ASSET if withdraw else HistoryEventSubType.DEPOSIT_ASSET
+    )
+    assert event.amount == amount
+    assert event.notes == (
+        'Unstake 8 FARM from Harvest Finance' if withdraw else 'Stake 6 FARM in Harvest Finance'
+    )

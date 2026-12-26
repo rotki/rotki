@@ -60,8 +60,8 @@ from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.tasks.historical_balances import (
     Bucket,
     BucketEffectRule,
-    delegation_reward,
     get_single_exchange_labels,
+    staking_reward,
 )
 from rotkehlchen.types import SPAM_PROTOCOL, EventMetricKey, TimestampMS
 from rotkehlchen.utils.misc import ts_now
@@ -583,7 +583,7 @@ def _trace_rows(
                 status, stopped, after, awaiting_rebase = 'stop', True, before, False
             else:
                 if direction == EventDirection.OUT and has_balance and event.amount > before:
-                    signed += delegation_reward(
+                    signed += staking_reward(
                         event, bucket, before, negative_balance_dust_threshold,
                     )
                 after = before + signed
