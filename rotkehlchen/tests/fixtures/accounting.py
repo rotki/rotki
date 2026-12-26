@@ -51,6 +51,11 @@ def fixture_use_clean_caching_directory():
     return False
 
 
+def _ci_cache_dir() -> Path:
+    """Shared across workers and restored by the backend test workflow."""
+    return Path.home() / '.cache' / '.rotkehlchen-test-dir'
+
+
 @pytest.fixture(name='data_dir')
 def fixture_data_dir(use_clean_caching_directory, tmpdir_factory, worker_id) -> Generator[Path | None]:  # noqa: E501
     """The tests data dir is persistent so that we can cache global DB.
@@ -62,7 +67,7 @@ def fixture_data_dir(use_clean_caching_directory, tmpdir_factory, worker_id) -> 
         shutil.rmtree(path, ignore_errors=sys.platform == 'win32')
     else:
         if 'CI' in os.environ:
-            data_directory = Path.home() / '.cache' / '.rotkehlchen-test-dir'
+            data_directory = _ci_cache_dir()
         else:
             data_directory = default_data_directory().parent / 'test_data'
 
@@ -197,6 +202,9 @@ def _download_rules_file(version: int, rules_file: Path) -> None:
 
 def _accounting_rules_dir() -> Path:
     """Return the shared cache directory for accounting rules used by tests."""
+    if 'CI' in os.environ:
+        return _ci_cache_dir() / 'accounting_rules'
+
     return default_data_directory().parent / 'test-caching' / 'accounting_rules'
 
 
