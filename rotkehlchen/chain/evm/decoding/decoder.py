@@ -1485,6 +1485,7 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
 
         for idx, action_item in enumerate(action_items):
             if (
+                    (action_item.match_log_index is None or action_item.match_log_index == tx_log.log_index) and  # noqa: E501
                     (action_item.asset is None or action_item.asset == found_token) and
                     action_item.from_event_type == transfer.event_type and
                     action_item.from_event_subtype == transfer.event_subtype and
