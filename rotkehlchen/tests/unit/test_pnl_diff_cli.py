@@ -11,12 +11,13 @@ from unittest.mock import patch
 import pytest
 
 from rotkehlchen.assets.asset import Asset
+from rotkehlchen.chain.ethereum.modules.compound.constants import CPT_COMPOUND
 from rotkehlchen.chain.ethereum.modules.makerdao.constants import CPT_DSR
 from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings
 from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V2
 from rotkehlchen.chain.evm.decoding.thegraph.constants import CPT_THEGRAPH
 from rotkehlchen.constants import ONE
-from rotkehlchen.constants.assets import A_DAI, A_ETH, A_GRT, A_GRT_ARB, A_USD
+from rotkehlchen.constants.assets import A_CDAI, A_DAI, A_ETH, A_GRT, A_GRT_ARB, A_USD
 from rotkehlchen.constants.misc import GLOBALDB_NAME, USERDB_NAME
 from rotkehlchen.db.accounting_rules import DBAccountingRules
 from rotkehlchen.db.cache import DBCacheStatic, mark_stale_from_ts
@@ -71,6 +72,7 @@ if TYPE_CHECKING:
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.drivers.sqlite import DBConnection
     from rotkehlchen.history.events.structures.base import HistoryBaseEntry
+    from rotkehlchen.history.price import PriceHistorian
     from rotkehlchen.user_messages import MessagesAggregator
 
 HAS_LEGACY: Final = find_spec('rotkehlchen.accounting.accountant') is not None
@@ -405,6 +407,110 @@ def test_pnl_bad_event_still_runs_both_workers(
     assert (output / 'history.json').exists() or 'history' in failure['workers']
     assert not (output / 'legacy_vs_history.json').exists()
     assert not any(path.is_dir() for path in output.iterdir())
+
+
+@REQUIRES_LEGACY
+@pytest.mark.parametrize('use_in_memory_globaldb', [False])
+@pytest.mark.parametrize('should_mock_price_queries', [False])
+@pytest.mark.parametrize('delayed_quote', [False, True])
+def test_pnl_compound_redemption_basis(
+        database: DBHandler,
+        db_password: str,
+        tmp_path: Path,
+        price_historian: PriceHistorian,
+        delayed_quote: bool,
+) -> None:
+    """Both engines can agree on a loss if a share is valued at the underlying unit price."""
+    _load_default_accounting_rules(database)
+    with GlobalDBHandler().conn.write_ctx() as cursor:
+        cursor.execute(
+            'INSERT OR REPLACE INTO underlying_tokens_list'
+            '(identifier, weight, parent_token_entry) VALUES(?, ?, ?)',
+            (A_DAI.identifier, '1', A_CDAI.identifier),
+        )
+    GlobalDBHandler.add_historical_prices([
+        HistoricalPrice(A_DAI, A_USD, HistoricalPriceOracle.MANUAL, ts(20), Price(ONE)),
+    ])
+    with database.user_write() as cursor:
+        database.set_settings(cursor, ModifiableDBSettings(
+            main_currency=A_USD.resolve_to_asset_with_oracles(),
+        ))
+        DBHistoryEvents(database).add_history_events(cursor, [
+            # Fund the purchase before the reporting year.
+            evm_event(
+                at=1672531199, amount='200', asset=A_USD, event_type=HistoryEventType.RECEIVE,
+            ),
+            *swap_group(
+                at=10, group_id='buy', location=LOCATION_ETHEREUM,
+                location_label=DEFAULT_EVM_ADDRESS,
+                spend=(A_USD, '200'), receive=(A_CDAI, '10000'),
+            ),
+            evm_event(
+                at=20, amount='5000', asset=A_CDAI, counterparty=CPT_COMPOUND,
+                event_type=HistoryEventType.SPEND,
+                event_subtype=HistoryEventSubType.RETURN_WRAPPED,
+                tx_ref=(tx_ref := make_evm_tx_hash()),
+            ),
+            evm_event(
+                at=20, amount='100', asset=A_DAI, counterparty=CPT_COMPOUND,
+                event_type=HistoryEventType.WITHDRAWAL,
+                event_subtype=HistoryEventSubType.REDEEM_WRAPPED, tx_ref=tx_ref, sequence_index=1,
+            ),
+            *swap_group(
+                at=30, group_id='sale', location=LOCATION_ETHEREUM,
+                location_label=DEFAULT_EVM_ADDRESS, spend=(A_DAI, '100'), receive=(A_USD, '110'),
+            ),
+        ])
+    if delayed_quote:
+        # Seed the actual fallback basis and a sale checkpoint before the oracle answers.
+        database.invalidate_outdated_historical_balances()
+        database.invalidate_outdated_cost_basis()
+        with (
+            patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', 1),
+            patch(
+                'rotkehlchen.tasks.cost_basis.PriceHistorian',
+                return_value=FrozenPrices(tmp_path / 'initial.json'),
+            ),
+        ):
+            history.run_history(database, ts(0), ts(40), initial := Result())
+        assert not initial.failures
+        assert initial.total == Pnl(FVal(10))
+        with database.conn.read_ctx() as cursor:
+            assert cursor.execute(
+                'SELECT COUNT(*) FROM cost_basis_checkpoints WHERE timestamp BETWEEN ? AND ?',
+                (ts(20) * 1000, ts(30) * 1000),
+            ).fetchone()[0] > 0
+
+        price_historian.set_oracles_order([HistoricalPriceOracle.DEFILLAMA])
+        with (
+            patch.object(price_historian._defillama, 'can_query_history', return_value=True),
+            patch.object(
+                price_historian._defillama, 'query_historical_price',
+                return_value=(quote := Price(FVal('0.018'))),
+            ) as query,
+        ):
+            assert price_historian.query_historical_price(A_CDAI, A_USD, ts(20)) == quote
+            query.assert_called_once()
+    else:
+        GlobalDBHandler.add_historical_prices([
+            HistoricalPrice(
+                A_CDAI, A_USD, HistoricalPriceOracle.MANUAL, ts(20), Price(FVal('0.02')),
+            ),
+        ])
+    run = _cli(
+        db_password, 'run', '--db', database.user_data_dir / USERDB_NAME,
+        '--global-db', GlobalDBHandler().filepath(), '--year', '2023',
+        '--out', (output := tmp_path / 'run'), '--check-replay',
+    )
+    assert run.returncode == 0, (run.stdout, run.stderr)
+    for engine in ('legacy', 'history', 'checkpoint'):
+        result = Result.load(output / f'{engine}.json')
+        assert result.total == result.assets[A_DAI.identifier] == Pnl(
+            FVal(20 if delayed_quote else 10),
+        )
+    if delayed_quote:
+        assert result.details['seeded'] is False
+        assert 0 < result.details['checkpoint_available'] <= result.details['replay_from_ms']
 
 
 @REQUIRES_LEGACY
