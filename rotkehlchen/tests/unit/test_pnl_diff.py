@@ -25,6 +25,7 @@ from tools.pnl_diff.expectations import (
 from tools.pnl_diff.output import publish
 from tools.pnl_diff.prices import FrozenPrices
 from tools.pnl_diff.result import Entry, Pnl, Result
+from tools.pnl_diff.snapshot import BASELINE_FILES, FORMAT_VERSION, fingerprints, write_json
 from tools.pnl_diff.worker import _offline
 
 if TYPE_CHECKING:
@@ -191,6 +192,124 @@ def test_pnl_reconcile_and_roundtrip(tmp_path: Path) -> None:
         'Event contributions do not reconcile with asset PnL.',
         'Asset PnL does not reconcile with the engine total.',
     ]
+
+
+def test_pnl_provisional_disposals_compare_lots_without_changing_pnl(
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+) -> None:
+    before = _result(_entry('sale', '30'))
+    after = _result(_entry('sale', '30'))
+    for result, receipt in ((before, 2), (after, 3)):
+        result.gap('provisional_disposals', 1)
+        result.details['provisional_disposals'] = [(1, 'DAI', receipt, '4')]
+    after.details['ambiguous_provisional_disposals'] = [(5, 'ETH', 6)]
+    diff = compare(before, after)
+    assert diff['different'] is False
+    assert diff['groups'] == []
+    assert diff['exit_code'] == 2
+    assert diff['coverage']['ambiguous_provisional_disposals'] == {
+        'before_only': [], 'after_only': [(5, 'ETH', 6)],
+    }
+    assert diff['coverage']['provisional_disposals'] == {
+        'before_only': [(1, 'DAI', 2, '4')], 'after_only': [(1, 'DAI', 3, '4')],
+    }
+    publish(tmp_path, 'history_vs_checkpoint', diff, limit=1)
+    assert 'provisional disposals changed' in capsys.readouterr().out
+    # Older captures have no per-lot information to compare.
+    assert 'provisional_disposals' not in compare(_result(), after)['coverage']
+
+
+@pytest.mark.parametrize('traced', [False, True])
+def test_pnl_review_provisional_without_diff(
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        traced: bool,
+) -> None:
+    """The history digest suffices for listing without a difference or snapshots."""
+    for name in BASELINE_FILES:
+        if name != 'history.json':
+            (tmp_path / name).touch()
+    report = _result(_entry('sale', '30'))
+    if traced:
+        report.details['provisional_disposals'] = [
+            (1, 'ETH', 2, '5'), (3, 'DAI', 4, '2.5'), (3, 'DAI', 5, '1.5'),
+        ]
+        report.details['ambiguous_provisional_disposals'] = [(6, 'ETH', 7)]
+    report.save(tmp_path / 'history.json')
+    write_json(tmp_path / 'manifest.json', {
+        'version': FORMAT_VERSION, 'revision': 'synthetic', 'price_policy': 'cache-only',
+        'parameters': {'start': 0, 'end': 10, 'method': None},
+        'tolerance': '0', 'files': fingerprints(tmp_path),
+    })
+    for name in BASELINE_FILES:
+        if name != 'history.json':
+            (tmp_path / name).unlink()
+    monkeypatch.setattr(sys, 'argv', [
+        'pnl_diff', 'review', '--run', str(tmp_path), '--provisional',
+        '--asset', 'DAI', '--limit', '1',
+    ])
+    if traced:
+        assert main() == 0
+        assert capsys.readouterr().out.splitlines() == [
+            "  Provisional PnL for disposal 3 uses 2.5 'DAI' from unpriced receipt 4",
+            '2 matching unpriced receipt links.',
+        ]
+        monkeypatch.setattr(sys, 'argv', [
+            'pnl_diff', 'review', '--run', str(tmp_path), '--provisional', '--asset', 'ETH',
+        ])
+        assert main() == 0
+        assert capsys.readouterr().out.splitlines()[-2:] == [
+            (
+                "  Ambiguous disposal 6 of 'ETH'. Principal and unpriced reward share receipt 7. "
+                'Reward quantity unknown.'
+            ),
+            '1 ambiguous link with shared principal and reward lot IDs.',
+        ]
+        write_json(tmp_path / 'failure.json', {'exit_code': 2})
+        with pytest.raises(SystemExit) as exc:
+            main()
+        assert exc.value.code == 2
+        assert 'worker failure' in capsys.readouterr().err
+    else:
+        with pytest.raises(SystemExit) as exc:
+            main()
+        assert exc.value.code == 2
+        assert 'Direct lot tracing requires' in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('replay', [False, True])
+def test_provisional_review_rejects_incomplete_history(
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        replay: bool,
+) -> None:
+    report = _result()
+    report.details['provisional_disposals'] = []
+    report.failures = ['Cost basis processing did not finish.', 'Realized PnL is stale.']
+    report.save(tmp_path / 'history.json')
+    files = fingerprints(tmp_path, ('history.json',))
+    write_json(tmp_path / 'manifest.json', {
+        'version': FORMAT_VERSION,
+        **({'baseline_files': {}, 'replay_files': files} if replay else {'files': files}),
+    })
+    monkeypatch.setattr(sys, 'argv', [
+        'pnl_diff', 'review', '--run', str(tmp_path), '--provisional',
+    ])
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 2
+    output = capsys.readouterr()
+    assert all(failure in output.err for failure in report.failures)
+    assert '0 matching' not in output.out
+
+    (tmp_path / 'history.json').write_text('{}')
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 2
+    assert 'history.json' in capsys.readouterr().err
 
 
 def test_pnl_replay_across_schema_versions() -> None:

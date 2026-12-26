@@ -27,6 +27,7 @@ from rotkehlchen.exchanges.data_structures import MarginPosition
 from rotkehlchen.exchanges.margin import margin_events
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import GlobalDBHandler
+from rotkehlchen.history.events.structures.eth2 import EthDepositEvent, EthWithdrawalEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.history.types import HistoricalPrice, HistoricalPriceOracle
 from rotkehlchen.locations.constants import (
@@ -36,19 +37,31 @@ from rotkehlchen.locations.constants import (
     LOCATION_KRAKEN,
 )
 from rotkehlchen.locations.legacy_chars import location_to_v53_char
+from rotkehlchen.tasks.events import update_asset_movement_matched_event
 from rotkehlchen.tests.unit.accounting.parity.harness import (
     DEFAULT_EVM_ADDRESS,
+    SECOND_EVM_ADDRESS,
     _load_default_accounting_rules,
+    asset_movement,
     evm_event,
+    history_event,
     swap_group,
     ts,
+    ts_ms,
+)
+from rotkehlchen.tests.utils.cost_basis_report import (
+    add_accounting_rule,
+    add_eth2_validators,
+    add_nontaxable_receive_rule,
 )
 from rotkehlchen.tests.utils.database import _use_prepared_db
 from rotkehlchen.tests.utils.ethereum import TEST_ADDR2
 from rotkehlchen.tests.utils.factories import make_evm_tx_hash
-from rotkehlchen.types import Price, TimestampMS
+from rotkehlchen.tests.utils.reconciliation import track_blockchain_account
+from rotkehlchen.types import CostBasisMethod, Price, TimestampMS
 from tools.pnl_diff import __main__ as cli, history, review as pnl_review, snapshot
 from tools.pnl_diff.inputs import record_inputs
+from tools.pnl_diff.prices import FrozenPrices
 from tools.pnl_diff.result import Entry, Pnl, Result
 from tools.pnl_diff.snapshot import fingerprints, read_manifest
 
@@ -631,6 +644,204 @@ def test_pnl_non_taxable_receipts(
     diff = json.loads((output / 'legacy_vs_history.json').read_text())
     assert diff['groups'] == []
     assert diff['one_sided_groups']['before_only'] == []
+
+
+def test_pnl_unpriced_receipt_through_transfer(database: DBHandler, tmp_path: Path) -> None:
+    """The original receipt predates the report and the sale mixes lots after a transfer."""
+    add_nontaxable_receive_rule(database)
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    for address in (DEFAULT_EVM_ADDRESS, SECOND_EVM_ADDRESS):
+        track_blockchain_account(database, address)
+    with database.user_write() as cursor:
+        database.set_settings(cursor, ModifiableDBSettings(
+            main_currency=A_USD.resolve_to_asset_with_oracles(), auto_create_profit_events=False,
+        ))
+        events = DBHistoryEvents(database)
+        receipt = events.add_history_event(cursor, evm_event(
+            at=10, amount='10', event_type=HistoryEventType.RECEIVE,
+        ))
+        events.add_history_events(cursor, [
+            evm_event(
+                at=20, amount='6', event_type=HistoryEventType.TRANSFER,
+                address=SECOND_EVM_ADDRESS,
+            ),
+            evm_event(
+                at=30, amount='2', event_type=HistoryEventType.RECEIVE,
+                location_label=SECOND_EVM_ADDRESS,
+            ),
+        ])
+        sales = [events.add_history_event(cursor, evm_event(
+            at=at, amount=amount, event_type=HistoryEventType.SPEND,
+            location_label=SECOND_EVM_ADDRESS,
+        )) for at, amount in ((40, '4'), (50, '3'))]
+
+    prices = FrozenPrices(tmp_path / 'prices.json')
+    prices.quotes = {
+        ('ETH', 'USD', ts(10)): None, ('ETH', 'USD', ts(30)): '5',
+        ('ETH', 'USD', ts(40)): '7.5', ('ETH', 'USD', ts(50)): '7.5',
+    }
+    database.invalidate_outdated_historical_balances()
+    database.invalidate_outdated_cost_basis()
+    with (
+        patch('rotkehlchen.tasks.cost_basis.PriceHistorian', return_value=prices),
+        patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', 1),
+    ):
+        for replay in (False, True):
+            history.run_history(database, ts(35), ts(60), result := Result(), replay=replay)
+            assert not result.failures
+            assert [e.pnl for e in result.entries] == [Pnl(FVal(30)), Pnl(FVal('17.5'))]
+            if replay:
+                assert result.details['checkpoint_available'] > ts(20) * 1000
+            assert result.details['provisional_disposals'] == [
+                (sales[0], 'ETH', receipt, '4'), (sales[1], 'ETH', receipt, '2'),
+            ]
+            assert result.gaps['provisional_disposals'] == 2
+
+        # A known zero price gives the same gains, but resolves the missing-price dependency.
+        for price, gains in (('0', ('30', '17.5')), ('5', ('10', '7.5'))):
+            prices.quotes['ETH', 'USD', ts(10)] = price
+            with database.user_write() as cursor:
+                mark_stale_from_ts(cursor, TimestampMS(ts(10) * 1000))
+            for replay in (True, False):
+                history.run_history(database, ts(35), ts(60), result := Result(), replay=replay)
+                assert not result.failures
+                assert [e.pnl for e in result.entries] == [Pnl(FVal(gain)) for gain in gains]
+                assert result.details['provisional_disposals'] == []
+                assert 'provisional_disposals' not in result.gaps
+                with database.conn.read_ctx() as cursor:
+                    assert cursor.execute(
+                        'SELECT post_spend_basis_remaining FROM event_cost_basis '
+                        'WHERE event_identifier=?', (sales[1],),
+                    ).fetchone() == ('5',)
+
+
+@pytest.mark.parametrize('source', ['validator', 'delegation', 'uncovered'])
+def test_unpriced_withdrawal_reward(
+        database: DBHandler,
+        tmp_path: Path,
+        source: str,
+) -> None:
+    """Trace the reward across the report boundary without pricing the returned principal."""
+    add_nontaxable_receive_rule(database)
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    items: list[HistoryBaseEntry]
+    if source == 'delegation':
+        add_accounting_rule(
+            database, HistoryEventType.RECEIVE, HistoryEventSubType.REWARD, CPT_THEGRAPH,
+        )
+        asset, principal, reward = A_GRT, 100, 5
+        items = [
+            evm_event(10, principal, HistoryEventType.RECEIVE, asset=asset),
+            evm_event(
+                20, principal, HistoryEventType.STAKING, HistoryEventSubType.DEPOSIT_ASSET,
+                asset=asset, counterparty=CPT_THEGRAPH,
+            ),
+            evm_event(
+                30, principal + reward, HistoryEventType.STAKING, HistoryEventSubType.REMOVE_ASSET,
+                asset=asset, counterparty=CPT_THEGRAPH,
+            ),
+        ]
+    else:
+        add_eth2_validators(database, withdrawal_address=DEFAULT_EVM_ADDRESS)
+        asset, principal, reward = A_ETH, 32, 1
+        items = [] if source == 'uncovered' else [
+            evm_event(10, principal, HistoryEventType.RECEIVE),
+            EthDepositEvent(
+                tx_ref=make_evm_tx_hash(), validator_index=42, sequence_index=0,
+                timestamp=ts_ms(20), amount=FVal(principal), depositor=DEFAULT_EVM_ADDRESS,
+            ),
+        ]
+        items.append(EthWithdrawalEvent(
+            validator_index=42, timestamp=ts_ms(30), amount=FVal(principal + reward),
+            withdrawal_address=DEFAULT_EVM_ADDRESS, is_exit=True,
+        ))
+
+    with database.user_write() as cursor:
+        database.set_settings(cursor, ModifiableDBSettings(
+            main_currency=A_USD.resolve_to_asset_with_oracles(),
+            eth_staking_taxable_after_withdrawal_enabled=True,
+            auto_create_profit_events=False,
+        ))
+        events = DBHistoryEvents(database)
+        receipt = [events.add_history_event(cursor, item) for item in items][-1]
+        first, second = [events.add_history_event(cursor, evm_event(
+            at=at, amount=amount, event_type=HistoryEventType.SPEND, asset=asset,
+        )) for at, amount in ((40, principal), (50, reward))]
+
+    prices = FrozenPrices(tmp_path / 'prices.json')
+    prices.quotes = {
+        (asset.identifier, 'USD', ts(at)): price
+        for at, price in ((10, '1000'), (20, '1000'), (30, None), (40, '2500'), (50, '2500'))
+    }
+    database.invalidate_outdated_historical_balances()
+    database.invalidate_outdated_cost_basis()
+    with (
+        patch('rotkehlchen.tasks.cost_basis.PriceHistorian', return_value=prices),
+        patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', 1),
+    ):
+        for replay in (False, True):
+            history.run_history(database, ts(35), ts(60), result := Result(), replay=replay)
+            assert not result.failures
+            if replay:
+                assert result.details['checkpoint_available'] is not None
+            if source == 'uncovered':
+                assert result.details['provisional_disposals'] == []
+                assert result.details['ambiguous_provisional_disposals'] == [
+                    (first, asset.identifier, receipt), (second, asset.identifier, receipt),
+                ]
+            else:
+                assert result.details['provisional_disposals'] == [
+                    (second, asset.identifier, receipt, str(reward)),
+                ]
+                assert 'ambiguous_provisional_disposals' not in result.gaps
+
+
+@pytest.mark.parametrize('method', [
+    CostBasisMethod.LIFO, CostBasisMethod.HIFO, CostBasisMethod.ACB,
+])
+def test_pnl_matched_unpriced_receipt_and_shortfall(
+        database: DBHandler,
+        tmp_path: Path,
+        method: CostBasisMethod,
+) -> None:
+    """Only the covered part of a sale has an acquisition to trace through an exchange match."""
+    add_nontaxable_receive_rule(database)
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    withdrawal, = asset_movement(
+        at=20, location=LOCATION_KRAKEN, location_label='kraken',
+        subtype=HistoryEventSubType.SPEND, asset=A_ETH, amount='2',
+    )
+    deposit = evm_event(at=30, amount='2', event_type=HistoryEventType.RECEIVE)
+    with database.user_write() as cursor:
+        database.set_settings(cursor, ModifiableDBSettings(
+            main_currency=A_USD.resolve_to_asset_with_oracles(), cost_basis_method=method,
+            auto_create_profit_events=False,
+        ))
+        events = DBHistoryEvents(database)
+        receipt = events.add_history_event(cursor, history_event(
+            at=10, location=LOCATION_KRAKEN, location_label='kraken',
+            event_type=HistoryEventType.RECEIVE, amount='2',
+        ))
+        withdrawal.identifier = events.add_history_event(cursor, withdrawal)
+        deposit.identifier = events.add_history_event(cursor, deposit)
+        sale = events.add_history_event(cursor, evm_event(
+            at=40, amount='3', event_type=HistoryEventType.SPEND,
+        ))
+    update_asset_movement_matched_event(
+        events_db=events, asset_movement=withdrawal, fee_event=None,
+        matched_event=deposit, is_deposit=False,
+    )
+    prices = FrozenPrices(tmp_path / 'prices.json')
+    prices.quotes = {('ETH', 'USD', ts(10)): None, ('ETH', 'USD', ts(40)): '10'}
+    with patch('rotkehlchen.tasks.cost_basis.PriceHistorian', return_value=prices):
+        history.run_history(database, ts(35), ts(50), result := Result())
+    assert not result.failures
+    assert result.total == Pnl(FVal(30))
+    assert any(issue[0] == 'missing_cost_basis' for issue in result.details['issues'])
+    if method == CostBasisMethod.ACB:
+        assert 'provisional_disposals' not in result.details
+    else:
+        assert result.details['provisional_disposals'] == [(sale, 'ETH', receipt, '2')]
 
 
 @REQUIRES_LEGACY

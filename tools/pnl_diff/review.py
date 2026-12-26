@@ -1,4 +1,5 @@
 """Private evidence for one discrepancy and independent expectations for future runs."""
+import hashlib
 import json
 from datetime import UTC, datetime
 from operator import itemgetter
@@ -17,6 +18,7 @@ from tools.pnl_diff.expectations import (
 from tools.pnl_diff.prices import FrozenPrices
 from tools.pnl_diff.result import Result
 from tools.pnl_diff.snapshot import (
+    FORMAT_VERSION,
     REVIEW_DB_NAME,
     open_user,
     read_manifest,
@@ -44,6 +46,10 @@ def add_review_options(parser: argparse.ArgumentParser) -> None:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--case', type=int, help='Inspect this numbered legacy vs history group')
     mode.add_argument('--check', action='store_true', help='Check all independent expectations')
+    mode.add_argument(
+        '--provisional', action='store_true',
+        help='List numeric history disposals that consumed unpriced receipts',
+    )
     parser.add_argument('--asset', help='List groups for this asset identifier')
     parser.add_argument('--counterparty', help='List groups for this counterparty')
     parser.add_argument('--kind', help='List groups with this event type/subtype')
@@ -176,6 +182,59 @@ def _show_rules(
               f"taxable={rule['taxable']}{setting}")
 
 
+def _provisional_details(directory: Path, manifest: dict[str, Any]) -> dict[str, Any]:
+    """This read-only list uses only history.json and its capture or replay manifest."""
+    if (directory / 'failure.json').exists():
+        raise ValueError('This run had a worker failure. Choose a completed run.')
+    if not isinstance(manifest, dict) or manifest.get('version') != FORMAT_VERSION:
+        raise ValueError('Unsupported PnL run format.')
+    files = manifest.get('replay_files' if 'baseline_files' in manifest else 'files')
+    data = (directory / 'history.json').read_bytes()
+    if (
+        not isinstance(files, dict) or
+        files.get('history.json') != hashlib.sha256(data).hexdigest()
+    ):
+        raise ValueError('The history.json report differs from the saved manifest.')
+    history = json.loads(data)
+    if failures := history['failures']:
+        raise ValueError('Incomplete PnL history. ' + ' '.join(failures))
+    return history['details']
+
+
+def _show_provisional(
+        details: dict[str, Any],
+        limit: int,
+        asset: str | None,
+        events: set[int] | None = None,
+) -> None:
+    if (links := details.get('provisional_disposals')) is None:
+        if events is None:
+            raise ValueError('Direct lot tracing requires a current FIFO, LIFO or HIFO report.')
+        return
+
+    count = 0
+    for spend, identifier, receipt, amount in links:
+        if (asset and identifier != asset) or (events is not None and spend not in events):
+            continue
+        count += 1
+        if count <= limit:
+            print(f'  Provisional PnL for disposal {spend} uses {amount} {identifier!r} '
+                  f'from unpriced receipt {receipt}')
+    if events is None or count > limit:
+        print(f'{count} matching unpriced receipt {"link" if count == 1 else "links"}.')
+    uncertain = 0
+    for spend, identifier, receipt in details.get('ambiguous_provisional_disposals', ()):
+        if (asset and identifier != asset) or (events is not None and spend not in events):
+            continue
+        uncertain += 1
+        if count + uncertain <= limit:
+            print(f'  Ambiguous disposal {spend} of {identifier!r}. Principal and unpriced '
+                  f'reward share receipt {receipt}. Reward quantity unknown.')
+    if uncertain:
+        print(f'{uncertain} ambiguous {"link" if uncertain == 1 else "links"} '
+              'with shared principal and reward lot IDs.')
+
+
 def _evidence(
         args: argparse.Namespace,
         root: Path,
@@ -200,6 +259,9 @@ def _evidence(
                   f"amount {quantity}, {_pnl(row['pnl'])}")
             if row.get('unit_price') is not None:
                 print(f"    Report unit price {row['unit_price']}")
+    _show_provisional(
+        details, args.limit, group['asset'], {e['event_id'] for e in group['after_entries']},
+    )
     if group['group'] in details['changed_profit_groups']:
         print('The balance pass created or changed profit entries in this group.')
     issues = [row for row in details['issues'] if (
@@ -259,8 +321,14 @@ def review(args: argparse.Namespace) -> int:
         args.asset, args.kind, args.change, args.counterparty, args.unreviewed,
     )):
         raise ValueError('Use list filters only when listing cases.')
+    if args.provisional and any((args.kind, args.change, args.counterparty, args.unreviewed)):
+        raise ValueError('Only --asset can filter provisional disposals.')
     directory = args.run.resolve()
-    replay = 'baseline_files' in _read(directory / 'manifest.json')
+    run_manifest = _read(directory / 'manifest.json')
+    if args.provisional:
+        _show_provisional(_provisional_details(directory, run_manifest), args.limit, args.asset)
+        return 0
+    replay = 'baseline_files' in run_manifest
     root = directory.parent if replay else directory
     manifest = read_manifest(root)
     if root != directory:
