@@ -272,3 +272,44 @@ def test_curve_return_adjustment(database: DBHandler, capitalized: bool) -> None
     assert _spend_row(database, str(ids[-1]))[1:] == (
         20 - int(capitalized), 20 + int(capitalized), 0,
     )
+
+
+@pytest.mark.parametrize('other_protocol', ['second-vault', 'example-vault', None, CPT_PENDLE])
+@pytest.mark.parametrize('interleaved', [False, True])
+def test_distinct_redemptions_in_transaction(
+        database: DBHandler,
+        other_protocol: str | None,
+        interleaved: bool,
+) -> None:
+    """Use the protocol to match two returns even if both burns precede both receipts."""
+    _default_rules(database, 'example-vault')
+    events = _round_trip('example-vault')
+    events.insert(1, _event(1, '5', HistoryEventType.RECEIVE, asset=A_USDC))
+    events[6:6] = [
+        _event(
+            20, '5', HistoryEventType.SPEND, HistoryEventSubType.RETURN_WRAPPED,
+            counterparty=other_protocol, asset=A_USDC, tx_ref=events[4].tx_ref,
+            sequence_index=1 if interleaved else 3,
+        ), _event(
+            20, '5', HistoryEventType.WITHDRAWAL, HistoryEventSubType.REDEEM_WRAPPED,
+            counterparty=other_protocol, asset=A_DAI, tx_ref=events[4].tx_ref, sequence_index=4,
+        ),
+    ]
+    ids = run_cost_basis(
+        database, events, main_currency=A_EUR, auto_create_profit_events=False,
+        taxfree_after_period=-1, price_map={
+            (A_ETH, _ts(1)): 2, (A_ETH, _ts(20)): 3, (A_ETH, _ts(21)): 4,
+            (A_USDC, _ts(1)): 1, (A_DAI, _ts(20)): 2,
+        },
+    )
+    rows = _rows_by_id(database, 'basis_source, basis_per_unit, lot_created_id')
+    if other_protocol in ('example-vault', None):
+        assert rows[ids[5]][:2] == ('price_oracle', '3')
+        assert _spend_row(database, str(ids[-1]))[1:] == (10, 30, 0)
+    else:
+        assert rows[ids[5]] == ('transfer_in', '2', str(ids[0]))
+        assert _spend_row(database, str(ids[-1]))[1:] == (20, 20, 0)
+    if other_protocol == 'second-vault':
+        assert rows[ids[7]] == ('transfer_in', '1', str(ids[1]))
+    else:
+        assert rows[ids[7]][:2] == ('price_oracle', '2')

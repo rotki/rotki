@@ -3729,13 +3729,14 @@ def _detect_incomplete_swaps(
 ) -> set[int]:
     """Record INCOMPLETE_SWAP data issues and return active leg IDs confirmed as standalone."""
     groups: dict[str, list[HistoryBaseEntry]] = {}
-    redemptions: dict[str, list[HistoryBaseEntry]] = {}
+    redemptions: dict[str, dict[str, list[HistoryBaseEntry]]] = {}
     for ev in events:
         groups.setdefault(ev.group_identifier, []).append(ev)
         if ev.event_subtype in (
             HistoryEventSubType.RETURN_WRAPPED, HistoryEventSubType.REDEEM_WRAPPED,
         ):
-            redemptions.setdefault(ev.group_identifier, []).append(ev)
+            protocol = getattr(ev, 'counterparty', None) or ''
+            redemptions.setdefault(ev.group_identifier, {}).setdefault(protocol, []).append(ev)
 
     confirmed_standalone_ids: set[int] = set()
     pool_legs = group_liquidity_pool_operations(
@@ -3789,19 +3790,23 @@ def _detect_incomplete_swaps(
                 event_identifier=payload['event_identifier'], payload=payload,
             )
 
-    # Pool grouping and debt repayment take precedence. Reserve only the exact two legs so
-    # a fee, reward or unrelated credit between them keeps its own accounting.
-    for pair in redemptions.values():
-        if len(pair) != 2 or any(
-            ev.identifier in cost_basis_pass.reserved_leg_ids or
-            ev.identifier in confirmed_standalone_ids for ev in pair
-        ):
+    # Different vaults can redeem in one transaction. An unidentified or extra leg could
+    # belong to a multi-output withdrawal, so never split such a group by adjacency.
+    for by_protocol in redemptions.values():
+        if '' in by_protocol or any(len(pair) != 2 for pair in by_protocol.values()):
             continue
 
-        burn, receipt = pair
-        if _can_transfer_redemption(rules, burn, receipt):
-            cost_basis_pass.redemptions[_leg_id(burn)] = receipt
-            cost_basis_pass.reserved_leg_ids.update(map(_leg_id, pair))
+        for pair in by_protocol.values():
+            if any(
+                ev.identifier in cost_basis_pass.reserved_leg_ids or
+                ev.identifier in confirmed_standalone_ids for ev in pair
+            ):
+                continue  # Pool grouping and debt repayment take precedence.
+
+            burn, receipt = pair
+            if _can_transfer_redemption(rules, burn, receipt):
+                cost_basis_pass.redemptions[_leg_id(burn)] = receipt
+                cost_basis_pass.reserved_leg_ids.update(map(_leg_id, pair))
 
     reserved_ids = confirmed_standalone_ids | cost_basis_pass.reserved_leg_ids
     for group_events in groups.values():
