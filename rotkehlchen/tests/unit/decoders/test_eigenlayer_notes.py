@@ -1,0 +1,177 @@
+from dataclasses import replace
+from typing import TYPE_CHECKING
+
+import pytest
+
+from rotkehlchen.chain.ethereum.modules.eigenlayer.constants import (
+    CPT_EIGENLAYER,
+    DELAYED_WITHDRAWALS_CREATED,
+    EIGENPOD_DELAYED_WITHDRAWAL_ROUTER,
+    FULL_WITHDRAWAL_REDEEMED,
+    PARTIAL_WITHDRAWAL_REDEEMED,
+)
+from rotkehlchen.chain.ethereum.modules.eigenlayer.decoder import EigenlayerDecoder
+from rotkehlchen.chain.evm.decoding.structures import DecoderContext
+from rotkehlchen.chain.evm.structures import EvmTxReceiptLog
+from rotkehlchen.constants import ZERO
+from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
+from rotkehlchen.tests.utils.factories import (
+    make_ethereum_transaction,
+    make_evm_address,
+    make_evm_tx_hash,
+)
+from rotkehlchen.utils.misc import address_to_bytes32
+
+if TYPE_CHECKING:
+    from rotkehlchen.chain.ethereum.decoding.decoder import EthereumTransactionDecoder
+    from rotkehlchen.db.dbhandler import DBHandler
+    from rotkehlchen.types import ChecksumEvmAddress
+
+
+def _request(owner: ChecksumEvmAddress, index: int, amount: int, position: int) -> EvmTxReceiptLog:
+    return EvmTxReceiptLog(
+        log_index=index,
+        address=EIGENPOD_DELAYED_WITHDRAWAL_ROUTER,
+        topics=[DELAYED_WITHDRAWALS_CREATED],
+        data=(
+            address_to_bytes32(owner) * 2 + (amount * 10**18).to_bytes(32) + position.to_bytes(32)
+        ),
+    )
+
+
+def _redemption(
+        owner: ChecksumEvmAddress,
+        pod: ChecksumEvmAddress,
+        index: int,
+        amount: int,
+        full: bool = False,
+) -> EvmTxReceiptLog:
+    return EvmTxReceiptLog(
+        log_index=index,
+        address=pod,
+        topics=[
+            FULL_WITHDRAWAL_REDEEMED if full else PARTIAL_WITHDRAWAL_REDEEMED,
+            address_to_bytes32(owner),
+        ],
+        data=index.to_bytes(32) + (2).to_bytes(32) + (amount * 10**9).to_bytes(32),
+    )
+
+
+@pytest.mark.parametrize('known_pod', [True, False])
+def test_eigenlayer_multiple_requests(
+        database: DBHandler,
+        ethereum_transaction_decoder: EthereumTransactionDecoder,
+        ethereum_accounts: list[ChecksumEvmAddress],
+        known_pod: bool,
+) -> None:
+    """Each request has its own preceding redemptions. Full exits can also queue principal."""
+    with database.conn.read_ctx() as cursor:
+        ethereum_transaction_decoder.base.refresh_tracked_accounts(cursor)
+
+    assert isinstance(decoder := ethereum_transaction_decoder.decoders['Eigenlayer'], EigenlayerDecoder)  # noqa: E501
+    owner, pod = ethereum_accounts[0], make_evm_address()
+    decoder.eigenpod_owner_mapping = {pod: owner} if known_pod else {}
+    tx = make_ethereum_transaction(tx_hash=make_evm_tx_hash())
+    logs = [
+        _redemption(owner, pod, 1, 1),
+        first := _request(owner, 2, 1, 0),
+        _redemption(owner, pod, 3, 1),
+        _redemption(owner, pod, 4, 2),
+        _redemption(owner, pod, 5, 33, full=True),
+        second := _request(owner, 6, 4, 1),
+        third := _request(owner, 7, 2, 2),
+    ]
+    for request, amount, suffix in (
+            (first, 1, ' by processing 1 partial and 0 full beaconchain withdrawals'),
+            (second, 4, ' by processing 2 partial and 1 full beaconchain withdrawals'),
+            (third, 2, ''),
+    ):
+        result = ethereum_transaction_decoder.decode_by_address_rules(DecoderContext(
+            tx_log=request, transaction=tx, action_items=[], all_logs=logs, decoded_events=[],
+        ), strict=True)
+        assert result.events is not None
+        event, = result.events
+        assert event.notes == f'Start a delayed withdrawal of {amount} ETH from Eigenlayer{suffix}'
+        assert event.event_type == HistoryEventType.INFORMATIONAL
+        assert event.event_subtype == HistoryEventSubType.NONE
+        assert event.amount == ZERO
+        assert event.counterparty == CPT_EIGENLAYER
+        assert event.location_label == owner
+
+
+@pytest.mark.parametrize('case', [
+    'prior_request', 'other_router', 'other_recipient', 'other_pod', 'unrelated_emitter',
+    'amount_mismatch', 'extra_transfer', 'ambiguous', 'full_too_small', 'missing_topic',
+    'short_data', 'anonymous', 'untracked', 'bad_request', 'empty', 'forwarded', 'recipient_only',
+])
+def test_eigenlayer_request_scope(
+        database: DBHandler,
+        ethereum_transaction_decoder: EthereumTransactionDecoder,
+        ethereum_accounts: list[ChecksumEvmAddress],
+        case: str,
+) -> None:
+    """Attach counts only if the matching logs support the current request."""
+    with database.conn.read_ctx() as cursor:
+        ethereum_transaction_decoder.base.refresh_tracked_accounts(cursor)
+
+    assert isinstance(decoder := ethereum_transaction_decoder.decoders['Eigenlayer'], EigenlayerDecoder)  # noqa: E501
+    owner = make_evm_address() if case == 'untracked' else ethereum_accounts[0]
+    other, pod = make_evm_address(), make_evm_address()
+    decoder.eigenpod_owner_mapping = {} if case == 'ambiguous' else {pod: owner}
+    request = _request(owner, 4, 1, 0)
+    redemption = _redemption(owner, pod, 1, 1)
+    logs = [redemption]
+    if case == 'prior_request':
+        logs.append(_request(other, 2, 1, 0))
+    elif case == 'other_router':
+        logs.append(replace(_request(owner, 2, 1, 0), address=other))
+    elif case == 'other_recipient':
+        logs[0] = _redemption(other, pod, 1, 1)
+    elif case == 'other_pod':
+        decoder.eigenpod_owner_mapping = {pod: other}
+    elif case == 'unrelated_emitter':
+        logs[0] = _redemption(owner, other, 1, 1)
+    elif case == 'amount_mismatch':
+        request = _request(owner, 4, 2, 0)
+    elif case in ('extra_transfer', 'ambiguous'):
+        logs.append(_redemption(owner, other, 2, 1))
+        if case == 'ambiguous':
+            request = _request(owner, 4, 2, 0)
+    elif case == 'full_too_small':
+        logs[0] = _redemption(owner, pod, 1, 1, full=True)
+        request = _request(owner, 4, 2, 0)
+    elif case == 'missing_topic':
+        logs[0] = replace(redemption, topics=[PARTIAL_WITHDRAWAL_REDEEMED])
+    elif case == 'short_data':
+        logs[0] = replace(redemption, data=redemption.data[:64])
+    elif case == 'anonymous':
+        logs.append(EvmTxReceiptLog(log_index=2, address=other, data=b''))
+    elif case in ('forwarded', 'recipient_only'):
+        if case == 'forwarded':
+            request = replace(request, data=(
+                address_to_bytes32(owner) + address_to_bytes32(other) + request.data[64:]
+            ))
+            logs[0] = _redemption(other, pod, 1, 1)
+        else:
+            request = replace(request, data=address_to_bytes32(other) + request.data[32:])
+    elif case == 'bad_request':
+        request = replace(request, data=request.data[:96])
+    elif case == 'empty':
+        request = _request(owner, 4, 0, 0)
+
+    result = ethereum_transaction_decoder.decode_by_address_rules(DecoderContext(
+        tx_log=request, transaction=make_ethereum_transaction(tx_hash=make_evm_tx_hash()),
+        action_items=[], all_logs=[*logs, request], decoded_events=[],
+    ), strict=True)
+    if case in ('untracked', 'bad_request', 'empty'):
+        assert result.events is None
+        return
+
+    assert result.events is not None
+    event, = result.events
+    amount = 2 if case in ('amount_mismatch', 'ambiguous', 'full_too_small') else 1
+    expected = f'Start a delayed withdrawal of {amount} ETH from Eigenlayer'
+    if case in ('other_router', 'extra_transfer', 'anonymous'):
+        expected += ' by processing 1 partial and 0 full beaconchain withdrawals'
+    assert event.location_label == (other if case == 'recipient_only' else owner)
+    assert event.notes == expected
