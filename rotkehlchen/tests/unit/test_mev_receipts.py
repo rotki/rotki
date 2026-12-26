@@ -8,6 +8,7 @@ import pytest
 from rotkehlchen.constants.assets import A_ETH
 from rotkehlchen.db.cache import DBCacheStatic
 from rotkehlchen.db.constants import (
+    HISTORY_MAPPING_KEY_MEV_SEQUENCE,
     HISTORY_MAPPING_KEY_STATE,
     HistoryEventLinkType,
     HistoryMappingState,
@@ -178,7 +179,7 @@ def test_mev_receipt_grouping(
 @pytest.mark.parametrize('case', [
     'other_chain', 'other_location', 'ignored', 'protocol', 'customized', 'matched', 'imported',
     'other_transaction', 'ignored_asset', 'ignored_block', 'linked', 'dismissed', 'invalid_data',
-    'non_object',
+    'non_object', 'zero', 'negative', 'bad_amount',
 ])
 def test_unrelated_mev_receipts(database: DBHandler, relay: bool, case: str) -> None:
     """Only unprotected ETH receives on Ethereum may move into the proposer group."""
@@ -234,6 +235,11 @@ def test_unrelated_mev_receipts(database: DBHandler, relay: bool, case: str) -> 
             )
         elif case == 'ignored_asset':
             cursor.execute('UPDATE history_events SET ignored=1 WHERE identifier=?', (identifier,))
+        elif case in {'zero', 'negative', 'bad_amount'}:
+            cursor.execute(
+                'UPDATE history_events SET amount=? WHERE identifier=?',
+                ({'zero': '0', 'negative': '-0.1', 'bad_amount': 'bad'}[case], identifier),
+            )
         original = cursor.execute(
             'SELECT * FROM history_events WHERE identifier=?', (identifier,),
         ).fetchone()
@@ -305,7 +311,8 @@ def test_mev_incomplete_transfer_cache(database: DBHandler, saved: int) -> None:
         ).fetchone() == (2,)
 
 
-def test_partial_mev_group_with_full_redecode(database: DBHandler) -> None:
+@pytest.mark.parametrize('legacy', [True, False])
+def test_partial_mev_group_with_full_redecode(database: DBHandler, legacy: bool) -> None:
     """A previously missed leg can appear again on a complete decode of the transaction."""
     first = _add_block(database, relay=True, same_amount=True)
     with database.user_write() as cursor:
@@ -314,6 +321,11 @@ def test_partial_mev_group_with_full_redecode(database: DBHandler) -> None:
     second = copy(first)
     second.sequence_index = 1
     with database.user_write() as cursor:
+        if legacy:
+            cursor.execute(
+                'DELETE FROM history_events_mappings WHERE name=?',
+                (HISTORY_MAPPING_KEY_MEV_SEQUENCE,),
+            )
         DBHistoryEvents(database).add_history_events(cursor, [first, second])
 
     dbeth2.combine_block_with_tx_events()
@@ -350,3 +362,54 @@ def test_customized_receive_is_not_a_replay(database: DBHandler) -> None:
             'SELECT type, group_identifier FROM history_events WHERE identifier=?',
             (edited,),
         ).fetchone() == ('receive', first.group_identifier)
+
+
+@pytest.mark.parametrize('relay', [True, False])
+@pytest.mark.parametrize(('cached', 'sequence_index'), [(2, 0), (1, 1), (0, 0)])
+def test_partial_mev_replay(
+        database: DBHandler,
+        relay: bool,
+        cached: int,
+        sequence_index: int,
+) -> None:
+    """The same original slot is a replay. One missing trace cannot erase another slot."""
+    event = _add_block(database, relay=relay, same_amount=True)
+    with database.user_write() as cursor:
+        first = (dbevents := DBHistoryEvents(database)).add_history_event(cursor, event)
+    (dbeth2 := DBEth2(database)).combine_block_with_tx_events()
+    event.sequence_index = sequence_index
+    with database.user_write() as cursor:
+        second = dbevents.add_history_event(cursor, event)
+        cursor.execute('DELETE FROM evm_internal_transactions WHERE trace_id >= ?', (cached,))
+
+    dbeth2.combine_block_with_tx_events(block_numbers=[42])
+    with database.conn.read_ctx() as cursor:
+        assert list(cursor.execute(
+            'SELECT H.identifier, H.amount FROM history_events H JOIN chain_events_info C '
+            'USING(identifier) WHERE C.tx_ref=? AND H.group_identifier=? ORDER BY H.identifier',
+            (event.tx_ref, EthBlockEvent.form_group_identifier(42)),
+        )) == ([(first, '0.1')] if sequence_index == 0 else [(first, '0.1'), (second, '0.1')])
+        assert cursor.execute(
+            'SELECT COUNT(*) FROM history_events WHERE group_identifier=?',
+            (event.group_identifier,),
+        ).fetchone() == (0,)
+
+
+def test_mev_original_sequence_is_not_a_state(database: DBHandler) -> None:
+    """The saved payment position must not multiply a later customization on a location."""
+    event = _add_block(database, relay=True)
+    with database.user_write() as cursor:
+        identifier = (dbevents := DBHistoryEvents(database)).add_history_event(cursor, event)
+    DBEth2(database).combine_block_with_tx_events()
+    with database.user_write() as cursor:
+        cursor.execute(
+            'INSERT INTO history_events_mappings VALUES (?, ?, ?)',
+            (
+                identifier, HISTORY_MAPPING_KEY_STATE,
+                HistoryMappingState.CUSTOMIZED.serialize_for_db(),
+            ),
+        )
+    with database.conn.read_ctx() as cursor:
+        assert dbevents.get_event_mapping_states(cursor, LOCATION_ETHEREUM) == {
+            identifier: [HistoryMappingState.CUSTOMIZED],
+        }

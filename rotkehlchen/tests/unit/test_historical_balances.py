@@ -47,7 +47,7 @@ from rotkehlchen.constants.assets import (
 )
 from rotkehlchen.constants.misc import ONE, ZERO
 from rotkehlchen.db.cache import DBCacheStatic
-from rotkehlchen.db.constants import HistoryMappingState
+from rotkehlchen.db.constants import HISTORY_MAPPING_KEY_STATE, HistoryMappingState
 from rotkehlchen.db.evmtx import DBEvmTx
 from rotkehlchen.db.filtering import HistoricalBalancesFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
@@ -2383,6 +2383,53 @@ def test_lido_csm_bond_is_tracked_as_steth_for_all_asset_forms(
         (A_WSTETH.identifier, None): '2',
         (A_STETH.identifier, CPT_LIDO_CSM): '0',
     }
+
+
+@pytest.mark.parametrize('db_settings', [{'auto_create_profit_events': True}])
+@pytest.mark.parametrize('with_deposit', [False, True])
+def test_profit_preserves_customized_withdrawal(
+        database: DBHandler,
+        messages_aggregator: MessagesAggregator,
+        with_deposit: bool,
+) -> None:
+    """A missing or partial deposit must not turn a user's edit into permanent yield."""
+    events_db = DBHistoryEvents(database)
+    with database.user_write() as write_cursor:
+        if with_deposit:
+            events_db.add_history_events(write_cursor, [
+                _make_balance_event(1000, '3'),
+                _liquity_event(2000, '3', deposit=True),
+            ])
+
+        withdrawal = _liquity_event(3000, '4')
+        withdrawal.notes = (note := 'Return 4 ETH of principal')
+        withdrawal_id = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=withdrawal,
+            mapping_values={HISTORY_MAPPING_KEY_STATE: HistoryMappingState.CUSTOMIZED},
+        )
+
+    for enabled in (True, False):
+        if not enabled:
+            with database.user_write() as write_cursor:
+                database.set_settings(write_cursor, ModifiableDBSettings(
+                    auto_create_profit_events=False,
+                ))
+
+        assert process_historical_balances(database, messages_aggregator)
+        with database.conn.read_ctx() as cursor:
+            assert cursor.execute(
+                'SELECT identifier, type, subtype, amount, notes, sequence_index, value '
+                'FROM history_events LEFT JOIN history_events_mappings '
+                'ON parent_identifier=identifier WHERE timestamp=?',
+                (3000,),
+            ).fetchall() == [(
+                withdrawal_id, 'withdrawal', 'withdraw from protocol', '4', note, 0,
+                HistoryMappingState.CUSTOMIZED.serialize_for_db(),
+            )]
+        issue, = DataIssuesManager(database).list_issues()
+        assert issue.kind == IssueKind.NEGATIVE_BALANCE
+        assert issue.payload['event_identifier'] == withdrawal_id
 
 
 @pytest.mark.parametrize('db_settings', [

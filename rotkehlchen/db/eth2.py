@@ -15,7 +15,7 @@ from rotkehlchen.chain.ethereum.modules.eth2.structures import (
 from rotkehlchen.constants import WEEK_IN_MILLISECONDS, ZERO
 from rotkehlchen.constants.assets import A_ETH
 from rotkehlchen.db.cache import DBCacheDynamic, mark_stale_from_ts
-from rotkehlchen.db.constants import HISTORY_MAPPING_KEY_STATE
+from rotkehlchen.db.constants import HISTORY_MAPPING_KEY_MEV_SEQUENCE, HISTORY_MAPPING_KEY_STATE
 from rotkehlchen.db.filtering import (
     ETH_STAKING_EVENT_JOIN,
     EthStakingEventFilterQuery,
@@ -83,7 +83,7 @@ def _mev_transfer_notes(amount: str, address: str | None) -> str:
     )
 
 
-def _mev_replay_count(
+def _mev_replay_ids(
         cursor: DBCursor,
         group: str,
         tx_ref: bytes,
@@ -92,34 +92,47 @@ def _mev_replay_count(
         recipient: str,
         sender: str | None,
         amount: str,
-) -> int:
-    """Count repeated payments against the original block and the raw native transfers.
+) -> set[int]:
+    """Find repeated payments before moving any receipts of this amount.
 
-    Only compare a fresh decode with previously grouped receipts. Even equal amounts from
-    the same payer can be separate transfers. If either set alone exceeds the available
-    transfer evidence, the cache cannot establish the overlap.
+    The block sequence replaces the original transaction position. Remember that
+    position separately so a partial decode of two identical transfers can replay
+    either one even if the cached traces have since changed.
     """
-    if sender is None:
-        return 0
-
+    incoming: dict[int, int] = {}
+    original: set[int] = set()
+    legacy = 0
     # Start with the transaction. Starting with H.ignored would revisit most events per receipt.
-    grouped, incoming = cursor.execute(
-        'SELECT COUNT(*) FILTER (WHERE H.group_identifier=? AND H.type=? AND H.subtype=?), '
-        'COUNT(*) FILTER (WHERE H.type=? AND H.subtype=?) '
+    for identifier, sequence, grouped, previous in cursor.execute(
+        'SELECT H.identifier, H.sequence_index, H.group_identifier=?, M.value '
         'FROM chain_events_info C CROSS JOIN history_events H USING(identifier) '
+        'LEFT JOIN history_events_mappings M ON M.parent_identifier=H.identifier AND M.name=? '
         'WHERE C.tx_ref=? AND H.location=? AND H.asset=? AND H.timestamp=? '
-        f'AND H.location_label=? AND H.amount=? AND C.address=? AND {_MEV_PAYMENT_FILTER}',
+        'AND H.location_label=? AND H.amount=? AND C.address IS ? '
+        'AND ((H.group_identifier=? AND H.type=? AND H.subtype=?) OR (H.type=? AND H.subtype=?)) '
+        f'AND {_MEV_PAYMENT_FILTER}',
         (
-            group,
-            HistoryEventType.STAKING.serialize(), HistoryEventSubType.MEV_REWARD.serialize(),
-            HistoryEventType.RECEIVE.serialize(), HistoryEventSubType.NONE.serialize(),
+            group, HISTORY_MAPPING_KEY_MEV_SEQUENCE,
             tx_ref, LOCATION_ETHEREUM, A_ETH.identifier, timestamp, recipient, amount, sender,
+            group, HistoryEventType.STAKING.serialize(),
+            HistoryEventSubType.MEV_REWARD.serialize(),
+            HistoryEventType.RECEIVE.serialize(), HistoryEventSubType.NONE.serialize(),
             HISTORY_MAPPING_KEY_STATE, group,
         ),
-    ).fetchone()
-    if grouped == 0:
-        return 0
+    ):
+        if not grouped:
+            incoming[identifier] = sequence
+        elif previous is not None:
+            original.add(previous)
+        else:
+            legacy += 1
 
+    repeats = {identifier for identifier, sequence in incoming.items() if sequence in original}
+    if legacy == 0 or sender is None:
+        return repeats
+
+    # Older groups have no original positions. Only infer overlap when the
+    # cached native transfers can support each set of receipts on its own.
     expected = FVal(amount)
     payments = sum(
         from_wei(FVal(value)) == expected for value, in cursor.execute(
@@ -130,10 +143,13 @@ def _mev_replay_count(
             (tx_id, sender, recipient, tx_id, sender, recipient),
         )
     )
-    if payments < max(grouped, incoming):
-        return 0
+    grouped_count = legacy + len(original)
+    if payments >= max(grouped_count, len(incoming)):
+        overlap = min(legacy, grouped_count + len(incoming) - payments - len(repeats))
+        if overlap > 0:
+            repeats.update(sorted(incoming.keys() - repeats, key=incoming.__getitem__)[:overlap])
 
-    return max(0, grouped + incoming - payments)
+    return repeats
 
 
 class DBEth2:
@@ -1055,7 +1071,7 @@ class DBEth2:
 
         log.debug('Will combine %s tx events with block events', len(changes))
         dbevents = DBHistoryEvents(self.db)
-        repeats: dict[tuple[int, int, str, str | None, str], int] = {}
+        repeats: dict[tuple[int, int, str, str | None, str], set[int]] = {}
         with self.db.user_write() as write_cursor:
             for identifier, block_number, tx_ref, tx_id, validator_index in changes:
                 group = EthBlockEvent.form_group_identifier(block_number)
@@ -1063,7 +1079,7 @@ class DBEth2:
                 # changed it since the candidate query.
                 if (row := write_cursor.execute(
                     'SELECT H.timestamp, H.location_label, H.amount, '
-                    'H.notes, H.extra_data, C.address FROM history_events H '
+                    'H.notes, H.extra_data, C.address, H.sequence_index FROM history_events H '
                     'JOIN chain_events_info C USING(identifier) '
                     'WHERE H.identifier=? AND H.location=? AND H.asset=? AND H.type=? '
                     f'AND H.subtype=? AND C.tx_ref=? AND {_MEV_PAYMENT_FILTER}',
@@ -1075,18 +1091,23 @@ class DBEth2:
                 ).fetchone()) is None:
                     continue
 
-                timestamp, recipient, amount, notes, raw_data, sender = row
+                timestamp, recipient, amount, notes, raw_data, sender, sequence = row
                 try:
+                    value = FVal(amount)
                     extra_data = {} if raw_data is None else json.loads(raw_data)
-                except json.JSONDecodeError:
-                    log.warning('Skipping MEV receipt %s with invalid extra data', identifier)
+                except ValueError as e:
+                    log.warning('Skipping malformed MEV receipt %s: %s', identifier, e)
+                    continue
+                if not value.num.is_finite() or value <= ZERO:
+                    log.warning('Skipping MEV receipt %s with invalid amount', identifier)
                     continue
                 if not isinstance(extra_data, dict):
+                    log.warning('Skipping MEV receipt %s with non-object extra data', identifier)
                     continue
 
                 key = tx_id, timestamp, recipient, sender, amount
                 if key not in repeats:
-                    repeats[key] = _mev_replay_count(
+                    repeats[key] = _mev_replay_ids(
                         cursor=write_cursor,
                         group=group,
                         tx_ref=tx_ref,
@@ -1096,20 +1117,19 @@ class DBEth2:
                         sender=sender,
                         amount=amount,
                     )
-                if repeats[key] > 0:
+                if identifier in repeats[key]:
                     dbevents.delete_events_and_track(
                         write_cursor=write_cursor,
                         where_clause='WHERE identifier=?',
                         where_bindings=(identifier,),
                     )
-                    repeats[key] -= 1
                     continue
 
                 if notes is None:
                     notes = _mev_transfer_notes(amount=amount, address=sender)
                 extra_data['validator_index'] = validator_index
                 try:
-                    dbevents.update_events_and_track(
+                    updated = dbevents.update_events_and_track(
                         write_cursor=write_cursor,
                         set_clause=(
                             'SET group_identifier=?, sequence_index=(SELECT MAX(sequence_index) '
@@ -1132,5 +1152,12 @@ class DBEth2:
                         identifier, block_number, e,
                     )
                     continue
+
+                if updated:
+                    write_cursor.execute(
+                        'INSERT OR IGNORE INTO history_events_mappings '
+                        '(parent_identifier, name, value) VALUES (?, ?, ?)',
+                        (identifier, HISTORY_MAPPING_KEY_MEV_SEQUENCE, sequence),
+                    )
 
         log.debug('Finished combining of blocks with tx events')

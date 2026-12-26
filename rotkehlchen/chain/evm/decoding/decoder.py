@@ -826,6 +826,7 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
         else:
             tx_id = transaction.db_id
 
+        tx_receipt = tx_receipt.without_system_logs()
         self._maybe_import_balancer_snapshot(tx_receipt)
         self.base.reset_sequence_counter(tx_receipt)
         self._nft_spam_verdicts.clear()
@@ -1485,6 +1486,7 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
 
         for idx, action_item in enumerate(action_items):
             if (
+                    (action_item.match_log_index is None or action_item.match_log_index == tx_log.log_index) and  # noqa: E501
                     (action_item.asset is None or action_item.asset == found_token) and
                     action_item.from_event_type == transfer.event_type and
                     action_item.from_event_subtype == transfer.event_subtype and
@@ -1893,7 +1895,10 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
         )
 
     def _make_event_filter_query(self, tx_ref: EVMTxHash) -> EvmEventFilterQuery:
-        return EvmEventFilterQuery.make(tx_hashes=[tx_ref])
+        return EvmEventFilterQuery.make(
+            tx_hashes=[tx_ref],
+            location=location_from_chain_id(self.evm_inquirer.chain_id),
+        )
 
     def _chain_specific_decoder_initialization(
             self,

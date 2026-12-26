@@ -1487,12 +1487,69 @@ def test_block_productions_from_indexers_report_progress_per_validator(eth2, dat
 
     with (
         patch.object(eth2.beacon_inquirer.beaconchain, 'has_api_key', return_value=False),
+        patch.object(eth2.ethereum, 'maybe_timestamp_to_block_range', side_effect=lambda period: period),  # noqa: E501
         patch.object(eth2, '_fetch_validated_blocks_from_external_sources', return_value=[]),
         patch.object(eth2.msg_aggregator, 'add_message') as add_message,
     ):
         eth2.get_and_store_produced_blocks(indices=[1, 2, 3, 4])
 
     assert [frame['processed'] for frame in _staking_progress_frames(add_message)] == [0, 1, 2, 4]
+
+
+@pytest.mark.parametrize('lagging', [False, True])
+def test_incremental_withdrawals_fallback(
+        eth2: Eth2,
+        database: DBHandler,
+        lagging: bool,
+) -> None:
+    """A fallback with an older head cannot certify the requested interval as complete."""
+    with database.user_write() as write_cursor:
+        DBEth2(database).add_or_update_validators(write_cursor, [ValidatorDetails(
+            validator_index=1,
+            public_key=Eth2PubKey(f'0x{1:096x}'),
+            validator_type=ValidatorType.DISTRIBUTING,
+            withdrawal_address=(address := make_evm_address()),
+        )])
+        database.set_dynamic_cache(
+            write_cursor, DBCacheDynamic.WITHDRAWALS_IDX, 10, address=address,
+        )
+        database.set_dynamic_cache(
+            write_cursor, DBCacheDynamic.WITHDRAWALS_TS,
+            (previous := Timestamp(1_704_067_200)), address=address,
+        )
+
+    with (
+        patch.object(eth2.ethereum, 'maybe_timestamp_to_block_range', side_effect=lambda period: period),  # noqa: E501
+        patch.object(eth2.ethereum.etherscan, 'get_withdrawals', side_effect=RemoteError(
+            'offline', cause=FailureCause.NETWORK,
+        )),
+        patch.object(eth2.ethereum.blockscout, '_query_v2', return_value={
+            'items': [{
+                'index': 9 if lagging else 11,
+                'validator_index': '1',
+                'timestamp': '2023-12-25T00:00:00Z' if lagging else '2024-01-08T00:00:00Z',
+                'amount': str(10**17),
+            }],
+            'next_page_params': None,
+        }) as fallback,
+        patch.object(eth2.beacon_inquirer, 'get_validator_data', return_value=[]),
+    ):
+        eth2.query_single_address_withdrawals(
+            address=address,
+            to_ts=(end := Timestamp(previous + 8 * DAY_IN_SECONDS)),
+        )
+        fallback.assert_called_once()
+
+    with database.conn.read_ctx() as cursor:
+        assert database.get_dynamic_cache(
+            cursor, DBCacheDynamic.WITHDRAWALS_TS, address=address,
+        ) == (previous if lagging else end)
+        assert database.get_dynamic_cache(
+            cursor, DBCacheDynamic.WITHDRAWALS_IDX, address=address,
+        ) == (10 if lagging else 11)
+        assert list(cursor.execute('SELECT amount FROM history_events')) == (
+            [] if lagging else [('0.1',)]
+        )
 
 
 def test_withdrawals_report_progress_per_address(eth2):

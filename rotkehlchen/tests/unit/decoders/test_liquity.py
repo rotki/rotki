@@ -1,24 +1,47 @@
+from copy import copy
+from dataclasses import replace
+from typing import TYPE_CHECKING
+from unittest.mock import patch
+
 import pytest
 
 from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.chain.ethereum.modules.liquity.constants import (
     ACTIVE_POOL,
+    BALANCE_UPDATE,
     BORROWER_OPERATIONS,
     CPT_LIQUITY,
+    ETH_SENT,
     LIQUITY_STAKING,
+    LIQUITY_TROVE_OWNER,
     STABILITY_POOL,
+    TROVE_UPDATED,
 )
 from rotkehlchen.chain.evm.constants import ZERO_ADDRESS
+from rotkehlchen.chain.evm.decoding.structures import DecoderContext
+from rotkehlchen.chain.evm.structures import EvmTxReceiptLog
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.constants.assets import A_ETH, A_LQTY, A_LUSD
+from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.events.structures.evm_event import LIQUITY_STAKING_DETAILS, EvmEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.locations.constants import (
     LOCATION_ETHEREUM,
 )
+from rotkehlchen.tasks.historical_balances import process_historical_balances
 from rotkehlchen.tests.utils.ethereum import get_decoded_events_of_transaction
-from rotkehlchen.types import TimestampMS, deserialize_evm_tx_hash
+from rotkehlchen.tests.utils.factories import (
+    make_ethereum_transaction,
+    make_evm_address,
+    make_evm_tx_hash,
+)
+from rotkehlchen.types import ChecksumEvmAddress, Timestamp, TimestampMS, deserialize_evm_tx_hash
+from rotkehlchen.utils.misc import address_to_bytes32
+
+if TYPE_CHECKING:
+    from rotkehlchen.chain.ethereum.decoding.decoder import EthereumTransactionDecoder
+    from rotkehlchen.db.dbhandler import DBHandler
 
 
 @pytest.mark.vcr
@@ -735,3 +758,157 @@ def test_ds_proxy_borrow_lusd(ethereum_inquirer, ethereum_accounts):
         address=BORROWER_OPERATIONS,
     )]
     assert events == expected_events
+
+
+@pytest.mark.accounting_update
+@pytest.mark.parametrize('db_settings', [{'auto_create_profit_events': True}])
+@pytest.mark.parametrize('number_of_eth_accounts', [2])
+@pytest.mark.parametrize('case', [
+    'same wallet', 'forwarded', 'wrong borrower', 'other proxy', 'different amount',
+    'truncated send', 'second update', 'second send', 'wrong caller', 'unrelated payment',
+    'early send', 'second payout', 'close', 'missing balance',
+])
+def test_forwarded_trove_collateral(
+        database: DBHandler,
+        ethereum_transaction_decoder: EthereumTransactionDecoder,
+        ethereum_accounts: list[ChecksumEvmAddress],
+        case: str,
+) -> None:
+    """The active pool returns principal to the proxy before it pays the recipient."""
+    owner, recipient = ethereum_accounts
+    if case == 'same wallet':
+        recipient = owner
+
+    transaction = replace(
+        make_ethereum_transaction(tx_hash=make_evm_tx_hash(), timestamp=Timestamp(3)),
+        from_address=owner,
+        to_address=(proxy := make_evm_address()),
+        value=0,
+    )
+    logs = [EvmTxReceiptLog(
+        log_index=0,
+        address=BORROWER_OPERATIONS,
+        topics=[TROVE_UPDATED, address_to_bytes32(proxy)],
+        data=b''.join(x.to_bytes(32) for x in (2000 * 10**18, 5 * 10**18, 5 * 10**18, 2)),
+    ), EvmTxReceiptLog(
+        log_index=1,
+        address=ACTIVE_POOL,
+        topics=[BALANCE_UPDATE],
+        data=(50 * 10**18).to_bytes(32),
+    ), EvmTxReceiptLog(
+        log_index=2,
+        address=ACTIVE_POOL,
+        topics=[ETH_SENT],
+        data=address_to_bytes32(proxy) + (3 * 10**18).to_bytes(32),
+    )]
+    events = [EvmEvent(
+        tx_ref=transaction.tx_hash,
+        sequence_index=0,
+        timestamp=TimestampMS(3000),
+        location=LOCATION_ETHEREUM,
+        event_type=HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=A_ETH,
+        amount=FVal(3),
+        location_label=recipient,
+        address=proxy,
+    )]
+    with database.conn.read_ctx() as cursor:
+        ethereum_transaction_decoder.base.refresh_tracked_accounts(cursor)
+
+    if case == 'wrong borrower':
+        logs[0].topics[1] = address_to_bytes32(make_evm_address())
+    elif case == 'other proxy':
+        logs[2].data = address_to_bytes32(make_evm_address()) + logs[2].data[32:]
+    elif case == 'different amount':
+        logs[2].data = logs[2].data[:32] + (2 * 10**18).to_bytes(32)
+    elif case == 'truncated send':
+        logs[2].data = logs[2].data[:32]
+    elif case == 'second update':
+        logs.append(replace(logs[0], log_index=3))
+    elif case == 'second send':
+        logs.append(replace(logs[2], log_index=3))
+    elif case == 'wrong caller':
+        transaction = replace(transaction, from_address=make_evm_address())
+    elif case == 'unrelated payment':
+        events[0].address = make_evm_address()
+    elif case == 'early send':
+        logs = [replace(logs[2], log_index=0), logs[1], replace(logs[0], log_index=2)]
+    elif case == 'second payout':
+        events.append(copy(events[0]))
+        events[1].sequence_index = 1
+    elif case == 'close':
+        logs[0].data = bytes(96) + (1).to_bytes(32)
+    elif case == 'missing balance':
+        logs[1].data = b''
+
+    with patch.object(
+        ethereum_transaction_decoder.base, 'maybe_get_proxy_owner', return_value=owner,
+    ):
+        output = ethereum_transaction_decoder.decode_by_address_rules(DecoderContext(
+            tx_log=logs[1],
+            transaction=transaction,
+            action_items=[],
+            all_logs=logs,
+            decoded_events=events,
+        ), strict=True)
+        assert output.matched_counterparty == CPT_LIQUITY
+        results, _ = ethereum_transaction_decoder.run_all_post_decoding_rules(
+            transaction=transaction,
+            decoded_events=events,
+            all_logs=logs,
+            counterparties={CPT_LIQUITY},
+            strict=True,
+        )
+    if case not in ('forwarded', 'same wallet', 'close'):
+        assert len(results) == (2 if case == 'second payout' else 1)
+        for event in results:
+            assert event.location_label == recipient
+            assert event.event_type == HistoryEventType.RECEIVE
+            assert event.event_subtype == HistoryEventSubType.NONE
+            assert event.counterparty is None
+            assert LIQUITY_TROVE_OWNER not in (event.extra_data or {})
+        return
+
+    withdrawal, = results
+    assert withdrawal.event_subtype == HistoryEventSubType.WITHDRAW_FROM_PROTOCOL
+    assert withdrawal.location_label == recipient
+    if case == 'same wallet':
+        assert LIQUITY_TROVE_OWNER not in (withdrawal.extra_data or {})
+    else:
+        assert withdrawal.extra_data == {LIQUITY_TROVE_OWNER: owner}
+
+    assert withdrawal.address == proxy
+    with database.user_write() as cursor:
+        DBHistoryEvents(database).add_history_events(
+            write_cursor=cursor,
+            history=[EvmEvent(
+                tx_ref=make_evm_tx_hash(),
+                sequence_index=0,
+                timestamp=TimestampMS(1000),
+                location=LOCATION_ETHEREUM,
+                event_type=HistoryEventType.RECEIVE,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_ETH,
+                amount=FVal(8),
+                location_label=owner,
+            ), EvmEvent(
+                tx_ref=make_evm_tx_hash(),
+                sequence_index=0,
+                timestamp=TimestampMS(2000),
+                location=LOCATION_ETHEREUM,
+                event_type=HistoryEventType.DEPOSIT,
+                event_subtype=HistoryEventSubType.DEPOSIT_TO_PROTOCOL,
+                asset=A_ETH,
+                amount=FVal(8),
+                location_label=owner,
+                address=proxy,
+                counterparty=CPT_LIQUITY,
+            ), withdrawal],
+        )
+    process_historical_balances(database, database.msg_aggregator)
+    with database.conn.read_ctx() as cursor:
+        assert list(cursor.execute(
+            'SELECT type, subtype, amount, location_label FROM history_events WHERE timestamp=?',
+            (3000,),
+        )) == [('withdrawal', 'withdraw from protocol', '3', recipient)]
