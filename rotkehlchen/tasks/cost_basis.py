@@ -16,6 +16,7 @@ of the PnL report are not applied.
 import json
 import logging
 import time
+from collections import defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from decimal import getcontext, localcontext
@@ -98,6 +99,8 @@ from rotkehlchen.chain.ethereum.modules.eth2.structures import ValidatorType
 from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAccountingTreatment
 from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V2, CPT_AAVE_V3
 from rotkehlchen.chain.evm.decoding.aave.v3.constants import DEBT_TOKEN_SYMBOL_REGEX
+from rotkehlchen.chain.evm.decoding.extrafi.constants import CPT_EXTRAFI
+from rotkehlchen.chain.evm.decoding.extrafi.lending import ExtrafiReserve
 from rotkehlchen.chain.evm.decoding.spark.constants import CPT_SPARK
 from rotkehlchen.chain.evm.decoding.thegraph.constants import CPT_THEGRAPH
 from rotkehlchen.concurrency import TaskCancelledError, checkpoint
@@ -238,6 +241,7 @@ COST_BASIS_ISSUE_KINDS: Final = (
 BASIS_TRANSFER_TRANSIT_LOCATION: Final = 'basis_transfer'
 # Guard digits for repeating unit rates, so valuing the full lot recovers its allocated total.
 _POOL_RATE_PRECISION: Final = getcontext().prec + 4
+_EXTRAFI_RESERVE_PREFIX: Final = f'{CPT_EXTRAFI}:'
 
 
 def _pool_unit_basis(total: FVal, amount: FVal) -> FVal:
@@ -502,6 +506,7 @@ class _CostBasisPass:
         self.profit_currency = settings.main_currency.resolve_to_asset_with_oracles()
         self.borrowing = Borrowing()
         self.lots = BucketLots[Bucket](settings)
+        self._extrafi_reserves: defaultdict[Bucket, set[Bucket]] = defaultdict(set)
         self.rows: list[CostBasisRow] = []
         # A partial spend leaves every price in the average, even for fully consumed lots.
         self.acb_forks = {
@@ -1643,7 +1648,7 @@ class _CostBasisPass:
                 if acb_source_event_ids is not None and len(acb_source_event_ids) > 0:
                     spend_metadata[ACB_SOURCE_EVENT_IDS] = acb_source_event_ids
                 depleted = (
-                    not isinstance(event, EthWithdrawalEvent) and
+                    acb_source_event_ids is None and not isinstance(event, EthWithdrawalEvent) and
                     self.lots.amount_remaining(bucket) == ZERO
                 )
                 if depleted:
@@ -1659,6 +1664,15 @@ class _CostBasisPass:
                 ])
             else:
                 lots_json = json.dumps([spend_metadata])
+        if (
+            bucket.protocol == CPT_EXTRAFI and post_spend_basis_remaining is not None and
+            (reserves := self._extrafi_reserves.get(bucket))
+        ):
+            # The public row includes the other reserves and any unassigned lots.
+            post_spend_basis_remaining = sum(
+                (self.lots.basis_remaining(reserve) for reserve in sorted(reserves)),
+                start=self.lots.basis_remaining(bucket),
+            )
         rate_str: str | None
         if basis_per_unit is None:
             rate_str = None
@@ -1856,6 +1870,7 @@ class _CostBasisPass:
         source_basis_before = (
             self.lots.basis_remaining(source) if is_stale and source == destination else None
         )
+        acb_sources = self.lots.acb_sources(source) if row_source is not None else None
         moved, lot_ids, basis = self.move_lots(
             event=event,
             source=source,
@@ -1876,6 +1891,7 @@ class _CostBasisPass:
                 event=event,
                 bucket=source if row_source is None else row_source,
                 direction=CostBasisDirection.SPEND,
+                acb_source_event_ids=acb_sources,
                 lots_consumed=[entry.serialize() for entry in moved],
                 realized_pnl=ZERO,
                 basis_removed=basis,
@@ -1889,6 +1905,7 @@ class _CostBasisPass:
                 event=received,
                 bucket=destination if row_destination is None else row_destination,
                 direction=CostBasisDirection.RECEIVE,
+                acb_source_event_ids=acb_sources,
                 lot_created_id=','.join(lot_ids),
                 basis_per_unit=basis / dest_amount,
                 basis_source=BasisSource.TRANSFER_IN,
@@ -2459,6 +2476,10 @@ class _CostBasisPass:
             next_order=state['next_order'],
             buckets=[(Bucket(*bucket), lots) for bucket, lots in state['buckets']],
         )
+        self._extrafi_reserves.clear()
+        for bucket in self.lots.buckets():
+            if bucket.protocol is not None and bucket.protocol.startswith(_EXTRAFI_RESERVE_PREFIX):
+                self._extrafi_reserves[bucket._replace(protocol=CPT_EXTRAFI)].add(bucket)
         self.acb_receipts = {Bucket(*k): v for k, v in state.get('acb_receipts', ())}
         self.inherited_receipts = {Bucket(*k): v for k, v in state.get('inherited_receipts', ())}
         self.blocked_buckets = set(starmap(Bucket, state['blocked_buckets']))
@@ -2802,6 +2823,23 @@ class _CostBasisPass:
                 )) > ZERO
             ):
                 self._withdraw_delegation(event, source, destination, reward, is_stale)
+            elif (
+                CPT_EXTRAFI in (source.protocol, destination.protocol) and
+                (reserve := ExtrafiReserve.from_event(event)) is not None
+            ):
+                # Keep the protocol and wallet on the public rows. Only the internal
+                # inventory has a pool per lending reserve, as with validator deposits.
+                internal = Bucket(
+                    reserve.location, reserve.account,
+                    f'{_EXTRAFI_RESERVE_PREFIX}{reserve.reserve_index}', reserve.wrapped_asset,
+                )
+                if source.protocol == CPT_EXTRAFI:
+                    self.transfer(event, internal, destination, is_stale, row_source=source)
+                else:
+                    self._extrafi_reserves[destination].add(internal)
+                    self.transfer(event, source, internal, is_stale, row_destination=destination)
+                    assert event.identifier is not None
+                    self.lots.add_acb_sources(internal, (event.identifier,))
             else:
                 self.transfer(event, source, destination, is_stale)
 
