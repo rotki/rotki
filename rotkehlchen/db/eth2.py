@@ -1,7 +1,7 @@
 import json
 import logging
 from collections import defaultdict
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Final, Literal
 
 from sqlcipher3 import dbapi2 as sqlcipher
 
@@ -15,6 +15,7 @@ from rotkehlchen.chain.ethereum.modules.eth2.structures import (
 from rotkehlchen.constants import WEEK_IN_MILLISECONDS, ZERO
 from rotkehlchen.constants.assets import A_ETH
 from rotkehlchen.db.cache import DBCacheDynamic, mark_stale_from_ts
+from rotkehlchen.db.constants import HISTORY_MAPPING_KEY_STATE
 from rotkehlchen.db.filtering import (
     ETH_STAKING_EVENT_JOIN,
     EthStakingEventFilterQuery,
@@ -36,8 +37,10 @@ from rotkehlchen.history.events.structures.eth2 import (
     EthWithdrawalEvent,
 )
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
+from rotkehlchen.locations.constants import LOCATION_ETHEREUM
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.types import (
+    ChainID,
     ChecksumEvmAddress,
     Eth2PubKey,
     SupportedBlockchain,
@@ -45,7 +48,7 @@ from rotkehlchen.types import (
     TimestampMS,
     deserialize_evm_tx_hash,
 )
-from rotkehlchen.utils.misc import ts_ms_to_sec, ts_sec_to_ms
+from rotkehlchen.utils.misc import from_wei, ts_ms_to_sec, ts_sec_to_ms
 
 if TYPE_CHECKING:
     from collections.abc import Collection
@@ -55,6 +58,17 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
+
+# Protected entries must not contribute evidence that a different receipt is a replay.
+_MEV_PAYMENT_FILTER: Final = (
+    'C.counterparty IS NULL AND H.ignored=0 AND H.location_label IS NOT NULL '
+    'AND NOT EXISTS (SELECT 1 FROM history_events_mappings M '
+    'WHERE M.parent_identifier=H.identifier AND M.name=?) '
+    'AND NOT EXISTS (SELECT 1 FROM history_event_links L '
+    'WHERE L.left_event_id=H.identifier OR L.right_event_id=H.identifier) '
+    'AND NOT EXISTS (SELECT 1 FROM history_event_link_ignores I WHERE I.event_id=H.identifier) '
+    'AND NOT EXISTS (SELECT 1 FROM ignored_actions I WHERE I.identifier IN (H.group_identifier,?))'
+)
 
 
 def _mev_transfer_notes(amount: str, address: str | None) -> str:
@@ -67,6 +81,58 @@ def _mev_transfer_notes(amount: str, address: str | None) -> str:
         preposition='from',
         counterparty_or_address=address,
     )
+
+
+def _mev_replay_count(
+        cursor: DBCursor,
+        group: str,
+        tx_ref: bytes,
+        tx_id: int,
+        timestamp: int,
+        recipient: str,
+        sender: str | None,
+        amount: str,
+) -> int:
+    """Count repeated payments against the original block and the raw native transfers.
+
+    Only compare a fresh decode with previously grouped receipts. Even equal amounts from
+    the same payer can be separate transfers. If either set alone exceeds the available
+    transfer evidence, the cache cannot establish the overlap.
+    """
+    if sender is None:
+        return 0
+
+    grouped, incoming = cursor.execute(
+        'SELECT COUNT(*) FILTER (WHERE H.group_identifier=? AND H.type=? AND H.subtype=?), '
+        'COUNT(*) FILTER (WHERE H.type=? AND H.subtype=?) '
+        'FROM chain_events_info C JOIN history_events H USING(identifier) '
+        'WHERE C.tx_ref=? AND H.location=? AND H.asset=? AND H.timestamp=? '
+        f'AND H.location_label=? AND H.amount=? AND C.address=? AND {_MEV_PAYMENT_FILTER}',
+        (
+            group,
+            HistoryEventType.STAKING.serialize(), HistoryEventSubType.MEV_REWARD.serialize(),
+            HistoryEventType.RECEIVE.serialize(), HistoryEventSubType.NONE.serialize(),
+            tx_ref, LOCATION_ETHEREUM, A_ETH.identifier, timestamp, recipient, amount, sender,
+            HISTORY_MAPPING_KEY_STATE, group,
+        ),
+    ).fetchone()
+    if grouped == 0:
+        return 0
+
+    expected = FVal(amount)
+    payments = sum(
+        from_wei(FVal(value)) == expected for value, in cursor.execute(
+            'SELECT value FROM evm_transactions WHERE identifier=? '
+            'AND from_address=? AND to_address=? UNION ALL '
+            'SELECT value FROM evm_internal_transactions WHERE parent_tx=? '
+            'AND from_address=? AND to_address=?',
+            (tx_id, sender, recipient, tx_id, sender, recipient),
+        )
+    )
+    if payments < max(grouped, incoming):
+        return 0
+
+    return max(0, grouped + incoming - payments)
 
 
 class DBEth2:
@@ -911,11 +977,12 @@ class DBEth2:
                     SELECT A_H.location_label, A_S.is_exit_or_blocknumber, A_S.validator_index FROM
                     history_events A_H JOIN eth_staking_events_info A_S ON A_H.identifier = A_S.identifier
                 WHERE A_H.subtype = ?)
-                SELECT B_H.identifier, B_T.block_number, B_H.notes, B_T.tx_hash, mev.validator_index, B_H.amount, B_E.address FROM evm_transactions B_T
+                SELECT B_H.identifier, B_T.block_number, B_T.tx_hash, B_T.identifier, mev.validator_index FROM evm_transactions B_T
                 JOIN chain_events_info B_E ON B_T.tx_hash = B_E.tx_ref
                 JOIN history_events B_H ON B_E.identifier = B_H.identifier
                 JOIN mev_rewards mev ON mev.is_exit_or_blocknumber = B_T.block_number
-                AND mev.location_label = B_H.location_label WHERE B_H.asset = ? AND B_H.type = ?
+                AND mev.location_label = B_H.location_label WHERE B_T.chain_id = ?
+                AND B_H.location = ? AND B_H.asset = ? AND B_H.type = ?
                 AND B_H.subtype = ? AND mev.validator_index IS NOT NULL"""  # noqa: E501
             )
             fallback_query = (
@@ -928,15 +995,18 @@ class DBEth2:
                     WHERE M_H.subtype = ? AND M_S.validator_index = A_S.validator_index
                     AND M_S.is_exit_or_blocknumber = A_S.is_exit_or_blocknumber
                 ))
-                SELECT B_H.identifier, B_T.block_number, B_H.notes, B_T.tx_hash, blocks.validator_index, B_H.amount, B_E.address FROM evm_transactions B_T
+                SELECT B_H.identifier, B_T.block_number, B_T.tx_hash, B_T.identifier, blocks.validator_index FROM evm_transactions B_T
                 JOIN chain_events_info B_E ON B_T.tx_hash = B_E.tx_ref
                 JOIN history_events B_H ON B_E.identifier = B_H.identifier
                 JOIN block_productions blocks ON blocks.is_exit_or_blocknumber = B_T.block_number
-                AND blocks.location_label = B_T.from_address WHERE B_H.asset = ? AND B_H.type = ?
+                AND blocks.location_label = B_T.from_address WHERE B_T.chain_id = ?
+                AND B_H.location = ? AND B_H.asset = ? AND B_H.type = ?
                 AND B_H.subtype = ?"""  # noqa: E501
             )
             relay_bindings: list[int | str] = [
                 HistoryEventSubType.MEV_REWARD.serialize(),
+                ChainID.ETHEREUM.serialize_for_db(),
+                LOCATION_ETHEREUM,
                 A_ETH.identifier,
                 HistoryEventType.RECEIVE.serialize(),
                 HistoryEventSubType.NONE.serialize(),
@@ -944,6 +1014,8 @@ class DBEth2:
             fallback_bindings: list[int | str] = [
                 HistoryEventSubType.BLOCK_PRODUCTION.serialize(),
                 HistoryEventSubType.MEV_REWARD.serialize(),
+                ChainID.ETHEREUM.serialize_for_db(),
+                LOCATION_ETHEREUM,
                 A_ETH.identifier,
                 HistoryEventType.RECEIVE.serialize(),
                 HistoryEventSubType.NONE.serialize(),
@@ -968,46 +1040,92 @@ class DBEth2:
                 ]
 
             changes = [
-                (
-                    (group_identifier := EthBlockEvent.form_group_identifier(entry[1])),
-                    group_identifier,
-                    f'{entry[2] if entry[2] is not None else _mev_transfer_notes(amount=entry[5], address=entry[6])} as mev reward for block {entry[1]} in {(tx_hash := deserialize_evm_tx_hash(entry[3]))!s}',  # noqa: E501
-                    HistoryEventType.STAKING.serialize(),
-                    HistoryEventSubType.MEV_REWARD.serialize(),
-                    json.dumps({'validator_index': entry[4]}),  # extra data
-                    entry[0],  # identifier
-                    tx_hash,
-                ) for q, b in queries_and_bindings for entry in cursor.execute(q, b)
+                entry for query, bindings in queries_and_bindings
+                for entry in cursor.execute(query, bindings)
             ]
 
-        if (change_count := len(changes)) == 0:
+        if not changes:
             log.debug('No tx events to combine with block events')
             return
 
-        log.debug(f'Will combine {change_count} tx events with block events')
+        log.debug('Will combine %s tx events with block events', len(changes))
+        dbevents = DBHistoryEvents(self.db)
+        repeats: dict[tuple[int, int, str, str | None, str], int] = {}
         with self.db.user_write() as write_cursor:
-            for changes_entry in changes:
-                result = write_cursor.execute(
-                    'SELECT COUNT(*) FROM history_events HE LEFT JOIN chain_events_info CE ON '
-                    'HE.identifier = CE.identifier WHERE HE.group_identifier=? AND CE.tx_ref=?',
-                    (changes_entry[0], changes_entry[7]),
-                ).fetchone()[0]
-                if result == 1:  # Has already been moved.
-                    log.debug(f'Did not move history event with {changes_entry} in combine_block_with_tx_events since event with same tx_hash already combined in the block')  # noqa: E501
-                    write_cursor.execute('DELETE FROM history_events WHERE identifier=?', (changes_entry[6],))  # noqa: E501
+            for identifier, block_number, tx_ref, tx_id, validator_index in changes:
+                group = EthBlockEvent.form_group_identifier(block_number)
+                # Recheck the receive under the write lock. An edit or another pass may have
+                # changed it since the candidate query.
+                if (row := write_cursor.execute(
+                    'SELECT H.timestamp, H.location_label, H.amount, '
+                    'H.notes, H.extra_data, C.address FROM history_events H '
+                    'JOIN chain_events_info C USING(identifier) '
+                    'WHERE H.identifier=? AND H.location=? AND H.asset=? AND H.type=? '
+                    f'AND H.subtype=? AND C.tx_ref=? AND {_MEV_PAYMENT_FILTER}',
+                    (
+                        identifier, LOCATION_ETHEREUM, A_ETH.identifier,
+                        HistoryEventType.RECEIVE.serialize(), HistoryEventSubType.NONE.serialize(),
+                        tx_ref, HISTORY_MAPPING_KEY_STATE, group,
+                    ),
+                ).fetchone()) is None:
                     continue
 
+                timestamp, recipient, amount, notes, raw_data, sender = row
                 try:
-                    write_cursor.execute(
-                        'UPDATE history_events '
-                        'SET group_identifier=?, sequence_index=('
-                        'SELECT MAX(sequence_index) FROM history_events E2 WHERE E2.group_identifier=?)+1, '  # noqa: E501
-                        'notes=?, type=?, subtype=?, extra_data=? WHERE identifier=?',
-                        changes_entry[:-1],
+                    extra_data = {} if raw_data is None else json.loads(raw_data)
+                except json.JSONDecodeError:
+                    log.warning('Skipping MEV receipt %s with invalid extra data', identifier)
+                    continue
+                if not isinstance(extra_data, dict):
+                    continue
+
+                key = tx_id, timestamp, recipient, sender, amount
+                if key not in repeats:
+                    repeats[key] = _mev_replay_count(
+                        cursor=write_cursor,
+                        group=group,
+                        tx_ref=tx_ref,
+                        tx_id=tx_id,
+                        timestamp=timestamp,
+                        recipient=recipient,
+                        sender=sender,
+                        amount=amount,
+                    )
+                if repeats[key] > 0:
+                    dbevents.delete_events_and_track(
+                        write_cursor=write_cursor,
+                        where_clause='WHERE identifier=?',
+                        where_bindings=(identifier,),
+                    )
+                    repeats[key] -= 1
+                    continue
+
+                if notes is None:
+                    notes = _mev_transfer_notes(amount=amount, address=sender)
+                extra_data['validator_index'] = validator_index
+                try:
+                    dbevents.update_events_and_track(
+                        write_cursor=write_cursor,
+                        set_clause=(
+                            'SET group_identifier=?, sequence_index=(SELECT MAX(sequence_index) '
+                            'FROM history_events WHERE group_identifier=?)+1, '
+                            'notes=?, type=?, subtype=?, extra_data=?'
+                        ),
+                        set_bindings=(
+                            group, group,
+                            f'{notes} as mev reward for block {block_number} in {deserialize_evm_tx_hash(tx_ref)!s}',  # noqa: E501
+                            HistoryEventType.STAKING.serialize(),
+                            HistoryEventSubType.MEV_REWARD.serialize(),
+                            json.dumps(extra_data),
+                        ),
+                        where_clause='WHERE identifier=?',
+                        where_bindings=(identifier,),
                     )
                 except sqlcipher.IntegrityError as e:  # pylint: disable=no-member
-                    log.warning(f'Could not update history events with {changes_entry} in combine_block_with_tx_events due to {e!s}')  # noqa: E501
-                    # already exists. Probably right after resetting events? Delete old one
-                    write_cursor.execute('DELETE FROM history_events WHERE identifier=?', (changes_entry[6],))  # noqa: E501
+                    log.warning(
+                        'Could not group MEV receipt %s for block %s: %s',
+                        identifier, block_number, e,
+                    )
+                    continue
 
         log.debug('Finished combining of blocks with tx events')
