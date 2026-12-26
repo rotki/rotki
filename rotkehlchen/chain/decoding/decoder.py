@@ -410,11 +410,10 @@ class TransactionDecoder[
 
         with self.database.user_write() as write_cursor:
             tx_id = transaction.get_or_query_db_id(write_cursor)
-            if not delete_customized and self.dbevents.get_customized_exclusions_for_tx_refs(
+            if not delete_customized and self.dbevents.get_protected_tx_refs(
                 cursor=write_cursor,
-                tx_refs=[tx_ref],
+                tx_refs=[bytes(tx_ref)],
                 location=location,
-                customized_handling='preserve_transactions',
             ):
                 # A refetch can give the same transaction a new DB id. Keep it decoded so a
                 # later background pass cannot insert new indices alongside the saved events.

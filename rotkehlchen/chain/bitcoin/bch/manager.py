@@ -2,7 +2,6 @@ import logging
 from typing import TYPE_CHECKING, Any
 
 from rotkehlchen.chain.bitcoin.bch.constants import (
-    BCH_GROUP_IDENTIFIER_PREFIX,
     BLOCKCHAIN_INFO_HASKOIN_BASE_URL,
     HASKOIN_BASE_URL,
     HASKOIN_BATCH_SIZE,
@@ -54,7 +53,6 @@ class BitcoinCashManager(BitcoinCommonManager):
             database=database,
             blockchain=SupportedBlockchain.BITCOIN_CASH,
             asset=A_BCH,
-            group_identifier_prefix=BCH_GROUP_IDENTIFIER_PREFIX,
             cache_key=DBCacheDynamic.LAST_BCH_TX_BLOCK,
             api_callbacks=[BtcApiCallback(
                 name='haskoin',

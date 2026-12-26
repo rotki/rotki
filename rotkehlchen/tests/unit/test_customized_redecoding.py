@@ -32,8 +32,12 @@ if TYPE_CHECKING:
     from rotkehlchen.types import ChecksumEvmAddress, SolanaAddress
 
 
-@pytest.mark.parametrize(('delete_customized', 'edited_index'), [
-    (False, 0), (False, 8), (False, None), (True, 8),
+@pytest.mark.parametrize(('delete_customized', 'edited_index', 'state'), [
+    (False, 0, HistoryMappingState.CUSTOMIZED),
+    (False, 8, HistoryMappingState.CUSTOMIZED),
+    (False, 8, HistoryMappingState.MATCHED),
+    (False, None, None),
+    (True, 8, HistoryMappingState.CUSTOMIZED),
 ])
 @pytest.mark.parametrize('buffered', [False, True])
 def test_redecode_saved_transfer(
@@ -42,6 +46,7 @@ def test_redecode_saved_transfer(
         ethereum_accounts: list[ChecksumEvmAddress],
         delete_customized: bool,
         edited_index: int | None,
+        state: HistoryMappingState | None,
         buffered: bool,
 ) -> None:
     """An earlier decode stored the payment at 8. A new decode would put it at 1."""
@@ -99,7 +104,11 @@ def test_redecode_saved_transfer(
                     address=None if index == 0 else transaction.to_address,
                     notes=f'Saved item {index}',
                 ),
-                mapping_values={HISTORY_MAPPING_KEY_STATE: HistoryMappingState.CUSTOMIZED} if index == edited_index else None,  # noqa: E501
+                mapping_values=(
+                    {HISTORY_MAPPING_KEY_STATE: state}
+                    if index == edited_index and state is not None
+                    else None
+                ),
             )
 
     with database.conn.read_ctx() as cursor:
