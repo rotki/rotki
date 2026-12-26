@@ -9,6 +9,7 @@ import sys
 import tempfile
 from datetime import datetime
 from importlib.util import find_spec
+from io import TextIOWrapper
 from pathlib import Path
 from typing import Any, Final, NamedTuple
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -297,5 +298,8 @@ def main() -> int:
 
 if __name__ == '__main__':
     os.umask(0o077)
+    if isinstance(sys.stdout, TextIOWrapper):
+        # A redirected Windows console may not encode a user-supplied group identifier.
+        sys.stdout.reconfigure(errors='backslashreplace')
     add_logging_level('TRACE', TRACE)
     sys.exit(main())

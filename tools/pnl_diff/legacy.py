@@ -9,6 +9,7 @@ from rotkehlchen.constants import ZERO
 from rotkehlchen.db.filtering import HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.errors.misc import AccountingError
+from rotkehlchen.errors.price import NoPriceForGivenTimestamp
 from rotkehlchen.history.events.structures.base import HistoryBaseEntry
 from rotkehlchen.history.events.structures.types import EventDirection
 from rotkehlchen.types import Timestamp
@@ -53,6 +54,23 @@ class _RecordingAccountant(Accountant):
             consumed, timestamp = super()._process_event(
                 events_iterator, start_ts, end_ts, prev_time, db_settings, ignored_ids,
             )
+        except NoPriceForGivenTimestamp as e:
+            # The outer loop deduplicates quotes. A single miss can skip several groups
+            # without leaving a row in the report, including before the reporting period.
+            if isinstance(source, HistoryBaseEntry):
+                self.result.details['price_failures'].append({
+                    'group': source.group_identifier,
+                    'location': source.location,
+                    'event_id': source.identifier,
+                    'timestamp_ms': source.timestamp,
+                    'asset': source.asset.identifier,
+                    'from_asset': e.from_asset.identifier,
+                    'to_asset': e.to_asset.identifier,
+                    'time': e.time,
+                    'processed': len(processed) - before,
+                    'before_period': source.get_timestamp() < start_ts,
+                })
+            raise
         finally:
             if isinstance(source, HistoryBaseEntry) and source.get_timestamp() >= start_ts:
                 for event in processed[before:]:
@@ -107,6 +125,7 @@ def run_legacy(
         chains_aggregator=Mock(get_evm_manager=Mock(side_effect=offline_manager)),
         premium=Mock(is_active=Mock(return_value=True)),
     )
+    result.details['price_failures'] = []
     accountant.result = result
     accountant.prices = prices
     accountant.by_type = defaultdict(Pnl)

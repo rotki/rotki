@@ -235,6 +235,51 @@ def test_pnl_provisional_disposals_compare_lots_without_changing_pnl(
 
 
 @pytest.mark.parametrize('traced', [False, True])
+def test_pnl_legacy_price_failure_review(
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        traced: bool,
+) -> None:
+    """A replay uses the original legacy report. An older capture has no such trace."""
+    (replay := tmp_path / 'replay').mkdir()
+    report = _result()
+    if traced:
+        report.details['price_failures'] = [{
+            'group': f'swap-{index}', 'location': 'kraken', 'event_id': index,
+            'asset': 'SOL', 'timestamp_ms': 10000, 'from_asset': asset, 'to_asset': 'USD',
+            'time': 10, 'processed': 2, 'before_period': True,
+        } for index, asset in enumerate(('DAI', 'ETH', 'ETH'))]
+    report.save(tmp_path / 'legacy.json')
+    write_json(replay / 'manifest.json', {
+        'version': FORMAT_VERSION,
+        'baseline_files': fingerprints(tmp_path, ('legacy.json',)),
+    })
+    monkeypatch.setattr(sys, 'argv', [
+        'pnl_diff', 'review', '--run', str(replay), '--legacy-price-failures',
+        '--asset', 'ETH', '--limit', '1',
+    ])
+    if not traced:
+        with pytest.raises(SystemExit) as exc:
+            main()
+        assert exc.value.code == 2
+        assert 'predates legacy price failure tracing' in capsys.readouterr().err
+        return
+
+    assert main() == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "  'swap-1' at 'kraken', source 1 'SOL' at 10000 ms [partial, rows=2, before period]",
+        "    Missing 'ETH' to 'USD' at 10 s",
+        '2 matching legacy price failures.',
+    ]
+    (tmp_path / 'legacy.json').write_text('{}')
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 2
+    assert 'legacy.json report differs' in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('traced', [False, True])
 def test_pnl_review_provisional_without_diff(
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,

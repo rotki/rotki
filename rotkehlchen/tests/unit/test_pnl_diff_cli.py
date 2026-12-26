@@ -17,7 +17,7 @@ from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings
 from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V2
 from rotkehlchen.chain.evm.decoding.thegraph.constants import CPT_THEGRAPH
 from rotkehlchen.constants import ONE
-from rotkehlchen.constants.assets import A_CDAI, A_DAI, A_ETH, A_GRT, A_GRT_ARB, A_USD
+from rotkehlchen.constants.assets import A_CDAI, A_DAI, A_ETH, A_GRT, A_GRT_ARB, A_SOL, A_USD
 from rotkehlchen.constants.misc import GLOBALDB_NAME, USERDB_NAME
 from rotkehlchen.db.accounting_rules import DBAccountingRules
 from rotkehlchen.db.cache import DBCacheStatic, mark_stale_from_ts
@@ -407,6 +407,135 @@ def test_pnl_bad_event_still_runs_both_workers(
     assert (output / 'history.json').exists() or 'history' in failure['workers']
     assert not (output / 'legacy_vs_history.json').exists()
     assert not any(path.is_dir() for path in output.iterdir())
+
+
+def test_legacy_price_failure_redirected_output(
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Redirecting a diagnostic on Windows must not lose a non-Latin trade identifier."""
+    monkeypatch.setenv('PYTHONIOENCODING', 'cp1252')
+    report = Result()
+    report.details['price_failures'] = [{
+        'group': (group := '取引-3'), 'location': 'kraken', 'event_id': 123,
+        'asset': 'SOL', 'timestamp_ms': 10000, 'from_asset': 'ETH', 'to_asset': 'USD',
+        'time': 10, 'processed': 0, 'before_period': False,
+    }]
+    report.save(tmp_path / 'legacy.json')
+    snapshot.write_json(tmp_path / 'manifest.json', {
+        'version': snapshot.FORMAT_VERSION,
+        'files': fingerprints(tmp_path, ('legacy.json',)),
+    })
+    result = _cli('', 'review', '--run', tmp_path, '--legacy-price-failures', '--asset', 'SOL')
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        f"  {group!a} at 'kraken', source 123 'SOL' at 10000 ms [no rows]",
+        "    Missing 'ETH' to 'USD' at 10 s",
+        '1 matching legacy price failure.',
+    ]
+
+
+@REQUIRES_LEGACY
+@pytest.mark.parametrize('quoted', [False, True])
+@pytest.mark.parametrize('later_sale', [False, True])
+def test_pnl_legacy_price_failure(
+        database: DBHandler,
+        tmp_path: Path,
+        quoted: bool,
+        later_sale: bool,
+) -> None:
+    """The first sale breaks even. Skipping it changes which lot the next sale consumes."""
+    from rotkehlchen.history.price import PriceHistorian
+    from tools.pnl_diff.compare import compare
+    from tools.pnl_diff.legacy import run_legacy
+
+    _load_default_accounting_rules(database)
+    events: list[HistoryBaseEntry] = [history_event(
+        at=0, location=LOCATION_KRAKEN, location_label='exchange',
+        event_type=HistoryEventType.EXCHANGE_TRANSFER,
+        event_subtype=HistoryEventSubType.RECEIVE, asset=A_USD, amount=250,
+    )]
+    for at, (spend, receive, fee) in enumerate((
+        ((A_USD, '99.99'), (A_SOL, '2.02'), None),
+        ((A_USD, '140'), (A_SOL, '2'), None),
+        ((A_SOL, '2'), (A_USD, '100'), (A_SOL, '0.02')),
+        ((A_SOL, '2'), (A_USD, '180'), None),
+    ), start=1):
+        if at == 4 and not later_sale:
+            break
+        events.extend(swap_group(
+            at=at, group_id=f'trade-{at}', location=LOCATION_KRAKEN,
+            location_label='exchange', spend=spend, receive=receive, fee=fee,
+        ))
+    with database.user_write() as cursor:
+        database.set_settings(cursor, ModifiableDBSettings(
+            main_currency=A_USD.resolve_to_asset_with_oracles(), auto_create_profit_events=False,
+            include_fees_in_cost_basis=True, cost_basis_method=CostBasisMethod.FIFO,
+        ))
+        DBHistoryEvents(database).add_history_events(cursor, events)
+
+    prices = FrozenPrices(tmp_path / 'prices.json')
+    prices.quotes['SOL', 'USD', ts(3)] = '50' if quoted else None
+    with patch.object(PriceHistorian, '__new__', lambda _cls: prices):
+        run_legacy(database, ts(0), ts(4), legacy := Result(), prices)
+        history.run_history(database, ts(0), ts(4), current := Result())
+
+    diff = compare(legacy, current)
+    assert not diff['failures']
+    assert diff['exit_code'] == (0 if quoted else 1 if later_sale else 2)
+    assert current.total.total == (40 if later_sale else 0)
+    assert legacy.total.total == (current.total.total if quoted or not later_sale else 81)
+    assert [row['group'] for row in diff['groups']] == (
+        ['trade-4'] if later_sale and not quoted else []
+    )
+    assert len(legacy.details['missing_prices']) == int(not quoted)
+    assert [row['group'] for row in legacy.details['price_failures']] == (
+        [] if quoted else ['trade-3']
+    )
+    if not quoted:
+        assert all(row.group != 'trade-3' for row in legacy.entries)
+        assert any(row.group == 'trade-3' for row in current.entries)
+
+
+@REQUIRES_LEGACY
+@pytest.mark.parametrize('include_fees', [True, False])
+def test_pnl_legacy_shared_fee_quote(
+        database: DBHandler,
+        tmp_path: Path,
+        include_fees: bool,
+) -> None:
+    """Expensing a third-asset fee prices it after both trade legs have been booked."""
+    from rotkehlchen.history.price import PriceHistorian
+    from tools.pnl_diff.legacy import run_legacy
+
+    _load_default_accounting_rules(database)
+    with database.user_write() as cursor:
+        database.set_settings(cursor, ModifiableDBSettings(
+            main_currency=A_USD.resolve_to_asset_with_oracles(),
+            include_fees_in_cost_basis=include_fees,
+        ))
+        for group in ('first', 'second'):
+            DBHistoryEvents(database).add_history_events(cursor, swap_group(
+                at=10, group_id=group, location=LOCATION_KRAKEN, location_label='exchange',
+                spend=(A_SOL, 1), receive=(A_USD, 50), fee=(A_ETH, '0.01'),
+            ))
+    prices = FrozenPrices(tmp_path / 'prices.json')
+    prices.quotes['ETH', 'USD', ts(10)] = None
+    with patch.object(PriceHistorian, '__new__', lambda _cls: prices):
+        run_legacy(database, ts(11 if include_fees else 10), ts(20), report := Result(), prices)
+    assert not report.failures
+    assert report.gaps['missing_prices'] == 1
+    failures = report.details['price_failures']
+    assert [row['group'] for row in failures] == ['first', 'second']
+    assert failures[0]['event_id'] != failures[1]['event_id']
+    for row in failures:
+        assert row['asset'] == 'SOL'
+        assert (row['from_asset'], row['to_asset'], row['time']) == ('ETH', 'USD', ts(10))
+        assert row['processed'] == (0 if include_fees else 2)
+        assert row['before_period'] is include_fees
+    assert [row.group for row in report.entries if row.asset == 'SOL'] == (
+        [] if include_fees else ['first', 'second']
+    )
 
 
 @REQUIRES_LEGACY

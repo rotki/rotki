@@ -90,6 +90,7 @@ reintroduce a legacy bug. Both engines can also agree on a bad input.
 ```sh
 uv run python -m tools.pnl_diff review --run "$RUN/candidate" --change new
 uv run python -m tools.pnl_diff review --run "$RUN" --unreviewed --kind trade/spend
+uv run python -m tools.pnl_diff review --run "$RUN" --legacy-price-failures --limit 20
 uv run python -m tools.pnl_diff review --run "$RUN" --provisional --limit 20
 uv run python -m tools.pnl_diff review --run "$RUN" --case 1
 uv run python -m tools.pnl_diff review --run "$RUN" --case 1 --record
@@ -112,6 +113,16 @@ when they saved only taxability. Earlier rows provide context and do not establi
 which acquisition lots were used. Increase `--prior` or supply `--context-asset ETH`
 when investigating inherited ETC basis. A recorded quote can come from either
 worker. The legacy report can also use prices implied by a swap.
+
+Use `--legacy-price-failures` to find missing quotes that interrupted legacy
+processing, even when a trade broke even or the first difference appears later.
+Each line identifies the starting event of a group dispatch. It shows whether
+that call produced no rows or stopped after writing some rows. The missing
+quote may belong to a different leg, such as a fee. Filter by `--asset` to match
+the starting asset or either side of the quote. Earlier events can change opening
+inventory and are marked separately. The same quote can affect several groups.
+This list leaves coverage counts, totals and exit codes unchanged. Replays use
+the original capture's legacy report. Older captures lack this diagnostic.
 
 Use `--provisional` to find numeric history results that depend on an unpriced
 receipt, even when both engines agree. Filter by `--asset` if needed. Each link
