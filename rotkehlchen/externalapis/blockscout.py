@@ -1,5 +1,4 @@
 import logging
-import sys
 import threading
 from json.decoder import JSONDecodeError
 from typing import TYPE_CHECKING, Any, Final, Literal, overload
@@ -766,16 +765,14 @@ class Blockscout(ExternalServiceWithRecommendedApiKey, EtherscanLikeApi):
         """
         extra_args: dict[str, Any] = {}
         dbevents = DBHistoryEvents(self.db)
-        last_known_withdrawal_idx, index_to_write, ts_to_write = sys.maxsize, None, Timestamp(0)
-        withdrawals: list[EthWithdrawalEvent] = []
+        index_to_write, ts_to_write = None, Timestamp(0)
         touched_indices = set()
         with self.db.conn.read_ctx() as cursor:
-            if (idx_result := self.db.get_dynamic_cache(
+            known_index = self.db.get_dynamic_cache(
                 cursor=cursor,
                 name=DBCacheDynamic.WITHDRAWALS_IDX,
                 address=address,
-            )) is not None:
-                last_known_withdrawal_idx = idx_result
+            )
 
         while True:
             result = self._query_v2(
@@ -785,18 +782,28 @@ class Blockscout(ExternalServiceWithRecommendedApiKey, EtherscanLikeApi):
                 encoded_args=address,
                 extra_args=extra_args,
             )
-            if len(result['items']) == 0:
-                log.debug(f'Could not find withdrawals for address {address}')
+            # The first page starts at the newest withdrawal. A lagging fallback must
+            # not move the cursor back or mark the requested period as covered.
+            items = result['items']
+            if index_to_write is None and known_index is not None:
+                if len(items) == 0 or items[0]['index'] < known_index:
+                    raise BlockscoutIncompleteResponse(
+                        'Blockscout withdrawals are behind the saved withdrawal index',
+                    )
+                if items[0]['index'] == known_index:
+                    return set()
+
+            if len(items) == 0:
                 break
 
             if index_to_write is None:
-                index_to_write = result['items'][0]['index']
-                ts_to_write = iso8601ts_to_timestamp(result['items'][0]['timestamp'])
+                index_to_write = items[0]['index']
+                ts_to_write = iso8601ts_to_timestamp(items[0]['timestamp'])
 
-            withdrawals = []
-            for entry in result['items']:
-                if entry['index'] >= last_known_withdrawal_idx:
-                    break  # found a known one
+            withdrawals: list[EthWithdrawalEvent] = []
+            for entry in items:
+                if known_index is not None and entry['index'] <= known_index:
+                    break  # reached the previously imported range
 
                 try:
                     validator_index = int(entry['validator_index'])

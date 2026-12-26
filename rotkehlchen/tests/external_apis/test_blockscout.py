@@ -15,6 +15,7 @@ from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.chain.optimism.constants import OP_BEDROCK_BLOCK, OP_BEDROCK_UPGRADE
 from rotkehlchen.chain.structures import TimestampOrBlockRange
 from rotkehlchen.constants.assets import A_ETH
+from rotkehlchen.db.cache import DBCacheDynamic
 from rotkehlchen.db.filtering import EthWithdrawalFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.errors.cause import FailureCause
@@ -864,6 +865,106 @@ def test_get_l1_fee_response_shapes(
                 tx_hash=make_evm_tx_hash(),
                 block_number=1,
             ) == expected_fee
+
+
+def _withdrawal_page(*indices: int, more: bool = False) -> dict[str, Any]:
+    """Fictional withdrawals ordered by descending index, as returned by Blockscout."""
+    return {
+        'items': [{
+            'index': index,
+            'validator_index': str(index),
+            'timestamp': f'2024-01-{index:02}T00:00:00Z',
+            'amount': str(10**17),
+        } for index in indices],
+        'next_page_params': {'index': indices[-1]} if more else None,
+    }
+
+
+@pytest.mark.parametrize('previous', [None, 10, 11, 12])
+def test_incremental_withdrawals(
+        blockscout: Blockscout,
+        database: DBHandler,
+        previous: int | None,
+) -> None:
+    """Save new withdrawals before advancing the cursor, including across page boundaries."""
+    address = make_evm_address()
+    if previous is not None:
+        with patch.object(blockscout, '_query_v2', return_value=_withdrawal_page(previous)):
+            assert blockscout.query_withdrawals(address) == {previous}
+
+    with patch.object(blockscout, '_query_v2', side_effect=[
+        _withdrawal_page(12, 11, more=True),
+        _withdrawal_page(10, 9),
+    ]) as query:
+        assert blockscout.query_withdrawals(address) == set(range((previous or 8) + 1, 13))
+        assert query.call_count == (2 if previous is None or previous == 10 else 1)
+
+    with patch.object(blockscout, '_query_v2', return_value=_withdrawal_page(12, 11)):
+        assert blockscout.query_withdrawals(address) == set()
+
+    with database.conn.read_ctx() as cursor:
+        assert database.get_dynamic_cache(
+            cursor, DBCacheDynamic.WITHDRAWALS_IDX, address=address,
+        ) == 12
+        assert database.get_dynamic_cache(
+            cursor, DBCacheDynamic.WITHDRAWALS_TS, address=address,
+        ) == 1_705_017_600
+        assert list(cursor.execute(
+            'SELECT s.validator_index, h.amount FROM history_events h '
+            'JOIN eth_staking_events_info s USING(identifier) ORDER BY s.validator_index',
+        )) == [(i, '0.1') for i in range(previous or 9, 13)]
+
+
+@pytest.mark.parametrize('items', [(), (9, 8)])
+def test_withdrawals_behind_saved_index(
+        blockscout: Blockscout,
+        database: DBHandler,
+        items: tuple[int, ...],
+) -> None:
+    """An incomplete fallback response must not mark the requested period as covered."""
+    with patch.object(blockscout, '_query_v2', return_value=_withdrawal_page(10)):
+        assert blockscout.query_withdrawals(address := make_evm_address()) == {10}
+
+    with (
+        patch.object(blockscout, '_query_v2', return_value=_withdrawal_page(*items)),
+        pytest.raises(RemoteError, match='behind'),
+    ):
+        blockscout.query_withdrawals(address)
+
+    with database.conn.read_ctx() as cursor:
+        assert database.get_dynamic_cache(
+            cursor, DBCacheDynamic.WITHDRAWALS_IDX, address=address,
+        ) == 10
+        assert cursor.execute('SELECT COUNT(*) FROM history_events').fetchone()[0] == 1
+
+
+def test_withdrawals_retry_incomplete_page(blockscout: Blockscout, database: DBHandler) -> None:
+    """A later page failure leaves the old cursor usable and the retry stores each row once."""
+    with patch.object(blockscout, '_query_v2', return_value=_withdrawal_page(10)):
+        assert blockscout.query_withdrawals(address := make_evm_address()) == {10}
+
+    with (
+        patch.object(blockscout, '_query_v2', side_effect=[
+            _withdrawal_page(12, more=True),
+            RemoteError('offline', cause=FailureCause.NETWORK),
+        ]),
+        pytest.raises(RemoteError, match='offline'),
+    ):
+        blockscout.query_withdrawals(address)
+
+    with database.conn.read_ctx() as cursor:
+        assert database.get_dynamic_cache(
+            cursor, DBCacheDynamic.WITHDRAWALS_IDX, address=address,
+        ) == 10
+
+    with patch.object(blockscout, '_query_v2', side_effect=[
+        _withdrawal_page(12, more=True),
+        _withdrawal_page(11, 10),
+    ]):
+        assert blockscout.query_withdrawals(address) == {11, 12}
+
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute('SELECT COUNT(*) FROM history_events').fetchone()[0] == 3
 
 
 @pytest.mark.parametrize('sends_items_count', [True, False])
