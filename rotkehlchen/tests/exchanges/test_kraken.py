@@ -9,7 +9,7 @@ from http.client import RemoteDisconnected
 from pathlib import Path
 from threading import Event
 from typing import TYPE_CHECKING, cast
-from unittest.mock import _patch, patch
+from unittest.mock import _patch, call, patch
 from uuid import uuid4
 
 import pytest
@@ -110,6 +110,66 @@ def test_name():
     assert exchange.name == 'kraken1'
 
 
+@pytest.mark.parametrize('total', [50, 101])
+def test_kraken_ledger_pagination(kraken: Kraken, total: int) -> None:
+    """Follow Kraken's cursors even when a trade spans two pages. A full page
+    without a next cursor also completes the range.
+    """
+    reward = {'type': 'staking', 'asset': 'XETH', 'amount': '1', 'fee': '0'}
+    trade = {'refid': 'trade', 'time': 100, 'type': 'trade', 'fee': '0'}
+    entries = [
+        dict(reward, refid=str(i), time=1000 - i) for i in range(total - 2)
+    ] + [
+        dict(trade, asset='XETH', amount='-1'),
+        dict(trade, asset='ZEUR', amount='100'),
+    ]
+    params = {'start': 0, 'end': 2000, 'with_cursor': 'true'}
+    pages, calls = [], [call('Ledgers', params)]
+    for offset in range(0, total, 50):
+        page: dict[str, object] = {
+            'ledger': {f'L{i}': entries[i] for i in range(offset, min(offset + 50, total))},
+            'count': None,
+        }
+        if offset + 50 < total:
+            page['cursor'] = {'next': (token := f'page-{offset + 50}')}
+            calls.append(call('Ledgers', dict(params, cursor=token)))
+        pages.append(page)
+
+    with (
+        patch('rotkehlchen.exchanges.exchange.ts_now', return_value=2000),
+        patch.object(kraken, 'api_query', side_effect=pages) as query,
+    ):
+        kraken.query_history_events()
+        kraken.query_history_events()  # A completed range must not be fetched again.
+
+    assert query.call_args_list == calls
+    with kraken.db.conn.read_ctx() as cursor:
+        assert kraken.db.get_used_query_range(
+            cursor, f'kraken_history_events_{kraken.name}',
+        ) == (0, 2000)
+        events = DBHistoryEvents(kraken.db).get_history_events_internal(
+            cursor=cursor,
+            filter_query=HistoryEventFilterQuery.make(location=Location.KRAKEN),
+        )
+    assert len(events) == total
+    assert [(event.asset, event.amount) for event in events if isinstance(event, SwapEvent)] == [
+        (A_ETH, ONE), (A_EUR, FVal(100)),
+    ]
+
+
+@pytest.mark.parametrize('bad_cursor', [{'next': 'repeat'}, {'next': 1}, 'invalid'])
+def test_kraken_invalid_ledger_cursor(kraken: Kraken, bad_cursor: object) -> None:
+    """A stalled or malformed cursor must not mark an incomplete range as synced."""
+    with patch.object(kraken, 'api_query', side_effect=[
+        {'ledger': {'L1': {'refid': '1'}}, 'cursor': {'next': 'repeat'}},
+        {'ledger': {'L2': {'refid': '2'}}, 'cursor': bad_cursor},
+    ]):
+        entries, failed = kraken._query_ledgers(start_ts=Timestamp(0), end_ts=Timestamp(1))
+
+    assert failed is True
+    assert entries == [{'refid': '1'}, {'refid': '2'}]
+
+
 def test_partial_history_query_saves_events_without_advancing_range(kraken: Kraken) -> None:
     event = HistoryEvent(
         group_identifier='partial-kraken-query',
@@ -124,7 +184,10 @@ def test_partial_history_query_saves_events_without_advancing_range(kraken: Krak
         notes='Saved from an incomplete Kraken ledger query',
     )
     with (
-        patch.object(kraken, 'query_until_finished', return_value=([{}], True)),
+        patch.object(kraken, 'api_query', side_effect=[
+            {'ledger': {'L1': {}}, 'cursor': {'next': 'page-2'}},
+            RemoteError('Failed to fetch the second page'),
+        ]),
         patch.object(kraken, 'process_kraken_raw_events', return_value=([event], set())),
     ):
         kraken.query_history_events()
@@ -143,7 +206,7 @@ def test_partial_history_query_saves_events_without_advancing_range(kraken: Krak
 def test_kraken_connection_reset_does_not_notify_user(kraken: Kraken) -> None:
     with patch.object(
         kraken,
-        'query_until_finished',
+        'api_query',
         side_effect=RemoteError(
             "Kraken API request failed due to ('Connection aborted.', "
             "ConnectionResetError(104, 'Connection reset by peer'))",
@@ -263,7 +326,7 @@ def test_querying_rate_limit_exhaustion(kraken, database):
         nonlocal count
         if 'Ledgers' in url:
             if count == 0:
-                text = '{"result":{"ledger":{"L1":{"refid":"AOEXXV-61T63-AKPSJ0","time":1609950165.4497,"type":"trade","subtype":"","aclass":"currency","asset":"KFEE","amount":"0.00","fee":"1.145","balance":"0.00"},"L2":{"refid":"AOEXXV-61T63-AKPSJ0","time":1609950165.4492,"type":"trade","subtype":"","aclass":"currency","asset":"ZEUR","amount":"50","fee":"0.4429","balance":"500"},"L3":{"refid":"AOEXXV-61T63-AKPSJ0","time":1609950165.4486,"type":"trade","subtype":"","aclass":"currency","asset":"XETH","amount":"-0.1","fee":"0.0000000000","balance":1.1}},"count":4}}'  # noqa: E501
+                text = '{"result":{"ledger":{"L1":{"refid":"AOEXXV-61T63-AKPSJ0","time":1609950165.4497,"type":"trade","subtype":"","aclass":"currency","asset":"KFEE","amount":"0.00","fee":"1.145","balance":"0.00"},"L2":{"refid":"AOEXXV-61T63-AKPSJ0","time":1609950165.4492,"type":"trade","subtype":"","aclass":"currency","asset":"ZEUR","amount":"50","fee":"0.4429","balance":"500"},"L3":{"refid":"AOEXXV-61T63-AKPSJ0","time":1609950165.4486,"type":"trade","subtype":"","aclass":"currency","asset":"XETH","amount":"-0.1","fee":"0.0000000000","balance":1.1}},"count":null,"cursor":{"next":"page-2"}}}'  # noqa: E501
                 count += 1
                 return MockResponse(200, text)
             # else

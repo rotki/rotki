@@ -404,7 +404,7 @@ class Kraken(ExchangeInterface, ExchangeWithExtras, SignatureGeneratorMixin):
             log.debug(
                 'Kraken API query',
                 method=method,
-                data=req,
+                data=req if req is None or 'cursor' not in req else dict(req, cursor='[redacted]'),
                 call_counter=self.call_counter,
             )
 
@@ -594,103 +594,52 @@ class Kraken(ExchangeInterface, ExchangeWithExtras, SignatureGeneratorMixin):
 
         return dict(assets_balance), ''
 
-    def query_until_finished(
+    def _query_ledgers(
             self,
-            endpoint: Literal['Ledgers'],
-            keyname: str,
             start_ts: Timestamp,
             end_ts: Timestamp,
-            extra_dict: dict | None = None,
-    ) -> tuple[list, bool]:
-        """ Abstracting away the functionality of querying a kraken endpoint where
-        you need to check the 'count' of the returned results and provide sufficient
-        calls with enough offset to gather all the data of your query.
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Return ledger entries and whether pagination failed after the first page.
+
+        Kraken no longer reports a reliable total on full pages. Follow cursor.next
+        until it is absent, keeping the time range fixed across requests.
+        https://docs.kraken.com/api-reference/account-data/get-ledgers-info
         """
-        result: list = []
-
-        with_errors = False
-        log.debug(
-            f'Querying Kraken {endpoint} from {start_ts} to '
-            f'{end_ts} with extra_dict {extra_dict}',
-        )
-        response = self._query_endpoint_for_period(
-            endpoint=endpoint,
-            start_ts=start_ts,
-            end_ts=end_ts,
-            extra_dict=extra_dict,
-        )
-        count = response['count']
-        offset = len(response[keyname])
-        result.extend(response[keyname].values())
-
-        log.debug(f'Kraken {endpoint} Query Response with count:{count}')
-
-        while offset < count:
-            log.debug(
-                f'Querying Kraken {endpoint} from {start_ts} to {end_ts} '
-                f'with offset {offset} and extra_dict {extra_dict}',
-            )
+        entries: list[dict[str, Any]] = []
+        params: dict[str, int | str] = {'start': start_ts, 'end': end_ts, 'with_cursor': 'true'}
+        seen_cursors: set[str] = set()
+        while True:
             try:
-                response = self._query_endpoint_for_period(
-                    endpoint=endpoint,
-                    start_ts=start_ts,
-                    end_ts=end_ts,
-                    offset=offset,
-                    extra_dict=extra_dict,
-                )
+                response = self.api_query('Ledgers', params.copy())
+                if (
+                        not isinstance(response, dict) or
+                        not isinstance(ledger := response.get('ledger'), dict)
+                ):
+                    raise RemoteError('Invalid ledger page in Kraken response')
             except RemoteError as e:
-                with_errors = True
-                log.error(
-                    f'One of krakens queries when querying endpoint for period failed '
-                    f'with {e!s}. Returning only results we have.',
-                )
-                break
+                if len(seen_cursors) == 0:
+                    raise
 
-            if count != response['count']:
-                log.error(
-                    f'Kraken unexpected response while querying endpoint for period. '
-                    f'Original count was {count} and response returned {response["count"]}',
-                )
-                with_errors = True
-                break
+                log.error('Failed to fetch the next Kraken ledger page: %s', e)
+                return entries, True
 
-            response_length = len(response[keyname])
-            offset += response_length
-            if response_length == 0 and offset != count:
-                # If we have provided specific filtering then this is a known
-                # issue documented below, so skip the warning logging
-                # https://github.com/rotki/rotki/issues/116
-                if extra_dict:
-                    break
-                # it is possible that kraken misbehaves and either does not
-                # send us enough results or thinks it has more than it really does
-                log.warning(
-                    f'Missing {count - offset} results when querying kraken '
-                    f'endpoint {endpoint}',
-                )
-                with_errors = True
-                break
+            entries.extend(ledger.values())
+            if (cursor := response.get('cursor')) is None:
+                return entries, False
 
-            result.extend(response[keyname].values())
+            if not isinstance(cursor, dict):
+                log.error('Invalid cursor in Kraken ledger response')
+                return entries, True
 
-        return result, with_errors
+            if (token := cursor.get('next')) is None:
+                return entries, False
 
-    def _query_endpoint_for_period(
-            self,
-            endpoint: Literal['Ledgers'],
-            start_ts: Timestamp,
-            end_ts: Timestamp,
-            offset: int | None = None,
-            extra_dict: dict | None = None,
-    ) -> dict:
-        request: dict[str, Timestamp | int] = {}
-        request['start'] = start_ts
-        request['end'] = end_ts
-        if offset is not None:
-            request['ofs'] = offset
-        if extra_dict is not None:
-            request.update(extra_dict)
-        return self.api_query(endpoint, request)
+            if not isinstance(token, str) or token == '' or token in seen_cursors:
+                log.error('Invalid or repeated next cursor in Kraken ledger response')
+                return entries, True
+
+            seen_cursors.add(token)
+            params['cursor'] = token
 
     def query_online_margin_history(
             self,
@@ -1008,13 +957,7 @@ class Kraken(ExchangeInterface, ExchangeWithExtras, SignatureGeneratorMixin):
         """
         log.debug(f'Querying kraken ledger entries from {start_ts} to {end_ts}')
         try:
-            response, with_errors = self.query_until_finished(
-                endpoint='Ledgers',
-                keyname='ledger',
-                start_ts=start_ts,
-                end_ts=end_ts,
-                extra_dict={},
-            )
+            response, with_errors = self._query_ledgers(start_ts=start_ts, end_ts=end_ts)
         except RemoteError as e:
             if (
                     "('Connection aborted.', "
