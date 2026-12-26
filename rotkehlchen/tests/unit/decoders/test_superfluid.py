@@ -326,7 +326,12 @@ def test_start_stream(
         asset=Asset(f'eip155:42161/erc20:{super_token_address}'),
         amount=ZERO,
         location_label=user_address,
-        notes=f'Start Superfluid stream of 43.799999999998248 USDCx per month from {user_address} to 0x706A70067BE19BdadBea3600Db0626859Ff25D74',  # noqa: E501
+        notes=f'Set Superfluid stream of 43.799999999998248 USDCx per month from {user_address} to 0x706A70067BE19BdadBea3600Db0626859Ff25D74',  # noqa: E501
+        extra_data={
+            'sender': user_address,
+            'receiver': '0x706A70067BE19BdadBea3600Db0626859Ff25D74',
+            'flow_rate_per_second': '0.000016666666666666',
+        },
         counterparty=CPT_SUPERFLUID,
     )]
 
@@ -363,6 +368,11 @@ def test_stop_stream(
         amount=ZERO,
         location_label=user_address,
         notes=f'Stop Superfluid USDCx stream from {user_address} to 0x706A70067BE19BdadBea3600Db0626859Ff25D74',  # noqa: E501
+        extra_data={
+            'sender': user_address,
+            'receiver': '0x706A70067BE19BdadBea3600Db0626859Ff25D74',
+            'flow_rate_per_second': '0',
+        },
         counterparty=CPT_SUPERFLUID,
     )]
 
@@ -371,7 +381,8 @@ def test_stop_stream(
 @pytest.mark.parametrize(('tracked', 'stopped'), [
     ('receiver', False), ('receiver', True), ('sender', False), ('sender', True),
     ('both', False), ('both', True), ('neither', False), ('neither', True),
-    ('missing recipient', False), ('truncated rate', False),
+    ('missing recipient', False), ('truncated rate', False), ('truncated data', False),
+    ('negative', False), ('overflow', False), ('zero address', False),
 ])
 def test_superfluid_flow_participants(
         database: DBHandler,
@@ -396,6 +407,10 @@ def test_superfluid_flow_participants(
         protocol=CPT_SUPERFLUID,
     )
     rate = 0 if stopped else 10**12
+    if tracked == 'negative':
+        rate = -1
+    elif tracked == 'overflow':
+        rate = 2**95
     log = EvmTxReceiptLog(
         log_index=1,
         address=CFA_V1_ADDRESSES[ChainID.ETHEREUM],
@@ -409,6 +424,10 @@ def test_superfluid_flow_participants(
         log.topics.pop()
     elif tracked == 'truncated rate':
         log.data = log.data[:16]
+    elif tracked == 'truncated data':
+        log.data = log.data[:32]
+    elif tracked == 'zero address':
+        log.topics[3] = bytes(32)
     output = ethereum_transaction_decoder.decode_by_address_rules(DecoderContext(
         tx_log=log,
         transaction=make_ethereum_transaction(tx_hash=make_evm_tx_hash()),
@@ -416,7 +435,7 @@ def test_superfluid_flow_participants(
         all_logs=[log],
         decoded_events=[],
     ), strict=True)
-    if tracked in ('neither', 'missing recipient', 'truncated rate'):
+    if tracked not in ('receiver', 'sender', 'both'):
         assert not output.events
         return
 
@@ -428,7 +447,12 @@ def test_superfluid_flow_participants(
     assert event.asset == token
     assert event.amount == ZERO
     assert event.counterparty == CPT_SUPERFLUID
+    assert event.extra_data == {
+        'sender': sender,
+        'receiver': receiver,
+        'flow_rate_per_second': '0' if stopped else '0.000001',
+    }
     assert event.notes == (
         f'Stop Superfluid TESTx stream from {sender} to {receiver}' if stopped else
-        f'Start Superfluid stream of 2.628 TESTx per month from {sender} to {receiver}'
+        f'Set Superfluid stream of 2.628 TESTx per month from {sender} to {receiver}'
     )
