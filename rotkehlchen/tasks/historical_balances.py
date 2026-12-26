@@ -1966,16 +1966,22 @@ def _maybe_add_profit_event(
                 cursor=write_cursor,
                 name=DBCacheStatic.STALE_BALANCES_MODIFICATION_TS,
             ) != expected_modification_ts or
-            write_cursor.execute(
-                'SELECT 1 FROM history_events WHERE identifier=? AND group_identifier=? '
+            (row := write_cursor.execute(
+                'SELECT EXISTS(SELECT 1 FROM history_events_mappings '
+                'WHERE parent_identifier=he.identifier AND name=? AND value=?) '
+                'FROM history_events he WHERE identifier=? AND group_identifier=? '
                 'AND type=? AND subtype=? AND asset=? AND timestamp=?',
                 (
+                    HISTORY_MAPPING_KEY_STATE, HistoryMappingState.CUSTOMIZED.serialize_for_db(),
                     event.identifier, event.group_identifier, event.event_type.serialize(),
                     event.event_subtype.serialize(), event.asset.identifier, event.timestamp,
                 ),
-            ).fetchone() is None
+            ).fetchone()) is None
         ):
             raise StaleHistoryError
+
+        if row[0]:  # Keep a customized withdrawal intact and surface its shortfall normally.
+            return None
 
         # Reordering can consume more principal after a split. Only rewards already
         # split off this withdrawal in this replay are exempt from the duplicate check.
