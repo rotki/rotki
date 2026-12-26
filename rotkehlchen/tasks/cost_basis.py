@@ -115,8 +115,10 @@ from rotkehlchen.chain.ethereum.modules.harvest_finance.staking import harvest_e
 from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAccountingTreatment
 from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V2, CPT_AAVE_V3
 from rotkehlchen.chain.evm.decoding.aave.v3.constants import DEBT_TOKEN_SYMBOL_REGEX
+from rotkehlchen.chain.evm.decoding.curve.constants import CPT_CURVE
 from rotkehlchen.chain.evm.decoding.extrafi.constants import CPT_EXTRAFI
 from rotkehlchen.chain.evm.decoding.extrafi.lending import ExtrafiReserve
+from rotkehlchen.chain.evm.decoding.pendle.constants import CPT_PENDLE
 from rotkehlchen.chain.evm.decoding.spark.constants import CPT_SPARK
 from rotkehlchen.chain.evm.decoding.thegraph.constants import CPT_THEGRAPH
 from rotkehlchen.concurrency import TaskCancelledError, checkpoint
@@ -560,7 +562,8 @@ class _CostBasisPass:
         # Receiving and fee legs already claimed by an applied swap or basis transfer (including
         # non-stale replays where `_price_swap` is skipped), so ignored OUT legs cannot steal them.
         self._claimed_pair_ids: set[int] = set()
-        self.pool_leg_ids: set[int] = set()
+        self.redemptions: dict[int, HistoryBaseEntry] = {}
+        self.reserved_leg_ids: set[int] = set()
         self.pool_operations: dict[int, LiquidityPoolOperation] = {}
         self._pool_transfers: dict[int, _PoolTransfer] = {}
         self._suppressed_profit_exits: set[int] = set()
@@ -815,6 +818,13 @@ class _CostBasisPass:
                 counterparty=getattr(event, 'counterparty', None),
             )) is not None and info.is_event_specific:
                 return info.rule
+        if (
+            operation.protocol == CPT_CURVE and operation.operation_type == 'exit' and
+            len(operation.out_events) == len(operation.in_events) == 1 and
+            _can_transfer_redemption(self.rules, operation.out_events[0], operation.in_events[0])
+        ):
+            return self.rules.get(operation.in_events[0])
+
         rule = self.rules.get(legs[0])
         if operation.position is None or (
             rule is not None and rule.accounting_treatment is not None
@@ -2763,12 +2773,14 @@ class _CostBasisPass:
                 BaseEventSettings | None,
                 TxAccountingTreatment | None,
             ] | None = None
-            if (
+            if (redemption := self.redemptions.get(event.identifier)) is not None or (
                 self.matched_transfers.has_deferred_state and
                 not self.is_event_suppressed(event.identifier)
             ):
                 bucket_directions = self._event_buckets(event, treat_eth2_as_eth)
-                rule = self.rules.get(event)
+                if redemption is not None:
+                    next_event = redemption
+                rule = self.rules.get(redemption if redemption is not None else event)
                 next_buckets = (
                     () if next_event is None
                     else self._event_buckets(next_event, treat_eth2_as_eth)
@@ -3385,6 +3397,50 @@ def _debt_repayment_burn_ids(group_events: Sequence[HistoryBaseEntry]) -> set[in
     return matched
 
 
+def _can_transfer_redemption(
+        rules: _Rules,
+        burn: HistoryBaseEntry,
+        receipt: HistoryBaseEntry,
+) -> bool:
+    """Apply the incoming basis-transfer default to its unique non-taxable share return.
+
+    Enabling it for all burns would also transfer cost to unrelated credits. Both rules must
+    still match the published defaults. Pendle principal and yield tokens need separate rules.
+    """
+    if (
+        not isinstance(burn, EvmEvent) or not isinstance(receipt, EvmEvent) or
+        burn.event_type != HistoryEventType.SPEND or
+        burn.event_subtype != HistoryEventSubType.RETURN_WRAPPED or
+        receipt.event_type != HistoryEventType.WITHDRAWAL or
+        receipt.event_subtype != HistoryEventSubType.REDEEM_WRAPPED or
+        not burn.counterparty or burn.counterparty == CPT_PENDLE or
+        burn.counterparty != receipt.counterparty or
+        not burn.location_label or burn.location_label != receipt.location_label or
+        burn.location != receipt.location or burn.tx_ref != receipt.tx_ref or
+        burn.group_identifier != receipt.group_identifier or
+        burn.timestamp != receipt.timestamp or burn.asset == receipt.asset or
+        burn.amount <= ZERO or receipt.amount <= ZERO
+    ):
+        return False
+
+    for event, counterparty, treatment in (
+        (burn, CPT_CURVE if burn.counterparty == CPT_CURVE else None, None),
+        (receipt, None, TxAccountingTreatment.BASIS_TRANSFER),
+    ):
+        if (
+            (info := rules.resolve_info(
+                event_identifier=event.identifier, event_type=event.event_type,
+                event_subtype=event.event_subtype, counterparty=event.counterparty,
+            )) is None or info.is_event_specific or info.links or
+            info.event_key[2] != counterparty or info.rule.taxable or
+            info.rule.count_entire_amount_spend or info.rule.count_cost_basis_pnl or
+            info.rule.accounting_treatment != treatment
+        ):
+            return False
+
+    return True
+
+
 def _is_swap_leg_event(event: HistoryBaseEntry, rules: _Rules) -> bool:
     """Whether an event is a swap leg (either ruled `SWAP` or a `TRADE`/`MULTI_TRADE` leg)."""
     if (
@@ -3674,8 +3730,14 @@ def _detect_incomplete_swaps(
 ) -> set[int]:
     """Record INCOMPLETE_SWAP data issues and return active leg IDs confirmed as standalone."""
     groups: dict[str, list[HistoryBaseEntry]] = {}
+    redemptions: dict[str, dict[str, list[HistoryBaseEntry]]] = {}
     for ev in events:
         groups.setdefault(ev.group_identifier, []).append(ev)
+        if ev.event_subtype in (
+            HistoryEventSubType.RETURN_WRAPPED, HistoryEventSubType.REDEEM_WRAPPED,
+        ):
+            protocol = getattr(ev, 'counterparty', None) or ''
+            redemptions.setdefault(ev.group_identifier, {}).setdefault(protocol, []).append(ev)
 
     confirmed_standalone_ids: set[int] = set()
     pool_legs = group_liquidity_pool_operations(
@@ -3688,13 +3750,13 @@ def _detect_incomplete_swaps(
 
     for idx, operation in pool_legs.items():
         anchor = _leg_id(events[idx])
-        if anchor in cost_basis_pass.pool_leg_ids or anchor in confirmed_standalone_ids:
+        if anchor in cost_basis_pass.reserved_leg_ids or anchor in confirmed_standalone_ids:
             continue
         legs = operation.legs
         leg_ids = {_leg_id(leg) for leg in legs}
         if leg_ids & confirmed_standalone_ids:
             continue
-        cost_basis_pass.pool_leg_ids.update(leg_ids)
+        cost_basis_pass.reserved_leg_ids.update(leg_ids)
         cost_basis_pass.pool_operations[anchor] = operation
         if operation.is_complete:
             continue
@@ -3729,7 +3791,25 @@ def _detect_incomplete_swaps(
                 event_identifier=payload['event_identifier'], payload=payload,
             )
 
-    reserved_ids = confirmed_standalone_ids | cost_basis_pass.pool_leg_ids
+    # Different vaults can redeem in one transaction. An unidentified or extra leg could
+    # belong to a multi-output withdrawal, so never split such a group by adjacency.
+    for by_protocol in redemptions.values():
+        if '' in by_protocol or any(len(pair) != 2 for pair in by_protocol.values()):
+            continue
+
+        for pair in by_protocol.values():
+            if any(
+                ev.identifier in cost_basis_pass.reserved_leg_ids or
+                ev.identifier in confirmed_standalone_ids for ev in pair
+            ):
+                continue  # Pool grouping and debt repayment take precedence.
+
+            burn, receipt = pair
+            if _can_transfer_redemption(rules, burn, receipt):
+                cost_basis_pass.redemptions[_leg_id(burn)] = receipt
+                cost_basis_pass.reserved_leg_ids.update(map(_leg_id, pair))
+
+    reserved_ids = confirmed_standalone_ids | cost_basis_pass.reserved_leg_ids
     for group_events in groups.values():
         swap_slices, _basis_transfer_slices, unpaired_swap_slice, other_events = (
             _partition_group_slices(
@@ -4503,7 +4583,7 @@ def _process_cost_basis(
                 # Remove invalid tags only on this pass's deserialized events.
                 ev.extra_data.pop(LP_PROFIT_EXTRA_DATA_KEY, None)
                 continue
-            cost_basis_pass.pool_leg_ids.add(_leg_id(ev))
+            cost_basis_pass.reserved_leg_ids.add(_leg_id(ev))
             lp_profit_events.append(ev)
 
         raw_events_by_id = {ev.identifier: ev for ev in raw_events if ev.identifier is not None}
@@ -4766,7 +4846,7 @@ def _process_cost_basis(
                     lookahead += 1
 
             lookahead_pair = resolve_pair_lookahead(
-                reserved_ids=cost_basis_pass.pool_leg_ids,
+                reserved_ids=cost_basis_pass.reserved_leg_ids,
                 events=events,
                 idx=idx,
                 rules=rules,
