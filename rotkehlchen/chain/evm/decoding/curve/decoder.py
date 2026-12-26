@@ -565,6 +565,37 @@ class CurveCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoderMix
 
         return DEFAULT_EVM_DECODING_OUTPUT
 
+    @staticmethod
+    def _relayed_inputs(
+            tx_log: EvmTxReceiptLog,
+            all_logs: list[EvmTxReceiptLog],
+            depositor: ChecksumEvmAddress,
+            zap: ChecksumEvmAddress,
+    ) -> set[tuple[ChecksumEvmAddress, int]]:
+        """Match wallet → zap → pool transfers within the current liquidity addition."""
+        forwarded = set()
+        inputs = set()
+        for idx in range(all_logs.index(tx_log) - 1, -1, -1):
+            entry = all_logs[idx]
+            if not (topics := entry.topics):
+                continue
+            if (
+                topics[0] in ADD_LIQUIDITY_EVENTS or
+                topics[0] == ADD_LIQUIDITY_IN_DEPOSIT_AND_STAKE
+            ):
+                break
+            if len(topics) != 3 or topics[0] != ERC20_OR_ERC721_TRANSFER or len(entry.data) != 32:
+                continue
+
+            key = (entry.address, int.from_bytes(entry.data))
+            sender, recipient = bytes_to_address(topics[1]), bytes_to_address(topics[2])
+            if sender == zap and recipient == tx_log.address:
+                forwarded.add(key)
+            elif sender == depositor and recipient == zap and key in forwarded:
+                inputs.add(key)
+
+        return inputs
+
     def _relayed_gauge_mint(
             self,
             pool_log: EvmTxReceiptLog,
@@ -636,7 +667,7 @@ class CurveCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoderMix
         lp_address = self._pool_lp_address(pool_log.address)
         # A relayer may submit the transaction for the wallet supplying the coins.
         depositor = transaction.from_address
-        relayed_mint = None
+        relayed_mint = relayed_inputs = None
         if (
             user_or_contract_address in zap_addresses and
             transaction.to_address != user_or_contract_address and
@@ -646,6 +677,19 @@ class CurveCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoderMix
             )) is not None
         ):
             depositor = bytes_to_address(relayed_mint.topics[2])
+            # Identical unclassified spends cannot be assigned to a specific join.
+            spends = Counter(
+                (event.asset, event.amount) for event in decoded_events if
+                event.event_type == HistoryEventType.SPEND and
+                event.event_subtype == HistoryEventSubType.NONE and
+                event.location_label == depositor and event.address == user_or_contract_address
+            )
+            if any(count > 1 for count in spends.values()):
+                return DEFAULT_EVM_DECODING_OUTPUT
+
+            relayed_inputs = self._relayed_inputs(
+                tx_log, all_logs, depositor, user_or_contract_address,
+            )
 
         is_deposit_and_stake = transaction.to_address == DEPOSIT_AND_STAKE_ZAP and any(
             log.topics and log.topics[0] == ADD_LIQUIDITY_IN_DEPOSIT_AND_STAKE for log in all_logs
@@ -743,11 +787,20 @@ class CurveCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoderMix
                     )
                 ):
                     raw_amount = asset_raw_value(amount=event.amount, asset=crypto_asset)
+                    if relayed_inputs is not None:
+                        if (
+                            event.address != user_or_contract_address or
+                            event.location_label != depositor or
+                            not event.asset.is_evm_token() or
+                            (event.asset.resolve_to_evm_token().evm_address, raw_amount)
+                            not in relayed_inputs
+                        ):
+                            continue
                     # Some zap paths emit AddLiquidity amounts for intermediate assets while
                     # user transfers are done with another token (e.g. wxDAI -> 3CRV).
                     # In that case accept the event if the zap contract forwards the same
                     # token and amount within the transaction.
-                    if (relayed_mint is not None or raw_amount not in token_amounts) and not (
+                    elif raw_amount not in token_amounts and not (
                         event.address in self.curve_deposit_contracts and
                         event.location_label == depositor and
                         event.asset.is_evm_token() and

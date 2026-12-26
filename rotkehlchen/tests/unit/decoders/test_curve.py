@@ -4262,7 +4262,10 @@ def test_curve_lending_zap_imbalance_removal_sets_payout_count(ethereum_transact
     assert grouped[0].missing_reason == 'missing_counterpart_leg'
 
 
-@pytest.mark.parametrize('mismatch', [None, 'owner', 'amount', 'mint', 'pool', 'zap', 'next'])
+@pytest.mark.parametrize('mismatch', [
+    None, 'owner', 'amount', 'mint', 'pool', 'zap', 'next',
+    'earlier_join', 'later_forward', 'payer', 'duplicate',
+])
 def test_relayed_curve_gauge_deposit(
         database,
         ethereum_transaction_decoder,
@@ -4299,10 +4302,25 @@ def test_relayed_curve_gauge_deposit(
         ))
         return logs[-1]
 
+    if mismatch in ('payer', 'duplicate'):
+        for event, units in zip(events, (10**18, 10**6), strict=True):
+            token = event.asset.resolve_to_evm_token().evm_address
+            emit(token, ERC20_OR_ERC721_TRANSFER, (owner, zap), units)
+        emit(pool, ADD_LIQUIDITY_2_ASSETS_OPTIMIZED, (zap,), 10**18, 10**6, 0, 10**18, 10**18)
+
+    payer = make_evm_address() if mismatch == 'payer' else owner
     for event, units in zip(events, (10**18, 10**6), strict=True):
         token = event.asset.resolve_to_evm_token().evm_address
-        emit(token, ERC20_OR_ERC721_TRANSFER, (owner, zap), units)
-        emit(token, ERC20_OR_ERC721_TRANSFER, (zap, pool), units)
+        emit(token, ERC20_OR_ERC721_TRANSFER, (payer, zap), units)
+        if mismatch != 'later_forward':
+            emit(token, ERC20_OR_ERC721_TRANSFER, (zap, pool), units)
+    if mismatch == 'duplicate':
+        events.extend(make_ethereum_event(
+            index=i, tx_ref=tx.tx_hash, location_label=owner, asset=asset,
+            event_type=HistoryEventType.SPEND, address=zap,
+        ) for i, asset in enumerate((A_DAI, A_USDC), start=3))
+    if mismatch == 'earlier_join':
+        emit(pool, ADD_LIQUIDITY_2_ASSETS_OPTIMIZED, (zap,), 10**18, 10**6, 0, 10**18, 10**18)
     emit(pool, ERC20_OR_ERC721_TRANSFER, (ZERO_ADDRESS, zap), shares := 2 * 10**18)
     join = emit(pool, ADD_LIQUIDITY_2_ASSETS_OPTIMIZED, (zap,), 10**18, 10**6, 0, shares, 10**18)
     if mismatch == 'next':
@@ -4316,6 +4334,10 @@ def test_relayed_curve_gauge_deposit(
         gauge.evm_address, ERC20_OR_ERC721_TRANSFER, (ZERO_ADDRESS, beneficiary),
         shares + int(mismatch == 'mint'),
     )
+    if mismatch == 'later_forward':
+        for event, units in zip(events, (10**18, 10**6), strict=True):
+            token = event.asset.resolve_to_evm_token().evm_address
+            emit(token, ERC20_OR_ERC721_TRANSFER, (zap, pool), units)
     with (
         patch.object(decoder, '_pool_lp_address', return_value=pool),
         patch(
