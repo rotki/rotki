@@ -466,15 +466,10 @@ def get_accounting_health(
 def _bucket_event_assets(bucket: Bucket, treat_eth2_as_eth: bool) -> tuple[Asset, ...]:
     """Every asset whose events can land in the bucket: its own, the ones swapped for it and
     ETH2 when it is aggregated under ETH."""
-    with GlobalDBHandler().conn.read_ctx() as cursor:
-        swapped = [row[0] for row in cursor.execute(
-            'WITH RECURSIVE predecessors(identifier) AS ('
-            'SELECT identifier FROM common_asset_details WHERE swapped_for = ? '
-            'UNION SELECT c.identifier FROM common_asset_details c '
-            'JOIN predecessors p ON c.swapped_for = p.identifier'
-            ') SELECT identifier FROM predecessors',
-            (bucket.asset,),
-        )]
+    swapped = (
+        source for source, target in GlobalDBHandler().get_asset_replacements().items()
+        if target == bucket.asset
+    )
     return tuple(Asset(identifier) for identifier in dict.fromkeys((
         *wallet_bucket_assets(asset=bucket.asset, treat_eth2_as_eth=treat_eth2_as_eth),
         *swapped,

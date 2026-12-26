@@ -7,6 +7,7 @@ from pathlib import Path
 from string import ascii_lowercase, ascii_uppercase
 from threading import Lock
 from time import perf_counter
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, cast, overload
 
 import rsqlite
@@ -207,6 +208,7 @@ class GlobalDBHandler:
     _price_misses_last_prune_ts: int  # when expired misses were last deleted by this process
     _manual_current_prices_cache: LRUCacheWithRemove[str, tuple[GlobalDBState, ManualPrice | None]]
     _collections_revision_cache: tuple[GlobalDBState, str] | None = None
+    _asset_replacements: tuple[GlobalDBState, MappingProxyType[str, str]] | None = None
 
     def __new__(   # noqa: PYI034  # singleton is an exception
             cls,
@@ -243,6 +245,7 @@ class GlobalDBHandler:
         GlobalDBHandler.__instance._price_misses_last_prune_ts = 0
         GlobalDBHandler.__instance._manual_current_prices_cache = LRUCacheWithRemove(maxsize=4096)
         GlobalDBHandler.__instance._collections_revision_cache = None
+        GlobalDBHandler.__instance._asset_replacements = None
 
         global_dir = data_dir / GLOBALDIR_NAME
         global_dir.mkdir(parents=True, exist_ok=True)
@@ -290,6 +293,7 @@ class GlobalDBHandler:
     def cleanup(self) -> None:
         self._manual_current_prices_cache.clear()
         self._collections_revision_cache = None
+        self._asset_replacements = None
         self.conn.close()
         if self._packaged_db_conn is not None:
             self._packaged_db_conn.close()
@@ -2772,6 +2776,15 @@ class GlobalDBHandler:
                     parent_token_identifier=identifier,
                 )
 
+            if (
+                not use_packaged_db and asset_data[8] is not None and
+                asset_data[0] not in GlobalDBHandler().get_asset_replacements()
+            ):
+                # A circular replacement would recursively construct CryptoAsset
+                # before its own entry could be added to the resolver cache.
+                asset_data = list(asset_data)
+                asset_data[8] = None
+
             return deserialize_generic_asset_from_db(
                 asset_type=asset_type,
                 asset_data=asset_data,
@@ -2860,6 +2873,44 @@ class GlobalDBHandler:
 
         return normalized_id[0]
 
+    def get_asset_replacements(self) -> MappingProxyType[str, str]:
+        """Resolve the sparse upgrade graph without recursively loading crypto assets.
+
+        A cycle has no current version. Leave every asset leading into one under
+        its own identifier so the next balance pass can retain those metrics.
+        """
+        state = self.get_change_state()
+        if (
+            state is not None and
+            (cached := self._asset_replacements) is not None and
+            cached[0] == state
+        ):
+            return cached[1]
+
+        with self.conn.read_ctx() as cursor:
+            direct = dict(cursor.execute(
+                'SELECT c.identifier, a.identifier FROM common_asset_details c '
+                'JOIN assets a ON a.identifier = c.swapped_for WHERE c.swapped_for IS NOT NULL',
+            ))
+
+        replacements: dict[str, str] = {}
+        for source, replacement in direct.items():
+            target = replacement
+            seen = {source}
+            while target not in seen:
+                if target not in direct:
+                    replacements[source] = target
+                    break
+
+                seen.add(target)
+                target = direct[target]
+
+        result = MappingProxyType(replacements)
+        if state is not None and state == self.get_change_state():
+            self._asset_replacements = (state, result)
+
+        return result
+
     @staticmethod
     def get_collections_revision() -> str:
         """Memoize the collection and asset replacement digest until the next GlobalDB write."""
@@ -2881,11 +2932,8 @@ class GlobalDBHandler:
                 'ORDER BY mm.collection_id, mm.asset',
             ):
                 digest.update(f'{collection_id}:{asset_id}\n'.encode())
-            for identifier, target in cursor.execute(
-                'SELECT identifier, swapped_for FROM common_asset_details '
-                'WHERE swapped_for IS NOT NULL ORDER BY identifier',
-            ):
-                digest.update(f'upgrade:{identifier}:{target}\n'.encode())
+        for identifier, target in sorted(instance.get_asset_replacements().items()):
+            digest.update(f'upgrade:{identifier}:{target}\n'.encode())
         revision = digest.hexdigest()
 
         if state is not None and state == instance.get_change_state():

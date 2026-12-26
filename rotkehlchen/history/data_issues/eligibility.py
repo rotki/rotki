@@ -110,10 +110,7 @@ def get_swapped_asset_ids() -> frozenset[str]:
     longer maps to. They are not refreshed until the next processing pass, so the read side must
     stop trusting them as soon as the global DB says the identity changed.
     """
-    with GlobalDBHandler().conn.read_ctx() as cursor:
-        return frozenset(row[0] for row in cursor.execute(
-            'SELECT identifier FROM common_asset_details WHERE swapped_for IS NOT NULL',
-        ))
+    return frozenset(GlobalDBHandler().get_asset_replacements())
 
 
 def are_queries_disabled(blockchain: SupportedBlockchain, address: str) -> bool:

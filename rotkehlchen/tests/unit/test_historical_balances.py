@@ -2962,6 +2962,66 @@ def test_successive_asset_upgrades(
     ] == [[(current, FVal(10))], [(current, FVal(20))], [(current, FVal(30))]]
 
 
+@pytest.mark.parametrize('use_clean_caching_directory', [True])
+@pytest.mark.parametrize('new_target', ['upgrade-v1', 'upgrade-v4', None])
+def test_changed_asset_upgrade(database: DBHandler, new_target: str | None) -> None:
+    """A corrected intermediate replacement must also move previously aggregated receipts."""
+    original, middle, current = 'upgrade-v1', 'upgrade-v2', 'upgrade-v3'
+    for identifier, target in (
+        ('upgrade-v4', None), (current, None), (middle, current), (original, middle),
+    ):
+        GlobalDBHandler.add_asset(CryptoAsset.initialize(
+            identifier=identifier,
+            name=identifier,
+            symbol=identifier,
+            asset_type=AssetType.OWN_CHAIN,
+            swapped_for=CryptoAsset(target) if target is not None else None,
+        ))
+
+    with database.user_write() as write_cursor:
+        database.add_asset_identifiers(write_cursor, [original, middle, current, 'upgrade-v4'])
+        event = _make_balance_event(timestamp=1000)
+        event.asset = Asset(original)
+        DBHistoryEvents(database).add_history_events(write_cursor=write_cursor, history=[event])
+
+    assert process_historical_balances(database, database.msg_aggregator) is True
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute('SELECT asset FROM event_metrics').fetchone() == (current,)
+
+    with GlobalDBHandler().conn.write_ctx() as write_cursor:
+        write_cursor.execute(
+            'UPDATE common_asset_details SET swapped_for=? WHERE identifier=?',
+            (new_target, middle),
+        )
+    AssetResolver.clean_memory_cache()
+    expected = new_target or middle
+    assert Asset(original).resolve_swapped_for().identifier == expected
+    assert Asset(middle).resolve_swapped_for().identifier == (
+        middle if new_target in (None, original) else new_target
+    )
+    globaldb = GlobalDBHandler()
+    with patch.object(globaldb.conn, 'read_ctx', wraps=globaldb.conn.read_ctx) as read_spy:
+        assert Asset(original).resolve_swapped_for().identifier == expected
+        read_spy.assert_not_called()
+    assert process_historical_balances(
+        database=database,
+        msg_aggregator=database.msg_aggregator,
+        from_ts=TimestampMS(4000),
+    ) is True
+    with database.user_write() as write_cursor:
+        assert list(write_cursor.execute('SELECT asset, metric_value FROM event_metrics')) == [
+            (expected, '10'),
+        ]
+        assert invalidate_swapped_asset_identities(write_cursor) is False
+
+    trace = trace_bucket(
+        database=database,
+        bucket=Bucket(LOCATION_ETHEREUM, TEST_ADDR1, None, expected),
+    )
+    assert [row['balance_after'] for row in trace['rows']] == ['10']
+    assert trace['summary']['stored_balance_mismatches'] == 0
+
+
 def test_swapped_for_asset_tracked_under_new_identifier(
         database: DBHandler,
         messages_aggregator: MessagesAggregator,
