@@ -45,6 +45,7 @@ from rotkehlchen.accounting.cost_basis.rules import CostBasisRules
 from rotkehlchen.accounting.cost_basis.swap_lookahead import event_buckets
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.chain.ethereum.modules.eth2.constants import CPT_ETH2
+from rotkehlchen.chain.ethereum.modules.harvest_finance.constants import CPT_HARVEST_FINANCE
 from rotkehlchen.chain.evm.accounting.structures import TxAccountingTreatment
 from rotkehlchen.chain.evm.decoding.thegraph.constants import CPT_THEGRAPH
 from rotkehlchen.constants import ZERO
@@ -1320,14 +1321,18 @@ def resolve_cost_basis_row_rule(
         basis_source: str | None,
         position_disposal_amount: FVal | None = None,
 ) -> RuleInformation | None:
-    """Resolve the rule used to price this row, including inferred delegation rewards."""
+    """Resolve the rule used to price this row, including inferred staking rewards."""
     if (
-        counterparty == CPT_THEGRAPH and
-        (event_type, event_subtype) in (
-            (HistoryEventType.STAKING, HistoryEventSubType.REMOVE_ASSET),
-            (HistoryEventType.INFORMATIONAL, HistoryEventSubType.NONE),
-        ) and
-        basis_source in (BasisSource.PRICE_ORACLE.value, BasisSource.ZERO_COST.value)
+        counterparty in (CPT_THEGRAPH, CPT_HARVEST_FINANCE) and
+        basis_source in (BasisSource.PRICE_ORACLE.value, BasisSource.ZERO_COST.value) and (
+            (event_type, event_subtype) == (
+                HistoryEventType.STAKING, HistoryEventSubType.REMOVE_ASSET,
+            ) or (
+                counterparty == CPT_THEGRAPH and
+                event_type == HistoryEventType.INFORMATIONAL and
+                event_subtype == HistoryEventSubType.NONE
+            )
+        )
     ):
         event_type, event_subtype = HistoryEventType.RECEIVE, HistoryEventSubType.REWARD
 

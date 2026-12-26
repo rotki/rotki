@@ -96,6 +96,7 @@ from rotkehlchen.chain.ethereum.constants import SHAPPELA_TIMESTAMP
 from rotkehlchen.chain.ethereum.modules.ens.constants import CPT_ENS
 from rotkehlchen.chain.ethereum.modules.eth2.constants import UNKNOWN_VALIDATOR_INDEX
 from rotkehlchen.chain.ethereum.modules.eth2.structures import ValidatorType
+from rotkehlchen.chain.ethereum.modules.harvest_finance.staking import harvest_exit_principals
 from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAccountingTreatment
 from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V2, CPT_AAVE_V3
 from rotkehlchen.chain.evm.decoding.aave.v3.constants import DEBT_TOKEN_SYMBOL_REGEX
@@ -164,12 +165,14 @@ from rotkehlchen.tasks.events import (
 )
 from rotkehlchen.tasks.historical_balances import (
     MIN_EVENTS_PROCESSED_TO_SLEEP,
+    STAKING_REWARD_PROTOCOLS,
     Bucket,
     _get_wallet_protocol,
-    delegation_reward,
     get_single_exchange_labels,
+    is_harvest_exit,
     process_historical_balances,
     resolve_bucket_asset_ids,
+    staking_reward,
     write_event_rows,
 )
 from rotkehlchen.tasks.liquidity_pool_profit import (
@@ -506,6 +509,7 @@ class _CostBasisPass:
         self.profit_currency = settings.main_currency.resolve_to_asset_with_oracles()
         self.borrowing = Borrowing()
         self.lots = BucketLots[Bucket](settings)
+        self.harvest_principals: dict[int, FVal] = {}
         self._extrafi_reserves: defaultdict[Bucket, set[Bucket]] = defaultdict(set)
         self.rows: list[CostBasisRow] = []
         # A partial spend leaves every price in the average, even for fully consumed lots.
@@ -1769,7 +1773,7 @@ class _CostBasisPass:
         )
         return moved, lot_ids, basis
 
-    def _withdraw_delegation(
+    def _withdraw_stake(
             self,
             event: HistoryBaseEntry,
             source: Bucket,
@@ -2815,14 +2819,20 @@ class _CostBasisPass:
                         basis_per_unit=ZERO,
                         basis_source=BasisSource.TRANSFER_IN,
                     )
-            elif (
-                source.protocol == CPT_THEGRAPH and self.lots.has_bucket(source) and
-                (reward := delegation_reward(
-                    event, source, self.lots.amount_remaining(source),
-                    self.settings.negative_balance_dust_threshold,
-                )) > ZERO
-            ):
-                self._withdraw_delegation(event, source, destination, reward, is_stale)
+            elif source.protocol in STAKING_REWARD_PROTOCOLS and self.lots.has_bucket(source):
+                principal = self.lots.amount_remaining(source)
+                if (reward := staking_reward(
+                    event, source, principal, self.settings.negative_balance_dust_threshold,
+                    self.harvest_principals,
+                )) > ZERO:
+                    self._withdraw_stake(event, source, destination, reward, is_stale)
+                elif principal > event.amount and is_harvest_exit(event, source):
+                    self.transfer(
+                        event, source, destination, is_stale,
+                        in_event=event, transfer_amount=principal,
+                    )
+                else:
+                    self.transfer(event, source, destination, is_stale)
             elif (
                 CPT_EXTRAFI in (source.protocol, destination.protocol) and
                 (reserve := ExtrafiReserve.from_event(event)) is not None
@@ -4320,6 +4330,7 @@ def process_cost_basis(
         events=events,
         treat_eth2_as_eth=treat_eth2_as_eth,
     )
+    cost_basis_pass.harvest_principals = harvest_exit_principals(database, swapped_asset_ids)
     fiat_asset_ids: dict[str, bool] = {}
     for ev in events:
         asset_id = ev.asset.identifier

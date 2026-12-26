@@ -43,6 +43,11 @@ from rotkehlchen.assets.asset import Asset
 from rotkehlchen.chain.accounts import BlockchainAccountData
 from rotkehlchen.chain.ethereum.modules.eth2.constants import CPT_ETH2
 from rotkehlchen.chain.ethereum.modules.eth2.structures import ValidatorDetails, ValidatorType
+from rotkehlchen.chain.ethereum.modules.harvest_finance.constants import (
+    CPT_HARVEST_FINANCE,
+    FARM_TOKEN_ID,
+    HARVEST_AUTO_STAKE,
+)
 from rotkehlchen.chain.evm.accounting.structures import TxAccountingTreatment
 from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V2
 from rotkehlchen.chain.evm.decoding.thegraph.constants import CPT_THEGRAPH
@@ -3316,6 +3321,41 @@ def test_borrowing_expense_export(database: DBHandler, tmp_path: Path) -> None:
         'expense_usd': '1200',
         'taxable_pnl_usd': '-1200',
     })
+
+
+@pytest.mark.parametrize('taxable', [True, False])
+def test_harvest_profit_sharing_rule(database: DBHandler, tmp_path: Path, taxable: bool) -> None:
+    """Show the rule and units of the inferred reward on an unsplit exit."""
+    rule_id = add_accounting_rule(
+        database, HistoryEventType.RECEIVE, HistoryEventSubType.REWARD,
+        counterparty=CPT_HARVEST_FINANCE, taxable=taxable,
+    )
+    farm = Asset(FARM_TOKEN_ID)
+    stake = make_evm_event(
+        FEB_15_2024, HistoryEventType.STAKING, '6', HistoryEventSubType.DEPOSIT_ASSET, farm,
+        counterparty=CPT_HARVEST_FINANCE, address=HARVEST_AUTO_STAKE,
+    )
+    stake.extra_data = {'harvest_shares_before': '0', 'harvest_shares_after': str(4 * 10**18)}
+    _run_usd_cost_basis(database, [
+        make_evm_event(JAN_10_2024, HistoryEventType.RECEIVE, '6', asset=farm),
+        stake,
+        make_evm_event(MAR_20_2024, HistoryEventType.STAKING, '8',
+                       HistoryEventSubType.REMOVE_ASSET, farm,
+                       counterparty=CPT_HARVEST_FINANCE, address=HARVEST_AUTO_STAKE),
+    ], {(farm, JAN_10_2024): 2, (farm, MAR_20_2024): 5}, auto_create_profit_events=False)
+    summary = query_pnl_report_summary(
+        database=database, filter_query=HistoryEventFilterQuery.make(),
+    )
+    assert [(rule['identifier'], rule['matched_events'], rule['pnl_impact'])
+            for rule in summary['applied_rules']] == [(rule_id, 1, '10' if taxable else '0')]
+    events_file = (
+        PnlExportFile.PNL_EVENTS if taxable else PnlExportFile.ACQUISITIONS_AND_TRANSFERS
+    )
+    parsed = _export_and_parse(database, tmp_path, {events_file})
+    assert [
+        row['amount'] for row in parsed[events_file][1]
+        if row['rule_applied'] == f'receive/reward ({CPT_HARVEST_FINANCE})'
+    ] == ['2']
 
 
 @pytest.mark.parametrize('taxable', [True, False])

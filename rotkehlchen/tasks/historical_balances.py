@@ -20,6 +20,12 @@ from rotkehlchen.assets.asset import Asset
 from rotkehlchen.assets.types import AssetFlag
 from rotkehlchen.balances.dust import clamp_dust_negative_balance, is_dust_shortfall
 from rotkehlchen.chain.ethereum.modules.eigenlayer.constants import CPT_EIGENLAYER
+from rotkehlchen.chain.ethereum.modules.harvest_finance.constants import (
+    CPT_HARVEST_FINANCE,
+    FARM_TOKEN_ID,
+    HARVEST_AUTO_STAKE,
+)
+from rotkehlchen.chain.ethereum.modules.harvest_finance.staking import harvest_exit_principals
 from rotkehlchen.chain.ethereum.modules.liquity.constants import CPT_LIQUITY, LIQUITY_TROVE_OWNER
 from rotkehlchen.chain.evm.decoding.compound.v3.constants import CPT_COMPOUND_V3
 from rotkehlchen.chain.evm.decoding.cowswap.constants import CPT_COWSWAP
@@ -193,6 +199,7 @@ INTERNAL_STAKING_EVENTS: Final[EventTypeSubtypePairs] = {
     (HistoryEventType.STAKING, HistoryEventSubType.REMOVE_ASSET),
 }
 INTERNAL_STAKING_LOCATIONS: Final = {LOCATION_KRAKEN, LOCATION_HYPERLIQUID}
+STAKING_REWARD_PROTOCOLS: Final = (CPT_THEGRAPH, CPT_HARVEST_FINANCE)
 
 # Events that affect both sender and receiver wallet buckets.
 # Sender direction is OUT, receiver direction is IN.
@@ -1120,10 +1127,12 @@ def process_historical_balances(
             )
         return True
 
+    swapped_asset_ids = resolve_bucket_asset_ids(events, treat_eth2_as_eth)
+    harvest_principals = harvest_exit_principals(database, swapped_asset_ids)
     classify = partial(
         Bucket.from_event,
         treat_eth2_as_eth=treat_eth2_as_eth,
-        swapped_asset_ids=resolve_bucket_asset_ids(events, treat_eth2_as_eth),
+        swapped_asset_ids=swapped_asset_ids,
         single_exchange_labels=single_exchange_labels,
     )
     rebasing_reconciliation_points, rebasing_effects = _get_rebasing_reconciliation_points(
@@ -1207,6 +1216,7 @@ def process_historical_balances(
                     bucket_balances=bucket_balances,
                     rebasing_assets=rebasing_assets,
                     bucket_directions=directions,
+                    harvest_principals=harvest_principals,
                     negative_balance_dust_threshold=negative_balance_dust_threshold,
                     expected_modification_ts=expected_modification_ts,
                     split_rewards=split_rewards.get(event.identifier, ()),
@@ -1253,6 +1263,7 @@ def process_historical_balances(
                     rebasing_reconciliation_points=rebasing_reconciliation_points,
                     negative_balance_dust_threshold=negative_balance_dust_threshold,
                     bucket_directions=directions,
+                    harvest_principals=harvest_principals,
                 )
 
             if idx % MIN_EVENTS_PROCESSED_TO_SLEEP == 0:
@@ -1630,32 +1641,56 @@ def _bucket_key(bucket: Bucket) -> BucketKey:
     )
 
 
-def delegation_reward(
+def is_harvest_exit(event: HistoryBaseEntry, source: Bucket) -> bool:
+    """AutoStake burns the user's entire share balance, even if the payout rounds down."""
+    return (
+        source.protocol == CPT_HARVEST_FINANCE and
+        source.location_label is not None and
+        isinstance(event, EvmEvent) and
+        event.location == LOCATION_ETHEREUM and
+        event.address == HARVEST_AUTO_STAKE and
+        event.asset.identifier == FARM_TOKEN_ID and
+        event.event_type == HistoryEventType.STAKING and
+        event.event_subtype == HistoryEventSubType.REMOVE_ASSET and
+        event.amount > ZERO
+    )
+
+
+def staking_reward(
         event: HistoryBaseEntry,
         source: Bucket,
         principal: FVal | None,
         dust_threshold: FVal,
+        harvest_principals: Mapping[int, FVal] | None,
 ) -> FVal:
-    """Infer only the excess over a known delegation in this account and chain.
+    """Infer only the excess over a stake in this account and chain.
 
-    None means no known delegation. Once principal has been fully returned, a later
-    withdrawal from the same bucket can consist entirely of rewards.
+    A Graph delegator can withdraw rewards after recovering all principal. Harvest
+    burns every share on exit, so another FARM payout requires another stake.
     """
     if (
-        source.protocol == CPT_THEGRAPH and
-        source.location_label is not None and
-        (event.event_type, event.event_subtype) in (
+        source.location_label is None or
+        not isinstance(event, EvmEvent) or
+        principal is None or not ZERO <= principal < event.amount
+    ):
+        return ZERO
+
+    pair = event.event_type, event.event_subtype
+    if source.protocol == CPT_THEGRAPH:
+        if event.asset not in (A_GRT, A_GRT_ARB) or pair not in (
             (HistoryEventType.STAKING, HistoryEventSubType.REMOVE_ASSET),
             (HistoryEventType.INFORMATIONAL, HistoryEventSubType.NONE),
-        ) and
-        isinstance(event, EvmEvent) and
-        event.asset in (A_GRT, A_GRT_ARB) and
-        principal is not None and ZERO <= principal < event.amount and
-        not is_dust_shortfall(reward := event.amount - principal, dust_threshold)
+        ):
+            return ZERO
+    elif (
+        principal == ZERO or not is_harvest_exit(event, source) or
+        event.identifier is None or harvest_principals is None or
+        harvest_principals.get(event.identifier) != principal
     ):
-        return reward
+        return ZERO
 
-    return ZERO
+    reward = event.amount - principal
+    return ZERO if is_dust_shortfall(reward, dust_threshold) else reward
 
 
 def _apply_to_buckets(
@@ -1672,6 +1707,7 @@ def _apply_to_buckets(
         rebasing_reconciliation_points: RebasingReconciliationPoints,
         negative_balance_dust_threshold: FVal,
         bucket_directions: BucketEffects,
+        harvest_principals: Mapping[int, FVal] | None = None,
 ) -> None:
     """Apply the given event to the buckets it affects."""
     # A self-transfer has one closing balance. Applying its debit independently can
@@ -1749,10 +1785,14 @@ def _apply_to_buckets(
         if run_state.is_awaiting_reconciliation(bucket):
             new_balance, clamped = raw_new_balance, False
         elif (
-            direction == EventDirection.OUT and bucket.protocol == CPT_THEGRAPH and
-            delegation_reward(
-                event, bucket, bucket_balances.get(bucket), negative_balance_dust_threshold,
-            ) > ZERO
+            direction == EventDirection.OUT and bucket.protocol in STAKING_REWARD_PROTOCOLS and
+            (
+                (raw_new_balance > ZERO and is_harvest_exit(event, bucket)) or
+                staking_reward(
+                    event, bucket, bucket_balances.get(bucket), negative_balance_dust_threshold,
+                    harvest_principals,
+                ) > ZERO
+            )
         ):
             new_balance, clamped = ZERO, False
         elif (
@@ -1953,6 +1993,7 @@ def _maybe_add_profit_event(
         expected_modification_ts: str | None,
         split_rewards: Sequence[int] = (),
         extrafi: ExtrafiPrincipal | None = None,
+        harvest_principals: Mapping[int, FVal] | None = None,
 ) -> tuple[OnchainEvent, str | None] | None:
     """Return the reward and updated history marker, if yield was earned.
 
@@ -1988,8 +2029,9 @@ def _maybe_add_profit_event(
             bucket.protocol is not None and
             (event.event_type, event.event_subtype) in PROTOCOL_WITHDRAWAL_EVENTS and
             isinstance(event, OnchainEvent) and
-            (bucket.protocol != CPT_THEGRAPH or delegation_reward(
+            (bucket.protocol not in STAKING_REWARD_PROTOCOLS or staking_reward(
                 event, bucket, bucket_balances.get(bucket), negative_balance_dust_threshold,
+                harvest_principals,
             ) > ZERO) and
             not (bucket.protocol == CPT_CURVE and _is_curve_llamalend_repay_withdrawal(event))
         ):

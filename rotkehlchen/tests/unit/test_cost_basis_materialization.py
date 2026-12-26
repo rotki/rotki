@@ -46,6 +46,11 @@ from rotkehlchen.chain.ethereum.modules.eigenlayer.constants import CPT_EIGENLAY
 from rotkehlchen.chain.ethereum.modules.ens.constants import CPT_ENS
 from rotkehlchen.chain.ethereum.modules.eth2.constants import CPT_ETH2
 from rotkehlchen.chain.ethereum.modules.eth2.structures import ValidatorDetails, ValidatorType
+from rotkehlchen.chain.ethereum.modules.harvest_finance.constants import (
+    CPT_HARVEST_FINANCE,
+    FARM_TOKEN_ID,
+    HARVEST_AUTO_STAKE,
+)
 from rotkehlchen.chain.ethereum.modules.liquity.constants import CPT_LIQUITY, LIQUITY_TROVE_OWNER
 from rotkehlchen.chain.ethereum.modules.makerdao.constants import CPT_VAULT
 from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAccountingTreatment
@@ -12925,6 +12930,223 @@ def test_lp_user_pool_separate_share_contract_cost_basis(database: DBHandler) ->
     assert not DataIssuesManager(database).list_issues(
         DataIssueFilters(kind=IssueKind.INCOMPLETE_SWAP),
     )
+
+
+def _harvest_stake(at: int, amount: int, previous: int = 0) -> EvmEvent:
+    """A synthetic 1:1 AutoStake deposit with its before and after share counts."""
+    event = _event(
+        at, str(amount), HistoryEventType.STAKING, HistoryEventSubType.DEPOSIT_ASSET,
+        asset=Asset(FARM_TOKEN_ID), counterparty=CPT_HARVEST_FINANCE, address=HARVEST_AUTO_STAKE,
+    )
+    event.extra_data = {
+        'harvest_shares_before': str(previous * 10**18),
+        'harvest_shares_after': str((previous + amount) * 10**18),
+    }
+    return event
+
+
+@pytest.mark.parametrize('auto_create', [False, True])
+@pytest.mark.parametrize('case', [
+    'missing_first', 'missing_middle', 'no_evidence', 'invalid', 'plain_stake', 'plain_exit',
+])
+def test_harvest_unverified_stake(database: DBHandler, auto_create: bool, case: str) -> None:
+    """A missing deposit must not turn its principal into a reward on full or scoped replay."""
+    farm = Asset(FARM_TOKEN_ID)
+    _add_rule(database, HistoryEventType.RECEIVE, HistoryEventSubType.REWARD)
+    events = [_event(1, '6', HistoryEventType.RECEIVE, asset=farm)]
+    if case in ('plain_stake', 'plain_exit'):
+        events.append(_harvest_stake(2, 3))
+        stake = _event(
+            4, '3', HistoryEventType.SPEND if case == 'plain_stake' else HistoryEventType.RECEIVE,
+            asset=farm, address=HARVEST_AUTO_STAKE,
+        )
+    else:
+        stake = _harvest_stake(4, 3, previous=3)
+        if case == 'no_evidence':
+            stake.extra_data = None
+        elif case == 'invalid':
+            stake.extra_data = {'harvest_shares_before': '0', 'harvest_shares_after': 'invalid'}
+        elif case == 'missing_middle':
+            events.append(_harvest_stake(2, 1))
+    events.extend((
+        stake,
+        _event(5, '8', HistoryEventType.STAKING, HistoryEventSubType.REMOVE_ASSET,
+               asset=farm, counterparty=CPT_HARVEST_FINANCE, address=HARVEST_AUTO_STAKE),
+    ))
+    with database.user_write() as cursor:
+        database.set_settings(cursor, ModifiableDBSettings(auto_create_profit_events=auto_create))
+        DBHistoryEvents(database).add_history_events(cursor, events)
+
+    for start in (None, _ts_ms(5)):
+        assert process_historical_balances(database, database.msg_aggregator, from_ts=start)
+        with database.conn.read_ctx() as cursor:
+            assert list(cursor.execute(
+                'SELECT type, subtype, amount FROM history_events WHERE timestamp>=?',
+                (_ts_ms(5),),
+            )) == [('staking', 'remove asset', '8')]
+            assert cursor.execute(
+                'SELECT COUNT(*) FROM data_issues WHERE kind=?',
+                (IssueKind.NEGATIVE_BALANCE.value,),
+            ).fetchone() == (1,)
+
+    trace = trace_bucket(
+        database, Bucket(LOCATION_ETHEREUM, TEST_ADDR1, CPT_HARVEST_FINANCE, FARM_TOKEN_ID),
+    )
+    assert trace['rows'][-1]['status'] == 'stop'
+
+    run_cost_basis(database, price_map={(farm, _ts(1)): 2, (farm, _ts(5)): 5})
+    assert _rows(database, 'timestamp, direction, basis_source, is_taxable')[-1] == (
+        _ts_ms(5), 'receive', 'transfer_in', 0,
+    )
+
+
+@pytest.mark.parametrize('auto_create', [False, True])
+@pytest.mark.parametrize('method', list(CostBasisMethod))
+def test_harvest_profit_sharing_exit(
+        database: DBHandler,
+        auto_create: bool,
+        method: CostBasisMethod,
+) -> None:
+    """A full FARM exit returns both deposits and prices only the increase."""
+    farm = Asset(FARM_TOKEN_ID)
+    _add_rule(database, HistoryEventType.RECEIVE, HistoryEventSubType.REWARD)
+    events = [
+        _event(1, '3', HistoryEventType.RECEIVE, asset=farm),
+        _harvest_stake(2, 3),
+        _event(3, '3', HistoryEventType.RECEIVE, asset=farm),
+        _harvest_stake(4, 3, previous=3),
+        _event(5, '8', HistoryEventType.STAKING, HistoryEventSubType.REMOVE_ASSET,
+               asset=farm, counterparty=CPT_HARVEST_FINANCE, address=HARVEST_AUTO_STAKE),
+        _event(6, '8', HistoryEventType.SPEND, asset=farm),
+    ]
+    with database.user_write() as cursor:
+        database.set_settings(cursor, ModifiableDBSettings(
+            auto_create_profit_events=auto_create, cost_basis_method=method,
+        ))
+        events_db = DBHistoryEvents(database)
+        ids = [events_db.add_history_event(cursor, event) for event in events]
+
+    def price(from_asset: Asset, to_asset: Asset, timestamp: Timestamp) -> Price:
+        return Price(FVal({_ts(1): 2, _ts(3): 4, _ts(5): 5, _ts(6): 7}[timestamp]))
+
+    with patch('rotkehlchen.tasks.cost_basis.PriceHistorian') as historian:
+        historian.return_value.query_historical_price = price
+        for start in (None, _ts_ms(5)):
+            if start is not None:
+                with database.user_write() as cursor:
+                    mark_stale_from_ts(write_cursor=cursor, from_ts=start)
+            assert process_balances_and_cost_basis(
+                database, database.msg_aggregator, from_ts=start,
+            )
+            with database.conn.read_ctx() as cursor:
+                assert cursor.execute(
+                    'SELECT amount FROM history_events WHERE identifier=?', (ids[4],),
+                ).fetchone() == ('6' if auto_create else '8',)
+                assert cursor.execute(
+                    'SELECT realized_pnl FROM event_cost_basis WHERE is_taxable=1',
+                ).fetchall() == [('10',)]
+                assert cursor.execute(
+                    'SELECT COUNT(*) FROM data_issues WHERE kind IN (?, ?)',
+                    (IssueKind.NEGATIVE_BALANCE.value, IssueKind.MISSING_COST_BASIS.value),
+                ).fetchone() == (0,)
+            assert _spend_row(database, str(ids[-1]))[2] == FVal(28)  # 3 * 2 + 3 * 4 + 2 * 5
+
+    trace = trace_bucket(
+        database, Bucket(LOCATION_ETHEREUM, TEST_ADDR1, CPT_HARVEST_FINANCE, FARM_TOKEN_ID),
+    )
+    assert trace['rows'][-1]['balance_after'] == '0'
+    assert trace['summary']['stored_balance_mismatches'] == 0
+
+
+@pytest.mark.parametrize('method', list(CostBasisMethod))
+def test_harvest_full_exit_rounding(database: DBHandler, method: CostBasisMethod) -> None:
+    """A rounded full exit moves all the basis even when the transfer is one wei short."""
+    farm = Asset(FARM_TOKEN_ID)
+    _, _, payout, sale = run_cost_basis(database, [
+        _event(1, '3', HistoryEventType.RECEIVE, asset=farm),
+        _harvest_stake(2, 3),
+        _event(3, (amount := '2.999999999999999999'), HistoryEventType.STAKING,
+               HistoryEventSubType.REMOVE_ASSET, asset=farm, counterparty=CPT_HARVEST_FINANCE,
+               address=HARVEST_AUTO_STAKE),
+        _event(4, amount, HistoryEventType.SPEND, asset=farm),
+    ], {(farm, _ts(1)): 2, (farm, _ts(4)): 4}, method=method)
+    assert _spend_row(database, str(payout))[2:] == (FVal(6), ZERO)
+    assert _spend_row(database, str(sale))[2].is_close(FVal(6), max_diff='1e-70')
+
+    assert process_historical_balances(database, database.msg_aggregator)
+    trace = trace_bucket(
+        database, Bucket(LOCATION_ETHEREUM, TEST_ADDR1, CPT_HARVEST_FINANCE, FARM_TOKEN_ID),
+    )
+    assert trace['rows'][-1]['balance_after'] == '0'
+    assert trace['summary']['stored_balance_mismatches'] == 0
+
+
+def test_harvest_missing_reward_price(database: DBHandler) -> None:
+    """Missing FARM prices affect only the earned units, including on incremental recalculation."""
+    farm = Asset(FARM_TOKEN_ID)
+    _add_rule(database, HistoryEventType.RECEIVE, HistoryEventSubType.REWARD)
+    prices = {(farm, _ts(1)): 2, (farm, _ts(4)): 7}
+    _, _, payout, sale = run_cost_basis(database, [
+        _event(1, '6', HistoryEventType.RECEIVE, asset=farm),
+        _harvest_stake(2, 6),
+        _event(3, '8', HistoryEventType.STAKING, HistoryEventSubType.REMOVE_ASSET,
+               asset=farm, counterparty=CPT_HARVEST_FINANCE, address=HARVEST_AUTO_STAKE),
+        _event(4, '8', HistoryEventType.SPEND, asset=farm),
+    ], prices, auto_create_profit_events=False)
+    manager = DataIssuesManager(database)
+    filters = DataIssueFilters(kind=IssueKind.MISSING_PRICE, state=IssueState.OPEN)
+    assert [(issue.event_identifier, issue.payload['amount']) for issue in manager.list_issues(
+        filters,
+    )] == [(payout, '2')]
+    assert _spend_row(database, str(sale))[2] == FVal(12)
+
+    with database.user_write() as cursor:
+        mark_stale_from_ts(write_cursor=cursor, from_ts=_ts_ms(3))
+    prices[farm, _ts(3)] = 5
+    run_cost_basis(database, price_map=prices)
+    assert manager.list_issues(filters) == []
+    assert _spend_row(database, str(sale))[2] == FVal(22)
+
+
+@pytest.mark.parametrize('auto_create', [False, True])
+@pytest.mark.parametrize('case', ['missing', 'other_account', 'already_exited', 'rounding'])
+def test_harvest_exit_without_stake(
+        database: DBHandler,
+        auto_create: bool,
+        case: str,
+) -> None:
+    """The contract burns every share on exit. A later exit needs another deposit."""
+    farm = Asset(FARM_TOKEN_ID)
+    events: list[EvmEvent] = []
+    if case != 'missing':
+        events.extend((
+            _event(1, '3', HistoryEventType.RECEIVE, asset=farm),
+            _harvest_stake(2, 3),
+        ))
+        if case in ('already_exited', 'rounding'):
+            events.append(_event(
+                3, '2.999999999999999999' if case == 'rounding' else '3',
+                HistoryEventType.STAKING, HistoryEventSubType.REMOVE_ASSET,
+                asset=farm, counterparty=CPT_HARVEST_FINANCE, address=HARVEST_AUTO_STAKE,
+            ))
+
+    events.append(_event(
+        4, '4', HistoryEventType.STAKING, HistoryEventSubType.REMOVE_ASSET,
+        asset=farm, counterparty=CPT_HARVEST_FINANCE, address=HARVEST_AUTO_STAKE,
+        location_label=TEST_ADDR2 if case == 'other_account' else TEST_ADDR1,
+    ))
+    with database.user_write() as cursor:
+        database.set_settings(cursor, ModifiableDBSettings(auto_create_profit_events=auto_create))
+        DBHistoryEvents(database).add_history_events(cursor, events)
+
+    assert process_historical_balances(database, database.msg_aggregator)
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT type, subtype, amount FROM history_events ORDER BY timestamp DESC LIMIT 1',
+        ).fetchone() == ('staking', 'remove asset', '4')
+        assert cursor.execute(
+            'SELECT COUNT(*) FROM data_issues WHERE kind=?', (IssueKind.NEGATIVE_BALANCE.value,),
+        ).fetchone() == (1,)
 
 
 @pytest.mark.parametrize('auto_create', [False, True])

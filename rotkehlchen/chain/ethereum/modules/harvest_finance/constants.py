@@ -6,6 +6,9 @@ CPT_HARVEST_FINANCE: Final = 'harvest finance'
 HARVEST_GRAIN_CLAIM: Final = string_to_evm_address('0xeE24de972295c20177e82BDe34F64cA5C11958EB')
 GRAIN_TOKEN_ID: Final = 'eip155:1/erc20:0x6589fe1271A0F29346796C6bAf0cdF619e25e58e'
 FARM_TOKEN_ID: Final = 'eip155:1/erc20:0xa0246c9032bC3A600820415aE600c6388619A14D'
+HARVEST_AUTO_STAKE: Final = string_to_evm_address('0x25550Cccbd68533Fa04bFD3e3AC4D09f9e00Fc50')
+# The AutoStake pool emits Staked(address,uint256,uint256,uint256,uint256,uint256).
+FARM_STAKED: Final = b'c\x81\xea\x17\xa52M)\xcc\x01SRdFr\xea\xd5\x18\\\x1ca\xa0\xd3\xa5!\xed\xa9~5\xce\xc9~'  # noqa: E501
 HARVEST_MIGRATED: Final = b'\xd0\x83g\x88$\x03\x81`\xbe\xf3\x97SY\xab)\xf1\x9c?\x0e\x9b\xcf\x9d~\xadT\nI-Mg\x8bc'  # Migrated(address,uint256,uint256)  # noqa: E501
 # Ethereum single-asset vaults and their reward pools in harvest-finance/harvest.
 HARVEST_REWARD_POOLS: Final = {
