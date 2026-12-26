@@ -565,6 +565,82 @@ class CurveCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoderMix
 
         return DEFAULT_EVM_DECODING_OUTPUT
 
+    @staticmethod
+    def _relayed_inputs(
+            tx_log: EvmTxReceiptLog,
+            all_logs: list[EvmTxReceiptLog],
+            depositor: ChecksumEvmAddress,
+            zap: ChecksumEvmAddress,
+    ) -> set[tuple[ChecksumEvmAddress, int]]:
+        """Match wallet → zap → pool transfers within the current liquidity addition."""
+        forwarded = set()
+        inputs = set()
+        for idx in range(all_logs.index(tx_log) - 1, -1, -1):
+            entry = all_logs[idx]
+            if not (topics := entry.topics):
+                continue
+            if (
+                topics[0] in ADD_LIQUIDITY_EVENTS or
+                topics[0] == ADD_LIQUIDITY_IN_DEPOSIT_AND_STAKE
+            ):
+                break
+            if len(topics) != 3 or topics[0] != ERC20_OR_ERC721_TRANSFER or len(entry.data) != 32:
+                continue
+
+            key = (entry.address, int.from_bytes(entry.data))
+            sender, recipient = bytes_to_address(topics[1]), bytes_to_address(topics[2])
+            if sender == zap and recipient == tx_log.address:
+                forwarded.add(key)
+            elif sender == depositor and recipient == zap and key in forwarded:
+                inputs.add(key)
+
+        return inputs
+
+    def _relayed_gauge_mint(
+            self,
+            pool_log: EvmTxReceiptLog,
+            lp_address: ChecksumEvmAddress,
+            zap: ChecksumEvmAddress,
+            all_logs: list[EvmTxReceiptLog],
+    ) -> EvmTxReceiptLog | None:
+        """Follow the zap's LP transfer into a known gauge and its mint to the depositor."""
+        gauge = beneficiary = None
+        amount = b''
+        for other in all_logs[all_logs.index(pool_log) + 1:]:
+            if not other.topics:
+                continue
+            if (
+                other.topics[0] in ADD_LIQUIDITY_EVENTS or
+                other.topics[0] == ADD_LIQUIDITY_IN_DEPOSIT_AND_STAKE
+            ):
+                break
+
+            if (
+                other.address == lp_address and len(other.topics) == 3 and
+                other.topics[0] == ERC20_OR_ERC721_TRANSFER and
+                bytes_to_address(other.topics[1]) == zap
+            ):
+                if gauge is not None or len(other.data) != 32 or int.from_bytes(other.data) == 0:
+                    return None
+
+                gauge = bytes_to_address(other.topics[2])
+                if gauge == lp_address or gauge not in get_lp_and_gauge_token_addresses(
+                    pool_address=pool_log.address, chain_id=self.node_inquirer.chain_id,
+                ):
+                    return None
+                amount = other.data
+            elif other.address == gauge and other.data == amount:
+                if len(other.topics) == 2 and other.topics[0] == DEPOSIT_TOPIC_V2:
+                    beneficiary = other.topics[1]
+                elif (
+                    len(other.topics) == 3 and other.topics[0] == ERC20_OR_ERC721_TRANSFER and
+                    bytes_to_address(other.topics[1]) == ZERO_ADDRESS and
+                    other.topics[2] == beneficiary
+                ):
+                    return other
+
+        return None
+
     def _decode_curve_deposit_events(
             self,
             transaction: EvmTransaction,
@@ -589,6 +665,32 @@ class CurveCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoderMix
         pool_log = self._deposit_pool_log(tx_log, user_or_contract_address, all_logs)
         display_pool_address = pool_log.address if pool_log.topics[0] == ADD_LIQUIDITY_IN_DEPOSIT_AND_STAKE else tx_log.address  # noqa: E501
         lp_address = self._pool_lp_address(pool_log.address)
+        # A relayer may submit the transaction for the wallet supplying the coins.
+        depositor = transaction.from_address
+        relayed_mint = relayed_inputs = None
+        if (
+            user_or_contract_address in zap_addresses and
+            transaction.to_address != user_or_contract_address and
+            lp_address is not None and
+            (relayed_mint := self._relayed_gauge_mint(
+                pool_log, lp_address, user_or_contract_address, all_logs,
+            )) is not None
+        ):
+            depositor = bytes_to_address(relayed_mint.topics[2])
+            # Identical unclassified spends cannot be assigned to a specific join.
+            spends = Counter(
+                (event.asset, event.amount) for event in decoded_events if
+                event.event_type == HistoryEventType.SPEND and
+                event.event_subtype == HistoryEventSubType.NONE and
+                event.location_label == depositor and event.address == user_or_contract_address
+            )
+            if any(count > 1 for count in spends.values()):
+                return DEFAULT_EVM_DECODING_OUTPUT
+
+            relayed_inputs = self._relayed_inputs(
+                tx_log, all_logs, depositor, user_or_contract_address,
+            )
+
         is_deposit_and_stake = transaction.to_address == DEPOSIT_AND_STAKE_ZAP and any(
             log.topics and log.topics[0] == ADD_LIQUIDITY_IN_DEPOSIT_AND_STAKE for log in all_logs
         )
@@ -679,19 +781,28 @@ class CurveCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoderMix
                             event.address == tx_log.address
                         ) or
                         (
-                            event.location_label == transaction.from_address and
+                            event.location_label == depositor and
                             event.address in zap_addresses
                         )
                     )
                 ):
                     raw_amount = asset_raw_value(amount=event.amount, asset=crypto_asset)
+                    if relayed_inputs is not None:
+                        if (
+                            event.address != user_or_contract_address or
+                            event.location_label != depositor or
+                            not event.asset.is_evm_token() or
+                            (event.asset.resolve_to_evm_token().evm_address, raw_amount)
+                            not in relayed_inputs
+                        ):
+                            continue
                     # Some zap paths emit AddLiquidity amounts for intermediate assets while
                     # user transfers are done with another token (e.g. wxDAI -> 3CRV).
                     # In that case accept the event if the zap contract forwards the same
                     # token and amount within the transaction.
-                    if raw_amount not in token_amounts and not (
+                    elif raw_amount not in token_amounts and not (
                         event.address in self.curve_deposit_contracts and
-                        event.location_label == transaction.from_address and
+                        event.location_label == depositor and
                         event.asset.is_evm_token() and
                         any(
                             len(i_log.topics) == 3 and
@@ -760,9 +871,10 @@ class CurveCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoderMix
                     break
 
                 if (
+                    (relayed_mint is not None and other is not relayed_mint) or
                     len(other.topics) != 3 or other.topics[0] != ERC20_OR_ERC721_TRANSFER or
                     (sender := bytes_to_address(other.topics[1])) not in deposit_addresses or
-                    bytes_to_address(other.topics[2]) != transaction.from_address or
+                    bytes_to_address(other.topics[2]) != depositor or
                     (other.address not in lp_tokens and (
                         lp_address is not None or sender not in self.curve_deposit_contracts
                     )) or
@@ -782,7 +894,7 @@ class CurveCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoderMix
                     from_event_subtype=HistoryEventSubType.NONE,
                     asset=received_asset,
                     amount=asset_normalized_value(int.from_bytes(other.data), received_asset.resolve_to_crypto_asset()),  # noqa: E501
-                    location_label=transaction.from_address,
+                    location_label=depositor,
                     to_event_subtype=HistoryEventSubType.RECEIVE_WRAPPED,
                     to_notes='Receive {amount} {symbol} after depositing in a curve pool',
                     to_counterparty=CPT_CURVE,
