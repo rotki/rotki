@@ -37,12 +37,16 @@ def _add_block(
         relay: bool,
         chain_id: ChainID = ChainID.ETHEREUM,
         same_amount: bool = False,
+        block_number: int = 42,
 ) -> EvmEvent:
     """Add a proposal and return a plain receive ready for persistence."""
     tx = replace(
-        make_ethereum_transaction(tx_hash=make_evm_tx_hash(), timestamp=Timestamp(10**9)),
+        make_ethereum_transaction(
+            tx_hash=make_evm_tx_hash(),
+            timestamp=Timestamp(10**9 + block_number * 12),
+        ),
         chain_id=chain_id,
-        block_number=42,
+        block_number=block_number,
         to_address=(distributor := make_evm_address()),
         value=(2 if same_amount else 3) * 10**17,
     )
@@ -85,6 +89,30 @@ def _add_block(
         location_label=recipient,
         address=distributor,
     )
+
+
+@pytest.mark.parametrize('scoped', [True, False])
+def test_mev_fallback_per_proposal(database: DBHandler, scoped: bool) -> None:
+    """Only fall back on the sender for a proposal with no relay report."""
+    with_report = _add_block(database, relay=True)
+    without_report = _add_block(database, relay=False, block_number=43)
+    with database.user_write() as cursor:
+        # The reported fee recipient differs from the recipient of the first payment.
+        cursor.execute(
+            'UPDATE history_events SET location_label=? WHERE subtype=?',
+            (make_evm_address(), HistoryEventSubType.MEV_REWARD.serialize()),
+        )
+        DBHistoryEvents(database).add_history_events(cursor, [with_report, without_report])
+
+    DBEth2(database).combine_block_with_tx_events(block_numbers=[42, 43] if scoped else None)
+    with database.conn.read_ctx() as cursor:
+        assert dict(cursor.execute(
+            'SELECT C.tx_ref, H.group_identifier FROM chain_events_info C '
+            'JOIN history_events H USING(identifier)',
+        )) == {
+            with_report.tx_ref: with_report.group_identifier,
+            without_report.tx_ref: EthBlockEvent.form_group_identifier(43),
+        }
 
 
 @pytest.mark.parametrize('relay', [True, False])

@@ -102,10 +102,11 @@ def _mev_replay_count(
     if sender is None:
         return 0
 
+    # Start with the transaction. Starting with H.ignored would revisit most events per receipt.
     grouped, incoming = cursor.execute(
         'SELECT COUNT(*) FILTER (WHERE H.group_identifier=? AND H.type=? AND H.subtype=?), '
         'COUNT(*) FILTER (WHERE H.type=? AND H.subtype=?) '
-        'FROM chain_events_info C JOIN history_events H USING(identifier) '
+        'FROM chain_events_info C CROSS JOIN history_events H USING(identifier) '
         'WHERE C.tx_ref=? AND H.location=? AND H.asset=? AND H.timestamp=? '
         f'AND H.location_label=? AND H.amount=? AND C.address=? AND {_MEV_PAYMENT_FILTER}',
         (
@@ -967,11 +968,12 @@ class DBEth2:
                 log.debug('No eth staking events found; skipping combining blocks with tx events')
                 return
 
-            # Only materialize the CTEs for unscoped full-table scans. Scoped re-decodes pass
-            # block_numbers and rely on SQLite flattening the CTEs so B_T.block_number IN (...)
-            # filters first instead of materializing all historical blocks.
-            scoped = block_numbers is not None and len(block_numbers) > 0
-            cte_hint = '' if scoped else 'MATERIALIZED '
+            # A single block can filter proposals first. For batches, materialize the CTEs
+            # once to avoid revisiting all receives for each proposal. A transaction matching
+            # an Ethereum event by hash is very likely on Ethereum. Without this hint SQLite
+            # can start even a single block lookup with every receive in history.
+            single_block = block_numbers is not None and len(block_numbers) == 1
+            cte_hint = '' if single_block else 'MATERIALIZED '
             relay_query = (
                 f"""WITH mev_rewards AS {cte_hint}(
                     SELECT A_H.location_label, A_S.is_exit_or_blocknumber, A_S.validator_index FROM
@@ -981,25 +983,29 @@ class DBEth2:
                 JOIN chain_events_info B_E ON B_T.tx_hash = B_E.tx_ref
                 JOIN history_events B_H ON B_E.identifier = B_H.identifier
                 JOIN mev_rewards mev ON mev.is_exit_or_blocknumber = B_T.block_number
-                AND mev.location_label = B_H.location_label WHERE B_T.chain_id = ?
+                AND mev.location_label = B_H.location_label WHERE likely(B_T.chain_id = ?)
                 AND B_H.location = ? AND B_H.asset = ? AND B_H.type = ?
                 AND B_H.subtype = ? AND mev.validator_index IS NOT NULL"""  # noqa: E501
             )
             fallback_query = (
-                f"""WITH block_productions AS {cte_hint}(
+                # In a full refresh, look up each proposal in the same list of relay reports.
+                # A correlated join against history would revisit all reports for every block.
+                f"""WITH reported AS {cte_hint}(
+                    SELECT M_S.validator_index, M_S.is_exit_or_blocknumber FROM history_events M_H
+                    JOIN eth_staking_events_info M_S ON M_H.identifier = M_S.identifier
+                    WHERE M_H.subtype = ?
+                ), block_productions AS {cte_hint}(
                     SELECT A_H.location_label, A_S.is_exit_or_blocknumber, A_S.validator_index FROM
                     history_events A_H JOIN eth_staking_events_info A_S ON A_H.identifier = A_S.identifier
                 WHERE A_H.subtype = ? AND NOT EXISTS (
-                    SELECT 1 FROM history_events M_H
-                    JOIN eth_staking_events_info M_S ON M_H.identifier = M_S.identifier
-                    WHERE M_H.subtype = ? AND M_S.validator_index = A_S.validator_index
-                    AND M_S.is_exit_or_blocknumber = A_S.is_exit_or_blocknumber
+                    SELECT 1 FROM reported WHERE reported.validator_index = A_S.validator_index
+                    AND reported.is_exit_or_blocknumber = A_S.is_exit_or_blocknumber
                 ))
                 SELECT B_H.identifier, B_T.block_number, B_T.tx_hash, B_T.identifier, blocks.validator_index FROM evm_transactions B_T
                 JOIN chain_events_info B_E ON B_T.tx_hash = B_E.tx_ref
                 JOIN history_events B_H ON B_E.identifier = B_H.identifier
                 JOIN block_productions blocks ON blocks.is_exit_or_blocknumber = B_T.block_number
-                AND blocks.location_label = B_T.from_address WHERE B_T.chain_id = ?
+                AND blocks.location_label = B_T.from_address WHERE likely(B_T.chain_id = ?)
                 AND B_H.location = ? AND B_H.asset = ? AND B_H.type = ?
                 AND B_H.subtype = ?"""  # noqa: E501
             )
@@ -1012,8 +1018,8 @@ class DBEth2:
                 HistoryEventSubType.NONE.serialize(),
             ]
             fallback_bindings: list[int | str] = [
-                HistoryEventSubType.BLOCK_PRODUCTION.serialize(),
                 HistoryEventSubType.MEV_REWARD.serialize(),
+                HistoryEventSubType.BLOCK_PRODUCTION.serialize(),
                 ChainID.ETHEREUM.serialize_for_db(),
                 LOCATION_ETHEREUM,
                 A_ETH.identifier,
@@ -1021,8 +1027,7 @@ class DBEth2:
                 HistoryEventSubType.NONE.serialize(),
             ]
             queries_and_bindings: list[tuple[str, list[int | str]]] = []
-            if scoped:
-                assert block_numbers is not None
+            if block_numbers:
                 for chunk, placeholders in get_query_chunks(data=block_numbers):
                     queries_and_bindings.extend((
                         (
