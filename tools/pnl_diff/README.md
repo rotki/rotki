@@ -96,10 +96,13 @@ Numbers stay fixed when filtering but can change between runs. For a selected ca
 the tool opens the encrypted source data read-only. When an upgrade ran, it uses
 the copy taken after migration and before profit processing, so migrated settlements
 and locations match the report. It shows the original legs, earlier transactions,
-recorded quotes, related taxability rules, event overrides,
-accounting contributions, generated profit changes and relevant gaps. The rules
-include related rewards even when they produced no realized row. Protocol callbacks
-can apply their own logic. Earlier rows provide context and do not establish
+recorded quotes, event overrides, accounting contributions, generated profit
+changes and relevant gaps. It lists related rules for every leg in the original
+group, including the other side of a redemption and rewards with no realized row.
+Compare the outgoing leg's treatment and cost flags as well as taxability.
+A related rule does not establish that the engine paired two legs. Protocol
+callbacks can apply their own logic. Older reports show `treatment=not recorded`
+when they saved only taxability. Earlier rows provide context and do not establish
 which acquisition lots were used. Increase `--prior` or supply `--context-asset ETH`
 when investigating inherited ETC basis. A recorded quote can come from either
 worker. The legacy report can also use prices implied by a swap.
