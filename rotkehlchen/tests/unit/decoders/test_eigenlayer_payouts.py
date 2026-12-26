@@ -14,6 +14,7 @@ from rotkehlchen.chain.ethereum.modules.eigenlayer.constants import (
     SLASHING_WITHDRAWAL_COMPLETED,
     WITHDRAWAL_COMPLETED,
 )
+from rotkehlchen.chain.ethereum.modules.eigenlayer.decoder import EigenlayerDecoder
 from rotkehlchen.chain.evm.decoding.structures import DecoderContext
 from rotkehlchen.chain.evm.structures import EvmTxReceiptLog
 from rotkehlchen.db.history_events import DBHistoryEvents
@@ -36,6 +37,7 @@ if TYPE_CHECKING:
 @pytest.mark.parametrize('number_of_eth_accounts', [2])
 @pytest.mark.parametrize('case', [
     'same_amount', 'missing', 'already_classified', 'reward', 'empty', 'truncated', 'repeated',
+    'anonymous', 'bad_padding',
 ])
 def test_eigenlayer_delayed_claim(
         database: DBHandler,
@@ -53,9 +55,9 @@ def test_eigenlayer_delayed_claim(
     claim = EvmTxReceiptLog(
         log_index=10,
         address=router,
-        topics=[DELAYED_WITHDRAWALS_CLAIMED],
+        topics=[] if case == 'anonymous' else [DELAYED_WITHDRAWALS_CLAIMED],
         data=(
-            address_to_bytes32(user) +
+            (b'\x01' + address_to_bytes32(user)[1:] if case == 'bad_padding' else address_to_bytes32(user)) +  # noqa: E501
             (0 if case == 'empty' else 2 * 10**18).to_bytes(32) +
             (b'' if case == 'truncated' else (1).to_bytes(32))
         ),
@@ -96,7 +98,7 @@ def test_eigenlayer_delayed_claim(
         assert receipt.counterparty == CPT_EIGENLAYER
         assert receipt.notes == 'Withdraw 2 ETH from Eigenlayer delayed withdrawals'
         assert receipt.location_label == user and receipt.address == router
-    elif case == 'empty':
+    elif case in ('empty', 'anonymous', 'bad_padding', 'truncated'):
         error.assert_not_called()
     elif case == 'missing':
         error.assert_called_once()
@@ -109,7 +111,7 @@ def test_eigenlayer_delayed_claim(
 @pytest.mark.parametrize('post_slashing', [True, False])
 @pytest.mark.parametrize('case', [
     'paid', 'no_receipt', 'classified', 'separate_completion', 'missing_log', 'wrong_recipient',
-    'truncated', 'another_user',
+    'truncated', 'another_user', 'bad_padding', 'known_other_pod', 'anonymous', 'short_root',
 ])
 def test_eigenlayer_beacon_claim(
         database: DBHandler,
@@ -149,14 +151,24 @@ def test_eigenlayer_beacon_claim(
         with database.user_write() as cursor:
             DBHistoryEvents(database).add_history_event(write_cursor=cursor, event=queue)
 
+    if case == 'anonymous':
+        completion = replace(completion, topics=[])
+    elif case == 'short_root':
+        completion = replace(completion, data=completion.data[1:])
+
     logs = [completion]
     pod = make_evm_address()
+    if case == 'known_other_pod':
+        assert isinstance(decoder := ethereum_transaction_decoder.decoders['Eigenlayer'], EigenlayerDecoder)  # noqa: E501
+        decoder.eigenpod_owner_mapping = {pod: other}
+
     if case != 'missing_log':
         logs.append(EvmTxReceiptLog(
             log_index=7 if post_slashing else 3,
             address=pod,
             topics=[
                 RESTAKED_BEACON_CHAIN_ETH_WITHDRAWN,
+                b'\x01' + address_to_bytes32(user)[1:] if case == 'bad_padding' else
                 address_to_bytes32(other if case in ('wrong_recipient', 'another_user') else user),
             ],
             data=(2 * 10**18).to_bytes(31 if case == 'truncated' else 32),
@@ -185,10 +197,19 @@ def test_eigenlayer_beacon_claim(
         tx_log=completion, transaction=tx, action_items=[],
         all_logs=sorted(logs, key=lambda x: x.log_index), decoded_events=receipts,
     ), strict=True)
+    if case in ('anonymous', 'short_root'):
+        assert not output.events
+        assert [event.serialize() for event in receipts] == before
+        return
+
     assert output.events is not None
     info, = output.events
     assert info.event_type == HistoryEventType.INFORMATIONAL
-    if case == 'paid' or (case == 'another_user' and not queued):
+    if (
+        case == 'paid' or
+        (case == 'another_user' and not queued) or
+        (case == 'known_other_pod' and not post_slashing)
+    ):
         receipt = receipts.pop()
         before.pop()
         assert receipt.event_type == HistoryEventType.TRANSFER
@@ -200,7 +221,10 @@ def test_eigenlayer_beacon_claim(
         assert info.notes == 'Complete eigenlayer withdrawal of ETH'
     elif queued and case in ('no_receipt', 'classified'):
         assert info.notes == 'Complete eigenlayer withdrawal of ETH'
-    elif queued and case in ('separate_completion', 'missing_log'):
+    elif queued and case in (
+        'separate_completion', 'missing_log', 'wrong_recipient', 'another_user', 'truncated',
+        'bad_padding', 'known_other_pod',
+    ):
         assert info.notes == 'Complete eigenlayer withdrawal of ETH as shares'
 
     assert [event.serialize() for event in receipts] == before

@@ -262,6 +262,9 @@ class EigenlayerDecoder(CliqueAirdropDecoderInterface, ReloadableDecoderMixin):
         return EvmDecodingOutput(events=[event], reload_decoders={'Eigenlayer'})
 
     def decode_eigenpod_delayed_withdrawals(self, context: DecoderContext) -> EvmDecodingOutput:
+        if not context.tx_log.topics:
+            return DEFAULT_EVM_DECODING_OUTPUT
+
         if context.tx_log.topics[0] == DELAYED_WITHDRAWALS_CREATED:
             return self.decode_eigenpod_delayed_withdrawals_created(context)
         elif context.tx_log.topics[0] == DELAYED_WITHDRAWALS_CLAIMED:
@@ -304,6 +307,7 @@ class EigenlayerDecoder(CliqueAirdropDecoderInterface, ReloadableDecoderMixin):
         if (
             len(context.tx_log.topics) != 1 or
             len(context.tx_log.data) != 96 or
+            context.tx_log.data[:12] != bytes(12) or
             not self.base.is_tracked(recipient := bytes_to_address(context.tx_log.data[:32])) or
             (amount := from_wei(int.from_bytes(context.tx_log.data[32:64]))) == ZERO
         ):
@@ -348,8 +352,8 @@ class EigenlayerDecoder(CliqueAirdropDecoderInterface, ReloadableDecoderMixin):
 
         return False
 
-    @staticmethod
     def _beacon_payout(
+            self,
             context: DecoderContext,
     ) -> tuple[ChecksumEvmAddress, ChecksumEvmAddress, FVal] | None:
         """The pod pays before the old completion log and after the slashing-era log.
@@ -373,9 +377,18 @@ class EigenlayerDecoder(CliqueAirdropDecoderInterface, ReloadableDecoderMixin):
             if (
                 entry.topics[0] == RESTAKED_BEACON_CHAIN_ETH_WITHDRAWN and
                 len(entry.topics) == 2 and
-                len(entry.topics[1]) == len(entry.data) == 32
+                len(entry.topics[1]) == len(entry.data) == 32 and
+                entry.topics[1][:12] == bytes(12)
             ):
-                return entry.address, bytes_to_address(entry.topics[1]), from_wei(int.from_bytes(entry.data))  # noqa: E501
+                recipient = bytes_to_address(entry.topics[1])
+                # The slashing-era manager withdraws to the staker from their own pod.
+                if (
+                    forward and
+                    self.eigenpod_owner_mapping.get(entry.address, recipient) != recipient
+                ):
+                    continue
+
+                return entry.address, recipient, from_wei(int.from_bytes(entry.data))
 
         return None
 
@@ -434,14 +447,11 @@ class EigenlayerDecoder(CliqueAirdropDecoderInterface, ReloadableDecoderMixin):
                 if withdrawal_strategy == BEACON_ETH_STRATEGY:
                     if (payout := self._beacon_payout(context)) is not None:
                         payer, recipient, amount = payout
-                        if (
-                            self.base.is_tracked(recipient) and
-                            recipient == withdrawal_event.extra_data.get('withdrawer', recipient)
-                        ):
-                            self._match_native_payout(context, payer, recipient, amount)
-                        # A pod payout rules out a shares-only completion even without its
-                        # internal transfer.
-                        matched_transfer = True
+                        if recipient == withdrawal_event.extra_data.get('withdrawer', recipient):
+                            if self.base.is_tracked(recipient):
+                                self._match_native_payout(context, payer, recipient, amount)
+                            # The pod proves payment even if internal transfers are missing.
+                            matched_transfer = True
                 else:
                     for event in context.decoded_events:
                         if (
@@ -729,13 +739,19 @@ class EigenlayerDecoder(CliqueAirdropDecoderInterface, ReloadableDecoderMixin):
 
     def decode_delegation(self, context: DecoderContext) -> EvmDecodingOutput:
         """Decode events that delegate shares increase or decrease of an asset to an operator"""
+        if not context.tx_log.topics:
+            return DEFAULT_EVM_DECODING_OUTPUT
+
         if context.tx_log.topics[0] == OPERATOR_SHARES_INCREASED:
             verb, preposition = 'Delegate', 'to'
         elif context.tx_log.topics[0] == OPERATOR_SHARES_DECREASED:
             verb, preposition = 'Undelegate', 'from'
         elif context.tx_log.topics[0] in (WITHDRAWAL_QUEUED, SLASHING_WITHDRAWAL_QUEUED):
             return self._decode_withdrawal_queued(context)
-        elif context.tx_log.topics[0] in (WITHDRAWAL_COMPLETED, SLASHING_WITHDRAWAL_COMPLETED):
+        elif (
+            context.tx_log.topics[0] in (WITHDRAWAL_COMPLETED, SLASHING_WITHDRAWAL_COMPLETED) and
+            len(context.tx_log.topics) == 1 and len(context.tx_log.data) == 32
+        ):
             return self._decode_withdrawal_completed(context)
         else:
             return DEFAULT_EVM_DECODING_OUTPUT
