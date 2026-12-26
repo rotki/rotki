@@ -7,6 +7,7 @@ The order in which lots are consumed is still decided by the same FIFO/LIFO/HIFO
 """
 from collections.abc import Hashable
 from dataclasses import dataclass
+from decimal import ROUND_DOWN, Decimal, Inexact, getcontext, localcontext
 from enum import StrEnum, auto
 from typing import TYPE_CHECKING, Any, Final, NamedTuple
 
@@ -23,7 +24,7 @@ from rotkehlchen.fval import FVal
 from rotkehlchen.types import CostBasisMethod, Price, Timestamp
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Sequence
 
     from rotkehlchen.assets.asset import Asset
     from rotkehlchen.db.settings import DBSettings
@@ -215,6 +216,78 @@ class ConsumedLot(NamedTuple):
         if self.lot.basis_source is not None:
             result['basis_source'] = self.lot.basis_source.value
         return result
+
+
+def sum_lot_amounts(lots: Sequence[ConsumedLot]) -> FVal:
+    """Sum source quantities without rounding small slices out of a covered transfer."""
+    if len(lots) <= 1:
+        return lots[0].amount if lots else ZERO
+
+    with localcontext() as ctx:
+        ctx.prec *= 2
+        ctx.traps[Inexact] = True
+        try:
+            return FVal._from_decimal(sum((entry.amount.num for entry in lots), ZERO.num))
+        except Inexact:
+            # Allow for the widest exponent gap and a carry when many slices are summed.
+            ctx.prec = max(entry.amount.num.adjusted() for entry in lots) - min(
+                int(entry.amount.num.as_tuple().exponent) for entry in lots
+            ) + len(str(len(lots))) + 1
+            return FVal._from_decimal(sum((entry.amount.num for entry in lots), ZERO.num))
+
+
+def scale_transferred_lots(
+        moved: list[ConsumedLot],
+        source_amount: FVal,
+        destination_amount: FVal,
+) -> tuple[list[ConsumedLot], FVal]:
+    """Return converted lots and the destination units without a source lot.
+
+    Multiplying each amount by a rounded ratio can leave dust even with one lot.
+    Allocate the shortfall alongside the known lots. Keep one common decimal scale
+    so consuming the lots in a different order still exhausts the exact total.
+    """
+    if source_amount <= ZERO:
+        return moved, ZERO
+    if not moved:
+        return [], destination_amount
+
+    unknown = max(ZERO, source_amount - sum_lot_amounts(moved))
+    if source_amount == destination_amount:
+        return moved, unknown
+
+    amounts = [entry.amount for entry in moved]
+    if unknown > ZERO:
+        amounts.append(unknown)
+
+    if len(amounts) == 1:
+        converted = [destination_amount]
+    else:
+        # Even at reduced precision the largest slice can fund one step per tiny lot.
+        digits = len(str(len(amounts)))
+        precision = max(getcontext().prec, 2 * digits + 1)
+        step = Decimal(1).scaleb(destination_amount.num.adjusted() - precision + 1)
+        with localcontext(prec=precision + digits + 1):
+            converted = [
+                FVal(max(step, (destination_amount * value / source_amount).num.quantize(
+                    step, rounding=ROUND_DOWN,
+                ))) for value in amounts
+            ]
+            largest = max(range(len(amounts)), key=amounts.__getitem__)
+            converted[largest] += destination_amount - sum(converted, start=ZERO)
+
+    missing = converted.pop() if unknown > ZERO else ZERO
+    # Dividing the cost of each lot by its rounded share can give two equal rates
+    # different priorities in the HIFO heap, changing which holding period applies.
+    totals: dict[FVal, tuple[FVal, FVal]] = {}
+    for entry, amount in zip(moved, converted, strict=True):
+        before, after = totals.get(entry.basis_per_unit, (ZERO, ZERO))
+        totals[entry.basis_per_unit] = (before + entry.amount, after + amount)
+    rates = {rate: rate * before / after for rate, (before, after) in totals.items()}
+    return [
+        entry._replace(amount=amount, basis_per_unit=rates[entry.basis_per_unit])
+        for entry, amount in zip(moved, converted, strict=True)
+    ], missing
 
 
 class SpendResult(NamedTuple):
@@ -459,7 +532,7 @@ class BucketLots[K: Hashable]:
             basis_per_unit=matched.event.rate if average_basis is None else average_basis,
             taxable=matched.taxable,
         ) for matched in info.matched_acquisitions if matched.amount > ZERO]
-        covered = sum((entry.amount for entry in consumed), start=ZERO)
+        covered = sum_lot_amounts(consumed)
         if isinstance(manager, AverageCostBasisMethod):
             if manager.current_amount == ZERO:
                 self._acb_sources.pop(bucket, None)
@@ -633,9 +706,12 @@ class BucketLots[K: Hashable]:
         assets, e.g. a token and its wrapped version. The lots are scaled to it, so that their
         total basis stays the same.
         """
-        ratio = ONE if destination_amount is None else destination_amount / amount
         moved = self.extract(source=source, asset=asset, amount=amount, event=event)
-        self.deposit_lots(destination=destination, moved=moved, ratio=ratio)
+        converted = moved
+        if destination_amount is not None and destination_amount != amount:
+            converted, _ = scale_transferred_lots(moved, amount, destination_amount)
+
+        self.deposit_lots(destination=destination, moved=converted)
         return moved
 
     def add_acb_sources(self, bucket: K, event_ids: Iterable[int]) -> None:

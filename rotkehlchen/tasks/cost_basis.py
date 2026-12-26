@@ -57,6 +57,8 @@ from rotkehlchen.accounting.cost_basis.lots import (
     CostBasisDirection,
     Eth2ReceiveBreakdown,
     Eth2TransferSlice,
+    scale_transferred_lots,
+    sum_lot_amounts,
 )
 from rotkehlchen.accounting.cost_basis.matched_transfers import (
     AssetMovementMatches,
@@ -1228,7 +1230,7 @@ class _CostBasisPass:
             transfer.allocate_debit(_leg_id(event), moved)
             if is_stale:
                 self.record_missing_cost_basis(
-                    event, bucket, event.amount, sum((lot.amount for lot in moved), start=ZERO),
+                    event, bucket, event.amount, sum_lot_amounts(moved),
                 )
                 self.add_row(
                     event, bucket, CostBasisDirection.SPEND, realized_pnl=ZERO,
@@ -1270,7 +1272,7 @@ class _CostBasisPass:
             for rank, leg in enumerate(transfer.inputs):
                 moved = transfer.debits[_leg_id(leg)]
                 basis = sum((lot.amount * lot.basis_per_unit for lot in moved), start=ZERO)
-                if basis <= ZERO or sum((lot.amount for lot in moved), start=ZERO) < leg.amount:
+                if basis <= ZERO or sum_lot_amounts(moved) < leg.amount:
                     transfer.weights = self._pool_market_values(transfer.inputs)
                     if not transfer.weights:
                         return
@@ -1302,7 +1304,7 @@ class _CostBasisPass:
                 if transfer.position is not None and transfer.position.fraction is not None
                 else leg.amount
             )
-            if (missing := input_amount - sum((lot.amount for lot in moved), start=ZERO)) > ZERO:
+            if (missing := input_amount - sum_lot_amounts(moved)) > ZERO:
                 sizes.append(((str(receipt.identifier), len(moved)), missing))
             quantities = allocate_proportional_total(amount, sizes, as_units=True)
             lot_fees = allocate_proportional_total(fee, sizes)
@@ -1698,27 +1700,23 @@ class _CostBasisPass:
             record_missing_for: tuple[HistoryBaseEntry, Bucket] | None = None,
     ) -> tuple[list[str], FVal]:
         """Deposit extracted lots into `destination`, adding a zero-basis lot for any shortfall."""
-        ratio = (
-            ONE if dest_amount == source_amount or source_amount <= ZERO
-            else dest_amount / source_amount
-        )
-        self.lots.deposit_lots(destination=destination, moved=moved, ratio=ratio)
+        converted, missing = scale_transferred_lots(moved, source_amount, dest_amount)
+        self.lots.deposit_lots(destination=destination, moved=converted)
         lot_ids = list(dict.fromkeys(entry.lot.lot_id for entry in moved))
-        covered = sum((entry.amount for entry in moved), start=ZERO)
-        if (unknown_amount := source_amount - covered) > ZERO:
+        if missing > ZERO:
             if record_missing_for is not None:
                 spend_event, issue_bucket = record_missing_for
                 self.record_missing_cost_basis(
                     event=spend_event,
                     bucket=issue_bucket,
                     requested_amount=source_amount,
-                    covered_amount=covered,
+                    covered_amount=sum_lot_amounts(moved),
                 )
             lot_ids.append(lot_id := str(received.identifier))
             self.lots.obtain(
                 bucket=destination,
                 lot_id=lot_id,
-                amount=unknown_amount * ratio,
+                amount=missing,
                 basis_per_unit=ZERO,
                 timestamp=ts_ms_to_sec(received.timestamp),
                 order=self.next_lot_order(),
@@ -2308,7 +2306,7 @@ class _CostBasisPass:
         )
         self._claimed_pair_ids.add(in_event.identifier)
         if is_stale:
-            if (covered := sum((entry.amount for entry in moved), start=ZERO)) < event.amount:
+            if (covered := sum_lot_amounts(moved)) < event.amount:
                 self.record_missing_cost_basis(
                     event=event,
                     bucket=source,
