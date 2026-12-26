@@ -2437,16 +2437,38 @@ class DBHistoryEvents:
         write_cursor.execute(query, bindings)
 
     @staticmethod
+    def has_only_customized_events(
+            cursor: DBCursor,
+            tx_ref: bytes,
+            location: LocationIdentifier,
+    ) -> bool:
+        """An address purge retains just the edits. A subsequent sync must fill in siblings."""
+        return cursor.execute(
+            'SELECT 1 FROM chain_events_info C '
+            'CROSS JOIN history_events H ON H.identifier=C.identifier '
+            'LEFT JOIN history_events_mappings M ON M.parent_identifier=C.identifier '
+            'AND M.name=? AND M.value IN (?, ?) WHERE C.tx_ref=? AND H.location=? '
+            'AND (M.value IS NULL OR M.value=?) LIMIT 1',
+            (*_PROTECTED_EVENT_BINDINGS, tx_ref, location, HistoryMappingState.MATCHED.serialize_for_db()),  # noqa: E501
+        ).fetchone() is None
+
+    @staticmethod
     def get_protected_tx_refs(
             cursor: DBCursor,
             tx_refs: Sequence[bytes],
             location: LocationIdentifier,
+            delete_customized: bool = False,
     ) -> set[bytes]:
         """Get the requested transaction references with edited or matched events.
 
         A transaction can span groups, and several transactions can share a block group.
         Start from the requested references so a single refresh does not scan all edits.
+        Resetting customizations does not authorize removal of asset movement matches.
         """
+        bindings = (
+            (HISTORY_MAPPING_KEY_STATE, None, HistoryMappingState.MATCHED.serialize_for_db())
+            if delete_customized else _PROTECTED_EVENT_BINDINGS
+        )
         protected: set[bytes] = set()
         for chunk, placeholders in get_query_chunks(tx_refs):
             protected.update(row[0] for row in cursor.execute(
@@ -2455,7 +2477,7 @@ class DBHistoryEvents:
                 'CROSS JOIN history_events_mappings M ON M.parent_identifier=C.identifier '
                 f'WHERE C.tx_ref IN ({placeholders}) AND H.location=? '
                 'AND M.name=? AND M.value IN (?, ?)',
-                (*chunk, location, *_PROTECTED_EVENT_BINDINGS),
+                (*chunk, location, *bindings),
             ))
 
         return protected

@@ -9,6 +9,7 @@ from more_itertools import peekable
 
 from rotkehlchen.api.websockets.typedefs import ProgressUpdateSubType, WSMessageType
 from rotkehlchen.chain.discovery import discover_submodules
+from rotkehlchen.chain.solana.types import SolanaTransaction
 from rotkehlchen.concurrency import checkpoint
 from rotkehlchen.db.cache import DBCacheDynamic
 from rotkehlchen.db.constants import TX_DECODED, TX_SPAM
@@ -34,7 +35,6 @@ if TYPE_CHECKING:
 
     from rotkehlchen.assets.asset import AssetWithOracles
     from rotkehlchen.chain.solana.rpc import Signature
-    from rotkehlchen.chain.solana.types import SolanaTransaction
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.drivers.sqlite import DBCursor
     from rotkehlchen.db.filtering import (
@@ -395,26 +395,40 @@ class TransactionDecoder[
             delete_customized: bool,
     ) -> list[T_Event] | None:
         """Load cached or preserved events. Return None only when decoding should proceed."""
-        if ignore_cache is False:
+        if not ignore_cache:
             with self.database.conn.read_ctx() as cursor:
-                if cursor.execute(
-                    f'SELECT 1 FROM {self.tx_mappings_table} WHERE tx_id=? AND value=?',
-                    (transaction.get_or_query_db_id(cursor), TX_DECODED),
-                ).fetchone() is None:
+                # The indexed fallback detects a missing marker without a separate query
+                # or a write transaction for each new transaction in a pending batch.
+                if (row := cursor.execute(
+                    f'SELECT 1 FROM {self.tx_mappings_table} WHERE tx_id=? AND value=? '
+                    'UNION ALL SELECT 0 FROM chain_events_info WHERE tx_ref=? LIMIT 1',
+                    (transaction.get_or_query_db_id(cursor), TX_DECODED, bytes(tx_ref)),
+                ).fetchone()) is None:
                     return None
 
-                return self.dbevents.get_history_events_internal(  # type: ignore[call-overload]
-                    cursor=cursor,
-                    filter_query=self._make_event_filter_query(tx_ref),
-                )
+                if row[0] == 1:
+                    return self.dbevents.get_history_events_internal(  # type: ignore[call-overload]
+                        cursor=cursor,
+                        filter_query=self._make_event_filter_query(tx_ref),
+                    )
 
         with self.database.user_write() as write_cursor:
             tx_id = transaction.get_or_query_db_id(write_cursor)
-            if not delete_customized and self.dbevents.get_protected_tx_refs(
+            if self.dbevents.get_protected_tx_refs(
                 cursor=write_cursor,
                 tx_refs=[bytes(tx_ref)],
                 location=location,
+                delete_customized=delete_customized,
             ):
+                # A failed Solana transaction only ever produces a fee, so there are no
+                # missing siblings to restore even if the fee is the only saved edit.
+                if (
+                    not ignore_cache and
+                    (not isinstance(transaction, SolanaTransaction) or transaction.success) and
+                    self.dbevents.has_only_customized_events(write_cursor, bytes(tx_ref), location)
+                ):
+                    return None
+
                 # A refetch can give the same transaction a new DB id. Keep it decoded so a
                 # later background pass cannot insert new indices alongside the saved events.
                 write_cursor.execute(
@@ -425,6 +439,9 @@ class TransactionDecoder[
                     cursor=write_cursor,
                     filter_query=self._make_event_filter_query(tx_ref),
                 )
+
+            if not ignore_cache:
+                return None
 
             self.dbevents.delete_events_by_tx_ref(
                 write_cursor=write_cursor,

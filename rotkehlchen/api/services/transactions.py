@@ -597,6 +597,25 @@ class TransactionsService:
             delete_custom: bool,
             custom_indexers_order: list[EvmIndexer] | None = None,
     ) -> ApiResult:
+        # Check the whole request before refetching or deleting any saved transactions.
+        with self.rotkehlchen.data.db.conn.read_ctx() as cursor:
+            if protected := DBHistoryEvents.get_protected_tx_refs(
+                cursor=cursor,
+                tx_refs=[bytes(ref) for ref in tx_refs],
+                location=location_from_chain(chain),
+                delete_customized=delete_custom,
+            ):
+                blocked = next(ref for ref in tx_refs if bytes(ref) in protected)
+                return FailResult(
+                    f'Cannot redecode transaction {blocked!s} with ' + (
+                        'matched events. Remove the match first.' if delete_custom else
+                        'customized or matched events. Review the edits and matches first.'
+                    ),
+                    HTTPStatus.CONFLICT,
+                    FailureCause.INVALID_INPUT,
+                    result=False,
+                )
+
         failure: FailResult | None = None
         indexer_order_customized = (
             CachedSettings().evm_indexers_order_override_var.set(tuple(custom_indexers_order))
