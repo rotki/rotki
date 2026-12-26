@@ -205,6 +205,12 @@ def run_history(
         'event_ids': info.event_ids,
         'taxable': info.rule.taxable,
         'linked_setting': info.links.get('taxable'),
+        'accounting_treatment': (
+            treatment.serialize() if (treatment := info.rule.accounting_treatment) else None
+        ),
+        'count_cost_basis_pnl': info.rule.count_cost_basis_pnl,
+        'count_entire_amount_spend': info.rule.count_entire_amount_spend,
+        'links': info.links,
     } for info in DBAccountingRules(database).query_rules(
         AccountingRulesFilterQuery.make(),
     )[0] if not info.is_event_specific or info.event_ids]

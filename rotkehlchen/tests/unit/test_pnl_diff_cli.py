@@ -125,7 +125,7 @@ def test_pnl_replay_from_saved_reports(
         rule=BaseEventSettings(
             taxable=True, count_entire_amount_spend=False, count_cost_basis_pnl=True,
         ),
-        links={},
+        links={'count_cost_basis_pnl': 'include_crypto2crypto'},
         event_ids=[identifier],
     )
     GlobalDBHandler.add_historical_prices([
@@ -205,7 +205,11 @@ def test_pnl_replay_from_saved_reports(
         answers=('25', '0', 'Deliberate negative control'),
     )
     assert negative.returncode == 1, (negative.stdout, negative.stderr)
-    assert f'Event override #{override} receive/reward None taxable=True' in negative.stdout
+    assert (
+        f'Event override #{override} receive/reward None taxable=True '
+        'count_cost_basis_pnl=True via include_crypto2crypto '
+        f'count_entire_amount_spend=False treatment=none events=[{identifier}]'
+    ) in negative.stdout
     assert 'legacy=differs history=differs' in negative.stdout
     rerun = _cli(
         db_password, 'replay', '--run', tmp_path, '--against', 'candidate', '--label', 'again',
@@ -458,6 +462,47 @@ def test_pnl_diff_legacy_callback(
     # Only the interest is realized. The non-taxable return of principal adds inventory.
     assert [entry['pnl']['taxable'] for entry in group['before_entries']] == ['20']
     assert {e['counterparty'] for e in group['before_entries']} == {CPT_AAVE_V2}
+    # The DAI case has no contribution for the aDAI spent in the same transaction.
+    review = _cli(db_password, 'review', '--run', output, '--case', '1')
+    assert review.returncode == 0, (review.stdout, review.stderr)
+    assert "spend/return wrapped 'aave-v2' taxable=False" in review.stdout
+    assert 'spend/return wrapped None taxable=False' in review.stdout
+    assert 'trade/spend None taxable=' not in review.stdout  # Earlier purchase only.
+    rules = json.loads((output / 'history.json').read_text())['details']['profile_rules']
+    assert any(
+        rule['kind'] == 'trade/spend' and rule['accounting_treatment'] == 'swap'
+        for rule in rules
+    )
+
+
+def test_pnl_review_related_rules(capsys: pytest.CaptureFixture[str]) -> None:
+    """Distinguish old captures from explicit nulls and limit overrides to this group."""
+    old = {
+        'kind': 'spend/return wrapped', 'counterparty': None, 'event_ids': None,
+        'taxable': False, 'linked_setting': 'include_crypto2crypto',
+    }
+    group: dict[str, Any] = {'before_entries': [], 'after_entries': []}
+    sources: dict[int, tuple[str, str | None]] = {7: ('spend/return wrapped', CPT_AAVE_V2)}
+    pnl_review._show_rules(group=group, rules=[{**old, 'id': 1}], sources=sources)
+    assert capsys.readouterr().out.strip() == (
+        'Related rule #1 spend/return wrapped None taxable=False via include_crypto2crypto '
+        'treatment=not recorded'
+    )
+    pnl_review._show_rules(
+        group=group,
+        rules=[
+            {
+                **old, 'id': 2, 'event_ids': [7, 9], 'linked_setting': None,
+                'accounting_treatment': 'basis transfer',
+            },
+            {**old, 'id': 3, 'event_ids': [8]},
+        ],
+        sources=sources,
+    )
+    assert capsys.readouterr().out.strip() == (
+        'Event override #2 spend/return wrapped None taxable=False treatment=basis transfer '
+        'events=[7]'
+    )
 
 
 @REQUIRES_LEGACY

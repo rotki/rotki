@@ -116,7 +116,8 @@ def _source_events(
         root: Path,
         group: dict[str, Any],
         currency: str,
-) -> set[int]:
+) -> dict[int, tuple[str, str | None]]:
+    """Return all source legs by ID, excluding transactions printed for context."""
     asset, _, identifier = _KEY(group)
     source = args.run / REVIEW_DB_NAME
     with (
@@ -153,33 +154,43 @@ def _source_events(
             if price_key in prices.quotes:
                 price = prices.quotes[price_key]
                 print(f'    Recorded quote in {currency}: {price or "missing"}')
-    return {row[0] for row in original}
+    return {row[0]: (f'{row[5]}/{row[6]}', row[9]) for row in original}
 
 
 def _show_rules(
         group: dict[str, Any],
         rules: list[dict[str, Any]],
-        sources: set[int],
+        sources: dict[int, tuple[str, str | None]],
 ) -> None:
-    """Include reward rules even if a non-taxable reward produced no contribution."""
+    """A different leg can determine pairing without producing a contribution for this asset."""
     entries = [*group['before_entries'], *group['after_entries']]
-    kinds = {(row['kind'], row['counterparty']) for row in entries}
+    kinds = set(sources.values())
+    kinds.update((row['kind'], row['counterparty']) for row in entries)
     for kind, counterparty in tuple(kinds):
         kinds.add((kind, None))
         if counterparty is not None:
             kinds.update((('receive/reward', counterparty), ('receive/reward', None)))
     for rule in rules:
+        events = ''
         if (event_ids := rule['event_ids']) is not None:
-            if sources.isdisjoint(event_ids):
+            if not (matched := sources.keys() & event_ids):
                 continue
             scope = 'Event override'
+            events = f' events={sorted(matched)}'
         elif (rule['kind'], rule['counterparty']) in kinds:
             scope = 'Related rule'
         else:
             continue
-        setting = f" via {rule['linked_setting']}" if rule['linked_setting'] else ''
+        links = rule.get('links') or {'taxable': rule.get('linked_setting')}
+        fields = []
+        for field in ('taxable', 'count_cost_basis_pnl', 'count_entire_amount_spend'):
+            if field in rule:
+                setting = f' via {link}' if (link := links.get(field)) else ''
+                fields.append(f'{field}={rule[field]}{setting}')
+        # A recorded null is an explicit absence of treatment. Older reports omitted it.
+        treatment = rule.get('accounting_treatment', 'not recorded') or 'none'
         print(f"{scope} #{rule['id']} {rule['kind']} {rule['counterparty']!r} "
-              f"taxable={rule['taxable']}{setting}")
+              f"{' '.join(fields)} treatment={treatment}{events}")
 
 
 def _provisional_details(directory: Path, manifest: dict[str, Any]) -> dict[str, Any]:
