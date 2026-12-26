@@ -7,6 +7,13 @@ This changelog documents API changes, schema modifications, and other developer-
 Unreleased
 ==========
 
+Customized event duplicates
+---------------------------
+
+The automatic cleanup endpoint now preserves every event in a group listed in
+``manual_review_group_ids``, including exact matches in that group. The request
+and response formats are unchanged.
+
 The Graph delegation accounting
 -------------------------------
 
