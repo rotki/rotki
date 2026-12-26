@@ -799,6 +799,17 @@ def test_pnl_non_taxable_receipts(
     assert diff['one_sided_groups']['before_only'] == []
 
 
+def test_pnl_unpriced_receipt_lookup_by_event(database: DBHandler) -> None:
+    """Each missing price should look up its event even when many receipts share an asset."""
+    with database.conn.read_ctx() as cursor:
+        with patch.object(cursor, 'execute', wraps=cursor.execute) as execute:
+            history._unpriced_receipts(cursor, through=ts_ms(10))
+
+        statement, bindings = execute.call_args.args
+        plan = [row[3] for row in cursor.execute(f'EXPLAIN QUERY PLAN {statement}', bindings)]
+        assert any('SEARCH b ' in step and 'event_identifier=?' in step for step in plan), plan
+
+
 @pytest.mark.parametrize('wallet_based', [False, True])
 def test_pnl_unpriced_receipt_through_transfer(
         database: DBHandler,
