@@ -1,11 +1,27 @@
 import logging
 from typing import TYPE_CHECKING, Any
 
+from rotkehlchen.assets.utils import token_normalized_value
 from rotkehlchen.chain.decoding.types import CounterpartyDetails
+from rotkehlchen.chain.evm.constants import REWARD_PAID_TOPIC_V2
+from rotkehlchen.chain.evm.decoding.constants import STAKED, WITHDRAWN
 from rotkehlchen.chain.evm.decoding.interfaces import MerkleClaimDecoderInterface
+from rotkehlchen.chain.evm.decoding.structures import (
+    DEFAULT_EVM_DECODING_OUTPUT,
+    DecoderContext,
+    EvmDecodingOutput,
+)
+from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.logging import RotkehlchenLogsAdapter
+from rotkehlchen.utils.misc import bytes_to_address
 
-from .constants import CPT_HARVEST_FINANCE, GRAIN_TOKEN_ID, HARVEST_GRAIN_CLAIM
+from .constants import (
+    CPT_HARVEST_FINANCE,
+    FARM_TOKEN_ID,
+    GRAIN_TOKEN_ID,
+    HARVEST_GRAIN_CLAIM,
+    HARVEST_REWARD_POOLS,
+)
 
 if TYPE_CHECKING:
     from rotkehlchen.types import ChecksumEvmAddress
@@ -15,6 +31,58 @@ log = RotkehlchenLogsAdapter(logger)
 
 
 class HarvestFinanceDecoder(MerkleClaimDecoderInterface):
+
+    def _decode_staking_pool(
+            self,
+            context: DecoderContext,
+            share_id: str,
+    ) -> EvmDecodingOutput:
+        if (
+            len(context.tx_log.topics) != 2 or
+            len(context.tx_log.topics[1]) != 32 or
+            (topic := context.tx_log.topics[0]) not in (STAKED, WITHDRAWN, REWARD_PAID_TOPIC_V2) or
+            len(context.tx_log.data) != 32 or
+            (raw_amount := int.from_bytes(context.tx_log.data)) == 0 or
+            not self.base.is_tracked(user := bytes_to_address(context.tx_log.topics[1]))
+        ):
+            return DEFAULT_EVM_DECODING_OUTPUT
+
+        asset_id = FARM_TOKEN_ID if topic == REWARD_PAID_TOPIC_V2 else share_id
+        direction = HistoryEventType.SPEND if topic == STAKED else HistoryEventType.RECEIVE
+        matched = None
+        for event in context.decoded_events:
+            if (
+                event.event_type == direction and
+                event.event_subtype == HistoryEventSubType.NONE and
+                event.counterparty is None and
+                event.address == context.tx_log.address and
+                event.location_label == user and
+                event.asset.identifier == asset_id and
+                event.amount == token_normalized_value(raw_amount, event.asset.resolve_to_evm_token())  # noqa: E501
+            ):
+                if matched is not None:
+                    return DEFAULT_EVM_DECODING_OUTPUT  # ambiguous payment
+
+                matched = event
+
+        if matched is None:
+            return DEFAULT_EVM_DECODING_OUTPUT
+
+        matched.counterparty = CPT_HARVEST_FINANCE
+        if topic == REWARD_PAID_TOPIC_V2:
+            matched.event_subtype = HistoryEventSubType.REWARD
+            matched.notes = f'Claim {matched.amount} FARM from Harvest Finance'
+        else:
+            matched.event_type = HistoryEventType.STAKING
+            symbol = matched.asset.resolve_to_asset_with_symbol().symbol
+            if topic == STAKED:
+                matched.event_subtype = HistoryEventSubType.DEPOSIT_ASSET
+                matched.notes = f'Stake {matched.amount} {symbol} in Harvest Finance'
+            else:
+                matched.event_subtype = HistoryEventSubType.REMOVE_ASSET
+                matched.notes = f'Unstake {matched.amount} {symbol} from Harvest Finance'
+
+        return DEFAULT_EVM_DECODING_OUTPUT
 
     # -- DecoderInterface methods
 
@@ -28,6 +96,10 @@ class HarvestFinanceDecoder(MerkleClaimDecoderInterface):
                 'GRAIN from the harvest finance hack compensation airdrop',  # notes suffix
                 'grain',
             ),
+            **{
+                address: (self._decode_staking_pool, share_id)
+                for address, share_id in HARVEST_REWARD_POOLS.items()
+            },
         }
 
     @staticmethod
