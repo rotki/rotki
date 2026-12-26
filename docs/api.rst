@@ -15113,6 +15113,25 @@ Export the PnL report of history events
 
    :reqjson string[optional] directory_path: An existing directory to write the files to. If missing the response is the file to download.
 
+   The CSV files for PnL events and lot disposals include a ``basis_status`` column. A numeric
+   gain can depend on an acquisition whose price is still missing, even before the selected period.
+   This includes missing prices for a swap or a fee included in the acquisition cost. If the fee
+   is expensed separately, its missing price does not mark the acquired asset's cost as provisional.
+   An empty cell means no such dependency was identified. Check ``tax_status`` and the report's
+   data issues separately for unpriced disposals and missing acquisitions.
+
+   - ``provisional`` identifies a disposal or lot using an acquisition with an open missing-price
+     issue. The event row includes ``unpriced_basis_amount`` in disposed units and the original
+     acquisition IDs in ``unpriced_basis_event_ids``, separated by commas. Lot rows show the units
+     and source in ``amount_disposed`` and ``acquired_event_id``.
+   - ``provisional_shared`` means an unpriced reward shares an ID with uncovered principal.
+     The event lists the source IDs and leaves the affected quantity empty.
+   - ``provisional_pool`` means a missing price contributed to the average cost of the pool.
+     Both attribution columns are empty because the average applies across the pool.
+
+   The flags leave the calculated amounts unchanged. Correct the missing price and recalculate
+   cost basis before exporting again.
+
    **Example Response**:
 
    The response when a ``directory_path`` is given.
