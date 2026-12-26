@@ -16,7 +16,7 @@ from rotkehlchen.chain.evm.decoding.structures import (
 )
 from rotkehlchen.chain.evm.decoding.weth.constants import CPT_WETH
 from rotkehlchen.constants.assets import A_ETH
-from rotkehlchen.constants.misc import ZERO
+from rotkehlchen.constants.misc import ONE, ZERO
 from rotkehlchen.constants.resolver import evm_address_to_identifier
 from rotkehlchen.errors.asset import UnknownAsset, WrongAssetType
 from rotkehlchen.globaldb.handler import GlobalDBHandler
@@ -49,6 +49,15 @@ logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
 
 
+def _is_valid_base_log(tx_log: EvmTxReceiptLog) -> bool:
+    """Supply, Withdraw and the associated Transfer have two addresses and a nonzero amount."""
+    return (
+        len(tx_log.topics) == 3 and
+        all(len(topic) == 32 and topic[:12] == bytes(12) for topic in tx_log.topics[1:]) and
+        len(tx_log.data) == 32 and tx_log.data != bytes(32)
+    )
+
+
 class Compoundv3CommonDecoder(EvmDecoderInterface):
 
     def __init__(
@@ -74,7 +83,10 @@ class Compoundv3CommonDecoder(EvmDecoderInterface):
         # The market instance bound to the decoder can predate an asset update. Only the
         # shared resolver cache is invalidated when an underlying mapping changes.
         try:
-            if not (tokens := compound_token.resolve_to_evm_token().underlying_tokens):
+            if (
+                len(tokens := compound_token.resolve_to_evm_token().underlying_tokens) != 1 or
+                tokens[0].weight != ONE
+            ):
                 return None
 
             return Asset(tokens[0].get_identifier(compound_token.chain_id)).resolve_to_evm_token()
@@ -136,7 +148,7 @@ class Compoundv3CommonDecoder(EvmDecoderInterface):
         """Match a Comet supply or withdrawal with its base asset and any share mint or burn."""
         if (underlying := self._get_compound_underlying_token(compound_token)) is None:
             log.error(
-                'Missing Compound v3 underlying for %s in %s',
+                'Missing or ambiguous Compound v3 underlying for %s in %s',
                 compound_token, context.transaction.tx_hash,
             )
             return DEFAULT_EVM_DECODING_OUTPUT
@@ -173,29 +185,28 @@ class Compoundv3CommonDecoder(EvmDecoderInterface):
             )
             return DEFAULT_EVM_DECODING_OUTPUT
 
-        event.counterparty = CPT_COMPOUND_V3
-        symbol = event.asset.symbol_or_name()
-        # A second operation for the same owner can mint or burn the same market's
-        # shares. Only match the transfer following this movement, up to the next one.
+        # Comet emits shares immediately after Supply or Withdraw. A later transferBase
+        # can mint or burn for the same owner without another Supply or Withdraw log.
         share_log_index = None
         for tx_log in context.all_logs:
-            if (
-                tx_log.log_index <= context.tx_log.log_index or
-                tx_log.address != compound_token.evm_address or not tx_log.topics
-            ):
+            if tx_log.log_index <= context.tx_log.log_index:
                 continue
-            if tx_log.topics[0] in (COMPOUND_V3_SUPPLY, WITHDRAW_TOPIC, COMPOUND_V3_ABSORB_DEBT):
-                break
-
             if (
-                len(tx_log.topics) == 3 and
-                tx_log.topics[0] == ERC20_OR_ERC721_TRANSFER and
-                tx_log.topics[2 if supply else 1] == share_owner and
-                bytes_to_address(tx_log.topics[1 if supply else 2]) == ZERO_ADDRESS
+                tx_log.log_index == context.tx_log.log_index + 1 and
+                tx_log.address == compound_token.evm_address and tx_log.topics and
+                tx_log.topics[0] == ERC20_OR_ERC721_TRANSFER
             ):
-                share_log_index = tx_log.log_index
-                break
+                if not _is_valid_base_log(tx_log):
+                    return DEFAULT_EVM_DECODING_OUTPUT
+                if (
+                    tx_log.topics[2 if supply else 1] == share_owner and
+                    tx_log.topics[1 if supply else 2] == bytes(32)
+                ):
+                    share_log_index = tx_log.log_index
+            break
 
+        symbol = event.asset.symbol_or_name()
+        event.counterparty = CPT_COMPOUND_V3
         if share_log_index is None:
             if supply:
                 event.event_subtype = HistoryEventSubType.PAYBACK_DEBT
@@ -470,6 +481,12 @@ class Compoundv3CommonDecoder(EvmDecoderInterface):
             compound_token: EvmToken,
     ) -> EvmDecodingOutput:
         """Decode a compound v3 token movement"""
+        if len(context.tx_log.topics) < 3 or (
+            context.tx_log.topics[0] in (COMPOUND_V3_SUPPLY, WITHDRAW_TOPIC) and
+            not _is_valid_base_log(context.tx_log)
+        ):
+            return DEFAULT_EVM_DECODING_OUTPUT
+
         if context.tx_log.topics[0] in {COMPOUND_V3_ABSORB_COLLATERAL, COMPOUND_V3_ABSORB_DEBT}:
             return self._decode_absorb(context=context, compound_token=compound_token)
 
