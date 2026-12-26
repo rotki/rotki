@@ -71,6 +71,13 @@
         "redetect": "Re-detect tokens"
       }
     },
+    "detect_uniswap_v3": {
+      "choose": "Choose a chain to search",
+      "empty": "No Uniswap V3 positions found on {chain}.",
+      "found": "Found one position on {chain}. | Found {count} positions on {chain}.",
+      "searching": "Searching {chain}…",
+      "title": "Find Uniswap V3 positions"
+    },
     "detected": {
       "chip": "New",
       "tooltip": "Account detection added this address on {chains}. Click to dismiss."

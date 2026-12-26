@@ -96,6 +96,7 @@ from rotkehlchen.api.v1.schemas import (
     DeletePremiumDeviceSchema,
     DeleteRemoteBackupSchema,
     DetectTokensSchema,
+    DetectUniswapV3PositionsSchema,
     EditAccountingRuleSchema,
     EditHistoryEventSchema,
     EditPremiumDeviceSchema,
@@ -3567,6 +3568,22 @@ class AllNamesResource(BaseMethodView):
             addresses: list[OptionalChainAddress],
     ) -> Response:
         return self.rest_api.search_for_names_everywhere(chain_addresses=addresses)
+
+
+class DetectUniswapV3PositionsResource(BaseMethodView):
+    @require_loggedin_user()
+    @use_kwargs(DetectUniswapV3PositionsSchema(), location='json_and_view_args')
+    def post(
+            self,
+            blockchain: SUPPORTED_EVM_CHAINS_TYPE,
+            address: ChecksumEvmAddress,
+            async_query: bool,
+    ) -> Response:
+        return self.rest_api.detect_uniswap_v3_positions(
+            blockchain=blockchain,
+            address=address,
+            async_query=async_query,
+        )
 
 
 class DetectTokensResource(BaseMethodView):

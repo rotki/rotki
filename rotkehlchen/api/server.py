@@ -105,6 +105,7 @@ from rotkehlchen.api.v1.resources import (
     DBSnapshotsResource,
     DefiMetadataResource,
     DetectTokensResource,
+    DetectUniswapV3PositionsResource,
     EnsAvatarsResource,
     ERC20TokenInfo,
     Eth2StakePerformanceResource,
@@ -420,6 +421,10 @@ URLS_V1: URLS = [
     ('/services/gnosispay/migration', GnosisPaySafeMigrationResource),
     ('/blockchains/<string:blockchain>/nodes', RpcNodesResource),
     ('/blockchains/<string:blockchain>/tokens/detect', DetectTokensResource),
+    (
+        '/blockchains/<string:blockchain>/uniswap/v3/positions/detect',
+        DetectUniswapV3PositionsResource,
+    ),
     ('/blockchains/<string:blockchain>/xpub', BTCXpubResource),
     ('/assets', OwnedAssetsResource),
     ('/assets/types', AssetsTypesResource),

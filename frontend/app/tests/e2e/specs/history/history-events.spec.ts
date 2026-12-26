@@ -1,4 +1,4 @@
-import { type APIRequestContext, expect, type Locator } from '@playwright/test';
+import { expect, type Locator } from '@playwright/test';
 import {
   assetMovementEventFixture,
   ethBlockEventFixture,
@@ -16,9 +16,8 @@ import {
 } from '../../fixtures/history-events';
 import { cleanupContext, createLoggedInContext, type LoginOptions, type SharedTestContext, test } from '../../fixtures/test-fixtures';
 import { waitForNoRunningTasks } from '../../helpers/api';
-import { apiAddBlockchainAccount } from '../../helpers/blockchain-accounts-api';
 import { TIMEOUT_MEDIUM } from '../../helpers/constants';
-import { seedEvmTransaction, seedHistoricPrices } from '../../helpers/seed-db';
+import { seedBlockchainAccounts, seedEvmTransaction, seedHistoricPrices } from '../../helpers/seed-db';
 import { EVENT_ROW, MOVEMENT_ROW, SWAP_ROW } from '../../pages/history-event-rows';
 import { HistoryEventsPage } from '../../pages/history-events-page';
 import { PillFilterBar } from '../../pages/pill-filter-bar';
@@ -48,18 +47,6 @@ const LOGIN_OPTIONS = {
   rpcMockCassette: 'history-events',
 } satisfies LoginOptions;
 
-/**
- * Tracks the address the withdrawal fixture pays out to, which its row needs to reach the table.
- *
- * @remarks
- * The events query drops an eth withdrawal event whose withdrawal address is not a tracked ethereum
- * account. The address is added after login, not seeded: an address the fetch lane sees at login is
- * one it queries transactions for, and that outlives the test timeout.
- */
-async function trackWithdrawalAddress(request: APIRequestContext): Promise<void> {
-  await apiAddBlockchainAccount(request, ethWithdrawalEventFixture.withdrawalAddress);
-}
-
 test.describe.serial('history events', () => {
   let ctx: SharedTestContext;
   let page: HistoryEventsPage;
@@ -81,9 +68,14 @@ test.describe.serial('history events', () => {
   let withdrawalRow: Locator;
 
   test.beforeAll(async ({ browser, request }) => {
-    seedHistoricPrices(TEST_PRICE_ENTRIES, TEST_EVENT_TIMESTAMP);
-    ctx = await createLoggedInContext(browser, request, LOGIN_OPTIONS);
-    await trackWithdrawalAddress(request);
+    ctx = await createLoggedInContext(browser, request, {
+      ...LOGIN_OPTIONS,
+      seed: (username) => {
+        seedHistoricPrices(TEST_PRICE_ENTRIES, TEST_EVENT_TIMESTAMP);
+        // History hides withdrawals paid to untracked addresses.
+        seedBlockchainAccounts(username, [ethWithdrawalEventFixture.withdrawalAddress], { disableQueries: true });
+      },
+    });
 
     page = new HistoryEventsPage(ctx.sharedPage);
   });

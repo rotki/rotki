@@ -1,4 +1,5 @@
 import logging
+import sys
 from abc import ABC
 from collections import Counter, defaultdict, deque
 from dataclasses import dataclass
@@ -20,6 +21,7 @@ from rotkehlchen.chain.evm.proxies_inquirer import ProxyType
 from rotkehlchen.chain.evm.types import WeightedNode, asset_id_is_evm_token
 from rotkehlchen.constants import DEFAULT_BALANCE_LABEL, ONE, ZERO
 from rotkehlchen.constants.resolver import evm_address_to_identifier, tokenid_to_collectible_id
+from rotkehlchen.db.constants import EVM_ACCOUNTS_DETAILS_TOKENS
 from rotkehlchen.db.settings import CachedSettings
 from rotkehlchen.errors.asset import UnknownAsset, WrongAssetType
 from rotkehlchen.errors.cause import FailureCause
@@ -59,6 +61,7 @@ from .constants import (
     ZERO_ADDRESS,
 )
 from .contracts import EvmContract
+from .decoding.uniswap.v3.constants import UNISWAP_V3_NFT_MANAGER_ADDRESSES
 from .nft_prices import find_nft_token_prices
 
 if TYPE_CHECKING:
@@ -707,13 +710,17 @@ class EvmTokens(ABC):  # noqa: B024
         """Add to the detected tokens the ERC-721 tokens that the given addresses own.
 
         The candidates of each address are the tokens it holds according to its events, and
-        its `extra_candidates`. The chain tells which of them it owns.
+        its `extra_candidates`, and previously detected Uniswap V3 positions. The chain
+        tells which of them it owns.
 
         Returns the detected tokens and the result of the ownership queries of all addresses.
         """
         all_results = NftBalancesResult(balances={}, unknown=set())
         historical_balance_manager = HistoricalBalancesManager(self.db)
         assets_to_check = tuple(Asset(x.identifier) for x in tokens_to_check)
+        chain_id = self.evm_inquirer.chain_id
+        manager = UNISWAP_V3_NFT_MANAGER_ADDRESSES.get(chain_id)
+        position_ids = {x.identifier for x in tokens_to_check if x.address == manager}
         for address in addresses:
             # a dict instead of a set to keep the order
             candidates = dict.fromkeys(
@@ -728,12 +735,25 @@ class EvmTokens(ABC):  # noqa: B024
                             address=address,
                         ),
                     )
-                except (NotFoundError, DeserializationError) as e:
+                except NotFoundError:
+                    pass  # Positions discovered on demand may have no local history.
+                except DeserializationError as e:
                     log.error(
                         'Failed to get erc721 token balances for %s due to %s. Skipping.',
                         address,
                         e,
                     )
+
+            # Append cache-only positions so a warm cache preserves the history multicall order.
+            if manager is not None and position_ids:
+                with self.db.conn.read_ctx() as cursor:
+                    candidates.update(dict.fromkeys(
+                        EvmToken(identifier) for (identifier,) in cursor.execute(
+                            'SELECT value FROM evm_accounts_details WHERE account=? AND '
+                            'chain_id=? AND key=? AND value GLOB ?',
+                            self._position_cache_filter(address, manager),
+                        ) if identifier in position_ids
+                    ))
 
             if len(candidates) == 0:
                 continue
@@ -976,6 +996,122 @@ class EvmTokens(ABC):  # noqa: B024
                 write_cursor=write_cursor,
                 blockchain=self.evm_inquirer.blockchain,
             )
+
+    def _position_cache_filter(
+            self,
+            address: ChecksumEvmAddress,
+            manager: ChecksumEvmAddress,
+    ) -> tuple[ChecksumEvmAddress, int, str, str]:
+        """Restrict the cache read or replacement to this owner's NFTs from one manager."""
+        chain_id = self.evm_inquirer.chain_id
+        return (
+            address, chain_id.serialize_for_db(), EVM_ACCOUNTS_DETAILS_TOKENS,
+            evm_address_to_identifier(manager, chain_id, TokenKind.ERC721, '*'),
+        )
+
+    def _query_uniswap_v3_positions(
+            self,
+            manager: EvmContract,
+            address: ChecksumEvmAddress,
+    ) -> list[int] | None:
+        """Return None if the enumeration is incomplete or ownership changed during a scan."""
+        count = manager.call(
+            node_inquirer=self.evm_inquirer,
+            method_name='balanceOf',
+            arguments=[address],
+        )
+        if count > sys.maxsize:  # An invalid uint256 balance would overflow len(range(count)).
+            return None
+
+        position_ids: list[int] = []
+        for indices in get_chunks(range(count), n=NFT_CALLS_CHUNK_SIZE):
+            batch = self.evm_inquirer.multicall_specific(
+                contract=manager,
+                method_name='tokenOfOwnerByIndex',
+                arguments=[[address, i] for i in indices],
+            )
+            if len(batch) != len(indices):
+                return None
+
+            position_ids.extend(entry[0] for entry in batch)
+
+        if len(set(position_ids)) != count:
+            return None
+
+        # A transfer out followed by a transfer in can move an unseen position to an
+        # index already read. Even a single multicall may be split across RPC requests.
+        for ids in get_chunks(position_ids, n=NFT_CALLS_CHUNK_SIZE):
+            checks = self.evm_inquirer.multicall(calls=[
+                (manager.address, manager.encode('balanceOf', [address])),
+                *((manager.address, manager.encode('ownerOf', [token_id])) for token_id in ids),
+            ])
+            if (
+                len(checks) != 1 + len(ids) or
+                manager.decode(checks[0], 'balanceOf', [address])[0] != count or
+                any(
+                    manager.decode(output, 'ownerOf', [token_id])[0] != address
+                    for token_id, output in zip(ids, checks[1:], strict=True)
+                )
+            ):
+                return None
+
+        return position_ids
+
+    def detect_uniswap_v3_positions(self, address: ChecksumEvmAddress) -> int:
+        """Enumerate directly held position NFTs only on explicit request.
+
+        Finish every batch before replacing this account's position candidates. An incomplete
+        enumeration (including transfers between batches) must not clear known positions.
+        """
+        chain_id = self.evm_inquirer.chain_id
+        manager = EvmContract(
+            address=UNISWAP_V3_NFT_MANAGER_ADDRESSES[chain_id],
+            abi=self.evm_inquirer.contracts.erc721_abi,
+        )
+        if (position_ids := self._query_uniswap_v3_positions(manager, address)) is None:
+            raise RemoteError(
+                f'Incomplete Uniswap V3 position list for {address}. Please retry.',
+                cause=FailureCause.BAD_DATA,
+            )
+
+        disabled = CachedSettings().get_settings().disabled_chain_queries.get(
+            self.evm_inquirer.blockchain,
+        )
+        if disabled is not None and (len(disabled) == 0 or address in disabled):
+            raise InputError('Queries for this account were disabled during the position lookup.')
+
+        positions = [get_or_create_evm_token(
+            userdb=self.db,
+            evm_address=manager.address,
+            chain_id=chain_id,
+            token_kind=TokenKind.ERC721,
+            collectible_id=str(position_id),
+            symbol=f'UNI-V3-POS-{position_id}',
+            name=f'Uniswap V3 Positions #{position_id}',
+            decimals=0,
+            protocol=CPT_UNISWAP_V3,
+            encounter=TokenEncounterInfo(should_notify=False),
+        ) for position_id in position_ids]
+        with self.db.user_write() as cursor:
+            if (address, self.evm_inquirer.blockchain) not in self.db.get_blockchains_for_accounts(
+                cursor=cursor,
+                accounts=[address],
+            ):
+                raise InputError('The account was removed while looking up Uniswap V3 positions.')
+
+            cursor.execute(
+                'DELETE FROM evm_accounts_details WHERE account=? AND chain_id=? AND key=? '
+                'AND value GLOB ?',
+                self._position_cache_filter(address, manager.address),
+            )
+            self.db.add_tokens_for_address(
+                write_cursor=cursor,
+                address=address,
+                blockchain=self.evm_inquirer.blockchain,
+                tokens=positions,
+            )
+
+        return len(position_ids)
 
     def detect_tokens(
             self,

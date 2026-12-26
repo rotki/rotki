@@ -143,3 +143,10 @@ export const tokenDetectionActivity = defineActivity<{ chain: string; address: s
   kind: ActivityKind.TOKEN_DETECTION,
   lane: subject => familyLane(DETECT_LANE_PREFIX, subject.chain),
 });
+
+/** Shares the per-chain detection lane but returns a count, so it needs a distinct task id. */
+export const uniswapV3DetectionActivity = defineActivity<{ chain: string; address: string }, readonly [string, string, string]>({
+  key: subject => [subject.chain, subject.address, 'uniswap-v3'],
+  kind: ActivityKind.TOKEN_DETECTION,
+  lane: subject => familyLane(DETECT_LANE_PREFIX, subject.chain),
+});
