@@ -16,6 +16,7 @@ of the PnL report are not applied.
 import json
 import logging
 import time
+from collections import defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from decimal import getcontext, localcontext
@@ -238,6 +239,7 @@ COST_BASIS_ISSUE_KINDS: Final = (
 BASIS_TRANSFER_TRANSIT_LOCATION: Final = 'basis_transfer'
 # Guard digits for repeating unit rates, so valuing the full lot recovers its allocated total.
 _POOL_RATE_PRECISION: Final = getcontext().prec + 4
+_EXTRAFI_RESERVE_PREFIX: Final = f'{CPT_EXTRAFI}:'
 
 
 def _pool_unit_basis(total: FVal, amount: FVal) -> FVal:
@@ -502,6 +504,7 @@ class _CostBasisPass:
         self.profit_currency = settings.main_currency.resolve_to_asset_with_oracles()
         self.borrowing = Borrowing()
         self.lots = BucketLots[Bucket](settings)
+        self._extrafi_reserves: defaultdict[Bucket, set[Bucket]] = defaultdict(set)
         self.rows: list[CostBasisRow] = []
         # A partial spend leaves every price in the average, even for fully consumed lots.
         self.acb_forks = {
@@ -1651,6 +1654,15 @@ class _CostBasisPass:
                 ])
             else:
                 lots_json = json.dumps([spend_metadata])
+        if (
+            bucket.protocol == CPT_EXTRAFI and post_spend_basis_remaining is not None and
+            (reserves := self._extrafi_reserves.get(bucket))
+        ):
+            # The public row includes the other reserves and any unassigned lots.
+            post_spend_basis_remaining = sum(
+                (self.lots.basis_remaining(reserve) for reserve in sorted(reserves)),
+                start=self.lots.basis_remaining(bucket),
+            )
         rate_str: str | None
         if basis_per_unit is None:
             rate_str = None
@@ -2458,6 +2470,10 @@ class _CostBasisPass:
             next_order=state['next_order'],
             buckets=[(Bucket(*bucket), lots) for bucket, lots in state['buckets']],
         )
+        self._extrafi_reserves.clear()
+        for bucket in self.lots.buckets():
+            if bucket.protocol is not None and bucket.protocol.startswith(_EXTRAFI_RESERVE_PREFIX):
+                self._extrafi_reserves[bucket._replace(protocol=CPT_EXTRAFI)].add(bucket)
         self.acb_receipts = {Bucket(*k): v for k, v in state.get('acb_receipts', ())}
         self.inherited_receipts = {Bucket(*k): v for k, v in state.get('inherited_receipts', ())}
         self.blocked_buckets = set(starmap(Bucket, state['blocked_buckets']))
@@ -2808,12 +2824,13 @@ class _CostBasisPass:
                 # Keep the protocol and wallet on the public rows. Only the internal
                 # inventory has a pool per lending reserve, as with validator deposits.
                 internal = Bucket(
-                    reserve.location, reserve.account, f'{CPT_EXTRAFI}:{reserve.reserve_index}',
-                    reserve.wrapped_asset,
+                    reserve.location, reserve.account,
+                    f'{_EXTRAFI_RESERVE_PREFIX}{reserve.reserve_index}', reserve.wrapped_asset,
                 )
                 if source.protocol == CPT_EXTRAFI:
                     self.transfer(event, internal, destination, is_stale, row_source=source)
                 else:
+                    self._extrafi_reserves[destination].add(internal)
                     self.transfer(event, source, internal, is_stale, row_destination=destination)
                     assert event.identifier is not None
                     self.lots.add_acb_sources(internal, (event.identifier,))

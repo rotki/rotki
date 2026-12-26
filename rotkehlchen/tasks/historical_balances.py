@@ -530,7 +530,6 @@ class Bucket(NamedTuple):
             counterparty not in (None, '') and
             (wallet_direction := event.maybe_get_direction(for_balance_tracking=True)) is not None
         ):
-            reserve = ExtrafiReserve.from_event(event) if counterparty == CPT_EXTRAFI else None
             return BucketEffectRule.PROTOCOL_DEPOSIT_WITHDRAWAL, [
                 (cls(  # type: ignore[list-item]  # wallet_direction will not be neutral for dual bucket protocol events.
                     location=location,
@@ -542,7 +541,10 @@ class Bucket(NamedTuple):
                     location=location,
                     location_label=location_label,
                     protocol=counterparty,
-                    asset=reserve.wrapped_asset if reserve else asset,
+                    asset=(
+                        reserve.wrapped_asset if counterparty == CPT_EXTRAFI and
+                        (reserve := ExtrafiReserve.from_event(event)) is not None else asset
+                    ),
                 ), EventDirection.IN if wallet_direction == EventDirection.OUT else EventDirection.OUT),  # noqa: E501
             ]
 

@@ -722,6 +722,7 @@ def test_op_incentive_rewards(
 @pytest.mark.parametrize('case', [
     'wrapped', 'native', 'recipient', 'amount', 'asset', 'sender', 'shares', 'other pool',
     'missing burn', 'duplicate', 'later burn', 'earlier redemption', 'short data', 'short topics',
+    'early payout', 'zero shares', 'duplicate burn', 'no topics',
 ])
 def test_extrafi_redemption_receipt(
         optimism_transaction_decoder: OptimismTransactionDecoder,
@@ -735,7 +736,7 @@ def test_extrafi_redemption_receipt(
     )
     pool = address_to_bytes32(EXTRAFI_POOL_CONTRACT)
     user = address_to_bytes32(tx.from_address)
-    shares = (2 * 10**18).to_bytes(32)
+    shares = (0 if case == 'zero shares' else 2 * 10**18).to_bytes(32)
     underlying = (25 * 10**17).to_bytes(32)
     burn = EvmTxReceiptLog(
         log_index=1,
@@ -764,6 +765,8 @@ def test_extrafi_redemption_receipt(
     )
     if case == 'short topics':
         redemption.topics.pop()
+    elif case == 'no topics':
+        redemption.topics.clear()
     logs = [payout, redemption]
     if case == 'later burn':
         logs.append(replace(burn, log_index=5))
@@ -771,6 +774,10 @@ def test_extrafi_redemption_receipt(
         logs.insert(0, burn)
     if case == 'earlier redemption':
         logs.insert(1, replace(redemption, log_index=2))
+    elif case == 'early payout':
+        logs = [replace(payout, log_index=0), burn, redemption]
+    elif case == 'duplicate burn':
+        logs.insert(1, replace(burn, log_index=2))
 
     def receive(index: int, asset: Asset, amount: str, sender: ChecksumEvmAddress) -> EvmEvent:
         return EvmEvent(
@@ -821,7 +828,7 @@ def test_extrafi_redemption_receipt(
 @pytest.mark.parametrize('case', [
     'wrapped', 'native', 'on behalf', 'direct', 'wrong spender', 'wrong asset',
     'wrong recipient', 'wrong amount', 'missing mint', 'duplicate', 'prior deposit',
-    'bad data', 'bad topics', 'zero shares',
+    'bad data', 'bad topics', 'zero shares', 'early mint', 'duplicate mint',
 ])
 def test_extrafi_deposit_receipt(
         optimism_transaction_decoder: OptimismTransactionDecoder,
@@ -867,6 +874,10 @@ def test_extrafi_deposit_receipt(
         logs.insert(1, mint)
     if case == 'prior deposit':
         logs.insert(1, replace(deposit, log_index=2))
+    elif case == 'early mint':
+        logs = [replace(mint, log_index=0), payment, deposit]
+    elif case == 'duplicate mint':
+        logs.insert(1, replace(mint, log_index=2))
 
     def spend(index: int, asset: Asset, recipient: ChecksumEvmAddress) -> EvmEvent:
         return EvmEvent(

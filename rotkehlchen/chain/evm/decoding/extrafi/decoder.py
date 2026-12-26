@@ -116,7 +116,7 @@ class ExtrafiCommonDecoder(EvmDecoderInterface, ReloadableCacheDecoderMixin):
         if amount == bytes(32) or shares == bytes(32):
             return None
 
-        reserves, payments = set(), []
+        share_transfers, payments = [], []
         for entry in reversed(context.all_logs):
             if entry.log_index >= log_entry.log_index or not entry.topics:
                 continue
@@ -128,7 +128,7 @@ class ExtrafiCommonDecoder(EvmDecoderInterface, ReloadableCacheDecoderMixin):
                 entry.data == shares and
                 entry.topics[1] == share_from and entry.topics[2] in share_to
             ):
-                reserves.add(address_to_bytes32(entry.address))
+                share_transfers.append(entry)
             elif entry.data == amount and (
                 entry.topics[wallet_topic] == user or (
                     entry.topics[wallet_topic] == pool and
@@ -137,7 +137,19 @@ class ExtrafiCommonDecoder(EvmDecoderInterface, ReloadableCacheDecoderMixin):
             ):
                 payments.append(entry)
 
-        if len(matches := [p for p in payments if p.topics[reserve_topic] in reserves]) != 1:
+        # On deposit the reserve receives payment before minting. On redemption
+        # it burns the pool's shares before releasing the underlying.
+        if len(share_transfers) != 1:
+            return None
+
+        share_transfer = share_transfers[0]
+        if len(matches := [
+            p for p in payments if
+            p.topics[reserve_topic] == address_to_bytes32(share_transfer.address) and (
+                p.log_index < share_transfer.log_index if deposit else
+                p.log_index > share_transfer.log_index
+            )
+        ]) != 1:
             return None
 
         # The pool wraps and unwraps ETH. Direct token payments go to or from the reserve.

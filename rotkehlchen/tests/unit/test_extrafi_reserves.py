@@ -223,14 +223,23 @@ def test_extrafi_reserve_lots(
         _lend(7, A_ETH, '8', 9, withdraw=True),
     ]
     prices = {(A_ETH, _at(1)): 100, (A_ETH, _at(3)): 250, (A_WETH_OPT, _at(6)): 300}
-    if incremental:
-        ids = run_cost_basis(database, deposits, price_map=prices, method=method)
-        ids.extend(run_cost_basis(database, withdrawals, price_map=prices))
-    else:
-        ids = run_cost_basis(database, [*deposits, *withdrawals], price_map=prices, method=method)
+    with patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', 1):
+        if incremental:
+            ids = run_cost_basis(database, deposits, price_map=prices, method=method)
+            ids.extend(run_cost_basis(database, withdrawals, price_map=prices))
+        else:
+            ids = run_cost_basis(
+                database, [*deposits, *withdrawals], price_map=prices, method=method,
+            )
 
     with database.conn.read_ctx() as cursor:
-        for index, src, rate in ((4, 2, 250), (6, 0, 100)):
+        for index, src, rate, remaining in ((4, 2, 250, 800), (6, 0, 100, 0)):
+            # The public protocol bucket still holds the other reserve after the first exit.
+            assert FVal(cursor.execute(
+                "SELECT post_spend_basis_remaining FROM event_cost_basis "
+                "WHERE event_identifier=? AND direction='spend' AND protocol=?",
+                (ids[index], CPT_EXTRAFI),
+            ).fetchone()[0]) == FVal(remaining)
             assert cursor.execute(
                 "SELECT lot_created_id, basis_per_unit FROM event_cost_basis "
                 "WHERE event_identifier=? AND direction='receive' AND protocol IS NULL",
