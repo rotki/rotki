@@ -352,11 +352,20 @@ class EigenlayerDecoder(CliqueAirdropDecoderInterface, ReloadableDecoderMixin):
             )
 
         withdrawal_root = '0x' + context.tx_log.data.hex()
-        for withdrawal_event in events:  # iterate and find the withdrawal event
-            if withdrawal_event.extra_data and withdrawal_event.extra_data.get('withdrawal_root', '') == withdrawal_root and not withdrawal_event.extra_data.get('completed', False):  # noqa: E501
-                new_event = self.base.make_event_from_transaction(
-                    transaction=context.transaction,
-                    tx_log=context.tx_log,
+        completions: list[EvmEvent] = []
+        updates: list[tuple[EvmEvent, dict[str, Any]]] = []
+        for withdrawal_event in events:
+            if (
+                withdrawal_event.extra_data is not None and
+                withdrawal_event.extra_data.get('withdrawal_root') == withdrawal_root
+            ):
+                new_event = self.base.make_event(
+                    tx_ref=context.transaction.tx_hash,
+                    timestamp=context.transaction.timestamp,
+                    sequence_index=(
+                        self.base.get_sequence_index(context.tx_log) if len(completions) == 0
+                        else self.base.get_additional_sequence_index(context.tx_log)
+                    ),
                     event_type=HistoryEventType.INFORMATIONAL,
                     event_subtype=HistoryEventSubType.NONE,
                     asset=withdrawal_event.asset,
@@ -367,12 +376,12 @@ class EigenlayerDecoder(CliqueAirdropDecoderInterface, ReloadableDecoderMixin):
                     address=context.tx_log.address,
                     extra_data={'matched': True},
                 )
-                with self.base.database.user_write() as write_cursor:
-                    dbevents.edit_event_extra_data(  # set withdrawal event as completed
-                        write_cursor=write_cursor,
-                        event=withdrawal_event,
-                        extra_data=withdrawal_event.extra_data | {'completed': True},
-                    )
+                # The root is single-use. Re-decoding needs the full queue even if a
+                # previous pass marked only its first strategy as completed.
+                if not withdrawal_event.extra_data.get('completed', False):
+                    updates.append((
+                        withdrawal_event, withdrawal_event.extra_data | {'completed': True},
+                    ))
 
                 withdrawal_strategy = withdrawal_event.extra_data.get('strategy')
                 matched_transfer = False
@@ -419,9 +428,18 @@ class EigenlayerDecoder(CliqueAirdropDecoderInterface, ReloadableDecoderMixin):
                     # https://github.com/Layr-Labs/eigenlayer-contracts/tree/dc3abf5d2a2689a98993c69e962d5d8b299e3fec/docs#completing-a-withdrawal-as-tokens
                     new_event.notes += ' as shares'  # type: ignore  # notes is not none
 
-                break  # completed the finding event logic
+                completions.append(new_event)
 
-        else:  # not found. Perhaps transaction and event not pulled or timing issue. Is rechecked from time to time when doing balance queries.  # noqa: E501
+        if len(updates) != 0:
+            with self.base.database.user_write() as write_cursor:
+                for event, extra_data in updates:
+                    dbevents.edit_event_extra_data(
+                        write_cursor=write_cursor,
+                        event=event,
+                        extra_data=extra_data,
+                    )
+
+        if len(completions) == 0:
             log.debug(f'When decoding eigenlayer WithdrawalCompleted could not find corresponding Withdrawal queued: {context.transaction.tx_hash!s}')  # noqa: E501
 
             if (matched_asset := self._match_completion_without_queue_event(context)) is not None:
@@ -452,7 +470,9 @@ class EigenlayerDecoder(CliqueAirdropDecoderInterface, ReloadableDecoderMixin):
                     address=context.tx_log.address,
                 )
 
-        return EvmDecodingOutput(events=[new_event])
+            completions.append(new_event)
+
+        return EvmDecodingOutput(events=completions)
 
     def _maybe_transform_upcoming_withdrawal_transfer(
             self,
@@ -611,9 +631,13 @@ class EigenlayerDecoder(CliqueAirdropDecoderInterface, ReloadableDecoderMixin):
             shares_entries=shares_entries,
         )
         for idx, (underlying_token, underlying_amount) in enumerate(zip(underlying_tokens, underlying_amounts, strict=False)):  # noqa: E501
-            event = self.base.make_event_from_transaction(
-                transaction=context.transaction,
-                tx_log=context.tx_log,
+            event = self.base.make_event(
+                tx_ref=context.transaction.tx_hash,
+                timestamp=context.transaction.timestamp,
+                sequence_index=(
+                    self.base.get_sequence_index(context.tx_log) if idx == 0
+                    else self.base.get_additional_sequence_index(context.tx_log)
+                ),
                 event_type=HistoryEventType.INFORMATIONAL,
                 event_subtype=HistoryEventSubType.REMOVE_ASSET,
                 asset=underlying_token,
@@ -638,21 +662,17 @@ class EigenlayerDecoder(CliqueAirdropDecoderInterface, ReloadableDecoderMixin):
             strategies: list[ChecksumEvmAddress],
             shares_entries: list[int],
     ) -> tuple[list[AssetWithSymbol], list[FVal]]:
-        """Queries the chain for the strategy address to get the undlerlying token
-        and how much of the undlerying an amount of shares is.
-
-        The given lists have to be the same size
-        """
+        """Resolve equally sized lists of strategies and shares in queue order."""
         underlying_tokens: list[AssetWithSymbol] = []
         underlying_amounts, calls = [], []
-        beacon_eth_idx = -1
+        beacon_indices = []
         encounter = TokenEncounterInfo(
             description='Eigenlayer strategy token',
             should_notify=False,
         )
         for idx, (strategy, shares) in enumerate(zip(strategies, shares_entries, strict=False)):
             if strategy == BEACON_ETH_STRATEGY:  # special address, not a contract:
-                beacon_eth_idx = idx
+                beacon_indices.append(idx)
                 continue
 
             contract = EvmContract(
@@ -682,9 +702,9 @@ class EigenlayerDecoder(CliqueAirdropDecoderInterface, ReloadableDecoderMixin):
                 token=underlying_token,
             ))
 
-        if beacon_eth_idx != -1:  # it's just ETH. Insert at same position
-            underlying_tokens.insert(beacon_eth_idx + 1, A_ETH.resolve_to_asset_with_symbol())
-            underlying_amounts.insert(beacon_eth_idx + 1, from_wei(shares_entries[beacon_eth_idx]))
+        for idx in beacon_indices:
+            underlying_tokens.insert(idx, A_ETH.resolve_to_asset_with_symbol())
+            underlying_amounts.insert(idx, from_wei(shares_entries[idx]))
 
         return underlying_tokens, underlying_amounts
 
