@@ -4146,7 +4146,7 @@ Decode transactions that haven't been decoded yet
 
    :reqjson string chain: The name of the chain for which to decode transactions.
    :reqjson list tx_refs: A list of transaction hashes/signatures from the specified chain to redecode.
-   :reqjson bool delete_custom: Boolean denoting whether to delete any customized events of the transaction or not. Default is false
+   :reqjson bool delete_custom: Allow replacing customized events. Defaults to false. Remove active asset movement matches separately before redecoding.
    :reqjson list[string][optional] custom_indexers_order: Optional ordered list of indexers (``etherscan``, ``blockscout`` or ``routescan``) to prioritize when redecoding EVM transactions for the given request.
    :reqjson bool async_query: Boolean denoting whether this is an asynchronous query or not
 
@@ -4165,7 +4165,7 @@ Decode transactions that haven't been decoded yet
 
    :statuscode 200: Transaction successfully repulled and decoded.
    :statuscode 400: Provided JSON is in some way malformed
-   :statuscode 409: The given transaction references do not correspond to an onchain transaction according to the nodes we contacted.
+   :statuscode 409: A node could not find a transaction, or a requested transaction has a match or a protected customization. The latter check runs before any transaction in the request is refreshed.
    :statuscode 500: Internal rotki error
    :statuscode 502: Problem contacting a remote service
 
@@ -8440,7 +8440,9 @@ Customized history event duplicates
 
 .. http:post:: /api/(version)/history/events/duplicates/customized
 
-   Remove non-customized duplicates that only differ by sequence index and return updated groups.
+   Remove non-customized duplicates from auto-fixable groups and return updated groups.
+   If any pair in a group requires manual review, all events in that group are preserved,
+   even when the request explicitly includes its group identifier.
    Supports async execution via the `async_query` query parameter.
 
    **Example Request**:

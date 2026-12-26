@@ -1,6 +1,7 @@
 from typing import TYPE_CHECKING
 
 import pytest
+from eth_utils import keccak
 
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.chain.ethereum.modules.harvest_finance.constants import (
@@ -92,7 +93,7 @@ def test_harvest_stake_and_exit(
 
 @pytest.mark.parametrize('case', [
     'standalone_reward', 'wrong_pool', 'unknown_contract', 'wrong_user', 'wrong_asset',
-    'wrong_amount', 'wrong_direction', 'already_classified', 'reward_subtype',
+    'wrong_amount', 'wrong_direction', 'already_classified', 'reward_subtype', 'bad_padding',
     'no_indexed_user', 'short_data', 'unknown_topic', 'duplicate', 'missing', 'zero',
 ])
 def test_harvest_reward_matching(
@@ -116,6 +117,9 @@ def test_harvest_reward_matching(
     )
     if case != 'no_indexed_user':
         log.topics.append(address_to_bytes32(owner))
+        if case == 'bad_padding':
+            log.topics[1] = b'\x01' + log.topics[1][1:]
+
     events = [
         make_evm_event(
             tx.timestamp,
@@ -143,6 +147,7 @@ def test_harvest_reward_matching(
     'deposit', 'exit', 'zero', 'wrong_user', 'wrong_asset', 'wrong_amount', 'wrong_direction',
     'wrong_pool', 'reward', 'ordinary_stake', 'truncated', 'extra_word', 'bad_exit', 'no_user',
     'non_address', 'bad_shares', 'no_shares', 'no_rate', 'duplicate', 'classified',
+    'zero_new_rate', 'low_balance', 'impossible_balance', 'second_deposit',
 ])
 def test_harvest_profit_sharing(
         database: DBHandler,
@@ -172,7 +177,15 @@ def test_harvest_profit_sharing(
             (0 if case == 'no_shares' else 3 if case == 'bad_shares' else 4) * 10**18,
             0 if case == 'no_rate' else 15 * 10**17, 15 * 10**17, 6 * 10**18,
         ))
-    if case == 'truncated':
+    if case == 'second_deposit':
+        words[-1] = 9 * 10**18
+    elif case == 'zero_new_rate':
+        words[-2] = 0
+    elif case == 'low_balance':
+        words[-1] = 5 * 10**18
+    elif case == 'impossible_balance':
+        words[-1] += 2  # A rate of 1.5 skips this value between two integer share counts.
+    elif case == 'truncated':
         words.pop()
     elif case in ('extra_word', 'bad_exit'):
         words.append(0)
@@ -202,7 +215,7 @@ def test_harvest_profit_sharing(
         tx_log=log, transaction=tx, action_items=[], all_logs=[log], decoded_events=events,
     ), strict=True)
 
-    if case not in ('deposit', 'exit'):
+    if case not in ('deposit', 'second_deposit', 'exit'):
         assert [event.serialize() for event in events] == before
         return
 
@@ -213,6 +226,52 @@ def test_harvest_profit_sharing(
         HistoryEventSubType.REMOVE_ASSET if withdraw else HistoryEventSubType.DEPOSIT_ASSET
     )
     assert event.amount == amount
+    if not withdraw:
+        previous = 2 if case == 'second_deposit' else 0
+        assert event.extra_data == {
+            'harvest_shares_before': str(previous * 10**18),
+            'harvest_shares_after': str((previous + 4) * 10**18),
+        }
     assert event.notes == (
         'Unstake 8 FARM from Harvest Finance' if withdraw else 'Stake 6 FARM in Harvest Finance'
     )
+
+
+@pytest.mark.parametrize('migrating', [True, False])
+def test_harvest_migrated_stake(
+        database: DBHandler,
+        ethereum_transaction_decoder: EthereumTransactionDecoder,
+        ethereum_accounts: list[ChecksumEvmAddress],
+        migrating: bool,
+) -> None:
+    """A migration stakes shares already owned by the pool, even beside an equal transfer."""
+    with database.conn.read_ctx() as cursor:
+        ethereum_transaction_decoder.base.refresh_tracked_accounts(cursor)
+
+    pool, other, *_ = HARVEST_REWARD_POOLS
+    share = Asset(HARVEST_REWARD_POOLS[pool]).resolve_to_evm_token()
+    assert share.decimals is not None
+    tx = make_ethereum_transaction(tx_hash=make_evm_tx_hash())
+    transfer = make_evm_event(
+        tx.timestamp, HistoryEventType.SPEND, '1', asset=share,
+        location_label=(user := ethereum_accounts[0]), address=pool, tx_ref=tx.tx_hash,
+    )
+    stake = EvmTxReceiptLog(
+        log_index=3, address=pool, topics=[STAKED, address_to_bytes32(user)],
+        data=(10**share.decimals).to_bytes(32),
+    )
+    migration = EvmTxReceiptLog(
+        log_index=4, address=pool if migrating else other,
+        topics=[keccak(text='Migrated(address,uint256,uint256)'), address_to_bytes32(user)],
+        data=(2 * 10**share.decimals).to_bytes(32) + stake.data,
+    )
+    before = transfer.serialize()
+    ethereum_transaction_decoder.decode_by_address_rules(DecoderContext(
+        tx_log=stake, transaction=tx, action_items=[],
+        all_logs=[stake, migration], decoded_events=[transfer],
+    ), strict=True)
+    if migrating:
+        assert transfer.serialize() == before
+    else:
+        assert transfer.event_type == HistoryEventType.STAKING
+        assert transfer.event_subtype == HistoryEventSubType.DEPOSIT_ASSET

@@ -1,6 +1,8 @@
 """Uniswap position accounting with deterministic EUR prices."""
 import csv
+import json
 from dataclasses import replace
+from decimal import localcontext
 from typing import Any, cast
 from unittest.mock import Mock, patch
 
@@ -267,6 +269,76 @@ def _update(protocol, ts, amount, deposit=False):
         )
         event.extra_data = {'liquidity_pool': True}
     return events
+
+
+@pytest.mark.parametrize('change', ['retain', 'increase', 'release', 'burn'])
+def test_fractional_position_preserves_tiny_lots(database, change):
+    """The NFT and its payouts retain the basis of every positive contribution."""
+    join, burn = _legs(database, CPT_UNISWAP_V4)
+    for event_type, subtype in (
+        (HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED),
+        (HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_TO_PROTOCOL),
+        (HistoryEventType.SPEND, HistoryEventSubType.RETURN_WRAPPED),
+    ):
+        add_accounting_rule(
+            database, event_type, subtype, CPT_UNISWAP_V4, taxable=False,
+            accounting_treatment=TxAccountingTreatment.BASIS_TRANSFER,
+        )
+
+    join[0].amount = FVal(3) if change == 'increase' else FVal('3.0000001')
+    join[1].amount = ONE
+    seeds = []
+    prices = {
+        (asset, Timestamp(t // 1000)): 1
+        for t in (DECEMBER, JANUARY, APRIL)
+        for asset in (A_DAI, A_USDC)
+    }
+
+    def fund(asset, amount, price):
+        receipt = _share_transfer(HistoryEventType.RECEIVE, amount)
+        receipt.timestamp = TimestampMS(DECEMBER - 5000 + 1000 * len(seeds))
+        receipt.asset = asset
+        prices[asset, Timestamp(receipt.timestamp // 1000)] = price
+        seeds.append(receipt)
+
+    fund(A_DAI, '3', 1)
+    fund(A_USDC, '2' if change in ('retain', 'burn') else '1', 24)
+    if change == 'increase':
+        fund(A_DAI, '3', 1)
+        fund(A_USDC, '1', FVal('1e-8'))
+    else:
+        fund(A_DAI, '1e-7', 30_000_000)
+
+    if change == 'release':
+        update = _update(CPT_UNISWAP_V4, JANUARY, '1')
+        initial, delta, expected = 10, -1, 27
+    else:
+        update = _update(CPT_UNISWAP_V4, JANUARY, '1', deposit=True)
+        if change == 'increase':
+            update[0].amount = FVal(3)
+            initial, delta, expected = 1, 1, 30
+        else:
+            update = update[1:]
+            initial, delta, expected = 1, 49 if change == 'burn' else 1, 54
+    for block, (events, units) in enumerate((
+        (join, initial), (update, delta), (burn, -initial - delta),
+    ), start=1):
+        _record_change(database, CPT_UNISWAP_V4, events[0], block, units)
+
+    with localcontext(prec=8):
+        ids = run_cost_basis(
+            database, [*seeds, *join, *update, *burn],
+            price_map=prices, main_currency=A_EUR, taxfree_after_period=-1,
+        )
+        with database.conn.read_ctx() as cursor:
+            removed, remaining, consumed = cursor.execute(
+                'SELECT basis_removed, post_spend_basis_remaining, lots_consumed_json '
+                "FROM event_cost_basis WHERE event_identifier=? AND direction='spend'",
+                (ids[-3],),
+            ).fetchone()
+        assert FVal(removed) == expected
+        assert FVal(remaining) == 0
+        assert {lot['lot_id'] for lot in json.loads(consumed)} == set(map(str, ids[:len(seeds)]))
 
 
 @pytest.mark.parametrize('protocol', [CPT_UNISWAP_V3, CPT_UNISWAP_V4])

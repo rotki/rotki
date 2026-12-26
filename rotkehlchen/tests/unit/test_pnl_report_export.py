@@ -3331,11 +3331,14 @@ def test_harvest_profit_sharing_rule(database: DBHandler, tmp_path: Path, taxabl
         counterparty=CPT_HARVEST_FINANCE, taxable=taxable,
     )
     farm = Asset(FARM_TOKEN_ID)
+    stake = make_evm_event(
+        FEB_15_2024, HistoryEventType.STAKING, '6', HistoryEventSubType.DEPOSIT_ASSET, farm,
+        counterparty=CPT_HARVEST_FINANCE, address=HARVEST_AUTO_STAKE,
+    )
+    stake.extra_data = {'harvest_shares_before': '0', 'harvest_shares_after': str(4 * 10**18)}
     _run_usd_cost_basis(database, [
         make_evm_event(JAN_10_2024, HistoryEventType.RECEIVE, '6', asset=farm),
-        make_evm_event(FEB_15_2024, HistoryEventType.STAKING, '6',
-                       HistoryEventSubType.DEPOSIT_ASSET, farm,
-                       counterparty=CPT_HARVEST_FINANCE, address=HARVEST_AUTO_STAKE),
+        stake,
         make_evm_event(MAR_20_2024, HistoryEventType.STAKING, '8',
                        HistoryEventSubType.REMOVE_ASSET, farm,
                        counterparty=CPT_HARVEST_FINANCE, address=HARVEST_AUTO_STAKE),

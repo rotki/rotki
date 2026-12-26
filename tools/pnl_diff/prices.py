@@ -27,7 +27,8 @@ USD_SOURCES: Final = tuple(
 
 def _fiat_rate(from_asset: Asset, to_asset: Asset, timestamp: Timestamp) -> Price | None:
     entry = GlobalDBHandler.get_historical_price(
-        from_asset, to_asset, timestamp, max_seconds_distance=DAY_IN_SECONDS, same_day=True,
+        from_asset, to_asset, timestamp, max_seconds_distance=DAY_IN_SECONDS,
+        same_day=True, include_current=False,
     )
     return None if entry is None else entry.price
 
@@ -50,6 +51,7 @@ def _cached_price(from_asset: Asset, to_asset: Asset, timestamp: Timestamp) -> P
 
     direct = GlobalDBHandler.get_historical_price(
         from_asset, to_asset, timestamp, max_seconds_distance=HOUR_IN_SECONDS,
+        include_current=False,
     )
     if direct is None:
         direct = GlobalDBHandler.get_historical_price(

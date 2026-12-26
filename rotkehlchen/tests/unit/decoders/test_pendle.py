@@ -1,18 +1,28 @@
+from copy import deepcopy
 from typing import TYPE_CHECKING
 
 import pytest
 
 from rotkehlchen.assets.asset import Asset
-from rotkehlchen.assets.utils import get_evm_token
+from rotkehlchen.assets.utils import get_evm_token, get_or_create_evm_token
 from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.chain.ethereum.modules.pendle.constants import (
     PENDLE_TOKEN,
     STAKED_PENDLE_CONTRACT_ADDRESS,
     STAKED_PENDLE_TOKEN,
 )
+from rotkehlchen.chain.ethereum.modules.pendle.decoder import PendleDecoder
 from rotkehlchen.chain.evm.constants import ZERO_ADDRESS
 from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V3
-from rotkehlchen.chain.evm.decoding.pendle.constants import CPT_PENDLE
+from rotkehlchen.chain.evm.decoding.pendle.constants import (
+    CPT_PENDLE,
+    PENDLE_ROUTER_ADDRESS,
+    REDEEM_INTEREST_TOPIC,
+    REDEEM_SY_TO_TOKEN_TOPIC,
+    REDEEM_TOPIC,
+)
+from rotkehlchen.chain.evm.decoding.structures import DecoderContext
+from rotkehlchen.chain.evm.structures import EvmTxReceiptLog
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.assets import A_ETH
@@ -27,10 +37,18 @@ from rotkehlchen.locations.constants import (
 )
 from rotkehlchen.tests.unit.test_types import LEGACY_TESTS_INDEXER_ORDER
 from rotkehlchen.tests.utils.ethereum import get_decoded_events_of_transaction
-from rotkehlchen.types import CacheType, TimestampMS, deserialize_evm_tx_hash
+from rotkehlchen.tests.utils.factories import (
+    make_ethereum_event,
+    make_ethereum_transaction,
+    make_evm_address,
+)
+from rotkehlchen.types import CacheType, ChainID, TimestampMS, deserialize_evm_tx_hash
+from rotkehlchen.utils.misc import address_to_bytes32
 
 if TYPE_CHECKING:
+    from rotkehlchen.chain.ethereum.decoding.decoder import EthereumTransactionDecoder
     from rotkehlchen.globaldb.handler import GlobalDBHandler
+    from rotkehlchen.types import ChecksumEvmAddress
 
 
 @pytest.fixture(name='pendle_cache')
@@ -1424,3 +1442,129 @@ def test_redeem_due_rewards_multiple_tokens(ethereum_inquirer, ethereum_accounts
             address=string_to_evm_address('0xF32e58F92e60f4b0A37A69b95d642A471365EAe8'),
         ),
     ]
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[make_evm_address(), make_evm_address()]])
+@pytest.mark.parametrize('case', [
+    'router', 'interest', 'different_units', 'other_account', 'missing_spend',
+    'missing_payout', 'ambiguous_payout', 'short_data', 'router_with_receipt',
+    'other_contract', 'other_receiver', 'wrong_interest', 'later_claim', 'wrong_spender',
+    'short_receiver', 'short_token',
+])
+def test_sy_redeem(
+        ethereum_transaction_decoder: EthereumTransactionDecoder,
+        ethereum_accounts: list[ChecksumEvmAddress],
+        case: str,
+) -> None:
+    """An SY redemption can precede a router exit or settle a user's interest claim."""
+    assert isinstance(decoder := ethereum_transaction_decoder.decoders['Pendle'], PendleDecoder)
+    user, other = ethereum_accounts
+    sy, underlying = (
+        get_or_create_evm_token(
+            userdb=decoder.base.database,
+            evm_address=make_evm_address(),
+            chain_id=ChainID.ETHEREUM,
+            decimals=decimals,
+            symbol=symbol,
+            name=symbol,
+        ) for symbol, decimals in (
+            ('SY-TEST', 18), ('TEST', 6 if case == 'different_units' else 18),
+        )
+    )
+    transaction = make_ethereum_transaction()
+    sy_amount = (10**18).to_bytes(32)
+    payout = (3 * 10**6).to_bytes(32) if case == 'different_units' else sy_amount
+    log = EvmTxReceiptLog(
+        log_index=4,
+        address=sy.evm_address,
+        topics=[
+            REDEEM_TOPIC, address_to_bytes32(PENDLE_ROUTER_ADDRESS),
+            address_to_bytes32(user), address_to_bytes32(underlying.evm_address),
+        ],
+        data=sy_amount if case == 'short_data' else sy_amount + payout,
+    )
+    received = make_ethereum_event(
+        index=3,
+        tx_ref=transaction.tx_hash,
+        location_label=user,
+        address=sy.evm_address,
+        asset=underlying,
+        event_type=HistoryEventType.RECEIVE,
+    )
+    if case == 'different_units':
+        received.amount = FVal(3)
+
+    claim = EvmTxReceiptLog(
+        log_index=6 if case == 'later_claim' else 1,
+        address=(yield_token := make_evm_address()),
+        topics=[
+            REDEEM_INTEREST_TOPIC,
+            address_to_bytes32(other if case == 'other_receiver' else user),
+        ],
+        data=(2 * 10**18).to_bytes(32) if case == 'wrong_interest' else sy_amount,
+    )
+    events = []
+    if case != 'router':
+        events.append(make_ethereum_event(
+            index=1,
+            tx_ref=transaction.tx_hash,
+            location_label=other if case == 'other_account' else user,
+            address=make_evm_address() if case == 'other_contract' else yield_token,
+            asset=sy,
+            event_type=HistoryEventType.RECEIVE,
+        ))
+    if case != 'missing_spend':
+        events.append(make_ethereum_event(
+            index=2,
+            tx_ref=transaction.tx_hash,
+            location_label=user,
+            address=make_evm_address() if case == 'wrong_spender' else sy.evm_address,
+            asset=sy,
+            event_type=HistoryEventType.SPEND,
+        ))
+    if case != 'missing_payout':
+        events.append(received)
+    if case == 'ambiguous_payout':
+        events.append(deepcopy(received))
+        events[-1].sequence_index += 1
+
+    context = DecoderContext(
+        tx_log=log,
+        transaction=transaction,
+        action_items=[],
+        all_logs=[log] if case in ('router', 'router_with_receipt') else [claim, log],
+        decoded_events=events,
+    )
+    if case == 'short_receiver':
+        log.topics[2] = b''
+    elif case == 'short_token':
+        log.topics[3] = b''
+
+    before = deepcopy(events)
+    decoder._decode_redeem_interests(context)
+    if case in ('interest', 'different_units'):
+        assert events == [received]
+        assert received.event_type == HistoryEventType.WITHDRAWAL
+        assert received.event_subtype == HistoryEventSubType.WITHDRAW_FROM_PROTOCOL
+        assert received.counterparty == CPT_PENDLE
+        assert received.notes == f'Withdraw {received.amount} TEST from Pendle'
+    else:
+        assert events == before
+
+    if case in ('router', 'router_with_receipt'):
+        context.tx_log = EvmTxReceiptLog(
+            log_index=5,
+            address=PENDLE_ROUTER_ADDRESS,
+            topics=[
+                REDEEM_SY_TO_TOKEN_TOPIC, address_to_bytes32(user),
+                address_to_bytes32(underlying.evm_address), address_to_bytes32(sy.evm_address),
+            ],
+            data=address_to_bytes32(user) + sy_amount + payout,
+        )
+        context.all_logs.append(context.tx_log)
+        decoder._decode_pendle_events(context)
+        if case == 'router_with_receipt':
+            assert events[0] == before[0]
+        assert [event.event_subtype for event in events[-2:]] == [
+            HistoryEventSubType.RETURN_WRAPPED, HistoryEventSubType.REDEEM_WRAPPED,
+        ]

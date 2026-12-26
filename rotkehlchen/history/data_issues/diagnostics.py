@@ -24,6 +24,7 @@ from rotkehlchen.assets.asset import Asset
 from rotkehlchen.assets.resolver import AssetResolver
 from rotkehlchen.assets.types import AssetFlag
 from rotkehlchen.balances.dust import clamp_dust_negative_balance
+from rotkehlchen.chain.ethereum.modules.harvest_finance.staking import harvest_exit_principals
 from rotkehlchen.chain.evm.decoding.thegraph.constants import CPT_THEGRAPH
 from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.assets import A_GRT, A_GRT_ARB
@@ -61,6 +62,7 @@ from rotkehlchen.tasks.historical_balances import (
     Bucket,
     BucketEffectRule,
     get_single_exchange_labels,
+    is_harvest_exit,
     staking_reward,
 )
 from rotkehlchen.types import SPAM_PROTOCOL, EventMetricKey, TimestampMS
@@ -517,6 +519,7 @@ def _trace_rows(
     rebasing_assets = GlobalDBHandler.get_asset_ids_with_flag(AssetFlag.REBASING)
     rebasing = bucket.asset in rebasing_assets
     assets = _bucket_event_assets(bucket=bucket, treat_eth2_as_eth=treat_eth2_as_eth)
+    harvest_principals = harvest_exit_principals(database, (bucket.asset,))
     location: LocationIdentifier | None = LocationIdentifier(bucket.location)
     if (
         bucket.protocol == CPT_THEGRAPH and location == LOCATION_ARBITRUM_ONE and
@@ -582,10 +585,14 @@ def _trace_rows(
             elif event.amount < ZERO:  # the processor stops the bucket without applying the amount
                 status, stopped, after, awaiting_rebase = 'stop', True, before, False
             else:
-                if direction == EventDirection.OUT and has_balance and event.amount > before:
-                    signed += staking_reward(
-                        event, bucket, before, negative_balance_dust_threshold,
-                    )
+                if direction == EventDirection.OUT and has_balance:
+                    if event.amount < before and is_harvest_exit(event, bucket):
+                        signed = -before
+                    elif event.amount > before:
+                        signed += staking_reward(
+                            event, bucket, before, negative_balance_dust_threshold,
+                            harvest_principals,
+                        )
                 after = before + signed
                 has_balance = True
                 if (

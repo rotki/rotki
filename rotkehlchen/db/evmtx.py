@@ -44,7 +44,6 @@ from rotkehlchen.db.filtering import (
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.utils import get_query_chunks
 from rotkehlchen.errors.serialization import DeserializationError
-from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.locations.chains import (
     location_from_chain_id,
 )
@@ -211,7 +210,7 @@ class DBEvmTx(DBCommonTx[ChecksumEvmAddress, EvmTransaction, EVMTxHash, EvmTrans
             transactions: dict[int, EVMTxHash],
             chain_id: SUPPORTED_CHAIN_IDS,
     ) -> None:
-        """Clear decoded state in bulk, excluding transactions with customized events."""
+        """Clear decoded state in bulk, excluding transactions with edited or matched events."""
         if len(transactions) == 0:
             return
 
@@ -227,25 +226,14 @@ class DBEvmTx(DBCommonTx[ChecksumEvmAddress, EvmTransaction, EVMTxHash, EvmTrans
 
         location = location_from_chain_id(chain_id)
         dbevents = DBHistoryEvents(self.db)
-        decoded_tx_hashes = [transactions[tx_id] for tx_id in decoded_tx_ids]
-        customized_group_ids: set[str] = set()
-        for tx_hash_chunk, _ in get_query_chunks(decoded_tx_hashes):
-            customized_group_ids.update(str(group_identifier) for group_identifier in (
-                dbevents._get_customized_exclusions_for_tx_refs(
-                    cursor=write_cursor,
-                    tx_refs=tx_hash_chunk,
-                    location=location,
-                    customized_handling='preserve_transactions',
-                )
-            ))
-
+        protected = dbevents.get_protected_tx_refs(
+            cursor=write_cursor,
+            tx_refs=[transactions[tx_id] for tx_id in decoded_tx_ids],
+            location=location,
+        )
         transactions_to_redecode = {
-            tx_id: transactions[tx_id]
-            for tx_id in decoded_tx_ids
-            if EvmEvent._calculate_group_identifier(
-                tx_ref=transactions[tx_id],
-                location=location,
-            ) not in customized_group_ids
+            tx_id: tx_hash for tx_id in decoded_tx_ids
+            if (tx_hash := transactions[tx_id]) not in protected
         }
         if len(transactions_to_redecode) == 0:
             return

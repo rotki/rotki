@@ -1103,7 +1103,10 @@ class _IssueScope:
             if basis_dependency_event_ids:
                 self.record_price_sources(event_id, basis_dependency_event_ids)
             if is_acb and row_id > 0 and any('lot_id' in lot for lot in consumed_lots):
-                if entry_type == HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT:
+                if (
+                    entry_type == HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT or
+                    ACB_SOURCE_EVENT_IDS in consumed_lots[0]
+                ):
                     self.record_acb_sources(
                         event_id,
                         consumed_lots[0].get(ACB_SOURCE_EVENT_IDS, ()),
