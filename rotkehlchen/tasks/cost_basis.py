@@ -98,6 +98,11 @@ from rotkehlchen.accounting.cost_basis.uniswap import (
     PositionChange,
     position_changes,
 )
+from rotkehlchen.accounting.eigenlayer import (
+    EigenpodInventory,
+    EigenpodMove,
+    get_accounting_events,
+)
 from rotkehlchen.api.websockets.typedefs import (
     HistoricalBalanceProcessingPhase,
     ProgressUpdateSubType,
@@ -522,6 +527,7 @@ class _CostBasisPass:
         self.from_ts = from_ts
         self.stored_basis = stored_basis
         self.tracked_eth_accounts = tracked_eth_accounts
+        self.eigenpods = EigenpodInventory(set(), {})
         self.ignored_asset_ids: set[str] = set() if ignored_asset_ids is None else ignored_asset_ids  # noqa: E501
         self._confirmed_standalone_ids: set[int] = (
             set() if confirmed_standalone_ids is None else confirmed_standalone_ids
@@ -2149,6 +2155,59 @@ class _CostBasisPass:
                 acb_source_event_ids=acb_sources,
             )
 
+    def _move_eigenpod_lots(
+            self,
+            event: HistoryBaseEntry,
+            move: EigenpodMove,
+            source: Bucket,
+            destination: Bucket,
+            is_stale: bool,
+    ) -> None:
+        """Reserve lots by router index. A partial claim always takes the oldest requests."""
+        def reserve(index: int) -> Bucket:
+            return Bucket(source.location, move.pod, f'eigenlayer:delayed:{index}', source.asset)
+
+        if move.is_claim is False:
+            request = reserve(move.positions.start)
+            self.transfer(event, source, request, is_stale, row_destination=destination)
+            self.lots.add_acb_sources(request, (_leg_id(event),))
+            return
+
+        moved: list[ConsumedLot] = []
+        sources: list[int] = []
+        for position in move.positions:
+            bucket = reserve(position)
+            sources.extend(self.lots.acb_sources(bucket))
+            moved.extend(self.lots.extract(bucket, event.asset, None, event))
+            self.lots.drop_bucket(bucket)  # A completed router index is never reused.
+
+        lot_ids, basis = self._deposit_moved_lots(
+            destination, moved, event.amount, event.amount, event,
+            record_missing_for=(event, source) if is_stale else None,
+        )
+        if is_stale:
+            self.add_row(
+                event=event,
+                bucket=source,
+                direction=CostBasisDirection.SPEND,
+                acb_source_event_ids=sources,
+                lots_consumed=[entry.serialize() for entry in moved],
+                realized_pnl=ZERO,
+                basis_removed=basis,
+                post_spend_basis_remaining=sum(
+                    (self.lots.basis_remaining(reserve(index)) for index in move.pending), ZERO,
+                ),
+            )
+            self.add_row(
+                event=event,
+                bucket=destination,
+                direction=CostBasisDirection.RECEIVE,
+                lot_created_id=','.join(lot_ids),
+                basis_per_unit=basis / event.amount,
+                basis_source=BasisSource.TRANSFER_IN,
+                acb_source_event_ids=sources,
+            )
+
     def _is_taxable_receive(
             self,
             event: HistoryBaseEntry,
@@ -3028,7 +3087,8 @@ class _CostBasisPass:
                 if (
                     isinstance(event, EthBlockEvent | EthWithdrawalEvent) and
                     self.tracked_eth_accounts is not None and
-                    event.location_label not in self.tracked_eth_accounts
+                    event.location_label not in self.tracked_eth_accounts and
+                    event.identifier not in self.eigenpods.withdrawals
                 ):
                     return
 
@@ -3080,7 +3140,9 @@ class _CostBasisPass:
             source not in self.blocked_buckets and
             destination not in self.blocked_buckets
         ):
-            if (
+            if (move := self.eigenpods.moves.get(event.identifier)) is not None:
+                self._move_eigenpod_lots(event, move, source, destination, is_stale)
+            elif (
                 source.protocol == CPT_THEGRAPH and
                 event.event_type == HistoryEventType.INFORMATIONAL and
                 not self.lots.has_bucket(source)
@@ -4537,14 +4599,12 @@ def _process_cost_basis(
             exclude_ignored_assets=False,
             exclude_fully_ignored_groups=len(ignored_asset_ids) != 0,
             exclude_ignored_actions=True,
-            exclude_untracked_withdrawals=True,
         )
         if start_ts != 0:
             event_filter.timestamp_filter.from_ts = Timestamp(start_ts)
             event_filter.timestamp_filter.scaling_factor = None
-        raw_events = events_db.get_history_events_internal(
-            cursor=cursor,
-            filter_query=event_filter,
+        raw_events, cost_basis_pass.eigenpods = get_accounting_events(
+            cursor, events_db, event_filter,
         )
 
         if A_BTC.identifier not in ignored_asset_ids and A_BCH.identifier not in ignored_asset_ids:
@@ -4713,7 +4773,10 @@ def _process_cost_basis(
         asset_id = ev.asset.identifier
         if asset_id not in fiat_asset_ids:
             fiat_asset_ids[asset_id] = ev.asset.is_fiat()
-    bucket_cache: EventBucketsCache = {}
+    bucket_cache: EventBucketsCache = {
+        event_id: Bucket.eigenpod_transfer(move)
+        for event_id, move in cost_basis_pass.eigenpods.moves.items()
+    }
     cost_basis_pass.set_event_caches(
         swapped_asset_ids=swapped_asset_ids,
         fiat_asset_ids=fiat_asset_ids,

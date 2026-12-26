@@ -1,5 +1,6 @@
 import pytest
 
+from rotkehlchen.accounting.eigenlayer import get_verified_eigenpods
 from rotkehlchen.accounting.structures.balance import Balance
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.chain.decoding.constants import CPT_GAS
@@ -276,6 +277,10 @@ def test_deploy_eigenpod(ethereum_inquirer, ethereum_accounts, database):
     assert ethereum_tx_decoder.decoders['Eigenlayer'].eigenpod_owner_mapping == {
         eigenpod_address: ethereum_accounts[0],
     }
+    with database.conn.read_ctx() as cursor:
+        assert get_verified_eigenpods(cursor) == {
+            eigenpod_address: (ethereum_accounts[0], timestamp),
+        }
 
 
 @pytest.mark.vcr(filter_query_parameters=['apikey'])
@@ -353,11 +358,15 @@ def test_create_delayed_withdrawals(ethereum_inquirer, ethereum_accounts):
         event_type=HistoryEventType.INFORMATIONAL,
         event_subtype=HistoryEventSubType.NONE,
         asset=A_ETH,
-        amount=ZERO,
+        amount=FVal(withdrawal_amount),
         location_label=ethereum_accounts[0],
         notes=f'Start a delayed withdrawal of {withdrawal_amount} ETH from Eigenlayer by processing 20 partial and 0 full beaconchain withdrawals',  # noqa: E501
         counterparty=CPT_EIGENLAYER,
         address=EIGENPOD_DELAYED_WITHDRAWAL_ROUTER,
+        extra_data={
+            'recipient': ethereum_accounts[0],
+            'delayed_withdrawal_index': 60,
+        },
     )]
     assert events == expected_events
 
@@ -874,6 +883,7 @@ def test_claim_delayed_withdrawals(ethereum_inquirer, ethereum_accounts):
         notes=f'Withdraw {withdrawal_amount} ETH from Eigenlayer delayed withdrawals',
         counterparty=CPT_EIGENLAYER,
         address=EIGENPOD_DELAYED_WITHDRAWAL_ROUTER,
+        extra_data={'delayed_withdrawals_completed': 2},
     ), EvmEvent(
         tx_ref=tx_hash,
         sequence_index=160,

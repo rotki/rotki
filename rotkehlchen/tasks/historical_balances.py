@@ -11,6 +11,7 @@ from eth_utils import is_address, to_checksum_address
 from sqlcipher3 import dbapi2 as sqlcipher
 
 from rotkehlchen.accounting.constants import EVENT_CATEGORY_MAPPINGS, EXCHANGE
+from rotkehlchen.accounting.eigenlayer import EigenpodMove, get_accounting_events
 from rotkehlchen.api.websockets.typedefs import (
     HistoricalBalanceProcessingPhase,
     ProgressUpdateSubType,
@@ -311,6 +312,7 @@ class BucketEffectRule(StrEnum):
     IGNORED_PROTOCOL_DEBT_SETTLEMENT = 'ignored_protocol_debt_settlement'
     PROTOCOL_DEPOSIT_WITHDRAWAL = 'protocol_deposit_withdrawal'
     OWNED_ADDRESS_TRANSFER = 'owned_address_transfer'
+    EIGENPOD_QUEUE = 'eigenpod_queue'
     NO_BALANCE_DIRECTION = 'no_balance_direction'
     DELEGATION_MIGRATION = 'delegation_migration'
     PROTOCOL_LIQUIDATION = 'protocol_liquidation'
@@ -363,12 +365,27 @@ class Bucket(NamedTuple):
         }
 
     @classmethod
+    def eigenpod_transfer(cls, move: EigenpodMove) -> BucketEffects:
+        """Keep pending ETH separate from spendable funds and other router users."""
+        queued = cls(LOCATION_ETHEREUM, move.pod, CPT_EIGENLAYER, A_ETH.identifier)
+        if move.is_claim:
+            return [
+                (queued, EventDirection.OUT),
+                (cls(LOCATION_ETHEREUM, move.owner, None, A_ETH.identifier), EventDirection.IN),
+            ]
+        return [
+            (cls(LOCATION_ETHEREUM, move.pod, None, A_ETH.identifier), EventDirection.OUT),
+            (queued, EventDirection.IN),
+        ]
+
+    @classmethod
     def from_event(
             cls,
             event: HistoryBaseEntry,
             treat_eth2_as_eth: bool = False,
             swapped_asset_ids: Mapping[str, str] | None = None,
             single_exchange_labels: Mapping[str, str] | None = None,
+            eigenpod_moves: Mapping[int, EigenpodMove] | None = None,
     ) -> BucketEffects:
         """Returns list of (Bucket, direction) pairs affected by this event.
 
@@ -379,6 +396,7 @@ class Bucket(NamedTuple):
             treat_eth2_as_eth=treat_eth2_as_eth,
             swapped_asset_ids=swapped_asset_ids,
             single_exchange_labels=single_exchange_labels,
+            eigenpod_moves=eigenpod_moves,
         )[1]
 
     @classmethod
@@ -388,6 +406,7 @@ class Bucket(NamedTuple):
             treat_eth2_as_eth: bool = False,
             swapped_asset_ids: Mapping[str, str] | None = None,
             single_exchange_labels: Mapping[str, str] | None = None,
+            eigenpod_moves: Mapping[int, EigenpodMove] | None = None,
     ) -> tuple[BucketEffectRule, BucketEffects]:
         """Returns the rule deciding the event's effects and the (Bucket, direction) pairs.
 
@@ -404,6 +423,12 @@ class Bucket(NamedTuple):
         - Everything else: tracked in wallet bucket, which for HyperCore activity is its own
           hyperliquid bucket (see _get_wallet_protocol)
         """
+        if (
+            eigenpod_moves and event.identifier is not None and
+            (move := eigenpod_moves.get(event.identifier)) is not None
+        ):
+            return BucketEffectRule.EIGENPOD_QUEUE, cls.eigenpod_transfer(move)
+
         # The real join and exit legs already account for every wallet movement.
         lp_profit = (event.extra_data or {}).get(LP_PROFIT_EXTRA_DATA_KEY)
         if (
@@ -1070,15 +1095,11 @@ def process_historical_balances(
                 ('history_events_identifier', True),
             ],
             exclude_ignored_assets=True,
-            exclude_untracked_withdrawals=True,
         )
         if from_ts is not None:
             event_filter.timestamp_filter.from_ts = Timestamp(from_ts)
             event_filter.timestamp_filter.scaling_factor = None
-        events = DBHistoryEvents(database).get_history_events_internal(
-            cursor=cursor,
-            filter_query=event_filter,
-        )
+        events, eigenpods = get_accounting_events(cursor, DBHistoryEvents(database), event_filter)
 
     modified_buckets: ModifiedBuckets = {}
     if from_ts is not None:
@@ -1127,6 +1148,7 @@ def process_historical_balances(
     harvest_principals = harvest_exit_principals(database, swapped_asset_ids)
     classify = partial(
         Bucket.from_event,
+        eigenpod_moves=eigenpods.moves,
         treat_eth2_as_eth=treat_eth2_as_eth,
         swapped_asset_ids=swapped_asset_ids,
         single_exchange_labels=single_exchange_labels,
