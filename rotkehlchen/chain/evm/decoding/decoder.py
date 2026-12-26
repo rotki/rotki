@@ -1894,7 +1894,10 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
         )
 
     def _make_event_filter_query(self, tx_ref: EVMTxHash) -> EvmEventFilterQuery:
-        return EvmEventFilterQuery.make(tx_hashes=[tx_ref])
+        return EvmEventFilterQuery.make(
+            tx_hashes=[tx_ref],
+            location=location_from_chain_id(self.evm_inquirer.chain_id),
+        )
 
     def _chain_specific_decoder_initialization(
             self,
