@@ -1,6 +1,6 @@
 import logging
 from abc import ABC
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
 from contextlib import contextmanager, nullcontext
 from copy import copy
@@ -38,7 +38,7 @@ from rotkehlchen.concurrency import checkpoint
 from rotkehlchen.constants.resolver import evm_address_to_identifier
 from rotkehlchen.constants.timing import DAY_IN_SECONDS
 from rotkehlchen.db.cache import DBCacheDynamic
-from rotkehlchen.db.constants import TX_INTERNALS_QUERIED, InternalTxSource
+from rotkehlchen.db.constants import TX_DECODED, TX_INTERNALS_QUERIED, TX_SPAM, InternalTxSource
 from rotkehlchen.db.evmtx import DBEvmTx
 from rotkehlchen.db.filtering import EvmTransactionsFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
@@ -153,6 +153,23 @@ def _erc1155_log_token_ids(log_entry: dict[str, Any]) -> list[int] | None:
         return list(decode_abi(('uint256[]', 'uint256[]'), data)[0])
     except (KeyError, DeserializationError, DecodingError):
         return None
+
+
+def _delegatecall_key(
+        entry: dict[str, Any],
+        trace_id: int,
+) -> tuple[int, str, str, str, str, str] | None:
+    """Require the full stored trace identity without synthesizing missing gas values."""
+    try:
+        sender = deserialize_evm_address(entry['from'])
+        recipient = deserialize_evm_address(entry['to'])
+        value, gas, gas_used = str(entry['value']), str(entry['gas']), str(entry['gasUsed'])
+    except (KeyError, DeserializationError):
+        return None
+    if value == '0' or gas == '0' or gas_used == '0':
+        return None
+
+    return trace_id, sender, recipient, value, gas, gas_used
 
 
 class RangeQueryOutcome(IntEnum):
@@ -1080,12 +1097,14 @@ class EvmTransactions(ABC):  # noqa: B024
         that already have the transaction object in memory (e.g. after get_or_create_transaction)
         so that indexers can use it to gate their queries without an extra DB round-trip.
         """
+        parent_traces: list[dict[str, Any]] = []
         parent_hash_internal_txs, queried_hashes, indexer_source = (
             self._query_internal_transactions_for_parent_hash(
                 parent_tx_hash=parent_tx_hash,
                 address=address,
                 return_queried_hashes=return_queried_hashes,
                 tx_timestamp=tx_timestamp,
+                parent_traces=parent_traces,
             )
         )
         with self.database.user_write() as write_cursor:
@@ -1094,6 +1113,7 @@ class EvmTransactions(ABC):  # noqa: B024
                 parent_tx_hash=parent_tx_hash,
                 transactions=parent_hash_internal_txs,
                 indexer_source=indexer_source,
+                parent_traces=parent_traces,
             )
         return queried_hashes
 
@@ -1104,6 +1124,7 @@ class EvmTransactions(ABC):  # noqa: B024
             return_queried_hashes: bool,
             known_parent_timestamps: dict[EVMTxHash, Timestamp] | None = None,
             tx_timestamp: Timestamp | None = None,
+            parent_traces: list[dict[str, Any]] | None = None,
     ) -> tuple[list[tuple[EvmInternalTransaction, Timestamp]], list[EVMTxHash] | None, EvmIndexer]:
         """Query internal transactions and normalize parent-transaction state.
 
@@ -1126,6 +1147,7 @@ class EvmTransactions(ABC):  # noqa: B024
                 period_or_hash=query_period_or_hash,
                 action='txlistinternal',
                 tx_timestamp=tx_timestamp,
+                parent_traces=parent_traces,
         )
         for new_internal_txs in internal_txs_iterator:
             checkpoint()  # cancellation checkpoint at each pagination boundary
@@ -1180,6 +1202,7 @@ class EvmTransactions(ABC):  # noqa: B024
             return_queried_hashes: Literal[True] = True,
             known_parent_timestamps: dict[EVMTxHash, Timestamp] | None = None,
             tx_timestamp: Timestamp | None = None,
+            parent_traces: list[dict[str, Any]] | None = None,
     ) -> tuple[list[EvmInternalTransaction], list[EVMTxHash], EvmIndexer]:
         ...
 
@@ -1191,6 +1214,7 @@ class EvmTransactions(ABC):  # noqa: B024
             return_queried_hashes: Literal[False] = False,
             known_parent_timestamps: dict[EVMTxHash, Timestamp] | None = None,
             tx_timestamp: Timestamp | None = None,
+            parent_traces: list[dict[str, Any]] | None = None,
     ) -> tuple[list[EvmInternalTransaction], None, EvmIndexer]:
         ...
 
@@ -1202,6 +1226,7 @@ class EvmTransactions(ABC):  # noqa: B024
             return_queried_hashes: bool = False,
             known_parent_timestamps: dict[EVMTxHash, Timestamp] | None = None,
             tx_timestamp: Timestamp | None = None,
+            parent_traces: list[dict[str, Any]] | None = None,
     ) -> tuple[list[EvmInternalTransaction], list[EVMTxHash] | None, EvmIndexer]:
         ...
 
@@ -1212,6 +1237,7 @@ class EvmTransactions(ABC):  # noqa: B024
             return_queried_hashes: bool = False,
             known_parent_timestamps: dict[EVMTxHash, Timestamp] | None = None,
             tx_timestamp: Timestamp | None = None,
+            parent_traces: list[dict[str, Any]] | None = None,
     ) -> tuple[list[EvmInternalTransaction], list[EVMTxHash] | None, EvmIndexer]:
         """Fetch internal txs for a parent hash without replacing DB internals.
 
@@ -1229,8 +1255,98 @@ class EvmTransactions(ABC):  # noqa: B024
             return_queried_hashes=return_queried_hashes,
             known_parent_timestamps=known_parent_timestamps,
             tx_timestamp=tx_timestamp,
+            parent_traces=parent_traces,
         )
         return [entry[0] for entry in internal_txs_with_timestamps], queried_hashes, indexer_source
+
+    def _remove_verified_delegatecalls(
+            self,
+            cursor: DBCursor,
+            parent_tx_hash: EVMTxHash,
+            transactions: list[EvmInternalTransaction],
+            parent_traces: list[dict[str, Any]],
+    ) -> None:
+        """A DELEGATECALL inherits call value without transferring it to the implementation.
+
+        Only a full parent query can establish that a cached payment was such a trace. Require
+        an exact match for every disappearing row before deleting any events or cached calls.
+        """
+        chain_id = self.evm_inquirer.chain_id
+        existing = {
+            (trace, sender, recipient, value, gas, gas_used): row_id
+            for row_id, trace, sender, recipient, value, gas, gas_used in cursor.execute(
+                'SELECT rowid, trace_id, from_address, to_address, value, gas, gas_used '
+                'FROM evm_internal_transactions WHERE parent_tx IN (SELECT identifier FROM '
+                'evm_transactions WHERE tx_hash=? AND chain_id=?)',
+                (parent_tx_hash, chain_id.serialize_for_db()),
+            )
+        }
+        if not existing:
+            return
+
+        returned = {(
+            tx.trace_id, tx.from_address, tx.to_address,
+            str(tx.value), str(tx.gas), str(tx.gas_used),
+        ) for tx in transactions}
+        if not (removed := existing.keys() - returned):
+            return
+
+        # Parent queries can correct gas or renumber traces from address queries. If all
+        # actual payments are still present, there is no value transfer to invalidate.
+        # Count identical payments separately and exclude calls to self from this check.
+        if returned and Counter(
+            key[1:4] for key in removed if key[1] != key[2]
+        ) <= Counter(key[1:4] for key in returned - existing.keys()):
+            return
+
+        # Only the raw parent response can distinguish a missing trace ID from zero.
+        # A discarded CALL must never let a DELEGATECALL claim its trace.
+        traces: set[int] = set()
+        verified = set()
+        for entry in parent_traces:
+            trace = str(entry.get('traceId', ''))
+            if (
+                not trace.isascii() or not trace.isdecimal() or len(trace) > 19 or
+                (trace_id := int(trace)) in traces
+            ):
+                raise DataIntegrityError(
+                    f'Ambiguous internal calls for {parent_tx_hash!s} on {chain_id.to_name()}',
+                )
+
+            traces.add(trace_id)
+            if str(entry.get('value')) == '0':
+                continue
+            if entry.get('callType') == 'delegatecall':
+                if (delegate := _delegatecall_key(entry, trace_id)) is None:
+                    raise DataIntegrityError(
+                        f'Invalid delegatecall for {parent_tx_hash!s} on {chain_id.to_name()}',
+                    )
+                verified.add(delegate)
+
+        if not removed.issubset(verified):
+            raise DataIntegrityError(
+                f'Incomplete internal calls for {parent_tx_hash!s} on {chain_id.to_name()}',
+            )
+
+        if DBHistoryEvents(self.database).delete_events_by_tx_ref(
+            write_cursor=cursor, tx_refs=[parent_tx_hash],
+            location=location_from_chain_id(chain_id),
+            customized_handling='preserve_transactions',
+        ):
+            raise DataIntegrityError(
+                f'Cannot refresh internal calls for {parent_tx_hash!s} with edited or matched history',  # noqa: E501
+            )
+
+        cursor.executemany(
+            'DELETE FROM evm_internal_transactions WHERE rowid=?',
+            ((existing[key],) for key in removed),
+        )
+        cursor.execute(
+            'DELETE FROM evm_tx_mappings WHERE value IN (?, ?) AND tx_id IN ('
+            'SELECT identifier FROM evm_transactions WHERE tx_hash=? AND chain_id=?)',
+            (TX_DECODED, TX_SPAM, parent_tx_hash, chain_id.serialize_for_db()),
+        )
+        self.database.pending_txs_tracker.mark_decoding_dirty(chain_id.to_blockchain())
 
     def _replace_internal_transactions_for_parent_hash(
             self,
@@ -1238,6 +1354,7 @@ class EvmTransactions(ABC):  # noqa: B024
             parent_tx_hash: EVMTxHash,
             transactions: list[EvmInternalTransaction],
             indexer_source: EvmIndexer | None,
+            parent_traces: list[dict[str, Any]] | None = None,
     ) -> None:
         """Atomically replace all internal tx rows for a single parent tx hash.
 
@@ -1249,13 +1366,17 @@ class EvmTransactions(ABC):  # noqa: B024
           tx hash, indicating the indexer returned a bad/incomplete response that would
           overwrite existing data.
         """
+        if parent_traces is not None and (parent_traces or transactions):
+            self._remove_verified_delegatecalls(
+                write_cursor, parent_tx_hash, transactions, parent_traces,
+            )
+
         if len(transactions) == 0:
-            with self.database.conn.read_ctx() as cursor:
-                existing_count = cursor.execute(
-                    'SELECT COUNT(*) FROM evm_internal_transactions WHERE parent_tx IN ('
-                    'SELECT identifier FROM evm_transactions WHERE tx_hash=? AND chain_id=?)',
-                    (parent_tx_hash, self.evm_inquirer.chain_id.serialize_for_db()),
-                ).fetchone()[0]
+            existing_count = write_cursor.execute(
+                'SELECT COUNT(*) FROM evm_internal_transactions WHERE parent_tx IN ('
+                'SELECT identifier FROM evm_transactions WHERE tx_hash=? AND chain_id=?)',
+                (parent_tx_hash, self.evm_inquirer.chain_id.serialize_for_db()),
+            ).fetchone()[0]
             if existing_count > 0:
                 indexer_name = indexer_source.serialize() if indexer_source is not None else 'unknown'  # noqa: E501
                 msg = (

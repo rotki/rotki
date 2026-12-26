@@ -22,6 +22,7 @@ from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.settings import CachedSettings
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import (
+    DataIntegrityError,
     RecoverableRemoteError,
     RemoteError,
     RequestTooLargeError,
@@ -634,6 +635,7 @@ class EtherscanLikeApi(ABC):
             action: Literal['txlistinternal'],
             period_or_hash: TimestampOrBlockRange | EVMTxHash | None = None,
             tx_timestamp: Timestamp | None = None,
+            parent_traces: list[dict[str, Any]] | None = None,
     ) -> Iterator[list[EvmInternalTransaction]]:
         ...
 
@@ -645,6 +647,7 @@ class EtherscanLikeApi(ABC):
             action: Literal['txlist'],
             period_or_hash: TimestampOrBlockRange | EVMTxHash | None = None,
             tx_timestamp: Timestamp | None = None,
+            parent_traces: list[dict[str, Any]] | None = None,
     ) -> Iterator[list[EvmTransaction]]:
         ...
 
@@ -655,6 +658,7 @@ class EtherscanLikeApi(ABC):
             action: Literal['txlist', 'txlistinternal'],
             period_or_hash: TimestampOrBlockRange | EVMTxHash | None = None,
             tx_timestamp: Timestamp | None = None,
+            parent_traces: list[dict[str, Any]] | None = None,
     ) -> Iterator[list[EvmTransaction]] | Iterator[list[EvmInternalTransaction]]:
         """Gets a list of transactions (either normal or internal) for an account.
 
@@ -689,6 +693,11 @@ class EtherscanLikeApi(ABC):
 
         transactions: list[EvmTransaction] | list[EvmInternalTransaction] = []
         is_internal = action == 'txlistinternal'
+        if parent_traces is not None:
+            # The next indexer may be retried after a previous one failed before yielding.
+            parent_traces.clear()
+            if not is_internal or parent_tx_hash is None or account is not None:
+                parent_traces = None
 
         while True:
             if len(result := self._query(
@@ -703,6 +712,20 @@ class EtherscanLikeApi(ABC):
                 )
                 break
 
+            if parent_traces is not None:
+                if any(
+                    not isinstance(entry, dict) or 'timeStamp' not in entry or any(
+                        key in entry and str(entry[key]).lower() != str(parent_tx_hash).lower()
+                        for key in ('hash', 'transactionHash')
+                    ) for entry in result
+                ):
+                    raise DataIntegrityError(
+                        f'Invalid internal transaction data from {self.name} for '
+                        f'{parent_tx_hash!s} on {chain_id.to_name()}',
+                    )
+                # Trace IDs must be unique across the full response, including zero-value
+                # calls and malformed entries that the normal transfer path filters out.
+                parent_traces.extend(result)
             last_ts = deserialize_timestamp(result[0]['timeStamp'])
             for entry in result:
                 try:  # Handle normal transactions. Internal dict does not contain a hash sometimes
@@ -756,6 +779,12 @@ class EtherscanLikeApi(ABC):
                                 (GENESIS_HASH, chain_id.serialize_for_db(), TX_DECODED),
                             )
                 except DeserializationError as e:
+                    if parent_traces is not None:
+                        raise DataIntegrityError(
+                            f'Incomplete internal transaction data from {self.name} for '
+                            f'{parent_tx_hash!s} on {chain_id.to_name()}. {e!s}',
+                        ) from e
+
                     tx_hash = (
                         parent_tx_hash if parent_tx_hash is not None
                         else entry.get('hash') or entry.get('transactionHash')

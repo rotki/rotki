@@ -904,6 +904,7 @@ class Blockscout(ExternalServiceWithRecommendedApiKey, EtherscanLikeApi):
             action: Literal['txlist', 'txlistinternal'],
             period_or_hash: TimestampOrBlockRange | EVMTxHash | None = None,
             tx_timestamp: Timestamp | None = None,
+            parent_traces: list[dict[str, Any]] | None = None,
     ) -> Iterator[list[EvmTransaction]] | Iterator[list[EvmInternalTransaction]]:
         """Extends the base implementation to skip internal transaction queries on Optimism
         for periods that predate the Bedrock upgrade (block {OP_BEDROCK_BLOCK} /
@@ -941,6 +942,7 @@ class Blockscout(ExternalServiceWithRecommendedApiKey, EtherscanLikeApi):
             action=action,
             period_or_hash=period_or_hash,
             tx_timestamp=tx_timestamp,
+            parent_traces=parent_traces,
         )
 
     def get_blocknumber_by_time(

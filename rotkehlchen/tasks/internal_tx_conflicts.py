@@ -1,6 +1,6 @@
 import logging
 from collections import defaultdict
-from typing import TYPE_CHECKING, Final, NamedTuple
+from typing import TYPE_CHECKING, Any, Final, NamedTuple
 
 from rotkehlchen.api.websockets.typedefs import WSMessageType
 from rotkehlchen.concurrency import (
@@ -165,6 +165,7 @@ def _repull_internal_tx_data(
         )
 
     parent_hash_internal_txs: list[EvmInternalTransaction] = []
+    parent_traces: list[dict[str, Any]] = []
     indexer_source: EvmIndexer | None = None
     if tx_data.to_address is not None:  # internals exist only for contract interactions
         try:
@@ -174,6 +175,7 @@ def _repull_internal_tx_data(
                 return_queried_hashes=False,
                 known_parent_timestamps={tx_hash: tx_data.timestamp},
                 tx_timestamp=tx_data.timestamp,
+                parent_traces=parent_traces,
             )
         except (RemoteError, DeserializationError) as e:
             raise InputError(
@@ -187,6 +189,7 @@ def _repull_internal_tx_data(
                 parent_tx_hash=tx_hash,
                 transactions=parent_hash_internal_txs,
                 indexer_source=indexer_source,
+                parent_traces=parent_traces,
             )
 
     with database.conn.read_ctx() as cursor:

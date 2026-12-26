@@ -1300,6 +1300,7 @@ class TransactionsService:
 
         dbevmtx = chain_manager.transactions.dbevmtx  # either DBL2WithL1FeesTx or DBEvmTx
         parent_hash_internal_txs: list[EvmInternalTransaction] = []
+        parent_traces: list[dict[str, Any]] = []
         indexer_source: EvmIndexer | None = None
         if transaction.to_address is not None:  # internal transactions only through contracts
             parent_hash_internal_txs, _, indexer_source = (
@@ -1309,6 +1310,7 @@ class TransactionsService:
                 return_queried_hashes=False,
                 known_parent_timestamps={tx_ref: transaction.timestamp},
                 tx_timestamp=transaction.timestamp,
+                parent_traces=parent_traces,
             ))
 
         db_tuple = (tx_ref, chain_manager.node_inquirer.chain_id.serialize_for_db())
@@ -1326,6 +1328,13 @@ class TransactionsService:
             raise InputError(f'Tried to delete customized transaction {tx_ref} while delete custom is False')  # noqa: E501
 
         with self.rotkehlchen.data.db.user_write() as write_cursor:
+            if parent_traces or parent_hash_internal_txs:
+                # The parent delete below cascades to all its internals. Validate even a
+                # non-empty response before losing the evidence of any omitted payment.
+                chain_manager.transactions._remove_verified_delegatecalls(
+                    write_cursor, tx_ref, parent_hash_internal_txs, parent_traces,
+                )
+
             if (
                 (internal_txs_count := len(parent_hash_internal_txs)) == 0 and
                 transaction.to_address is not None
