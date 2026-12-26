@@ -2,9 +2,9 @@ import heapq
 import logging
 from abc import ABC, abstractmethod
 from collections import defaultdict
-from copy import copy
+from copy import copy, deepcopy
 from dataclasses import dataclass, field
-from decimal import Decimal, getcontext, localcontext
+from decimal import Decimal, Inexact, getcontext, localcontext
 from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, overload
 
 from rotkehlchen.accounting.types import MissingAcquisition, MissingPrice
@@ -230,14 +230,42 @@ class AssetAcquisitionHeapElement(NamedTuple):
         return str(self.acquisition_event)
 
 
+class LotTotals:
+    """Keep exact sums of the individual rounded lot values until a bucket total is read."""
+
+    def __init__(self) -> None:
+        self.amount = self.basis = _DECIMAL_ZERO
+        self._context = getcontext().copy()
+        self._context.prec *= 2
+        self._context.traps[Inexact] = True
+
+    def _add(self, total: Decimal, delta: Decimal) -> Decimal:
+        try:
+            return self._context.add(total, delta)
+        except Inexact:
+            # Leave room for every decimal place in either operand and a possible carry.
+            self._context.prec = max(total.adjusted(), delta.adjusted()) - min(
+                int(total.as_tuple().exponent), int(delta.as_tuple().exponent),
+            ) + 2
+            return self._context.add(total, delta)
+
+    def adjust(self, amount: FVal, rate: FVal, *, remove: bool = False) -> None:
+        basis = amount.num * rate.num
+        self.amount = self._add(self.amount, amount.num.copy_negate() if remove else amount.num)
+        self.basis = self._add(self.basis, basis.copy_negate() if remove else basis)
+
+
 class BaseCostBasisMethod(ABC):
     """The base class in which every other cost basis method inherits from."""
     def __init__(self) -> None:
         self._acquisitions_heap: list[AssetAcquisitionHeapElement] = []
+        self.lot_totals: LotTotals | None = None
 
     def clone(self) -> BaseCostBasisMethod:
         """Keep exact heap order and ACB totals, but isolate each mutable remaining amount."""
         result = copy(self)
+        if self.lot_totals is not None:
+            result.lot_totals = deepcopy(self.lot_totals)
         result._acquisitions_heap = [
             entry._replace(acquisition_event=copy(entry.acquisition_event))
             for entry in self._acquisitions_heap
@@ -293,9 +321,17 @@ class BaseCostBasisMethod(ABC):
         )
 
         lot = self._acquisitions_heap[0].acquisition_event
-        lot.remaining_amount = remaining_after_consumption(lot.remaining_amount, used_amount)
+        before = lot.remaining_amount
+        lot.remaining_amount = remaining_after_consumption(before, used_amount)
         if lot.remaining_amount == ZERO:
             heapq.heappop(self._acquisitions_heap)
+
+        if self.lot_totals is not None:
+            # Replace the actual lot contribution. Subtracting the spend value alone can
+            # leave a residual when a partial lot and its spent part round independently.
+            self.lot_totals.adjust(before, lot.rate, remove=True)
+            if lot.remaining_amount != ZERO:
+                self.lot_totals.adjust(lot.remaining_amount, lot.rate)
 
     def calculate_spend_cost_basis(
             self,

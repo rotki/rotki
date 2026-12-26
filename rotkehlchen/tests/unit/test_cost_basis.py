@@ -1871,3 +1871,80 @@ def test_fifo_lifo_int_counter_and_out_of_order_transfers() -> None:
         lots.transfer('a', 'b', A_ETH, FVal(2))  # arrives in 'b' after 'newer' with order 0
         spend_res = lots.spend('b', A_ETH, FVal(1), Timestamp(3000))
         assert spend_res.consumed[0].lot.lot_id == expected_first_lot
+
+
+@pytest.mark.parametrize('method', [
+    CostBasisMethod.FIFO,
+    CostBasisMethod.LIFO,
+    CostBasisMethod.HIFO,
+])
+@pytest.mark.parametrize('transfer', [True, False])
+@pytest.mark.parametrize(('quantity', 'rate'), [
+    (ONE, ONE / 3),
+    (FVal('1e-80'), ONE),
+    (FVal('8e-78'), FVal(2)),
+    (FVal('1e-200'), FVal(3)),
+    (ONE, FVal(2)),
+], ids=['repeating', 'rounded-away', 'rounded-up', 'wide-range', 'integer'])
+def test_remaining_lots_after_checkpoint(
+        method: CostBasisMethod,
+        transfer: bool,
+        quantity: FVal,
+        rate: FVal,
+) -> None:
+    """Removing a large lot must preserve both smaller lots across a checkpoint."""
+    lots: BucketLots[str] = BucketLots(settings := DBSettings(cost_basis_method=method))
+    lots.obtain(
+        'src', 'first', ONE, FVal(1000), Timestamp(1),
+        order=3 if method == CostBasisMethod.LIFO else 0,
+    )
+    lots.obtain('src', 'second', quantity, rate, Timestamp(2), order=1)
+    lots.obtain('src', 'third', quantity, rate, Timestamp(3), order=2)
+    if transfer:
+        lots.transfer('src', 'dst', A_ETH, ONE)
+    else:
+        lots.spend('src', A_ETH, ONE, Timestamp(4))
+
+    restored: BucketLots[str] = BucketLots(settings)
+    restored.restore_state(*lots.serialize_state())
+    for ledger in (lots, restored):
+        assert ledger.amount_remaining('src') == quantity * 2
+        assert ledger.basis_remaining('src') == quantity * rate * 2
+        spend = ledger.spend('src', A_ETH, quantity * 2, Timestamp(5))
+        assert spend.uncovered_amount == ZERO
+        assert spend.basis_removed == quantity * rate * 2
+        assert ledger.basis_remaining('src') == ledger.amount_remaining('src') == ZERO
+
+
+def test_remaining_lots_after_partial_spend() -> None:
+    """A partial spend replaces the old lot contribution with the actual remaining one."""
+    settings = DBSettings(cost_basis_method=CostBasisMethod.FIFO)
+    lots: BucketLots[str] = BucketLots(settings)
+    lots.obtain('src', 'whole', ONE, FVal(1000), Timestamp(1))
+    lots.obtain('src', 'partial', FVal(2), ONE / 3, Timestamp(2))
+    lots.obtain('src', 'tail', ONE, ONE / 7, Timestamp(3))
+    lots.inherit_lots('src', 'fork', Timestamp(0))
+    lots.spend('src', A_ETH, FVal('2.5'), Timestamp(4))
+    restored: BucketLots[str] = BucketLots(settings)
+    restored.restore_state(*lots.serialize_state())
+    for ledger in (lots, restored):
+        assert ledger.amount_remaining('src') == FVal('1.5')
+        assert ledger.basis_remaining('src') == FVal('0.5') * (ONE / 3) + ONE / 7
+        ledger.transfer('fork', 'dst', A_ETH, FVal(2))
+        assert ledger.amount_remaining('fork') == FVal(2)
+        assert ledger.basis_remaining('fork') == ONE / 3 + ONE / 7
+        assert ledger.amount_remaining('src') == FVal('1.5')
+        ledger.transfer('src', 'dst', A_ETH, FVal('1.5'))
+        assert ledger.basis_remaining('src') == ledger.amount_remaining('src') == ZERO
+
+
+def test_unscaled_transfer_preserves_exact_remainder() -> None:
+    """A remainder wider than the working precision must survive an unscaled transfer."""
+    lots = BucketLots[str](DBSettings(cost_basis_method=CostBasisMethod.FIFO))
+    with localcontext(prec=8):
+        lots.obtain('src', 'partial', amount := FVal('1.79999999'), ONE, Timestamp(1))
+        lots.transfer('src', 'dst', A_ETH, amount)
+        result = lots.spend('dst', A_ETH, amount, Timestamp(2))
+        assert result.consumed[0].lot.amount == amount
+        assert result.uncovered_amount == ZERO
+        assert lots.amount_remaining('dst') == lots.basis_remaining('dst') == ZERO
