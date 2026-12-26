@@ -45,6 +45,19 @@ const summaryWireResponse = {
     },
   ],
   breakdowns: {
+    by_account: [{
+      assets: [{ amount_disposed: '0.125', asset: 'ETH', basis_removed: '1000', event_asset: 'ETH', event_location_label: 'Main', proceeds: '1320.5', total_pnl: '320.5', unpriced: false }],
+      basis_removed: '1000',
+      key: 'main',
+      location: 'kraken',
+      location_label: 'Main',
+      num_events: 2,
+      num_unpriced_events: 0,
+      proceeds: '1320.5',
+      realized_pnl: '320.5',
+      taxfree_pnl: '0',
+      total_pnl: '320.5',
+    }],
     by_asset: [
       {
         basis_removed: '1000',
@@ -95,6 +108,7 @@ const summaryWireResponse = {
     negative_balance_dust_threshold: '0.0001',
     taxfree_after_period: 31536000,
     treat_eth2_as_eth: true,
+    wallet_based_cost_tracking: true,
   },
   totals: {
     basis_removed: '1000',
@@ -209,6 +223,12 @@ describe('usePnlReportApi', () => {
     expect(result.unruledEventGroups[0].events[0].amount.toFixed()).toBe('0.750000000000000001');
     expect(result.appliedRules[1].accountingTreatment).toBe(AccountingTreatment.LIQUIDITY_POOL);
     expect(result.settings.lpProfitCalculationMethod).toBe(LiquidityPoolProfitCalculationMethod.HYBRID);
+    expect(result.settings.walletBasedCostTracking).toBe(true);
+    const account = result.breakdowns.byAccount?.[0];
+    expect(account?.locationLabel).toBe('Main');
+    expect(account?.assets[0].amountDisposed.toFixed()).toBe('0.125');
+    expect(account?.assets[0].totalPnl.toFixed()).toBe('320.5');
+    expect(result.breakdowns.byAccount?.[0].basisRemoved.toFixed()).toBe('1000');
     expect(result.settings.negativeBalanceDustThreshold.toString()).toBe('0.0001');
     expect(result.insights.netFeePnl.toString()).toBe('-5.25');
     expect(result.totals.totalPnl.toString()).toBe('315.25');

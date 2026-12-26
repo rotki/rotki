@@ -11,7 +11,8 @@ from rotkehlchen.accounting.cost_basis import report as cost_basis_report
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.concurrency import spawn
 from rotkehlchen.constants import ONE
-from rotkehlchen.constants.assets import A_DAI, A_ETH, A_ETH2, A_GLM
+from rotkehlchen.constants.assets import A_BCH, A_BTC, A_DAI, A_ETH, A_ETH2, A_GLM
+from rotkehlchen.constants.timing import BTC_BCH_FORK_TS, DAY_IN_SECONDS
 from rotkehlchen.db.filtering import DataIssuesFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.errors.price import NoPriceForGivenTimestamp
@@ -31,6 +32,7 @@ from rotkehlchen.history.events.structures.types import HistoryEventSubType, His
 from rotkehlchen.history.price import HistoricalOracleState, PriceHistorian
 from rotkehlchen.history.types import HistoricalPriceOracle
 from rotkehlchen.locations.constants import (
+    LOCATION_BITCOIN_CASH,
     LOCATION_ETHEREUM,
     LOCATION_GNOSIS,
     LOCATION_OPTIMISM,
@@ -1441,6 +1443,51 @@ def test_price_review_uses_historical_price_asset(
     ))
     assert after['totals']['total_pnl'] == '200'
     assert after['totals']['num_unpriced_events'] == 0
+    assert after['health']['open_data_issues']['total'] == 0
+
+
+@pytest.mark.parametrize(('offset', 'price_asset'), [(-DAY_IN_SECONDS, A_BTC), (0, A_BCH)])
+def test_bch_spend_price_review(
+        rotkehlchen_api_server: APIServer,
+        offset: int,
+        price_asset: Asset,
+) -> None:
+    """A missing price stays on the BCH wallet and requests the quote used for that spend."""
+    database = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    address = '1BpEi6DfDAUFd7GtittLSdBeYJvcoaVggu'
+    sale = Timestamp(BTC_BCH_FORK_TS + offset)
+    buy = Timestamp(sale - DAY_IN_SECONDS)
+    _, sold = run_cost_basis(database, [
+        HistoryEvent(
+            group_identifier=f'bch-{at}', sequence_index=0, timestamp=TimestampMS(at * 1000),
+            location=LOCATION_BITCOIN_CASH, location_label=address, asset=A_BCH, amount=ONE,
+            event_type=kind, event_subtype=HistoryEventSubType.NONE,
+        ) for at, kind in ((buy, HistoryEventType.RECEIVE), (sale, HistoryEventType.SPEND))
+    ], {(A_BTC, buy): 100}, wallet_based_cost_tracking=True)
+
+    issues = assert_proper_sync_response_with_result(requests.get(
+        api_url_for(rotkehlchen_api_server, 'dataissuesresource'),
+        params={'pnl_report_scope': 'true', 'kind': IssueKind.MISSING_PRICE.value},
+    ))
+    issue, = issues['entries']
+    assert issue['event_identifier'] == sold
+    assert (issue['location'], issue['location_label'], issue['asset']) == (
+        LOCATION_BITCOIN_CASH, address, A_BCH.identifier,
+    )
+    assert issue.get('price_asset', issue['asset']) == price_asset.identifier
+    actions = {action['action']: action['params'] for action in issue['suggested_actions']}
+    assert actions['set_manual_price']['from_asset'] == price_asset.identifier
+    assert_proper_sync_response_with_result(requests.put(
+        api_url_for(rotkehlchen_api_server, 'historicalassetspriceresource'),
+        json=actions['set_manual_price'] | {'price': '150'},
+    ))
+    with patch.object(PriceHistorian(), '_oracle_state', HistoricalOracleState((), [])):
+        run_cost_basis(database=database, price_map=PriceHistorian.query_historical_price)
+    after = assert_proper_sync_response_with_result(requests.post(
+        api_url_for(rotkehlchen_api_server, 'pnlreportsummaryresource'), json={},
+    ))
+    assert after['totals']['disposals_taxable_pnl'] == '50'
     assert after['health']['open_data_issues']['total'] == 0
 
 

@@ -7,8 +7,8 @@ other way around, e.g. when the cost basis method changes. So the cost basis wal
 on its own, after the balances, with its own stale markers. `process_balances_and_cost_basis`
 is what gets scheduled, so that a single processing pass advances both.
 
-Which buckets an event moves an asset between is decided as for the balances, so that the
-lots of a bucket always add up to what it holds. What the accounting rules decide is what a
+Events use the same buckets as historical balances. Wallet lots are pooled by asset unless
+wallet-based tracking is enabled. What the accounting rules decide is what a
 spend realizes, and which events are the two sides of a swap or of a basis transfer. An event
 without a rule still moves lots, but realizes nothing. The per protocol accounting callbacks
 of the PnL report are not applied.
@@ -23,6 +23,11 @@ from decimal import getcontext, localcontext
 from itertools import batched, starmap
 from typing import TYPE_CHECKING, Any, Final, NamedTuple
 
+from rotkehlchen.accounting.cost_basis.bitcoin_fork import (
+    SharedBitcoinTransfer,
+    exclude_shared_bitcoin_history,
+    sync_bitcoin_lots,
+)
 from rotkehlchen.accounting.cost_basis.borrowing import Borrowing, Loan, is_debt_underlying
 from rotkehlchen.accounting.cost_basis.eth2 import Eth2StakingCostBasis, validator_eth2_bucket
 from rotkehlchen.accounting.cost_basis.liquidity_pools import (
@@ -36,6 +41,8 @@ from rotkehlchen.accounting.cost_basis.liquidity_pools import (
 from rotkehlchen.accounting.cost_basis.lots import (
     ACB_FORK_RECEIPTS,
     ACB_POOL_DEPLETED,
+    ACB_POOL_DEPLETED_SQL,
+    ACB_POOL_RESET,
     ACB_SOURCE_EVENT_IDS,
     BASIS_DEPENDENCY_EVENT_IDS,
     BASIS_TRANSFER_IN_EVENT_ID,
@@ -50,7 +57,9 @@ from rotkehlchen.accounting.cost_basis.lots import (
     ETH2_REWARD_BASIS_PER_UNIT,
     POOL_FEES,
     POSITION_DISPOSAL_AMOUNT,
+    PREFORK_PAYMENT_AMOUNT,
     SWAP_OUT_EVENT_ID,
+    TRANSFER_ACB_SOURCE_EVENT_IDS,
     UNCOVERED_TAXABLE,
     BasisSource,
     BucketLots,
@@ -60,6 +69,7 @@ from rotkehlchen.accounting.cost_basis.lots import (
     Eth2TransferSlice,
     scale_transferred_lots,
     sum_lot_amounts,
+    transfer_basis,
 )
 from rotkehlchen.accounting.cost_basis.matched_transfers import (
     AssetMovementMatches,
@@ -68,6 +78,10 @@ from rotkehlchen.accounting.cost_basis.matched_transfers import (
     get_or_load_asset_movement_matches,
 )
 from rotkehlchen.accounting.cost_basis.pnl import get_unprocessed_from_ts
+from rotkehlchen.accounting.cost_basis.pools import (
+    BASIS_TRANSFER_TRANSIT_LOCATION,
+    pool_key_for,
+)
 from rotkehlchen.accounting.cost_basis.rules import CostBasisRules as _Rules
 from rotkehlchen.accounting.cost_basis.swap_lookahead import (
     EventBucketsCache,
@@ -154,9 +168,13 @@ from rotkehlchen.history.events.structures.types import (
     HistoryEventSubType,
     HistoryEventType,
 )
-from rotkehlchen.history.forks import ASSET_FORKS, fork_replay_start, pending_forks
+from rotkehlchen.history.forks import ASSET_FORKS, fork_replay_start, is_prefork_bch, pending_forks
 from rotkehlchen.history.price import PriceHistorian
-from rotkehlchen.locations.constants import LOCATION_BITCOIN_CASH, LOCATION_KRAKEN
+from rotkehlchen.locations.constants import (
+    LOCATION_BITCOIN,
+    LOCATION_BITCOIN_CASH,
+    LOCATION_KRAKEN,
+)
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.tasks.events import (
     _get_movement_match_window,
@@ -241,7 +259,7 @@ COST_BASIS_ISSUE_KINDS: Final = (
     IssueKind.MISSING_COST_BASIS,
     IssueKind.INCOMPLETE_SWAP,
 )
-BASIS_TRANSFER_TRANSIT_LOCATION: Final = 'basis_transfer'
+
 # Guard digits for repeating unit rates, so valuing the full lot recovers its allocated total.
 _POOL_RATE_PRECISION: Final = getcontext().prec + 4
 _EXTRAFI_RESERVE_PREFIX: Final = f'{CPT_EXTRAFI}:'
@@ -508,7 +526,10 @@ class _CostBasisPass:
         self.method = settings.cost_basis_method.serialize()
         self.profit_currency = settings.main_currency.resolve_to_asset_with_oracles()
         self.borrowing = Borrowing()
-        self.lots = BucketLots[Bucket](settings)
+        self.lots = BucketLots[Bucket](
+            settings,
+            pool_key=pool_key_for(settings.wallet_based_cost_tracking),
+        )
         self.harvest_principals: dict[int, FVal] = {}
         self._extrafi_reserves: defaultdict[Bucket, set[Bucket]] = defaultdict(set)
         self.rows: list[CostBasisRow] = []
@@ -518,6 +539,10 @@ class _CostBasisPass:
         } if settings.cost_basis_method == CostBasisMethod.ACB else {}
         self.acb_receipts: dict[Bucket, list[int]] = {}
         self.inherited_receipts: dict[Bucket, list[int]] = {}
+        self.acb_resets: set[Bucket] = set()
+        self.prefork_transfers: dict[int, SharedBitcoinTransfer] = {}
+        self.prefork_payment_amounts: dict[int, FVal] = {}
+        self.prefork_btc_lots: dict[Bucket, dict[str, FVal]] = {}
         self.blocked_buckets: set[Bucket] = set()
         self.invalid_amount_event_ids: set[int] = set()
         self.issue_keys: dict[IssueKind, set[EventIssueKey]] = {
@@ -734,6 +759,12 @@ class _CostBasisPass:
 
         self._prices[key] = price
         return price
+
+    def _event_price(self, event: HistoryBaseEntry, timestamp: Timestamp) -> Price | None:
+        asset = A_BTC if is_prefork_bch(
+            event.location, event.asset.identifier, event.timestamp,
+        ) else event.asset
+        return self.get_price(asset, timestamp)
 
     def _pool_bucket(self, event: HistoryBaseEntry) -> Bucket:
         return _event_issue_bucket(
@@ -1520,12 +1551,139 @@ class _CostBasisPass:
         for fee_id, entry in fee_proceeds:
             self._swap_proceeds[fee_id] = entry
 
+    def sync_prefork_bitcoin(self, source: Bucket, child: Bucket) -> list[ConsumedLot]:
+        """Reconcile the child pool and return the lots actually removed on BCH."""
+        changes = sync_bitcoin_lots(
+            self.lots, source, child, self.prefork_btc_lots.setdefault(source, {}),
+        )
+        if changes.depleted and self.acb_forks:
+            self.track_acb_spend(child, depleted=True)
+            self.acb_resets.add(child)
+        if changes.added and (sources := self.acb_receipts.pop(source, None)):
+            self.inherited_receipts.setdefault(child, []).extend(sources)
+            self.acb_receipts.setdefault(child, []).extend(sources)
+        return changes.debited
+
+    def _sync_active_bitcoin_pool(self, bucket: Bucket) -> None:
+        """Apply each BTC debit before another purchase can change the child's average."""
+        if (parent := self.lots.pool_key(bucket)) in self.prefork_btc_lots:
+            self.sync_prefork_bitcoin(parent, self.lots.pool_key(parent._replace(
+                location=LOCATION_BITCOIN_CASH, asset=A_BCH.identifier,
+            )))
+
+    def _carry_bitcoin_transfer(
+            self,
+            source: Bucket,
+            destination: Bucket,
+            moved: list[ConsumedLot],
+    ) -> list[ConsumedLot]:
+        """Use the debited child lots for the BCH credit, preserving the BTC lots on BTC."""
+        child = self.lots.pool_key(source._replace(location=LOCATION_BITCOIN_CASH, asset='BCH'))
+        sources = self.acb_receipts.get(child)
+        debited = self.sync_prefork_bitcoin(source, child)
+        if destination.asset == A_BCH.identifier:
+            target = self.lots.pool_key(destination)
+            if debited and sources and self.acb_receipts.get(target) is not sources:
+                self.inherited_receipts.setdefault(target, []).extend(sources)
+                self.acb_receipts.setdefault(target, []).extend(sources)
+            return debited
+
+        target = self.lots.pool_key(destination)
+        recipient = self.lots.pool_key(target._replace(
+            location=LOCATION_BITCOIN_CASH, asset=A_BCH.identifier,
+        ))
+        if self.lots.has_bucket(target):
+            self.sync_prefork_bitcoin(target, recipient)
+        # Mark the parent credit as already mirrored. Its lot IDs may differ from
+        # the BCH lots credited here, even when both chains tracked both addresses.
+        previous = self.prefork_btc_lots.setdefault(target, {})
+        for entry in moved:
+            key = entry.lot.lot_id
+            previous[key] = previous.get(key, ZERO) + entry.amount
+        if debited:
+            self.lots.deposit_lots(recipient, debited)
+            if sources:
+                self.inherited_receipts.setdefault(recipient, []).extend(sources)
+                self.acb_receipts.setdefault(recipient, []).extend(sources)
+        return moved
+
+    def _transfer_shared_bitcoin(self, shared: SharedBitcoinTransfer, is_stale: bool) -> None:
+        """Reproduce the decoder's proportional transfers, with one row per original payment."""
+        if len(shared.outgoing) == len(shared.incoming) == 1:
+            self.transfer(
+                event=shared.outgoing[0].event, source=shared.outgoing[0].bucket,
+                destination=shared.incoming[0].bucket, in_event=shared.incoming[0].event,
+                is_stale=is_stale,
+            )
+            return
+
+        sources = []
+        lot_ids: list[list[str]] = [[] for _ in shared.incoming]
+        basis = [ZERO] * len(shared.incoming)
+        remaining = [leg.event.amount for leg in shared.incoming]
+        for index, sender in enumerate(shared.outgoing):
+            event = sender.event
+            if not (
+                sender.bucket.asset == 'BTC' and
+                self.lots.pool_key(sender.bucket) in self.prefork_btc_lots
+            ):
+                sources.append(_leg_id(event))
+
+            # Assign the rounding remainder to the last leg on each side.
+            amounts = allocate_proportional_total(
+                event.amount,
+                [(('', i), value) for i, value in enumerate(remaining)],
+                as_units=True,
+            )
+            spent = []
+            for i, (recipient, amount) in enumerate(zip(shared.incoming, amounts, strict=True)):
+                received = remaining[i] if index == len(shared.outgoing) - 1 else amount
+                moved, ids, value = self.move_lots(
+                    event=event, source=sender.bucket, destination=recipient.bucket,
+                    move_amount=amount, dest_amount=received, received=recipient.event,
+                )
+                spent.extend(moved)
+                lot_ids[i].extend(ids)
+                basis[i] += value
+                remaining[i] -= received
+
+            if is_stale:
+                if (covered := sum_lot_amounts(spent)) < event.amount:
+                    self.record_missing_cost_basis(
+                        event=event, bucket=sender.bucket, requested_amount=event.amount,
+                        covered_amount=covered,
+                    )
+                self.add_row(
+                    event=event, bucket=sender.bucket, direction=CostBasisDirection.SPEND,
+                    lots_consumed=[entry.serialize() for entry in spent], realized_pnl=ZERO,
+                    basis_removed=transfer_basis(spent)[1],
+                    post_spend_basis_remaining=self.lots.basis_remaining(sender.bucket),
+                )
+
+        if is_stale:
+            for i, recipient in enumerate(shared.incoming):
+                self.add_row(
+                    event=recipient.event, bucket=recipient.bucket,
+                    direction=CostBasisDirection.RECEIVE, lot_created_id=','.join(lot_ids[i]),
+                    basis_per_unit=basis[i] / recipient.event.amount,
+                    basis_source=BasisSource.TRANSFER_IN, acb_source_event_ids=sources,
+                )
+
+    def _consume_acb_reset(self, bucket: Bucket) -> bool:
+        """The first row after a drain without a spend row starts a new average."""
+        if self.acb_resets and (pool := self.lots.pool_key(bucket)) in self.acb_resets:
+            self.acb_resets.remove(pool)
+            return True
+
+        return False
+
     def track_acb_receipt(self, bucket: Bucket, timestamp: TimestampMS, event_id: int) -> None:
         if timestamp < self.acb_forks.get(bucket.asset, 0):
-            self.acb_receipts.setdefault(bucket, []).append(event_id)
+            self.acb_receipts.setdefault(self.lots.pool_key(bucket), []).append(event_id)
 
     def track_acb_spend(self, bucket: Bucket, depleted: bool) -> list[int] | None:
         """Attach the inherited receipts once. Later spends follow the same pool until a drain."""
+        bucket = self.lots.pool_key(bucket)
         if depleted:
             self.acb_receipts.pop(bucket, None)
         return self.inherited_receipts.pop(bucket, None)
@@ -1539,16 +1697,17 @@ class _CostBasisPass:
         """Retained rows bypass add_row. Replay their ACB changes alongside the lots."""
         rows: dict[int, list[tuple[Bucket, str, bool]]] = {}
         if len(self.acb_forks) == 0 or (
-            start_ts > ASSET_FORKS[-1].timestamp and len(self.inherited_receipts) == 0
+            start_ts > ASSET_FORKS[-1].timestamp and len(self.inherited_receipts) == 0 and
+            len(self.acb_resets) == 0
         ):
             return rows
 
         for event_id, location, label, protocol, asset, direction, depleted in cursor.execute(
             'SELECT event_identifier, location, location_label, protocol, asset, direction, '
-            f"json_extract(lots_consumed_json, '$[0].{ACB_POOL_DEPLETED}') IS 1 "
+            f'{ACB_POOL_DEPLETED_SQL} IS 1 '
             'FROM event_cost_basis WHERE timestamp >= ? AND timestamp < ? '
             "AND asset IN ('BTC', 'BCH', 'BSV', 'ETH', 'ETC') AND "
-            "((direction='receive' AND timestamp < ?) OR "
+            "((direction='receive' AND (timestamp < ? OR asset='BCH')) OR "
             "json_extract(lots_consumed_json, '$[0].lot_id') IS NOT NULL) ORDER BY id",
             (start_ts, from_ts, ASSET_FORKS[-1].timestamp),
         ):
@@ -1575,6 +1734,8 @@ class _CostBasisPass:
             *,
             basis_dependency_event_ids: Sequence[int] = (),
             acb_source_event_ids: Sequence[int] | None = None,
+            transfer_acb_source_event_ids: Sequence[int] = (),
+            acb_pool_depleted: bool = False,
             swap_out_event_id: int | None = None,
             counts_cost_basis: bool | None = None,
             counts_entire_amount_spend: bool | None = None,
@@ -1590,10 +1751,19 @@ class _CostBasisPass:
     ) -> None:
         assert event.identifier is not None
         lots_json: str | None
+        payment_amount = self.prefork_payment_amounts.get(event.identifier)
         if direction == CostBasisDirection.RECEIVE:
             assert lots_consumed is None
-            self.track_acb_receipt(bucket, event.timestamp, event.identifier)
             metadata: dict[str, int | str | Sequence[int] | list[str]] = {}
+            if payment_amount is not None:
+                metadata[PREFORK_PAYMENT_AMOUNT] = str(payment_amount)
+            if self._consume_acb_reset(bucket):
+                metadata[ACB_POOL_RESET] = True
+            if acb_pool_depleted:
+                metadata[ACB_POOL_DEPLETED] = True
+                self.track_acb_spend(bucket, depleted=True)
+            else:
+                self.track_acb_receipt(bucket, event.timestamp, event.identifier)
             if pool_basis is not None:
                 metadata['pool_basis'] = str(pool_basis)
             if pool_weights is not None:
@@ -1608,6 +1778,8 @@ class _CostBasisPass:
                 metadata[BASIS_DEPENDENCY_EVENT_IDS] = list(basis_dependency_event_ids)
             if acb_source_event_ids is not None and self.settings.cost_basis_method == CostBasisMethod.ACB:  # noqa: E501
                 metadata[ACB_SOURCE_EVENT_IDS] = acb_source_event_ids
+            if transfer_acb_source_event_ids and self.settings.cost_basis_method == CostBasisMethod.ACB:  # noqa: E501
+                metadata[TRANSFER_ACB_SOURCE_EVENT_IDS] = list(transfer_acb_source_event_ids)
             if eth2_principal is not None:
                 metadata[ETH2_PRINCIPAL_AMOUNT] = str(eth2_principal.amount)
                 metadata[ETH2_PRINCIPAL_BASIS] = str(eth2_principal.basis)
@@ -1624,6 +1796,8 @@ class _CostBasisPass:
             ):
                 self._suppressed_profit_exits.add(event.identifier)
             spend_metadata: dict[str, int | bool | str | Sequence[int] | Sequence[str]] = {}
+            if payment_amount is not None:
+                spend_metadata[PREFORK_PAYMENT_AMOUNT] = str(payment_amount)
             if position_disposal_amount is not None:
                 spend_metadata[POSITION_DISPOSAL_AMOUNT] = str(position_disposal_amount)
             if pool_fees != ZERO:
@@ -1649,6 +1823,8 @@ class _CostBasisPass:
             if basis_dependency_event_ids:
                 spend_metadata[BASIS_DEPENDENCY_EVENT_IDS] = list(basis_dependency_event_ids)
             if lots_consumed and self.settings.cost_basis_method == CostBasisMethod.ACB:
+                if self._consume_acb_reset(bucket):
+                    spend_metadata[ACB_POOL_RESET] = True
                 if acb_source_event_ids is not None and len(acb_source_event_ids) > 0:
                     spend_metadata[ACB_SOURCE_EVENT_IDS] = acb_source_event_ids
                 depleted = (
@@ -1719,8 +1895,10 @@ class _CostBasisPass:
     ) -> tuple[list[str], FVal]:
         """Deposit extracted lots into `destination`, adding a zero-basis lot for any shortfall."""
         converted, missing = scale_transferred_lots(moved, source_amount, dest_amount)
-        self.lots.deposit_lots(destination=destination, moved=converted)
-        lot_ids = list(dict.fromkeys(entry.lot.lot_id for entry in moved))
+        self.lots.deposit_lots(
+            destination=destination, moved=converted, receipt_id=received.identifier,
+        )
+        lot_ids, basis = transfer_basis(moved)
         if missing > ZERO:
             if record_missing_for is not None:
                 spend_event, issue_bucket = record_missing_for
@@ -1735,12 +1913,12 @@ class _CostBasisPass:
                 bucket=destination,
                 lot_id=lot_id,
                 amount=missing,
+                receipt_id=received.identifier,
                 basis_per_unit=ZERO,
                 timestamp=ts_ms_to_sec(received.timestamp),
                 order=self.next_lot_order(),
                 basis_source=BasisSource.ZERO_COST,
             )
-        basis = sum((entry.amount * entry.basis_per_unit for entry in moved), start=ZERO)
         return lot_ids, basis
 
     def move_lots(
@@ -1755,15 +1933,46 @@ class _CostBasisPass:
             issue_bucket: Bucket | None = None,
     ) -> tuple[list[ConsumedLot], list[str], FVal]:
         """Move lots between buckets, creating a zero-basis lot for any uncovered remainder."""
-        moved = self.lots.extract(
-            source=source,
-            asset=event.asset,
-            amount=move_amount,
-            event=event,
-        )
+        if (
+            not self.settings.wallet_based_cost_tracking and move_amount == dest_amount and
+            self.lots.pool_key(source) == self.lots.pool_key(destination)
+        ):
+            moved = self.lots.preview(source, move_amount)
+            lot_ids, basis = transfer_basis(moved)
+            covered = sum_lot_amounts(moved)
+            if (unknown_amount := move_amount - covered) > ZERO:
+                if is_stale:
+                    self.record_missing_cost_basis(
+                        event=event,
+                        bucket=source if issue_bucket is None else issue_bucket,
+                        requested_amount=move_amount,
+                        covered_amount=covered,
+                    )
+                lot_ids.append(lot_id := str(received.identifier))
+                self.lots.obtain(
+                    bucket=destination,
+                    lot_id=lot_id,
+                    amount=unknown_amount,
+                    basis_per_unit=ZERO,
+                    timestamp=ts_ms_to_sec(received.timestamp),
+                    order=self.next_lot_order(),
+                    basis_source=BasisSource.ZERO_COST,
+                )
+            return moved, lot_ids, basis
+
+        moved = self.lots.extract(source, event.asset, move_amount, event)
+        incoming = moved
+        if (
+            self.prefork_btc_lots and event.timestamp < BTC_BCH_FORK_TS * 1000 and
+            source.asset == A_BTC.identifier and destination.asset in ('BTC', 'BCH') and
+            (parent := self.lots.pool_key(source)) in self.prefork_btc_lots and
+            parent != self.lots.pool_key(destination)
+        ):
+            incoming = self._carry_bitcoin_transfer(parent, destination, moved)
+
         lot_ids, basis = self._deposit_moved_lots(
             destination=destination,
-            moved=moved,
+            moved=incoming,
             source_amount=move_amount,
             dest_amount=dest_amount,
             received=received,
@@ -1874,7 +2083,17 @@ class _CostBasisPass:
         source_basis_before = (
             self.lots.basis_remaining(source) if is_stale and source == destination else None
         )
-        acb_sources = self.lots.acb_sources(source) if row_source is not None else None
+        reserve_sources = self.lots.acb_sources(source) if row_source is not None else None
+        acb_sources: Sequence[int] | None = (
+            (_leg_id(event),) if in_event is not None else reserve_sources
+        )
+        if (
+            source.asset == 'BTC' and destination.asset == 'BCH' and
+            event.timestamp < BTC_BCH_FORK_TS * 1000 and
+            self.lots.pool_key(source) in self.prefork_btc_lots
+        ):
+            # The child carries its own receipt history, independent of the BTC withdrawal.
+            acb_sources = ()
         moved, lot_ids, basis = self.move_lots(
             event=event,
             source=source,
@@ -1895,10 +2114,14 @@ class _CostBasisPass:
                 event=event,
                 bucket=source if row_source is None else row_source,
                 direction=CostBasisDirection.SPEND,
-                acb_source_event_ids=acb_sources,
+                acb_source_event_ids=reserve_sources,
                 lots_consumed=[entry.serialize() for entry in moved],
                 realized_pnl=ZERO,
-                basis_removed=basis,
+                basis_removed=(
+                    transfer_basis(moved)[1]
+                    if source.asset == 'BTC' and destination.asset == 'BCH'
+                    else basis
+                ),
                 post_spend_basis_remaining=(
                     self.lots.basis_remaining(source) if source_basis_before is None
                     else source_basis_before - basis
@@ -1909,10 +2132,10 @@ class _CostBasisPass:
                 event=received,
                 bucket=destination if row_destination is None else row_destination,
                 direction=CostBasisDirection.RECEIVE,
-                acb_source_event_ids=acb_sources,
                 lot_created_id=','.join(lot_ids),
                 basis_per_unit=basis / dest_amount,
                 basis_source=BasisSource.TRANSFER_IN,
+                acb_source_event_ids=acb_sources,
             )
 
     def _is_taxable_receive(
@@ -1952,12 +2175,7 @@ class _CostBasisPass:
             return stored
         if swap_basis is not None:
             return swap_basis
-        # BCH nodes return the common Bitcoin history before the chain split.
-        asset = A_BTC if (
-            event.location == LOCATION_BITCOIN_CASH and event.asset == A_BCH and
-            timestamp < BTC_BCH_FORK_TS
-        ) else event.asset
-        if (price := self.get_price(asset=asset, timestamp=timestamp)) is not None:
+        if (price := self._event_price(event, timestamp)) is not None:
             return price, BasisSource.PRICE_ORACLE
         return ZERO, BasisSource.ZERO_COST
 
@@ -1995,12 +2213,12 @@ class _CostBasisPass:
             counts_cost_basis = rule.taxable and rule.count_cost_basis_pnl
             count_entire_amount_spend = rule.taxable and rule.count_entire_amount_spend
             rate = (
-                self.get_price(asset=event.asset, timestamp=timestamp)
+                self._event_price(event, timestamp)
                 if price_non_taxable_rule or count_entire_amount_spend else None
             )
             return rate, counts_cost_basis, count_entire_amount_spend
         if isinstance(event, AssetMovement) and event.event_subtype == HistoryEventSubType.FEE:
-            return self.get_price(asset=event.asset, timestamp=timestamp), True, True
+            return self._event_price(event, timestamp), True, True
         return None, False, False
 
     @staticmethod
@@ -2103,6 +2321,15 @@ class _CostBasisPass:
         the rule counts the entire amount as spent. The lots are consumed in any case.
         """
         assert event.identifier is not None
+        if (
+            is_prefork_bch(event.location, event.asset.identifier, event.timestamp) and
+            A_BTC.identifier not in self.ignored_asset_ids
+        ):
+            child = self.lots.pool_key(bucket)
+            source = self.lots.pool_key(child._replace(location=LOCATION_BITCOIN, asset='BTC'))
+            if source not in self.blocked_buckets and self.lots.has_bucket(source):
+                self.sync_prefork_bitcoin(source, child)
+
         interest = self.borrowing.apply(event)
         swap_proceeds = self._swap_proceeds.pop(event.identifier, None)
         result = self.lots.spend(
@@ -2112,6 +2339,8 @@ class _CostBasisPass:
             timestamp=timestamp,
             event=event,
         )
+        if self.prefork_btc_lots and timestamp < BTC_BCH_FORK_TS and event.asset == A_BTC:
+            self._sync_active_bitcoin_pool(bucket)
         if not is_stale:
             return
 
@@ -2137,7 +2366,7 @@ class _CostBasisPass:
             expense_amount = interest
             count_entire_amount_spend = True
             if rule is None:
-                rate = self.get_price(asset=event.asset, timestamp=timestamp)
+                rate = self._event_price(event, timestamp)
 
         if (
             swap_proceeds is None and
@@ -2456,11 +2685,17 @@ class _CostBasisPass:
             next_order, buckets = self.lots.serialize_state()
         return json.dumps({
             'method': self.method,
+            'wallet_based_cost_tracking': self.settings.wallet_based_cost_tracking,
             'principal': [[key, str(value)] for key, value in self.borrowing.principal.items()],
             'next_order': next_order,
             'buckets': [[list(bucket), state] for bucket, state in buckets],
             'acb_receipts': list(self.acb_receipts.items()),
+            'acb_resets': list(self.acb_resets),
             'inherited_receipts': list(self.inherited_receipts.items()),
+            'prefork_btc_lots': [
+                (bucket, {key: str(amount) for key, amount in amounts.items()})
+                for bucket, amounts in self.prefork_btc_lots.items()
+            ],
             'blocked_buckets': [list(bucket) for bucket in self.blocked_buckets],
             'invalid_amount_event_ids': list(self.invalid_amount_event_ids),
             'events_since_interval': events_since_interval,
@@ -2470,22 +2705,31 @@ class _CostBasisPass:
     def restore_checkpoint(self, serialized: str) -> int | None:
         """Continue from a state written by `serialize_checkpoint`.
 
-        Returns the checkpoint's `events_since_interval` count, or None leaving the pass as it
-        is if the checkpoint is of another method.
+        Returns the checkpoint's `events_since_interval` count, or None without changing the
+        pass if the method or wallet setting differs.
         """
-        if (state := json.loads(serialized))['method'] != self.method:
+        if (
+            (state := json.loads(serialized))['method'] != self.method or
+            state.get('wallet_based_cost_tracking', True) !=
+            self.settings.wallet_based_cost_tracking
+        ):
             return None
 
         self.lots.restore_state(
             next_order=state['next_order'],
             buckets=[(Bucket(*bucket), lots) for bucket, lots in state['buckets']],
         )
+        self.acb_resets = set(starmap(Bucket, state.get('acb_resets', ())))
         self._extrafi_reserves.clear()
         for bucket in self.lots.buckets():
             if bucket.protocol is not None and bucket.protocol.startswith(_EXTRAFI_RESERVE_PREFIX):
                 self._extrafi_reserves[bucket._replace(protocol=CPT_EXTRAFI)].add(bucket)
         self.acb_receipts = {Bucket(*k): v for k, v in state.get('acb_receipts', ())}
         self.inherited_receipts = {Bucket(*k): v for k, v in state.get('inherited_receipts', ())}
+        self.prefork_btc_lots = {
+            Bucket(*bucket): {key: FVal(amount) for key, amount in amounts.items()}
+            for bucket, amounts in state.get('prefork_btc_lots', ())
+        }
         self.blocked_buckets = set(starmap(Bucket, state['blocked_buckets']))
         self.invalid_amount_event_ids = set(state['invalid_amount_event_ids'])
         self.borrowing.principal = {
@@ -2677,6 +2921,18 @@ class _CostBasisPass:
                 self.blocked_buckets.add(validator_eth2_bucket(event.validator_index))
             return
 
+        shared = self.prefork_transfers.get(event.identifier)
+        if self.prefork_btc_lots and timestamp < BTC_BCH_FORK_TS:
+            # Commit purchases before the debit so BCH can use replacement lots even
+            # when the surviving event was decoded on the other chain.
+            if shared is not None:
+                for leg in shared.outgoing:
+                    self._sync_active_bitcoin_pool(leg.bucket)
+            elif event.asset == A_BTC:
+                for bucket, direction in bucket_directions:
+                    if direction == EventDirection.OUT:
+                        self._sync_active_bitcoin_pool(bucket)
+
         if treatment is not None:
             assert next_event is not None and next_event.identifier is not None
             assert rule is not None
@@ -2718,6 +2974,14 @@ class _CostBasisPass:
             return
 
         if len(bucket_directions) == 0:
+            return
+
+        if shared is not None:
+            if all(
+                leg.bucket not in self.blocked_buckets
+                for leg in (*shared.outgoing, *shared.incoming)
+            ):
+                self._transfer_shared_bitcoin(shared, is_stale)
             return
 
         if len(bucket_directions) == 1:
@@ -3480,7 +3744,7 @@ def _detect_incomplete_swaps(
             )
         )
         for slice_events in swap_slices:
-            _handle_ignored_swap_slice(
+            if _handle_ignored_swap_slice(
                 slice_events=slice_events,
                 ignored_asset_ids=ignored_asset_ids,
                 standalone_resolutions=standalone_resolutions,
@@ -3491,7 +3755,10 @@ def _detect_incomplete_swaps(
                 fiat_asset_ids=fiat_asset_ids,
                 bucket_cache=bucket_cache,
                 single_exchange_labels=single_exchange_labels,
-            )
+            ):
+                for leg in slice_events:
+                    if (leg_id := _leg_id(leg)) not in confirmed_standalone_ids:
+                        cost_basis_pass.matched_transfers.skip_endpoint(leg_id)
 
         if (
             len(unpaired_swap_slice) > 0 and
@@ -3866,6 +4133,23 @@ def process_cost_basis(
     ``skip_if_running`` decorator returns None instead when another pass is running.
     """
     DBHistoryEvents(database).apply_manual_price_changes()
+    standalone: dict[str, TimestampMS] = {}
+    while True:
+        result = _process_cost_basis(
+            database, msg_aggregator, standalone, on_checkpoint_restored,
+        )
+        if isinstance(result, bool):
+            return result
+        standalone.update(result)
+
+
+def _process_cost_basis(
+        database: DBHandler,
+        msg_aggregator: MessagesAggregator,
+        standalone: dict[str, TimestampMS],
+        on_checkpoint_restored: Callable[[TimestampMS], None] | None,
+) -> bool | dict[str, TimestampMS]:
+    """Return late-invalidated matches for replay under the same processing lock."""
     collections_revision = get_global_collections_revision()
     with database.conn.read_ctx() as cursor:
         unprocessed_from_ts = get_unprocessed_from_ts(
@@ -3986,7 +4270,11 @@ def process_cost_basis(
                 (settings.cost_basis_method.serialize(),),
             ).fetchone() is None
         ):
+            # A pooled withdrawal may already be checkpointed when its receipt becomes
+            # blocked. Rebuild the healthy spend at the withdrawal's original position.
             from_ts = unprocessed_from_ts
+            if standalone:
+                from_ts = min(from_ts, *standalone.values())
             if raw_snapshot == serialized_match_snapshot:
                 snapshot_to_write = None
             elif (changed_min_ts := asset_movement_matches.earliest_changed_ts(
@@ -4177,6 +4465,14 @@ def process_cost_basis(
             cursor=cursor,
             filter_query=event_filter,
         )
+
+        if A_BTC.identifier not in ignored_asset_ids and A_BCH.identifier not in ignored_asset_ids:
+            raw_events = exclude_shared_bitcoin_history(
+                cursor=cursor,
+                events=raw_events,
+                transfers=cost_basis_pass.prefork_transfers,
+                payment_amounts=cost_basis_pass.prefork_payment_amounts,
+            )
 
         # A checkpoint contains the NFT lots but liquidity is denominated in pool
         # units. Include earlier position changes when determining withdrawal ratios.
@@ -4390,7 +4686,7 @@ def process_cost_basis(
                 classification=LocalDbProblem(entry=UserMessageEntry.HISTORY_EVENT),
             )
 
-    cost_basis_pass.matched_transfers.index_events(events)
+    cost_basis_pass.matched_transfers.index_events(events, frozenset(standalone))
 
     log.debug(
         'Starting cost basis processing of %s events from_ts=%s start_ts=%s',
@@ -4421,12 +4717,24 @@ def process_cost_basis(
         while forks and forks[0].timestamp <= through:
             fork = forks.pop(0)
             lots = cost_basis_pass.lots
-            for source, child in fork.destinations(lots.buckets()):
+            for source in lots.buckets():
+                if source.asset != fork.parent:
+                    continue
+
+                child = fork.destination(source)
                 if (
                     child in cost_basis_pass.blocked_buckets or
-                    source in cost_basis_pass.blocked_buckets or
-                    lots.amount_remaining(source) == ZERO
+                    source in cost_basis_pass.blocked_buckets
                 ):
+                    continue
+
+                if source in cost_basis_pass.prefork_btc_lots:
+                    cost_basis_pass.sync_prefork_bitcoin(source, child)
+                    del cost_basis_pass.prefork_btc_lots[source]
+                    last_applied = fork.timestamp
+                    continue
+
+                if lots.amount_remaining(source) == ZERO:
                     continue
 
                 if lots.inherit_lots(source, child, fork.genesis):
@@ -4447,14 +4755,6 @@ def process_cost_basis(
         for idx, event in enumerate(events):
             if forks:
                 apply_forks(event.timestamp)
-            if retained_acb and event.identifier is not None:
-                for bucket, direction, depleted in retained_acb.pop(event.identifier, ()):
-                    if direction == CostBasisDirection.RECEIVE.value:
-                        cost_basis_pass.track_acb_receipt(
-                            bucket, event.timestamp, event.identifier,
-                        )
-                    else:
-                        cost_basis_pass.track_acb_spend(bucket, depleted)
             max_seen_ts = max(max_seen_ts, event.timestamp)
             if isinstance(event, EthWithdrawalEvent) and event.is_exit_or_blocknumber == 0:
                 lookahead = idx + 1
@@ -4494,6 +4794,23 @@ def process_cost_basis(
                     reason=_interruption_reason(e),
                 )
                 break
+
+            if retained_acb and event.identifier is not None:
+                # A shared transfer processes both rows at the surviving event.
+                retained_ids = (event.identifier,) if (
+                    shared := cost_basis_pass.prefork_transfers.get(event.identifier)
+                ) is None else shared.event_ids()
+                for retained_id in retained_ids:
+                    for bucket, direction, depleted in retained_acb.pop(retained_id, ()):
+                        cost_basis_pass.acb_resets.discard(cost_basis_pass.lots.pool_key(bucket))
+                        if direction == CostBasisDirection.RECEIVE.value and not depleted:
+                            cost_basis_pass.track_acb_receipt(bucket, event.timestamp, retained_id)
+                        else:
+                            cost_basis_pass.track_acb_spend(bucket, depleted)
+
+            if invalidated := cost_basis_pass.matched_transfers.invalidated_matches:
+                record_failure = False
+                return invalidated
 
             events_since_interval += 1
             if idx % MIN_EVENTS_PROCESSED_TO_SLEEP == 0:

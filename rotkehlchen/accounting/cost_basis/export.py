@@ -28,8 +28,8 @@ CSV contract:
     `taxable_pnl` and `taxfree_pnl` sums, on non-terminating rates the last lot's
     `proceeds - cost_basis - expense` and `sum(lot_total_pnl)` vs `pnl_events.total_pnl` can
     differ by a few ULPs relative to magnitude (78 significant digits).
-- `summary.csv` sections (`by_category`, `by_asset`, `by_location`, `by_month`, `grand_total`)
-  are alternative rollups of the same grand total and must NOT be summed across sections.
+- `summary.csv` sections (`by_category`, `by_asset`, `by_location`, `by_account`, `by_month`,
+  `grand_total`) are alternative rollups and must NOT be summed across sections.
 """
 import contextlib
 import csv
@@ -1069,11 +1069,16 @@ def _iter_lot_disposals_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
             )
 
 
-def _summary_row_label(ctx: _ExportContext, section: str, key: str) -> str:
+def _summary_row_label(ctx: _ExportContext, section: str, item: Mapping[str, Any]) -> str:
+    key = str(item['key'])
     if section == 'by_category':
         return _sanitize_csv_text(_CATEGORY_LABELS.get(key, key))
     if section == 'by_asset':
         return ctx.resolve_asset_symbol(key)
+    if section == 'by_account':
+        location, account = item['location'], item['location_label']
+        path = ctx.resolve_location_path(LocationIdentifier(location))
+        return f'{path} > {account}' if account else path
     if section == 'by_location':
         return ctx.resolve_location_path(LocationIdentifier(key))
     if section == 'by_month' and key == UNKNOWN_MONTH_KEY:
@@ -1084,13 +1089,13 @@ def _summary_row_label(ctx: _ExportContext, section: str, key: str) -> str:
 def _iter_summary_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
     assert ctx.summary is not None
     breakdowns = ctx.summary['breakdowns']
-    for section in ('by_category', 'by_asset', 'by_location', 'by_month'):
+    for section in ('by_category', 'by_asset', 'by_location', 'by_account', 'by_month'):
         for item in breakdowns[section]:
             key = str(item['key'])
             yield (
                 section,
                 _sanitize_csv_text(key),
-                _summary_row_label(ctx, section, key),
+                _summary_row_label(ctx, section, item),
                 str(item['num_events']),
                 str(item['num_unpriced_events']),
                 str(item['proceeds']),

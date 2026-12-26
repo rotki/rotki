@@ -322,6 +322,7 @@
     "tax_free_period": "Tax free period",
     "title": "Accounting settings",
     "treat_eth2_as_eth": "Treat staked ETH (ETH2) as ETH",
+    "wallet_based_cost_tracking": "Wallet-based cost tracking",
     "yes": "Yes"
   },
   "accounting_overlay": {
@@ -476,7 +477,8 @@
         "lp_profit_calculation_method": "Decides how the profit or loss of withdrawing from a liquidity pool is calculated, which changes the realized PnL.",
         "negative_balance_dust_threshold": "Tiny negative balances up to this amount, caused by rounding, are treated as zero instead of stopping balance processing.",
         "tax_free": "Sales of assets held longer than this are not taxed, as some jurisdictions allow.",
-        "use_asset_collections_in_cost_basis": "Assets rotki groups into one collection, like a token and its bridged versions, share one cost basis."
+        "use_asset_collections_in_cost_basis": "Assets rotki groups into one collection, like a token and its bridged versions, share one cost basis.",
+        "wallet_based_cost_tracking": "By default, all wallets and exchange accounts share one cost basis per asset. When enabled, each account uses its own lots. Transfers between tracked accounts keep the original cost and acquisition date. Changing this setting recalculates cost basis for your entire history."
       },
       "hints": {
         "negative_balance_dust_threshold": "Set to 0 to disable. Accepts decimals or scientific notation (e.g. 1e-18)."
@@ -492,7 +494,8 @@
         "negative_balance_dust_threshold": "Maximum dust amount",
         "tax_free": "Apply a tax-free holding period",
         "taxfree_after_period": "Tax-free after (days)",
-        "use_asset_collections_in_cost_basis": "Share cost basis across assets in the same collection"
+        "use_asset_collections_in_cost_basis": "Share cost basis across assets in the same collection",
+        "wallet_based_cost_tracking": "Track cost basis separately for each wallet and exchange account"
       },
       "titles": {
         "calculate_past_cost_basis": "Past cost basis",
@@ -504,7 +507,8 @@
         "lp_profit_calculation_method": "Liquidity pool profit",
         "negative_balance_dust_threshold": "Negative balance dust threshold",
         "tax_free": "Tax-free period",
-        "use_asset_collections_in_cost_basis": "Asset collections"
+        "use_asset_collections_in_cost_basis": "Asset collections",
+        "wallet_based_cost_tracking": "Wallet-based cost tracking"
       }
     }
   },
@@ -5249,6 +5253,21 @@
         },
         "title": "Breakdown"
       },
+      "cost_basis": {
+        "account": "Account",
+        "amount_disposed": "Amount disposed",
+        "details": "Cost basis details",
+        "global": "Global",
+        "global_hint": "Wallets and exchanges share a cost basis per asset. Each row shows where the event took place.",
+        "missing": "A wallet lacks cost basis for a spend. Check its incoming transfers and acquisitions. Lots in other wallets cannot cover this spend.",
+        "missing_global": "Some spending exceeds the tracked lots across your accounts. Check for missing acquisitions.",
+        "unpriced": "Missing prices",
+        "view_account_events": "View account events",
+        "view_events": "View events",
+        "view_location_events": "View location events",
+        "wallet": "Per wallet",
+        "wallet_hint": "Each wallet and exchange account uses its own lots. Matched transfers keep the original cost and acquisition date."
+      },
       "empty": {
         "description": "Under the current accounting rules, this report shows no taxable disposals, income, or deductible fees. Review your rules or choose another period.",
         "inspect_events": "Inspect events",
@@ -5286,7 +5305,7 @@
             "description": "Calculation settings snapshot, data health metrics, and matched accounting rules"
           },
           "summary": {
-            "description": "Overview totals by category, asset, location, month, and grand total"
+            "description": "Totals by category, asset, location, account and month, plus the grand total"
           }
         },
         "rows_count": "0 rows | 1 row | {count} rows",

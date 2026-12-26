@@ -1720,6 +1720,7 @@ Getting or modifying settings
               "nft_media_whitelist": [],
               "last_data_migration": 30,
               "cost_basis_method": "fifo",
+              "wallet_based_cost_tracking": false,
               "lp_profit_calculation_method": "value",
               "oracle_penalty_threshold_count": 5,
               "oracle_penalty_duration": 1800,
@@ -1767,7 +1768,8 @@ Getting or modifying settings
    :resjson object evm_indexers_order: Mapping of EVM chain names to the ordered list of indexers to query per chain. Example: ``{"ethereum": ["etherscan", "blockscout", "routescan"]}``.
    :resjson list default_evm_indexer_order: Default order to use for chains where no specific indexer order has been given.
    :resjson int ssf_graph_multiplier: A multiplier to the snapshot saving frequency for zero amount graphs. Originally 0 by default. If set it denotes the multiplier of the snapshot saving frequency at which to insert 0 save balances for a graph between two saved values.
-   :resjson string cost_basis_method: Defines which method to use during the cost basis calculation. Currently supported: fifo, lifo.
+   :resjson string cost_basis_method: Selects the order or averaging method for acquisition lots (fifo, lifo, hifo or acb).
+   :resjson boolean wallet_based_cost_tracking: Set through the settings endpoint. History-based accounting pools wallet and exchange holdings by asset by default (false). When true, disposals use the lots of the originating account. Matched transfers carry acquisition dates and costs. Changing the setting invalidates the full cost basis history.
    :resjson string lp_profit_calculation_method: Set through the settings endpoint. The default ``value`` compares withdrawals in the main currency with the entry value attributable to the burned shares. ``token`` compares quantities of matching, non-rebasing assets. ``hybrid`` chooses one method per exit using the comparability rule under Liquidity pools.
    :resjson bool have_premium: Whether the user has an active premium subscription. Read only.
    :resjson int last_data_migration: The last data migration that ran on the database. Read only.
@@ -14999,6 +15001,9 @@ PnL report summary of history events
                   "by_asset": [
                       {"key": "ETH", "realized_pnl": "400", "taxfree_pnl": "0", "total_pnl": "400", "proceeds": "900", "basis_removed": "500", "num_events": 1, "num_unpriced_events": 0}
                   ],
+                  "by_account": [
+                      {"key": "[\"ethereum\",null]", "location": "ethereum", "location_label": null, "assets": [{"asset": "ETH", "event_asset": "ETH", "event_location_label": null, "amount_disposed": "0.5", "basis_removed": "500", "proceeds": "900", "total_pnl": "400", "unpriced": false}], "realized_pnl": "400", "taxfree_pnl": "0", "total_pnl": "400", "proceeds": "900", "basis_removed": "500", "num_events": 1, "num_unpriced_events": 0}
+                  ],
                   "by_location": [
                       {"key": "ethereum", "realized_pnl": "400", "taxfree_pnl": "0", "total_pnl": "400", "proceeds": "900", "basis_removed": "500", "num_events": 1, "num_unpriced_events": 0}
                   ],
@@ -15012,6 +15017,7 @@ PnL report summary of history events
                   "include_fees_in_cost_basis": true,
                   "eth_staking_taxable_after_withdrawal_enabled": true,
                   "cost_basis_method": "fifo",
+                  "wallet_based_cost_tracking": false,
                   "taxfree_after_period": 31536000,
                   "main_currency": "USD",
                   "treat_eth2_as_eth": true,
@@ -15042,8 +15048,8 @@ PnL report summary of history events
               "export_counts": {
                   "pnl_events": 1,
                   "lot_disposals": 1,
-                  "summary": 5,
-                  "rules_and_settings": 20,
+                  "summary": 6,
+                  "rules_and_settings": 21,
                   "acquisitions_and_transfers": 0
               }
           },
@@ -15054,7 +15060,9 @@ PnL report summary of history events
    :resjson string method: The cost basis method that is currently set.
    :resjson object totals: The totals of all matching events. ``taxable_pnl`` is the sum of ``disposals_taxable_pnl``, ``income_taxable_pnl`` (which includes staking rewards) and ``fees_taxable_pnl``. ``num_unpriced_events`` counts the events whose PnL is unknown because they have no price. ``lots_consumed_count`` is how many lots the disposals consumed and ``taxfree_lots_count`` how many of those were held for longer than the tax free period.
    :resjson object insights: ``top_gainer`` and ``largest_loss`` are the assets with the highest profit and the biggest loss, or null if no asset made a profit or a loss. ``net_fee_pnl`` is the total PnL of the fee category.
-   :resjson object breakdowns: The totals split ``by_category``, ``by_asset``, ``by_location`` and ``by_month``. ``key`` is one of ``"disposal"``, ``"staking_reward"``, ``"income"`` and ``"fee"``, an asset identifier, a location, or a UTC month such as ``"2023-05"``. ``realized_pnl`` is the taxable PnL. Assets and locations are ordered by the size of their total PnL, whether profit or loss, and months by date.
+   :resjson object breakdowns: The totals split ``by_category``, ``by_asset``, ``by_location``, ``by_account`` and ``by_month``. ``key`` is one of ``"disposal"``, ``"staking_reward"``, ``"income"`` and ``"fee"``, an asset identifier, a location, or a UTC month such as ``"2023-05"``. ``realized_pnl`` is the taxable PnL. Assets and locations are ordered by the size of their total PnL, whether profit or loss, and months by date.
+
+      The ``by_account`` section in both the response and summary CSV groups realized events by location and account. Its key is the JSON pair ``[location, location_label]``. Each account in the response includes ``assets`` ordered by descending cost basis. Each asset has an identifier, the quantity disposed of in asset units (excluding income and expense-only entries), proceeds, cost basis removed and total PnL in the report currency. The ``unpriced`` flag marks incomplete pricing. Use ``event_asset`` and ``event_location_label`` to filter history events. They contain the original values shared by the contributing events or null if no single value applies. The account is where the event occurred, including when a global lot originated elsewhere.
    :resjson object settings: The current value of each setting that the cost basis depends on. ``taxfree_after_period`` is in seconds, or null if disabled.
    :resjson list applied_rules: The accounting rules that the matching events resolved to, those with the most events first. ``scope`` is ``"default"``, ``"protocol"`` for a rule of a specific counterparty, or ``"event_override"`` for a rule set on specific events, in which case ``event_ids`` lists those that matched. ``matched_events`` is how many events the rule applied to and ``pnl_impact`` their total PnL.
    :resjson bool rules_attribution_complete: False if part of the requested period is waiting to be processed, in which case ``applied_rules``, ``unruled_event_groups`` and ``unruled_events_count`` only cover the events before it.
@@ -15100,7 +15108,7 @@ Export the PnL report of history events
       - ``"pnl_events"``: One row per taxable event with its proceeds, cost basis and PnL.
       - ``"lot_disposals"``: One row per lot that a disposal consumed, linking it to its acquisition.
       - ``"summary"``: The totals and breakdowns of the summary endpoint.
-      - ``"rules_and_settings"``: The period, settings, data health and accounting rules behind the report.
+      - ``"rules_and_settings"``: The period, settings (including ``wallet_based_cost_tracking``), data health and accounting rules behind the report.
       - ``"acquisitions_and_transfers"``: One row per acquisition, transfer or other event that is not taxable.
 
    :reqjson string[optional] directory_path: An existing directory to write the files to. If missing the response is the file to download.
@@ -17125,7 +17133,7 @@ Data Issues
     :resjson object missing_cost_basis_summary: Present only when the kind filter selects just ``missing_cost_basis`` and all requested states are active.
     :resjson int missing_cost_basis_summary.groups_count: Number of distinct matching buckets before pagination and the group limit.
     :resjson list missing_cost_basis_summary.groups: Up to 100 buckets ordered by descending ``matching_issues_count``, then earliest ``first_shortfall.timestamp``, then bucket key. Each group has string fields ``location`` and ``asset``, nullable strings ``location_label`` and ``protocol``, and an integer ``matching_issues_count`` counting issues that pass the filters before pagination. It also has the same full-history ``first_shortfall``, ``balance_stop`` and ``balance_mismatch`` fields as the issue context.
-    :resjson string entries.price_asset: Only for missing prices where the requested price belongs to a different asset from the balance bucket. Use this identifier for manual prices when present. A migrated token can still need its original price, and ETH2 uses the ETH price.
+    :resjson string entries.price_asset: Only for missing prices where the requested price belongs to a different asset from the balance bucket. Use this identifier for manual prices when present. A migrated token can still need its original price, ETH2 uses the ETH price, and Bitcoin Cash wallets use BTC prices for transactions before the chain split.
     :resjson int num_unpriced_events: Only for PnL report scope. Number of distinct events excluded from that period's realized PnL because their value is unknown. Inbox filters and pagination do not change this count.
     :resjson object entries.missing_price_impact: Only for scoped missing prices with a known link to a PnL event. ``direct`` is true if the issue's own event was excluded. ``affected_events_count`` counts distinct events in the period, including that direct event and any dependent events linked through lot basis or pricing inputs. ``affected_event_ids`` contains up to 100 of their history event IDs, direct event first. One issue can affect several events and an event can depend on multiple prices. A missing field means no exact link is known.
     :resjson int entries_found: Total matching entries before pagination.

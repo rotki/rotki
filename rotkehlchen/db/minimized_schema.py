@@ -132,6 +132,7 @@ MINIMIZED_USER_DB_INDEXES = {
     "idx_event_cost_basis_bucket": "createindexifnotexistsidx_event_cost_basis_bucketonevent_cost_basis(location,location_label,asset)",
     "idx_event_cost_basis_timestamp_sequence": "createindexifnotexistsidx_event_cost_basis_timestamp_sequenceonevent_cost_basis(timestamp,sequence_index)",
     "idx_event_cost_basis_method": "createindexifnotexistsidx_event_cost_basis_methodonevent_cost_basis(method)",
+    "idx_event_cost_basis_asset_method": "createindexifnotexistsidx_event_cost_basis_asset_methodonevent_cost_basis(asset,method)",
     "idx_data_issues_state": "createindexifnotexistsidx_data_issues_stateondata_issues(state)",
     "idx_data_issues_kind_state": "createindexifnotexistsidx_data_issues_kind_stateondata_issues(kind,state)",
     "idx_data_issues_location_label_asset": "createindexifnotexistsidx_data_issues_location_label_assetondata_issues(location,location_label,asset)",

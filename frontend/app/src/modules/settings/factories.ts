@@ -73,5 +73,6 @@ export function defaultAccountingSettings(): AccountingSettings {
     pnlCsvWithFormulas: true,
     taxfreeAfterPeriod: null,
     useAssetCollectionsInCostBasis: true,
+    walletBasedCostTracking: false,
   };
 }

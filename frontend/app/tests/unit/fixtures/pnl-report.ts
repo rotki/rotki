@@ -59,6 +59,7 @@ export function makePnlSettings(overrides: Partial<PnlCostBasisSettings> = {}): 
     negativeBalanceDustThreshold: BigNumber('0.0001'),
     taxfreeAfterPeriod: null,
     treatEth2AsEth: false,
+    walletBasedCostTracking: false,
     ...overrides,
   };
 }

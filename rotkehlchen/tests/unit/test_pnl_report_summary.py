@@ -7,6 +7,7 @@ import pytest
 
 from rotkehlchen.accounting.cost_basis.lots import CostBasisDirection
 from rotkehlchen.accounting.cost_basis.pnl import RealizedPnlGroupBy, query_realized_pnl
+from rotkehlchen.accounting.cost_basis.pools import pool_key_for
 from rotkehlchen.accounting.cost_basis.price_impact import PnlPriceDependencies
 from rotkehlchen.accounting.cost_basis.report import (
     DEFAULT_PNL_EXPORT_FILES,
@@ -16,6 +17,7 @@ from rotkehlchen.accounting.cost_basis.report import (
     UNKNOWN_MONTH_KEY,
     PnlEventCategory,
     PnlRuleScope,
+    _acb_pool_query,
     _month_key_utc,
     classify_pnl_event_category,
     format_rule_label,
@@ -72,6 +74,7 @@ from rotkehlchen.locations.constants import (
     LOCATION_KRAKEN,
     LOCATION_OPTIMISM,
 )
+from rotkehlchen.tasks.historical_balances import Bucket
 from rotkehlchen.tests.unit.test_cost_basis_materialization import (
     run_balancer_exit,
     run_curve_lifecycle,
@@ -291,7 +294,7 @@ def _insert_issues(database: DBHandler, specs: Sequence[dict[str, Any]]) -> None
 
 def _assert_breakdowns_reconcile(summary: dict[str, Any]) -> None:
     totals = summary['totals']
-    for name in ('by_category', 'by_asset', 'by_location', 'by_month'):
+    for name in ('by_category', 'by_asset', 'by_location', 'by_account', 'by_month'):
         rows = summary['breakdowns'][name]
         assert sum(
             (FVal(r['realized_pnl']) for r in rows),
@@ -563,6 +566,25 @@ def test_summary_aggregation_parity_and_fval_exactness(database: DBHandler) -> N
         'net_fee_pnl': '-100.01',
     }
 
+    for account in summary['breakdowns']['by_account']:
+        assert 'event_ids' not in account
+        for key in ('basis_removed', 'proceeds', 'total_pnl'):
+            assert sum(FVal(asset[key]) for asset in account['assets']) == FVal(account[key])
+    mixed, = [a for a in summary['breakdowns']['by_account'] if len(a['assets']) == 2]
+    eth, dai = mixed['assets']
+    assert eth == {
+        'asset': A_ETH.identifier,
+        'event_asset': A_ETH.identifier,
+        'event_location_label': TEST_ADDR1,
+        'amount_disposed': '0.3',
+        'basis_removed': '300.03',
+        'proceeds': '400.04',
+        'total_pnl': '100.01',
+        'unpriced': False,
+    }
+    assert dai['asset'] == A_DAI.identifier
+    assert dai['amount_disposed'] == '100'
+    assert dai['total_pnl'] == '-40'
     _assert_breakdowns_reconcile(summary)
     assert [r['key'] for r in summary['breakdowns']['by_category']] == [
         'disposal',
@@ -576,13 +598,39 @@ def test_summary_aggregation_parity_and_fval_exactness(database: DBHandler) -> N
     assert summary['export_counts']['lot_disposals'] == 4
     expected_summary_rows = sum(
         len(summary['breakdowns'][k])
-        for k in ('by_category', 'by_asset', 'by_location', 'by_month')
+        for k in ('by_category', 'by_asset', 'by_location', 'by_account', 'by_month')
     ) + 1  # grand_total
     assert summary['export_counts']['summary'] == expected_summary_rows
     assert summary['export_counts']['rules_and_settings'] == (
         RULES_AND_SETTINGS_STATIC_ROWS + len(summary['applied_rules'])
     )
     assert len(DEFAULT_PNL_EXPORT_FILES) == 5
+
+
+def test_account_assets_with_imported_exchange_events(database: DBHandler) -> None:
+    """A single Kraken account includes older events missing its label in history."""
+    add_accounting_rule(database, HistoryEventType.RECEIVE)
+    imported = _kraken_event(
+        TS_2025_JAN, _T.RECEIVE, HistoryEventSubType.NONE, A_ETH, '1', 'imported',
+    )
+    imported.location_label = None
+    run_cost_basis(
+        database=database,
+        events=[
+            imported,
+            _kraken_event(TS_2025_FEB, _T.RECEIVE, HistoryEventSubType.NONE, A_ETH, '2', 'api'),
+        ],
+        price_map={(A_ETH, TS_2025_JAN): 1000, (A_ETH, TS_2025_FEB): 1500},
+    )
+    query = HistoryEventFilterQuery.make()
+    summary = query_pnl_report_summary(database, query)
+    assert_preloaded_parity(database, query, summary)
+    account, = summary['breakdowns']['by_account']
+    assert account['location_label'] == 'kraken'
+    asset, = account['assets']
+    assert asset['event_location_label'] is None
+    assert asset['total_pnl'] == '4000'
+    assert asset['amount_disposed'] == '0'
 
 
 def test_summary_rule_attribution(database: DBHandler) -> None:
@@ -886,6 +934,12 @@ def test_summary_data_health(database: DBHandler) -> None:
     assert by_asset['ETH']['num_unpriced_events'] == 1
     assert by_asset[A_DAI.identifier]['num_unpriced_events'] == 1
     assert by_asset['BTC']['num_unpriced_events'] == 0
+    account, = summary['breakdowns']['by_account']
+    assets = {row['asset']: row for row in account['assets']}
+    assert assets['ETH']['unpriced'] is True
+    assert assets['ETH']['amount_disposed'] == '1'
+    assert assets[A_DAI.identifier]['amount_disposed'] == '0'
+    assert assets['BTC']['unpriced'] is False
     assert summary['health'] == {
         'stale': False,
         'unprocessed_from_ts': None,
@@ -1662,6 +1716,7 @@ def test_summary_excludes_non_taxable_crypto2crypto_swap_spends(database: DBHand
         'by_category': [],
         'by_asset': [],
         'by_location': [],
+        'by_account': [],
         'by_month': [],
     }
     assert summary['export_counts']['pnl_events'] == 0
@@ -2584,6 +2639,7 @@ def test_summary_mixed_long_term_and_short_term_single_disposal(database: DBHand
     _assert_breakdowns_reconcile(summary)
 
 
+@pytest.mark.parametrize('db_settings', [{'wallet_based_cost_tracking': True}])
 def test_summary_open_data_issues_follows_transferred_lot_lineage(database: DBHandler) -> None:
     """Open issues on an acquiring bucket or sibling leg surface when its lot is transferred
     across owned addresses (single- or multi-hop), created by an unpriced swap, or created by a
@@ -3289,6 +3345,7 @@ def test_summary_unpaired_receive_sharing_swap_group_remains_unruled(
     (CostBasisMethod.ACB, 'funded'),
     (CostBasisMethod.ACB, 'averaged'),
 ])
+@pytest.mark.parametrize('db_settings', [{'wallet_based_cost_tracking': True}])
 def test_summary_matched_movement_issues_follow_the_uncovered_receipt(
         database: DBHandler,
         method: CostBasisMethod,
@@ -3467,6 +3524,41 @@ def test_price_impact_stops_at_independently_priced_swap(
         'affected_event_ids': [sale],
         'affected_events_count': 1,
     }
+
+
+@pytest.mark.parametrize('wallet_based', [False, True])
+def test_acb_price_impact_across_wallets(database: DBHandler, wallet_based: bool) -> None:
+    """An unpriced second wallet affects the first wallet's average only in global mode."""
+    add_accounting_rule(database, _T.SPEND)
+    _, missing, sale = run_cost_basis(
+        database=database,
+        method=CostBasisMethod.ACB,
+        wallet_based_cost_tracking=wallet_based,
+        events=[
+            make_evm_event(TS_2023_JUN, _T.RECEIVE),
+            make_evm_event(TS_2024_JUN, _T.RECEIVE, location_label=TEST_ADDR2),
+            make_evm_event(TS_2025_JAN, _T.SPEND),
+        ],
+        price_map={(A_ETH, TS_2023_JUN): 100, (A_ETH, TS_2025_JAN): 200},
+    )
+    dependencies = PnlPriceDependencies()
+    issue_ids = query_pnl_report_open_issue_ids(
+        database, HistoryEventFilterQuery.make(from_ts=TS_2025_JAN),
+        price_dependencies=dependencies,
+    )
+    accounts = query_pnl_report_summary(
+        database, HistoryEventFilterQuery.make(from_ts=TS_2025_JAN),
+    )['breakdowns']['by_account']
+    assert len(accounts) == 1
+    assert accounts[0]['location_label'] == TEST_ADDR1
+    assert 'event_ids' not in accounts[0]
+    assert accounts[0]['assets'][0]['amount_disposed'] == '1'
+    assert len(issue_ids) == (0 if wallet_based else 1)
+    assert dependencies.impact(missing) == (None if wallet_based else {
+        'direct': False,
+        'affected_events_count': 1,
+        'affected_event_ids': [sale],
+    })
 
 
 def test_price_impact_acb_preview_and_pool_drain(database: DBHandler) -> None:
@@ -3934,6 +4026,7 @@ def test_summary_acb_lineage_uses_current_pool_in_processing_order(
     )
 
 
+@pytest.mark.parametrize('db_settings', [{'wallet_based_cost_tracking': True}])
 def test_summary_acb_revisits_lot_origin_as_upstream_transfer(database: DBHandler) -> None:
     addr3 = make_evm_address()
     _add_swap_rule(database)
@@ -4330,6 +4423,7 @@ def test_summary_ignored_asset_with_unset_event_flag_does_not_surface_destinatio
 
 
 @pytest.mark.parametrize('method', [CostBasisMethod.FIFO, CostBasisMethod.ACB])
+@pytest.mark.parametrize('db_settings', [{'wallet_based_cost_tracking': True}])
 def test_summary_cutoff_keeps_issues_on_reverse_dated_movement_dependencies(
         database: DBHandler,
         method: CostBasisMethod,
@@ -5153,6 +5247,7 @@ def test_summary_priced_swap_excludes_outgoing_missing_cost_basis_and_keeps_rule
     'method',
     [CostBasisMethod.FIFO, CostBasisMethod.LIFO, CostBasisMethod.HIFO],
 )
+@pytest.mark.parametrize('db_settings', [{'wallet_based_cost_tracking': True}])
 def test_summary_non_acb_transfer_receipts_surface_origin_issues_without_disposal(
         database: DBHandler,
         method: CostBasisMethod,
@@ -5485,6 +5580,7 @@ def test_summary_ordinary_spend_persists_counts_cost_basis_across_stale_rule_edi
     assert summary['export_counts']['lot_disposals'] == expected_disposals
 
 
+@pytest.mark.parametrize('db_settings', [{'wallet_based_cost_tracking': True}])
 def test_summary_post_cutoff_pricing_dependency_restricts_issue_kinds(database: DBHandler) -> None:
     """Across a cutoff, pricing dependencies on a reverse-dated swap only surface pricing issues,
     never outgoing-asset balance/cost-basis issues."""
@@ -5659,6 +5755,7 @@ def test_summary_event_specific_missing_price_uses_exact_lineage(database: DBHan
     }
 
 
+@pytest.mark.parametrize('db_settings', [{'wallet_based_cost_tracking': True}])
 def test_summary_post_cutoff_dependency_lookup_uses_single_json_each_pass(
         database: DBHandler,
 ) -> None:
@@ -5754,6 +5851,7 @@ def test_summary_post_cutoff_dependency_lookup_uses_single_json_each_pass(
 
 @pytest.mark.parametrize('method', [CostBasisMethod.FIFO, CostBasisMethod.ACB])
 @pytest.mark.parametrize('transfer_kind', ['single_event', 'matched'])
+@pytest.mark.parametrize('db_settings', [{'wallet_based_cost_tracking': True}])
 def test_summary_upstream_missing_cost_basis_requires_exact_lineage(
         database: DBHandler,
         method: CostBasisMethod,
@@ -5860,6 +5958,7 @@ def test_summary_upstream_missing_cost_basis_requires_exact_lineage(
 
 @pytest.mark.parametrize('method', [CostBasisMethod.FIFO, CostBasisMethod.ACB])
 @pytest.mark.parametrize('transfer_kind', ['single_event', 'matched'])
+@pytest.mark.parametrize('db_settings', [{'wallet_based_cost_tracking': True}])
 def test_summary_upstream_transfer_shortfall_matches_only_funding_event(
         database: DBHandler,
         method: CostBasisMethod,
@@ -6133,7 +6232,7 @@ def test_summary_out_of_range_timestamps_use_fallback_month_key(database: DBHand
     assert summary['export_counts']['summary'] == (
         sum(
             len(summary['breakdowns'][k])
-            for k in ('by_category', 'by_asset', 'by_location', 'by_month')
+            for k in ('by_category', 'by_asset', 'by_location', 'by_account', 'by_month')
         ) + 1  # grand_total
     )
 
@@ -6265,3 +6364,122 @@ def test_lp_curve_summary_2025(database: DBHandler) -> None:
     assert summary['totals']['basis_removed'] == '300.05247'
     assert summary['export_counts']['lot_disposals'] == 3
     _assert_breakdowns_reconcile(summary)
+
+
+@pytest.mark.parametrize(('drain', 'received'), [(True, '1'), (True, '0.99'), (False, '1')])
+def test_global_acb_pooled_receipt_does_not_reconnect_price_dependency_after_drain(
+        database: DBHandler,
+        drain: bool,
+        received: str,
+) -> None:
+    """Draining the pool by sale or by the final transfer fee ends old price dependencies."""
+    add_nontaxable_receive_rule(database)
+    add_accounting_rule(database, _T.SPEND)
+
+    t1, t2, t3, t4, t5, t6 = (Timestamp(TS_2025_JAN + i * 60) for i in range(6))
+    events_db = DBHistoryEvents(database)
+    with database.user_write() as write_cursor:
+        unpriced_id = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=make_evm_event(t1, _T.RECEIVE, amount='1', asset=A_ETH, location_label=TEST_ADDR1),  # noqa: E501
+        )
+        out_id = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=AssetMovement(
+                timestamp=TimestampMS(t2 * 1000),
+                location=LOCATION_KRAKEN,
+                location_label='kraken',
+                event_subtype=_S.SPEND,
+                asset=A_ETH,
+                amount=FVal(1),
+                group_identifier='acb-drain-out',
+            ),
+        )
+        if drain:
+            events_db.add_history_event(
+                write_cursor=write_cursor,
+                event=make_evm_event(
+                    t3, _T.SPEND, amount=received, asset=A_ETH, location_label=TEST_ADDR1,
+                ),
+            )
+        in_id = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=make_evm_event(t4, _T.RECEIVE, amount=received, asset=A_ETH, location_label=TEST_ADDR2),  # noqa: E501
+        )
+        events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=make_evm_event(t5, _T.RECEIVE, amount='1', asset=A_ETH, location_label=TEST_ADDR2),  # noqa: E501
+        )
+        final_sale_id = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=make_evm_event(t6, _T.SPEND, amount='1', asset=A_ETH, location_label=TEST_ADDR2),
+        )
+        assert (
+            unpriced_id is not None and out_id is not None and
+            in_id is not None and final_sale_id is not None
+        )
+        write_cursor.execute(
+            'INSERT INTO history_event_links(left_event_id, right_event_id, link_type) '
+            'VALUES (?, ?, ?)',
+            (out_id, in_id, HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db()),
+        )
+
+    def price_fn(_asset: Any, _to: Any, ts: Timestamp) -> Price:
+        if ts == t1:
+            raise NoPriceForGivenTimestamp(A_ETH, A_USD, ts)
+        if ts == t5:
+            return Price(FVal(1000))
+        return Price(FVal(2000))
+
+    run_cost_basis(
+        database=database,
+        method=CostBasisMethod.ACB,
+        events=[],
+        price_map=price_fn,
+    )
+
+    sale_filter = HistoryEventFilterQuery.make(from_ts=t6)
+    dependencies = PnlPriceDependencies()
+    issue_ids = query_pnl_report_open_issue_ids(
+        database=database,
+        filter_query=sale_filter,
+        price_dependencies=dependencies,
+    )
+    summary = query_pnl_report_summary(database, sale_filter)
+    assert_preloaded_parity(database, sale_filter, summary)
+    if drain:
+        assert summary['totals']['basis_removed'] == '1000'
+        assert summary['totals']['taxable_pnl'] == '1000'
+        assert issue_ids == set()
+        assert dependencies.impact(unpriced_id) is None
+
+        # Even in an unfiltered report containing the pooled receipt itself, the drain still
+        # prevents the old missing price from reaching the post-drain sale.
+        full_dependencies = PnlPriceDependencies()
+        query_pnl_report_open_issue_ids(
+            database=database,
+            filter_query=HistoryEventFilterQuery.make(),
+            price_dependencies=full_dependencies,
+        )
+        full_impact = full_dependencies.impact(unpriced_id)
+        assert full_impact is not None
+        assert final_sale_id not in full_impact['affected_event_ids']
+    else:
+        assert len(issue_ids) == 1
+        assert dependencies.impact(unpriced_id) == {
+            'direct': False,
+            'affected_events_count': 1,
+            'affected_event_ids': [final_sale_id],
+        }
+
+
+def test_global_acb_lookup_uses_asset_method_index(database: DBHandler) -> None:
+    """Global ACB lineage walks must seek via the asset-leading index rather than scanning
+    unrelated assets by method."""
+    pool = pool_key_for(wallet_based=False)(Bucket(LOCATION_ETHEREUM, TEST_ADDR1, None, 'ETH'))
+    query, bindings = _acb_pool_query(pool, last_row_id=1000)
+    with database.conn.read_ctx() as cursor:
+        plan = ' '.join(
+            row[3] for row in cursor.execute(f'EXPLAIN QUERY PLAN {query}', bindings)
+        )
+    assert 'idx_event_cost_basis_asset_method' in plan

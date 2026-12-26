@@ -170,9 +170,14 @@ def test_swap_skips_approval(database: DBHandler, incremental: bool, complete: b
     assert _inventory(database) == []
 
 
+@pytest.mark.parametrize('db_settings', [
+    {'wallet_based_cost_tracking': False},
+    {'wallet_based_cost_tracking': True},
+], ids=['global', 'wallet'])
 @pytest.mark.parametrize('with_approval', [False, True])
 def test_swap_approval_preserves_bridged_lot(
         database: DBHandler,
+        db_settings: dict[str, bool],
         incremental: bool,
         with_approval: bool,
 ) -> None:
@@ -206,10 +211,15 @@ def test_swap_approval_preserves_bridged_lot(
     assert DataIssuesManager(database).list_issues(
         DataIssueFilters(kind=IssueKind.INCOMPLETE_SWAP),
     ) == []
-    assert sorted(_inventory(database, before_sale=True)) == [
-        (A_ETH.identifier, FVal(2), FVal(20)),
-        (A_ETH.identifier, FVal(3), FVal(30)),
-    ]
+    inventory = sorted(_inventory(database, before_sale=True))
+    if db_settings['wallet_based_cost_tracking']:
+        assert inventory == [
+            (A_ETH.identifier, FVal(2), FVal(20)),
+            (A_ETH.identifier, FVal(3), FVal(30)),
+        ]
+    else:
+        assert inventory == [(A_ETH.identifier, FVal(5), FVal(50))]
+
     sales = {row['location']: row for row in rows if row['timestamp'] == ts_ms(3)}
     for location, amount in ((LOCATION_ETHEREUM, 2), (LOCATION_ARBITRUM_ONE, 3)):
         sale = sales[location]

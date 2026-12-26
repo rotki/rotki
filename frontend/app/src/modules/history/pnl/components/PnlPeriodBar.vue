@@ -25,11 +25,13 @@ const {
   method,
   profitCurrency,
   utcRangeLabel,
+  walletBased = undefined,
 } = defineProps<{
   customRangeError?: CustomRangeError | null;
   method?: CostBasisMethod;
   profitCurrency?: string;
   utcRangeLabel: string | null;
+  walletBased?: boolean;
 }>();
 
 const { t } = useI18n({ useScope: 'global' });
@@ -47,6 +49,8 @@ const periodSummary = computed<string>(() => {
     parts.push(utcRangeLabel ?? t('history.pnl.period.all_time_utc'));
   if (method && profitCurrency)
     parts.push(method.toUpperCase(), profitCurrency);
+  if (method && walletBased !== undefined)
+    parts.push(walletBased ? t('history.pnl.cost_basis.wallet') : t('history.pnl.cost_basis.global'));
   return parts.join(' · ');
 });
 

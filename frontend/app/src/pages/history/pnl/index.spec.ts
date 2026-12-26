@@ -1,7 +1,7 @@
 import type { PnlReportSummary, PnlSummaryFilter } from '@/modules/history/pnl/types';
 import type { usePnlReport } from '@/modules/history/pnl/use-pnl-report';
 import { BigNumber } from '@rotki/common';
-import { makePnlSummary, makePnlTotals, makePnlUnruledEvent, makePnlUnruledEventGroup } from '@test/fixtures/pnl-report';
+import { makePnlBreakdownRow, makePnlSummary, makePnlTotals, makePnlUnruledEvent, makePnlUnruledEventGroup } from '@test/fixtures/pnl-report';
 import { FiatDisplayStub } from '@test/stubs/FiatDisplay';
 import { RuiAlertStub } from '@test/stubs/RuiAlert';
 import { mount, type VueWrapper } from '@vue/test-utils';
@@ -210,6 +210,7 @@ const RuiMenuStub = defineComponent({
 const PAGE_STUBS = {
   FiatDisplay: FiatDisplayStub,
   PnlBreakdownSection: PnlBreakdownSectionStub,
+  PnlCostBasisSection: true,
   PnlExportAction: PnlExportActionStub,
   PnlHealthAlerts: PnlHealthAlertsStub,
   PnlInsightsRow: PnlInsightsRowStub,
@@ -251,6 +252,18 @@ describe('history pnl report page', () => {
   function mountPage(): VueWrapper {
     return mount(PnlReportPage, { global: { stubs: PAGE_STUBS } });
   }
+
+  it('should pass the loaded report and period to the account breakdown and disable expansion while loading', async () => {
+    const summary = makePnlSummary();
+    summary.breakdowns.byAccount = [{ assets: [], ...makePnlBreakdownRow({ key: 'main' }), location: 'kraken', locationLabel: 'Main' }];
+    set(summaryRef, summary);
+    const wrapper = mountPage();
+    const section = wrapper.getComponent({ name: 'PnlCostBasisSection' });
+    expect(section.props()).toMatchObject({ disabled: false, filter: get(loadedFilterRef), summary });
+    set(loadingRef, true);
+    await nextTick();
+    expect(section.props('disabled')).toBe(true);
+  });
 
   it('should offer readiness help only for problems affecting the loaded period', async () => {
     set(summaryRef, makePnlSummary({

@@ -21,6 +21,20 @@ The automatic cleanup endpoint now preserves every event in a group listed in
 ``manual_review_group_ids``, including exact matches in that group. The request
 and response formats are unchanged.
 
+Wallet-based cost tracking
+--------------------------
+
+``GET /settings`` and ``PUT /settings`` support the boolean ``wallet_based_cost_tracking``
+(default ``false``). The history-based PnL summary and ``rules_and_settings.csv`` include
+this setting. Changing it rebuilds cost basis while preserving historical balances.
+The summary API and CSV include a ``by_account`` breakdown. In the API, each account
+includes an ``assets`` list with disposed quantities, proceeds, basis removed, total
+PnL and an indicator for unpriced events.
+
+For Bitcoin Cash wallet history before the BTC/BCH split, missing price issues keep
+the BCH wallet and return ``BTC`` as ``price_asset``. Editing a historical BTC price
+also triggers recalculation of the affected pre-fork BCH transactions.
+
 The Graph delegation accounting
 -------------------------------
 

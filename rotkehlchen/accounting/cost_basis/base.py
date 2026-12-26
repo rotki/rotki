@@ -22,7 +22,7 @@ from rotkehlchen.types import CostBasisMethod, Price, Timestamp
 from rotkehlchen.utils.mixins.customizable_date import CustomizableDateMixin
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Generator, Iterator
 
     from rotkehlchen.accounting.structures.processed_event import ProcessedAccountingEvent
     from rotkehlchen.db.dbhandler import DBHandler
@@ -293,6 +293,37 @@ class BaseCostBasisMethod(ABC):
         """
         while len(self._acquisitions_heap) > 0:
             yield self._acquisitions_heap[0].acquisition_event
+
+    def excluding_acquisitions(
+            self,
+            exclude: Callable[[AssetAcquisitionEvent], bool],
+    ) -> Generator[AssetAcquisitionEvent]:
+        """Temporarily skip reserved heap entries without changing the pool average.
+        Close before reading the remaining heap size, including after a partial extraction.
+        """
+        skipped = []
+        try:
+            for lot in self.processing_iterator():
+                if exclude(lot):
+                    skipped.append(heapq.heappop(self._acquisitions_heap))
+                else:
+                    yield lot
+        finally:
+            for entry in skipped:
+                heapq.heappush(self._acquisitions_heap, entry)
+
+    def peek_acquisitions(self) -> Iterator[AssetAcquisitionEvent]:
+        """Visit lots in priority order without splitting them or copying the entire pool."""
+        if not (heap := self._acquisitions_heap):
+            return
+
+        pending = [(heap[0], 0)]
+        while pending:
+            entry, index = heapq.heappop(pending)
+            yield entry.acquisition_event
+            for child in (2 * index + 1, 2 * index + 2):
+                if child < len(heap):
+                    heapq.heappush(pending, (heap[child], child))
 
     def get_acquisitions(self) -> tuple[AssetAcquisitionEvent, ...]:
         """Returns read-only _acquisitions"""

@@ -1054,8 +1054,16 @@ def test_eth2_bls_and_unknown_validator_withdrawal_parity(database: DBHandler) -
     assert new_result['num_unpriced_events'] == 0
 
 
-def test_multi_bucket_intentional_divergence_vs_global_pot(database: DBHandler) -> None:
-    """Deliberate difference (#2438): new cost basis tracks lots per bucket, not globally."""
+@pytest.mark.parametrize(('wallet_based', 'expected_pnl'), [
+    (False, FVal(3000)),
+    (True, FVal(1000)),
+])
+def test_multi_bucket_intentional_divergence_vs_global_pot(
+        database: DBHandler,
+        wallet_based: bool,
+        expected_pnl: FVal,
+) -> None:
+    """Global mode matches legacy global-pot FIFO (+3000); wallet mode isolates per bucket (+1000)."""  # noqa: E501
     _add_rule(database, HistoryEventType.RECEIVE, taxable=False)
     _add_rule(database, HistoryEventType.SPEND)
 
@@ -1078,11 +1086,12 @@ def test_multi_bucket_intentional_divergence_vs_global_pot(database: DBHandler) 
         start_ts=_ts(1),
         end_ts=_ts(10),
         method=CostBasisMethod.FIFO,
+        wallet_based_cost_tracking=wallet_based,
     )
     # Global FIFO consumes wallet 1's $1000 lot (+3000);
     # per-bucket FIFO consumes wallet 2's $3000 lot (+1000).
     assert old_totals == (FVal(3000), ZERO)
-    assert FVal(new_result['total_realized_pnl']) == FVal(1000)
+    assert FVal(new_result['total_realized_pnl']) == expected_pnl
     assert FVal(new_result['total_taxfree_pnl']) == ZERO
 
 

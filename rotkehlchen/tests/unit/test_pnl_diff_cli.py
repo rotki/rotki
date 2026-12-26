@@ -799,8 +799,13 @@ def test_pnl_non_taxable_receipts(
     assert diff['one_sided_groups']['before_only'] == []
 
 
-def test_pnl_unpriced_receipt_through_transfer(database: DBHandler, tmp_path: Path) -> None:
-    """The original receipt predates the report and the sale mixes lots after a transfer."""
+@pytest.mark.parametrize('wallet_based', [False, True])
+def test_pnl_unpriced_receipt_through_transfer(
+        database: DBHandler,
+        tmp_path: Path,
+        wallet_based: bool,
+) -> None:
+    """Only the receiving wallet runs out of the first lot during the second sale."""
     add_nontaxable_receive_rule(database)
     add_accounting_rule(database, HistoryEventType.SPEND)
     for address in (DEFAULT_EVM_ADDRESS, SECOND_EVM_ADDRESS):
@@ -808,6 +813,7 @@ def test_pnl_unpriced_receipt_through_transfer(database: DBHandler, tmp_path: Pa
     with database.user_write() as cursor:
         database.set_settings(cursor, ModifiableDBSettings(
             main_currency=A_USD.resolve_to_asset_with_oracles(), auto_create_profit_events=False,
+            wallet_based_cost_tracking=wallet_based,
         ))
         events = DBHistoryEvents(database)
         receipt = events.add_history_event(cursor, evm_event(
@@ -839,19 +845,24 @@ def test_pnl_unpriced_receipt_through_transfer(database: DBHandler, tmp_path: Pa
         patch('rotkehlchen.tasks.cost_basis.PriceHistorian', return_value=prices),
         patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', 1),
     ):
+        second_gain = '17.5' if wallet_based else '22.5'
         for replay in (False, True):
             history.run_history(database, ts(35), ts(60), result := Result(), replay=replay)
             assert not result.failures
-            assert [e.pnl for e in result.entries] == [Pnl(FVal(30)), Pnl(FVal('17.5'))]
+            assert [e.pnl for e in result.entries] == [Pnl(FVal(30)), Pnl(FVal(second_gain))]
             if replay:
                 assert result.details['checkpoint_available'] > ts(20) * 1000
             assert result.details['provisional_disposals'] == [
-                (sales[0], 'ETH', receipt, '4'), (sales[1], 'ETH', receipt, '2'),
+                (sales[0], 'ETH', receipt, '4'),
+                (sales[1], 'ETH', receipt, '2' if wallet_based else '3'),
             ]
             assert result.gaps['provisional_disposals'] == 2
 
         # A known zero price gives the same gains, but resolves the missing-price dependency.
-        for price, gains in (('0', ('30', '17.5')), ('5', ('10', '7.5'))):
+        for price, gains, remaining in (
+                ('0', ('30', second_gain), '5' if wallet_based else '10'),
+                ('5', ('10', '7.5'), '5' if wallet_based else '25'),
+        ):
             prices.quotes['ETH', 'USD', ts(10)] = price
             with database.user_write() as cursor:
                 mark_stale_from_ts(cursor, TimestampMS(ts(10) * 1000))
@@ -865,7 +876,7 @@ def test_pnl_unpriced_receipt_through_transfer(database: DBHandler, tmp_path: Pa
                     assert cursor.execute(
                         'SELECT post_spend_basis_remaining FROM event_cost_basis '
                         'WHERE event_identifier=?', (sales[1],),
-                    ).fetchone() == ('5',)
+                    ).fetchone() == (remaining,)
 
 
 @pytest.mark.parametrize('source', ['validator', 'delegation', 'uncovered'])

@@ -163,6 +163,27 @@ def _export_and_parse(
     }
 
 
+@pytest.mark.parametrize('wallet_based', [False, True])
+def test_wallet_based_cost_tracking_export(
+        database: DBHandler,
+        tmp_path: Path,
+        wallet_based: bool,
+) -> None:
+    _run_usd_cost_basis(
+        database=database,
+        events=[make_evm_event(JAN_10_2024, HistoryEventType.RECEIVE)],
+        price_map={(A_ETH, JAN_10_2024): 100},
+        wallet_based_cost_tracking=wallet_based,
+    )
+    summary = query_pnl_report_summary(database, HistoryEventFilterQuery.make())
+    assert summary['settings']['wallet_based_cost_tracking'] is wallet_based
+    kind = PnlExportFile.RULES_AND_SETTINGS
+    _, rows = _export_and_parse(database, tmp_path, [kind])[kind]
+    assert len(rows) == summary['export_counts'][kind.value]
+    settings = {row['key']: row['value'] for row in rows if row['section'] == 'setting'}
+    assert settings['wallet_based_cost_tracking'] == str(wallet_based).lower()
+
+
 def _assert_subset(row: Mapping[str, str], expected: Mapping[str, str]) -> None:
     assert {k: row[k] for k in expected} == dict(expected)
 
@@ -497,6 +518,11 @@ def test_export_all_five_csvs_columns_values_and_enrichment(
     assert not any(row['section'] == 'by_tax_schedule' for row in sum_rows)
     by_section_key = {(row['section'], row['key']): row for row in sum_rows}
     assert by_section_key['by_asset', A_ETH.identifier]['label'] == 'ETH'
+    accounts = {
+        tuple(json.loads(row['key'])): row for row in sum_rows if row['section'] == 'by_account'
+    }
+    assert accounts['ethereum', TEST_ADDR1]['label'].endswith(f' > {TEST_ADDR1}')
+    assert accounts['ethereum', TEST_ADDR2]['taxable_pnl_usd'] == '800'
     assert by_section_key['by_location', 'ethereum']['label'] == 'Blockchains > EVM Chains > Ethereum Mainnet'  # noqa: E501
     assert by_section_key['by_category', 'staking_reward']['label'] == 'Staking Reward'
     grand = [row for row in sum_rows if row['section'] == 'grand_total']
@@ -989,6 +1015,11 @@ def test_eth2_slashing_exit_loss_and_principal_transfer_reconcile(
         database, deposit_amount='32', exit_amount='30', exit_price='2500',
     )
     summary = query_pnl_report_summary(database=database, filter_query=HistoryEventFilterQuery.make())  # noqa: E501
+    account, = summary['breakdowns']['by_account']
+    asset, = account['assets']
+    assert asset['event_location_label'] == TEST_ADDR1
+    assert asset['amount_disposed'] == '2'
+    assert asset['basis_removed'] == '2000'
     parsed = _export_and_parse(
         database,
         tmp_path / 'full',
@@ -3309,6 +3340,9 @@ def test_borrowing_expense_export(database: DBHandler, tmp_path: Path) -> None:
             (A_ETH, FEB_15_2024): '1200',
         },
     )
+    summary = query_pnl_report_summary(database, HistoryEventFilterQuery.make())
+    account, = summary['breakdowns']['by_account']
+    assert account['assets'][0]['amount_disposed'] == '0'  # Expense only
     parsed = _export_and_parse(
         database, tmp_path, {PnlExportFile.PNL_EVENTS, PnlExportFile.LOT_DISPOSALS},
     )
