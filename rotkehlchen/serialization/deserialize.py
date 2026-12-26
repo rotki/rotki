@@ -689,16 +689,27 @@ def deserialize_evm_transaction(
                 log.error(f'delegatecall internal tx reached deserialization. Caller should have filtered it. Data: {data}')  # noqa: E501
                 raise DeserializationError('Unexpected delegatecall internal transaction reached deserialization')  # noqa: E501
 
+            # Hash queries may omit the trace ID or supply empty gas fields.
+            try:
+                trace_id = int(data.get('traceId') or 0)
+                gas = int(data.get('gas') or 0)
+                gas_used = int(data.get('gasUsed') or 0)
+            except (TypeError, ValueError) as e:
+                raise DeserializationError(
+                    f'Invalid trace ID or gas in internal transaction {tx_hash!s}',
+                ) from e
+            if not 0 <= trace_id < 2 ** 63:
+                raise DeserializationError(f'Invalid internal trace ID for {tx_hash!s}')
+
             return EvmInternalTransaction(
                 parent_tx_hash=tx_hash,
                 chain_id=chain_id,
-                # traceId is missing when querying by parent hash
-                trace_id=int(data.get('traceId', '0') or 0),  # use `or 0` since the key can also be present but have an empty string value.  # noqa: E501
+                trace_id=trace_id,
                 from_address=from_address,
                 to_address=to_address,
                 value=value,
-                gas=int(data.get('gas', '0') or 0),
-                gas_used=int(data.get('gasUsed', '0') or 0),
+                gas=gas,
+                gas_used=gas_used,
             ), None
 
         # else normal transaction

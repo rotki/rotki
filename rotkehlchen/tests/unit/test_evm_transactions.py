@@ -793,6 +793,10 @@ def test_query_and_save_internal_transactions_returns_only_new_hashes(
     'fresh', 'legacy', 'call', 'empty', 'wrong hash', 'wrong trace', 'missing trace',
     'wrong gas', 'wrong recipient', 'wrong value', 'duplicate', 'both call types',
     'partial', 'complete', 'customized', 'matched', 'malformed', 'partial gas', 'account query',
+    'zero delegate', 'zero collision', 'missing call ID', 'duplicate calls', 'wrong call hash',
+    'broken call', 'unexplained omission', 'partial account query', 'gas correction',
+    'missing timestamp', 'non-record', 'malformed gas', 'invalid trace', 'reindexed call',
+    'one of two', 'trace overflow',
 ])
 def test_refresh_filtered_delegatecalls(
         database: DBHandler,
@@ -807,10 +811,15 @@ def test_refresh_filtered_delegatecalls(
         parent_tx_hash=parent.tx_hash, chain_id=ChainID.ETHEREUM, trace_id=1,
         from_address=proxy, to_address=implementation, value=10 ** 18, gas=50000, gas_used=4000,
     )
+    if case == 'one of two':
+        recipient = implementation
     ordinary = cached._replace(trace_id=2, to_address=recipient)
     mapping = {
         'customized': HistoryMappingState.CUSTOMIZED, 'matched': HistoryMappingState.MATCHED,
     }
+    two_cached = case in (
+        'complete', 'partial', 'unexplained omission', 'partial account query', 'one of two',
+    )
     with database.user_write() as cursor:
         dbevmtx.add_transactions(cursor, [parent], relevant_address=proxy)
         dbevmtx.add_or_ignore_receipt_data(cursor, ChainID.ETHEREUM, _make_receipt_data(parent.tx_hash))  # noqa: E501
@@ -819,7 +828,7 @@ def test_refresh_filtered_delegatecalls(
         ).fetchone()[0]
         if case != 'fresh':
             dbevmtx.add_evm_internal_transactions(
-                cursor, [cached, ordinary] if case in ('complete', 'partial') else [cached],
+                cursor, [cached, ordinary] if two_cached else [cached],
                 relevant_address=None,
             )
             event_id = DBHistoryEvents(database).add_history_event(
@@ -856,18 +865,55 @@ def test_refresh_filtered_delegatecalls(
     raw.update(overrides.get(case, {}))
     if case == 'missing trace':
         del raw['traceId']
-    response = [] if case == 'empty' else [raw]
-    if case == 'duplicate':
+    response: list[Any] = [] if case == 'empty' else [raw]
+    if case == 'missing timestamp':
+        del raw['timeStamp']
+    elif case == 'reindexed call':
+        response = [raw | {'callType': 'call', 'traceId': '2'}]
+    elif case == 'one of two':
+        response = [raw | {'callType': 'call'}]
+    elif case == 'trace overflow':
+        response.append(raw | {'callType': 'call', 'traceId': str(2 ** 63)})
+    elif case == 'non-record':
+        response.append(None)
+    elif case in ('malformed gas', 'invalid trace'):
+        call = raw | {'callType': 'call', 'traceId': '2', 'to': recipient}
+        call['gas' if case == 'malformed gas' else 'traceId'] = 'bad'
+        response.append(call)
+    elif case == 'duplicate':
         response.append(raw.copy())
-    elif case in ('both call types', 'partial', 'complete'):
-        response.append(raw | {
-            'callType': 'call', 'traceId': '2' if case == 'complete' else (
-                '3' if case == 'partial' else '1'
-            ), 'to': recipient,
-        })
+    elif case == 'zero delegate':
+        response.append(raw | {'traceId': '2', 'value': '0'})
+    elif case == 'zero collision':
+        response.append(raw | {'callType': 'call', 'value': '0'})
+    elif case == 'gas correction':
+        response = [
+            raw | {'callType': 'call', 'gasUsed': '4200'},
+            raw | {'traceId': '2', 'to': recipient},
+        ]
+    elif case in (
+        'both call types', 'partial', 'complete', 'missing call ID', 'duplicate calls',
+        'wrong call hash', 'broken call', 'unexplained omission', 'partial account query',
+    ):
+        call = raw | {'callType': 'call', 'traceId': '2', 'to': recipient}
+        if case == 'both call types':
+            call['traceId'] = '1'
+        elif case == 'partial':
+            call['traceId'] = '3'
+        elif case == 'missing call ID':
+            del call['traceId']
+        elif case == 'duplicate calls':
+            response.append(call | {'to': make_evm_address()})
+        elif case == 'wrong call hash':
+            call['transactionHash'] = str(make_evm_tx_hash())
+        elif case == 'broken call':
+            del call['to']
+        elif case == 'unexplained omission':
+            response.clear()
+        response.append(call)
 
-    repair = case in ('legacy', 'complete')
-    reject = not repair and case not in ('fresh', 'call')
+    repair = case in ('legacy', 'complete', 'zero delegate')
+    reject = not repair and case not in ('fresh', 'call', 'gas correction', 'reindexed call')
     inquirer = ethereum_manager.node_inquirer
     with (
         patch.object(inquirer.etherscan, '_query', return_value=response),
@@ -877,7 +923,8 @@ def test_refresh_filtered_delegatecalls(
         pytest.raises(DataIntegrityError) if reject else nullcontext(),
     ):
         ethereum_manager.transactions._query_and_save_internal_transactions_for_parent_hash(
-            parent_tx_hash=parent.tx_hash, address=proxy if case == 'account query' else None,
+            parent_tx_hash=parent.tx_hash,
+            address=proxy if case in ('account query', 'partial account query') else None,
         )
 
     with database.conn.read_ctx() as cursor:
@@ -885,12 +932,17 @@ def test_refresh_filtered_delegatecalls(
             'SELECT trace_id, to_address FROM evm_internal_transactions '
             'WHERE parent_tx=? ORDER BY trace_id', (parent_id,),
         ).fetchall()
+        retained_id = 2 if case == 'reindexed call' else 1
         assert stored == (
-            ([] if repair or case == 'fresh' else [(1, implementation)]) +
-            ([(2, recipient)] if case in ('complete', 'partial') else [])
+            ([] if repair or case == 'fresh' else [(retained_id, implementation)]) +
+            ([(2, recipient)] if two_cached else [])
         )
         if case == 'fresh':
             return
+        assert cursor.execute(
+            'SELECT gas_used FROM evm_internal_transactions WHERE parent_tx=? AND trace_id=?',
+            (parent_id, retained_id),
+        ).fetchone() == (None if repair else ('4200' if case == 'gas correction' else '4000',))
         assert (cursor.execute(
             'SELECT 1 FROM history_events WHERE identifier=?', (event_id,),
         ).fetchone() is None) is repair
@@ -904,12 +956,12 @@ def test_refresh_filtered_delegatecalls(
 
 
 @pytest.mark.parametrize('flow', ['conflict', 'api'])
-@pytest.mark.parametrize('partial', [True, False])
+@pytest.mark.parametrize('response', ['complete', 'different trace', 'missing delegatecall'])
 def test_refresh_parent_with_filtered_traces(
         database: DBHandler,
         ethereum_manager: EthereumManager,
         flow: str,
-        partial: bool,
+        response: str,
 ) -> None:
     """Check all rows before replacing the parent. A real forwarding call can look identical."""
     tx = make_ethereum_transaction(tx_hash=make_evm_tx_hash())
@@ -938,14 +990,20 @@ def test_refresh_parent_with_filtered_traces(
         'blockNumber': '1', 'from': tx.to_address, 'to': original.to_address,
         'value': str(tx.value), 'gas': '50000', 'gasUsed': '45000',
     }
+    call = raw | {
+        'callType': 'call', 'traceId': '3' if response == 'different trace' else '2',
+        'to': other.to_address,
+    }
+    partial = response != 'complete'
     rotki = MagicMock()
     rotki.data.db = database
     rotki.chains_aggregator.get_chain_manager.return_value = ethereum_manager
     inquirer = ethereum_manager.node_inquirer
     with (
-        patch.object(inquirer.etherscan, '_query', return_value=[
-            raw, raw | {'callType': 'call', 'traceId': '3' if partial else '2', 'to': other.to_address},  # noqa: E501
-        ]),
+        patch.object(
+            inquirer.etherscan, '_query',
+            return_value=[call] if response == 'missing delegatecall' else [raw, call],
+        ),
         patch.object(inquirer, '_try_indexers_with_name', side_effect=lambda func: (
             func(inquirer.etherscan), EvmIndexer.ETHERSCAN,
         )),
