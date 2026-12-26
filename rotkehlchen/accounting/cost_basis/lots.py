@@ -375,6 +375,14 @@ class BucketLots[K: Hashable]:
         self._next_order += count
         return order
 
+    def _reserve_arrivals(self, count: int) -> int:
+        """Break ties for inherited lots, leaving other methods' priorities unchanged."""
+        if self.settings.cost_basis_method == CostBasisMethod.FIFO:
+            return self.reserve_order(count) + 1
+        if self.settings.cost_basis_method == CostBasisMethod.LIFO:
+            return -(self.reserve_order(count) + count)
+        return 0
+
     def obtain(
             self,
             bucket: K,
@@ -386,18 +394,22 @@ class BucketLots[K: Hashable]:
             basis_source: BasisSource | None = None,
     ) -> None:
         """Add a new lot to the bucket, at `order` if given or after every lot added before it."""
+        arrival = 0
         if order is None:
-            lot_order = self._next_order
-            self._next_order += 1
+            lot_order = self.reserve_order()
         else:
             lot_order = order
             if order >= self._next_order:
                 self._next_order = order + 1
+            else:
+                # A pool can return several slices with the same original acquisition index.
+                arrival = self._reserve_arrivals(1)
         lot = Lot(
             amount=amount,
             timestamp=timestamp,
             rate=Price(basis_per_unit),
             index=lot_order,
+            arrival=arrival,
             lot_id=lot_id,
             basis_source=basis_source,
         )
@@ -564,12 +576,7 @@ class BucketLots[K: Hashable]:
         amount_added = basis_added = ZERO
         # Within a batch the source heap already put the first slice to consume first.
         # Across batches FIFO prefers earlier arrivals and LIFO prefers later ones.
-        first = 0
-        if self.settings.cost_basis_method == CostBasisMethod.FIFO:
-            first = self.reserve_order(len(moved)) + 1
-        elif self.settings.cost_basis_method == CostBasisMethod.LIFO:
-            first = -(self.reserve_order(len(moved)) + len(moved))
-
+        first = self._reserve_arrivals(len(moved))
         for offset, entry in enumerate(moved):
             lot_amount = entry.amount * ratio
             lot_rate = Price(entry.basis_per_unit / ratio)

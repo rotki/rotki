@@ -121,3 +121,36 @@ def test_split_lot_old_checkpoint(method: CostBasisMethod) -> None:
         })])
     assert lots.basis_remaining('existing') == FVal(7)
     assert lots.has_bucket('dst') is False
+
+
+@pytest.mark.parametrize(('method', 'expected'), [
+    (CostBasisMethod.FIFO, 6),
+    (CostBasisMethod.LIFO, 12),
+])
+@pytest.mark.parametrize('restore', [True, False])
+@pytest.mark.parametrize('extra', [True, False])
+def test_split_obtain_order(
+        method: CostBasisMethod,
+        expected: int,
+        restore: bool,
+        extra: bool,
+) -> None:
+    """Pool allocations reinsert each inherited slice directly with its original index."""
+    lots = BucketLots[str](settings := replace(DBSettings(), cost_basis_method=method))
+    first, last = (0, 2) if method == CostBasisMethod.FIFO else (2, 0)
+    if extra:
+        lots.obtain('dst', 'unrelated', ONE, FVal(9), Timestamp(first + 1), order=first)
+
+    lots.obtain('dst', 'shared', FVal(2), FVal(6), Timestamp(2), order=1)
+    lots.obtain('dst', 'shared', ONE, FVal(12), Timestamp(2), order=1)
+    lots.obtain('dst', 'other', FVal(3), FVal(7), Timestamp(last + 1), order=last)
+    if extra:
+        assert lots.spend('dst', A_USDC, ONE, Timestamp(4)).basis_removed == FVal(9)
+
+    if restore:
+        state = lots.serialize_state()
+        lots = BucketLots[str](settings)
+        lots.restore_state(*state)
+
+    assert lots.spend('dst', A_USDC, ONE, Timestamp(5)).basis_removed == FVal(expected)
+    assert lots.basis_remaining('dst') == FVal(45 - expected)
