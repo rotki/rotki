@@ -223,8 +223,8 @@ class EigenlayerDecoder(CliqueAirdropDecoderInterface, ReloadableDecoderMixin):
         if not self.base.is_tracked(owner := bytes_to_address(context.tx_log.topics[1])):
             return DEFAULT_EVM_DECODING_OUTPUT
 
-        shares_delta = int.from_bytes(context.tx_log.data[0:32])
-        notes = f'{"Restake" if shares_delta > 0 else "Unstake"} {from_wei(shares_delta)} ETH'
+        shares_delta = int.from_bytes(context.tx_log.data[:32], signed=True)
+        notes = f'{"Restake" if shares_delta > 0 else "Unstake"} {from_wei(abs(shares_delta))} ETH'
         if context.transaction.from_address != owner:
             notes += f' for {owner}'
         event = self.base.make_event_from_transaction(
@@ -799,7 +799,7 @@ class EigenlayerDecoder(CliqueAirdropDecoderInterface, ReloadableDecoderMixin):
         return EvmDecodingOutput(events=[event])
 
     def _decode_finalize_checkpoint(self, context: DecoderContext) -> EvmDecodingOutput:
-        total_shares_delta = from_wei(int.from_bytes(context.tx_log.data))
+        total_shares_delta = from_wei(int.from_bytes(context.tx_log.data, signed=True))
         if total_shares_delta >= 0:
             action = f'add {total_shares_delta} ETH for'
         else:

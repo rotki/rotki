@@ -4,11 +4,14 @@ from typing import TYPE_CHECKING
 import pytest
 
 from rotkehlchen.chain.ethereum.modules.eigenlayer.constants import (
+    CHECKPOINT_FINALIZED,
     CPT_EIGENLAYER,
     DELAYED_WITHDRAWALS_CREATED,
     EIGENPOD_DELAYED_WITHDRAWAL_ROUTER,
+    EIGENPOD_MANAGER,
     FULL_WITHDRAWAL_REDEEMED,
     PARTIAL_WITHDRAWAL_REDEEMED,
+    POD_SHARES_UPDATED,
 )
 from rotkehlchen.chain.ethereum.modules.eigenlayer.decoder import EigenlayerDecoder
 from rotkehlchen.chain.evm.decoding.structures import DecoderContext
@@ -175,3 +178,57 @@ def test_eigenlayer_request_scope(
         expected += ' by processing 1 partial and 0 full beaconchain withdrawals'
     assert event.location_label == (other if case == 'recipient_only' else owner)
     assert event.notes == expected
+
+
+@pytest.mark.parametrize('delta', [2, -2])
+@pytest.mark.parametrize('owner_calls', [True, False])
+def test_eigenlayer_share_delta(
+        database: DBHandler,
+        ethereum_transaction_decoder: EthereumTransactionDecoder,
+        ethereum_accounts: list[ChecksumEvmAddress],
+        delta: int,
+        owner_calls: bool,
+) -> None:
+    """The pod manager and the pod both log their deltas as signed wei."""
+    with database.conn.read_ctx() as cursor:
+        ethereum_transaction_decoder.base.refresh_tracked_accounts(cursor)
+
+    assert isinstance(decoder := ethereum_transaction_decoder.decoders['Eigenlayer'], EigenlayerDecoder)  # noqa: E501
+    owner = ethereum_accounts[0]
+    tx = make_ethereum_transaction(tx_hash=make_evm_tx_hash())
+    if owner_calls:
+        tx = replace(tx, from_address=owner)
+
+    manager = EvmTxReceiptLog(
+        log_index=1,
+        address=EIGENPOD_MANAGER,
+        data=(delta * 10**18).to_bytes(32, signed=True),
+        topics=[POD_SHARES_UPDATED, address_to_bytes32(owner)],
+    )
+    checkpoint = EvmTxReceiptLog(
+        log_index=2,
+        address=make_evm_address(),
+        data=manager.data,
+        topics=[CHECKPOINT_FINALIZED, (1).to_bytes(32)],
+    )
+    context = DecoderContext(
+        tx_log=manager, transaction=tx, action_items=[], all_logs=[manager, checkpoint],
+        decoded_events=[],
+    )
+    result = ethereum_transaction_decoder.decode_by_address_rules(context, strict=True)
+    assert result.events is not None
+    share_event, = result.events
+    result = decoder.decode_eigenpod_events(replace(context, tx_log=checkpoint))
+    assert result.events is not None
+    final_event, = result.events
+    suffix = '' if owner_calls else f' for {owner}'
+    action = 'remove 2 ETH from' if delta < 0 else 'add 2 ETH for'
+    assert share_event.location_label == owner
+    assert (share_event.notes, final_event.notes) == (
+        f'{"Unstake" if delta < 0 else "Restake"} 2 ETH{suffix}',
+        f'Finalize an eigenpod checkpoint and {action} restaking across all validators',
+    )
+    for event in (share_event, final_event):
+        assert event.amount == ZERO
+        assert event.event_type == HistoryEventType.INFORMATIONAL
+        assert event.event_subtype == HistoryEventSubType.NONE
