@@ -106,6 +106,7 @@ def test_eigenlayer_multiple_requests(
     'prior_request', 'other_router', 'other_recipient', 'other_pod', 'unrelated_emitter',
     'amount_mismatch', 'extra_transfer', 'ambiguous', 'full_too_small', 'missing_topic',
     'short_data', 'anonymous', 'untracked', 'bad_request', 'empty', 'forwarded', 'recipient_only',
+    'padded_owner', 'padded_recipient', 'empty_redemption',
 ])
 def test_eigenlayer_request_scope(
         database: DBHandler,
@@ -157,6 +158,13 @@ def test_eigenlayer_request_scope(
             logs[0] = _redemption(other, pod, 1, 1)
         else:
             request = replace(request, data=address_to_bytes32(other) + request.data[32:])
+    elif case in ('padded_owner', 'padded_recipient'):
+        offset = 0 if case == 'padded_owner' else 32
+        request = replace(
+            request, data=request.data[:offset] + b'\x01' + request.data[offset + 1:],
+        )
+    elif case == 'empty_redemption':
+        logs.append(_redemption(owner, pod, 2, 0))
     elif case == 'bad_request':
         request = replace(request, data=request.data[:96])
     elif case == 'empty':
@@ -166,7 +174,7 @@ def test_eigenlayer_request_scope(
         tx_log=request, transaction=make_ethereum_transaction(tx_hash=make_evm_tx_hash()),
         action_items=[], all_logs=[*logs, request], decoded_events=[],
     ), strict=True)
-    if case in ('untracked', 'bad_request', 'empty'):
+    if case in ('untracked', 'bad_request', 'empty', 'padded_owner', 'padded_recipient'):
         assert result.events is None
         return
 
@@ -174,13 +182,13 @@ def test_eigenlayer_request_scope(
     event, = result.events
     amount = 2 if case in ('amount_mismatch', 'ambiguous', 'full_too_small') else 1
     expected = f'Start a delayed withdrawal of {amount} ETH from Eigenlayer'
-    if case in ('other_router', 'extra_transfer', 'anonymous'):
+    if case in ('other_router', 'extra_transfer', 'anonymous', 'empty_redemption'):
         expected += ' by processing 1 partial and 0 full beaconchain withdrawals'
     assert event.location_label == (other if case == 'recipient_only' else owner)
     assert event.notes == expected
 
 
-@pytest.mark.parametrize('delta', [2, -2])
+@pytest.mark.parametrize('delta', [2, -2, 0])
 @pytest.mark.parametrize('owner_calls', [True, False])
 def test_eigenlayer_share_delta(
         database: DBHandler,
@@ -224,11 +232,59 @@ def test_eigenlayer_share_delta(
     suffix = '' if owner_calls else f' for {owner}'
     action = 'remove 2 ETH from' if delta < 0 else 'add 2 ETH for'
     assert share_event.location_label == owner
-    assert (share_event.notes, final_event.notes) == (
-        f'{"Unstake" if delta < 0 else "Restake"} 2 ETH{suffix}',
-        f'Finalize an eigenpod checkpoint and {action} restaking across all validators',
-    )
+    if delta == 0:
+        assert share_event.notes == f'No change in restaked ETH{suffix}'
+        assert final_event.notes == (
+            'Finalize an eigenpod checkpoint with no change in restaked ETH'
+        )
+    else:
+        assert (share_event.notes, final_event.notes) == (
+            f'{"Unstake" if delta < 0 else "Restake"} 2 ETH{suffix}',
+            f'Finalize an eigenpod checkpoint and {action} restaking across all validators',
+        )
     for event in (share_event, final_event):
         assert event.amount == ZERO
         assert event.event_type == HistoryEventType.INFORMATIONAL
         assert event.event_subtype == HistoryEventSubType.NONE
+
+
+@pytest.mark.parametrize('case', ['anonymous', 'missing', 'short', 'long', 'padding'])
+@pytest.mark.parametrize('manager', [False, True])
+def test_eigenlayer_malformed_deltas(
+        database: DBHandler,
+        ethereum_transaction_decoder: EthereumTransactionDecoder,
+        ethereum_accounts: list[ChecksumEvmAddress],
+        case: str,
+        manager: bool,
+) -> None:
+    """Truncated or oversized event fields cannot prove a signed balance change."""
+    with database.conn.read_ctx() as cursor:
+        ethereum_transaction_decoder.base.refresh_tracked_accounts(cursor)
+
+    assert isinstance(decoder := ethereum_transaction_decoder.decoders['Eigenlayer'], EigenlayerDecoder)  # noqa: E501
+    word = address_to_bytes32(ethereum_accounts[0]) if manager else (1).to_bytes(32)
+    topics = [POD_SHARES_UPDATED if manager else CHECKPOINT_FINALIZED, word]
+    data = (-1).to_bytes(32, signed=True)
+    if case == 'anonymous':
+        topics = []
+    elif case == 'missing':
+        topics.pop()
+    elif case == 'short':
+        data = data[1:]
+    elif case == 'long':
+        data += bytes(32)
+    elif case == 'padding':
+        topics[1] = b'\x01' + word[1:]
+
+    log = EvmTxReceiptLog(
+        log_index=1, address=EIGENPOD_MANAGER if manager else make_evm_address(),
+        topics=topics, data=data,
+    )
+    context = DecoderContext(
+        tx_log=log, transaction=make_ethereum_transaction(tx_hash=make_evm_tx_hash()),
+        action_items=[], all_logs=[log], decoded_events=[],
+    )
+    if manager:
+        assert ethereum_transaction_decoder.decode_by_address_rules(context, strict=True).events is None  # noqa: E501
+    else:
+        assert decoder.decode_eigenpod_events(context).events is None
