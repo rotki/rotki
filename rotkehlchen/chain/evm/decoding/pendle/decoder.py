@@ -42,6 +42,7 @@ from .constants import (
     PENDLE_ROUTER_ABI,
     PENDLE_ROUTER_ADDRESSES,
     PENDLE_SWAP_ADDRESS,
+    REDEEM_INTEREST_TOPIC,
     REDEEM_PT_YT_TO_TOKEN_TOPIC,
     REDEEM_REWARDS_TOPIC,
     REDEEM_SY_TO_TOKEN_TOPIC,
@@ -637,6 +638,8 @@ class PendleCommonDecoder(EvmDecoderInterface, ReloadableDecoderMixin):
         if (
                 len(context.tx_log.topics) != 4 or
                 context.tx_log.topics[0] != REDEEM_TOPIC or
+                len(context.tx_log.topics[2]) != 32 or
+                len(context.tx_log.topics[3]) != 32 or
                 len(context.tx_log.data) != 64
         ):
             return DEFAULT_EVM_DECODING_OUTPUT
@@ -672,6 +675,20 @@ class PendleCommonDecoder(EvmDecoderInterface, ReloadableDecoderMixin):
 
         # Router exits also emit Redeem. Leave their transfers intact for the later router log.
         if len(sy_in) != 1 or len(sy_out) != 1 or len(payouts) != 1:
+            return DEFAULT_EVM_DECODING_OUTPUT
+
+        # A same-size SY receipt can precede an ordinary router exit. The yield token
+        # paying the interest must also emit the matching claim before this redemption.
+        if (
+            sy_out[0].address not in (sy_token.evm_address, ZERO_ADDRESS) and
+            sy_out[0].address not in PENDLE_ROUTER_ADDRESSES
+        ) or not any(
+            log_entry.address == sy_in[0].address and
+            log_entry.log_index < context.tx_log.log_index and
+            log_entry.topics == [REDEEM_INTEREST_TOPIC, context.tx_log.topics[2]] and
+            log_entry.data == context.tx_log.data[:32]
+            for log_entry in context.all_logs
+        ):
             return DEFAULT_EVM_DECODING_OUTPUT
 
         context.decoded_events.remove(sy_in[0])

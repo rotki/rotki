@@ -17,6 +17,7 @@ from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V3
 from rotkehlchen.chain.evm.decoding.pendle.constants import (
     CPT_PENDLE,
     PENDLE_ROUTER_ADDRESS,
+    REDEEM_INTEREST_TOPIC,
     REDEEM_SY_TO_TOKEN_TOPIC,
     REDEEM_TOPIC,
 )
@@ -1446,7 +1447,9 @@ def test_redeem_due_rewards_multiple_tokens(ethereum_inquirer, ethereum_accounts
 @pytest.mark.parametrize('ethereum_accounts', [[make_evm_address(), make_evm_address()]])
 @pytest.mark.parametrize('case', [
     'router', 'interest', 'different_units', 'other_account', 'missing_spend',
-    'missing_payout', 'ambiguous_payout', 'short_data',
+    'missing_payout', 'ambiguous_payout', 'short_data', 'router_with_receipt',
+    'other_contract', 'other_receiver', 'wrong_interest', 'later_claim', 'wrong_spender',
+    'short_receiver', 'short_token',
 ])
 def test_sy_redeem(
         ethereum_transaction_decoder: EthereumTransactionDecoder,
@@ -1491,12 +1494,22 @@ def test_sy_redeem(
     if case == 'different_units':
         received.amount = FVal(3)
 
+    claim = EvmTxReceiptLog(
+        log_index=6 if case == 'later_claim' else 1,
+        address=(yield_token := make_evm_address()),
+        topics=[
+            REDEEM_INTEREST_TOPIC,
+            address_to_bytes32(other if case == 'other_receiver' else user),
+        ],
+        data=(2 * 10**18).to_bytes(32) if case == 'wrong_interest' else sy_amount,
+    )
     events = []
     if case != 'router':
         events.append(make_ethereum_event(
             index=1,
             tx_ref=transaction.tx_hash,
             location_label=other if case == 'other_account' else user,
+            address=make_evm_address() if case == 'other_contract' else yield_token,
             asset=sy,
             event_type=HistoryEventType.RECEIVE,
         ))
@@ -1505,7 +1518,7 @@ def test_sy_redeem(
             index=2,
             tx_ref=transaction.tx_hash,
             location_label=user,
-            address=sy.evm_address,
+            address=make_evm_address() if case == 'wrong_spender' else sy.evm_address,
             asset=sy,
             event_type=HistoryEventType.SPEND,
         ))
@@ -1519,9 +1532,14 @@ def test_sy_redeem(
         tx_log=log,
         transaction=transaction,
         action_items=[],
-        all_logs=[log],
+        all_logs=[log] if case in ('router', 'router_with_receipt') else [claim, log],
         decoded_events=events,
     )
+    if case == 'short_receiver':
+        log.topics[2] = b''
+    elif case == 'short_token':
+        log.topics[3] = b''
+
     before = deepcopy(events)
     decoder._decode_redeem_interests(context)
     if case in ('interest', 'different_units'):
@@ -1533,7 +1551,7 @@ def test_sy_redeem(
     else:
         assert events == before
 
-    if case == 'router':
+    if case in ('router', 'router_with_receipt'):
         context.tx_log = EvmTxReceiptLog(
             log_index=5,
             address=PENDLE_ROUTER_ADDRESS,
@@ -1545,6 +1563,8 @@ def test_sy_redeem(
         )
         context.all_logs.append(context.tx_log)
         decoder._decode_pendle_events(context)
-        assert [event.event_subtype for event in events] == [
+        if case == 'router_with_receipt':
+            assert events[0] == before[0]
+        assert [event.event_subtype for event in events[-2:]] == [
             HistoryEventSubType.RETURN_WRAPPED, HistoryEventSubType.REDEEM_WRAPPED,
         ]
