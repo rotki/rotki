@@ -154,3 +154,23 @@ def test_split_obtain_order(
 
     assert lots.spend('dst', A_USDC, ONE, Timestamp(5)).basis_removed == FVal(expected)
     assert lots.basis_remaining('dst') == FVal(45 - expected)
+
+
+@pytest.mark.parametrize(('method', 'expected'), [
+    (CostBasisMethod.FIFO, 6),
+    (CostBasisMethod.LIFO, 12),
+])
+def test_split_lot_fork_merge(method: CostBasisMethod, expected: int) -> None:
+    """A fork into an existing bucket must keep the parent's precedence for tied slices."""
+    lots = BucketLots[str](DBSettings(cost_basis_method=method))
+    first, last = (0, 2) if method == CostBasisMethod.FIFO else (2, 0)
+    lots.obtain('src', 'shared', FVal(4), FVal(6), Timestamp(2), order=1)
+    lots.obtain('parent', 'other', ONE, FVal(9), Timestamp(first + 1), order=first)
+    lots.transfer('src', 'parent', A_DAI, FVal(2))
+    lots.transfer('src', 'parent', A_DAI, FVal(2), destination_amount=ONE)
+    lots.obtain('child', 'existing', ONE, FVal(7), Timestamp(last + 1), order=last)
+
+    assert lots.inherit_lots('parent', 'child', Timestamp(0))
+    for bucket in ('parent', 'child'):
+        assert lots.spend(bucket, A_USDC, ONE, Timestamp(4)).basis_removed == FVal(9)
+        assert lots.spend(bucket, A_USDC, ONE, Timestamp(5)).basis_removed == FVal(expected)

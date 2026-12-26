@@ -505,6 +505,11 @@ class BucketLots[K: Hashable]:
         if not inherited:
             return False
 
+        if self.settings.cost_basis_method in (CostBasisMethod.FIFO, CostBasisMethod.LIFO):
+            # Heap iteration does not order siblings. Restore each tie's precedence before
+            # deposit_lots assigns arrival numbers for the new bucket.
+            inherited.sort(key=lambda entry: entry.lot.arrival)
+
         self.deposit_lots(destination, inherited)
         self.add_acb_sources(destination, self.acb_sources(source))
         return True
