@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import type { EventEntryKind } from '@/modules/history/management/forms/event-entry-form';
 import { HistoryEventEntryType } from '@rotki/common';
 import { RuiDivider, RuiTextArea, RuiTextField } from '@rotki/ui-library';
 import { get } from '@vueuse/shared';
@@ -12,6 +11,7 @@ import EventLocationLabel from '@/modules/history/management/forms/common/EventL
 import EvmLocation from '@/modules/history/management/forms/common/EvmLocation.vue';
 import ExchangeLocationLabel from '@/modules/history/management/forms/common/ExchangeLocationLabel.vue';
 import TxRefField from '@/modules/history/management/forms/common/TxRefField.vue';
+import { type EventEntryKind, isOrdinaryEvmTransfer } from '@/modules/history/management/forms/event-entry-form';
 import HistoryEventAssetPriceForm from '@/modules/history/management/forms/HistoryEventAssetPriceForm.vue';
 import HistoryEventTypeForm from '@/modules/history/management/forms/HistoryEventTypeForm.vue';
 import { type EventEntryFormData, useEventEntryForm } from '@/modules/history/management/forms/use-event-entry-form';
@@ -48,7 +48,7 @@ const { state } = form;
 
 const isInformationalEvent = computed<boolean>(() => state.eventType === 'informational');
 
-const isTransfer = computed<boolean>(() => get(isEvm) && state.eventType === 'transfer' && state.eventSubtype === 'none' && !state.counterparty);
+const isTransfer = computed<boolean>(() => isOrdinaryEvmTransfer(state));
 const fromReceive = computed<boolean>(() => get(isTransfer)
   && data.type === 'edit'
   && data.event.entryType === HistoryEventEntryType.EVM_EVENT

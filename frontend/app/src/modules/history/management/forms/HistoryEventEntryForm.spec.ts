@@ -733,6 +733,48 @@ describe('forms/HistoryEventEntryForm.vue, an evm event', () => {
       expect(editHistoryEventMock).toHaveBeenCalledWith(expect.objectContaining({ address: recipient, locationLabel: sender }));
     });
 
+    it.each([
+      { field: 'location-label', message: 'invalid_sender', value: '' },
+      { field: 'location-label', message: 'invalid_sender', value: 'Alice' },
+      { field: 'address', message: 'missing_recipient', value: '' },
+    ])('should let the user correct a transfer with "$value" in the $field field', async ({ field, message, value }) => {
+      await edit('transfer');
+      const input = wrapper.get(`[data-testid=${field}] input`);
+      await input.setValue(value);
+      expect((await wrapper.vm.save()).ok).toBe(false);
+      await nextTick();
+      expect(wrapper.get(`[data-testid=${field}]`).text()).toContain(`transactions.events.form.transfer.${message}`);
+      expect(editHistoryEventMock).not.toHaveBeenCalled();
+
+      const replacement = '0x3333333333333333333333333333333333333333';
+      await input.setValue(replacement);
+      expect((await wrapper.vm.save()).ok).toBe(true);
+      expect(editHistoryEventMock).toHaveBeenCalledWith(expect.objectContaining({
+        address: field === 'address' ? replacement : recipient,
+        locationLabel: field === 'location-label' ? replacement : sender,
+      }));
+    });
+
+    it.each(['receive', 'spend'])('should allow a one-sided %s and require its other address only for a transfer', async (eventType) => {
+      await edit(eventType, { address: null });
+      await pick('transfer');
+      expect((await wrapper.vm.save()).ok).toBe(false);
+      await nextTick();
+      expect(wrapper.text()).toContain(eventType === 'receive'
+        ? 'transactions.events.form.transfer.invalid_sender'
+        : 'transactions.events.form.transfer.missing_recipient');
+      expect(editHistoryEventMock).not.toHaveBeenCalled();
+
+      await pick(eventType);
+      await wrapper.get('[data-testid=amount] input').setValue('2');
+      expect((await wrapper.vm.save()).ok).toBe(true);
+      expect(editHistoryEventMock).toHaveBeenCalledWith(expect.objectContaining({
+        address: null,
+        eventType,
+        locationLabel: eventType === 'receive' ? recipient : sender,
+      }));
+    });
+
     it('should load another event without swapping its stored addresses', async () => {
       await edit('receive');
       await pick('transfer');

@@ -8838,6 +8838,8 @@
         },
         "transfer": {
           "from_receive": "The addresses were swapped to keep the receiving account as the recipient. Check both addresses before saving.",
+          "invalid_sender": "Enter a valid sender address.",
+          "missing_recipient": "Enter the recipient address.",
           "recipient": "Recipient Address",
           "sender": "Sender Address"
         },

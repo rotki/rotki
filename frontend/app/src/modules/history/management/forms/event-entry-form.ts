@@ -1,8 +1,9 @@
 import type { BankTransactionEvent } from '@/modules/history/events/schemas';
 import type { PriceIntent } from '@/modules/history/management/forms/price-intent';
-import { HistoryEventEntryType } from '@rotki/common';
+import { HistoryEventEntryType, isValidEthAddress } from '@rotki/common';
 import dayjs from 'dayjs';
 import { z, type ZodType } from 'zod';
+import { msg } from '@/message-key';
 import {
   chainEventCarried,
   type ChainEventKind,
@@ -135,7 +136,13 @@ export function relocateEventEntry(state: EventEntryFormState, location: string,
   };
 }
 
-function baseShape(editing: boolean): z.ZodRawShape {
+export function isOrdinaryEvmTransfer(state: Pick<EventEntryFormState, 'counterparty' | 'eventSubtype' | 'eventType' | 'kind'>): boolean {
+  return state.kind === HistoryEventEntryType.EVM_EVENT && state.eventType === 'transfer' && state.eventSubtype === 'none' && !state.counterparty;
+}
+
+type BaseShape = z.ZodRawShape & Record<'eventSubtype' | 'eventType' | 'locationLabel', z.ZodString>;
+
+function baseShape(editing: boolean): BaseShape {
   return {
     amount: requiredAmount(),
     eventSubtype: requiredEventSubtype(),
@@ -171,6 +178,25 @@ function chainEventSchema(kind: ChainEventKind, editing: boolean, counterparties
     kind: z.literal(kind),
     location: rules.location(),
     txRef: rules.txRef(),
+  }).superRefine((state, ctx) => {
+    if (!isOrdinaryEvmTransfer(state))
+      return;
+
+    if (!isValidEthAddress(state.locationLabel)) {
+      ctx.addIssue({
+        code: 'custom',
+        message: msg.$t('transactions.events.form.transfer.invalid_sender'),
+        path: ['locationLabel'],
+      });
+    }
+
+    if (!state.address) {
+      ctx.addIssue({
+        code: 'custom',
+        message: msg.$t('transactions.events.form.transfer.missing_recipient'),
+        path: ['address'],
+      });
+    }
   });
 }
 
