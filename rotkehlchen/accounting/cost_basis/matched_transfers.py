@@ -183,7 +183,6 @@ class AssetMovementMatch:
     in_id_set: frozenset[int]
     out_transit_amounts: Mapping[int, FVal]
     in_move_amounts: Mapping[int, FVal]
-    last_in_id: int
     total_out_amount: FVal
     total_in_amount: FVal
     min_ts: TimestampMS
@@ -521,8 +520,8 @@ def _build_validated_match(
     }
     total_out_amount = sum(out_weights, ZERO)
 
-    # Order IN legs identically to the event query so cumulative telescoping shares sum
-    # to `total_out_amount` without rounding dust on 1-to-many unequal-total matches.
+    # Use a stable order for the match signature and cumulative shares. Block ordering
+    # can change which receipt actually finishes the match during a pass.
     in_entries.sort(key=itemgetter(0))
     if (normalized_in := _normalize_leg_amounts(
         entries=[(ev_id, amt, asset) for _key, ev_id, amt, asset in in_entries],
@@ -567,7 +566,6 @@ def _build_validated_match(
         in_id_set=frozenset(in_ids),
         out_transit_amounts=out_transit_amounts,
         in_move_amounts=in_move_amounts,
-        last_in_id=in_ids[-1],
         total_out_amount=total_out_amount,
         total_in_amount=total_in_amount,
         min_ts=min_ts,
@@ -867,6 +865,7 @@ class MatchedTransferState:
             len({host.lots.pool_key(bucket) for bucket in match.endpoint_buckets.values()}) == 1
         } if not host.lots.settings.wallet_based_cost_tracking else set()
         self._event_positions: dict[int, int] = {}
+        self._last_in_ids: dict[str, int] = {}
         self._skipped_endpoints: set[int] = set()
         # OUT legs that an IN leg recorded before them waits for, see `apply_in`.
         self._pending_out_ids: dict[int, AssetMovementMatch] = {}
@@ -902,8 +901,14 @@ class MatchedTransferState:
         if len(self._matches.by_event_id) == 0:
             return
         for idx, event in enumerate(events):
-            if event.identifier is not None and event.identifier in self._matches.by_event_id:
-                self._event_positions[event.identifier] = idx
+            if (
+                (event_id := event.identifier) is None or
+                (match := self._matches.get(event_id)) is None
+            ):
+                continue
+            self._event_positions[event_id] = idx
+            if event_id in match.in_id_set:
+                self._last_in_ids[match.match_key] = event_id
 
         # A checkpoint can contain an empty transit bucket after an uncovered OUT. Its
         # nominal amount still counts towards the next receipt, even with no lots to restore.
@@ -1438,7 +1443,6 @@ class MatchedTransferState:
         """
         assert event.identifier is not None
         transit = match.transit_bucket
-        is_last_in = event.identifier == match.last_in_id
         if destination in self._host.blocked_buckets or transit in self._host.blocked_buckets:
             self._block_transit(match)
             self._cleanup_finished_transit(match)
@@ -1500,7 +1504,7 @@ class MatchedTransferState:
                 dest_amount=dest_amount,
                 received=event,
             )
-        if is_last_in:
+        if event.identifier == self._last_in_ids.get(match.match_key):
             self._cleanup_finished_transit(match)
         if is_stale:
             # Pooled transfers never reintroduce a prior average after a drain.

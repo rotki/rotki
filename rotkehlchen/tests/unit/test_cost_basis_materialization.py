@@ -2,6 +2,7 @@ import itertools
 import json
 import tempfile
 import threading
+from dataclasses import replace
 from decimal import localcontext
 from typing import TYPE_CHECKING, Any, Final, Literal
 from unittest.mock import MagicMock, patch
@@ -89,6 +90,7 @@ from rotkehlchen.db.constants import (
     UpdateType,
 )
 from rotkehlchen.db.eth2 import DBEth2
+from rotkehlchen.db.evmtx import DBEvmTx
 from rotkehlchen.db.filtering import HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.liquidity_pools import DBLiquidityPools
@@ -143,7 +145,7 @@ from rotkehlchen.tasks.events import (
 from rotkehlchen.tasks.historical_balances import Bucket, process_historical_balances
 from rotkehlchen.tests.utils.cost_basis_report import make_evm_event, run_cost_basis
 from rotkehlchen.tests.utils.ethereum import TEST_ADDR1, TEST_ADDR2
-from rotkehlchen.tests.utils.factories import make_evm_tx_hash
+from rotkehlchen.tests.utils.factories import make_ethereum_transaction, make_evm_tx_hash
 from rotkehlchen.tests.utils.hyperliquid import query_history_events
 from rotkehlchen.types import (
     ApiKey,
@@ -6785,6 +6787,48 @@ def test_asset_movement_match_one_to_many_repeating_ratio_has_no_dust_or_spuriou
     assert removed.is_close(FVal('1000'))
     assert remaining == FVal('0')
     _assert_no_transit_buckets(database, terminal_only=True)
+
+
+@pytest.mark.usefixtures('queried_prices')
+@pytest.mark.parametrize('wallet_based', [False, True])
+def test_matched_receipts_in_block_order_restore_checkpoint(
+        database: DBHandler,
+        wallet_based: bool,
+) -> None:
+    """The last receipt in block order must drain transit even when its hash sorts first."""
+    history = _init_cost_basis_db(database, wallet_based_cost_tracking=wallet_based)
+    txs = [replace(
+        make_ethereum_transaction(tx_hash=prefix * 32, timestamp=_ts(3)),
+        block_number=block, chain_id=ChainID.ARBITRUM_ONE,
+    ) for prefix, block in ((b'Z', 10), (b'A', 11))]
+    with database.user_write() as cursor:
+        _add_exchange_event(cursor, history, at=1, event_type=HistoryEventType.RECEIVE)
+        withdrawal = _add_asset_movement(
+            cursor, history, at=2, event_subtype=HistoryEventSubType.SPEND,
+        )
+        assert withdrawal.identifier is not None
+        DBEvmTx(database).add_transactions(cursor, txs, relevant_address=TEST_ADDR1)
+        for tx in txs:
+            receipt_id = history.add_history_event(cursor, make_evm_event(
+                _ts(3), HistoryEventType.EXCHANGE_TRANSFER, '0.5', HistoryEventSubType.RECEIVE,
+                location=LOCATION_ARBITRUM_ONE, tx_ref=tx.tx_hash,
+            ))
+            assert receipt_id is not None
+            _link_match(cursor, withdrawal.identifier, receipt_id)
+
+    assert process_cost_basis(database, database.msg_aggregator)
+    _assert_no_transit_buckets(database, terminal_only=True)
+    with database.user_write() as cursor:
+        sale_id = history.add_history_event(cursor, make_evm_event(
+            _ts(4), HistoryEventType.SPEND, location=LOCATION_ARBITRUM_ONE,
+        ))
+
+    restored: list[TimestampMS] = []
+    assert process_cost_basis(
+        database, database.msg_aggregator, on_checkpoint_restored=restored.append,
+    )
+    assert restored == [_ts_ms(3) + 1]
+    assert _spend_row(database, str(sale_id))[1:] == (FVal(3000), FVal(1000), ZERO)
 
 
 @pytest.mark.parametrize('ignored_leg', ['out', 'in'])

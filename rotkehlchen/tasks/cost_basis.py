@@ -77,6 +77,7 @@ from rotkehlchen.accounting.cost_basis.matched_transfers import (
     get_global_collections_revision,
     get_or_load_asset_movement_matches,
 )
+from rotkehlchen.accounting.cost_basis.ordering import order_evm_blocks
 from rotkehlchen.accounting.cost_basis.pnl import get_unprocessed_from_ts
 from rotkehlchen.accounting.cost_basis.pools import (
     BASIS_TRANSFER_TRANSIT_LOCATION,
@@ -4674,17 +4675,16 @@ def _process_cost_basis(
             ):
                 cost_basis_pass._suppressed_profit_event_ids.add(ev_id)
 
-    if cost_basis_pass.pool_operations:
-        with database.conn.read_ctx() as cursor:
-            ambiguous = order_pool_cost_basis_events(
-                cursor, events, cost_basis_pass.pool_operations.values(),
-            )
-        if ambiguous:
+    with database.conn.read_ctx() as cursor:
+        if cost_basis_pass.pool_operations and (ambiguous := order_pool_cost_basis_events(
+            cursor, events, cost_basis_pass.pool_operations.values(),
+        )):
             msg_aggregator.add_warning(
                 'Could not verify the transaction order for simultaneous liquidity pool events. '
                 'Check the cost basis for transactions ' + ', '.join(sorted(ambiguous)),
                 classification=LocalDbProblem(entry=UserMessageEntry.HISTORY_EVENT),
             )
+        order_evm_blocks(cursor, events)
 
     cost_basis_pass.matched_transfers.index_events(events, frozenset(standalone))
 
