@@ -656,6 +656,7 @@ def test_gauge_withdrawal(
 @pytest.mark.parametrize('mismatch', [
     None, 'vault', 'shares', 'owner', 'recipient', 'token', 'direction', 'short',
     'amount', 'duplicate', 'missing', 'ambiguous', 'crossed', 'internal', 'unconfirmed',
+    'late_wrapper', 'unrelated_transfer', 'other_buffer', 'other_liquidity', 'empty_wrapper',
 ])
 def test_buffered_liquidity(
         database,
@@ -745,6 +746,32 @@ def test_buffered_liquidity(
             topics=[ERC20_OR_ERC721_TRANSFER, *(
                 (user_word, other) if join else (other, user_word)
             )],
+        ))
+    elif mismatch == 'empty_wrapper':
+        internal.data = bytes(32)
+        movement.data = bytes(64)
+    elif mismatch == 'late_wrapper':
+        movement.log_index = 12
+        logs.remove(movement)
+        logs.append(movement)
+    elif mismatch == 'unrelated_transfer':
+        internal.log_index = 12
+        logs.remove(internal)
+        logs.append(internal)
+    elif mismatch == 'other_buffer':
+        if join:
+            transfer.log_index = 0
+        internal.log_index -= 1
+        movement.log_index -= 1
+        logs.insert(3, EvmTxReceiptLog(
+            log_index=buffer.log_index - 1, address=VAULT_ADDRESS,
+            topics=[buffer.topics[0], other], data=buffer.data,
+        ))
+    elif mismatch == 'other_liquidity':
+        transfer.log_index = 0 if join else 12
+        logs.insert(1 if join else 4, EvmTxReceiptLog(
+            log_index=1 if join else 11, address=VAULT_ADDRESS,
+            topics=liquidity.topics, data=liquidity.data,
         ))
     elif mismatch == 'missing':
         logs.remove(transfer)

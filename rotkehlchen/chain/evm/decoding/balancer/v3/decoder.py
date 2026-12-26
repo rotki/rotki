@@ -149,7 +149,7 @@ class Balancerv3CommonDecoder(BalancerCommonDecoder):
 
         joining = context.tx_log.topics[0] == LIQUIDITY_ADDED_TOPIC
         topic = BUFFER_WRAP_TOPIC if joining else BUFFER_UNWRAP_TOPIC
-        amount = None
+        conversion = None
         for entry in reversed(context.all_logs) if joining else context.all_logs:
             if (
                 entry.address != VAULT_ADDRESS or not entry.topics or
@@ -169,12 +169,14 @@ class Balancerv3CommonDecoder(BalancerCommonDecoder):
             raw_in, raw_out = int.from_bytes(entry.data[:32]), int.from_bytes(entry.data[32:64])
             if (raw_out if joining else raw_in) != shares:
                 continue
-            if amount is not None:
+            if conversion is not None:
                 return None  # Two conversions can supply the same number of shares.
-            amount = raw_in if joining else raw_out
+            conversion = (raw_in if joining else raw_out, entry.log_index)
 
-        if not amount:
+        if conversion is None or conversion[0] == 0:
             return None
+
+        amount, conversion_index = conversion
 
         # The buffer log identifies shares, but does not name their underlying token.
         # Require the matching ERC4626 cash flow before taking a wallet leg by amount.
@@ -183,11 +185,22 @@ class Balancerv3CommonDecoder(BalancerCommonDecoder):
             [DEPOSIT_TOPIC, vault, vault] if joining else
             [WITHDRAW_TOPIC_V3, vault, vault, vault]
         )
+        # The vault calls the wrapper before emitting Wrap or Unwrap. A conversion
+        # funded entirely by the buffer has no corresponding wrapper event.
+        previous = max((
+            entry.log_index for entry in context.all_logs if
+            entry.log_index < conversion_index and entry.address == VAULT_ADDRESS and
+            entry.topics and entry.topics[0] in (
+                BUFFER_WRAP_TOPIC, BUFFER_UNWRAP_TOPIC, LIQUIDITY_ADDED_TOPIC,
+                LIQUIDITY_REMOVED_TOPIC, SWAP_TOPIC,
+            )
+        ), default=-1)
         movements = [
             entry.data[:32] for entry in context.all_logs if
+            previous < entry.log_index < conversion_index and
             entry.address == wrapper and entry.topics == wrapper_topics and len(entry.data) == 64
         ]
-        if len(movements) != 1:
+        if len(movements) != 1 or movements[0] == bytes(32):
             return None
 
         # A lending market can pay the vault directly on an ERC4626 withdrawal.
@@ -197,9 +210,10 @@ class Balancerv3CommonDecoder(BalancerCommonDecoder):
             len(entry.data) == 32
         ]
         underlying = {
-            entry.address for entry in transfers if entry.data == movements[0] and (
+            entry.address for entry in transfers if
+            previous < entry.log_index < conversion_index and entry.data == movements[0] and (
                 entry.topics[1:] == [vault, address_to_bytes32(wrapper)] if joining else
-                entry.topics[2] == vault
+                entry.topics[2] == vault and entry.topics[1] != context.tx_log.topics[2]
             )
         }
         if len(underlying) != 1:
@@ -213,6 +227,16 @@ class Balancerv3CommonDecoder(BalancerCommonDecoder):
             entry.topics[1 if joining else 2] == context.tx_log.topics[2]
         ]
         if len(matches) != 1 or matches[0].topics[2 if joining else 1] != vault:
+            return None
+
+        # A router can settle a join either before or after LiquidityAdded. The
+        # transfer must still belong to this operation.
+        start, end = sorted((context.tx_log.log_index, matches[0].log_index))
+        if (not joining and matches[0].log_index <= conversion_index) or any(
+            start < entry.log_index < end and entry.address == VAULT_ADDRESS and entry.topics and
+            entry.topics[0] in (LIQUIDITY_ADDED_TOPIC, LIQUIDITY_REMOVED_TOPIC)
+            for entry in context.all_logs
+        ):
             return None
 
         return token, amount
