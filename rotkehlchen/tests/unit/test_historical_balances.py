@@ -10,8 +10,9 @@ from sqlcipher3 import dbapi2 as sqlcipher
 
 from rotkehlchen.accounting.constants import EVENT_CATEGORY_MAPPINGS
 from rotkehlchen.api.websockets.typedefs import WSMessageType
-from rotkehlchen.assets.asset import Asset
-from rotkehlchen.assets.types import AssetFlag
+from rotkehlchen.assets.asset import Asset, CryptoAsset
+from rotkehlchen.assets.resolver import AssetResolver
+from rotkehlchen.assets.types import AssetFlag, AssetType
 from rotkehlchen.assets.utils import get_or_create_evm_token
 from rotkehlchen.balances.historical import HistoricalBalancesManager
 from rotkehlchen.chain.ethereum.constants import CPT_KRAKEN
@@ -65,7 +66,7 @@ from rotkehlchen.history.data_issues.bucket_state import (
     invalidate_swapped_asset_identities,
 )
 from rotkehlchen.history.data_issues.constants import IssueKind, IssueState
-from rotkehlchen.history.data_issues.diagnostics import explain_data_issue
+from rotkehlchen.history.data_issues.diagnostics import explain_data_issue, trace_bucket
 from rotkehlchen.history.data_issues.manager import DataIssuesManager
 from rotkehlchen.history.events.structures.asset_movement import AssetMovement
 from rotkehlchen.history.events.structures.base import (
@@ -1615,7 +1616,6 @@ def test_single_exchange_null_location_label_merges_into_single_bucket(
     ]
 
     # Cross-surface parity: trace_bucket must include the NULL-labeled trade in 'Bybit 1'
-    from rotkehlchen.history.data_issues.diagnostics import trace_bucket
     trace = trace_bucket(
         database=database,
         bucket=Bucket(
@@ -2887,6 +2887,79 @@ def test_staking_protocol_lp_token_received_from_untracked_address(
             (2000, TEST_ADDR1, None, '5'),  # wallet bucket: 10 - 5 = 5
             (2000, TEST_ADDR1, CPT_HOP, '5'),  # hop bucket: 0 + 5 = 5
         ]
+
+
+@pytest.mark.parametrize('use_clean_caching_directory', [True])
+@pytest.mark.parametrize('later_upgrade', [False, True])
+def test_successive_asset_upgrades(
+        database: DBHandler,
+        later_upgrade: bool,
+) -> None:
+    """Two replacements must share a balance and leave it valid for the next scoped pass."""
+    current, middle, original = 'upgrade-v3', 'upgrade-v2', 'upgrade-v1'
+    for identifier, target in (
+        (current, None),
+        (middle, None if later_upgrade else current),
+        (original, middle),
+    ):
+        GlobalDBHandler.add_asset(CryptoAsset.initialize(
+            identifier=identifier,
+            name=identifier,
+            symbol=identifier,
+            asset_type=AssetType.OWN_CHAIN,
+            swapped_for=CryptoAsset(target) if target is not None else None,
+        ))
+
+    with database.user_write() as write_cursor:
+        database.add_asset_identifiers(write_cursor, [original, middle, current])
+        events = []
+        for idx, identifier in enumerate((original, middle, current), start=1):
+            event = _make_balance_event(timestamp=idx * 1000)
+            event.asset = Asset(identifier)
+            events.append(event)
+
+        DBHistoryEvents(database).add_history_events(write_cursor=write_cursor, history=events)
+
+    if later_upgrade:
+        assert process_historical_balances(database, database.msg_aggregator) is True
+        assert Asset(original).resolve_swapped_for().identifier == middle
+        with GlobalDBHandler().conn.write_ctx() as write_cursor:
+            write_cursor.execute(
+                'UPDATE common_asset_details SET swapped_for=? WHERE identifier=?',
+                (current, middle),
+            )
+        AssetResolver.clean_memory_cache(identifier=middle)
+
+    assert process_historical_balances(
+        database=database,
+        msg_aggregator=database.msg_aggregator,
+        from_ts=TimestampMS(4000) if later_upgrade else None,
+    ) is True
+    with database.conn.read_ctx() as cursor:
+        assert list(cursor.execute(
+            'SELECT h.asset, m.asset, m.metric_value FROM event_metrics m '
+            'JOIN history_events h ON h.identifier=m.event_identifier ORDER BY h.timestamp',
+        )) == [(original, current, '10'), (middle, current, '20'), (current, current, '30')]
+
+    with database.user_write() as write_cursor:
+        assert invalidate_swapped_asset_identities(write_cursor) is False
+
+    trace = trace_bucket(
+        database=database,
+        bucket=Bucket(LOCATION_ETHEREUM, TEST_ADDR1, None, current),
+    )
+    assert [row['balance_after'] for row in trace['rows']] == ['10', '20', '30']
+    assert trace['summary']['stored_balance_mismatches'] == 0
+
+    event_ids = [row['event_identifier'] for row in trace['rows']]
+    pending, balances, stops = HistoricalBalancesManager(database).get_balances_at_events(
+        event_identifiers=event_ids,
+    )
+    assert pending == set() and stops == {}
+    assert [
+        [(entry.asset.identifier, entry.amount) for entry in balances[event_id]]
+        for event_id in event_ids
+    ] == [[(current, FVal(10))], [(current, FVal(20))], [(current, FVal(30))]]
 
 
 def test_swapped_for_asset_tracked_under_new_identifier(

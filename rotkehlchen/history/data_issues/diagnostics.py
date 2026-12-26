@@ -468,7 +468,11 @@ def _bucket_event_assets(bucket: Bucket, treat_eth2_as_eth: bool) -> tuple[Asset
     ETH2 when it is aggregated under ETH."""
     with GlobalDBHandler().conn.read_ctx() as cursor:
         swapped = [row[0] for row in cursor.execute(
-            'SELECT identifier FROM common_asset_details WHERE swapped_for = ?',
+            'WITH RECURSIVE predecessors(identifier) AS ('
+            'SELECT identifier FROM common_asset_details WHERE swapped_for = ? '
+            'UNION SELECT c.identifier FROM common_asset_details c '
+            'JOIN predecessors p ON c.swapped_for = p.identifier'
+            ') SELECT identifier FROM predecessors',
             (bucket.asset,),
         )]
     return tuple(Asset(identifier) for identifier in dict.fromkeys((

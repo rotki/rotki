@@ -266,11 +266,20 @@ class Asset:
         )
 
     def resolve_swapped_for(self) -> Asset:
-        """Returns swapped_for asset if set, otherwise returns self."""
+        """Follow successive token upgrades to the current asset for balance tracking."""
         resolved = self.resolve()
-        if isinstance(resolved, CryptoAsset) and resolved.swapped_for is not None:
-            return resolved.swapped_for
-        return self
+        if not isinstance(resolved, CryptoAsset) or (target := resolved.swapped_for) is None:
+            return self
+
+        seen = {self.identifier}
+        while target.identifier not in seen:
+            seen.add(target.identifier)
+            # An edit can invalidate the target without evicting its cached predecessors.
+            current = target.resolve_to_crypto_asset()
+            if (target := current.swapped_for) is None:
+                return current
+
+        return self  # No unique replacement for a cycle.
 
     def symbol_or_name(self) -> str:
         """
