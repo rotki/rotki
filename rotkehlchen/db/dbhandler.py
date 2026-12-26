@@ -1081,6 +1081,7 @@ class DBHandler:
     @staticmethod
     def _deserialize_static_cache_value(name: DBCacheStatic, value: str) -> Timestamp | str:
         if name in (  # Return string for these cache entries, timestamp for all others
+            DBCacheStatic.ACCOUNTING_RULE_DEFAULTS,
             DBCacheStatic.DOCKER_DEVICE_INFO,
             DBCacheStatic.GNOSIS_PAY_SAFE_MIGRATION,
             DBCacheStatic.MONERIUM_OAUTH_CREDENTIALS,
@@ -1114,6 +1115,7 @@ class DBHandler:
             self,
             cursor: DBCursor,
             name: Literal[
+                DBCacheStatic.ACCOUNTING_RULE_DEFAULTS,
                 DBCacheStatic.CURRENT_BALANCE_DETECTION_CURSOR,
                 DBCacheStatic.DOCKER_DEVICE_INFO,
                 DBCacheStatic.ETHERSCAN_API_KEY_TIER,

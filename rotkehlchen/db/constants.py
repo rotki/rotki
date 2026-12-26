@@ -104,6 +104,10 @@ LINKABLE_ACCOUNTING_PROPERTIES = Literal[
 SQL_VARIABLE_CHUNK_SIZE: Final = 10000
 
 
+class ConflictType(DBIntEnumMixIn):
+    ACCOUNTING_RULE = 1
+
+
 class UpdateType(Enum):
     SPAM_ASSETS = 'spam_assets'
     RPC_NODES = 'rpc_nodes'

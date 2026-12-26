@@ -383,6 +383,7 @@ def test_failed_conflict_resolution_clears_cache(
     with rotki.data.db.conn.read_ctx() as cursor:
         cursor.execute('SELECT taxable FROM accounting_rules WHERE identifier=?', (1,))
         assert cursor.fetchone()[0] == 0  # the first remote rule was committed before the failure
+        assert list(cursor.execute('SELECT local_id FROM unresolved_remote_conflicts')) == [(2,)]
 
 
 @pytest.mark.parametrize('initialize_accounting_rules', [False])
