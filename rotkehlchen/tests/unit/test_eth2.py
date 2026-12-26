@@ -927,10 +927,10 @@ def test_combine_block_with_tx_events_short_circuit_and_query_plan(database: DBH
     assert any('MATERIALIZE mev_rewards' in line for line in relay_plan), relay_plan
     assert not any('LEFT-JOIN' in line for line in relay_plan), relay_plan
     assert any('MATERIALIZE block_productions' in line for line in fallback_plan), fallback_plan
+    assert any('MATERIALIZE reported' in line for line in fallback_plan), fallback_plan
     assert not any('LEFT-JOIN' in line for line in fallback_plan), fallback_plan
 
-    # Scoped re-decodes passing block_numbers keep the flattened (non-materialized) plan so
-    # SQLite filters by B_T.block_number first instead of materializing all historical blocks.
+    # Only a single-block refresh should use the flattened plan.
     executed_queries.clear()
     with patch.object(database.conn, 'read_ctx', recording_read_ctx):
         dbeth2.combine_block_with_tx_events(block_numbers=[16_000_000])
@@ -955,10 +955,26 @@ def test_combine_block_with_tx_events_short_circuit_and_query_plan(database: DBH
     assert not any('MATERIALIZE mev_rewards' in line for line in scoped_relay_plan), scoped_relay_plan  # noqa: E501
     assert not any('LEFT-JOIN' in line for line in scoped_relay_plan), scoped_relay_plan
     assert not any('MATERIALIZE block_productions' in line for line in scoped_fallback_plan), scoped_fallback_plan  # noqa: E501
+    assert not any('MATERIALIZE reported' in line for line in scoped_fallback_plan), scoped_fallback_plan  # noqa: E501
     assert not any('LEFT-JOIN' in line for line in scoped_fallback_plan), scoped_fallback_plan
+    # Even a two-block IN list can make SQLite join all plain receives before filtering
+    # the proposals. Keep the reusable lookup for batches.
+    executed_queries.clear()
+    with patch.object(database.conn, 'read_ctx', recording_read_ctx):
+        dbeth2.combine_block_with_tx_events(block_numbers=[42, 43])
+
+    assert len(executed_queries) == 3
+    with database.conn.read_ctx() as cursor:
+        batch_plans = [
+            [row[3] for row in cursor.execute(f'EXPLAIN QUERY PLAN {sql}', params)]
+            for sql, params in executed_queries[1:]
+        ]
+    assert any('MATERIALIZE mev_rewards' in line for line in batch_plans[0]), batch_plans
+    assert any('MATERIALIZE reported' in line for line in batch_plans[1]), batch_plans
+
     # Every table is reached through an index: a full SCAN of history_events or
     # evm_transactions would make a one-block re-decode cost as much as the whole history.
-    for plan in (relay_plan, fallback_plan, scoped_relay_plan, scoped_fallback_plan):
+    for plan in (relay_plan, fallback_plan, scoped_relay_plan, scoped_fallback_plan, *batch_plans):
         assert not any(line.startswith('SCAN ') for line in plan), plan
 
 

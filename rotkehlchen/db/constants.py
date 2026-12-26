@@ -44,6 +44,7 @@ class InternalTxSource(DBIntEnumMixIn):
 
 # -- history_events_mappings values --
 HISTORY_MAPPING_KEY_STATE: Final = 'state'
+HISTORY_MAPPING_KEY_MEV_SEQUENCE: Final = 'mev_original_sequence'
 LP_PROFIT_EXTRA_DATA_KEY: Final = 'lp_profit'
 LP_PROFIT_STALE_FLAG: Final = 'lp_profit_stale'
 

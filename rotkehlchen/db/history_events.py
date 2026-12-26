@@ -2594,9 +2594,9 @@ class DBHistoryEvents:
             )
         else:
             cursor.execute(
-                'SELECT A.parent_identifier, A.value FROM history_events_mappings A JOIN '
-                f'history_events_mappings B ON A.parent_identifier=B.parent_identifier AND {where_str}'  # noqa: E501
-                'JOIN history_events C ON C.identifier=A.parent_identifier AND C.location=?',
+                'SELECT A.parent_identifier, A.value FROM history_events_mappings A '
+                'JOIN history_events C ON C.identifier=A.parent_identifier '
+                f'WHERE {where_str} AND C.location=?',
                 (*bindings, location),
             )
 
