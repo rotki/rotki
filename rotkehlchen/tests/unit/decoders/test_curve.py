@@ -16,6 +16,7 @@ from rotkehlchen.chain.binance_sc.modules.curve.constants import (
 from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.chain.ethereum.modules.curve.constants import (
     CURVE_MINTER,
+    DEPOSIT_AND_STAKE_ZAP as ETHEREUM_DEPOSIT_AND_STAKE_ZAP,
     FEE_DISTRIBUTOR_3CRV,
     FEE_DISTRIBUTOR_CRVUSD,
     GAUGE_BRIBE_V2,
@@ -24,6 +25,7 @@ from rotkehlchen.chain.ethereum.modules.curve.constants import (
 from rotkehlchen.chain.evm.constants import DEPOSIT_TOPIC_V2, WITHDRAW_TOPIC_V2, ZERO_ADDRESS
 from rotkehlchen.chain.evm.decoding.constants import ERC20_OR_ERC721_TRANSFER
 from rotkehlchen.chain.evm.decoding.curve.constants import (
+    ADD_LIQUIDITY_2_ASSETS_OPTIMIZED,
     ADD_LIQUIDITY_3_ASSETS,
     ADD_LIQUIDITY_EVENTS,
     CHILD_LIQUIDITY_GAUGE_FACTORY,
@@ -75,6 +77,7 @@ from rotkehlchen.tests.utils.ethereum import get_decoded_events_of_transaction
 from rotkehlchen.tests.utils.factories import (
     make_ethereum_event,
     make_ethereum_transaction,
+    make_evm_address,
     make_evm_tx_hash,
 )
 from rotkehlchen.types import (
@@ -3605,6 +3608,7 @@ def test_tricrypto_deposit(
     assert events == expected_events
 
 
+@pytest.mark.vcr(filter_query_parameters=['apikey'])
 @pytest.mark.parametrize('load_global_caches', [[CPT_CURVE]])
 def test_ensure_curve_pool_and_gauge_tokens(globaldb, ethereum_transaction_decoder) -> None:
     """Test the logic to add pools and gauges automatically"""
@@ -4256,3 +4260,113 @@ def test_curve_lending_zap_imbalance_removal_sets_payout_count(ethereum_transact
     grouped = group_liquidity_pool_operations([burn, single_payout], set())
     assert grouped[0].is_complete is False
     assert grouped[0].missing_reason == 'missing_counterpart_leg'
+
+
+@pytest.mark.parametrize('mismatch', [
+    None, 'owner', 'amount', 'mint', 'pool', 'zap', 'next',
+    'earlier_join', 'later_forward', 'payer', 'duplicate',
+])
+def test_relayed_curve_gauge_deposit(
+        database,
+        ethereum_transaction_decoder,
+        ethereum_accounts,
+        mismatch,
+) -> None:
+    """A relayer calls a wallet that deposits through the zap and receives the gauge tokens."""
+    decoder = ethereum_transaction_decoder.decoders['Curve']
+    tx = make_ethereum_transaction(tx_hash=make_evm_tx_hash())
+    owner = ethereum_accounts[0]
+    zap = ETHEREUM_DEPOSIT_AND_STAKE_ZAP
+    pool = make_evm_address()
+    gauge = get_or_create_evm_token(
+        userdb=database, evm_address=make_evm_address(), chain_id=ChainID.ETHEREUM,
+        symbol='gLP', name='Test gauge', decimals=18,
+    )
+    beneficiary = make_evm_address() if mismatch == 'owner' else owner
+    events = [make_ethereum_event(
+        index=i, tx_ref=tx.tx_hash, location_label=owner, asset=asset,
+        event_type=HistoryEventType.SPEND, address=zap,
+    ) for i, asset in enumerate((A_DAI, A_USDC))]
+    logs: list[EvmTxReceiptLog] = []
+
+    def emit(
+            address: ChecksumEvmAddress,
+            topic: bytes,
+            accounts: tuple[ChecksumEvmAddress, ...],
+            *amounts: int,
+    ) -> EvmTxReceiptLog:
+        logs.append(EvmTxReceiptLog(
+            log_index=len(logs), address=address,
+            topics=[topic, *(bytes.fromhex(a[2:]).rjust(32, b'\x00') for a in accounts)],
+            data=b''.join(amount.to_bytes(32) for amount in amounts),
+        ))
+        return logs[-1]
+
+    if mismatch in ('payer', 'duplicate'):
+        for event, units in zip(events, (10**18, 10**6), strict=True):
+            token = event.asset.resolve_to_evm_token().evm_address
+            emit(token, ERC20_OR_ERC721_TRANSFER, (owner, zap), units)
+        emit(pool, ADD_LIQUIDITY_2_ASSETS_OPTIMIZED, (zap,), 10**18, 10**6, 0, 10**18, 10**18)
+
+    payer = make_evm_address() if mismatch == 'payer' else owner
+    for event, units in zip(events, (10**18, 10**6), strict=True):
+        token = event.asset.resolve_to_evm_token().evm_address
+        emit(token, ERC20_OR_ERC721_TRANSFER, (payer, zap), units)
+        if mismatch != 'later_forward':
+            emit(token, ERC20_OR_ERC721_TRANSFER, (zap, pool), units)
+    if mismatch == 'duplicate':
+        events.extend(make_ethereum_event(
+            index=i, tx_ref=tx.tx_hash, location_label=owner, asset=asset,
+            event_type=HistoryEventType.SPEND, address=zap,
+        ) for i, asset in enumerate((A_DAI, A_USDC), start=3))
+    if mismatch == 'earlier_join':
+        emit(pool, ADD_LIQUIDITY_2_ASSETS_OPTIMIZED, (zap,), 10**18, 10**6, 0, 10**18, 10**18)
+    emit(pool, ERC20_OR_ERC721_TRANSFER, (ZERO_ADDRESS, zap), shares := 2 * 10**18)
+    join = emit(pool, ADD_LIQUIDITY_2_ASSETS_OPTIMIZED, (zap,), 10**18, 10**6, 0, shares, 10**18)
+    if mismatch == 'next':
+        emit(pool, ADD_LIQUIDITY_2_ASSETS_OPTIMIZED, (zap,), 10**18, 10**6, 0, shares * 2, 10**18)
+    emit(
+        make_evm_address() if mismatch == 'pool' else pool, ERC20_OR_ERC721_TRANSFER,
+        (make_evm_address() if mismatch == 'zap' else zap, gauge.evm_address), shares,
+    )
+    emit(gauge.evm_address, DEPOSIT_TOPIC_V2, (beneficiary,), shares + int(mismatch == 'amount'))
+    emit(
+        gauge.evm_address, ERC20_OR_ERC721_TRANSFER, (ZERO_ADDRESS, beneficiary),
+        shares + int(mismatch == 'mint'),
+    )
+    if mismatch == 'later_forward':
+        for event, units in zip(events, (10**18, 10**6), strict=True):
+            token = event.asset.resolve_to_evm_token().evm_address
+            emit(token, ERC20_OR_ERC721_TRANSFER, (zap, pool), units)
+    with (
+        patch.object(decoder, '_pool_lp_address', return_value=pool),
+        patch(
+            'rotkehlchen.chain.evm.decoding.curve.decoder.get_lp_and_gauge_token_addresses',
+            return_value={pool, gauge.evm_address},
+        ),
+    ):
+        result = decoder._decode_curve_deposit_events(
+            transaction=tx, tx_log=join, all_logs=logs, decoded_events=events,
+            user_or_contract_address=zap,
+        )
+
+    if mismatch is not None:
+        assert result.action_items == []
+        assert all(event.event_type == HistoryEventType.SPEND and event.extra_data is None for event in events)  # noqa: E501
+        return
+
+    action, = result.action_items
+    assert (action.location_label, action.amount, action.asset) == (owner, FVal(2), gauge)
+    assert action.to_event_subtype == HistoryEventSubType.RECEIVE_WRAPPED
+    assert action.paired_events_data == (events, True)
+    assert action.extra_data == {'lp_operation': {
+        'pool_address': pool,
+        'lp_token': gauge.identifier,
+        'operation_type': 'join',
+        'operation_id': f'log:{join.log_index}',
+    }}
+    for event in events:
+        assert event.event_type == HistoryEventType.DEPOSIT
+        assert event.event_subtype == HistoryEventSubType.DEPOSIT_FOR_WRAPPED
+        assert event.counterparty == CPT_CURVE
+        assert event.extra_data == action.extra_data

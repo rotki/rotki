@@ -80,7 +80,7 @@ class LiquityDecoder(EvmDecoderInterface):
             context: DecoderContext,
             post_decoding: bool = False,
     ) -> EvmDecodingOutput:
-        if context.tx_log.topics[0] != BALANCE_UPDATE:
+        if not context.tx_log.topics or context.tx_log.topics[0] != BALANCE_UPDATE:
             return DEFAULT_EVM_DECODING_OUTPUT
 
         if self.base.maybe_get_proxy_owner(context.transaction.to_address) is not None and post_decoding is False:  # type: ignore[arg-type]  # transaction.to_address is not None here  # noqa: E501
@@ -90,6 +90,7 @@ class LiquityDecoder(EvmDecoderInterface):
             # This comment applies to all decoding functions in this file.
             return EvmDecodingOutput(matched_counterparty=CPT_LIQUITY)
 
+        forwarded = self._match_forwarded_collateral(context) if post_decoding else None
         debt_event: EvmEvent | None = None
         fee_event: EvmEvent | None = None
         for event in context.decoded_events:
@@ -131,15 +132,17 @@ class LiquityDecoder(EvmDecoderInterface):
                 event.counterparty = CPT_LIQUITY
                 event.notes = f'Deposit {event.amount} {crypto_asset.symbol} as collateral for liquity'  # noqa: E501
             elif event.event_type == HistoryEventType.RECEIVE and event.event_subtype == HistoryEventSubType.NONE and event.asset == A_ETH:  # noqa: E501
+                if post_decoding and event.location_label != context.transaction.from_address:
+                    if event is not forwarded:
+                        continue  # An unrelated receipt must not debit the recipient's trove.
+                    event.extra_data = {
+                        **(event.extra_data or {}),
+                        LIQUITY_TROVE_OWNER: context.transaction.from_address,
+                    }
                 event.event_type = HistoryEventType.WITHDRAWAL
                 event.event_subtype = HistoryEventSubType.WITHDRAW_FROM_PROTOCOL
                 event.counterparty = CPT_LIQUITY
                 event.notes = f'Withdraw {event.amount} {crypto_asset.symbol} collateral from liquity'  # noqa: E501
-
-        if post_decoding:
-            self._match_forwarded_collateral(
-                context.transaction, context.decoded_events, context.all_logs,
-            )
 
         maybe_reshuffle_events(  # make sure debt generation event comes before fee
             ordered_events=[debt_event, fee_event],
@@ -488,64 +491,59 @@ class LiquityDecoder(EvmDecoderInterface):
             LIQUITY_V2_WRAPPER: (self._decode_liquity_v2_wrapper,),
         }
 
-    def _match_forwarded_collateral(
-            self,
-            transaction: EvmTransaction,
-            decoded_events: list[EvmEvent],
-            all_logs: list[EvmTxReceiptLog],
-    ) -> None:
+    def _match_forwarded_collateral(self, context: DecoderContext) -> EvmEvent | None:
         """A proxy can send the borrower's collateral to a different tracked wallet."""
-        if (proxy := transaction.to_address) is None:
-            return
+        if (
+            (proxy := context.transaction.to_address) is None or
+            len(context.tx_log.topics) != 1 or len(context.tx_log.data) != 32
+        ):
+            return None
 
         withdrawals = [
-            event for event in decoded_events if
-            event.counterparty == CPT_LIQUITY and
-            event.event_type == HistoryEventType.WITHDRAWAL and
-            event.event_subtype == HistoryEventSubType.WITHDRAW_FROM_PROTOCOL and
+            event for event in context.decoded_events if
+            event.event_type == HistoryEventType.RECEIVE and
+            event.event_subtype == HistoryEventSubType.NONE and
             event.asset == A_ETH and event.address == proxy
         ]
         if (
             len(withdrawals) != 1 or
             (withdrawal := withdrawals[0]).location_label is None or
-            withdrawal.location_label == transaction.from_address or
+            withdrawal.location_label == context.transaction.from_address or
             not self.base.is_tracked(string_to_evm_address(withdrawal.location_label)) or
-            self.base.maybe_get_proxy_owner(proxy) != transaction.from_address
+            self.base.maybe_get_proxy_owner(proxy) != context.transaction.from_address
         ):
-            return
+            return None
 
         # A pool balance update on its own does not identify a borrower or a payment.
         borrower = address_to_bytes32(proxy)
         trove_updated = paid = False
-        for tx_log in all_logs:
+        for tx_log in context.all_logs:
             if not tx_log.topics:
                 continue
 
             if tx_log.address == BORROWER_OPERATIONS and tx_log.topics[0] == TROVE_UPDATED:
                 if (
                     trove_updated or tx_log.topics[1:] != [borrower] or
+                    tx_log.log_index >= context.tx_log.log_index or
                     len(tx_log.data) != 128 or
                     int.from_bytes(tx_log.data[96:]) not in (1, 2)  # close or adjust
                 ):
-                    return
+                    return None
                 trove_updated = True
             elif tx_log.address == ACTIVE_POOL and tx_log.topics[0] == ETH_SENT:
                 if (
                     paid or len(tx_log.topics) != 1 or
+                    tx_log.log_index != context.tx_log.log_index + 1 or
                     len(tx_log.data) != 64 or tx_log.data[:32] != borrower or
                     asset_normalized_value(
                         amount=int.from_bytes(tx_log.data[32:]),
                         asset=self.eth,
                     ) != withdrawal.amount
                 ):
-                    return
+                    return None
                 paid = True
 
-        if trove_updated and paid:
-            withdrawal.extra_data = {
-                **(withdrawal.extra_data or {}),
-                LIQUITY_TROVE_OWNER: transaction.from_address,
-            }
+        return withdrawal if trove_updated and paid else None
 
     def _handle_post_decoding(
             self,

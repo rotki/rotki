@@ -176,6 +176,7 @@ class DBL2WithL1FeesTx(DBEvmTx):
             log.warning(f'Failed to get L1 fee from receipt while adding receipt to the DB due to {e!s}.')  # noqa: E501
             return tx_id
 
+        self.db.evm_transaction_generation += 1
         self.set_l1_fee(write_cursor=write_cursor, tx_id=tx_id, l1_fee=l1_fee)
 
         return tx_id

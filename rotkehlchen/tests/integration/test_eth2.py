@@ -214,6 +214,7 @@ def test_withdrawals(eth2: Eth2, database, ethereum_accounts, query_method):
         id='rpc_fallback',
     ),
 ])
+@pytest.mark.usefixtures('beaconchain_proposal_clock')
 def test_block_production(
         eth2: Eth2,
         database,
@@ -604,6 +605,7 @@ def test_details_with_beacon_node(eth2: Eth2):
         id='rpc_fallback',
     ),
 ])
+@pytest.mark.usefixtures('beaconchain_proposal_clock')
 def test_block_with_mev_and_block_reward_and_multiple_mev_txs(
         eth2: Eth2,
         database,

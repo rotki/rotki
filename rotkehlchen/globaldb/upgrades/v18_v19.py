@@ -1,6 +1,7 @@
 import logging
 from typing import TYPE_CHECKING
 
+from rotkehlchen.assets.types import AssetFlag
 from rotkehlchen.globaldb.schema import DB_CREATE_HISTORICAL_PRICE_MISSES, DB_CREATE_NFT_METADATA
 from rotkehlchen.locations.legacy_chars import V53_CHAR_TO_NAME
 from rotkehlchen.logging import RotkehlchenLogsAdapter, enter_exit_debug_log
@@ -21,7 +22,8 @@ def migrate_to_v19(
 ) -> None:
     """Add Birdeye and ECB as historical price sources, indexes for asset lookups, historical price
     misses caching table, table for the metadata of NFTs, and key exchange asset mappings and
-    binance pairs by connector identifier instead of a location character.
+    binance pairs by connector identifier instead of a location character. Mark unwrapped
+    Origin tokens as rebasing.
 
     This upgrade takes place in v1.45
     """
@@ -93,6 +95,21 @@ def migrate_to_v19(
         write_cursor.execute('ALTER TABLE connector_asset_mappings RENAME COLUMN location TO connector')  # noqa: E501
         write_cursor.execute('CREATE INDEX IF NOT EXISTS idx_connector_mappings_identifier ON connector_asset_mappings (local_id)')  # noqa: E501
         write_cursor.execute('ALTER TABLE binance_pairs RENAME COLUMN location TO connector')
+
+    @progress_step('Mark unwrapped Origin tokens as rebasing')
+    def _mark_origin_tokens(write_cursor: DBCursor) -> None:
+        # Match the contracts, since other assets share the OS ticker.
+        write_cursor.execute(
+            'INSERT OR IGNORE INTO asset_flags(identifier, flag) '
+            'SELECT identifier, ? FROM evm_tokens WHERE identifier IN (?, ?, ?, ?)',
+            (
+                AssetFlag.REBASING,
+                'eip155:1/erc20:0x2A8e1E676Ec238d8A992307B495b45B3fEAa5e86',  # OUSD
+                'eip155:1/erc20:0x856c4Efb76C1D1AE02e20CEB03A2A6a08b0b8dC3',  # OETH
+                'eip155:8453/erc20:0xDBFeFD2e8460a6Ee4955A68582F85708BAEA60A3',  # superOETHb
+                'eip155:146/erc20:0xb1e25689D55734FD3ffFc939c4C3Eb52DFf8A794',  # OS
+            ),
+        )
 
     perform_globaldb_upgrade_steps(
         connection=connection,

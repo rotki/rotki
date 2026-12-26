@@ -1,8 +1,9 @@
 import logging
 from abc import ABC
 from collections import defaultdict
-from collections.abc import Callable, Generator, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
+from contextlib import contextmanager, nullcontext
+from copy import copy
 from enum import IntEnum
 from functools import wraps
 from threading import Lock
@@ -23,13 +24,15 @@ from rotkehlchen.chain.evm.constants import (
     LAST_SPAM_ERC1155_TXS_CACHE,
     LAST_SPAM_NFT_TXS_CACHE,
     LAST_SPAM_TXS_CACHE,
+    SYSTEM_ADDRESS,
 )
 from rotkehlchen.chain.evm.decoding.constants import (
     ERC20_OR_ERC721_TRANSFER,
     ERC1155_TRANSFER_BATCH,
     ERC1155_TRANSFER_SINGLE,
 )
-from rotkehlchen.chain.evm.types import EvmAccount, EvmIndexer
+from rotkehlchen.chain.evm.l2_with_l1_fees.types import L2WithL1FeesTransaction
+from rotkehlchen.chain.evm.types import EvmAccount, EvmIndexer, ReceiptScan
 from rotkehlchen.chain.structures import TimestampOrBlockRange
 from rotkehlchen.concurrency import checkpoint
 from rotkehlchen.constants.resolver import evm_address_to_identifier
@@ -54,6 +57,7 @@ from rotkehlchen.errors.misc import (
     RequestTooLargeError,
 )
 from rotkehlchen.errors.serialization import DeserializationError
+from rotkehlchen.externalapis.utils import maybe_read_integer
 from rotkehlchen.locations.chains import (
     location_from_chain_id,
 )
@@ -77,7 +81,7 @@ from rotkehlchen.types import (
     deserialize_evm_tx_hash,
 )
 from rotkehlchen.utils.hexbytes import hexstring_to_bytes
-from rotkehlchen.utils.misc import get_chunks, ts_now
+from rotkehlchen.utils.misc import address_to_bytes32, get_chunks, ts_now
 
 if TYPE_CHECKING:
     from rotkehlchen.chain.evm.node_inquirer import EvmNodeInquirer, QueryEnd
@@ -112,6 +116,32 @@ TOKEN_TRANSFER_RANGES: Final[dict[TokenTransferAction, EvmTxRangeType]] = {
     'tokennfttx': 'nfttxs',
     'token1155tx': 'erc1155txs',
 }
+
+
+def _has_indexed_transfer(
+        logs: Iterable[dict[str, Any]],
+        action: TokenTransferAction,
+        address_topic: str,
+) -> bool:
+    """Check that the batch contains the kind of transfer the indexer found for this account."""
+    for entry in logs:
+        topics = entry['topics']
+        if action == 'token1155tx':
+            # TransferSingle and TransferBatch index the operator before the sender and recipient.
+            if (
+                len(topics) == 4 and
+                address_topic in topics[2:4] and
+                hexstring_to_bytes(topics[0]) in ERC1155_TRANSFER_TOPICS
+            ):
+                return True
+        elif (
+            len(topics) == (4 if action == 'tokennfttx' else 3) and
+            address_topic in topics[1:3] and
+            hexstring_to_bytes(topics[0]) == ERC20_OR_ERC721_TRANSFER
+        ):
+            return True
+
+    return False
 
 
 def _erc1155_log_token_ids(log_entry: dict[str, Any]) -> list[int] | None:
@@ -1545,17 +1575,67 @@ class EvmTransactions(ABC):  # noqa: B024
         - RemoteError if the transfers could not be checked.
         """
         end_ts = ts_now()  # shared so that its block is only looked up once
-        return (
-            self._has_only_spam_transfers(address=address, action='tokentx', end_ts=end_ts) and
-            self._has_only_spam_transfers(address=address, action='tokennfttx', end_ts=end_ts) and
-            self._has_only_spam_transfers(address=address, action='token1155tx', end_ts=end_ts)
+        scan = ReceiptScan()
+        return all(
+            self._has_only_spam_transfers(
+                address=address,
+                action=action,
+                end_ts=end_ts,
+                scan=scan,
+            ) for action in TOKEN_TRANSFER_RANGES
         )
+
+    def _token_logs(
+            self,
+            receipt: dict[str, Any],
+            action: TokenTransferAction,
+    ) -> Iterator[dict[str, Any]]:
+        """Exclude EIP-7708 ETH transfers from both batch validation and spam counting."""
+        logs = iter(receipt['logs'])
+        if self.evm_inquirer.chain_id != ChainID.ETHEREUM or action == 'token1155tx':
+            return logs
+
+        system_address = str(SYSTEM_ADDRESS).lower()
+        return (
+            entry for entry in logs
+            if not isinstance(emitter := entry.get('address'), str) or
+            emitter.lower() != system_address
+        )
+
+    def _iter_spam_check_receipts(
+            self,
+            tx_hashes: list[EVMTxHash],
+            action: TokenTransferAction,
+            address_topic: str,
+            scan: ReceiptScan,
+    ) -> Iterator[tuple[EVMTxHash, dict[str, Any]]]:
+        """Check the first transfer before fetching a batch, since it may establish activity
+        on its own. Keep the individual fallback lazy for the same reason.
+        """
+        if not tx_hashes:
+            return
+
+        yield tx_hashes[0], self.evm_inquirer.get_transaction_receipt(tx_hashes[0], scan=scan)
+        for chunk in get_chunks(tx_hashes[1:], n=RECEIPTS_QUERY_BATCH_SIZE):
+            checkpoint()
+            receipts = (
+                self.evm_inquirer.get_transaction_receipts(tx_hashes=chunk, scan=scan)
+                if len(chunk) > 1 else None
+            )
+            for idx, tx_hash in enumerate(chunk):
+                if receipts is not None and _has_indexed_transfer(
+                    self._token_logs(receipts[idx], action), action, address_topic,
+                ):
+                    yield tx_hash, receipts[idx]
+                else:
+                    yield tx_hash, self.evm_inquirer.get_transaction_receipt(tx_hash, scan=scan)
 
     def _has_only_spam_transfers(
             self,
             address: ChecksumEvmAddress,
             action: TokenTransferAction,
             end_ts: Timestamp,
+            scan: ReceiptScan | None = None,
     ) -> bool:
         """
         Queries the token transfers of the given address until end_ts and returns True if it has
@@ -1566,6 +1646,10 @@ class EvmTransactions(ABC):  # noqa: B024
         May raise:
         - RemoteError if the transfers could not be checked.
         """
+        if scan is None:
+            scan = ReceiptScan()
+
+        address_topic = '0x' + address_to_bytes32(address).hex()
         cache_name = {
             'tokentx': LAST_SPAM_TXS_CACHE,
             'tokennfttx': LAST_SPAM_NFT_TXS_CACHE,
@@ -1598,12 +1682,17 @@ class EvmTransactions(ABC):  # noqa: B024
                 action=action,
             ):
                 checkpoint()  # cancellation checkpoint at each pagination boundary
-                for tx_hash in token_tx_hashes:
-                    raw_receipt_data = self.evm_inquirer.get_transaction_receipt(tx_hash)
+                for tx_hash, raw_receipt_data in self._iter_spam_check_receipts(
+                    tx_hashes=token_tx_hashes,
+                    action=action,
+                    address_topic=address_topic,
+                    scan=scan,
+                ):
+                    logs = self._token_logs(raw_receipt_data, action)
                     detected_transfers = 0
                     # per receipt, since a contract's verdict depends on its recipients here
                     erc1155_verdicts: dict[ChecksumEvmAddress, bool] = {}
-                    for idx, log_entry in enumerate(raw_receipt_data['logs']):
+                    for log_entry in logs:
                         if len(log_entry['topics']) == 0:
                             continue
 
@@ -1658,9 +1747,8 @@ class EvmTransactions(ABC):  # noqa: B024
                         try:
                             token = EvmToken(identifier)
                         except UnknownAsset:
-                            # since we don't track the token, check if the logs after this
-                            # log event are transfer log events only.
-                            for following_log_entry in raw_receipt_data['logs'][idx + 1:]:
+                            # Count the remaining transfers only until the multisend threshold.
+                            for following_log_entry in logs:
                                 if (
                                     len(following_log_entry['topics']) == 0 or
                                     hexstring_to_bytes(following_log_entry['topics'][0]) != ERC20_OR_ERC721_TRANSFER  # noqa: E501
@@ -1728,7 +1816,7 @@ class EvmTransactions(ABC):  # noqa: B024
 
     def ensure_tx_data_exists(
             self,
-            cursor: DBCursor,
+            cursor: DBCursor | None,
             tx_hash: EVMTxHash,
             relevant_address: ChecksumEvmAddress | None,
     ) -> tuple[EvmTransaction, EvmTxReceipt]:
@@ -1740,47 +1828,85 @@ class EvmTransactions(ABC):  # noqa: B024
         - RemoteError if there is a problem querying the data sources.
         - InputError if the transaction hash does not exist.
         """
-        tx_receipt = self.dbevmtx.get_receipt(cursor=cursor, tx_hash=tx_hash, chain_id=self.evm_inquirer.chain_id)  # noqa: E501
-        if tx_receipt is not None:
-            return self.dbevmtx.get_transactions(
-                cursor=cursor,
-                filter_=EvmTransactionsFilterQuery.make(tx_hash=tx_hash, chain_id=self.evm_inquirer.chain_id),  # noqa: E501
-            )[0], tx_receipt  # all good, tx receipt is in the database
+        tx, receipt, _ = self._get_or_query_transaction(cursor, tx_hash, relevant_address)
+        return tx, receipt
+
+    def _get_or_query_transaction(
+            self,
+            cursor: DBCursor | None,
+            tx_hash: EVMTxHash,
+            relevant_address: ChecksumEvmAddress | None,
+    ) -> tuple[EvmTransaction, EvmTxReceipt, EvmTransaction | None]:
+        """Return a consistent stored pair and the RPC transaction, if fetched.
+
+        A concurrent import may have saved the receipt without resolving its L1 fee.
+        """
+        chain_id = self.evm_inquirer.chain_id
+        with (
+            self.database.conn.read_snapshot_ctx() if cursor is None else nullcontext(cursor)
+        ) as reader:
+            if (receipt := self.dbevmtx.get_receipt(reader, tx_hash, chain_id)) is not None:
+                return self.dbevmtx.get_transactions(
+                    cursor=reader,
+                    filter_=EvmTransactionsFilterQuery.make(tx_hash=tx_hash, chain_id=chain_id),
+                )[0], receipt, None
 
         log.debug(f'Querying transaction data for {tx_hash=}({self.evm_inquirer.chain_name})')
         transaction, raw_receipt_data = self.evm_inquirer.get_transaction_by_hash(tx_hash)
-        with self.database.conn.write_ctx() as write_cursor:
-            self.dbevmtx.add_transactions(
-                write_cursor=write_cursor,
-                evm_transactions=[transaction],
-                relevant_address=relevant_address,
-            )
-            self.dbevmtx.add_or_ignore_receipt_data(
-                write_cursor=write_cursor,
-                chain_id=self.evm_inquirer.chain_id,
-                data=raw_receipt_data,
-            )
+        if maybe_read_integer(
+            raw_receipt_data, 'blockNumber', default_value=transaction.block_number,
+        ) != transaction.block_number:
+            raise InputError(f'Transaction {tx_hash!s} changed during receipt lookup')
 
-        tx_receipt = self.dbevmtx.get_receipt(cursor, tx_hash, self.evm_inquirer.chain_id)
-        return EvmTransaction(
-            tx_hash=transaction.tx_hash,
-            chain_id=transaction.chain_id,
-            timestamp=transaction.timestamp,
-            block_number=transaction.block_number,
-            from_address=transaction.from_address,
-            to_address=transaction.to_address,
-            value=transaction.value,
-            gas=transaction.gas,
-            gas_price=transaction.gas_price,
-            gas_used=transaction.gas_used,
-            input_data=transaction.input_data,
-            nonce=transaction.nonce,
-            db_id=cursor.execute(
-                'SELECT identifier FROM evm_transactions WHERE tx_hash=? AND chain_id=?',
-                (tx_hash, transaction.chain_id.serialize_for_db()),
-            ).fetchone()[0],
-            authorization_list=transaction.authorization_list,
-        ), tx_receipt  # type: ignore  # tx_receipt can't be None here
+        with self.database.conn.write_ctx() as write_cursor:
+            # Another writer may have populated the receipt during the RPC. In that case
+            # use its transaction and fee too, without merging stale RPC fields into them.
+            stored = self.dbevmtx.get_transactions_with_receipts(
+                write_cursor, chain_id, [tx_hash],
+            ).get(tx_hash)
+            # A partial import can have a resolved fee before its receipt arrives.
+            # Neither the transaction nor the receipt upsert should replace it.
+            if (
+                stored is None and isinstance(transaction, L2WithL1FeesTransaction) and
+                (saved := write_cursor.execute(
+                    'SELECT fees.l1_fee FROM evm_transactions AS tx '
+                    'JOIN optimism_transactions AS fees ON fees.tx_id=tx.identifier '
+                    'WHERE tx.chain_id=? AND tx.tx_hash=? AND tx.block_number=? '
+                    'AND fees.l1_fee IS NOT NULL',
+                    (chain_id.serialize_for_db(), tx_hash, transaction.block_number),
+                ).fetchone()) is not None
+            ):
+                transaction = copy(transaction)
+                transaction.l1_fee = int(saved[0])
+                raw_receipt_data = dict(raw_receipt_data, l1Fee=None)
+
+            if stored is None or relevant_address is not None:
+                self.dbevmtx.add_transactions(
+                    write_cursor=write_cursor,
+                    evm_transactions=[transaction if stored is None else stored.transaction],
+                    relevant_address=relevant_address,
+                )
+            if stored is None:
+                self.dbevmtx.add_or_ignore_receipt_data(
+                    write_cursor=write_cursor,
+                    chain_id=chain_id,
+                    data=raw_receipt_data,
+                )
+                stored = self.dbevmtx.get_transactions_with_receipts(
+                    write_cursor, chain_id, [tx_hash],
+                ).get(tx_hash)
+                if stored is None:
+                    raise InputError(f'Could not load transaction {tx_hash!s} on {chain_id}')
+                if stored.transaction.block_number != transaction.block_number:
+                    # A partial import won the insert. Roll back the receipt for the old block.
+                    raise InputError(f'Transaction {tx_hash!s} changed during receipt lookup')
+
+                # Only the final authorization fits in the DB. Preserve the full ordered
+                # list for the fresh decode without losing the stored chain-specific fields.
+                if transaction.authorization_list and stored.transaction.authorization_list:
+                    stored.transaction.authorization_list[:] = transaction.authorization_list
+
+            return stored.transaction, stored.receipt, transaction
 
     def get_and_ensure_internal_txns_of_parent_in_db(
             self,
@@ -1845,7 +1971,7 @@ class EvmTransactions(ABC):  # noqa: B024
 
     def get_or_create_transaction(
             self,
-            cursor: DBCursor,
+            cursor: DBCursor | None,
             tx_hash: EVMTxHash,
             relevant_address: ChecksumEvmAddress | None,
     ) -> tuple[EvmTransaction, EvmTxReceipt]:
@@ -1885,13 +2011,13 @@ class EvmTransactions(ABC):  # noqa: B024
                 cursor=cursor,
                 blockchain=self.evm_inquirer.chain_id.to_blockchain(),
             )
-            for data in accounts_data:
-                self._get_transactions_for_range(
-                    address=data.address,
-                    start_ts=Timestamp(0),
-                    end_ts=Timestamp(0),
-                )
-
+        for data in accounts_data:
+            self._get_transactions_for_range(
+                address=data.address,
+                start_ts=Timestamp(0),
+                end_ts=Timestamp(0),
+            )
+        with self.database.conn.read_ctx() as cursor:
             added_tx = self.dbevmtx.get_transactions(  # Check whether the genesis tx was added
                 cursor=cursor,
                 filter_=EvmTransactionsFilterQuery.make(tx_hash=GENESIS_HASH, chain_id=self.evm_inquirer.chain_id),  # noqa: E501

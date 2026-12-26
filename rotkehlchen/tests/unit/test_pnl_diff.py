@@ -6,13 +6,27 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from rotkehlchen.constants import DAY_IN_SECONDS, HOUR_IN_SECONDS
-from rotkehlchen.constants.assets import A_BTC, A_DAI, A_ETH, A_ETH_EURE, A_EUR, A_KFEE, A_USD
+from rotkehlchen.assets.asset import EvmToken, UnderlyingToken
+from rotkehlchen.chain.ethereum.modules.compound.constants import CPT_COMPOUND
+from rotkehlchen.chain.evm.decoding.compound.v3.constants import CPT_COMPOUND_V3
+from rotkehlchen.constants import DAY_IN_SECONDS, HOUR_IN_SECONDS, ONE
+from rotkehlchen.constants.assets import (
+    A_BTC,
+    A_CDAI,
+    A_DAI,
+    A_ETH,
+    A_ETH_EURE,
+    A_EUR,
+    A_KFEE,
+    A_USD,
+    A_WETH_ARB,
+)
 from rotkehlchen.errors.price import NoPriceForGivenTimestamp
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.types import HistoricalPrice, HistoricalPriceOracle
 from rotkehlchen.inquirer import Inquirer
-from rotkehlchen.types import Price, Timestamp
+from rotkehlchen.tests.utils.factories import make_evm_address
+from rotkehlchen.types import ChainID, Price, Timestamp, TokenKind
 from tools.pnl_diff.__main__ import _period, main
 from tools.pnl_diff.compare import compare
 from tools.pnl_diff.expectations import (
@@ -25,6 +39,7 @@ from tools.pnl_diff.expectations import (
 from tools.pnl_diff.output import publish
 from tools.pnl_diff.prices import FrozenPrices
 from tools.pnl_diff.result import Entry, Pnl, Result
+from tools.pnl_diff.snapshot import BASELINE_FILES, FORMAT_VERSION, fingerprints, write_json
 from tools.pnl_diff.worker import _offline
 
 if TYPE_CHECKING:
@@ -193,6 +208,124 @@ def test_pnl_reconcile_and_roundtrip(tmp_path: Path) -> None:
     ]
 
 
+def test_pnl_provisional_disposals_compare_lots_without_changing_pnl(
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+) -> None:
+    before = _result(_entry('sale', '30'))
+    after = _result(_entry('sale', '30'))
+    for result, receipt in ((before, 2), (after, 3)):
+        result.gap('provisional_disposals', 1)
+        result.details['provisional_disposals'] = [(1, 'DAI', receipt, '4')]
+    after.details['ambiguous_provisional_disposals'] = [(5, 'ETH', 6)]
+    diff = compare(before, after)
+    assert diff['different'] is False
+    assert diff['groups'] == []
+    assert diff['exit_code'] == 2
+    assert diff['coverage']['ambiguous_provisional_disposals'] == {
+        'before_only': [], 'after_only': [(5, 'ETH', 6)],
+    }
+    assert diff['coverage']['provisional_disposals'] == {
+        'before_only': [(1, 'DAI', 2, '4')], 'after_only': [(1, 'DAI', 3, '4')],
+    }
+    publish(tmp_path, 'history_vs_checkpoint', diff, limit=1)
+    assert 'provisional disposals changed' in capsys.readouterr().out
+    # Older captures have no per-lot information to compare.
+    assert 'provisional_disposals' not in compare(_result(), after)['coverage']
+
+
+@pytest.mark.parametrize('traced', [False, True])
+def test_pnl_review_provisional_without_diff(
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        traced: bool,
+) -> None:
+    """The history digest suffices for listing without a difference or snapshots."""
+    for name in BASELINE_FILES:
+        if name != 'history.json':
+            (tmp_path / name).touch()
+    report = _result(_entry('sale', '30'))
+    if traced:
+        report.details['provisional_disposals'] = [
+            (1, 'ETH', 2, '5'), (3, 'DAI', 4, '2.5'), (3, 'DAI', 5, '1.5'),
+        ]
+        report.details['ambiguous_provisional_disposals'] = [(6, 'ETH', 7)]
+    report.save(tmp_path / 'history.json')
+    write_json(tmp_path / 'manifest.json', {
+        'version': FORMAT_VERSION, 'revision': 'synthetic', 'price_policy': 'cache-only',
+        'parameters': {'start': 0, 'end': 10, 'method': None},
+        'tolerance': '0', 'files': fingerprints(tmp_path),
+    })
+    for name in BASELINE_FILES:
+        if name != 'history.json':
+            (tmp_path / name).unlink()
+    monkeypatch.setattr(sys, 'argv', [
+        'pnl_diff', 'review', '--run', str(tmp_path), '--provisional',
+        '--asset', 'DAI', '--limit', '1',
+    ])
+    if traced:
+        assert main() == 0
+        assert capsys.readouterr().out.splitlines() == [
+            "  Provisional PnL for disposal 3 uses 2.5 'DAI' from unpriced receipt 4",
+            '2 matching unpriced receipt links.',
+        ]
+        monkeypatch.setattr(sys, 'argv', [
+            'pnl_diff', 'review', '--run', str(tmp_path), '--provisional', '--asset', 'ETH',
+        ])
+        assert main() == 0
+        assert capsys.readouterr().out.splitlines()[-2:] == [
+            (
+                "  Ambiguous disposal 6 of 'ETH'. Principal and unpriced reward share receipt 7. "
+                'Reward quantity unknown.'
+            ),
+            '1 ambiguous link with shared principal and reward lot IDs.',
+        ]
+        write_json(tmp_path / 'failure.json', {'exit_code': 2})
+        with pytest.raises(SystemExit) as exc:
+            main()
+        assert exc.value.code == 2
+        assert 'worker failure' in capsys.readouterr().err
+    else:
+        with pytest.raises(SystemExit) as exc:
+            main()
+        assert exc.value.code == 2
+        assert 'Direct lot tracing requires' in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('replay', [False, True])
+def test_provisional_review_rejects_incomplete_history(
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        replay: bool,
+) -> None:
+    report = _result()
+    report.details['provisional_disposals'] = []
+    report.failures = ['Cost basis processing did not finish.', 'Realized PnL is stale.']
+    report.save(tmp_path / 'history.json')
+    files = fingerprints(tmp_path, ('history.json',))
+    write_json(tmp_path / 'manifest.json', {
+        'version': FORMAT_VERSION,
+        **({'baseline_files': {}, 'replay_files': files} if replay else {'files': files}),
+    })
+    monkeypatch.setattr(sys, 'argv', [
+        'pnl_diff', 'review', '--run', str(tmp_path), '--provisional',
+    ])
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 2
+    output = capsys.readouterr()
+    assert all(failure in output.err for failure in report.failures)
+    assert '0 matching' not in output.out
+
+    (tmp_path / 'history.json').write_text('{}')
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 2
+    assert 'history.json' in capsys.readouterr().err
+
+
 def test_pnl_replay_across_schema_versions() -> None:
     legacy = _result(_entry('reward', '20'))
     legacy.inputs = {'user_version': 54, 'global_version': 12, 'assets_version': 99}
@@ -273,6 +406,91 @@ def test_pnl_review_is_bound_to_capture_and_group(tmp_path: Path) -> None:
         record(tmp_path, manifest, key, Expectation(Pnl(), ' '))
     with pytest.raises(ValueError, match='finite'):
         expected_amount('NaN', '0')
+
+
+@pytest.mark.parametrize('has_history', [True, False])
+def test_pnl_share_ignores_manual_current(
+        globaldb: GlobalDBHandler,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        has_history: bool,
+) -> None:
+    """A nearer current-only quote cannot replace a historical quote or a missing price."""
+    monkeypatch.setattr(Inquirer, 'eur_pegged_assets', set(), raising=False)
+    globaldb.add_historical_prices([
+        HistoricalPrice(
+            A_CDAI, A_USD, HistoricalPriceOracle.MANUAL_CURRENT,
+            (trade := Timestamp(1_700_000_000)), Price(FVal('0.025')),
+        ),
+    ])
+    prices = FrozenPrices(tmp_path / 'prices.json')
+    if has_history:
+        globaldb.add_single_historical_price(HistoricalPrice(
+            A_CDAI, A_USD, HistoricalPriceOracle.MANUAL, Timestamp(trade - 60),
+            (quote := Price(FVal('0.02'))),
+        ))
+        assert prices.query_historical_price(A_CDAI, A_USD, trade) == quote
+    else:
+        with pytest.raises(NoPriceForGivenTimestamp):
+            prices.query_historical_price(A_CDAI, A_USD, trade)
+
+
+def test_pnl_compound_address_on_another_chain(
+        globaldb: GlobalDBHandler,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The same address on a second chain is still an ordinary one-to-one wrapper."""
+    monkeypatch.setattr(Inquirer, 'eur_pegged_assets', set(), raising=False)
+    globaldb.add_asset(token := EvmToken.initialize(
+        address=A_CDAI.resolve_to_evm_token().evm_address,
+        chain_id=ChainID.ARBITRUM_ONE,
+        token_kind=TokenKind.ERC20,
+        decimals=18,
+        name='Wrapper',
+        symbol='WRAP',
+        underlying_tokens=[UnderlyingToken(
+            address=A_WETH_ARB.resolve_to_evm_token().evm_address,
+            token_kind=TokenKind.ERC20,
+            weight=ONE,
+        )],
+    ))
+    globaldb.add_single_historical_price(HistoricalPrice(
+        A_WETH_ARB, A_USD, HistoricalPriceOracle.MANUAL,
+        (trade := Timestamp(1_700_000_000)), Price(ONE),
+    ))
+    assert FrozenPrices(tmp_path / 'prices.json').query_historical_price(
+        token, A_USD, trade,
+    ) == ONE
+
+
+def test_pnl_missing_share_quote(
+        globaldb: GlobalDBHandler,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only the one-to-one wrapper can use the underlying quote on its own."""
+    monkeypatch.setattr(Inquirer, 'eur_pegged_assets', set(), raising=False)
+    globaldb.add_single_historical_price(HistoricalPrice(
+        A_DAI, A_USD, HistoricalPriceOracle.MANUAL, (trade := Timestamp(1704067200)), Price(ONE),
+    ))
+    prices = FrozenPrices(tmp_path / 'prices.json')
+
+    def wrapper(protocol: str) -> EvmToken:
+        token = EvmToken.initialize(
+            address=make_evm_address(), chain_id=ChainID.ETHEREUM, token_kind=TokenKind.ERC20,
+            decimals=18, name='Wrapper', symbol='WRAP', protocol=protocol,
+            underlying_tokens=[UnderlyingToken(
+                address=A_DAI.resolve_to_evm_token().evm_address,
+                token_kind=TokenKind.ERC20, weight=ONE,
+            )],
+        )
+        globaldb.add_asset(token)
+        return token
+
+    assert prices.query_historical_price(wrapper(CPT_COMPOUND_V3), A_USD, trade) == ONE
+    with pytest.raises(NoPriceForGivenTimestamp):
+        prices.query_historical_price(wrapper(CPT_COMPOUND), A_USD, trade)
 
 
 @pytest.mark.parametrize('offset', [60, 12 * HOUR_IN_SECONDS + 60])

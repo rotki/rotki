@@ -864,6 +864,23 @@ def test_redecoding_after_tracking_more_accounts(
     assert _sum_amounts(events, HistoryEventType.RECEIVE) == ZERO
 
 
+def _query_change_transaction(bitcoin_manager: BitcoinManager, accounts: list[BTCAddress]) -> None:
+    """Exercise the manager's save and decode path with a complete view of the change tx."""
+    with patch.object(
+        bitcoin_manager,
+        '_query',
+        return_value=(
+            dict.fromkeys(accounts, 1),
+            [_partial_change_tx([CHANGE_TX_EXTERNAL_IO, CHANGE_TX_CHANGE_IO])],
+        ),
+    ):
+        bitcoin_manager.query_transactions(
+            from_timestamp=Timestamp(0),
+            to_timestamp=ts_now(),
+            addresses=accounts,
+        )
+
+
 @pytest.mark.parametrize('btc_accounts', [[CHANGE_TX_INPUT1]])
 def test_transactions_are_saved_and_redecoded_offline(
         bitcoin_manager: BitcoinManager,
@@ -872,11 +889,7 @@ def test_transactions_are_saved_and_redecoded_offline(
     """Test that queried transactions are saved and can be decoded again without querying
     the explorers, which is what makes correcting a decoding mistake possible at all.
     """
-    bitcoin_manager.query_transactions(
-        from_timestamp=Timestamp(0),
-        to_timestamp=ts_now(),
-        addresses=btc_accounts,
-    )
+    _query_change_transaction(bitcoin_manager, btc_accounts)
     dbevents, dbtx = DBHistoryEvents(bitcoin_manager.database), bitcoin_manager.dbtx
     with bitcoin_manager.database.conn.read_ctx() as cursor:
         saved_txs = dbtx.get_transactions(cursor=cursor, location=LOCATION_BITCOIN)
@@ -930,11 +943,7 @@ def test_query_checkpoint_reset_does_not_redecode_saved_transactions(
     tracked one, but the transactions already saved for it were decoded with it tracked.
     Only a transaction it takes part in without having been saved for it is outdated.
     """
-    bitcoin_manager.query_transactions(
-        from_timestamp=Timestamp(0),
-        to_timestamp=ts_now(),
-        addresses=btc_accounts,
-    )
+    _query_change_transaction(bitcoin_manager, btc_accounts)
     dbtx = bitcoin_manager.dbtx
     bitcoin_manager.mark_addresses_transactions_for_redecode(btc_accounts)
     with bitcoin_manager.database.conn.read_ctx() as cursor:
@@ -962,11 +971,7 @@ def test_bitcoin_decoding_sends_progress_updates(
         btc_accounts: list[BTCAddress],
 ) -> None:
     """Bitcoin decoding reports an initial and terminal progress update like EVM decoding."""
-    bitcoin_manager.query_transactions(
-        from_timestamp=Timestamp(0),
-        to_timestamp=ts_now(),
-        addresses=btc_accounts,
-    )
+    _query_change_transaction(bitcoin_manager, btc_accounts)
     with bitcoin_manager.database.conn.write_ctx() as write_cursor:
         DBHistoryEvents(bitcoin_manager.database).reset_events_for_redecode(
             write_cursor=write_cursor,
@@ -1815,11 +1820,7 @@ def test_removing_an_address_keeps_shared_transactions(
     """Test that removing an address only deletes the transactions no other tracked address
     was queried for.
     """
-    bitcoin_manager.query_transactions(
-        from_timestamp=Timestamp(0),
-        to_timestamp=ts_now(),
-        addresses=btc_accounts,
-    )
+    _query_change_transaction(bitcoin_manager, btc_accounts)
     database, dbtx = bitcoin_manager.database, bitcoin_manager.dbtx
     with database.conn.read_ctx() as cursor:
         assert CHANGE_TX_ID in {  # the change tx was queried for both addresses

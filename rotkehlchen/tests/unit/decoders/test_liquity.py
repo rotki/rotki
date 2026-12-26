@@ -1,3 +1,4 @@
+from copy import copy
 from dataclasses import replace
 from typing import TYPE_CHECKING
 from unittest.mock import patch
@@ -765,6 +766,7 @@ def test_ds_proxy_borrow_lusd(ethereum_inquirer, ethereum_accounts):
 @pytest.mark.parametrize('case', [
     'same wallet', 'forwarded', 'wrong borrower', 'other proxy', 'different amount',
     'truncated send', 'second update', 'second send', 'wrong caller', 'unrelated payment',
+    'early send', 'second payout', 'close', 'missing balance',
 ])
 def test_forwarded_trove_collateral(
         database: DBHandler,
@@ -830,6 +832,15 @@ def test_forwarded_trove_collateral(
         transaction = replace(transaction, from_address=make_evm_address())
     elif case == 'unrelated payment':
         events[0].address = make_evm_address()
+    elif case == 'early send':
+        logs = [replace(logs[2], log_index=0), logs[1], replace(logs[0], log_index=2)]
+    elif case == 'second payout':
+        events.append(copy(events[0]))
+        events[1].sequence_index = 1
+    elif case == 'close':
+        logs[0].data = bytes(96) + (1).to_bytes(32)
+    elif case == 'missing balance':
+        logs[1].data = b''
 
     with patch.object(
         ethereum_transaction_decoder.base, 'maybe_get_proxy_owner', return_value=owner,
@@ -849,13 +860,21 @@ def test_forwarded_trove_collateral(
             counterparties={CPT_LIQUITY},
             strict=True,
         )
+    if case not in ('forwarded', 'same wallet', 'close'):
+        assert len(results) == (2 if case == 'second payout' else 1)
+        for event in results:
+            assert event.location_label == recipient
+            assert event.event_type == HistoryEventType.RECEIVE
+            assert event.event_subtype == HistoryEventSubType.NONE
+            assert event.counterparty is None
+            assert LIQUITY_TROVE_OWNER not in (event.extra_data or {})
+        return
+
     withdrawal, = results
     assert withdrawal.event_subtype == HistoryEventSubType.WITHDRAW_FROM_PROTOCOL
     assert withdrawal.location_label == recipient
-    if case != 'forwarded':
+    if case == 'same wallet':
         assert LIQUITY_TROVE_OWNER not in (withdrawal.extra_data or {})
-        if case != 'same wallet':
-            return
     else:
         assert withdrawal.extra_data == {LIQUITY_TROVE_OWNER: owner}
 

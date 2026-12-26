@@ -9,6 +9,7 @@ from more_itertools import peekable
 
 from rotkehlchen.api.websockets.typedefs import ProgressUpdateSubType, WSMessageType
 from rotkehlchen.chain.discovery import discover_submodules
+from rotkehlchen.chain.solana.types import SolanaTransaction
 from rotkehlchen.concurrency import checkpoint
 from rotkehlchen.db.cache import DBCacheDynamic
 from rotkehlchen.db.constants import TX_DECODED, TX_SPAM
@@ -30,11 +31,10 @@ from .tools import BaseDecoderTools
 from .types import CounterpartyDetails, DecodingRulesBase
 
 if TYPE_CHECKING:
-    from collections.abc import Generator, Sequence
+    from collections.abc import Generator, Iterator, Sequence
 
     from rotkehlchen.assets.asset import AssetWithOracles
     from rotkehlchen.chain.solana.rpc import Signature
-    from rotkehlchen.chain.solana.types import SolanaTransaction
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.drivers.sqlite import DBCursor
     from rotkehlchen.db.filtering import (
@@ -352,6 +352,16 @@ class TransactionDecoder[
         located or fetched.
         """
 
+    def _transaction_contexts(
+            self,
+            tx_hashes: list[T_TxHash],
+    ) -> Iterator[T_TransactionDecodingContext]:
+        """Yield one context per requested hash, releasing the reader before decoding."""
+        for tx_hash in tx_hashes:
+            with self.database.conn.read_ctx() as cursor:
+                context = self._load_transaction_context(cursor=cursor, tx_hash=tx_hash)
+            yield context
+
     @abstractmethod
     def _decode_transaction_from_context(
             self,
@@ -384,36 +394,65 @@ class TransactionDecoder[
             ignore_cache: bool,
             delete_customized: bool,
     ) -> list[T_Event] | None:
-        """Load events from the DB for the given tx if they are already decoded and return them,
-        or purge them from the DB if ignore_cache is True.
-        Returns the list of events or None if the tx was not decoded or the events were purged.
-        """
-        with self.database.conn.read_ctx() as cursor:
-            tx_id = transaction.get_or_query_db_id(cursor)
-
-        if ignore_cache is True:  # delete all decoded events for the given tx ref
-            with self.database.user_write() as write_cursor:
-                self.dbevents.delete_events_by_tx_ref(
-                    write_cursor=write_cursor,
-                    tx_refs=[tx_ref],
-                    location=location,
-                    customized_handling='delete' if delete_customized else 'preserve_transactions',
-                )
-                write_cursor.execute(
-                    f'DELETE from {self.tx_mappings_table} WHERE tx_id=? AND value IN (?, ?)',
-                    (tx_id, TX_DECODED, TX_SPAM),
-                )
-        else:  # see if events are already decoded and return them
+        """Load cached or preserved events. Return None only when decoding should proceed."""
+        if not ignore_cache:
             with self.database.conn.read_ctx() as cursor:
-                cursor.execute(
-                    f'SELECT COUNT(*) from {self.tx_mappings_table} WHERE tx_id=? AND value=?',
-                    (tx_id, TX_DECODED),
-                )
-                if cursor.fetchone()[0] != 0:  # already decoded and in the DB
+                # The indexed fallback detects a missing marker without a separate query
+                # or a write transaction for each new transaction in a pending batch.
+                if (row := cursor.execute(
+                    f'SELECT 1 FROM {self.tx_mappings_table} WHERE tx_id=? AND value=? '
+                    'UNION ALL SELECT 0 FROM chain_events_info WHERE tx_ref=? LIMIT 1',
+                    (transaction.get_or_query_db_id(cursor), TX_DECODED, bytes(tx_ref)),
+                ).fetchone()) is None:
+                    return None
+
+                if row[0] == 1:
                     return self.dbevents.get_history_events_internal(  # type: ignore[call-overload]
                         cursor=cursor,
                         filter_query=self._make_event_filter_query(tx_ref),
                     )
+
+        with self.database.user_write() as write_cursor:
+            tx_id = transaction.get_or_query_db_id(write_cursor)
+            if self.dbevents.get_protected_tx_refs(
+                cursor=write_cursor,
+                tx_refs=[bytes(tx_ref)],
+                location=location,
+                delete_customized=delete_customized,
+            ):
+                # A failed Solana transaction only ever produces a fee, so there are no
+                # missing siblings to restore even if the fee is the only saved edit.
+                if (
+                    not ignore_cache and
+                    (not isinstance(transaction, SolanaTransaction) or transaction.success) and
+                    self.dbevents.has_only_customized_events(write_cursor, bytes(tx_ref), location)
+                ):
+                    return None
+
+                # A refetch can give the same transaction a new DB id. Keep it decoded so a
+                # later background pass cannot insert new indices alongside the saved events.
+                write_cursor.execute(
+                    f'INSERT OR IGNORE INTO {self.tx_mappings_table}(tx_id, value) VALUES(?, ?)',
+                    (tx_id, TX_DECODED),
+                )
+                return self.dbevents.get_history_events_internal(  # type: ignore[call-overload]
+                    cursor=write_cursor,
+                    filter_query=self._make_event_filter_query(tx_ref),
+                )
+
+            if not ignore_cache:
+                return None
+
+            self.dbevents.delete_events_by_tx_ref(
+                write_cursor=write_cursor,
+                tx_refs=[tx_ref],
+                location=location,
+                customized_handling='delete',
+            )
+            write_cursor.execute(
+                f'DELETE FROM {self.tx_mappings_table} WHERE tx_id=? AND value IN (?, ?)',
+                (tx_id, TX_DECODED, TX_SPAM),
+            )
 
         return None
 
@@ -470,6 +509,7 @@ class TransactionDecoder[
         write_buffer: list[tuple[list[T_Event], str, int]] = []
         total_transactions = len(tx_hashes)
         log.debug(f'Started logic to decode {total_transactions} transactions from {self.chain_name}')  # noqa: E501
+        contexts = self._transaction_contexts(tx_hashes)
         for tx_index, tx_hash in enumerate(tx_hashes):
             checkpoint()  # cancellation checkpoint of the bulk decoding loop
             time.sleep(0)  # release the GIL between transactions so concurrent DB readers interleave  # noqa: E501
@@ -486,15 +526,8 @@ class TransactionDecoder[
                     },
                 )
 
-            # TODO: Change this if transaction filter query can accept multiple hashes
-            with self.database.conn.read_ctx() as cursor:
-                context = self._load_transaction_context(
-                    cursor=cursor,
-                    tx_hash=tx_hash,
-                )
-
             fresh_events, new_refresh_balances, reload_decoders = self._decode_transaction_from_context(  # noqa: E501
-                context=context,
+                context=next(contexts),
                 ignore_cache=ignore_cache,
                 delete_customized=delete_customized,
                 write_buffer=write_buffer,

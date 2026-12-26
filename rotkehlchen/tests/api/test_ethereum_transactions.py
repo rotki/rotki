@@ -1,6 +1,5 @@
 import os
 import random
-from contextlib import ExitStack
 from dataclasses import replace
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
@@ -266,24 +265,18 @@ def query_events(
 
 
 def assert_force_redecode_txns_works(api_server: APIServer) -> None:
-    rotki = api_server.rest_api.rotkehlchen
-    get_eth_txns_patch = patch.object(
-        rotki.chains_aggregator.ethereum.transactions_decoder.transactions,
-        'get_or_create_transaction',
-        wraps=rotki.chains_aggregator.ethereum.transactions_decoder.transactions.get_or_create_transaction,
-    )
-    get_or_decode_txn_events_patch = patch.object(
-        rotki.chains_aggregator.ethereum.transactions_decoder,
-        '_get_or_decode_transaction_events',
-        wraps=rotki.chains_aggregator.ethereum.transactions_decoder._get_or_decode_transaction_events,
-    )
-    with ExitStack() as stack:
-        function_call_counters: list = []
-        function_call_counters.extend((
-            stack.enter_context(get_or_decode_txn_events_patch),
-            stack.enter_context(get_eth_txns_patch)),
-        )
-
+    decoder = api_server.rest_api.rotkehlchen.chains_aggregator.ethereum.transactions_decoder
+    db = decoder.transactions.dbevmtx
+    with (
+        patch.object(
+            db, 'get_transactions_with_receipts', wraps=db.get_transactions_with_receipts,
+        ) as read_batch,
+        patch.object(
+            decoder,
+            '_get_or_decode_transaction_events',
+            wraps=decoder._get_or_decode_transaction_events,
+        ) as decode,
+    ):
         response = requests.post(
             api_url_for(
                 api_server,
@@ -295,8 +288,9 @@ def assert_force_redecode_txns_works(api_server: APIServer) -> None:
             },
         )
         assert_proper_response(response)
-        for fn in function_call_counters:
-            assert fn.call_count == 14
+        read_batch.assert_called_once()
+        assert len(hashes := read_batch.call_args.kwargs['tx_hashes']) == 14
+        assert [call.kwargs['transaction'].tx_hash for call in decode.call_args_list] == hashes
 
 
 def _write_transactions_to_db(
