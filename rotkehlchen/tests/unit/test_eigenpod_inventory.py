@@ -299,6 +299,80 @@ def _queue_event(
     return event
 
 
+@pytest.mark.parametrize('change', ['deployment', 'request', 'claim', 'backfill'])
+def test_eigenpod_replay_after_evidence_change(
+        database: DBHandler,
+        ethereum_accounts: list[ChecksumEvmAddress],
+        change: str,
+) -> None:
+    """Changing a deployment or queue proof must invalidate materialized balances and costs."""
+    _deploy(
+        database, owner := ethereum_accounts[0], pod := make_evm_address(),
+        case='no_receipt' if change == 'backfill' else 'owned',
+    )
+    with database.conn.read_ctx() as cursor:
+        deployment, tx_hash = cursor.execute(
+            'SELECT h.group_identifier, c.tx_ref FROM history_events h '
+            'JOIN chain_events_info c ON h.identifier=c.identifier WHERE c.address=?',
+            (EIGENPOD_MANAGER,),
+        ).fetchone()
+
+    prices = {(A_ETH, Timestamp(1720000100)): 2000}
+    withdrawal_id, _, claim_id = run_cost_basis(
+        database, [
+            _sweep(pod),
+            request := _queue_event(owner, 1720000200, 0),
+            claim := _queue_event(owner, 1720000300, 1, claim=True),
+        ],
+        price_map=prices, eth_staking_taxable_after_withdrawal_enabled=True,
+    )
+    assert process_historical_balances(database, database.msg_aggregator)
+    for ignore in (True, False):
+        with database.user_write() as cursor:
+            if change == 'backfill':
+                DBEvmTx(database).add_or_ignore_receipt_data(cursor, ChainID.ETHEREUM, {
+                    'transactionHash': tx_hash.hex(), 'contractAddress': None, 'status': 1,
+                    'logs': [{
+                        'address': EIGENPOD_MANAGER, 'logIndex': 0, 'data': '0x',
+                        'topics': [
+                            POD_DEPLOYED.hex(), address_to_bytes32(pod).hex(),
+                            address_to_bytes32(owner).hex(),
+                        ],
+                    }],
+                })
+            else:
+                group = {
+                    'deployment': deployment, 'request': request.group_identifier,
+                    'claim': claim.group_identifier,
+                }[change]
+                if ignore:
+                    database.add_to_ignored_action_ids(cursor, [group])
+                else:
+                    database.remove_from_ignored_action_ids(cursor, [group])
+
+            start = database.get_static_cache(cursor, DBCacheStatic.STALE_BALANCES_FROM_TS)
+            assert start is not None
+            assert database.get_static_cache(
+                cursor, DBCacheStatic.STALE_COST_BASIS_FROM_TS,
+            ) == start
+
+        assert process_historical_balances(
+            database, database.msg_aggregator, from_ts=TimestampMS(int(start)),
+        )
+        run_cost_basis(database, price_map=prices)
+        with database.conn.read_ctx() as cursor:
+            assert cursor.execute(
+                "SELECT metric_value FROM event_metrics WHERE event_identifier=? AND protocol=? "
+                "AND metric_key='balance'", (claim_id, CPT_EIGENLAYER),
+            ).fetchone() == (('0',) if change == 'backfill' or not ignore else None)
+            assert cursor.execute(
+                'SELECT COUNT(*) FROM event_cost_basis WHERE event_identifier=?', (withdrawal_id,),
+            ).fetchone() == (int(change != 'deployment' or not ignore),)
+
+        if change == 'backfill':
+            break
+
+
 @pytest.mark.parametrize('method', list(CostBasisMethod))
 @pytest.mark.parametrize('batched', [False, True])
 @pytest.mark.parametrize('wallet_based', [False, True])
