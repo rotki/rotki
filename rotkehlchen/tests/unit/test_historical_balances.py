@@ -2332,52 +2332,38 @@ def test_profit_preserves_customized_withdrawal(
         if with_deposit:
             events_db.add_history_events(write_cursor, [
                 _make_balance_event(1000, '3'),
-                EvmEvent(
-                    tx_ref=make_evm_tx_hash(),
-                    sequence_index=0,
-                    timestamp=TimestampMS(2000),
-                    location=LOCATION_ETHEREUM,
-                    location_label=TEST_ADDR1,
-                    event_type=HistoryEventType.DEPOSIT,
-                    event_subtype=HistoryEventSubType.DEPOSIT_TO_PROTOCOL,
-                    asset=A_ETH,
-                    amount=FVal(3),
-                    counterparty=CPT_LIQUITY,
-                ),
+                _liquity_event(2000, '3', deposit=True),
             ])
 
+        withdrawal = _liquity_event(3000, '4')
+        withdrawal.notes = (note := 'Return 4 ETH of principal')
         withdrawal_id = events_db.add_history_event(
             write_cursor=write_cursor,
-            event=EvmEvent(
-                tx_ref=make_evm_tx_hash(),
-                sequence_index=0,
-                timestamp=TimestampMS(3000),
-                location=LOCATION_ETHEREUM,
-                location_label=TEST_ADDR1,
-                event_type=HistoryEventType.WITHDRAWAL,
-                event_subtype=HistoryEventSubType.WITHDRAW_FROM_PROTOCOL,
-                asset=A_ETH,
-                amount=FVal(4),
-                counterparty=CPT_LIQUITY,
-                notes=(note := 'Return 4 ETH of principal'),
-            ),
+            event=withdrawal,
             mapping_values={HISTORY_MAPPING_KEY_STATE: HistoryMappingState.CUSTOMIZED},
         )
 
-    assert process_historical_balances(database, messages_aggregator)
-    with database.conn.read_ctx() as cursor:
-        assert cursor.execute(
-            'SELECT identifier, type, subtype, amount, notes, sequence_index, value '
-            'FROM history_events LEFT JOIN history_events_mappings '
-            'ON parent_identifier=identifier WHERE timestamp=?',
-            (3000,),
-        ).fetchall() == [(
-            withdrawal_id, 'withdrawal', 'withdraw from protocol', '4', note, 0,
-            HistoryMappingState.CUSTOMIZED.serialize_for_db(),
-        )]
-    issue, = DataIssuesManager(database).list_issues()
-    assert issue.kind == IssueKind.NEGATIVE_BALANCE
-    assert issue.payload['event_identifier'] == withdrawal_id
+    for enabled in (True, False):
+        if not enabled:
+            with database.user_write() as write_cursor:
+                database.set_settings(write_cursor, ModifiableDBSettings(
+                    auto_create_profit_events=False,
+                ))
+
+        assert process_historical_balances(database, messages_aggregator)
+        with database.conn.read_ctx() as cursor:
+            assert cursor.execute(
+                'SELECT identifier, type, subtype, amount, notes, sequence_index, value '
+                'FROM history_events LEFT JOIN history_events_mappings '
+                'ON parent_identifier=identifier WHERE timestamp=?',
+                (3000,),
+            ).fetchall() == [(
+                withdrawal_id, 'withdrawal', 'withdraw from protocol', '4', note, 0,
+                HistoryMappingState.CUSTOMIZED.serialize_for_db(),
+            )]
+        issue, = DataIssuesManager(database).list_issues()
+        assert issue.kind == IssueKind.NEGATIVE_BALANCE
+        assert issue.payload['event_identifier'] == withdrawal_id
 
 
 @pytest.mark.parametrize('db_settings', [
