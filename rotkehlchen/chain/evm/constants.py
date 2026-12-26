@@ -18,6 +18,7 @@ EIP7702_DELEGATION_PREFIX: Final = '0xef0100'
 EIP7702_DELEGATION_CODE_LENGTH: Final = 48  # 0x + prefix + delegation address
 
 ZERO_ADDRESS: Final = string_to_evm_address('0x0000000000000000000000000000000000000000')
+SYSTEM_ADDRESS: Final = string_to_evm_address('0xffffFFFfFFffffffffffffffFfFFFfffFFFfFFfE')
 ETH_SPECIAL_ADDRESS: Final = string_to_evm_address('0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE')
 BALANCE_SCANNER_ADDRESS: Final = string_to_evm_address('0x54eCF3f6f61F63fdFE7c27Ee8A86e54899600C92')  # noqa: E501
 ZERO_32_BYTES_HEX_NO_PREFIX: Final = '0' * 64

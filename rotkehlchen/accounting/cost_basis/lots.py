@@ -7,6 +7,7 @@ The order in which lots are consumed is still decided by the same FIFO/LIFO/HIFO
 """
 from collections.abc import Hashable
 from dataclasses import dataclass
+from decimal import ROUND_DOWN, Decimal, Inexact, getcontext, localcontext
 from enum import StrEnum, auto
 from typing import TYPE_CHECKING, Any, Final, NamedTuple
 
@@ -16,6 +17,7 @@ from rotkehlchen.accounting.cost_basis.base import (
     BaseCostBasisMethod,
     CostBasisEvents,
     LotTotals,
+    remaining_after_consumption,
 )
 from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.errors.serialization import DeserializationError
@@ -23,7 +25,7 @@ from rotkehlchen.fval import FVal
 from rotkehlchen.types import CostBasisMethod, Price, Timestamp
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Sequence
 
     from rotkehlchen.assets.asset import Asset
     from rotkehlchen.db.settings import DBSettings
@@ -134,6 +136,16 @@ class CostBasisDirection(StrEnum):
     SPEND = auto()
 
 
+def _serialize_quantity(amount: FVal) -> str:
+    """Preserve partial lots wider than the active context across reports and checkpoints.
+
+    FVal.__str__ normalizes the decimal, which rounds it to the current precision.
+    """
+    if '.' in (text := format(amount.num, 'f')):
+        text = text.rstrip('0').rstrip('.')
+    return '0' if text == '-0' else text
+
+
 @dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
 class Lot(AssetAcquisitionEvent):
     """An acquisition with an identity that survives a move to another bucket.
@@ -145,24 +157,38 @@ class Lot(AssetAcquisitionEvent):
     """
     lot_id: str
     basis_source: BasisSource | None = None
+    # Transfers can split an acquisition into lots with different unit costs.
+    # Only use their arrival order when both heap priority and timestamp tie.
+    arrival: int = 0
+
+    def __lt__(self, other: Any) -> bool:
+        if isinstance(other, Lot) and self.timestamp == other.timestamp:
+            return self.arrival < other.arrival
+
+        return super().__lt__(other)
 
     def serialize_state(self) -> list[str | int]:
         state: list[str | int] = [
             self.lot_id,
             self.timestamp,
             self.index,
-            str(self.amount),
-            str(self.remaining_amount),
+            _serialize_quantity(self.amount),
+            _serialize_quantity(self.remaining_amount),
             str(self.rate),
         ]
         if self.basis_source is not None:
             state.append(self.basis_source.value)
+        if self.arrival:
+            state.append(self.arrival)
         return state
 
     @classmethod
     def from_state(cls, state: list[str | int]) -> Lot:
         lot_id, timestamp, index, amount, remaining_amount, rate, *extra = state
+        # Legacy checkpoints end after the rate or the optional string source.
+        arrival = int(extra.pop()) if extra and isinstance(extra[-1], int) else 0
         lot = cls(
+            arrival=arrival,
             amount=FVal(amount),
             timestamp=Timestamp(int(timestamp)),
             rate=Price(FVal(rate)),
@@ -184,13 +210,85 @@ class ConsumedLot(NamedTuple):
         result: dict[str, str | int | bool] = {
             'lot_id': self.lot.lot_id,
             'acquired_at': self.lot.timestamp,
-            'amount_consumed': str(self.amount),
+            'amount_consumed': _serialize_quantity(self.amount),
             'basis_per_unit': str(self.basis_per_unit),
             'taxable': self.taxable,
         }
         if self.lot.basis_source is not None:
             result['basis_source'] = self.lot.basis_source.value
         return result
+
+
+def sum_lot_amounts(lots: Sequence[ConsumedLot]) -> FVal:
+    """Sum source quantities without rounding small slices out of a covered transfer."""
+    if len(lots) <= 1:
+        return lots[0].amount if lots else ZERO
+
+    with localcontext() as ctx:
+        ctx.prec *= 2
+        ctx.traps[Inexact] = True
+        try:
+            return FVal._from_decimal(sum((entry.amount.num for entry in lots), ZERO.num))
+        except Inexact:
+            # Allow for the widest exponent gap and a carry when many slices are summed.
+            ctx.prec = max(entry.amount.num.adjusted() for entry in lots) - min(
+                int(entry.amount.num.as_tuple().exponent) for entry in lots
+            ) + len(str(len(lots))) + 1
+            return FVal._from_decimal(sum((entry.amount.num for entry in lots), ZERO.num))
+
+
+def scale_transferred_lots(
+        moved: list[ConsumedLot],
+        source_amount: FVal,
+        destination_amount: FVal,
+) -> tuple[list[ConsumedLot], FVal]:
+    """Return converted lots and the destination units without a source lot.
+
+    Multiplying each amount by a rounded ratio can leave dust even with one lot.
+    Allocate the shortfall alongside the known lots. Keep one common decimal scale
+    so consuming the lots in a different order still exhausts the exact total.
+    """
+    if source_amount <= ZERO:
+        return moved, ZERO
+    if not moved:
+        return [], destination_amount
+
+    unknown = max(ZERO, source_amount - sum_lot_amounts(moved))
+    if source_amount == destination_amount:
+        return moved, unknown
+
+    amounts = [entry.amount for entry in moved]
+    if unknown > ZERO:
+        amounts.append(unknown)
+
+    if len(amounts) == 1:
+        converted = [destination_amount]
+    else:
+        # Even at reduced precision the largest slice can fund one step per tiny lot.
+        digits = len(str(len(amounts)))
+        precision = max(getcontext().prec, 2 * digits + 1)
+        step = Decimal(1).scaleb(destination_amount.num.adjusted() - precision + 1)
+        with localcontext(prec=precision + digits + 1):
+            converted = [
+                FVal(max(step, (destination_amount * value / source_amount).num.quantize(
+                    step, rounding=ROUND_DOWN,
+                ))) for value in amounts
+            ]
+            largest = max(range(len(amounts)), key=amounts.__getitem__)
+            converted[largest] += destination_amount - sum(converted, start=ZERO)
+
+    missing = converted.pop() if unknown > ZERO else ZERO
+    # Dividing the cost of each lot by its rounded share can give two equal rates
+    # different priorities in the HIFO heap, changing which holding period applies.
+    totals: dict[FVal, tuple[FVal, FVal]] = {}
+    for entry, amount in zip(moved, converted, strict=True):
+        before, after = totals.get(entry.basis_per_unit, (ZERO, ZERO))
+        totals[entry.basis_per_unit] = (before + entry.amount, after + amount)
+    rates = {rate: rate * before / after for rate, (before, after) in totals.items()}
+    return [
+        entry._replace(amount=amount, basis_per_unit=rates[entry.basis_per_unit])
+        for entry, amount in zip(moved, converted, strict=True)
+    ], missing
 
 
 class SpendResult(NamedTuple):
@@ -285,7 +383,7 @@ class BucketLots[K: Hashable]:
                 for lot in manager.get_acquisitions()
             ],
             'acb': (
-                [str(manager.current_amount), str(manager.current_total_acb)]
+                [_serialize_quantity(manager.current_amount), str(manager.current_total_acb)]
                 if isinstance(manager, AverageCostBasisMethod) else None
             ),
             **(
@@ -297,8 +395,8 @@ class BucketLots[K: Hashable]:
     def restore_state(self, next_order: int, buckets: list[tuple[K, dict[str, Any]]]) -> None:
         """Replace the lots with ones serialized by `serialize_state`.
 
-        Raises DeserializationError if a serialized ACB bucket has totals inconsistent with its
-        lots, leaving the current state untouched.
+        Raises DeserializationError for inconsistent ACB totals or an ambiguous FIFO/LIFO
+        order, leaving the current state untouched.
         """
         restored: BucketLots[K] = BucketLots(self.settings)
         restored._next_order = next_order
@@ -308,8 +406,16 @@ class BucketLots[K: Hashable]:
                 continue
 
             manager = restored._for_write(bucket)
+            seen: set[tuple[int, Timestamp, int]] = set()
             for lot_state in state['lots']:
-                restored._add_lot(manager, Lot.from_state(lot_state))
+                lot = Lot.from_state(lot_state)
+                if self.settings.cost_basis_method in (CostBasisMethod.FIFO, CostBasisMethod.LIFO):
+                    key = (lot.index, lot.timestamp, lot.arrival)
+                    if key in seen:
+                        # Old checkpoints lack the arrival order. Replay from an earlier one.
+                        raise DeserializationError('Inconsistent checkpoint: ambiguous lot order')
+                    seen.add(key)
+                restored._add_lot(manager, lot)
             if isinstance(manager, AverageCostBasisMethod):
                 if not isinstance(acb := state.get('acb'), list | tuple) or len(acb) != 2:
                     raise DeserializationError(
@@ -348,6 +454,14 @@ class BucketLots[K: Hashable]:
         self._next_order += count
         return order
 
+    def _reserve_arrivals(self, count: int) -> int:
+        """Break ties for inherited lots, leaving other methods' priorities unchanged."""
+        if self.settings.cost_basis_method == CostBasisMethod.FIFO:
+            return self.reserve_order(count) + 1
+        if self.settings.cost_basis_method == CostBasisMethod.LIFO:
+            return -(self.reserve_order(count) + count)
+        return 0
+
     def obtain(
             self,
             bucket: K,
@@ -359,18 +473,22 @@ class BucketLots[K: Hashable]:
             basis_source: BasisSource | None = None,
     ) -> None:
         """Add a new lot to the bucket, at `order` if given or after every lot added before it."""
+        arrival = 0
         if order is None:
-            lot_order = self._next_order
-            self._next_order += 1
+            lot_order = self.reserve_order()
         else:
             lot_order = order
             if order >= self._next_order:
                 self._next_order = order + 1
+            else:
+                # A pool can return several slices with the same original acquisition index.
+                arrival = self._reserve_arrivals(1)
         lot = Lot(
             amount=amount,
             timestamp=timestamp,
             rate=Price(basis_per_unit),
             index=lot_order,
+            arrival=arrival,
             lot_id=lot_id,
             basis_source=basis_source,
         )
@@ -405,7 +523,7 @@ class BucketLots[K: Hashable]:
             basis_per_unit=matched.event.rate if average_basis is None else average_basis,
             taxable=matched.taxable,
         ) for matched in info.matched_acquisitions if matched.amount > ZERO]
-        covered = sum((entry.amount for entry in consumed), start=ZERO)
+        covered = sum_lot_amounts(consumed)
         if isinstance(manager, AverageCostBasisMethod) and manager.current_amount == ZERO:
             self._acb_sources.pop(bucket, None)
         return SpendResult(
@@ -439,6 +557,11 @@ class BucketLots[K: Hashable]:
         if not inherited:
             return False
 
+        if self.settings.cost_basis_method in (CostBasisMethod.FIFO, CostBasisMethod.LIFO):
+            # Heap iteration does not order siblings. Restore each tie's precedence before
+            # deposit_lots assigns arrival numbers for the new bucket.
+            inherited.sort(key=lambda entry: entry.lot.arrival)
+
         self.deposit_lots(destination, inherited)
         self.add_acb_sources(destination, self.acb_sources(source))
         return True
@@ -469,7 +592,7 @@ class BucketLots[K: Hashable]:
                 break
             else:
                 used = min(remaining, lot.remaining_amount)
-                remaining -= used
+                remaining = remaining_after_consumption(remaining, used)
             moved.append(ConsumedLot(
                 lot=lot,  # type: ignore[arg-type]  # only lots are added to the buckets
                 amount=used,
@@ -491,13 +614,17 @@ class BucketLots[K: Hashable]:
     ) -> None:
         """Deposit previously extracted lots into `destination`, preserving identity and basis."""
         destination_manager = self._for_write(destination)
-        for entry in moved:
+        # Within a batch the source heap already put the first slice to consume first.
+        # Across batches FIFO prefers earlier arrivals and LIFO prefers later ones.
+        first = self._reserve_arrivals(len(moved))
+        for offset, entry in enumerate(moved):
             self._add_lot(destination_manager, Lot(
-                amount=entry.amount * ratio,
+                amount=entry.amount if ratio == ONE else entry.amount * ratio,
                 timestamp=entry.lot.timestamp,
-                rate=Price(entry.basis_per_unit / ratio),
+                rate=Price(entry.basis_per_unit if ratio == ONE else entry.basis_per_unit / ratio),
                 index=entry.lot.index,
                 lot_id=entry.lot.lot_id,
+                arrival=first + offset if first else 0,
                 basis_source=entry.lot.basis_source,
             ))
 
@@ -521,9 +648,12 @@ class BucketLots[K: Hashable]:
         assets, e.g. a token and its wrapped version. The lots are scaled to it, so that their
         total basis stays the same.
         """
-        ratio = ONE if destination_amount is None else destination_amount / amount
         moved = self.extract(source=source, asset=asset, amount=amount, event=event)
-        self.deposit_lots(destination=destination, moved=moved, ratio=ratio)
+        converted = moved
+        if destination_amount is not None and destination_amount != amount:
+            converted, _ = scale_transferred_lots(moved, amount, destination_amount)
+
+        self.deposit_lots(destination=destination, moved=converted)
         return moved
 
     def add_acb_sources(self, bucket: K, event_ids: Iterable[int]) -> None:

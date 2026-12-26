@@ -14,7 +14,7 @@ from operator import itemgetter
 from typing import TYPE_CHECKING, Any, Final, NamedTuple
 from weakref import WeakKeyDictionary
 
-from rotkehlchen.accounting.cost_basis.lots import BasisSource, CostBasisDirection
+from rotkehlchen.accounting.cost_basis.lots import BasisSource, CostBasisDirection, sum_lot_amounts
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAccountingTreatment
 from rotkehlchen.constants import ZERO
@@ -944,7 +944,7 @@ class MatchedTransferState:
         if moved:
             self._host.lots.add_acb_sources(transit, (event.identifier,))
         if is_stale:
-            if (covered := sum((entry.amount for entry in moved), start=ZERO)) < event.amount:
+            if (covered := sum_lot_amounts(moved)) < event.amount:
                 self._host.record_missing_cost_basis(
                     event=event,
                     bucket=source,

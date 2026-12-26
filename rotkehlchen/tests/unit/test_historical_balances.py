@@ -1,12 +1,14 @@
 import json
 import time
 from contextlib import contextmanager
+from functools import partial
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 from sqlcipher3 import dbapi2 as sqlcipher
 
+from rotkehlchen.accounting.constants import EVENT_CATEGORY_MAPPINGS
 from rotkehlchen.api.websockets.typedefs import WSMessageType
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.assets.types import AssetFlag
@@ -24,6 +26,7 @@ from rotkehlchen.chain.evm.decoding.compound.v3.constants import CPT_COMPOUND_V3
 from rotkehlchen.chain.evm.decoding.cowswap.constants import CPT_COWSWAP
 from rotkehlchen.chain.evm.decoding.curve.constants import CPT_CURVE
 from rotkehlchen.chain.evm.decoding.hop.constants import CPT_HOP
+from rotkehlchen.chain.evm.decoding.thegraph.constants import CPT_THEGRAPH
 from rotkehlchen.chain.evm.decoding.weth.constants import CPT_WETH
 from rotkehlchen.chain.evm.structures import EvmTxReceipt
 from rotkehlchen.chain.evm.types import string_to_evm_address
@@ -34,6 +37,8 @@ from rotkehlchen.constants.assets import (
     A_ETH,
     A_ETH2,
     A_EUR,
+    A_GRT,
+    A_GRT_ARB,
     A_HYPE,
     A_STETH,
     A_USDC,
@@ -42,7 +47,7 @@ from rotkehlchen.constants.assets import (
 )
 from rotkehlchen.constants.misc import ONE, ZERO
 from rotkehlchen.db.cache import DBCacheStatic
-from rotkehlchen.db.constants import HistoryMappingState
+from rotkehlchen.db.constants import HISTORY_MAPPING_KEY_STATE, HistoryMappingState
 from rotkehlchen.db.evmtx import DBEvmTx
 from rotkehlchen.db.filtering import HistoricalBalancesFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
@@ -87,6 +92,7 @@ from rotkehlchen.locations.constants import (
 from rotkehlchen.locations.types import LocationIdentifier
 from rotkehlchen.tasks.events import match_asset_movements
 from rotkehlchen.tasks.historical_balances import (
+    _WALLET_DIRECTIONS,
     HYPERCORE_BUCKET_PROTOCOL,
     Bucket,
     BucketEffectRule,
@@ -137,6 +143,66 @@ def _make_balance_event(timestamp: int, amount: str = '10') -> EvmEvent:
         amount=FVal(amount),
         location_label=TEST_ADDR1,
     )
+
+
+def test_wallet_directions_match_full_bucket_rules() -> None:
+    """Compare deciding rules and ordered effects with and without precomputed directions."""
+    onchain = _make_balance_event(1000)
+    onchain.counterparty = CPT_COMPOUND_V3
+    onchain.address = TEST_ADDR2
+    onchain.extra_data = {'is_liquidation': True}
+    exchange = HistoryEvent(
+        group_identifier='exchange',
+        sequence_index=0,
+        timestamp=TimestampMS(1000),
+        location=LOCATION_KRAKEN,
+        event_type=HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=A_ETH2,
+        amount=ONE,
+    )
+    classify = partial(
+        Bucket.effects_with_rule,
+        treat_eth2_as_eth=True,
+        single_exchange_labels={LOCATION_KRAKEN: 'Kraken 1'},
+    )
+    assert _WALLET_DIRECTIONS
+    for event_type, subtypes in EVENT_CATEGORY_MAPPINGS.items():
+        for subtype in subtypes:
+            for event in (onchain, exchange):
+                event.event_type, event.event_subtype = event_type, subtype
+                with patch.dict(_WALLET_DIRECTIONS, clear=True):
+                    expected = classify(event)
+                assert classify(event) == expected, (event_type, subtype, event.location)
+
+
+def test_wallet_direction_binds_each_event() -> None:
+    event = _make_balance_event(1000)
+    assert Bucket.from_event(event) == [
+        (Bucket(LOCATION_ETHEREUM, TEST_ADDR1, None, A_ETH.identifier), EventDirection.IN),
+    ]
+    event.location_label = TEST_ADDR2
+    event.asset = A_WETH
+    assert Bucket.from_event(event, swapped_asset_ids={A_WETH.identifier: A_STETH.identifier}) == [
+        (Bucket(LOCATION_ETHEREUM, TEST_ADDR2, None, A_STETH.identifier), EventDirection.IN),
+    ]
+    event.event_subtype = HistoryEventSubType.APPROVE  # Invalid for RECEIVE
+    assert Bucket.effects_with_rule(event) == (BucketEffectRule.NO_BALANCE_DIRECTION, [])
+
+
+def test_graph_overrides_wallet_directions() -> None:
+    event = _make_balance_event(1000, amount='0')
+    event.counterparty = CPT_THEGRAPH
+    event.asset = A_GRT
+    assert Bucket.effects_with_rule(event) == (BucketEffectRule.NONE, [])
+
+    event.amount = ONE
+    event.event_type = HistoryEventType.INFORMATIONAL
+    event.extra_data = {'delegator_l2': TEST_ADDR2}
+    assert Bucket.effects_with_rule(event) == (BucketEffectRule.DELEGATION_MIGRATION, [
+        (Bucket(LOCATION_ETHEREUM, TEST_ADDR1, CPT_THEGRAPH, A_GRT.identifier), EventDirection.OUT),  # noqa: E501
+        (Bucket(LOCATION_ARBITRUM_ONE, TEST_ADDR2, CPT_THEGRAPH, A_GRT_ARB.identifier), EventDirection.IN),  # noqa: E501
+    ])
 
 
 @pytest.mark.parametrize('token_kind', [TokenKind.ERC20, TokenKind.ERC721])
@@ -2317,6 +2383,53 @@ def test_lido_csm_bond_is_tracked_as_steth_for_all_asset_forms(
         (A_WSTETH.identifier, None): '2',
         (A_STETH.identifier, CPT_LIDO_CSM): '0',
     }
+
+
+@pytest.mark.parametrize('db_settings', [{'auto_create_profit_events': True}])
+@pytest.mark.parametrize('with_deposit', [False, True])
+def test_profit_preserves_customized_withdrawal(
+        database: DBHandler,
+        messages_aggregator: MessagesAggregator,
+        with_deposit: bool,
+) -> None:
+    """A missing or partial deposit must not turn a user's edit into permanent yield."""
+    events_db = DBHistoryEvents(database)
+    with database.user_write() as write_cursor:
+        if with_deposit:
+            events_db.add_history_events(write_cursor, [
+                _make_balance_event(1000, '3'),
+                _liquity_event(2000, '3', deposit=True),
+            ])
+
+        withdrawal = _liquity_event(3000, '4')
+        withdrawal.notes = (note := 'Return 4 ETH of principal')
+        withdrawal_id = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=withdrawal,
+            mapping_values={HISTORY_MAPPING_KEY_STATE: HistoryMappingState.CUSTOMIZED},
+        )
+
+    for enabled in (True, False):
+        if not enabled:
+            with database.user_write() as write_cursor:
+                database.set_settings(write_cursor, ModifiableDBSettings(
+                    auto_create_profit_events=False,
+                ))
+
+        assert process_historical_balances(database, messages_aggregator)
+        with database.conn.read_ctx() as cursor:
+            assert cursor.execute(
+                'SELECT identifier, type, subtype, amount, notes, sequence_index, value '
+                'FROM history_events LEFT JOIN history_events_mappings '
+                'ON parent_identifier=identifier WHERE timestamp=?',
+                (3000,),
+            ).fetchall() == [(
+                withdrawal_id, 'withdrawal', 'withdraw from protocol', '4', note, 0,
+                HistoryMappingState.CUSTOMIZED.serialize_for_db(),
+            )]
+        issue, = DataIssuesManager(database).list_issues()
+        assert issue.kind == IssueKind.NEGATIVE_BALANCE
+        assert issue.payload['event_identifier'] == withdrawal_id
 
 
 @pytest.mark.parametrize('db_settings', [

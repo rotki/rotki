@@ -346,6 +346,9 @@ class DBHandler:
         # tracks, in memory, which chains may have transactions pending receipt fetching or
         # decoding so the periodic scheduler can skip its full-table "is there work?" scans
         self.pending_txs_tracker = PendingTransactionsTracker()
+        # Writers that can replace an already stored EVM transaction, its authorizations
+        # or its fee invalidate outstanding decode batches before committing.
+        self.evm_transaction_generation = 0
         self.password = password
         try:
             self._connect()

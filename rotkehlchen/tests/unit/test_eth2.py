@@ -4,7 +4,7 @@ import threading
 from contextlib import contextmanager
 from time import monotonic
 from typing import TYPE_CHECKING, Final
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import pytest
 
@@ -27,6 +27,7 @@ from rotkehlchen.chain.ethereum.modules.eth2.structures import (
     ValidatorType,
 )
 from rotkehlchen.chain.ethereum.modules.eth2.utils import ETH2_GENESIS_TIMESTAMP
+from rotkehlchen.chain.evm.constants import ZERO_ADDRESS
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.constants.assets import A_ETH
@@ -36,6 +37,7 @@ from rotkehlchen.db.eth2 import DBEth2
 from rotkehlchen.db.evmtx import DBEvmTx
 from rotkehlchen.db.filtering import HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
+from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.externalapis.beaconchain.service import BeaconChainQueryResponse
 from rotkehlchen.feature_flags import ROTKI_ACCOUNTING_UPDATE
@@ -1102,6 +1104,327 @@ def _staking_progress_frames(add_message_mock) -> list[dict]:
         if call.kwargs['message_type'] == WSMessageType.PROGRESS_UPDATES and
         call.kwargs['data']['subtype'] == str(ProgressUpdateSubType.STAKING_EVENTS_QUERY)
     ]
+
+
+BLOCK_FEE_RECIPIENT: Final = '0x690B9A9E9aa1C9dB991C7721a92d351Db4FaC990'
+
+
+@pytest.mark.parametrize(('slot', 'reference', 'address', 'needs_metadata'), [
+    (12000776, None, BLOCK_FEE_RECIPIENT, False),
+    (12000776, {'slot': 12000776}, BLOCK_FEE_RECIPIENT, False),
+    (12000776, None, None, True),
+    (12000776, None, '', True),
+    (12000776, None, 'invalid', True),
+    (12000776, None, {}, True),
+    (12000777, {'slot': 12000776}, BLOCK_FEE_RECIPIENT, True),
+    (1, None, BLOCK_FEE_RECIPIENT, True),
+    (999999999, None, BLOCK_FEE_RECIPIENT, True),
+    (None, None, BLOCK_FEE_RECIPIENT, True),
+])
+def test_produced_blocks_query_rewards_once_per_new_block(
+        eth2, database, slot, reference, address, needs_metadata,
+):
+    """Only consistent post-merge slots and valid recipients can skip block metadata."""
+    beaconchain = eth2.beacon_inquirer.beaconchain
+    proposal = {'validator': {'index': 45555}, 'block': 22779700, 'slot': slot}
+    with (
+        patch.object(
+            beaconchain,
+            '_query_chunked_endpoint_with_cursor_pagination',
+            return_value=[proposal, proposal],
+        ),
+        patch.object(beaconchain, '_query_block_data', return_value={
+            'timestamp': 1750833335,
+            'fee_recipient': BLOCK_FEE_RECIPIENT,
+        }) as block,
+        patch.object(beaconchain, '_query_block_rewards', return_value={
+            'priority_fees': {
+                'amount': '21063674879423491',
+                'recipient': {'address': address} if address is not None else None,
+            },
+            'consensus_reference': reference,
+        }) as rewards,
+    ):
+        for _ in range(2):  # also skip the stored block on a refetch
+            beaconchain.get_and_store_produced_blocks(indices=[45555], update_cache=False)
+
+    rewards.assert_called_once_with(22779700)
+    if needs_metadata:
+        block.assert_called_once_with(22779700)
+    else:
+        block.assert_not_called()
+
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute('SELECT timestamp, location_label, amount FROM history_events').fetchall() == [  # noqa: E501
+            (1750833335000, BLOCK_FEE_RECIPIENT, '0.021063674879423491'),
+        ]
+
+
+@pytest.mark.parametrize('metadata', [
+    {'timestamp': 1750833335, 'fee_recipient': 'bad'},
+    {'timestamp': 1750833335},
+    {'timestamp': 9999999999, 'fee_recipient': BLOCK_FEE_RECIPIENT},
+    {'timestamp': 1, 'fee_recipient': BLOCK_FEE_RECIPIENT},
+    {'timestamp': 'unknown', 'fee_recipient': BLOCK_FEE_RECIPIENT},
+])
+def test_produced_blocks_invalid_metadata(eth2, database, metadata):
+    beaconchain = eth2.beacon_inquirer.beaconchain
+    with (
+        patch.object(beaconchain, '_query_chunked_endpoint_with_cursor_pagination', return_value=[
+            {'validator': {'index': 45555}, 'block': 22779700, 'slot': 12000776},
+        ]),
+        patch.object(beaconchain, '_query_block_rewards', return_value={'fee_recipient': ''}),
+        patch.object(beaconchain, '_query_block_data', return_value=metadata) as block,
+        pytest.raises(RemoteError, match='22779700') as exc,
+    ):
+        beaconchain.get_and_store_produced_blocks(indices=[45555])
+
+    block.assert_called_once_with(22779700)
+    assert exc.value.cause == FailureCause.BAD_DATA
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute('SELECT COUNT(*) FROM history_events').fetchone()[0] == 0
+
+
+@pytest.mark.parametrize('bad_block', ['unknown', True, 123.5, {}, -1, 2**63])
+def test_produced_blocks_invalid_number_preserves_earlier_events(eth2, database, bad_block):
+    beaconchain = eth2.beacon_inquirer.beaconchain
+    proposal = {'validator': {'index': 45555}, 'block': '22779700', 'slot': 12000776}
+    with (
+        patch.object(beaconchain, '_query_chunked_endpoint_with_cursor_pagination', return_value=[
+            proposal, dict(proposal, block=bad_block),
+        ]),
+        patch.object(beaconchain, '_query_block_rewards', return_value={
+            'fee_recipient': make_evm_address(),
+        }) as rewards,
+        pytest.raises(RemoteError, match='block number') as exc,
+    ):
+        beaconchain.get_and_store_produced_blocks(indices=[45555])
+
+    assert exc.value.cause == FailureCause.BAD_DATA
+    rewards.assert_called_once_with(22779700)
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT is_exit_or_blocknumber FROM eth_staking_events_info',
+        ).fetchall() == [(22779700,)]
+        assert database.get_dynamic_cache(
+            cursor, DBCacheDynamic.LAST_PRODUCED_BLOCKS_QUERY_TS, index=45555,
+        ) is None
+
+
+@pytest.mark.parametrize(('rewards', 'metadata'), [
+    (None, None),
+    ([], None),
+    ({'execution_reference': {'block': 22779701}}, None),
+    ({
+        'execution_reference': {'block': 22779701},
+        'consensus_reference': {'slot': 12000777},
+    }, None),
+    ({'execution_reference': {'block': 'bad'}}, None),
+    ({'execution_reference': []}, None),
+    ({'consensus_reference': {'slot': 12000777}}, {'block': 22779701, 'timestamp': 1750833335}),
+    (
+        {'priority_fees': {'recipient': {'address': BLOCK_FEE_RECIPIENT}}},
+        {'timestamp': 1750833335},
+    ),
+    ({'mev': {'amount': '1', 'recipient': None}}, None),
+    ({'mev': {'recipient': {'address': 'bad'}}}, None),
+    ({'relay': []}, None),
+    ({'priority_fees': {'amount': 'bad'}}, None),
+])
+def test_invalid_produced_block_responses(eth2, database, rewards, metadata):
+    """Inconsistent or malformed block data must not be persisted or advance the cache."""
+    beaconchain = eth2.beacon_inquirer.beaconchain
+    if isinstance(rewards, dict):
+        rewards = {'fee_recipient': make_evm_address(), **rewards}
+
+    with (
+        patch.object(beaconchain, '_query_chunked_endpoint_with_cursor_pagination', return_value=[
+            {'validator': {'index': 45555}, 'block': 22779700, 'slot': 12000776},
+        ]),
+        patch.object(beaconchain, '_query_block_rewards', return_value=rewards),
+        patch.object(beaconchain, '_query_block_data', return_value=metadata) as block,
+        pytest.raises(RemoteError, match='22779700') as exc,
+    ):
+        beaconchain.get_and_store_produced_blocks(indices=[45555])
+
+    assert exc.value.cause == FailureCause.BAD_DATA
+    if metadata is None:
+        block.assert_not_called()
+    else:
+        block.assert_called_once_with(22779700)
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute('SELECT COUNT(*) FROM history_events').fetchone()[0] == 0
+        assert database.get_dynamic_cache(
+            cursor, DBCacheDynamic.LAST_PRODUCED_BLOCKS_QUERY_TS, index=45555,
+        ) is None
+
+
+@pytest.mark.parametrize(('fields', 'needs_metadata'), [
+    ({'fee_recipient': BLOCK_FEE_RECIPIENT}, False),
+    ({'priority_fees': {'recipient': {'address': BLOCK_FEE_RECIPIENT}}}, False),
+    ({
+        'fee_recipient': BLOCK_FEE_RECIPIENT.lower(),
+        'priority_fees': {'recipient': {'address': BLOCK_FEE_RECIPIENT}},
+    }, False),
+    ({
+        'fee_recipient': ZERO_ADDRESS,
+        'priority_fees': {'recipient': {'address': BLOCK_FEE_RECIPIENT}},
+    }, True),
+    ({
+        'fee_recipient': '',
+        'priority_fees': {'recipient': {'address': ZERO_ADDRESS}},
+    }, True),
+    ({
+        'fee_recipient': ZERO_ADDRESS,
+        'priority_fees': {'recipient': {'address': ''}},
+    }, True),
+])
+def test_produced_block_recipient_agreement(eth2, database, fields, needs_metadata):
+    """Compare normalized recipients and require metadata for malformed or conflicting fields."""
+    beaconchain = eth2.beacon_inquirer.beaconchain
+    with (
+        patch.object(beaconchain, '_query_chunked_endpoint_with_cursor_pagination', return_value=[
+            {'validator': {'index': 45555}, 'block': 22779700, 'slot': 12000776},
+        ]),
+        patch.object(beaconchain, '_query_block_rewards', return_value={
+            'execution_reference': {'block': '22779700'},
+            'execution_layer_reward': '1',
+            'mev': {'amount': '0', 'recipient': None},
+            **fields,
+        }) as rewards,
+        patch.object(beaconchain, '_query_block_data', return_value={
+            'block': 22779700, 'timestamp': 1750833335, 'fee_recipient': BLOCK_FEE_RECIPIENT,
+        }) as block,
+    ):
+        for _ in range(2):
+            beaconchain.get_and_store_produced_blocks(indices=[45555], update_cache=False)
+
+    rewards.assert_called_once_with(22779700)
+    assert block.call_count == int(needs_metadata)
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute('SELECT location_label FROM history_events').fetchall() == [
+            (BLOCK_FEE_RECIPIENT,),
+        ]
+
+
+@pytest.mark.parametrize('slots', [
+    (12000777, 12000776),
+    (12000776, 12000777),
+    (12000777, 12000776, 12000777),
+])
+def test_conflicting_proposal_slots(eth2, database, slots):
+    """Resolve conflicting duplicates before storing the first proposal, regardless of order."""
+    beaconchain = eth2.beacon_inquirer.beaconchain
+    with (
+        patch.object(beaconchain, '_query_chunked_endpoint_with_cursor_pagination', return_value=[
+            {'validator': {'index': 45555}, 'block': 22779700, 'slot': slot} for slot in slots
+        ]),
+        patch.object(beaconchain, '_query_block_rewards', return_value={
+            'fee_recipient': BLOCK_FEE_RECIPIENT,
+        }) as rewards,
+        patch.object(beaconchain, '_query_block_data', return_value={
+            'timestamp': 1750833335,
+        }) as block,
+    ):
+        for _ in range(2):
+            beaconchain.get_and_store_produced_blocks(indices=[45555], update_cache=False)
+
+    rewards.assert_called_once_with(22779700)
+    block.assert_called_once_with(22779700)
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute('SELECT timestamp FROM history_events').fetchall() == [
+            (1750833335000,),
+        ]
+
+
+@pytest.mark.parametrize(('second_slot', 'metadata_calls'), [
+    (12000776, [call(22779700), call(22779701)]),
+    (12000777, []),
+])
+def test_produced_blocks_sharing_slot(eth2, database, second_slot, metadata_calls):
+    """Resolve both blocks through metadata only if they claim the same slot."""
+    beaconchain = eth2.beacon_inquirer.beaconchain
+    with (
+        patch.object(beaconchain, '_query_chunked_endpoint_with_cursor_pagination', return_value=[
+            {'validator': {'index': 45555}, 'block': 22779700, 'slot': 12000776},
+            {'validator': {'index': 45555}, 'block': 22779701, 'slot': second_slot},
+        ]),
+        patch.object(beaconchain, '_query_block_rewards', return_value={
+            'fee_recipient': BLOCK_FEE_RECIPIENT,
+        }) as rewards,
+        patch.object(beaconchain, '_query_block_data', side_effect=[
+            {'timestamp': 1750833335}, {'timestamp': 1750833347},
+        ]) as block,
+    ):
+        for _ in range(2):
+            beaconchain.get_and_store_produced_blocks(indices=[45555], update_cache=False)
+
+    assert rewards.call_args_list == [call(22779700), call(22779701)]
+    assert block.call_args_list == metadata_calls
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute('SELECT timestamp FROM history_events ORDER BY timestamp').fetchall() == [  # noqa: E501
+            (1750833335000,), (1750833347000,),
+        ]
+
+
+@pytest.mark.parametrize('proposers', [(1, 2), (2, 1), (1, 2, 1)])
+def test_conflicting_block_proposers(eth2, database, proposers):
+    """Reject disputed attribution before writing either proposer, preserving earlier blocks."""
+    beaconchain = eth2.beacon_inquirer.beaconchain
+    proposals = [{'validator': {'index': 1}, 'block': 22779699, 'slot': 12000775}]
+    proposals.extend(
+        {'validator': {'index': index}, 'block': 22779700, 'slot': 12000776}
+        for index in proposers
+    )
+    with (
+        patch.object(beaconchain, 'has_api_key', return_value=True),
+        patch.object(beaconchain, '_query_chunked_endpoint_with_cursor_pagination', return_value=proposals),  # noqa: E501
+        patch.object(beaconchain, '_query_block_rewards', return_value={
+            'fee_recipient': BLOCK_FEE_RECIPIENT,
+        }) as rewards,
+        patch.object(eth2, '_get_and_store_produced_blocks_from_indexers') as fallback,
+    ):
+        with pytest.raises(RemoteError, match='22779700') as exc:
+            beaconchain.get_and_store_produced_blocks(indices=[1, 2])
+        assert exc.value.cause == FailureCause.BAD_DATA
+        eth2.get_and_store_produced_blocks(indices=[1, 2])
+
+    fallback.assert_called_once()
+    assert fallback.call_args.kwargs['indices'] == [1, 2]
+    rewards.assert_called_once_with(22779699)
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT validator_index, is_exit_or_blocknumber FROM eth_staking_events_info',
+        ).fetchall() == [(1, 22779699)]
+        for index in (1, 2):
+            assert database.get_dynamic_cache(
+                cursor, DBCacheDynamic.LAST_PRODUCED_BLOCKS_QUERY_TS, index=index,
+            ) is None
+
+
+@pytest.mark.parametrize('proposals', [
+    None,
+    {},
+    [None],
+    [{'validator': None, 'block': 22779700}],
+    [{'validator': {'index': []}, 'block': 22779700}],
+    [{'validator': {'index': 45555}, 'block': 'unknown'}],
+])
+def test_invalid_proposal_triggers_indexer_fallback(eth2, proposals):
+    beaconchain = eth2.beacon_inquirer.beaconchain
+    with (
+        patch.object(beaconchain, 'has_api_key', return_value=True),
+        patch.object(beaconchain, '_query_with_paging', return_value=BeaconChainQueryResponse(
+            data=proposals,
+            next_cursor=None,
+        )),
+        patch.object(eth2, '_get_and_store_produced_blocks_from_indexers') as fallback,
+    ):
+        eth2.get_and_store_produced_blocks(indices=[45555], update_cache=False)
+
+    fallback.assert_called_once()
+    assert fallback.call_args.kwargs['indices'] == [45555]
+    assert fallback.call_args.kwargs['update_cache'] is False
 
 
 def test_block_productions_report_progress_per_validator(eth2):

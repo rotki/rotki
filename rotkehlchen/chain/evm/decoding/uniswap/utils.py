@@ -2,7 +2,12 @@ import logging
 from typing import TYPE_CHECKING, Any, Final, Literal
 
 from rotkehlchen.assets.asset import Asset
-from rotkehlchen.assets.utils import asset_normalized_value, get_decimals, get_or_create_evm_token
+from rotkehlchen.assets.utils import (
+    asset_normalized_value,
+    get_decimals,
+    get_or_create_evm_token,
+    token_normalized_value_decimals,
+)
 from rotkehlchen.chain.decoding.types import get_versioned_counterparty_label
 from rotkehlchen.chain.decoding.utils import maybe_reshuffle_events
 from rotkehlchen.chain.evm.constants import ZERO_ADDRESS
@@ -16,6 +21,7 @@ from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.constants.prices import ZERO_PRICE
 from rotkehlchen.constants.resolver import evm_address_to_identifier, tokenid_to_collectible_id
 from rotkehlchen.errors.asset import UnknownAsset, WrongAssetType
+from rotkehlchen.errors.defi import DefiPoolError
 from rotkehlchen.errors.misc import InputError, NotERC20Conformant, NotERC721Conformant
 from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.fval import FVal
@@ -186,19 +192,31 @@ def get_position_price_from_underlying(
         liquidity: int,
         tick: int,
         price_func: Callable[[Asset], Price],
+        claimable_raw: tuple[int, int] | None = None,
+        require_complete: bool = False,
 ) -> Price:
     """Get a Uniswap LP position's price from its underlying assets and tick/liquidity info.
     price_func is passed to avoid circular imports as well as allowing this function to be used
-    for either current or historical prices.
+    for either current or historical prices. With require_complete, raise DefiPoolError
+    if an underlying amount cannot be valued.
     """
     tick_sqrt = calculate_sqrt_price(max(min(tick, tick_upper), tick_lower))
     tick_lower_sqrt = calculate_sqrt_price(tick_lower)
     tick_upper_sqrt = calculate_sqrt_price(tick_upper)
     position_price = ZERO
     for idx, raw_token_address in enumerate((token0_raw_address, token1_raw_address)):
+        if claimable_raw is not None and claimable_raw[idx] == 0 and (
+                liquidity == 0 or
+                (idx == 0 and tick >= tick_upper) or
+                (idx == 1 and tick <= tick_lower)
+        ):
+            continue
+
         try:
             token_address = deserialize_evm_address(raw_token_address)
         except DeserializationError as e:
+            if require_complete:
+                raise DefiPoolError(str(e)) from e
             log.error(
                 f'Encountered invalid address {raw_token_address} while '
                 f'getting Uniswap LP position price on {evm_inquirer.chain_name}. {e!s}',
@@ -209,27 +227,36 @@ def get_position_price_from_underlying(
             underlying_asset = get_or_create_evm_token(
                 userdb=evm_inquirer.database,
                 evm_inquirer=evm_inquirer,
-                evm_address=deserialize_evm_address(token_address),
+                evm_address=token_address,
                 chain_id=evm_inquirer.chain_id,
             ) if token_address != ZERO_ADDRESS else evm_inquirer.native_token
         except (NotERC20Conformant, NotERC721Conformant, InputError) as e:
+            if require_complete:
+                raise DefiPoolError(str(e)) from e
             log.error(
                 f'Failed to fetch {evm_inquirer.chain_name} token {token_address} while '
                 f'getting Uniswap LP position price due to: {e!s}',
             )
+            if claimable_raw is not None:  # Keep the other token's value for current V3 quotes.
+                continue
             return ZERO_PRICE
 
-        if (asset_usd_price := price_func(underlying_asset)) == ZERO_PRICE:
+        if (asset_price := price_func(underlying_asset)) == ZERO_PRICE:
+            if require_complete:
+                raise DefiPoolError(f'Missing price for {underlying_asset}')
             continue
 
-        position_price += calculate_amount(
+        amount = calculate_amount(
             tick_sqrt=tick_sqrt,
             tick_lower_sqrt=tick_lower_sqrt,
             tick_upper_sqrt=tick_upper_sqrt,
             liquidity=liquidity,
-            decimals=get_decimals(underlying_asset),
+            decimals=(decimals := get_decimals(underlying_asset)),
             token_position=idx,  # type: ignore  # idx will only be 0 or 1
-        ) * asset_usd_price
+        )
+        if claimable_raw is not None and claimable_raw[idx] != 0:
+            amount += token_normalized_value_decimals(claimable_raw[idx], decimals)
+        position_price += amount * asset_price
 
     return Price(position_price)
 

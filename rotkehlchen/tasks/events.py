@@ -341,7 +341,7 @@ def find_customized_event_duplicate_groups(
     between at least one customized event and at least one non-customized event for EVM/Solana.
     Manual review groups are same-asset/same-direction pairs between customized and
     non-customized EVM/Solana events that are not exact matches.
-    The returned exact_duplicate_ids are the non-customized event identifiers eligible for removal.
+    Only groups with no manual review pairs contribute event identifiers for removal.
     When group_identifiers is provided, results are limited to those groups.
     """
     log.debug('Detecting duplicate customized EVM events')
@@ -384,11 +384,6 @@ def find_customized_event_duplicate_groups(
             if customized_ids and non_customized_ids:
                 group_exact_ids.update(non_customized_ids)
 
-        # Auto-fixable groups have at least one exact customized/non-customized pair.
-        if len(group_exact_ids) > 0:
-            auto_fix_group_ids.add(group_id)
-            exact_duplicate_ids.update(group_exact_ids)
-
         # build asset+direction+event_type pairs for manual review detection.
         # Only flag as manual review if a customized and non-customized event share
         # asset+direction+event_type AND their amounts are within 10% of each other.
@@ -413,9 +408,13 @@ def find_customized_event_duplicate_groups(
             ):
                 manual_review_group_ids.add(group_id)
                 break
+        else:
+            if group_exact_ids:  # Keep the whole group intact if any pair needs review.
+                auto_fix_group_ids.add(group_id)
+                exact_duplicate_ids.update(group_exact_ids)
 
     return (
-        list(auto_fix_group_ids - manual_review_group_ids),  # Don't include groups in auto fix if they also have pairs that need manual review  # noqa: E501
+        list(auto_fix_group_ids),
         list(manual_review_group_ids),
         sorted(exact_duplicate_ids),
     )

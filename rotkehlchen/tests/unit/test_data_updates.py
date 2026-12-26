@@ -1222,17 +1222,19 @@ def test_rpc_update_refreshes_inquirer_call_order(
             with patch.object(
                 inquirer, 'attempt_connect', return_value=(False, 'offline'),
             ) as connect:
-                query = inquirer.query if isinstance(inquirer, SolanaInquirer) else inquirer._query
-                kwargs = (
-                    {'only_archive_nodes': True, 'only_program_accounts_nodes': True}
-                    if isinstance(inquirer, SolanaInquirer) else {}
-                )
-                with pytest.raises(RemoteError):
-                    query(
-                        method=MagicMock(__name__='query'),
-                        call_order=inquirer._get_configured_nodes(),
-                        **kwargs,
-                    )
+                method = MagicMock(__name__='query')
+                call_order = inquirer._get_configured_nodes()
+                if isinstance(inquirer, SolanaInquirer):
+                    with pytest.raises(RemoteError):
+                        inquirer.query(
+                            method=method,
+                            call_order=call_order,
+                            only_archive_nodes=True,
+                            only_program_accounts_nodes=True,
+                        )
+                else:
+                    with pytest.raises(RemoteError):
+                        inquirer._query(method=method, call_order=call_order)
             connect.assert_called_once_with(node=replacement)
 
     cached_nodes = [inquirer._get_configured_nodes() for inquirer in inquirers]

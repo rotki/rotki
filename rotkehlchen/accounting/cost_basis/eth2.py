@@ -6,6 +6,7 @@ from rotkehlchen.accounting.cost_basis.lots import (
     CostBasisDirection,
     Eth2ReceiveBreakdown,
     Eth2TransferSlice,
+    sum_lot_amounts,
 )
 from rotkehlchen.chain.ethereum.modules.eth2.constants import (
     CPT_ETH2,
@@ -494,7 +495,7 @@ class Eth2StakingCostBasis:
                 total_requested = loss_eth + move_amount
                 total_covered = (
                     (loss_eth - loss_result.uncovered_amount) +
-                    sum((entry.amount for entry in moved), start=ZERO)
+                    sum_lot_amounts(moved)
                 )
                 if total_requested > total_covered:
                     self._host.record_missing_cost_basis(
@@ -541,7 +542,7 @@ class Eth2StakingCostBasis:
 
             transferred_lot_ids = tuple(dict.fromkeys(entry.lot.lot_id for entry in moved))
             drained_amount = (
-                sum((entry.amount for entry in drained.consumed), start=ZERO)
+                sum_lot_amounts(drained.consumed)
                 if drained is not None else ZERO
             )
             eth2_cleanup = (

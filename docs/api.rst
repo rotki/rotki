@@ -8440,7 +8440,9 @@ Customized history event duplicates
 
 .. http:post:: /api/(version)/history/events/duplicates/customized
 
-   Remove non-customized duplicates that only differ by sequence index and return updated groups.
+   Remove non-customized duplicates from auto-fixable groups and return updated groups.
+   If any pair in a group requires manual review, all events in that group are preserved,
+   even when the request explicitly includes its group identifier.
    Supports async execution via the `async_query` query parameter.
 
    **Example Request**:

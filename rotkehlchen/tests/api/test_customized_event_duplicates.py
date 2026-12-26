@@ -1,11 +1,12 @@
 import random
 from typing import TYPE_CHECKING
 
+import pytest
 import requests
 
 from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.chain.evm.decoding.merkl.constants import CPT_MERKL
-from rotkehlchen.constants.assets import A_ETH
+from rotkehlchen.constants.assets import A_DAI, A_ETH
 from rotkehlchen.constants.misc import ONE, ZERO
 from rotkehlchen.db.constants import HISTORY_MAPPING_KEY_STATE, HistoryMappingState
 from rotkehlchen.db.history_events import DBHistoryEvents
@@ -162,6 +163,56 @@ def test_fix_customized_event_duplicates(
     result = assert_proper_response_with_result(response, rotkehlchen_api_server, async_query)
     assert result['removed_event_identifiers'] == [auto_fix_event_ids[1]]
     assert result['auto_fix_group_ids'] == []
+
+
+@pytest.mark.parametrize('filtered', [False, True])
+def test_manual_review_excludes_the_whole_transaction(
+        rotkehlchen_api_server: APIServer,
+        filtered: bool,
+) -> None:
+    """A matching spend cannot be removed if the receive leg still needs manual review."""
+    events_db = DBHistoryEvents(rotkehlchen_api_server.rest_api.rotkehlchen.data.db)
+    with events_db.db.user_write() as cursor:
+        (mixed, ordinary), (mixed_id, ordinary_id), _ = duplicated_events_setup(
+            events_db=events_db,
+            write_cursor=cursor,
+            auto_fix_groups=2,
+            include_manual_review=False,
+            timestamp=TimestampMS(1_710_000_000_000),
+        )
+        for index, amount in enumerate(('100', '105'), start=2):
+            events_db.add_history_event(
+                write_cursor=cursor,
+                event=EvmSwapEvent(
+                    tx_ref=mixed.tx_ref,
+                    sequence_index=index,
+                    timestamp=mixed.timestamp,
+                    location=LOCATION_ETHEREUM,
+                    event_subtype=HistoryEventSubType.RECEIVE,
+                    asset=A_DAI,
+                    amount=FVal(amount),
+                ),
+                mapping_values={HISTORY_MAPPING_KEY_STATE: HistoryMappingState.CUSTOMIZED}
+                if index == 3 else None,
+            )
+
+    url = api_url_for(rotkehlchen_api_server, 'customizedeventduplicatesresource')
+    result = assert_proper_response_with_result(requests.get(url), rotkehlchen_api_server)
+    assert result['manual_review_group_ids'] == [mixed.group_identifier]
+    assert result['auto_fix_group_ids'] == [ordinary.group_identifier]
+
+    response = requests.post(
+        url,
+        json={'group_identifiers': [mixed.group_identifier]} if filtered else {},
+    )
+    result = assert_proper_response_with_result(response, rotkehlchen_api_server)
+    assert result['removed_event_identifiers'] == ([] if filtered else [ordinary_id])
+    assert result['manual_review_group_ids'] == [mixed.group_identifier]
+    with events_db.db.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT COUNT(*), MIN(identifier) FROM history_events WHERE group_identifier=?',
+            (mixed.group_identifier,),
+        ).fetchone() == (4, mixed_id)
 
 
 def test_fee_events_duplicate_detection(rotkehlchen_api_server: APIServer) -> None:
