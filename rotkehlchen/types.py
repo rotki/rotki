@@ -1398,6 +1398,7 @@ class EventMetricKey(SerializableEnumNameMixin):
     """
     BALANCE = auto()
     REBASE_YIELD = auto()
+    REPLAY_POSITION = auto()  # Position of a reordered event without a balance metric.
 
 
 class HistoryEventQueryType(SerializableEnumNameMixin):

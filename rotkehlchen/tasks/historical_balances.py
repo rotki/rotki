@@ -19,6 +19,11 @@ from rotkehlchen.api.websockets.typedefs import (
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.assets.types import AssetFlag
 from rotkehlchen.balances.dust import clamp_dust_negative_balance, is_dust_shortfall
+from rotkehlchen.balances.ordering import (
+    BlockOrder,
+    order_balance_events,
+    transaction_blocks,
+)
 from rotkehlchen.chain.ethereum.modules.eigenlayer.constants import CPT_EIGENLAYER
 from rotkehlchen.chain.ethereum.modules.harvest_finance.constants import (
     CPT_HARVEST_FINANCE,
@@ -816,8 +821,7 @@ def _get_rebasing_reconciliation_points(
 ) -> tuple[RebasingReconciliationPoints, dict[int, BucketEffects]]:
     """Return reconciliation points and the rebasing effects already classified for replay.
 
-    Events are processed by timestamp and sequence index, while chains with sub-second blocks can
-    have multiple blocks at the same timestamp whose log indexes do not preserve block order.
+    Chains with sub-second blocks can have multiple blocks at the same timestamp.
     Reconciling once at the timestamp's final event against its highest block ensures the queried
     end-of-block balance covers every event applied for that timestamp and no later event.
     """
@@ -845,30 +849,14 @@ def _get_rebasing_reconciliation_points(
             location_to_chain_id(event.location),
         ))
 
-    transaction_blocks: dict[tuple[bytes, int], int] = {}
-    hashes_by_chain: defaultdict[int, list[bytes]] = defaultdict(list)
-    for tx_hash, chain_id in transaction_keys:
-        hashes_by_chain[chain_id].append(tx_hash)
-
-    with database.conn.read_ctx() as cursor:
-        for chain_id, tx_hashes in hashes_by_chain.items():
-            for chunk, placeholders in get_query_chunks(data=tx_hashes):
-                transaction_blocks.update({
-                    (bytes(tx_hash), chain_id): block_number
-                    for tx_hash, block_number in cursor.execute(
-                        'SELECT tx_hash, block_number FROM evm_transactions '
-                        f'WHERE chain_id=? AND tx_hash IN ({placeholders})',
-                        [chain_id, *chunk],
-                    )
-                })
-
+    parents = transaction_blocks(database, transaction_keys)
     last_points: dict[tuple[int, TimestampMS, Bucket], tuple[int, int]] = {}
     missing_points: dict[tuple[bytes, int, Bucket], int] = {}
     for event in rebasing_events:
         assert event.identifier is not None
         chain_id = location_to_chain_id(event.location)
         tx_key = (bytes(event.tx_ref), chain_id)
-        if (block_number := transaction_blocks.get(tx_key)) is None:
+        if (parent := parents.get(tx_key)) is None:
             for bucket, _ in effects[event.identifier]:
                 missing_points[*tx_key, bucket] = event.identifier
             continue
@@ -878,7 +866,7 @@ def _get_rebasing_reconciliation_points(
             previous = last_points.get(point_key)
             last_points[point_key] = (
                 event.identifier,
-                block_number if previous is None else max(block_number, previous[1]),
+                parent[0] if previous is None else max(parent[0], previous[1]),
             )
 
     return {
@@ -896,6 +884,7 @@ def _reorder_after_profit_split(
         remaining: list[tuple[HistoryBaseEntry, BucketEffects]],
         rebasing_assets: frozenset[str],
         points: RebasingReconciliationPoints,
+        block_order: BlockOrder | None = None,
 ) -> None:
     """Mirror the SQL sequence shift and restore replay order within this timestamp.
     A rebasing checkpoint belongs to the last event with a known block, even when
@@ -905,7 +894,11 @@ def _reorder_after_profit_split(
         if event is not reward and event.group_identifier == reward.group_identifier:
             event.sequence_index += 1
 
-    remaining.sort(key=lambda pair: (pair[0].sequence_index, pair[0].identifier or 0))
+    if block_order is None:
+        remaining.sort(key=lambda pair: (pair[0].sequence_index, pair[0].identifier or 0))
+    else:
+        positions = block_order.insert_reward(reward)
+        remaining.sort(key=lambda pair: positions[pair[0].identifier])
     if not points:
         return
 
@@ -1138,6 +1131,7 @@ def process_historical_balances(
         swapped_asset_ids=swapped_asset_ids,
         single_exchange_labels=single_exchange_labels,
     )
+    block_orders = order_balance_events(database, events)
     rebasing_reconciliation_points, rebasing_effects = _get_rebasing_reconciliation_points(
         database=database,
         events=events,
@@ -1236,6 +1230,7 @@ def process_historical_balances(
                             remaining=remaining,
                             rebasing_assets=rebasing_assets,
                             points=rebasing_reconciliation_points,
+                            block_order=block_orders.get(timestamp),
                         )
                         pending = iter(remaining)
                         continue
@@ -1249,8 +1244,12 @@ def process_historical_balances(
                     extrafi.record(lending_event)
                 yield event, directions
 
+    applied_at_tie = 0
+    tie_start = 0
     try:
         for idx, (event, directions) in enumerate(ordered_events()):
+            if (order := block_orders.get(event.timestamp)) is not None and applied_at_tie == 0:
+                tie_start = len(metrics_batch)
             if directions:
                 _apply_to_buckets(
                     database=database,
@@ -1269,6 +1268,12 @@ def process_historical_balances(
                     harvest_principals=harvest_principals,
                 )
 
+            if order is not None:
+                applied_at_tie += 1
+                if applied_at_tie == len(order.events):
+                    _set_replay_positions(metrics_batch, tie_start, order, swapped_asset_ids)
+                    applied_at_tie = 0
+
             if idx % MIN_EVENTS_PROCESSED_TO_SLEEP == 0:
                 time.sleep(0)  # release the GIL so concurrent DB readers interleave
 
@@ -1283,7 +1288,7 @@ def process_historical_balances(
                     },
                 )
 
-            if len(metrics_batch) >= METRICS_BATCH_SIZE:
+            if applied_at_tie == 0 and len(metrics_batch) >= METRICS_BATCH_SIZE:
                 if not _flush_metrics_batch(
                     database=database,
                     metrics_batch=metrics_batch,
@@ -1589,6 +1594,36 @@ def _mark_balances_for_retry(database: DBHandler, from_ts: TimestampMS | None) -
         invalidate_deleted_event_caches(write_cursor=write_cursor, from_ts=from_ts or 0)
 
 
+def _set_replay_positions(
+        metrics: list[MetricRow],
+        start: int,
+        order: BlockOrder,
+        swapped_asset_ids: Mapping[str, str],
+) -> None:
+    """A split can reassign earlier slots. Finalize only after the whole tie is known.
+
+    Store the position on the balance itself. A separate position is needed only for a
+    reordered event without a balance. It belongs to the event, so omit the wallet label to
+    keep it out of token detection and use the resolved asset to avoid invalidating upgrades.
+    """
+    positions = order.positions()
+    recorded = set()
+    for i in range(start, len(metrics)):
+        row = metrics[i]
+        position = positions[row[0]]
+        metrics[i] = (*row[:8], position, row[7] + position)
+        recorded.add(row[0])
+
+    for position, event in enumerate(order.events):
+        if event.identifier not in recorded and position != event.sequence_index:
+            metrics.append((
+                event.identifier, event.location, None, None,
+                EventMetricKey.REPLAY_POSITION.serialize(), str(position),
+                swapped_asset_ids[event.asset.identifier], event.timestamp, position,
+                event.timestamp + position,
+            ))
+
+
 def _write_metrics_batch(
         write_cursor: DBCursor,
         metrics_batch: list[MetricRow],
@@ -1603,8 +1638,11 @@ def _write_metrics_batch(
         )
         if from_ts is not None:
             write_cursor.execute(
-                'DELETE FROM event_metrics WHERE metric_key IN (?, ?) AND timestamp >= ?',
-                (EventMetricKey.BALANCE.serialize(), EventMetricKey.REBASE_YIELD.serialize(), from_ts),  # noqa: E501
+                'DELETE FROM event_metrics WHERE metric_key IN (?, ?, ?) AND timestamp >= ?',
+                (
+                    EventMetricKey.BALANCE.serialize(), EventMetricKey.REBASE_YIELD.serialize(),
+                    EventMetricKey.REPLAY_POSITION.serialize(), from_ts,
+                ),
             )
         else:
             write_cursor.execute('DELETE FROM event_metrics')

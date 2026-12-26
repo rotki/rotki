@@ -10,7 +10,7 @@ from rotkehlchen.balances.dust import clamp_dust_negative_balance
 from rotkehlchen.concurrency import checkpoint
 from rotkehlchen.constants import DAY_IN_MILLISECONDS, ZERO
 from rotkehlchen.db.cache import DBCacheStatic
-from rotkehlchen.db.event_metrics import latest_balance_metrics
+from rotkehlchen.db.event_metrics import BALANCE_REPLAY_SEQUENCE, latest_balance_metrics
 from rotkehlchen.db.filtering import (
     HistoricalBalancesFilterQuery,
     HistoryEventFilterQuery,
@@ -333,8 +333,9 @@ class HistoricalBalancesManager:
         }
         with self.db.conn.read_ctx() as cursor:
             events = cursor.execute(
-                'SELECT identifier, location_label, asset, timestamp, sequence_index '
-                f'FROM history_events WHERE identifier IN ({",".join("?" * len(balances))})',
+                f'SELECT he.identifier, he.location_label, he.asset, he.timestamp, '
+                f'{BALANCE_REPLAY_SEQUENCE} FROM history_events he '
+                f'WHERE he.identifier IN ({",".join("?" * len(balances))})',
                 list(balances),
             ).fetchall()
             if missing := balances.keys() - {event[0] for event in events}:
@@ -427,7 +428,7 @@ class HistoricalBalancesManager:
                             SELECT asset FROM history_events WHERE identifier = r.identifier
                         )
                         AND he.timestamp >= ? AND he.timestamp <= r.timestamp
-                        AND (he.timestamp, he.sequence_index, he.identifier)
+                        AND (he.timestamp, {BALANCE_REPLAY_SEQUENCE}, he.identifier)
                             <= (r.timestamp, r.sequence_index, r.identifier)
                         AND he.ignored = 0 AND NOT ({exclusions})
                         AND he.asset NOT IN (
@@ -467,7 +468,7 @@ class HistoricalBalancesManager:
             issue_kind_raw,
             issue_id,
         ) in cursor.execute(
-            requested + """SELECT r.identifier, s.event_identifier, he.group_identifier,
+            requested + f"""SELECT r.identifier, s.event_identifier, he.group_identifier,
                 s.issue_kind, (
                     SELECT di.id FROM data_issues di
                     WHERE di.kind = s.issue_kind AND di.event_identifier = s.event_identifier
@@ -481,12 +482,13 @@ class HistoricalBalancesManager:
                 LEFT JOIN history_events he ON he.identifier = s.event_identifier
                 WHERE s.event_timestamp <= r.timestamp AND (
                     he.identifier IS NULL
-                    OR (s.event_timestamp, he.sequence_index, he.identifier)
+                    OR (s.event_timestamp, {BALANCE_REPLAY_SEQUENCE}, he.identifier)
                         <= (r.timestamp, r.sequence_index, r.identifier)
                 ) AND s.asset NOT IN (
                     SELECT value FROM multisettings WHERE name='ignored_asset'
                 )
-                ORDER BY s.event_timestamp DESC, he.sequence_index DESC, s.event_identifier DESC
+                ORDER BY s.event_timestamp DESC, {BALANCE_REPLAY_SEQUENCE} DESC,
+                    s.event_identifier DESC
             """,
             [
                 *bindings,
@@ -1127,7 +1129,7 @@ class HistoricalBalancesManager:
                     block_number=block_number,
                 )
                 for event_identifier, group_identifier, tx_ref, timestamp, metric_value, block_number in cursor.execute(  # noqa: E501
-                    """
+                    f"""
                     WITH metrics AS (
                         SELECT event_identifier, timestamp, metric_value, sequence_index, id
                         FROM event_metrics
@@ -1149,7 +1151,7 @@ class HistoricalBalancesManager:
                     JOIN history_events he ON he.identifier = c.event_identifier
                     LEFT JOIN chain_events_info cei ON cei.identifier = c.event_identifier
                     LEFT JOIN evm_transactions et ON et.tx_hash = cei.tx_ref AND et.chain_id = ?7
-                    ORDER BY c.timestamp, COALESCE(c.sequence_index, he.sequence_index),
+                    ORDER BY c.timestamp, COALESCE(c.sequence_index, {BALANCE_REPLAY_SEQUENCE}),
                         c.event_identifier, c.id
                     """,
                     (

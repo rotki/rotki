@@ -13,7 +13,8 @@ import logging
 import re
 import unicodedata
 from collections import Counter, defaultdict
-from itertools import starmap
+from itertools import groupby, starmap
+from operator import attrgetter
 from typing import TYPE_CHECKING, Any, Final, Literal
 
 from eth_utils import is_checksum_address
@@ -24,15 +25,18 @@ from rotkehlchen.assets.asset import Asset
 from rotkehlchen.assets.resolver import AssetResolver
 from rotkehlchen.assets.types import AssetFlag
 from rotkehlchen.balances.dust import clamp_dust_negative_balance
+from rotkehlchen.balances.ordering import order_balance_events
 from rotkehlchen.chain.ethereum.modules.harvest_finance.staking import harvest_exit_principals
 from rotkehlchen.chain.evm.decoding.thegraph.constants import CPT_THEGRAPH
 from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.assets import A_GRT, A_GRT_ARB
 from rotkehlchen.db.cache import DBCacheStatic
 from rotkehlchen.db.constants import TX_DECODED, HistoryMappingState
+from rotkehlchen.db.event_metrics import BALANCE_REPLAY_SEQUENCE
 from rotkehlchen.db.filtering import DataIssuesFilterQuery, HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.settings import CachedSettings
+from rotkehlchen.db.utils import get_query_chunks
 from rotkehlchen.errors.asset import UnknownAsset, WrongAssetType
 from rotkehlchen.feature_flags import is_accounting_update_enabled
 from rotkehlchen.fval import FVal
@@ -498,6 +502,39 @@ def _get_stored_metrics(
     return stored, opening
 
 
+def _order_trace_events(
+        database: DBHandler,
+        cursor: DBCursor,
+        events: list[HistoryBaseEntry],
+) -> None:
+    """A filtered trace may lack other assets that prevented a timestamp from being sorted.
+
+    Prefer the recorded replay order. Before the first pass, sort using known parents.
+    """
+    if database.get_static_cache(
+        cursor, DBCacheStatic.LAST_HISTORICAL_BALANCE_PROCESSING_TS,
+    ) is None:
+        order_balance_events(database, events)
+        return
+
+    tied: list[int | None] = []
+    for _, same_time in groupby(events, key=attrgetter('timestamp')):
+        if len(batch := list(same_time)) > 1:
+            tied.extend(event.identifier for event in batch)
+
+    if tied:
+        positions: dict[int | None, int] = {}
+        for chunk, placeholders in get_query_chunks(data=tied):
+            positions.update(cursor.execute(
+                f'SELECT he.identifier, {BALANCE_REPLAY_SEQUENCE} FROM history_events he '
+                f'WHERE he.identifier IN ({placeholders})', chunk,
+            ))
+        events.sort(key=lambda event: (
+            event.timestamp, positions.get(event.identifier, event.sequence_index),
+            event.identifier,
+        ))
+
+
 def _trace_rows(
         database: DBHandler,
         bucket: Bucket,
@@ -552,6 +589,7 @@ def _trace_rows(
             asset=bucket.asset,
         ))
         mapping_states = get_mapping_states(cursor=cursor, events=events)
+        _order_trace_events(database, cursor, events)
 
     rows: list[dict[str, Any]] = []
     balance, stopped, awaiting_rebase = ZERO, False, False
