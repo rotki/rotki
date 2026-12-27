@@ -1,12 +1,15 @@
-import { flushPromises, shallowMount } from '@vue/test-utils';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { flushPromises, shallowMount, type VueWrapper } from '@vue/test-utils';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { nextTick } from 'vue';
+import AnnualCloseSettingsCategory from '@/modules/settings/accounting/AnnualCloseSettingsCategory.vue';
+import SettingsPage from '@/modules/settings/controls/SettingsPage.vue';
 import { SettingsCategoryIds, SettingsHighlightIds } from '@/modules/settings/setting-highlight-ids';
 import AccountingSettingsPage from '@/pages/settings/accounting/index.vue';
 
-const { requestHighlight, route } = vi.hoisted(() => ({
-  requestHighlight: vi.fn(),
-  route: { hash: '' },
-}));
+const { requestHighlight, route } = await vi.hoisted(async () => {
+  const { reactive } = await import('vue');
+  return { requestHighlight: vi.fn(), route: reactive({ hash: '' }) };
+});
 
 vi.mock('vue-router', () => ({ useRoute: (): typeof route => route }));
 vi.mock('@/modules/settings/use-settings-highlight', () => ({ useSettingsHighlight: vi.fn(() => ({ requestHighlight })) }));
@@ -31,14 +34,46 @@ describe('accounting settings links', () => {
     requestHighlight.mockClear();
   });
 
-  async function openSettings(hash: string): Promise<void> {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  async function openSettings(hash: string): Promise<VueWrapper> {
     route.hash = hash;
-    shallowMount(AccountingSettingsPage, {
-      global: { stubs: { AccountingRuleSetting: false, SettingsPage: { template: '<div><slot /></div>' } } },
+    const page = shallowMount(AccountingSettingsPage, {
+      global: { stubs: { AccountingRuleSetting: false, SettingsPage: { props: ['navigation'], template: '<div><slot /></div>' } } },
     });
     expect(requestHighlight).not.toHaveBeenCalled();
     await flushPromises();
+    return page;
   }
+
+  it('should show and highlight the annual close switch after loading rules', async () => {
+    vi.stubEnv('VITE_ACCOUNTING_UPDATE', 'true');
+    const page = await openSettings('#setting-annual-close');
+    expect(page.getComponent(AnnualCloseSettingsCategory).attributes('id')).toBe(SettingsCategoryIds.ANNUAL_CLOSE);
+    expect(page.getComponent(SettingsPage).props('navigation')).toContainEqual({
+      id: SettingsCategoryIds.ANNUAL_CLOSE,
+      label: 'history.annual_close.title',
+    });
+    expect(requestHighlight).toHaveBeenCalledWith(SettingsCategoryIds.ANNUAL_CLOSE, SettingsHighlightIds.ANNUAL_CLOSE);
+  });
+
+  it('should honor an annual link from search while already on the accounting page', async () => {
+    vi.stubEnv('VITE_ACCOUNTING_UPDATE', 'true');
+    await openSettings('');
+    route.hash = '#setting-annual-close';
+    await nextTick();
+    expect(requestHighlight).toHaveBeenCalledWith(SettingsCategoryIds.ANNUAL_CLOSE, SettingsHighlightIds.ANNUAL_CLOSE);
+  });
+
+  it('should omit annual close and ignore its anchor in the legacy build', async () => {
+    vi.stubEnv('VITE_ACCOUNTING_UPDATE', '');
+    const page = await openSettings('#setting-annual-close');
+    expect(page.findComponent(AnnualCloseSettingsCategory).exists()).toBe(false);
+    expect(page.getComponent(SettingsPage).props('navigation')).not.toContainEqual(expect.objectContaining({ id: SettingsCategoryIds.ANNUAL_CLOSE }));
+    expect(requestHighlight).not.toHaveBeenCalled();
+  });
 
   it('should highlight the wallet setting after loading rules', async () => {
     await openSettings('#setting-wallet-based-cost-tracking');

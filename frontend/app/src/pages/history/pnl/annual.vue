@@ -13,16 +13,20 @@ import AnnualCloseReview from '@/modules/history/annual-close/components/AnnualC
 import { type Adjustment, type AnnualDetail, type AnnualSummary, AnnualSummarySchema } from '@/modules/history/annual-close/types';
 import { useAnnualCloseApi } from '@/modules/history/annual-close/use-annual-close-api';
 import { useAnnualDraftGuard } from '@/modules/history/annual-close/use-annual-draft-guard';
+import { ANNUAL_CLOSE_SETTINGS, annualCloseGuard } from '@/modules/settings/accounting/annual-close';
 import { useScramble } from '@/modules/settings/use-scramble';
+import { useSetting } from '@/modules/settings/use-setting';
 import FailureStrip from '@/modules/shell/components/FailureStrip.vue';
 import { useFailureSlot } from '@/modules/shell/components/named-failure';
 import TablePageLayout from '@/modules/shell/layout/TablePageLayout.vue';
 
 definePage({
+  beforeEnter: annualCloseGuard,
   meta: {
     canNavigateBack: true,
     nav: {
       icon: 'lu-calendar',
+      keywords: [msg.$t('accounting_settings.annual_close.keywords')],
       labelKey: msg.$t('history.annual_close.title'),
       order: 10,
       parent: '/history/pnl/',
@@ -44,6 +48,8 @@ const selected = ref<number>();
 const { approve, calculate, calculating, download, list, load } = useAnnualCloseApi();
 const { clear, failure, report } = useFailureSlot();
 const { scrambleData } = useScramble();
+const enabled = useSetting('annualCloseEnabled');
+const showReport = computed<boolean>(() => get(enabled) && !get(scrambleData));
 useAnnualDraftGuard(() => !!get(draft) && get(dirty), () => get(calculating));
 
 const choices = computed<{ identifier: number; label: string }[]>(() =>
@@ -84,6 +90,8 @@ function rollover(): void {
 }
 
 function show(revision: AnnualDetail): void {
+  if (!get(enabled))
+    return;
   const summaries = get(revisions).filter(item => item.identifier !== revision.identifier);
   summaries.push(AnnualSummarySchema.parse(revision));
   set(revisions, summaries.sort((a, b) => b.identifier - a.identifier));
@@ -93,7 +101,7 @@ function show(revision: AnnualDetail): void {
 }
 
 async function run(action: Action, title: string, operation: () => Promise<void>): Promise<void> {
-  if (get(busy) || (get(draft) && action !== 'load'))
+  if (!get(enabled) || get(busy) || (get(draft) && action !== 'load'))
     return;
   set(busy, action);
   clear();
@@ -109,17 +117,22 @@ async function run(action: Action, title: string, operation: () => Promise<void>
   }
 }
 
+function preferredRevision(): number | undefined {
+  const items = get(revisions);
+  const current = get(selected);
+  return items.find(item => item.identifier === current)?.identifier ?? items[0]?.identifier;
+}
+
 async function refresh(identifier?: number): Promise<void> {
   if (get(draft) && (get(calculating) || identifier !== undefined))
     return;
   await run('load', t('history.annual_close.load_failed'), async () => {
     if (identifier === undefined)
       set(revisions, await list());
-    if (get(draft))
+    if (!get(enabled) || get(draft))
       return;
 
-    const items = get(revisions);
-    const target = identifier ?? items.find(item => item.identifier === get(selected))?.identifier ?? items[0]?.identifier;
+    const target = identifier ?? preferredRevision();
     set(selected, target);
     if (get(detail)?.identifier !== target)
       set(detail, undefined);
@@ -150,6 +163,13 @@ onMounted(async () => refresh());
   <TablePageLayout :title="[t('navigation_menu.history'), t('navigation_menu.history_sub.pnl'), t('history.annual_close.title')]">
     <template #buttons>
       <RouterLink
+        :to="ANNUAL_CLOSE_SETTINGS"
+        class="text-body-2 font-medium text-rui-link hover:underline"
+        data-testid="annual-close-settings"
+      >
+        {{ t('accounting_settings.annual_close.settings') }}
+      </RouterLink>
+      <RouterLink
         :to="{ name: '/history/pnl/' }"
         class="text-body-2 font-medium text-rui-link hover:underline"
       >
@@ -157,7 +177,13 @@ onMounted(async () => refresh());
       </RouterLink>
     </template>
     <RuiAlert
-      v-if="scrambleData"
+      v-if="!enabled"
+      type="info"
+    >
+      {{ t('accounting_settings.annual_close.disabled') }}
+    </RuiAlert>
+    <RuiAlert
+      v-else-if="scrambleData"
       type="info"
     >
       {{ t('history.annual_close.privacy') }}
@@ -167,7 +193,7 @@ onMounted(async () => refresh());
       :aria-busy="!!busy || calculating"
     >
       <div
-        v-if="!scrambleData && !draft"
+        v-if="showReport && !draft"
         class="flex flex-wrap items-end gap-3"
       >
         <RuiMenuSelect
@@ -210,18 +236,18 @@ onMounted(async () => refresh());
         </RuiButton>
       </div>
       <FailureStrip
-        v-if="!scrambleData && failure"
+        v-if="showReport && failure"
         v-bind="failure"
       />
       <RuiProgress
-        v-if="calculating"
+        v-if="showReport && calculating"
         data-testid="annual-progress"
         variant="indeterminate"
         color="primary"
       />
       <KeepAlive v-if="draft">
         <AnnualCloseForm
-          v-if="!scrambleData"
+          v-if="showReport"
           :draft="draft"
           :revisions="revisions"
           :calculate="calculate"
@@ -234,7 +260,7 @@ onMounted(async () => refresh());
         />
       </KeepAlive>
       <AnnualCloseReview
-        v-else-if="!scrambleData && detail"
+        v-else-if="showReport && detail"
         :key="`annual-review-${detail.identifier}`"
         :detail="detail"
         :conflict="conflict"
@@ -245,7 +271,7 @@ onMounted(async () => refresh());
         @rollover="rollover()"
       />
       <RuiSkeletonLoader
-        v-else-if="busy"
+        v-else-if="showReport && busy"
         class="h-56"
       />
     </div>

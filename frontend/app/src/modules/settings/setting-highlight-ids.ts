@@ -6,6 +6,7 @@ export const SettingsHighlightIds = {
   ACCOUNTING_RULE: 'setting-accounting-rule',
   AMOUNT_FORMAT: 'setting-amount-format',
   ANIMATIONS: 'setting-animations',
+  ANNUAL_CLOSE: 'setting-annual-close',
   ASK_SIZE_DISCREPANCY: 'setting-ask-size-discrepancy',
   ASSET_AUTO_UPDATE: 'setting-asset-auto-update',
   ASSET_COLLECTIONS: 'setting-asset-collections',
@@ -85,6 +86,7 @@ export const SettingsCategoryIds = {
   ACCOUNTING_RULES: 'accounting_rules',
   ALIAS: 'alias',
   AMOUNT: 'amount',
+  ANNUAL_CLOSE: 'annual_close',
   ASSET_DATABASE: 'asset_database',
   CACHE_MANAGEMENT: 'cache_management',
   /** The chains tab's general section: what rotki queries and detects per chain, and how it counts ETH2. */

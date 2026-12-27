@@ -11,6 +11,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { defineComponent, nextTick } from 'vue';
 import { useConfirmStore } from '@/modules/core/common/use-confirm-store';
 import { previewAnnualImports } from '@/modules/history/annual-close/annual-preview-api';
+import { useSettingsRepo } from '@/modules/settings/settings-repo';
 import AnnualClosePage from '@/pages/history/pnl/annual.vue';
 import { createRuiPlugin } from '@/plugins/rui';
 
@@ -91,8 +92,14 @@ async function mountPage(warnings?: string[]): Promise<VueWrapper> {
 }
 
 describe('annual close page', () => {
+  function setEnabled(annualCloseEnabled: boolean): void {
+    const repo = useSettingsRepo();
+    repo.updateAccounting({ ...repo.accounting, annualCloseEnabled });
+  }
+
   beforeEach(() => {
     setActivePinia(createPinia());
+    setEnabled(true);
     registerLeave.mockClear();
     set(scrambleData, false);
     set(calculating, false);
@@ -102,6 +109,51 @@ describe('annual close page', () => {
     api.list.mockReset().mockResolvedValue([makeAnnualSummary()]);
     api.load.mockReset().mockResolvedValue(makeAnnualDetail());
     vi.mocked(previewAnnualImports).mockReset();
+  });
+
+  it('should keep a disabled profile out of the report even if the page mounts', async () => {
+    setEnabled(false);
+    const wrapper = await mountPage();
+    expect(wrapper.text()).toContain('accounting_settings.annual_close.disabled');
+    expect(wrapper.find('[data-testid="annual-form"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="annual-review"]').exists()).toBe(false);
+    expect(api.list).not.toHaveBeenCalled();
+  });
+
+  it('should stop loading at the revision list if the profile opts out during the request', async () => {
+    api.list.mockImplementationOnce(async () => {
+      setEnabled(false);
+      return [makeAnnualSummary()];
+    });
+    const wrapper = await mountPage();
+    expect(wrapper.text()).toContain('accounting_settings.annual_close.disabled');
+    expect(api.list).toHaveBeenCalledOnce();
+    expect(api.load).not.toHaveBeenCalled();
+  });
+
+  it('should hide a loaded report and its actions when the profile opts out', async () => {
+    const wrapper = await mountPage();
+    expect(wrapper.find('[data-testid="annual-review"]').exists()).toBe(true);
+    setEnabled(false);
+    await nextTick();
+    expect(wrapper.text()).toContain('accounting_settings.annual_close.disabled');
+    expect(wrapper.find('[data-testid="annual-review"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="annual-revisions"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="annual-refresh"]').exists()).toBe(false);
+  });
+
+  it('should hide an unsaved draft on opt-out without discarding it or dropping its leave guard', async () => {
+    api.list.mockResolvedValue([]);
+    const wrapper = await mountPage();
+    await wrapper.get('[data-testid="annual-notes"] textarea').setValue('Unsaved example');
+    setEnabled(false);
+    await nextTick();
+    expect(wrapper.text()).toContain('accounting_settings.annual_close.disabled');
+    expect(wrapper.find('[data-testid="annual-form"]').exists()).toBe(false);
+    expect(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(false);
+    setEnabled(true);
+    await nextTick();
+    expect(wrapper.get('[data-testid="annual-notes"] textarea').element).toHaveProperty('value', 'Unsaved example');
   });
 
   it('should guard navigation and browser unload on the first unsaved close, including while privacy mode hides it', async () => {

@@ -143,6 +143,7 @@ export type BaseAccountingSettings = z.infer<typeof BaseAccountingSettings>;
 
 const AccountingSettings = z.object({
   ...BaseAccountingSettings.shape,
+  annualCloseEnabled: z.boolean().default(false),
   costBasisMethod: CostBasisMethodEnum.default(CostBasisMethod.FIFO),
   lpProfitCalculationMethod: LiquidityPoolProfitCalculationMethodEnum.default(LiquidityPoolProfitCalculationMethod.VALUE),
   negativeBalanceDustThreshold: z.string().default(Defaults.NEGATIVE_BALANCE_DUST_THRESHOLD),
@@ -179,6 +180,7 @@ type UserSettings = z.infer<typeof UserSettings>;
 
 function getAccountingSettings(settings: UserSettings): AccountingSettings {
   return {
+    annualCloseEnabled: settings.annualCloseEnabled,
     calculatePastCostBasis: settings.calculatePastCostBasis,
     costBasisMethod: settings.costBasisMethod,
     ethStakingTaxableAfterWithdrawalEnabled: settings.ethStakingTaxableAfterWithdrawalEnabled,

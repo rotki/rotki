@@ -1,5 +1,6 @@
 import type { RouteName } from '@/types/router';
 import { type MessageKey, msg } from '@/message-key';
+import { isAccountingUpdateEnabled } from '@/modules/core/common/feature-flags';
 import { type SettingsCategoryId, SettingsCategoryIds } from '@/modules/settings/setting-highlight-ids';
 
 /**
@@ -85,6 +86,13 @@ export const SEARCH_CATEGORIES: readonly SearchCategory[] = [
     tab: '/settings/accounting/',
     titleKey: msg.$t('accounting_settings.cost_basis.title'),
   },
+  ...(isAccountingUpdateEnabled()
+    ? [{
+        id: SettingsCategoryIds.ANNUAL_CLOSE,
+        tab: '/settings/accounting/',
+        titleKey: msg.$t('history.annual_close.title'),
+      } satisfies SearchCategory]
+    : []),
   {
     id: SettingsCategoryIds.TAXES,
     tab: '/settings/accounting/',

@@ -11,6 +11,17 @@ import { RotkiApp } from '../../pages/rotki-app';
 
 const enabled = process.env.ROTKI_ACCOUNTING_UPDATE === 'True';
 
+async function openAnnualClose(page: Page): Promise<void> {
+  await RotkiApp.navigateTo(page, 'history', 'history-pnl');
+  await expect(page.getByTestId('pnl-annual-close')).toHaveCount(0);
+  await page.getByTestId('pnl-annual-setup').click();
+  const toggle = page.getByTestId('annual-close-switch').getByRole('checkbox');
+  await expect(toggle).not.toBeChecked();
+  await toggle.check();
+  await page.getByTestId('annual-close-open').click();
+  await expect(page.getByTestId('annual-form')).toBeVisible();
+}
+
 async function upload(page: Page, field: string, csv: string): Promise<void> {
   const section = page.getByTestId(`annual-${field}-csv`);
   await section.locator('input[type=file]').setInputFiles({
@@ -92,19 +103,54 @@ test.describe('annual close', () => {
       const response = await ctx.sharedRequest.get(`${backendUrl}/api/1/annual-close`);
       expect(response.status()).toBe(404);
       expect(await response.json()).toMatchObject({ message: 'Annual close is disabled' });
+      await page.goto('/#/settings/accounting');
+      await expect(page.getByTestId('settings-search')).toBeVisible();
+      await expect(page.getByTestId('annual-close-switch')).toHaveCount(0);
     });
   });
 
   test.describe('with the accounting update', () => {
     test.skip(!enabled, 'Run with ROTKI_ACCOUNTING_UPDATE=True on both the app and backend');
 
-    test.beforeEach(async () => {
+    test('finds annual close by purpose and redirects bookmarks without opting in', async () => {
+      const annualRequests: string[] = [];
+      page.on('request', (request) => {
+        if (request.url().includes('/api/1/annual-close'))
+          annualRequests.push(request.method());
+      });
+      const toggle = page.getByTestId('annual-close-switch').getByRole('checkbox');
+      for (const term of ['company accounting', 'moving average cost']) {
+        await page.keyboard.press('ControlOrMeta+/');
+        await page.getByPlaceholder('Search pages, settings and assets…').fill(term);
+        await page.getByRole('option').filter({ hasText: 'Annual close' }).click();
+        await expect(toggle).toBeInViewport();
+        await expect(toggle).not.toBeChecked();
+        await expect(page.getByTestId('annual-close-open')).toHaveCount(0);
+        await page.getByTestId('wallet-based-cost-tracking-switch').scrollIntoViewIfNeeded();
+        await expect(toggle).not.toBeInViewport();
+      }
+      const search = page.getByTestId('settings-search');
+      await search.click();
+      await search.locator('input').fill('year end');
+      await page.getByRole('option').filter({ hasText: 'Company accounting' }).click();
+      await expect(toggle).toBeInViewport();
+      await page.goto('/#/history/pnl/annual');
+      await expect(page).toHaveURL(/#\/settings\/accounting\/?#setting-annual-close$/);
+      await expect(toggle).not.toBeChecked();
+      await expect(page.getByTestId('annual-form')).toHaveCount(0);
+      expect(annualRequests).toEqual([]);
+      expect((await ctx.sharedRequest.get(`${backendUrl}/api/1/annual-close`)).status()).toBe(404);
+
+      await toggle.check();
+      await expect(page.getByTestId('annual-close-open')).toBeVisible();
       await RotkiApp.navigateTo(page, 'history', 'history-pnl');
       await page.getByTestId('pnl-annual-close').click();
       await expect(page.getByTestId('annual-form')).toBeVisible();
+      expect(annualRequests).toEqual(['GET']);
     });
 
     test('blocks approval when the opening positions and cost schedule disagree', async () => {
+      await openAnnualClose(page);
       await opening(page, 3);
       await page.getByTestId('annual-calculate').click();
       await expect(page.getByTestId('annual-blocking')).toBeVisible();
@@ -115,6 +161,7 @@ test.describe('annual close', () => {
 
     test('recovers the same write-down from an approved close and its exported balances', async () => {
       test.setTimeout(TEST_TIMEOUT_STANDARD);
+      await openAnnualClose(page);
       const metrics = page.getByTestId('annual-review').locator('dl');
 
       await opening(page, 2);
@@ -144,6 +191,15 @@ test.describe('annual close', () => {
       await checkApprovedSchedules(directory);
 
       await page.reload();
+      await expect(page.getByTestId('annual-status')).toHaveText('Approved');
+      await page.getByTestId('annual-close-settings').click();
+      const toggle = page.getByTestId('annual-close-switch').getByRole('checkbox');
+      await toggle.uncheck();
+      await expect(toggle).toBeEnabled();
+      await expect(page.getByTestId('annual-close-open')).toHaveCount(0);
+      expect((await ctx.sharedRequest.get(`${backendUrl}/api/1/annual-close`)).status()).toBe(404);
+      await toggle.check();
+      await page.getByTestId('annual-close-open').click();
       await expect(page.getByTestId('annual-status')).toHaveText('Approved');
       const parent = `2022 · Revision #${identifier}`;
       await expect(page.getByRole('heading', { name: parent, exact: true })).toBeVisible();

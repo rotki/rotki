@@ -359,6 +359,18 @@
     "wallet": "Wallet"
   },
   "accounting_settings": {
+    "annual_close": {
+      "description": "Carry balances forward, review a calendar year in EUR and export reports for your accountant.",
+      "disabled": "Annual close is off for this profile. Open Annual close settings to enable it.",
+      "enable": "Enable annual close for this profile",
+      "hint": "Annual close uses moving average cost. It leaves your Realized PnL settings unchanged. Turning it off keeps saved reports.",
+      "keywords": "annual close, year end, year-end, yearly, company accounting, business accounting, corporate accounting, accountant, moving average cost, opening balances, closing balances, carry forward",
+      "open": "Open annual close",
+      "saving": "Saving annual close preference…",
+      "settings": "Annual close settings",
+      "setup": "Set up annual close",
+      "title": "Company accounting"
+    },
     "cost_basis": {
       "title": "Cost basis"
     },

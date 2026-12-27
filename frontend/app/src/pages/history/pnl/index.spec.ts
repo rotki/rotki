@@ -13,6 +13,7 @@ import { ACCOUNTING_UPDATE_ROUTES } from '@/modules/core/common/feature-flags';
 import AccountingAssistant from '@/modules/history/data-issues/components/AccountingAssistant.vue';
 import { CustomRangeError } from '@/modules/history/pnl/pnl-period';
 import { usePnlReviewStore } from '@/modules/history/pnl/use-pnl-review-store';
+import { useSettingsRepo } from '@/modules/settings/settings-repo';
 import { Quarter } from '@/modules/settings/types/frontend-settings';
 import { ProcessingState } from '@/modules/statistics/historical-balances/use-historical-balances-processing';
 import PnlReportPage from '@/pages/history/pnl/index.vue';
@@ -258,14 +259,32 @@ describe('history pnl report page', () => {
     return mount(PnlReportPage, { global: { stubs: PAGE_STUBS } });
   }
 
-  it('should link to the guarded annual close page only when accounting updates are enabled', () => {
+  it('should hide both annual links outside the new accounting build even for opted-in profiles', () => {
     vi.stubEnv('VITE_ACCOUNTING_UPDATE', '');
-    expect(mountPage().find('[data-testid="pnl-annual-close"]').exists()).toBe(false);
+    const repo = useSettingsRepo();
+    repo.updateAccounting({ ...repo.accounting, annualCloseEnabled: true });
+    const page = mountPage();
+    expect(page.find('[data-testid="pnl-annual-setup"]').exists()).toBe(false);
+    expect(page.find('[data-testid="pnl-annual-close"]').exists()).toBe(false);
+    expect(ACCOUNTING_UPDATE_ROUTES.has('/history/pnl/annual')).toBe(true);
+  });
+
+  it('should link to setup until this profile enables annual close', async () => {
     vi.stubEnv('VITE_ACCOUNTING_UPDATE', 'true');
     const page = mountPage();
+    expect(page.get('[data-testid="pnl-annual-setup"]').text()).toBe('accounting_settings.annual_close.setup');
+    expect(page.find('[data-testid="pnl-annual-close"]').exists()).toBe(false);
+    expect(page.findAllComponents(RouterLinkStub).map(link => link.props('to'))).toContainEqual({
+      hash: '#setting-annual-close',
+      name: '/settings/accounting/',
+    });
+
+    const repo = useSettingsRepo();
+    repo.updateAccounting({ ...repo.accounting, annualCloseEnabled: true });
+    await nextTick();
+    expect(page.find('[data-testid="pnl-annual-setup"]').exists()).toBe(false);
     expect(page.get('[data-testid="pnl-annual-close"]').text()).toBe('history.annual_close.title');
     expect(page.findAllComponents(RouterLinkStub).map(link => link.props('to'))).toContainEqual({ name: '/history/pnl/annual' });
-    expect(ACCOUNTING_UPDATE_ROUTES.has('/history/pnl/annual')).toBe(true);
   });
 
   it('should pass the loaded report and period to the account breakdown and disable expansion while loading', async () => {
