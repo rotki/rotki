@@ -754,9 +754,9 @@ class APIServer:
         Returning a Response short-circuits the request; returning None lets it
         proceed as normal.
         """
-        view_class = getattr(
-            self.flask_app.view_functions.get(request.endpoint or ''), 'view_class', None,
-        )
+        view_class = None
+        if (endpoint := request.endpoint) is not None:
+            view_class = getattr(self.flask_app.view_functions.get(endpoint), 'view_class', None)
         # Redirects and routing errors have no view. Check the decoded path without
         # relying on an exact prefix, since even an extra slash can prevent a match.
         annual_close = view_class in (
