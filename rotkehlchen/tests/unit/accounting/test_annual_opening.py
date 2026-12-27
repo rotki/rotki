@@ -7,8 +7,9 @@ from rotkehlchen.constants.assets import A_WETH
 from rotkehlchen.errors.misc import InputError
 from rotkehlchen.fval import FVal
 from rotkehlchen.tasks.historical_balances import Bucket
+from rotkehlchen.tests.utils.annual_close import ANNUAL_CLOSE_MARKS
 
-pytestmark = pytest.mark.accounting_update
+pytestmark = ANNUAL_CLOSE_MARKS
 
 POSITIONS: Final = (
     'location,address,asset,amount,eur cost basis\r\n'

@@ -21,12 +21,13 @@ from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.locations.constants import LOCATION_ETHEREUM
 from rotkehlchen.tasks.historical_balances import Bucket
+from rotkehlchen.tests.utils.annual_close import ANNUAL_CLOSE_MARKS
 from rotkehlchen.types import BTCTxId, TimestampMS, deserialize_evm_tx_hash
 
 if TYPE_CHECKING:
     from rotkehlchen.db.dbhandler import DBHandler
 
-pytestmark = pytest.mark.accounting_update
+pytestmark = ANNUAL_CLOSE_MARKS
 
 EVM_TX: Final = '0x' + 'ab' * 32
 BTC_TX: Final = 'c3' * 32

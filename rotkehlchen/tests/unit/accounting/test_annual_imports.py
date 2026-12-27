@@ -14,8 +14,9 @@ from rotkehlchen.chain.substrate.utils import KUSAMA_SS58_FORMAT
 from rotkehlchen.constants import ONE
 from rotkehlchen.errors.misc import InputError
 from rotkehlchen.tasks.historical_balances import Bucket
+from rotkehlchen.tests.utils.annual_close import ANNUAL_CLOSE_MARKS
 
-pytestmark = pytest.mark.accounting_update
+pytestmark = ANNUAL_CLOSE_MARKS
 
 _RECEIPT: Final = Movement(
     'receipt', 1704067202, ONE, None, Bucket('ethereum', 'A', None, 'ETH'),

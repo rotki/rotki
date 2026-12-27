@@ -23,12 +23,13 @@ from rotkehlchen.history.events.structures.base import HistoryEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.locations.constants import LOCATION_KUSAMA
 from rotkehlchen.tasks.historical_balances import Bucket
+from rotkehlchen.tests.utils.annual_close import ANNUAL_CLOSE_MARKS
 from rotkehlchen.types import TimestampMS
 
 if TYPE_CHECKING:
     from rotkehlchen.db.dbhandler import DBHandler
 
-pytestmark = pytest.mark.accounting_update
+pytestmark = ANNUAL_CLOSE_MARKS
 
 _START: Final = 1704067200
 _END: Final = 1735689600

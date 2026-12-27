@@ -16,6 +16,7 @@ from rotkehlchen.chain.substrate.utils import KUSAMA_SS58_FORMAT
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.errors.misc import InputError
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
+from rotkehlchen.tests.utils.annual_close import ANNUAL_CLOSE_MARKS
 from rotkehlchen.tests.utils.api import (
     api_url_for,
     assert_error_response,
@@ -30,7 +31,7 @@ if TYPE_CHECKING:
     from rotkehlchen.db.dbhandler import DBHandler
 
 pytestmark = [
-    pytest.mark.accounting_update,
+    *ANNUAL_CLOSE_MARKS,
     pytest.mark.parametrize('db_settings', [{'annual_close_enabled': True}]),
 ]
 

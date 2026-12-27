@@ -14,9 +14,10 @@ from rotkehlchen.fval import FVal
 from rotkehlchen.history.price import PriceHistorian
 from rotkehlchen.history.types import HistoricalPrice, HistoricalPriceOracle
 from rotkehlchen.tasks.historical_balances import Bucket
+from rotkehlchen.tests.utils.annual_close import ANNUAL_CLOSE_MARKS
 from rotkehlchen.types import Price, Timestamp
 
-pytestmark = pytest.mark.accounting_update
+pytestmark = ANNUAL_CLOSE_MARKS
 
 WALLET: Final = Bucket('ethereum', 'A', None, 'ETH')
 OTHER: Final = Bucket('ethereum', 'B', None, 'ETH')

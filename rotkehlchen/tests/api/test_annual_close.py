@@ -25,12 +25,12 @@ from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.settings import ModifiableDBSettings
 from rotkehlchen.errors.asset import UnknownAsset
 from rotkehlchen.errors.cause import FailureCause
-from rotkehlchen.feature_flags import ROTKI_ACCOUNTING_UPDATE
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.logging import TRACE
 from rotkehlchen.tests.fixtures.rotkehlchen import patch_no_op_unlock
+from rotkehlchen.tests.utils.annual_close import ANNUAL_CLOSE_MARKS, disable_annual_close_build
 from rotkehlchen.tests.utils.api import (
     api_url_for,
     assert_error_async_response,
@@ -53,7 +53,8 @@ if TYPE_CHECKING:
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.drivers.sqlite import DBCursor
 
-pytestmark = pytest.mark.accounting_update
+pytestmark = ANNUAL_CLOSE_MARKS
+
 
 _CLOSE_PRICE: Final[dict[str, str | int]] = {
     'asset': 'ETH', 'timestamp': 1735689600, 'price': '8.00', 'reason': 'Closing price',
@@ -1258,7 +1259,7 @@ def test_annual_close_revoked_task_outcome(
     url = api_url_for(server, 'specific_async_tasks_resource', task_id=task_id)
     with monkeypatch.context() as changes:
         if revocation == 'build':
-            changes.delenv(ROTKI_ACCOUNTING_UPDATE)
+            disable_annual_close_build(changes)
         elif revocation == 'unloaded':
             changes.setattr(rest_api.rotkehlchen, 'user_is_logged_in', False)
         elif revocation == 'closed_db':
@@ -1311,11 +1312,11 @@ def test_annual_close_task_keeps_uninterrupted_access(rotkehlchen_api_server: AP
     assert outcome['result']['inputs']['notes'] == 'fictional memo'
 
 
-@pytest.mark.parametrize('disable_build', [False, True])
+@pytest.mark.parametrize('revocation', ['profile', 'build', 'final_check'])
 def test_annual_close_disable_during_poll(
         rotkehlchen_api_server: APIServer,
         monkeypatch: pytest.MonkeyPatch,
-        disable_build: bool,
+        revocation: str,
 ) -> None:
     """A slow poll claims its result once and loses access if disabled while serializing."""
     server = rotkehlchen_api_server
@@ -1330,13 +1331,16 @@ def test_annual_close_disable_during_poll(
     check_access = rest_api.check_annual_close_access
     serialize = rest._serialize_task_outcome
 
-    def unlocked_check() -> FailResult | None:
+    def unlocked_check(access: object) -> FailResult | None:
         assert rest_api.task_lock.acquire(blocking=False)
         rest_api.task_lock.release()
-        return check_access()
+        if revocation == 'final_check' and check.call_count == 2:
+            serializing.set()
+            assert resume.wait(timeout=10)
+        return check_access(access)
 
     def pause_on_success(result: ApiResult) -> dict[str, Any]:
-        if result.status == HTTPStatus.OK:
+        if revocation != 'final_check' and result.status == HTTPStatus.OK:
             serializing.set()
             assert resume.wait(timeout=10)
         return serialize(result)
@@ -1349,15 +1353,17 @@ def test_annual_close_disable_during_poll(
         poll = executor.submit(requests.get, url)
         try:
             assert serializing.wait(timeout=10)
-            check.assert_called_once()
+            assert check.call_count == (2 if revocation == 'final_check' else 1)
             assert_error_response(
                 requests.get(url, timeout=5), status_code=HTTPStatus.NOT_FOUND,
                 contained_in_msg='No task', result_exists=True,
             )
-            if disable_build:
-                monkeypatch.delenv(ROTKI_ACCOUNTING_UPDATE)
+            if revocation == 'build':
+                disable_annual_close_build(monkeypatch)
             else:
                 _set_annual_close(server, False)
+                if revocation == 'final_check':
+                    _set_annual_close(server, True)
         finally:
             resume.set()
         response = poll.result(timeout=10)
@@ -1801,8 +1807,8 @@ def test_annual_close_access_before_validation(
         monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A disabled close must not parse, look up an asset or enqueue work before refusing."""
-    if not accounting_enabled:
-        monkeypatch.delenv(ROTKI_ACCOUNTING_UPDATE)
+    if start_with_logged_in_user and not accounting_enabled:
+        disable_annual_close_build(monkeypatch)
     url = api_url_for(rotkehlchen_api_server, 'annualcloseresource')
     rest_api = rotkehlchen_api_server.rest_api
     with (
@@ -1855,7 +1861,7 @@ def test_annual_close_access(
         monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     if start_with_logged_in_user:
-        monkeypatch.delenv(ROTKI_ACCOUNTING_UPDATE)
+        disable_annual_close_build(monkeypatch)
     _assert_annual_close_denied(rotkehlchen_api_server, logged_in=start_with_logged_in_user)
 
 

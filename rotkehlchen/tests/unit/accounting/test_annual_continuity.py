@@ -22,12 +22,13 @@ from rotkehlchen.locations.constants import LOCATION_ARBITRUM_ONE
 from rotkehlchen.tasks.historical_balances import process_historical_balances
 from rotkehlchen.tests.unit.accounting.test_annual_history import TEST_ADDR1, _event, _link, _store
 from rotkehlchen.tests.unit.accounting.test_annual_kusama import _entry
+from rotkehlchen.tests.utils.annual_close import ANNUAL_CLOSE_MARKS
 
 if TYPE_CHECKING:
     from rotkehlchen.db.dbhandler import DBHandler
 
 pytestmark = [
-    pytest.mark.accounting_update,
+    *ANNUAL_CLOSE_MARKS,
     pytest.mark.parametrize('db_settings', [{
         'annual_close_enabled': True, 'auto_create_profit_events': True,
     }]),

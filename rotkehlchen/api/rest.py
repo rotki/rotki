@@ -3950,9 +3950,8 @@ class RestAPI:
             return (
                 self.api_tasks_stop_reason is None and
                 self.rotkehlchen.data.logged_in and
-                access is self.rotkehlchen.data.db.annual_close_access and
                 not self.session_is_for_another_user() and
-                self.check_annual_close_access() is None
+                self.check_annual_close_access(access) is None
             )
 
         with self.session_usage() as usable, REDACT_SQL_BINDINGS.set(True):
