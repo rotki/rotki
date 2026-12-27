@@ -61,12 +61,14 @@ def test_finished_task_failures_carry_their_cause(rotkehlchen_api_server: APISer
     cancelled = MagicMock(
         task_id=9001,
         client_id=None,  # spawned without a client id, like the request reading it below
+        redact_api_payload=False,
         exception=TaskCancelledError(),
         cancellation_token=None,
     )
     died = MagicMock(
         task_id=9002,
         client_id=None,
+        redact_api_payload=False,
         exception=(error := ValueError('boom')),
         exc_info=(ValueError, error, None),
         cancellation_token=None,

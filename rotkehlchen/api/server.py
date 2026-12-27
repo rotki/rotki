@@ -12,7 +12,7 @@ from flask import Blueprint, Flask, Response, abort, g, request
 from flask.views import MethodView
 from flask_cors import CORS
 from webargs.flaskparser import parser
-from werkzeug.exceptions import BadRequest, NotFound
+from werkzeug.exceptions import BadRequest, MethodNotAllowed, NotFound
 
 from rotkehlchen.api.asgi import create_asgi_app
 from rotkehlchen.api.request_guards import host_is_loopback, origin_is_allowed
@@ -20,6 +20,7 @@ from rotkehlchen.api.result import (
     AUTH_REQUIRED,
     FailResult,
     api_response,
+    redacted_internal_error,
     request_field_failure,
 )
 from rotkehlchen.api.session_token import (
@@ -53,6 +54,9 @@ from rotkehlchen.api.v1.resources import (
     AllEvmChainsResource,
     AllLatestAssetsPriceResource,
     AllNamesResource,
+    AnnualCloseExportResource,
+    AnnualClosePreviewResource,
+    AnnualCloseResource,
     AssetIconsResource,
     AssetsDetailsResource,
     AssetsMappingResource,
@@ -362,6 +366,9 @@ URLS_V1: URLS = [
     ('/history/events/match/bridges', MatchBridgeTransactionsResource),
     ('/history/events/duplicates/customized', CustomizedEventDuplicatesResource),
     ('/history/actionable_items', HistoryActionableItemsResource),
+    ('/annual-close', AnnualCloseResource),
+    ('/annual-close/preview', AnnualClosePreviewResource),
+    ('/annual-close/<int:identifier>/export', AnnualCloseExportResource),
     ('/reports', AccountingReportsResource),
     (
         '/reports/<int:report_id>',
@@ -637,6 +644,7 @@ def handle_request_field_remote_error(error: RequestFieldRemoteError) -> Respons
 class APIServer:
 
     _api_prefix = '/api/1'
+    _annual_close_path: Final = re.compile(r'\bannual[-_]?close\b', re.IGNORECASE)
 
     # Routes reachable without a session cookie in the Docker cookie deployment, keyed
     # by (rule, method): what the SPA needs *before* it can obtain a cookie — the
@@ -657,8 +665,8 @@ class APIServer:
         (f'{_api_prefix}/users/<string:name>/authenticate', 'POST'),
     })
 
-    # Views whose GET has a side effect: writing to disk, or consuming state that only
-    # one reader gets (an async task's result, the held backend messages). The origin
+    # Guard whole annual ledgers and views whose GET writes to disk or consumes state
+    # that only one reader gets (an async task's result, the held backend messages). The origin
     # check below covers non-GET verbs only, and a cross-site page can send a GET or
     # HEAD without CORS (an <img>, a no-cors fetch). The frontend calls these with
     # fetch, which sends an Origin, so a cross-site browser request for them is refused
@@ -668,6 +676,8 @@ class APIServer:
     _cross_site_guarded_views: Final = frozenset({
         DBSnapshotsResource,
         AccountingReportExportResource,
+        AnnualCloseResource,
+        AnnualCloseExportResource,
         AsyncTasksResource,
         MessagesResource,
     })
@@ -712,6 +722,17 @@ class APIServer:
     @staticmethod
     def unhandled_exception(exception: Exception) -> Response:
         """ Flask.errorhandler when an exception wasn't correctly handled """
+        if getattr(g, 'redact_api_payload', False):
+            if isinstance(exception, MethodNotAllowed):
+                response = api_response(FailResult(
+                    exception.description,
+                    HTTPStatus.METHOD_NOT_ALLOWED,
+                    FailureCause.INVALID_INPUT,
+                ))
+                response.headers['Allow'] = ', '.join(sorted(exception.valid_methods or ()))
+                return response
+            return api_response(redacted_internal_error(exception))
+
         is_rotki_exception = exception.__class__.__module__.startswith('rotkehlchen.')
         if __debug__:
             logger.exception(exception)  # noqa: LOG004  -- this is an error handler
@@ -733,6 +754,18 @@ class APIServer:
         Returning a Response short-circuits the request; returning None lets it
         proceed as normal.
         """
+        view_class = getattr(
+            self.flask_app.view_functions.get(request.endpoint or ''), 'view_class', None,
+        )
+        # Redirects and routing errors have no view. Check the decoded path without
+        # relying on an exact prefix, since even an extra slash can prevent a match.
+        annual_close = view_class in (
+            AnnualCloseResource, AnnualClosePreviewResource, AnnualCloseExportResource,
+        )
+        g.redact_api_payload = (
+            annual_close or
+            (request.url_rule is None and self._annual_close_path.search(request.path) is not None)
+        )
         if self.loopback_hosts_only and not host_is_loopback(request.host):
             return api_response(FailResult(
                 'Requests to this host are not allowed',
@@ -753,12 +786,7 @@ class APIServer:
 
         if (
                 request.method in ('GET', 'HEAD') and
-                request.endpoint is not None and
-                getattr(
-                    self.flask_app.view_functions.get(request.endpoint),
-                    'view_class',
-                    None,
-                ) in self._cross_site_guarded_views and
+                view_class in self._cross_site_guarded_views and
                 not self._is_allowed_browser_get()
         ):
             return api_response(FailResult(
@@ -767,12 +795,16 @@ class APIServer:
                 FailureCause.FORBIDDEN,
             ))
 
-        # Some endpoints interpret an absent body as a request to delete all entries.
-        # Reject malformed JSON before dispatch, regardless of the logging level. Read
-        # before the session gate, so a request whose body is held back is judged against
-        # the user logged in once it has arrived, not the one logged in when it started.
+        # Read before the session gate so a delayed body is judged against the user
+        # logged in once it has arrived. Annual uploads are decoded after authentication
+        # and the feature gate. Other endpoints can interpret missing JSON as delete-all.
+        json_data = None
         try:
-            json_data = request.get_json() if request.is_json else None
+            if request.is_json:
+                if annual_close:
+                    request.get_data(cache=True)
+                else:
+                    json_data = request.get_json()
         except BadRequest:
             return api_response(FailResult(
                 'Invalid JSON body',
@@ -846,15 +878,15 @@ class APIServer:
             log.debug(
                 'start rotki api',
                 method=request.method,
-                path=request.path,
-                view_args=request.view_args,
-                query_string=request.query_string,
-                json_data=json_data,
+                path='redacted' if g.redact_api_payload else request.path,
+                view_args='redacted' if g.redact_api_payload else request.view_args,
+                query_string='redacted' if g.redact_api_payload else request.query_string,
+                json_data='redacted' if g.redact_api_payload else json_data,
             )
         return None
 
     def _is_allowed_browser_get(self) -> bool:
-        """Return whether a GET or HEAD may reach a view that has side effects.
+        """Return whether a GET or HEAD may reach a guarded view.
 
         Same-origin requests and requests without fetch metadata (non-browser clients)
         pass. A cross-site or same-site browser request passes only with an allowed
@@ -916,12 +948,14 @@ class APIServer:
 
         # Always pop the internal header so it never leaks to the client.
         log_result = response.headers.pop('rotki-log-result', 'True') == 'True'
+        if redact_payload := getattr(g, 'redact_api_payload', False):
+            response.cache_control.no_store = True
         # Only inspect the response body when debug logging is actually enabled.
         # In packaged builds the backend runs at CRITICAL, and even in DEBUG mode
         # avoid parsing/copying/repr()-formatting JSON payloads that cannot contain
         # any redacted key.
         if log.isEnabledFor(logging.DEBUG):
-            if not log_result:
+            if not log_result or redact_payload:
                 logged_result: Any = 'redacted'
             elif not response.is_json or response.direct_passthrough:
                 logged_result = None
@@ -932,9 +966,9 @@ class APIServer:
             log.debug(
                 'end rotki api',
                 method=request.method,
-                path=request.path,
-                view_args=request.view_args,
-                query_string=request.query_string,
+                path='redacted' if redact_payload else request.path,
+                view_args='redacted' if redact_payload else request.view_args,
+                query_string='redacted' if redact_payload else request.query_string,
                 status_code=response.status_code,
                 result=logged_result,
             )

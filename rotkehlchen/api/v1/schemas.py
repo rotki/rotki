@@ -1,8 +1,10 @@
 import logging
 import operator
+import re
 import tempfile
 import typing
 from contextvars import ContextVar
+from datetime import UTC, date, datetime
 from itertools import zip_longest
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, cast, get_args
@@ -14,6 +16,7 @@ from marshmallow import INCLUDE, Schema, fields, post_load, pre_load, validate, 
 from marshmallow.exceptions import ValidationError
 from werkzeug.datastructures import FileStorage
 
+from rotkehlchen.accounting.annual.types import OVERRIDE_TREATMENTS, TREATMENTS
 from rotkehlchen.accounting.cost_basis.pnl import RealizedPnlGroupBy
 from rotkehlchen.accounting.cost_basis.report import (
     DEFAULT_PNL_EXPORT_FILES,
@@ -169,6 +172,7 @@ from rotkehlchen.history.types import NOT_EXPOSED_SOURCES, HistoricalPriceOracle
 from rotkehlchen.icons import ALLOWED_ICON_EXTENSIONS
 from rotkehlchen.locations.chains import (
     BITCOIN_LOCATIONS,
+    BLOCKCHAIN_LOCATIONS,
     EVM_EVMLIKE_LOCATIONS,
 )
 from rotkehlchen.locations.constants import (
@@ -180,6 +184,7 @@ from rotkehlchen.locations.constants import (
     LOCATION_COINBASEPRIME,
     LOCATION_COINBASEPRO,
     LOCATION_KRAKEN,
+    LOCATION_SOLANA,
 )
 from rotkehlchen.locations.types import LocationIdentifier, LocationScope
 from rotkehlchen.logging import RotkehlchenLogsAdapter
@@ -956,6 +961,320 @@ class EventGroupPositionSchema(HistoryEventFilterSchema):
 
     def generate_fields_post_validation(self, data: dict[str, Any]) -> dict[str, Any]:
         return {'group_identifier': data['group_identifier']}
+
+
+_ANNUAL_CLOSE_ID: Final = validate.Range(min=1, max=2**63 - 1)
+_ANNUAL_CLOSE_DECIMAL: Final = validate.Regexp(
+    r'(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)\Z',
+    error='Expected a non-negative decimal string.',
+)
+_ANNUAL_CLOSE_KEY: Final = validate_predicate(lambda value: value != '' and value == value.strip())
+_ANNUAL_CLOSE_NONBLANK: Final = validate_predicate(lambda value: bool(value.strip()))
+_ANNUAL_CLOSE_BOOL: Final = validate_predicate(lambda value: isinstance(value, bool))
+_ANNUAL_CLOSE_PREVIEW_TEXT: Final = validate.Regexp(
+    r'[^\ud800-\udfff]*\Z', error='Expected valid Unicode text.',
+)
+_ANNUAL_CLOSE_HASH: Final = re.compile(r'0x[0-9a-f]{64}')
+_ANNUAL_CLOSE_KUSAMA_INDEX: Final = re.compile(
+    r'(?:0|[1-9][0-9]{0,19})-(?:0|[1-9][0-9]{0,19})\Z',
+)
+
+
+def _validate_annual_quantity(value: str) -> None:
+    _ANNUAL_CLOSE_DECIMAL(value)
+    if FVal(value) <= ZERO:
+        raise ValidationError('Expected a positive quantity.')
+
+
+def _validate_settlement_date(value: str) -> None:
+    try:
+        if date.fromisoformat(value).isoformat() == value:
+            return
+    except ValueError:
+        pass  # Both malformed dates and alternate ISO formats need the same field error.
+    raise ValidationError('Expected a valid calendar date in YYYY-MM-DD format.')
+
+
+class AnnualCloseQuerySchema(Schema):
+    identifier = fields.Integer(validate=_ANNUAL_CLOSE_ID)
+
+
+class AnnualCloseIdentifierSchema(Schema):
+    identifier = fields.Integer(required=True, strict=True, validate=_ANNUAL_CLOSE_ID)
+
+
+class AnnualCloseMappingSchema(Schema):
+    asset = fields.String(required=True, validate=_ANNUAL_CLOSE_KEY)
+    pool = fields.String(required=True, validate=_ANNUAL_CLOSE_KEY)
+
+    @validates_schema
+    def validate_pool(self, data: dict[str, Any], **_kwargs: Any) -> None:
+        pool = Asset(data['pool'])
+        if not pool.exists(query_packaged_db=False) or pool.identifier != data['pool']:
+            raise ValidationError('Expected a canonical asset identifier.', field_name='pool')
+
+
+class AnnualClosePriceSchema(Schema):
+    asset = fields.String(required=True, validate=_ANNUAL_CLOSE_KEY)
+    timestamp = fields.Integer(required=True, strict=True)
+    price = fields.String(required=True, validate=_ANNUAL_CLOSE_DECIMAL)
+    reason = fields.String(required=True, validate=_ANNUAL_CLOSE_NONBLANK)
+
+
+class AnnualCloseOverrideSchema(Schema):
+    ref = fields.String(required=True, validate=_ANNUAL_CLOSE_KEY)
+    treatment = fields.String(required=True, validate=validate.OneOf(OVERRIDE_TREATMENTS))
+    reason = fields.String(required=True, validate=_ANNUAL_CLOSE_NONBLANK)
+
+
+class AnnualCloseRuleSchema(Schema):
+    category = fields.String(required=True, validate=_ANNUAL_CLOSE_KEY)
+    contains = fields.String(required=True, validate=_ANNUAL_CLOSE_KEY)
+    treatment = fields.String(required=True, validate=validate.OneOf(TREATMENTS))
+    reason = fields.String(required=True, validate=_ANNUAL_CLOSE_KEY)
+
+
+class AnnualCloseSettlementSchema(Schema):
+    ref = fields.String(required=True, validate=_ANNUAL_CLOSE_KEY)
+    invoice = fields.String(required=True, validate=_ANNUAL_CLOSE_KEY)
+    date = fields.String(required=True, validate=_validate_settlement_date)
+    currency = fields.String(required=True, validate=_ANNUAL_CLOSE_KEY)
+    amount = fields.String(required=True, validate=_ANNUAL_CLOSE_DECIMAL)
+    booked_eur = fields.String(required=True, validate=_ANNUAL_CLOSE_DECIMAL)
+    fee_booked = fields.Raw(required=True, validate=_ANNUAL_CLOSE_BOOL)
+
+
+class _AnnualCloseInputSchema(Schema):
+    @pre_load
+    def check_known_fields(self, data: Any, **_kwargs: Any) -> Any:
+        # Marshmallow otherwise returns unknown keys verbatim, including private CSV text.
+        if isinstance(data, dict) and not data.keys() <= self.fields.keys():
+            raise ValidationError('Unknown annual close field.')
+        return data
+
+
+class _AnnualCloseYearSchema(_AnnualCloseInputSchema):
+    year = fields.Integer(required=True, strict=True, validate=validate.Range(min=1970, max=2099))
+    principal_protocols = fields.List(fields.String(
+        validate=(_ANNUAL_CLOSE_KEY, _ANNUAL_CLOSE_PREVIEW_TEXT),
+    ))
+
+    @validates_schema
+    def validate_protocols(self, data: dict[str, Any], **_kwargs: Any) -> None:
+        if len(protocols := data.get('principal_protocols', [])) != len(set(protocols)):
+            raise ValidationError('Duplicate protocol.', field_name='principal_protocols')
+
+
+class AnnualCloseKusamaFileSchema(_AnnualCloseInputSchema):
+    kind = fields.String(required=True, validate=validate.OneOf((
+        'relay', 'asset_hub', 'extrinsics', 'transfers',
+    )))
+    csv = fields.String(
+        required=True, validate=(_ANNUAL_CLOSE_NONBLANK, _ANNUAL_CLOSE_PREVIEW_TEXT),
+    )
+
+
+class AnnualClosePreviewSchema(_AnnualCloseYearSchema):
+    payments_csv = fields.String(validate=(_ANNUAL_CLOSE_NONBLANK, _ANNUAL_CLOSE_PREVIEW_TEXT))
+    payment_column = fields.String(validate=(_ANNUAL_CLOSE_KEY, _ANNUAL_CLOSE_PREVIEW_TEXT))
+    kusama_files = fields.List(
+        fields.Nested(AnnualCloseKusamaFileSchema), validate=validate.Length(min=1),
+    )
+    kusama_address = fields.String(validate=(_ANNUAL_CLOSE_KEY, _ANNUAL_CLOSE_PREVIEW_TEXT))
+
+    @post_load
+    def select_source(self, data: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
+        if ('payments_csv' in data) == ('kusama_files' in data):
+            raise ValidationError('Provide exactly one of payments_csv and kusama_files.')
+        if 'payments_csv' in data:
+            if 'kusama_address' in data:
+                raise ValidationError('kusama_address requires kusama_files.')
+            data.setdefault('payment_column', 'External ID')
+        elif 'payment_column' in data:
+            raise ValidationError('payment_column requires payments_csv.')
+        return data
+
+
+class AnnualClosePaymentSchema(_AnnualCloseInputSchema):
+    location = fields.String(required=True, validate=validate.OneOf(BLOCKCHAIN_LOCATIONS))
+    tx_hash = fields.String(required=True, validate=_ANNUAL_CLOSE_KEY)
+    ref = fields.String(required=True, validate=_ANNUAL_CLOSE_NONBLANK)
+    asset = fields.String(required=True, validate=_ANNUAL_CLOSE_KEY)
+    amount = fields.String(required=True, validate=_validate_annual_quantity)
+    address = fields.String(required=True)
+    timestamp = fields.Integer(required=True, strict=True)
+
+    @validates_schema
+    def validate_transaction(self, data: dict[str, Any], **_kwargs: Any) -> None:
+        tx_hash = data['tx_hash']
+        if data['location'] == LOCATION_SOLANA:
+            if tx_hash.isascii() and 64 <= len(tx_hash) <= 88:
+                try:
+                    SolanaSignatureField.deserialize_string_value(tx_hash)
+                except DeserializationError:
+                    pass  # The deserialization error can include the submitted signature.
+                else:
+                    return
+        elif data['location'] in BITCOIN_LOCATIONS:
+            if re.fullmatch(r'[0-9a-f]{64}', tx_hash):
+                return
+        elif _ANNUAL_CLOSE_HASH.fullmatch(tx_hash):
+            return
+        raise ValidationError(
+            'Invalid transaction reference for this location.', field_name='tx_hash',
+        )
+
+
+class AnnualCloseKusamaSchema(_AnnualCloseInputSchema):
+    network = fields.String(required=True, validate=validate.OneOf(('relay', 'asset_hub')))
+    kind = fields.String(required=True, validate=validate.OneOf((
+        'reward', 'fee', 'grant', 'receipt', 'send',
+    )))
+    address = fields.String(required=True, validate=validate_predicate(
+        lambda value: len(value) <= 48 and is_valid_substrate_address(
+            chain=SupportedBlockchain.KUSAMA, value=value,
+        ),
+    ))
+    reference = fields.String(required=True, validate=_ANNUAL_CLOSE_KEY)
+    extrinsic_index = fields.String(validate=validate.Regexp(
+        _ANNUAL_CLOSE_KUSAMA_INDEX,
+        error='Expected a canonical block-extrinsic index such as 120-3.',
+    ))
+    timestamp = fields.Integer(required=True, strict=True)
+    amount = fields.String(required=True, validate=_validate_annual_quantity)
+
+    @validates_schema
+    def validate_reference(self, data: dict[str, Any], **_kwargs: Any) -> None:
+        if data['kind'] == 'reward':
+            if 'extrinsic_index' in data:
+                raise ValidationError(
+                    'Omit extrinsic_index for rewards.', field_name='extrinsic_index',
+                )
+            index, _, event = data['reference'].partition('?event=')
+            if (
+                    not _ANNUAL_CLOSE_KUSAMA_INDEX.fullmatch(index) or
+                    not _ANNUAL_CLOSE_KUSAMA_INDEX.fullmatch(event) or
+                    index.partition('-')[0] != event.partition('-')[0]
+            ):
+                raise ValidationError('Invalid Kusama reward reference.', field_name='reference')
+        elif data['network'] != 'relay':
+            raise ValidationError('Asset Hub records must be rewards.', field_name='network')
+        elif not _ANNUAL_CLOSE_HASH.fullmatch(data['reference']):
+            raise ValidationError('Invalid Kusama extrinsic hash.', field_name='reference')
+        elif 'extrinsic_index' not in data:
+            raise ValidationError(
+                'Missing Kusama extrinsic index.', field_name='extrinsic_index',
+            )
+
+
+class AnnualCloseCalculateSchema(_AnnualCloseYearSchema):
+    """Keep the original decimal strings and omitted fields in the saved inputs."""
+    parent_id = fields.Integer(strict=True, validate=_ANNUAL_CLOSE_ID)
+    compare_to = fields.Integer(strict=True, validate=_ANNUAL_CLOSE_ID)
+    positions_csv = fields.String()
+    costs_csv = fields.String()
+    opening_change_reason = fields.String(validate=(
+        _ANNUAL_CLOSE_NONBLANK, validate.Length(max=2000),
+    ))
+    allow_opening_rounding = fields.Raw(validate=_ANNUAL_CLOSE_BOOL)
+    adjustments_csv = fields.String()
+    policy = fields.String(validate=validate.OneOf(('cost', 'lower_of_cost', 'annual_reset')))
+    pool_custody = fields.Raw(validate=_ANNUAL_CLOSE_BOOL)
+    same_pool_swap = fields.String(validate=validate.OneOf(('carry', 'market')))
+    threshold = fields.String(validate=_ANNUAL_CLOSE_DECIMAL)
+    mappings = fields.List(fields.Nested(AnnualCloseMappingSchema))
+    prices = fields.List(fields.Nested(AnnualClosePriceSchema))
+    prices_csv = fields.String()
+    payments = fields.List(fields.Nested(AnnualClosePaymentSchema))
+    kusama = fields.List(fields.Nested(AnnualCloseKusamaSchema))
+    overrides = fields.List(fields.Nested(AnnualCloseOverrideSchema))
+    overrides_csv = fields.String()
+    rules = fields.List(fields.Nested(AnnualCloseRuleSchema))
+    settlements = fields.List(fields.Nested(AnnualCloseSettlementSchema))
+    notes = fields.String()
+    async_query = fields.Raw(load_default=False, validate=_ANNUAL_CLOSE_BOOL)
+
+    @validates_schema
+    def validate_schema(self, data: dict[str, Any], **_kwargs: Any) -> None:
+        has_positions = bool(data.get('positions_csv', '').strip())
+        if (
+                ('positions_csv' in data) != ('costs_csv' in data) or
+                has_positions != bool(data.get('costs_csv', '').strip())
+        ):
+            raise ValidationError('Provide positions_csv and costs_csv together.')
+        if 'opening_change_reason' in data:
+            if 'parent_id' not in data or not has_positions:
+                raise ValidationError(
+                    'An opening correction requires parent_id and both non-empty opening CSVs.',
+                    field_name='opening_change_reason',
+                )
+        elif 'parent_id' in data and 'positions_csv' in data:
+            raise ValidationError(
+                'Provide a reason to combine parent_id with opening CSVs.',
+                field_name='opening_change_reason',
+            )
+        if 'allow_opening_rounding' in data and not has_positions:
+            raise ValidationError(
+                'Rounding is only available for CSV openings.',
+                field_name='allow_opening_rounding',
+            )
+        if 'threshold' in data and FVal(data['threshold']) > ONE:
+            raise ValidationError('Expected a fraction between 0 and 1.', field_name='threshold')
+        for field, key in (
+                ('mappings', operator.itemgetter('asset')),
+                ('prices', operator.itemgetter('asset', 'timestamp')),
+                ('overrides', operator.itemgetter('ref')),
+                ('settlements', operator.itemgetter('ref')),
+                ('payments', operator.itemgetter('ref')),
+                ('payments', operator.itemgetter('location', 'tx_hash')),
+        ):
+            if len(entries := data.get(field, [])) != len({key(entry) for entry in entries}):
+                raise ValidationError('Duplicate entry.', field_name=field)
+
+        if data.get('payments'):
+            selected = {entry['ref'] for entry in data['payments']}
+            if any(
+                    entry['ref'] in selected
+                    for field in ('overrides', 'settlements') for entry in data.get(field, [])
+            ):
+                raise ValidationError(
+                    'A payment cannot also have an override or settlement.', field_name='payments',
+                )
+
+        if data.get('prices') or data.get('payments') or data.get('kusama'):
+            start = datetime(data['year'], 1, 1, tzinfo=UTC).timestamp()
+            end = datetime(data['year'] + 1, 1, 1, tzinfo=UTC).timestamp()
+            for field in ('payments', 'kusama'):
+                if any(not start <= row['timestamp'] < end for row in data.get(field, [])):
+                    raise ValidationError(
+                        'Use a timestamp in Unix seconds within the selected UTC year.',
+                        field_name=field,
+                    )
+            if any(not start <= entry['timestamp'] <= end for entry in data.get('prices', [])):
+                raise ValidationError(
+                    'Use Unix seconds within the year or at the next January 1 midnight UTC.',
+                    field_name='prices',
+                )
+
+    @validates_schema
+    def validate_kusama(self, data: dict[str, Any], **_kwargs: Any) -> None:
+        seen: set[tuple[str, str, str]] = set()
+        extrinsics: dict[str, tuple[str, int, str]] = {}
+        hashes: dict[str, str] = {}
+        for row in data.get('kusama', []):
+            if row['kind'] == 'reward':
+                reference = row['reference'].partition('?event=')[2]
+            else:
+                reference = row['reference']
+                identity = (row['address'], row['timestamp'], row['extrinsic_index'])
+                if (
+                        extrinsics.setdefault(reference, identity) != identity or
+                        hashes.setdefault(row['extrinsic_index'], reference) != reference
+                ):
+                    raise ValidationError('Conflicting Kusama extrinsic.', field_name='kusama')
+            if (key := (row['network'], row['kind'], reference)) in seen:
+                raise ValidationError('Duplicate entry.', field_name='kusama')
+            seen.add(key)
 
 
 class RealizedPnlSchema(HistoryEventFilterSchema):

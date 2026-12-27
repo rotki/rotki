@@ -8,12 +8,13 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import TYPE_CHECKING, Any, Literal
 
 from flask import Blueprint, Request, Response, request as flask_request
-from marshmallow import Schema, ValidationError, fields
+from marshmallow import RAISE, Schema, ValidationError, fields
 from marshmallow.utils import missing
 from webargs.flaskparser import parser, use_kwargs
 from webargs.multidictproxy import MultiDictProxy
-from werkzeug.exceptions import RequestEntityTooLarge
+from werkzeug.exceptions import BadRequest, RequestEntityTooLarge
 
+from rotkehlchen.api.rest import accounting_update_required
 from rotkehlchen.api.result import (
     AUTH_REQUIRED,
     NOT_LOGGED_IN,
@@ -36,6 +37,10 @@ from rotkehlchen.api.v1.schemas import (
     AddressbookInsertSchema,
     AddressbookUpdateSchema,
     AllBalancesQuerySchema,
+    AnnualCloseCalculateSchema,
+    AnnualCloseIdentifierSchema,
+    AnnualClosePreviewSchema,
+    AnnualCloseQuerySchema,
     AppInfoSchema,
     AssetIconUploadSchema,
     AssetResetRequestSchema,
@@ -258,6 +263,7 @@ from rotkehlchen.chain.accounts import OptionalBlockchainAccount, SingleBlockcha
 from rotkehlchen.chain.bitcoin.xpub import XpubData
 from rotkehlchen.chain.evm.types import EvmIndexer, NodeName, WeightedNode
 from rotkehlchen.constants.location_details import LOCATION_DETAILS
+from rotkehlchen.db.drivers.sqlite import REDACT_SQL_BINDINGS
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import RequestFieldRemoteError
 from rotkehlchen.globaldb.handler import GlobalDBHandler
@@ -318,6 +324,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
     from types import EllipsisType
 
+    from flask.typing import ResponseReturnValue
     from werkzeug.datastructures import FileStorage
 
     from rotkehlchen.accounting.cost_basis.pnl import RealizedPnlGroupBy
@@ -3701,6 +3708,60 @@ class EventGroupPositionResource(BaseMethodView):
             group_identifier=group_identifier,
             filter_query=filter_query,
         )
+
+
+class _AnnualCloseResource(BaseMethodView):
+    """Apply the access checks and SQL privacy scope before any annual schema runs."""
+
+    @require_loggedin_user()
+    @accounting_update_required('Annual close is disabled', response=True)
+    def dispatch_request(self, **kwargs: Any) -> ResponseReturnValue:
+        if flask_request.is_json:
+            try:
+                flask_request.get_json()
+            except BadRequest:
+                return api_response(FailResult(
+                    'Invalid JSON body', HTTPStatus.BAD_REQUEST, FailureCause.INVALID_INPUT,
+                ))
+        with REDACT_SQL_BINDINGS.set(True):
+            return super().dispatch_request(**kwargs)
+
+
+class AnnualCloseResource(_AnnualCloseResource):
+    get_schema = AnnualCloseQuerySchema()
+    put_schema = AnnualCloseCalculateSchema()
+    post_schema = AnnualCloseIdentifierSchema()
+
+    @use_kwargs(get_schema, location='query', unknown=RAISE)
+    def get(self, identifier: int | None = None) -> Response:
+        return self.rest_api.get_annual_close(identifier=identifier)
+
+    @parser.use_args(put_schema, location='json')
+    def put(self, inputs: dict[str, Any]) -> Response:
+        return self.rest_api.calculate_annual_close(
+            async_query=inputs.pop('async_query'),
+            inputs=inputs,
+        )
+
+    @use_kwargs(post_schema, location='json')
+    def post(self, identifier: int) -> Response:
+        return self.rest_api.approve_annual_close(identifier=identifier)
+
+
+class AnnualClosePreviewResource(_AnnualCloseResource):
+    post_schema = AnnualClosePreviewSchema()
+
+    @parser.use_args(post_schema, location='json')
+    def post(self, inputs: dict[str, Any]) -> Response:
+        return self.rest_api.preview_annual_close(inputs=inputs)
+
+
+class AnnualCloseExportResource(_AnnualCloseResource):
+    get_schema = AnnualCloseIdentifierSchema()
+
+    @use_kwargs(get_schema, location='view_args')
+    def get(self, identifier: int) -> Response:
+        return self.rest_api.export_annual_close(identifier=identifier)
 
 
 class RealizedPnlResource(BaseMethodView):

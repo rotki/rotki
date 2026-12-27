@@ -2523,6 +2523,7 @@ Cancel ongoing async tasks
       :statuscode 400: Provided JSON is in some way malformed.
       :statuscode 401: No user is currently logged in
       :statuscode 404: There is no task with the given task id.
+      :statuscode 409: The annual close has started committing. Continue polling for its result.
       :statuscode 500: Internal rotki error
 
 
@@ -15159,6 +15160,381 @@ Export the PnL report of history events
    :statuscode 404: The accounting update is not enabled.
    :statuscode 409: The cost basis is waiting to be processed. The files could not be written.
    :statuscode 500: Internal rotki error.
+
+
+Annual close revisions
+======================
+
+These endpoints require a logged-in user and ``ROTKI_ACCOUNTING_UPDATE=True``.
+The server checks authentication first. When the feature is disabled, a
+logged-in request returns HTTP 404 before JSON decoding or schema validation.
+Each calculation saves a new revision in the encrypted user database. Its inputs,
+prices, journal and results stay fixed when history, mappings or prices change.
+All timestamps are Unix seconds in UTC. Quantities and monetary values are decimal
+strings. Monetary values are in EUR unless an invoice specifies another currency.
+Annual close responses use ``Cache-Control: no-store``, including routing and
+validation errors. The API redacts request and response data in debug logs
+and SQL bindings in trace logs during validation and calculation, including
+asynchronous tasks.
+
+.. http:get:: /api/(version)/annual-close
+
+   Without an identifier, returns a list of summaries, newest revision first.
+   For example, ``GET /api/1/annual-close?identifier=12`` returns the full detail
+   of revision 12.
+
+   :query int identifier: Optional positive revision ID.
+
+   Each summary has integer ``identifier``, ``year``, ``created_at`` and ``issue_count``,
+   an integer or null ``parent_id``, boolean ``approved``, string ``policy`` and
+   decimal string ``total_pnl``. The issue count includes non-blocking issues.
+
+   Detail adds ``inputs`` (the submitted PUT fields except ``async_query``) and
+   ``report``. The report includes a ``history_digest`` string for checking changes
+   before approval, plus ``event_pnl``, ``loss``, ``reversal`` and
+   ``total_pnl`` (event PnL minus loss plus reversal), along with these lists.
+
+   * ``opening_costs`` gives ``asset``, ``amount``, ``avg_cost``, ``original_avg_cost`` and
+     boolean ``depreciated`` for the opening inventory.
+   * ``pools`` gives ``asset``, ``amount``, ``cost``, ``avg_cost``, ``original_avg_cost``,
+     boolean ``depreciated``, nullable ``price``, ``price_source``, ``loss``, ``reversal``,
+     ``carry`` and ``outstanding``. The latter is the amount eligible for future recovery.
+     ``can_price`` identifies editable closing quotes. An unreconciled annual reset also
+     includes ``weighted_carry`` and ``recovery_issue``.
+   * ``positions`` gives ``location``, ``address``, ``protocol``, ``asset``, ``pool`` and ``amount``.
+     A tracked lending position can also include ``receipt_asset`` and ``receipt_amount``.
+   * ``journal`` gives a string ``ref``, integer ``timestamp``, ``location``, ``address``,
+     ``asset``, ``amount``, nullable ``price``, ``category``, ``notes``, ``pnl``, ``basis``
+     and ``proceeds`` for each entry. ``balance`` and ``cost`` are running totals for the pool.
+     ``source`` and ``destination`` identify the custody accounts. ``matched_ref``, ``wrapped_asset``
+     and ``wrapped_amount`` retain evidence for related events and principal movements.
+     ``mapped_receipt`` is true for a principal movement whose receipt token already
+     measures the underlying units. These tokens have no separate share balance.
+     For ``receipt_units`` entries, ``asset`` remains the original receipt token and
+     ``source`` or ``destination`` retains the raw account. These entries also give
+     ``receipt_protocol`` (string), ``receipt_underlying`` (asset identifier) and
+     ``receipt_delta`` (signed decimal string, positive for credits and negative for debits).
+     Once the principal and all its units have been fully released, a later deposit
+     establishes a new receipt position. The previous token cannot claim that principal.
+     Use the returned references as opaque strings. Respect ``can_override`` and ``can_price``.
+     To revise a decision or price supplied by CSV, edit the original CSV in the next request.
+   * ``issues`` gives ``ref``, ``message`` and boolean ``blocking``. Unclassified
+     movements with a known price also give ``value_eur``, largest first.
+   * ``comparison``, if requested, gives the baseline ``revision_id``, nullable
+     ``first_change`` journal reference, PnL deltas, counts ``changed_pools``,
+     ``changed_positions`` and ``changed_categories``, a ``changes`` list for pools
+     and categories and a ``positions`` list with before and after balances.
+     The first journal difference can be null when only the closing valuation changes.
+   * ``opening_changes`` appears only for an adjusted parent opening. It gives the
+     parent's ``revision_id``, integer counts ``changed_pools`` and ``changed_positions``,
+     and ``carry``, the total change in EUR carrying value. Each entry in ``changes``
+     has ``kind`` set to ``asset``, an asset ``name``, a ``change`` of ``added``,
+     ``removed`` or ``updated``, and signed decimal strings ``amount``, ``carry``
+     and ``outstanding``. All deltas are the replacement opening minus the approved
+     closing values, calculated before the year's movements. A custody change can
+     update a pool even when its total quantity and value stay the same.
+     The ``positions`` list uses the same format as ``comparison.positions``.
+     Each entry identifies ``pool``, ``location``, ``address``, ``protocol`` and ``asset``.
+     The ``before_`` and ``after_`` fields give ``amount``, ``receipt_asset`` and
+     ``receipt_amount`` for each side that exists.
+   * ``missing_prices`` gives ``asset`` and integer ``timestamp`` for required EUR quotes
+     that were unavailable.
+   * ``categories`` gives ``category`` and ``pnl``.
+   * ``settlements`` gives the submitted invoice fields, plus ``settlement_eur``
+     and ``difference`` from the booked amount. Both are null without a price.
+
+   :statuscode 200: The summaries or selected detail.
+   :statuscode 400: Invalid identifier.
+   :statuscode 401: No user is logged in.
+   :statuscode 404: Accounting update disabled or revision missing.
+   :statuscode 409: The stored revision is incomplete or inconsistent.
+
+.. http:post:: /api/(version)/annual-close/preview
+
+   Preview one source for the selected year before calculating a draft. This
+   synchronous JSON request reads local data and returns a ``result`` and
+   ``message``. It creates no task, revision or history entries. The CSV text is
+   discarded after preview. Show the proposed records for review, let the user
+   remove unwanted entries and require explicit confirmation before including
+   the remaining records in ``PUT /api/1/annual-close``.
+
+   :reqjson int year: From 1970 through 2099 inclusive.
+   :reqjson list[optional] principal_protocols: Unique, nonblank protocol identifiers. Use the same selection for preview and calculation.
+   :reqjson string[optional] payments_csv: Payment CSV text. Supply exactly one of ``payments_csv`` and ``kusama_files``.
+   :reqjson string[optional] payment_column: Payment column header, default ``External ID``. Requires ``payments_csv``. The selected header must occur exactly once after trimming surrounding whitespace. Matching is case-sensitive. Unselected headers may repeat.
+   :reqjson list[optional] kusama_files: One or more objects with ``kind`` (``relay``, ``asset_hub``, ``extrinsics`` or ``transfers``) and ``csv`` text.
+   :reqjson string[optional] kusama_address: Kusama SS58 address or 32-byte hexadecimal account ID. Requires ``kusama_files``. Selects one account and filters staking rewards. For extrinsics or transfers, supply it unless exactly one account can be inferred from the included rewards.
+
+   **Payments**
+
+   The selected column accepts a supported transaction explorer URL or an explicit
+   ``location:transaction`` identifier, with semicolons between multiple IDs in a
+   cell. EVM hashes start with ``0x``, Bitcoin and Bitcoin Cash IDs use bare hex,
+   and Solana signatures are case-sensitive. The lookup uses local history.
+
+   The configured backend receives the entire request, even for a preview.
+   The rotki app extracts recognized network and transaction IDs locally and
+   sends them under a fixed ``External ID`` header. It counts skipped and invalid
+   entries locally. Other clients should also remove unrelated fields, original
+   column names and URL parameters before sending payment data.
+
+   .. http:example:: curl wget httpie python-requests
+
+      POST /api/1/annual-close/preview HTTP/1.1
+      Host: localhost:5042
+      Content-Type: application/json
+
+      {
+          "year": 2024,
+          "payments_csv": "External ID\nethereum:0xabababababababababababababababababababababababababababababababab\n"
+      }
+
+   ``result.payments`` groups matching IDs by ``location`` and ``tx_hash``.
+   Each group includes integer ``occurrences`` and a ``candidates`` list. Each
+   candidate gives the receipt's ``ref``, ``asset``, decimal string ``amount``,
+   ``address`` and integer ``timestamp``. Preserve the exact ``ref`` and ``address``
+   strings, including whitespace in group identifiers and account labels.
+   An empty list means no eligible receipt matched. Choose one receipt when
+   multiple candidates match. Even a single candidate requires confirmation.
+   ``skipped`` counts unrelated IDs and ``invalid`` counts
+   malformed transaction-like IDs. Their original text is omitted.
+
+   **Kusama**
+
+   Supply Subscan CSV text with UTC dates in ``YYYY-MM-DD HH:MM:SS`` format.
+   Each file kind uses the following columns.
+
+   * ``relay`` and ``asset_hub`` use ``Event Index,Era,Date,Block,Extrinsic Index,Value,Action,Stash``.
+   * ``extrinsics`` uses ``Extrinsic ID,Date,Block,Extrinsic Hash,Result,Action,Fee,Earned``.
+   * ``transfers`` uses ``Extrinsic ID,Extrinsic Hash,Date,From,To,Amount,Fee``.
+
+   ``result.kusama`` contains records with ``network`` (``relay`` or ``asset_hub``),
+   ``kind`` (``reward``, ``fee``, ``grant``, ``receipt`` or ``send``), SS58 ``address``,
+   ``reference``, integer ``timestamp`` and a positive decimal string ``amount`` in KSM.
+   Every index uses two integers separated by a single hyphen. Use ASCII digits
+   without leading zeros. The record kind determines where to find the indexes.
+
+   * A reward encodes the extrinsic and event indexes in ``reference``, for example
+     ``1234-1?event=1234-2``. Both indexes refer to the same block. Omit
+     ``extrinsic_index`` entirely on reward records. Null and empty values are invalid.
+   * A fee, grant, receipt or send uses the relay chain transaction hash as
+     ``reference`` and requires a separate string ``extrinsic_index`` such as
+     ``"120-3"`` for extrinsic 3 in block 120.
+
+   Preview and calculation order same-second activity within a network by numeric
+   block and extrinsic position. Rewards use the event position to break ties.
+   A fee follows the other legs of its extrinsic. Keep these fields unchanged
+   when confirming records, even if the review list is reordered.
+
+   For incoming transfers to the selected account, the optional ``result.senders``
+   list gives the transaction hash in ``reference`` and the sender's SS58 ``address``.
+   Match it to a ``receipt`` by ``reference``. The receipt's own ``address`` remains the
+   receiving account. Sender details are for preview only. Omit them from PUT
+   requests. They are excluded from saved revisions and ZIP downloads. Use the
+   full journal reference ``kusama:<network>:<kind>:<reference>`` for overrides
+   or corrections.
+
+   Preview and calculation both require one timestamp per block and
+   nondecreasing timestamps in block order within each network. Records from
+   the relay chain and Asset Hub have independent block numbers.
+
+   ``skipped`` counts out-of-year or irrelevant entries, ``unclaimed`` counts
+   unclaimed rewards and ``duplicates`` counts repeated identical source entries.
+   A sender fee present in both activity files is counted once. The transaction hash
+   and extrinsic index must identify the same transaction across files. The API rejects
+   conflicting block numbers, unsupported tokens and incompatible activity for one
+   extrinsic, such as a receipt with a sender fee.
+
+   :statuscode 200: Proposed records and counts for the selected source.
+   :statuscode 400: Invalid source selection, CSV, required column or account information.
+   :statuscode 401: No user is logged in.
+   :statuscode 404: Accounting update disabled.
+
+.. http:put:: /api/(version)/annual-close
+
+   Calculate a draft for one UTC calendar year. Only ``year`` is required.
+   Omitting both the parent and opening CSVs starts with zero inventory, even
+   if the previous year has an approved revision. Supply ``parent_id`` to roll
+   forward the approved closing balances, or both opening CSVs to start an
+   independent opening.
+
+   To correct an approved rollover, supply ``parent_id``, nonempty ``positions_csv``
+   and ``costs_csv``, and ``opening_change_reason`` together. The CSVs replace the
+   entire opening for this revision. Include every position and any lending
+   receipt evidence to retain. Omitted entries do not carry over. The correction
+   leaves the parent unchanged and creates no PnL. The parent link remains
+   subject to the usual approval and freshness checks. CSV rounding is available
+   in this mode. A separate ``compare_to`` can compare the resulting close with
+   another revision of the same year.
+
+   Optional lists and notes default to empty. A successful task cancellation
+   rolls back the draft. Once the commit starts, cancellation returns HTTP 409
+   and the result remains available through the task endpoint.
+
+   Moving average cost is pooled across custody accounts. The default ``cost``
+   policy leaves inventory at cost. Both lower-of-cost policies write down the
+   entire decline when it reaches the selected fraction of book value. They
+   require a closing quote for each positive pool. EUR cash stays at face value.
+   Known identifiers in asset mappings are normalized before assigning their
+   pools. A legacy symbol may be mapped when it has no native identifier.
+
+   * ``lower_of_cost`` retains unreversed write-downs attributable to units still
+     held. Gains reverse at most that balance and the increase over book value.
+   * ``annual_reset`` carries only this year's write-down into the next opening.
+     When the price exceeds both the current and prior adjusted average, this
+     policy uses the prior quantity and the price recovery capped at the prior
+     original average. Approval is blocked if the weighted carrying value does
+     not reconcile with the gain or the gain exceeds the remaining write-down.
+
+   Local historical prices may be at most 12 hours from the requested time.
+   When a EUR quote uses a cached USD price and a USD-to-EUR exchange rate,
+   each observation must independently fall within that window. The exchange
+   rate must also be from the requested UTC day. The journal and pool
+   ``price_source`` fields record both sources, timestamps and component prices.
+   An explicit zero price with a reason is valid. Missing required prices block
+   approval. Correct malformed or non-finite cached prices, or provide a manual
+   quote for the affected asset and time, before calculating. Each draft freezes
+   its quotes. Recalculating can pick up newer local data.
+
+   For unit-equivalent lending receipts, only the opening and earlier effective
+   pairs in the same wallet establish the protocol for interest or payments.
+   Small rebasing differences use the underlying units with a warning. A difference
+   must be at most 0.0001 units and one part per million of the movement, with a
+   known price and cumulative rounding below half a cent per custody position.
+   Other differences require reconciliation.
+
+   Use ``receipt_units`` in ``overrides`` or ``overrides_csv`` for a one-sided native
+   movement of a receipt token whose units differ from those of the underlying asset.
+   The token must match exactly one established receipt balance in the same wallet
+   and location. The signed token quantity changes that balance without affecting
+   principal or PnL. Record any underlying correction separately. Paired principal
+   deposits and redemptions already track their own shares and cannot use this
+   treatment. A ``receipt_units`` event cannot have an invoice settlement.
+
+   Multiple receipt tokens for the same protocol, account and underlying asset
+   can coexist during the year only with ``pool_custody`` enabled. Principal is
+   pooled, but each receipt token keeps its own unit balance. A custody position
+   can carry only one receipt token into the next opening. More than one outstanding
+   non-unit-equivalent receipt type on that position blocks approval.
+
+   For a manual trade use a common ``pair`` value on an outgoing ``swap_out`` and
+   an incoming ``swap_in`` in that order at the same second. For a transfer set
+   both direction and treatment to ``transfer``, supply ``to_location``, optionally
+   ``to_address``, ``to_protocol`` and ``to_asset``, and leave price blank. The two
+   assets must share a pool. Use ``after_ref`` to insert a correction after a
+   native or imported journal entry in the same second. Other corrections follow
+   that second's events. Imports never book a duplicate movement. If a correction
+   matches an imported Kusama movement in account, timestamp, amount and direction,
+   it is rejected unless ``after_ref`` names that exact imported entry's ``ref``.
+
+   Both reviewed lists can be included in one calculation. They apply only to
+   this year. A subsequent year's opening carries forward the resulting balances
+   without replaying the payments or Kusama entries. Send only confirmed records
+   from the preview. The raw preview files and source options are not PUT fields.
+
+   .. http:example:: curl wget httpie python-requests
+
+      PUT /api/1/annual-close HTTP/1.1
+      Host: localhost:5042
+      Content-Type: application/json
+
+      {
+          "year": 2024,
+          "parent_id": 12,
+          "policy": "lower_of_cost",
+          "threshold": "0.05",
+          "prices": [
+              {"asset": "ETH", "timestamp": 1735689600, "price": "2500.00", "reason": "Closing quote"}
+          ],
+          "async_query": true
+      }
+
+   :reqjson int year: From 1970 through 2099 inclusive.
+   :reqjson int[optional] compare_to: Revision ID for the same year. Compare results with this frozen baseline independently of the opening. The optional comparison is saved with the new draft.
+   :reqjson int[optional] parent_id: The highest approved revision ID for the immediately preceding year. Its frozen report supplies the opening unless a replacement is explicitly justified. A newer draft does not supersede an approval.
+   :reqjson string[optional] opening_change_reason: Nonblank reason of at most 2,000 characters, saved with the inputs. Required only when combining ``parent_id`` with both nonempty opening CSVs and invalid in any other mode.
+   :reqjson string[optional] positions_csv: CSV text with columns ``location,address,asset,amount,eur cost basis``. The cost basis is per unit. May include ``protocol``, ``pool``, ``receipt_asset`` and ``receipt_amount``. A named receipt with a blank quantity denotes a mapped unit-equivalent token. Otherwise provide a positive share count.
+   :reqjson string[optional] costs_csv: CSV text with columns ``asset,avg cost,original avg cost,amount,depreciated``. Use ``true`` or ``false`` for depreciation. Native exports include the exact totals ``carry`` and ``outstanding``. Preserve both for a lossless opening.
+   :reqjson bool[optional] allow_opening_rounding: Only for CSV openings. Defaults to false. For non-EUR pools, permit rounding differences strictly below EUR 0.005, with a quantity difference of at most 0.0001 units and at most one part per million of the scheduled quantity. Accepted differences produce a warning and use the position quantities and values.
+   :reqjson bool[optional] pool_custody: Group mapped identifiers by pool within a location, account and protocol. Defaults to false. Original identifiers stay on journal legs. Only group equivalent units. To leave this mode after approval, supply opening files with native quantities.
+   :reqjson string[optional] adjustments_csv: Manual movements for this revision only. Columns are ``timestamp,location,address,protocol,asset,amount,direction,price,category,treatment,reason``. Use a positive amount and an in-year timestamp. For ``in`` movements choose ``income`` or ``neutral``. For ``out`` movements choose ``expense``, ``payment`` or ``neutral``. An optional EUR unit price applies to that row. A reason is required.
+   :reqjson string[optional] policy: ``cost`` (default), ``lower_of_cost`` or ``annual_reset``.
+   :reqjson string[optional] same_pool_swap: Swaps within one pool realize zero PnL. The default ``carry`` transfers the outgoing cost basis to the incoming units. With ``market``, the receipt price sets their cost basis.
+   :reqjson string[optional] threshold: Fraction from ``"0"`` to ``"1"`` for the write-down threshold. Defaults to ``"0.05"`` (5 percent).
+   :reqjson list[optional] mappings: Each record maps a native identifier or imported symbol in ``asset`` to a canonical rotki identifier in ``pool``. Each source can appear once.
+   :reqjson list[optional] principal_protocols: Unique, nonblank counterparty identifiers. Book supported paired and direct protocol deposits and redemptions as principal. A withdrawal above principal creates a separate yield entry. Outstanding shares without principal or exhausted shares with principal require reconciliation. Defaults to an empty list.
+   :reqjson list[optional] prices: Each record has ``asset``, integer ``timestamp``, non-negative decimal string ``price`` and ``reason``. Supply one EUR price per asset and timestamp within the year. For the closing quote use exactly midnight on January 1 of the following year.
+   :reqjson string[optional] prices_csv: Bulk EUR quotes as CSV text with columns ``asset,timestamp,price,reason``. May accompany ``prices``. Asset and timestamp pairs must be unique across both sources.
+   :reqjson list[optional] rules: Each record has non-empty, trimmed strings ``category``, ``contains``, ``treatment`` and ``reason``. Category and the substring in the event notes match case-insensitively. Choose ``income``, ``expense``, ``payment``, ``neutral``, ``exclude``, ``grant``, ``donation`` or ``invoiced``. Resolve overlapping matches with an explicit override.
+   :reqjson list[optional] overrides: Each record has a distinct string ``ref``, a ``treatment`` and a non-empty ``reason``. Overrides take precedence over rules and accept all rule treatments plus ``receipt_units``.
+   :reqjson string[optional] overrides_csv: Bulk decisions with columns ``ref,treatment,reason`` and the same treatments as ``overrides``. References must be unique across both sources and must exist in the replay.
+   :reqjson list[optional] settlements: Each record has a distinct string ``ref``, invoice identifier ``invoice``, ``date`` in ``YYYY-MM-DD`` format, ``currency``, non-negative decimal strings ``amount`` and ``booked_eur``, and boolean ``fee_booked``. Set the flag for an outgoing fee already included in the invoice.
+   :reqjson list[optional] payments: For each confirmed receipt, combine ``location`` and ``tx_hash`` with the selected candidate's exact ``ref``, ``asset``, ``amount``, ``address`` and ``timestamp``. Use each reference and each location-hash pair at most once. The receipt is rechecked against history and marked ``invoiced``. The same reference cannot have an override (including CSV) or a settlement.
+   :reqjson list[optional] kusama: Confirmed preview records with ``network``, ``kind``, ``address``, ``reference``, ``timestamp`` and ``amount``. Include ``extrinsic_index`` on every non-reward record and omit it on rewards. The API rechecks each staking event's uniqueness within its network and the correspondence between transaction hashes and indexes. Activity for the same extrinsic must agree on account and timestamp. Rewards are income and fees are expenses. Classify other movements before approval.
+   :reqjson string[optional] notes: Reconciliation memo.
+   :reqjson bool[optional] async_query: Defaults to false. If true, poll the returned task ID for the calculation outcome.
+
+   :statuscode 200: Saved draft detail or a task ID for an asynchronous calculation.
+   :statuscode 400: Invalid inputs, opening or parent. No revision is saved.
+   :statuscode 401: No user is logged in.
+   :statuscode 404: Accounting update disabled.
+   :statuscode 409: The parent is stale or a report is incomplete or inconsistent.
+
+.. http:post:: /api/(version)/annual-close
+
+   Approve exactly one saved draft by sending ``{"identifier": 12}``. Approval
+   is permanent. To correct a close, calculate a new revision and approve it
+   separately. Older drafts cannot supersede a newer approval. Approval reconciles
+   the journal, custody balances and cost schedules, and checks that history matches the saved
+   digest using the same ``principal_protocols`` selection. For a revision with
+   confirmed payments, this check includes receipt transaction references. Each linked opening must
+   still reference the highest approved ID for its year. If a prior year changes,
+   recalculate the affected years in order, starting with the first one that used
+   the replaced opening. An independent opening starts a new chain. Existing
+   revisions keep their selected parent and remain available for download.
+
+   :reqjson int identifier: The revision to approve. No edits are accepted.
+   :statuscode 200: The same detail with ``approved`` set to true.
+   :statuscode 400: Invalid request.
+   :statuscode 401: No user is logged in.
+   :statuscode 404: Accounting update disabled or revision missing.
+   :statuscode 409: Already approved, invalid report, blocking issues, changed history or stale parent.
+
+.. http:get:: /api/(version)/annual-close/(identifier)/export
+
+   Download the saved draft or approved revision as an ``application/zip`` attachment.
+   The ZIP contains ``main.csv``, ``pnl_sums.csv``, ``amount_sums.csv``, ``location_sums.csv``,
+   ``cost_data.csv``, ``issues.csv``, ``settlements.csv`` and ``manifest.json``. An opening
+   schedule adds ``starting_costs.csv``. A draft with missing quotes also includes
+   ``missing_prices.csv``. Fill its price and reason columns for import as ``prices_csv``.
+   ``main.csv`` adds the columns ``receipt_protocol``, ``receipt_underlying`` and
+   ``receipt_delta`` only when the journal contains a ``receipt_units`` row.
+   Confirmed payments add ``payments.csv`` with ``location,tx_hash,ref,asset,amount,address,timestamp``.
+   Confirmed Kusama entries add ``kusama.csv`` with
+   ``network,kind,address,reference,timestamp,amount,extrinsic_index``.
+   The last column is blank on reward rows.
+   The manifest records SHA-256 digests of CSV text submitted for calculation.
+   Raw preview uploads are excluded from the revision and the ZIP. The download uses
+   the saved data without recalculation. In ``pnl_sums.csv``, ``kind=category``
+   identifies event categories and ``kind=total`` identifies the four totals.
+   The pool roll-forward in ``amount_sums.csv`` separates opening quantities
+   and costs, priced additions and removals, event PnL and closing adjustments.
+   A comparison includes ``changes.csv`` with signed differences, and
+   ``position_changes.csv`` when balances or lending receipts differ.
+   An adjusted parent opening adds ``opening_changes.csv`` and
+   ``opening_position_changes.csv``. The manifest sets ``opening`` to
+   ``adjusted_parent`` and records ``opening_change_reason`` and the
+   ``opening_changes`` summary with ``revision_id``, ``changed_pools``,
+   ``changed_positions`` and signed ``carry``. The raw opening CSVs are excluded.
+   Use ``location_sums.csv`` with ``cost_data.csv`` to open a subsequent year,
+   or select the latest approved prior-year revision directly.
+
+   :param int identifier: The revision to export.
+   :statuscode 200: ZIP bytes without a JSON wrapper.
+   :statuscode 400: Invalid identifier.
+   :statuscode 401: No user is logged in.
+   :statuscode 404: Accounting update disabled or revision missing.
+   :statuscode 409: The stored revision is incomplete or inconsistent.
 
 
 Cost basis of history events

@@ -66,6 +66,8 @@ class Task:
         # bookkeeping set by the orchestration layers after construction
         self.task_id: int | None = None  # the REST async-query task id
         self.client_id: str | None = None  # the REST client that spawned it, None if it sent none
+        self.redact_api_payload = False  # keep the spawning request's privacy on the result poll
+        self.api_commit_started = False  # guarded by RestAPI.task_lock
         self.api_command: Callable[..., Any] | None = None  # the REST command, inspected by cancellation paths  # noqa: E501
         self.started_at = ts_now()  # unix seconds at which the task was spawned
         self.completed_at: int | None = None  # unix seconds at which its REST result was written
