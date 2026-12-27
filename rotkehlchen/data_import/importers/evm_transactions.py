@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal
 from sqlcipher3 import dbapi2 as sqlcipher
 
 from rotkehlchen.api.websockets.typedefs import ProgressUpdateSubType, WSMessageType
+from rotkehlchen.chain.decoding.decoder import decoding_lock
 from rotkehlchen.chain.evm.l2_with_l1_fees.types import (
     L2WithL1FeesTransaction,
     is_l1_originated_tx,
@@ -133,7 +134,7 @@ class EvmTransactionsImporter:
             self._progress('decoding', index * DECODE_BATCH_SIZE, len(ordered))
             query = EvmTransactionsNotDecodedFilterQuery.make(chain_id=self.chain_id)
             query.filters.append(DBMultiBytesFilter(and_op=True, column='C.tx_hash', values=batch))
-            with decoder.undecoded_tx_query_lock, RPC_ONLY.set(True):
+            with decoding_lock(decoder.undecoded_tx_query_lock), RPC_ONLY.set(True):
                 if len(pending := self.dbtx.get_transaction_hashes_not_decoded(query)) == 0:
                     continue
                 if retry_tokens:
@@ -173,7 +174,7 @@ class EvmTransactionsImporter:
         accepted_ids: list[int] = []
         redecode: dict[int, EVMTxHash] = {}
         with (
-            self.manager.transactions_decoder.undecoded_tx_query_lock,
+            decoding_lock(self.manager.transactions_decoder.undecoded_tx_query_lock),
             self.db.user_write() as cursor,
         ):
             if generation != self.db.evm_transaction_generation or missing_receipts:

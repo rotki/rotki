@@ -71,6 +71,19 @@ KEY_VALUE_CACHE_LOOKUP_SQL_BY_SIZE: Final[dict[int, str]] = {
 }
 
 
+@contextmanager
+def decoding_lock(lock: Semaphore) -> Generator[None]:
+    """Acquire the decoder lock cooperatively, releasing it if cancellation wins the race."""
+    checkpoint()
+    while not lock.acquire(timeout=0.1):
+        checkpoint()
+    try:
+        checkpoint()
+        yield
+    finally:
+        lock.release()
+
+
 class TransactionDecoder[
         T_Transaction: 'SolanaTransaction | EvmTransaction',
         T_DecodingRules: DecodingRulesBase,
@@ -95,6 +108,7 @@ class TransactionDecoder[
             base_tools: T_DecoderTools,
             premium: Premium | None = None,
             possible_decoding_exceptions: tuple[type[Exception], ...] | None = None,
+            undecoded_tx_query_lock: Semaphore | None = None,
     ) -> None:
         """Initialize a transaction decoder module for a particular blockchain.
 
@@ -135,7 +149,7 @@ class TransactionDecoder[
         self._add_builtin_decoders(self.rules)
         # Recursively check all submodules to get all decoder address mappings and rules
         self.rules += self._initialize_decoders()
-        self.undecoded_tx_query_lock = Semaphore()
+        self.undecoded_tx_query_lock = undecoded_tx_query_lock or Semaphore()
 
     def get_all_counterparties(self) -> set[CounterpartyDetails]:
         """Return all known counterparties for this decoder instance."""
@@ -225,18 +239,6 @@ class TransactionDecoder[
             filter_query=self._get_tx_not_decoded_filter_query(limit=None),
         )
 
-    @contextmanager
-    def _decoding_lock(self) -> Generator[None]:
-        """Acquire the decoder lock cooperatively, releasing it if cancellation wins the race."""
-        checkpoint()
-        while not self.undecoded_tx_query_lock.acquire(timeout=0.1):
-            checkpoint()
-        try:
-            checkpoint()
-            yield
-        finally:
-            self.undecoded_tx_query_lock.release()
-
     def get_and_decode_undecoded_transactions(
             self,
             limit: int | None = None,
@@ -249,7 +251,7 @@ class TransactionDecoder[
         was recently deferred, for requests of the user.
 
         This is protected by concurrent access from a lock"""
-        with self._decoding_lock():
+        with decoding_lock(self.undecoded_tx_query_lock):
             if retry_deferred:
                 self._prepare_retry_of_deferred()
             log.debug(f'Starting task to process undecoded transactions for {self.chain_name} with {limit=}')  # noqa: E501
@@ -483,7 +485,7 @@ class TransactionDecoder[
         - RemoteError if there is a problem with contacting a remote to get receipts
         - InputError if the transaction hash is not found in the DB
         """
-        with self._decoding_lock() if ignore_cache else nullcontext():
+        with decoding_lock(self.undecoded_tx_query_lock) if ignore_cache else nullcontext():
             if ignore_cache and retry_deferred:
                 self._prepare_retry_of_deferred()
             return self._do_decode_transaction_hashes(

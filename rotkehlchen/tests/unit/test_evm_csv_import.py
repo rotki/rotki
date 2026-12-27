@@ -1,5 +1,6 @@
 from dataclasses import replace
 from pathlib import Path
+from threading import Event
 from typing import TYPE_CHECKING, Any, Final
 from unittest.mock import patch
 
@@ -12,6 +13,7 @@ from rotkehlchen.chain.evm.l2_with_l1_fees.types import L2WithL1FeesTransaction
 from rotkehlchen.chain.evm.node_inquirer import RPC_ONLY
 from rotkehlchen.chain.evm.types import EvmIndexer
 from rotkehlchen.chain.structures import TimestampOrBlockRange
+from rotkehlchen.concurrency import spawn
 from rotkehlchen.constants.assets import A_ETH, A_USDC
 from rotkehlchen.data_import.evm_csv import FileResult, parse_explorer_csv
 from rotkehlchen.data_import.importers.evm_transactions import EvmTransactionsImporter
@@ -46,6 +48,7 @@ if TYPE_CHECKING:
     from rotkehlchen.chain.base.manager import BaseManager
     from rotkehlchen.chain.ethereum.manager import EthereumManager
     from rotkehlchen.chain.evm.manager import EvmManager
+    from rotkehlchen.history.events.structures.evm_event import EvmEvent
     from rotkehlchen.types import ChecksumEvmAddress, EVMTxHash
 
 
@@ -801,3 +804,69 @@ def test_csv_respects_existing_trace_scope(
     assert [event.amount for event in _events(ethereum_manager)] == (
         [FVal(AMOUNT)] * (1 if complete else 2)
     )
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[ACCOUNT, OTHER]])
+def test_csv_sync_during_buffered_decode(ethereum_manager: EthereumManager) -> None:
+    """A second address can fetch a refund while the CSV decode still buffers the fee."""
+    manager = ethereum_manager
+    decoder = manager.transactions_decoder
+    parent = EvmTransaction(**(_parent() | {'from_address': ACCOUNT}))
+    refund = EvmInternalTransaction(
+        parent_tx_hash=HASH, chain_id=ChainID.ETHEREUM, trace_id=6,
+        from_address=ROUTER, to_address=OTHER, value=WEI, gas=3051, gas_used=0,
+    )
+    buffered, resume = Event(), Event()
+    flush = decoder._flush_buffered_tx_event_writes
+    acquire = decoder.undecoded_tx_query_lock.acquire
+
+    def pause_flush(write_buffer: list[tuple[list[EvmEvent], str, int]]) -> None:
+        buffered.set()
+        assert resume.wait(timeout=10)
+        flush(write_buffer)
+
+    def wait_for_decode(timeout: float) -> bool:
+        query.assert_called_once()  # Range lookup must precede waiting for the decoder.
+        resume.set()
+        return acquire(timeout=timeout)
+
+    with (
+        patch.object(manager.node_inquirer, 'get_transactions_by_hash', return_value=[
+            (parent, _receipt()),
+        ]),
+        patch.object(
+            manager.node_inquirer, 'get_transactions_with_source',
+            return_value=(iter([[refund]]), EvmIndexer.ETHERSCAN),
+        ) as query,
+        patch.object(decoder, '_flush_buffered_tx_event_writes', side_effect=pause_flush),
+    ):
+        importing = spawn(
+            EvmTransactionsImporter(manager, ACCOUNT).import_csv,
+            [(TX_HEADER + TX_ROW).encode()],
+        )
+        try:
+            assert buffered.wait(timeout=10)
+            with patch.object(
+                decoder.undecoded_tx_query_lock, 'acquire', side_effect=wait_for_decode,
+            ):
+                syncing = spawn(
+                    manager.transactions._query_and_save_internal_transactions_for_range,
+                    address=OTHER,
+                    period=TimestampOrBlockRange(
+                        range_type='blocks', from_value=BLOCK, to_value=BLOCK,
+                    ),
+                )
+                syncing.join(timeout=10)
+                assert syncing.dead
+                syncing.get()
+        finally:
+            resume.set()
+            importing.join(timeout=10)
+        assert importing.dead
+        assert importing.get().files[0].imported == 1
+
+    assert decoder.get_and_decode_undecoded_transactions() == [HASH]
+    assert [(e.location_label, e.amount) for e in _events(manager)] == [
+        (ACCOUNT, FVal('0.000000000000021')),
+        (OTHER, FVal(AMOUNT)),
+    ]

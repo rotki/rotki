@@ -6,7 +6,7 @@ from contextlib import contextmanager, nullcontext
 from copy import copy
 from enum import IntEnum
 from functools import wraps
-from threading import Lock
+from threading import Lock, Semaphore
 from typing import TYPE_CHECKING, Any, Final, Literal, cast, overload
 
 from eth_abi import decode as decode_abi
@@ -19,6 +19,7 @@ from rotkehlchen.api.websockets.typedefs import (
 )
 from rotkehlchen.assets.asset import EvmToken
 from rotkehlchen.assets.spam_assets import is_spam_contract
+from rotkehlchen.chain.decoding.decoder import decoding_lock
 from rotkehlchen.chain.evm.constants import (
     GENESIS_HASH,
     LAST_SPAM_ERC1155_TXS_CACHE,
@@ -245,6 +246,7 @@ class EvmTransactions(ABC):  # noqa: B024
         self.dbranges = DBQueryRanges(self.database)
         self.address_tx_locks: dict[ChecksumEvmAddress, Lock] = defaultdict(Lock)
         self.missing_receipts_lock = Lock()
+        self.undecoded_tx_query_lock = Semaphore()
         self.msg_aggregator = database.msg_aggregator
         self.dbevmtx = DBEvmTx(database)
 
@@ -1021,8 +1023,12 @@ class EvmTransactions(ABC):  # noqa: B024
                     batch_transactions.append(internal_tx)
                     parent_tx_hashes.add(internal_tx.parent_tx_hash)
 
-                # deletes internal tx before readding them and after repulling them
-                with self.database.conn.write_ctx() as write_cursor:
+                # Another account's decode may have read this parent's payments without
+                # flushing TX_DECODED yet. Let it finish before testing that marker.
+                with (
+                    decoding_lock(self.undecoded_tx_query_lock),
+                    self.database.conn.write_ctx() as write_cursor,
+                ):
                     previous = self.dbevmtx.decoded_internal_payments(
                         write_cursor, self.evm_inquirer.chain_id, parent_tx_hashes,
                     )

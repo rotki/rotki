@@ -28,7 +28,7 @@ from rotkehlchen.assets.utils import (
     token_normalized_value,
 )
 from rotkehlchen.chain.decoding.constants import CPT_GAS, MIN_LOGS_PROCESSED_TO_SLEEP
-from rotkehlchen.chain.decoding.decoder import TransactionDecoder
+from rotkehlchen.chain.decoding.decoder import TransactionDecoder, decoding_lock
 from rotkehlchen.chain.decoding.types import CounterpartyDetails, DecodingRulesBase
 from rotkehlchen.chain.decoding.utils import decode_safely, maybe_reshuffle_events
 from rotkehlchen.chain.evm.constants import GENESIS_HASH, ZERO_ADDRESS
@@ -307,6 +307,7 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
             database=database,
             dbtx=dbevmtx_class(database),
             tx_mappings_table='evm_tx_mappings',
+            undecoded_tx_query_lock=transactions.undecoded_tx_query_lock,
             chain_name=evm_inquirer.chain_name,
             value_asset=value_asset,
             rules=EvmDecodingRules(
@@ -1055,7 +1056,7 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
 
         Rule failures propagate instead of returning partially decoded events.
         """
-        with self._decoding_lock():
+        with decoding_lock(self.undecoded_tx_query_lock):
             if reload:
                 with self.database.conn.read_ctx() as cursor:
                     self.reload_data(cursor)
