@@ -1,76 +1,63 @@
-"""Preserve original consideration in the annual moving-average ledger."""
-from rotkehlchen.accounting.cost_basis.base import AverageCostBasisMethod, LotTotals
-from rotkehlchen.accounting.cost_basis.lots import BucketLots
-from rotkehlchen.assets.asset import Asset
-from rotkehlchen.constants import ONE, ZERO
-from rotkehlchen.db.settings import DBSettings
-from rotkehlchen.fval import FVal
-from rotkehlchen.types import CostBasisMethod, Timestamp
+"""Moving-average inventory for annual close. The journal retains individual acquisitions."""
+
+from typing import TYPE_CHECKING
+
+from rotkehlchen.constants import ZERO
 
 from .quantities import adjust_units, value_at
 
+if TYPE_CHECKING:
+    from collections.abc import KeysView
 
-class AnnualLots(BucketLots[str]):
-    """Use the shared acquisition queue while keeping exact annual cost totals."""
+    from rotkehlchen.fval import FVal
+
+
+class AnnualLots:
+    """Track only pooled units and EUR cost. Tax lots would retain and log private inputs."""
 
     def __init__(self) -> None:
-        super().__init__(DBSettings(cost_basis_method=CostBasisMethod.ACB))
+        self._balances: dict[str, tuple[FVal, FVal]] = {}
 
-    def _for_write(self, bucket: str) -> AverageCostBasisMethod:
-        manager = super()._for_write(bucket)
-        assert isinstance(manager, AverageCostBasisMethod)
-        # ACB exposes the rounded leading term. Reconcile custody against all surviving units.
-        if manager.lot_totals is None:
-            manager.lot_totals = LotTotals()
-        return manager
+    def buckets(self) -> KeysView[str]:
+        return self._balances.keys()
 
     def amount_remaining(self, bucket: str) -> FVal:
-        if (manager := self._buckets.get(bucket)) is None:
-            return ZERO
-        assert manager.lot_totals is not None
-        return FVal(manager.lot_totals.amount)
+        return self._balances.get(bucket, (ZERO, ZERO))[0]
+
+    def basis_remaining(self, bucket: str) -> FVal:
+        return self._balances.get(bucket, (ZERO, ZERO))[1]
 
     def restore_acb_totals(self, bucket: str, amount: FVal, basis: FVal) -> None:
-        """Restore a pool's exact carrying value after seeding its lots at a rounded unit rate."""
-        manager = self._for_write(bucket)
-        manager.restore_totals(current_amount=amount, current_total_acb=basis)
+        """Restore exact carry after seeding the inventory at a rounded unit rate."""
         if amount == self.amount_remaining(bucket):
-            manager.current_total_acb = basis
+            self._balances[bucket] = amount, basis
 
     def acquire(
             self,
             bucket: str,
-            lot_id: str,
             amount: FVal,
             rate: FVal,
-            timestamp: Timestamp,
             consideration: FVal | None,
     ) -> None:
         """Preserve EUR consideration even if the implied unit rate is non-terminating."""
-        manager = self._for_write(bucket)
-        prior = manager.current_total_acb
-        self.obtain(
-            bucket=bucket,
-            lot_id=lot_id,
-            amount=amount,
-            basis_per_unit=rate,
-            timestamp=timestamp,
+        held, cost = self._balances.get(bucket, (ZERO, ZERO))
+        self._balances[bucket] = (
+            adjust_units(held, amount),
+            adjust_units(
+                cost, consideration if consideration is not None else value_at(amount, rate),
+            ),
         )
-        if consideration is not None:
-            manager.current_total_acb = adjust_units(prior, consideration)
-        elif ONE in (rate, amount):
-            manager.current_total_acb = adjust_units(prior, value_at(amount, rate))
 
-    def remove(self, bucket: str, amount: FVal, timestamp: Timestamp) -> FVal:
-        """Multiply before dividing so a partial sale at an exact unit rate stays exact."""
-        manager = self._for_write(bucket)
-        held, cost = self.amount_remaining(bucket), manager.current_total_acb
-        self.spend(bucket=bucket, asset=Asset(bucket), amount=amount, timestamp=timestamp)
-        if amount == held:
+    def remove(self, bucket: str, amount: FVal) -> FVal:
+        """Multiply before dividing and release the entire remaining cost on final disposal."""
+        held, cost = self._balances[bucket]
+        remaining = adjust_units(held, amount, remove=True)
+        if remaining == ZERO:
+            self._balances[bucket] = ZERO, ZERO
             return cost
         if cost == held:
-            manager.current_total_acb = self.amount_remaining(bucket)
+            self._balances[bucket] = remaining, remaining
             return amount
 
-        manager.current_total_acb = cost * self.amount_remaining(bucket) / held
+        self._balances[bucket] = remaining, cost * remaining / held
         return cost * amount / held

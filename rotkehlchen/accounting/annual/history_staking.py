@@ -4,19 +4,50 @@ from typing import TYPE_CHECKING
 
 from rotkehlchen.accounting.cost_basis.eth2 import validator_eth2_bucket
 from rotkehlchen.chain.ethereum.modules.eth2.constants import (
+    CPT_ETH2,
     MIN_EFFECTIVE_BALANCE,
     UNKNOWN_VALIDATOR_INDEX,
 )
 from rotkehlchen.chain.ethereum.modules.eth2.structures import ValidatorType
 from rotkehlchen.constants import ONE
 from rotkehlchen.history.events.structures.eth2 import EthDepositEvent
+from rotkehlchen.history.events.structures.onchain_event import OnchainEvent
+from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
+
+from .types import Movement
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-    from rotkehlchen.accounting.annual.types import Movement
     from rotkehlchen.chain.ethereum.modules.eth2.structures import ValidatorDetails
+    from rotkehlchen.history.events.structures.base import HistoryBaseEntry
     from rotkehlchen.history.events.structures.eth2 import EthWithdrawalEvent
+
+
+def consolidation(event: HistoryBaseEntry) -> Movement | None:
+    """A consolidation moves the whole principal, which only replay can determine."""
+    if (
+        isinstance(event, OnchainEvent) and event.counterparty == CPT_ETH2 and
+        event.event_type == HistoryEventType.INFORMATIONAL and
+        event.event_subtype == HistoryEventSubType.CONSOLIDATE and
+        isinstance(event.extra_data, dict) and
+        isinstance(source := event.extra_data.get('source_validator_index'), int) and
+        isinstance(target := event.extra_data.get('target_validator_index'), int) and
+        source != target
+    ):
+        assert event.identifier is not None
+        return Movement(
+            source_ids=(event.identifier,),
+            ref=f'{event.group_identifier}:{event.sequence_index}:{event.identifier}',
+            group=event.group_identifier,
+            timestamp=event.get_timestamp_in_sec(),
+            amount=event.amount,
+            source=validator_eth2_bucket(source),
+            destination=validator_eth2_bucket(target),
+            category='validator consolidation',
+            treatment='transfer',
+        )
+    return None
 
 
 def validator_movements(

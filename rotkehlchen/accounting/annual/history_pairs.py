@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING, Final
 from rotkehlchen.accounting.cost_basis.matched_transfers import asset_movement_transit_bucket
 from rotkehlchen.constants import ZERO
 from rotkehlchen.db.constants import HistoryEventLinkType
+from rotkehlchen.db.filtering import HistoryEventFilterQuery
+from rotkehlchen.db.utils import get_query_chunks
 from rotkehlchen.history.events.structures.base import HistoryBaseEntryType
 from rotkehlchen.history.events.structures.types import (
     EventDirection,
@@ -20,6 +22,7 @@ if TYPE_CHECKING:
 
     from rotkehlchen.accounting.annual.types import Movement
     from rotkehlchen.db.drivers.sqlite import DBCursor
+    from rotkehlchen.db.history_events import DBHistoryEvents
     from rotkehlchen.history.events.structures.base import HistoryBaseEntry
 
 
@@ -56,6 +59,41 @@ def get_transfer_links(cursor: DBCursor, start: int, end: int) -> TransferLinks:
     return links
 
 
+def boundary_events(
+        database: DBHistoryEvents,
+        cursor: DBCursor,
+        links: TransferLinks,
+        events: Sequence[HistoryBaseEntry],
+        start: int,
+        end: int,
+) -> list[HistoryBaseEntry]:
+    """Read only missing linked counterparts. They validate transfers but never post here."""
+    if not links:
+        return []
+
+    outside = links.keys() - {event.identifier for event in events}
+    matched: list[HistoryBaseEntry] = []
+    for ids, placeholders in get_query_chunks(sorted(outside)):
+        # A second link wholly outside this year is invisible to get_transfer_links().
+        for left, right, kind in cursor.execute(
+            'SELECT left_event_id, right_event_id, link_type FROM history_event_links '
+            f'WHERE left_event_id IN ({placeholders}) OR right_event_id IN ({placeholders})',
+            (*ids, *ids),
+        ):
+            links[left].add((right, kind))
+            links[right].add((left, kind))
+
+        matched.extend(event for event in database.get_history_events_internal(
+            cursor=cursor,
+            filter_query=HistoryEventFilterQuery.make(
+                identifiers=list(ids),
+                exclude_ignored_actions=True,
+                exclude_fully_ignored_groups=True,
+            ),
+        ) if not start <= event.get_timestamp_in_sec() < end)
+    return matched
+
+
 def _record_transfer(
         legs: dict[int, Movement],
         spend: HistoryBaseEntry,
@@ -72,11 +110,16 @@ def _record_transfer(
         amount=incoming.amount,
         category=category,
         treatment='transfer',
-        problem='',
+        problem=(
+            'Matched receipt comes before departure. Check timestamps and event order.'
+            if receipt.timestamp < spend.timestamp else ''
+        ),
         matched_ref=incoming.ref,
     )
     if spend.timestamp == receipt.timestamp and abs(order[in_id] - order[out_id]) == 1:
-        legs[out_id] = replace(outgoing, destination=incoming.destination)
+        legs[out_id] = replace(
+            outgoing, destination=incoming.destination, source_ids=(out_id, in_id),
+        )
         del legs[in_id]
         return
 
@@ -240,6 +283,7 @@ def _record_principal(
     legs[posting_id] = replace(
         legs[posting_id],
         amount=underlying.amount,
+        source_ids=(out_id, in_id),
         source=settlement if deposit else principal,
         destination=principal if deposit else settlement,
         category='principal deposit' if deposit else 'principal redemption',

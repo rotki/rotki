@@ -4,7 +4,7 @@ from collections import defaultdict
 from dataclasses import replace
 from datetime import UTC, datetime
 from hashlib import sha256
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from rotkehlchen.accounting.cost_basis.lots import serialize_quantity
 from rotkehlchen.accounting.cost_basis.pools import ASSET_MOVEMENT_TRANSIT_LOCATION
@@ -13,7 +13,6 @@ from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.constants.assets import A_EUR
 from rotkehlchen.errors.misc import InputError
 from rotkehlchen.fval import FVal
-from rotkehlchen.types import Timestamp
 
 from .adjustments import adjustments, insert_adjustments
 from .decisions import Decisions
@@ -32,6 +31,13 @@ if TYPE_CHECKING:
     from rotkehlchen.tasks.historical_balances import Bucket
 
 
+class _PendingSwap(NamedTuple):
+    movement: Movement
+    basis: FVal
+    released: FVal
+    journal_index: int
+
+
 class AnnualJournal:
     """Track actual custody separately from pooled, moving-average book values."""
 
@@ -48,12 +54,13 @@ class AnnualJournal:
         self.receipts = Receipts(opening, pool_custody)
         self.prices = prices
         self.lots = AnnualLots()
+        self.departures: set[Bucket] = set()
         self.positions: defaultdict[Bucket, FVal] = defaultdict(FVal)
         self.outstanding: defaultdict[str, FVal] = defaultdict(FVal)
         self.journal: list[dict[str, Any]] = []
         self.issues: list[dict[str, Any]] = []
         self.categories: defaultdict[str, FVal] = defaultdict(FVal)
-        self.swaps: dict[str, tuple[Movement, FVal, FVal]] = {}
+        self.swaps: dict[str, _PendingSwap] = {}
         self.missing_prices: set[tuple[str, int]] = set()
         self.csv_prices: set[tuple[str, int]] = set()
         self.fixed_decisions: set[str] = set()
@@ -106,11 +113,7 @@ class AnnualJournal:
             )
             return ZERO, ZERO
 
-        basis = self.lots.remove(
-            bucket=pool,
-            amount=movement.amount,
-            timestamp=Timestamp(movement.timestamp),
-        )
+        basis = self.lots.remove(bucket=pool, amount=movement.amount)
         # The still-recoverable write-down follows the same pooled units as carrying cost.
         released = (
             self.outstanding[pool] if movement.amount == held else
@@ -133,10 +136,18 @@ class AnnualJournal:
         destination = self._custody_key(movement.destination)
         pool = self.opening.pool(movement.bucket.asset)
         amount = movement.amount
+        if amount == ZERO and movement.category == 'validator consolidation':
+            assert source is not None
+            if (amount := self.positions[source]) <= ZERO:
+                self.issue(movement.ref, 'Missing principal for validator consolidation.')
+                return
+            movement = replace(movement, amount=amount)
         pnl = basis = proceeds = ZERO
         if quote is None:
             quote = self.prices.get((pool, movement.timestamp), Quote(None, ''))
 
+        if movement.generated_profit and override is None:
+            self.issue(movement.ref, movement.problem)
         receipt_change: dict[str, Any] = {}
         excess = ZERO
         if treatment in ('principal_in', 'principal_out') and movement.wrapped_asset and (
@@ -169,7 +180,7 @@ class AnnualJournal:
                 'receipt_delta': serialize_quantity(delta),
             }
         elif treatment != 'exclude':
-            if movement.problem:
+            if movement.problem and not movement.generated_profit:
                 self.issue(movement.ref, movement.problem)
             if treatment == 'review':
                 self.issue(movement.ref, f'Classify unexplained {category} of {amount} {pool}.')
@@ -214,6 +225,11 @@ class AnnualJournal:
                         f'{self.positions[source]}',
                     )
             if destination is not None:
+                if (
+                    destination.location == ASSET_MOVEMENT_TRANSIT_LOCATION and
+                    movement.boundary_transfer and treatment == 'transfer'
+                ):
+                    self.departures.add(destination)
                 self.positions[destination] = adjust_units(self.positions[destination], amount)
             if source is not None and source.protocol and self.positions[source] == ZERO:
                 self.receipts.close_empty(source)
@@ -225,7 +241,9 @@ class AnnualJournal:
                 if treatment == 'swap_out':
                     if movement.pair in self.swaps:
                         self.issue(movement.ref, 'Duplicate outgoing trade leg.')
-                    self.swaps[movement.pair] = (movement, basis, released)
+                    self.swaps[movement.pair] = _PendingSwap(
+                        movement, basis, released, len(self.journal),
+                    )
                 elif treatment == 'expense':
                     pnl = FVal(basis.num.copy_negate())
                 elif treatment == 'payment':
@@ -241,24 +259,31 @@ class AnnualJournal:
                 if treatment == 'swap_in':
                     if (swap := self.swaps.pop(movement.pair, None)) is None:
                         self.issue(movement.ref, 'No matching outgoing trade leg.')
-                    elif swap[0].bucket.asset == A_EUR.identifier:
+                    elif swap.movement.bucket.asset == A_EUR.identifier:
                         if pool == A_EUR.identifier:
                             self.issue(movement.ref, 'EUR cash cannot be traded for EUR. Use a transfer and record any fees separately.')  # noqa: E501
                         else:
-                            consideration = basis = proceeds = swap[0].amount
+                            consideration = swap.movement.amount
+                            self.journal[swap.journal_index]['proceeds'] = serialize_quantity(
+                                consideration,
+                            )
                             rate = consideration / amount
                             quote = Quote(rate, 'EUR consideration')
-                    elif self.opening.pool(swap[0].bucket.asset) == pool:
+                    elif self.opening.pool(swap.movement.bucket.asset) == pool:
                         if self.same_pool_swap == 'carry':
-                            consideration = swap[1]
+                            consideration = swap.basis
                             rate = consideration / amount
                             quote = Quote(rate, 'Carried basis')
-                            self.outstanding[pool] += swap[2]
+                            self.outstanding[pool] += swap.released
                         # Market policy resets the acquired units' basis without realizing PnL.
                     elif rate is not None:
-                        basis = swap[1]
-                        proceeds = value_at(amount, rate)
-                        pnl = proceeds - basis
+                        disposal = self.journal[swap.journal_index]
+                        sale = value_at(amount, rate)
+                        gain = sale - swap.basis
+                        disposal['proceeds'] = serialize_quantity(sale)
+                        disposal['pnl'] = serialize_quantity(gain)
+                        key = disposal['category']
+                        self.categories[key] = adjust_units(self.categories[key], gain)
                 elif treatment in ('income', 'grant', 'donation') and rate is not None:
                     pnl = proceeds = value_at(amount, rate)
                 if rate is None:
@@ -267,10 +292,8 @@ class AnnualJournal:
                 else:
                     self.lots.acquire(
                         bucket=pool,
-                        lot_id=movement.ref,
                         amount=amount,
                         rate=rate,
-                        timestamp=Timestamp(movement.timestamp),
                         consideration=consideration,
                     )
 
@@ -280,6 +303,10 @@ class AnnualJournal:
             'ref': movement.ref,
             'timestamp': movement.timestamp,
             'group': movement.group,
+            'pair': movement.pair,
+            'source_ids': list(movement.source_ids),
+            'original_category': movement.category,
+            'original_treatment': movement.treatment,
             'matched_ref': movement.matched_ref,
             'wrapped_asset': movement.wrapped_asset,
             'wrapped_amount': (
@@ -363,8 +390,8 @@ class AnnualJournal:
         )
 
     def close(self, valuation: Valuation, end: int) -> dict[str, Any]:
-        for movement, _, _ in self.swaps.values():
-            self.issue(movement.ref, 'No matching incoming trade leg.')
+        for swap in self.swaps.values():
+            self.issue(swap.movement.ref, 'No matching incoming trade leg.')
 
         for account, gap in self.receipts.rounding.items():
             self.issues.append({
@@ -393,7 +420,10 @@ class AnnualJournal:
                         f'Reconcile multiple receipt tokens for {bucket.asset} at '
                         f'{bucket.protocol} before rollover: {", ".join(sorted(shares))}.',
                     )
-            if bucket.location == ASSET_MOVEMENT_TRANSIT_LOCATION:
+            if (
+                bucket.location == ASSET_MOVEMENT_TRANSIT_LOCATION and
+                bucket not in self.departures
+            ):
                 self.issue('transfer', f'Unsettled transfer for {bucket.asset}: {amount}')
             asset = self.opening.pool(bucket.asset)
             quantities[asset] = adjust_units(quantities[asset], amount)
@@ -442,6 +472,10 @@ class AnnualJournal:
         self.issues.sort(key=lambda item: -FVal(item.get('value_eur', '0')))
         return {
             'pool_custody': self.pool_custody,
+            'effective_mappings': [
+                {'asset': asset, 'pool': pool}
+                for asset, pool in sorted(self.opening.pools.items()) if asset != pool
+            ],
             'event_pnl': serialize_quantity(event_pnl),
             'loss': serialize_quantity(loss),
             'reversal': serialize_quantity(reversal),
@@ -504,7 +538,10 @@ def replay(
     keys.update((opening.pool(bucket.asset), end) for bucket in opening.positions)
     seen: set[str] = set()
     for leg in legs:
-        if leg.ref in seen or not start <= leg.timestamp < end or leg.amount <= ZERO:
+        if (
+            leg.ref in seen or not start <= leg.timestamp < end or leg.amount < ZERO or
+            (leg.amount == ZERO and leg.category != 'validator consolidation')
+        ):
             raise InputError(f'Duplicate, out-of-period or non-positive movement {leg.ref}')
         seen.add(leg.ref)
         pool = opening.pool(leg.bucket.asset)

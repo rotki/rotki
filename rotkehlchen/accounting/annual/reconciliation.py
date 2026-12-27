@@ -18,6 +18,7 @@ POSITION_FIELDS: Final = ('pool', 'location', 'address', 'protocol', 'asset')
 POSITION_VALUES: Final = ('amount', 'receipt_asset', 'receipt_amount')
 _ENTRY_FIELDS: Final = (
     'ref', 'timestamp', 'asset', 'source', 'destination', 'amount', 'category', 'treatment',
+    'original_category', 'original_treatment', 'pair', 'stale_decision',
     'matched_ref', 'wrapped_asset', 'wrapped_amount', 'price', 'basis', 'proceeds', 'pnl',
     'balance', 'cost', 'mapped_receipt', 'receipt_protocol', 'receipt_underlying', 'receipt_delta',
 )
@@ -166,6 +167,22 @@ def compare_opening(
     }
 
 
+def _settlement_changes(
+        before: dict[str, Any],
+        after: dict[str, Any],
+) -> list[dict[str, Any]]:
+    old = {row['ref']: row for row in before.get('settlements', ())}
+    new = {row['ref']: row for row in after.get('settlements', ())}
+    return [
+        {'ref': ref, **{
+            f'{side}_{key}': value
+            for side, entries in (('before', old), ('after', new))
+            for key, value in entries.get(ref, {}).items() if key != 'ref'
+        }}
+        for ref in sorted(old.keys() | new.keys()) if old.get(ref) != new.get(ref)
+    ]
+
+
 def compare_revisions(
         identifier: int,
         before: dict[str, Any],
@@ -179,6 +196,7 @@ def compare_revisions(
     return {
         'revision_id': identifier,
         'first_change': _first_change(before['journal'], after['journal']),
+        **({'settlements': changes} if (changes := _settlement_changes(before, after)) else {}),
         'changed_pools': len(pools),
         'changed_categories': len(categories),
         'changed_positions': len(positions),

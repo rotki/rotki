@@ -15230,11 +15230,17 @@ asynchronous tasks.
      ``carry`` and ``outstanding``. The latter is the amount eligible for future recovery.
      ``can_price`` identifies editable closing quotes. An unreconciled annual reset also
      includes ``weighted_carry`` and ``recovery_issue``.
+   * ``effective_mappings`` gives the non-identity asset-to-pool mappings, including
+     those inferred from opening positions. Linked years inherit these mappings.
    * ``positions`` gives ``location``, ``address``, ``protocol``, ``asset``, ``pool`` and ``amount``.
      A tracked lending position can also include ``receipt_asset`` and ``receipt_amount``.
    * ``journal`` gives a string ``ref``, integer ``timestamp``, ``location``, ``address``,
      ``asset``, ``amount``, nullable ``price``, ``category``, ``notes``, ``pnl``, ``basis``
      and ``proceeds`` for each entry. ``balance`` and ``cost`` are running totals for the pool.
+     ``source_ids`` lists the native history identifiers represented by the entry.
+     ``original_category`` and ``original_treatment`` describe the event before review.
+     ``pair`` links trade legs. For a cross-pool trade, the outgoing leg records the
+     basis, proceeds and realized PnL. The incoming leg adds the acquired inventory.
      ``source`` and ``destination`` identify the custody accounts. ``matched_ref``, ``wrapped_asset``
      and ``wrapped_amount`` retain evidence for related events and principal movements.
      ``mapped_receipt`` is true for a principal movement whose receipt token already
@@ -15253,6 +15259,9 @@ asynchronous tasks.
      ``first_change`` journal reference, PnL deltas, counts ``changed_pools``,
      ``changed_positions`` and ``changed_categories``, a ``changes`` list for pools
      and categories and a ``positions`` list with before and after balances.
+     If invoice settlements changed, ``settlements`` lists each affected ``ref``
+     with ``before_`` and ``after_`` values for each side that exists, including
+     ``invoice``, ``booked_eur``, ``settlement_eur`` and ``difference``.
      The first journal difference can be null when only the closing valuation changes.
    * ``opening_changes`` appears only for an adjusted parent opening. It gives the
      parent's ``revision_id``, integer counts ``changed_pools`` and ``changed_positions``,
@@ -15386,6 +15395,19 @@ asynchronous tasks.
    if the previous year has an approved revision. Supply ``parent_id`` to roll
    forward the approved closing balances, or both opening CSVs to start an
    independent opening.
+
+   Linked closes block repeated native postings and Kusama references already
+   recognized in an ancestor. A verified transfer spanning the year boundary
+   carries the departing units in transit until the matching arrival. Validator
+   consolidations transfer the booked principal to the destination validator.
+   Generated profit adjustments require an explicit decision for each entry.
+   Check these against opening principal before recognizing income.
+
+   When revising, supply ``compare_to`` to check copied decisions against the
+   earlier journal. A changed source can set ``stale_decision`` and block approval.
+   Remove the decision or review the entry and provide a new reason. A posting
+   moved into a linked earlier year without recognition there requires a corrected
+   parent or an adjusted opening. Preserve whitespace in ``ref`` and ``after_ref``.
 
    To correct an approved rollover, supply ``parent_id``, nonempty ``positions_csv``
    and ``costs_csv``, and ``opening_change_reason`` together. The CSVs replace the
@@ -15521,6 +15543,8 @@ asynchronous tasks.
    recalculate the affected years in order, starting with the first one that used
    the replaced opening. An independent opening starts a new chain. Existing
    revisions keep their selected parent and remain available for download.
+   If a concurrent database write prevents verification, retry approval. If the
+   history digest has changed, calculate a new draft.
 
    :reqjson int identifier: The revision to approve. No edits are accepted.
    :statuscode 200: The same detail with ``approved`` set to true.
@@ -15536,6 +15560,9 @@ asynchronous tasks.
    ``cost_data.csv``, ``issues.csv``, ``settlements.csv`` and ``manifest.json``. An opening
    schedule adds ``starting_costs.csv``. A draft with missing quotes also includes
    ``missing_prices.csv``. Fill its price and reason columns for import as ``prices_csv``.
+   By default, ``main.csv`` gives the running ``balance`` and ``cost`` of the affected
+   pool on each row. Request ``?wide=true`` to append running columns for every pool.
+   The manifest's ``mappings`` includes mappings inferred from opening positions.
    ``main.csv`` adds the columns ``receipt_protocol``, ``receipt_underlying`` and
    ``receipt_delta`` only when the journal contains a ``receipt_units`` row.
    Confirmed payments add ``payments.csv`` with ``location,tx_hash,ref,asset,amount,address,timestamp``.
@@ -15550,6 +15577,7 @@ asynchronous tasks.
    and costs, priced additions and removals, event PnL and closing adjustments.
    A comparison includes ``changes.csv`` with signed differences, and
    ``position_changes.csv`` when balances or lending receipts differ.
+   Changed invoice settlements add ``settlement_changes.csv``.
    An adjusted parent opening adds ``opening_changes.csv`` and
    ``opening_position_changes.csv``. The manifest sets ``opening`` to
    ``adjusted_parent`` and records ``opening_change_reason`` and the
@@ -15559,8 +15587,9 @@ asynchronous tasks.
    or select the latest approved prior-year revision directly.
 
    :param int identifier: The revision to export.
+   :query bool wide: Optional. Limited to 4,096 pools and 1,000,000 journal row and pool combinations.
    :statuscode 200: ZIP bytes without a JSON wrapper.
-   :statuscode 400: Invalid identifier.
+   :statuscode 400: Invalid parameters or wide journal size limit exceeded.
    :statuscode 401: No user is logged in.
    :statuscode 404: Annual close disabled on the server or for this profile, or revision missing.
    :statuscode 409: The stored revision is incomplete or inconsistent.

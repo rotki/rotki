@@ -1021,7 +1021,7 @@ class AnnualClosePriceSchema(Schema):
 
 
 class AnnualCloseOverrideSchema(Schema):
-    ref = fields.String(required=True, validate=_ANNUAL_CLOSE_KEY)
+    ref = fields.String(required=True, validate=_ANNUAL_CLOSE_NONBLANK)
     treatment = fields.String(required=True, validate=validate.OneOf(OVERRIDE_TREATMENTS))
     reason = fields.String(required=True, validate=_ANNUAL_CLOSE_NONBLANK)
 
@@ -1034,7 +1034,7 @@ class AnnualCloseRuleSchema(Schema):
 
 
 class AnnualCloseSettlementSchema(Schema):
-    ref = fields.String(required=True, validate=_ANNUAL_CLOSE_KEY)
+    ref = fields.String(required=True, validate=_ANNUAL_CLOSE_NONBLANK)
     invoice = fields.String(required=True, validate=_ANNUAL_CLOSE_KEY)
     date = fields.String(required=True, validate=_validate_settlement_date)
     currency = fields.String(required=True, validate=_ANNUAL_CLOSE_KEY)

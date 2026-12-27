@@ -7,6 +7,7 @@ from io import StringIO
 from typing import TYPE_CHECKING, Any, Final
 
 from rotkehlchen.accounting.annual.quantities import adjust_units
+from rotkehlchen.accounting.cost_basis.pools import ASSET_MOVEMENT_TRANSIT_LOCATION
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.concurrency import checkpoint
 from rotkehlchen.constants import ONE, ZERO
@@ -68,7 +69,7 @@ def csv_rows(data: str, required: set[str], name: str) -> Iterator[tuple[int, di
             yield reader.line_num, {
                 key: unescape_csv_text(value) if (
                     name == 'positions' and 'pool' in row and key in ('address', 'protocol')
-                ) else value.strip()
+                ) else value if key in ('ref', 'after_ref') else value.strip()
                 for key, value in row.items()
             }
     except csv.Error as e:
@@ -181,7 +182,11 @@ class Opening:
                     self.bind(asset, pool)
 
             bucket = Bucket(
-                location=deserialize_location_identifier(row['location']),
+                location=(
+                    ASSET_MOVEMENT_TRANSIT_LOCATION
+                    if row['location'] == ASSET_MOVEMENT_TRANSIT_LOCATION else
+                    deserialize_location_identifier(row['location'])
+                ),
                 location_label=address or None,
                 protocol=protocol or None,
                 asset=asset,
@@ -212,6 +217,17 @@ class Opening:
                 carry=FVal(row['carry']),
                 outstanding=FVal(row['outstanding']),
             )
+
+        if (mappings := previous.get('effective_mappings')) is None:
+            # Older pooled journals kept native identifiers on the opening entries.
+            mappings = [
+                {'asset': row['native_asset'], 'pool': row['asset']}
+                for row in previous.get('journal', ())
+                if row.get('treatment') == 'opening' and row.get('native_asset') != row['asset']
+            ]
+        for mapping in mappings:
+            if mapping['asset'] not in self.pools:
+                self.bind(mapping['asset'], mapping['pool'])
 
         for row in previous['positions']:
             self.bind(row['asset'], row['pool'])

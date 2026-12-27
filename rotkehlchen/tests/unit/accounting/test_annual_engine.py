@@ -278,7 +278,7 @@ def test_same_timestamp_swap_and_fee() -> None:
         end=2,
     )
     assert report['issues'] == []
-    assert [row['pnl'] for row in report['journal']] == ['0', '30', '0', '20', '-1']
+    assert [row['pnl'] for row in report['journal']] == ['0', '30', '20', '0', '-1']
     assert report['total_pnl'] == '49'
     assert report['loss'] == '0'
     assert [(row['asset'], row['carry']) for row in report['pools']] == [
@@ -491,10 +491,15 @@ def test_euro_purchase_and_sale() -> None:
         start=1,
         end=3,
     )
-    purchase = report['journal'][2]
+    payment, purchase = report['journal'][1:3]
+    assert payment['basis'] == payment['proceeds'] == '100'
+    assert purchase['basis'] == purchase['proceeds'] == '0'
     assert purchase['price'] == purchase['cost'] == '100'
     assert purchase['pnl'] == '0'
-    assert report['journal'][-1]['pnl'] == '20'
+    assert report['journal'][-1]['pnl'] == '0'
+    assert report['journal'][-2]['pnl'] == '20'
+    assert report['journal'][-2]['proceeds'] == '120'
+    assert {row['asset']: row['event_pnl'] for row in report['pools']} == {'ETH': '20', 'EUR': '0'}
     assert report['event_pnl'] == '20'
 
 
@@ -834,3 +839,23 @@ def test_anchored_corrections_and_transfer(globaldb) -> None:
             replay(opening, movements, {
                 **inputs, 'adjustments_csv': adjustments.replace(before, after),
             }, 1, 2)
+
+
+def test_crypto_disposal_belongs_to_outgoing_pool() -> None:
+    report = replay(
+        opening=Opening(positions={WALLET: (ONE, FVal(1000))}),
+        movements=[
+            Movement('a', 1, ONE, WALLET, None, 'sale', 'swap_out', pair='trade'),
+            Movement('b', 1, FVal(2), None, OTHER._replace(asset='BTC'), 'buy', 'swap_in',
+                     pair='trade'),
+        ],
+        inputs={'prices': [_price(1, '1500') | {'asset': 'BTC'}]},
+        start=1,
+        end=2,
+    )
+    assert report['issues'] == []
+    _, sale, purchase = report['journal']
+    assert sale['pair'] == purchase['pair'] == 'trade'
+    assert sale['proceeds'] == purchase['cost'] == '3000'
+    assert sale['pnl'] == report['total_pnl'] == '2000'
+    assert purchase['pnl'] == purchase['basis'] == '0'

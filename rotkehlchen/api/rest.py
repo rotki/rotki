@@ -3934,9 +3934,13 @@ class RestAPI:
                     task.api_commit_started = True
                     return
 
-    def check_annual_close_access(self) -> FailResult | None:
+    @accounting_update_required(ANNUAL_CLOSE_DISABLED)
+    def check_annual_close_access(self, access: object | None = None) -> FailResult | None:
         with (database := self.rotkehlchen.data.db).conn.read_ctx() as cursor:
-            if not database.get_setting(cursor, 'annual_close_enabled'):
+            if (
+                not database.get_setting(cursor, 'annual_close_enabled') or
+                (access is not None and access is not database.annual_close_access)
+            ):
                 return _ANNUAL_CLOSE_DISABLED
         return None
 
@@ -3947,12 +3951,12 @@ class RestAPI:
                 self.api_tasks_stop_reason is None and
                 self.rotkehlchen.data.logged_in and
                 access is self.rotkehlchen.data.db.annual_close_access and
-                is_accounting_update_enabled() and
-                not self.session_is_for_another_user()
+                not self.session_is_for_another_user() and
+                self.check_annual_close_access() is None
             )
 
         with self.session_usage() as usable, REDACT_SQL_BINDINGS.set(True):
-            if usable and can_collect() and self.check_annual_close_access() is None:
+            if usable and can_collect():
                 response = api_response(OkResult(_serialize_task_outcome(result)))
                 if can_collect():  # Access can be revoked while encoding a large journal.
                     return response
@@ -4043,14 +4047,21 @@ class RestAPI:
 
         return api_response(OkResult(PreSerializedDict(detail)))
 
-    def export_annual_close(self, identifier: int) -> Response:
+    def export_annual_close(self, identifier: int, wide: bool) -> Response:
         from rotkehlchen.accounting.annual.export import export_report
 
         if isinstance(result := self._annual_close_detail(identifier), FailResult):
             return api_response(result)
 
+        try:
+            archive = export_report(detail := result.result, wide=wide)
+        except InputError as e:
+            return api_response(FailResult(
+                str(e), HTTPStatus.BAD_REQUEST, FailureCause.INVALID_INPUT,
+            ))
+
         return Response(
-            export_report(detail := result.result),
+            archive,
             mimetype='application/zip',
             headers={
                 'Content-Disposition': (

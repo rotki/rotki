@@ -48,7 +48,7 @@ from rotkehlchen.types import Timestamp
 if TYPE_CHECKING:
     from collections.abc import Generator
 
-    from rotkehlchen.api.result import ApiResult
+    from rotkehlchen.api.result import ApiResult, FailResult
     from rotkehlchen.api.server import APIServer
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.drivers.sqlite import DBCursor
@@ -191,6 +191,14 @@ def test_annual_close_frozen_revision_and_export(rotkehlchen_api_server: APIServ
         assert manifest['notes'] == inputs['notes']
         row, = csv.DictReader(StringIO(archive.read('main.csv').decode()))
         assert (row['ref'], row['notes'], row['price']) == (ref, 'Synthetic reward', '10')
+        assert 'amount_ETH' not in row
+
+    wide = requests.get(api_url_for(
+        rotkehlchen_api_server, 'annualcloseexportresource', identifier=identifier,
+    ), params={'wide': 'true'})
+    with ZipFile(BytesIO(wide.content)) as archive:
+        row, = csv.DictReader(StringIO(archive.read('main.csv').decode()))
+        assert row['amount_ETH'] == row['balance'] and row['cost_ETH'] == row['cost']
 
 
 def test_annual_close_browser_gets(rotkehlchen_api_server: APIServer) -> None:
@@ -1303,7 +1311,12 @@ def test_annual_close_task_keeps_uninterrupted_access(rotkehlchen_api_server: AP
     assert outcome['result']['inputs']['notes'] == 'fictional memo'
 
 
-def test_annual_close_disable_during_poll(rotkehlchen_api_server: APIServer) -> None:
+@pytest.mark.parametrize('disable_build', [False, True])
+def test_annual_close_disable_during_poll(
+        rotkehlchen_api_server: APIServer,
+        monkeypatch: pytest.MonkeyPatch,
+        disable_build: bool,
+) -> None:
     """A slow poll claims its result once and loses access if disabled while serializing."""
     server = rotkehlchen_api_server
     rest_api = server.rest_api
@@ -1317,10 +1330,10 @@ def test_annual_close_disable_during_poll(rotkehlchen_api_server: APIServer) -> 
     check_access = rest_api.check_annual_close_access
     serialize = rest._serialize_task_outcome
 
-    def unlocked_check() -> None:
+    def unlocked_check() -> FailResult | None:
         assert rest_api.task_lock.acquire(blocking=False)
         rest_api.task_lock.release()
-        assert check_access() is None
+        return check_access()
 
     def pause_on_success(result: ApiResult) -> dict[str, Any]:
         if result.status == HTTPStatus.OK:
@@ -1341,7 +1354,10 @@ def test_annual_close_disable_during_poll(rotkehlchen_api_server: APIServer) -> 
                 requests.get(url, timeout=5), status_code=HTTPStatus.NOT_FOUND,
                 contained_in_msg='No task', result_exists=True,
             )
-            _set_annual_close(server, False)
+            if disable_build:
+                monkeypatch.delenv(ROTKI_ACCOUNTING_UPDATE)
+            else:
+                _set_annual_close(server, False)
         finally:
             resume.set()
         response = poll.result(timeout=10)
@@ -1829,7 +1845,7 @@ def test_annual_close_access_before_validation(
     parse.assert_not_called()
     lookup.assert_not_called()
     enqueue.assert_not_called()
-    assert access.call_count == (len(responses) if accounting_enabled else 0)
+    assert access.call_count == (len(responses) if start_with_logged_in_user else 0)
 
 
 @pytest.mark.parametrize('start_with_logged_in_user', [False, True])
@@ -1934,3 +1950,67 @@ def test_annual_close_profile_isolation(
     assert assert_proper_sync_response_with_result(requests.get(
         url, params={'identifier': draft['identifier']},
     )) == draft
+
+
+@pytest.mark.parametrize('reenable', [False, True])
+def test_export_requires_continuous_access(
+        rotkehlchen_api_server: APIServer,
+        reenable: bool,
+) -> None:
+    from rotkehlchen.accounting.annual import export
+
+    draft = _calculate(rotkehlchen_api_server, year=2024, notes='private export')
+    url = api_url_for(
+        rotkehlchen_api_server, 'annualcloseexportresource', identifier=draft['identifier'],
+    )
+    original = export.export_report
+
+    entered, resume = Event(), Event()
+
+    def pause(detail: dict[str, Any], *, wide: bool) -> bytes:
+        entered.set()
+        assert resume.wait(timeout=10)
+        return original(detail, wide=wide)
+
+    with (
+        patch.object(export, 'export_report', side_effect=pause),
+        ThreadPoolExecutor(max_workers=1) as executor,
+    ):
+        download = executor.submit(requests.get, url)
+        try:
+            assert entered.wait(timeout=10)
+            _set_annual_close(rotkehlchen_api_server, False)
+            if reenable:
+                _set_annual_close(rotkehlchen_api_server, True)
+        finally:
+            resume.set()
+        assert_error_response(
+            download.result(timeout=10), status_code=HTTPStatus.NOT_FOUND,
+            contained_in_msg='disabled',
+        )
+
+
+@pytest.mark.parametrize('async_query', [False, True])
+def test_annual_spend_privacy(
+        rotkehlchen_api_server: APIServer,
+        caplog: pytest.LogCaptureFixture,
+        async_query: bool,
+) -> None:
+    caplog.set_level(logging.DEBUG, logger='rotkehlchen.accounting.cost_basis.base')
+    result = _calculate(
+        rotkehlchen_api_server,
+        year=2024,
+        async_query=async_query,
+        positions_csv='location,address,asset,amount,eur cost basis\nkraken,desk,ETH,7,9876.54321',
+        costs_csv=(
+            'asset,avg cost,original avg cost,amount,depreciated\n'
+            'ETH,9876.54321,9876.54321,7,false'
+        ),
+        adjustments_csv=(
+            _ADJUSTMENTS_HEADER +
+            '1704067201,kraken,desk,,ETH,1,out,11000,fee,expense,Partial\n'
+            '1704067202,kraken,desk,,ETH,6,out,11000,fee,expense,Final'
+        ),
+    )
+    assert result['report']['issues'] == [] and result['report']['positions'] == []
+    assert '9876.54321' not in caplog.text

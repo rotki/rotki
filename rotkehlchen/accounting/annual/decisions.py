@@ -26,7 +26,7 @@ class Decisions:
         if data := inputs.get('overrides_csv'):
             for line, row in csv_rows(data, {'ref', 'treatment', 'reason'}, 'overrides'):
                 if (
-                        not row['ref'] or not row['reason'] or
+                        not row['ref'].strip() or not row['reason'] or
                         row['treatment'] not in OVERRIDE_TREATMENTS
                 ):
                     raise InputError(f'Invalid reference, treatment or reason in overrides row {line}')  # noqa: E501
@@ -48,6 +48,8 @@ class Decisions:
     def resolve(self, leg: Movement) -> dict[str, str] | None:
         if (override := self.overrides.pop(leg.ref, None)) is not None:
             return override
+        if leg.generated_profit:
+            return None  # Only an event-specific decision can verify the opening principal.
         matches = [
             rule for rule in self.rules if (
                 rule['category'].casefold() == leg.category.casefold() and

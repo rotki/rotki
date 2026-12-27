@@ -35,6 +35,9 @@ class Movement:
     wrapped_asset: str = ''
     wrapped_amount: FVal | None = None
     payment_tx: str = ''
+    source_ids: tuple[int, ...] = ()
+    generated_profit: bool = False
+    boundary_transfer: bool = False
 
     @property
     def bucket(self) -> Bucket:

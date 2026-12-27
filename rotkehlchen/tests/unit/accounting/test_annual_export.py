@@ -99,7 +99,7 @@ def _rows(archive: ZipFile, name: str) -> list[dict[str, str]]:
 
 def test_export_frozen_revision(detail: dict[str, Any]) -> None:
     original = deepcopy(detail)
-    with ZipFile(BytesIO(export_report(detail))) as archive:
+    with ZipFile(BytesIO(export_report(detail, wide=True))) as archive:
         assert set(archive.namelist()) == {
             'main.csv', 'amount_sums.csv', 'pnl_sums.csv', 'location_sums.csv',
             'cost_data.csv', 'issues.csv', 'settlements.csv', 'manifest.json',
@@ -390,7 +390,7 @@ def test_export_safe_csv(detail: dict[str, Any]) -> None:
     report['categories'][0]['category'] = ' @SUM(A2)'
     report['pools'][0]['asset'] = report['positions'][0]['pool'] = '=4'
     report['positions'][1]['pool'] = '=4'
-    with ZipFile(BytesIO(export_report(detail))) as archive:
+    with ZipFile(BytesIO(export_report(detail, wide=True))) as archive:
         row, other, _ = _rows(archive, 'main.csv')
         assert row['amount'] == '-0.000000000000000001'
         assert row['pnl'] == '-1e-18'
@@ -428,3 +428,16 @@ def test_empty_export() -> None:
         assert manifest['threshold'] == '0.05'
         assert manifest['same_pool_swap'] == 'carry'
         assert manifest['rules'] == []
+
+
+def test_compact_journal_limits_wide_exports(detail: dict[str, Any]) -> None:
+    from rotkehlchen.errors.misc import InputError
+
+    report = detail['report']
+    report['journal'] = [report['journal'][0] | {'asset': str(i)} for i in range(1100)]
+    with ZipFile(BytesIO(export_report(detail))) as archive:
+        rows = _rows(archive, 'main.csv')
+        assert len(rows) == 1100 and len(rows[0]) < 40
+        assert rows[0]['balance'] == '3' and rows[0]['cost'] == '30'
+    with pytest.raises(InputError, match='compact journal'):
+        export_report(detail, wide=True)

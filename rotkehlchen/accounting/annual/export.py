@@ -8,6 +8,8 @@ from itertools import chain
 from typing import TYPE_CHECKING, Any, Final
 from zipfile import ZIP_DEFLATED, ZipFile
 
+from rotkehlchen.errors.misc import InputError
+
 from .reconciliation import (
     OPENING_CHANGE_FIELDS,
     POOL_CHANGE_FIELDS,
@@ -20,9 +22,10 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator
 
 _JOURNAL_FIELDS: Final = (
-    'ref', 'timestamp', 'group', 'matched_ref', 'location', 'address', 'protocol',
+    'ref', 'timestamp', 'group', 'matched_ref', 'pair', 'location', 'address', 'protocol',
     'native_asset', 'asset', 'amount', 'price', 'price_source', 'category', 'treatment',
-    'reason', 'notes', 'basis', 'proceeds', 'pnl', 'wrapped_asset', 'wrapped_amount',
+    'original_category', 'original_treatment', 'reason', 'notes', 'basis', 'proceeds', 'pnl',
+    'wrapped_asset', 'wrapped_amount',
 )
 _COST_FIELDS: Final = ('asset', 'avg cost', 'original avg cost', 'amount', 'depreciated')
 _POSITION_CHANGES: Final = (
@@ -84,12 +87,14 @@ def _custody_cells(bucket: dict[str, str | None] | None) -> tuple[str, ...]:
     )
 
 
-def _journal_rows(report: dict[str, Any]) -> Iterator[tuple[str, ...]]:
+def _journal_rows(report: dict[str, Any], wide: bool) -> Iterator[tuple[str, ...]]:
     """Carry the last frozen amount and cost of every pool across intervening events."""
     running = dict.fromkeys(
         (row['asset'] for row in chain(report['pools'], report['journal'])),
         ('0', '0'),
-    )
+    ) if wide else {}
+    if len(running) > 4096 or len(running) * len(report['journal']) > 1000000:
+        raise InputError('Too many running balances. Download the compact journal instead.')
     columns = (f'{field}_{asset}' for asset in running for field in ('amount', 'cost'))
     fields: tuple[str, ...] = _JOURNAL_FIELDS
     if any('receipt_delta' in event for event in report['journal']):
@@ -102,7 +107,8 @@ def _journal_rows(report: dict[str, Any]) -> Iterator[tuple[str, ...]]:
     )
     for event in report['journal']:
         totals = (_csv_cell(event['balance']), _csv_cell(event['cost']))
-        running[event['asset']] = totals
+        if wide:
+            running[event['asset']] = totals
         yield (
             *(_csv_cell(event.get(field)) for field in fields),
             *_custody_cells(event.get('source')),
@@ -148,10 +154,11 @@ def _manifest(detail: dict[str, Any]) -> dict[str, Any]:
         'principal_protocols': inputs.get('principal_protocols', []),
         'pool_custody': inputs.get('pool_custody', False),
         'allow_opening_rounding': inputs.get('allow_opening_rounding', False),
-        'mappings': inputs.get('mappings', []),
+        'mappings': detail['report'].get('effective_mappings', inputs.get('mappings', [])),
         'prices': inputs.get('prices', []),
         **({'comparison': {
-            key: value for key, value in comparison.items() if key not in ('changes', 'positions')
+            key: value for key, value in comparison.items()
+            if key not in ('changes', 'positions', 'settlements')
         }} if (comparison := detail['report'].get('comparison')) else {}),
         'rules': inputs.get('rules', []),
         'overrides': inputs.get('overrides', []),
@@ -160,12 +167,12 @@ def _manifest(detail: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def export_report(detail: dict[str, Any]) -> bytes:
+def export_report(detail: dict[str, Any], *, wide: bool = False) -> bytes:
     """Build the audit ZIP, including the two CSVs for opening the next year."""
     report = detail['report']
     averages = {pool['asset']: pool['avg_cost'] for pool in report['pools']}
     with ZipFile(buffer := BytesIO(), 'w', compression=ZIP_DEFLATED) as archive:
-        _write_csv(archive, 'main.csv', _journal_rows(report))
+        _write_csv(archive, 'main.csv', _journal_rows(report, wide))
         _write_csv(archive, 'pnl_sums.csv', _pnl_rows(report))
         _write_csv(archive, 'amount_sums.csv', _records(report['pools'], (
             'asset', 'amount', 'cost', 'avg_cost', 'original_avg_cost', 'depreciated',
@@ -183,6 +190,13 @@ def export_report(detail: dict[str, Any]) -> bytes:
             _write_csv(archive, 'changes.csv', _records(comparison['changes'], (
                 'kind', 'name', 'change', *POOL_CHANGE_FIELDS, 'pnl',
             )))
+            if settlements := comparison.get('settlements'):
+                _write_csv(archive, 'settlement_changes.csv', _records(settlements, (
+                    'ref', *(f'{side}_{key}' for side in ('before', 'after') for key in (
+                        'invoice', 'date', 'currency', 'amount', 'booked_eur', 'fee_booked',
+                        'settlement_eur', 'difference',
+                    )),
+                )))
             if positions := comparison['positions']:
                 _write_csv(archive, 'position_changes.csv', _records(positions, _POSITION_CHANGES))
         _write_csv(archive, 'location_sums.csv', _records(

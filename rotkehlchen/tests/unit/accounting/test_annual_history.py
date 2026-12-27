@@ -183,8 +183,9 @@ def test_complete_read_only_interval(database: DBHandler) -> None:
 
     expected = [
         Movement(f'first:1500:{first_id}', 1, ONE, None, WALLET, 'grant', 'income',
-                 notes='Synthetic grant', group='first'),
-        Movement(f'last:0:{last_id}', 2, ONE, WALLET, None, 'payment', 'payment', group='last'),
+                 notes='Synthetic grant', group='first', source_ids=(first_id,)),
+        Movement(f'last:0:{last_id}', 2, ONE, WALLET, None, 'payment', 'payment',
+                 group='last', source_ids=(last_id,)),
     ]
     assert list(iter_movements(database, 1, 3)) == expected
     assert list(iter_movements(database, 3, 3)) == []
@@ -577,10 +578,8 @@ def test_bridge_and_implied_fee(database: DBHandler) -> None:
     assert fee.ref == f'{transfer.ref}:fee'
     assert fee.treatment == 'expense' and fee.amount == FVal('0.01')
     assert not transfer.problem and not fee.problem and not arrival.problem
-    for start in (1, 2):
-        only, = list(iter_movements(database, start, start + 1))
-        assert only.problem and only.treatment == 'review'
-        assert only.matched_ref == ''
+    assert list(iter_movements(database, 1, 2)) == [replace(transfer, boundary_transfer=True), fee]
+    assert list(iter_movements(database, 2, 3)) == [replace(arrival, boundary_transfer=True)]
 
 
 @pytest.mark.parametrize('confirmed', [False, True])

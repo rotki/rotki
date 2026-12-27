@@ -1,13 +1,19 @@
 """Read the year's native history without running balance, matching or pricing tasks."""
+from dataclasses import replace
 from typing import TYPE_CHECKING, Final
 
-from rotkehlchen.accounting.annual.history_pairs import get_transfer_links, pair_movements
-from rotkehlchen.accounting.annual.history_staking import validator_movements
+from rotkehlchen.accounting.annual.history_pairs import (
+    boundary_events,
+    get_transfer_links,
+    pair_movements,
+)
+from rotkehlchen.accounting.annual.history_staking import consolidation, validator_movements
 from rotkehlchen.accounting.annual.types import UNPAIRED_CONVERSION, Movement
 from rotkehlchen.accounting.cost_basis.ordering import order_evm_blocks
 from rotkehlchen.accounting.eigenlayer import get_accounting_events
 from rotkehlchen.concurrency import checkpoint
 from rotkehlchen.constants import ZERO
+from rotkehlchen.db.constants import HistoryMappingState
 from rotkehlchen.db.eth2 import DBEth2
 from rotkehlchen.db.filtering import HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
@@ -100,7 +106,7 @@ def _movement(
     if not event.amount.num.is_finite():
         raise InputError(f'History event {event.identifier} has a non-finite amount.')
     if event.amount == ZERO:
-        return None
+        return consolidation(event)
 
     source = destination = None
     for bucket, direction in Bucket.from_event(
@@ -134,7 +140,9 @@ def _movement(
     else:
         category, treatment, problem = _classify(event, incoming=destination is not None)
 
+    assert event.identifier is not None
     return Movement(
+        source_ids=(event.identifier,),
         ref=f'{event.group_identifier}:{event.sequence_index}:{event.identifier}',
         timestamp=event.get_timestamp_in_sec(),
         amount=abs(event.amount),
@@ -183,7 +191,7 @@ def iter_movements(
     with database.conn.read_snapshot_ctx() as cursor:
         events, eigenpods = get_accounting_events(
             cursor=cursor,
-            events_db=DBHistoryEvents(database),
+            events_db=(events_db := DBHistoryEvents(database)),
             event_filter=query,
             annual_close=True,
         )
@@ -198,12 +206,23 @@ def iter_movements(
             "SELECT value FROM multisettings WHERE name='ignored_asset'",
         )}
         labels = get_single_exchange_labels(cursor=cursor, database=database)
+        generated = set(DBHistoryEvents.get_event_mapping_states(
+            cursor, location=None, mapping_state=HistoryMappingState.PROFIT_ADJUSTMENT,
+        ))
         links = get_transfer_links(cursor, start, end)
+        counterparts = boundary_events(events_db, cursor, links, events, start, end)
         validators = {
             entry.validator_index: entry
             for entry in DBEth2(database).get_validators(cursor)
         } if any(isinstance(event, EthWithdrawalEvent) for event in events) else {}
 
+    period = events
+    if counterparts:
+        events = [
+            *(ev for ev in counterparts if ev.get_timestamp_in_sec() < start),
+            *period,
+            *(ev for ev in counterparts if ev.get_timestamp_in_sec() >= end),
+        ]
     # Keep native units even for upgraded assets. Pool mappings belong to this revision.
     native_assets = {event.asset.identifier: event.asset.identifier for event in events}
     legs: dict[int, Movement] = {}
@@ -219,15 +238,27 @@ def iter_movements(
                 principal_protocols=principal_protocols,
             )
         ) is not None:
+            if event.identifier in generated:
+                # The historical balance pass had no knowledge of the company's opening.
+                leg = replace(
+                    leg, category='generated profit', treatment='exclude', generated_profit=True,
+                    problem='Review generated profit against opening principal. Confirm actual '
+                    'income or exclude it and record a principal transfer separately.',
+                )
             legs[event.identifier] = leg
 
     fees = pair_movements(
         events=events, legs=legs, links=links, principal_protocols=principal_protocols,
     )
-    for event in events:
+    boundary_refs = {
+        legs[ev.identifier].ref for ev in counterparts if ev.identifier in legs
+    }
+    for event in period:
         assert event.identifier is not None
         if (leg := legs.get(event.identifier)) is None:
             continue
+        if leg.matched_ref in boundary_refs and leg.treatment == 'transfer':
+            leg = replace(leg, boundary_transfer=True)
         if isinstance(event, EthDepositEvent | EthWithdrawalEvent) and not leg.problem:
             yield from validator_movements(event, leg, validators.get(event.validator_index))
         else:

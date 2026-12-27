@@ -120,6 +120,21 @@ the ``opening_changes`` summary. Raw CSV inputs stay out of the ZIP.
 history digest and selected parent. Corrections require a new revision.
 ``GET /api/1/annual-close/<identifier>/export`` downloads the saved revision as a ZIP.
 
+The default ``main.csv`` retains the affected pool's running balance and cost.
+To append columns for all pools, request ``?wide=true``. This returns HTTP 400
+above 4,096 pools or 1,000,000 journal rows times pools. New reports include
+``effective_mappings`` and journal fields ``source_ids``, ``pair``, ``original_category``
+and ``original_treatment``. Cross-pool proceeds and PnL belong to the outgoing
+trade leg. Changed settlements appear in ``comparison.settlements`` and
+``settlement_changes.csv``. Preserve exact ``ref`` and ``after_ref`` strings.
+
+Linked years check for duplicate postings and retain matched transfers in
+transit. Generated profit adjustments require individual review. With
+``compare_to``, review copied decisions flagged as ``stale_decision`` before
+approval. Recalculate older drafts if their history digest no longer matches.
+Approval can return HTTP 409 for a concurrent database write. Retry once
+the write completes. Disabling annual close also revokes pending downloads.
+
 User DB v54 adds ``annual_close_revisions``. It stores snapshots independently
 of live history. Each linked opening must use the latest approved revision
 of its year at calculation and approval. Replacing an earlier close leaves

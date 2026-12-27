@@ -14,8 +14,6 @@ from webargs.flaskparser import parser, use_kwargs
 from webargs.multidictproxy import MultiDictProxy
 from werkzeug.exceptions import BadRequest, RequestEntityTooLarge
 
-from rotkehlchen.accounting.annual.types import ANNUAL_CLOSE_DISABLED
-from rotkehlchen.api.rest import accounting_update_required
 from rotkehlchen.api.result import (
     AUTH_REQUIRED,
     NOT_LOGGED_IN,
@@ -3715,7 +3713,6 @@ class _AnnualCloseResource(BaseMethodView):
     """Apply the access checks and SQL privacy scope before any annual schema runs."""
 
     @require_loggedin_user()
-    @accounting_update_required(ANNUAL_CLOSE_DISABLED, response=True)
     def dispatch_request(self, **kwargs: Any) -> ResponseReturnValue:
         with REDACT_SQL_BINDINGS.set(True):
             g.annual_close_access = self.rest_api.rotkehlchen.data.db.annual_close_access
@@ -3728,7 +3725,12 @@ class _AnnualCloseResource(BaseMethodView):
                     return api_response(FailResult(
                         'Invalid JSON body', HTTPStatus.BAD_REQUEST, FailureCause.INVALID_INPUT,
                     ))
-            return super().dispatch_request(**kwargs)
+            response = super().dispatch_request(**kwargs)
+            if (error := self.rest_api.check_annual_close_access(
+                    g.annual_close_access,
+            )) is not None:
+                return api_response(error)
+            return response
 
 
 class AnnualCloseResource(_AnnualCloseResource):
@@ -3767,8 +3769,9 @@ class AnnualCloseExportResource(_AnnualCloseResource):
     get_schema = AnnualCloseIdentifierSchema()
 
     @use_kwargs(get_schema, location='view_args')
-    def get(self, identifier: int) -> Response:
-        return self.rest_api.export_annual_close(identifier=identifier)
+    @use_kwargs({'wide': fields.Boolean(load_default=False)}, location='query', unknown=RAISE)
+    def get(self, identifier: int, wide: bool) -> Response:
+        return self.rest_api.export_annual_close(identifier=identifier, wide=wide)
 
 
 class RealizedPnlResource(BaseMethodView):
