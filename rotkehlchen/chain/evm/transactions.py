@@ -32,6 +32,7 @@ from rotkehlchen.chain.evm.decoding.constants import (
     ERC1155_TRANSFER_BATCH,
     ERC1155_TRANSFER_SINGLE,
 )
+from rotkehlchen.chain.evm.decoding_trace import get_decoding_trace
 from rotkehlchen.chain.evm.l2_with_l1_fees.types import L2WithL1FeesTransaction
 from rotkehlchen.chain.evm.node_inquirer import RPC_ONLY
 from rotkehlchen.chain.evm.types import EvmAccount, EvmIndexer, ReceiptScan
@@ -1150,12 +1151,20 @@ class EvmTransactions(ABC):  # noqa: B024
         that already have the transaction object in memory (e.g. after get_or_create_transaction)
         so that indexers can use it to gate their queries without an extra DB round-trip.
         """
+        trace = (
+            get_decoding_trace(self.evm_inquirer.chain_id, parent_tx_hash)
+            if address is None else None
+        )
         parent_traces: list[dict[str, Any]] = []
         parent_hash_internal_txs, queried_hashes, indexer_source = (
             self._query_internal_transactions_for_parent_hash(
                 parent_tx_hash=parent_tx_hash,
                 address=address,
                 return_queried_hashes=return_queried_hashes,
+                known_parent_timestamps=(
+                    {parent_tx_hash: tx_timestamp}
+                    if trace is not None and tx_timestamp is not None else None
+                ),
                 tx_timestamp=tx_timestamp,
                 parent_traces=parent_traces,
             )
@@ -1169,6 +1178,8 @@ class EvmTransactions(ABC):  # noqa: B024
                 parent_traces=parent_traces,
                 full_trace=address is None,
             )
+        if trace is not None:
+            trace.check_payments(parent_hash_internal_txs)
         return queried_hashes
 
     def _query_internal_transactions(
