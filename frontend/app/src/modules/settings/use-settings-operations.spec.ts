@@ -76,6 +76,46 @@ describe('useSettingsOperations', () => {
   }
 
   describe('update', () => {
+    it.each([false, true])('should preserve a confirmed annual close preference of %s when an older write returns', async (enabled) => {
+      const repo = useSettingsRepo();
+      const { useSettingsOperations } = await importModule();
+      const other = useSettingsOperations();
+      const settings = useSettingsOperations();
+      repo.updateAccounting({ ...repo.accounting, annualCloseEnabled: !enabled });
+      let finish!: (response: UserSettingsModel) => void;
+      const stale = createSettingsResponse({
+        accounting: { ...repo.accounting, walletBasedCostTracking: true },
+      });
+      mockSetSettings.mockReturnValueOnce(new Promise<UserSettingsModel>((resolve) => {
+        finish = resolve;
+      }));
+      const earlier = other.update({ walletBasedCostTracking: true });
+      mockSetSettings.mockResolvedValueOnce(createSettingsResponse({
+        accounting: { ...repo.accounting, annualCloseEnabled: enabled },
+      }));
+      expect(await settings.update({ annualCloseEnabled: enabled })).toEqual({ message: '', success: true });
+      expect(repo.accounting.annualCloseEnabled).toBe(enabled);
+      finish(stale);
+      expect((await earlier).success).toBe(true);
+      expect(repo.accounting.annualCloseEnabled).toBe(enabled);
+      expect(repo.accounting.walletBasedCostTracking).toBe(true);
+    });
+
+    it('should retain intervening general and accounting changes while saving the opt-in', async () => {
+      const repo = useSettingsRepo();
+      const { useSettingsOperations } = await importModule();
+      const { update } = useSettingsOperations();
+      const delayed = createSettingsResponse({ accounting: { ...repo.accounting, annualCloseEnabled: true } });
+      mockSetSettings.mockResolvedValueOnce(delayed);
+      const pending = update({ annualCloseEnabled: true });
+      repo.updateGeneral({ ...repo.general, uiFloatingPrecision: 6 });
+      repo.updateAccounting({ ...repo.accounting, walletBasedCostTracking: true });
+      expect((await pending).success).toBe(true);
+      expect(repo.accounting.annualCloseEnabled).toBe(true);
+      expect(repo.accounting.walletBasedCostTracking).toBe(true);
+      expect(repo.general.uiFloatingPrecision).toBe(6);
+    });
+
     it('should update settings successfully', async () => {
       const response = createSettingsResponse();
       mockSetSettings.mockResolvedValue(response);
