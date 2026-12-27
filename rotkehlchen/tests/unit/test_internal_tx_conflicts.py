@@ -8,7 +8,11 @@ from rotkehlchen.api.websockets.typedefs import WSMessageType
 from rotkehlchen.concurrency import Task
 from rotkehlchen.constants.assets import A_ETH
 from rotkehlchen.db.cache import DBCacheStatic
-from rotkehlchen.db.constants import HISTORY_MAPPING_KEY_STATE, HistoryMappingState
+from rotkehlchen.db.constants import (
+    HISTORY_MAPPING_KEY_STATE,
+    HistoryMappingState,
+    InternalTxSource,
+)
 from rotkehlchen.db.evmtx import DBEvmTx
 from rotkehlchen.db.internal_tx_conflicts import (
     INTERNAL_TX_CONFLICT_ACTION_FIX_REDECODE,
@@ -36,7 +40,11 @@ from rotkehlchen.tasks.internal_tx_conflicts import (
     _RepullResult,
     repull_internal_tx_conflicts,
 )
-from rotkehlchen.tests.utils.factories import make_evm_address, make_evm_tx_hash
+from rotkehlchen.tests.utils.factories import (
+    make_ethereum_transaction,
+    make_evm_address,
+    make_evm_tx_hash,
+)
 from rotkehlchen.types import (
     ChainID,
     EvmTransaction,
@@ -980,6 +988,37 @@ def test_repull_internal_conflict_uses_indexer_source_from_internal_query(databa
     )
 
     assert captured_indexer_source['value'] == 'etherscan'
+
+
+def test_internal_tx_conflicts_preserve_csv_rows(database) -> None:
+    """Identical CSV rows with unknown gas must survive an unrelated repair."""
+    tx = make_ethereum_transaction(tx_hash=make_evm_tx_hash())
+    csv_source = InternalTxSource.CSV.serialize_for_db()
+    legacy = InternalTxSource.LEGACY.serialize_for_db()
+    with database.user_write() as cursor:
+        DBEvmTx(database).add_transactions(cursor, [tx], tx.from_address)
+        parent = tx.get_or_query_db_id(cursor)
+        cursor.executemany(
+            'INSERT INTO evm_internal_transactions('
+            'parent_tx, trace_id, from_address, to_address, value, gas, gas_used, source'
+            ') VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+            [
+                (parent, -1, tx.from_address, tx.to_address, '5', '0', '0', csv_source),
+                (parent, -2, tx.from_address, tx.to_address, '5', '0', '0', csv_source),
+                (parent, 0, tx.from_address, tx.to_address, '7', '0', '0', legacy),
+                (parent, 1, tx.from_address, tx.to_address, '7', '21000', '55', legacy),
+            ],
+        )
+        cursor.execute(POPULATE_INTERNAL_TX_CONFLICTS_QUERY)
+        assert get_internal_tx_conflicts(cursor, fixed=False) == [
+            (ChainID.ETHEREUM, tx.tx_hash, INTERNAL_TX_CONFLICT_ACTION_FIX_REDECODE),
+        ]
+        clean_internal_tx_conflict(cursor, tx.tx_hash, ChainID.ETHEREUM)
+        assert cursor.execute(
+            'SELECT trace_id, source FROM evm_internal_transactions '
+            'WHERE parent_tx=? ORDER BY trace_id',
+            (parent,),
+        ).fetchall() == [(-2, csv_source), (-1, csv_source), (1, legacy)]
 
 
 def test_fix_conflict_with_specific_internal_tx_dataset(database) -> None:

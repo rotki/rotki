@@ -30,18 +30,18 @@ TX_CSV_PENDING: Final = 3
 
 
 class InternalTxSource(DBIntEnumMixIn):
-    """The indexer that produced an evm_internal_transactions row.
+    """The source of an evm_internal_transactions row.
 
     Persisted as int in the `source` column so indexer discrepancies are traceable.
     LEGACY (0) is used for rows that predate source tracking and for any manual/test
-    insertion path where the indexer is unknown. Member names intentionally match the
-    indexer display names returned by the node inquirer so they can be deserialized
-    from those names directly.
+    insertion path where the indexer is unknown. CSV identifies imported internal
+    transactions until an indexer supplies the corresponding calls.
     """
     LEGACY = 0
     ETHERSCAN = 1
     BLOCKSCOUT = 2
     ROUTESCAN = 3
+    CSV = 4
 
 
 # -- history_events_mappings values --
