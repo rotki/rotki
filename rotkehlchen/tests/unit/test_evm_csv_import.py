@@ -431,6 +431,10 @@ def test_csv_preserves_edited_history(ethereum_manager: EthereumManager) -> None
     (BS_HEADER, BS_ROW.replace(str(WEI), '1.5'), 'wei'),
     (BS_HEADER, BS_ROW.replace('call,call', 'call,unknown'), 'call type'),
     (BS_HEADER, BS_ROW.rstrip() + ',another', 'column count'),
+], ids=[
+    'excess-precision', 'scientific-notation', 'rounded-amount', 'negative-amount',
+    'both-directions', 'wrong-direction', 'status', 'hash', 'account', 'timestamp', 'block',
+    'address', 'fractional-wei', 'call-type', 'column-count',
 ])
 def test_invalid_csv_rows(header: str, row: str, reason: str) -> None:
     report = FileResult()
@@ -446,7 +450,7 @@ def test_invalid_csv_rows(header: str, row: str, reason: str) -> None:
     (BS_HEADER, BS_ROW.replace('call,call', 'call,staticcall')),
     (BS_HEADER, BS_ROW.replace('0x,,,0', '0x,,execution reverted,0')),
     (BS_HEADER, BS_ROW.replace(str(WEI), '0')),
-])
+], ids=['zero-eth', 'failed', 'delegatecall', 'staticcall', 'reverted', 'zero-wei'])
 def test_non_payment_csv_rows(header: str, row: str) -> None:
     report = FileResult()
     assert parse_explorer_csv((header + row).encode(), ACCOUNT, 0, report, ChainID.ETHEREUM) == {}
