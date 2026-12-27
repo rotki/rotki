@@ -3421,6 +3421,7 @@ def test_latest_upgrade_correctness(user_data_dir):
         'locations', 'location_aliases', 'integration_connections',
         'integration_connection_settings', 'remediation_plans', 'remediation_plan_audit',
         'event_cost_basis', 'cost_basis_checkpoints', 'sqlite_sequence', 'user_liquidity_pools',
+        'annual_close_revisions',
     }
     new_views = views_after_upgrade - views_before
     assert new_views == set()
@@ -5002,6 +5003,7 @@ def test_upgrade_db_53_to_54(
         resume_from_backup=False,
     )
     with db_v53.conn.write_ctx() as write_cursor:
+        assert not table_exists(write_cursor, 'annual_close_revisions')
         assert not column_exists(write_cursor, 'rpc_nodes', 'is_archive')
         assert not column_exists(write_cursor, 'rpc_nodes', 'is_pruned')
         assert not index_exists(cursor=write_cursor, name='idx_chain_events_info_counterparty')
@@ -5293,6 +5295,11 @@ def test_upgrade_db_53_to_54(
         assert table_exists(cursor=cursor, name='event_cost_basis')
         assert column_exists(cursor, 'event_cost_basis', 'is_taxable')
         assert table_exists(cursor=cursor, name='cost_basis_checkpoints')
+        assert cursor.execute('SELECT COUNT(*) FROM annual_close_revisions').fetchone() == (0,)
+        assert cursor.execute(
+            'SELECT "table", "from", "to", on_delete '
+            "FROM pragma_foreign_key_list('annual_close_revisions')",
+        ).fetchall() == [('annual_close_revisions', 'parent_id', 'identifier', 'RESTRICT')]
         for index_name in (
             'idx_event_cost_basis_bucket',
             'idx_event_cost_basis_timestamp_sequence',

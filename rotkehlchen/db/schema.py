@@ -1137,6 +1137,23 @@ CREATE TABLE IF NOT EXISTS cost_basis_checkpoints (
 );
 """
 
+# A revision owns its inputs and report, including event references and prices. Rebuilding
+# history, changing asset identifiers or deleting an account must leave the snapshot intact.
+DB_CREATE_ANNUAL_CLOSE_REVISIONS = """
+CREATE TABLE IF NOT EXISTS annual_close_revisions (
+    identifier INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    year INTEGER NOT NULL CHECK(year BETWEEN 1970 AND 2099),
+    parent_id INTEGER REFERENCES annual_close_revisions(identifier) ON DELETE RESTRICT,
+    approved INTEGER NOT NULL DEFAULT 0 CHECK(approved IN (0, 1)),
+    created_at INTEGER NOT NULL,
+    policy TEXT NOT NULL CHECK(policy IN ('cost', 'lower_of_cost', 'annual_reset')),
+    issue_count INTEGER NOT NULL,
+    total_pnl TEXT NOT NULL,
+    inputs_json TEXT NOT NULL,
+    report_json TEXT NOT NULL
+);
+"""
+
 # The history_events indexes significantly improve performance when filtering history events in large DBs.  # noqa: E501
 # Shown below are before/after query speeds we observed for each index:
 # idx_history_events_entry_type: Before: 12951ms, After: 0ms
@@ -1287,6 +1304,7 @@ BEGIN TRANSACTION;
 {DB_CREATE_USER_LIQUIDITY_POOLS}
 {DB_CREATE_EVENT_COST_BASIS}
 {DB_CREATE_COST_BASIS_CHECKPOINTS}
+{DB_CREATE_ANNUAL_CLOSE_REVISIONS}
 {DB_CREATE_BUCKET_PROCESSING_STOPS}
 {DB_CREATE_BUCKET_BALANCE_CHECKS}
 {DB_CREATE_WALLET_BALANCE_OBSERVATIONS}
