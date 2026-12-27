@@ -536,6 +536,9 @@ def replay(
         legs = insert_adjustments(legs, corrections)
     keys = {(pool, end) for pool, prior in opening.costs.items() if prior.amount != ZERO}
     keys.update((opening.pool(bucket.asset), end) for bucket in opening.positions)
+    prices = manual_quotes(inputs)
+    manual = {(entry['asset'], entry['timestamp']) for entry in prices}
+    resolved = []
     seen: set[str] = set()
     for leg in legs:
         if (
@@ -545,11 +548,16 @@ def replay(
             raise InputError(f'Duplicate, out-of-period or non-positive movement {leg.ref}')
         seen.add(leg.ref)
         pool = opening.pool(leg.bucket.asset)
-        if leg.manual_price is None:
+        resolved.append(decision := decisions.resolve(leg))
+        treatment = leg.treatment if decision is None else decision['treatment']
+        # Keep manual observations even where a posting needs only carrying cost.
+        if leg.manual_price is None and (
+            (pool, leg.timestamp) in manual or leg.ref in decisions.settlements or
+            treatment not in ('expense', 'transfer', 'exclude', 'receipt_units', 'swap_out')
+        ):
             keys.add((pool, leg.timestamp))
         keys.add((pool, end))
 
-    prices = manual_quotes(inputs)
     book = AnnualJournal(
         opening=opening,
         prices=load_quotes(keys, prices),
@@ -568,17 +576,19 @@ def replay(
         if previous is None:
             raise InputError('An adjusted opening needs an approved prior close')
         opening_changes = book.opening_changes(inputs['parent_id'], previous)
-    for movement in legs:
+    for movement, decision in zip(legs, resolved, strict=True):
         checkpoint()
         leg = book.receipts.attribute(movement)
         if leg.manual_price is not None:
             quote = Quote(leg.manual_price, 'Adjustment')
         else:
-            quote = book.prices[opening.pool(leg.bucket.asset), leg.timestamp]
+            quote = book.prices.get(
+                (opening.pool(leg.bucket.asset), leg.timestamp), Quote(None, ''),
+            )
         if leg.ref in decisions.settlements and quote.price is None:
             book.missing_prices.add((opening.pool(leg.bucket.asset), leg.timestamp))
             book.issue(leg.ref, 'Missing price for invoice settlement.')
-        book.apply(leg, decisions.reconcile(leg, decisions.resolve(leg), quote.price), quote)
+        book.apply(leg, decisions.reconcile(leg, decision, quote.price), quote)
 
     decisions.check_references()
     report = book.close(valuation, end)

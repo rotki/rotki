@@ -15445,7 +15445,10 @@ asynchronous tasks.
    An explicit zero price with a reason is valid. Missing required prices block
    approval. Correct malformed or non-finite cached prices, or provide a manual
    quote for the affected asset and time, before calculating. Each draft freezes
-   its quotes. Recalculating can pick up newer local data.
+   its quotes. Recalculating can pick up newer local data. Basis-only expenses,
+   transfers, excluded entries, receipt-unit adjustments and outgoing swap legs
+   skip separate market lookups unless needed for an invoice. Explicit prices
+   and observations needed by another posting at the same time remain available.
 
    For unit-equivalent lending receipts, only the opening and earlier effective
    pairs in the same wallet establish the protocol for interest or payments.

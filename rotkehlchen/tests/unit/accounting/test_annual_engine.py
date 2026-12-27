@@ -860,3 +860,25 @@ def test_crypto_disposal_belongs_to_outgoing_pool() -> None:
     assert sale['proceeds'] == purchase['cost'] == '3000'
     assert sale['pnl'] == report['total_pnl'] == '2000'
     assert purchase['pnl'] == purchase['basis'] == '0'
+
+
+def test_basis_only_expenses_skip_market_queries() -> None:
+    with patch.object(PriceHistorian, 'get_cached_prices') as cached:
+        report = replay(
+            opening=Opening(positions={WALLET: (FVal(3), FVal(20))}),
+            movements=[
+                Movement('fee', 1, ONE, WALLET, None, 'fee', 'expense'),
+                Movement('other', 2, ONE, WALLET, None, 'unknown', 'review'),
+                Movement('manual', 3, ONE, WALLET, None, 'fee', 'expense'),
+            ],
+            inputs={
+                'overrides': [{'ref': 'other', 'treatment': 'expense', 'reason': 'Expense'}],
+                'prices': [_price(3, '42'), _price(4, '100')],
+            },
+            start=1,
+            end=4,
+        )
+    cached.assert_not_called()
+    assert report['total_pnl'] == '-60'
+    assert report['journal'][-1]['price'] == '42'
+    assert report['issues'] == []
