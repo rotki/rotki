@@ -16,14 +16,19 @@ from rotkehlchen.chain.evm.l2_with_l1_fees.types import (
 from rotkehlchen.chain.evm.node_inquirer import RPC_ONLY, valid_receipt_logs
 from rotkehlchen.chain.evm.transactions import RECEIPTS_QUERY_BATCH_SIZE
 from rotkehlchen.concurrency import checkpoint
-from rotkehlchen.data_import.evm_csv import ExplorerRow, FileResult, parse_explorer_csv
+from rotkehlchen.data_import.evm_csv import HASH_RE, ExplorerRow, FileResult, parse_explorer_csv
 from rotkehlchen.db.filtering import DBMultiBytesFilter, EvmTransactionsNotDecodedFilterQuery
 from rotkehlchen.errors.misc import InputError, RemoteError
 from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.externalapis.utils import maybe_read_integer, read_integer
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.serialization.deserialize import deserialize_evm_address
-from rotkehlchen.types import EvmImportedInternalTransfer, EVMTxHash, deserialize_evm_tx_hash
+from rotkehlchen.types import (
+    ChainID,
+    EvmImportedInternalTransfer,
+    EVMTxHash,
+    deserialize_evm_tx_hash,
+)
 from rotkehlchen.utils.misc import get_chunks
 
 if TYPE_CHECKING:
@@ -35,6 +40,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
 DECODE_BATCH_SIZE: Final = 500
+ETHEREUM_BYZANTIUM_BLOCK: Final = 4_370_000
 
 
 @dataclass
@@ -253,13 +259,22 @@ class EvmTransactionsImporter:
     ) -> tuple[EvmTransaction, dict[str, Any]]:
         """Validate both RPC results before storing either part of a newly discovered parent."""
         tx, raw = pair
+        # Before EIP-658 receipts carried a state root instead of a status. Match
+        # DBEvmTx.add_or_ignore_receipt_data's legacy assumption for those receipts only.
+        if (
+            raw.get('status') is None and self.chain_id == ChainID.ETHEREUM and
+            tx.block_number < ETHEREUM_BYZANTIUM_BLOCK and
+            isinstance(root := raw.get('root'), str) and HASH_RE.fullmatch(root)
+        ):
+            raw = dict(raw, status=1)
+
         if (
             tx.tx_hash != tx_hash or tx.chain_id != self.chain_id or
             deserialize_evm_tx_hash(raw['transactionHash']) != tx_hash or
             maybe_read_integer(
                 raw, 'blockNumber', default_value=tx.block_number,
             ) != tx.block_number or
-            raw['status'] not in (0, 1) or not valid_receipt_logs(raw['logs'], str(tx_hash)) or
+            raw.get('status') not in (0, 1) or not valid_receipt_logs(raw['logs'], str(tx_hash)) or
             (existing is not None and existing.block_number != tx.block_number) or
             (existing is None and tx.db_id != -1)
         ):

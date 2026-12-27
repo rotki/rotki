@@ -365,6 +365,45 @@ def test_csv_rpc_integrity(ethereum_manager: EthereumManager) -> None:
 
 
 @pytest.mark.parametrize('ethereum_accounts', [[ACCOUNT]])
+@pytest.mark.parametrize(('block', 'root', 'expected'), [
+    (4_369_999, '0x' + 'ab' * 32, True),
+    (4_370_000, '0x' + 'ab' * 32, False),
+    (4_369_999, '0x123', False),
+    (4_369_999, None, False),
+], ids=['legacy', 'byzantium', 'invalid-root', 'missing-root'])
+def test_csv_receipt_without_status(
+        ethereum_manager: EthereumManager,
+        block: int,
+        root: str | None,
+        expected: bool,
+) -> None:
+    """Only Ethereum receipts with a state root before Byzantium can omit status."""
+    tx = EvmTransaction(**(_parent() | {'from_address': ACCOUNT, 'block_number': block}))
+    receipt = _receipt() | {'blockNumber': block, 'type': 0}
+    del receipt['status']
+    if root is not None:
+        receipt['root'] = root
+
+    with patch.object(ethereum_manager.node_inquirer, 'get_transactions_by_hash', return_value=[
+        (tx, receipt),
+    ]):
+        result = EvmTransactionsImporter(ethereum_manager, ACCOUNT).import_csv([
+            (TX_HEADER + TX_ROW.replace(str(BLOCK), str(block))).encode(),
+        ])
+
+    if expected:
+        assert result.files[0].imported == 1
+        assert result.failed_hashes == []
+        assert [event.event_subtype for event in _events(ethereum_manager)] == [
+            HistoryEventSubType.FEE,
+        ]
+    else:
+        assert result.files[0].failed == 1
+        assert result.failed_hashes == [str(HASH)]
+        assert _events(ethereum_manager) == []
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[ACCOUNT]])
 def test_csv_reverted_parent_and_wrong_chain(ethereum_manager: EthereumManager) -> None:
     db = ethereum_manager.transactions.database
     tx = EvmTransaction(**_parent())
