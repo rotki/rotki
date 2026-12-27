@@ -167,6 +167,7 @@ class RainbowDecoder(EvmDecoderInterface):
             (possible_fee_amount := swapped_amount - in_event.amount) > 0
         ):
             fee_amount = possible_fee_amount
+            in_event.amount += fee_amount
             fee_asset = self.node_inquirer.native_token
         else:  # token transfer
             # check the event logs for the transfers made by the router to find if the fee was
@@ -199,6 +200,7 @@ class RainbowDecoder(EvmDecoderInterface):
                     ) - in_event.amount) > 0
                 ):
                     fee_amount = possible_fee_amount
+                    in_event.amount += fee_amount
                     fee_asset = in_asset
                     break
 
