@@ -342,7 +342,7 @@ def test_export_settlements(detail: dict[str, Any]) -> None:
     detail['report']['settlements'] = [{
         'ref': 'in', 'invoice': 'Invoice, 1', 'date': '2024-01-01', 'currency': 'EUR',
         'amount': '11.50', 'booked_eur': '11.50', 'fee_booked': True, 'settlement_eur': '10',
-        'difference': '-1.50',
+        'difference': '-1.50', 'review_reason': 'Checked invoice',
     }, {
         'ref': 'out', 'invoice': '=1+2', 'date': '2024-01-01', 'currency': 'USD',
         'amount': '12', 'booked_eur': '10', 'fee_booked': False, 'settlement_eur': None,
@@ -353,7 +353,7 @@ def test_export_settlements(detail: dict[str, Any]) -> None:
             {**detail['report']['settlements'][0], 'fee_booked': 'true'},
             {
                 **detail['report']['settlements'][1], 'invoice': "'=1+2", 'fee_booked': 'false',
-                'settlement_eur': '', 'difference': '',
+                'settlement_eur': '', 'difference': '', 'review_reason': '',
             },
         ]
 

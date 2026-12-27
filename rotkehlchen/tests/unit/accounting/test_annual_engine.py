@@ -882,3 +882,18 @@ def test_basis_only_expenses_skip_market_queries() -> None:
     assert report['total_pnl'] == '-60'
     assert report['journal'][-1]['price'] == '42'
     assert report['issues'] == []
+
+
+def test_invalid_conversion_components(globaldb) -> None:
+    with globaldb.conn.write_ctx() as cursor:
+        cursor.executemany(
+            'INSERT INTO price_history(from_asset, to_asset, source_type, timestamp, price) '
+            'VALUES(?, ?, ?, ?, ?)',
+            [
+                ('ETH', 'USD', HistoricalPriceOracle.DEFILLAMA.serialize_for_db(), 1, '-100'),
+                ('USD', 'EUR', HistoricalPriceOracle.MANUAL.serialize_for_db(), 1, '-0.9'),
+            ],
+        )
+    with pytest.raises(InputError, match='Invalid cached price'):
+        load_quotes({('ETH', 1)}, [])
+    assert load_quotes({('ETH', 1)}, [_price(1, '0')])['ETH', 1].price == ZERO

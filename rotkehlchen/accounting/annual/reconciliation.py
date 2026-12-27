@@ -21,6 +21,7 @@ POSITION_VALUES: Final = ('amount', 'receipt_asset', 'receipt_amount')
 _ENTRY_FIELDS: Final = (
     'ref', 'timestamp', 'asset', 'source', 'destination', 'amount', 'category', 'treatment',
     'original_category', 'original_treatment', 'pair', 'stale_decision', 'source_keys',
+    'source_details',
     'matched_ref', 'wrapped_asset', 'wrapped_amount', 'price', 'basis', 'proceeds', 'pnl',
     'balance', 'cost', 'mapped_receipt', 'receipt_protocol', 'receipt_underlying', 'receipt_delta',
 )

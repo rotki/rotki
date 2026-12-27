@@ -1041,6 +1041,7 @@ class AnnualCloseSettlementSchema(Schema):
     amount = fields.String(required=True, validate=_ANNUAL_CLOSE_DECIMAL)
     booked_eur = fields.String(required=True, validate=_ANNUAL_CLOSE_DECIMAL)
     fee_booked = fields.Raw(required=True, validate=_ANNUAL_CLOSE_BOOL)
+    review_reason = fields.String(validate=_ANNUAL_CLOSE_KEY)
 
 
 class _AnnualCloseInputSchema(Schema):

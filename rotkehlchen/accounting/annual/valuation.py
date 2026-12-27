@@ -86,7 +86,11 @@ def load_quotes(keys: set[tuple[str, int]], prices: list[dict[str, Any]]) -> Quo
             ) from e
         for i, (key, price) in enumerate(zip(missing, cached, strict=True)):
             if price is not None and (
-                    not price.price.num.is_finite() or abs(price.price.num.adjusted()) > 150
+                    not price.price.num.is_finite() or abs(price.price.num.adjusted()) > 150 or
+                    (len(observations[i]) > 1 and any(
+                        not part.price.num.is_finite() or part.price <= ZERO or
+                        abs(part.price.num.adjusted()) > 150 for part in observations[i]
+                    ))
             ):
                 raise InputError(
                     f'Invalid cached price for {key[0]} at {key[1]}. '

@@ -4,7 +4,7 @@ from collections import defaultdict
 from dataclasses import replace
 from datetime import UTC, datetime
 from hashlib import sha256
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, Final, NamedTuple
 
 from rotkehlchen.accounting.cost_basis.lots import serialize_quantity
 from rotkehlchen.accounting.cost_basis.pools import ASSET_MOVEMENT_TRANSIT_LOCATION
@@ -31,6 +31,9 @@ if TYPE_CHECKING:
     from rotkehlchen.tasks.historical_balances import Bucket
 
 
+HISTORY_VERSION: Final = 3
+
+
 class _PendingSwap(NamedTuple):
     movement: Movement
     basis: FVal
@@ -54,7 +57,7 @@ class AnnualJournal:
         self.receipts = Receipts(opening, pool_custody)
         self.prices = prices
         self.lots = AnnualLots()
-        self.departures: set[Bucket] = set()
+        self.arrivals: dict[Bucket, tuple[int, FVal]] = {}
         self.positions: defaultdict[Bucket, FVal] = defaultdict(FVal)
         self.outstanding: defaultdict[str, FVal] = defaultdict(FVal)
         self.journal: list[dict[str, Any]] = []
@@ -86,6 +89,10 @@ class AnnualJournal:
 
         last_by_pool = {}
         for idx, (bucket, (amount, rate)) in enumerate(self.opening.positions.items()):
+            if bucket in self.opening.arrivals:
+                account = self._custody_key(bucket)
+                assert account is not None
+                self.arrivals[account] = self.opening.arrivals[bucket], amount
             receipt = self.opening.receipts.get(bucket)
             self.apply(Movement(
                 ref=f'opening:{idx}',
@@ -227,9 +234,10 @@ class AnnualJournal:
             if destination is not None:
                 if (
                     destination.location == ASSET_MOVEMENT_TRANSIT_LOCATION and
-                    movement.boundary_transfer and treatment == 'transfer'
+                    movement.boundary_transfer and treatment == 'transfer' and
+                    movement.arrival_timestamp is not None
                 ):
-                    self.departures.add(destination)
+                    self.arrivals[destination] = movement.arrival_timestamp, amount
                 self.positions[destination] = adjust_units(self.positions[destination], amount)
             if source is not None and source.protocol and self.positions[source] == ZERO:
                 self.receipts.close_empty(source)
@@ -306,6 +314,8 @@ class AnnualJournal:
             'pair': movement.pair,
             'source_ids': list(movement.source_ids),
             **({'source_keys': list(movement.source_keys)} if movement.source_keys else {}),
+            **({'source_details': [list(pair) for pair in movement.source_details]}
+               if movement.source_details else {}),
             'original_category': movement.category,
             'original_treatment': movement.treatment,
             'matched_ref': movement.matched_ref,
@@ -360,8 +370,8 @@ class AnnualJournal:
                 wrapped_amount=None,
             ), quote=quote, generated=True)
 
-    def _position(self, bucket: Bucket, amount: FVal) -> dict[str, str]:
-        row = {
+    def _position(self, bucket: Bucket, amount: FVal) -> dict[str, Any]:
+        row: dict[str, Any] = {
             'location': bucket.location,
             'address': bucket.location_label or '',
             'asset': bucket.asset,
@@ -369,6 +379,8 @@ class AnnualJournal:
             'protocol': bucket.protocol or '',
             'pool': self.opening.pool(bucket.asset),
         }
+        if bucket in self.arrivals:
+            row['arrival_timestamp'] = self.arrivals[bucket][0]
         if (receipt := self.receipts.balance(bucket)) is not None:
             row['receipt_asset'] = receipt[0]
             row['receipt_amount'] = (
@@ -424,7 +436,8 @@ class AnnualJournal:
                     )
             if (
                 bucket.location == ASSET_MOVEMENT_TRANSIT_LOCATION and
-                bucket not in self.departures
+                ((pending := self.arrivals.get(bucket)) is None or
+                 pending[0] < end or pending[1] != amount)
             ):
                 self.issue('transfer', f'Unsettled transfer for {bucket.asset}: {amount}')
             asset = self.opening.pool(bucket.asset)
@@ -523,11 +536,12 @@ def replay(
     corrections = (
         list(adjustments(data, opening)) if (data := inputs.get('adjustments_csv')) else []
     )
+    overlaps: dict[str, str] = {}
     if entries := inputs.get('kusama'):
         from .kusama import check_kusama_duplicates, kusama_movements
 
         imported = kusama_movements(entries=entries, start=start, end=end)
-        check_kusama_duplicates(imported=imported, existing=legs + corrections)
+        overlaps = check_kusama_duplicates(imported=imported, existing=legs + corrections)
         legs.extend(imported)
         if not corrections:
             legs.sort(key=lambda leg: leg.timestamp)
@@ -539,6 +553,9 @@ def replay(
     manual = {(entry['asset'], entry['timestamp']) for entry in prices}
     resolved = []
     seen: set[str] = set()
+    excluded: set[str] = set()
+    sources: dict[str, int] = {}
+    duplicates: set[str] = set()
     for leg in legs:
         if (
             leg.ref in seen or not start <= leg.timestamp < end or leg.amount < ZERO or
@@ -549,6 +566,13 @@ def replay(
         pool = opening.pool(leg.bucket.asset)
         resolved.append(decision := decisions.resolve(leg))
         treatment = leg.treatment if decision is None else decision['treatment']
+        if treatment == 'exclude':
+            excluded.add(leg.ref)
+        else:
+            # Split rewards and fees can share a native posting, distinct event IDs cannot.
+            for key, identifier in zip(leg.source_keys, leg.source_ids, strict=True):
+                if sources.setdefault(key, identifier) != identifier:
+                    duplicates.add(leg.ref)
         # Keep manual observations even where a posting needs only carrying cost.
         if leg.manual_price is None and (
             (pool, leg.timestamp) in manual or leg.ref in decisions.settlements or
@@ -569,6 +593,19 @@ def replay(
     book.csv_prices = {
         (entry['asset'], entry['timestamp']) for entry in prices[len(inputs.get('prices', [])):]
     }
+    for ref in sorted(duplicates):
+        book.issue(ref, 'Duplicate native posting. Exclude the duplicate event before approval.')
+    replaced: set[str] = set()
+    for correction in corrections:
+        ref = correction.ref
+        if correction.additional:
+            if ref not in overlaps:
+                raise InputError('An additional posting needs an exact Kusama match.')
+        elif ref in overlaps and ref not in excluded:
+            original = overlaps[ref]
+            if original not in excluded or original in replaced:
+                book.issue(ref, f'Correction duplicates {original}. Exclude one entry.')
+            replaced.add(original)
     book.seed(start)
     opening_changes = None
     if 'opening_change_reason' in inputs:
@@ -609,14 +646,21 @@ def _digest(
         legs: Iterable[Movement],
         *,
         include_payments: bool = False,
-        legacy: bool = False,
+        version: int = HISTORY_VERSION,
 ) -> str:
     """Include effective amounts, order, treatments and notes used by classification rules."""
     digest = sha256()
     for leg in legs:
         checkpoint()
         attributes = vars(leg).copy()
-        if legacy:
+        if version < 3:
+            attributes.pop('source_details')
+            attributes.pop('arrival_timestamp')
+            attributes.pop('additional')
+            if leg.treatment == 'principal_out':
+                # Earlier journals recorded the underlying key before the wrapped key.
+                attributes['source_keys'] = leg.source_keys[::-1]
+        if version == 1:
             attributes.pop('source_keys')
         if not include_payments:
             # Keep the original fingerprint for revisions without external receipt matches.
@@ -631,14 +675,14 @@ def history_digest(
         principal_protocols: frozenset[str] = frozenset(),
         *,
         include_payments: bool = False,
-        legacy: bool = False,
+        version: int = HISTORY_VERSION,
 ) -> str:
     from .history import iter_movements
 
     start, end = year_bounds(year)
     return _digest(iter_movements(
         database, start, end, principal_protocols=principal_protocols,
-    ), include_payments=include_payments, legacy=legacy)
+    ), include_payments=include_payments, version=version)
 
 
 def calculate(
@@ -672,5 +716,5 @@ def calculate(
     ) | {
         'opening_assets': sorted(assets),
         'history_digest': _digest(legs, include_payments=bool(inputs.get('payments'))),
-        'history_version': 2,
+        'history_version': HISTORY_VERSION,
     }

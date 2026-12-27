@@ -37,6 +37,9 @@ class Movement:
     payment_tx: str = ''
     source_ids: tuple[int, ...] = ()
     source_keys: tuple[str, ...] = ()
+    source_details: tuple[tuple[str, str], ...] = ()
+    arrival_timestamp: int | None = None
+    additional: bool = False
     generated_profit: bool = False
     boundary_transfer: bool = False
 

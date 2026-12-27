@@ -558,7 +558,7 @@ def test_annual_close_stale_history(rotkehlchen_api_server: APIServer) -> None:
         )
     digest.assert_called_once_with(
         database=database, year=2024, principal_protocols=frozenset({'test-pool'}),
-        include_payments=False, legacy=False,
+        include_payments=False, version=engine.HISTORY_VERSION,
     )
     assert assert_proper_sync_response_with_result(requests.get(url, params=selection)) == draft
 
@@ -1720,7 +1720,9 @@ def test_annual_close_rules_and_settlements(rotkehlchen_api_server: APIServer) -
         _CLOSE_PRICE,
     ]
     initial = _calculate(rotkehlchen_api_server, year=2024, prices=prices)
-    settlement = _SETTLEMENT | {'ref': initial['report']['journal'][0]['ref']}
+    settlement = _SETTLEMENT | {
+        'ref': initial['report']['journal'][0]['ref'], 'review_reason': 'Checked invoice',
+    }
     inputs: dict[str, Any] = {
         'year': 2024, 'rules': [_RULE], 'settlements': [settlement], 'prices': [_CLOSE_PRICE],
         'prices_csv': f'asset,timestamp,price,reason\nETH,{timestamp},12.50,Payment\n',

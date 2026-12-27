@@ -530,6 +530,15 @@ def _parent_chain(cursor: DBCursor, year: int, parent_id: int | None) -> list[in
     return chain
 
 
+def _restore_history_checks(report: dict[str, Any], checks: list[HistoryCheck]) -> None:
+    if (digests := report.get('reconciled_history')) is not None:
+        if len(digests) != len(checks):
+            raise AnnualCloseConflict('Incomplete history for the adjusted opening.')
+        checks[:] = [
+            check.reconciled(digest) for check, digest in zip(checks, digests, strict=True)
+        ]
+
+
 def _read_parent(
         cursor: DBCursor,
         year: int,
@@ -543,8 +552,7 @@ def _read_parent(
         detail = _decode_revision(
             _revision_row(cursor, ancestor), check_journal=ancestor == parent_id, seals=seals,
         )
-        if 'opening_change_reason' in detail['inputs']:
-            checks.clear()  # The documented replacement opening reconciles earlier history.
+        _restore_history_checks(detail['report'], checks)
         checks.append(HistoryCheck.from_revision(detail))
         recognized.update(key for key, _ in recognized_sources(detail['report']))
         if ancestor == parent_id:
@@ -631,9 +639,13 @@ def calculate_revision(
                 'message': 'Already recognized in a linked year. Reconcile the earlier close '
                 'or exclude the duplicate entry.',
             })
-    if 'opening_change_reason' not in inputs:
+    if 'opening_change_reason' in inputs:
+        report['reconciled_history'] = [
+            check.current_digest(database, reconcile=True) for check in checks
+        ]
+    else:
         for check in checks:
-            if not check.matches(database):
+            if check.current_digest(database) != check.digest:
                 report['issues'].append({
                     'ref': 'opening', 'blocking': True,
                     'message': f'History for {check.year} has changed. Check for events moved '
@@ -646,7 +658,9 @@ def calculate_revision(
         approved_id = _latest_approved_id(cursor, inputs['year'])
         report['approved_baseline_id'] = approved_id
         # A plain replay needs no extra journal read unless the caller requested a comparison.
-        if not any(row.get('reason') and row['ref'] not in confirmed for row in report['journal']):
+        if not report['settlements'] and not any(
+            row.get('reason') and row['ref'] not in confirmed for row in report['journal']
+        ):
             approved_id = None
         for baseline_id in dict.fromkeys((approved_id, comparison_id)):
             if baseline_id is None:
@@ -698,12 +712,39 @@ def calculate_revision(
 def _verify_history(database: DBHandler, checks: list[HistoryCheck]) -> None:
     try:
         for check in checks:
-            if not check.matches(database):
+            if check.current_digest(database) != check.digest:
                 raise AnnualCloseConflict(
                     f'History has changed for {check.year}. Recalculate the annual close.',
                 )
     except InputError as e:
         raise AnnualCloseConflict(f'Cannot verify the annual close history: {e}') from e
+
+
+class _RetryVerification(Exception):
+    """Roll back an empty write without advancing last_write_ts."""
+
+
+@contextmanager
+def _verified_write(
+        database: DBHandler,
+        access: object,
+        checks: list[HistoryCheck],
+) -> Generator[DBCursor]:
+    """Require one stable pass over history without ever scanning it under the writer."""
+    for _ in range(3):
+        changes = _writer_state(database.conn)
+        # A pending writer may have incremented total_changes before its rows are visible.
+        writer_busy = database.conn.transaction_lock.locked()
+        _verify_history(database, checks)
+        try:
+            with _revision_write(database, access) as cursor:
+                if writer_busy or _writer_state(cursor.connection) != changes:
+                    raise _RetryVerification
+                yield cursor
+                return
+        except _RetryVerification:
+            continue
+    raise AnnualCloseConflict('Database changed during verification. Retry approval.')
 
 
 def approve_revision(
@@ -716,9 +757,6 @@ def approve_revision(
     if access is None:
         access = database.annual_close_access
     changes = _writer_state(database.conn)
-    # A pending commit may already have incremented total_changes while still invisible
-    # to the read snapshot. In that case the optimistic check cannot prove freshness.
-    writer_busy = database.conn.transaction_lock.locked()
     seals: dict[int, tuple[Any, ...]] = {}
     recognized: set[str] = set()
     checks: list[HistoryCheck] = []
@@ -732,14 +770,12 @@ def approve_revision(
             if any(key in recognized for key, _ in recognized_sources(detail['report'])):
                 raise AnnualCloseConflict('A linked year already recognized this entry')
 
-    if 'opening_change_reason' in detail['inputs']:
-        checks.clear()
+    _restore_history_checks(detail['report'], checks)
     checks.append(HistoryCheck.from_revision(detail))
-    if checks[-1].legacy:
+    if checks[-1].version != engine.HISTORY_VERSION:
         raise AnnualCloseConflict('Recalculate this draft to verify transaction references.')
-    _verify_history(database, checks)
 
-    with _revision_write(database, access) as cursor:
+    with _verified_write(database, access, checks) as cursor:
         if (current := _revision_row(cursor, identifier)) != row:
             if _summary(current[:-2])['approved']:
                 raise AnnualCloseConflict(
@@ -754,10 +790,6 @@ def approve_revision(
         _recheck_parents(cursor, detail['year'], detail['parent_id'], seals, changes)
         if latest != detail['report']['approved_baseline_id']:
             raise AnnualCloseConflict('A different close was approved. Recalculate this draft.')
-        if writer_busy or _writer_state(cursor.connection) != changes:
-            # Only a concurrent writer requires a second pass in the transaction. Settings
-            # changes and other unrelated writes do not invalidate accounting evidence.
-            _verify_history(database, checks)
         if (assets := set().union(*(check.opening_assets for check in checks))) and any(
                 asset in assets for asset, in cursor.execute(
                     "SELECT value FROM multisettings WHERE name='ignored_asset'",

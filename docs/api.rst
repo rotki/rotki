@@ -15396,12 +15396,17 @@ asynchronous tasks.
    forward the approved closing balances, or both opening CSVs to start an
    independent opening.
 
+   Within one year, distinct records sharing a native transaction and sequence
+   number on the same chain block approval unless the duplicate is excluded.
+   Derived fees and rewards may share the same source record.
    Linked closes check both database IDs and transaction or group references with
    their sequence numbers. Kusama rewards are identified by network and event
    index. Reimporting a posting from a linked year can therefore block approval.
    A profile that ignores an asset in the opening inventory or its mapped pool
    must restore it before approval. A verified transfer spanning the year boundary
-   carries the departing units in transit until the matching arrival. Validator
+   carries the departing units in transit until the matching arrival. A linked
+   position retains the verified ``arrival_timestamp`` through intervening
+   years. Opening CSVs alone cannot establish a future arrival. Validator
    consolidations transfer the booked principal to the destination validator.
    Generated profit adjustments require an explicit decision for each entry.
    Check these against opening principal before recognizing income.
@@ -15412,10 +15417,12 @@ asynchronous tasks.
    entry and provide a new reason. For imported payments, preview and confirm
    the corrected receipt again. Preserve whitespace in ``ref`` and ``after_ref``.
 
-   A linked calculation checks the history digests of prior years through the
-   latest independent or adjusted opening. Correct a changed year and roll it
-   forward again, or document a reconciled replacement opening. Duplicate posting
-   checks still cover all linked years after an adjustment.
+   Linked revisions verify history back to the last independent opening.
+   Correct a changed year and roll it forward again, or document a reconciled
+   replacement opening. An adjustment freezes the current digests of earlier
+   linked years in ``reconciled_history``, oldest first. Approval and subsequent
+   rollovers check this baseline for later edits. Duplicate posting checks
+   still cover all linked years after an adjustment.
 
    To correct an approved rollover, supply ``parent_id``, nonempty ``positions_csv``
    and ``costs_csv``, and ``opening_change_reason`` together. The CSVs replace the
@@ -15491,6 +15498,9 @@ asynchronous tasks.
    that second's events. Imports never book a duplicate movement. If a correction
    matches an imported Kusama movement in account, timestamp, amount and direction,
    it is rejected unless ``after_ref`` names that exact imported entry's ``ref``.
+   Exclude the original before booking a replacement. For a genuinely separate
+   posting with the same details, explicitly set the optional CSV field
+   ``additional`` to ``true``. This flag requires an exact Kusama match.
 
    Both reviewed lists can be included in one calculation. They apply only to
    this year. A subsequent year's opening carries forward the resulting balances
@@ -15533,7 +15543,7 @@ asynchronous tasks.
    :reqjson list[optional] rules: Each record has non-empty, trimmed strings ``category``, ``contains``, ``treatment`` and ``reason``. Category and the substring in the event notes match case-insensitively. Choose ``income``, ``expense``, ``payment``, ``neutral``, ``exclude``, ``grant``, ``donation`` or ``invoiced``. Resolve overlapping matches with an explicit override.
    :reqjson list[optional] overrides: Each record has a distinct string ``ref``, a ``treatment`` and a non-empty ``reason``. Overrides take precedence over rules and accept all rule treatments plus ``receipt_units``.
    :reqjson string[optional] overrides_csv: Bulk decisions with columns ``ref,treatment,reason`` and the same treatments as ``overrides``. References must be unique across both sources and must exist in the replay.
-   :reqjson list[optional] settlements: Each record has a distinct string ``ref``, invoice identifier ``invoice``, ``date`` in ``YYYY-MM-DD`` format, ``currency``, non-negative decimal strings ``amount`` and ``booked_eur``, and boolean ``fee_booked``. Set the flag for an outgoing fee already included in the invoice.
+   :reqjson list[optional] settlements: Each record has a distinct string ``ref``, invoice identifier ``invoice``, ``date`` in ``YYYY-MM-DD`` format, ``currency``, non-negative decimal strings ``amount`` and ``booked_eur``, and boolean ``fee_booked``. Set the flag for an outgoing fee already included in the invoice. If the underlying event changes, remove the invoice or verify the new link and include a new nonblank string ``review_reason``. The ZIP retains the reason in the settlement schedules.
    :reqjson list[optional] payments: For each confirmed receipt, combine ``location`` and ``tx_hash`` with the selected candidate's exact ``ref``, ``asset``, ``amount``, ``address`` and ``timestamp``. Use each reference and each location-hash pair at most once. The receipt is rechecked against history and marked ``invoiced``. The same reference cannot have an override (including CSV) or a settlement.
    :reqjson list[optional] kusama: Confirmed preview records with ``network``, ``kind``, ``address``, ``reference``, ``timestamp`` and ``amount``. Include ``extrinsic_index`` on every non-reward record and omit it on rewards. The API rechecks each staking event's uniqueness within its network and the correspondence between transaction hashes and indexes. Activity for the same extrinsic must agree on account and timestamp. Rewards are income and fees are expenses. Classify other movements before approval.
    :reqjson string[optional] notes: Reconciliation memo.
@@ -15552,15 +15562,18 @@ asynchronous tasks.
    separately. Older drafts cannot supersede a newer approval. Approval reconciles
    the journal, custody balances and cost schedules, and checks that history matches the saved
    digest using the same ``principal_protocols`` selection. This includes transaction
-   references for native onchain events and checks the linked history again.
-   Recalculate drafts that predate ``history_version`` 2 or whose same-year
+   references and counterparty evidence for native onchain events. The journal
+   stores available address and counterparty pairs in ``source_details``.
+   Approval also checks the linked history again.
+   Recalculate drafts that predate ``history_version`` 3 or whose same-year
    approval has changed. Each linked opening must
    still reference the highest approved ID for its year. If a prior year changes,
    recalculate the affected years in order, starting with the first one that used
    the replaced opening. An independent opening starts a new chain. Existing
    revisions keep their selected parent and remain available for download.
-   Concurrent writes trigger another verification. Changes to unrelated settings
-   do not invalidate the draft.
+   Concurrent writes trigger another verification outside the database writer.
+   If three attempts fail to obtain a stable snapshot, retry approval. Changes
+   to unrelated settings do not invalidate the draft.
 
    :reqjson int identifier: The revision to approve. No edits are accepted.
    :statuscode 200: The same detail with ``approved`` set to true.

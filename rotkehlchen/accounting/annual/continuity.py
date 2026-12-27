@@ -1,5 +1,5 @@
 """Reconcile source evidence across frozen annual journals."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Final
 
 from rotkehlchen.accounting.annual import engine
@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 _SOURCE_FIELDS: Final = (
     'timestamp', 'source', 'destination', 'native_asset', 'amount', 'notes',
     'original_category', 'original_treatment', 'wrapped_asset', 'wrapped_amount', 'matched_ref',
-    'source_keys',
+    'source_keys', 'source_details',
 )
 
 
@@ -28,7 +28,7 @@ class HistoryCheck:
     digest: str
     protocols: frozenset[str]
     payments: bool
-    legacy: bool
+    version: int
     opening_assets: frozenset[str]
 
     @classmethod
@@ -37,13 +37,20 @@ class HistoryCheck:
         return cls(
             detail['year'], report['history_digest'],
             frozenset(inputs.get('principal_protocols', ())), bool(inputs.get('payments')),
-            report.get('history_version', 1) == 1, frozenset(report.get('opening_assets', ())),
+            report.get('history_version', 1), frozenset(report.get('opening_assets', ())),
         )
 
-    def matches(self, database: DBHandler) -> bool:
-        return self.digest == engine.history_digest(
+    def current_digest(self, database: DBHandler, *, reconcile: bool = False) -> str:
+        return engine.history_digest(
             database=database, year=self.year, principal_protocols=self.protocols,
-            include_payments=self.payments, legacy=self.legacy,
+            include_payments=self.payments,
+            version=engine.HISTORY_VERSION if reconcile else self.version,
+        )
+
+    def reconciled(self, digest: str) -> HistoryCheck:
+        """A replacement opening supersedes prior opening inventory, retaining source checks."""
+        return replace(
+            self, digest=digest, version=engine.HISTORY_VERSION, opening_assets=frozenset(),
         )
 
 
@@ -95,21 +102,37 @@ def check_decisions(
         confirmed: set[str],
 ) -> None:
     """A copied decision needs a new justification if its underlying event changed."""
-    decisions = {row['ref']: row for row in before['journal'] if row.get('reason')}
+    prior_invoices = {row['ref']: row for row in before['settlements']}
+    invoices = {row['ref']: row for row in after['settlements']}
+    decisions = {
+        row['ref']: row for row in before['journal']
+        if row.get('reason') or row['ref'] in prior_invoices
+    }
     for row in after['journal']:
+        ref = row['ref']
         if (
-            row.get('stale_decision') or row['ref'] in confirmed or
-            not row.get('reason') or (old := decisions.get(row['ref'])) is None or
-            old['reason'] != row['reason'] or old['treatment'] != row['treatment']
+            row.get('stale_decision') or ref in confirmed or
+            (old := decisions.get(ref)) is None
         ):
             continue
-        if old.get('stale_decision') or any(
-            old.get(field) != row.get(field) for field in _SOURCE_FIELDS
+        if not old.get('stale_decision') and all(
+            old.get(field) == row.get(field) for field in _SOURCE_FIELDS
         ):
-            row['stale_decision'] = True
-            after['issues'].append({
-                'ref': row['ref'],
-                'blocking': True,
-                'message': 'Source event changed. Remove the previous decision or review the '
-                'event and provide a new reason before approval.',
-            })
+            continue
+
+        invoice, prior = invoices.get(ref), prior_invoices.get(ref)
+        if invoice and prior and invoice['invoice'] == prior['invoice']:
+            if (reason := invoice.get('review_reason')) and reason != prior.get('review_reason'):
+                continue
+            message = 'Remove the invoice or provide a new invoice review reason.'
+        elif (
+            row.get('reason') and old.get('reason') == row['reason'] and
+            old['treatment'] == row['treatment']
+        ):
+            message = 'Remove the previous decision or review the event and provide a new reason.'
+        else:
+            continue
+        row['stale_decision'] = True
+        after['issues'].append({
+            'ref': ref, 'blocking': True, 'message': f'Source event changed. {message}',
+        })

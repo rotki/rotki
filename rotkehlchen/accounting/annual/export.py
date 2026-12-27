@@ -206,7 +206,7 @@ def export_report(detail: dict[str, Any], *, wide: bool = False) -> bytes:
                 _write_csv(archive, 'settlement_changes.csv', _records(settlements, (
                     'ref', *(f'{side}_{key}' for side in ('before', 'after') for key in (
                         'invoice', 'date', 'currency', 'amount', 'booked_eur', 'fee_booked',
-                        'settlement_eur', 'difference',
+                        'settlement_eur', 'difference', 'review_reason',
                     )),
                 )))
             if positions := comparison['positions']:
@@ -231,7 +231,7 @@ def export_report(detail: dict[str, Any], *, wide: bool = False) -> bytes:
         ))
         _write_csv(archive, 'settlements.csv', _records(report.get('settlements', []), (
             'ref', 'invoice', 'date', 'currency', 'amount', 'booked_eur', 'fee_booked',
-            'settlement_eur', 'difference',
+            'settlement_eur', 'difference', 'review_reason',
         )))
         if payments := detail['inputs'].get('payments'):
             _write_csv(archive, 'payments.csv', _records(payments, (

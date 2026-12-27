@@ -67,6 +67,8 @@ sending the selected ``payments`` and ``kusama`` records with a calculation.
 Confirmed receipts are invoiced and their transaction references are checked
 again at approval. Imports never book duplicate movements. A correction that
 matches an imported movement must identify that exact row in ``after_ref``.
+Exclude the original for a replacement. Set the optional adjustment CSV column
+``additional`` to ``true`` only for a separate, identical posting.
 The revision ZIP adds ``payments.csv`` and ``kusama.csv`` when the respective
 confirmed lists are nonempty. These lists apply only to the selected year.
 
@@ -128,16 +130,23 @@ and ``original_treatment``. Cross-pool proceeds and PnL belong to the outgoing
 trade leg. Changed settlements appear in ``comparison.settlements`` and
 ``settlement_changes.csv``. Preserve exact ``ref`` and ``after_ref`` strings.
 
-Linked years check database IDs and durable ``source_keys`` for duplicates.
-Kusama reward identity uses the network and event index. Calculation and
-approval verify linked history back to the last independent or adjusted
-opening. Ignored assets in opening inventory block approval. Generated
-profit adjustments require individual review. Copied decisions are checked
-against the latest approval even without ``compare_to``. Reconfirm changed
-payment selections from a fresh preview. Recalculate drafts created before
-``history_version`` 2 or before an intervening same-year approval. Unrelated
-writes trigger verification again. Disabling annual close revokes pending
-downloads and task outcomes even after re-enabling it.
+Annual close checks for duplicate postings within a year and across linked
+years. Kusama reward identity uses the network and event index. Linked transit
+positions retain the verified ``arrival_timestamp``. Adjusted openings record
+``reconciled_history`` so later edits to earlier years still require review.
+Ignored opening assets block approval. Generated profit adjustments require
+individual review. Each component of a converted cached quote must be finite,
+positive and within the supported magnitude.
+
+Copied decisions and settlements are checked against the latest approval even
+without ``compare_to``. Reconfirm changed payment selections from a fresh
+preview. Provide a new ``review_reason`` to reconfirm an invoice after its
+source changes. The settlement CSVs include this optional field. Native
+counterparty evidence is included in ``source_details`` and the history digest.
+Recalculate drafts created before ``history_version`` 3 or before an intervening
+same-year approval. Approval retries concurrent writes outside the writer
+and returns HTTP 409 after three unstable attempts. Disabling annual close
+revokes pending downloads and task outcomes even after re-enabling it.
 
 The cost schedule can include mapping rows populated only in ``asset`` and
 ``mapped to``. Retain them for CSV rollover. Adjusted openings inherit parent

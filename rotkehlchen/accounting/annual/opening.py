@@ -93,6 +93,7 @@ class Opening:
     costs: dict[str, PriorCost] = field(default_factory=dict)
     pools: dict[str, str] = field(default_factory=dict)
     receipts: dict[Bucket, tuple[str, FVal | None]] = field(default_factory=dict)
+    arrivals: dict[Bucket, int] = field(default_factory=dict)
     discrepancies: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
@@ -261,6 +262,8 @@ class Opening:
                 row['location'], row['address'] or None, row['protocol'] or None, row['asset'],
             )
             self.positions[bucket] = (FVal(row['amount']), self.costs[row['pool']].average)
+            if bucket.location == ASSET_MOVEMENT_TRANSIT_LOCATION and 'arrival_timestamp' in row:
+                self.arrivals[bucket] = row['arrival_timestamp']
             self._receipt(bucket, row.get('receipt_asset', ''), row.get('receipt_amount', ''))
 
     def reconcile(self, allow_rounding: bool = False) -> None:

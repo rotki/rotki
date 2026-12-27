@@ -1,4 +1,5 @@
 """Read the year's native history without running balance, matching or pricing tasks."""
+from collections import defaultdict
 from dataclasses import replace
 from typing import TYPE_CHECKING, Final
 
@@ -17,7 +18,9 @@ from rotkehlchen.db.constants import HistoryMappingState
 from rotkehlchen.db.eth2 import DBEth2
 from rotkehlchen.db.filtering import HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
+from rotkehlchen.db.utils import get_query_chunks
 from rotkehlchen.errors.misc import InputError
+from rotkehlchen.history.events.structures.bitcoin_event import BitcoinEvent
 from rotkehlchen.history.events.structures.eth2 import EthDepositEvent, EthWithdrawalEvent
 from rotkehlchen.history.events.structures.onchain_event import OnchainEvent
 from rotkehlchen.history.events.structures.types import (
@@ -151,6 +154,10 @@ def _movement(
     return Movement(
         source_ids=(event.identifier,),
         source_keys=(key,),
+        source_details=(
+            ((str(event.address or ''), event.counterparty or ''),)
+            if isinstance(event, OnchainEvent) and (event.address or event.counterparty) else ()
+        ),
         ref=f'{event.group_identifier}:{event.sequence_index}:{event.identifier}',
         timestamp=event.get_timestamp_in_sec(),
         amount=abs(event.amount),
@@ -221,6 +228,17 @@ def iter_movements(
         ))
         links = get_transfer_links(cursor, start, end)
         counterparts = boundary_events(events_db, cursor, links, events, start, end)
+        # Bitcoin's counterparties are stored separately from chain_events_info.address.
+        addresses: defaultdict[int, list[str]] = defaultdict(list)
+        for ids, placeholders in get_query_chunks([
+            event.identifier for event in events if isinstance(event, BitcoinEvent)
+        ]):
+            for identifier, address in cursor.execute(
+                'SELECT event_identifier, address FROM bitcoin_events_addresses '
+                f'WHERE event_identifier IN ({placeholders}) ORDER BY event_identifier, address',
+                ids,
+            ):
+                addresses[identifier].append(address)
         validators = {
             entry.validator_index: entry
             for entry in DBEth2(database).get_validators(cursor)
@@ -248,6 +266,10 @@ def iter_movements(
                 principal_protocols=principal_protocols,
             )
         ) is not None:
+            if event.identifier in addresses:
+                leg = replace(leg, source_details=leg.source_details + tuple(
+                    (address, '') for address in addresses[event.identifier]
+                ))
             if event.identifier in generated:
                 # The historical balance pass had no knowledge of the company's opening.
                 leg = replace(

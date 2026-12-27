@@ -529,10 +529,14 @@ def kusama_group_key(group: str, ref: str) -> str:
     return key
 
 
-def check_kusama_duplicates(imported: list[Movement], existing: list[Movement]) -> None:
-    """Compare across sources, allowing a correction anchored to its exact imported side."""
+def check_kusama_duplicates(
+        imported: list[Movement],
+        existing: list[Movement],
+) -> dict[str, str]:
+    """Return exact correction pairs for exclusion checks after resolving overrides."""
+    corrections: dict[str, str] = {}
     if not imported:
-        return
+        return corrections
     groups: set[str] = set()
     signatures: dict[str, tuple[str | None, int, FVal, bool]] = {}
     for leg in imported:
@@ -554,7 +558,9 @@ def check_kusama_duplicates(imported: list[Movement], existing: list[Movement]) 
             label = bucket.location_label
             if _HEX.fullmatch(label):
                 label = _address(label)
-            if (effect := (label, leg.timestamp, leg.amount, outgoing)) in effects and not (
-                leg.ref.startswith('adjustment:') and signatures.get(leg.matched_ref) == effect
-            ):
+            if (effect := (label, leg.timestamp, leg.amount, outgoing)) not in effects:
+                continue
+            if not leg.ref.startswith('adjustment:') or signatures.get(leg.matched_ref) != effect:
                 raise InputError('A Kusama entry overlaps annual history or an adjustment.')
+            corrections[leg.ref] = leg.matched_ref
+    return corrections

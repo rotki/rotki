@@ -120,6 +120,7 @@ def _record_transfer(
         legs[out_id] = replace(
             outgoing, destination=incoming.destination, source_ids=(out_id, in_id),
             source_keys=outgoing.source_keys + incoming.source_keys,
+            source_details=outgoing.source_details + incoming.source_details,
         )
         del legs[in_id]
         return
@@ -127,7 +128,9 @@ def _record_transfer(
     transit = asset_movement_transit_bucket(f'{out_id}->{in_id}')._replace(
         asset=spend.asset.identifier,
     )
-    legs[out_id] = replace(outgoing, destination=transit)
+    legs[out_id] = replace(
+        outgoing, destination=transit, arrival_timestamp=incoming.timestamp,
+    )
     legs[in_id] = replace(
         incoming,
         source=transit,
@@ -236,7 +239,8 @@ def _record_principal(
     """Recognize the claim at the wrapped leg, even when the underlying moves separately."""
     out_id, in_id = spend.identifier, receipt.identifier
     assert out_id is not None and in_id is not None
-    source, destination = legs[out_id].source, legs[in_id].destination
+    outgoing, incoming = legs[out_id], legs[in_id]
+    source, destination = outgoing.source, incoming.destination
     assert source is not None and destination is not None
     protocol = getattr(spend, 'counterparty', None)
     deposit = spend.event_subtype == HistoryEventSubType.DEPOSIT_FOR_WRAPPED
@@ -285,7 +289,8 @@ def _record_principal(
         legs[posting_id],
         amount=underlying.amount,
         source_ids=(out_id, in_id),
-        source_keys=underlying.source_keys + wrapped.source_keys,
+        source_keys=outgoing.source_keys + incoming.source_keys,
+        source_details=outgoing.source_details + incoming.source_details,
         source=settlement if deposit else principal,
         destination=principal if deposit else settlement,
         category='principal deposit' if deposit else 'principal redemption',

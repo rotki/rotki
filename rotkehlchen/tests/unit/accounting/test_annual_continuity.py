@@ -29,6 +29,7 @@ from rotkehlchen.tests.unit.accounting.test_annual_history import TEST_ADDR1, _e
 from rotkehlchen.tests.unit.accounting.test_annual_kusama import _entry
 from rotkehlchen.tests.unit.accounting.test_annual_payments import EVM_TX, _selection
 from rotkehlchen.tests.utils.annual_close import ANNUAL_CLOSE_MARKS
+from rotkehlchen.tests.utils.ethereum import TEST_ADDR2
 from rotkehlchen.types import TimestampMS, deserialize_evm_tx_hash
 
 if TYPE_CHECKING:
@@ -254,10 +255,14 @@ def test_approval_checks_changes_outside_writer(database: DBHandler) -> None:
     draft = _draft(database)
     original = engine.history_digest
 
+    changed = False
+
     def change_after_snapshot(**kwargs: Any) -> str:
-        if database.conn.write_task_ident is not None:
+        nonlocal changed
+        if database.conn.write_task_ident is not None or changed:
             return original(**kwargs)
         digest = original(**kwargs)
+        changed = True
         _store(database, _event('late', subtype=HistoryEventSubType.GRANT))
         return digest
 
@@ -424,9 +429,12 @@ def test_approval_after_unrelated_write(database: DBHandler) -> None:
     draft = _draft(database, **_opening(1))
     original = engine.history_digest
 
+    scans = []
+
     def change_display_setting(**kwargs: Any) -> str:
         digest = original(**kwargs)
-        if database.conn.write_task_ident is None:
+        scans.append(database.conn.write_task_ident)
+        if len(scans) == 1:
             with database.user_write() as cursor:
                 database.set_settings(
                     write_cursor=cursor, settings=ModifiableDBSettings(ui_floating_precision=6),
@@ -435,6 +443,7 @@ def test_approval_after_unrelated_write(database: DBHandler) -> None:
 
     with patch.object(engine, 'history_digest', side_effect=change_display_setting):
         assert approve_revision(database, draft['identifier'])['approved']
+    assert scans == [None, None]
 
 
 def test_mappings_without_open_inventory(database: DBHandler) -> None:
@@ -461,3 +470,122 @@ def test_new_approval_requires_refreshing_later_draft(database: DBHandler) -> No
     approve_revision(database, earlier['identifier'])
     with pytest.raises(AnnualCloseConflict, match='different close was approved'):
         approve_revision(database, later['identifier'])
+
+
+def test_duplicate_native_posting_with_different_groups(database: DBHandler) -> None:
+    first = _event('first', subtype=HistoryEventSubType.GRANT, amount='5')
+    _, second = _store(database, first, _event(
+        'copy', subtype=HistoryEventSubType.GRANT, amount='5', tx_ref=first.tx_ref,
+    ))
+    draft = _draft(database, prices=[_quote(1)])
+    with pytest.raises(AnnualCloseConflict, match='blocking'):
+        approve_revision(database, draft['identifier'])
+    assert 'Duplicate' in draft['report']['issues'][0]['message']
+    fixed = _approve(database, prices=[_quote(1)], overrides=[{
+        'ref': f'copy:0:{second}', 'reason': 'Duplicate import', 'treatment': 'exclude',
+    }])
+    assert fixed['total_pnl'] == '10000'
+    assert fixed['report']['positions'][0]['amount'] == '5'
+
+
+def test_adjustment_freezes_reconciled_history(database: DBHandler) -> None:
+    parent = _approve(database, **_opening(1))
+    inputs = {
+        'year': 1971, 'parent_id': parent['identifier'],
+        'opening_change_reason': 'Restore statement', **_opening(1),
+    }
+    draft = _draft(database, **inputs)
+    _store(database, _event('late', subtype=HistoryEventSubType.GRANT, at=31535999000))
+    with pytest.raises(AnnualCloseConflict, match='History has changed for 1970'):
+        approve_revision(database, draft['identifier'])
+
+    corrected = _approve(database, **inputs)
+    child = _approve(database, year=1972, parent_id=corrected['identifier'])
+    _store(database, _event('later', subtype=HistoryEventSubType.GRANT, at=31535998000))
+    draft = _draft(database, year=1973, parent_id=child['identifier'])
+    assert '1970' in draft['report']['issues'][0]['message']
+    with pytest.raises(AnnualCloseConflict, match='blocking'):
+        approve_revision(database, draft['identifier'])
+
+
+def test_edit_recipient_after_review(database: DBHandler) -> None:
+    event = _event('out', HistoryEventType.SPEND, HistoryEventSubType.PAYMENT, address=TEST_ADDR2)
+    event.notes = 'Vendor payment'
+    identifier, = _store(database, event)
+    inputs = {**_opening(1), 'overrides': [{
+        'ref': f'out:0:{identifier}', 'reason': 'Vendor A', 'treatment': 'expense',
+    }]}
+    _approve(database, **inputs)
+    draft = _draft(database, **inputs)
+    with database.user_write() as cursor:
+        event.identifier = identifier
+        event.address = None
+        DBHistoryEvents(database).edit_history_event(cursor, event, mapping_state=None)
+    with pytest.raises(AnnualCloseConflict, match='History has changed'):
+        approve_revision(database, draft['identifier'])
+    assert _draft(database, **inputs)['report']['journal'][-1]['stale_decision']
+
+
+@pytest.mark.parametrize('compare', [False, True])
+def test_reconfirm_outgoing_invoice(database: DBHandler, compare: bool) -> None:
+    event = _event('out', HistoryEventType.SPEND, HistoryEventSubType.PAYMENT)
+    identifier, = _store(database, event)
+    settlement = {
+        'invoice': 'Invoice X', 'date': '1970-01-02', 'amount': '2000', 'booked_eur': '2000',
+        'currency': 'EUR', 'fee_booked': False, 'ref': f'out:0:{identifier}',
+    }
+    inputs = {**_opening(1), 'prices': [_quote(1)], 'settlements': [settlement]}
+    prior = _approve(database, **inputs)
+    with database.user_write() as cursor:
+        event.identifier = identifier
+        event.tx_ref = deserialize_evm_tx_hash(EVM_TX)
+        DBHistoryEvents(database).edit_history_event(cursor, event, mapping_state=None)
+    draft = _draft(database, **inputs, **({'compare_to': prior['identifier']} if compare else {}))
+    with pytest.raises(AnnualCloseConflict, match='blocking'):
+        approve_revision(database, draft['identifier'])
+    assert 'invoice' in draft['report']['issues'][0]['message']
+    settlement['review_reason'] = 'Matched corrected receipt'
+    fixed = _approve(database, **inputs, compare_to=draft['identifier'])
+    assert fixed['report']['settlements'][0]['difference'] == '0'
+
+
+def test_transit_through_empty_year(database: DBHandler) -> None:
+    outgoing, incoming = _store(
+        database,
+        _event('out', HistoryEventType.DEPOSIT, HistoryEventSubType.BRIDGE, at=31535999000),
+        _event('in', HistoryEventType.WITHDRAWAL, HistoryEventSubType.BRIDGE,
+               location=LOCATION_ARBITRUM_ONE, at=63072001000),
+    )
+    _link(database, HistoryEventLinkType.BRIDGE_MATCH, outgoing, incoming)
+    parent = _approve(database, **_opening(1))
+    child = _approve(database, year=1971, parent_id=parent['identifier'])
+    assert child['report']['positions'] == parent['report']['positions']
+    arrival = _approve(database, year=1972, parent_id=child['identifier'])
+    assert arrival['report']['positions'][0]['location'] == 'arbitrum one'
+    assert arrival['report']['pools'][0]['carry'] == '1000'
+    with database.user_write() as cursor:
+        cursor.execute('DELETE FROM history_events WHERE identifier=?', (incoming,))
+    assert '1970' in _draft(
+        database, year=1971, parent_id=parent['identifier'],
+    )['report']['issues'][0]['message']
+
+
+def test_kusama_replacement_requires_exclusion(database: DBHandler) -> None:
+    reward = _entry(timestamp=1)
+    ref = 'kusama:relay:reward:7-1?event=7-2'
+    inputs = {
+        'kusama': [reward], 'prices': [_quote(1, '20', 'KSM')],
+        'adjustments_csv': (
+            'timestamp,location,address,protocol,asset,amount,direction,price,category,'
+            'treatment,reason,after_ref\n'
+            f'1,kusama,{reward["address"]},,KSM,1,in,20,corrected,income,Reclassify,{ref}'
+        ),
+    }
+    draft = _draft(database, **inputs)
+    with pytest.raises(AnnualCloseConflict, match='blocking'):
+        approve_revision(database, draft['identifier'])
+    fixed = _approve(database, **inputs, overrides=[{
+        'ref': ref, 'treatment': 'exclude', 'reason': 'Replaced by correction',
+    }])
+    assert fixed['total_pnl'] == '20'
+    assert fixed['report']['positions'][0]['amount'] == '1'

@@ -120,6 +120,13 @@ def test_bitcoin_multiple_outputs(database: DBHandler) -> None:
         ])
     legs = list(iter_movements(database, 1, 2))
     assert [leg.payment_tx for leg in legs] == ['', BTC_TX, BTC_TX]
+    with database.user_write() as cursor:
+        cursor.executemany(
+            'INSERT INTO bitcoin_events_addresses(event_identifier, address) VALUES(?, ?)',
+            [(legs[0].source_ids[0], address) for address in ('recipient-b', 'recipient-a')],
+        )
+    updated = next(iter_movements(database, 1, 2))
+    assert updated.source_details == (('recipient-a', ''), ('recipient-b', ''))
     result = preview_payments(legs, (
         '\ufeff"Order, number","Transaction"\r\n'
         f'"ignored, ""text""","https://mempool.space/tx/{BTC_TX}; bitcoin:{BTC_TX}"\r\n'

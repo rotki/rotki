@@ -81,8 +81,11 @@ def adjustments(data: str, opening: Opening) -> Iterator[Movement]:
                 raise InputError(f'Invalid transfer in adjustments row {line}')
         elif any(row.get(key) for key in ('to_asset', 'to_address', 'to_location', 'to_protocol')):
             raise InputError(f'Unexpected transfer fields in adjustments row {line}')
+        if row.get('additional', '') not in ('', 'true', 'false'):
+            raise InputError(f'Invalid additional flag in adjustments row {line}')
         yield Movement(
             ref=ref,
+            additional=row.get('additional') == 'true',
             timestamp=timestamp,
             amount=amount,
             source=None if direction == 'in' else bucket,

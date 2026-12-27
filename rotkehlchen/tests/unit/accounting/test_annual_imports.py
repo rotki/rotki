@@ -99,7 +99,7 @@ def test_payment_conflicting_decision(conflict: dict[str, Any]) -> None:
 
 
 def test_adjustment_to_imported_leg(globaldb) -> None:
-    """A second identical expense requires explicit linkage to the selected source row."""
+    """An identical extra expense requires a matching anchor and explicit confirmation."""
     address = ss58_encode(b'\xab' * 32, KUSAMA_SS58_FORMAT)
     inputs = {
         'kusama': [{
@@ -119,6 +119,11 @@ def test_adjustment_to_imported_leg(globaldb) -> None:
     with pytest.raises(InputError, match='overlaps'):
         replay(Opening(), [], inputs, 1, 3)
     inputs['adjustments_csv'] = csv + (ref := f'kusama:relay:fee:{reference}')
+    issue, = replay(Opening(), [], inputs, 1, 3)['issues']
+    assert issue['blocking'] and 'duplicates' in issue['message']
+    inputs['adjustments_csv'] = csv.replace('after_ref', 'after_ref,additional').replace(
+        'statement,', 'statement,,',
+    ) + f'{ref},true'
     report = replay(Opening(), [], inputs, 1, 3)
     assert not report['issues']
     assert [row['category'] for row in report['journal']] == ['purchase', 'fee', 'correction']
