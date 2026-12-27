@@ -1,0 +1,236 @@
+"""Read the year's native history without running balance, matching or pricing tasks."""
+from typing import TYPE_CHECKING, Final
+
+from rotkehlchen.accounting.annual.history_pairs import get_transfer_links, pair_movements
+from rotkehlchen.accounting.annual.history_staking import validator_movements
+from rotkehlchen.accounting.annual.types import UNPAIRED_CONVERSION, Movement
+from rotkehlchen.accounting.cost_basis.ordering import order_evm_blocks
+from rotkehlchen.accounting.eigenlayer import get_accounting_events
+from rotkehlchen.concurrency import checkpoint
+from rotkehlchen.constants import ZERO
+from rotkehlchen.db.eth2 import DBEth2
+from rotkehlchen.db.filtering import HistoryEventFilterQuery
+from rotkehlchen.db.history_events import DBHistoryEvents
+from rotkehlchen.errors.misc import InputError
+from rotkehlchen.history.events.structures.eth2 import EthDepositEvent, EthWithdrawalEvent
+from rotkehlchen.history.events.structures.onchain_event import OnchainEvent
+from rotkehlchen.history.events.structures.types import (
+    EventDirection,
+    HistoryEventSubType,
+    HistoryEventType,
+)
+from rotkehlchen.tasks.historical_balances import Bucket, get_single_exchange_labels
+from rotkehlchen.types import Timestamp
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+    from rotkehlchen.accounting.eigenlayer import EigenpodMove
+    from rotkehlchen.db.dbhandler import DBHandler
+    from rotkehlchen.history.events.structures.base import HistoryBaseEntry
+
+
+_INCOME: Final = {
+    HistoryEventSubType.GRANT: 'grant',
+    HistoryEventSubType.DONATE: 'donation',
+    HistoryEventSubType.PAYMENT: 'payment received',
+    HistoryEventSubType.REWARD: 'reward',
+    HistoryEventSubType.AIRDROP: 'airdrop',
+    HistoryEventSubType.INTEREST: 'interest',
+    HistoryEventSubType.CASHBACK: 'cashback',
+    HistoryEventSubType.PROFIT: 'profit',
+    HistoryEventSubType.MEV_REWARD: 'mev reward',
+    HistoryEventSubType.BLOCK_PRODUCTION: 'block production',
+    HistoryEventSubType.LIQUIDATE: 'liquidation reward',
+}
+
+
+def _classify(event: HistoryBaseEntry, incoming: bool) -> tuple[str, str, str]:
+    """Return category, treatment and blocking problem for a single bucket effect."""
+    kind, subtype = event.event_type, event.event_subtype
+    if subtype == HistoryEventSubType.FEE:
+        return 'fee', 'expense', ''
+    if kind in (HistoryEventType.TRADE, HistoryEventType.MULTI_TRADE):
+        return 'swap', 'review', 'Expected a swap spend and receipt at the same timestamp.'
+    if subtype == HistoryEventSubType.BRIDGE:
+        if kind in (HistoryEventType.RECEIVE, HistoryEventType.SPEND):
+            # The user explicitly resolved the other end as external.
+            return 'bridge', 'income' if incoming else 'payment', ''
+        return 'bridge', 'review', 'Bridge has no matching leg in this period.'
+    if kind == HistoryEventType.EXCHANGE_TRANSFER:
+        return 'exchange deposit' if incoming else 'exchange withdrawal', 'review', ''
+    if kind == HistoryEventType.TRANSFER:
+        return 'transfer', 'review', 'Transfer has only one known endpoint.'
+    if kind == HistoryEventType.MIGRATE or subtype in (
+        HistoryEventSubType.RECEIVE_WRAPPED, HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+        HistoryEventSubType.RETURN_WRAPPED, HistoryEventSubType.REDEEM_WRAPPED,
+    ):
+        return 'conversion', 'review', UNPAIRED_CONVERSION
+    if subtype in (HistoryEventSubType.GENERATE_DEBT, HistoryEventSubType.PAYBACK_DEBT):
+        return 'debt', 'review', 'Loan principal and interest cannot be separated from this event.'
+    if incoming:
+        if (category := _INCOME.get(subtype)) is not None:
+            return category, 'income', ''
+        if subtype == HistoryEventSubType.SPAM:
+            return 'spam', 'exclude', ''
+        if subtype == HistoryEventSubType.REFUND:
+            return 'refund', 'neutral', ''
+    else:
+        if subtype == HistoryEventSubType.PAYMENT:
+            return 'payment', 'payment', ''
+        if subtype == HistoryEventSubType.DONATE:
+            return 'donation', 'expense', ''
+        if kind in (HistoryEventType.LOSS, HistoryEventType.BURN) or subtype in (
+            HistoryEventSubType.LOSS, HistoryEventSubType.BURN, HistoryEventSubType.CLAWBACK,
+        ):
+            return 'loss', 'expense', ''
+        if kind in (HistoryEventType.RENEW, HistoryEventType.DEPLOY):
+            return kind.serialize(), 'expense', ''
+
+    return kind.serialize(), 'review', ''
+
+
+def _movement(
+        event: HistoryBaseEntry,
+        labels: dict[str, str],
+        native_assets: dict[str, str],
+        eigenpod_moves: dict[int, EigenpodMove],
+        principal_protocols: frozenset[str],
+) -> Movement | None:
+    if not event.amount.num.is_finite():
+        raise InputError(f'History event {event.identifier} has a non-finite amount.')
+    if event.amount == ZERO:
+        return None
+
+    source = destination = None
+    for bucket, direction in Bucket.from_event(
+        event=event,
+        single_exchange_labels=labels,
+        swapped_asset_ids=native_assets,
+        eigenpod_moves=eigenpod_moves,
+    ):
+        if direction == EventDirection.OUT:
+            source = bucket
+        else:
+            destination = bucket
+
+    if source == destination:  # no balance effect, including self-transfers
+        return None
+
+    if event.amount < ZERO:
+        category, treatment, problem = 'invalid', 'review', 'History event has a negative amount.'
+    elif source is not None and destination is not None:
+        category, treatment, problem = 'transfer', 'transfer', ''
+        if (
+            event.event_subtype == HistoryEventSubType.DEPOSIT_TO_PROTOCOL and
+            destination.protocol in principal_protocols
+        ):
+            category, treatment = 'principal deposit', 'principal_in'
+        elif (
+            event.event_subtype == HistoryEventSubType.WITHDRAW_FROM_PROTOCOL and
+            source.protocol in principal_protocols
+        ):
+            category, treatment = 'principal redemption', 'principal_out'
+    else:
+        category, treatment, problem = _classify(event, incoming=destination is not None)
+
+    return Movement(
+        ref=f'{event.group_identifier}:{event.sequence_index}:{event.identifier}',
+        timestamp=event.get_timestamp_in_sec(),
+        amount=abs(event.amount),
+        source=source,
+        destination=destination,
+        category=category,
+        treatment=treatment,
+        notes=event.notes_or_auto() or '',
+        problem=problem,
+        group=event.group_identifier,
+        payment_tx=str(event.tx_ref) if (
+            isinstance(event, OnchainEvent) and
+            event.event_type == HistoryEventType.RECEIVE and
+            event.event_subtype in (HistoryEventSubType.NONE, HistoryEventSubType.PAYMENT) and
+            source is None and destination is not None and not problem
+        ) else '',
+    )
+
+
+def iter_movements(
+        database: DBHandler,
+        start: int,
+        end: int,
+        *,
+        principal_protocols: frozenset[str] = frozenset(),
+) -> Iterator[Movement]:
+    """Yield movements in millisecond, block, group and sequence order for UTC [start, end).
+
+    Like the experimental PnL report, calculate over the complete interval. A paginated
+    history view or a silently skipped malformed row would invalidate the closing inventory.
+    Release the read snapshot before the caller starts valuing the movements.
+
+    For selected lending counterparties, keep principal in the underlying asset and
+    attach the wrapped claim to the corresponding deposit or redemption.
+    """
+    if start >= end:
+        return
+
+    query = HistoryEventFilterQuery.make(
+        from_ts=Timestamp(start),
+        to_ts=Timestamp(end - 1),
+        exclude_ignored_actions=True,
+        exclude_fully_ignored_groups=True,
+    )
+    query.timestamp_filter.inclusive_end_second = True
+    with database.conn.read_snapshot_ctx() as cursor:
+        events, eigenpods = get_accounting_events(
+            cursor=cursor,
+            events_db=DBHistoryEvents(database),
+            event_filter=query,
+            annual_close=True,
+        )
+        if len(events) == 0:
+            return
+
+        order_evm_blocks(cursor, events)
+
+        # A pooled snapshot may predate the shared ignored-assets cache. Reading or
+        # populating that cache here could mix revisions in this or the next close.
+        ignored = {row[0] for row in cursor.execute(
+            "SELECT value FROM multisettings WHERE name='ignored_asset'",
+        )}
+        labels = get_single_exchange_labels(cursor=cursor, database=database)
+        links = get_transfer_links(cursor, start, end)
+        validators = {
+            entry.validator_index: entry
+            for entry in DBEth2(database).get_validators(cursor)
+        } if any(isinstance(event, EthWithdrawalEvent) for event in events) else {}
+
+    # Keep native units even for upgraded assets. Pool mappings belong to this revision.
+    native_assets = {event.asset.identifier: event.asset.identifier for event in events}
+    legs: dict[int, Movement] = {}
+    for event in events:
+        checkpoint()
+        assert event.identifier is not None
+        if event.asset.identifier not in ignored and (
+            leg := _movement(
+                event=event,
+                labels=labels,
+                native_assets=native_assets,
+                eigenpod_moves=eigenpods.moves,
+                principal_protocols=principal_protocols,
+            )
+        ) is not None:
+            legs[event.identifier] = leg
+
+    fees = pair_movements(
+        events=events, legs=legs, links=links, principal_protocols=principal_protocols,
+    )
+    for event in events:
+        assert event.identifier is not None
+        if (leg := legs.get(event.identifier)) is None:
+            continue
+        if isinstance(event, EthDepositEvent | EthWithdrawalEvent) and not leg.problem:
+            yield from validator_movements(event, leg, validators.get(event.validator_index))
+        else:
+            yield leg
+            if (fee := fees.get(event.identifier)) is not None:
+                yield fee
