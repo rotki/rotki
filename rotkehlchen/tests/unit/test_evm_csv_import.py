@@ -457,6 +457,19 @@ def test_non_payment_csv_rows(header: str, row: str) -> None:
     assert report.skipped == 1 and report.invalid == 0
 
 
+def test_csv_redacts_invalid_dates() -> None:
+    for data in (
+        BS_HEADER + BS_ROW.replace('2025-02-20 14:09:59.000000Z', 'private-note'),
+        (
+            'Transaction Hash,Status,BlockNo,DateTime (UTC),From,To,Txn Fee\n'
+            f'{HASH},Success,{BLOCK},private-note,{OTHER},{ACCOUNT},0\n'
+        ),
+    ):
+        report = FileResult()
+        assert parse_explorer_csv(data.encode(), ACCOUNT, 0, report, ChainID.ETHEREUM) == {}
+        assert report.errors == ['Row 2: Invalid timestamp.']
+
+
 def test_csv_creation_exact_amounts_and_limits() -> None:
     for header, row in (
         (ETH_HEADER, ETH_ROW.replace('"call"', '"create"').replace(

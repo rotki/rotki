@@ -185,6 +185,25 @@ def _address(value: str) -> ChecksumEvmAddress:
         raise DeserializationError('Invalid EVM address.') from e
 
 
+def _timestamp(row: dict[str, str], scout: bool) -> Timestamp:
+    """Keep the original cell out of errors from the shared date deserializer."""
+    time = row.get('unixtimestamp')
+    if time is not None and time.isascii() and time.isdecimal() and len(time) <= 12:
+        return Timestamp(int(time))
+
+    try:
+        if time is None:
+            return deserialize_timestamp_from_date(
+                row['datetime (utc)'], '%Y-%m-%d %H:%M:%S', 'Etherscan',
+            )
+        if scout and len(time) <= 40:
+            return deserialize_timestamp_from_date(time, 'iso8601', 'Blockscout')
+    except (DeserializationError, ValueError, OverflowError, OSError) as e:
+        raise DeserializationError('Invalid timestamp.') from e
+
+    raise DeserializationError('Invalid timestamp.')
+
+
 def _parse_row(
         row: dict[str, str],
         fmt: _Format,
@@ -199,16 +218,7 @@ def _parse_row(
     if not block.isascii() or not block.isdecimal() or len(block) > 19:
         raise DeserializationError('Invalid block number.')
 
-    time = row.get('unixtimestamp')
-    if time is None:
-        timestamp = deserialize_timestamp_from_date(row['datetime (utc)'], '%Y-%m-%d %H:%M:%S', 'Etherscan')  # noqa: E501
-    elif time.isascii() and time.isdecimal() and len(time) <= 12:
-        timestamp = Timestamp(int(time))
-    elif scout and len(time) <= 40:
-        timestamp = deserialize_timestamp_from_date(time, 'iso8601', 'Blockscout')
-    else:
-        raise DeserializationError('Invalid timestamp.')
-
+    timestamp = _timestamp(row, scout)
     sender = _address(row['fromaddress' if scout else 'from'])
     target = row['toaddress'] if scout else row['txto' if fmt.kind == 'internal' else 'to']
     recipient = _address(target) if target else None
