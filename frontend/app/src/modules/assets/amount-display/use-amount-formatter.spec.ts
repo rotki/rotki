@@ -56,6 +56,18 @@ describe('modules/amount-display/composables/use-amount-formatter', () => {
       expect(get(formatter.showExponential)).toBe(true);
       expect(get(formatter.renderedValue)).toContain('e');
     });
+
+    it('should keep all integer digits on request without changing the default for other amounts', () => {
+      const value = bigNumberify('2000000000000000001');
+      const noExponential = ref<boolean>(true);
+      const comparison = useAmountFormatter({ decimals: 0, noExponential, value });
+      const standard = useAmountFormatter({ decimals: 0, value });
+      expect(get(comparison.showExponential)).toBe(false);
+      expect(get(comparison.renderedValue)).toBe('2,000,000,000,000,000,001');
+      expect(get(standard.renderedValue)).toBe('2e+18');
+      set(noExponential, false);
+      expect(get(comparison.renderedValue)).toBe(get(standard.renderedValue));
+    });
   });
 
   describe('tooltip', () => {

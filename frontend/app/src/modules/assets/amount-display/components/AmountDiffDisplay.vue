@@ -19,17 +19,19 @@ import { useAmountDisplaySettings, useAmountFormatter, useScrambledValue } from 
 import { sameMagnitude, sharesSignificantDigit, splitSharedPrefix } from '@/modules/assets/amount-display/amount-comparison';
 import CopyTooltip from '@/modules/shell/components/CopyTooltip.vue';
 
-const { amount, reference, decimals } = defineProps<{
+const { amount, reference, decimals, noExponential = false } = defineProps<{
   amount: BigNumber;
   reference: BigNumber;
   decimals?: number;
+  noExponential?: boolean;
 }>();
 
 const { shouldShowAmount } = useAmountDisplaySettings();
 const { scrambledValue } = useScrambledValue({ value: () => amount });
 const { scrambledValue: scrambledReference } = useScrambledValue({ value: () => reference });
-const { renderedValue, tooltip } = useAmountFormatter({ decimals: () => decimals, rounding: 'amount', value: scrambledValue });
-const { renderedValue: renderedReference } = useAmountFormatter({ decimals: () => decimals, rounding: 'amount', value: scrambledReference });
+const format = { decimals: () => decimals, noExponential: () => noExponential, rounding: 'amount' } as const;
+const { renderedValue, tooltip } = useAmountFormatter({ ...format, value: scrambledValue });
+const { renderedValue: renderedReference } = useAmountFormatter({ ...format, value: scrambledReference });
 
 const parts = computed<ReturnType<typeof splitSharedPrefix>>(() => splitSharedPrefix(get(renderedValue), get(renderedReference)));
 const emphasise = computed<boolean>(() => !!get(parts).rest

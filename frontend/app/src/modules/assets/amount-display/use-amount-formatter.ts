@@ -21,6 +21,8 @@ export interface AmountFormatterOptions {
    * When set, abbreviation and subscript notation are disabled so values stay column-aligned.
    */
   decimals?: MaybeRefOrGetter<number | undefined>;
+  /** Keep large values in decimal notation when individual digits need to line up. */
+  noExponential?: MaybeRefOrGetter<boolean>;
   /**
    * Which rounding mode to use from frontend settings.
    * - 'value' (default): Uses valueRoundingMode setting (typically ROUND_DOWN)
@@ -83,7 +85,7 @@ function fixExponentialSeparators(value: string, thousands: string, decimals: st
 }
 
 export function useAmountFormatter(options: AmountFormatterOptions): AmountFormatterReturn {
-  const { decimals, integer = false, noRoundingMark = false, rounding = 'value', value } = options;
+  const { decimals, integer = false, noExponential = false, noRoundingMark = false, rounding = 'value', value } = options;
 
   const {
     abbreviateNumber,
@@ -112,7 +114,7 @@ export function useAmountFormatter(options: AmountFormatterOptions): AmountForma
     return get(fixedDecimals) ?? get(floatingPrecision);
   });
 
-  const showExponential = computed<boolean>(() => get(displayValue).gt(1e18));
+  const showExponential = computed<boolean>(() => !toValue(noExponential) && get(displayValue).gt(1e18));
 
   const abbreviate = computed<boolean>(
     () => get(fixedDecimals) === undefined
