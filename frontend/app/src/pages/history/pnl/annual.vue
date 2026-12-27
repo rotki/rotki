@@ -7,7 +7,7 @@ import { definePage } from 'vue-router/experimental';
 import { msg } from '@/message-key';
 import { isRequestCancellation } from '@/modules/core/api/request-queue/is-request-cancellation';
 import { NoteLocation } from '@/modules/core/common/notes';
-import { type Draft, nextYear, type RevisionConflict, revisionConflict } from '@/modules/history/annual-close/annual-form';
+import { type Draft, latestApproval, nextYear, type RevisionConflict, revisionConflict } from '@/modules/history/annual-close/annual-form';
 import AnnualCloseForm from '@/modules/history/annual-close/components/AnnualCloseForm.vue';
 import AnnualCloseReview from '@/modules/history/annual-close/components/AnnualCloseReview.vue';
 import { type Adjustment, type AnnualDetail, type AnnualSummary, AnnualSummarySchema } from '@/modules/history/annual-close/types';
@@ -69,7 +69,22 @@ const conflict = computed<RevisionConflict | undefined>(() => {
   return current && revisionConflict(get(revisions), current);
 });
 
-function prepare(seed: Draft = { inputs: { year: new Date().getUTCFullYear() - 1 } }): void {
+async function startNew(): Promise<void> {
+  const year = new Date().getUTCFullYear() - 1;
+  const parent = latestApproval(get(revisions), year - 1);
+  if (!parent) {
+    prepare({ inputs: { year } });
+    return;
+  }
+  await run('load', t('history.annual_close.load_failed'), async () => {
+    const current = get(detail);
+    const previous = current?.identifier === parent.identifier ? current : await load(parent.identifier);
+    if (get(showReport))
+      set(draft, nextYear(previous));
+  });
+}
+
+function prepare(seed: Draft): void {
   if (get(busy) || get(draft))
     return;
   clear();
@@ -227,7 +242,7 @@ onMounted(async () => refresh());
           class="ml-auto"
           :disabled="!!busy"
           data-testid="annual-new"
-          @click="prepare()"
+          @click="startNew()"
         >
           <template #prepend>
             <RuiIcon name="lu-plus" />

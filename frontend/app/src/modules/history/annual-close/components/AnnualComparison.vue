@@ -43,6 +43,22 @@ const sections = computed<Section[]>(() => {
   return items;
 });
 
+const invoiceFields = computed(() => [
+  { key: 'Date', label: t('history.annual_close.invoice_date') },
+  { key: 'Amount', label: t('history.annual_close.invoice_amount') },
+  { key: 'Currency', label: t('history.annual_close.invoice_currency') },
+  { key: 'BookedEur', label: t('history.annual_close.booked_eur') },
+  { key: 'FeeBooked', label: t('history.annual_close.fee_booked') },
+  { key: 'SettlementEur', label: t('history.annual_close.settlement_eur') },
+  { key: 'Difference', label: t('history.annual_close.difference') },
+] as const);
+
+function invoiceValue(value: string | boolean | null | undefined): string {
+  if (typeof value === 'boolean')
+    return value ? t('common.actions.yes') : t('common.actions.no');
+  return value ?? '-';
+}
+
 function toggle(section: ComparisonSection): void {
   set(active, get(active) === section ? undefined : section);
 }
@@ -100,6 +116,14 @@ function toggle(section: ComparisonSection): void {
       <span v-else-if="opening">{{ t('history.annual_close.opening_effect') }}</span>
     </div>
     <div
+      v-for="mapping in comparison.mappings"
+      :key="mapping.asset"
+      class="text-body-2 wrap-anywhere"
+      data-testid="annual-mapping-change"
+    >
+      {{ t('history.annual_close.mapping_change', { asset: mapping.asset, before: mapping.before, after: mapping.after }) }}
+    </div>
+    <div
       v-if="'settlements' in comparison && comparison.settlements?.length"
       class="flex flex-col gap-2 text-body-2"
     >
@@ -117,8 +141,13 @@ function toggle(section: ComparisonSection): void {
         >
           <div>{{ side === 'before' ? t('history.annual_close.before') : t('history.annual_close.after') }} {{ change[`${side}Invoice`] ?? '-' }}</div>
           <template v-if="change[`${side}Invoice`]">
-            <div>{{ t('history.annual_close.booked_eur') }} {{ change[`${side}BookedEur`] }}</div>
-            <div>{{ t('history.annual_close.difference') }} {{ change[`${side}Difference`] ?? '-' }}</div>
+            <div
+              v-for="{ key, label } in invoiceFields"
+              :key="key"
+              :class="{ 'font-medium text-rui-primary': change[`before${key}`] !== change[`after${key}`] }"
+            >
+              {{ label }} {{ invoiceValue(change[`${side}${key}`]) }}
+            </div>
           </template>
         </div>
       </div>

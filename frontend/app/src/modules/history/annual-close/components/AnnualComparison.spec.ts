@@ -43,19 +43,36 @@ describe('annual close comparison', () => {
   it('should show changed invoice matches even with unchanged PnL', () => {
     const wrapper = mountComparison({
       settlements: [{
+        afterAmount: '2300',
         afterBookedEur: '20',
+        afterCurrency: 'USD',
+        afterDate: '2024-03-03',
         afterDifference: '1980',
+        afterFeeBooked: true,
         afterInvoice: 'INV-B',
+        afterSettlementEur: '2000',
+        beforeAmount: '1900',
         beforeBookedEur: '2000',
+        beforeCurrency: 'EUR',
+        beforeDate: '2024-01-01',
         beforeDifference: '0',
+        beforeFeeBooked: false,
         beforeInvoice: 'INV-A',
+        beforeSettlementEur: '1999',
         ref: 'payment:1',
       }],
     });
     const text = wrapper.get('[data-testid="annual-settlement-change"]').text();
     for (const value of ['INV-A', 'INV-B', 'payment:1', '2000', '1980'])
       expect(text).toContain(value);
+    for (const value of ['2024-01-01', '2024-03-03', '2300', '1900', 'USD', 'EUR', '1999', 'common.actions.yes', 'common.actions.no'])
+      expect(text).toContain(value);
     expect(wrapper.text()).not.toContain('history.annual_close.journal_unchanged');
+  });
+
+  it('should show a change of pool even without a position change', () => {
+    const wrapper = mountComparison({ mappings: [{ after: 'WETH', asset: 'WETH', before: 'ETH' }] });
+    expect(wrapper.get('[data-testid="annual-mapping-change"]').text()).toContain('history.annual_close.mapping_change::WETH, ETH, WETH');
   });
 
   it('should show every digit and highlight the differing units of large before and after balances', async () => {
@@ -160,7 +177,7 @@ describe('annual close comparison', () => {
       changedPools: 1,
       changedPositions: 0,
       changes: [
-        { amount: '-1.5', carry: '-29', change: 'removed', cost: '-30', kind: 'asset', loss: '3', name: 'BTC', outstanding: '-1', reversal: '2' },
+        { amount: '-1.5', carry: '-29', change: 'removed', cost: '-30', eventPnl: '1000', kind: 'asset', loss: '3', name: 'BTC', outstanding: '-1', reversal: '2' },
         { change: 'added', kind: 'category', name: 'grant', pnl: '12.125' },
         { change: 'updated', kind: 'category', name: 'income', pnl: '-4.500000000000000001' },
       ],
@@ -176,7 +193,7 @@ describe('annual close comparison', () => {
     expect(poolTable.text()).toContain('history.annual_close.change_removed');
     expect(poolTable.text()).not.toContain('grant');
     const amounts = poolTable.findAll('[data-testid="fiat-display"]');
-    expect(amounts.map(item => item.text())).toEqual(['-1.5', '-30', '3', '2', '-1', '-29']);
+    expect(amounts.map(item => item.text())).toEqual(['-1.5', '-30', '1000', '3', '2', '-1', '-29']);
     expect(amounts[0].attributes('data-currency')).toBeUndefined();
     expect(amounts.slice(1).every(item => item.attributes('data-currency') === 'EUR')).toBe(true);
 

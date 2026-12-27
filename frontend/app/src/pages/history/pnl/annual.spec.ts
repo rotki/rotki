@@ -204,6 +204,25 @@ describe('annual close page', () => {
     expect(confirm.visible).toBe(false);
   });
 
+  it('should default a new calculation to the latest eligible opening and warn before abandoning it', async () => {
+    const year = new Date().getUTCFullYear() - 1;
+    const parent = makeAnnualDetail({ approved: true, identifier: 7, inputs: { poolCustody: true, year: year - 1 }, year: year - 1 });
+    api.list.mockResolvedValue([makeAnnualSummary({ year }), parent]);
+    api.load.mockResolvedValueOnce(makeAnnualDetail({ year })).mockResolvedValueOnce(parent);
+    const wrapper = await mountPage();
+    await wrapper.get('[data-testid="annual-new"]').trigger('click');
+    await flushPromises();
+    const source = wrapper.get<HTMLSelectElement>('[data-testid="annual-opening"]');
+    expect(source.element.value).toBe('parent');
+    expect(wrapper.get<HTMLInputElement>('[data-testid="annual-pool-custody"] input').element.checked).toBe(true);
+    await source.setValue('zero');
+    expect(wrapper.get('[data-testid="annual-independent-warning"]').text()).toContain('history.annual_close.independent_warning');
+    await source.setValue('parent');
+    await wrapper.get('[data-testid="annual-inputs"]').trigger('submit');
+    await flushPromises();
+    expect(api.calculate).toHaveBeenCalledExactlyOnceWith({ parentId: 7, policy: 'cost', poolCustody: true, year });
+  });
+
   it('should explain that leaving a dirty form does not stop a running calculation', async () => {
     const wrapper = await mountPage();
     const confirm = useConfirmStore();

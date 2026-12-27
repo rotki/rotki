@@ -105,16 +105,18 @@ const OpeningChanges = z.object({
   changedPools: z.int().nonnegative(),
   changedPositions: z.int().nonnegative(),
   changes: z.array(PoolChange),
+  mappings: z.array(z.object({ after: z.string(), asset: z.string(), before: z.string() })).optional(),
   positions: z.array(PositionChange),
   revisionId: z.int().positive(),
 });
 
-const Comparison = OpeningChanges.pick({ changedPools: true, revisionId: true }).extend({
+const Comparison = OpeningChanges.pick({ changedPools: true, mappings: true, revisionId: true }).extend({
   changedCategories: z.int().nonnegative(),
   changedPositions: z.int().nonnegative().optional(),
   changes: z.array(z.discriminatedUnion('kind', [
     PoolChange.extend({
       cost: z.string(),
+      eventPnl: z.string().optional(),
       loss: z.string(),
       reversal: z.string(),
     }),
@@ -123,12 +125,22 @@ const Comparison = OpeningChanges.pick({ changedPools: true, revisionId: true })
   firstChange: z.string().nullable(),
   positions: z.array(PositionChange).optional(),
   settlements: z.array(z.object({
+    afterAmount: z.string().optional(),
     afterBookedEur: z.string().optional(),
+    afterCurrency: z.string().optional(),
+    afterDate: z.string().optional(),
     afterDifference: z.string().nullish(),
+    afterFeeBooked: z.boolean().optional(),
     afterInvoice: z.string().optional(),
+    afterSettlementEur: z.string().nullish(),
+    beforeAmount: z.string().optional(),
     beforeBookedEur: z.string().optional(),
+    beforeCurrency: z.string().optional(),
+    beforeDate: z.string().optional(),
     beforeDifference: z.string().nullish(),
+    beforeFeeBooked: z.boolean().optional(),
     beforeInvoice: z.string().optional(),
+    beforeSettlementEur: z.string().nullish(),
     ref: z.string(),
   })).optional(),
   totalPnl: z.string(),

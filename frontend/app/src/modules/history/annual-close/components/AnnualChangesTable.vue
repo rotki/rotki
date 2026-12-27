@@ -14,7 +14,7 @@ const { comparison, section } = defineProps<{
   section: ComparisonSection;
 }>();
 
-const moneyFields = ['cost', 'loss', 'reversal', 'outstanding', 'carry', 'pnl'] as const;
+const moneyFields = ['cost', 'eventPnl', 'loss', 'reversal', 'outstanding', 'carry', 'pnl'] as const;
 
 type Position = NonNullable<AnnualChanges['positions']>[number];
 
@@ -75,6 +75,7 @@ const columns = computed<DataTableColumn<Row>[]>(() => {
     ? []
     : [
         { align: 'end', key: 'cost', label: t('history.annual_close.book_value') },
+        { align: 'end', key: 'eventPnl', label: t('history.annual_close.event_pnl') },
         { align: 'end', key: 'loss', label: t('history.annual_close.loss') },
         { align: 'end', key: 'reversal', label: t('history.annual_close.reversal') },
       ];
@@ -167,7 +168,7 @@ watch(search, () => set(pagination, { ...get(pagination), page: 1 }));
         v-if="row[field]"
         :value="bigNumberify(row[field])"
         currency="EUR"
-        :pnl="field === 'pnl'"
+        :pnl="field === 'pnl' || field === 'eventPnl'"
       />
     </template>
   </RuiDataTable>

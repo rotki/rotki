@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { AnnualDetail, AnnualInputs, AnnualSummary } from '../types';
-import { RuiButton, RuiCard, RuiCheckbox, RuiMenuSelect, RuiTextArea, RuiTextField } from '@rotki/ui-library';
+import { RuiAlert, RuiButton, RuiCard, RuiCheckbox, RuiMenuSelect, RuiTextArea, RuiTextField } from '@rotki/ui-library';
 import { get } from '@vueuse/shared';
 import { computed, reactive, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
@@ -158,6 +158,13 @@ watch(unsaved, value => emit('dirty', value), { immediate: true });
           {{ t('history.annual_close.same_pool_swap') }}
         </RuiCheckbox>
 
+        <RuiAlert
+          v-if="!usesParent(state.opening) && revisions.some(item => item.approved && item.year === Number(selectedYear) - 1)"
+          type="warning"
+          data-testid="annual-independent-warning"
+        >
+          {{ t('history.annual_close.independent_warning', { year: Number(selectedYear) - 1 }) }}
+        </RuiAlert>
         <AnnualParentOpening
           v-if="usesParent(state.opening)"
           v-model="state.parentId"
