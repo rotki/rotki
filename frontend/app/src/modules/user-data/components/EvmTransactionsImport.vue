@@ -41,6 +41,10 @@ const { evmChain, failed, modelSelected, options, pending } = useEvmImportAccoun
 
 const busy = computed<boolean>(() => get(loading) || get(submitting));
 const canImport = computed<boolean>(() => get(valid) && get(modelSelected).length > 0 && get(files).length > 0 && !get(busy));
+const showRetry = computed<boolean>(() => {
+  const outcome = get(result);
+  return outcome !== undefined && needsRetry(outcome.report);
+});
 
 function importPayload({ address }: { address: string }): EvmImportPayload {
   return { address, evmChain: get(evmChain), files: get(files) };
@@ -203,12 +207,22 @@ watch(() => [form.state.chain, form.state.address], clearOutcome);
             data-testid="evm-import-submit"
           >
             <template #prepend>
-              <RuiIcon
-                name="lu-file-up"
-                size="18"
-              />
+              <RuiIcon name="lu-file-up" />
             </template>
-            {{ result && needsRetry(result.report) ? t('import_data.evm.retry') : t('common.actions.import') }}
+            <span class="inline-grid">
+              <span
+                class="col-start-1 row-start-1 aria-[hidden=true]:invisible"
+                :aria-hidden="showRetry"
+              >
+                {{ t('common.actions.import') }}
+              </span>
+              <span
+                class="col-start-1 row-start-1 aria-[hidden=true]:invisible"
+                :aria-hidden="!showRetry"
+              >
+                {{ t('import_data.evm.retry') }}
+              </span>
+            </span>
           </RuiButton>
         </div>
         <EvmImportResult

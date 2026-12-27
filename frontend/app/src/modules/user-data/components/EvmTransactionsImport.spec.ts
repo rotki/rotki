@@ -103,6 +103,10 @@ const chain = '[data-testid=evm-import-chain]';
 const uploader = '[data-testid=evm-import-files]';
 const report = '[data-testid=evm-import-result]';
 
+function submitLabels(wrapper: ImportWrapper): string[] {
+  return wrapper.get(submit).findAll('[aria-hidden="false"]').map(label => label.text());
+}
+
 async function pick(wrapper: ImportWrapper, selected: File[] = files): Promise<void> {
   findStub(wrapper, uploader).vm.$emit('update:modelValue', selected);
   await nextTick();
@@ -195,6 +199,7 @@ describe('evm transactions import', () => {
       pendingHashes: ['pending-hash'],
       protectedHashes: ['edited-hash'],
     };
+    expect(submitLabels(wrapper)).toEqual(['common.actions.import']);
     importFiles.mockResolvedValueOnce(ok(partial));
     await pick(wrapper);
     await send(wrapper);
@@ -206,7 +211,7 @@ describe('evm transactions import', () => {
     expect(feedback.text()).toContain('edited-hash');
     expect(feedback.text()).toContain('import_data.evm.retry_help');
     expect(feedback.text()).toContain('import_data.evm.rpc_settings');
-    expect(wrapper.get(submit).text()).toBe('import_data.evm.retry');
+    expect(submitLabels(wrapper)).toEqual(['import_data.evm.retry']);
     expect(removeFile).not.toHaveBeenCalled();
     set(hidden, true);
     await nextTick();
@@ -216,6 +221,7 @@ describe('evm transactions import', () => {
     await send(wrapper);
     expect(removeFile).toHaveBeenCalledOnce();
     expect(wrapper.get(report).text()).toContain('import_data.evm.complete');
+    expect(submitLabels(wrapper)).toEqual(['common.actions.import']);
   });
 
   it('should block concurrent imports and keep input for actionable failures and cancellation', async () => {
