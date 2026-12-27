@@ -217,10 +217,19 @@ def test_unescape_preserves_unprefixed_labels() -> None:
 
 
 @pytest.mark.parametrize('shares', ['0.000123456789012345', ''])
-def test_receipt_and_empty_eur_rollover(detail: dict[str, Any], shares: str) -> None:
+@pytest.mark.parametrize(('closed', 'mappings'), [
+    ('EUR', []),
+    ('CCC', [{'asset': 'CCC', 'pool': 'AAA'}]),
+])
+def test_receipt_and_closed_pool_rollover(
+        detail: dict[str, Any],
+        shares: str,
+        closed: str,
+        mappings: list[dict[str, str]],
+) -> None:
     detail['report']['positions'][0].update(receipt_asset='receipt', receipt_amount=shares)
     detail['report']['pools'].append({
-        'asset': 'EUR', 'amount': '0', 'avg_cost': '0', 'original_avg_cost': '0',
+        'asset': closed, 'amount': '0', 'avg_cost': '0', 'original_avg_cost': '0',
         'depreciated': False, 'carry': '0', 'outstanding': '0',
     })
     with (
@@ -228,13 +237,14 @@ def test_receipt_and_empty_eur_rollover(detail: dict[str, Any], shares: str) -> 
         patch.object(AssetResolver, 'check_existence', side_effect=lambda asset, **_: asset),
     ):
         opening = read_opening({
+            'mappings': mappings,
             'positions_csv': archive.read('location_sums.csv').decode(),
             'costs_csv': archive.read('cost_data.csv').decode(),
         }, None)
+        assert opening == read_opening({'mappings': mappings}, detail['report'])
     assert opening.discrepancies == []
-    assert opening.receipts == read_opening({}, detail['report']).receipts
     assert len(opening.receipts) == 1
-    assert opening.costs['EUR'].amount == 0
+    assert opening.costs[closed].amount == 0
 
 
 def test_loss_category_and_loss_total_are_distinct(detail: dict[str, Any]) -> None:

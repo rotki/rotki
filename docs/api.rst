@@ -15195,7 +15195,10 @@ asynchronous tasks.
    ``total_pnl`` (event PnL minus loss plus reversal), along with these lists.
 
    * ``opening_costs`` gives ``asset``, ``amount``, ``avg_cost``, ``original_avg_cost`` and
-     boolean ``depreciated`` for the opening inventory.
+     boolean ``depreciated`` for the opening inventory. An approved prior close and its
+     exported CSVs both retain zero-quantity rows for fully disposed pools in this
+     schedule under their original pool identifiers. These rows create no opening
+     positions or journal entries and require no price unless there is new activity.
    * ``pools`` gives ``asset``, ``amount``, ``cost``, ``avg_cost``, ``original_avg_cost``,
      boolean ``depreciated``, nullable ``price``, ``price_source``, ``loss``, ``reversal``,
      ``carry`` and ``outstanding``. The latter is the amount eligible for future recovery.

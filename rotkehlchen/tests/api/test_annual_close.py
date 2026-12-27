@@ -1048,8 +1048,28 @@ def test_annual_close_transfer_and_disposal(rotkehlchen_api_server: APIServer) -
     assert [row['cost'] for row in draft['report']['journal']] == ['1', '1', '1', '0']
     assert assert_proper_sync_response_with_result(requests.post(
         api_url_for(rotkehlchen_api_server, 'annualcloseresource'),
-        json={'identifier': draft['identifier']},
+        json={'identifier': (identifier := draft['identifier'])},
     )) == draft | {'approved': True}
+
+    # A full disposal leaves a zero row in the cost schedule but no inventory to seed.
+    linked = _calculate(rotkehlchen_api_server, year=2025, parent_id=identifier)['report']
+    response = requests.get(api_url_for(
+        rotkehlchen_api_server, 'annualcloseexportresource', identifier=identifier,
+    ))
+    assert response.status_code == HTTPStatus.OK
+    with ZipFile(BytesIO(response.content)) as archive:
+        assert linked == _calculate(
+            rotkehlchen_api_server,
+            year=2025,
+            positions_csv=archive.read('location_sums.csv').decode(),
+            costs_csv=archive.read('cost_data.csv').decode(),
+        )['report']
+    assert linked['opening_costs'] == [{
+        'asset': 'ETH', 'amount': '0', 'avg_cost': '0', 'original_avg_cost': '0',
+        'depreciated': False,
+    }]
+    assert linked['journal'] == linked['positions'] == linked['pools'] == []
+    assert linked['total_pnl'] == '0'
 
 
 def test_annual_close_inconsistent_report(rotkehlchen_api_server: APIServer) -> None:

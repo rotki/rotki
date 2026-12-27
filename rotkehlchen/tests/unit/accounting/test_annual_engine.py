@@ -7,7 +7,7 @@ from rotkehlchen.accounting.annual.engine import replay
 from rotkehlchen.accounting.annual.opening import Opening, PriorCost, read_opening
 from rotkehlchen.accounting.annual.types import Movement
 from rotkehlchen.accounting.annual.valuation import load_quotes
-from rotkehlchen.constants import ONE
+from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.constants.assets import A_ETH, A_EUR, A_USD
 from rotkehlchen.errors.misc import InputError
 from rotkehlchen.fval import FVal
@@ -523,6 +523,20 @@ def test_unused_quote() -> None:
         replay(Opening(), [Movement('a', 1, ONE, None, WALLET, 'grant', 'income')], {
             'prices': [_price(2, '90')],
         }, 1, 3)
+
+
+def test_fully_disposed_pool_needs_no_quote() -> None:
+    opening = Opening(costs={'ETH': PriorCost(ZERO, ZERO, ZERO, False, ZERO, ZERO)})
+    with patch.object(PriceHistorian, 'get_cached_prices', side_effect=AssertionError):
+        assert replay(opening, [], {}, 1, 2)['pools'] == []
+    with pytest.raises(InputError, match='Unused manual quote for ETH at 2'):
+        replay(opening, [], {'prices': [_price(2, '90')]}, 1, 2)
+
+    report = replay(opening, [Movement('a', 1, ONE, None, WALLET, 'grant', 'income')], {
+        'prices': [_price(1, '100'), _price(2, '90')], 'policy': 'lower_of_cost',
+    }, 1, 2)
+    assert report['loss'] == '10'
+    assert report['total_pnl'] == '90'
 
 
 def test_adjustment_identity_survives_reordering(globaldb) -> None:

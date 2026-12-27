@@ -82,8 +82,10 @@ observations and their sources and timestamps.
 
 The default valuation policy is ``cost``. ``lower_of_cost`` tracks remaining recoverable
 losses on held units. ``annual_reset`` carries forward only current-year write-downs.
-The opening CSVs retain exact carrying values, outstanding losses and known lending
-receipts. PnL CSV rows distinguish event categories from annual totals.
+Opening from an approved close or its exported CSVs retains exact carrying values,
+outstanding losses and known lending receipts. Both paths preserve fully disposed
+pools in the opening cost schedule without creating positions. PnL CSV rows
+distinguish event categories from annual totals.
 Set ``compare_to`` to an earlier revision of the same year to freeze the first
 journal change and the differences by asset, category and custody position.
 

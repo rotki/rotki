@@ -137,13 +137,17 @@ class Opening:
         for index, row in csv_rows(
             costs, {'asset', 'avg cost', 'original avg cost', 'amount', 'depreciated'}, 'costs',
         ):
-            pool = self.pool(self.identifier(row['asset']))
+            asset = self.identifier(row['asset'])
+            amount = number(row['amount'], f'costs row {index} amount')
+            # A closed pool in an exported schedule keeps its historical name even if the
+            # asset now maps to a different pool for new activity.
+            pool = asset if amount == ZERO and 'carry' in row else self.pool(asset)
             if pool in self.costs or row['depreciated'].lower() not in ('true', 'false'):
                 raise InputError(f'Duplicate pool or bad depreciation flag in costs row {index}')
             if ('carry' in row) != ('outstanding' in row):
                 raise InputError('Supply both carry and outstanding in the closing schedule')
             self.costs[pool] = PriorCost(
-                amount=number(row['amount'], f'costs row {index} amount'),
+                amount=amount,
                 average=number(row['avg cost'], f'costs row {index} average'),
                 original=number(row['original avg cost'], f'costs row {index} original average'),
                 depreciated=row['depreciated'].lower() == 'true',
@@ -198,11 +202,10 @@ class Opening:
             raise InputError('Empty opening files. Omit both files for a zero opening.')
 
     def _from_previous(self, previous: dict[str, Any]) -> None:
+        # Match cost_data.csv even for fully disposed pools. Only positions seed inventory.
         for row in previous['pools']:
-            if (amount := FVal(row['amount'])) == ZERO:
-                continue
             self.costs[row['asset']] = PriorCost(
-                amount=amount,
+                amount=FVal(row['amount']),
                 average=FVal(row['avg_cost']),
                 original=FVal(row['original_avg_cost']),
                 depreciated=row['depreciated'],

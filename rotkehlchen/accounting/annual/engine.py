@@ -500,7 +500,7 @@ def replay(
             legs.sort(key=lambda leg: leg.timestamp)
     if corrections:
         legs = insert_adjustments(legs, corrections)
-    keys = {(pool, end) for pool in opening.costs}
+    keys = {(pool, end) for pool, prior in opening.costs.items() if prior.amount != ZERO}
     keys.update((opening.pool(bucket.asset), end) for bucket in opening.positions)
     seen: set[str] = set()
     for leg in legs:
