@@ -1,0 +1,610 @@
+"""Year-bounded replay. No profile settings, historical balances or live lots are modified."""
+import json
+from collections import defaultdict
+from dataclasses import replace
+from datetime import UTC, datetime
+from hashlib import sha256
+from typing import TYPE_CHECKING, Any
+
+from rotkehlchen.accounting.cost_basis.lots import serialize_quantity
+from rotkehlchen.accounting.cost_basis.pools import ASSET_MOVEMENT_TRANSIT_LOCATION
+from rotkehlchen.concurrency import checkpoint
+from rotkehlchen.constants import ONE, ZERO
+from rotkehlchen.constants.assets import A_EUR
+from rotkehlchen.errors.misc import InputError
+from rotkehlchen.fval import FVal
+from rotkehlchen.types import Timestamp
+
+from .adjustments import adjustments, insert_adjustments
+from .decisions import Decisions
+from .lots import AnnualLots
+from .opening import Opening, check_rollover, number, read_opening
+from .principal import Receipts
+from .quantities import adjust_units, net_pnl, sum_units, value_at
+from .reconciliation import compare_opening, roll_forward
+from .types import Movement
+from .valuation import Quote, Quotes, Valuation, load_quotes, manual_quotes
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+
+    from rotkehlchen.db.dbhandler import DBHandler
+    from rotkehlchen.tasks.historical_balances import Bucket
+
+
+class AnnualJournal:
+    """Track actual custody separately from pooled, moving-average book values."""
+
+    def __init__(
+            self,
+            opening: Opening,
+            prices: Quotes,
+            same_pool_swap: str = 'carry',
+            pool_custody: bool = False,
+    ) -> None:
+        self.same_pool_swap = same_pool_swap
+        self.pool_custody = pool_custody
+        self.opening = opening
+        self.receipts = Receipts(opening, pool_custody)
+        self.prices = prices
+        self.lots = AnnualLots()
+        self.positions: defaultdict[Bucket, FVal] = defaultdict(FVal)
+        self.outstanding: defaultdict[str, FVal] = defaultdict(FVal)
+        self.journal: list[dict[str, Any]] = []
+        self.issues: list[dict[str, Any]] = []
+        self.categories: defaultdict[str, FVal] = defaultdict(FVal)
+        self.swaps: dict[str, tuple[Movement, FVal, FVal]] = {}
+        self.missing_prices: set[tuple[str, int]] = set()
+        self.csv_prices: set[tuple[str, int]] = set()
+        self.fixed_decisions: set[str] = set()
+
+    def issue(self, ref: str, message: str) -> None:
+        self.issues.append({'ref': ref, 'message': message, 'blocking': True})
+
+    def _custody_key(self, bucket: Bucket | None) -> Bucket | None:
+        if self.pool_custody and bucket is not None:
+            return bucket._replace(asset=self.opening.pool(bucket.asset))
+        return bucket
+
+    def seed(self, start: int) -> None:
+        for message in self.opening.discrepancies:
+            self.issue('opening', message)
+        for message in self.opening.warnings:
+            self.issues.append({'ref': 'opening', 'message': message, 'blocking': False})
+        for pool, prior in self.opening.costs.items():
+            if prior.outstanding is not None:
+                self.outstanding[pool] = prior.outstanding
+            elif prior.depreciated:
+                self.outstanding[pool] = prior.amount * max(ZERO, prior.original - prior.average)
+
+        last_by_pool = {}
+        for idx, (bucket, (amount, rate)) in enumerate(self.opening.positions.items()):
+            receipt = self.opening.receipts.get(bucket)
+            self.apply(Movement(
+                ref=f'opening:{idx}',
+                timestamp=start,
+                amount=amount,
+                source=None,
+                destination=bucket,
+                category='opening',
+                treatment='opening',
+                wrapped_asset=receipt[0] if receipt else '',
+                wrapped_amount=receipt[1] if receipt else None,
+            ), quote=Quote(rate, 'Opening inventory'))
+            last_by_pool[self.opening.pool(bucket.asset)] = self.journal[-1]
+
+        for pool, entry in last_by_pool.items():
+            if (prior_cost := self.opening.costs.get(pool)) is not None and prior_cost.carry is not None:  # noqa: E501
+                self.lots.restore_acb_totals(pool, prior_cost.amount, prior_cost.carry)
+                entry['cost'] = serialize_quantity(prior_cost.carry)
+
+    def _spend(self, movement: Movement, pool: str) -> tuple[FVal, FVal]:
+        if (held := self.lots.amount_remaining(pool)) < movement.amount:
+            self.issue(
+                movement.ref,
+                f'Insufficient {pool} inventory. Held {held}, required {movement.amount}.',
+            )
+            return ZERO, ZERO
+
+        basis = self.lots.remove(
+            bucket=pool,
+            amount=movement.amount,
+            timestamp=Timestamp(movement.timestamp),
+        )
+        # The still-recoverable write-down follows the same pooled units as carrying cost.
+        released = (
+            self.outstanding[pool] if movement.amount == held else
+            self.outstanding[pool] * movement.amount / held
+        )
+        self.outstanding[pool] -= released
+        return basis, released
+
+    def apply(
+            self,
+            movement: Movement,
+            override: dict[str, str] | None = None,
+            quote: Quote | None = None,
+            *,
+            generated: bool = False,
+    ) -> None:
+        treatment = movement.treatment if override is None else override['treatment']
+        category = movement.category if override is None else treatment
+        source = self._custody_key(movement.source)
+        destination = self._custody_key(movement.destination)
+        pool = self.opening.pool(movement.bucket.asset)
+        amount = movement.amount
+        pnl = basis = proceeds = ZERO
+        if quote is None:
+            quote = self.prices.get((pool, movement.timestamp), Quote(None, ''))
+
+        receipt_change: dict[str, Any] = {}
+        excess = ZERO
+        if treatment in ('principal_in', 'principal_out') and movement.wrapped_asset and (
+            self.opening.pool(movement.wrapped_asset) == pool
+        ):
+            receipt_change['mapped_receipt'] = True
+            account = destination if treatment == 'principal_in' else source
+            assert account is not None
+            if not self.receipts.check_units(account, movement, quote.price):
+                self.issue(movement.ref, 'Reconcile the mapped receipt units with the underlying.')
+
+        if treatment == 'principal_out':
+            assert source is not None
+            if (principal := self.positions[source]) <= ZERO:
+                self.issue(movement.ref, 'No recorded principal for this protocol withdrawal.')
+            elif principal < amount:
+                movement = replace(movement, amount=principal)
+                excess = adjust_units(amount, principal, remove=True)
+                amount = principal
+
+        if treatment == 'receipt_units':
+            account, delta = self.receipts.adjust_shares(movement)
+            if self.positions[account] == ZERO:
+                self.receipts.close_empty(account)
+            pool = movement.bucket.asset
+            quote = Quote(None, '')
+            receipt_change = {
+                'receipt_protocol': account.protocol,
+                'receipt_underlying': account.asset,
+                'receipt_delta': serialize_quantity(delta),
+            }
+        elif treatment != 'exclude':
+            if movement.problem:
+                self.issue(movement.ref, movement.problem)
+            if treatment == 'review':
+                self.issue(movement.ref, f'Classify unexplained {category} of {amount} {pool}.')
+                if quote.price is not None:
+                    self.issues[-1]['value_eur'] = serialize_quantity(
+                        value_at(amount, quote.price),
+                    )
+            if override is not None and (
+                    movement.pair or
+                    (source is not None and destination is not None) or
+                    (source is not None and treatment not in ('payment', 'expense', 'neutral')) or
+                    (destination is not None and treatment in ('payment', 'expense'))
+            ):
+                raise InputError(f'Incompatible {treatment} override for {movement.ref}')
+
+            if treatment != 'opening' and (
+                    movement.wrapped_asset or treatment in ('principal_in', 'principal_out')
+            ):
+                account = destination if treatment == 'principal_in' or source is None else source
+                assert account is not None
+                if message := self.receipts.apply(
+                        account=account,
+                        leg=movement,
+                        principal=self.positions[account],
+                        unit=self.opening.pool(movement.wrapped_asset) == pool,
+                ):
+                    self.issue(movement.ref, message)
+
+            if source is not None:
+                if (
+                        movement.category == 'validator exit' and
+                        movement.treatment == 'transfer' and
+                        self.positions[source] != amount
+                ):
+                    self.issue(movement.ref, 'Reconcile the validator exit with its recorded principal.')  # noqa: E501
+                self.positions[source] = adjust_units(self.positions[source], amount, remove=True)
+                if self.positions[source] < ZERO:
+                    self.issue(
+                        movement.ref,
+                        f'Negative {source.asset} position at {source.location} '
+                        f'{source.location_label or ""} {source.protocol or ""}: '
+                        f'{self.positions[source]}',
+                    )
+            if destination is not None:
+                self.positions[destination] = adjust_units(self.positions[destination], amount)
+            if source is not None and source.protocol and self.positions[source] == ZERO:
+                self.receipts.close_empty(source)
+            if source is not None and destination is not None:
+                if self.opening.pool(source.asset) != self.opening.pool(destination.asset):
+                    self.issue(movement.ref, 'Map both sides of this transfer to the same pool.')
+            elif source is not None:
+                basis, released = self._spend(movement, pool)
+                if treatment == 'swap_out':
+                    if movement.pair in self.swaps:
+                        self.issue(movement.ref, 'Duplicate outgoing trade leg.')
+                    self.swaps[movement.pair] = (movement, basis, released)
+                elif treatment == 'expense':
+                    pnl = FVal(basis.num.copy_negate())
+                elif treatment == 'payment':
+                    if quote.price is None:
+                        self.missing_prices.add((pool, movement.timestamp))
+                        self.issue(movement.ref, f'Missing EUR quote {pool} at {movement.timestamp}')  # noqa: E501
+                    else:
+                        proceeds = value_at(amount, quote.price)
+                        pnl = proceeds - basis
+            else:
+                rate = quote.price
+                consideration = None
+                if treatment == 'swap_in':
+                    if (swap := self.swaps.pop(movement.pair, None)) is None:
+                        self.issue(movement.ref, 'No matching outgoing trade leg.')
+                    elif swap[0].bucket.asset == A_EUR.identifier:
+                        if pool == A_EUR.identifier:
+                            self.issue(movement.ref, 'EUR cash cannot be traded for EUR. Use a transfer and record any fees separately.')  # noqa: E501
+                        else:
+                            consideration = basis = proceeds = swap[0].amount
+                            rate = consideration / amount
+                            quote = Quote(rate, 'EUR consideration')
+                    elif self.opening.pool(swap[0].bucket.asset) == pool:
+                        if self.same_pool_swap == 'carry':
+                            consideration = swap[1]
+                            rate = consideration / amount
+                            quote = Quote(rate, 'Carried basis')
+                            self.outstanding[pool] += swap[2]
+                        # Market policy resets the acquired units' basis without realizing PnL.
+                    elif rate is not None:
+                        basis = swap[1]
+                        proceeds = value_at(amount, rate)
+                        pnl = proceeds - basis
+                elif treatment in ('income', 'grant', 'donation') and rate is not None:
+                    pnl = proceeds = value_at(amount, rate)
+                if rate is None:
+                    self.missing_prices.add((pool, movement.timestamp))
+                    self.issue(movement.ref, f'Missing EUR quote {pool} at {movement.timestamp}')
+                else:
+                    self.lots.acquire(
+                        bucket=pool,
+                        lot_id=movement.ref,
+                        amount=amount,
+                        rate=rate,
+                        timestamp=Timestamp(movement.timestamp),
+                        consideration=consideration,
+                    )
+
+        self.categories[category] = adjust_units(self.categories[category], pnl)
+        self.journal.append({
+            **receipt_change,
+            'ref': movement.ref,
+            'timestamp': movement.timestamp,
+            'group': movement.group,
+            'matched_ref': movement.matched_ref,
+            'wrapped_asset': movement.wrapped_asset,
+            'wrapped_amount': (
+                serialize_quantity(movement.wrapped_amount)
+                if movement.wrapped_amount is not None else None
+            ),
+            'location': movement.bucket.location,
+            'address': movement.bucket.location_label or '',
+            'protocol': movement.bucket.protocol or '',
+            'native_asset': movement.bucket.asset,
+            'asset': pool,
+            'amount': serialize_quantity(amount),
+            'price': serialize_quantity(quote.price) if quote.price is not None else None,
+            'price_source': quote.source,
+            'can_price': (
+                pool != A_EUR.identifier and
+                (price_key := (pool, movement.timestamp)) not in self.csv_prices and
+                self.prices.get(price_key) is quote
+            ),
+            'can_override': (
+                treatment != 'opening' and
+                not generated and
+                movement.ref not in self.fixed_decisions
+            ),
+            'category': category,
+            'treatment': treatment,
+            'reason': override['reason'] if override else '',
+            'notes': movement.notes,
+            'pnl': serialize_quantity(pnl),
+            'basis': serialize_quantity(basis),
+            'proceeds': serialize_quantity(proceeds),
+            'balance': serialize_quantity(self.lots.amount_remaining(pool)),
+            'cost': serialize_quantity(self.lots.basis_remaining(pool)),
+            'source': movement.source.serialize() if movement.source is not None else None,
+            'destination': (
+                movement.destination.serialize() if movement.destination is not None else None
+            ),
+        })
+
+        if excess > ZERO:
+            self.apply(replace(
+                movement,
+                ref=f'{movement.ref}:yield',
+                amount=excess,
+                source=None,
+                treatment='income',
+                category='protocol yield',
+                matched_ref=movement.ref,
+                wrapped_asset='',
+                wrapped_amount=None,
+            ), quote=quote, generated=True)
+
+    def _position(self, bucket: Bucket, amount: FVal) -> dict[str, str]:
+        row = {
+            'location': bucket.location,
+            'address': bucket.location_label or '',
+            'asset': bucket.asset,
+            'amount': serialize_quantity(amount),
+            'protocol': bucket.protocol or '',
+            'pool': self.opening.pool(bucket.asset),
+        }
+        if (receipt := self.receipts.balance(bucket)) is not None:
+            row['receipt_asset'] = receipt[0]
+            row['receipt_amount'] = (
+                serialize_quantity(receipt[1]) if receipt[1] is not None else ''
+            )
+        return row
+
+    def opening_changes(self, identifier: int, previous: dict[str, Any]) -> dict[str, Any]:
+        """Use seeded quantities and exact carrying costs after any declared CSV rounding."""
+        return compare_opening(
+            identifier=identifier,
+            previous=previous,
+            positions=[self._position(k, v) for k, v in self.positions.items() if v != ZERO],
+            pools=[{
+                'asset': pool,
+                'amount': serialize_quantity(self.lots.amount_remaining(pool)),
+                'carry': serialize_quantity(self.lots.basis_remaining(pool)),
+                'outstanding': serialize_quantity(self.outstanding[pool]),
+            } for pool in self.lots.buckets()],
+        )
+
+    def close(self, valuation: Valuation, end: int) -> dict[str, Any]:
+        for movement, _, _ in self.swaps.values():
+            self.issue(movement.ref, 'No matching incoming trade leg.')
+
+        for account, gap in self.receipts.rounding.items():
+            self.issues.append({
+                'ref': f'close:{self.opening.pool(account.asset)}',
+                'message': (
+                    f'{account.protocol} {account.asset} at {account.location_label or ""}: '
+                    f'mapped receipt rounding of {gap} EUR. Used underlying units.'
+                ),
+                'blocking': False,
+            })
+
+        positions, pools = [], []
+        quantities: defaultdict[str, FVal] = defaultdict(FVal)
+        for bucket, amount in self.positions.items():
+            shares = self.receipts.outstanding(bucket)
+            if amount == ZERO:
+                if shares:
+                    self.issue(f'close:{bucket.asset}', 'Receipt tokens remain without principal.')
+                continue
+            if shares is not None:
+                if len(shares) == 0:
+                    self.issue(f'close:{bucket.asset}', 'Check principal without receipt units.')
+                elif len(shares) > 1:
+                    self.issue(
+                        f'close:{bucket.asset}',
+                        f'Reconcile multiple receipt tokens for {bucket.asset} at '
+                        f'{bucket.protocol} before rollover: {", ".join(sorted(shares))}.',
+                    )
+            if bucket.location == ASSET_MOVEMENT_TRANSIT_LOCATION:
+                self.issue('transfer', f'Unsettled transfer for {bucket.asset}: {amount}')
+            asset = self.opening.pool(bucket.asset)
+            quantities[asset] = adjust_units(quantities[asset], amount)
+            if bucket in self.receipts.unverified and self.receipts.balance(bucket) is None:
+                self.issues.append({
+                    'ref': f'close:{asset}',
+                    'message': (
+                        f'Missing opening receipt quantity for {asset} at {bucket.protocol} '
+                        f'{bucket.location_label or ""}. Verify outstanding shares separately.'
+                    ),
+                    'blocking': False,
+                })
+            positions.append(self._position(bucket, amount))
+
+        loss = reversal = ZERO
+        for pool in sorted(set(self.lots.buckets()) | quantities.keys()):
+            held = self.lots.amount_remaining(pool)
+            if pool == A_EUR.identifier and (
+                    self.lots.basis_remaining(pool) != held or self.outstanding[pool] != ZERO
+            ):
+                self.issue(f'close:{pool}', 'EUR cash must close at face value.')
+            if held != quantities[pool]:
+                self.issue(f'close:{pool}', f'{pool} positions {quantities[pool]} differ from priced inventory {held}.')  # noqa: E501
+            quote = self.prices.get((pool, end), Quote(None, ''))
+            if held > ZERO and quote.price is None and valuation.policy != 'cost':
+                self.missing_prices.add((pool, end))
+                self.issue(f'close:{pool}', f'Missing closing EUR price for {pool} at {end}')
+
+            row = valuation.close(
+                asset=pool,
+                amount=held,
+                cost=self.lots.basis_remaining(pool),
+                outstanding=self.outstanding[pool],
+                quote=quote,
+                prior=self.opening.costs.get(pool),
+            )
+            if reason := row.get('recovery_issue'):
+                self.issue(f'close:{pool}', reason)
+            row['can_price'] = pool != A_EUR.identifier and (pool, end) not in self.csv_prices
+            pools.append(row)
+            loss = adjust_units(loss, FVal(row['loss']))
+            reversal = adjust_units(reversal, FVal(row['reversal']))
+
+        event_pnl = sum_units(self.categories.values())
+        roll_forward(self.journal, pools)
+        self.issues.sort(key=lambda item: -FVal(item.get('value_eur', '0')))
+        return {
+            'pool_custody': self.pool_custody,
+            'event_pnl': serialize_quantity(event_pnl),
+            'loss': serialize_quantity(loss),
+            'reversal': serialize_quantity(reversal),
+            'total_pnl': serialize_quantity(net_pnl(event_pnl, loss, reversal)),
+            'opening_costs': [{
+                'asset': pool,
+                'amount': serialize_quantity(prior.amount),
+                'avg_cost': serialize_quantity(prior.average),
+                'original_avg_cost': serialize_quantity(prior.original),
+                'depreciated': prior.depreciated,
+            } for pool, prior in sorted(self.opening.costs.items())],
+            'pools': pools,
+            'positions': positions,
+            'journal': self.journal,
+            'issues': self.issues,
+            'missing_prices': [
+                {'asset': pool, 'timestamp': ts}
+                for pool, ts in sorted(self.missing_prices)
+            ],
+            'categories': [
+                {'category': category, 'pnl': serialize_quantity(value)}
+                for category, value in self.categories.items()
+            ],
+        }
+
+
+def replay(
+        opening: Opening,
+        movements: Iterable[Movement],
+        inputs: dict[str, Any],
+        start: int,
+        end: int,
+        *,
+        previous: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Freeze quotes before replay. Preserve native ordering within each timestamp."""
+    if (threshold := number(inputs.get('threshold', '0.05'), 'threshold')) > ONE:
+        raise InputError('Threshold cannot exceed one')
+    valuation = Valuation(inputs.get('policy', 'cost'), threshold)
+    decisions = Decisions(inputs)
+    legs = list(movements)
+    if payments := inputs.get('payments'):
+        from .payments import confirmed_payments
+
+        decisions.add_payments(confirmed_payments(legs=legs, entries=payments))
+    corrections = (
+        list(adjustments(data, opening)) if (data := inputs.get('adjustments_csv')) else []
+    )
+    if entries := inputs.get('kusama'):
+        from .kusama import check_kusama_duplicates, kusama_movements
+
+        imported = kusama_movements(entries=entries, start=start, end=end)
+        check_kusama_duplicates(imported=imported, existing=legs + corrections)
+        legs.extend(imported)
+        if not corrections:
+            legs.sort(key=lambda leg: leg.timestamp)
+    if corrections:
+        legs = insert_adjustments(legs, corrections)
+    keys = {(pool, end) for pool in opening.costs}
+    keys.update((opening.pool(bucket.asset), end) for bucket in opening.positions)
+    seen: set[str] = set()
+    for leg in legs:
+        if leg.ref in seen or not start <= leg.timestamp < end or leg.amount <= ZERO:
+            raise InputError(f'Duplicate, out-of-period or non-positive movement {leg.ref}')
+        seen.add(leg.ref)
+        pool = opening.pool(leg.bucket.asset)
+        if leg.manual_price is None:
+            keys.add((pool, leg.timestamp))
+        keys.add((pool, end))
+
+    prices = manual_quotes(inputs)
+    book = AnnualJournal(
+        opening=opening,
+        prices=load_quotes(keys, prices),
+        same_pool_swap=inputs.get('same_pool_swap', 'carry'),
+        pool_custody=inputs.get('pool_custody', False),
+    )
+    book.fixed_decisions = decisions.fixed_refs | {
+        ref for ref, settlement in decisions.settlements.items() if settlement['fee_booked']
+    }
+    book.csv_prices = {
+        (entry['asset'], entry['timestamp']) for entry in prices[len(inputs.get('prices', [])):]
+    }
+    book.seed(start)
+    opening_changes = None
+    if 'opening_change_reason' in inputs:
+        if previous is None:
+            raise InputError('An adjusted opening needs an approved prior close')
+        opening_changes = book.opening_changes(inputs['parent_id'], previous)
+    for movement in legs:
+        checkpoint()
+        leg = book.receipts.attribute(movement)
+        if leg.manual_price is not None:
+            quote = Quote(leg.manual_price, 'Adjustment')
+        else:
+            quote = book.prices[opening.pool(leg.bucket.asset), leg.timestamp]
+        if leg.ref in decisions.settlements and quote.price is None:
+            book.missing_prices.add((opening.pool(leg.bucket.asset), leg.timestamp))
+            book.issue(leg.ref, 'Missing price for invoice settlement.')
+        book.apply(leg, decisions.reconcile(leg, decisions.resolve(leg), quote.price), quote)
+
+    decisions.check_references()
+    report = book.close(valuation, end)
+    if opening_changes is not None:
+        report['opening_changes'] = opening_changes
+    if not any(issue['blocking'] for issue in report['issues']):
+        check_rollover(report)
+    return report | {'settlements': decisions.invoices}
+
+
+def year_bounds(year: int) -> tuple[int, int]:
+    return (
+        int(datetime(year, 1, 1, tzinfo=UTC).timestamp()),
+        int(datetime(year + 1, 1, 1, tzinfo=UTC).timestamp()),
+    )
+
+
+def _digest(legs: Iterable[Movement], *, include_payments: bool = False) -> str:
+    """Include effective amounts, order, treatments and notes used by classification rules."""
+    digest = sha256()
+    for leg in legs:
+        checkpoint()
+        attributes = vars(leg)
+        if not include_payments:
+            # Keep the original fingerprint for revisions without external receipt matches.
+            attributes = attributes.copy()
+            attributes.pop('payment_tx', None)
+        digest.update(json.dumps(attributes, default=serialize_quantity, sort_keys=True).encode())
+    return digest.hexdigest()
+
+
+def history_digest(
+        database: DBHandler,
+        year: int,
+        principal_protocols: frozenset[str] = frozenset(),
+        *,
+        include_payments: bool = False,
+) -> str:
+    from .history import iter_movements
+
+    start, end = year_bounds(year)
+    return _digest(iter_movements(
+        database, start, end, principal_protocols=principal_protocols,
+    ), include_payments=include_payments)
+
+
+def calculate(
+        database: DBHandler,
+        inputs: dict[str, Any],
+        previous: dict[str, Any] | None,
+) -> dict[str, Any]:
+    from .history import iter_movements
+
+    start, end = year_bounds(inputs['year'])
+    opening = read_opening(inputs, previous)
+    legs = list(iter_movements(
+        database, start, end, principal_protocols=frozenset(inputs.get('principal_protocols', [])),
+    ))
+    return replay(
+        opening=opening,
+        movements=legs,
+        inputs=inputs,
+        start=start,
+        end=end,
+        previous=previous,
+    ) | {'history_digest': _digest(legs, include_payments=bool(inputs.get('payments')))}
