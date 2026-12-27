@@ -409,6 +409,15 @@ class EvmTransaction:
         return f'{self.tx_hash!s} at {self.chain_id}'
 
 
+class EvmImportedInternalTransfer(NamedTuple):
+    """A payment in an address export has no reliable call or gas information."""
+    from_address: ChecksumEvmAddress
+    to_address: ChecksumEvmAddress
+    value: int
+    source: InternalTxSource
+    trace_id: None = None
+
+
 class EvmInternalTransaction(NamedTuple):
     """Represent an internal EVM transaction"""
     parent_tx_hash: EVMTxHash

@@ -3421,6 +3421,7 @@ def test_latest_upgrade_correctness(user_data_dir):
         'locations', 'location_aliases', 'integration_connections',
         'integration_connection_settings', 'remediation_plans', 'remediation_plan_audit',
         'event_cost_basis', 'cost_basis_checkpoints', 'sqlite_sequence', 'user_liquidity_pools',
+        'evm_internal_transfers_csv',
     }
     new_views = views_after_upgrade - views_before
     assert new_views == set()
@@ -5005,6 +5006,7 @@ def test_upgrade_db_53_to_54(
         assert not column_exists(write_cursor, 'rpc_nodes', 'is_archive')
         assert not column_exists(write_cursor, 'rpc_nodes', 'is_pruned')
         assert not index_exists(cursor=write_cursor, name='idx_chain_events_info_counterparty')
+        assert not table_exists(write_cursor, 'evm_internal_transfers_csv')
         # v52->v53 already removed the obsolete unsupported-assets update setting
         assert write_cursor.execute(
             "SELECT COUNT(*) FROM settings WHERE name='location_unsupported_assets_version'",
@@ -5345,6 +5347,10 @@ def test_upgrade_db_53_to_54(
         assert column_exists(cursor, 'rpc_nodes', 'is_archive')
         assert column_exists(cursor, 'rpc_nodes', 'is_pruned')
         assert index_exists(cursor=cursor, name='idx_chain_events_info_counterparty')
+        assert cursor.execute(
+            'SELECT "table", "from", on_delete FROM pragma_foreign_key_list('
+            "'evm_internal_transfers_csv')",
+        ).fetchall() == [('evm_transactions', 'parent_tx', 'CASCADE')]
         assert cursor.execute(
             'SELECT COUNT(*) FROM rpc_nodes WHERE is_archive IS NOT NULL OR is_pruned IS NOT NULL',
         ).fetchone()[0] == 0

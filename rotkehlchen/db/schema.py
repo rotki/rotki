@@ -297,6 +297,20 @@ CREATE TABLE IF NOT EXISTS evm_internal_transactions (
 );
 """  # noqa: E501
 
+# CSVs describe payments for one address, without the identity of each call in a trace.
+DB_CREATE_EVM_INTERNAL_TRANSFERS_CSV = """
+CREATE TABLE IF NOT EXISTS evm_internal_transfers_csv (
+    parent_tx INTEGER NOT NULL,
+    from_address TEXT NOT NULL,
+    to_address TEXT NOT NULL,
+    value TEXT NOT NULL,
+    source INTEGER NOT NULL,
+    occurrences INTEGER NOT NULL CHECK (occurrences > 0),
+    FOREIGN KEY(parent_tx) REFERENCES evm_transactions(identifier) ON DELETE CASCADE ON UPDATE CASCADE,
+    PRIMARY KEY(parent_tx, from_address, to_address, value, source)
+);
+"""  # noqa: E501
+
 DB_CREATE_EVMTX_RECEIPTS = """
 CREATE TABLE IF NOT EXISTS evmtx_receipts (
     tx_id INTEGER NOT NULL PRIMARY KEY,
@@ -1224,6 +1238,7 @@ BEGIN TRANSACTION;
 {DB_CREATE_EVM_TRANSACTION_AUTHORIZATIONS}
 {DB_CREATE_OPTIMISM_TRANSACTIONS}
 {DB_CREATE_EVM_INTERNAL_TRANSACTIONS}
+{DB_CREATE_EVM_INTERNAL_TRANSFERS_CSV}
 {DB_CREATE_EVMTX_RECEIPTS}
 {DB_CREATE_EVMTX_RECEIPT_LOGS}
 {DB_CREATE_EVMTX_RECEIPT_LOG_TOPICS}

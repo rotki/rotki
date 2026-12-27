@@ -185,7 +185,7 @@ def _receipt_batch_http_messages(response: requests.Response) -> list[str]:
     return [_receipt_batch_message(body)]
 
 
-def _valid_receipt_logs(logs: Any, tx_hash: str) -> bool:
+def valid_receipt_logs(logs: Any, tx_hash: str) -> bool:
     """Check log identity before counting transfers. Some nodes omit per-log metadata."""
     if not isinstance(logs, list):
         return False
@@ -236,6 +236,9 @@ DEGRADED_INDEXERS: Final[ContextVar[frozenset[EvmIndexer]]] = ContextVar(
     'evm_degraded_indexers',
     default=frozenset(),
 )
+# A single transaction lookup can make nested receipt, block and L1 fee queries. Keep
+# the caller's choice of RPC only across those lookups without changing concurrent syncs.
+RPC_ONLY: Final[ContextVar[bool]] = ContextVar('evm_rpc_only', default=False)
 
 
 class QueryEnd(NamedTuple):
@@ -859,6 +862,8 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
         reverted_nodes: set[str] = set()
         for node_idx, weighted_node in enumerate(call_order):
             node_info = weighted_node.node_info
+            if node_info.name == EVM_INDEXERS_NODE_NAME and RPC_ONLY.get():
+                continue
             if node_info in self._removed_nodes:
                 continue
             if local_failures is not None and (
@@ -1479,7 +1484,7 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
             if (
                 not isinstance(result := next(results_iter), Mapping) or
                 (receipt := process_result(result)).get('transactionHash') != expected or
-                not _valid_receipt_logs(receipt.get('logs'), expected)
+                not valid_receipt_logs(receipt.get('logs'), expected)
             ):
                 raise RemoteError(
                     f'Invalid {self.chain_name} receipt at batch index {len(receipts)}',
@@ -2558,7 +2563,7 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
 
         Returns L1 fee in wei if successful, None if chain unsupported or query fails.
         """
-        if self.chain_id not in L2_CHAINIDS_WITH_L1_FEES:
+        if self.chain_id not in L2_CHAINIDS_WITH_L1_FEES or RPC_ONLY.get():
             return None
 
         try:
@@ -2955,6 +2960,8 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
         Callers use the failures to avoid asking the same indexers for related data they have
         just shown they cannot serve.
         """
+        if RPC_ONLY.get():
+            raise NoAvailableIndexers('Only RPC nodes are enabled for this query')
         if len(ordered_indexers := self._get_indexers_in_order()) == 0:
             self._maybe_notify_no_indexers()
             raise NoAvailableIndexers(f'No indexers are available for {self.chain_name}')
