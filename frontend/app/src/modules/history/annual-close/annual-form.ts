@@ -8,6 +8,7 @@ import { type Adjustment, type AnnualDetail, type AnnualInputs, AnnualInputsSche
 
 const required = msg.$t('history.annual_close.validation.required');
 const text = z.string().trim().min(1, required);
+const reference = z.string().refine(value => !!value.trim(), required);
 const decimal = z.string().regex(/^(?:\d+(?:\.\d+)?|\.\d+)$/, msg.$t('history.annual_close.validation.decimal'));
 const defaults = { policy: 'cost', poolCustody: false, samePoolSwap: 'carry', threshold: '0.05' } as const;
 
@@ -37,7 +38,7 @@ export function nextYear(detail: AnnualDetail): Draft | undefined {
 
   return {
     inputs: {
-      mappings: detail.inputs.mappings,
+      mappings: detail.report.effectiveMappings ?? detail.inputs.mappings,
       parentId: detail.identifier,
       policy: detail.policy,
       poolCustody: detail.inputs.poolCustody,
@@ -134,7 +135,7 @@ const fields = z.object({
   notes: z.string(),
   opening: z.enum(['zero', 'csv', 'parent', 'adjusted_parent']),
   openingChangeReason: z.string(),
-  overrides: z.array(z.object({ reason: text, ref: text, treatment: OverrideTreatment.optional().refine(value => !!value, required) })),
+  overrides: z.array(z.object({ reason: text, ref: reference, treatment: OverrideTreatment.optional().refine(value => !!value, required) })),
   overridesCsv: z.string(),
   parentId: z.int().optional(),
   payments: z.array(PaymentRecord),
@@ -156,7 +157,7 @@ const fields = z.object({
     date: z.iso.date(msg.$t('history.annual_close.validation.date')),
     feeBooked: z.boolean(),
     invoice: text,
-    ref: text,
+    ref: reference,
   })),
   threshold: decimal.refine(value => bigNumberify(value).lte(1), msg.$t('history.annual_close.validation.threshold')),
   year: z.string().refine(validAnnualYear, msg.$t('history.annual_close.validation.year')),
@@ -246,7 +247,7 @@ function validOpeningReason(reason: string): boolean {
   return !!reason.trim() && Array.from(reason).length <= 2000;
 }
 
-export function annualFormSchema(revisions: AnnualSummary[]): z.ZodType {
+export function annualFormSchema(revisions: AnnualSummary[]): z.ZodType<AnnualFormState> {
   return fields.superRefine((state, ctx) => {
     checkAdjustments(state, ctx);
     checkImports(state, ctx);

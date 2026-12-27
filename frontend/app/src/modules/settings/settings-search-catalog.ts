@@ -1,7 +1,7 @@
 import type { RouteName } from '@/types/router';
 import { type MessageKey, msg } from '@/message-key';
-import { isAccountingUpdateEnabled } from '@/modules/core/common/feature-flags';
 import { type SettingsCategoryId, SettingsCategoryIds } from '@/modules/settings/setting-highlight-ids';
+import { isAnnualCloseAvailable } from '@/modules/settings/settings-registry-accounting';
 
 /**
  * A settings category that sources its per-setting rows from the registry. It declares the owning tab
@@ -86,7 +86,7 @@ export const SEARCH_CATEGORIES: readonly SearchCategory[] = [
     tab: '/settings/accounting/',
     titleKey: msg.$t('accounting_settings.cost_basis.title'),
   },
-  ...(isAccountingUpdateEnabled()
+  ...(isAnnualCloseAvailable()
     ? [{
         id: SettingsCategoryIds.ANNUAL_CLOSE,
         tab: '/settings/accounting/',

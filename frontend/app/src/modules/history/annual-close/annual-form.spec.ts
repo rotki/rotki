@@ -4,6 +4,21 @@ import { annualFormSchema, annualFormState, annualPayload, closingTimestamp, lat
 import { type AnnualInputs, AnnualInputsSchema } from './types';
 
 describe('annual close inputs', () => {
+  it('should carry effective CSV mappings into the next year', () => {
+    const detail = makeAnnualDetail({ approved: true, inputs: { poolCustody: true, year: 2025 } });
+    detail.report.effectiveMappings = [{ asset: 'WETH', pool: 'ETH' }];
+    expect(nextYear(detail)?.inputs.mappings).toEqual([{ asset: 'WETH', pool: 'ETH' }]);
+  });
+
+  it('should preserve opaque override and settlement references', () => {
+    const state = annualFormState({ inputs: makeAnnualInputs() });
+    state.overrides[0].ref = ' receipt:1:2';
+    state.settlements[0].ref = ' fee:2:3';
+    const result = annualFormSchema([]).parse(state);
+    expect(result.overrides[0].ref).toBe(' receipt:1:2');
+    expect(result.settlements[0].ref).toBe(' fee:2:3');
+  });
+
   it('should retain receipt unit overrides and their CSV on revision and omit both on rollover', () => {
     const inputs: AnnualInputs = {
       overrides: [{ reason: 'Extra shares', ref: 'share_credit', treatment: 'receipt_units' }],

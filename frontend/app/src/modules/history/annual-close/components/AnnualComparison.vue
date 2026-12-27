@@ -90,14 +90,38 @@ function toggle(section: ComparisonSection): void {
         <span v-else>{{ section.label }}</span>
       </template>
       <span
-        v-if="'firstChange' in comparison"
+        v-if="'firstChange' in comparison && (comparison.firstChange !== null || !comparison.settlements?.length)"
         class="wrap-anywhere"
       >
         {{ comparison.firstChange === null
           ? t('history.annual_close.journal_unchanged')
           : t('history.annual_close.first_change', { ref: comparison.firstChange }) }}
       </span>
-      <span v-else>{{ t('history.annual_close.opening_effect') }}</span>
+      <span v-else-if="opening">{{ t('history.annual_close.opening_effect') }}</span>
+    </div>
+    <div
+      v-if="'settlements' in comparison && comparison.settlements?.length"
+      class="flex flex-col gap-2 text-body-2"
+    >
+      <strong>{{ t('history.annual_close.settlement_changes') }}</strong>
+      <div
+        v-for="change in comparison.settlements"
+        :key="change.ref"
+        class="grid gap-1 wrap-anywhere md:grid-cols-3"
+        data-testid="annual-settlement-change"
+      >
+        <span>{{ change.ref }}</span>
+        <div
+          v-for="side in (['before', 'after'] as const)"
+          :key="side"
+        >
+          <div>{{ side === 'before' ? t('history.annual_close.before') : t('history.annual_close.after') }} {{ change[`${side}Invoice`] ?? '-' }}</div>
+          <template v-if="change[`${side}Invoice`]">
+            <div>{{ t('history.annual_close.booked_eur') }} {{ change[`${side}BookedEur`] }}</div>
+            <div>{{ t('history.annual_close.difference') }} {{ change[`${side}Difference`] ?? '-' }}</div>
+          </template>
+        </div>
+      </div>
     </div>
     <div
       :id="detailsId"

@@ -128,7 +128,7 @@ function* overrideRows(text: string): Generator<string[]> {
     }
     if (quoted || !',\n'.includes(char))
       continue;
-    row.push(csv.slice(start, index).trim().replace(/^"|"$/g, '').replaceAll('""', '"').trim());
+    row.push(csv.slice(start, index).replace(/^"|"$/g, '').replaceAll('""', '"'));
     start = index + 1;
     if (char === '\n') {
       yield row;
@@ -155,6 +155,6 @@ export function manualReferences({ overrides, overridesCsv, settlements }: Manua
     }
   }
   for (const row of [...overrides, ...settlements])
-    refs.add(row.ref.trim());
+    refs.add(row.ref);
   return refs;
 }

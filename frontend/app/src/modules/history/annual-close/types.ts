@@ -36,6 +36,7 @@ const JournalEntry = Position.extend({
   matchedRef: z.string().optional(),
   nativeAsset: z.string().optional(),
   notes: z.string(),
+  originalCategory: z.string().optional(),
   pnl: z.string(),
   price: z.string().nullable(),
   priceSource: z.string().optional(),
@@ -121,12 +122,22 @@ const Comparison = OpeningChanges.pick({ changedPools: true, revisionId: true })
   ])).optional(),
   firstChange: z.string().nullable(),
   positions: z.array(PositionChange).optional(),
+  settlements: z.array(z.object({
+    afterBookedEur: z.string().optional(),
+    afterDifference: z.string().nullish(),
+    afterInvoice: z.string().optional(),
+    beforeBookedEur: z.string().optional(),
+    beforeDifference: z.string().nullish(),
+    beforeInvoice: z.string().optional(),
+    ref: z.string(),
+  })).optional(),
   totalPnl: z.string(),
 });
 
 const Report = z.object({
   categories: z.array(z.object({ category: z.string(), pnl: z.string() })),
   comparison: Comparison.nullish(),
+  effectiveMappings: z.array(z.object({ asset: z.string(), pool: z.string() })).optional(),
   eventPnl: z.string(),
   issues: z.array(z.object({
     blocking: z.boolean(),

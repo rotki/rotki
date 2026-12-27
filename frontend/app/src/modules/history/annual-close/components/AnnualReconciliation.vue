@@ -117,7 +117,7 @@ function addSettlement(): void {
     >
       <div class="grid min-w-0 flex-1 gap-3 md:grid-cols-2 xl:grid-cols-4">
         <RuiTextField
-          v-model.trim="row.ref"
+          v-model="row.ref"
           :label="t('history.annual_close.reference')"
           :error-messages="errors(`settlements.${index}.ref`)"
           data-testid="annual-settlement-ref"

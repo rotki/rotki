@@ -3,6 +3,11 @@ import { isAccountingUpdateEnabled } from '@/modules/core/common/feature-flags';
 import { SettingsCategoryIds, SettingsHighlightIds } from '@/modules/settings/setting-highlight-ids';
 import { accounting, type RegistryEntry } from '@/modules/settings/settings-channels';
 
+/** Keep annual close discovery aligned with the availability of Realized PnL. */
+export function isAnnualCloseAvailable(): boolean {
+  return isAccountingUpdateEnabled();
+}
+
 /**
  * The `accounting` channel's registry slice: settings persisted on the backend `AccountingSettings`.
  * Each setting is a row of its own under the corresponding accounting section, titled by its
@@ -11,7 +16,7 @@ import { accounting, type RegistryEntry } from '@/modules/settings/settings-chan
 export const accountingRegistry = {
   annualCloseEnabled: accounting('annualCloseEnabled', {
     anchor: SettingsHighlightIds.ANNUAL_CLOSE,
-    search: isAccountingUpdateEnabled()
+    search: isAnnualCloseAvailable()
       ? {
           category: SettingsCategoryIds.ANNUAL_CLOSE,
           keywords: [msg.$t('accounting_settings.annual_close.keywords')],

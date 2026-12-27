@@ -141,6 +141,13 @@ function reviseInputs(row: Row): boolean {
     <template #item.category="{ row }">
       <div class="flex min-w-32 max-w-64 flex-col gap-1 whitespace-normal wrap-anywhere">
         <span v-if="row.category">{{ treatmentLabel(row.category) }}</span>
+        <span
+          v-if="row.originalCategory && row.originalCategory !== row.category"
+          class="text-caption text-rui-text-secondary"
+          data-testid="annual-original-category"
+        >
+          {{ t('history.annual_close.original_category') }} {{ treatmentLabel(row.originalCategory) }}
+        </span>
         <span v-if="row.treatment && row.treatment !== row.category">
           {{ treatmentLabel(row.treatment) }}
         </span>

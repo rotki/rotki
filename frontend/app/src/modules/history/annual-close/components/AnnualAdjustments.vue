@@ -196,7 +196,7 @@ function addPrice(): void {
     >
       <div class="grid min-w-0 flex-1 gap-3 md:grid-cols-3">
         <RuiTextField
-          v-model.trim="row.ref"
+          v-model="row.ref"
           :label="t('history.annual_close.reference')"
           :error-messages="errors(`overrides.${index}.ref`)"
           data-testid="annual-override-ref"

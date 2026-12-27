@@ -40,6 +40,24 @@ describe('annual close comparison', () => {
     setActivePinia(createPinia());
   });
 
+  it('should show changed invoice matches even with unchanged PnL', () => {
+    const wrapper = mountComparison({
+      settlements: [{
+        afterBookedEur: '20',
+        afterDifference: '1980',
+        afterInvoice: 'INV-B',
+        beforeBookedEur: '2000',
+        beforeDifference: '0',
+        beforeInvoice: 'INV-A',
+        ref: 'payment:1',
+      }],
+    });
+    const text = wrapper.get('[data-testid="annual-settlement-change"]').text();
+    for (const value of ['INV-A', 'INV-B', 'payment:1', '2000', '1980'])
+      expect(text).toContain(value);
+    expect(wrapper.text()).not.toContain('history.annual_close.journal_unchanged');
+  });
+
   it('should show every digit and highlight the differing units of large before and after balances', async () => {
     const wrapper = mountComparison({
       changedPositions: 1,

@@ -4,7 +4,6 @@ import { useI18n } from 'vue-i18n';
 import { useRoute } from 'vue-router';
 import { definePage } from 'vue-router/experimental';
 import { msg } from '@/message-key';
-import { isAccountingUpdateEnabled } from '@/modules/core/common/feature-flags';
 import { NoteLocation } from '@/modules/core/common/notes';
 import { ANNUAL_CLOSE_SETTINGS } from '@/modules/settings/accounting/annual-close';
 import AnnualCloseSettingsCategory from '@/modules/settings/accounting/AnnualCloseSettingsCategory.vue';
@@ -14,6 +13,7 @@ import AccountingRuleSetting from '@/modules/settings/accounting/rule/Accounting
 import TaxSettingsCategory from '@/modules/settings/accounting/TaxSettingsCategory.vue';
 import SettingsPage from '@/modules/settings/controls/SettingsPage.vue';
 import { SettingsCategoryIds, SettingsHighlightIds } from '@/modules/settings/setting-highlight-ids';
+import { isAnnualCloseAvailable } from '@/modules/settings/settings-registry-accounting';
 import { useSettingsHighlight } from '@/modules/settings/use-settings-highlight';
 
 definePage({
@@ -25,7 +25,7 @@ definePage({
 });
 
 const { t } = useI18n({ useScope: 'global' });
-const showAnnualClose = isAccountingUpdateEnabled();
+const showAnnualClose = isAnnualCloseAvailable();
 
 const route = useRoute();
 const { requestHighlight } = useSettingsHighlight();

@@ -23,6 +23,15 @@ describe('annual close review schedules', () => {
     setActivePinia(createPinia());
   });
 
+  it('should identify the original category of a reclassified receipt', async () => {
+    const report = makeAnnualReport();
+    report.journal[0].category = 'invoiced';
+    report.journal[0].originalCategory = 'grant';
+    const wrapper = mountTable(report);
+    await wrapper.get('[data-testid="annual-tab-journal"]').trigger('click');
+    expect(wrapper.get('[data-testid="annual-original-category"]').text()).toContain('Grant');
+  });
+
   it('should open issues first and target the exact event, closing pool or opening inputs', async () => {
     const report = makeAnnualReport();
     report.issues = [
