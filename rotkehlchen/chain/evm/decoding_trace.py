@@ -20,7 +20,9 @@ class InternalPaymentsChanged(Exception):
 class DecodingTrace:
     chain_id: ChainID
     tx_hash: EVMTxHash
+    preview: bool
     initial: list[EvmInternalTransaction | EvmImportedInternalTransfer] | None = None
+    preview_rows: list[EvmInternalTransaction] | None = None
 
     def check_payments(self, transactions: list[EvmInternalTransaction]) -> None:
         """Trace ids and gas can differ between sources without changing any payment."""

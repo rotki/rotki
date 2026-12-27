@@ -1169,15 +1169,28 @@ class EvmTransactions(ABC):  # noqa: B024
                 parent_traces=parent_traces,
             )
         )
-        with self.database.user_write() as write_cursor:
-            self._replace_internal_transactions_for_parent_hash(
-                write_cursor=write_cursor,
-                parent_tx_hash=parent_tx_hash,
-                transactions=parent_hash_internal_txs,
-                indexer_source=indexer_source,
-                parent_traces=parent_traces,
-                full_trace=address is None,
-            )
+        if trace is not None and trace.preview:
+            # Preview may query the same trace as a real decode but must not replace
+            # cached calls, invalidate saved events, or mark the parent fully queried.
+            with self.database.conn.read_ctx() as cursor:
+                self._remove_verified_delegatecalls(
+                    cursor, parent_tx_hash, parent_hash_internal_txs, parent_traces,
+                    validate_only=True,
+                )
+            if not parent_hash_internal_txs and trace.initial:
+                raise DataIntegrityError(f'Empty trace for {parent_tx_hash!s} with saved payments')
+            trace.preview_rows = parent_hash_internal_txs
+        else:
+            with self.database.user_write() as write_cursor:
+                self._replace_internal_transactions_for_parent_hash(
+                    write_cursor=write_cursor,
+                    parent_tx_hash=parent_tx_hash,
+                    transactions=parent_hash_internal_txs,
+                    indexer_source=indexer_source,
+                    parent_traces=parent_traces,
+                    full_trace=address is None,
+                )
+
         if trace is not None:
             trace.check_payments(parent_hash_internal_txs)
         return queried_hashes
@@ -1330,6 +1343,8 @@ class EvmTransactions(ABC):  # noqa: B024
             parent_tx_hash: EVMTxHash,
             transactions: list[EvmInternalTransaction],
             parent_traces: list[dict[str, Any]],
+            *,
+            validate_only: bool = False,
     ) -> None:
         """A DELEGATECALL inherits call value without transferring it to the implementation.
 
@@ -1392,6 +1407,9 @@ class EvmTransactions(ABC):  # noqa: B024
             raise DataIntegrityError(
                 f'Incomplete internal calls for {parent_tx_hash!s} on {chain_id.to_name()}',
             )
+
+        if validate_only:
+            return
 
         if DBHistoryEvents(self.database).delete_events_by_tx_ref(
             write_cursor=cursor, tx_refs=[parent_tx_hash],
@@ -2147,7 +2165,8 @@ class EvmTransactions(ABC):  # noqa: B024
                 return []  # transaction not in DB yet
 
             parent_tx_id = row[0]
-            was_queried = cursor.execute(
+            trace = get_decoding_trace(chain_id, tx_hash)
+            was_queried = (trace is not None and trace.preview_rows is not None) or cursor.execute(
                 'SELECT 1 FROM evm_tx_mappings WHERE tx_id=? AND value=?',
                 (parent_tx_id, TX_INTERNALS_QUERIED),
             ).fetchone() is not None

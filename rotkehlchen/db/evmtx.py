@@ -20,6 +20,7 @@ from rotkehlchen.chain.evm.decoding.erc4337.constants import (
     USER_OPERATION_EVENT,
 )
 from rotkehlchen.chain.evm.decoding.safe.constants import SAFE_EXECUTION_SUCCESS
+from rotkehlchen.chain.evm.decoding_trace import get_decoding_trace
 from rotkehlchen.chain.evm.structures import EvmTransactionContext, EvmTxReceipt, EvmTxReceiptLog
 from rotkehlchen.chain.evm.types import EvmAccount, string_to_evm_address
 from rotkehlchen.chain.gnosis.constants import GNOSIS_GENESIS
@@ -416,6 +417,16 @@ class DBEvmTx(DBCommonTx[ChecksumEvmAddress, EvmTransaction, EVMTxHash, EvmTrans
         Keep the ordinary path to one indexed query without counting calls for non-imports.
         """
         chain_id = blockchain.to_chain_id()
+        if (
+            (trace := get_decoding_trace(chain_id, parent_tx_hash)) is not None and
+            trace.preview_rows is not None
+        ):
+            return [
+                tx for tx in trace.preview_rows
+                if (from_address is None or tx.from_address == from_address) and
+                (to_address is None or tx.to_address == to_address)
+            ]
+
         address_filter: str = ''
         bindings: list = [parent_tx_id]
         if from_address is not None:

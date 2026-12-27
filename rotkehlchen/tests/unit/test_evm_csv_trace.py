@@ -20,7 +20,8 @@ if TYPE_CHECKING:
 
 
 @pytest.mark.parametrize('ethereum_accounts', [[ACCOUNT]])
-def test_csv_router_trace_during_decode(ethereum_manager: EthereumManager) -> None:
+@pytest.mark.parametrize('preview', [True, False])
+def test_csv_router_trace_during_decode(ethereum_manager: EthereumManager, preview: bool) -> None:
     """A router fee lookup can reveal another payment after the native events were built."""
     manager = ethereum_manager
     import_rainbow_swap(manager)
@@ -29,7 +30,14 @@ def test_csv_router_trace_during_decode(ethereum_manager: EthereumManager) -> No
         from_address=RAINBOW_ROUTER_CONTRACT, to_address=ACCOUNT,
         value=5 * 10**17, gas=3051, gas_used=0,
     )
+    saved = _events(manager)
+    assert saved
     db = manager.transactions.database
+    with db.conn.read_ctx() as cursor:
+        context = manager.transactions.dbevmtx.get_transactions_with_receipts(
+            cursor, ChainID.ETHEREUM, [HASH],
+        )[HASH]
+
     trace = [
         payout._replace(
             trace_id=5, from_address=OTHER, to_address=RAINBOW_ROUTER_CONTRACT, value=501 * 10**15,
@@ -45,15 +53,21 @@ def test_csv_router_trace_during_decode(ethereum_manager: EthereumManager) -> No
             return_value=(trace, None, EvmIndexer.BLOCKSCOUT),
         ) as query,
     ):
-        decoder.decode_transaction_hashes(ignore_cache=True, tx_hashes=[HASH])
-        events = _events(manager)
+        if preview:
+            events = decoder.decode_transaction_without_persistence(*context)
+            assert _events(manager) == saved
+        else:
+            decoder.decode_transaction_hashes(ignore_cache=True, tx_hashes=[HASH])
+            events = _events(manager)
         query.assert_called_once()
 
     with db.conn.read_ctx() as cursor:
-        assert {row[0] for row in cursor.execute('SELECT value FROM evm_tx_mappings')} == {
-            TX_DECODED, TX_INTERNALS_QUERIED,
-        }
-        assert cursor.execute('SELECT COUNT(*) FROM evm_internal_transactions').fetchone()[0] == len(trace)  # noqa: E501
+        assert {row[0] for row in cursor.execute('SELECT value FROM evm_tx_mappings')} == (
+            {TX_DECODED} if preview else {TX_DECODED, TX_INTERNALS_QUERIED}
+        )
+        assert cursor.execute('SELECT COUNT(*) FROM evm_internal_transactions').fetchone()[0] == (
+            0 if preview else len(trace)
+        )
     assert [(e.asset, e.amount) for e in events if e.event_type == HistoryEventType.RECEIVE] == [
         (A_ETH, FVal('0.1')),
     ]

@@ -751,7 +751,7 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
                 )
 
         with DECODING_TRACE.set(DecodingTrace(
-            transaction.chain_id, transaction.tx_hash,
+            transaction.chain_id, transaction.tx_hash, preview=strict,
         )):
             try:
                 return decode()
