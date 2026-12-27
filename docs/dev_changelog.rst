@@ -7,6 +7,12 @@ This changelog documents API changes, schema modifications, and other developer-
 Unreleased
 ==========
 
+Price validation
+----------------
+
+Current and historical price writes return HTTP 400 for non-finite prices,
+including ``Infinity``, ``-Infinity`` and ``NaN``. Zero remains valid.
+
 EigenPod withdrawals
 --------------------
 

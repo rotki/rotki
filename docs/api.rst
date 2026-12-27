@@ -2832,7 +2832,7 @@ Add manual current price for an asset
 
    :reqjson string from_asset: The asset for which the price is given.
    :reqjson string to_asset: The asset against which the price is given.
-   :reqjson string price: Custom price for the asset.
+   :reqjson string price: Custom price for the asset. Must be finite and non-negative.
 
    **Example Response**:
 
@@ -3022,7 +3022,7 @@ Query the historical price of assets
    :reqjson string from_asset: The asset for which the price is given.
    :reqjson string to_asset: The asset against which the price is given.
    :reqjson int timestamp: The unix timestamp for which to save the price.
-   :reqjson string price: Price at the timestamp given.
+   :reqjson string price: Price at the timestamp given. Must be finite and non-negative.
    :reqjson string source_type: Required. Historical price source/oracle. Common values include ``manual``, ``coingecko``, ``cryptocompare``, ``fiat``, ``defillama``, ``uniswapv2``, ``uniswapv3`` and ``alchemy``.
 
 
@@ -3068,7 +3068,7 @@ Query the historical price of assets
    :reqjson string from_asset: The asset for which the price is given.
    :reqjson string to_asset: The asset against which the price is given.
    :reqjson int timestamp: The unix timestamp for which the price was saved.
-   :reqjson string price: New price at the timestamp given.
+   :reqjson string price: New price at the timestamp given. Must be finite and non-negative.
    :reqjson string source_type: Required. Historical price source/oracle.
 
 

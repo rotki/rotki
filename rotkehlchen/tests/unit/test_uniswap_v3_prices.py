@@ -19,7 +19,7 @@ from rotkehlchen.chain.evm.decoding.uniswap.v3.utils import (
     query_uniswap_v3_position_price,
 )
 from rotkehlchen.constants import ONE
-from rotkehlchen.constants.assets import A_USD, A_USDC, A_WETH, A_WETH_ARB
+from rotkehlchen.constants.assets import A_ETH, A_USD, A_USDC, A_WETH, A_WETH_ARB
 from rotkehlchen.constants.prices import ZERO_PRICE
 from rotkehlchen.db.settings import ModifiableDBSettings
 from rotkehlchen.errors.cause import FailureCause
@@ -468,11 +468,12 @@ def test_incomplete_historical_quote_is_retried(
 ) -> None:
     globaldb.add_asset(token := _token())
     timestamp = Timestamp(1720000000)
-    for asset in (A_USDC, A_WETH):
+    # Historical WETH queries consult the collection's main asset before its own cache.
+    for asset in (A_USDC, A_WETH, A_ETH):
         globaldb.add_single_historical_price(HistoricalPrice(
             from_asset=asset,
             to_asset=A_USD,
-            price=_price(asset),
+            price=_price(A_WETH if asset == A_ETH else asset),
             timestamp=timestamp,
             source=HistoricalPriceOracle.MANUAL,
         ))
