@@ -17,6 +17,7 @@ from rotkehlchen.chain.evm.node_inquirer import RPC_ONLY, valid_receipt_logs
 from rotkehlchen.chain.evm.transactions import RECEIPTS_QUERY_BATCH_SIZE
 from rotkehlchen.concurrency import checkpoint
 from rotkehlchen.data_import.evm_csv import HASH_RE, ExplorerRow, FileResult, parse_explorer_csv
+from rotkehlchen.db.constants import TX_CSV_PENDING, TX_DECODED
 from rotkehlchen.db.filtering import DBMultiBytesFilter, EvmTransactionsNotDecodedFilterQuery
 from rotkehlchen.errors.misc import InputError, RemoteError
 from rotkehlchen.errors.serialization import DeserializationError
@@ -169,6 +170,7 @@ class EvmTransactionsImporter:
                 for tx_hash, raw in receipts.items():
                     fetched[tx_hash] = (cached[tx_hash][0], raw)
 
+        accepted_ids: list[int] = []
         redecode: dict[int, EVMTxHash] = {}
         with (
             self.manager.transactions_decoder.undecoded_tx_query_lock,
@@ -230,6 +232,7 @@ class EvmTransactionsImporter:
                     continue
 
                 self.parents[tx_hash] = accepted[0].timestamp
+                accepted_ids.append(tx_id)
                 cursor.execute(
                     'INSERT OR IGNORE INTO evmtx_address_mappings(tx_id, address) VALUES (?, ?)',
                     (tx_id, self.address),
@@ -242,6 +245,17 @@ class EvmTransactionsImporter:
                     redecode[tx_id] = tx_hash
 
             protected = self.dbtx.flag_transactions_for_redecoding(cursor, redecode, self.chain_id)
+            if accepted_ids:
+                # Persist the scope before releasing the lock. A background decoder can
+                # pick up the batch before this import, or retry it after a restart.
+                cursor.execute(
+                    'INSERT OR IGNORE INTO evm_tx_mappings(tx_id, value) '
+                    'SELECT identifier, ? FROM evm_transactions '
+                    f'WHERE identifier IN ({",".join("?" * len(accepted_ids))}) '
+                    'AND NOT EXISTS (SELECT 1 FROM evm_tx_mappings '
+                    'WHERE tx_id=evm_transactions.identifier AND value=?)',
+                    (TX_CSV_PENDING, *accepted_ids, TX_DECODED),
+                )
             self.result.protected_hashes.extend(
                 str(tx_hash) for tx_hash in hashes if tx_hash in protected
             )

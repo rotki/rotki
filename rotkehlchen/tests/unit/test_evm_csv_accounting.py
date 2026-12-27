@@ -1,0 +1,87 @@
+from typing import TYPE_CHECKING, Any
+from unittest.mock import patch
+
+import pytest
+
+from rotkehlchen.chain.evm.decoding.constants import ERC20_OR_ERC721_TRANSFER
+from rotkehlchen.constants.assets import A_USDC
+from rotkehlchen.data_import.importers.evm_transactions import EvmTransactionsImporter
+from rotkehlchen.fval import FVal
+from rotkehlchen.tests.unit.test_evm_csv_import import (
+    ACCOUNT,
+    AMOUNT,
+    BS_HEADER,
+    BS_ROW,
+    HASH,
+    OTHER,
+    TOKEN_HEADER,
+    TOKEN_ROW,
+    _events,
+    _parent,
+    _receipt,
+)
+from rotkehlchen.tests.utils.decoders import patch_decoder_reload_data
+from rotkehlchen.types import EvmTransaction
+from rotkehlchen.utils.misc import address_to_bytes32
+
+if TYPE_CHECKING:
+    from rotkehlchen.assets.asset import Asset
+    from rotkehlchen.chain.ethereum.manager import EthereumManager
+    from rotkehlchen.types import ChecksumEvmAddress
+
+
+def _transfer(
+        index: int,
+        token: Asset,
+        sender: ChecksumEvmAddress,
+        recipient: ChecksumEvmAddress,
+        amount: int,
+) -> dict[str, Any]:
+    return {
+        'logIndex': index, 'address': token.resolve_to_evm_token().evm_address,
+        'data': '0x' + amount.to_bytes(32).hex(),
+        'topics': ['0x' + topic.hex() for topic in (
+            ERC20_OR_ERC721_TRANSFER, address_to_bytes32(sender), address_to_bytes32(recipient),
+        )],
+    }
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[ACCOUNT]])
+@pytest.mark.parametrize('user_ignored', [True, False])
+@pytest.mark.parametrize('background', [True, False])
+def test_csv_later_payment_keeps_user_ignore_only(
+        ethereum_manager: EthereumManager,
+        user_ignored: bool,
+        background: bool,
+) -> None:
+    """The zero token transfer arrives first. A separate export supplies the ETH payment."""
+    db = ethereum_manager.transactions.database
+    decoder = ethereum_manager.transactions_decoder
+    tx = EvmTransaction(**_parent())
+    receipt = _receipt() | {'logs': [_transfer(1, A_USDC, OTHER, ACCOUNT, 0)]}
+    if user_ignored:
+        with db.user_write() as cursor:
+            db.add_to_ignored_action_ids(cursor, [tx.identifier])
+
+    importer = EvmTransactionsImporter(ethereum_manager, ACCOUNT)
+    tokens = (TOKEN_HEADER + TOKEN_ROW.replace('"8,453"', '0')).encode()
+    with patch_decoder_reload_data():
+        with patch.object(
+            ethereum_manager.node_inquirer, 'get_transactions_by_hash',
+            return_value=[(tx, receipt)],
+        ):
+            if background:
+                with patch.object(decoder, 'decode_transaction_hashes'):
+                    assert importer.import_csv([tokens]).pending_hashes == [str(HASH)]
+                assert decoder.get_and_decode_undecoded_transactions() == [HASH]
+            else:
+                assert importer.import_csv([tokens]).files[0].imported == 1
+
+        assert _events(ethereum_manager) == []
+        decoder.decode_transaction_hashes(ignore_cache=True, tx_hashes=[HASH])
+        assert importer.import_csv([(BS_HEADER + BS_ROW).encode()]).files[0].imported == 1
+
+    [event] = _events(ethereum_manager)
+    assert event.amount == FVal(AMOUNT)
+    with db.conn.read_ctx() as cursor:
+        assert event.should_ignore(db.get_ignored_action_ids(cursor)) is user_ignored

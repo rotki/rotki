@@ -25,6 +25,8 @@ TX_DECODED: Final = 0
 TX_SPAM: Final = 1
 # Marks that full parent-hash internal transactions were queried and persisted for this tx.
 TX_INTERNALS_QUERIED: Final = 2
+# An address export may supply a missing payment after the first, empty decode.
+TX_CSV_PENDING: Final = 3
 
 
 class InternalTxSource(DBIntEnumMixIn):
