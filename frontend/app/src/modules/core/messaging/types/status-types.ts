@@ -191,6 +191,13 @@ const CsvImportResultWithSubtype = CsvImportResult.extend({
   subtype: z.literal(SocketMessageProgressUpdateSubType.CSV_IMPORT_RESULT),
 });
 
+const EvmCsvImportProgress = CommonQueryStatusData.extend({
+  phase: z.enum(['fetching', 'decoding']),
+  subtype: z.literal(SocketMessageProgressUpdateSubType.EVM_CSV_IMPORT),
+});
+
+export type EvmCsvImportProgress = z.infer<typeof EvmCsvImportProgress>;
+
 const HistoricalPriceQueryStatusDataWithSubtype = CommonQueryStatusData.extend({
   subtype: z.literal(SocketMessageProgressUpdateSubType.HISTORICAL_PRICE_QUERY_STATUS),
 });
@@ -258,6 +265,7 @@ export const ProgressUpdateResultData = z.discriminatedUnion('subtype', [
   HistoricalPriceQueryStatusDataWithSubtype,
   HistoricalBalanceProcessingDataWithSubtype,
   CsvImportResultWithSubtype,
+  EvmCsvImportProgress,
   LiquityStakingQueryDataWithSubtype,
   StakingEventsQueryDataWithSubtype,
   StatsPriceQueryDataWithSubtype,

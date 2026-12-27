@@ -4297,7 +4297,7 @@
       "title": "Birdeye"
     },
     "blockscout": {
-      "api_key_message": "Transactions on {chains} are queried from Blockscout first, which needs an API key. Add a Blockscout key (the free plan is enough) to query their history. Where Etherscan serves the chain, a paid Etherscan key works too.",
+      "api_key_message": "For automatic history on {chains}, add a free Blockscout key or a paid Etherscan key where supported. Without a key, save the account and use Import Data → EVM transactions to upload explorer CSV files.",
       "description": "Alternative to Etherscan for querying EVM blockchain balances and transactions.",
       "hint": "Enter your Blockscout API key",
       "title": "Blockscout"
@@ -4325,7 +4325,7 @@
       "description": "Error while removing the external service api keys: {message}"
     },
     "etherscan": {
-      "api_key_message": "Etherscan API key is needed to query historical EVM transactions.",
+      "api_key_message": "Etherscan needs an API key to fetch history automatically. Without a key, save the account and use Import Data → EVM transactions to upload explorer CSV files.",
       "change_indexer": {
         "action": "Change Indexer Order"
       },
@@ -5765,6 +5765,48 @@
       "name": "Custom Import"
     },
     "description": "You can manually import data from the services below by dragging the file on the respective area or clicking the select button.",
+    "evm": {
+      "account": "Tracked account",
+      "accounts_failed": "Some accounts could not be loaded. Check your EVM accounts and try again.",
+      "add": "Add an EVM account",
+      "blockscout": "On Blockscout, open each address tab and choose Download CSV. Use a shorter date range if the export times out.",
+      "choose": "Choose CSV files",
+      "clear": "Clear files",
+      "complete": "Import complete",
+      "decoding": "Decoding transactions · {current} of {total} processed. The first import can take a few minutes.",
+      "empty": "Track an address on an EVM chain before importing its transactions.",
+      "etherscan": "On Etherscan or a related explorer, choose CSV Export. For internal transfers, Download Page Data rounds the amounts.",
+      "export": "Export from {explorer}",
+      "failed": "1 transaction could not be fetched. Check the selected chain and your RPC nodes. | {count} transactions could not be fetched. Check the selected chain and your RPC nodes.",
+      "failed_hashes": "Failed transaction hashes",
+      "fetching": "Checking transactions with RPC · {current} of {total} checked",
+      "file": "File {number}",
+      "file_counts": "{imported} new · {duplicates} already known · {skipped} skipped · {invalid} invalid · {failed} failed",
+      "files": "1 file selected | {count} files selected",
+      "history": "View history events",
+      "internal": "Internal transactions",
+      "intro": "Upload CSV files from Etherscan, Blockscout or a compatible explorer for one address and chain. rotki detects each file’s format.",
+      "invalid_result": "The import report was incomplete. You can safely retry the same files.",
+      "limit": "This file reached the explorer’s limit of {limit} rows. Check the last date covered and export smaller ranges to avoid gaps.",
+      "name": "EVM transactions",
+      "needs_review": "Review import results",
+      "nfts": "NFT transfers",
+      "open_account": "Open this account on {explorer}",
+      "pending": "1 transaction is saved but still needs decoding. | {count} transactions are saved but still need decoding.",
+      "pending_hashes": "Transactions awaiting decoding",
+      "protected": "1 transaction has edited or matched events. rotki kept them unchanged. | {count} transactions have edited or matched events. rotki kept them unchanged.",
+      "protected_hashes": "Preserved transaction hashes",
+      "replace": "Replace files",
+      "retry": "Retry import",
+      "retry_help": "If nodes are rate-limited, wait a few minutes or add a node, then retry. rotki reuses saved data.",
+      "rpc": "rotki looks up missing transactions and receipts through your RPC nodes. You can safely import overlapping files.",
+      "rpc_settings": "RPC node settings",
+      "summary": "1 unique transaction · {fetched} fetched by RPC | {unique} unique transactions · {fetched} fetched by RPC",
+      "task": "Import EVM transactions",
+      "tokens": "Token transfers",
+      "transactions": "Transactions",
+      "what": "For full coverage, export transactions, internal transactions, token transfers and NFT transfers for the same dates. Internal transfers need their own file."
+    },
     "krak": {
       "line_one": "Export your activity from the Krak app as a CSV file. An export that overlaps an earlier one can be imported too: activities that were already imported are skipped.",
       "line_two": "Pending activities are skipped, so import a later export once they have settled. Transfers between Krak and Kraken are matched with your Kraken history.",

@@ -20,6 +20,51 @@ describe('grouped-import', () => {
     set(route, { query: {} });
   });
 
+  it('should render the selected explorer source on the first render of a direct link', () => {
+    set(route, { query: { source: 'evm_transactions' } });
+    wrapper = mount(GroupedImport, {
+      global: {
+        stubs: {
+          RuiAutoComplete: {
+            props: ['modelValue'],
+            template: '<div><slot name="selection" :item="modelValue" /></div>',
+          },
+        },
+      },
+    });
+
+    expect(wrapper.get('[data-testid="import-source-select"]').text()).toContain('import_data.evm.name');
+  });
+
+  it('should find the EVM source by explorer name without losing other source matches', async () => {
+    wrapper = mount(GroupedImport, {
+      global: {
+        stubs: {
+          RuiAutoComplete: {
+            data: (): { query: string } => ({ query: '' }),
+            props: ['filter', 'options'],
+            template: `
+              <div>
+                <input v-model="query" data-testid="source-search" />
+                <span data-testid="matches">{{ options.filter(option => filter(option, query)).map(option => option.key).join(',') }}</span>
+              </div>
+            `,
+          },
+        },
+      },
+    });
+
+    for (const [query, match] of [
+      ['Etherscan', 'evm_transactions'],
+      ['baseSCAN', 'evm_transactions'],
+      ['Blockscout', 'evm_transactions'],
+      ['binance', 'binance'],
+    ]) {
+      await wrapper.get('[data-testid="source-search"]').setValue(query);
+      expect(wrapper.get('[data-testid="matches"]').text()).toBe(match);
+    }
+  });
+
   it('should preselect the source from the route query', () => {
     set(route, { query: { source: 'binance' } });
     wrapper = mount(GroupedImport, {

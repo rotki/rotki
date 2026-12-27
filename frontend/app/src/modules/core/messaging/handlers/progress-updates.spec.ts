@@ -15,6 +15,7 @@ import { onlineEventsActivity } from '@/modules/history/events/tx/sync.activity'
 import { protocolCacheActivity } from '@/modules/history/protocol-cache.activity';
 import { ActivityKind, ActivityPart, makeActivityId } from '@/modules/task-center/core/types';
 import { readActivityDetail, useActivityDetail } from '@/modules/task-center/use-activity-detail';
+import { csvImportActivity, evmCsvSubject } from '@/modules/user-data/csv-import.activity';
 
 const mockSetUndecodedTransactionsStatus = vi.fn();
 const mockSetHistoricalDailyPriceStatus = vi.fn();
@@ -72,6 +73,27 @@ describe('createProgressUpdateHandler', () => {
     useActivityDetail().resetDetails();
     vi.clearAllMocks();
     runningIds = [];
+  });
+
+  it('should send explorer progress only to the running EVM import', async () => {
+    const handler = createProgressUpdateHandler(mockT);
+    const activityId = csvImportActivity.id(evmCsvSubject);
+    const detail = readActivityDetail(csvImportActivity, evmCsvSubject);
+    const frame = ProgressUpdateResultData.parse({
+      phase: 'fetching',
+      processed: 25,
+      subtype: SocketMessageProgressUpdateSubType.EVM_CSV_IMPORT,
+      total: 40,
+    });
+
+    await handler.handle(frame);
+    expect(mockReportProgress).not.toHaveBeenCalled();
+    expect(get(detail)).toBeUndefined();
+    runningIds = [activityId];
+    await handler.handle(frame);
+    expect(mockReportProgress).toHaveBeenCalledExactlyOnceWith(activityId, { current: 25, total: 40 });
+    expect(get(detail)).toEqual({ phase: 'fetching' });
+    expect(mockSetUndecodedTransactionsStatus).not.toHaveBeenCalled();
   });
 
   it('should route undecoded transaction updates', async () => {

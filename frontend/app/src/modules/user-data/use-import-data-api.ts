@@ -2,6 +2,12 @@ import { api } from '@/modules/core/api/rotki-api';
 import { type PendingTask, PendingTaskSchema } from '@/modules/core/tasks/types';
 import { ImportLocationPreflightSchema, type ImportLocationResolution } from './import-location-types';
 
+export interface EvmImportPayload {
+  address: string;
+  evmChain: string;
+  files: File[];
+}
+
 interface ImportLocationPreflightPayload {
   source: string;
   file: string;
@@ -23,6 +29,7 @@ interface UseImportDataApiReturn {
   checkImportLocations: (payload: ImportLocationPreflightPayload) => Promise<ImportLocationResolution[]>;
   checkImportFileLocations: (data: FormData) => Promise<ImportLocationResolution[]>;
   importDataFrom: (payload: ImportDataFromPayload) => Promise<PendingTask>;
+  importEvmTransactions: (payload: EvmImportPayload) => Promise<PendingTask>;
   importFile: (data: FormData) => Promise<PendingTask>;
 }
 
@@ -50,6 +57,17 @@ export function useImportDataApi(): UseImportDataApiReturn {
     return PendingTaskSchema.parse(response);
   };
 
+  async function importEvmTransactions({ address, evmChain, files }: EvmImportPayload): Promise<PendingTask> {
+    const data = new FormData();
+    data.append('async_query', 'true');
+    data.append('address', address);
+    data.append('evm_chain', evmChain);
+    for (const file of files)
+      data.append('files', file);
+
+    return PendingTaskSchema.parse(await api.post('/import/evm', data));
+  }
+
   const importFile = async (data: FormData): Promise<PendingTask> => {
     const response = await api.post<PendingTask>('/import', data);
 
@@ -60,6 +78,7 @@ export function useImportDataApi(): UseImportDataApiReturn {
     checkImportLocations,
     checkImportFileLocations,
     importDataFrom,
+    importEvmTransactions,
     importFile,
   };
 }
