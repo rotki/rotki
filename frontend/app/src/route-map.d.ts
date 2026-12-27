@@ -309,6 +309,13 @@ declare module 'vue-router/auto-routes' {
       Record<never, never>,
       | never
     >,
+    '/history/pnl/annual': RouteRecordInfo<
+      '/history/pnl/annual',
+      '/history/pnl/annual',
+      Record<never, never>,
+      Record<never, never>,
+      | never
+    >,
     '/import/': RouteRecordInfo<
       '/import/',
       '/import',
@@ -910,6 +917,14 @@ declare module 'vue-router/auto-routes' {
     'src/pages/history/pnl/index.vue': {
       routes:
         | '/history/pnl/'
+      views:
+        | never
+      pathParamNames:
+        | never
+    }
+    'src/pages/history/pnl/annual.vue': {
+      routes:
+        | '/history/pnl/annual'
       views:
         | never
       pathParamNames:

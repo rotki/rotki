@@ -25,5 +25,6 @@ export const ACCOUNTING_UPDATE_ROUTES: ReadonlySet<string> = new Set<RouteName>(
   '/balances/history/',
   '/history/data-issues/[[tab]]',
   '/history/pnl/',
+  '/history/pnl/annual',
   '/statistics/historical-balances/',
 ]);

@@ -3,6 +3,7 @@ import type { PnlReportSummary, PnlSummaryFilter } from '@/modules/history/pnl/t
 import { RuiButton, RuiIcon, RuiTooltip } from '@rotki/ui-library';
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
+import { isAccountingUpdateEnabled } from '@/modules/core/common/feature-flags';
 import PnlExportAction from '@/modules/history/pnl/components/PnlExportAction.vue';
 import ConfirmPopover from '@/modules/shell/components/ConfirmPopover.vue';
 
@@ -19,6 +20,8 @@ const emit = defineEmits<{
 }>();
 
 const { t } = useI18n({ useScope: 'global' });
+
+const annualCloseEnabled = isAccountingUpdateEnabled();
 
 const recalculateQuestion = computed<InstanceType<typeof ConfirmPopover>['$props']['question']>(() => ({
   confirmLabel: t('history.pnl.actions.recalculate'),
@@ -56,6 +59,26 @@ const recalculateQuestion = computed<InstanceType<typeof ConfirmPopover>['$props
     :processing="processing"
     :updating="updating"
   />
+
+  <RouterLink
+    v-if="annualCloseEnabled"
+    #default="{ href, navigate }"
+    :to="{ name: '/history/pnl/annual' }"
+    custom
+  >
+    <RuiButton
+      tag="a"
+      :href="href"
+      variant="outlined"
+      data-testid="pnl-annual-close"
+      @click="navigate($event)"
+    >
+      <template #prepend>
+        <RuiIcon name="lu-calendar" />
+      </template>
+      {{ t('history.annual_close.title') }}
+    </RuiButton>
+  </RouterLink>
 
   <RuiTooltip :open-delay="400">
     <template #activator>

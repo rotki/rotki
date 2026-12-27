@@ -1,0 +1,253 @@
+<script setup lang="ts">
+import { RuiAlert, RuiButton, RuiIcon, RuiMenuSelect, RuiProgress, RuiSkeletonLoader } from '@rotki/ui-library';
+import { get, set } from '@vueuse/shared';
+import { computed, onMounted, ref, shallowRef } from 'vue';
+import { useI18n } from 'vue-i18n';
+import { definePage } from 'vue-router/experimental';
+import { msg } from '@/message-key';
+import { isRequestCancellation } from '@/modules/core/api/request-queue/is-request-cancellation';
+import { NoteLocation } from '@/modules/core/common/notes';
+import { type Draft, nextYear, type RevisionConflict, revisionConflict } from '@/modules/history/annual-close/annual-form';
+import AnnualCloseForm from '@/modules/history/annual-close/components/AnnualCloseForm.vue';
+import AnnualCloseReview from '@/modules/history/annual-close/components/AnnualCloseReview.vue';
+import { type Adjustment, type AnnualDetail, type AnnualSummary, AnnualSummarySchema } from '@/modules/history/annual-close/types';
+import { useAnnualCloseApi } from '@/modules/history/annual-close/use-annual-close-api';
+import { useAnnualDraftGuard } from '@/modules/history/annual-close/use-annual-draft-guard';
+import { useScramble } from '@/modules/settings/use-scramble';
+import FailureStrip from '@/modules/shell/components/FailureStrip.vue';
+import { useFailureSlot } from '@/modules/shell/components/named-failure';
+import TablePageLayout from '@/modules/shell/layout/TablePageLayout.vue';
+
+definePage({
+  meta: {
+    canNavigateBack: true,
+    nav: {
+      icon: 'lu-calendar',
+      labelKey: msg.$t('history.annual_close.title'),
+      order: 10,
+      parent: '/history/pnl/',
+    },
+    noteLocation: NoteLocation.HISTORY,
+  },
+});
+
+type Action = 'approve' | 'download' | 'load';
+
+const { t } = useI18n({ useScope: 'global' });
+const busy = ref<Action>();
+const detail = shallowRef<AnnualDetail>();
+const dirty = ref<boolean>(false);
+const draft = shallowRef<Draft>();
+const revisions = shallowRef<AnnualSummary[]>([]);
+const selected = ref<number>();
+
+const { approve, calculate, calculating, download, list, load } = useAnnualCloseApi();
+const { clear, failure, report } = useFailureSlot();
+const { scrambleData } = useScramble();
+useAnnualDraftGuard(() => !!get(draft) && get(dirty), () => get(calculating));
+
+const choices = computed<{ identifier: number; label: string }[]>(() =>
+  get(revisions).map(({ approved, identifier, issueCount, year }) => ({
+    identifier,
+    label: t('history.annual_close.choice', {
+      identifier,
+      issues: t('history.annual_close.issue_count', { count: issueCount }, issueCount),
+      status: approved ? t('history.annual_close.approved') : t('history.annual_close.draft'),
+      year,
+    }),
+  })),
+);
+
+const conflict = computed<RevisionConflict | undefined>(() => {
+  const current = get(detail);
+  return current && revisionConflict(get(revisions), current);
+});
+
+function prepare(seed: Draft = { inputs: { year: new Date().getUTCFullYear() - 1 } }): void {
+  if (get(busy) || get(draft))
+    return;
+  clear();
+  set(draft, seed);
+}
+
+function adjust(adjustment?: Adjustment): void {
+  const current = get(detail);
+  if (current)
+    prepare({ adjustment, inputs: current.inputs, sourceId: current.identifier });
+}
+
+function rollover(): void {
+  const current = get(detail);
+  const seed = current && nextYear(current);
+  if (seed && !get(conflict))
+    prepare(seed);
+}
+
+function show(revision: AnnualDetail): void {
+  const summaries = get(revisions).filter(item => item.identifier !== revision.identifier);
+  summaries.push(AnnualSummarySchema.parse(revision));
+  set(revisions, summaries.sort((a, b) => b.identifier - a.identifier));
+  set(selected, revision.identifier);
+  set(detail, revision);
+  set(draft, undefined);
+}
+
+async function run(action: Action, title: string, operation: () => Promise<void>): Promise<void> {
+  if (get(busy) || (get(draft) && action !== 'load'))
+    return;
+  set(busy, action);
+  clear();
+  try {
+    await operation();
+  }
+  catch (error: unknown) {
+    if (!isRequestCancellation(error))
+      report(title, error);
+  }
+  finally {
+    set(busy, undefined);
+  }
+}
+
+async function refresh(identifier?: number): Promise<void> {
+  if (get(draft) && (get(calculating) || identifier !== undefined))
+    return;
+  await run('load', t('history.annual_close.load_failed'), async () => {
+    if (identifier === undefined)
+      set(revisions, await list());
+    if (get(draft))
+      return;
+
+    const items = get(revisions);
+    const target = identifier ?? items.find(item => item.identifier === get(selected))?.identifier ?? items[0]?.identifier;
+    set(selected, target);
+    if (get(detail)?.identifier !== target)
+      set(detail, undefined);
+    if (target === undefined)
+      set(draft, { inputs: { year: new Date().getUTCFullYear() - 1 } });
+    else
+      show(await load(target));
+  });
+}
+
+async function approveSelected(identifier: number): Promise<void> {
+  const current = get(detail);
+  if (!current || current.identifier !== identifier || current.approved || get(conflict) || current.report.issues.some(issue => issue.blocking))
+    return;
+  await run('approve', t('history.annual_close.approve_failed'), async () => show(await approve(identifier)));
+}
+
+async function downloadSelected(): Promise<void> {
+  const current = get(detail);
+  if (current)
+    await run('download', t('history.annual_close.download_failed'), async () => download(current));
+}
+
+onMounted(async () => refresh());
+</script>
+
+<template>
+  <TablePageLayout :title="[t('navigation_menu.history'), t('navigation_menu.history_sub.pnl'), t('history.annual_close.title')]">
+    <template #buttons>
+      <RouterLink
+        :to="{ name: '/history/pnl/' }"
+        class="text-body-2 font-medium text-rui-link hover:underline"
+      >
+        {{ t('history.annual_close.back') }}
+      </RouterLink>
+    </template>
+    <RuiAlert
+      v-if="scrambleData"
+      type="info"
+    >
+      {{ t('history.annual_close.privacy') }}
+    </RuiAlert>
+    <div
+      class="flex flex-col gap-4"
+      :aria-busy="!!busy || calculating"
+    >
+      <div
+        v-if="!scrambleData && !draft"
+        class="flex flex-wrap items-end gap-3"
+      >
+        <RuiMenuSelect
+          v-if="revisions.length > 0"
+          class="w-full sm:max-w-96"
+          :model-value="selected"
+          :options="choices"
+          key-attr="identifier"
+          text-attr="label"
+          :label="t('history.annual_close.saved')"
+          details="hidden"
+          :disabled="!!busy"
+          data-testid="annual-revisions"
+          @update:model-value="refresh($event)"
+        />
+        <RuiButton
+          :disabled="!!busy"
+          :loading="busy === 'load'"
+          variant="outlined"
+          data-testid="annual-refresh"
+          @click="refresh()"
+        >
+          <template #prepend>
+            <RuiIcon name="lu-refresh-ccw" />
+          </template>
+          {{ t('history.annual_close.refresh') }}
+        </RuiButton>
+        <RuiButton
+          v-if="revisions.length > 0"
+          color="primary"
+          class="ml-auto"
+          :disabled="!!busy"
+          data-testid="annual-new"
+          @click="prepare()"
+        >
+          <template #prepend>
+            <RuiIcon name="lu-plus" />
+          </template>
+          {{ t('history.annual_close.new') }}
+        </RuiButton>
+      </div>
+      <FailureStrip
+        v-if="!scrambleData && failure"
+        v-bind="failure"
+      />
+      <RuiProgress
+        v-if="calculating"
+        data-testid="annual-progress"
+        variant="indeterminate"
+        color="primary"
+      />
+      <KeepAlive v-if="draft">
+        <AnnualCloseForm
+          v-if="!scrambleData"
+          :draft="draft"
+          :revisions="revisions"
+          :calculate="calculate"
+          :calculating="calculating"
+          :refreshing="busy === 'load'"
+          @calculated="show($event)"
+          @cancel="draft = undefined"
+          @dirty="dirty = $event"
+          @refresh="refresh()"
+        />
+      </KeepAlive>
+      <AnnualCloseReview
+        v-else-if="!scrambleData && detail"
+        :key="`annual-review-${detail.identifier}`"
+        :detail="detail"
+        :conflict="conflict"
+        :busy="busy"
+        @adjust="adjust($event)"
+        @approve="approveSelected($event)"
+        @download="downloadSelected()"
+        @rollover="rollover()"
+      />
+      <RuiSkeletonLoader
+        v-else-if="busy"
+        class="h-56"
+      />
+    </div>
+  </TablePageLayout>
+</template>
