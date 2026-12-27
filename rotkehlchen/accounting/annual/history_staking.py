@@ -24,7 +24,7 @@ if TYPE_CHECKING:
     from rotkehlchen.history.events.structures.eth2 import EthWithdrawalEvent
 
 
-def consolidation(event: HistoryBaseEntry) -> Movement | None:
+def consolidation(event: HistoryBaseEntry, key: str) -> Movement | None:
     """A consolidation moves the whole principal, which only replay can determine."""
     if (
         isinstance(event, OnchainEvent) and event.counterparty == CPT_ETH2 and
@@ -38,6 +38,7 @@ def consolidation(event: HistoryBaseEntry) -> Movement | None:
         assert event.identifier is not None
         return Movement(
             source_ids=(event.identifier,),
+            source_keys=(key,),
             ref=f'{event.group_identifier}:{event.sequence_index}:{event.identifier}',
             group=event.group_identifier,
             timestamp=event.get_timestamp_in_sec(),

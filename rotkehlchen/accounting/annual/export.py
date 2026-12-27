@@ -69,6 +69,18 @@ def _records(
         yield tuple(_csv_cell(row.get(key)) for key in keys)
 
 
+def _cost_rows(report: dict[str, Any]) -> Iterator[tuple[str, ...]]:
+    """Keep mappings even when pooled custody or a full disposal removed all native units."""
+    fields = (*_COST_FIELDS, 'carry', 'outstanding')
+    if not (mappings := report.get('effective_mappings')):
+        yield from _records(report['pools'], fields)
+        return
+    yield from _records(chain(
+        ({'asset': item['asset'], 'mapped_to': item['pool']} for item in mappings),
+        report['pools'],
+    ), (*fields, 'mapped to'))
+
+
 def _pnl_rows(report: dict[str, Any]) -> Iterator[tuple[str, ...]]:
     yield 'category', 'pnl', 'kind'
     for row in report['categories']:
@@ -207,9 +219,7 @@ def export_report(detail: dict[str, Any], *, wide: bool = False) -> bytes:
                 'receipt_asset', 'receipt_amount',
             ),
         ))
-        _write_csv(archive, 'cost_data.csv', _records(
-            report['pools'], (*_COST_FIELDS, 'carry', 'outstanding'),
-        ))
+        _write_csv(archive, 'cost_data.csv', _cost_rows(report))
         if opening := report.get('opening_costs'):
             _write_csv(archive, 'starting_costs.csv', _records(opening, _COST_FIELDS))
         if missing := report.get('missing_prices'):

@@ -15396,18 +15396,26 @@ asynchronous tasks.
    forward the approved closing balances, or both opening CSVs to start an
    independent opening.
 
-   Linked closes block repeated native postings and Kusama references already
-   recognized in an ancestor. A verified transfer spanning the year boundary
+   Linked closes check both database IDs and transaction or group references with
+   their sequence numbers. Kusama rewards are identified by network and event
+   index. Reimporting a posting from a linked year can therefore block approval.
+   A profile that ignores an asset in the opening inventory or its mapped pool
+   must restore it before approval. A verified transfer spanning the year boundary
    carries the departing units in transit until the matching arrival. Validator
    consolidations transfer the booked principal to the destination validator.
    Generated profit adjustments require an explicit decision for each entry.
    Check these against opening principal before recognizing income.
 
-   When revising, supply ``compare_to`` to check copied decisions against the
-   earlier journal. A changed source can set ``stale_decision`` and block approval.
-   Remove the decision or review the entry and provide a new reason. A posting
-   moved into a linked earlier year without recognition there requires a corrected
-   parent or an adjusted opening. Preserve whitespace in ``ref`` and ``after_ref``.
+   A draft checks copied decisions against the latest approved close of the same
+   year and any additional revision selected with ``compare_to``. A changed source
+   can set ``stale_decision`` and block approval. Remove the decision or review the
+   entry and provide a new reason. For imported payments, preview and confirm
+   the corrected receipt again. Preserve whitespace in ``ref`` and ``after_ref``.
+
+   A linked calculation checks the history digests of prior years through the
+   latest independent or adjusted opening. Correct a changed year and roll it
+   forward again, or document a reconciled replacement opening. Duplicate posting
+   checks still cover all linked years after an adjustment.
 
    To correct an approved rollover, supply ``parent_id``, nonempty ``positions_csv``
    and ``costs_csv``, and ``opening_change_reason`` together. The CSVs replace the
@@ -15416,7 +15424,10 @@ asynchronous tasks.
    leaves the parent unchanged and creates no PnL. The parent link remains
    subject to the usual approval and freshness checks. CSV rounding is available
    in this mode. A separate ``compare_to`` can compare the resulting close with
-   another revision of the same year.
+   another revision of the same year. Both ordinary and adjusted openings inherit
+   the prior close's asset mappings. Changes to these mappings appear in
+   ``opening_changes.mappings`` or ``comparison.mappings`` as applicable. Pool
+   comparisons include the signed change in ``event_pnl``, even after full disposal.
 
    Optional lists and notes default to empty. A successful task cancellation
    rolls back the draft. Once the commit starts, cancellation returns HTTP 409
@@ -15540,14 +15551,16 @@ asynchronous tasks.
    is permanent. To correct a close, calculate a new revision and approve it
    separately. Older drafts cannot supersede a newer approval. Approval reconciles
    the journal, custody balances and cost schedules, and checks that history matches the saved
-   digest using the same ``principal_protocols`` selection. For a revision with
-   confirmed payments, this check includes receipt transaction references. Each linked opening must
+   digest using the same ``principal_protocols`` selection. This includes transaction
+   references for native onchain events and checks the linked history again.
+   Recalculate drafts that predate ``history_version`` 2 or whose same-year
+   approval has changed. Each linked opening must
    still reference the highest approved ID for its year. If a prior year changes,
    recalculate the affected years in order, starting with the first one that used
    the replaced opening. An independent opening starts a new chain. Existing
    revisions keep their selected parent and remain available for download.
-   If a concurrent database write prevents verification, retry approval. If the
-   history digest has changed, calculate a new draft.
+   Concurrent writes trigger another verification. Changes to unrelated settings
+   do not invalidate the draft.
 
    :reqjson int identifier: The revision to approve. No edits are accepted.
    :statuscode 200: The same detail with ``approved`` set to true.
@@ -15566,6 +15579,10 @@ asynchronous tasks.
    By default, ``main.csv`` gives the running ``balance`` and ``cost`` of the affected
    pool on each row. Request ``?wide=true`` to append running columns for every pool.
    The manifest's ``mappings`` includes mappings inferred from opening positions.
+   When mappings exist, ``cost_data.csv`` includes a ``mapped to`` column. Keep
+   the mapping rows when importing the file. Only ``asset`` and ``mapped to``
+   are populated on these rows. They preserve native asset identities even when
+   all custody quantities have been pooled.
    ``main.csv`` adds the columns ``receipt_protocol``, ``receipt_underlying`` and
    ``receipt_delta`` only when the journal contains a ``receipt_units`` row.
    Confirmed payments add ``payments.csv`` with ``location,tx_hash,ref,asset,amount,address,timestamp``.

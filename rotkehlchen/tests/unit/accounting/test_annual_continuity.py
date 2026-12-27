@@ -8,6 +8,7 @@ import pytest
 
 from rotkehlchen.accounting.annual import engine
 from rotkehlchen.accounting.annual.export import export_report
+from rotkehlchen.accounting.annual.imports import preview
 from rotkehlchen.accounting.annual.service import (
     AnnualCloseConflict,
     approve_revision,
@@ -15,14 +16,20 @@ from rotkehlchen.accounting.annual.service import (
 )
 from rotkehlchen.accounting.cost_basis.pools import ASSET_MOVEMENT_TRANSIT_LOCATION
 from rotkehlchen.api.v1.schemas import AnnualCloseCalculateSchema
-from rotkehlchen.constants.assets import A_WETH
+from rotkehlchen.constants import ONE
+from rotkehlchen.constants.assets import A_ETH, A_KSM, A_WETH
 from rotkehlchen.db.constants import HistoryEventLinkType
+from rotkehlchen.db.history_events import DBHistoryEvents
+from rotkehlchen.db.settings import ModifiableDBSettings
+from rotkehlchen.history.events.structures.base import HistoryEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
-from rotkehlchen.locations.constants import LOCATION_ARBITRUM_ONE
+from rotkehlchen.locations.constants import LOCATION_ARBITRUM_ONE, LOCATION_KUSAMA
 from rotkehlchen.tasks.historical_balances import process_historical_balances
 from rotkehlchen.tests.unit.accounting.test_annual_history import TEST_ADDR1, _event, _link, _store
 from rotkehlchen.tests.unit.accounting.test_annual_kusama import _entry
+from rotkehlchen.tests.unit.accounting.test_annual_payments import EVM_TX, _selection
 from rotkehlchen.tests.utils.annual_close import ANNUAL_CLOSE_MARKS
+from rotkehlchen.types import TimestampMS, deserialize_evm_tx_hash
 
 if TYPE_CHECKING:
     from rotkehlchen.db.dbhandler import DBHandler
@@ -155,7 +162,10 @@ def test_revised_override_requires_confirmation(database: DBHandler, csv_overrid
     second = _draft(database, compare_to=first['identifier'], **inputs)
     assert second['report']['comparison']['first_change'] == ref
     assert second['report']['journal'][0]['original_category'] == 'grant'
-    for draft in (second, _draft(database, compare_to=second['identifier'], **inputs)):
+    for draft in (
+        second, _draft(database, **inputs),
+        _draft(database, compare_to=second['identifier'], **inputs),
+    ):
         assert 'Source event changed' in draft['report']['issues'][0]['message']
         with pytest.raises(AnnualCloseConflict, match='blocking'):
             approve_revision(database, draft['identifier'])
@@ -203,6 +213,24 @@ def test_csv_pool_mapping_survives_rollover(database: DBHandler) -> None:
     assert child['report']['journal'][-1]['pnl'] == '1500'
     pool, = child['report']['pools']
     assert pool['carry'] == '1500'
+    with ZipFile(BytesIO(export_report(parent))) as archive:
+        files = {
+            'positions_csv': archive.read('location_sums.csv').decode(),
+            'costs_csv': archive.read('cost_data.csv').decode(),
+        }
+    for option in ({}, {'parent_id': parent['identifier'], 'opening_change_reason': 'Verify'}):
+        imported = _approve(
+            database, pool_custody=True, year=1971, **option, **files,
+            prices=[_quote(31536001), _quote(31536002, '3000')],
+        )
+        assert imported['total_pnl'] == child['total_pnl'] == '3500'
+        assert imported['report']['pools'] == child['report']['pools']
+
+    adjusted = _approve(
+        database, year=1971, parent_id=parent['identifier'], opening_change_reason='Legacy files',
+        prices=[_quote(31536001), _quote(31536002, '3000')], pool_custody=True, **_opening(1),
+    )
+    assert adjusted['total_pnl'] == '3500'
 
 
 def test_bridge_in_transit(database: DBHandler) -> None:
@@ -227,14 +255,15 @@ def test_approval_checks_changes_outside_writer(database: DBHandler) -> None:
     original = engine.history_digest
 
     def change_after_snapshot(**kwargs: Any) -> str:
-        assert database.conn.write_task_ident is None
+        if database.conn.write_task_ident is not None:
+            return original(**kwargs)
         digest = original(**kwargs)
         _store(database, _event('late', subtype=HistoryEventSubType.GRANT))
         return digest
 
     with (
         patch.object(engine, 'history_digest', side_effect=change_after_snapshot),
-        pytest.raises(AnnualCloseConflict, match='Retry approval'),
+        pytest.raises(AnnualCloseConflict, match='History has changed'),
     ):
         approve_revision(database, draft['identifier'])
 
@@ -264,3 +293,171 @@ def test_posting_moved_back_into_closed_year(database: DBHandler) -> None:
         database, year=1971, parent_id=corrected['identifier'], compare_to=child['identifier'],
     )
     assert reopened['report']['positions'][0]['amount'] == '5'
+
+
+def test_reimport_across_years(database: DBHandler) -> None:
+    grant = _event('grant', subtype=HistoryEventSubType.GRANT, amount='5', at=31535999000)
+    identifier, = _store(database, grant)
+    parent = _approve(database, prices=[_quote(31535999)])
+    with database.user_write() as cursor:
+        cursor.execute('DELETE FROM history_events WHERE identifier=?', (identifier,))
+    new_id, = _store(database, _event(
+        'reimport', subtype=HistoryEventSubType.GRANT, amount='5', at=31536001000,
+        tx_ref=grant.tx_ref,
+    ))
+    assert new_id != identifier
+    child = _draft(database, year=1971, parent_id=parent['identifier'], prices=[_quote(31536001)])
+    assert 'Already recognized' in child['report']['issues'][0]['message']
+    with pytest.raises(AnnualCloseConflict, match='blocking'):
+        approve_revision(database, child['identifier'])
+
+
+def test_late_posting_in_linked_history(database: DBHandler) -> None:
+    parent = _approve(database)
+    child = _approve(database, year=1971, parent_id=parent['identifier'])
+    draft = _draft(database, year=1972, parent_id=child['identifier'])
+    _store(database, _event('late', subtype=HistoryEventSubType.GRANT, at=31535999000))
+    with pytest.raises(AnnualCloseConflict, match='History has changed for 1970'):
+        approve_revision(database, draft['identifier'])
+    blocked = _draft(database, year=1971, parent_id=parent['identifier'])
+    assert '1970' in blocked['report']['issues'][0]['message']
+    with pytest.raises(AnnualCloseConflict, match='blocking'):
+        approve_revision(database, blocked['identifier'])
+
+
+@pytest.mark.parametrize('native', [True, False])
+def test_reward_identity_uses_network_and_event(database: DBHandler, native: bool) -> None:
+    if native:
+        _store(database, HistoryEvent(
+            group_identifier='ksm7-1?event=7-02', location=LOCATION_KUSAMA, sequence_index=0,
+            timestamp=TimestampMS(31535999000), asset=A_KSM, amount=ONE,
+            event_type=HistoryEventType.RECEIVE, event_subtype=HistoryEventSubType.REWARD,
+        ))
+    parent = _approve(
+        database, prices=[_quote(31535999, '20', 'KSM')],
+        kusama=[] if native else [_entry(timestamp=31535999)],
+    )
+    for network in ('relay', 'asset_hub'):
+        draft = _draft(
+            database, year=1971, parent_id=parent['identifier'],
+            kusama=[_entry(timestamp=31536001, network=network, reference='7-3?event=7-2')],
+            prices=[_quote(31536001, '20', 'KSM')],
+        )
+        if network == 'relay':
+            assert 'Already recognized' in draft['report']['issues'][0]['message']
+        else:
+            assert draft['report']['issues'] == []
+
+
+def test_ignored_opening_assets(database: DBHandler) -> None:
+    parent = _approve(database, **_opening(1))
+    draft = _draft(database, year=1971, parent_id=parent['identifier'])
+    with database.user_write() as cursor:
+        database.add_to_ignored_assets(write_cursor=cursor, asset=A_ETH)
+    with pytest.raises(AnnualCloseConflict, match='ignored asset'):
+        approve_revision(database, draft['identifier'])
+    _store(database, _event(
+        'pay', HistoryEventType.SPEND, HistoryEventSubType.PAYMENT, at=31536002000,
+    ))
+    blocked = _draft(database, year=1971, parent_id=parent['identifier'])
+    assert 'ignored asset ETH' in blocked['report']['issues'][0]['message']
+    with pytest.raises(AnnualCloseConflict, match='blocking'):
+        approve_revision(database, blocked['identifier'])
+
+
+def test_confirm_corrected_payment(database: DBHandler) -> None:
+    event = _event('funds', subtype=HistoryEventSubType.PAYMENT)
+    identifier, = _store(database, event)
+
+    def selection() -> dict[str, Any]:
+        return _selection(preview(database, {
+            'year': 1970, 'payments_csv': f'External ID\nethereum:{event.tx_ref}',
+        })['payments'][0])
+
+    first = _approve(database, payments=[selection()], prices=[_quote(1)])
+    with database.user_write() as cursor:
+        cursor.execute('UPDATE history_events SET amount=? WHERE identifier=?', ('2', identifier))
+    revised = _approve(
+        database, compare_to=first['identifier'], payments=[selection()], prices=[_quote(1)],
+    )
+    assert revised['report']['pools'][0]['amount'] == '2'
+    assert revised['total_pnl'] == '0'
+
+
+def test_manual_invoice_tracks_transaction(database: DBHandler) -> None:
+    event = _event('fixed', subtype=HistoryEventSubType.PAYMENT)
+    identifier, = _store(database, event)
+    settlement = {
+        'invoice': 'Invoice X', 'date': '1970-01-02', 'amount': '2000', 'booked_eur': '2000',
+        'currency': 'EUR', 'fee_booked': False, 'ref': f'fixed:0:{identifier}',
+    }
+    draft = _draft(database, settlements=[settlement], prices=[_quote(1)])
+    with database.user_write() as cursor:
+        event.identifier = identifier
+        event.tx_ref = deserialize_evm_tx_hash(EVM_TX)
+        DBHistoryEvents(database).edit_history_event(cursor, event, mapping_state=None)
+    with pytest.raises(AnnualCloseConflict, match='History has changed'):
+        approve_revision(database, draft['identifier'])
+    revision = _draft(
+        database, compare_to=draft['identifier'], settlements=[settlement], prices=[_quote(1)],
+    )
+    assert revision['report']['comparison']['first_change'] == settlement['ref']
+    assert 'Source event changed' in revision['report']['issues'][0]['message']
+
+
+def test_pool_change_after_full_disposal(database: DBHandler) -> None:
+    _store(database, _event('pay', HistoryEventType.SPEND, HistoryEventSubType.PAYMENT))
+    first = _approve(database, **_opening(1), prices=[_quote(1)])
+    revised = _approve(
+        database, **_opening(1), compare_to=first['identifier'], prices=[_quote(1, '3000')],
+    )
+    comparison = revised['report']['comparison']
+    assert comparison['changed_pools'] == 1
+    assert comparison['changes'][0]['event_pnl'] == '1000'
+    with ZipFile(BytesIO(export_report(revised))) as archive:
+        assert next(csv.DictReader(StringIO(
+            archive.read('changes.csv').decode(),
+        )))['event_pnl'] == '1000'
+
+
+def test_approval_after_unrelated_write(database: DBHandler) -> None:
+    draft = _draft(database, **_opening(1))
+    original = engine.history_digest
+
+    def change_display_setting(**kwargs: Any) -> str:
+        digest = original(**kwargs)
+        if database.conn.write_task_ident is None:
+            with database.user_write() as cursor:
+                database.set_settings(
+                    write_cursor=cursor, settings=ModifiableDBSettings(ui_floating_precision=6),
+                )
+        return digest
+
+    with patch.object(engine, 'history_digest', side_effect=change_display_setting):
+        assert approve_revision(database, draft['identifier'])['approved']
+
+
+def test_mappings_without_open_inventory(database: DBHandler) -> None:
+    mappings = [{'asset': '=legacy', 'pool': 'ETH'}]
+    parent = _approve(database, mappings=mappings)
+    with ZipFile(BytesIO(export_report(parent))) as archive:
+        costs = archive.read('cost_data.csv').decode()
+        assert "'=legacy" in costs
+        draft = _approve(
+            database, year=1971, costs_csv=costs,
+            positions_csv=archive.read('location_sums.csv').decode(),
+        )
+    assert draft['report']['effective_mappings'] == mappings
+    assert draft['report']['positions'] == []
+    amended = _approve(database, compare_to=parent['identifier'])
+    assert amended['report']['comparison']['mappings'] == [
+        {'asset': '=legacy', 'before': 'ETH', 'after': '=legacy'},
+    ]
+
+
+def test_new_approval_requires_refreshing_later_draft(database: DBHandler) -> None:
+    earlier = _draft(database)
+    later = _draft(database)
+    approve_revision(database, earlier['identifier'])
+    with pytest.raises(AnnualCloseConflict, match='different close was approved'):
+        approve_revision(database, later['identifier'])

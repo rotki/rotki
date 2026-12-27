@@ -119,6 +119,7 @@ def _record_transfer(
     if spend.timestamp == receipt.timestamp and abs(order[in_id] - order[out_id]) == 1:
         legs[out_id] = replace(
             outgoing, destination=incoming.destination, source_ids=(out_id, in_id),
+            source_keys=outgoing.source_keys + incoming.source_keys,
         )
         del legs[in_id]
         return
@@ -284,6 +285,7 @@ def _record_principal(
         legs[posting_id],
         amount=underlying.amount,
         source_ids=(out_id, in_id),
+        source_keys=underlying.source_keys + wrapped.source_keys,
         source=settlement if deposit else principal,
         destination=principal if deposit else settlement,
         category='principal deposit' if deposit else 'principal redemption',

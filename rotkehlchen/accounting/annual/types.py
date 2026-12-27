@@ -36,6 +36,7 @@ class Movement:
     wrapped_amount: FVal | None = None
     payment_tx: str = ''
     source_ids: tuple[int, ...] = ()
+    source_keys: tuple[str, ...] = ()
     generated_profit: bool = False
     boundary_transfer: bool = False
 

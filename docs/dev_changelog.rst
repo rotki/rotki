@@ -128,12 +128,22 @@ and ``original_treatment``. Cross-pool proceeds and PnL belong to the outgoing
 trade leg. Changed settlements appear in ``comparison.settlements`` and
 ``settlement_changes.csv``. Preserve exact ``ref`` and ``after_ref`` strings.
 
-Linked years check for duplicate postings and retain matched transfers in
-transit. Generated profit adjustments require individual review. With
-``compare_to``, review copied decisions flagged as ``stale_decision`` before
-approval. Recalculate older drafts if their history digest no longer matches.
-Approval can return HTTP 409 for a concurrent database write. Retry once
-the write completes. Disabling annual close also revokes pending downloads.
+Linked years check database IDs and durable ``source_keys`` for duplicates.
+Kusama reward identity uses the network and event index. Calculation and
+approval verify linked history back to the last independent or adjusted
+opening. Ignored assets in opening inventory block approval. Generated
+profit adjustments require individual review. Copied decisions are checked
+against the latest approval even without ``compare_to``. Reconfirm changed
+payment selections from a fresh preview. Recalculate drafts created before
+``history_version`` 2 or before an intervening same-year approval. Unrelated
+writes trigger verification again. Disabling annual close revokes pending
+downloads and task outcomes even after re-enabling it.
+
+The cost schedule can include mapping rows populated only in ``asset`` and
+``mapped to``. Retain them for CSV rollover. Adjusted openings inherit parent
+mappings. Comparisons report mapping changes and per-pool ``event_pnl`` changes
+even for closed positions. The journal skips redundant market queries for
+basis-only postings while retaining manual quotes and invoice valuations.
 
 User DB v54 adds ``annual_close_revisions``. It stores snapshots independently
 of live history. Each linked opening must use the latest approved revision

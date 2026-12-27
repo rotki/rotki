@@ -189,3 +189,14 @@ def test_rounding_preserves_the_prior_flag(globaldb) -> None:
         'costs_csv': COSTS.replace('4,10,3,true', '4,4.000000001,3,false'),
         'allow_opening_rounding': True,
     }, None).costs['ETH'].original == 4
+
+
+def test_cost_mapping_row_cannot_drop_inventory(globaldb) -> None:
+    with pytest.raises(InputError, match='Expected only asset and mapped to'):
+        read_opening({
+            'positions_csv': POSITIONS,
+            'costs_csv': (
+                'asset,avg cost,original avg cost,amount,depreciated,mapped to\n'
+                'BTC,10,10,1,false,ETH'
+            ),
+        }, None)

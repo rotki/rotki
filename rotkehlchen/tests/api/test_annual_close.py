@@ -558,7 +558,7 @@ def test_annual_close_stale_history(rotkehlchen_api_server: APIServer) -> None:
         )
     digest.assert_called_once_with(
         database=database, year=2024, principal_protocols=frozenset({'test-pool'}),
-        include_payments=False,
+        include_payments=False, legacy=False,
     )
     assert assert_proper_sync_response_with_result(requests.get(url, params=selection)) == draft
 
@@ -727,7 +727,7 @@ def test_compare_annual_revisions(rotkehlchen_api_server: APIServer) -> None:
     assert comparison['changed_categories'] == 0
     assert comparison['changes'] == [{
         'kind': 'asset', 'name': 'ETH', 'change': 'updated', 'amount': '0', 'cost': '0',
-        'loss': '4', 'reversal': '0', 'carry': '-4', 'outstanding': '4',
+        'loss': '4', 'reversal': '0', 'carry': '-4', 'outstanding': '4', 'event_pnl': '0',
     }]
     changed = _calculate(
         rotkehlchen_api_server,

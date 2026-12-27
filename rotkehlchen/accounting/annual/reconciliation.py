@@ -12,13 +12,15 @@ ROLL_FORWARD_FIELDS: Final = (
     'opening_amount', 'opening_cost', 'acquired_amount', 'acquired_cost',
     'disposed_amount', 'disposed_cost', 'event_pnl',
 )
-POOL_CHANGE_FIELDS: Final = ('amount', 'cost', 'loss', 'reversal', 'carry', 'outstanding')
+POOL_CHANGE_FIELDS: Final = (
+    'amount', 'cost', 'loss', 'reversal', 'carry', 'outstanding', 'event_pnl',
+)
 OPENING_CHANGE_FIELDS: Final = ('amount', 'carry', 'outstanding')
 POSITION_FIELDS: Final = ('pool', 'location', 'address', 'protocol', 'asset')
 POSITION_VALUES: Final = ('amount', 'receipt_asset', 'receipt_amount')
 _ENTRY_FIELDS: Final = (
     'ref', 'timestamp', 'asset', 'source', 'destination', 'amount', 'category', 'treatment',
-    'original_category', 'original_treatment', 'pair', 'stale_decision',
+    'original_category', 'original_treatment', 'pair', 'stale_decision', 'source_keys',
     'matched_ref', 'wrapped_asset', 'wrapped_amount', 'price', 'basis', 'proceeds', 'pnl',
     'balance', 'cost', 'mapped_receipt', 'receipt_protocol', 'receipt_underlying', 'receipt_delta',
 )
@@ -142,9 +144,23 @@ def _changes(
     return changes
 
 
+def _mapping_changes(
+        before: dict[str, Any],
+        mappings: list[dict[str, str]],
+) -> dict[str, Any]:
+    old = {item['asset']: item['pool'] for item in before.get('effective_mappings', ())}
+    new = {item['asset']: item['pool'] for item in mappings}
+    changes = [
+        {'asset': name, 'before': old.get(name, name), 'after': new.get(name, name)}
+        for name in sorted(old.keys() | new.keys()) if old.get(name) != new.get(name)
+    ]
+    return {'mappings': changes} if changes else {}
+
+
 def compare_opening(
         identifier: int,
         previous: dict[str, Any],
+        mappings: list[dict[str, str]],
         positions: list[dict[str, Any]],
         pools: list[dict[str, Any]],
 ) -> dict[str, Any]:
@@ -159,6 +175,7 @@ def compare_opening(
         carry = adjust_units(carry, FVal(row['carry']))
     return {
         'revision_id': identifier,
+        **_mapping_changes(previous, mappings),
         'changed_pools': len(pool_changes),
         'changed_positions': len(changes),
         'changes': pool_changes,
@@ -195,6 +212,7 @@ def compare_revisions(
 
     return {
         'revision_id': identifier,
+        **_mapping_changes(before, after.get('effective_mappings', [])),
         'first_change': _first_change(before['journal'], after['journal']),
         **({'settlements': changes} if (changes := _settlement_changes(before, after)) else {}),
         'changed_pools': len(pools),

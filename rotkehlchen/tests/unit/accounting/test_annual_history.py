@@ -161,7 +161,7 @@ def test_complete_read_only_interval(database: DBHandler) -> None:
     first.notes = 'Synthetic grant'
     last_id, first_id, *_ = _store(
         database,
-        _event('last', HistoryEventType.SPEND, HistoryEventSubType.PAYMENT, at=2999),
+        (last := _event('last', HistoryEventType.SPEND, HistoryEventSubType.PAYMENT, at=2999)),
         first,
         _event('previous', at=999),
         _event('next', at=3000),
@@ -184,9 +184,11 @@ def test_complete_read_only_interval(database: DBHandler) -> None:
 
     expected = [
         Movement(f'first:1500:{first_id}', 1, ONE, None, WALLET, 'grant', 'income',
-                 notes='Synthetic grant', group='first', source_ids=(first_id,)),
+                 notes='Synthetic grant', group='first', source_ids=(first_id,),
+                 source_keys=(f'ethereum:1500:tx:{first.tx_ref}',)),
         Movement(f'last:0:{last_id}', 2, ONE, WALLET, None, 'payment', 'payment',
-                 group='last', source_ids=(last_id,)),
+                 group='last', source_ids=(last_id,),
+                 source_keys=(f'ethereum:0:tx:{last.tx_ref}',)),
     ]
     assert list(iter_movements(database, 1, 3)) == expected
     assert list(iter_movements(database, 3, 3)) == []

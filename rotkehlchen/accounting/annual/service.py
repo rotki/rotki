@@ -9,8 +9,8 @@ from typing import TYPE_CHECKING, Any, Final
 
 from rotkehlchen.accounting.annual import engine
 from rotkehlchen.accounting.annual.continuity import (
+    HistoryCheck,
     check_decisions,
-    check_earlier_postings,
     recognized_sources,
 )
 from rotkehlchen.accounting.annual.quantities import adjust_units, net_pnl, sum_units
@@ -536,12 +536,16 @@ def _read_parent(
         parent_id: int,
         seals: dict[int, tuple[Any, ...]],
         recognized: set[str],
+        checks: list[HistoryCheck],
 ) -> dict[str, Any]:
     """Validate ancestors one at a time, retaining only their source identifiers."""
     for ancestor in reversed(_parent_chain(cursor, year, parent_id)):
         detail = _decode_revision(
             _revision_row(cursor, ancestor), check_journal=ancestor == parent_id, seals=seals,
         )
+        if 'opening_change_reason' in detail['inputs']:
+            checks.clear()  # The documented replacement opening reconciles earlier history.
+        checks.append(HistoryCheck.from_revision(detail))
         recognized.update(key for key, _ in recognized_sources(detail['report']))
         if ancestor == parent_id:
             return detail['report']
@@ -603,6 +607,7 @@ def calculate_revision(
     changes = _writer_state(database.conn)
     seals: dict[int, tuple[Any, ...]] = {}
     recognized: set[str] = set()
+    checks: list[HistoryCheck] = []
     if (parent_id := inputs.get('parent_id')) is not None:
         with database.conn.read_ctx() as cursor:
             if cursor.execute(
@@ -611,7 +616,7 @@ def calculate_revision(
                     (parent_id, inputs['year'] - 1),
             ).fetchone() is None:
                 raise InputError('parent_id must identify an approved close for the previous year')
-            previous = _read_parent(cursor, inputs['year'], parent_id, seals, recognized)
+            previous = _read_parent(cursor, inputs['year'], parent_id, seals, recognized, checks)
 
     inputs_json = json.dumps(inputs, separators=(',', ':'))
     report = engine.calculate(database=database, inputs=inputs, previous=previous)
@@ -626,25 +631,40 @@ def calculate_revision(
                 'message': 'Already recognized in a linked year. Reconcile the earlier close '
                 'or exclude the duplicate entry.',
             })
-    if (comparison_id := inputs.get('compare_to')) is not None:
-        with database.conn.read_ctx() as cursor:
+    if 'opening_change_reason' not in inputs:
+        for check in checks:
+            if not check.matches(database):
+                report['issues'].append({
+                    'ref': 'opening', 'blocking': True,
+                    'message': f'History for {check.year} has changed. Check for events moved '
+                    'before this year. Recalculate the earlier close or reconcile the opening.',
+                })
+
+    comparison_id = inputs.get('compare_to')
+    confirmed = {entry['ref'] for entry in inputs.get('payments', ())}
+    with database.conn.read_ctx() as cursor:
+        approved_id = _latest_approved_id(cursor, inputs['year'])
+        report['approved_baseline_id'] = approved_id
+        # A plain replay needs no extra journal read unless the caller requested a comparison.
+        if not any(row.get('reason') and row['ref'] not in confirmed for row in report['journal']):
+            approved_id = None
+        for baseline_id in dict.fromkeys((approved_id, comparison_id)):
+            if baseline_id is None:
+                continue
             baseline = cursor.execute(
                 f'SELECT {_DETAIL_COLUMNS} FROM annual_close_revisions '
                 'WHERE identifier=? AND year=?',
-                (comparison_id, inputs['year']),
+                (baseline_id, inputs['year']),
             ).fetchone()
-        if baseline is None:
-            raise InputError('compare_to must identify an existing revision of the same year')
-        try:
-            original = _decode_revision(baseline)['report']
-            check_decisions(original, report)
-            if parent_id is not None and 'opening_change_reason' not in inputs:
-                check_earlier_postings(
-                    database, original, report, recognized, engine.year_bounds(inputs['year'])[0],
-                )
-            report['comparison'] = compare_revisions(comparison_id, original, report)
-        except (KeyError, TypeError, ValueError, DecimalException) as e:
-            raise AnnualCloseConflict('Invalid annual close comparison data') from e
+            if baseline is None:
+                raise InputError('compare_to must identify an existing revision of the same year')
+            try:
+                original = _decode_revision(baseline)['report']
+                check_decisions(original, report, confirmed)
+                if baseline_id == comparison_id:
+                    report['comparison'] = compare_revisions(baseline_id, original, report)
+            except (KeyError, TypeError, ValueError, DecimalException) as e:
+                raise AnnualCloseConflict('Invalid annual close comparison data') from e
 
     report_prefix = json.dumps(report, separators=(',', ':'), allow_nan=False).removesuffix('}')
     checkpoint()
@@ -675,6 +695,17 @@ def calculate_revision(
     return summary | {'inputs': inputs, 'report': report}
 
 
+def _verify_history(database: DBHandler, checks: list[HistoryCheck]) -> None:
+    try:
+        for check in checks:
+            if not check.matches(database):
+                raise AnnualCloseConflict(
+                    f'History has changed for {check.year}. Recalculate the annual close.',
+                )
+    except InputError as e:
+        raise AnnualCloseConflict(f'Cannot verify the annual close history: {e}') from e
+
+
 def approve_revision(
         database: DBHandler,
         identifier: int,
@@ -690,27 +721,23 @@ def approve_revision(
     writer_busy = database.conn.transaction_lock.locked()
     seals: dict[int, tuple[Any, ...]] = {}
     recognized: set[str] = set()
+    checks: list[HistoryCheck] = []
     with database.conn.read_ctx() as cursor:
         row = _revision_row(cursor, identifier)
         detail = _decode_revision(row, check_journal=True)
         if detail['approved']:
             raise AnnualCloseConflict(f'Annual close revision {identifier} is already approved')
         if detail['parent_id'] is not None:
-            _read_parent(cursor, detail['year'], detail['parent_id'], seals, recognized)
+            _read_parent(cursor, detail['year'], detail['parent_id'], seals, recognized, checks)
             if any(key in recognized for key, _ in recognized_sources(detail['report'])):
                 raise AnnualCloseConflict('A linked year already recognized this entry')
 
-    try:
-        digest = engine.history_digest(
-            database=database,
-            year=detail['year'],
-            principal_protocols=frozenset(detail['inputs'].get('principal_protocols', [])),
-            include_payments=bool(detail['inputs'].get('payments')),
-        )
-    except InputError as e:
-        raise AnnualCloseConflict(f'Cannot verify the annual close history: {e}') from e
-    if digest != detail['report']['history_digest']:
-        raise AnnualCloseConflict('History has changed. Recalculate the annual close.')
+    if 'opening_change_reason' in detail['inputs']:
+        checks.clear()
+    checks.append(HistoryCheck.from_revision(detail))
+    if checks[-1].legacy:
+        raise AnnualCloseConflict('Recalculate this draft to verify transaction references.')
+    _verify_history(database, checks)
 
     with _revision_write(database, access) as cursor:
         if (current := _revision_row(cursor, identifier)) != row:
@@ -725,8 +752,18 @@ def approve_revision(
         ):
             raise AnnualCloseConflict('A newer revision for this year has already been approved')
         _recheck_parents(cursor, detail['year'], detail['parent_id'], seals, changes)
+        if latest != detail['report']['approved_baseline_id']:
+            raise AnnualCloseConflict('A different close was approved. Recalculate this draft.')
         if writer_busy or _writer_state(cursor.connection) != changes:
-            raise AnnualCloseConflict('Database changed during verification. Retry approval.')
+            # Only a concurrent writer requires a second pass in the transaction. Settings
+            # changes and other unrelated writes do not invalidate accounting evidence.
+            _verify_history(database, checks)
+        if (assets := set().union(*(check.opening_assets for check in checks))) and any(
+                asset in assets for asset, in cursor.execute(
+                    "SELECT value FROM multisettings WHERE name='ignored_asset'",
+                )
+        ):
+            raise AnnualCloseConflict('Opening inventory includes an ignored asset.')
         cursor.execute(
             'UPDATE annual_close_revisions SET approved=1 WHERE identifier=? AND approved=0',
             (identifier,),

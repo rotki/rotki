@@ -735,7 +735,7 @@ def test_unlabelled_native_reward_matches_padded_event(database: DBHandler) -> N
 
 @pytest.mark.parametrize('group', [
     'ksm7-1?event=7-2', 'KSM07-01?EVENT=007-002', 'ksm7-001?event=7-2',
-    'ksm7-1?event=0007-2', 'ksm7-1?event=7-00002',
+    'ksm7-1?event=0007-2', 'ksm7-1?event=7-00002', 'ksm7-10?event=7-02',
 ])
 def test_kusama_group_matches_whole_numeric_reference(group: str) -> None:
     incoming, = kusama_movements([_entry()], _START, _END)
@@ -746,7 +746,6 @@ def test_kusama_group_matches_whole_numeric_reference(group: str) -> None:
         check_kusama_duplicates([incoming], [native])
     check_kusama_duplicates([incoming], [
         replace(native, group='ksm7-01?event=7-20'),
-        replace(native, group='ksm7-10?event=7-02'),
         replace(native, group='ksm7-01?event=7-02-extra'),
         replace(native, group='other7-01?event=7-02'),
     ])

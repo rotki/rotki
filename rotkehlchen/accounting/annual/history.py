@@ -105,8 +105,15 @@ def _movement(
 ) -> Movement | None:
     if not event.amount.num.is_finite():
         raise InputError(f'History event {event.identifier} has a non-finite amount.')
+    # Sequence distinguishes independent postings in the same transaction. The database
+    # ID survives edits, while the chain reference survives deletion and reimport.
+    origin = (
+        f'tx:{event.tx_ref}' if isinstance(event, OnchainEvent) else
+        f'group:{event.group_identifier}'
+    )
+    key = f'{event.location}:{event.sequence_index}:{origin}'
     if event.amount == ZERO:
-        return consolidation(event)
+        return consolidation(event, key)
 
     source = destination = None
     for bucket, direction in Bucket.from_event(
@@ -143,6 +150,7 @@ def _movement(
     assert event.identifier is not None
     return Movement(
         source_ids=(event.identifier,),
+        source_keys=(key,),
         ref=f'{event.group_identifier}:{event.sequence_index}:{event.identifier}',
         timestamp=event.get_timestamp_in_sec(),
         amount=abs(event.amount),
@@ -168,6 +176,7 @@ def iter_movements(
         end: int,
         *,
         principal_protocols: frozenset[str] = frozenset(),
+        ignored_assets: set[str] | None = None,
 ) -> Iterator[Movement]:
     """Yield movements in millisecond, block, group and sequence order for UTC [start, end).
 
@@ -195,16 +204,17 @@ def iter_movements(
             event_filter=query,
             annual_close=True,
         )
-        if len(events) == 0:
-            return
-
-        order_evm_blocks(cursor, events)
-
         # A pooled snapshot may predate the shared ignored-assets cache. Reading or
         # populating that cache here could mix revisions in this or the next close.
         ignored = {row[0] for row in cursor.execute(
             "SELECT value FROM multisettings WHERE name='ignored_asset'",
         )}
+        if ignored_assets is not None:
+            ignored_assets.update(ignored)
+        if len(events) == 0:
+            return
+
+        order_evm_blocks(cursor, events)
         labels = get_single_exchange_labels(cursor=cursor, database=database)
         generated = set(DBHistoryEvents.get_event_mapping_states(
             cursor, location=None, mapping_state=HistoryMappingState.PROFIT_ADJUSTMENT,

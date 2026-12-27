@@ -514,14 +514,16 @@ def kusama_movements(
     return [record.movement() for record in _ordered(records)]
 
 
-def _group_key(group: str) -> str:
+def kusama_group_key(group: str, ref: str) -> str:
     """Compare complete native indices and hashes independently of padding and hex prefixes."""
     key = group.strip().casefold()
     if not key.startswith('ksm'):
         return key
     if (match := _REWARD_GROUP.fullmatch(key)) is not None:
-        block, extrinsic, event_block, event = (part.lstrip('0') or '0' for part in match.groups())
-        return f'ksm{block}-{extrinsic}?event={event_block}-{event}'
+        # A reward is unique by network and event index, independently of the extrinsic.
+        network = 'asset_hub' if ref.startswith('kusama:asset_hub:reward:') else 'relay'
+        block, event = (part.lstrip('0') or '0' for part in match.groups()[2:])
+        return f'ksm:{network}:event:{block}-{event}'
     if (match := _HEX.fullmatch(key[3:])) is not None:
         return f'ksm0x{match[1]}'
     return key
@@ -536,7 +538,7 @@ def check_kusama_duplicates(imported: list[Movement], existing: list[Movement]) 
     for leg in imported:
         checkpoint()
         if leg.group:
-            groups.add(_group_key(leg.group))
+            groups.add(kusama_group_key(leg.group, leg.ref))
         signatures[leg.ref] = (
             leg.bucket.location_label, leg.timestamp, leg.amount, leg.source is not None,
         )
@@ -544,7 +546,7 @@ def check_kusama_duplicates(imported: list[Movement], existing: list[Movement]) 
     effects = set(signatures.values())
     for leg in existing:
         checkpoint()
-        if _group_key(leg.group) in groups or leg.ref in signatures:
+        if kusama_group_key(leg.group, leg.ref) in groups or leg.ref in signatures:
             raise InputError('A Kusama reference already exists in annual history.')
         for outgoing, bucket in ((True, leg.source), (False, leg.destination)):
             if bucket is None or bucket.asset != A_KSM.identifier or not bucket.location_label:

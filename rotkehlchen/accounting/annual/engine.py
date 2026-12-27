@@ -305,6 +305,7 @@ class AnnualJournal:
             'group': movement.group,
             'pair': movement.pair,
             'source_ids': list(movement.source_ids),
+            **({'source_keys': list(movement.source_keys)} if movement.source_keys else {}),
             'original_category': movement.category,
             'original_treatment': movement.treatment,
             'matched_ref': movement.matched_ref,
@@ -380,6 +381,7 @@ class AnnualJournal:
         return compare_opening(
             identifier=identifier,
             previous=previous,
+            mappings=self.opening.effective_mappings(),
             positions=[self._position(k, v) for k, v in self.positions.items() if v != ZERO],
             pools=[{
                 'asset': pool,
@@ -472,10 +474,7 @@ class AnnualJournal:
         self.issues.sort(key=lambda item: -FVal(item.get('value_eur', '0')))
         return {
             'pool_custody': self.pool_custody,
-            'effective_mappings': [
-                {'asset': asset, 'pool': pool}
-                for asset, pool in sorted(self.opening.pools.items()) if asset != pool
-            ],
+            'effective_mappings': self.opening.effective_mappings(),
             'event_pnl': serialize_quantity(event_pnl),
             'loss': serialize_quantity(loss),
             'reversal': serialize_quantity(reversal),
@@ -606,15 +605,21 @@ def year_bounds(year: int) -> tuple[int, int]:
     )
 
 
-def _digest(legs: Iterable[Movement], *, include_payments: bool = False) -> str:
+def _digest(
+        legs: Iterable[Movement],
+        *,
+        include_payments: bool = False,
+        legacy: bool = False,
+) -> str:
     """Include effective amounts, order, treatments and notes used by classification rules."""
     digest = sha256()
     for leg in legs:
         checkpoint()
-        attributes = vars(leg)
+        attributes = vars(leg).copy()
+        if legacy:
+            attributes.pop('source_keys')
         if not include_payments:
             # Keep the original fingerprint for revisions without external receipt matches.
-            attributes = attributes.copy()
             attributes.pop('payment_tx', None)
         digest.update(json.dumps(attributes, default=serialize_quantity, sort_keys=True).encode())
     return digest.hexdigest()
@@ -626,13 +631,14 @@ def history_digest(
         principal_protocols: frozenset[str] = frozenset(),
         *,
         include_payments: bool = False,
+        legacy: bool = False,
 ) -> str:
     from .history import iter_movements
 
     start, end = year_bounds(year)
     return _digest(iter_movements(
         database, start, end, principal_protocols=principal_protocols,
-    ), include_payments=include_payments)
+    ), include_payments=include_payments, legacy=legacy)
 
 
 def calculate(
@@ -644,9 +650,18 @@ def calculate(
 
     start, end = year_bounds(inputs['year'])
     opening = read_opening(inputs, previous)
+    ignored: set[str] = set()
     legs = list(iter_movements(
-        database, start, end, principal_protocols=frozenset(inputs.get('principal_protocols', [])),
+        database, start, end, ignored_assets=ignored,
+        principal_protocols=frozenset(inputs.get('principal_protocols', [])),
     ))
+    pools = {opening.pool(bucket.asset) for bucket in opening.positions}
+    assets = pools | {asset for asset, pool in opening.pools.items() if pool in pools}
+    assets.update(asset for asset, _ in opening.receipts.values())
+    for asset in sorted(assets & ignored):
+        opening.discrepancies.append(
+            f'Opening inventory includes ignored asset {asset}. Unignore it before closing.',
+        )
     return replay(
         opening=opening,
         movements=legs,
@@ -654,4 +669,8 @@ def calculate(
         start=start,
         end=end,
         previous=previous,
-    ) | {'history_digest': _digest(legs, include_payments=bool(inputs.get('payments')))}
+    ) | {
+        'opening_assets': sorted(assets),
+        'history_digest': _digest(legs, include_payments=bool(inputs.get('payments'))),
+        'history_version': 2,
+    }

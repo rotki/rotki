@@ -2,6 +2,7 @@
 import csv
 import re
 from collections import defaultdict
+from contextlib import suppress
 from dataclasses import dataclass, field
 from io import StringIO
 from typing import TYPE_CHECKING, Any, Final
@@ -134,10 +135,46 @@ class Opening:
             self.bind(asset, pool)
             self.receipts[bucket] = asset, None
 
+    def inherit_mappings(self, previous: dict[str, Any]) -> None:
+        if (mappings := previous.get('effective_mappings')) is None:
+            # Older pooled journals kept native identifiers on the opening entries.
+            mappings = [
+                {'asset': row['native_asset'], 'pool': row['asset']}
+                for row in previous.get('journal', ())
+                if row.get('treatment') == 'opening' and row.get('native_asset') != row['asset']
+            ]
+        for mapping in mappings:
+            if mapping['asset'] not in self.pools:
+                self.bind(mapping['asset'], mapping['pool'])
+
+    def map_asset(self, asset: str, pool: str) -> None:
+        try:
+            pool = Asset(pool).check_existence(query_packaged_db=False).identifier
+        except UnknownAsset as e:
+            raise InputError(f'Unknown pool identifier {pool}') from e
+        with suppress(UnknownAsset):  # A legacy CSV symbol can have no native identifier.
+            asset = Asset(asset).check_existence(query_packaged_db=False).identifier
+        self.bind(asset, pool)
+
+    def effective_mappings(self) -> list[dict[str, str]]:
+        return [
+            {'asset': asset, 'pool': pool}
+            for asset, pool in sorted(self.pools.items()) if asset != pool
+        ]
+
     def _from_csv(self, positions: str, costs: str) -> None:
+        has_mappings = False
         for index, row in csv_rows(
             costs, {'asset', 'avg cost', 'original avg cost', 'amount', 'depreciated'}, 'costs',
         ):
+            if target := row.get('mapped to'):
+                if not row['asset'] or any(
+                    value for field, value in row.items() if field not in ('asset', 'mapped to')
+                ):
+                    raise InputError(f'Expected only asset and mapped to in costs row {index}')
+                self.map_asset(unescape_csv_text(row['asset']), unescape_csv_text(target))
+                has_mappings = True
+                continue
             asset = self.identifier(row['asset'])
             amount = number(row['amount'], f'costs row {index} amount')
             # A closed pool in an exported schedule keeps its historical name even if the
@@ -203,7 +240,7 @@ class Opening:
                 row.get('receipt_amount', ''),
             )
 
-        if len(self.positions) == 0 and len(self.costs) == 0:
+        if not self.positions and not self.costs and not has_mappings:
             raise InputError('Empty opening files. Omit both files for a zero opening.')
 
     def _from_previous(self, previous: dict[str, Any]) -> None:
@@ -217,17 +254,6 @@ class Opening:
                 carry=FVal(row['carry']),
                 outstanding=FVal(row['outstanding']),
             )
-
-        if (mappings := previous.get('effective_mappings')) is None:
-            # Older pooled journals kept native identifiers on the opening entries.
-            mappings = [
-                {'asset': row['native_asset'], 'pool': row['asset']}
-                for row in previous.get('journal', ())
-                if row.get('treatment') == 'opening' and row.get('native_asset') != row['asset']
-            ]
-        for mapping in mappings:
-            if mapping['asset'] not in self.pools:
-                self.bind(mapping['asset'], mapping['pool'])
 
         for row in previous['positions']:
             self.bind(row['asset'], row['pool'])
@@ -307,15 +333,9 @@ class Opening:
 def read_opening(inputs: dict[str, Any], previous: dict[str, Any] | None) -> Opening:
     opening = Opening()
     for item in inputs.get('mappings', []):
-        try:
-            pool = Asset(item['pool']).check_existence(query_packaged_db=False).identifier
-        except UnknownAsset as e:
-            raise InputError(f'Unknown pool identifier {item["pool"]}') from e
-        try:
-            asset = Asset(item['asset']).check_existence(query_packaged_db=False).identifier
-        except UnknownAsset:
-            asset = item['asset']  # A legacy CSV symbol can have no native identifier.
-        opening.bind(asset, pool)
+        opening.map_asset(item['asset'], item['pool'])
+    if previous is not None:
+        opening.inherit_mappings(previous)
 
     positions, costs = inputs.get('positions_csv'), inputs.get('costs_csv')
     if 'opening_change_reason' in inputs:
