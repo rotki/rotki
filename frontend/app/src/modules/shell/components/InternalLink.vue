@@ -6,15 +6,17 @@ defineOptions({
   inheritAttrs: false,
 });
 
-const { to, activeClass = '', exactActiveClass = '', replace = false } = defineProps<{
+const { to, activeClass = '', exactActiveClass = '', replace = false, variant = 'link' } = defineProps<{
   to: RouteLocationRaw;
   activeClass?: string;
   exactActiveClass?: string;
   replace?: boolean;
+  variant?: 'link' | 'default';
 }>();
 
 defineSlots<{
-  default: () => any;
+  default: () => unknown;
+  prepend?: () => unknown;
 }>();
 </script>
 
@@ -27,10 +29,14 @@ defineSlots<{
     :active-class="activeClass"
     :exact-active-class="exactActiveClass"
   >
-    <a
+    <RuiButton
+      tag="a"
+      color="primary"
+      :variant="variant"
       :class="{
-        [`${activeClass}`]: isActive,
-        [`${exactActiveClass}`]: isExactActive,
+        underline: variant === 'link',
+        [activeClass]: isActive,
+        [exactActiveClass]: isExactActive,
       }"
       :href="href"
       v-bind="$attrs"
@@ -39,13 +45,13 @@ defineSlots<{
       @click.ctrl.prevent
       @click.shift.prevent
     >
-      <RuiButton
-        variant="link"
-        color="primary"
-        class="font-[inherit]! underline"
+      <template
+        v-if="$slots.prepend"
+        #prepend
       >
-        <slot />
-      </RuiButton>
-    </a>
+        <slot name="prepend" />
+      </template>
+      <slot />
+    </RuiButton>
   </RouterLink>
 </template>
