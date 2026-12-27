@@ -102,24 +102,22 @@ class RainbowDecoder(EvmDecoderInterface):
                 event.event_type == HistoryEventType.RECEIVE and
                 event.event_subtype == HistoryEventSubType.NONE
             ):
-                event.event_type = HistoryEventType.TRADE
-                event.event_subtype = HistoryEventSubType.RECEIVE
                 in_event = event
             elif (
                 (event.event_type == HistoryEventType.SPEND and event.event_subtype == HistoryEventSubType.NONE) or  # noqa: E501
                 # case for when other post decoding logic triggers before this one
                 (event.event_type == HistoryEventType.TRADE and event.event_subtype == HistoryEventSubType.SPEND)  # noqa: E501
             ):
-                event.event_type = HistoryEventType.TRADE
-                event.event_subtype = HistoryEventSubType.SPEND
-                event.counterparty = CPT_RAINBOW_SWAPS
-                event.address = RAINBOW_ROUTER_CONTRACT
                 out_event = event
 
         if out_event is None or in_event is None:
-            log.error(f'Failed to find swap events in rainbow swap at {transaction}')
+            log.debug('Incomplete Rainbow swap at %s. Keeping the known transfers', transaction)
             return decoded_events
 
+        in_event.event_type = out_event.event_type = HistoryEventType.TRADE
+        in_event.event_subtype = HistoryEventSubType.RECEIVE
+        out_event.event_subtype = HistoryEventSubType.SPEND
+        out_event.counterparty = CPT_RAINBOW_SWAPS
         self._find_fees(
             out_event=out_event,
             in_event=in_event,

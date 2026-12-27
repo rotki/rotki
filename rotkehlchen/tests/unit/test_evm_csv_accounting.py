@@ -4,9 +4,11 @@ from unittest.mock import patch
 import pytest
 
 from rotkehlchen.chain.evm.decoding.constants import ERC20_OR_ERC721_TRANSFER
-from rotkehlchen.constants.assets import A_USDC
+from rotkehlchen.chain.evm.decoding.rainbow.constants import RAINBOW_ROUTER_CONTRACT
+from rotkehlchen.constants.assets import A_DAI, A_USDC
 from rotkehlchen.data_import.importers.evm_transactions import EvmTransactionsImporter
 from rotkehlchen.fval import FVal
+from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.tests.unit.test_evm_csv_import import (
     ACCOUNT,
     AMOUNT,
@@ -14,8 +16,12 @@ from rotkehlchen.tests.unit.test_evm_csv_import import (
     BS_ROW,
     HASH,
     OTHER,
+    ROUTER,
     TOKEN_HEADER,
     TOKEN_ROW,
+    TX_HEADER,
+    TX_ROW,
+    WEI,
     _events,
     _parent,
     _receipt,
@@ -44,6 +50,39 @@ def _transfer(
             ERC20_OR_ERC721_TRANSFER, address_to_bytes32(sender), address_to_bytes32(recipient),
         )],
     }
+
+
+def import_rainbow_swap(ethereum_manager: EthereumManager, include_payout: bool = True) -> None:
+    router = RAINBOW_ROUTER_CONTRACT
+    tx = EvmTransaction(**(_parent() | {'from_address': ACCOUNT, 'to_address': router}))
+    receipt = _receipt() | {'logs': [
+        _transfer(1, A_USDC, ACCOUNT, router, 1000 * 10**6),
+        _transfer(2, A_DAI, router, OTHER, 10**6),
+    ]}
+    data = (
+        BS_HEADER + BS_ROW.replace(OTHER, router).replace(str(WEI), str(5 * 10**17))
+        if include_payout else TX_HEADER + TX_ROW.replace(ROUTER, router)
+    )
+    with (
+        patch_decoder_reload_data(),
+        patch.object(ethereum_manager.node_inquirer, 'get_transactions_by_hash', return_value=[
+            (tx, receipt),
+        ]),
+    ):
+        result = EvmTransactionsImporter(ethereum_manager, ACCOUNT).import_csv([data.encode()])
+
+    assert result.files[0].imported == 1
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[ACCOUNT]])
+def test_csv_rainbow_unknown_payout(ethereum_manager: EthereumManager) -> None:
+    """Without the internal export the receipt only proves a token spend."""
+    import_rainbow_swap(ethereum_manager, include_payout=False)
+    gas, spend = _events(ethereum_manager)
+    assert gas.event_subtype == HistoryEventSubType.FEE
+    assert (spend.event_type, spend.asset, spend.amount) == (
+        HistoryEventType.SPEND, A_USDC, FVal(1000),
+    )
 
 
 @pytest.mark.parametrize('ethereum_accounts', [[ACCOUNT]])
