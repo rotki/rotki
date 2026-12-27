@@ -5,7 +5,7 @@ import pytest
 
 from rotkehlchen.chain.evm.decoding.constants import ERC20_OR_ERC721_TRANSFER
 from rotkehlchen.chain.evm.decoding.rainbow.constants import RAINBOW_ROUTER_CONTRACT
-from rotkehlchen.constants.assets import A_DAI, A_USDC
+from rotkehlchen.constants.assets import A_DAI, A_ETH, A_USDC
 from rotkehlchen.data_import.importers.evm_transactions import EvmTransactionsImporter
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
@@ -83,6 +83,17 @@ def test_csv_rainbow_unknown_payout(ethereum_manager: EthereumManager) -> None:
     assert (spend.event_type, spend.asset, spend.amount) == (
         HistoryEventType.SPEND, A_USDC, FVal(1000),
     )
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[ACCOUNT]])
+def test_csv_rainbow_swap_without_trace(ethereum_manager: EthereumManager) -> None:
+    """An address export only shows the router's payout. Its solver's input is unknown."""
+    import_rainbow_swap(ethereum_manager)
+    assert [(e.event_subtype, e.asset, e.amount) for e in _events(ethereum_manager)] == [
+        (HistoryEventSubType.FEE, A_ETH, FVal('0.000000000000021')),
+        (HistoryEventSubType.SPEND, A_USDC, FVal(1000)),
+        (HistoryEventSubType.RECEIVE, A_ETH, FVal('0.5')),
+    ]
 
 
 @pytest.mark.parametrize('ethereum_accounts', [[ACCOUNT]])
