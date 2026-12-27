@@ -158,6 +158,7 @@ const fields = z.object({
     feeBooked: z.boolean(),
     invoice: text,
     ref: reference,
+    reviewReason: z.string().trim(),
   })),
   threshold: decimal.refine(value => bigNumberify(value).lte(1), msg.$t('history.annual_close.validation.threshold')),
   year: z.string().refine(validAnnualYear, msg.$t('history.annual_close.validation.year')),
@@ -243,9 +244,7 @@ function checkAdjustments(state: AnnualFormState, ctx: z.RefinementCtx): void {
   });
 }
 
-function validOpeningReason(reason: string): boolean {
-  return !!reason.trim() && Array.from(reason).length <= 2000;
-}
+const validOpeningReason = (reason: string): boolean => !!reason.trim() && Array.from(reason).length <= 2000;
 
 export function annualFormSchema(revisions: AnnualSummary[]): z.ZodType<AnnualFormState> {
   return fields.superRefine((state, ctx) => {
@@ -332,7 +331,7 @@ export function annualFormState({ adjustment, inputs }: Draft): AnnualFormState 
     prices: (saved.prices ?? []).map(row => ({ ...row, timestamp: utcDateTime(row.timestamp) })),
     principalProtocols: saved.principalProtocols?.join(', ') ?? '',
     rules: saved.rules ?? [],
-    settlements: saved.settlements ?? [],
+    settlements: saved.settlements?.map(row => ({ ...row, reviewReason: row.reviewReason ?? '' })) ?? [],
     year: String(saved.year),
   };
   prefill(state, adjustment);
@@ -377,7 +376,7 @@ export function annualPayload(state: AnnualFormState, original: AnnualInputs, so
     prices: prices.map(row => ({ ...row, timestamp: seconds(row.timestamp) })),
     principalProtocols: protocols(state.principalProtocols),
     rules: state.rules.map(row => ({ ...row, category: row.category.trim(), contains: row.contains.trim(), reason: row.reason.trim() })),
-    settlements: state.settlements.map(row => ({ ...row, invoice: row.invoice.trim() })),
+    settlements: state.settlements.map(row => ({ ...row.reviewReason ? row : omit(row, ['reviewReason']), invoice: row.invoice.trim() })),
     year: Number(year),
   });
   for (const field of ['payments', 'kusama'] as const) {

@@ -1,11 +1,15 @@
-import type { ComputedRef } from 'vue';
+import { get } from '@vueuse/shared';
 import { omit } from 'es-toolkit';
 import { err, isErr, ok, type Result } from 'plainfp/result';
+import { type ComputedRef, onScopeDispose, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
+import { useSessionAuthStore } from '@/modules/auth/use-session-auth-store';
 import { api } from '@/modules/core/api/rotki-api';
 import { downloadFileByBlob } from '@/modules/core/common/file/download';
 import { errorOf, isCancellation, type TaskError, TaskFailed } from '@/modules/core/tasks/task-result';
 import { PendingTaskSchema } from '@/modules/core/tasks/types';
+import { useScramble } from '@/modules/settings/use-scramble';
+import { useSetting } from '@/modules/settings/use-setting';
 import { defineActivity } from '@/modules/task-center/core/activity-descriptor';
 import { ActivityKind, useNativeTask } from '@/modules/task-center/use-native-task';
 import { previewOnlyFields } from './annual-imports';
@@ -28,8 +32,19 @@ interface AnnualCloseApi {
 
 export function useAnnualCloseApi(): AnnualCloseApi {
   const { t } = useI18n({ useScope: 'global' });
+  const auth = useSessionAuthStore();
+  const enabled = useSetting('annualCloseEnabled');
+  const { scrambleData } = useScramble();
   const { submitTask, useIsActive } = useNativeTask();
   const calculating = useIsActive(calculation.kind, ...calculation.partsOf());
+
+  let access: symbol | undefined = Symbol('annual export');
+  watch([enabled, scrambleData, (): boolean => auth.logged, (): string => auth.username], () => {
+    access = Symbol('annual export');
+  }, { flush: 'sync' });
+  onScopeDispose(() => {
+    access = undefined;
+  });
 
   async function list(): Promise<AnnualSummary[]> {
     return AnnualSummarySchema.array().parse(await api.get(endpoint));
@@ -81,8 +96,12 @@ export function useAnnualCloseApi(): AnnualCloseApi {
   }
 
   async function download({ identifier, year }: AnnualSummary): Promise<void> {
+    const origin = access;
+    if (!origin || !auth.logged || !get(enabled) || get(scrambleData))
+      return;
     const blob = await api.fetchBlob(`${endpoint}/${identifier}/export`, { method: 'GET' });
-    downloadFileByBlob(blob, `rotki_annual_close_${year}_${identifier}.zip`);
+    if (origin === access)
+      downloadFileByBlob(blob, `rotki_annual_close_${year}_${identifier}.zip`);
   }
 
   return { approve, calculate, calculating, download, list, load };

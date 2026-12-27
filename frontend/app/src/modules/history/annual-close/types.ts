@@ -77,6 +77,7 @@ const Settlement = z.object({
   feeBooked: z.boolean(),
   invoice: z.string(),
   ref: z.string(),
+  reviewReason: z.string().optional(),
 });
 
 const PositionChange = Position.pick({ address: true, asset: true, location: true, pool: true, protocol: true }).required().extend({
@@ -132,6 +133,7 @@ const Comparison = OpeningChanges.pick({ changedPools: true, mappings: true, rev
     afterDifference: z.string().nullish(),
     afterFeeBooked: z.boolean().optional(),
     afterInvoice: z.string().optional(),
+    afterReviewReason: z.string().optional(),
     afterSettlementEur: z.string().nullish(),
     beforeAmount: z.string().optional(),
     beforeBookedEur: z.string().optional(),
@@ -140,6 +142,7 @@ const Comparison = OpeningChanges.pick({ changedPools: true, mappings: true, rev
     beforeDifference: z.string().nullish(),
     beforeFeeBooked: z.boolean().optional(),
     beforeInvoice: z.string().optional(),
+    beforeReviewReason: z.string().optional(),
     beforeSettlementEur: z.string().nullish(),
     ref: z.string(),
   })).optional(),

@@ -7,11 +7,13 @@ import { createPinia, setActivePinia } from 'pinia';
 import { isErr } from 'plainfp/result';
 import { hasTag } from 'plainfp/tagged';
 import { assert, beforeEach, describe, expect, it, vi } from 'vitest';
+import { useSessionAuthStore } from '@/modules/auth/use-session-auth-store';
 import { snakeCaseTransformer } from '@/modules/core/api/transformers';
 import { ApiValidationError } from '@/modules/core/api/types/errors';
 import { downloadFileByBlob } from '@/modules/core/common/file/download';
 import { useTaskHandler } from '@/modules/core/tasks/use-task-handler';
 import { useTaskStore } from '@/modules/core/tasks/use-task-store';
+import { useSettingsRepo } from '@/modules/settings/settings-repo';
 import { useTaskOrchestrator } from '@/modules/task-center/use-task-orchestrator';
 import { useAnnualCloseApi } from './use-annual-close-api';
 
@@ -32,6 +34,9 @@ describe('annual close API', () => {
   beforeEach(() => {
     setActivePinia(createPinia());
     vi.clearAllMocks();
+    const repo = useSettingsRepo();
+    repo.updateAccounting({ ...repo.accounting, annualCloseEnabled: true });
+    useSessionAuthStore().logged = true;
   });
 
   it('should list summaries and load the identified revision without recasing asset identifiers or event references', async () => {
@@ -345,6 +350,35 @@ describe('annual close API', () => {
     await api.download(approved);
     expect(downloadFileByBlob).toHaveBeenCalledExactlyOnceWith(expect.any(Blob), 'rotki_annual_close_2025_12.zip');
     expect(await vi.mocked(downloadFileByBlob).mock.calls[0][0].text()).toBe('synthetic archive');
+  });
+
+  it.each(['privacy', 'disable', 'logout', 'unmount'])('should discard an in-flight ZIP after %s even if access returns', async (change) => {
+    const { result: api, wrapper } = withSetup(useAnnualCloseApi);
+    const repo = useSettingsRepo();
+    const auth = useSessionAuthStore();
+    const request = vi.fn<() => void>();
+    server.use(http.get(`${endpoint}/12/export`, () => {
+      request();
+      if (change === 'privacy') {
+        repo.updateFrontend({ scrambleData: true });
+        repo.updateFrontend({ scrambleData: false });
+      }
+      else if (change === 'disable') {
+        repo.updateAccounting({ ...repo.accounting, annualCloseEnabled: false });
+        repo.updateAccounting({ ...repo.accounting, annualCloseEnabled: true });
+      }
+      else if (change === 'logout') {
+        auth.logged = false;
+        auth.logged = true;
+      }
+      else {
+        wrapper.unmount();
+      }
+      return new HttpResponse('private archive', { headers: { 'Content-Type': 'application/zip' } });
+    }));
+    await api.download(makeAnnualSummary());
+    expect(request).toHaveBeenCalledOnce();
+    expect(downloadFileByBlob).not.toHaveBeenCalled();
   });
 
   it('should reject incomplete reports and expose backend failures including failed downloads', async () => {

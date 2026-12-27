@@ -63,6 +63,43 @@ describe('annual close form', () => {
     vi.mocked(previewAnnualImports).mockReset();
   });
 
+  it.each([
+    { change: 'opening', expected: { year: 2025 }, steps: [['opening', 'zero']] },
+    { change: 'year', expected: { year: 2022 }, steps: [['year', '2022'], ['opening', 'zero']] },
+    { change: 'parent', expected: { parentId: 8, year: 2022 }, steps: [['year', '2022'], ['parent', '8']] },
+  ])('should separate inherited settings from a different $change and preserve deliberate edits', async ({ expected, steps }) => {
+    const parent = makeAnnualSummary({ approved: true, identifier: 7, year: 2024 });
+    const other = makeAnnualSummary({ approved: true, identifier: 8, year: 2021 });
+    const { mappings, rules } = makeAnnualInputs();
+    const wrapper = mountForm({
+      mappings,
+      parentId: 7,
+      policy: 'lower_of_cost',
+      poolCustody: true,
+      principalProtocols: ['spark'],
+      rules,
+      samePoolSwap: 'market',
+      threshold: '0.1',
+      year: 2025,
+    }, [parent, other]);
+    await wrapper.get('[data-testid="annual-notes"] textarea').setValue('Keep this memo');
+    for (const [field, value] of steps)
+      await wrapper.get(`[data-testid="annual-${field}"] ${field === 'year' ? 'input' : 'select'}`).setValue(value);
+    await submit(wrapper);
+    expect(calculate).toHaveBeenCalledExactlyOnceWith({ ...expected, notes: 'Keep this memo' });
+  });
+
+  it('should submit the reason for reconfirming a changed invoice link', async () => {
+    const { settlements } = makeAnnualInputs();
+    const wrapper = mountForm({ settlements, year: 2025 });
+    await wrapper.get('[data-testid="annual-settlement-review"] input').setValue('Verified corrected transaction');
+    await submit(wrapper);
+    expect(calculate).toHaveBeenCalledExactlyOnceWith({
+      settlements: settlements?.map(row => ({ ...row, reviewReason: 'Verified corrected transaction' })),
+      year: 2025,
+    });
+  });
+
   it('should discard uploaded files after preview and include only confirmed invoiced receipts', async () => {
     const wrapper = mountForm({ notes: 'Keep memo', principalProtocols: ['spark', 'aave-v3'], year: 2025 });
     expect(wrapper.find('[data-testid="annual-payment-column"]').exists()).toBe(false);

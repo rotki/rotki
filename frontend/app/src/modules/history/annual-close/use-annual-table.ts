@@ -118,6 +118,7 @@ export function useAnnualTable(report: () => AnnualReport): AnnualTable {
           amount,
           { align: 'end', key: 'bookedEur', label: t('history.annual_close.booked_eur') },
           { key: 'feeBooked', label: t('history.annual_close.fee_booked') },
+          { key: 'reviewReason', label: t('history.annual_close.settlement_review') },
           { align: 'end', key: 'settlementEur', label: t('history.annual_close.settlement_eur') },
           { align: 'end', key: 'difference', label: t('history.annual_close.difference') },
         ],

@@ -50,6 +50,7 @@ const invoiceFields = computed(() => [
   { key: 'BookedEur', label: t('history.annual_close.booked_eur') },
   { key: 'FeeBooked', label: t('history.annual_close.fee_booked') },
   { key: 'SettlementEur', label: t('history.annual_close.settlement_eur') },
+  { key: 'ReviewReason', label: t('history.annual_close.settlement_review') },
   { key: 'Difference', label: t('history.annual_close.difference') },
 ] as const);
 
