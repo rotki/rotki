@@ -866,6 +866,7 @@ def assert_pnl_debug_import(filepath: Path, database: DBHandler) -> None:
         'nft_media_policy',
         'nft_media_whitelist',
         'wallet_based_cost_tracking',
+        'annual_close_enabled',
     ):
         if key not in settings_from_file:
             settings_from_file[key] = default_serialized[key]

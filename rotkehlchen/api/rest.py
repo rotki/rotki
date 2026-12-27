@@ -20,6 +20,7 @@ from sqlcipher3 import dbapi2 as sqlcipher
 from web3.exceptions import BadFunctionCallOutput
 from werkzeug.datastructures import FileStorage
 
+from rotkehlchen.accounting.annual.types import ANNUAL_CLOSE_DISABLED
 from rotkehlchen.accounting.cost_basis.export import (
     StaleCostBasisError,
     export_pnl_report as run_pnl_report_export,
@@ -388,6 +389,10 @@ CLIENT_ID_HEADER: Final = 'X-Rotki-Client-Id'
 # the spawning client can read it, so a client that went away for good would
 # otherwise leave it in memory until logout. A live client reads it within seconds.
 UNREAD_TASK_RESULT_TTL_SECONDS: Final = 1800
+
+_ANNUAL_CLOSE_DISABLED: Final = FailResult(
+    ANNUAL_CLOSE_DISABLED, HTTPStatus.NOT_FOUND, FailureCause.NOT_FOUND,
+)
 
 
 def _request_client_id() -> str | None:
@@ -912,6 +917,7 @@ class RestAPI:
             return api_response(OkResult({'pending': pending, 'completed': completed}))
 
         task_result: ApiResult | None = None
+        annual_close_access: object | None = None
         with self.task_lock:
             for idx, task in enumerate(self.rotkehlchen.api_tasks):
                 if task.task_id == task_id and task.client_id == client_id:
@@ -922,12 +928,16 @@ class RestAPI:
                         ))
 
                     task_result = self.task_results.pop(int(task_id))
-                    if task.redact_api_payload:
+                    if 'annual_close_access' in task.kwargs:
+                        annual_close_access = task.kwargs['annual_close_access']
+                    if task.redact_api_payload or annual_close_access is not None:
                         g.redact_api_payload = True
                     self.rotkehlchen.api_tasks.pop(idx)
                     break
 
         if task_result is not None:  # serialized outside the lock that every task waits on
+            if annual_close_access is not None:
+                return self._annual_close_task_response(annual_close_access, task_result)
             return api_response(OkResult(_serialize_task_outcome(task_result)))
 
         # The task has not been found
@@ -3924,6 +3934,31 @@ class RestAPI:
                     task.api_commit_started = True
                     return
 
+    def check_annual_close_access(self) -> FailResult | None:
+        with (database := self.rotkehlchen.data.db).conn.read_ctx() as cursor:
+            if not database.get_setting(cursor, 'annual_close_enabled'):
+                return _ANNUAL_CLOSE_DISABLED
+        return None
+
+    def _annual_close_task_response(self, access: object, result: ApiResult) -> Response:
+        """Check only after releasing task_lock. The annual writer takes that lock at commit."""
+        def can_collect() -> bool:
+            return (
+                self.api_tasks_stop_reason is None and
+                self.rotkehlchen.data.logged_in and
+                access is self.rotkehlchen.data.db.annual_close_access and
+                is_accounting_update_enabled() and
+                not self.session_is_for_another_user()
+            )
+
+        with self.session_usage() as usable, REDACT_SQL_BINDINGS.set(True):
+            if usable and can_collect() and self.check_annual_close_access() is None:
+                response = api_response(OkResult(_serialize_task_outcome(result)))
+                if can_collect():  # Access can be revoked while encoding a large journal.
+                    return response
+
+        return api_response(OkResult(_serialize_task_outcome(_ANNUAL_CLOSE_DISABLED)))
+
     def _annual_close_detail(self, identifier: int) -> ApiResult:
         from rotkehlchen.accounting.annual.service import AnnualCloseConflict, get_revision
 
@@ -3962,17 +3997,29 @@ class RestAPI:
         return api_response(OkResult(PreSerializedDict(result)))
 
     @async_api_call()
-    def calculate_annual_close(self, inputs: dict[str, Any]) -> ApiResult:
+    def calculate_annual_close(
+            self,
+            inputs: dict[str, Any],
+            annual_close_access: object,
+    ) -> ApiResult:
         from rotkehlchen.accounting.annual.service import AnnualCloseConflict, calculate_revision
 
         try:
             # The async worker can run outside the requesting thread's context.
             with REDACT_SQL_BINDINGS.set(True):
+                if current_token() is not None and (
+                        annual_close_access is not self.rotkehlchen.data.db.annual_close_access or
+                        self.check_annual_close_access() is not None
+                ):
+                    return _ANNUAL_CLOSE_DISABLED
                 detail = calculate_revision(
                     database=self.rotkehlchen.data.db,
                     inputs=inputs,
+                    access=annual_close_access,
                     before_commit=self._begin_task_commit,
                 )
+        except NotFoundError as e:
+            return FailResult(str(e), HTTPStatus.NOT_FOUND, FailureCause.NOT_FOUND)
         except InputError as e:
             return FailResult(str(e), HTTPStatus.BAD_REQUEST, FailureCause.INVALID_INPUT)
         except AnnualCloseConflict as e:
@@ -3980,11 +4027,15 @@ class RestAPI:
 
         return OkResult(PreSerializedDict(detail))
 
-    def approve_annual_close(self, identifier: int) -> Response:
+    def approve_annual_close(self, identifier: int, annual_close_access: object) -> Response:
         from rotkehlchen.accounting.annual.service import AnnualCloseConflict, approve_revision
 
         try:
-            detail = approve_revision(database=self.rotkehlchen.data.db, identifier=identifier)
+            detail = approve_revision(
+                database=self.rotkehlchen.data.db,
+                identifier=identifier,
+                access=annual_close_access,
+            )
         except NotFoundError as e:
             return api_response(FailResult(str(e), HTTPStatus.NOT_FOUND, FailureCause.NOT_FOUND))
         except AnnualCloseConflict as e:

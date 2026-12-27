@@ -312,6 +312,7 @@ def _queue_event(
 
 @pytest.mark.parametrize('reverse_insertion', [False, True])
 @pytest.mark.parametrize('other_recipient', [False, True])
+@pytest.mark.parametrize('db_settings', [{'annual_close_enabled': True}])
 def test_annual_eigenpod_queue_across_close(
         database: DBHandler,
         ethereum_accounts: list[ChecksumEvmAddress],
@@ -357,6 +358,7 @@ def test_annual_eigenpod_queue_across_close(
     approve_revision(database, following['identifier'])
 
 
+@pytest.mark.parametrize('db_settings', [{'annual_close_enabled': True}])
 def test_annual_eigenpod_new_evidence(
         database: DBHandler,
         ethereum_accounts: list[ChecksumEvmAddress],

@@ -2,7 +2,7 @@ import csv
 import json
 import logging
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from http import HTTPStatus
 from io import BytesIO, StringIO
 from threading import Event
@@ -17,16 +17,20 @@ from marshmallow import ValidationError
 from webargs.flaskparser import parser
 
 from rotkehlchen.accounting.annual import engine, service
+from rotkehlchen.api import rest
 from rotkehlchen.api.v1.schemas import AnnualCloseCalculateSchema
 from rotkehlchen.concurrency import TaskCancelledError
 from rotkehlchen.constants.assets import A_WETH
 from rotkehlchen.db.history_events import DBHistoryEvents
+from rotkehlchen.db.settings import ModifiableDBSettings
 from rotkehlchen.errors.asset import UnknownAsset
+from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.feature_flags import ROTKI_ACCOUNTING_UPDATE
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.logging import TRACE
+from rotkehlchen.tests.fixtures.rotkehlchen import patch_no_op_unlock
 from rotkehlchen.tests.utils.api import (
     api_url_for,
     assert_error_async_response,
@@ -36,6 +40,7 @@ from rotkehlchen.tests.utils.api import (
     assert_proper_sync_response_with_result,
     assert_simple_ok_response,
     wait_for_async_task,
+    wait_for_async_tasks,
 )
 from rotkehlchen.tests.utils.cost_basis_report import make_evm_event
 from rotkehlchen.types import Timestamp
@@ -43,7 +48,9 @@ from rotkehlchen.types import Timestamp
 if TYPE_CHECKING:
     from collections.abc import Generator
 
+    from rotkehlchen.api.result import ApiResult
     from rotkehlchen.api.server import APIServer
+    from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.drivers.sqlite import DBCursor
 
 pytestmark = pytest.mark.accounting_update
@@ -66,6 +73,21 @@ _SETTLEMENT: Final[dict[str, str | bool]] = {
     'ref': 'test:1', 'invoice': 'INV-1', 'date': '2024-02-29', 'currency': 'EUR',
     'amount': '10.00', 'booked_eur': '10.00', 'fee_booked': False,
 }
+
+
+@pytest.fixture(name='db_settings')
+def fixture_db_settings() -> dict[str, bool]:
+    return {'annual_close_enabled': True}
+
+
+def _set_annual_close(server: APIServer, enabled: bool) -> None:
+    settings_url = api_url_for(server, 'settingsresource')
+    result = assert_proper_sync_response_with_result(requests.put(
+        settings_url, json={'settings': {'annual_close_enabled': enabled}},
+    ))
+    assert result['annual_close_enabled'] is enabled
+    settings = assert_proper_sync_response_with_result(requests.get(settings_url))
+    assert settings['annual_close_enabled'] is enabled
 
 
 def _calculate(server: APIServer, **inputs: Any) -> dict[str, Any]:
@@ -581,6 +603,83 @@ def test_annual_close_concurrent_approval(rotkehlchen_api_server: APIServer) -> 
         status_code=HTTPStatus.CONFLICT,
         contained_in_msg='already approved',
     )
+
+
+@contextmanager
+def _pause_revision_write() -> Generator[Event]:
+    verified, resume = Event(), Event()
+    revision_write = service._revision_write
+
+    @contextmanager
+    def pause_before_write(database: DBHandler, access: object) -> Generator[DBCursor]:
+        verified.set()
+        assert resume.wait(timeout=10)
+        with revision_write(database, access) as cursor:
+            yield cursor
+
+    with patch.object(service, '_revision_write', pause_before_write):
+        try:
+            yield verified
+        finally:
+            resume.set()
+
+
+@pytest.mark.parametrize('reenable', [False, True])
+def test_annual_close_disable_during_approval(
+        rotkehlchen_api_server: APIServer,
+        reenable: bool,
+) -> None:
+    """Disable after checking the frozen draft but before opening the approval transaction."""
+    server = rotkehlchen_api_server
+    url = api_url_for(server, 'annualcloseresource')
+    draft = _calculate(server, year=2024)
+    selection = {'identifier': draft['identifier']}
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with _pause_revision_write() as verified:
+            approval = executor.submit(requests.post, url, json=selection)
+            assert verified.wait(timeout=10)
+            _set_annual_close(server, False)
+            if reenable:
+                _set_annual_close(server, True)
+        assert_error_response(
+            approval.result(timeout=10), status_code=HTTPStatus.NOT_FOUND,
+            contained_in_msg='Annual close is disabled',
+        )
+
+    if not reenable:
+        _set_annual_close(server, True)
+    assert assert_proper_sync_response_with_result(requests.get(url, params=selection)) == draft
+    assert assert_proper_sync_response_with_result(requests.post(
+        url, json=selection,
+    )) == draft | {'approved': True}
+
+
+@pytest.mark.parametrize('approve', [False, True])
+def test_annual_close_wal_disable(rotkehlchen_api_server: APIServer, approve: bool) -> None:
+    """A WAL reader can see the previous opt-in while the disable is still uncommitted."""
+    server = rotkehlchen_api_server
+    database = server.rest_api.rotkehlchen.data.db
+    url = api_url_for(server, 'annualcloseresource')
+    draft = _calculate(server, year=2024)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with _pause_revision_write() as verified:
+            with database.user_write() as cursor:
+                database.set_settings(cursor, ModifiableDBSettings(annual_close_enabled=False))
+                assert database.get_setting(cursor, 'annual_close_enabled') is False
+                operation = executor.submit(
+                    requests.post if approve else requests.put,
+                    url,
+                    json={'identifier': draft['identifier']} if approve else {'year': 2024},
+                )
+                assert verified.wait(timeout=10)
+            _set_annual_close(server, True)
+        assert_error_response(
+            operation.result(timeout=10), status_code=HTTPStatus.NOT_FOUND,
+            contained_in_msg='Annual close is disabled',
+        )
+
+    summaries = assert_proper_sync_response_with_result(requests.get(url))
+    assert len(summaries) == 1 and summaries[0]['approved'] is False
 
 
 def test_annual_close_superseded_draft(rotkehlchen_api_server: APIServer) -> None:
@@ -1118,6 +1217,195 @@ def test_annual_close_inconsistent_report(rotkehlchen_api_server: APIServer) -> 
     assert assert_proper_sync_response_with_result(requests.get(url))[0]['approved'] is False
 
 
+@pytest.mark.parametrize('revocation', [
+    'disabled', 'error', 'reenabled', 'build', 'unloaded', 'closed_db', 'shutdown',
+])
+def test_annual_close_revoked_task_outcome(
+        rotkehlchen_api_server: APIServer,
+        revocation: str,
+        monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The owner consumes a disabled outcome even when the result was ready before revocation."""
+    server = rotkehlchen_api_server
+    rest_api = server.rest_api
+    owner = {rest.CLIENT_ID_HEADER: 'annual-owner'}
+    private = 'fictional-private-reference'
+    inputs: dict[str, Any] = {'year': 2024, 'async_query': True}
+    if revocation == 'error':
+        inputs['settlements'] = [_SETTLEMENT | {'ref': private}]
+    else:
+        inputs['adjustments_csv'] = (
+            f'{_ADJUSTMENTS_HEADER}1704067201,kraken,sample,,ETH,1,in,8,repair,income,{private}\n'
+        )
+    task_id = assert_ok_async_response(requests.put(
+        api_url_for(server, 'annualcloseresource'), json=inputs, headers=owner,
+    ))
+    wait_for_async_tasks(server, [task_id], headers=owner)
+    ready = rest_api.task_results[task_id]
+    if revocation == 'error':
+        assert private in ready.message
+    else:
+        assert ready.result['report']['journal'][0]['notes'] == private
+
+    url = api_url_for(server, 'specific_async_tasks_resource', task_id=task_id)
+    with monkeypatch.context() as changes:
+        if revocation == 'build':
+            changes.delenv(ROTKI_ACCOUNTING_UPDATE)
+        elif revocation == 'unloaded':
+            changes.setattr(rest_api.rotkehlchen, 'user_is_logged_in', False)
+        elif revocation == 'closed_db':
+            changes.setattr(rest_api.rotkehlchen.data, 'logged_in', False)
+        elif revocation == 'shutdown':
+            changes.setattr(rest_api, 'api_tasks_stop_reason', 'Cancelled due to shutdown')
+        else:
+            _set_annual_close(server, False)
+            if revocation == 'reenabled':
+                _set_annual_close(server, True)
+            elif revocation == 'disabled':
+                # Authorization must be independent of the logging flag.
+                task = next(t for t in rest_api.rotkehlchen.api_tasks if t.task_id == task_id)
+                changes.setattr(task, 'redact_api_payload', False)
+
+        assert_error_response(
+            requests.get(url, headers={rest.CLIENT_ID_HEADER: 'another-client'}),
+            status_code=HTTPStatus.NOT_FOUND, contained_in_msg='No task', result_exists=True,
+        )
+        response = requests.get(url, headers=owner)
+
+    assert private not in response.text
+    assert response.headers['Cache-Control'] == 'no-store'
+    assert assert_proper_sync_response_with_result(response) == {
+        'status': 'completed', 'status_code': HTTPStatus.NOT_FOUND,
+        'outcome': {
+            'result': None, 'message': 'Annual close is disabled', 'cause': FailureCause.NOT_FOUND,
+        },
+    }
+    assert_error_response(
+        requests.get(url, headers=owner),
+        status_code=HTTPStatus.NOT_FOUND, contained_in_msg='No task', result_exists=True,
+    )
+
+
+def test_annual_close_task_keeps_uninterrupted_access(rotkehlchen_api_server: APIServer) -> None:
+    """Unrelated settings and repeating the existing opt-in preserve an unread outcome."""
+    server = rotkehlchen_api_server
+    task_id = assert_ok_async_response(requests.put(
+        api_url_for(server, 'annualcloseresource'),
+        json={'year': 2024, 'async_query': True, 'notes': 'fictional memo'},
+    ))
+    wait_for_async_tasks(server, [task_id])
+    assert_proper_sync_response_with_result(requests.put(
+        api_url_for(server, 'settingsresource'), json={'settings': {'ui_floating_precision': 3}},
+    ))
+    _set_annual_close(server, True)
+    outcome = wait_for_async_task(server, task_id)
+    assert outcome['status_code'] == HTTPStatus.OK
+    assert outcome['result']['inputs']['notes'] == 'fictional memo'
+
+
+def test_annual_close_disable_during_poll(rotkehlchen_api_server: APIServer) -> None:
+    """A slow poll claims its result once and loses access if disabled while serializing."""
+    server = rotkehlchen_api_server
+    rest_api = server.rest_api
+    task_id = assert_ok_async_response(requests.put(
+        api_url_for(server, 'annualcloseresource'),
+        json={'year': 2024, 'async_query': True, 'notes': 'fictional-private-memo'},
+    ))
+    wait_for_async_tasks(server, [task_id])
+    url = api_url_for(server, 'specific_async_tasks_resource', task_id=task_id)
+    serializing, resume = Event(), Event()
+    check_access = rest_api.check_annual_close_access
+    serialize = rest._serialize_task_outcome
+
+    def unlocked_check() -> None:
+        assert rest_api.task_lock.acquire(blocking=False)
+        rest_api.task_lock.release()
+        assert check_access() is None
+
+    def pause_on_success(result: ApiResult) -> dict[str, Any]:
+        if result.status == HTTPStatus.OK:
+            serializing.set()
+            assert resume.wait(timeout=10)
+        return serialize(result)
+
+    with (
+        patch.object(rest_api, 'check_annual_close_access', side_effect=unlocked_check) as check,
+        patch.object(rest, '_serialize_task_outcome', side_effect=pause_on_success),
+        ThreadPoolExecutor(max_workers=1) as executor,
+    ):
+        poll = executor.submit(requests.get, url)
+        try:
+            assert serializing.wait(timeout=10)
+            check.assert_called_once()
+            assert_error_response(
+                requests.get(url, timeout=5), status_code=HTTPStatus.NOT_FOUND,
+                contained_in_msg='No task', result_exists=True,
+            )
+            _set_annual_close(server, False)
+        finally:
+            resume.set()
+        response = poll.result(timeout=10)
+
+    assert 'fictional-private-memo' not in response.text
+    completed = assert_proper_sync_response_with_result(response)
+    assert completed['status_code'] == HTTPStatus.NOT_FOUND
+    assert completed['outcome']['message'] == 'Annual close is disabled'
+
+
+@pytest.mark.parametrize('queued', [True, False])
+@pytest.mark.parametrize('reenable', [True, False])
+def test_annual_close_disable_before_save(
+        rotkehlchen_api_server: APIServer,
+        queued: bool,
+        reenable: bool,
+) -> None:
+    """A disable before the worker starts or before it acquires the writer prevents a save."""
+    server = rotkehlchen_api_server
+    url = api_url_for(server, 'annualcloseresource')
+    paused, resume = Event(), Event()
+    run = server.rest_api._do_query_async
+    calculate = engine.calculate
+
+    def wait() -> None:
+        paused.set()
+        assert resume.wait(timeout=10)
+
+    def start_worker(*args: Any, **kwargs: Any) -> None:
+        if queued:
+            wait()
+        run(*args, **kwargs)
+
+    def calculate_and_wait(**kwargs: Any) -> dict[str, Any]:
+        result = calculate(**kwargs)
+        wait()
+        return result
+
+    with (
+        patch.object(server.rest_api, '_do_query_async', start_worker),
+        patch.object(engine, 'calculate', side_effect=calculate_and_wait) as calculation,
+    ):
+        task_id = assert_ok_async_response(requests.put(url, json={
+            'year': 2024, 'async_query': True,
+        }))
+        try:
+            assert paused.wait(timeout=10)
+            _set_annual_close(server, False)
+            if reenable:
+                _set_annual_close(server, True)
+        finally:
+            resume.set()
+        assert_error_async_response(
+            wait_for_async_task(server, task_id),
+            status_code=HTTPStatus.NOT_FOUND,
+            contained_in_msg='Annual close is disabled',
+        )
+        assert calculation.call_count == (0 if queued else 1)
+
+    if not reenable:
+        _set_annual_close(server, True)
+    assert assert_proper_sync_response_with_result(requests.get(url)) == []
+
+
 def test_annual_close_cancel_during_save(rotkehlchen_api_server: APIServer) -> None:
     """Cancellation after reserving a revision ID must roll back the entire draft."""
     url = api_url_for(rotkehlchen_api_server, 'annualcloseresource')
@@ -1277,6 +1565,7 @@ def test_annual_close_debug_logging(
     assert 'json_data=redacted' in caplog.text
     assert 'result=redacted' in caplog.text
     assert 'UPDATE annual_close_revisions SET inputs_json=' in caplog.text
+    assert 'annual_close_enabled' not in caplog.text
     assert 'result={"result": true, "message": ""}' in caplog.text
     # pytest attaches capture handlers even to uvicorn.access, disabled in APIServer.start.
     assert all(
@@ -1484,22 +1773,32 @@ def test_annual_close_identifiers(rotkehlchen_api_server: APIServer) -> None:
     )) == draft
 
 
-@pytest.mark.parametrize('start_with_logged_in_user', [False, True])
+@pytest.mark.parametrize(('start_with_logged_in_user', 'accounting_enabled', 'db_settings'), [
+    (False, False, None),
+    (True, False, {'annual_close_enabled': True}),
+    (True, True, None),
+], ids=['logged_out', 'build_disabled', 'profile_disabled'])
 def test_annual_close_access_before_validation(
         rotkehlchen_api_server: APIServer,
         start_with_logged_in_user: bool,
+        accounting_enabled: bool,
         monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A disabled close must not parse, look up an asset or enqueue work before refusing."""
-    monkeypatch.delenv(ROTKI_ACCOUNTING_UPDATE)
+    if not accounting_enabled:
+        monkeypatch.delenv(ROTKI_ACCOUNTING_UPDATE)
     url = api_url_for(rotkehlchen_api_server, 'annualcloseresource')
+    rest_api = rotkehlchen_api_server.rest_api
     with (
+        patch.object(
+            rest_api, 'check_annual_close_access', wraps=rest_api.check_annual_close_access,
+        ) as access,
         patch.object(Request, 'get_json', autospec=True, side_effect=Request.get_json) as decode,
         patch.object(parser, 'parse', wraps=parser.parse) as parse,
         patch.object(
             GlobalDBHandler, 'asset_id_exists', wraps=GlobalDBHandler.asset_id_exists,
         ) as lookup,
-        patch.object(rotkehlchen_api_server.rest_api, '_query_async') as enqueue,
+        patch.object(rest_api, '_query_async') as enqueue,
     ):
         responses = (
             requests.get(url, params={'identifier': 'bad'}),
@@ -1530,6 +1829,7 @@ def test_annual_close_access_before_validation(
     parse.assert_not_called()
     lookup.assert_not_called()
     enqueue.assert_not_called()
+    assert access.call_count == (len(responses) if accounting_enabled else 0)
 
 
 @pytest.mark.parametrize('start_with_logged_in_user', [False, True])
@@ -1540,24 +1840,97 @@ def test_annual_close_access(
 ) -> None:
     if start_with_logged_in_user:
         monkeypatch.delenv(ROTKI_ACCOUNTING_UPDATE)
-    url = api_url_for(rotkehlchen_api_server, 'annualcloseresource')
+    _assert_annual_close_denied(rotkehlchen_api_server, logged_in=start_with_logged_in_user)
+
+
+def _assert_annual_close_denied(
+        server: APIServer,
+        identifier: int = 1,
+        logged_in: bool = True,
+) -> None:
+    url = api_url_for(server, 'annualcloseresource')
     for response in (
             requests.get(url),
-            requests.get(url, params={'identifier': 1}),
+            requests.get(url, params={'identifier': identifier}),
+            requests.put(url, json={'year': 2024}),
             requests.put(url, json={'year': 2024, 'async_query': True}),
             requests.post(
-                api_url_for(rotkehlchen_api_server, 'annualclosepreviewresource'),
+                api_url_for(server, 'annualclosepreviewresource'),
                 json={'year': 2024, 'payments_csv': 'External ID\nfictional-id\n'},
             ),
-            requests.post(url, json={'identifier': 1}),
-            requests.get(api_url_for(
-                rotkehlchen_api_server, 'annualcloseexportresource', identifier=1,
-            )),
+            requests.post(url, json={'identifier': identifier}),
+            requests.get(api_url_for(server, 'annualcloseexportresource', identifier=identifier)),
     ):
         assert_error_response(
             response,
-            status_code=(
-                HTTPStatus.NOT_FOUND if start_with_logged_in_user else HTTPStatus.UNAUTHORIZED
-            ),
-            contained_in_msg='disabled' if start_with_logged_in_user else 'No user',
+            status_code=HTTPStatus.NOT_FOUND if logged_in else HTTPStatus.UNAUTHORIZED,
+            contained_in_msg='Annual close is disabled' if logged_in else 'No user',
         )
+        assert response.headers['Cache-Control'] == 'no-store'
+
+
+@pytest.mark.parametrize('db_settings', [None])
+def test_annual_close_profile_opt_in(rotkehlchen_api_server: APIServer) -> None:
+    """Access follows the profile setting, independently of draft and approved revisions."""
+    server = rotkehlchen_api_server
+    url = api_url_for(server, 'annualcloseresource')
+    initial = assert_proper_sync_response_with_result(requests.get(
+        api_url_for(server, 'settingsresource'),
+    ))
+    assert initial['annual_close_enabled'] is False
+    _assert_annual_close_denied(server)
+    _set_annual_close(server, True)
+    assert assert_proper_sync_response_with_result(requests.get(url)) == []
+    approved = assert_proper_sync_response_with_result(requests.post(
+        url, json={'identifier': _calculate(server, year=2023)['identifier']},
+    ))
+    draft = _calculate(server, year=2024, parent_id=approved['identifier'], async_query=True)
+    _set_annual_close(server, False)
+    _assert_annual_close_denied(server, identifier=draft['identifier'])
+    _set_annual_close(server, True)
+    summaries = assert_proper_sync_response_with_result(requests.get(url))
+    assert [row['identifier'] for row in summaries] == [
+        draft['identifier'], approved['identifier'],
+    ]
+    for saved in (approved, draft):
+        assert assert_proper_sync_response_with_result(requests.get(
+            url, params={'identifier': saved['identifier']},
+        )) == saved
+
+
+def test_annual_close_profile_isolation(
+        rotkehlchen_api_server: APIServer,
+        username: str,
+        db_password: str,
+) -> None:
+    """An opted-in profile grants no access to the next user of this backend."""
+    server = rotkehlchen_api_server
+    draft = _calculate(server, year=2024)
+    current_user = api_url_for(server, 'usersbynameresource', name=username)
+    assert_simple_ok_response(requests.patch(current_user, json={'action': 'logout'}))
+    with ExitStack() as stack:
+        patch_no_op_unlock(server.rest_api.rotkehlchen, stack, should_mock_settings=False)
+        other = assert_proper_sync_response_with_result(requests.put(
+            api_url_for(server, 'usersresource'),
+            json={
+                'name': 'other-profile', 'password': db_password,
+                'initial_settings': {'submit_usage_analytics': False},
+            },
+        ))
+        assert other['settings']['annual_close_enabled'] is False
+        _assert_annual_close_denied(server)
+        _set_annual_close(server, True)
+        url = api_url_for(server, 'annualcloseresource')
+        assert assert_proper_sync_response_with_result(requests.get(url)) == []
+        _set_annual_close(server, False)
+        assert_simple_ok_response(requests.patch(
+            api_url_for(server, 'usersbynameresource', name='other-profile'),
+            json={'action': 'logout'},
+        ))
+        original = assert_proper_sync_response_with_result(requests.post(
+            current_user, json={'password': db_password, 'sync_approval': 'unknown'},
+        ))
+    assert original['settings']['annual_close_enabled'] is True
+    assert assert_proper_sync_response_with_result(requests.get(
+        url, params={'identifier': draft['identifier']},
+    )) == draft

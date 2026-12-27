@@ -11,6 +11,7 @@ TREATMENTS: Final = (
     'income', 'expense', 'payment', 'neutral', 'exclude', 'grant', 'donation', 'invoiced',
 )
 OVERRIDE_TREATMENTS: Final = (*TREATMENTS, 'receipt_units')
+ANNUAL_CLOSE_DISABLED: Final = 'Annual close is disabled'
 UNPAIRED_CONVERSION: Final = 'Expected a one-to-one conversion in this group.'
 
 

@@ -16,8 +16,22 @@ including ``Infinity``, ``-Infinity`` and ``NaN``. Zero remains valid.
 Annual close revisions
 ----------------------
 
-With ``ROTKI_ACCOUNTING_UPDATE=True``, authenticated clients can calculate a UTC
-year in EUR with ``PUT /api/1/annual-close``, optionally as a task. Each calculation
+Annual close requires both ``ROTKI_ACCOUNTING_UPDATE=True`` and a per-profile
+opt-in. Login and ``GET /api/1/settings`` return ``annual_close_enabled``, which
+defaults to false even for profiles with saved revisions. Enable it with
+``PUT /api/1/settings`` and ``{"settings":{"annual_close_enabled":true}}``.
+When either switch is off, annual endpoints return HTTP 404 after authentication
+and before input validation. Disabling preserves all revisions for later access
+and leaves daily PnL and accounting caches unchanged. Disabling the setting
+invalidates pending calculations and approvals that have yet to acquire the
+database writer, even after re-enabling. It also revokes unread annual task
+results. The owner's next poll of a completed task returns HTTP 200 with
+``status_code: 404`` and ``Annual close is disabled``, withholding both report
+data and original errors. PnL debug imports leave the profile's opt-in unchanged.
+Partial settings updates also preserve an omitted ``address_name_priority``.
+
+Authenticated clients can calculate a UTC year in EUR with
+``PUT /api/1/annual-close``, optionally as a task. Each calculation
 creates a revision with its own opening, mappings, prices, classification rules,
 overrides, invoice settlements, adjustments and memo. As in cost basis replay,
 same-chain EVM transaction groups with matching timestamps use the verified
@@ -71,8 +85,8 @@ derive their order from ``reference`` and omit ``extrinsic_index``. Same-second
 movements follow numeric chain order with fees last within each extrinsic.
 ``kusama.csv`` includes the index as its last column, blank for rewards.
 The annual close API redacts uploads even on routing errors and marks responses
-``Cache-Control: no-store``. Authentication and the accounting feature check
-precede input validation. SQL traces redact bindings throughout annual requests
+``Cache-Control: no-store``. Authentication and both access checks precede
+input validation. SQL traces redact bindings throughout annual requests
 and their background calculations.
 
 For cached conversions via USD, both the asset price and the exchange rate

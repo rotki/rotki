@@ -1721,6 +1721,7 @@ Getting or modifying settings
               "last_data_migration": 30,
               "cost_basis_method": "fifo",
               "wallet_based_cost_tracking": false,
+              "annual_close_enabled": false,
               "lp_profit_calculation_method": "value",
               "oracle_penalty_threshold_count": 5,
               "oracle_penalty_duration": 1800,
@@ -1770,6 +1771,7 @@ Getting or modifying settings
    :resjson int ssf_graph_multiplier: A multiplier to the snapshot saving frequency for zero amount graphs. Originally 0 by default. If set it denotes the multiplier of the snapshot saving frequency at which to insert 0 save balances for a graph between two saved values.
    :resjson string cost_basis_method: Selects the order or averaging method for acquisition lots (fifo, lifo, hifo or acb).
    :resjson boolean wallet_based_cost_tracking: Set through the settings endpoint. History-based accounting pools wallet and exchange holdings by asset by default (false). When true, disposals use the lots of the originating account. Matched transfers carry acquisition dates and costs. Changing the setting invalidates the full cost basis history.
+   :resjson bool annual_close_enabled: Whether this profile has opted into `Annual close revisions`_. Defaults to false, including for profiles with saved revisions. Login returns the same setting. The server must also have ``ROTKI_ACCOUNTING_UPDATE=True``.
    :resjson string lp_profit_calculation_method: Set through the settings endpoint. The default ``value`` compares withdrawals in the main currency with the entry value attributable to the burned shares. ``token`` compares quantities of matching, non-rebasing assets. ``hybrid`` chooses one method per exit using the comparability rule under Liquidity pools.
    :resjson bool have_premium: Whether the user has an active premium subscription. Read only.
    :resjson int last_data_migration: The last data migration that ran on the database. Read only.
@@ -1858,6 +1860,7 @@ Getting or modifying settings
    :reqjson bool[optional] calculate_past_cost_basis: Whether events before the report period are processed too, so that assets bought earlier and sold inside it have a cost basis.
    :reqjson bool[optional] include_fees_in_cost_basis: Whether fees paid on a trade are added to the cost basis of the asset instead of counting as a separate expense.
    :reqjson bool[optional] use_asset_collections_in_cost_basis: Whether the assets of a collection, such as a token and its bridged versions, share one cost basis.
+   :reqjson bool[optional] annual_close_enabled: Enable or disable annual close for the current profile. This preserves existing revisions, daily PnL and cached accounting results.
    :reqjson bool[optional] treat_eth2_as_eth: Whether staked ETH is treated as the same asset as ETH.
    :reqjson bool[optional] eth_staking_taxable_after_withdrawal_enabled: Whether ETH staking rewards are taxable only once withdrawals are enabled.
    :reqjson bool[optional] display_date_in_localtime: Whether dates are displayed in local time instead of UTC.
@@ -2408,6 +2411,14 @@ Async tasks belong to the client that spawned them. A client identifies itself w
 .. http:get:: /api/(version)/tasks/(task_id)
 
    By querying this endpoint with a particular task identifier you can get the result of the task if it has finished and the result has not yet been queried. If the result is still in progress or if the result is not found appropriate responses are returned.
+
+   The server checks access to a completed annual close again when the client
+   collects its result. If access has been revoked, the owning client receives
+   HTTP 200 with ``status: "completed"`` and ``status_code: 404``. The outcome
+   contains only ``{"result": null, "message": "Annual close is disabled", "cause": "not_found"}``.
+   This consumes the result, including any original error details. A second
+   poll or a poll by another client returns HTTP 404. Another client cannot
+   consume the owner's result.
 
    **Example Request**:
 
@@ -8857,6 +8868,7 @@ Import PnL report debug data
 
    Doing a PUT on the PnL report debug endpoint with a path to the debug PnL json file will import the history events, settings and ignored action identifiers.
    Doing a PATCH on the PnL report debug endpoint with the debug PnL json file will import the history events, settings and ignored action identifiers uploaded as multipart/form-data.
+   Both methods preserve the receiving profile's ``annual_close_enabled`` preference.
 
 
    **Example Request**:
@@ -15165,9 +15177,23 @@ Export the PnL report of history events
 Annual close revisions
 ======================
 
-These endpoints require a logged-in user and ``ROTKI_ACCOUNTING_UPDATE=True``.
-The server checks authentication first. When the feature is disabled, a
-logged-in request returns HTTP 404 before JSON decoding or schema validation.
+Annual close is part of history-based accounting and is off by default for each
+profile. To opt in, send ``{"settings":{"annual_close_enabled":true}}`` to
+``PUT /api/1/settings``. Read the preference from ``GET /api/1/settings`` or the
+``settings`` object returned at login. Setting it to false hides all drafts and
+approvals until the profile opts in again. Toggling it leaves daily PnL and
+cached accounting results unchanged.
+
+All annual close endpoints require authentication, ``ROTKI_ACCOUNTING_UPDATE=True``
+on the server and ``annual_close_enabled=true`` for the logged-in profile, in
+that order. If either switch is off, authenticated requests return HTTP 404
+with ``Annual close is disabled`` before JSON decoding or schema validation.
+Calculations and approvals check the setting again inside the write transaction.
+Disabling the setting before the operation acquires the writer prevents the
+save, even if the profile opts in again before the operation resumes. Disabling
+also revokes unread task results. After opting in again, use
+``GET /api/1/annual-close`` to retrieve revisions that were already saved.
+
 Each calculation saves a new revision in the encrypted user database. Its inputs,
 prices, journal and results stay fixed when history, mappings or prices change.
 All timestamps are Unix seconds in UTC. Quantities and monetary values are decimal
@@ -15249,7 +15275,7 @@ asynchronous tasks.
    :statuscode 200: The summaries or selected detail.
    :statuscode 400: Invalid identifier.
    :statuscode 401: No user is logged in.
-   :statuscode 404: Accounting update disabled or revision missing.
+   :statuscode 404: Annual close disabled on the server or for this profile, or revision missing.
    :statuscode 409: The stored revision is incomplete or inconsistent.
 
 .. http:post:: /api/(version)/annual-close/preview
@@ -15351,7 +15377,7 @@ asynchronous tasks.
    :statuscode 200: Proposed records and counts for the selected source.
    :statuscode 400: Invalid source selection, CSV, required column or account information.
    :statuscode 401: No user is logged in.
-   :statuscode 404: Accounting update disabled.
+   :statuscode 404: Annual close disabled on the server or for this profile.
 
 .. http:put:: /api/(version)/annual-close
 
@@ -15480,7 +15506,7 @@ asynchronous tasks.
    :statuscode 200: Saved draft detail or a task ID for an asynchronous calculation.
    :statuscode 400: Invalid inputs, opening or parent. No revision is saved.
    :statuscode 401: No user is logged in.
-   :statuscode 404: Accounting update disabled.
+   :statuscode 404: Annual close disabled on the server or for this profile.
    :statuscode 409: The parent is stale or a report is incomplete or inconsistent.
 
 .. http:post:: /api/(version)/annual-close
@@ -15500,7 +15526,7 @@ asynchronous tasks.
    :statuscode 200: The same detail with ``approved`` set to true.
    :statuscode 400: Invalid request.
    :statuscode 401: No user is logged in.
-   :statuscode 404: Accounting update disabled or revision missing.
+   :statuscode 404: Annual close disabled on the server or for this profile, or revision missing.
    :statuscode 409: Already approved, invalid report, blocking issues, changed history or stale parent.
 
 .. http:get:: /api/(version)/annual-close/(identifier)/export
@@ -15536,7 +15562,7 @@ asynchronous tasks.
    :statuscode 200: ZIP bytes without a JSON wrapper.
    :statuscode 400: Invalid identifier.
    :statuscode 401: No user is logged in.
-   :statuscode 404: Accounting update disabled or revision missing.
+   :statuscode 404: Annual close disabled on the server or for this profile, or revision missing.
    :statuscode 409: The stored revision is incomplete or inconsistent.
 
 

@@ -306,6 +306,7 @@ def test_export_corrected_opening(detail: dict[str, Any]) -> None:
         ]
 
 
+@pytest.mark.parametrize('db_settings', [{'annual_close_enabled': True}])
 @pytest.mark.parametrize(('asset', 'places'), [('EUR', 78), ('EUR', 80), ('ETH', 80)])
 def test_approved_units_roll_over_in_csv_and_parent(database, asset: str, places: int) -> None:
     """A small receipt following a large one must survive approval and both opening methods."""

@@ -29,7 +29,10 @@ if TYPE_CHECKING:
     from rotkehlchen.api.server import APIServer
     from rotkehlchen.db.dbhandler import DBHandler
 
-pytestmark = pytest.mark.accounting_update
+pytestmark = [
+    pytest.mark.accounting_update,
+    pytest.mark.parametrize('db_settings', [{'annual_close_enabled': True}]),
+]
 
 _START: Final = 1704067200
 _END: Final = 1735689600

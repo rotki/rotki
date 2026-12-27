@@ -9,6 +9,7 @@ from sqlcipher3 import dbapi2 as sqlcipher
 from rotkehlchen.accounting.annual import service
 from rotkehlchen.constants.misc import USERDB_NAME
 from rotkehlchen.db.utils import protect_password_sqlcipher
+from rotkehlchen.errors.misc import NotFoundError
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -16,7 +17,21 @@ if TYPE_CHECKING:
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.drivers.sqlite import DBCursor
 
-pytestmark = pytest.mark.accounting_update
+pytestmark = [
+    pytest.mark.accounting_update,
+    pytest.mark.parametrize('db_settings', [{'annual_close_enabled': True}]),
+]
+
+
+def test_annual_close_existing_revisions_do_not_enable_approval(database: DBHandler) -> None:
+    """A profile with drafts from before the setting existed still needs to opt in."""
+    draft = service.calculate_revision(database, {'year': 2024})
+    with database.user_write() as cursor:
+        cursor.execute("DELETE FROM settings WHERE name='annual_close_enabled'")
+        assert database.get_settings(cursor).annual_close_enabled is False
+    with pytest.raises(NotFoundError, match='Annual close is disabled'):
+        service.approve_revision(database, draft['identifier'])
+    assert service.get_revision(database, draft['identifier']) == draft
 
 
 def test_annual_close_verifies_each_snapshot_once_before_writing(database: DBHandler) -> None:

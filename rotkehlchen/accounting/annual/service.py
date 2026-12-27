@@ -1,6 +1,7 @@
 """Persist annual closes independently of live history and its derived accounting data."""
 import json
 from collections import defaultdict
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from decimal import DecimalException
 from hashlib import sha256
@@ -9,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Final
 from rotkehlchen.accounting.annual import engine
 from rotkehlchen.accounting.annual.quantities import adjust_units, net_pnl, sum_units
 from rotkehlchen.accounting.annual.reconciliation import compare_revisions
+from rotkehlchen.accounting.annual.types import ANNUAL_CLOSE_DISABLED
 from rotkehlchen.concurrency import checkpoint
 from rotkehlchen.constants import ZERO
 from rotkehlchen.errors.misc import InputError, NotFoundError
@@ -16,7 +18,7 @@ from rotkehlchen.fval import FVal
 from rotkehlchen.utils.misc import ts_now
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Generator
 
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.drivers.sqlite import DBConnection, DBCursor
@@ -563,13 +565,28 @@ def _recheck_parents(
                 raise AnnualCloseConflict('Annual close parent changed. Recalculate the close.')
 
 
+@contextmanager
+def _revision_write(database: DBHandler, access: object) -> Generator[DBCursor]:
+    """A disable during calculation or verification invalidates even a later re-enabled close."""
+    with database.user_write() as cursor:
+        if (
+                not database.get_setting(cursor, 'annual_close_enabled') or
+                access is not database.annual_close_access
+        ):
+            raise NotFoundError(ANNUAL_CLOSE_DISABLED)
+        yield cursor
+
+
 def calculate_revision(
         database: DBHandler,
         inputs: dict[str, Any],
         *,
+        access: object | None = None,
         before_commit: Callable[[], None] = checkpoint,
 ) -> dict[str, Any]:
     """Run the engine outside the write transaction and recheck the selected parent at insert."""
+    if access is None:
+        access = database.annual_close_access
     _validate_unicode(inputs)
     if _CHECKSUM_KEY in inputs:
         raise InputError('Annual close checksums cannot be supplied by the caller')
@@ -608,7 +625,7 @@ def calculate_revision(
 
     report_prefix = json.dumps(report, separators=(',', ':'), allow_nan=False).removesuffix('}')
     checkpoint()
-    with database.user_write() as cursor:
+    with _revision_write(database, access) as cursor:
         _recheck_parents(cursor, inputs['year'], parent_id, seals, changes)
         # Obtain the SQLite-assigned ID before sealing the JSON in the same transaction.
         summary = _summary(cursor.execute(
@@ -635,8 +652,15 @@ def calculate_revision(
     return summary | {'inputs': inputs, 'report': report}
 
 
-def approve_revision(database: DBHandler, identifier: int) -> dict[str, Any]:
+def approve_revision(
+        database: DBHandler,
+        identifier: int,
+        *,
+        access: object | None = None,
+) -> dict[str, Any]:
     """Only the approval bit may change. Concurrent approvals compete for that one transition."""
+    if access is None:
+        access = database.annual_close_access
     changes = _writer_state(database.conn)
     seals: dict[int, tuple[Any, ...]] = {}
     with database.conn.read_ctx() as cursor:
@@ -647,7 +671,7 @@ def approve_revision(database: DBHandler, identifier: int) -> dict[str, Any]:
         if detail['parent_id'] is not None:
             _read_parent(cursor, detail['year'], detail['parent_id'], seals)
 
-    with database.user_write() as cursor:
+    with _revision_write(database, access) as cursor:
         if (current := _revision_row(cursor, identifier)) != row:
             if _summary(current[:-2])['approved']:
                 raise AnnualCloseConflict(

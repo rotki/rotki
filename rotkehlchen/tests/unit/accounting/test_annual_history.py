@@ -116,6 +116,7 @@ def _eth_report(database: DBHandler, *, principal: bool = False) -> dict[str, An
     }, previous=None)
 
 
+@pytest.mark.parametrize('db_settings', [{'annual_close_enabled': True}])
 def test_annual_order_at_shared_block_time(database: DBHandler) -> None:
     """A later block's payment can spend an earlier grant even if its group sorts first."""
     debit = _event('a-payment', HistoryEventType.SPEND, HistoryEventSubType.PAYMENT)

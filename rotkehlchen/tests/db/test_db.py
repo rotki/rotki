@@ -632,6 +632,7 @@ def test_writing_fetching_data(data_dir, username, sql_vm_instructions_cb):
         'auto_create_profit_events': DEFAULT_AUTO_CREATE_PROFIT_EVENTS,
         'use_asset_collections_in_cost_basis': DEFAULT_USE_ASSET_COLLECTIONS_IN_COST_BASIS,
         'wallet_based_cost_tracking': False,
+        'annual_close_enabled': False,
         'internal_txs_to_repull': DEFAULT_INTERNAL_TXS_TO_REPULL,
         'internal_tx_conflict_repull_frequency': DEFAULT_INTERNAL_TX_CONFLICT_REPULL_FREQUENCY,
         'mcp_privacy_mode': DEFAULT_MCP_PRIVACY_MODE,
@@ -2437,6 +2438,7 @@ def test_startup_early_v54_annual_close(
         assert cursor.execute('SELECT policy FROM annual_close_revisions').fetchone() == (
             'annual_reset',
         )
+        assert database.get_setting(cursor, 'annual_close_enabled') is False
 
 
 def test_db_schema_sanity_check(database: DBHandler, caplog) -> None:

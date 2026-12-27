@@ -78,6 +78,8 @@ class DebugHistoryImporter:
             return False, error_msg, {}
 
         log.debug('Trying to add settings')
+        # A PnL debug file cannot opt the receiving profile in or out of annual close.
+        debug_data['settings'].pop('annual_close_enabled', None)
         try:
             settings = ModifiableSettingsSchema().load(debug_data['settings'], unknown=EXCLUDE)
             # The API schema does not accept frontend_settings, but a debug import restores it

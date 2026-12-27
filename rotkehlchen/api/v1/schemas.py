@@ -200,7 +200,6 @@ from rotkehlchen.types import (
     CHAINS_WITH_TRANSACTION_DECODERS,
     CHAINS_WITH_TRANSACTIONS,
     CHAINS_WITH_TX_DECODING,
-    DEFAULT_ADDRESS_NAME_PRIORITY,
     EVM_CHAIN_IDS_WITH_TRANSACTIONS,
     EVM_CHAINS_WITH_TRANSACTIONS,
     NON_EVM_CHAINS,
@@ -2327,7 +2326,7 @@ class ModifiableSettingsSchema(Schema):
         # validate against all sources and not the defaults, since some sources
         # (e.g. gns_names) are valid but not part of the default priority list
         validate=webargs.validate.OneOf(choices=get_args(AddressNameSource)),
-    ), load_default=DEFAULT_ADDRESS_NAME_PRIORITY)
+    ), load_default=None, allow_none=False)
     include_fees_in_cost_basis = fields.Boolean(load_default=None)
     infer_zero_timed_balances = fields.Boolean(load_default=None)
     query_retry_limit = fields.Integer(
@@ -2370,6 +2369,7 @@ class ModifiableSettingsSchema(Schema):
     auto_create_profit_events = fields.Boolean(load_default=None)
     use_asset_collections_in_cost_basis = fields.Boolean(load_default=None)
     wallet_based_cost_tracking = fields.Boolean(load_default=None)
+    annual_close_enabled = fields.Boolean(load_default=None)
     ask_user_upon_size_discrepancy = fields.Boolean(load_default=None)
     auto_detect_tokens = fields.Boolean(load_default=None)
     csv_export_delimiter = EmptyAsNoneStringField(
@@ -2513,6 +2513,7 @@ class ModifiableSettingsSchema(Schema):
             auto_create_profit_events=data['auto_create_profit_events'],
             use_asset_collections_in_cost_basis=data['use_asset_collections_in_cost_basis'],
             wallet_based_cost_tracking=data['wallet_based_cost_tracking'],
+            annual_close_enabled=data['annual_close_enabled'],
             internal_txs_to_repull=data['internal_txs_to_repull'],
             internal_tx_conflict_repull_frequency=data['internal_tx_conflict_repull_frequency'],
             mcp_privacy_mode=data['mcp_privacy_mode'],
