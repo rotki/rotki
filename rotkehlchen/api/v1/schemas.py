@@ -3302,6 +3302,16 @@ class LidoCsmNodeOperatorSchema(Schema):
         return data
 
 
+class EvmTransactionsImportSchema(AsyncQueryArgumentSchema):
+    evm_chain = EvmChainNameField(required=True, limit_to=list(EVM_CHAIN_IDS_WITH_TRANSACTIONS))
+    address = EvmAddressField(required=True)
+    files = fields.List(
+        FileField(allowed_extensions=('.csv', '.CSV')),
+        required=True,
+        validate=validate.Length(min=1),
+    )
+
+
 class DataImportPreflightSchema(Schema):
     source = SerializableEnumField(enum_class=DataImportSource, required=True)
     file = FileField(required=True, allowed_extensions=('.csv',))

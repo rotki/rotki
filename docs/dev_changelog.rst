@@ -7,6 +7,18 @@ This changelog documents API changes, schema modifications, and other developer-
 Unreleased
 ==========
 
+EVM explorer CSV imports
+------------------------
+
+Added ``POST /api/1/import/evm`` for one tracked ``address``, an ``evm_chain`` and repeated
+multipart ``files``. The result separates per-file row counts from parent lookups and
+reports failed, pending and protected transaction hashes. The ``evm_csv_import`` progress
+update reports the fetching and decoding phases.
+
+User DB v54 stores partial internal payments in ``evm_internal_transfers_csv`` with the
+source explorer and occurrence count. These payments have a null ``trace_id`` in transaction
+diagnostics. They do not mark a parent trace or account history range complete.
+
 EigenPod withdrawals
 --------------------
 
