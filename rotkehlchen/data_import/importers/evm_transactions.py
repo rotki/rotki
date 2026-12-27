@@ -1,4 +1,4 @@
-"""Explorer files discover parents and provide partial, address-scoped native payments."""
+"""Explorer files identify parent transactions and supply address-scoped internal transactions."""
 import logging
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
@@ -27,7 +27,6 @@ from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.serialization.deserialize import deserialize_evm_address
 from rotkehlchen.types import (
     ChainID,
-    EvmImportedInternalTransfer,
     EVMTxHash,
     deserialize_evm_tx_hash,
 )
@@ -239,10 +238,10 @@ class EvmTransactionsImporter:
                     (tx_id, self.address),
                 )
                 new_mapping = cursor.rowcount == 1
-                new_payments = self._record_rows(
+                new_internals = self._record_rows(
                     cursor, tx_id, accepted, new_parent=new_mapping or receipt is None,
                 )
-                if new_mapping or new_payments:
+                if new_mapping or new_internals:
                     redecode[tx_id] = tx_hash
 
             protected = self.dbtx.flag_transactions_for_redecoding(cursor, redecode, self.chain_id)
@@ -337,16 +336,16 @@ class EvmTransactionsImporter:
             rows: list[ExplorerRow],
             new_parent: bool,
     ) -> bool:
-        """Rows arrive in file order. Count repeated payments within each file independently."""
+        """Count repeated internal transactions separately within each file."""
         changed = False
         discovered: set[str] = set()
         for file_index, entries in groupby(rows, key=attrgetter('file_index')):
             report = self.result.files[file_index]
             if report.kind == 'internal':
-                transfers: Counter[EvmImportedInternalTransfer] = Counter(
+                transfers: Counter[tuple[str, str, int]] = Counter(
                     row.transfer for row in entries if row.transfer is not None
                 )
-                added = self.dbtx.add_internal_transfers_from_csv(cursor, tx_id, transfers)
+                added = self.dbtx.add_internal_transactions_from_csv(cursor, tx_id, transfers)
                 report.imported += added
                 report.duplicates += transfers.total() - added
                 changed |= added > 0

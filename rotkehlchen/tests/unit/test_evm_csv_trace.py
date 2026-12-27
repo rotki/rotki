@@ -7,7 +7,7 @@ from rotkehlchen.chain.evm.decoding.rainbow.constants import RAINBOW_ROUTER_CONT
 from rotkehlchen.chain.evm.transactions import EvmTransactions
 from rotkehlchen.chain.evm.types import EvmIndexer
 from rotkehlchen.constants.assets import A_ETH
-from rotkehlchen.db.constants import TX_DECODED, TX_INTERNALS_QUERIED
+from rotkehlchen.db.constants import TX_DECODED, TX_INTERNALS_QUERIED, InternalTxSource
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.tests.unit.test_evm_csv_accounting import import_rainbow_swap
@@ -65,8 +65,9 @@ def test_csv_router_trace_during_decode(ethereum_manager: EthereumManager, previ
         assert {row[0] for row in cursor.execute('SELECT value FROM evm_tx_mappings')} == (
             {TX_DECODED} if preview else {TX_DECODED, TX_INTERNALS_QUERIED}
         )
-        assert cursor.execute('SELECT COUNT(*) FROM evm_internal_transactions').fetchone()[0] == (
-            0 if preview else len(trace)
+        assert cursor.execute('SELECT source FROM evm_internal_transactions').fetchall() == (
+            [(InternalTxSource.CSV.serialize_for_db(),)] if preview else
+            [(InternalTxSource.BLOCKSCOUT.serialize_for_db(),)] * len(trace)
         )
     assert [(e.asset, e.amount) for e in events if e.event_type == HistoryEventType.RECEIVE] == [
         (A_ETH, FVal('0.1')),

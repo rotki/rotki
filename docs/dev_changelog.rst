@@ -15,9 +15,10 @@ multipart ``files``. The result separates per-file row counts from parent lookup
 reports failed, pending and protected transaction hashes. The ``evm_csv_import`` progress
 update reports the fetching and decoding phases.
 
-User DB v54 stores partial internal payments in ``evm_internal_transfers_csv`` with the
-source explorer and occurrence count. These payments have a null ``trace_id`` in transaction
-diagnostics. They do not mark a parent trace or account history range complete.
+Imported internal transactions use the existing ``evm_internal_transactions`` table with
+``InternalTxSource.CSV`` (4). Negative trace IDs distinguish individual imported rows
+within a parent. Transaction diagnostics expose the source and report a null ``trace_id``
+for CSV rows. An import leaves the parent trace and account history range incomplete.
 
 EigenPod withdrawals
 --------------------

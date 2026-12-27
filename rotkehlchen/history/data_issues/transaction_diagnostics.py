@@ -19,7 +19,7 @@ from rotkehlchen.chain.evm.decoding.constants import ERC20_OR_ERC721_TRANSFER
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.assets import A_ETH
-from rotkehlchen.db.constants import HistoryEventLinkType, HistoryMappingState
+from rotkehlchen.db.constants import HistoryEventLinkType, HistoryMappingState, InternalTxSource
 from rotkehlchen.db.evmtx import DBEvmTx
 from rotkehlchen.db.filtering import (
     EvmTransactionsFilterQuery,
@@ -156,7 +156,8 @@ def _receipt_transfers(
             }.get(log.topics[0]) if log.topics else None,
         } for log in receipt.logs] if receipt else [],
         'internal_transfers': [{
-            'trace_id': tx.trace_id,
+            'trace_id': None if tx.source == InternalTxSource.CSV else tx.trace_id,
+            'source': tx.source.serialize(),
             'from_address': tx.from_address,
             'to_address': tx.to_address,
             'native_value_wei': str(tx.value),

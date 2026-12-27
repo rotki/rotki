@@ -63,7 +63,6 @@ from rotkehlchen.types import (
     SUPPORTED_EVM_CHAINS_TYPE,
     ChainID,
     ChecksumEvmAddress,
-    EvmImportedInternalTransfer,
     EvmInternalTransaction,
     EvmTransaction,
     EvmTransactionAuthorization,
@@ -79,7 +78,7 @@ logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence, ValuesView
+    from collections.abc import Mapping, Sequence, ValuesView
 
     from rotkehlchen.db.drivers.sqlite import DBCursor
     from rotkehlchen.types import EvmTxRangeType
@@ -331,44 +330,91 @@ class DBEvmTx(DBCommonTx[ChecksumEvmAddress, EvmTransaction, EVMTxHash, EvmTrans
             (parent_tx_hash, chain_id.serialize_for_db(), address, address),
         )
 
-    @staticmethod
-    def decoded_internal_payments(
+    def refresh_partial_internal_transactions(
+            self,
             cursor: DBCursor,
-            chain_id: ChainID,
-            hashes: set[EVMTxHash],
-    ) -> dict[int, tuple[EVMTxHash, Counter[tuple[str, str, str]]]]:
-        """Snapshot the payments being replaced, including decoded parents with none.
+            chain_id: SUPPORTED_CHAIN_IDS,
+            transactions: list[EvmInternalTransaction],
+            source: InternalTxSource,
+            address: ChecksumEvmAddress | None,
+            replaced: set[EVMTxHash],
+    ) -> None:
+        """Reconcile address-scoped indexer results with prior imports at write time.
 
-        A normal or token export can already have supplied the receipt and address mapping.
-        In that case the mapping alone won't trigger re-decoding when a sync finds a refund.
+        Indexer pages can overlap CSVs or split identical calls across pages. Keep the
+        previous count for each CSV-backed tuple until a full parent trace replaces it.
+        A decoded parent may have only a receipt and no internal transactions yet.
         """
-        payments: dict[int, tuple[EVMTxHash, Counter[tuple[str, str, str]]]] = {}
+        hashes = {tx.parent_tx_hash for tx in transactions}
+        decoded: dict[int, EVMTxHash] = {}
+        previous: defaultdict[int, Counter[tuple[str, str, int]]] = defaultdict(Counter)
+        imported: defaultdict[int, set[tuple[str, str, int]]] = defaultdict(set)
+        csv_source = InternalTxSource.CSV.serialize_for_db()
         for chunk, placeholders in get_query_chunks(list(hashes)):
-            for tx_id, tx_hash, sender, recipient, value in cursor.execute(
-                'SELECT t.identifier, t.tx_hash, i.from_address, i.to_address, i.value '
-                'FROM evm_transactions t JOIN evm_tx_mappings m ON m.tx_id=t.identifier '
+            for tx_id, tx_hash, marker, sender, recipient, value, origin in cursor.execute(
+                'SELECT t.identifier, t.tx_hash, m.tx_id, i.from_address, i.to_address, '
+                'i.value, i.source FROM evm_transactions t '
+                'LEFT JOIN evm_tx_mappings m ON m.tx_id=t.identifier AND m.value=? '
                 'LEFT JOIN evm_internal_transactions i ON i.parent_tx=t.identifier '
-                f'WHERE m.value=? AND t.chain_id=? AND t.tx_hash IN ({placeholders})',
+                f'WHERE t.chain_id=? AND t.tx_hash IN ({placeholders})',
                 (TX_DECODED, chain_id.serialize_for_db(), *chunk),
             ):
-                if tx_id not in payments:
-                    payments[tx_id] = (deserialize_evm_tx_hash(tx_hash), Counter())
+                if marker is not None and tx_id not in decoded:
+                    decoded[tx_id] = deserialize_evm_tx_hash(tx_hash)
                 if recipient is not None:
-                    payments[tx_id][1][sender, recipient, value] += 1
+                    key = (sender, recipient, int(value))
+                    previous[tx_id][key] += 1
+                    if origin == csv_source:
+                        imported[tx_id].add(key)
 
-        return payments
+        if imported:
+            cursor.executemany(
+                'DELETE FROM evm_internal_transactions WHERE parent_tx=? AND source=?',
+                [(tx_id, csv_source) for tx_id in imported],
+            )
+
+        for tx_hash in hashes - replaced:
+            if address is None:
+                self.delete_evm_internal_transactions_by_parent_tx_hash(cursor, tx_hash, chain_id)
+            else:
+                self.delete_evm_internal_transactions_by_parent_tx_hash_and_address(
+                    cursor, tx_hash, chain_id, address,
+                )
+        replaced.update(hashes)
+        self.add_evm_internal_transactions(cursor, transactions, None, source)
+
+        for tx_id, keys in imported.items():
+            self.add_internal_transactions_from_csv(
+                cursor, tx_id, {key: previous[tx_id][key] for key in sorted(keys)},
+            )
+
+        for ids, placeholders in get_query_chunks(list(decoded)):
+            for tx_id, sender, recipient, value in cursor.execute(
+                'SELECT parent_tx, from_address, to_address, value FROM evm_internal_transactions '
+                f'WHERE parent_tx IN ({placeholders}) AND to_address IS NOT NULL',
+                ids,
+            ):
+                previous[tx_id][sender, recipient, int(value)] -= 1
+
+        self.flag_transactions_for_redecoding(
+            write_cursor=cursor,
+            transactions={
+                tx_id: tx_hash for tx_id, tx_hash in decoded.items()
+                if any(previous[tx_id].values())
+            },
+            chain_id=chain_id,
+        )
 
     @staticmethod
-    def add_internal_transfers_from_csv(
+    def add_internal_transactions_from_csv(
             write_cursor: DBCursor,
             parent_tx_id: int,
-            transfers: Counter[EvmImportedInternalTransfer],
+            transfers: Mapping[tuple[str, str, int], int],
     ) -> int:
-        """Store the largest number of occurrences observed in any one file per explorer.
+        """Insert only occurrences missing from previous exports and indexer results.
 
-        Return how many payments this observation adds beyond previous exports and traces.
-        Identical calls in a file count separately. The same calls seen from the other account
-        or in an overlapping export describe the same payments.
+        Reserve negative IDs per parent for CSV rows. Indexer trace IDs are nonnegative.
+        Gas fields are unknown and represented by zero.
         """
         if write_cursor.execute(
             'SELECT 1 FROM evm_tx_mappings WHERE tx_id=? AND value=?',
@@ -376,32 +422,31 @@ class DBEvmTx(DBCommonTx[ChecksumEvmAddress, EvmTransaction, EVMTxHash, EvmTrans
         ).fetchone() is not None:
             return 0
 
-        existing = {
-            (sender, recipient, value): count
-            for sender, recipient, value, count in write_cursor.execute(
-                'SELECT from_address, to_address, value, MAX(n) FROM ('
-                'SELECT from_address, to_address, value, occurrences AS n '
-                'FROM evm_internal_transfers_csv WHERE parent_tx=? UNION ALL '
-                'SELECT from_address, to_address, value, COUNT(*) AS n '
-                'FROM evm_internal_transactions WHERE parent_tx=? '
-                'GROUP BY from_address, to_address, value) '
-                'GROUP BY from_address, to_address, value',
-                (parent_tx_id, parent_tx_id),
+        trace_id = 0
+        existing: Counter[tuple[str, str, int]] = Counter()
+        for trace, sender, recipient, value in write_cursor.execute(
+            'SELECT trace_id, from_address, to_address, value FROM evm_internal_transactions '
+            'WHERE parent_tx=?',
+            (parent_tx_id,),
+        ):
+            trace_id = min(trace_id, trace)
+            existing[sender, recipient, int(value)] += 1
+
+        rows = []
+        source = InternalTxSource.CSV.serialize_for_db()
+        for (sender, recipient, value), count in transfers.items():
+            for _ in range(count - existing[sender, recipient, value]):
+                trace_id -= 1
+                rows.append((parent_tx_id, trace_id, sender, recipient, str(value), source))
+
+        if rows:
+            write_cursor.executemany(
+                'INSERT INTO evm_internal_transactions('
+                'parent_tx, trace_id, from_address, to_address, value, source, gas, gas_used) '
+                "VALUES (?, ?, ?, ?, ?, ?, '0', '0')",
+                rows,
             )
-        }
-        write_cursor.executemany(
-            'INSERT INTO evm_internal_transfers_csv('
-            'parent_tx, from_address, to_address, value, source, occurrences) '
-            'VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO UPDATE SET occurrences=excluded.occurrences '
-            'WHERE excluded.occurrences > occurrences',
-            [(
-                parent_tx_id, tx.from_address, tx.to_address, str(tx.value),
-                tx.source.serialize_for_db(), count,
-            ) for tx, count in transfers.items()],
-        )
-        return sum(max(0, count - existing.get(
-            (tx.from_address, tx.to_address, str(tx.value)), 0,
-        )) for tx, count in transfers.items())
+        return len(rows)
 
     def get_evm_internal_transactions(
             self,
@@ -410,12 +455,9 @@ class DBEvmTx(DBCommonTx[ChecksumEvmAddress, EvmTransaction, EVMTxHash, EvmTrans
             parent_tx_id: int,
             from_address: ChecksumEvmAddress | None = None,
             to_address: ChecksumEvmAddress | None = None,
-    ) -> list[EvmInternalTransaction | EvmImportedInternalTransfer]:
-        """Supplement address-scoped traces with any payments seen only in CSVs.
-
-        A complete parent query supersedes all CSVs, even when it found fewer payments.
-        Keep the ordinary path to one indexed query without counting calls for non-imports.
-        """
+    ) -> list[EvmInternalTransaction]:
+        """Get all internal transactions under a parent tx for a given chain.
+        Uses parent_tx_id to query directly by foreign key without joining."""
         chain_id = blockchain.to_chain_id()
         if (
             (trace := get_decoding_trace(chain_id, parent_tx_hash)) is not None and
@@ -437,30 +479,14 @@ class DBEvmTx(DBCommonTx[ChecksumEvmAddress, EvmTransaction, EVMTxHash, EvmTrans
             bindings.append(to_address)
 
         query = (
-            'SELECT trace_id, from_address, to_address, value, gas, gas_used, source, 1 '
-            f'FROM evm_internal_transactions WHERE parent_tx=?{address_filter} UNION ALL '
-            'SELECT NULL, from_address, to_address, value, NULL, NULL, source, MAX(occurrences) '
-            f'FROM evm_internal_transfers_csv WHERE parent_tx=?{address_filter} '
-            'AND NOT EXISTS (SELECT 1 FROM evm_tx_mappings WHERE tx_id=parent_tx AND value=?) '
-            'GROUP BY from_address, to_address, value'
+            'SELECT trace_id, from_address, to_address, value, gas, gas_used, source '
+            f'FROM evm_internal_transactions WHERE parent_tx=?{address_filter}'
         )
-        transactions: list[EvmInternalTransaction | EvmImportedInternalTransfer] = []
-        traced = None
         with self.db.conn.read_ctx() as cursor:
-            for result in cursor.execute(query, (*bindings, *bindings, TX_INTERNALS_QUERIED)):
-                source = InternalTxSource.deserialize_from_db(result[6])
-                if result[0] is None:
-                    if traced is None:
-                        traced = Counter(
-                            (tx.from_address, tx.to_address, tx.value) for tx in transactions
-                        )
-                    payment = (result[1], result[2], int(result[3]))
-                    transfer = EvmImportedInternalTransfer(*payment, source)
-                    missing = result[7] - traced[payment]
-                    transactions.extend([transfer] * missing)
-                    continue
-
-                transactions.append(EvmInternalTransaction(
+            results = cursor.execute(query, bindings)
+            transactions = []
+            for result in results:
+                tx = EvmInternalTransaction(
                     parent_tx_hash=parent_tx_hash,
                     chain_id=chain_id,
                     trace_id=result[0],
@@ -469,8 +495,9 @@ class DBEvmTx(DBCommonTx[ChecksumEvmAddress, EvmTransaction, EVMTxHash, EvmTrans
                     value=int(result[3]),
                     gas=int(result[4]),
                     gas_used=int(result[5]),
-                    source=source,
-                ))
+                    source=InternalTxSource.deserialize_from_db(result[6]),
+                )
+                transactions.append(tx)
 
         return transactions
 

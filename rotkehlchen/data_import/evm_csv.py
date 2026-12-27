@@ -20,7 +20,6 @@ from rotkehlchen.serialization.deserialize import (
 from rotkehlchen.types import (
     ChainID,
     ChecksumEvmAddress,
-    EvmImportedInternalTransfer,
     EVMTxHash,
     Timestamp,
     TokenKind,
@@ -56,12 +55,18 @@ class FileResult:
             self.errors.append(f'Row {line}: {reason}')
 
 
+class CsvInternalTransaction(NamedTuple):
+    from_address: ChecksumEvmAddress
+    to_address: ChecksumEvmAddress
+    value: int
+
+
 class ExplorerRow(NamedTuple):
     file_index: int
     line: int
     block: int
     timestamp: Timestamp
-    transfer: EvmImportedInternalTransfer | None
+    transfer: CsvInternalTransaction | None
 
 
 class _Format(NamedTuple):
@@ -208,7 +213,7 @@ def _parse_row(
         row: dict[str, str],
         fmt: _Format,
         address: ChecksumEvmAddress,
-) -> tuple[EVMTxHash, int, Timestamp, EvmImportedInternalTransfer | None]:
+) -> tuple[EVMTxHash, int, Timestamp, CsvInternalTransaction | None]:
     scout = fmt.source == InternalTxSource.BLOCKSCOUT
     raw_hash = row['txhash' if scout else 'transaction hash']
     if HASH_RE.fullmatch(raw_hash) is None or (tx_hash := deserialize_evm_tx_hash(raw_hash)) == GENESIS_HASH:  # noqa: E501
@@ -238,11 +243,10 @@ def _parse_row(
         value = _internal_value(row, fmt, address, sender, recipient)
         if recipient is None:
             raise DeserializationError('Missing internal transfer recipient or creation address.')
-        transfer = EvmImportedInternalTransfer(
+        transfer = CsvInternalTransaction(
             from_address=sender,
             to_address=recipient,
             value=value,
-            source=fmt.source,
         )
 
     return tx_hash, int(block), timestamp, transfer

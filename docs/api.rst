@@ -12570,9 +12570,10 @@ Import EVM transactions from explorer CSV files
    for missing data. No explorer API key or tracing node is needed for the import.
    Transaction and token rows identify the parent hashes. The decoder reads token transfers
    from receipt logs. Multiple token rows for one hash can represent distinct transfers.
-   Include the separate internal file for native payments made during contract execution.
-   These payments are taken from the export, since a regular receipt cannot verify their
-   amounts. Use only a trusted export. A later complete trace takes precedence.
+   Include the separate internal file for native transfers made during contract execution.
+   rotki marks these internal transactions with source ``csv``. Use only a trusted export
+   because regular receipts cannot verify their amounts. A later complete trace replaces
+   the imported rows with transactions from the indexer.
 
    In this example two token transfers share one transaction.
 

@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING, Final
 if TYPE_CHECKING:
     from rotkehlchen.types import (
         ChainID,
-        EvmImportedInternalTransfer,
         EvmInternalTransaction,
         EVMTxHash,
     )
@@ -21,7 +20,7 @@ class DecodingTrace:
     chain_id: ChainID
     tx_hash: EVMTxHash
     preview: bool
-    initial: list[EvmInternalTransaction | EvmImportedInternalTransfer] | None = None
+    initial: list[EvmInternalTransaction] | None = None
     preview_rows: list[EvmInternalTransaction] | None = None
 
     def check_payments(self, transactions: list[EvmInternalTransaction]) -> None:

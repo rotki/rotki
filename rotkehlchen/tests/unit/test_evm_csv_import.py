@@ -27,8 +27,9 @@ from rotkehlchen.db.constants import (
 from rotkehlchen.db.filtering import EvmEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.errors.cause import FailureCause
-from rotkehlchen.errors.misc import InputError, RemoteError
+from rotkehlchen.errors.misc import DataIntegrityError, InputError, RemoteError
 from rotkehlchen.fval import FVal
+from rotkehlchen.history.data_issues.transaction_diagnostics import inspect_transaction
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.tests.fixtures.messages import MockRotkiNotifier
 from rotkehlchen.tests.utils.base import BASE_MAINNET_NODE
@@ -209,11 +210,15 @@ def test_internal_csv_decoding(
     assert event.location_label == ACCOUNT
     assert event.address == OTHER
     assert event.amount == FVal(AMOUNT)
+    inspection = inspect_transaction(db, event.group_identifier)
+    assert inspection is not None
+    [internal] = inspection['transaction_metadata']['internal_transfers']
+    assert internal['source'] == 'csv'
+    assert internal['trace_id'] is None
     with db.conn.read_ctx() as cursor:
         assert cursor.execute(
-            'SELECT value, source, occurrences FROM evm_internal_transfers_csv',
-        ).fetchall() == [(str(WEI), explorer.serialize_for_db(), 1)]
-        assert cursor.execute('SELECT * FROM evm_internal_transactions').fetchall() == []
+            'SELECT value, source, trace_id, gas, gas_used FROM evm_internal_transactions',
+        ).fetchall() == [(str(WEI), InternalTxSource.CSV.serialize_for_db(), -1, '0', '0')]
         assert cursor.execute(
             'SELECT address FROM evmtx_address_mappings',
         ).fetchall() == [(ACCOUNT,)]
@@ -257,11 +262,30 @@ def test_csv_internal_occurrences_and_trace_sync(ethereum_manager: EthereumManag
         assert {entry[0] for entry in cursor.execute(
             'SELECT address FROM evmtx_address_mappings',
         )} == {ACCOUNT, OTHER}
-        manager.transactions.dbevmtx.add_evm_internal_transactions(cursor, traces[:1], None)
+        assert cursor.execute(
+            'SELECT trace_id FROM evm_internal_transactions ORDER BY trace_id',
+        ).fetchall() == [(-2,), (-1,)]
 
-    assert [t.trace_id for t in manager.transactions.dbevmtx.get_evm_internal_transactions(
-        HASH, manager.node_inquirer.blockchain, tx_id, from_address=OTHER, to_address=ACCOUNT,
-    )] == [6, None]
+    # Repeating a partial sync must leave the unmatched CSV occurrence intact.
+    for _ in range(2):
+        with patch.object(
+            manager.node_inquirer, 'get_transactions_with_source',
+            return_value=(iter([traces[:1]]), EvmIndexer.ETHERSCAN),
+        ):
+            manager.transactions._query_and_save_internal_transactions_for_range(
+                address=ACCOUNT,
+                period=TimestampOrBlockRange(
+                    range_type='blocks', from_value=BLOCK, to_value=BLOCK,
+                ),
+            )
+        stored = manager.transactions.dbevmtx.get_evm_internal_transactions(
+            HASH, manager.node_inquirer.blockchain, tx_id, from_address=OTHER, to_address=ACCOUNT,
+        )
+        assert {(t.trace_id, t.source) for t in stored} == {
+            (-1, InternalTxSource.CSV), (6, InternalTxSource.ETHERSCAN),
+        }
+        assert [x.amount for x in _events(manager)] == [FVal(AMOUNT)] * 2
+
     with db.user_write() as cursor:
         manager.transactions._replace_internal_transactions_for_parent_hash(
             cursor, HASH, traces, EvmIndexer.BLOCKSCOUT,
@@ -270,14 +294,63 @@ def test_csv_internal_occurrences_and_trace_sync(ethereum_manager: EthereumManag
 
     assert manager.transactions_decoder.get_and_decode_undecoded_transactions() == [HASH]
     assert [x.amount for x in _events(manager)] == [FVal(AMOUNT)] * 2
-    assert [t.trace_id for t in manager.transactions.dbevmtx.get_evm_internal_transactions(
+    stored = manager.transactions.dbevmtx.get_evm_internal_transactions(
         HASH, manager.node_inquirer.blockchain, tx_id,
-    )] == [6, 7]
+    )
+    assert [(t.trace_id, t.source) for t in stored] == [
+        (6, InternalTxSource.BLOCKSCOUT), (7, InternalTxSource.BLOCKSCOUT),
+    ]
     again = EvmTransactionsImporter(manager, ACCOUNT).import_csv([
         (ETH_HEADER + ETH_ROW * 3).encode(),
     ])
     assert again.files[0].duplicates == 3
     assert [x.amount for x in _events(manager)] == [FVal(AMOUNT)] * 2
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[ACCOUNT]])
+def test_csv_paginated_sync_and_full_replacement(ethereum_manager: EthereumManager) -> None:
+    """Address pages replace only matched CSV rows. Only a full trace supersedes the rest."""
+    txs = ethereum_manager.transactions
+    parent = EvmTransaction(**_parent())
+    with patch.object(ethereum_manager.node_inquirer, 'get_transactions_by_hash', return_value=[
+        (parent, _receipt()),
+    ]):
+        EvmTransactionsImporter(ethereum_manager, ACCOUNT).import_csv([
+            (BS_HEADER + BS_ROW * 2 + BS_ROW.replace(str(WEI), '1')).encode(),
+        ])
+
+    with txs.database.user_write() as cursor:
+        tx_id = parent.get_or_query_db_id(cursor)
+        with pytest.raises(DataIntegrityError, match='empty result'):
+            txs._replace_internal_transactions_for_parent_hash(
+                cursor, HASH, [], EvmIndexer.BLOCKSCOUT,
+            )
+
+    calls = [EvmInternalTransaction(
+        parent_tx_hash=HASH, chain_id=ChainID.ETHEREUM, trace_id=index,
+        from_address=OTHER, to_address=ACCOUNT, value=WEI, gas=3000, gas_used=100,
+    ) for index in (0, 1)]
+    with patch.object(
+        ethereum_manager.node_inquirer, 'get_transactions_with_source',
+        return_value=(iter([calls[:1], calls[1:]]), EvmIndexer.ETHERSCAN),
+    ):
+        txs._query_and_save_internal_transactions_for_range(
+            address=ACCOUNT,
+            period=TimestampOrBlockRange(range_type='blocks', from_value=BLOCK, to_value=BLOCK),
+        )
+
+    stored = txs.dbevmtx.get_evm_internal_transactions(
+        HASH, ethereum_manager.node_inquirer.blockchain, tx_id,
+    )
+    assert sorted((tx.value, tx.source.serialize()) for tx in stored) == [
+        (1, 'csv'), (WEI, 'etherscan'), (WEI, 'etherscan'),
+    ]
+    with txs.database.user_write() as cursor:
+        txs._replace_internal_transactions_for_parent_hash(
+            cursor, HASH, calls, EvmIndexer.BLOCKSCOUT, parent_traces=[],
+        )
+    assert ethereum_manager.transactions_decoder.get_and_decode_undecoded_transactions() == [HASH]
+    assert [event.amount for event in _events(ethereum_manager)] == [FVal(AMOUNT)] * 2
 
 
 @pytest.mark.parametrize('ethereum_accounts', [[ACCOUNT]])
@@ -363,7 +436,7 @@ def test_csv_rpc_integrity(ethereum_manager: EthereumManager) -> None:
         assert mixed.rows == 2 and mixed.invalid == mixed.failed == 1
 
     with db.conn.read_ctx() as cursor:
-        for table in ('evm_transactions', 'evmtx_receipts', 'evmtx_address_mappings', 'evm_internal_transfers_csv'):  # noqa: E501
+        for table in ('evm_transactions', 'evmtx_receipts', 'evmtx_address_mappings', 'evm_internal_transactions'):  # noqa: E501
             assert cursor.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0] == 0
 
 
@@ -794,7 +867,7 @@ def test_csv_respects_existing_trace_scope(
         txs.dbevmtx.add_transactions(cursor, [parent], ACCOUNT)
         txs.dbevmtx.add_or_ignore_receipt_data(cursor, ChainID.ETHEREUM, _receipt())
         txs._replace_internal_transactions_for_parent_hash(
-            cursor, HASH, [existing], EvmIndexer.BLOCKSCOUT, full_trace=complete,
+            cursor, HASH, [existing], EvmIndexer.BLOCKSCOUT, address=None if complete else ACCOUNT,
         )
 
     result = EvmTransactionsImporter(ethereum_manager, ACCOUNT).import_csv([

@@ -1390,19 +1390,4 @@ CREATE TABLE IF NOT EXISTS cost_basis_checkpoints (
     def _add_margin_events(write_cursor: DBCursor) -> None:
         _convert_margin_positions(db, write_cursor)
 
-    @progress_step(description='Add storage for internal transfers from explorer CSV files.')
-    def _add_internal_transfers_csv(write_cursor: DBCursor) -> None:
-        write_cursor.execute("""
-CREATE TABLE IF NOT EXISTS evm_internal_transfers_csv (
-    parent_tx INTEGER NOT NULL,
-    from_address TEXT NOT NULL,
-    to_address TEXT NOT NULL,
-    value TEXT NOT NULL,
-    source INTEGER NOT NULL,
-    occurrences INTEGER NOT NULL CHECK (occurrences > 0),
-    FOREIGN KEY(parent_tx) REFERENCES evm_transactions(identifier) ON DELETE CASCADE ON UPDATE CASCADE,
-    PRIMARY KEY(parent_tx, from_address, to_address, value, source)
-);
-        """)  # noqa: E501
-
     perform_userdb_upgrade_steps(db=db, progress_handler=progress_handler, should_vacuum=True)
