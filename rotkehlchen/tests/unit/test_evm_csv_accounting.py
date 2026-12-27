@@ -97,6 +97,36 @@ def test_csv_rainbow_swap_without_trace(ethereum_manager: EthereumManager) -> No
 
 
 @pytest.mark.parametrize('ethereum_accounts', [[ACCOUNT]])
+def test_csv_rainbow_fee_from_output_token(ethereum_manager: EthereumManager) -> None:
+    """The solver sends 995 DAI to the router, which withholds 5 DAI from the payout."""
+    router = RAINBOW_ROUTER_CONTRACT
+    tx = EvmTransaction(**(_parent() | {'from_address': ACCOUNT, 'to_address': router}))
+    receipt = _receipt() | {'logs': [
+        _transfer(1, A_USDC, ACCOUNT, router, 1000 * 10**6),
+        _transfer(2, A_USDC, router, OTHER, 1000 * 10**6),
+        _transfer(3, A_DAI, OTHER, router, 995 * 10**18),
+        _transfer(4, A_DAI, router, ACCOUNT, 990 * 10**18),
+    ]}
+    with (
+        patch_decoder_reload_data(),
+        patch.object(ethereum_manager.node_inquirer, 'get_transactions_by_hash', return_value=[
+            (tx, receipt),
+        ]),
+    ):
+        EvmTransactionsImporter(ethereum_manager, ACCOUNT).import_csv([
+            (TX_HEADER + TX_ROW.replace(ROUTER, router)).encode(),
+        ])
+
+    _, spend, receive, fee = _events(ethereum_manager)
+    assert (spend.asset, spend.amount) == (A_USDC, FVal(1000))
+    assert (receive.event_subtype, receive.asset, receive.amount) == (
+        HistoryEventSubType.RECEIVE, A_DAI, FVal(995),
+    )
+    assert (fee.event_subtype, fee.asset, fee.amount) == (HistoryEventSubType.FEE, A_DAI, FVal(5))
+    assert receive.amount - fee.amount == FVal(990)
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[ACCOUNT]])
 @pytest.mark.parametrize('user_ignored', [True, False])
 @pytest.mark.parametrize('background', [True, False])
 def test_csv_later_payment_keeps_user_ignore_only(

@@ -118,8 +118,10 @@ class RainbowDecoder(EvmDecoderInterface):
             transaction: EvmTransaction,
             all_logs: list[EvmTxReceiptLog],
     ) -> EvmEvent | None:
-        """Check transfers to find the fee taken from rainbow. They can be ETH fees in which
-        case we check the internal transactions or token fees which we check in the log events
+        """Split the router fee out of the spend or gross up the receive by the withheld fee.
+
+        The wallet receives the net payout. The separate fee event deducts the difference
+        between the solver's transfer to the router and that payout.
         """
         swapped_amount = None
         # if we are dealing with eth swaps check the internal transfers of eth from/to

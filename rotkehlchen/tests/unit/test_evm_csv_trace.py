@@ -71,6 +71,9 @@ def test_csv_router_trace_during_decode(ethereum_manager: EthereumManager, previ
     assert [(e.asset, e.amount) for e in events if e.event_type == HistoryEventType.RECEIVE] == [
         (A_ETH, FVal('0.1')),
     ]
-    assert [(e.asset, e.amount) for e in events if (
-        e.event_type == HistoryEventType.TRADE and e.event_subtype == HistoryEventSubType.FEE
-    )] == [(A_ETH, FVal('0.001'))]
+    receive, fee = [
+        e for e in events if e.event_type == HistoryEventType.TRADE and e.asset == A_ETH
+    ]
+    assert (receive.event_subtype, receive.amount) == (HistoryEventSubType.RECEIVE, FVal('0.501'))
+    assert (fee.event_subtype, fee.amount) == (HistoryEventSubType.FEE, FVal('0.001'))
+    assert receive.amount - fee.amount == FVal('0.5')
