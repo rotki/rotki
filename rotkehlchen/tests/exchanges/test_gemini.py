@@ -521,6 +521,17 @@ def test_gemini_v2_transfers(sandbox_gemini):
     assert fee.group_identifier == withdrawal.group_identifier
 
 
+@pytest.mark.parametrize('endpoint', ['mytrades', 'transfers'])
+def test_gemini_inclusive_end(sandbox_gemini, endpoint: str) -> None:
+    """The next history sync starts at end_ts + 1 and cannot recover the last milliseconds."""
+    with patch.object(sandbox_gemini, '_private_api_query', return_value=[
+        {'timestampms': 8000}, {'timestampms': 7999}, {'timestampms': 7000},
+    ]):
+        assert sandbox_gemini._get_paginated_query(
+            endpoint=endpoint, start_ts=Timestamp(7), end_ts=Timestamp(7),
+        ) == [{'timestampms': 7000}, {'timestampms': 7999}]
+
+
 def test_gemini_v2_transfers_pagination(sandbox_gemini):
     """Test that a multi-page transfers query stays strictly oldest-first and that
     the end_ts cutoff only drops entries past it instead of whole pages.
@@ -563,9 +574,9 @@ def test_gemini_v2_transfers_pagination(sandbox_gemini):
     assert [call[0] for call in api_calls] == ['transfers'] * 2
     assert api_calls[0][1]['timestamp'] == Timestamp(0)
     assert api_calls[1][1]['timestamp'] == 5901
-    # page 1 (1000-5900ms) plus the entries of page 2 up to end_ts (6000-7000ms);
+    # page 1 (1000-5900ms) plus all of seconds 6 and 7 from page 2 (6000-7900ms);
     # the loop stops after page 2 since its newest entry is past end_ts
-    assert [entry['timestampms'] for entry in result] == list(range(1000, 7001, 100))
+    assert [entry['timestampms'] for entry in result] == list(range(1000, 8000, 100))
 
     api_calls.clear()
     with patch.object(sandbox_gemini, '_private_api_query', side_effect=mock_private_api_query):
