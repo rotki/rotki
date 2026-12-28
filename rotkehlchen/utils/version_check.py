@@ -15,6 +15,15 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def get_rotki_version() -> str:
+    """Read the installed version without probing the system architecture."""
+    try:
+        return version('rotkehlchen')
+    except (PackageNotFoundError, ValueError) as e:
+        logger.error(f'Failed to retrieve rotki version due to {e}. Defaulting to 0.0.0')
+        return '0.0.0'
+
+
 def get_system_spec() -> dict[str, str]:
     """Collect information about the system and installation."""
     if sys.platform == 'darwin':
@@ -27,14 +36,8 @@ def get_system_spec() -> dict[str, str]:
             platform.machine(),
         )
 
-    try:
-        rotki_version = version('rotkehlchen')
-    except (PackageNotFoundError, ValueError) as e:
-        logger.error(f'Failed to retrieve rotki version due to {e}. Defaulting to 0.0.0')
-        rotki_version = '0.0.0'
-
     return {
-        'rotkehlchen': rotki_version,
+        'rotkehlchen': get_rotki_version(),
         'python_implementation': platform.python_implementation(),
         'python_version': platform.python_version(),
         'system': system_info,
@@ -55,7 +58,7 @@ def get_current_version(github: Github | None = None) -> VersionCheckResult:
     If there is no newer version for download returns only our current version and latest version.
     If there is an update returns (our_version, latest_version, download_url)
     """
-    our_version = Version(get_system_spec()['rotkehlchen'])
+    our_version = Version(get_rotki_version())
     if github is not None:
         try:
             latest_version_str, url = github.get_latest_release()

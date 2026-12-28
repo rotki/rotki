@@ -5,6 +5,7 @@ import threading
 from collections import defaultdict
 from datetime import datetime
 from enum import StrEnum, auto
+from importlib.metadata import PackageNotFoundError
 from json.decoder import JSONDecodeError
 from typing import TYPE_CHECKING
 from unittest.mock import patch
@@ -57,7 +58,7 @@ from rotkehlchen.utils.mixins.enums import (
 )
 from rotkehlchen.utils.mixins.lockable import skip_if_running
 from rotkehlchen.utils.serialization import jsonloads_dict, jsonloads_list
-from rotkehlchen.utils.version_check import get_current_version
+from rotkehlchen.utils.version_check import get_current_version, get_system_spec
 
 if TYPE_CHECKING:
     from rotkehlchen.chain.ethereum.node_inquirer import EthereumInquirer
@@ -156,17 +157,32 @@ def test_combine_dicts():
     assert result == {'a': 5, 'b': 2, 'c': 5}
 
 
+def test_version_lookup_skips_system_probe() -> None:
+    with (
+        patch('rotkehlchen.utils.version_check.version', return_value='1.2.3') as metadata,
+        patch('rotkehlchen.utils.version_check.platform.architecture') as architecture,
+    ):
+        assert get_current_version().our_version == Version('1.2.3')
+        metadata.assert_called_once_with('rotkehlchen')
+        architecture.assert_not_called()
+
+
+@pytest.mark.parametrize('error', [PackageNotFoundError, ValueError])
+def test_version_metadata_fallback(error: type[Exception]) -> None:
+    with patch('rotkehlchen.utils.version_check.version', side_effect=error('rotkehlchen')):
+        assert get_current_version().our_version == Version('0.0.0')
+        assert get_system_spec()['rotkehlchen'] == '0.0.0'
+
+
 def test_check_if_version_up_to_date():
     def mock_github_return_current(url, **kwargs):  # pylint: disable=unused-argument
         contents = '{"tag_name": "v1.4.0", "html_url": "https://foo"}'
         return MockResponse(200, contents)
     patch_github = patch('requests.get', side_effect=mock_github_return_current)
 
-    def mock_system_spec():
-        return {'rotkehlchen': 'v1.4.0'}
     patch_our_version = patch(
-        'rotkehlchen.utils.version_check.get_system_spec',
-        side_effect=mock_system_spec,
+        'rotkehlchen.utils.version_check.get_rotki_version',
+        return_value='v1.4.0',
     )
     result = get_current_version()  # check calling without Github arg works
     assert result.our_version is not None
@@ -222,27 +238,18 @@ def test_check_if_version_up_to_date():
 
 def test_is_production():
     """Test the dev version check in is_production"""
-    version_str = 'v1.32.0'
-
-    def mock_system_spec():
-        nonlocal version_str
-        return {'rotkehlchen': version_str}
-
-    patch_our_version = patch(
-        'rotkehlchen.utils.version_check.get_system_spec',
-        side_effect=mock_system_spec,
-    )
-    sys.frozen = True
-    with patch_our_version:
+    with (
+        patch.object(sys, 'frozen', True, create=True),
+        patch(
+            'rotkehlchen.utils.version_check.get_rotki_version',
+            return_value='v1.32.0',
+        ) as mocked,
+    ):
         assert is_production() is True
+        mocked.return_value = '1.32.1.dev8+g3c097f01e.d20240217'
+        assert is_production() is False
 
-    version_str = '1.32.1.dev8+g3c097f01e.d20240217'
-    with patch_our_version:
-        assert is_production() is False  # version is non production
-
-    del sys.frozen
-    version_str = 'v1.32.0'
-    with patch_our_version:
+    with patch('rotkehlchen.utils.version_check.get_rotki_version', return_value='v1.32.0'):
         assert is_production() is False  # even if full tag, when not frozen not production
 
 
