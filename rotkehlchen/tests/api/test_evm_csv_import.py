@@ -87,7 +87,8 @@ def test_evm_csv_upload_validation(rotkehlchen_api_server: APIServer) -> None:
         (data | {'files': 'not-an-upload.csv'}, {}, 'files'),
     ):
         assert_error_response(
-            response=requests.post(url, data=payload, files=uploads),
+            response=(response := requests.post(url, data=payload, files=uploads)),
             contained_in_msg=error,
             status_code=HTTPStatus.BAD_REQUEST,
         )
+        assert data['address'] not in response.json()['message']

@@ -27,7 +27,8 @@ EVM explorer CSV imports
 Added ``POST /api/1/import/evm`` for one tracked ``address``, an ``evm_chain`` and repeated
 multipart ``files``. The result separates per-file row counts from parent lookups and
 reports failed, pending and protected transaction hashes. The ``evm_csv_import`` progress
-update reports the fetching and decoding phases.
+update reports the fetching and decoding phases. If the selected account is no longer
+tracked, the error message omits its address so it can be shown in privacy mode.
 
 Imported internal transactions use the existing ``evm_internal_transactions`` table with
 ``InternalTxSource.CSV`` (4). Negative trace IDs distinguish individual imported rows
