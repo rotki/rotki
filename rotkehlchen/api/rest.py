@@ -838,6 +838,8 @@ class RestAPI:
     def set_settings(self, settings: ModifiableDBSettings) -> Response:
         try:
             success, message, new_settings = self.settings_service.set_settings(settings)
+        except InputError as e:
+            return api_response(FailResult(str(e), HTTPStatus.BAD_REQUEST, FailureCause.INVALID_INPUT))  # noqa: E501
         except RemoteError as e:
             return api_response(FailResult(str(e), HTTPStatus.CONFLICT, e.cause))
         if not success:

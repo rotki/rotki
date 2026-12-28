@@ -9,6 +9,7 @@ from unittest.mock import patch
 import pytest
 from marshmallow.exceptions import ValidationError
 
+from rotkehlchen.accounting.cost_basis.disposals import HoldingPeriod, HoldingTerm
 from rotkehlchen.accounting.cost_basis.export import (
     _NARROW_ISSUE_EVENT_ID_LIMIT,
     StaleCostBasisError,
@@ -20,7 +21,10 @@ from rotkehlchen.accounting.cost_basis.export import (
     _sanitize_filename_token,
     export_pnl_report,
 )
-from rotkehlchen.accounting.cost_basis.pnl import with_pnl_timestamp_bounds
+from rotkehlchen.accounting.cost_basis.pnl import (
+    query_events_cost_basis,
+    with_pnl_timestamp_bounds,
+)
 from rotkehlchen.accounting.cost_basis.report import (
     _FULL_COST_BASIS_COLUMNS,
     _SUMMARY_COST_BASIS_COLUMNS,
@@ -67,6 +71,7 @@ from rotkehlchen.db.filtering import (
     SolanaEventFilterQuery,
 )
 from rotkehlchen.db.history_events import DBHistoryEvents
+from rotkehlchen.db.settings import ModifiableDBSettings
 from rotkehlchen.errors.misc import InputError
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.data_issues.constants import IssueKind, IssueSeverity, IssueState
@@ -106,6 +111,7 @@ from rotkehlchen.types import (
     Timestamp,
     TimestampMS,
 )
+from rotkehlchen.utils.misc import create_timestamp
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping
@@ -168,6 +174,252 @@ def _export_and_parse(
         )
         for file_kind in files
     }
+
+
+def test_holding_period_boundaries() -> None:
+    period = HoldingPeriod(1, 'years')
+    lot = {'acquired_at': JAN_01_2024}
+    anniversary = (JAN_01_2024 + 366 * DAY) * 1000
+    assert period.classify(lot, anniversary + DAY * 1000 - 1) == HoldingTerm.SHORT
+    assert period.classify(lot, anniversary + DAY * 1000) == HoldingTerm.LONG
+    assert HoldingPeriod(365, 'days').classify(lot, anniversary) == HoldingTerm.LONG
+    leap_day = {'acquired_at': JAN_01_2024 + 59 * DAY}
+    assert period.classify(leap_day, anniversary + 58 * DAY * 1000) == HoldingTerm.SHORT
+    assert period.classify(leap_day, anniversary + 59 * DAY * 1000) == HoldingTerm.LONG
+    jan_31 = {'acquired_at': JAN_01_2024 + 30 * DAY}
+    monthly = HoldingPeriod(1, 'months')
+    assert monthly.classify(jan_31, (JAN_01_2024 + 59 * DAY) * 1000) == HoldingTerm.SHORT
+    assert monthly.classify(jan_31, (JAN_01_2024 + 60 * DAY) * 1000) == HoldingTerm.LONG
+    assert period.classify(None, anniversary) == HoldingTerm.UNKNOWN
+    placeholder = {**lot, 'basis_source': 'zero_cost'}
+    assert period.classify(placeholder, anniversary) == HoldingTerm.UNKNOWN
+    assert period.classify(lot, 0) == HoldingTerm.UNKNOWN
+
+
+@pytest.mark.parametrize(('purchase', 'sale', 'amount', 'basis', 'proceeds', 'term', 'gain'), [
+    # Taxpayer Advocate Service gives two sale prices for Mary's 5 BTC bought for $50,000.
+    # Only April and July are specified, so use the first of each month in 2024.
+    # https://www.taxpayeradvocate.irs.gov/get-help/general/digital-assets/
+    pytest.param(
+        '2024-04-01', '2024-07-01', '5', '50000', '52000', 'short_term', '2000',
+        id='taxpayer-advocate-short-term-gain',
+    ),
+    pytest.param(
+        '2024-04-01', '2024-07-01', '5', '50000', '48000', 'short_term', '-2000',
+        id='taxpayer-advocate-short-term-loss',
+    ),
+    # IRS Nationwide Tax Forum 2022, slide 21. Buy 1,000 BTC at $0.10 and sell at $53,530.26.
+    # https://www.irs.gov/pub/irs-npl/2022ntf-09.pdf#page=21
+    pytest.param(
+        '2010-10-20', '2021-04-21', '1000', '100', '53530260', 'long_term', '53530160',
+        id='irs-tax-forum-long-term-gain',
+    ),
+])
+def test_holding_period_irs_bitcoin_sales(
+        database: DBHandler,
+        tmp_path: Path,
+        purchase: str,
+        sale: str,
+        amount: str,
+        basis: str,
+        proceeds: str,
+        term: str,
+        gain: str,
+) -> None:
+    """Check the published Bitcoin sales against the report and both disposal exports."""
+    add_accounting_rule(
+        database, HistoryEventType.TRADE, HistoryEventSubType.SPEND,
+        accounting_treatment=TxAccountingTreatment.SWAP,
+    )
+    sold_at = create_timestamp(sale, '%Y-%m-%d')
+    _run_usd_cost_basis(
+        database, [
+            *make_swap_events(
+                create_timestamp(purchase, '%Y-%m-%d'),
+                spend=(A_USD, basis), receive=(A_BTC, amount),
+            ),
+            *make_swap_events(sold_at, spend=(A_BTC, amount), receive=(A_USD, proceeds)),
+        ],
+        price_map={}, holding_period_enabled=True, taxfree_after_period=-1,
+    )
+    query = HistoryEventFilterQuery.make(from_ts=sold_at, assets=(A_BTC,))
+    summary = query_pnl_report_summary(database, query)
+    row, = summary['breakdowns']['by_holding_period']
+    _assert_subset(row, {
+        'key': term, 'proceeds': proceeds, 'basis_removed': basis, 'realized_pnl': gain,
+    })
+    assert summary['totals']['disposals_taxable_pnl'] == gain
+    files = {PnlExportFile.LOT_DISPOSALS, PnlExportFile.PNL_EVENTS}
+    parsed = _export_and_parse(database, tmp_path, files, filter_query=query)
+    lot, = parsed[PnlExportFile.LOT_DISPOSALS][1]
+    _assert_subset(lot, {
+        'holding_period': term, 'amount_disposed': amount, 'cost_basis_usd': basis,
+        'proceeds_usd': proceeds, 'taxable_pnl_usd': gain,
+    })
+    event, = parsed[PnlExportFile.PNL_EVENTS][1]
+    assert event[f'{term}_gain_usd'] == gain
+
+
+def test_holding_period_mixed_average_basis(database: DBHandler, tmp_path: Path) -> None:
+    """Use the share quantities and prices from 26 CFR 1.1012-1(e)(7)(vi), Example 2.
+    https://www.law.cornell.edu/cfr/text/26/1.1012-1#e_7
+
+    ETH stands in for the fund shares. Four $200 purchases yield 89 shares. Selling 40
+    for $400 consumes 25 long-term shares and 15 short-term shares. The example rounds
+    $800/89 to $8.99 per share, giving $25.25 long-term and $15.15 short-term gains.
+    Rotki retains the full average, so the gain per unit is $90/89 instead of $1.01.
+    """
+    add_accounting_rule(
+        database, HistoryEventType.TRADE, HistoryEventSubType.SPEND,
+        accounting_treatment=TxAccountingTreatment.SWAP,
+    )
+    events = []
+    for month, amount in enumerate(('25', '24', '20', '20'), start=1):
+        events.extend(make_swap_events(
+            create_timestamp(f'2010-{month:02}-08', '%Y-%m-%d'),
+            spend=(A_USD, '200'), receive=(A_ETH, amount),
+        ))
+    sold_at = create_timestamp('2011-01-15', '%Y-%m-%d')
+    events.extend(make_swap_events(sold_at, spend=(A_ETH, '40'), receive=(A_USD, '400')))
+    _run_usd_cost_basis(
+        database, events, price_map={}, method=CostBasisMethod.ACB,
+        holding_period_enabled=True, taxfree_after_period=-1,
+    )
+    query = HistoryEventFilterQuery.make(from_ts=sold_at, assets=(A_ETH,))
+    summary = query_pnl_report_summary(database, query)
+    terms = {row['key']: row for row in summary['breakdowns']['by_holding_period']}
+    assert terms.keys() == {'long_term', 'short_term'}
+    assert terms['long_term']['proceeds'] == '250'
+    assert terms['short_term']['proceeds'] == '150'
+    long_gain = FVal(terms['long_term']['realized_pnl'])
+    short_gain = FVal(terms['short_term']['realized_pnl'])
+    assert long_gain.is_close(FVal(90) * 25 / 89)
+    assert short_gain.is_close(FVal(90) * 15 / 89)
+    assert round(long_gain / 25, 2) * 25 == FVal('25.25')
+    assert round(short_gain / 15, 2) * 15 == FVal('15.15')
+    assert long_gain + short_gain == FVal(summary['totals']['disposals_taxable_pnl'])
+    kind = PnlExportFile.LOT_DISPOSALS
+    _, lots = _export_and_parse(database, tmp_path, {kind}, filter_query=query)[kind]
+    assert [(lot['holding_period'], lot['amount_disposed']) for lot in lots] == [
+        ('long_term', '25'), ('short_term', '15'),
+    ]
+
+
+@pytest.mark.parametrize('method', [CostBasisMethod.FIFO, CostBasisMethod.ACB])
+def test_holding_period_report(
+        database: DBHandler,
+        tmp_path: Path,
+        method: CostBasisMethod,
+) -> None:
+    """One spend spans two acquisition dates and a shortfall. No setting edit rematches lots."""
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    old = Timestamp(JAN_01_2024 - 400 * DAY)
+    _, _, spend = _run_usd_cost_basis(
+        database=database,
+        events=[
+            make_evm_event(old, HistoryEventType.RECEIVE, amount='1'),
+            make_evm_event(JAN_01_2024, HistoryEventType.RECEIVE, amount='1'),
+            make_evm_event(JAN_10_2024, HistoryEventType.SPEND, amount='3'),
+        ],
+        price_map={
+            (A_ETH, old): '1000',
+            (A_ETH, JAN_01_2024): '3500',
+            (A_ETH, JAN_10_2024): '3000',
+        },
+        method=method, taxfree_after_period=-1,
+    )
+    query = HistoryEventFilterQuery.make(from_ts=JAN_10_2024)
+    before = query_pnl_report_summary(database, query)
+    assert 'by_holding_period' not in before['breakdowns']
+    files = {PnlExportFile.PNL_EVENTS, PnlExportFile.LOT_DISPOSALS, PnlExportFile.SUMMARY,
+             PnlExportFile.RULES_AND_SETTINGS}
+    original = _export_and_parse(database, tmp_path, files, filter_query=query)
+    assert 'holding_period' not in original[PnlExportFile.LOT_DISPOSALS][0]
+    assert 'short_term_gain_usd' not in original[PnlExportFile.PNL_EVENTS][0]
+    with database.user_write() as cursor:
+        database.set_settings(cursor, ModifiableDBSettings(holding_period_enabled=True))
+
+    summary = query_pnl_report_summary(database, query)
+    assert summary['totals'] == before['totals']
+    assert summary['health']['stale'] is False
+    expected = {
+        'short_term': '-500' if method == CostBasisMethod.FIFO else '750',
+        'long_term': '2000' if method == CostBasisMethod.FIFO else '750',
+        'unclassified': '3000',
+    }
+    assert {row['key']: row['realized_pnl'] for row in summary['breakdowns']['by_holding_period']} == expected  # noqa: E501
+    parsed = _export_and_parse(database, tmp_path, files, filter_query=query)
+    for kind, (_, rows) in parsed.items():
+        assert len(rows) == summary['export_counts'][kind.value]
+    assert [row['holding_period'] for row in parsed[PnlExportFile.LOT_DISPOSALS][1]] == [
+        'long_term', 'short_term', 'unclassified',
+    ]
+    assert {row['key']: row['taxable_pnl_usd'] for row in parsed[PnlExportFile.SUMMARY][1]
+            if row['section'] == 'by_holding_period'} == expected
+    for term, gain in expected.items():
+        assert parsed[PnlExportFile.PNL_EVENTS][1][0][f'{term}_gain_usd'] == gain
+    lots = query_events_cost_basis(database, [spend])['entries'][str(spend)][0]['lots']
+    assert [lot['holding_period'] for lot in lots] == ['long_term', 'short_term']
+    with database.user_write() as cursor:
+        database.set_settings(cursor, ModifiableDBSettings(
+            holding_period_length=18, holding_period_unit='months',
+        ))
+    changed = query_pnl_report_summary(database, query)
+    assert changed['totals'] == before['totals']
+    assert changed['breakdowns']['by_holding_period'][0]['realized_pnl'] == '1500'
+    with database.user_write() as cursor:
+        database.set_settings(cursor, ModifiableDBSettings(holding_period_enabled=False))
+    assert query_pnl_report_summary(database, query) == before
+    restored = _export_and_parse(database, tmp_path, files, filter_query=query)
+    for kind in (PnlExportFile.PNL_EVENTS, PnlExportFile.LOT_DISPOSALS, PnlExportFile.SUMMARY):
+        assert restored[kind] == original[kind]
+
+
+def test_holding_period_capital_component(database: DBHandler, tmp_path: Path) -> None:
+    """Only the disposal component of a fee contributes, even when the fee is expensed."""
+    add_accounting_rule(database, HistoryEventType.RECEIVE)
+    add_accounting_rule(
+        database, HistoryEventType.SPEND, HistoryEventSubType.FEE,
+        count_entire_amount_spend=True,
+    )
+    add_accounting_rule(
+        database, HistoryEventType.SPEND, HistoryEventSubType.PAYMENT,
+        count_cost_basis_pnl=False, count_entire_amount_spend=True,
+    )
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    _, fee, payment, unpriced = _run_usd_cost_basis(
+        database,
+        [
+            make_evm_event(JAN_01_2024, HistoryEventType.RECEIVE, amount='3'),
+            make_evm_event(
+                JAN_10_2024, HistoryEventType.SPEND, event_subtype=HistoryEventSubType.FEE,
+                amount='1',
+            ),
+            make_evm_event(
+                FEB_15_2024, HistoryEventType.SPEND, event_subtype=HistoryEventSubType.PAYMENT,
+                amount='1',
+            ),
+            make_evm_event(MAR_20_2024, HistoryEventType.SPEND, amount='1'),
+        ],
+        {(A_ETH, JAN_01_2024): '10', (A_ETH, JAN_10_2024): '15', (A_ETH, FEB_15_2024): '20'},
+        holding_period_enabled=True, taxfree_after_period=-1,
+    )
+    summary = query_pnl_report_summary(database, HistoryEventFilterQuery.make())
+    assert summary['totals']['income_taxable_pnl'] == '30'
+    assert summary['totals']['num_unpriced_events'] == 1
+    term, = summary['breakdowns']['by_holding_period']
+    assert (term['key'], term['proceeds'], term['basis_removed'], term['total_pnl']) == (
+        'short_term', '15', '10', '5',
+    )
+    parsed = _export_and_parse(database, tmp_path, {PnlExportFile.PNL_EVENTS})
+    rows = {int(row['event_id']): row for row in parsed[PnlExportFile.PNL_EVENTS][1]}
+    assert rows[fee]['total_pnl_usd'] == '-10'
+    assert rows[fee]['short_term_gain_usd'] == '5'
+    assert rows[payment]['short_term_gain_usd'] == rows[unpriced]['short_term_gain_usd'] == ''
+    detail = query_events_cost_basis(database, [fee, payment, unpriced])['entries']
+    assert detail[str(fee)][0]['lots'][0]['holding_period'] == 'short_term'
+    for event_id in (payment, unpriced):
+        assert 'holding_period' not in detail[str(event_id)][0]['lots'][0]
 
 
 @pytest.mark.parametrize('wallet_based', [False, True])
@@ -883,6 +1135,19 @@ def test_internal_transfer_excluded_from_lot_disposals_and_preserves_origin(
     assert {(str(buy_id), 'receive'), (str(transfer_id), 'spend'), (str(transfer_id), 'receive')} <= set(acq_event_dirs)  # noqa: E501
     transfer_rows = [r for r in acq_rows if r['event_id'] == str(transfer_id)]
     assert all(r['rule_applied'] == 'built_in' for r in transfer_rows)
+
+    # The holding clock starts in January even after the February transfer.
+    run_cost_basis(
+        database, taxfree_after_period=-1, holding_period_enabled=True,
+        holding_period_length=2, holding_period_unit='months',
+        price_map={(A_ETH, JAN_10_2024): '1000', (A_ETH, MAR_20_2024): '3000'},
+    )
+    detail = query_events_cost_basis(database, [transfer_id, sell_id])['entries']
+    assert detail[str(sell_id)][0]['lots'][0]['holding_period'] == 'long_term'
+    assert all(
+        'holding_period' not in lot
+        for row in detail[str(transfer_id)] for lot in row.get('lots', [])
+    )
 
 
 def test_custom_delimiter_rfc4180_quoting_and_currency_suffix(

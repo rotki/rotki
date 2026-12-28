@@ -222,6 +222,10 @@ def test_set_settings(rotkehlchen_api_server: APIServer) -> None:
         value: str | list[str | dict] | dict[str, list[str]] | int | None = None
         if setting == 'date_display_format':
             value = '%d/%m/%Y-%H:%M:%S'
+        elif setting == 'holding_period_unit':
+            value = 'months'
+        elif setting == 'holding_period_enabled':
+            continue  # exercised separately, incompatible with the active tax-free period
         elif setting == 'main_currency':
             value = 'JPY'
         elif type(raw_value) is bool:  # pylint: disable=unidiomatic-typecheck
@@ -507,6 +511,47 @@ def test_invalid_ipfs_gateway(
         ),
         contained_in_msg=error,
         status_code=HTTPStatus.BAD_REQUEST,
+    )
+
+
+@pytest.mark.parametrize('start_with_logged_in_user', [False])
+def test_new_user_conflicting_periods(rotkehlchen_api_server: APIServer) -> None:
+    assert_error_response(
+        requests.put(api_url_for(rotkehlchen_api_server, 'usersresource'), json={
+            'name': 'conflicting-periods',
+            'password': 'test',
+            'initial_settings': {'holding_period_enabled': True},
+        }),
+        contained_in_msg='Disable the tax-free period',
+    )
+
+
+def test_holding_period_settings(rotkehlchen_api_server: APIServer) -> None:
+    url = api_url_for(rotkehlchen_api_server, 'settingsresource')
+    defaults = assert_proper_response_with_result(requests.get(url), rotkehlchen_api_server)
+    assert defaults['holding_period_enabled'] is False
+    for settings, error in (
+        ({'holding_period_enabled': True}, 'Disable the tax-free period'),
+        ({'holding_period_unit': 'weeks'}, 'Must be one of'),
+        ({'holding_period_length': 0}, 'Must be greater than'),
+    ):
+        assert_error_response(
+            requests.put(url, json={'settings': settings}),
+            contained_in_msg=error, status_code=HTTPStatus.BAD_REQUEST,
+        )
+    result = assert_proper_response_with_result(requests.put(url, json={'settings': {
+        'holding_period_enabled': True,
+        'taxfree_after_period': -1,
+        'holding_period_length': 12,
+        'holding_period_unit': 'months',
+    }}), rotkehlchen_api_server)
+    assert result['holding_period_enabled'] is True
+    assert result['holding_period_length'] == 12
+    assert result['holding_period_unit'] == 'months'
+    assert result['taxfree_after_period'] is None
+    assert_error_response(
+        requests.put(url, json={'settings': {'taxfree_after_period': 100}}),
+        contained_in_msg='Disable the tax-free period', status_code=HTTPStatus.BAD_REQUEST,
     )
 
 
