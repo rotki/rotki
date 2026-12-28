@@ -61,6 +61,7 @@ from rotkehlchen.accounting.cost_basis.report import (
     PnlRuleScope,
     UnpricedBasis,
     classify_pnl_event_category,
+    get_disposal_lot_coverage,
     get_disposal_lots_and_amount,
     get_eth2_nontaxable_slashing_loss,
     get_missing_lot_remainder,
@@ -946,13 +947,11 @@ def _iter_lot_disposals_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
 
         disposal_lots, disposal_amount = _get_disposal_lots_and_amount(row)
         asset_symbol = ctx.resolve_asset_symbol(row.asset_id)
-        missing_amount = get_missing_lot_remainder(
+        missing_amount, exact_coverage = get_disposal_lot_coverage(
             asset_identifier=row.asset_id,
             event_amount=disposal_amount,
             consumed_lots=disposal_lots,
-            rule=rule,
             fiat_cache=ctx.fiat_cache,
-            counts_cost_basis=True,
         )
         if len(disposal_lots) == 0 and missing_amount == ZERO:
             continue
@@ -1011,7 +1010,6 @@ def _iter_lot_disposals_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
         else:
             event_basis = ZERO if row.basis_removed is None else FVal(row.basis_removed)
 
-        exact_coverage = sum((entry.amount for entry in entries), start=ZERO) == disposal_amount
         allocated = _allocate_lot_amounts(
             entries,
             event_proceeds=event_proceeds,

@@ -249,6 +249,9 @@ def sum_lot_amounts(lots: Sequence[ConsumedLot]) -> FVal:
 
 def sum_lot_quantities(quantities: Sequence[Decimal]) -> FVal:
     """Keep scaled slices exact in both inventory and serialized disposal reports."""
+    if len(quantities) <= 1:
+        return FVal._from_decimal(quantities[0]) if quantities else ZERO
+
     with localcontext() as ctx:
         ctx.prec *= 2
         ctx.traps[Inexact] = True
