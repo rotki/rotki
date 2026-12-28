@@ -977,6 +977,13 @@ def test_accrued_interest_serialization_and_pending_reasons(
         )
 
     add_complete_sync(database, TEST_ADDR1, now)
+    add_observation(database, TEST_ADDR1, debt_token, '105', now - 180, observation_index=None)
+    result = _report(rotkehlchen_api_server)
+    assert BucketReason.INTEREST_INDEX_MISSING in result['pending_reasons']
+    assert result['recovery'] == [{
+        'chain': 'eth', 'decode': False, 'refresh': True, 'detect_addresses': [],
+    }]
+
     add_observation(
         database=database,
         address=TEST_ADDR1,
@@ -985,6 +992,8 @@ def test_accrued_interest_serialization_and_pending_reasons(
         observed_at=now - 120,
         observation_index=int(ray * 105 // 100),
     )
+
+    assert _report(rotkehlchen_api_server)['recovery'] == []
 
     # 2. Pending bucket missing observation_index
     add_balance_bucket(

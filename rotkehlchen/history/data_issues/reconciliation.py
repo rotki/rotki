@@ -173,7 +173,8 @@ def _recovery_targets(
         if (
             bucket.observed_at is None or
             now - bucket.observed_at > BALANCE_CHECK_MAX_AGE or
-            BucketReason.OBSERVATION_STALE in bucket.reasons
+            BucketReason.OBSERVATION_STALE in bucket.reasons or
+            BucketReason.INTEREST_INDEX_MISSING in bucket.reasons
         ):
             # Detection certifies missing balances only for ERC20s on this chain.
             # A sold NFT can remain uncovered even after a successful detection.
