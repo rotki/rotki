@@ -1,3 +1,4 @@
+import json
 import logging
 import operator
 import tempfile
@@ -956,23 +957,44 @@ class EventGroupPositionSchema(HistoryEventFilterSchema):
         return {'group_identifier': data['group_identifier']}
 
 
-class RealizedPnlSchema(HistoryEventFilterSchema):
-    """Schema for querying what the history events matching a filter realized."""
+class PnlFilterSchema(HistoryEventFilterSchema):
+    """The transaction query paths do not apply validator indices."""
     INCLUSIVE_END_SECOND: ClassVar[bool] = True
+
+    validator_indices = DelimitedOrNormalList(
+        fields.Integer(validate=validate.Range(min=0, max=2**63 - 1)),
+        load_default=None,
+    )
+
+    @validates_schema
+    def validate_validator_filters(self, data: dict[str, Any], **_kwargs: Any) -> None:
+        if data['validator_indices'] and (
+            data['addresses'] or data['tx_refs'] or
+            (data['counterparties'] and data['counterparties'] != [CPT_ETH2])
+        ):
+            raise ValidationError(
+                message=(
+                    'Validator indices cannot be combined with addresses, transaction hashes '
+                    'or protocols other than ETH2.'
+                ),
+                field_name='validator_indices',
+            )
+
+
+class RealizedPnlSchema(PnlFilterSchema):
+    """Schema for querying what the history events matching a filter realized."""
     group_by = StrEnumField(enum_class=RealizedPnlGroupBy, load_default=None)
 
     def generate_fields_post_validation(self, data: dict[str, Any]) -> dict[str, Any]:
         return {'group_by': data['group_by']}
 
 
-class PnlReportSummarySchema(HistoryEventFilterSchema):
+class PnlReportSummarySchema(PnlFilterSchema):
     """Schema for querying the history-based PnL report summary."""
-    INCLUSIVE_END_SECOND: ClassVar[bool] = True
 
 
-class PnlReportExportSchema(HistoryEventFilterSchema):
+class PnlReportExportSchema(PnlFilterSchema):
     """Schema for exporting normalized CSV/ZIP files for the history-based PnL report."""
-    INCLUSIVE_END_SECOND: ClassVar[bool] = True
     from_timestamp = TimestampField(load_default=None)
     to_timestamp = TimestampField(load_default=None)
     files = fields.List(
@@ -5057,6 +5079,7 @@ class DataIssuesFilterSchema(DBPaginationSchema):
     from_timestamp = TimestampField(load_default=None)
     to_timestamp = TimestampField(load_default=None)
     pnl_report_scope = fields.Boolean(load_default=False)
+    pnl_event_filters = fields.String(load_default=None)
     pnl_from_timestamp = TimestampField(load_default=None)
     pnl_to_timestamp = TimestampField(load_default=None)
     state = DelimitedOrNormalList(
@@ -5119,9 +5142,31 @@ class DataIssuesFilterSchema(DBPaginationSchema):
             **_kwargs: Any,
     ) -> dict[str, Any]:
         pnl_report_filter = None
+        report_filters: dict[str, Any] = {}
+        if (encoded := data['pnl_event_filters']) is not None:
+            if not data['pnl_report_scope']:
+                raise ValidationError(
+                    'pnl_event_filters requires pnl_report_scope=true',
+                    field_name='pnl_event_filters',
+                )
+            try:
+                report_filters = json.loads(encoded)
+            except (json.JSONDecodeError, RecursionError) as e:
+                raise ValidationError(
+                    'Expected a JSON object of PnL event filters',
+                    field_name='pnl_event_filters',
+                ) from e
+            if not isinstance(report_filters, dict) or (
+                'from_timestamp' in report_filters or 'to_timestamp' in report_filters
+            ):
+                raise ValidationError(
+                    'Expected a JSON object of PnL event filters without timestamp bounds',
+                    field_name='pnl_event_filters',
+                )
+
         if data['pnl_report_scope']:
-            # Omit absent bounds so review links inherit the summary's period and event defaults.
-            pnl_report_filter = PnlReportSummarySchema().load({
+            # Apply filters to contributing events, before tracing older lot dependencies.
+            pnl_report_filter = PnlReportSummarySchema().load(report_filters | {
                 key: value for key in ('from_timestamp', 'to_timestamp')
                 if (value := data[f'pnl_{key}']) is not None
             })['filter_query']

@@ -42,7 +42,8 @@ function eventsLabel(row: AccountAsset): string {
 
 function eventsRoute(row: AccountAsset): RouteLocationRaw {
   return buildCostBasisEventsRoute({
-    asset: row.eventAsset ?? undefined,
+    ...filter,
+    asset: row.eventAsset ?? filter?.asset,
     fromTimestamp: filter?.fromTimestamp,
     location: account.location,
     locationLabel: historyLabel(row),

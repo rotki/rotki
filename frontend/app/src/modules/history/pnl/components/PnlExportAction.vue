@@ -82,6 +82,7 @@ const disabled = computed<boolean>(() => !summary || !filter || get(blockedReaso
       v-model:exporting="exporting"
       :blocked-reason="blockedReason"
       :export-counts="summary.exportCounts"
+      :filter="filter"
       :from-timestamp="filter.fromTimestamp"
       :method="summary.method"
       :period-label="periodLabel"

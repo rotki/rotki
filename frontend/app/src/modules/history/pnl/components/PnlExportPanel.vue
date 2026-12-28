@@ -9,7 +9,7 @@ import { type MessageKey, msg } from '@/message-key';
 import { useCountFormatter } from '@/modules/assets/amount-display/use-count-formatter';
 import { getErrorMessage } from '@/modules/core/common/logging/error-handling';
 import { useNotifications } from '@/modules/core/notifications/use-notifications';
-import { ALL_PNL_EXPORT_FILES, DEFAULT_PNL_EXPORT_FILES, type PnlExportCounts, PnlExportFile } from '@/modules/history/pnl/types';
+import { ALL_PNL_EXPORT_FILES, DEFAULT_PNL_EXPORT_FILES, type PnlExportCounts, PnlExportFile, type PnlSummaryFilter } from '@/modules/history/pnl/types';
 import { buildPnlExportFilename, usePnlReportApi } from '@/modules/history/pnl/use-pnl-report-api';
 import { useInterop } from '@/modules/shell/app/use-electron-interop';
 import FailureStrip from '@/modules/shell/components/FailureStrip.vue';
@@ -22,10 +22,11 @@ interface ExportFileMeta {
 /** Whether an export is under way, so the surface holding this can refuse to close over it. */
 const isExporting = defineModel<boolean>('exporting', { default: false });
 
-const { blockedReason, exportCounts, fromTimestamp, method, periodLabel, profitCurrency, toTimestamp } = defineProps<{
+const { blockedReason, exportCounts, filter, fromTimestamp, method, periodLabel, profitCurrency, toTimestamp } = defineProps<{
   /** Why the report on screen cannot be exported right now, for example while it updates. */
   blockedReason?: string;
   exportCounts: PnlExportCounts;
+  filter?: PnlSummaryFilter;
   profitCurrency: string;
   method: CostBasisMethod;
   periodLabel: string;
@@ -131,6 +132,7 @@ async function handleExport(): Promise<void> {
   try {
     if (directory) {
       const response = await exportPnlReportToDirectory({
+        ...filter,
         directoryPath: directory,
         files,
         fromTimestamp,
@@ -145,7 +147,7 @@ async function handleExport(): Promise<void> {
     }
 
     const result = await downloadPnlReport(
-      { files, fromTimestamp, toTimestamp },
+      { ...filter, files, fromTimestamp, toTimestamp },
       get(outputFilename),
     );
     if (!result.success) {

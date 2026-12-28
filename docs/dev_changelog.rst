@@ -7,6 +7,20 @@ This changelog documents API changes, schema modifications, and other developer-
 Unreleased
 ==========
 
+Realized PnL spending
+---------------------
+
+Added ``spending`` to ``POST /api/1/history/events/pnl/summary``. Reports can now show
+asset quantities and historical values for filtered spends and fees separately from
+realized PnL. The ``priced`` and ``unpriced`` counts describe price coverage. Repayment
+quantities reflect the expense portion of the payment. Spending includes capitalized
+fiat and crypto swap fees at their value before fee adjustments.
+
+Realized PnL queries, summaries and exports require nonnegative validator indices that
+fit a signed 64-bit integer. They reject validator filters combined with
+transaction references, addresses or protocols other than ETH2. Data Issues accepts
+``pnl_event_filters`` with ``pnl_report_scope=true`` to trace issues for a filtered report.
+
 EVM explorer CSV imports
 ------------------------
 

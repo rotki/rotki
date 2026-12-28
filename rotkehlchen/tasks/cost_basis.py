@@ -1479,6 +1479,7 @@ class _CostBasisPass:
 
         total_fees = ZERO
         fee_dependencies: list[int] = []
+        gross_fee_rates: dict[int, Price | None] = {}
         if self.settings.include_fees_in_cost_basis:
             for fee_event in fee_events:
                 assert fee_event.identifier is not None
@@ -1492,6 +1493,7 @@ class _CostBasisPass:
                     elif fee_event.asset == in_event.asset:
                         fee_price = Price(base_total / in_event.amount)
 
+                gross_fee_rates[fee_event.identifier] = fee_price
                 if fee_price is not None:
                     fee_value = fee_event.amount * fee_price
                     total_fees += fee_value
@@ -1533,8 +1535,10 @@ class _CostBasisPass:
             if fee_event.asset == A_KFEE:
                 fee_proceeds.append((fee_event.identifier, _SwapSpend(None, False, False)))
                 continue
-            if fee_event.asset == self.profit_currency:
-                fee_rate: FVal | None = ONE
+            if fee_event.identifier in gross_fee_rates:
+                fee_rate: FVal | None = gross_fee_rates[fee_event.identifier]
+            elif fee_event.asset == self.profit_currency:
+                fee_rate = ONE
             elif fee_event.asset == in_event.asset and priced:
                 fee_rate = in_rate
             elif fee_event.asset == out_event.asset and priced:
@@ -2536,7 +2540,7 @@ class _CostBasisPass:
             is_stale: bool,
             rule: BaseEventSettings | None,
     ) -> None:
-        """Record PnL for taxable fiat expenses/fees and fiat income without tracking fiat lots."""
+        """Record fiat income, expenses and capitalized fees without tracking fiat lots."""
         assert event.identifier is not None
         swap_proceeds = self._swap_proceeds.pop(event.identifier, None)
         swap_basis = self._swap_basis.pop(event.identifier, None)
@@ -2558,7 +2562,9 @@ class _CostBasisPass:
                 swap_proceeds=swap_proceeds,
                 price_non_taxable_rule=False,
             )
-            if not count_entire_amount_spend:
+            if not count_entire_amount_spend and not (
+                swap_proceeds is not None and event.event_subtype == HistoryEventSubType.FEE
+            ):
                 return
 
             if swap_proceeds is None and rate is None:
@@ -2571,7 +2577,7 @@ class _CostBasisPass:
                 amount=event.amount,
                 rate=rate,
                 counts_cost_basis=False,
-                count_entire_amount_spend=True,
+                count_entire_amount_spend=count_entire_amount_spend,
             )
             self.add_row(
                 event=event,
@@ -2583,12 +2589,12 @@ class _CostBasisPass:
                 taxfree_pnl=taxfree_pnl,
                 basis_removed=ZERO,
                 post_spend_basis_remaining=ZERO,
-                is_taxable=True,
+                is_taxable=count_entire_amount_spend,
                 swap_out_event_id=(
                     None if swap_proceeds is None else swap_proceeds.fee_paid_for_out_event_id
                 ),
                 counts_cost_basis=False,
-                counts_entire_amount_spend=True,
+                counts_entire_amount_spend=count_entire_amount_spend,
             )
             return
 

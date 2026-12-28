@@ -14,6 +14,7 @@ export const DataIssuesFilterKeys = {
 /** URL and API query keys that scope the data issues list to a Realized PnL report. */
 export const DataIssuesPnlScopeKeys = {
   END: 'pnlToTimestamp',
+  EVENTS: 'pnlEventFilters',
   SCOPE: 'pnlReportScope',
   START: 'pnlFromTimestamp',
 } as const;

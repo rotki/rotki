@@ -3,10 +3,12 @@ import { omit } from 'es-toolkit';
 import { FetchError } from 'ofetch';
 import { fromAsync, type ResultAsync } from 'plainfp/result-async';
 import { api } from '@/modules/core/api/rotki-api';
+import { snakeCaseTransformer } from '@/modules/core/api/transformers';
 import { ApiValidationError } from '@/modules/core/api/types/errors';
 import { HTTPStatus } from '@/modules/core/api/types/http';
 import { mapCollectionResponse } from '@/modules/core/common/data/collection-utils';
 import { getErrorMessage } from '@/modules/core/common/logging/error-handling';
+import { transformFilters } from '@/modules/core/table/param-sources';
 import {
   type AccountingHealth,
   AccountingHealth as AccountingHealthSchema,
@@ -16,6 +18,7 @@ import {
   DataIssuesCollectionResponse,
   type DataIssuesRequestPayload,
 } from '@/modules/history/data-issues/schemas';
+import { PnlEventFilters } from '@/modules/history/pnl/pnl-filters';
 
 const BASE = '/data_issues';
 
@@ -66,11 +69,17 @@ export function useDataIssuesApi(): UseDataIssuesApiReturn {
     payload: DataIssuesRequestPayload,
   ): ResultAsync<DataIssuesCollection, DataIssueError> =>
     fromAsync(async () => {
-      const query = omit(payload, ['orderByAttributes', 'ascending']);
+      const query = omit(payload, ['orderByAttributes', 'ascending', 'pnlEventFilters']);
+      const events = payload.pnlEventFilters
+        ? PnlEventFilters.strict().parse(JSON.parse(payload.pnlEventFilters))
+        : undefined;
       const response = await api.get<unknown>(BASE, {
         ...VALID_STATUSES,
         filterEmptyProperties: { removeEmptyString: true },
-        query,
+        query: {
+          ...query,
+          ...(events ? { pnlEventFilters: JSON.stringify(snakeCaseTransformer(transformFilters(events, ['entryTypes']))) } : {}),
+        },
       });
       return mapCollectionResponse(DataIssuesCollectionResponse.parse(response));
     }, toDataIssueError);

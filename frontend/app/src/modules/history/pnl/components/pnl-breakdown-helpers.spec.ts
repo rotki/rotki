@@ -11,6 +11,18 @@ import {
 import { PnlEventCategory } from '@/modules/history/pnl/types';
 
 describe('pnl-breakdown-helpers', () => {
+  it('should preserve account and protocol filters when inspecting an asset', () => {
+    expect(buildBreakdownInspectRoute({
+      counterparties: ['gas'],
+      location: 'arbitrum_one',
+      locationLabels: ['alice'],
+      rowKey: 'ETH',
+      tab: PnlBreakdownTab.ASSET,
+    })).toMatchObject({
+      query: { asset: 'ETH', counterparties: ['gas'], location: 'arbitrum_one', locationLabels: ['alice'] },
+    });
+  });
+
   it('should identify known PnL event categories and reject unknown strings', () => {
     expect(isPnlEventCategory(PnlEventCategory.DISPOSAL)).toBe(true);
     expect(isPnlEventCategory(PnlEventCategory.STAKING_REWARD)).toBe(true);

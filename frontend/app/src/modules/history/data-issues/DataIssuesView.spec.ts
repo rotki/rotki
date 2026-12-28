@@ -933,6 +933,7 @@ describe('data-issues view PnL report scope banner', () => {
 
   it.each([
     [{}, { year: 'all-time' }],
+    [{ pnlEventFilters: JSON.stringify({ counterparties: ['gas'] }) }, { counterparties: ['gas'], year: 'all-time' }],
     [{ pnlFromTimestamp: '1672531200', pnlToTimestamp: '1704067199' }, { year: '2023' }],
     [{ pnlFromTimestamp: '1640995201', pnlToTimestamp: '1648771198' }, { from: '1640995201', to: '1648771198', year: 'custom' }],
     [{ pnlToTimestamp: '1648771199' }, { to: '1648771199', year: 'custom' }],

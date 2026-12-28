@@ -127,7 +127,7 @@ watch(() => [filter?.fromTimestamp, filter?.toTimestamp], () => {
         <span>{{ t('history.pnl.transfers.description') }}</span>
         <div class="flex flex-wrap gap-x-4">
           <PnlActionLink
-            :to="buildCostBasisEventsRoute({ ...filter, eventSubtype: 'none', eventTypes: ['receive', 'spend'] })"
+            :to="buildCostBasisEventsRoute({ ...filter, eventSubtype: 'none', eventTypes: filter?.eventTypes ?? ['receive', 'spend'] })"
             :disabled="disabled"
             size="sm"
             data-testid="pnl-transfers-events-link"

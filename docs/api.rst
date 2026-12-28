@@ -14229,6 +14229,18 @@ PnL report summary of history events
 
 .. http:post:: /api/(version)/history/events/pnl/summary
 
+   The ``spending`` object covers matching spend events and fees, excluding trade principal.
+   Its ``assets`` array contains an ``asset`` identifier and total ``amount`` for each asset.
+   The ``value`` field sums known historical values in the profit currency before expense
+   adjustments. Capitalized swap fees include fiat fees and use the gross fee value.
+   The ``priced`` and ``unpriced`` counts distinguish a known zero value from
+   a missing price. Quantities include unpriced spends. For debt repayments the report
+   counts the amount treated as an expense, excluding returned principal.
+
+   Realized PnL, summary and export queries accept validator indices from 0 through
+   9223372036854775807 and reject validator indices combined with
+   transaction references, addresses or counterparties other than ETH2.
+
    Doing a POST on this endpoint will return everything the PnL report page shows for the history events that match the given filter: the totals, their breakdown by category, asset, location and month, the settings and accounting rules that were applied, and whether the data behind them is complete. As with the realized PnL endpoint, the amounts are read from the materialized cost basis and are in the profit currency.
 
    **Example Request**:
@@ -16396,6 +16408,7 @@ Data Issues
     :query from_timestamp: Optional lower bound as a Unix timestamp in seconds for issue time range overlap (compared against ``ts_end``, which is stored and returned in milliseconds).
     :query to_timestamp: Optional upper bound as a Unix timestamp in seconds for issue time range overlap (compared against ``ts_start``, which is stored and returned in milliseconds).
     :query pnl_report_scope: Optional boolean (default ``false``). When ``true``, returns only the open issues that affect the PnL report of the period given by ``pnl_from_timestamp`` and ``pnl_to_timestamp``. Combined with the other filters.
+    :query pnl_event_filters: Optional JSON-encoded object of PnL summary event filters, for example ``{"counterparties":["gas"]}``. Requires ``pnl_report_scope=true``. Supply dates separately. Filters apply to report events before tracing contributing issues, including issues on earlier acquisitions.
     :query pnl_from_timestamp: Optional start of the PnL report period as a Unix timestamp in seconds. Requires ``pnl_report_scope``.
     :query pnl_to_timestamp: Optional end of the PnL report period as a Unix timestamp in seconds, included in full. Requires ``pnl_report_scope``.
     :query limit: Optional pagination limit.

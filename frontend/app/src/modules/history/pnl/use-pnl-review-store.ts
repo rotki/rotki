@@ -3,6 +3,7 @@ import type { PnlReportSummary, PnlSummaryFilter } from '@/modules/history/pnl/t
 import { get, set } from '@vueuse/shared';
 import { acceptHMRUpdate, defineStore } from 'pinia';
 import { shallowRef } from 'vue';
+import { PnlEventFilters, pnlFilterKey } from '@/modules/history/pnl/pnl-filters';
 import { type PnlPeriodState, resolvePeriodFilter, serializePeriodQuery } from '@/modules/history/pnl/pnl-period';
 
 interface PnlReview {
@@ -23,9 +24,9 @@ interface PnlReview {
 export const usePnlReviewStore = defineStore('history/pnl-review', () => {
   const review = shallowRef<PnlReview>();
 
-  function startReview(summary: PnlReportSummary, period: PnlPeriodState, ruleSaved: boolean): void {
+  function startReview(summary: PnlReportSummary, period: PnlPeriodState, ruleSaved: boolean, loadedFilter?: PnlSummaryFilter): void {
     const { customEnd, customStart, quarter, year } = period;
-    const filter = resolvePeriodFilter(year, quarter, customStart, customEnd);
+    const filter = loadedFilter ?? resolvePeriodFilter(year, quarter, customStart, customEnd);
     const current = reviewForPeriod(filter);
     if (ruleSaved && current) {
       if (!current.ruleSaved)
@@ -50,21 +51,23 @@ export const usePnlReviewStore = defineStore('history/pnl-review', () => {
 
   function reviewForPeriod(filter: PnlSummaryFilter): PnlReview | undefined {
     const current = get(review);
-    return current?.filter.fromTimestamp === filter.fromTimestamp && current?.filter.toTimestamp === filter.toTimestamp
+    return current && pnlFilterKey(current.filter) === pnlFilterKey(filter)
       ? current
       : undefined;
   }
 
-  function getReturnQuery(filter: PnlSummaryFilter): Record<string, string> | undefined {
+  function getReturnQuery(filter: PnlSummaryFilter): Record<string, string | string[] | undefined> | undefined {
     const current = reviewForPeriod(filter);
-    return current && serializePeriodQuery(current.period);
+    if (!current)
+      return undefined;
+    return { ...serializePeriodQuery(current.period), ...PnlEventFilters.parse(current.filter) };
   }
 
   function dismiss(): void {
     set(review, undefined);
   }
 
-  return { dismiss, getReturnQuery, review, startReview };
+  return { dismiss, getReturnQuery, review, reviewForPeriod, startReview };
 });
 
 if (import.meta.hot)

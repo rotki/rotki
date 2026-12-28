@@ -194,13 +194,14 @@ describe('usePnlReportApi', () => {
     }));
 
     const result = await usePnlReportApi().fetchPnlSummary({
+      entryTypes: ['!evm event'],
       fromTimestamp: 1735689600,
       toTimestamp: 1767225599,
     });
     await usePnlReportApi().fetchPnlSummary();
 
     expect(capturedBodies).toEqual([
-      { from_timestamp: 1735689600, to_timestamp: 1767225599 },
+      { entry_types: { behaviour: 'exclude', values: ['evm event'] }, from_timestamp: 1735689600, to_timestamp: 1767225599 },
       {},
     ]);
     expect(result.profitCurrency).toBe('USD');

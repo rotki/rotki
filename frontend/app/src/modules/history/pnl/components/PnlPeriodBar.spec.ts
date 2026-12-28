@@ -40,6 +40,7 @@ describe('pnl period bar', () => {
       global: {
         stubs: {
           DateTimeRangePicker: DateTimeRangePickerStub,
+          PnlFilters: true,
           RuiMenu: RuiMenuStub,
         },
       },

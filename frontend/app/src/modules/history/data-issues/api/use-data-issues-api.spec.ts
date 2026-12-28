@@ -38,6 +38,26 @@ function listPayload(): { limit: number; offset: number } {
 }
 
 describe('useDataIssuesApi request shape', () => {
+  it('should encode report filters separately from the issue asset', async () => {
+    let sent: URLSearchParams | undefined;
+    server.use(http.get(LIST_URL, ({ request }) => {
+      sent = new URL(request.url).searchParams;
+      return HttpResponse.json({ message: '', result: { entries: [], entriesFound: 0, entriesLimit: -1 } });
+    }));
+    await useDataIssuesApi().listIssues({
+      ...listPayload(),
+      asset: 'BTC',
+      pnlEventFilters: JSON.stringify({ asset: 'ETH', entryTypes: ['!evm event'], locationLabels: ['alice'] }),
+      pnlReportScope: true,
+    });
+    expect(sent?.get('asset')).toBe('BTC');
+    expect(JSON.parse(sent?.get('pnl_event_filters') ?? 'null')).toEqual({
+      asset: 'ETH',
+      entry_types: { behaviour: 'exclude', values: ['evm event'] },
+      location_labels: ['alice'],
+    });
+  });
+
   it('should send no ordering params, which the endpoint orders server-side and rejects', async () => {
     let sent: URLSearchParams | undefined;
     server.use(http.get(LIST_URL, ({ request }) => {

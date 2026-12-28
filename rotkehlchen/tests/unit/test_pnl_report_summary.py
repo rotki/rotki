@@ -534,6 +534,7 @@ def test_summary_aggregation_parity_and_fval_exactness(database: DBHandler) -> N
         'unprocessed_from_ts': None,
         'open_data_issues': {'total': 0, 'by_kind': {}},
     }
+    assert summary['spending']['value'] == '5700.09'
     assert set(summary['settings'].keys()) == set(COST_BASIS_SETTINGS)
     assert summary['settings']['main_currency'] == 'EUR'
     assert summary['settings']['cost_basis_method'] == 'fifo'
@@ -927,6 +928,8 @@ def test_summary_data_health(database: DBHandler) -> None:
         database=database,
         filter_query=HistoryEventFilterQuery.make(from_ts=TS_2025_JAN),
     )
+    assert summary['spending']['priced'] == 1
+    assert summary['spending']['unpriced'] == 1
     assert summary['totals']['num_unpriced_events'] == 2
     assert summary['totals']['num_events'] == 3
     by_asset = {row['key']: row for row in summary['breakdowns']['by_asset']}
@@ -1123,6 +1126,26 @@ def test_summary_prior_period_blocked_bucket_and_protocol_issues(
     assert eth2_only['health']['open_data_issues'] == {
         'total': 2,
         'by_kind': {IssueKind.NEGATIVE_BALANCE.value: 2},
+    }
+
+
+def test_summary_spending_with_zero_price(database: DBHandler) -> None:
+    """A known zero price is not a missing quote."""
+    add_nontaxable_receive_rule(database)
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    run_cost_basis(
+        database=database,
+        events=[
+            make_evm_event(TS_2025_JAN, HistoryEventType.RECEIVE),
+            make_evm_event(TS_2025_FEB, HistoryEventType.SPEND),
+        ],
+        price_map={(A_ETH, TS_2025_JAN): 100, (A_ETH, TS_2025_FEB): 0},
+    )
+    assert query_pnl_report_summary(database, HistoryEventFilterQuery.make())['spending'] == {
+        'assets': [{'asset': 'ETH', 'amount': '1'}],
+        'value': '0',
+        'priced': 1,
+        'unpriced': 0,
     }
 
 
@@ -4630,6 +4653,15 @@ def test_swap_fee_uses_trade_value_when_its_own_quote_is_missing(
             (A_ETH, TS_2025_FEB): 2500,
         },
     )
+    fee_filter = HistoryEventFilterQuery.make(event_subtypes=[_S.FEE])
+    fees = query_pnl_report_summary(database, fee_filter)
+    assert_preloaded_parity(database, fee_filter, fees)
+    assert fees['spending'] == {
+        'assets': [{'asset': 'ETH', 'amount': '0.02'}],
+        'value': str(FVal('0.02') * (2000 if fee_quote is None else fee_quote)),
+        'priced': 1,
+        'unpriced': 0,
+    }
     filters = HistoryEventFilterQuery.make(from_ts=TS_2025_JAN if selling else TS_2025_FEB)
     summary = query_pnl_report_summary(database, filters)
     assert_preloaded_parity(database, filters, summary)

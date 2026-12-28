@@ -215,6 +215,7 @@ export interface DataIssuesRequestPayload extends PaginationRequestPayload<DataI
   readonly fromTimestamp?: number;
   readonly toTimestamp?: number;
   readonly manualOnly?: boolean;
+  readonly pnlEventFilters?: string;
   readonly pnlReportScope?: boolean;
   readonly pnlFromTimestamp?: number;
   readonly pnlToTimestamp?: number;

@@ -10,6 +10,7 @@ from rotkehlchen.accounting.cost_basis.pnl import (
     query_events_cost_basis,
     query_realized_pnl,
 )
+from rotkehlchen.accounting.cost_basis.report import query_pnl_report_summary
 from rotkehlchen.chain.accounts import BlockchainAccountData
 from rotkehlchen.chain.ethereum.constants import SHAPPELA_TIMESTAMP
 from rotkehlchen.chain.ethereum.modules.eth2.constants import CPT_ETH2, MIN_EFFECTIVE_BALANCE
@@ -596,6 +597,14 @@ def test_fiat_swap_fee(
         end_ts=_ts(10),
         include_fees_in_cost_basis=include_fees_in_cost_basis,
     )
+    assert query_pnl_report_summary(
+        database, HistoryEventFilterQuery.make(event_subtypes=[HistoryEventSubType.FEE]),
+    )['spending'] == {
+        'assets': [{'asset': 'USD', 'amount': '25'}],
+        'value': '25',
+        'priced': 2,
+        'unpriced': 0,
+    }
     # Either way, net PnL is (3000 - 2000) - 10 - 15 = 975.
     assert _totals(result) == (FVal(975), ZERO)
     assert result['stale'] is False

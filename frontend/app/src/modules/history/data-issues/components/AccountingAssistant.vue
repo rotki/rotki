@@ -31,13 +31,22 @@ const summary = computed<{ title: string; hint: string }>(() => {
   return { title: t('ai_assistant.explain'), hint: t('ai_assistant.explain_hint') };
 });
 
+/** MCP account arguments require an anonymous reference, never a raw wallet label. */
+const unsupportedFilters = computed<boolean>(() => {
+  if (context === 'triage' || !('report' in context))
+    return false;
+  const { asset, location, fromTimestamp, toTimestamp, ...unsupported } = context.filter;
+  return Object.keys(unsupported).length > 0;
+});
+
 const prompt = computed<string>(() => {
   const boundary = t('ai_assistant.boundary');
   if (context === 'triage')
     return `${boundary} ${t('ai_assistant.triage_prompt')}`;
 
   if ('report' in context) {
-    const period = JSON.stringify({ from_timestamp: context.filter.fromTimestamp, to_timestamp: context.filter.toTimestamp });
+    const { asset, fromTimestamp, location, toTimestamp } = context.filter;
+    const period = JSON.stringify({ asset, from_timestamp: fromTimestamp, location, to_timestamp: toTimestamp });
     const request = context.report === 'readiness'
       ? t('ai_assistant.pnl_readiness_prompt', { period })
       : t('ai_assistant.pnl_drivers_prompt', { period });
@@ -110,7 +119,13 @@ watch([prompt, expanded], () => set(feedback, ''));
       />
     </button>
     <div
-      v-if="expanded"
+      v-if="expanded && unsupportedFilters"
+      class="text-rui-text-secondary"
+    >
+      {{ t('ai_assistant.pnl_filters_unsupported') }}
+    </div>
+    <div
+      v-else-if="expanded"
       class="flex w-full max-w-3xl flex-col gap-2"
     >
       <p class="text-rui-text-secondary">

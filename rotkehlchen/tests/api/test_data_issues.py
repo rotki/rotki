@@ -1,3 +1,4 @@
+import json
 from functools import partial
 from http import HTTPStatus
 from itertools import count
@@ -1275,6 +1276,39 @@ def test_data_issues_pnl_report_scope_includes_lineage_and_excludes_unrelated_ac
         'affected_event_ids': [in_period_event_id],
         'affected_events_count': 1,
     }
+
+    for event_type, expected_ids in (
+        ('spend', [in_period_issue_id, older_lineage_issue_id]),
+        ('receive', []),
+    ):
+        filtered = assert_proper_sync_response_with_result(requests.get(
+            api_url_for(rotkehlchen_api_server, 'dataissuesresource'),
+            params={
+                'pnl_report_scope': 'true',
+                'pnl_from_timestamp': str(jan_1_2023),
+                'pnl_to_timestamp': str(dec_31_2023),
+                'pnl_event_filters': json.dumps({'event_types': [event_type]}),
+            },
+        ))
+        assert [entry['id'] for entry in filtered['entries']] == expected_ids
+
+    for raw, message in (
+        ('{', 'Expected a JSON object'),
+        ('[]', 'Expected a JSON object'),
+        ('{"from_timestamp":0}', 'without timestamp bounds'),
+        ('{"unknown":1}', 'Unknown field'),
+        ('{"entry_types":1}', "'values' key is missing"),
+        ('{"validator_indices":["9223372036854775808"]}', 'less than or equal to'),
+        ('{"entry_types":{"values":[],"behaviour":[]}}', 'Behaviour must be either'),
+    ):
+        assert_error_response(
+            response=requests.get(
+                api_url_for(rotkehlchen_api_server, 'dataissuesresource'),
+                params={'pnl_report_scope': 'true', 'pnl_event_filters': raw},
+            ),
+            contained_in_msg=message,
+            status_code=HTTPStatus.BAD_REQUEST,
+        )
 
     # Composes with kind filter (Review missing prices) and pagination
     scoped_missing_prices = assert_proper_sync_response_with_result(requests.get(

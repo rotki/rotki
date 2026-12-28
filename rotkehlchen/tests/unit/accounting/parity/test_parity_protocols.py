@@ -44,6 +44,17 @@ if TYPE_CHECKING:
 A_ADAI: Final = Asset('eip155:1/erc20:0x028171bCA77440897B824Ca71D1c56caC55b68A3')
 
 
+def _assert_repayment_spending(database: DBHandler, interest: str) -> None:
+    from rotkehlchen.accounting.cost_basis.report import query_pnl_report_summary
+
+    assert query_pnl_report_summary(database, _pnl_filter(ts(30), ts(30)))['spending'] == {
+        'assets': [{'asset': A_DAI.identifier, 'amount': interest}],
+        'value': interest,
+        'priced': 1,
+        'unpriced': 0,
+    }
+
+
 @pytest.mark.parametrize(
     'run_balance_pass',
     [False, True],
@@ -173,6 +184,7 @@ def test_aave_v2_borrow_payback_loss(database: DBHandler) -> None:
         check_remaining_lots=False,
         remaining_lots_reason='Legacy retained the borrowed principal after full repayment.',
     )
+    _assert_repayment_spending(database, '15')
     lots = diff.remaining_lots[A_DAI.identifier]
     assert (lots.new_qty, lots.new_basis) == (ZERO, ZERO)
 
@@ -316,6 +328,7 @@ def test_makerdao_vault_generate_payback_loss(database: DBHandler) -> None:
         check_remaining_lots=False,
         remaining_lots_reason='Legacy retained the borrowed principal after full repayment.',
     )
+    _assert_repayment_spending(database, '25')
     lots = diff.remaining_lots[A_DAI.identifier]
     assert (lots.new_qty, lots.new_basis) == (ZERO, ZERO)
 
