@@ -1,4 +1,5 @@
 import random
+import time
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
@@ -57,14 +58,21 @@ def do_tx_query_and_get_events(
         )
     assert len(events) == expected_len
 
-    # Confirm WS status updates include the requested period and an in-query update.
-    websocket_connection.wait_until_messages_num(7, timeout=5)
-    status_messages = [
-        message['data']
-        for message in websocket_connection.messages
-        if message['type'] == 'transaction_status'
-    ]
-    status_steps = [message['status'] for message in status_messages]
+    # Progress counts vary by provider and the HTTP response can arrive before the last update.
+    deadline = time.monotonic() + 5
+    while True:
+        status_messages = [
+            message['data']
+            for message in websocket_connection.messages.copy()
+            if message['type'] == 'transaction_status'
+        ]
+        status_steps = [message['status'] for message in status_messages]
+        if 'decoding_transactions_finished' in status_steps:
+            break
+        assert not websocket_connection.died_early, 'The websocket reader lost its connection'
+        assert time.monotonic() < deadline, f'Timed out waiting for decoding to finish: {status_steps}'  # noqa: E501
+        time.sleep(0.01)
+
     assert status_steps[:3] == [  # messages are descending
         'decoding_transactions_finished',
         'decoding_transactions_started',
