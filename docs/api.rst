@@ -17690,7 +17690,9 @@ Historical Balance Queries
     :resjson int history_synced_to: Up to when the account's transactions have been queried, in seconds, or ``null``.
     :resjson list[object] buckets: The buckets of the account. Only present when both ``location`` and ``location_label`` are given.
     :resjson list[string] reasons: Why the bucket was not compared or its comparison is not current, e.g. ``protocol_bucket``, ``observation_missing`` or ``history_not_synced``.
-    :resjson object check: The last saved comparison, or ``null``. ``delta`` is the observed minus the derived balance.
+    :resjson boolean accrues_interest: Whether this wallet balance accrues interest between events, even when no current comparison is available.
+    :resjson object check: The last saved comparison, or ``null``. ``delta`` is the observed balance minus the sum of ``derived_balance`` and any ``accrued_interest``.
+    :resjson string check.accrued_interest: Interest accrued since the last recorded position change, when available. Missing indices can cause ``interest_anchor_unavailable`` (history) or ``interest_index_missing`` (observation).
     :resjson object stop: The event at which processing of the bucket stopped, or ``null``. Holds ``event_identifier``, ``event_timestamp`` (milliseconds), ``derived_balance_before_event``, ``negative_amount`` and ``group_identifier``.
     :resjson int issue_id: The data issue raised for the bucket, or ``null``.
     :resjson object pagination: The ``limit``, the ``offset`` and the ``total`` buckets matching the filters. Only present along with ``buckets``.

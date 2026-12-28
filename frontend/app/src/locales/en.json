@@ -3206,6 +3206,7 @@
     "visible_columns": "Visible columns"
   },
   "data_issues": {
+    "accrued_interest": "({amount} interest)",
     "action": {
       "dismiss": {
         "confirm": {
@@ -3273,6 +3274,7 @@
     },
     "description": {
       "current_balance_mismatch": "rotki's calculated {asset} balance ({derived}) doesn't match the actual on-chain balance ({observed}), a difference of {delta}. Some {asset} transactions are probably missing or were recorded incorrectly.",
+      "current_balance_mismatch_with_interest": "rotki's calculated {asset} balance ({derived}, plus {accruedInterest} accrued interest) doesn't match the actual on-chain balance ({observed}), a difference of {delta}. Some {asset} transactions are probably missing or were recorded incorrectly.",
       "incomplete_swap_ignored_action": "Part of this swap group was ignored individually, leaving the remaining leg incomplete. Ignore the whole group, edit the event, or process the surviving leg standalone.",
       "incomplete_swap_ignored_asset": "This swap includes ignored asset {asset}, leaving the swap incomplete. Unignore the asset, ignore the whole swap group, or process the surviving leg standalone.",
       "incomplete_swap_missing_leg": "This swap is missing a counterpart spend or receive leg. Edit the event to add the missing leg, ignore the group, or process the surviving leg standalone.",
@@ -3594,10 +3596,15 @@
         "exchange": "Exchange balances are not compared with on-chain queries.",
         "history_not_synced": "Waiting for this account's transactions to finish syncing.",
         "history_pending_decoding": "Waiting for transaction decoding.",
+        "interest_anchor_unavailable": "The latest event has no on-chain interest index, so accrued interest cannot be calculated.",
+        "interest_index_missing": "Refresh balances to capture the latest interest index, then check again.",
         "matches": "The last observed balance matches the balance from your history.",
+        "matches_with_interest": "The last observed balance matches your history after accounting for accrued interest.",
         "mismatch_higher": "On-chain balance is higher than your history explains. An incoming event may be missing.",
+        "mismatch_higher_with_interest": "The on-chain balance is higher than expected after interest. An incoming transfer may be missing.",
         "mismatch_history_free": "Held on chain with no events explaining this balance. Sync or review the account history.",
         "mismatch_lower": "Less on chain than your history says. An outgoing transfer may be missing.",
+        "mismatch_lower_with_interest": "The on-chain balance is lower than expected after interest. An outgoing transfer may be missing.",
         "never_compared": "This balance has not been compared yet.",
         "non_evm_chain": "Balances on this chain are not compared yet.",
         "observation_missing": "No on-chain balance observation is available yet.",
@@ -3605,7 +3612,7 @@
         "observation_superseded": "A newer on-chain balance is available; this balance waits for a new comparison.",
         "protocol_bucket": "Protocol positions are not compared with wallet balances yet.",
         "queries_disabled": "On-chain balance queries are disabled in the settings.",
-        "rebasing": "Rebasing token: its balance changes without events, so it is not compared.",
+        "rebasing": "This balance can change without a recorded event, so rotki cannot compare it directly.",
         "result_expired": "The last comparison has expired. Refresh balances to compare again.",
         "unknown_not_compared": "This balance is not checked.",
         "unknown_pending": "This balance cannot be compared yet.",

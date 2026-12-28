@@ -118,14 +118,15 @@ class ReconciliationBucket:
     check: BucketBalanceCheck | None
     stop: BucketStop | None
     issue_kind: IssueKind | None = None
+    accrues_interest: bool = False
 
     @property
     def delta(self) -> FVal | None:
-        """The signed difference of the saved comparison, None without one."""
+        """The signed unexplained difference of the saved comparison, None without one."""
         if self.check is None:
             return None
 
-        return self.check.observed_balance - self.check.derived_balance
+        return self.check.observed_balance - self.check.expected_balance
 
 
 @dataclass(frozen=True)
@@ -173,7 +174,8 @@ def _recovery_targets(
         if (
             bucket.observed_at is None or
             now - bucket.observed_at > BALANCE_CHECK_MAX_AGE or
-            BucketReason.OBSERVATION_STALE in bucket.reasons
+            BucketReason.OBSERVATION_STALE in bucket.reasons or
+            BucketReason.INTEREST_INDEX_MISSING in bucket.reasons
         ):
             # Detection certifies missing balances only for ERC20s on this chain.
             # A sold NFT can remain uncovered even after a successful detection.
@@ -680,6 +682,7 @@ def get_reconciliation_report(  # one branch per scope rule
             check=check,
             stop=stop,
             issue_kind=issue_kind,
+            accrues_interest=wallet_evidence is not None and wallet_evidence.accrues_interest,
         )
 
     totals: dict[BucketStatus, int] = dict(ZERO_STATUS_COUNTS)
@@ -782,6 +785,7 @@ def _classify(
         tolerance=tolerance,
         latest_observation_id=None if evidence is None else evidence.observation_id,
         pending_reasons=() if evidence is None else evidence.pending_reasons,
+        expected_adjustment=None if evidence is None else evidence.adjustment,
     )
 
 

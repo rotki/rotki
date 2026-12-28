@@ -6,6 +6,7 @@ from rotkehlchen.api.websockets.typedefs import UserMessageEntry, WSMessageType
 from rotkehlchen.assets.asset import Asset, EvmToken, UnderlyingToken
 from rotkehlchen.assets.resolver import AssetResolver
 from rotkehlchen.assets.spam_assets import is_spam_contract
+from rotkehlchen.assets.types import AssetFlag
 from rotkehlchen.assets.utils import (
     TokenEncounterInfo,
     check_if_spam_token,
@@ -32,6 +33,7 @@ from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V3
 from rotkehlchen.chain.evm.decoding.aave.v3.constants import (
     AAVE_V3_DATA_PROVIDER as AAVE_V3_DATA_PROVIDER_EVM,
 )
+from rotkehlchen.chain.evm.decoding.aave.v3.interest import variable_debt_flag
 from rotkehlchen.chain.evm.decoding.spark.constants import CPT_SPARK
 from rotkehlchen.chain.evm.tokens import query_erc1155_balances, query_owned_erc721_tokens
 from rotkehlchen.chain.evm.types import string_to_evm_address
@@ -101,6 +103,14 @@ if TYPE_CHECKING:
     from rotkehlchen.db.drivers.sqlite import DBCursor
     from rotkehlchen.externalapis.coingecko import Coingecko
     from rotkehlchen.types import ChecksumEvmAddress, EVMTxHash
+
+
+# Positional flags for PoolDataProvider.getReserveTokensAddresses: aToken, stableDebt, variableDebt
+LENDING_RESERVE_TOKEN_FLAGS: Final = (
+    AssetFlag.ACCRUING_INTEREST_SUPPLY,
+    AssetFlag.UNSUPPORTED_INTEREST,
+    AssetFlag.ACCRUING_INTEREST_DEBT,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -684,18 +694,27 @@ def _update_lending_protocol_underlying_assets(
             log.error(f'Failed to query {protocol} reserve tokens addresses due to {e!s}')
             continue
 
-        # map debt tokens to underlying tokens. Underlying tokens have more than 1 debt token
-        reserve_to_underlying = {}
+        # map reserve tokens to underlying tokens and their positional asset flag
+        reserve_to_underlying: dict[ChecksumEvmAddress, ChecksumEvmAddress] = {}
+        reserve_to_flag: dict[ChecksumEvmAddress, AssetFlag] = {}
         for underlying_token_address, tokens_raw in zip(underlying_tokens, reserve_tokens_raw, strict=False):  # noqa: E501
-            for reserve in data_provider.decode(
-                method_name='getReserveTokensAddresses',
-                arguments=[underlying_token_address],
-                result=tokens_raw,
+            for reserve, flag in zip(
+                data_provider.decode(
+                    method_name='getReserveTokensAddresses',
+                    arguments=[underlying_token_address],
+                    result=tokens_raw,
+                ),
+                LENDING_RESERVE_TOKEN_FLAGS,
+                strict=True,
             ):
                 if (deserialized_reserve := deserialize_evm_address(reserve)) != ZERO_ADDRESS:
                     if deserialized_reserve in reserve_to_underlying:
                         continue  # the same token can appear multiple times
                     reserve_to_underlying[deserialized_reserve] = underlying_token_address
+                    reserve_to_flag[deserialized_reserve] = (
+                        variable_debt_flag(chain_id, underlying_token_address)
+                        if flag == AssetFlag.ACCRUING_INTEREST_DEBT else flag
+                    )
 
         # check the missing tokens and query their properties
         missing_tokens = _find_missing_tokens(reserve_to_underlying, node_inquirer.chain_id)
@@ -718,7 +737,7 @@ def _update_lending_protocol_underlying_assets(
                 # will first ensure that both underlying and reserve tokens info is added,
                 # then the mapping is saved. This order is necessary due to its FK relationship
                 # Here we provide name, symbol and decimals since we have queried them previously
-                get_or_create_evm_token(
+                token = get_or_create_evm_token(
                     userdb=node_inquirer.database,
                     evm_address=reserve_address,
                     chain_id=chain_id,
@@ -729,6 +748,11 @@ def _update_lending_protocol_underlying_assets(
                     name=name,
                     decimals=decimals,
                     encounter=encounter,
+                )
+                GlobalDBHandler.set_asset_flag(
+                    identifier=token.identifier,
+                    flag=reserve_to_flag[reserve_address],
+                    enabled=True,
                 )
             except DeserializationError as e:
                 log.error(

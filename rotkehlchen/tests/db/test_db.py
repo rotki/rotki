@@ -200,6 +200,7 @@ TABLES_AT_INIT = [
     'eth_validators_data_cache',
     'event_metrics',
     'event_cost_basis',
+    'event_interest_indices',
     'cost_basis_checkpoints',
     'user_liquidity_pools',
     'ignored_actions',

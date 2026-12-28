@@ -10,6 +10,7 @@ from itertools import zip_longest
 from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, TypeVar, cast, overload
 
 import requests
+from eth_abi.exceptions import DecodingError
 from eth_utils import is_hexstr
 from eth_utils.abi import get_abi_output_types
 from web3 import Web3
@@ -1122,10 +1123,16 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
             *given_arguments,
         )
         output_types = get_abi_output_types(fn_abi)
-        output_data = checksum_decoded_addresses(
-            values=web3.codec.decode(output_types, bytes.fromhex(result[2:])),
-            output_types=output_types,
-        )
+        try:
+            decoded = web3.codec.decode(output_types, bytes.fromhex(result[2:]))
+        except (DecodingError, ValueError) as e:
+            raise RemoteError(
+                f'Invalid indexer response for {method_name} on {contract_address} '
+                f'on {self.chain_name}: {e}',
+                cause=FailureCause.BAD_DATA,
+            ) from e
+
+        output_data = checksum_decoded_addresses(values=decoded, output_types=output_types)
 
         if len(output_data) == 1:
             # due to https://github.com/PyCQA/pylint/issues/4114

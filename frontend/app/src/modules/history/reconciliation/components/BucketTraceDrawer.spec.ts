@@ -59,6 +59,15 @@ const DrawerStub = defineComponent({
 const ASSET = 'eip155:1/erc20:0x6df1C1E379bC5a00a7b4C6e67A203333772f45A8';
 const ACCOUNT = '0x006a3aD7251db5D12992B62cce26252ac58492Dd';
 
+const INTEREST_CHECK = {
+  accruedInterest: bigNumberify('5'),
+  comparedAt: 100,
+  delta: bigNumberify('0'),
+  derivedBalance: bigNumberify('100'),
+  observedAt: 100,
+  observedBalance: bigNumberify('105'),
+};
+
 const TARGET: InspectedBucket = {
   account: {
     counts: { blocked: 0, mismatch: 0, notCompared: 0, pending: 1, reconciled: 0 },
@@ -163,6 +172,76 @@ describe('bucketTraceDrawer', () => {
     vi.resetAllMocks();
   });
 
+  it('should show interest and no unexplained difference for an interest-adjusted match', async () => {
+    fetchBucketTrace.mockResolvedValueOnce(traceResponse());
+    const wrapper = mountDrawer({
+      ...TARGET,
+      bucket: {
+        ...TARGET.bucket,
+        check: INTEREST_CHECK,
+        status: 'reconciled',
+      },
+    });
+    await flushPromises();
+
+    const summary = wrapper.get('[data-testid="bucket-trace-summary"]');
+    expect(summary.find('[keypath="data_issues.accrued_interest"]').exists()).toBe(true);
+    expect(summary.find('.text-rui-warning').exists()).toBe(false);
+  });
+
+  it.each(['interest_index_missing', 'interest_anchor_unavailable'])(
+    'should leave the difference unavailable for %s',
+    async (reason) => {
+      fetchBucketTrace.mockResolvedValueOnce(traceResponse());
+      const wrapper = mountDrawer({
+        ...TARGET,
+        bucket: {
+          ...TARGET.bucket,
+          derivedBalance: bigNumberify('100'),
+          observedBalance: bigNumberify('105'),
+          reasons: ['observation_superseded', reason],
+        },
+      });
+      await flushPromises();
+
+      const summary = wrapper.get('[data-testid="bucket-trace-summary"]');
+      expect(summary.text()).toContain('data_issues.reconciliation.no_value');
+    },
+  );
+
+  it.each([
+    { accruesInterest: true, reason: 'observation_superseded' },
+    { accruesInterest: undefined, reason: 'observation_superseded' },
+    { accruesInterest: true, reason: 'history_not_synced' },
+  ])('should hide the difference for an accruing position pending $reason (flag $accruesInterest)', async ({ accruesInterest, reason }) => {
+    fetchBucketTrace.mockResolvedValueOnce(traceResponse());
+    const wrapper = mountDrawer({
+      ...TARGET,
+      bucket: {
+        ...TARGET.bucket,
+        accruesInterest,
+        check: reason === 'observation_superseded' ? INTEREST_CHECK : null,
+        derivedBalance: bigNumberify('100'),
+        observedBalance: bigNumberify('106'),
+        reasons: [reason],
+      },
+    });
+    await flushPromises();
+
+    const summary = wrapper.get('[data-testid="bucket-trace-summary"]');
+    expect(summary.text()).toContain('data_issues.reconciliation.no_value');
+    expect(summary.find('[keypath="data_issues.accrued_interest"]').exists()).toBe(false);
+  });
+
+  it('should keep showing a pending difference for an ordinary wallet balance', async () => {
+    fetchBucketTrace.mockResolvedValueOnce(traceResponse());
+    const wrapper = mountDrawer();
+    await flushPromises();
+
+    const summary = wrapper.get('[data-testid="bucket-trace-summary"]');
+    expect(summary.get('[data-testid="bucket-trace-difference"]').attributes('amount')).toBe('6.218539');
+  });
+
   it('should render chronological trace rows with localized statuses, protocol label, mismatch tone, and event links', async () => {
     fetchBucketTrace.mockResolvedValueOnce(traceResponse({
       summary: { ...traceResponse().summary, rebasingAsset: true },
@@ -171,7 +250,7 @@ describe('bucketTraceDrawer', () => {
       ...TARGET,
       bucket: {
         ...TARGET.bucket,
-        check: { comparedAt: 100, delta: bigNumberify('-5'), derivedBalance: bigNumberify('10'), observedAt: 100, observedBalance: bigNumberify('5') },
+        check: { accruedInterest: null, comparedAt: 100, delta: bigNumberify('-5'), derivedBalance: bigNumberify('10'), observedAt: 100, observedBalance: bigNumberify('5') },
         protocol: 'aave-v3',
         status: 'mismatch',
       },

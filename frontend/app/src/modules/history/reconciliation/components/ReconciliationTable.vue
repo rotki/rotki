@@ -355,11 +355,33 @@ watch(
       </template>
 
       <template #item.fromHistory="{ row }">
-        <ReconciliationAmount
+        <div
           v-if="row.kind === 'bucket'"
-          :amount="amountsOf(row).derived"
-          :asset="row.bucket.asset"
-        />
+          class="flex flex-col items-end"
+        >
+          <ReconciliationAmount
+            :amount="amountsOf(row).derived"
+            :asset="row.bucket.asset"
+          />
+          <span
+            v-if="amountsOf(row).accruedInterest?.gt(0)"
+            class="text-xs text-rui-text-secondary whitespace-nowrap"
+            data-testid="reconciliation-accrued-interest"
+          >
+            <i18n-t
+              keypath="data_issues.accrued_interest"
+              scope="global"
+              tag="span"
+            >
+              <template #amount>
+                <ReconciliationAmount
+                  :amount="amountsOf(row).accruedInterest"
+                  signed
+                />
+              </template>
+            </i18n-t>
+          </span>
+        </div>
       </template>
 
       <template #item.onChain="{ row }">

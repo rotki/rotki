@@ -26,6 +26,8 @@ from rotkehlchen.assets.asset import (
 )
 from rotkehlchen.assets.resolver import AssetResolver
 from rotkehlchen.assets.types import (
+    ACCRUING_INTEREST_FLAGS,
+    AccruingAsset,
     AssetData,
     AssetFlag,
     AssetType,
@@ -89,7 +91,7 @@ from .upgrades.manager import configure_globaldb
 from .utils import GLOBAL_DB_VERSION, globaldb_get_setting_value, initialize_globaldb
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import Callable, Collection, Iterator, Sequence
 
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.filtering import (
@@ -1364,9 +1366,66 @@ class GlobalDBHandler:
             ))
 
     @staticmethod
+    def has_any_asset_flag(identifier: str, flags: Collection[AssetFlag]) -> bool:
+        """Check a single asset without loading every identifier with the requested flags."""
+        placeholders = ','.join('?' * len(flags))
+        with GlobalDBHandler().conn.read_ctx() as cursor:
+            return cursor.execute(
+                f'SELECT 1 FROM asset_flags WHERE identifier=? AND flag IN ({placeholders})',
+                (identifier, *(flag.value for flag in flags)),
+            ).fetchone() is not None
+
+    @staticmethod
+    def get_asset_ids_with_flags(flags: Collection[AssetFlag]) -> dict[AssetFlag, set[str]]:
+        """Return a mapping from each requested flag to the identifiers of assets carrying it."""
+        result: dict[AssetFlag, set[str]] = {flag: set() for flag in flags}
+        if len(result) == 0:
+            return result
+
+        flag_values = tuple(flag.value for flag in result)
+        placeholders = ','.join('?' * len(flag_values))
+        with GlobalDBHandler().conn.read_ctx() as cursor:
+            for identifier, flag_value in cursor.execute(
+                f'SELECT identifier, flag FROM asset_flags WHERE flag IN ({placeholders})',
+                flag_values,
+            ):
+                result[AssetFlag(flag_value)].add(identifier)
+
+        return result
+
+    @staticmethod
+    def get_accruing_assets(identifier: str | None = None) -> dict[str, AccruingAsset]:
+        """Load reserve metadata in bulk, or for just the asset being revalidated."""
+        placeholders = ','.join('?' * len(ACCRUING_INTEREST_FLAGS))
+        query = (
+            'SELECT F.identifier, E.protocol, E.decimals, F.flag FROM asset_flags AS F '
+            'LEFT JOIN evm_tokens AS E ON E.identifier = F.identifier '
+            f'WHERE F.flag IN ({placeholders})'
+        )
+        bindings = [flag.value for flag in ACCRUING_INTEREST_FLAGS]
+        if identifier is not None:
+            query += ' AND F.identifier = ?'
+            bindings.append(identifier)
+
+        with GlobalDBHandler().conn.read_ctx() as cursor:
+            return {
+                asset: AccruingAsset(protocol, decimals, AssetFlag(flag))
+                for asset, protocol, decimals, flag in cursor.execute(query, bindings)
+            }
+
+    @staticmethod
     def set_asset_flag(identifier: str, flag: AssetFlag, enabled: bool) -> bool:
         """Enable or disable an asset flag and return whether the database changed."""
-        with GlobalDBHandler().conn.write_ctx() as write_cursor:
+        conn = GlobalDBHandler().conn
+        with conn.read_ctx() as cursor:
+            exists = cursor.execute(
+                'SELECT 1 FROM asset_flags WHERE identifier=? AND flag=?',
+                (identifier, flag.value),
+            ).fetchone() is not None
+        if exists == enabled:
+            return False
+
+        with conn.write_ctx() as write_cursor:
             if enabled:
                 write_cursor.execute(
                     'INSERT OR IGNORE INTO asset_flags(identifier, flag) VALUES (?, ?)',
@@ -2488,6 +2547,9 @@ class GlobalDBHandler:
                             # Copy assets
                             write_cursor.switch_foreign_keys('OFF')
                             write_cursor.execute('INSERT INTO assets SELECT * FROM clean_db.assets;')  # noqa: E501
+                            write_cursor.execute(
+                                'INSERT INTO asset_flags SELECT * FROM clean_db.asset_flags',
+                            )
                             write_cursor.execute('INSERT INTO evm_tokens SELECT * FROM clean_db.evm_tokens;')  # noqa: E501
                             write_cursor.execute('INSERT INTO solana_tokens SELECT * FROM clean_db.solana_tokens;')  # noqa: E501
                             if clean_db_has_hyperliquid_tokens:

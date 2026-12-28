@@ -998,6 +998,11 @@ class DBHistoryEvents:
             )
 
         assert identifier is not None
+        if isinstance(event, EvmEvent) and event.interest_index is not None:
+            write_cursor.execute(
+                'INSERT INTO event_interest_indices(event_identifier, interest_index) VALUES(?,?)',
+                (identifier, str(event.interest_index)),
+            )
         self._store_bitcoin_event_counterparty_addresses(
             write_cursor=write_cursor,
             identifier=identifier,
@@ -1263,6 +1268,10 @@ class DBHistoryEvents:
                 affected_groups.add(event.group_identifier)
                 if min_timestamp is None or event.timestamp < min_timestamp:
                     min_timestamp = event.timestamp
+                if isinstance(event, EvmEvent) and event.interest_index is not None:
+                    secondary_inserts[
+                        'event_interest_indices(event_identifier, interest_index) VALUES(?, ?)'
+                    ].append((identifier, str(event.interest_index)))
                 for insert_query, _, sec_bindings in serialized[1:]:
                     secondary_inserts[insert_query].append((identifier, *sec_bindings))
                 if len(addresses := self._get_bitcoin_counterparty_addresses_for_event(
@@ -1919,7 +1928,7 @@ class DBHistoryEvents:
         old_data = write_cursor.execute(
             'SELECT he.timestamp, he.asset, he.amount, he.type, he.subtype, he.location_label, '
             'he.sequence_index, he.extra_data, he.location, he.group_identifier, he.notes, '
-            'he.entry_type, cei.counterparty, cei.address '
+            'he.entry_type, cei.counterparty, cei.address, cei.tx_ref '
             'FROM history_events AS he '
             'LEFT JOIN chain_events_info AS cei ON cei.identifier = he.identifier '
             'WHERE he.identifier=?',
@@ -1970,6 +1979,17 @@ class DBHistoryEvents:
             else:  # all other data
                 write_cursor.execute(f'{updatestr} WHERE identifier=?', (*bindings, event.identifier))  # noqa: E501
 
+        # An index belongs to the original token, account and transaction.
+        if (
+            old_data[1] != event.asset.identifier or old_data[5] != event.location_label or
+            old_data[8] != event.location or old_data[9] != event.group_identifier or
+            (isinstance(event, EvmEvent) and old_data[14] != event.tx_ref)
+        ):
+            write_cursor.execute(
+                'DELETE FROM event_interest_indices WHERE event_identifier=?',
+                (event.identifier,),
+            )
+
         self._store_bitcoin_event_counterparty_addresses(
             write_cursor=write_cursor,
             identifier=event.identifier,
@@ -2016,7 +2036,7 @@ class DBHistoryEvents:
                 event.sequence_index,
             ) and
             old_data[8:10] == (event.location, event.group_identifier) and
-            old_data[11:] == (
+            old_data[11:14] == (
                 event.entry_type.value,
                 getattr(event, 'counterparty', None),
                 new_address,

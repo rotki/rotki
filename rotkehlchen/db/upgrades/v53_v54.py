@@ -186,6 +186,8 @@ CREATE TABLE {table} (
     observed_at INTEGER NOT NULL,
     compared_at INTEGER NOT NULL,
     observation_id INTEGER,
+    adjustment_amount TEXT,
+    adjustment_reason TEXT,
     PRIMARY KEY (location, location_label, asset)
 ) WITHOUT ROWID;"""),
     ('user_credentials', 'location', False, """
@@ -731,8 +733,16 @@ CREATE TABLE IF NOT EXISTS bucket_balance_checks (
     observed_at INTEGER NOT NULL,
     compared_at INTEGER NOT NULL,
     observation_id INTEGER,
+    adjustment_amount TEXT,
+    adjustment_reason TEXT,
     PRIMARY KEY (location, location_label, asset)
 ) WITHOUT ROWID;
+        """)
+        write_cursor.execute("""
+CREATE TABLE IF NOT EXISTS event_interest_indices (
+    event_identifier INTEGER PRIMARY KEY REFERENCES history_events(identifier) ON DELETE CASCADE,
+    interest_index TEXT NOT NULL
+);
         """)
         write_cursor.execute("""
 CREATE TABLE IF NOT EXISTS wallet_balance_observations (
@@ -743,6 +753,7 @@ CREATE TABLE IF NOT EXISTS wallet_balance_observations (
     observed_at INTEGER NOT NULL,
     source TEXT NOT NULL,
     observation_id INTEGER NOT NULL,
+    observation_index TEXT,
     PRIMARY KEY (blockchain, address, asset)
 ) WITHOUT ROWID;
         """)

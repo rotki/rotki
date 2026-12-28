@@ -173,6 +173,7 @@ def add_observation(
         amount: str,
         observed_at: int,
         blockchain: SupportedBlockchain = SupportedBlockchain.ETHEREUM,
+        observation_index: int | None = None,
 ) -> None:
     with database.user_write() as write_cursor:
         record_wallet_observations(
@@ -182,6 +183,10 @@ def add_observation(
             amounts={asset.identifier: FVal(amount)},
             observed_at=Timestamp(observed_at),
             source=ObservationSource.BALANCE_QUERY,
+            observation_indices=(
+                {asset.identifier: observation_index}
+                if observation_index is not None else None
+            ),
         )
         database.set_dynamic_cache(
             write_cursor=write_cursor,

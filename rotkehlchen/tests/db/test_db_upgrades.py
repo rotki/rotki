@@ -3420,6 +3420,7 @@ def test_latest_upgrade_correctness(user_data_dir):
         'locations', 'location_aliases', 'integration_connections',
         'integration_connection_settings', 'remediation_plans', 'remediation_plan_audit',
         'event_cost_basis', 'cost_basis_checkpoints', 'sqlite_sequence', 'user_liquidity_pools',
+        'event_interest_indices',
     }
     new_views = views_after_upgrade - views_before
     assert new_views == set()
@@ -5303,6 +5304,10 @@ def test_upgrade_db_53_to_54(
             "SELECT \"table\", \"to\" FROM pragma_foreign_key_list('event_cost_basis') ORDER BY id",  # noqa: E501
         ).fetchall() == [('locations', 'identifier'), ('history_events', 'identifier')]
         assert column_exists(cursor, 'bucket_balance_checks', 'observation_id')
+        assert column_exists(cursor, 'bucket_balance_checks', 'adjustment_amount')
+        assert column_exists(cursor, 'bucket_balance_checks', 'adjustment_reason')
+        assert column_exists(cursor, 'event_interest_indices', 'interest_index')
+        assert column_exists(cursor, 'wallet_balance_observations', 'observation_index')
         assert cursor.execute(  # processing is asked to run again to find the stopped buckets
             'SELECT value FROM key_value_cache WHERE name=?',
             (DBCacheStatic.STALE_BALANCES_FROM_TS.value,),
