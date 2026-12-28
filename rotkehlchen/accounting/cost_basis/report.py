@@ -9,6 +9,7 @@ from enum import StrEnum
 from operator import itemgetter
 from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple
 
+from rotkehlchen.accounting.cost_basis.base import remaining_after_consumption
 from rotkehlchen.accounting.cost_basis.lots import (
     ACB_FORK_RECEIPTS,
     ACB_POOL_DEPLETED_SQL,
@@ -36,6 +37,7 @@ from rotkehlchen.accounting.cost_basis.lots import (
     CostBasisDirection,
     Eth2ReceiveBreakdown,
     Eth2TransferSlice,
+    sum_lot_quantities,
 )
 from rotkehlchen.accounting.cost_basis.pnl import (
     evaluated_through_ts_ms,
@@ -77,7 +79,7 @@ from rotkehlchen.tasks.historical_balances import (
 from rotkehlchen.types import CostBasisMethod, TimestampMS
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping, Sequence
+    from collections.abc import Iterable, Iterator, Mapping, Sequence
 
     from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings
     from rotkehlchen.db.accounting_rules import RuleInformation
@@ -631,6 +633,16 @@ def has_eth2_slashing_principal_spend(
     )
 
 
+def _slashing_loss_amount(
+        loss_lots: Sequence[Mapping[str, Any]],
+        uncovered: Iterable[str],
+) -> FVal:
+    """A rounded loss can exceed the sum of its lots and create a spurious missing lot."""
+    quantities = [FVal(lot['amount_consumed']).num for lot in loss_lots]
+    quantities.extend(FVal(amount).num for amount in uncovered)
+    return sum_lot_quantities(quantities)
+
+
 def get_eth2_nontaxable_slashing_loss(
         entry_type: HistoryBaseEntryType,
         direction: str,
@@ -649,16 +661,13 @@ def get_eth2_nontaxable_slashing_loss(
         dict(lot) for lot in lots_consumed
         if lot.get('moved') is False and 'lot_id' in lot
     ]
-    covered_amount = sum((FVal(lot['amount_consumed']) for lot in loss_lots), start=ZERO)
-    uncovered_amount = sum(
-        (
-            FVal(lot['uncovered_amount'])
-            for lot in lots_consumed
+    return loss_lots, _slashing_loss_amount(
+        loss_lots=loss_lots,
+        uncovered=(
+            lot['uncovered_amount'] for lot in lots_consumed
             if lot.get('moved') is False and 'uncovered_amount' in lot
         ),
-        start=ZERO,
     )
-    return loss_lots, covered_amount + uncovered_amount
 
 
 def classify_pnl_event_category(
@@ -726,12 +735,10 @@ def get_disposal_lots_and_amount(
         lot for lot in lots_consumed
         if not lot.get('moved', False) and 'lot_id' in lot
     ]
-    covered_amount = sum((FVal(lot['amount_consumed']) for lot in loss_lots), start=ZERO)
-    uncovered_amount = sum(
-        (FVal(lot['uncovered_amount']) for lot in lots_consumed if 'uncovered_amount' in lot),
-        start=ZERO,
+    total_loss_amount = _slashing_loss_amount(
+        loss_lots=loss_lots,
+        uncovered=(lot['uncovered_amount'] for lot in lots_consumed if 'uncovered_amount' in lot),
     )
-    total_loss_amount = covered_amount + uncovered_amount
     return loss_lots, total_loss_amount if total_loss_amount > ZERO else amount
 
 
@@ -756,14 +763,38 @@ def get_missing_lot_remainder(
     )
     if not effective_counts:
         return ZERO
-    if _is_fiat_asset(asset_identifier, {} if fiat_cache is None else fiat_cache):
-        return ZERO
+    return get_disposal_lot_coverage(
+        asset_identifier=asset_identifier,
+        event_amount=event_amount,
+        consumed_lots=consumed_lots,
+        fiat_cache={} if fiat_cache is None else fiat_cache,
+    )[0]
 
-    consumed_sum = sum(
-        (FVal(lot['amount_consumed']) for lot in consumed_lots),
-        start=ZERO,
+
+def get_disposal_lot_coverage(
+        asset_identifier: str,
+        event_amount: FVal,
+        consumed_lots: Sequence[Mapping[str, Any]],
+        fiat_cache: dict[str, bool],
+) -> tuple[FVal, bool]:
+    """Return the missing quantity and whether the resulting rows cover the disposal exactly.
+
+    A missing row fills a shortfall. If the recorded lots exceed the disposal, allocating the
+    event's residual proceeds and basis to the last lot would distort its value.
+    """
+    if _is_fiat_asset(asset_identifier, fiat_cache):
+        return ZERO, False
+    if not consumed_lots:
+        return max(ZERO, event_amount), event_amount >= ZERO
+
+    covered = (
+        FVal(consumed_lots[0]['amount_consumed']) if len(consumed_lots) == 1
+        else sum_lot_quantities([FVal(lot['amount_consumed']).num for lot in consumed_lots])
     )
-    return max(ZERO, event_amount - consumed_sum)
+    if covered >= event_amount:
+        return ZERO, covered == event_amount
+
+    return remaining_after_consumption(event_amount, covered), True
 
 
 def _to_fval(value: FVal | str) -> FVal:

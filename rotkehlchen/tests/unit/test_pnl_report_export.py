@@ -644,6 +644,70 @@ def test_multi_lot_split_fifo_lifo_hifo_reconciles(
     _assert_lot_totals_reconcile(pnl_rows[0], lot_rows)
 
 
+def _scaled_lot_events(
+        database: DBHandler,
+        source: Asset,
+        destination: Asset,
+        received: str,
+) -> list[EvmEvent]:
+    """Add three equal scaled lots to an existing holding of ten destination units."""
+    add_accounting_rule(
+        database, HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+        accounting_treatment=TxAccountingTreatment.BASIS_TRANSFER,
+    )
+    return [
+        make_evm_event(JAN_01_2024, HistoryEventType.RECEIVE, '10', asset=destination),
+        *(make_evm_event(JAN_10_2024, HistoryEventType.RECEIVE, asset=source) for _ in range(3)),
+        make_evm_event(
+            FEB_15_2024, HistoryEventType.DEPOSIT, '3', HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+            asset=source, tx_ref=(tx_ref := make_evm_tx_hash()),
+        ), make_evm_event(
+            FEB_15_2024, HistoryEventType.RECEIVE, received, HistoryEventSubType.RECEIVE_WRAPPED,
+            asset=destination, tx_ref=tx_ref, sequence_index=1,
+        ),
+    ]
+
+
+@pytest.mark.parametrize(('amount', 'missing'), [('11', []), ('11.000001', ['0.000001'])])
+def test_export_scaled_lot_remainder(
+        database: DBHandler,
+        tmp_path: Path,
+        amount: str,
+        missing: list[str],
+) -> None:
+    """Adding three one-third lots to ten units must preserve their exact coverage."""
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    ids = _run_usd_cost_basis(
+        database=database,
+        events=[
+            *_scaled_lot_events(database, A_ETH, A_USDC, '1'),
+            make_evm_event(MAR_20_2024, HistoryEventType.SPEND, amount, asset=A_USDC),
+        ],
+        price_map={
+            (A_USDC, JAN_01_2024): '1',
+            (A_ETH, JAN_10_2024): '1',
+            (A_USDC, MAR_20_2024): '2',
+        },
+        taxfree_after_period=DAY,
+    )
+    query = HistoryEventFilterQuery.make(identifiers=[ids[-1]])
+    parsed = _export_and_parse(
+        database, tmp_path, {PnlExportFile.PNL_EVENTS, PnlExportFile.LOT_DISPOSALS},
+        filter_query=query,
+    )
+    lots = parsed[PnlExportFile.LOT_DISPOSALS][1]
+    assert [
+        row['amount_disposed'] for row in lots if row['acquired_event_id'] == 'missing_lot'
+    ] == missing
+    assert len(lots) == 4 + len(missing)
+    assert query_pnl_report_summary(database, query)['export_counts']['lot_disposals'] == len(lots)
+    pnl = parsed[PnlExportFile.PNL_EVENTS][1][0]
+    for field in ('proceeds_usd', 'cost_basis_usd', 'taxable_pnl_usd', 'taxfree_pnl_usd'):
+        assert sum(FVal(lot[field]) for lot in lots) == FVal(pnl[field])
+    if not missing:
+        assert pnl['tax_status'] == 'tax_free'
+
+
 def test_missing_lot_remainder_reconciles_with_pnl_events(
         database: DBHandler,
         tmp_path: Path,
@@ -1010,6 +1074,56 @@ def test_csv_formula_injection_neutralized_on_text_columns_only(
     assert pnl_rows[2]['notes'] == "'  =1+1"
     assert pnl_rows[3]['notes'] == "'\n=1+1"
     assert acq_rows[0]['notes'] == "'+acquire"
+
+
+@pytest.mark.parametrize('taxable', [True, False])
+def test_export_eth2_scaled_loss(database: DBHandler, tmp_path: Path, taxable: bool) -> None:
+    """A 12 ETH exit loss covered by 10 ETH and three scaled lots must not add dust."""
+    _setup_eth2_validator(database, validator_index=42)
+    ids = _run_usd_cost_basis(
+        database=database,
+        events=[
+            *_scaled_lot_events(database, A_USDC, A_ETH, '2'),
+            make_evm_event(MAR_20_2024, HistoryEventType.RECEIVE, '20'),
+            EthDepositEvent(
+                tx_ref=make_evm_tx_hash(),
+                validator_index=42,
+                sequence_index=0,
+                timestamp=TimestampMS((MAR_20_2024 + DAY) * 1000),
+                amount=FVal(32),
+                depositor=TEST_ADDR1,
+            ),
+            EthWithdrawalEvent(
+                validator_index=42,
+                timestamp=TimestampMS(JUN_01_2024 * 1000),
+                amount=FVal(20),
+                withdrawal_address=TEST_ADDR1,
+                is_exit=True,
+            ),
+        ],
+        price_map={
+            (A_ETH, JAN_01_2024): '1',
+            (A_USDC, JAN_10_2024): '1',
+            (A_ETH, MAR_20_2024): '1',
+            (A_ETH, Timestamp(MAR_20_2024 + DAY)): '1',
+            (A_ETH, JUN_01_2024): '2',
+        },
+        eth_staking_taxable_after_withdrawal_enabled=taxable,
+    )
+    query = HistoryEventFilterQuery.make(identifiers=[ids[-1]])
+    parsed = _export_and_parse(database, tmp_path, set(PnlExportFile), filter_query=query)
+    lots = parsed[PnlExportFile.LOT_DISPOSALS][1]
+    assert len(lots) == query_pnl_report_summary(database, query)['export_counts']['lot_disposals']
+    if taxable:
+        assert len(lots) == 4
+        assert all(lot['acquired_event_id'] != 'missing_lot' for lot in lots)
+        assert parsed[PnlExportFile.PNL_EVENTS][1][0]['amount'] == '12'
+    else:
+        assert lots == []
+        assert [
+            row['amount'] for row in parsed[PnlExportFile.ACQUISITIONS_AND_TRANSFERS][1]
+            if row['movement_type'] == 'slashing_loss'
+        ] == ['12']
 
 
 def test_eth2_slashing_exit_loss_and_principal_transfer_reconcile(

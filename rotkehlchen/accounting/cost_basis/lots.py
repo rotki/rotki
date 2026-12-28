@@ -248,17 +248,25 @@ def sum_lot_amounts(lots: Sequence[ConsumedLot]) -> FVal:
     if len(lots) <= 1:
         return lots[0].amount if lots else ZERO
 
+    return sum_lot_quantities([entry.amount.num for entry in lots])
+
+
+def sum_lot_quantities(quantities: Sequence[Decimal]) -> FVal:
+    """Keep scaled slices exact in both inventory and serialized disposal reports."""
+    if len(quantities) <= 1:
+        return FVal._from_decimal(quantities[0]) if quantities else ZERO
+
     with localcontext() as ctx:
         ctx.prec *= 2
         ctx.traps[Inexact] = True
         try:
-            return FVal._from_decimal(sum((entry.amount.num for entry in lots), ZERO.num))
+            return FVal._from_decimal(sum(quantities, ZERO.num))
         except Inexact:
             # Allow for the widest exponent gap and a carry when many slices are summed.
-            ctx.prec = max(entry.amount.num.adjusted() for entry in lots) - min(
-                int(entry.amount.num.as_tuple().exponent) for entry in lots
-            ) + len(str(len(lots))) + 1
-            return FVal._from_decimal(sum((entry.amount.num for entry in lots), ZERO.num))
+            ctx.prec = max(q.adjusted() for q in quantities) - min(
+                int(q.as_tuple().exponent) for q in quantities
+            ) + len(str(len(quantities))) + 1
+            return FVal._from_decimal(sum(quantities, ZERO.num))
 
 
 def scale_transferred_lots(
