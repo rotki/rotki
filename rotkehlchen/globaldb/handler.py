@@ -11,6 +11,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, cast, overload
 
 import rsqlite
+from sqlcipher3 import dbapi2 as sqlcipher
 
 from rotkehlchen.assets.asset import (
     Asset,
@@ -2533,7 +2534,11 @@ class GlobalDBHandler:
                     # called inside a user_write at login) nests the global write inside
                     # the user one, so opening them global-first here could deadlock
                     # against such a thread (each waiting on the lock the other holds).
-                    with user_db.user_write() as user_db_cursor:
+                    with user_db.conn.write_ctx(
+                            commit_ts=True,
+                            disable_foreign_keys=True,
+                    ) as user_db_cursor:
+                        user_db_cursor.execute('DELETE FROM assets')
                         with self.conn.write_ctx() as write_cursor:
                             # These rows all cascade away. Clear them in bulk to avoid scanning
                             # the remaining child rows for each asset or underlying token.
@@ -2545,7 +2550,6 @@ class GlobalDBHandler:
                             write_cursor.execute('DELETE FROM assets')
                             GlobalDBHandler.bump_price_misses_generation()
                             # Copy assets
-                            write_cursor.switch_foreign_keys('OFF')
                             write_cursor.execute('INSERT INTO assets SELECT * FROM clean_db.assets;')  # noqa: E501
                             write_cursor.execute(
                                 'INSERT INTO asset_flags SELECT * FROM clean_db.asset_flags',
@@ -2559,24 +2563,20 @@ class GlobalDBHandler:
                             write_cursor.execute('INSERT INTO asset_collections SELECT * FROM clean_db.asset_collections')  # noqa: E501
                             write_cursor.execute('INSERT INTO multiasset_mappings SELECT * FROM clean_db.multiasset_mappings')  # noqa: E501
                             self._invalidate_pool_import_checkpoints(write_cursor)
-                            # Don't copy custom_assets as there are none in clean_db
-                            write_cursor.switch_foreign_keys('ON')
-                            # Get ids for assets to insert them in the user db
-                            write_cursor.execute('SELECT identifier from assets')
-                            ids = write_cursor.fetchall()
 
-                        user_db_cursor.switch_foreign_keys('OFF')
-                        user_db_cursor.execute('DELETE FROM assets;')
-                        ids_processed = ', '.join([f"('{identifier[0]}')" for identifier in ids])
-                        user_db_cursor.execute(f'INSERT INTO assets(identifier) VALUES {ids_processed};')  # noqa: E501
-                        user_db_cursor.switch_foreign_keys('ON')
+                            # A failed user copy must also roll back the global reset.
+                            write_cursor.execute('SELECT identifier FROM assets')
+                            user_db.add_asset_identifiers(
+                                write_cursor=user_db_cursor,
+                                asset_identifiers=[row[0] for row in write_cursor],
+                            )
 
                     with user_db.conn.read_ctx() as cursor:
                         # Update the owned assets table
                         user_db.update_owned_assets_in_globaldb(cursor)
 
-                except rsqlite.Error as e:
-                    log.error(f'Failed to restore assets in globaldb due to {e!s}')
+                except (rsqlite.Error, sqlcipher.Error) as e:  # pylint: disable=no-member
+                    log.error('Failed to restore assets due to %s', e)
                     return False, 'Failed to restore assets. Read logs to get more information.'
                 finally:  # on the way out always detach the DB. Make sure no transaction is active
                     # not cancellable: this cleanup must run even in a cancelled task,
@@ -2633,9 +2633,8 @@ class GlobalDBHandler:
                     shipped_collection_ids = set(query.fetchall())
                     collection_ids = ', '.join([f"'{identifier[0]}'" for identifier in shipped_collection_ids])  # noqa: E501
 
-                with self.conn.write_ctx() as write_cursor:
+                with self.conn.write_ctx(disable_foreign_keys=True) as write_cursor:
                     # If versions match drop tables
-                    write_cursor.switch_foreign_keys('OFF')
                     write_cursor.execute(f'DELETE FROM assets WHERE identifier IN ({asset_ids});')
                     write_cursor.execute(f'DELETE FROM evm_tokens WHERE identifier IN ({asset_ids});')  # noqa: E501
                     write_cursor.execute(f'DELETE FROM solana_tokens WHERE identifier IN ({asset_ids});')  # noqa: E501
@@ -2657,8 +2656,6 @@ class GlobalDBHandler:
                     write_cursor.execute('INSERT INTO asset_collections SELECT * FROM clean_db.asset_collections')  # noqa: E501
                     write_cursor.execute('INSERT INTO multiasset_mappings SELECT * FROM clean_db.multiasset_mappings')  # noqa: E501
                     self._invalidate_pool_import_checkpoints(write_cursor)
-                    # TODO: think about how to implement multiassets insertion
-                    write_cursor.switch_foreign_keys('ON')
             except rsqlite.Error as e:
                 log.error(f'Failed to restore assets in globaldb due to {e!s}')
                 return False, 'Failed to restore assets. Read logs to get more information.'

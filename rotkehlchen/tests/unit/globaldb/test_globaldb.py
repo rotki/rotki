@@ -460,6 +460,46 @@ def test_globaldb_pragma_foreign_keys(globaldb):
     assert cursor.fetchone()[0] == 1
 
 
+@pytest.mark.parametrize('failure', ['soft', 'hard', 'user'])
+def test_asset_reset_rollback(
+        globaldb: GlobalDBHandler,
+        database: DBHandler,
+        failure: str,
+) -> None:
+    """Fail the copy after deletion and check both write connections before any retry."""
+    globaldb.add_asset(CryptoAsset.initialize(
+        identifier=(asset_id := 'test-reset-asset'),
+        asset_type=AssetType.OWN_CHAIN,
+        name='Reset test',
+        symbol='RST',
+    ))
+    with database.user_write() as cursor:
+        database.add_asset_identifiers(cursor, [asset_id])
+
+    with (database if failure == 'user' else globaldb).conn.write_ctx() as cursor:
+        cursor.execute(
+            "CREATE TEMP TRIGGER fail_copy BEFORE INSERT ON assets "
+            "BEGIN SELECT RAISE(ABORT, 'asset copy failed'); END",
+        )
+
+    if failure == 'soft':
+        success, message = globaldb.soft_reset_assets_list()
+    else:
+        success, message = globaldb.hard_reset_assets_list(user_db=database, force=True)
+
+    assert success is False
+    assert message == 'Failed to restore assets. Read logs to get more information.'
+    for connection in (globaldb.conn, database.conn):
+        with connection.cursor() as cursor:
+            assert set(cursor.execute(
+                'SELECT identifier FROM assets WHERE identifier IN (?, ?)',
+                (asset_id, A_ETH.identifier),
+            )) == {(asset_id,), (A_ETH.identifier,)}
+            assert cursor.execute('PRAGMA foreign_keys').fetchone() == (1,)
+            assert 'clean_db' not in {row[1] for row in cursor.execute('PRAGMA database_list')}
+        assert not connection._in_transaction()
+
+
 def test_global_db_restore(globaldb, database):
     """
     Check that the user can recreate assets information from the packaged
