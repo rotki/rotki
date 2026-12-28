@@ -9,7 +9,7 @@ from unittest.mock import call, patch
 import pytest
 import requests
 
-from rotkehlchen.api.websockets.typedefs import WSMessageType
+from rotkehlchen.api.websockets.typedefs import UserMessageKey, UserMessageRecord, WSMessageType
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.assets import A_BCH, A_BTC, A_ETH, A_GUSD, A_LINK, A_USD, A_USDC
@@ -17,6 +17,7 @@ from rotkehlchen.db.filtering import HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.errors.asset import UnknownAsset, UnprocessableTradePair
 from rotkehlchen.errors.cause import FailureCause
+from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.exchanges.gemini import gemini_symbol_to_base_quote
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.events.structures.asset_movement import AssetMovement
@@ -588,6 +589,66 @@ def test_gemini_v2_transfers_pagination(sandbox_gemini):
 
     assert len(api_calls) == 3
     assert [entry['timestampms'] for entry in result] == list(range(1000, 11901, 100))
+
+
+def test_gemini_history_timestamp(sandbox_gemini) -> None:
+    """String millisecond timestamps work for both the page cursor and the time filter."""
+    with patch.object(sandbox_gemini, '_private_api_query', side_effect=[
+        [{'timestampms': str(ts)} for ts in range(5000, 0, -100)],
+        [{'timestampms': '8000'}, {'timestampms': 6000}],
+    ]) as query:
+        entries = sandbox_gemini._get_paginated_query(
+            endpoint='transfers', start_ts=Timestamp(0), end_ts=Timestamp(6),
+        )
+
+    assert query.call_count == 2
+    assert query.call_args.kwargs['options']['timestamp'] == 5001
+    assert [entry['timestampms'] for entry in entries] == [*range(100, 5001, 100), 6000]
+
+
+@pytest.mark.parametrize('entry', [
+    None, {}, {'timestampms': 'invalid'}, {'timestampms': True}, {'timestampms': -1},
+    {'timestampms': 'Infinity'}, {'timestampms': 'sNaN'}, {'timestampms': '1.2'},
+    {'timestampms': str(2**63)},
+])
+def test_gemini_invalid_history_timestamp(sandbox_gemini, entry: object) -> None:
+    with (
+        patch.object(sandbox_gemini, '_private_api_query', return_value=[entry]),
+        pytest.raises(RemoteError, match=r'timestampms.*transfers') as error,
+    ):
+        sandbox_gemini._get_paginated_query(
+            endpoint='transfers', start_ts=Timestamp(0), end_ts=Timestamp(6),
+        )
+    assert error.value.cause == FailureCause.BAD_DATA
+
+
+def test_gemini_repeated_history_page(sandbox_gemini) -> None:
+    """A full page that ignores the cursor must not keep the sync running indefinitely."""
+    page = [{'timestampms': str(ts)} for ts in range(5000, 0, -100)]
+    with (
+        patch.object(sandbox_gemini, '_private_api_query', side_effect=[page, page, []]) as query,
+        pytest.raises(RemoteError, match=r'Gemini transfers.*advance') as error,
+    ):
+        sandbox_gemini._get_paginated_query(
+            endpoint='transfers', start_ts=Timestamp(0), end_ts=Timestamp(6),
+        )
+    assert query.call_count == 2
+    assert error.value.cause == FailureCause.BAD_DATA
+
+
+def test_gemini_invalid_trade_timestamp_message(sandbox_gemini) -> None:
+    """The trade error shown to the user should identify unreadable exchange data."""
+    with (
+        patch.object(sandbox_gemini, '_private_api_query', return_value=[{'timestampms': 'bad'}]),
+        pytest.raises(RemoteError, match=r'timestampms.*mytrades') as error,
+    ):
+        sandbox_gemini._get_trades_for_symbol('btcusd', Timestamp(0), Timestamp(6))
+
+    held, _ = sandbox_gemini.msg_aggregator.consume_held()
+    message, = [item['data'] for item in held if item['type'] == WSMessageType.USER_MESSAGE]
+    assert message['key'] == UserMessageKey.BAD_DATA
+    assert message['fields'] == {'record': UserMessageRecord.TRADE, 'error': str(error.value)}
+    assert str(error.value) in message['value']
 
 
 def test_gemini_credit_card_reward(sandbox_gemini):
