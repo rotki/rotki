@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::database::client::Client;
 use crate::database::errors::DBError;
-use crate::database::sql_utils::escape_like_pattern;
+use crate::database::sql_utils::{escape_like_pattern, SQLITE_SAFE_VARIABLE_LIMIT};
 use crate::spam_detection::SpamContext;
 
 #[derive(Serialize)]
@@ -114,6 +114,9 @@ fn tx_hash_bytes(tx_reference: Option<&str>) -> Option<Vec<u8>> {
         .collect()
 }
 
+/// (chain, transaction hash) to (transaction id, total logs) for one prediction batch.
+type ReceiptCache = HashMap<(u32, Vec<u8>), Option<(i64, i64)>>;
+
 /// Read the receipt context of the single referenced local transaction.
 ///
 /// Only that transaction is inspected. Missing transaction, receipt, logs or token
@@ -123,6 +126,7 @@ fn gather_receipt_context_sync(
     chain_id: u32,
     address: &str,
     tx_reference: Option<&str>,
+    receipts: &mut ReceiptCache,
 ) -> rusqlite::Result<SpamContext> {
     use rusqlite::OptionalExtension;
 
@@ -131,20 +135,24 @@ fn gather_receipt_context_sync(
         return Ok(context);
     };
 
-    let tx_id: Option<i64> = conn
-        .prepare_cached("SELECT identifier FROM evm_transactions WHERE tx_hash=? AND chain_id=?")?
-        .query_row(rusqlite::params![tx_hash, chain_id], |row| row.get(0))
-        .optional()?;
-    let Some(tx_id) = tx_id else {
+    let receipt = match receipts.entry((chain_id, tx_hash)) {
+        std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            let receipt = conn.prepare_cached(
+                "SELECT t.identifier, (SELECT COUNT(*) FROM evmtx_receipt_logs WHERE tx_id=t.identifier)
+                 FROM evm_transactions t JOIN evmtx_receipts r ON r.tx_id=t.identifier
+                 WHERE t.tx_hash=? AND t.chain_id=?"
+            )?
+            .query_row(rusqlite::params![entry.key().1, chain_id], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()?;
+            *entry.insert(receipt)
+        }
+    };
+    let Some((tx_id, log_count)) = receipt else {
         return Ok(context);
     };
-
-    let has_receipt: bool = conn
-        .prepare_cached("SELECT EXISTS(SELECT 1 FROM evmtx_receipts WHERE tx_id=?)")?
-        .query_row([tx_id], |row| row.get(0))?;
-    if !has_receipt {
-        return Ok(context);
-    }
 
     let has_log: bool = conn
         .prepare_cached(
@@ -155,9 +163,6 @@ fn gather_receipt_context_sync(
         return Ok(context);
     }
 
-    let log_count: i64 = conn
-        .prepare_cached("SELECT COUNT(*) FROM evmtx_receipt_logs WHERE tx_id=?")?
-        .query_row([tx_id], |row| row.get(0))?;
     let transfer_count: i64 = conn.prepare_cached(TOKEN_TRANSFER_COUNT_QUERY)?.query_row(
         rusqlite::params![tx_id, address, &ERC20_OR_ERC721_TRANSFER_TOPIC[..]],
         |row| row.get(0),
@@ -265,12 +270,14 @@ impl DBHandler {
         client
             .conn(move |conn| {
                 let mut contexts = HashMap::with_capacity(requests.len());
+                let mut receipts = ReceiptCache::new();
                 for request in requests {
                     match gather_receipt_context_sync(
                         conn,
                         request.chain_id,
                         &request.address.to_lowercase(),
                         request.tx_reference.as_deref(),
+                        &mut receipts,
                     ) {
                         Ok(context) => {
                             contexts.insert(request.identifier, context);
@@ -334,30 +341,33 @@ impl DBHandler {
         match client
             .conn(move |conn| {
                 let mut nft_mappings = HashMap::new();
-                let params = std::iter::repeat_n("?", identifiers.len())
-                    .collect::<Vec<_>>()
-                    .join(",");
+                for identifiers in identifiers.chunks(SQLITE_SAFE_VARIABLE_LIMIT) {
+                    let params = std::iter::repeat_n("?", identifiers.len())
+                        .collect::<Vec<_>>()
+                        .join(",");
 
-                let query = format!(
-                    "SELECT identifier, name, collection_name, image_url FROM nfts WHERE identifier IN ({})",
-                    params
-                );
-
-                let mut stmt = conn.prepare(&query)?;
-                let mut rows = stmt.query(rusqlite::params_from_iter(identifiers.iter()))?;
-
-                while let Some(row) = rows.next()? {
-                    let identifier: String = row.get(0)?;
-
-                    nft_mappings.insert(
-                        identifier,
-                        NftData {
-                            name: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                            asset_type: "nft".to_string(),
-                            collection_name: row.get(2)?,
-                            image_url: row.get(3)?,
-                        },
+                    let query = format!(
+                        "SELECT identifier, name, collection_name, image_url FROM nfts
+                         WHERE identifier IN ({})",
+                        params
                     );
+
+                    let mut stmt = conn.prepare(&query)?;
+                    let mut rows = stmt.query(rusqlite::params_from_iter(identifiers.iter()))?;
+
+                    while let Some(row) = rows.next()? {
+                        let identifier: String = row.get(0)?;
+
+                        nft_mappings.insert(
+                            identifier,
+                            NftData {
+                                name: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                                asset_type: "nft".to_string(),
+                                collection_name: row.get(2)?,
+                                image_url: row.get(3)?,
+                            },
+                        );
+                    }
                 }
                 Ok(nft_mappings)
             })
@@ -499,7 +509,8 @@ mod tests {
         }
 
         // Query multiple existing NFTs
-        let identifiers = vec!["_nft_0x123".to_string(), "_nft_0x456".to_string()];
+        let mut identifiers = vec!["_nft_0x123".to_string(); SQLITE_SAFE_VARIABLE_LIMIT];
+        identifiers.push("_nft_0x456".to_string());
         let nft_mappings = db_handler.get_nft_mappings(identifiers).await.unwrap();
 
         assert_eq!(nft_mappings.len(), 2);
@@ -726,5 +737,40 @@ mod tests {
         // The address match is case-insensitive.
         let upper = gather_one(&db_handler, &TOKEN_ADDRESS.to_uppercase(), Some(TX_HASH)).await;
         assert_eq!(context_value(&upper, "mean_log_count"), Some(2.0));
+    }
+
+    #[tokio::test]
+    async fn shared_receipt_keeps_token_and_chain_checks_separate() {
+        let (db, _dir) = create_test_userdb!();
+        db.client
+            .as_ref()
+            .unwrap()
+            .conn(|conn| {
+                insert_receipt_and_logs(conn);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let request = |id: &str, chain_id, address: &str| ReceiptContextRequest {
+            identifier: id.into(),
+            chain_id,
+            address: address.into(),
+            tx_reference: Some(TX_HASH.into()),
+        };
+        let contexts = db
+            .gather_receipt_contexts(vec![
+                request("first", 1, TOKEN_ADDRESS),
+                request(
+                    "other-token",
+                    1,
+                    "0x2222222222222222222222222222222222222222",
+                ),
+                request("other-chain", 10, TOKEN_ADDRESS),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(contexts["first"]["mean_log_count"], Some(2.0));
+        assert_eq!(contexts["other-token"]["mean_log_count"], None);
+        assert_eq!(contexts["other-chain"]["mean_log_count"], None);
     }
 }
