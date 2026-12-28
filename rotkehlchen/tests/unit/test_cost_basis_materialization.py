@@ -754,9 +754,14 @@ def test_reverse_transfer_fee_keeps_purchase_order(database: DBHandler, method: 
 
 @pytest.mark.usefixtures('queried_prices')
 @pytest.mark.parametrize('covered', [False, True])
-def test_reverse_split_fee_excludes_earlier_receipt(database: DBHandler, covered: bool) -> None:
+@pytest.mark.parametrize('method', [CostBasisMethod.FIFO, CostBasisMethod.ACB])
+def test_reverse_split_fee_excludes_earlier_receipt(
+        database: DBHandler,
+        covered: bool,
+        method: CostBasisMethod,
+) -> None:
     """The first net receipt cannot fund its sibling, including when it has zero basis."""
-    events = _init_cost_basis_db(database)
+    events = _init_cost_basis_db(database, method=method)
     with database.user_write() as cursor:
         if covered:
             _add_exchange_event(cursor, events, at=1, event_type=HistoryEventType.RECEIVE)
@@ -781,8 +786,12 @@ def test_reverse_split_fee_excludes_earlier_receipt(database: DBHandler, covered
     assert process_cost_basis(database, database.msg_aggregator)
     assert _rows_by_id(database, 'lot_created_id')[second.identifier] == (str(buy),)
     _, _, removed, remaining = _spend_row(database, str(sale.identifier))
-    assert removed.is_close(FVal(1000 if covered else 0))
-    assert remaining.is_close(FVal(2000))
+    if method == CostBasisMethod.ACB:
+        assert removed.is_close(FVal(1500 if covered else 1000))
+        assert remaining.is_close(removed)
+    else:
+        assert removed.is_close(FVal(1000 if covered else 0))
+        assert remaining.is_close(FVal(2000))
 
 
 @pytest.mark.usefixtures('queried_prices')

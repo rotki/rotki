@@ -83,6 +83,26 @@ def test_acb_spend_at_lot_boundary(
     assert lots.amount_remaining('pool') == lots.basis_remaining('pool') == ZERO
 
 
+@pytest.mark.parametrize('amount', [ONE, FVal('0.5')])
+def test_acb_extraction_keeps_skipped_inventory(amount: FVal) -> None:
+    """A reserved receipt stays in the pool even when it is hidden from the extraction."""
+    lots = BucketLots[str](settings := DBSettings(cost_basis_method=CostBasisMethod.ACB))
+    lots.obtain('pool', 'reserved', ONE, FVal(2), Timestamp(1))
+    lots.obtain('pool', 'available', ONE, FVal(6), Timestamp(2))
+    moved = lots.extract('pool', A_ETH, amount, exclude=lambda lot: lot.timestamp == 1)
+    assert [(entry.lot.lot_id, entry.amount, entry.basis_per_unit) for entry in moved] == [
+        ('available', amount, FVal(4)),
+    ]
+    assert lots.amount_remaining('pool') == (remaining := FVal(2) - amount)
+    assert lots.basis_remaining('pool') == remaining * 4
+    restored = BucketLots[str](settings)
+    restored.restore_state(*lots.serialize_state())
+    spend = restored.spend('pool', A_ETH, remaining, Timestamp(3))
+    assert spend.uncovered_amount == ZERO
+    assert spend.basis_removed == remaining * 4
+    assert restored.amount_remaining('pool') == restored.basis_remaining('pool') == ZERO
+
+
 @pytest.mark.parametrize('full_spend', [True, False], ids=['full', 'partial'])
 def test_acb_spend_preserves_wide_lot_precision(full_spend: bool) -> None:
     """Negating a lot wider than the Decimal context must preserve its low digits."""
