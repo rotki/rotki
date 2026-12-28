@@ -22,10 +22,7 @@ from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.utils.misc import bytes_to_address
 
 if TYPE_CHECKING:
-    from rotkehlchen.chain.evm.decoding.base import BaseEvmDecoderTools
-    from rotkehlchen.chain.optimism.node_inquirer import OptimismInquirer
     from rotkehlchen.types import ChecksumEvmAddress
-    from rotkehlchen.user_messages import MessagesAggregator
 
 logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
@@ -35,23 +32,11 @@ DEPOSIT_TOKEN_WITHDRAWN = b'=\x81U\xb4\xc5du\xf1\xae\x1bn\xb3\x11n;\xe1.3V\xca\x
 
 
 class GivethDecoder(GivethDecoderBase):
-
-    def __init__(  # pylint: disable=super-init-not-called
-            self,
-            evm_inquirer: OptimismInquirer,
-            base_tools: BaseEvmDecoderTools,
-            msg_aggregator: MessagesAggregator,
-    ) -> None:
-        super().__init__(
-            evm_inquirer=evm_inquirer,
-            base_tools=base_tools,
-            msg_aggregator=msg_aggregator,
-            distro_address=string_to_evm_address('0xE3Ac7b3e6B4065f4765d76fDC215606483BF3bD1'),
-            givpower_staking_address=GIVPOW_ADDRESS,
-            donation_contract_address=GIVETH_DONATION_CONTRACT_ADDRESS,
-            giv_token_id=GIV_TOKEN_ID,
-            pow_token_id='eip155:10/erc20:0x301C739CF6bfb6B47A74878BdEB13f92F13Ae5E7',
-        )
+    distro_address = string_to_evm_address('0xE3Ac7b3e6B4065f4765d76fDC215606483BF3bD1')
+    givpower_staking_address = GIVPOW_ADDRESS
+    donation_contract_address = GIVETH_DONATION_CONTRACT_ADDRESS
+    giv_token_id = GIV_TOKEN_ID
+    pow_token_id = 'eip155:10/erc20:0x301C739CF6bfb6B47A74878BdEB13f92F13Ae5E7'
 
     def decode_staking_events(self, context: DecoderContext) -> EvmDecodingOutput:
         if context.tx_log.topics[0] == TOKEN_DEPOSITED:

@@ -1,5 +1,5 @@
 import logging
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from rotkehlchen.assets.utils import token_normalized_value_decimals
 from rotkehlchen.chain.evm.decoding.cctp.constants import (
@@ -26,10 +26,7 @@ from rotkehlchen.utils.misc import bytes_to_address, bytes_to_solana_address
 
 if TYPE_CHECKING:
     from rotkehlchen.chain.decoding.types import CounterpartyDetails
-    from rotkehlchen.chain.evm.decoding.base import BaseEvmDecoderTools
-    from rotkehlchen.chain.evm.node_inquirer import EvmNodeInquirer
     from rotkehlchen.types import ChecksumEvmAddress
-    from rotkehlchen.user_messages import MessagesAggregator
 
 logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
@@ -37,23 +34,9 @@ log = RotkehlchenLogsAdapter(logger)
 
 class CctpV2CommonDecoder(EvmDecoderInterface):
     """Decoder for CCTP V2 contracts which use different event signatures from V1."""
-    def __init__(
-            self,
-            evm_inquirer: EvmNodeInquirer,
-            base_tools: BaseEvmDecoderTools,
-            msg_aggregator: MessagesAggregator,
-            token_messenger: ChecksumEvmAddress,
-            message_transmitter: ChecksumEvmAddress,
-            asset_identifier: str,
-    ) -> None:
-        super().__init__(
-            evm_inquirer=evm_inquirer,
-            base_tools=base_tools,
-            msg_aggregator=msg_aggregator,
-        )
-        self.token_messenger = token_messenger
-        self.message_transmitter = message_transmitter
-        self.asset_identifier = asset_identifier
+    token_messenger: ClassVar[ChecksumEvmAddress]
+    message_transmitter: ClassVar[ChecksumEvmAddress]
+    asset_identifier: ClassVar[str]
 
     def _decode_deposit_v2(self, context: DecoderContext) -> EvmDecodingOutput:
         """Decode V2 DepositForBurn events. V2 adds maxFee, minFinalityThreshold, hookData."""

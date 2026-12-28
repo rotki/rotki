@@ -1,6 +1,6 @@
 import logging
 from collections import defaultdict
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 from rotkehlchen.assets.asset import Asset, EvmToken
 from rotkehlchen.assets.utils import asset_normalized_value
@@ -29,12 +29,13 @@ log = RotkehlchenLogsAdapter(logger)
 
 
 class OdosCommonDecoderBase(EvmDecoderInterface):
+    router_address: ClassVar[ChecksumEvmAddress]
+
     def __init__(
             self,
             evm_inquirer: EvmNodeInquirer,
             base_tools: BaseEvmDecoderTools,
             msg_aggregator: MessagesAggregator,
-            router_address: ChecksumEvmAddress,
     ) -> None:
         super().__init__(
             evm_inquirer=evm_inquirer,
@@ -42,7 +43,6 @@ class OdosCommonDecoderBase(EvmDecoderInterface):
             msg_aggregator=msg_aggregator,
         )
         self.evm_txns = EvmTransactions(self.node_inquirer, self.base.database)
-        self.router_address = router_address
         self.native_currency = self.node_inquirer.native_token
         self.label = self.counterparties()[0].label
 
