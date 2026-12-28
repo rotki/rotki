@@ -10,10 +10,12 @@ used, so switching/adding `pytest-codspeed` later is a drop-in.
 """
 import logging
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 import pytest
 
 from rotkehlchen.accounting.cost_basis.lots import BucketLots
+from rotkehlchen.api.services.history import HistoryService
 from rotkehlchen.chain.evm.decoding.constants import ERC20_OR_ERC721_TRANSFER
 from rotkehlchen.chain.evm.structures import EvmTxReceipt, EvmTxReceiptLog
 from rotkehlchen.chain.evm.types import string_to_evm_address
@@ -27,6 +29,7 @@ from rotkehlchen.db.settings import DBSettings
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
+from rotkehlchen.history.price import PriceHistorian
 from rotkehlchen.locations.constants import (
     LOCATION_ETHEREUM,
 )
@@ -46,7 +49,9 @@ from rotkehlchen.types import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from pathlib import Path
 
+    from rotkehlchen import rotkehlchen
     from rotkehlchen.chain.ethereum.decoding.decoder import EthereumTransactionDecoder
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.globaldb.handler import GlobalDBHandler
@@ -149,6 +154,29 @@ def test_history_event_api_serialization(benchmark: Callable) -> None:
     """API serialization of history events, exercised on every events page"""
     events = _make_events()
     benchmark(lambda: [event.serialize() for event in events])
+
+
+@pytest.mark.benchmark
+def test_history_export_missing_prices(
+        benchmark: Callable,
+        rotkehlchen_instance: rotkehlchen.Rotkehlchen,
+        tmp_path: Path,
+) -> None:
+    """Export a full page of events with an empty price cache, excluding oracle latency."""
+    db = rotkehlchen_instance.data.db
+    with db.user_write() as cursor:
+        DBHistoryEvents(db).add_history_events(write_cursor=cursor, history=_make_events())
+
+    with patch.object(PriceHistorian, 'query_multiple_prices', return_value={}) as query:
+        result = benchmark(
+            HistoryService(rotkehlchen_instance).export_history_events,
+            filter_query=EvmEventFilterQuery.make(),
+            directory_path=tmp_path,
+            match_exact_events=True,
+        )
+
+    assert result.result is True
+    assert len(query.call_args.kwargs['assets_timestamp']) == N_EVENTS
 
 
 @pytest.mark.benchmark
