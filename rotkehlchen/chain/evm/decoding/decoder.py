@@ -797,6 +797,7 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
             blockchain=self.evm_inquirer.blockchain,
             tx_hash=transaction.tx_hash,
             now=ts_now(),
+            malformed_addresses=token_query_failures.malformed_addresses,
         )
         log.warning(
             'Not decoding %s transaction %s since the details of tokens %s could not be '

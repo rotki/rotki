@@ -22,14 +22,15 @@ from rotkehlchen.chain.evm.decoding.morpho.constants import (
 )
 from rotkehlchen.chain.evm.decoding.weth.constants import CPT_WETH
 from rotkehlchen.chain.evm.decoding.weth.decoder import WETH_WITHDRAW_TOPIC
-from rotkehlchen.chain.evm.structures import EvmTxReceiptLog
+from rotkehlchen.chain.evm.structures import EvmTxReceipt, EvmTxReceiptLog
 from rotkehlchen.chain.evm.token_query_failures import track_token_query_failures
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.constants import ONE
 from rotkehlchen.constants.assets import A_ETH, A_USDC, A_USDT, A_WETH_BASE
+from rotkehlchen.constants.timing import TOKEN_QUERY_FAILURE_COOLDOWN
 from rotkehlchen.db.pending_transactions import TOKEN_QUERY_DEFERRAL_RETRY_AFTER
 from rotkehlchen.errors.cause import FailureCause
-from rotkehlchen.errors.misc import RemoteError
+from rotkehlchen.errors.misc import RemoteError, TokenQueryFailed
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.cache import globaldb_set_general_cache_values
 from rotkehlchen.globaldb.handler import GlobalDBHandler
@@ -224,6 +225,9 @@ def test_morpho_discovery_filters_and_retries(
         decoder.evm_inquirer, 'multicall_2', side_effect=[responses.get(case, negative), negative],
     ) as query:
         for attempt in range(2):
+            if attempt == 1 and case == 'network_failure':
+                decoder.evm_inquirer.forget_token_query_failures(vault)
+
             with track_token_query_failures() as failures:
                 decoder.try_all_rules(
                     token=None, tx_log=accrual, transaction=make_ethereum_transaction(),
@@ -239,6 +243,67 @@ def test_morpho_discovery_filters_and_retries(
         assert token.protocol == CPT_KILN
     else:
         assert decoder.base.get_evm_token(vault) is None
+
+
+@pytest.mark.parametrize('cause', [FailureCause.NETWORK, FailureCause.RATE_LIMITED])
+def test_morpho_discovery_deferrals(
+        ethereum_transaction_decoder: EthereumTransactionDecoder,
+        ethereum_accounts: list[ChecksumEvmAddress],
+        cause: FailureCause,
+) -> None:
+    """A network failure and a different vault's malformed reply cannot consume a retry."""
+    decoder = ethereum_transaction_decoder
+    with decoder.database.conn.read_ctx() as cursor:
+        decoder.base.refresh_tracked_accounts(cursor)
+
+    owner, first, second = ethereum_accounts[0], make_evm_address(), make_evm_address()
+    tx = replace(make_ethereum_transaction(), from_address=owner, value=0, db_id=1)
+    logs: list[EvmTxReceiptLog] = []
+    for vault in (first, first, second):
+        logs.extend((EvmTxReceiptLog(
+            log_index=len(logs), address=vault, topics=[ACCRUE_INTEREST_V2], data=bytes(128),
+        ), EvmTxReceiptLog(
+            log_index=len(logs) + 1, address=vault, data=bytes(64),
+            topics=[DEPOSIT_TOPIC, address_to_bytes32(owner), address_to_bytes32(owner)],
+        )))
+    receipt = EvmTxReceipt(
+        tx_hash=tx.tx_hash, chain_id=tx.chain_id, contract_address=None,
+        status=True, tx_type=0, logs=logs,
+    )
+    tracker = decoder.database.pending_txs_tracker
+    chain = decoder.evm_inquirer.blockchain
+    with patch.object(
+        decoder.evm_inquirer, 'multicall_2', side_effect=RemoteError('offline', cause=cause),
+    ) as query:
+        assert decoder._decode_transaction(tx, receipt, write_buffer=[])[0] == []
+        assert tracker.get_token_query_deferred_hashes(chain) == [tx.tx_hash]
+        other = replace(tx, tx_hash=make_ethereum_transaction().tx_hash)
+        assert decoder._decode_transaction(
+            other, replace(receipt, tx_hash=other.tx_hash), write_buffer=[],
+        )[0] == []
+        assert tracker.get_token_query_deferred_hashes(chain) == [tx.tx_hash, other.tx_hash]
+        query.assert_called_once()
+
+    with (
+        patch('rotkehlchen.chain.evm.node_inquirer.ts_now', return_value=ts_now() + TOKEN_QUERY_FAILURE_COOLDOWN + 1),  # noqa: E501
+        patch.object(decoder.evm_inquirer, 'multicall_2', return_value=[]) as query,
+    ):
+        assert decoder._decode_transaction(tx, receipt, write_buffer=[])[0] == []
+        assert tracker.was_deferred_for_malformed_query(chain, tx.tx_hash, first)
+        assert not tracker.was_deferred_for_malformed_query(chain, tx.tx_hash, second)
+        query.assert_called_once()
+        with pytest.raises(TokenQueryFailed, match=first):
+            decoder.decode_transaction_without_persistence(tx, receipt, reload=False)
+
+        assert decoder._decode_transaction(tx, receipt, write_buffer=[])[0] == []
+        assert tracker.was_deferred_for_malformed_query(chain, tx.tx_hash, second)
+        events = decoder._decode_transaction(tx, receipt, write_buffer=[])[0]
+        assert [event.counterparty for event in events] == [CPT_GAS]
+        assert tracker.get_token_query_deferred_hashes(chain) == [other.tx_hash]
+        assert not tracker.was_deferred_for_malformed_query(chain, tx.tx_hash, first)
+        assert [call.kwargs['calls'][-1][0] for call in query.call_args_list] == [
+            first, first, first, second, first, second,
+        ]
 
 
 @pytest.mark.vcr(filter_query_parameters=['apikey'])
@@ -263,7 +328,7 @@ def test_morpho_bundler_discovery_retry(
                 failure, A_BASE_USDC.resolve_to_evm_token().evm_address if recovers else failure,
             ],
         ) as discover,
-        patch('rotkehlchen.chain.evm.decoding.kiln.decoder.has_beacon', return_value=False),
+        patch('rotkehlchen.chain.evm.decoding.kiln.decoder.has_beacon') as beacon,
         patch_decoder_reload_data(),
     ):
         events, decoder = get_decoded_events_of_transaction(
@@ -283,6 +348,7 @@ def test_morpho_bundler_discovery_retry(
         events = decoder.decode_and_get_transaction_hashes(ignore_cache=False, tx_hashes=[tx_hash])
 
     assert discover.call_count == 2
+    beacon.assert_not_called()
     assert len(events) == 4
     outgoing, incoming = events[-2:]
     assert outgoing.asset == A_BASE_USDC

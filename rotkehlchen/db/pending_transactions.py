@@ -4,7 +4,7 @@ from threading import Lock
 from typing import TYPE_CHECKING, Final
 
 if TYPE_CHECKING:
-    from rotkehlchen.types import EVMTxHash, SupportedBlockchain, Timestamp
+    from rotkehlchen.types import ChecksumEvmAddress, EVMTxHash, SupportedBlockchain, Timestamp
 
 # Safety net: even if some invalidation site is ever missed, re-scan a chain that was
 # marked clean once this many seconds have passed. Event-based invalidation
@@ -50,6 +50,7 @@ class PendingTransactionsTracker:
         # chain -> tx hash -> last time the transaction was left undecoded because a token
         # query failed to reach the nodes
         self.token_query_deferrals: dict[SupportedBlockchain, dict[EVMTxHash, Timestamp]] = {}
+        self._malformed_queries: dict[tuple[SupportedBlockchain, EVMTxHash], set[ChecksumEvmAddress]] = {}  # noqa: E501
         self._token_query_deferrals_lock = Lock()
 
     def should_scan_receipts(self, blockchain: SupportedBlockchain, now: Timestamp) -> bool:
@@ -99,20 +100,29 @@ class PendingTransactionsTracker:
             blockchain: SupportedBlockchain,
             tx_hash: EVMTxHash,
             now: Timestamp,
+            malformed_addresses: set[ChecksumEvmAddress],
     ) -> None:
         """Signal that `tx_hash` was left undecoded since a token query failed"""
         with self._token_query_deferrals_lock:
             self.token_query_deferrals.setdefault(blockchain, {})[tx_hash] = now
+            if malformed_addresses:
+                self._malformed_queries.setdefault((blockchain, tx_hash), set()).update(malformed_addresses)  # noqa: E501
 
     def clear_token_query_deferral(self, blockchain: SupportedBlockchain, tx_hash: EVMTxHash) -> None:  # noqa: E501
         """Signal that `tx_hash` was decoded"""
         with self._token_query_deferrals_lock:
             self.token_query_deferrals.get(blockchain, {}).pop(tx_hash, None)
+            self._malformed_queries.pop((blockchain, tx_hash), None)
 
-    def is_token_query_deferred(self, blockchain: SupportedBlockchain, tx_hash: EVMTxHash) -> bool:
-        """Whether the transaction is being retried, including after its cooldown expired."""
+    def was_deferred_for_malformed_query(
+            self,
+            blockchain: SupportedBlockchain,
+            tx_hash: EVMTxHash,
+            address: ChecksumEvmAddress,
+    ) -> bool:
+        """Only a malformed response for this token consumes its retry."""
         with self._token_query_deferrals_lock:
-            return tx_hash in self.token_query_deferrals.get(blockchain, {})
+            return address in self._malformed_queries.get((blockchain, tx_hash), ())
 
     def get_token_query_deferred_hashes(
             self,

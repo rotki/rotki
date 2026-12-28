@@ -17,7 +17,12 @@ from rotkehlchen.chain.evm.decoding.structures import (
 from rotkehlchen.chain.evm.decoding.utils import get_address_to_address_dict_from_cache
 from rotkehlchen.chain.evm.decoding.weth.constants import CPT_WETH
 from rotkehlchen.chain.evm.decoding.weth.decoder import WETH_WITHDRAW_TOPIC
-from rotkehlchen.chain.evm.token_query_failures import record_token_query_failure
+from rotkehlchen.chain.evm.token_query_failures import (
+    has_malformed_token_query,
+    is_token_query_deferring,
+    record_malformed_token_query,
+    record_token_query_failure,
+)
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.constants.assets import A_ETH
@@ -28,7 +33,7 @@ from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.types import CacheType, ChecksumEvmAddress, EvmTransaction, TokenKind
-from rotkehlchen.utils.misc import address_to_bytes32, bytes_to_address
+from rotkehlchen.utils.misc import address_to_bytes32, bytes_to_address, ts_now
 
 from .constants import ACCRUE_INTEREST_V1, ACCRUE_INTEREST_V2, CPT_MORPHO
 from .utils import query_morpho_reward_distributors, query_morpho_vault_asset
@@ -324,6 +329,7 @@ class MorphoCommonDecoder(EvmDecoderInterface, ReloadableDecoderMixin):
             address: ChecksumEvmAddress,
             is_v2: bool,
             transaction: EvmTransaction,
+            strict: bool,
     ) -> None:
         """Reuse verified underlying addresses to recover missing metadata after token edits."""
         if (token := self.base.get_evm_token(address)) is not None and token.protocol is not None:
@@ -338,6 +344,13 @@ class MorphoCommonDecoder(EvmDecoderInterface, ReloadableDecoderMixin):
             self._set_vault_underlying(address, underlying)
             return
 
+        if is_token_query_deferring() or has_malformed_token_query(address):
+            return
+
+        if self.node_inquirer.is_token_query_on_cooldown(address):
+            record_token_query_failure(address)
+            return
+
         try:
             underlying = query_morpho_vault_asset(self.node_inquirer, address, is_v2)
         except RemoteError as e:
@@ -345,17 +358,21 @@ class MorphoCommonDecoder(EvmDecoderInterface, ReloadableDecoderMixin):
                 'Failed to identify Morpho vault', address=address, tx_hash=transaction.tx_hash,
                 chain=self.node_inquirer.chain_name, error=str(e),
             )
-            # Give an incomplete multicall one retry. A persistently malformed response
-            # must not leave the transaction pending forever.
-            if e.cause in TRANSIENT_FAILURE_CAUSES or (
-                e.cause == FailureCause.BAD_DATA and
-                not self.base.database.pending_txs_tracker.is_token_query_deferred(
-                    self.node_inquirer.blockchain, transaction.tx_hash,
-                )
-            ):
+            if e.cause in TRANSIENT_FAILURE_CAUSES:
+                self.node_inquirer.token_query_failures.add(address, ts_now())
                 record_token_query_failure(address)
+            elif e.cause == FailureCause.BAD_DATA:
+                # Strict previews always surface the failure. Persisted decoding gives
+                # each vault one retry before retaining the unclassified transfers.
+                record_malformed_token_query(
+                    address,
+                    retry=strict or not self.base.database.pending_txs_tracker.was_deferred_for_malformed_query(  # noqa: E501
+                        self.node_inquirer.blockchain, transaction.tx_hash, address,
+                    ),
+                )
             return
 
+        self.node_inquirer.forget_token_query_failures(address)
         if underlying is None:
             self.rejected_vaults.add((address, is_v2))
             return
@@ -378,7 +395,7 @@ class MorphoCommonDecoder(EvmDecoderInterface, ReloadableDecoderMixin):
             decoded_events: list[EvmEvent],
             action_items: list[ActionItem],
             all_logs: list[EvmTxReceiptLog],
-            strict: bool = False,  # pylint: disable=unused-argument
+            strict: bool = False,
     ) -> EvmDecodingOutput:
         """Morpho accrues interest before minting or burning shares. Verify the emitter
         before the ERC-4626 event so other vault decoders can skip the identified token.
@@ -395,7 +412,7 @@ class MorphoCommonDecoder(EvmDecoderInterface, ReloadableDecoderMixin):
                 self._is_tracked_vault_operation(other)
                 for other in all_logs
             ):
-                self._discover_vault(tx_log.address, is_v2, transaction)
+                self._discover_vault(tx_log.address, is_v2, transaction, strict)
         elif (
             tx_log.address in self.vault_checks and
             self._is_tracked_vault_operation(tx_log)

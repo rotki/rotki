@@ -2116,6 +2116,13 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
 
         return info
 
+    def is_token_query_on_cooldown(self, address: ChecksumEvmAddress) -> bool:
+        """Share the node failure cooldown across metadata and vault discovery queries."""
+        return (
+            (failed_at := self.token_query_failures.get(address)) is not None and
+            ts_now() - failed_at < TOKEN_QUERY_FAILURE_COOLDOWN
+        )
+
     def _query_token_contract(
             self,
             abi: ABI,
@@ -2148,10 +2155,7 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
                 'transaction failed to reach the nodes',
             )
 
-        if (
-                (failed_at := self.token_query_failures.get(address)) is not None and
-                ts_now() - failed_at < TOKEN_QUERY_FAILURE_COOLDOWN
-        ):
+        if self.is_token_query_on_cooldown(address):
             record_token_query_failure(address)
             raise TokenQueryFailed(
                 f'Not querying token {address} since its query failed to reach the nodes '
