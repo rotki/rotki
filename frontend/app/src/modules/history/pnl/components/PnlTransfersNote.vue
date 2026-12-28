@@ -51,7 +51,10 @@ function plainEventsOf(eventType: string): PlainEvents | undefined {
 
 const receives = computed<PlainEvents | undefined>(() => plainEventsOf('receive'));
 const spends = computed<PlainEvents | undefined>(() => plainEventsOf('spend'));
-const show = computed<boolean>(() => !!get(receives) || !!get(spends));
+const reviewTypes = computed<string[]>(() => [
+  ...(get(receives) ? ['receive'] : []),
+  ...(get(spends) ? ['spend'] : []),
+]);
 
 const significant = computed<boolean>(() => {
   const moved = (get(receives)?.impact.abs() ?? Zero).plus(get(spends)?.impact.abs() ?? Zero);
@@ -71,7 +74,7 @@ watch(() => [filter?.fromTimestamp, filter?.toTimestamp], () => {
 
 <template>
   <RuiAlert
-    v-if="show"
+    v-if="reviewTypes.length > 0"
     type="info"
     data-testid="pnl-transfers-note"
   >
@@ -127,7 +130,7 @@ watch(() => [filter?.fromTimestamp, filter?.toTimestamp], () => {
         <span>{{ t('history.pnl.transfers.description') }}</span>
         <div class="flex flex-wrap gap-x-4">
           <PnlActionLink
-            :to="buildCostBasisEventsRoute({ ...filter, eventSubtype: 'none', eventTypes: filter?.eventTypes ?? ['receive', 'spend'] })"
+            :to="buildCostBasisEventsRoute({ ...filter, eventSubtype: 'none', eventTypes: reviewTypes })"
             :disabled="disabled"
             size="sm"
             data-testid="pnl-transfers-events-link"

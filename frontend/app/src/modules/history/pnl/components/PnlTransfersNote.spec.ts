@@ -39,6 +39,17 @@ describe('pnlTransfersNote', () => {
     });
   });
 
+  it('should review only the plain events in the note when the report includes other types', async () => {
+    const wrapper = mountNote([{ ...receive, eventType: 'spend' }]);
+    await wrapper.setProps({
+      filter: { asset: 'USD', eventTypes: ['spend', 'informational'], fromTimestamp: 1, toTimestamp: 2 },
+    });
+
+    expect(wrapper.findAllComponents(RouterLinkStub)[0].props('to')).toMatchObject({
+      query: { asset: 'USD', eventSubtypes: 'none', eventTypes: ['spend'], fromTimestamp: '1', toTimestamp: '2' },
+    });
+  });
+
   it('should stay one line while the events barely move the total, until opened', async () => {
     const wrapper = mountNote([receive], BigNumber('10000000'));
     const toggle = wrapper.get('[data-testid="pnl-transfers-toggle"]');
