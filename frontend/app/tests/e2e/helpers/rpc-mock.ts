@@ -78,12 +78,10 @@ async function apiConfigureSubstrateRpcMock(
     data: { settings: { [settingKey]: mockRpcUrl } },
   });
 
-  if (response.ok()) {
-    logger.info(`Configured ${blockchain} to use mock RPC at ${mockRpcUrl}`);
-  }
-  else {
-    logger.error(`Failed to set ${settingKey} for ${blockchain}: ${response.status()}`);
-  }
+  if (!response.ok())
+    throw new Error(`Failed to set ${settingKey} for ${blockchain}: ${response.status()}`);
+
+  logger.info(`Configured ${blockchain} to use mock RPC at ${mockRpcUrl}`);
 }
 
 /**
