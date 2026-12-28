@@ -2051,6 +2051,10 @@ class _SummaryAggregator:
     """Streaming accumulator for `query_pnl_report_summary`."""
     unprocessed_from_ts: TimestampMS | None
     is_acb: bool
+    spent: defaultdict[str, FVal] = field(default_factory=lambda: defaultdict(FVal))
+    spent_value: FVal = ZERO
+    priced_spends: int = 0
+    unpriced_spends: int = 0
     totals_acc: _BreakdownAccumulator = field(default_factory=_BreakdownAccumulator)
     by_category: defaultdict[str, _BreakdownAccumulator] = field(
         default_factory=lambda: defaultdict(_BreakdownAccumulator),
@@ -2180,16 +2184,22 @@ class _SummaryAggregator:
             )
         )
 
+        amount = _to_fval(row.amount_or_raw)
         self.acquisitions_and_transfers_count += count_acquisitions_rows(
             entry_type=row.entry_type,
             direction=row.direction,
             is_taxable=row.is_taxable,
-            amount=_to_fval(row.amount_or_raw),
+            amount=amount,
             lots_consumed=consumed_lots,
             has_eth2_principal_receive=has_eth2_principal_receive,
             has_eth2_principal_spend=has_eth2_principal_spend,
             has_eth2_cleanup_spend=has_eth2_cleanup_spend,
         )
+
+        if row.direction == CostBasisDirection.SPEND.value:
+            self._record_spending(
+                row, amount, position_disposal_amount, counts_entire_amount_spend,
+            )
 
         if is_acquisition_or_transfer_row(row.is_taxable):
             self._process_non_taxable_row(
@@ -2210,6 +2220,35 @@ class _SummaryAggregator:
             counts_entire_amount_spend=counts_entire_amount_spend,
             position_disposal_amount=position_disposal_amount,
         )
+
+    def _record_spending(
+            self,
+            row: _SummaryRow,
+            amount: FVal,
+            position_disposal_amount: FVal | None,
+            counts_entire_amount_spend: bool | None,
+    ) -> None:
+        """Keep the original spend value before expense rules zero report proceeds.
+        Mixed repayments store interest as the disposal amount. Interest-only installments
+        expense the full payment without a separate amount.
+        """
+        if row.event_subtype == HistoryEventSubType.PAYBACK_DEBT:
+            if not counts_entire_amount_spend:
+                return
+            if position_disposal_amount is not None:
+                amount = position_disposal_amount
+        elif (
+            row.event_type != HistoryEventType.SPEND and
+            row.event_subtype != HistoryEventSubType.FEE
+        ):
+            return
+
+        self.spent[row.event_asset] += amount
+        if row.proceeds_raw is None:
+            self.unpriced_spends += 1
+        else:
+            self.priced_spends += 1
+            self.spent_value += FVal(row.proceeds_raw)
 
     def _can_attribute_rule(self, row: _SummaryRow) -> bool:
         return self.unprocessed_from_ts is None or row.timestamp_ms < self.unprocessed_from_ts
@@ -2682,6 +2721,15 @@ def _build_summary_response(
     return {
         'profit_currency': profit_currency,
         'method': method,
+        'spending': {
+            'assets': [
+                {'asset': asset, 'amount': str(amount)}
+                for asset, amount in sorted(agg.spent.items())
+            ],
+            'value': str(agg.spent_value),
+            'priced': agg.priced_spends,
+            'unpriced': agg.unpriced_spends,
+        },
         'totals': {
             'taxable_pnl': str(agg.totals_acc.realized_pnl),
             'taxfree_pnl': str(agg.totals_acc.taxfree_pnl),

@@ -301,6 +301,13 @@ def test_pnl_report_summary_filter_schema_wiring(rotkehlchen_api_server: APIServ
         ),
     )
     spend_id = event_ids[1]
+    assert _query_summary(rotkehlchen_api_server, location_labels=[TEST_ADDR1])['spending'] == {
+        'assets': [{'asset': 'ETH', 'amount': '1'}],
+        'value': '200',
+        'priced': 1,
+        'unpriced': 0,
+    }
+    assert not _query_summary(rotkehlchen_api_server, event_types=['trade'])['spending']['assets']
 
     insert_data_issue(
         database=database,
@@ -377,3 +384,30 @@ def test_pnl_report_summary_validation_errors(
         contained_in_msg=expected_field,
         status_code=HTTPStatus.BAD_REQUEST,
     )
+
+
+@pytest.mark.parametrize('resource', [
+    'pnlreportsummaryresource',
+    'pnlreportexportresource',
+    'realizedpnlresource',
+])
+@pytest.mark.usefixtures('materialized_summary_pnl')
+def test_pnl_validator_filters(rotkehlchen_api_server: APIServer, resource: str) -> None:
+    """No PnL endpoint may silently drop a validator when building a transaction filter."""
+    url = api_url_for(rotkehlchen_api_server, resource)
+    validators = {'validator_indices': [1234567]}
+    for field, value in (
+        ('addresses', TEST_ADDR1),
+        ('tx_refs', '0x' + '12' * 32),
+        ('counterparties', 'gas'),
+    ):
+        assert_error_response(
+            response=requests.post(url, json={**validators, field: [value]}),
+            contained_in_msg='Validator indices cannot be combined',
+            status_code=HTTPStatus.BAD_REQUEST,
+        )
+
+    for payload in (validators, {**validators, 'counterparties': ['eth2']}):
+        assert (response := requests.post(url, json=payload)).status_code == HTTPStatus.OK, (
+            response.text
+        )

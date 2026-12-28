@@ -4457,6 +4457,9 @@ def test_borrowing_expense_replay(database: DBHandler, protocol: str) -> None:
         auto_create_profit_events=True,
     )
     assert _spend_row(database, ids[2])[1] == ZERO
+    assert query_pnl_report_summary(
+        database, HistoryEventFilterQuery.make(identifiers=[int(ids[2])]),
+    )['spending'] == {'assets': [], 'value': '0', 'priced': 0, 'unpriced': 0}
     with database.user_write() as cursor:
         payment_id = DBHistoryEvents(database).add_history_event(
             write_cursor=cursor, event=(payment := debt(7, '85', False)),
@@ -4531,6 +4534,13 @@ def test_split_borrowing_expense(
     assert last_id is not None
     assert process_cost_basis(database, database.msg_aggregator) is True
     assert _spend_row(database, ids[2])[1] + _spend_row(database, str(last_id))[1] == FVal(-5)
+
+    assert query_pnl_report_summary(database, HistoryEventFilterQuery.make())['spending'] == {
+        'assets': [{'asset': A_DAI.identifier, 'amount': '5'}],
+        'value': '5',
+        'priced': 1 if first_payment == '100' else 2,
+        'unpriced': 0,
+    }
 
     _add_rule(
         database, HistoryEventType.SPEND, HistoryEventSubType.PAYBACK_DEBT, protocol,
