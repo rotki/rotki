@@ -1595,7 +1595,7 @@ mod tests {
                 .unwrap();
             }
             conn.execute(
-                "INSERT INTO asset_flags(identifier, flag) VALUES('ign-1', 'rebasing')",
+                "INSERT INTO asset_flags(identifier, flag) VALUES('IGN-1', 'rebasing')",
                 [],
             )
             .unwrap();
@@ -1629,6 +1629,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["result"]["entries_found"], 1);
         assert_eq!(body["result"]["entries"][0]["identifier"], "ign-2");
+        assert_eq!(body["result"]["entries"][0]["is_rebasing"], false);
 
         // Show only ignored + rebasing flag
         let (status, body) = call_query_all(

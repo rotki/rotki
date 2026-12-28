@@ -65,7 +65,6 @@ fn format_scaled_percentage(scaled_weight: i128, scale: u32) -> Result<String, S
 
 fn read_all_asset_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawAllAssetRow> {
     Ok(RawAllAssetRow {
-        is_rebasing: row.get(16)?,
         identifier: row.get(0)?,
         asset_type_db: row.get(1)?,
         address: row.get(2)?,
@@ -98,7 +97,6 @@ fn tokenid_to_collectible_id(identifier: &str) -> Option<&str> {
 
 #[derive(Default)]
 struct RawAllAssetRow {
-    is_rebasing: bool,
     identifier: String,
     asset_type_db: String,
     address: Option<String>,
@@ -268,9 +266,7 @@ pub(super) fn list(
     ";
 
     let full_query = format!(
-        "SELECT page.*, EXISTS(
-            SELECT 1 FROM asset_flags f WHERE f.identifier = page.identifier AND f.flag='rebasing'
-        ) FROM ({parent_query}) AS page {join_clause}{where_clause}
+        "SELECT page.* FROM ({parent_query}) AS page {join_clause}{where_clause}
         ORDER BY {order_col} COLLATE NOCASE {order_dir}, identifier ASC"
     );
     let levenshtein_term = payload
@@ -283,8 +279,19 @@ pub(super) fn list(
 
     let ignored_assets_handling = payload.ignored_assets_handling;
     let levenshtein_term = levenshtein_term.as_deref();
-    let (entries_total, page_rows, entries_found) = {
+    let (rebasing_ids, entries_total, page_rows, entries_found) = {
         let conn = globaldb.conn.blocking_lock();
+
+        let rebasing_ids = conn
+            .prepare(
+                "SELECT a.identifier FROM asset_flags f
+                 JOIN assets a ON a.identifier = f.identifier WHERE f.flag='rebasing'",
+            )
+            .and_then(|mut stmt| {
+                stmt.query_map([], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<HashSet<_>>>()
+            })
+            .map_err(|e| e.to_string())?;
 
         let entries_total: usize = conn
             .query_row("SELECT COUNT(*) FROM assets", [], |row| {
@@ -318,7 +325,7 @@ pub(super) fn list(
                 offset,
                 limit,
             );
-            (entries_total, page_rows, entries_found)
+            (rebasing_ids, entries_total, page_rows, entries_found)
         } else if ignored_assets_handling == IgnoredAssetsHandling::None {
             let count_query =
                 format!("SELECT COUNT(*) FROM ({parent_query}) {join_clause}{where_clause}");
@@ -351,7 +358,7 @@ pub(super) fn list(
                 rows
             };
 
-            (entries_total, page_rows, entries_found)
+            (rebasing_ids, entries_total, page_rows, entries_found)
         } else {
             let mut page_rows: Vec<RawAllAssetRow> = Vec::new();
             let mut entries_found: usize = 0;
@@ -372,7 +379,7 @@ pub(super) fn list(
                 }
             }
 
-            (entries_total, page_rows, entries_found)
+            (rebasing_ids, entries_total, page_rows, entries_found)
         }
     };
 
@@ -384,7 +391,10 @@ pub(super) fn list(
         let asset_type = AssetType::deserialize_from_db(&row.asset_type_db)?;
         let mut map = JsonMap::new();
         map.insert("identifier".to_string(), json!(row.identifier));
-        map.insert("is_rebasing".to_string(), json!(row.is_rebasing));
+        map.insert(
+            "is_rebasing".to_string(),
+            json!(rebasing_ids.contains(&row.identifier)),
+        );
         map.insert("asset_type".to_string(), json!(asset_type.serialize()));
         map.insert("name".to_string(), json!(row.name));
 
