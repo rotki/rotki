@@ -11814,6 +11814,7 @@ Import EVM transactions from explorer CSV files
    :statuscode 200: Import report or task ID. Check the report for partial failures. No
       address history range is marked complete by an import.
    :statuscode 400: Missing or invalid fields, an unsupported chain, or an untracked account.
+      An untracked account error names the chain without including the address.
    :statuscode 409: No logged-in user.
 
 Check the locations of an import

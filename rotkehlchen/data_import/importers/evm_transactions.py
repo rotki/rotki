@@ -92,7 +92,7 @@ class EvmTransactionsImporter:
                 account=self.address,
             ):
                 raise InputError(
-                    f'The address {self.address} is not tracked on {self.chain_id.to_name()}.',
+                    f'The selected address is not tracked on {self.chain_id.to_name()}.',
                 )
 
     def import_csv(self, files: Sequence[bytes]) -> EvmImportResult:
