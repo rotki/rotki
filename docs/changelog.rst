@@ -2,6 +2,7 @@
 Changelog
 =========
 
+* :bug:`-` When a smart account opens a Uniswap V3 position by calling itself, rotki can now recognize the native token deposit from the receipt even without internal transfers. Re-decode affected transactions to update their history.
 * :feature:`-` You can search for Uniswap V3 positions on a single blockchain account even if its transaction history is incomplete.
 * :bug:`14006` Bybit spot trades now use the amounts actually bought and sold, including partially filled orders that were later canceled. Fees appear separately. Re-pull Bybit events for the affected dates to correct previously imported trades. Manually edited events are preserved.
 * :feature:`13784` The accounting settings now let you choose how the profit or loss of withdrawing from a liquidity pool is calculated under the experimental accounting update: by value, by token amounts, or a mix of both. Realized PnL shows the method it used.

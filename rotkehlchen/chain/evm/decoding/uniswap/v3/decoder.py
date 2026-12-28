@@ -5,6 +5,8 @@ from rotkehlchen.chain.decoding.types import (
     CounterpartyDetails,
     get_versioned_counterparty_label,
 )
+from rotkehlchen.chain.evm.constants import DEPOSIT_TOPIC_V2
+from rotkehlchen.chain.evm.decoding.constants import ERC20_OR_ERC721_TRANSFER
 from rotkehlchen.chain.evm.decoding.interfaces import EvmDecoderInterface
 from rotkehlchen.chain.evm.decoding.structures import (
     DEFAULT_EVM_DECODING_OUTPUT,
@@ -26,6 +28,7 @@ from rotkehlchen.chain.evm.decoding.uniswap.v3.constants import (
     COLLECT_LIQUIDITY_SIGNATURE,
     CPT_UNISWAP_V3_ROUTER,
     INCREASE_LIQUIDITY_SIGNATURE,
+    POOL_MINT_SIGNATURE,
     SWAP_SIGNATURE,
 )
 from rotkehlchen.chain.evm.decoding.uniswap.v3.utils import (
@@ -33,7 +36,9 @@ from rotkehlchen.chain.evm.decoding.uniswap.v3.utils import (
     decode_uniswap_v3_like_router_swap,
 )
 from rotkehlchen.errors.misc import RemoteError
+from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.logging import RotkehlchenLogsAdapter
+from rotkehlchen.utils.misc import address_to_bytes32
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -71,6 +76,72 @@ class Uniswapv3CommonDecoder(EvmDecoderInterface):
         self.routers_addresses = routers_addresses
         self.nft_manager = nft_manager
 
+    def _recover_native_payment(
+            self,
+            context: DecoderContext,
+            token0: str,
+            token1: str,
+    ) -> None:
+        """Recover the payment in a single smart account mint when traces are unavailable.
+
+        A self-call alone proves no spend. Require the manager's wrap and pool payment,
+        the account's other payment to that pool and the matching NFT mint to the account.
+        """
+        tx = context.transaction
+        if tx.from_address != tx.to_address or tx.value == 0 or len(context.all_logs) != 6:
+            return
+
+        first, second, third, mint, nft, increase = context.all_logs
+        manager = address_to_bytes32(self.nft_manager)
+        user = address_to_bytes32(tx.from_address)
+        pool = address_to_bytes32(mint.address)
+        wrapped = self.node_inquirer.wrapped_native_token.evm_address
+        if token0.lower() == wrapped.lower():
+            wrap, payment, other = first, second, third
+            other_token = token1
+            native_amount, other_amount = increase.data[32:64], increase.data[64:]
+        elif token1.lower() == wrapped.lower():
+            other, wrap, payment = first, second, third
+            other_token = token0
+            other_amount, native_amount = increase.data[32:64], increase.data[64:]
+        else:
+            return
+
+        if (
+            increase != context.tx_log or len(increase.data) != 96 or
+            native_amount != tx.value.to_bytes(32) or
+            wrap.address != wrapped or wrap.topics != [DEPOSIT_TOPIC_V2, manager] or
+            wrap.data != native_amount or
+            payment.address != wrapped or payment.data != native_amount or
+            payment.topics != [ERC20_OR_ERC721_TRANSFER, manager, pool] or
+            other.address.lower() != other_token.lower() or other.data != other_amount or
+            other.topics != [ERC20_OR_ERC721_TRANSFER, user, pool] or
+            mint.topics[:2] != [POOL_MINT_SIGNATURE, manager] or
+            mint.data != manager + increase.data or
+            nft.address != self.nft_manager or
+            nft.topics != [ERC20_OR_ERC721_TRANSFER, bytes(32), user, increase.topics[1]]
+        ):
+            return
+
+        self_transfer = None
+        for event in context.decoded_events:
+            if (
+                event.asset != self.node_inquirer.native_token or
+                event.event_subtype != HistoryEventSubType.NONE
+            ):
+                continue
+            if event.event_type == HistoryEventType.SPEND:
+                return  # The trace already supplied the payment.
+            if (
+                event.event_type == HistoryEventType.TRANSACTION_TO_SELF and
+                event.location_label == tx.from_address
+            ):
+                self_transfer = event
+
+        if self_transfer is not None:
+            self_transfer.event_type = HistoryEventType.SPEND
+            self_transfer.address = self.nft_manager
+
     def _decode_deposits_and_withdrawals(self, context: DecoderContext) -> EvmDecodingOutput:
         if context.tx_log.topics[0] == INCREASE_LIQUIDITY_SIGNATURE:
             is_deposit = True
@@ -106,6 +177,9 @@ class Uniswapv3CommonDecoder(EvmDecoderInterface):
                 f'position {position_id} due to {e!s}',
             )
             return DEFAULT_EVM_DECODING_OUTPUT
+
+        if is_deposit:
+            self._recover_native_payment(context, lp_position_info[2], lp_position_info[3])
 
         return decode_uniswap_v3_like_deposit_or_withdrawal(
             context=context,
