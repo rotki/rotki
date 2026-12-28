@@ -642,6 +642,26 @@ When importing CSV data from various sources, progress updates are sent to infor
   - ``is_error``: Boolean indicating if this message represents an error condition
 
 
+EVM CSV import progress
+=======================
+
+An explorer import reports the number of unique transactions checked before each batch.
+The ``fetching`` phase covers cache checks and RPC lookups. The ``decoding`` phase covers
+accepted parents and starts its own count. These messages contain no address or file names.
+Use the import task result for final row counts and failed hashes.
+
+.. code-block:: json
+
+    {
+        "type": "progress_updates",
+        "data": {
+            "subtype": "evm_csv_import",
+            "phase": "fetching",
+            "processed": 25,
+            "total": 40
+        }
+    }
+
 Historical Price Query Status
 =================================
 

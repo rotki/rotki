@@ -751,10 +751,11 @@ class ZksyncLiteManager(ChainManagerWithTransactions[ChecksumEvmAddress], ChainW
                 direction='older',
             )
             with self.database.conn.write_ctx() as write_cursor:
-                if write_cursor.execute(
-                    'SELECT COUNT(*) FROM blockchain_accounts WHERE blockchain=? AND account=?',
-                    (SupportedBlockchain.ZKSYNC_LITE.value, address),
-                ).fetchone()[0] == 0:
+                if not self.database.is_blockchain_account_tracked(
+                    cursor=write_cursor,
+                    blockchain=SupportedBlockchain.ZKSYNC_LITE,
+                    account=address,
+                ):
                     return  # removed while fetching. Its removal already cleared the marker
 
                 self.database.set_dynamic_cache(

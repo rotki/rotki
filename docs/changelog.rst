@@ -2,6 +2,7 @@
 Changelog
 =========
 
+* :feature:`13351` You can import EVM transactions from Etherscan, BaseScan and Blockscout CSV exports without an explorer API key. Under Import Data, choose EVM transactions and upload the files for one account together. Include the internal transactions file for native transfers made by contracts.
 * :feature:`-` You can search for Uniswap V3 positions on a single blockchain account even if its transaction history is incomplete.
 * :bug:`14006` Bybit spot trades now use the amounts actually bought and sold, including partially filled orders that were later canceled. Fees appear separately. Re-pull Bybit events for the affected dates to correct previously imported trades. Manually edited events are preserved.
 * :feature:`13784` The accounting settings now let you choose how the profit or loss of withdrawing from a liquidity pool is calculated under the experimental accounting update: by value, by token amounts, or a mix of both. Realized PnL shows the method it used.

@@ -3204,6 +3204,18 @@ class DBHandler:
 
         return addresses
 
+    def is_blockchain_account_tracked(
+            self,
+            cursor: DBCursor,
+            blockchain: SupportedBlockchain,
+            account: AnyBlockchainAddress,
+    ) -> bool:
+        """Return whether the account is currently tracked on the given blockchain."""
+        return cursor.execute(
+            'SELECT 1 FROM blockchain_accounts WHERE blockchain=? AND account=?',
+            (blockchain.value, account),
+        ).fetchone() is not None
+
     def get_manually_tracked_balances(
             self,
             cursor: DBCursor,

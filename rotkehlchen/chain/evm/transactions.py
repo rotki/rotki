@@ -6,7 +6,7 @@ from contextlib import contextmanager, nullcontext
 from copy import copy
 from enum import IntEnum
 from functools import wraps
-from threading import Lock
+from threading import Lock, Semaphore
 from typing import TYPE_CHECKING, Any, Final, Literal, cast, overload
 
 from eth_abi import decode as decode_abi
@@ -19,6 +19,7 @@ from rotkehlchen.api.websockets.typedefs import (
 )
 from rotkehlchen.assets.asset import EvmToken
 from rotkehlchen.assets.spam_assets import is_spam_contract
+from rotkehlchen.chain.decoding.decoder import decoding_lock
 from rotkehlchen.chain.evm.constants import (
     GENESIS_HASH,
     LAST_SPAM_ERC1155_TXS_CACHE,
@@ -31,7 +32,9 @@ from rotkehlchen.chain.evm.decoding.constants import (
     ERC1155_TRANSFER_BATCH,
     ERC1155_TRANSFER_SINGLE,
 )
+from rotkehlchen.chain.evm.decoding_trace import get_decoding_trace
 from rotkehlchen.chain.evm.l2_with_l1_fees.types import L2WithL1FeesTransaction
+from rotkehlchen.chain.evm.node_inquirer import RPC_ONLY
 from rotkehlchen.chain.evm.types import EvmAccount, EvmIndexer, ReceiptScan
 from rotkehlchen.chain.structures import TimestampOrBlockRange
 from rotkehlchen.concurrency import checkpoint
@@ -243,6 +246,7 @@ class EvmTransactions(ABC):  # noqa: B024
         self.dbranges = DBQueryRanges(self.database)
         self.address_tx_locks: dict[ChecksumEvmAddress, Lock] = defaultdict(Lock)
         self.missing_receipts_lock = Lock()
+        self.undecoded_tx_query_lock = Semaphore()
         self.msg_aggregator = database.msg_aggregator
         self.dbevmtx = DBEvmTx(database)
 
@@ -269,6 +273,42 @@ class EvmTransactions(ABC):  # noqa: B024
                 'status': str(status),
             },
         )
+
+    def fetch_transaction_batch(
+            self,
+            tx_hashes: list[EVMTxHash],
+            *,
+            allow_partial: bool = False,
+    ) -> dict[EVMTxHash, tuple[EvmTransaction, dict[str, Any]]]:
+        """Fetch parents and receipts, falling back to individual queries.
+
+        A range sync must fail on a missing transaction to keep its query range open. An
+        import can instead retry the missing keys and persist the other parents in the batch.
+        """
+        checkpoint()
+        try:
+            batch = self.evm_inquirer.get_transactions_by_hash(tx_hashes=tx_hashes)
+        except (RemoteError, DeserializationError, KeyError) as e:
+            if not allow_partial:
+                raise
+            log.warning('Failed to fetch %s batch: %s', self.evm_inquirer.chain_name, e)
+        else:
+            if batch is not None and len(batch) == len(tx_hashes):
+                return dict(zip(tx_hashes, batch, strict=True))
+
+        fetched = {}
+        for tx_hash in tx_hashes:
+            checkpoint()
+            try:
+                fetched[tx_hash] = self.evm_inquirer.get_transaction_by_hash(tx_hash)
+            except (RemoteError, InputError, DeserializationError, KeyError) as e:
+                if not allow_partial:
+                    raise
+                log.warning(
+                    'Failed to fetch %s transaction %s: %s',
+                    self.evm_inquirer.chain_name, tx_hash, e,
+                )
+        return fetched
 
     def _batch_ensure_evm_txns_in_db(
             self,
@@ -327,13 +367,7 @@ class EvmTransactions(ABC):  # noqa: B024
         new_txs: list[Any] = []
         receipt_data_list: list[dict[str, Any]] = []
         for chunk in get_chunks(missing, n=RECEIPTS_QUERY_BATCH_SIZE):
-            checkpoint()  # cancellation checkpoint between batches of remote queries
-            if (fetched := self.evm_inquirer.get_transactions_by_hash(tx_hashes=chunk)) is None:
-                # No connected node could serve the batch. Query per-tx, which can
-                # also use indexers.
-                fetched = [self.evm_inquirer.get_transaction_by_hash(tx_hash) for tx_hash in chunk]
-
-            for transaction, raw_receipt in fetched:
+            for transaction, raw_receipt in self.fetch_transaction_batch(chunk).values():
                 new_txs.append(transaction)
                 receipt_data_list.append(raw_receipt)
                 timestamps[transaction.tx_hash] = transaction.timestamp
@@ -361,12 +395,11 @@ class EvmTransactions(ABC):  # noqa: B024
                 location = location_from_chain_id(self.evm_inquirer.chain_id)
                 dbevents = DBHistoryEvents(self.database)
                 for tx_hash, (tx_id, has_mapping) in unmapped_tx_data.items():
-                    write_cursor.execute(
-                        'INSERT OR IGNORE INTO evmtx_address_mappings(tx_id, address) '
-                        'VALUES (?, ?)',
-                        (tx_id, relevant_address),
-                    )
-                    if write_cursor.rowcount == 1 and (
+                    if self.dbevmtx.add_address_mapping(
+                        write_cursor=write_cursor,
+                        tx_id=tx_id,
+                        address=relevant_address,
+                    ) and (
                         has_mapping or dbevents.transaction_events_reference_address(
                             cursor=write_cursor,
                             tx_ref=tx_hash,
@@ -983,38 +1016,19 @@ class EvmTransactions(ABC):  # noqa: B024
                 )) == 0:
                     continue
 
-                batch_transactions: list[EvmInternalTransaction] = []
-                parent_tx_hashes: set[EVMTxHash] = set()
-                for internal_tx, _ in internal_txs_with_timestamps:
-                    batch_transactions.append(internal_tx)
-                    parent_tx_hashes.add(internal_tx.parent_tx_hash)
-
-                # deletes internal tx before readding them and after repulling them
-                with self.database.conn.write_ctx() as write_cursor:
-                    for parent_tx_hash in parent_tx_hashes:
-                        if parent_tx_hash in replaced_parent_hashes:
-                            continue
-
-                        if address is None:
-                            self.dbevmtx.delete_evm_internal_transactions_by_parent_tx_hash(
-                                write_cursor=write_cursor,
-                                parent_tx_hash=parent_tx_hash,
-                                chain_id=self.evm_inquirer.chain_id,
-                            )
-                        else:
-                            self.dbevmtx.delete_evm_internal_transactions_by_parent_tx_hash_and_address(
-                                write_cursor=write_cursor,
-                                parent_tx_hash=parent_tx_hash,
-                                chain_id=self.evm_inquirer.chain_id,
-                                address=address,
-                            )
-                        replaced_parent_hashes.add(parent_tx_hash)
-
-                    self.dbevmtx.add_evm_internal_transactions(
-                        write_cursor=write_cursor,
-                        transactions=batch_transactions,
-                        relevant_address=None,
+                # A concurrent decode may have read the internal transactions without
+                # flushing TX_DECODED yet. Let it finish before testing that marker.
+                with (
+                    decoding_lock(self.undecoded_tx_query_lock),
+                    self.database.conn.write_ctx() as write_cursor,
+                ):
+                    self.dbevmtx.refresh_partial_internal_transactions(
+                        cursor=write_cursor,
+                        chain_id=self.evm_inquirer.chain_id,
+                        transactions=[tx for tx, _ in internal_txs_with_timestamps],
                         source=internal_source,
+                        address=address,
+                        replaced=replaced_parent_hashes,
                     )
 
                 if queried_from_ts is None:
@@ -1097,24 +1111,48 @@ class EvmTransactions(ABC):  # noqa: B024
         that already have the transaction object in memory (e.g. after get_or_create_transaction)
         so that indexers can use it to gate their queries without an extra DB round-trip.
         """
+        trace = (
+            get_decoding_trace(self.evm_inquirer.chain_id, parent_tx_hash)
+            if address is None else None
+        )
         parent_traces: list[dict[str, Any]] = []
         parent_hash_internal_txs, queried_hashes, indexer_source = (
             self._query_internal_transactions_for_parent_hash(
                 parent_tx_hash=parent_tx_hash,
                 address=address,
                 return_queried_hashes=return_queried_hashes,
+                known_parent_timestamps=(
+                    {parent_tx_hash: tx_timestamp}
+                    if trace is not None and tx_timestamp is not None else None
+                ),
                 tx_timestamp=tx_timestamp,
                 parent_traces=parent_traces,
             )
         )
-        with self.database.user_write() as write_cursor:
-            self._replace_internal_transactions_for_parent_hash(
-                write_cursor=write_cursor,
-                parent_tx_hash=parent_tx_hash,
-                transactions=parent_hash_internal_txs,
-                indexer_source=indexer_source,
-                parent_traces=parent_traces,
-            )
+        if trace is not None and trace.preview:
+            # Preview may query the same trace as a real decode but must not replace
+            # cached calls, invalidate saved events, or mark the parent fully queried.
+            with self.database.conn.read_ctx() as cursor:
+                self._remove_verified_delegatecalls(
+                    cursor, parent_tx_hash, parent_hash_internal_txs, parent_traces,
+                    validate_only=True,
+                )
+            if not parent_hash_internal_txs and trace.initial:
+                raise DataIntegrityError(f'Empty trace for {parent_tx_hash!s} with saved payments')
+            trace.preview_rows = parent_hash_internal_txs
+        else:
+            with self.database.user_write() as write_cursor:
+                self._replace_internal_transactions_for_parent_hash(
+                    write_cursor=write_cursor,
+                    parent_tx_hash=parent_tx_hash,
+                    transactions=parent_hash_internal_txs,
+                    indexer_source=indexer_source,
+                    parent_traces=parent_traces,
+                    address=address,
+                )
+
+        if trace is not None:
+            trace.check_payments(parent_hash_internal_txs)
         return queried_hashes
 
     def _query_internal_transactions(
@@ -1265,6 +1303,8 @@ class EvmTransactions(ABC):  # noqa: B024
             parent_tx_hash: EVMTxHash,
             transactions: list[EvmInternalTransaction],
             parent_traces: list[dict[str, Any]],
+            *,
+            validate_only: bool = False,
     ) -> None:
         """A DELEGATECALL inherits call value without transferring it to the implementation.
 
@@ -1277,8 +1317,11 @@ class EvmTransactions(ABC):  # noqa: B024
             for row_id, trace, sender, recipient, value, gas, gas_used in cursor.execute(
                 'SELECT rowid, trace_id, from_address, to_address, value, gas, gas_used '
                 'FROM evm_internal_transactions WHERE parent_tx IN (SELECT identifier FROM '
-                'evm_transactions WHERE tx_hash=? AND chain_id=?)',
-                (parent_tx_hash, chain_id.serialize_for_db()),
+                'evm_transactions WHERE tx_hash=? AND chain_id=?) AND source!=?',
+                (
+                    parent_tx_hash, chain_id.serialize_for_db(),
+                    InternalTxSource.CSV.serialize_for_db(),
+                ),
             )
         }
         if not existing:
@@ -1328,6 +1371,9 @@ class EvmTransactions(ABC):  # noqa: B024
                 f'Incomplete internal calls for {parent_tx_hash!s} on {chain_id.to_name()}',
             )
 
+        if validate_only:
+            return
+
         if DBHistoryEvents(self.database).delete_events_by_tx_ref(
             write_cursor=cursor, tx_refs=[parent_tx_hash],
             location=location_from_chain_id(chain_id),
@@ -1355,8 +1401,9 @@ class EvmTransactions(ABC):  # noqa: B024
             transactions: list[EvmInternalTransaction],
             indexer_source: EvmIndexer | None,
             parent_traces: list[dict[str, Any]] | None = None,
+            address: ChecksumEvmAddress | None = None,
     ) -> None:
-        """Atomically replace all internal tx rows for a single parent tx hash.
+        """Replace a full parent trace or refresh the internal transactions for one address.
 
         indexer_source is the indexer that produced the transactions, persisted as their
         source. It can be None for callers that did not query an indexer (no internals).
@@ -1366,6 +1413,7 @@ class EvmTransactions(ABC):  # noqa: B024
           tx hash, indicating the indexer returned a bad/incomplete response that would
           overwrite existing data.
         """
+        chain_id = self.evm_inquirer.chain_id
         if parent_traces is not None and (parent_traces or transactions):
             self._remove_verified_delegatecalls(
                 write_cursor, parent_tx_hash, transactions, parent_traces,
@@ -1375,7 +1423,7 @@ class EvmTransactions(ABC):  # noqa: B024
             existing_count = write_cursor.execute(
                 'SELECT COUNT(*) FROM evm_internal_transactions WHERE parent_tx IN ('
                 'SELECT identifier FROM evm_transactions WHERE tx_hash=? AND chain_id=?)',
-                (parent_tx_hash, self.evm_inquirer.chain_id.serialize_for_db()),
+                (parent_tx_hash, chain_id.serialize_for_db()),
             ).fetchone()[0]
             if existing_count > 0:
                 indexer_name = indexer_source.serialize() if indexer_source is not None else 'unknown'  # noqa: E501
@@ -1395,19 +1443,50 @@ class EvmTransactions(ABC):  # noqa: B024
                     existing_count=existing_count,
                 )
                 raise DataIntegrityError(msg)
-            return  # empty fetch + no existing data → no-op
 
-        self.dbevmtx.delete_evm_internal_transactions_by_parent_tx_hash(
-            write_cursor=write_cursor,
-            parent_tx_hash=parent_tx_hash,
-            chain_id=self.evm_inquirer.chain_id,
+        source = (
+            indexer_source.to_internal_tx_source() if indexer_source is not None
+            else InternalTxSource.LEGACY
         )
-        self.dbevmtx.add_evm_internal_transactions(
-            write_cursor=write_cursor,
-            transactions=transactions,
-            relevant_address=None,
-            source=indexer_source.to_internal_tx_source() if indexer_source is not None else InternalTxSource.LEGACY,  # noqa: E501
-        )
+        if address is not None:
+            if transactions:
+                self.dbevmtx.refresh_partial_internal_transactions(
+                    write_cursor, chain_id, transactions, source, address, replaced=set(),
+                )
+            return
+
+        parent = None
+        if indexer_source is not None:
+            parent = write_cursor.execute(
+                'SELECT identifier, EXISTS (SELECT 1 FROM evm_internal_transactions '
+                'WHERE parent_tx=t.identifier AND source=?) FROM evm_transactions t '
+                'WHERE tx_hash=? AND chain_id=?',
+                (
+                    InternalTxSource.CSV.serialize_for_db(),
+                    parent_tx_hash, chain_id.serialize_for_db(),
+                ),
+            ).fetchone()
+
+        if transactions:
+            self.dbevmtx.delete_evm_internal_transactions_by_parent_tx_hash(
+                write_cursor, parent_tx_hash, chain_id,
+            )
+            self.dbevmtx.add_evm_internal_transactions(
+                write_cursor, transactions, relevant_address=None, source=source,
+            )
+
+        if parent is not None:
+            tx_id, had_csv = parent
+            write_cursor.execute(
+                'INSERT OR IGNORE INTO evm_tx_mappings(tx_id, value) VALUES (?, ?)',
+                (tx_id, TX_INTERNALS_QUERIED),
+            )
+            if had_csv:
+                self.dbevmtx.flag_transactions_for_redecoding(
+                    write_cursor=write_cursor,
+                    transactions={tx_id: parent_tx_hash},
+                    chain_id=chain_id,
+                )
 
     def _get_internal_transactions_for_ranges(
             self,
@@ -2062,21 +2141,23 @@ class EvmTransactions(ABC):  # noqa: B024
                 return []  # transaction not in DB yet
 
             parent_tx_id = row[0]
-            was_queried = cursor.execute(
+            trace = get_decoding_trace(chain_id, tx_hash)
+            was_queried = (trace is not None and trace.preview_rows is not None) or cursor.execute(
                 'SELECT 1 FROM evm_tx_mappings WHERE tx_id=? AND value=?',
                 (parent_tx_id, TX_INTERNALS_QUERIED),
             ).fetchone() is not None
+
+        # Protocol decoders sometimes need a complete trace for an optional router fee.
+        # An address export cannot establish that fee. Leave it for a full sync instead
+        # of treating the imported payments as all the router's inputs and outputs.
+        if was_queried is False and RPC_ONLY.get():
+            return []
 
         if was_queried is False:
             self._query_and_save_internal_transactions_for_parent_hash(
                 parent_tx_hash=tx_hash,
                 tx_timestamp=tx_timestamp,
             )
-            with self.database.user_write() as write_cursor:
-                write_cursor.execute(
-                    'INSERT OR IGNORE INTO evm_tx_mappings(tx_id, value) VALUES (?, ?)',
-                    (parent_tx_id, TX_INTERNALS_QUERIED),
-                )
             log.debug(
                 f'Queried full internal txs for {tx_hash!s} on {chain_id.to_name()} '
                 f'for {user_address} with filters from={from_address} to={to_address}.',
@@ -2198,6 +2279,28 @@ class EvmTransactions(ABC):  # noqa: B024
         """Allow chain-specific data to be resolved before receipts are saved."""
         return None
 
+    def fetch_receipt_batch(self, tx_hashes: list[EVMTxHash]) -> dict[EVMTxHash, dict[str, Any]]:
+        """Fetch receipts for known parents. Keep independent successes on a partial failure."""
+        try:
+            batch = self.evm_inquirer.get_transaction_receipts(tx_hashes=tx_hashes)
+        except (RemoteError, DeserializationError, KeyError) as e:
+            log.warning('Failed to fetch %s receipts: %s', self.evm_inquirer.chain_name, e)
+        else:
+            if batch is not None and len(batch) == len(tx_hashes):
+                return dict(zip(tx_hashes, batch, strict=True))
+
+        receipts = {}
+        for tx_hash in tx_hashes:
+            checkpoint()
+            try:
+                receipts[tx_hash] = self.evm_inquirer.get_transaction_receipt(tx_hash=tx_hash)
+            except (RemoteError, InputError, DeserializationError, KeyError) as e:
+                log.warning(
+                    'Failed to fetch %s receipt for %s: %s',
+                    self.evm_inquirer.chain_name, tx_hash, e,
+                )
+        return receipts
+
     def get_receipts_for_transactions_missing_them(
             self,
             limit: int | None = None,
@@ -2233,20 +2336,7 @@ class EvmTransactions(ABC):  # noqa: B024
                 return  # nothing to do
 
             for chunk in get_chunks(hash_results, n=RECEIPTS_QUERY_BATCH_SIZE):
-                if (receipts := self.evm_inquirer.get_transaction_receipts(tx_hashes=chunk)) is None:  # noqa: E501
-                    # No connected node could serve the batch. Query per-tx, which can
-                    # also use indexers and skips single missing receipts instead of
-                    # failing the whole chunk.
-                    receipts = []
-                    for entry in chunk:
-                        try:
-                            receipts.append(self.evm_inquirer.get_transaction_receipt(tx_hash=entry))
-                        except RemoteError as e:
-                            log.warning(
-                                'Failed to query information for %s transaction %s due to %s. Skipping...',  # noqa: E501
-                                self.evm_inquirer.chain_name, entry, e,
-                            )
-
+                receipts = list(self.fetch_receipt_batch(chunk).values())
                 self._enrich_receipts(receipts)
                 with self.database.user_write() as write_cursor:
                     for tx_receipt_data in receipts:

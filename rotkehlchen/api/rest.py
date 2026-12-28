@@ -9,6 +9,7 @@ import time
 import traceback
 from collections import defaultdict
 from contextlib import contextmanager, nullcontext, suppress
+from dataclasses import asdict
 from functools import wraps
 from http import HTTPStatus
 from pathlib import Path
@@ -125,6 +126,7 @@ from rotkehlchen.constants.misc import (
     GLOBALDIR_NAME,
     HTTP_STATUS_INTERNAL_DB_ERROR,
 )
+from rotkehlchen.data_import.importers.evm_transactions import EvmTransactionsImporter
 from rotkehlchen.db.cache import (
     IGNORED_CUSTOMIZED_EVENT_DUPLICATE_PREFIX,
     DBCacheStatic,
@@ -2447,6 +2449,22 @@ class RestAPI:
     @staticmethod
     def ping() -> Response:
         return api_response(OkResult(True))
+
+    @async_api_call()
+    def import_evm_transactions(
+            self,
+            evm_chain: EVM_CHAIN_IDS_WITH_TRANSACTIONS_TYPE,
+            address: ChecksumEvmAddress,
+            files: list[bytes],
+    ) -> ApiResult:
+        importer = EvmTransactionsImporter(
+            manager=self.rotkehlchen.chains_aggregator.get_evm_manager(chain_id=evm_chain),
+            address=address,
+        )
+        try:
+            return OkResult(asdict(importer.import_csv(files)))
+        except InputError as e:
+            return FailResult(str(e), HTTPStatus.BAD_REQUEST, FailureCause.INVALID_INPUT)
 
     def _unresolved_import_locations(
             self,

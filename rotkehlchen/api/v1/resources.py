@@ -5,7 +5,7 @@ from functools import wraps
 from http import HTTPStatus
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 from flask import Blueprint, Request, Response, request as flask_request
 from marshmallow import Schema, ValidationError, fields
@@ -116,6 +116,7 @@ from rotkehlchen.api.v1.schemas import (
     EventsOnlineQuerySchema,
     EvmAccountsPutSchema,
     EvmTransactionLookupSchema,
+    EvmTransactionsImportSchema,
     ExchangeBalanceQuerySchema,
     ExchangeEventsQuerySchema,
     ExchangeEventsRangeQuerySchema,
@@ -430,6 +431,22 @@ def load_form_file_data(request: Request, schema: Schema) -> MultiDictProxy:
     form_data = parser.load_form(request, schema)
     file_data = parser.load_files(request, schema)
     return _combine_parser_data(form_data, file_data, schema)
+
+
+MAX_EVM_CSV_UPLOAD: Final = 64 * 1024 * 1024
+
+
+@parser.location_loader('evm_csv_upload')
+def load_evm_csv_upload(request: Request, _schema: Schema) -> dict[str, Any]:
+    """Keep repeated file parts in order. Never accept server paths from form fields."""
+    if request.max_content_length is None or request.max_content_length > MAX_EVM_CSV_UPLOAD:
+        request.max_content_length = MAX_EVM_CSV_UPLOAD
+    try:
+        return {**request.form, 'files': request.files.getlist('files')}
+    except RequestEntityTooLarge as e:
+        raise ValidationError({
+            'files': ['Upload too large. Import fewer CSV files at a time.'],
+        }) from e
 
 
 @parser.location_loader('icon_upload')
@@ -2549,6 +2566,27 @@ class DataImportPreflightResource(BaseMethodView):
             source=source,
             filepath=file,
             location_mappings=location_mappings,
+        )
+
+
+class EvmTransactionsImportResource(BaseMethodView):
+
+    @require_loggedin_user()
+    @use_kwargs(EvmTransactionsImportSchema(), location='evm_csv_upload')
+    def post(
+            self,
+            async_query: bool,
+            evm_chain: EVM_CHAIN_IDS_WITH_TRANSACTIONS_TYPE,
+            address: ChecksumEvmAddress,
+            files: list[FileStorage],
+    ) -> Response:
+        # Flask closes the multipart streams when this request ends, before an async import
+        # necessarily starts. Pass the bounded contents without leaving exports on disk.
+        return self.rest_api.import_evm_transactions(
+            async_query=async_query,
+            evm_chain=evm_chain,
+            address=address,
+            files=[file.read() for file in files],
         )
 
 

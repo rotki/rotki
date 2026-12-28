@@ -12526,6 +12526,98 @@ Data imports
    :statuscode 409: User is not logged in, or a location value of the file is unknown or ambiguous and not mapped. Nothing is imported then, and the result holds ``locations`` exactly like `Check the locations of an import`_.
    :statuscode 500: Internal rotki error
 
+Import EVM transactions from explorer CSV files
+===============================================
+
+.. http:post:: /api/(version)/import/evm
+
+   Upload one or more original UTF-8 exports for **one tracked address on one chain**.
+   In the app, open **Import Data → EVM transactions**. Select the chain and the account.
+   The export links open the corresponding explorer with the address filled in.
+
+   * On `Etherscan <https://etherscan.io/exportData>`_, BaseScan or a compatible site, use
+     **CSV Export**. In the **Address** section, download **Transactions**, **Internal
+     Transactions**, **Token Transfers (ERC-20)** and **NFT Transfers (ERC-721 & ERC-1155)**
+     for the same dates or blocks. Complete the explorer's verification if prompted.
+     **Download Page Data** includes only the displayed page. It works for hash discovery,
+     but its internal amounts are rounded and rotki rejects those files.
+   * On `Blockscout <https://docs.blockscout.com/using-blockscout/export-to-csv>`_, open the
+     address. Use **Download CSV** on **Transactions**, **Internal txns** and **Token
+     transfers**. The token file can also include NFTs. Narrow the date range if a download
+     times out. Logs and token holder lists are not address exports.
+   * Keep the original headers and amounts. Spreadsheet software can round amounts or
+     reformat identifiers. Check the first and last dates in each file and split long
+     periods. The warning at 5,000 Etherscan rows or 10,000 Blockscout rows means the
+     export **may** be incomplete. Overlapping ranges are safe.
+
+   Send a multipart form with these fields. The maximum request size is 64 MiB.
+
+   :form evm_chain: EVM chain name as returned by the supported chains endpoint, for example
+      ``ethereum``, ``base`` or ``polygon_pos``. The chain must support transaction decoding.
+   :form address: A tracked EVM address on that chain.
+   :form files: One CSV file per part. Repeat the field for multiple files.
+   :form async_query: Optional boolean. Use ``true`` for a task ID and poll the tasks endpoint
+      for the result. Progress is also sent as ``evm_csv_import`` websocket messages.
+
+   Set ``ROTKI_API`` to the API URL including ``/api/1``, and ``ADDRESS`` to the tracked address.
+
+   .. code-block:: bash
+
+      curl "$ROTKI_API/import/evm" -F evm_chain=base -F "address=$ADDRESS" \
+          -F files=@transactions.csv -F files=@internal.csv -F files=@tokens.csv -F async_query=true
+
+   rotki reuses stored transactions and receipts and asks the selected chain's RPC nodes
+   for missing data. No explorer API key or tracing node is needed for the import.
+   Transaction and token rows identify the parent hashes. The decoder reads token transfers
+   from receipt logs. Multiple token rows for one hash can represent distinct transfers.
+   Include the separate internal file for native transfers made during contract execution.
+   rotki marks these internal transactions with source ``csv``. Use only a trusted export
+   because regular receipts cannot verify their amounts. A later complete trace replaces
+   the imported rows with transactions from the indexer.
+
+   In this example two token transfers share one transaction.
+
+   .. code-block:: json
+
+      {
+        "result": {
+          "unique_hashes": 1,
+          "fetched": 1,
+          "failed_hashes": [],
+          "pending_hashes": [],
+          "protected_hashes": [],
+          "files": [
+            {
+              "explorer": "etherscan", "kind": "tokens", "rows": 2,
+              "imported": 2, "duplicates": 0, "skipped": 0, "invalid": 0, "failed": 0,
+              "limit": null, "errors": []
+            }
+          ]
+        },
+        "message": ""
+      }
+
+   :resjson int result.unique_hashes: Distinct parent hashes from eligible rows across all files.
+   :resjson int result.fetched: Unique parents fetched successfully from RPC. Cached pairs do not count.
+   :resjson list result.files: Reports in upload order. Each file has a detected ``explorer``
+      and ``kind`` (``transactions``, ``internal``, ``tokens``, ``nfts``), or empty strings for an
+      unrecognized format. Counts distinguish new rows (``imported``), rows covered by earlier
+      data (``duplicates``), non-payments, reverted calls and recognized NFT spam (``skipped``),
+      bad rows (``invalid``)
+      and rows missing RPC data (``failed``). These are row counts, not history event counts.
+      ``limit`` is the export cap when reached, otherwise null. ``errors`` contains a file error
+      or up to ten row errors with their line numbers.
+   :resjson list result.failed_hashes: Transactions for which no complete parent and receipt
+      could be fetched. Confirm the network and RPC availability, then retry the same files.
+   :resjson list result.pending_hashes: Saved transactions still awaiting decoding, for example
+      because a node could not return token details. A retry reuses their saved receipts.
+   :resjson list result.protected_hashes: Transactions with edited or matched events that
+      rotki preserved when new information arrived.
+   :statuscode 200: Import report or task ID. Check the report for partial failures. No
+      address history range is marked complete by an import.
+   :statuscode 400: Missing or invalid fields, an unsupported chain, or an untracked account.
+   :statuscode 409: No logged-in user.
+
 Check the locations of an import
 ================================
 

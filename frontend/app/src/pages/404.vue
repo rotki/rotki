@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { RuiButton, RuiIcon } from '@rotki/ui-library';
+import { RuiIcon } from '@rotki/ui-library';
 import { useI18n } from 'vue-i18n';
 import AppImage from '@/modules/shell/components/AppImage.vue';
 import InternalLink from '@/modules/shell/components/InternalLink.vue';
@@ -19,17 +19,12 @@ const { t } = useI18n({ useScope: 'global' });
 
     <InternalLink
       :to="{ name: '/dashboard/' }"
-      class="text-decoration-none"
+      variant="default"
     >
-      <RuiButton color="primary">
-        <template #prepend>
-          <RuiIcon
-            name="lu-arrow-left"
-            size="16"
-          />
-        </template>
-        {{ t('page_not_found.back') }}
-      </RuiButton>
+      <template #prepend>
+        <RuiIcon name="lu-arrow-left" />
+      </template>
+      {{ t('page_not_found.back') }}
     </InternalLink>
   </NoDataScreen>
 </template>

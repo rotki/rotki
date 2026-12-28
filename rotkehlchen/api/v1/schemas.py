@@ -3302,6 +3302,16 @@ class LidoCsmNodeOperatorSchema(Schema):
         return data
 
 
+class EvmTransactionsImportSchema(AsyncQueryArgumentSchema):
+    evm_chain = EvmChainNameField(required=True, limit_to=list(EVM_CHAIN_IDS_WITH_TRANSACTIONS))
+    address = EvmAddressField(required=True)
+    files = fields.List(
+        FileField(allowed_extensions=('.csv', '.CSV')),
+        required=True,
+        validate=validate.Length(min=1),
+    )
+
+
 class DataImportPreflightSchema(Schema):
     source = SerializableEnumField(enum_class=DataImportSource, required=True)
     file = FileField(required=True, allowed_extensions=('.csv',))
@@ -4508,11 +4518,11 @@ class TransactionReferenceAdditionSchema(AsyncQueryArgumentSchema):
                     field_name='tx_ref',
                 )
 
-            accounts_count = cursor.execute(
-                'SELECT COUNT(*) FROM blockchain_accounts WHERE blockchain=? AND account=?',
-                (blockchain.value, (associated_address := data['associated_address'])),
-            ).fetchone()[0]
-            if accounts_count == 0:
+            if not self.db.is_blockchain_account_tracked(
+                cursor=cursor,
+                blockchain=blockchain,
+                account=(associated_address := data['associated_address']),
+            ):
                 raise ValidationError(
                     message=f'address {associated_address} provided is not tracked by rotki for {blockchain.serialize()}',  # noqa: E501
                     field_name='associated_address',
@@ -5707,10 +5717,11 @@ class RefetchTransactionsSchema(AsyncQueryArgumentSchema, TimestampRangeSchema):
             # Only validate address belongs to chain if chain is specified
             if (chain := data['chain']) is not None:
                 with self.db.conn.read_ctx() as cursor:
-                    if cursor.execute(
-                        'SELECT COUNT(*) FROM blockchain_accounts WHERE account=? AND blockchain=?',  # noqa: E501
-                        (address, chain.value),
-                    ).fetchone()[0] == 0:
+                    if not self.db.is_blockchain_account_tracked(
+                        cursor=cursor,
+                        blockchain=chain,
+                        account=address,
+                    ):
                         raise ValidationError(
                             message=f'Account {address} with chain {chain.name.lower()} is not tracked by rotki',  # noqa: E501
                             field_name='address',

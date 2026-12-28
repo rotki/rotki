@@ -28,7 +28,7 @@ from rotkehlchen.assets.utils import (
     token_normalized_value,
 )
 from rotkehlchen.chain.decoding.constants import CPT_GAS, MIN_LOGS_PROCESSED_TO_SLEEP
-from rotkehlchen.chain.decoding.decoder import TransactionDecoder
+from rotkehlchen.chain.decoding.decoder import TransactionDecoder, decoding_lock
 from rotkehlchen.chain.decoding.types import CounterpartyDetails, DecodingRulesBase
 from rotkehlchen.chain.decoding.utils import decode_safely, maybe_reshuffle_events
 from rotkehlchen.chain.evm.constants import GENESIS_HASH, ZERO_ADDRESS
@@ -105,6 +105,12 @@ from rotkehlchen.chain.evm.decoding.weth.constants import (
     CHAINS_WITHOUT_NATIVE_ETH,
 )
 from rotkehlchen.chain.evm.decoding.weth.decoder import WethDecoder
+from rotkehlchen.chain.evm.decoding_trace import (
+    DECODING_TRACE,
+    DecodingTrace,
+    InternalPaymentsChanged,
+    get_decoding_trace,
+)
 from rotkehlchen.chain.evm.l2_with_l1_fees.types import L2WithL1FeesTransaction
 from rotkehlchen.chain.evm.smart_accounts import executed_by_smart_account
 from rotkehlchen.chain.evm.structures import EvmTransactionContext
@@ -307,6 +313,7 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
             database=database,
             dbtx=dbevmtx_class(database),
             tx_mappings_table='evm_tx_mappings',
+            undecoded_tx_query_lock=transactions.undecoded_tx_query_lock,
             chain_name=evm_inquirer.chain_name,
             value_asset=value_asset,
             rules=EvmDecodingRules(
@@ -733,14 +740,25 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
         - a flag which is True if balances refresh is needed
         - A list of decoders to reload or None if no need
         """
-        with track_token_query_failures() as token_query_failures:
-            return self._decode_transaction_logs(
-                transaction=transaction,
-                tx_receipt=tx_receipt,
-                token_query_failures=token_query_failures,
-                write_buffer=write_buffer,
-                strict=strict,
-            )
+        def decode() -> tuple[list[EvmEvent], bool, set[str] | None]:
+            with track_token_query_failures() as token_query_failures:
+                return self._decode_transaction_logs(
+                    transaction=transaction,
+                    tx_receipt=tx_receipt,
+                    token_query_failures=token_query_failures,
+                    write_buffer=write_buffer,
+                    strict=strict,
+                )
+
+        with DECODING_TRACE.set(DecodingTrace(
+            transaction.chain_id, transaction.tx_hash, preview=strict,
+        )):
+            try:
+                return decode()
+            except InternalPaymentsChanged:
+                # A router fee query completed the trace after native payments were decoded.
+                # Restart before any event write, reusing the full trace.
+                return decode()
 
     def _defer_on_token_query_failure(
             self,
@@ -1055,7 +1073,7 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
 
         Rule failures propagate instead of returning partially decoded events.
         """
-        with self._decoding_lock():
+        with decoding_lock(self.undecoded_tx_query_lock):
             if reload:
                 with self.database.conn.read_ctx() as cursor:
                     self.reload_data(cursor)
@@ -1163,6 +1181,8 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
             blockchain=self.evm_inquirer.blockchain,
             parent_tx_id=tx_id,
         )
+        if (trace := get_decoding_trace(tx.chain_id, tx.tx_hash)) is not None:
+            trace.initial = internal_txs
         for internal_tx in internal_txs:
             if internal_tx.to_address is None:
                 continue  # can that happen? Internal transaction deploying a contract?

@@ -192,6 +192,7 @@ class ProgressUpdateSubType(StrEnum):
     UNDECODED_TRANSACTIONS = auto()
     PROTOCOL_CACHE_UPDATES = auto()
     CSV_IMPORT_RESULT = auto()
+    EVM_CSV_IMPORT = auto()
     HISTORICAL_PRICE_QUERY_STATUS = auto()
     MULTIPLE_PRICES_QUERY_STATUS = auto()
     STATS_PRICE_QUERY = auto()

@@ -13,6 +13,7 @@ from rotkehlchen.chain.evm.decoding.structures import (
 )
 from rotkehlchen.chain.evm.transactions import EvmTransactions
 from rotkehlchen.chain.evm.types import string_to_evm_address
+from rotkehlchen.constants.resolver import evm_address_to_identifier
 from rotkehlchen.errors.misc import DataIntegrityError, RemoteError
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.logging import RotkehlchenLogsAdapter
@@ -23,11 +24,9 @@ from .constants import CPT_RAINBOW_SWAPS, RAINBOW_ROUTER_CONTRACT
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from rotkehlchen.assets.asset import CryptoAsset
     from rotkehlchen.chain.evm.decoding.base import BaseEvmDecoderTools
     from rotkehlchen.chain.evm.node_inquirer import EvmNodeInquirer
     from rotkehlchen.chain.evm.structures import EvmTxReceiptLog
-    from rotkehlchen.fval import FVal
     from rotkehlchen.history.events.structures.evm_event import EvmEvent
     from rotkehlchen.types import EvmTransaction
     from rotkehlchen.user_messages import MessagesAggregator
@@ -50,32 +49,6 @@ class RainbowDecoder(EvmDecoderInterface):
             msg_aggregator=msg_aggregator,
         )
         self.evm_txns = EvmTransactions(self.node_inquirer, self.base.database)
-
-    def _create_and_append_fee_event(
-            self,
-            transaction: EvmTransaction,
-            fee_amount: FVal,
-            fee_asset: CryptoAsset,
-            decoded_events: list[EvmEvent],
-            in_event: EvmEvent | None,
-            out_event: EvmEvent | None,
-    ) -> None:
-        """Create and append a fee event to the decoded events list."""
-        fee_event = self.base.make_event(
-            tx_ref=transaction.tx_hash,
-            sequence_index=self.base.get_next_sequence_index(),
-            timestamp=transaction.timestamp,
-            event_type=HistoryEventType.TRADE,
-            event_subtype=HistoryEventSubType.FEE,
-            asset=fee_asset,
-            amount=fee_amount,
-            notes=f'Spend {fee_amount} {fee_asset.resolve_to_asset_with_symbol().symbol} as Rainbow fee',  # noqa: E501
-        )
-        decoded_events.append(fee_event)
-        maybe_reshuffle_events(
-            ordered_events=[out_event, in_event, fee_event],
-            events_list=decoded_events,
-        )
 
     def _process_swap(
             self,
@@ -102,30 +75,33 @@ class RainbowDecoder(EvmDecoderInterface):
                 event.event_type == HistoryEventType.RECEIVE and
                 event.event_subtype == HistoryEventSubType.NONE
             ):
-                event.event_type = HistoryEventType.TRADE
-                event.event_subtype = HistoryEventSubType.RECEIVE
                 in_event = event
             elif (
                 (event.event_type == HistoryEventType.SPEND and event.event_subtype == HistoryEventSubType.NONE) or  # noqa: E501
                 # case for when other post decoding logic triggers before this one
                 (event.event_type == HistoryEventType.TRADE and event.event_subtype == HistoryEventSubType.SPEND)  # noqa: E501
             ):
-                event.event_type = HistoryEventType.TRADE
-                event.event_subtype = HistoryEventSubType.SPEND
-                event.counterparty = CPT_RAINBOW_SWAPS
-                event.address = RAINBOW_ROUTER_CONTRACT
                 out_event = event
 
         if out_event is None or in_event is None:
-            log.error(f'Failed to find swap events in rainbow swap at {transaction}')
+            log.debug('Incomplete Rainbow swap at %s. Keeping the known transfers', transaction)
             return decoded_events
 
-        self._find_fees(
+        in_event.event_type = out_event.event_type = HistoryEventType.TRADE
+        in_event.event_subtype = HistoryEventSubType.RECEIVE
+        out_event.event_subtype = HistoryEventSubType.SPEND
+        out_event.counterparty = CPT_RAINBOW_SWAPS
+        fee_event = self._find_fees(
             out_event=out_event,
             in_event=in_event,
             transaction=transaction,
-            decoded_events=decoded_events,
             all_logs=all_logs,
+        )
+        if fee_event is not None:
+            decoded_events.append(fee_event)
+        maybe_reshuffle_events(
+            ordered_events=[out_event, in_event, fee_event],
+            events_list=decoded_events,
         )
 
         # update the note with the actual value. This is the amount used by the rainbow
@@ -140,13 +116,14 @@ class RainbowDecoder(EvmDecoderInterface):
             out_event: EvmEvent,
             in_event: EvmEvent,
             transaction: EvmTransaction,
-            decoded_events: list[EvmEvent],
             all_logs: list[EvmTxReceiptLog],
-    ) -> None:
-        """Check transfers to find the fee taken from rainbow. They can be ETH fees in which
-        case we check the internal transactions or token fees which we check in the log events
+    ) -> EvmEvent | None:
+        """Split the router fee out of the spend or gross up the receive by the withheld fee.
+
+        The wallet receives the net payout. The separate fee event deducts the difference
+        between the solver's transfer to the router and that payout.
         """
-        swapped_amount = out_event.amount
+        swapped_amount = None
         # if we are dealing with eth swaps check the internal transfers of eth from/to
         # the rainbow router
         if self.node_inquirer.native_token in {out_event.asset, in_event.asset}:
@@ -163,9 +140,11 @@ class RainbowDecoder(EvmDecoderInterface):
 
             for internal_tx in internal_txs:
                 if ((
+                    out_event.asset == self.node_inquirer.native_token and
                     internal_tx.from_address == RAINBOW_ROUTER_CONTRACT and
                     internal_tx.to_address != out_event.location_label
                 ) or (
+                    in_event.asset == self.node_inquirer.native_token and
                     internal_tx.from_address != out_event.location_label and
                     internal_tx.to_address == RAINBOW_ROUTER_CONTRACT
                 )):
@@ -177,6 +156,7 @@ class RainbowDecoder(EvmDecoderInterface):
         # that the proxy sends to the swap solver
         fee_asset = fee_amount = None
         if (
+            swapped_amount is not None and
             out_event.asset == self.node_inquirer.native_token and
             (possible_fee_amount := out_event.amount - swapped_amount) > 0
         ):
@@ -184,10 +164,12 @@ class RainbowDecoder(EvmDecoderInterface):
             out_event.amount -= fee_amount
             fee_asset = self.node_inquirer.native_token
         elif (
+            swapped_amount is not None and
             in_event.asset == self.node_inquirer.native_token and
             (possible_fee_amount := swapped_amount - in_event.amount) > 0
         ):
             fee_amount = possible_fee_amount
+            in_event.amount += fee_amount
             fee_asset = self.node_inquirer.native_token
         else:  # token transfer
             # check the event logs for the transfers made by the router to find if the fee was
@@ -196,7 +178,9 @@ class RainbowDecoder(EvmDecoderInterface):
                 if len(log_event.topics) != 3 or log_event.topics[0] != ERC20_OR_ERC721_TRANSFER:
                     continue  # we only look for transfers
 
+                identifier = evm_address_to_identifier(log_event.address, transaction.chain_id)
                 if (
+                    identifier == out_event.asset.identifier and
                     bytes_to_address(log_event.topics[1]) == RAINBOW_ROUTER_CONTRACT and
                     bytes_to_address(log_event.topics[2]) != in_event.location_label and
                     (possible_fee_amount := (out_event.amount - asset_normalized_value(
@@ -209,6 +193,7 @@ class RainbowDecoder(EvmDecoderInterface):
                     fee_asset = out_asset
                     break
                 elif (
+                    identifier == in_event.asset.identifier and
                     bytes_to_address(log_event.topics[1]) != in_event.location_label and  # from
                     bytes_to_address(log_event.topics[2]) == RAINBOW_ROUTER_CONTRACT and  # to
                     (possible_fee_amount := asset_normalized_value(
@@ -217,20 +202,23 @@ class RainbowDecoder(EvmDecoderInterface):
                     ) - in_event.amount) > 0
                 ):
                     fee_amount = possible_fee_amount
+                    in_event.amount += fee_amount
                     fee_asset = in_asset
                     break
 
         if fee_asset is None or fee_amount is None:
-            log.debug(f'Failed to get fee amount in rainbow transaction {transaction}')
-            return
+            log.debug('Failed to get fee amount in rainbow transaction %s', transaction)
+            return None
 
-        self._create_and_append_fee_event(
-            transaction=transaction,
-            fee_amount=fee_amount,
-            fee_asset=fee_asset,
-            decoded_events=decoded_events,
-            in_event=in_event,
-            out_event=out_event,
+        return self.base.make_event(
+            tx_ref=transaction.tx_hash,
+            sequence_index=self.base.get_next_sequence_index(),
+            timestamp=transaction.timestamp,
+            event_type=HistoryEventType.TRADE,
+            event_subtype=HistoryEventSubType.FEE,
+            asset=fee_asset,
+            amount=fee_amount,
+            notes=f'Spend {fee_amount} {fee_asset.resolve_to_asset_with_symbol().symbol} as Rainbow fee',  # noqa: E501
         )
 
     def _maybe_enrich_rainbow_transfer(
