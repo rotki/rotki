@@ -20,7 +20,7 @@ def get_rotki_version() -> str:
     try:
         return version('rotkehlchen')
     except (PackageNotFoundError, ValueError) as e:
-        logger.error(f'Failed to retrieve rotki version due to {e}. Defaulting to 0.0.0')
+        logger.error('Failed to retrieve rotki version due to %s. Defaulting to 0.0.0', e)
         return '0.0.0'
 
 

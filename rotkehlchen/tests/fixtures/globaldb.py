@@ -42,8 +42,8 @@ def _backup_from_disk(source: Path, destination: rsqlite.Connection) -> None:
         disk_conn.backup(destination)
 
 
-@pytest.fixture(scope='session')
-def globaldb_template() -> Generator[rsqlite.Connection]:
+@pytest.fixture(scope='session', name='globaldb_template')
+def fixture_globaldb_template() -> Generator[rsqlite.Connection]:
     """Snapshot the packaged database once per worker, before migrations or test mutations."""
     with closing(rsqlite.connect(':memory:', check_same_thread=False, isolation_level=None)) as db:
         _backup_from_disk(PACKAGED_GLOBALDB, db)
