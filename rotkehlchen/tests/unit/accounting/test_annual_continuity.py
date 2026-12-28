@@ -642,6 +642,18 @@ def test_transit_through_empty_year(database: DBHandler) -> None:
     assert arrival['report']['positions'][0]['location'] == 'arbitrum one'
     assert arrival['report']['pools'][0]['carry'] == '1000'
     with database.user_write() as cursor:
+        cursor.execute(
+            'UPDATE history_events SET timestamp=timestamp+86400000 WHERE identifier=?',
+            (incoming,),
+        )
+    changed = _draft(database, **_opening(1), compare_to=parent['identifier'])
+    comparison = changed['report']['comparison']
+    assert comparison['changed_positions'] == comparison['changed_pools'] == 1
+    with ZipFile(BytesIO(export_report(changed))) as archive:
+        row, = csv.DictReader(StringIO(archive.read('position_changes.csv').decode()))
+        assert row['before_arrival_timestamp'] == '63072001'
+        assert row['after_arrival_timestamp'] == '63158401'
+    with database.user_write() as cursor:
         cursor.execute('DELETE FROM history_events WHERE identifier=?', (incoming,))
     assert '1970' in _draft(
         database, year=1971, parent_id=parent['identifier'],
@@ -950,6 +962,24 @@ def test_annual_access_tracks_profile_toggle(database: DBHandler) -> None:
         with database.user_write() as cursor:
             database.set_settings(cursor, ModifiableDBSettings(annual_close_enabled=enabled))
         assert database.annual_close_access is not previous
+
+
+@pytest.mark.parametrize('price', ['1100', '1200'])
+def test_closing_quote_evidence(database: DBHandler, price: str) -> None:
+    first = _approve(
+        database, **_opening(1), policy='lower_of_cost', prices=[_quote(31536000, '1100')],
+    )
+    changed = _draft(
+        database, **_opening(1), policy='lower_of_cost', compare_to=first['identifier'],
+        prices=[_quote(31536000, price) | {'reason': 'Desk'}],
+    )
+    comparison = changed['report']['comparison']
+    assert comparison['total_pnl'] == '0' and comparison['changed_pools'] == 1
+    with ZipFile(BytesIO(export_report(changed))) as archive:
+        row, = csv.DictReader(StringIO(archive.read('changes.csv').decode()))
+        assert row['before_price'] == '1100' and row['after_price'] == price
+        assert row['before_price_source'] == 'Manual: Statement'
+        assert row['after_price_source'] == 'Manual: Desk'
 
 
 @pytest.mark.parametrize('fee', [False, True])

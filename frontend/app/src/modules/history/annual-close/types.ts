@@ -82,9 +82,11 @@ const Settlement = z.object({
 
 const PositionChange = Position.pick({ address: true, asset: true, location: true, pool: true, protocol: true }).required().extend({
   afterAmount: z.string().optional(),
+  afterArrivalTimestamp: z.coerce.number().int().optional(),
   afterReceiptAmount: z.string().optional(),
   afterReceiptAsset: z.string().optional(),
   beforeAmount: z.string().optional(),
+  beforeArrivalTimestamp: z.coerce.number().int().optional(),
   beforeReceiptAmount: z.string().optional(),
   beforeReceiptAsset: z.string().optional(),
 });
@@ -116,6 +118,10 @@ const Comparison = OpeningChanges.pick({ changedPools: true, mappings: true, rev
   changedPositions: z.int().nonnegative().optional(),
   changes: z.array(z.discriminatedUnion('kind', [
     PoolChange.extend({
+      afterPrice: z.string().optional(),
+      afterPriceSource: z.string().optional(),
+      beforePrice: z.string().optional(),
+      beforePriceSource: z.string().optional(),
       cost: z.string(),
       eventPnl: z.string().optional(),
       loss: z.string(),

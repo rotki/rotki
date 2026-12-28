@@ -5248,6 +5248,7 @@
       "approve_hint": "Approval is permanent. This revision can be used to open the following year. You can still calculate a separate revision.",
       "approve_title": "Approve {year} revision #{identifier}?",
       "approved": "Approved",
+      "arrival": "Arrival {time} UTC",
       "asset_id": "Asset identifier",
       "average": "Average cost",
       "back": "Back to PnL",

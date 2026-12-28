@@ -15259,6 +15259,10 @@ asynchronous tasks.
      ``first_change`` journal reference, PnL deltas, counts ``changed_pools``,
      ``changed_positions`` and ``changed_categories``, a ``changes`` list for pools
      and categories and a ``positions`` list with before and after balances.
+     Changed pool quotes include ``before_price``, ``after_price``,
+     ``before_price_source`` and ``after_price_source``, even with zero PnL delta.
+     Transit positions include ``before_arrival_timestamp`` and
+     ``after_arrival_timestamp`` where known (Unix seconds as decimal strings).
      Optional ``first_evidence_change`` identifies the first shared journal reference
      whose notes, reason or price source changed, even when amounts stayed the same.
      If invoice settlements changed, ``settlements`` lists each affected ``ref``
@@ -15319,7 +15323,7 @@ asynchronous tasks.
    sends them under a fixed ``External ID`` header. It counts skipped and invalid
    entries locally. Other clients should also remove unrelated fields, original
    column names and URL parameters before sending payment data.
-   Preserve the optional ``source_digest`` on a selected candidate. Changes to
+   Preserve the ``source_digest`` on a selected candidate. Changes to
    the source evidence require a new preview and confirmation.
 
    .. http:example:: curl wget httpie python-requests
@@ -15336,7 +15340,7 @@ asynchronous tasks.
    ``result.payments`` groups matching IDs by ``location`` and ``tx_hash``.
    Each group includes integer ``occurrences`` and a ``candidates`` list. Each
    candidate gives the receipt's ``ref``, ``asset``, decimal string ``amount``,
-   ``address`` and integer ``timestamp``. Preserve the exact ``ref`` and ``address``
+   ``address``, ``source_digest`` and integer ``timestamp``. Preserve the exact ``ref`` and ``address``
    strings, including whitespace in group identifiers and account labels.
    An empty list means no eligible receipt matched. Choose one receipt when
    multiple candidates match. Even a single candidate requires confirmation.
@@ -15425,6 +15429,11 @@ asynchronous tasks.
    fingerprint in the address column. Copy this value into any opening or correction
    for that account. It is derived from the connection and account identifiers.
    Separate accounts at the same bank retain independent custody balances.
+
+   Openings and adjustments normalize EVM wallet addresses to checksum form.
+   Exchange labels remain case-sensitive. A mapping assigns a cost pool but
+   preserves the original identifier in both opening CSV formats. Resolve
+   ambiguous imported symbols to native identifiers before a chain split.
 
    Chain splits create a neutral acquisition at the parent's moving average
    immediately before events at the split time. The historical balance fork
@@ -15590,7 +15599,7 @@ asynchronous tasks.
    :reqjson list[optional] overrides: Each record has a distinct string ``ref``, a ``treatment`` and a non-empty ``reason``. Overrides take precedence over rules and accept all rule treatments plus ``receipt_units``.
    :reqjson string[optional] overrides_csv: Bulk decisions with columns ``ref,treatment,reason`` and the same treatments as ``overrides``. References must be unique across both sources and must exist in the replay.
    :reqjson list[optional] settlements: Each record has a distinct string ``ref``, invoice identifier ``invoice``, ``date`` in ``YYYY-MM-DD`` format, ``currency``, non-negative decimal strings ``amount`` and ``booked_eur``, and boolean ``fee_booked``. Set the flag for an outgoing fee already included in the invoice. If the underlying event changes, remove the invoice or verify the new link and include a new nonblank string ``review_reason``. The ZIP retains the reason in the settlement schedules.
-   :reqjson list[optional] payments: For each confirmed receipt, combine ``location`` and ``tx_hash`` with the selected candidate's exact ``ref``, ``asset``, ``amount``, ``address`` and ``timestamp``. Use each reference and each location-hash pair at most once. The receipt is rechecked against history and marked ``invoiced``. The same reference cannot have an override (including CSV) or a settlement.
+   :reqjson list[optional] payments: For each confirmed receipt, combine ``location`` and ``tx_hash`` with the selected candidate's exact ``ref``, ``asset``, ``amount``, ``address``, ``source_digest`` and ``timestamp``. Use each reference and each location-hash pair at most once. The receipt is rechecked against history and marked ``invoiced``. The same reference cannot have an override (including CSV) or a settlement.
    :reqjson list[optional] kusama: Confirmed preview records with ``network``, ``kind``, ``address``, ``reference``, ``timestamp`` and ``amount``. Include ``extrinsic_index`` on every non-reward record and omit it on rewards. The API rechecks each staking event's uniqueness within its network and the correspondence between transaction hashes and indexes. Activity for the same extrinsic must agree on account and timestamp. Rewards are income and fees are expenses. Classify other movements before approval.
    :reqjson string[optional] notes: Reconciliation memo.
    :reqjson bool[optional] async_query: Defaults to false. If true, poll the returned task ID for the calculation outcome.
@@ -15613,7 +15622,7 @@ asynchronous tasks.
    Bank rows include a fingerprint of the bank transaction metadata in that
    evidence. A changed payer requires a new invoice review. Approval also checks
    the linked history again.
-   Recalculate drafts that predate ``history_version`` 4 or whose same-year
+   Recalculate drafts that predate ``history_version`` 7 or whose same-year
    approval has changed. Each linked opening must
    still reference the highest approved ID for its year. If a prior year changes,
    recalculate the affected years in order, starting with the first one that used

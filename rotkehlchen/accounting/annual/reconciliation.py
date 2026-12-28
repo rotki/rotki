@@ -17,7 +17,8 @@ POOL_CHANGE_FIELDS: Final = (
 )
 OPENING_CHANGE_FIELDS: Final = ('amount', 'carry', 'outstanding')
 POSITION_FIELDS: Final = ('pool', 'location', 'address', 'protocol', 'asset')
-POSITION_VALUES: Final = ('amount', 'receipt_asset', 'receipt_amount')
+POSITION_VALUES: Final = ('amount', 'receipt_asset', 'receipt_amount', 'arrival_timestamp')
+QUOTE_FIELDS: Final = ('price', 'price_source')
 _ENTRY_FIELDS: Final = (
     'ref', 'timestamp', 'asset', 'source', 'destination', 'amount', 'category', 'treatment',
     'original_category', 'original_treatment', 'pair', 'stale_decision', 'source_keys',
@@ -88,7 +89,8 @@ def _first_change(before: list[dict[str, Any]], after: list[dict[str, Any]]) -> 
 def _positions(rows: list[dict[str, Any]]) -> dict[tuple[str, ...], dict[str, str]]:
     return {
         tuple(row[key] for key in POSITION_FIELDS): {
-            key: row.get(key, '') for key in POSITION_VALUES
+            key: str(row.get(key, '')) for key in POSITION_VALUES
+            if key != 'arrival_timestamp' or key in row
         } for row in rows
     }
 
@@ -131,8 +133,17 @@ def _changes(
                 FVal(current.get(field, '0')), FVal(previous.get(field, '0')), remove=True,
             ) for field in fields
         }
+        quotes = {}
+        if fields == POOL_CHANGE_FIELDS and any(
+            previous.get(key) != current.get(key) for key in QUOTE_FIELDS
+        ):
+            quotes = {
+                f'{side}_{key}': entry.get(key) or ''
+                for side, entry in (('before', previous), ('after', current))
+                for key in QUOTE_FIELDS
+            }
         if (
-            previous and current and name not in affected and
+            previous and current and name not in affected and len(quotes) == 0 and
             all(value == ZERO for value in delta.values())
         ):
             continue
@@ -140,6 +151,7 @@ def _changes(
             'kind': key,
             'name': name,
             'change': 'removed' if not current else 'added' if not previous else 'updated',
+            **quotes,
             **{field: serialize_quantity(value) for field, value in delta.items()},
         })
     return changes

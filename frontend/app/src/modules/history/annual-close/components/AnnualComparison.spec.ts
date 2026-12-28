@@ -46,6 +46,41 @@ describe('annual close comparison', () => {
     expect(wrapper.text()).toContain('history.annual_close.journal_unchanged');
   });
 
+  it('should show closing quotes and sources even when no write-down changes', async () => {
+    const wrapper = mountComparison({
+      changedPools: 1,
+      changes: [{
+        afterPrice: '1200',
+        afterPriceSource: 'Desk B',
+        amount: '0',
+        beforePrice: '1100',
+        beforePriceSource: 'Desk A',
+        carry: '0',
+        change: 'updated',
+        cost: '0',
+        kind: 'asset',
+        loss: '0',
+        name: 'ETH',
+        outstanding: '0',
+        reversal: '0',
+      }],
+    });
+    await wrapper.get('[data-testid="annual-changes-pools"]').trigger('click');
+    const text = wrapper.get('[data-testid="annual-changes-table"]').text();
+    for (const value of ['1100', '1200', 'Desk A', 'Desk B'])
+      expect(text).toContain(value);
+  });
+
+  it('should distinguish changed transfer arrival times in UTC', async () => {
+    const wrapper = mountComparison({
+      changedPositions: 1,
+      positions: [{ ...position, afterAmount: '1', afterArrivalTimestamp: 63158401, beforeAmount: '1', beforeArrivalTimestamp: 63072001 }],
+    });
+    await wrapper.get('[data-testid="annual-changes-positions"]').trigger('click');
+    expect(wrapper.get('[data-testid="annual-position-before"]').text()).toContain('1972-01-01T00:00:01');
+    expect(wrapper.get('[data-testid="annual-position-after"]').text()).toContain('1972-01-02T00:00:01');
+  });
+
   it('should show changed invoice matches even with unchanged PnL', () => {
     const wrapper = mountComparison({
       settlements: [{

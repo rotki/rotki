@@ -21,6 +21,10 @@ type Position = NonNullable<AnnualChanges['positions']>[number];
 type Change = NonNullable<AnnualChanges['changes']>[number];
 
 interface Row extends Partial<Position>, Partial<Record<typeof moneyFields[number], string>> {
+  afterPrice?: string;
+  afterPriceSource?: string;
+  beforePrice?: string;
+  beforePriceSource?: string;
   key: string;
   name?: string;
   change?: Change['change'];
@@ -149,6 +153,13 @@ watch(search, () => set(pagination, { ...get(pagination), page: 1 }));
     </template>
     <template #item.name="{ row }">
       <span class="block max-w-48 whitespace-normal wrap-anywhere">{{ row.name }}</span>
+      <div
+        v-if="row.beforePrice !== undefined || row.afterPrice !== undefined"
+        class="max-w-64 whitespace-normal wrap-anywhere text-caption"
+      >
+        <div>{{ t('history.annual_close.before') }} {{ row.beforePrice || '–' }} EUR {{ row.beforePriceSource }}</div>
+        <div>{{ t('history.annual_close.after') }} {{ row.afterPrice || '–' }} EUR {{ row.afterPriceSource }}</div>
+      </div>
     </template>
     <template #item.change="{ row }">
       <span v-if="row.change">{{ labels[row.change] }}</span>

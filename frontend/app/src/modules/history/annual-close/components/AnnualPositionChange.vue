@@ -5,6 +5,7 @@ import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { sharedDecimals } from '@/modules/assets/amount-display/amount-comparison';
 import AmountDiffDisplay from '@/modules/assets/amount-display/components/AmountDiffDisplay.vue';
+import { utcDateTime } from '../annual-form';
 
 const { before = false, position } = defineProps<{
   before?: boolean;
@@ -21,6 +22,7 @@ const { t } = useI18n({ useScope: 'global' });
 const quantity = computed<ComparedAmount | undefined>(() => before
   ? compare(position.beforeAmount, position.afterAmount)
   : compare(position.afterAmount, position.beforeAmount));
+const arrival = computed<number | undefined>(() => before ? position.beforeArrivalTimestamp : position.afterArrivalTimestamp);
 const receiptAsset = computed<string | undefined>(() => before ? position.beforeReceiptAsset : position.afterReceiptAsset);
 const receipt = computed<ComparedAmount | undefined>(() => {
   const sameToken = position.beforeReceiptAsset === position.afterReceiptAsset;
@@ -49,6 +51,9 @@ function compare(value?: string, other?: string): ComparedAmount | undefined {
       no-exponential
     />
     <span v-else>{{ t('history.annual_close.no_position') }}</span>
+    <div v-if="arrival !== undefined">
+      {{ t('history.annual_close.arrival', { time: utcDateTime(arrival) }) }}
+    </div>
     <div
       v-if="receiptAsset"
       class="text-caption text-rui-text-secondary"

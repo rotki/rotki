@@ -39,8 +39,13 @@ block order when available. Verified EigenPod withdrawals and queued claims use 
 same ownership checks as historical balances. Changes to the journal, including
 its order, require a fresh draft.
 
-Annual close history version 6 requires recalculation of older drafts.
-Reconfirm payments after a payer change. Saved CSV schedules now reject
+Annual close history version 7 requires recalculation of older drafts.
+Saved reports remain readable. Refresh payment previews and reconfirm receipts
+when notes, classification or payer evidence changes. Revision comparisons
+and exports include closing quote sources and transit arrival changes.
+Mapped opening rows retain their native identifiers in both CSV formats.
+Approval reuses verified ancestor metadata only while the database is unchanged.
+Saved CSV schedules now reject
 unknown columns. Pooled exports identify pooled quantities explicitly.
 Non-unit vault activity needs opening shares for existing principal.
 Derived yield participates in duplicate adjustment checks. Disposal prices
@@ -168,7 +173,7 @@ and extrinsic outcomes fail preview. Payment CSV clients should place links
 with query strings or fragments last in the cell. The remainder of the cell
 after ``?`` or ``#`` is private URL metadata.
 
-Recalculate drafts created before ``history_version`` 4 or before an intervening
+Recalculate drafts created before ``history_version`` 7 or before an intervening
 same-year approval. Approval retries concurrent writes outside the writer
 and returns HTTP 409 after three unstable attempts. Disabling annual close
 revokes pending downloads and task outcomes even after re-enabling it.

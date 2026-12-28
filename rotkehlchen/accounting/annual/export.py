@@ -15,6 +15,7 @@ from .reconciliation import (
     POOL_CHANGE_FIELDS,
     POSITION_FIELDS,
     POSITION_VALUES,
+    QUOTE_FIELDS,
     ROLL_FORWARD_FIELDS,
 )
 
@@ -28,10 +29,6 @@ _JOURNAL_FIELDS: Final = (
     'wrapped_asset', 'wrapped_amount',
 )
 _COST_FIELDS: Final = ('asset', 'avg cost', 'original avg cost', 'amount', 'depreciated')
-_POSITION_CHANGES: Final = (
-    *POSITION_FIELDS,
-    *(f'{side}_{key}' for side in ('before', 'after') for key in POSITION_VALUES),
-)
 _PNL_TOTALS: Final = ('event_pnl', 'loss', 'reversal', 'total_pnl')
 _SIGNED_NUMBER: Final = re.compile(r'[+-](?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?')
 
@@ -67,6 +64,14 @@ def _records(
     keys = tuple(column.replace(' ', '_') for column in header)
     for row in rows:
         yield tuple(_csv_cell(row.get(key)) for key in keys)
+
+
+def _position_changes(rows: list[dict[str, Any]]) -> Iterator[tuple[str, ...]]:
+    fields = tuple(
+        f'{side}_{key}' for side in ('before', 'after') for key in POSITION_VALUES
+        if key != 'arrival_timestamp' or any(f'{side}_{key}' in row for row in rows)
+    )
+    yield from _records(rows, (*POSITION_FIELDS, *fields))
 
 
 def _cost_rows(report: dict[str, Any]) -> Iterator[tuple[str, ...]]:
@@ -195,12 +200,14 @@ def export_report(detail: dict[str, Any], *, wide: bool = False) -> bytes:
             _write_csv(archive, 'opening_changes.csv', _records(opening_changes['changes'], (
                 'kind', 'name', 'change', *OPENING_CHANGE_FIELDS,
             )))
-            _write_csv(archive, 'opening_position_changes.csv', _records(
-                opening_changes['positions'], _POSITION_CHANGES,
-            ))
+            _write_csv(
+                archive, 'opening_position_changes.csv',
+                _position_changes(opening_changes['positions']),
+            )
         if comparison := report.get('comparison'):
             _write_csv(archive, 'changes.csv', _records(comparison['changes'], (
                 'kind', 'name', 'change', *POOL_CHANGE_FIELDS, 'pnl',
+                *(f'{side}_{key}' for side in ('before', 'after') for key in QUOTE_FIELDS),
             )))
             if settlements := comparison.get('settlements'):
                 _write_csv(archive, 'settlement_changes.csv', _records(settlements, (
@@ -210,7 +217,7 @@ def export_report(detail: dict[str, Any], *, wide: bool = False) -> bytes:
                     )),
                 )))
             if positions := comparison['positions']:
-                _write_csv(archive, 'position_changes.csv', _records(positions, _POSITION_CHANGES))
+                _write_csv(archive, 'position_changes.csv', _position_changes(positions))
         pooled = report.get('pool_custody', False)
         _write_csv(archive, 'location_sums.csv', _records(
             ({**position, 'pooled': pooled, 'eur_cost_basis': averages[position['pool']]}
