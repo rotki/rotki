@@ -5,7 +5,12 @@ from dataclasses import replace
 from enum import StrEnum, auto
 from typing import TYPE_CHECKING, Any, Final
 
-from rotkehlchen.accounting.cost_basis.lots import BasisSource, CostBasisDirection
+from rotkehlchen.accounting.cost_basis.disposals import HoldingPeriod
+from rotkehlchen.accounting.cost_basis.lots import (
+    COUNTS_COST_BASIS,
+    BasisSource,
+    CostBasisDirection,
+)
 from rotkehlchen.accounting.cost_basis.matched_transfers import get_collections_stale_from_ts
 from rotkehlchen.accounting.cost_basis.rules import CostBasisRules
 from rotkehlchen.constants import ZERO
@@ -500,7 +505,9 @@ def query_events_cost_basis(
     lots: list[dict[str, Any]] = []
     stale: list[int] = []
     with database.conn.read_ctx() as cursor:
-        method = database.get_settings(cursor).cost_basis_method.serialize()
+        settings = database.get_settings(cursor)
+        method = settings.cost_basis_method.serialize()
+        period = HoldingPeriod.from_settings(settings)
         unprocessed_from_ts = get_unprocessed_from_ts(cursor=cursor, database=database)
         for chunk, placeholders in get_query_chunks(data=event_identifiers):
             if unprocessed_from_ts is not None:
@@ -520,7 +527,8 @@ def query_events_cost_basis(
             for row in cursor.execute(
                 'SELECT event_identifier, direction, location, location_label, protocol, asset, '
                 'method, lot_created_id, basis_per_unit, basis_source, lots_consumed_json, '
-                'proceeds, realized_pnl, taxfree_pnl, basis_removed, post_spend_basis_remaining '
+                'proceeds, realized_pnl, taxfree_pnl, basis_removed, post_spend_basis_remaining, '
+                'timestamp, is_taxable '
                 f'FROM event_cost_basis WHERE event_identifier IN ({placeholders})'
                 f'{timestamp_filter} ORDER BY timestamp, sequence_index, id',
                 bindings,
@@ -540,6 +548,12 @@ def query_events_cost_basis(
                         'basis_source': row[9],
                     }
                 else:
+                    raw_lots = json.loads(row[10])
+                    classify = (
+                        period is not None and row[17] and row[11] is not None and
+                        row[12] is not None and len(raw_lots) > 0 and
+                        raw_lots[0].get(COUNTS_COST_BASIS, True)
+                    )
                     entry |= {
                         'lots': (consumed_lots := [{
                             'lot_id': lot['lot_id'],
@@ -548,7 +562,9 @@ def query_events_cost_basis(
                             'basis_per_unit': lot['basis_per_unit'],
                             'taxable': lot['taxable'],
                             'acquisition': None,
-                        } for lot in json.loads(row[10]) if 'lot_id' in lot]),
+                            **({'holding_period': period.classify(lot, row[16]).value}
+                               if period and classify and not lot.get('moved') else {}),
+                        } for lot in raw_lots if 'lot_id' in lot]),
                         'proceeds': row[11],
                         'realized_pnl': row[12],
                         'taxfree_pnl': row[13],

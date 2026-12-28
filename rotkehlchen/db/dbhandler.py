@@ -948,6 +948,8 @@ class DBHandler:
             )
         )
         previous_settings = self.get_settings(write_cursor)
+        if settings.has_conflicting_holding_periods(previous_settings):
+            raise InputError('Disable the tax-free period before using short and long-term gains')
         settings_dict = settings.serialize()
         # Settings whose value is an empty string and which support being unset
         # are removed from the DB (instead of stored as ''), so the dataclass

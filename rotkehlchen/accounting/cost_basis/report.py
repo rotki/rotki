@@ -9,6 +9,11 @@ from enum import StrEnum
 from operator import itemgetter
 from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple
 
+from rotkehlchen.accounting.cost_basis.disposals import (
+    HoldingPeriod,
+    HoldingTerm,
+    holding_period_amounts,
+)
 from rotkehlchen.accounting.cost_basis.lots import (
     ACB_FORK_RECEIPTS,
     ACB_POOL_DEPLETED_SQL,
@@ -2051,6 +2056,10 @@ class _SummaryAggregator:
     """Streaming accumulator for `query_pnl_report_summary`."""
     unprocessed_from_ts: TimestampMS | None
     is_acb: bool
+    holding_period: HoldingPeriod | None = None
+    by_holding_period: defaultdict[HoldingTerm, _BreakdownAccumulator] = field(
+        default_factory=lambda: defaultdict(_BreakdownAccumulator),
+    )
     spent: defaultdict[str, FVal] = field(default_factory=lambda: defaultdict(FVal))
     spent_value: FVal = ZERO
     priced_spends: int = 0
@@ -2312,23 +2321,6 @@ class _SummaryAggregator:
                 location=row.location,
             )
 
-    def _count_event_disposal_rows(
-            self,
-            row: _SummaryRow,
-            rule: BaseEventSettings | None,
-            event_amount: FVal,
-            disposal_lots: Sequence[Mapping[str, Any]],
-    ) -> int:
-        missing_remainder = get_missing_lot_remainder(
-            asset_identifier=row.asset,
-            event_amount=event_amount,
-            consumed_lots=disposal_lots,
-            rule=rule,
-            fiat_cache=self.fiat_cache,
-            counts_cost_basis=True,
-        )
-        return len(disposal_lots) + (1 if missing_remainder > ZERO else 0)
-
     def _process_taxable_spend(
             self,
             row: _SummaryRow,
@@ -2391,12 +2383,23 @@ class _SummaryAggregator:
             )
         )
         if recognizes_disposal:
-            self.lot_disposals_count += self._count_event_disposal_rows(
-                row=row,
-                rule=rule,
+            missing = get_missing_lot_remainder(
+                asset_identifier=row.asset,
                 event_amount=disposal_amount,
-                disposal_lots=disposal_lots,
+                consumed_lots=disposal_lots,
+                rule=rule,
+                fiat_cache=self.fiat_cache,
+                counts_cost_basis=True,
             )
+            self.lot_disposals_count += len(disposal_lots) + int(missing > ZERO)
+            if self.holding_period is not None:
+                for term, (value, cost) in holding_period_amounts(
+                    self.holding_period, row.timestamp_ms, disposal_lots,
+                    missing, disposal_amount, row_proceeds, row_basis_removed,
+                ).items():
+                    self.by_holding_period[term].add(
+                        row.event_id, value - cost, ZERO, value, cost, is_unpriced=False,
+                    )
             if is_entire_amount_spend:
                 row_proceeds = ZERO
         else:
@@ -2709,7 +2712,12 @@ def _build_summary_response(
         )[:MAX_UNRULED_EVENT_GROUPS]
     ]
 
+    term_rows = [
+        agg.by_holding_period[term].serialize(term.value)
+        for term in HoldingTerm if term in agg.by_holding_period
+    ]
     summary_rows_count = (
+        len(term_rows) +
         len(by_category_rows) +
         len(by_asset_rows) +
         len(by_location_rows) +
@@ -2758,6 +2766,7 @@ def _build_summary_response(
             'by_location': by_location_rows,
             'by_account': by_account_rows,
             'by_month': by_month_rows,
+            **({'by_holding_period': term_rows} if agg.holding_period else {}),
         },
         'settings': serialized_settings,
         'applied_rules': applied_rules,
@@ -2777,7 +2786,8 @@ def _build_summary_response(
             PnlExportFile.LOT_DISPOSALS.value: agg.lot_disposals_count,
             PnlExportFile.SUMMARY.value: summary_rows_count,
             PnlExportFile.RULES_AND_SETTINGS.value: (
-                RULES_AND_SETTINGS_STATIC_ROWS + len(applied_rules)
+                RULES_AND_SETTINGS_STATIC_ROWS + len(applied_rules) +
+                len(serialized_settings) - len(COST_BASIS_SETTINGS)
             ),
             PnlExportFile.ACQUISITIONS_AND_TRANSFERS.value: agg.acquisitions_and_transfers_count,
         },
@@ -2832,7 +2842,14 @@ def query_pnl_report_summary(
             if rule_resolver is None else rule_resolver
         )
         is_acb = resolved_settings.cost_basis_method == CostBasisMethod.ACB
+        if (period := HoldingPeriod.from_settings(resolved_settings)) is not None:
+            serialized_settings.update(
+                holding_period_enabled=True,
+                holding_period_length=period.length,
+                holding_period_unit=period.unit,
+            )
         agg = _SummaryAggregator(
+            holding_period=period,
             unprocessed_from_ts=resolved_unprocessed_from_ts,
             is_acb=is_acb,
         )

@@ -115,6 +115,7 @@ LIST_KEYS: Final = (
 )
 JSON_KEYS: Final = ('evm_indexers_order', 'disabled_chain_queries')
 BOOLEAN_KEYS: Final = (
+    'holding_period_enabled',
     'have_premium',
     'include_crypto2crypto',
     'include_gas_costs',
@@ -133,6 +134,7 @@ BOOLEAN_KEYS: Final = (
     'wallet_based_cost_tracking',
 )
 INTEGER_KEYS: Final = (
+    'holding_period_length',
     'version',
     'ui_floating_precision',
     'balance_save_frequency',
@@ -150,6 +152,7 @@ INTEGER_KEYS: Final = (
     'internal_tx_conflict_repull_frequency',
 )
 STRING_KEYS: Final = (
+    'holding_period_unit',
     'ksm_rpc_endpoint',
     'dot_rpc_endpoint',
     'beacon_rpc_endpoint',
@@ -187,6 +190,9 @@ CachedDBSettingsFieldNames = Literal[
     'include_crypto2crypto',
     'ui_floating_precision',
     'taxfree_after_period',
+    'holding_period_enabled',
+    'holding_period_length',
+    'holding_period_unit',
     'balance_save_frequency',
     'include_gas_costs',
     'ksm_rpc_endpoint',
@@ -269,6 +275,9 @@ class DBSettings:
     include_crypto2crypto: bool = DEFAULT_INCLUDE_CRYPTO2CRYPTO
     ui_floating_precision: int = DEFAULT_UI_FLOATING_PRECISION
     taxfree_after_period: int | None = DEFAULT_TAXFREE_AFTER_PERIOD
+    holding_period_enabled: bool = False
+    holding_period_length: int = 1
+    holding_period_unit: str = 'years'
     balance_save_frequency: int = DEFAULT_BALANCE_SAVE_FREQUENCY
     include_gas_costs: bool = DEFAULT_INCLUDE_GAS_COSTS
     # All three RPC endpoints below are optional. An empty value means the
@@ -362,6 +371,9 @@ class ModifiableDBSettings(NamedTuple):
     include_crypto2crypto: bool | None = None
     ui_floating_precision: int | None = None
     taxfree_after_period: int | None = None
+    holding_period_enabled: bool | None = None
+    holding_period_length: int | None = None
+    holding_period_unit: str | None = None
     balance_save_frequency: int | None = None
     include_gas_costs: bool | None = None
     ksm_rpc_endpoint: str | None = None
@@ -414,6 +426,16 @@ class ModifiableDBSettings(NamedTuple):
     ipfs_gateway: str | None = None
     nft_media_policy: str | None = None
     nft_media_whitelist: Sequence[str] | None = None
+
+    def has_conflicting_holding_periods(self, current: DBSettings) -> bool:
+        """Check both effective values, including the -1 sentinel for removing the exemption."""
+        split = self.holding_period_enabled
+        taxfree = self.taxfree_after_period
+        if split is None:
+            split = current.holding_period_enabled
+        if taxfree is None:
+            taxfree = current.taxfree_after_period
+        return split and taxfree is not None and taxfree > 0
 
     def serialize(self) -> dict[str, Any]:
         settings_dict = {}
