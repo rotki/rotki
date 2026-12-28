@@ -18,7 +18,6 @@ from rotkehlchen.api.websockets.typedefs import (
     WSMessageType,
 )
 from rotkehlchen.assets.asset import Asset
-from rotkehlchen.assets.types import AssetFlag
 from rotkehlchen.balances.dust import clamp_dust_negative_balance, is_dust_shortfall
 from rotkehlchen.balances.ordering import (
     BlockOrder,
@@ -73,7 +72,6 @@ from rotkehlchen.errors.asset import UnknownAsset, WrongAssetType
 from rotkehlchen.errors.misc import NotFoundError, StaleHistoryError
 from rotkehlchen.exchanges.constants import ALL_SUPPORTED_EXCHANGES
 from rotkehlchen.fval import FVal
-from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.data_issues.bucket_state import (
     BucketKey,
     BucketRunState,
@@ -1050,17 +1048,17 @@ def process_historical_balances(
             # identity. Rebuild all of it.
             from_ts = None
 
-    rebasing_assets = GlobalDBHandler.get_asset_ids_with_flag(AssetFlag.REBASING)
+        rebasing_assets = database.refresh_rebasing_assets(write_cursor)
+        modification_ts_at_start = database.get_static_cache(
+            cursor=write_cursor,
+            name=DBCacheStatic.STALE_BALANCES_MODIFICATION_TS,
+        )
+
     settings = CachedSettings().get_settings()
     treat_eth2_as_eth = settings.treat_eth2_as_eth is True
     negative_balance_dust_threshold = settings.negative_balance_dust_threshold
     bucket_balances: dict[Bucket, FVal] = {}
     with database.conn.read_ctx() as cursor:
-        # Read the marker first so changes after this point are detected even during startup.
-        modification_ts_at_start = database.get_static_cache(
-            cursor=cursor,
-            name=DBCacheStatic.STALE_BALANCES_MODIFICATION_TS,
-        )
         single_exchange_labels = get_single_exchange_labels(cursor=cursor, database=database)
         serialized_single_exchange_labels = json.dumps(sorted(single_exchange_labels.items()))
         if from_ts is not None:
