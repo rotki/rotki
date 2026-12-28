@@ -47,7 +47,11 @@ from typing import TYPE_CHECKING, Any, Final, NamedTuple, cast
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from rotkehlchen.accounting.cost_basis.lots import BasisSource, CostBasisDirection
-from rotkehlchen.accounting.cost_basis.pnl import get_unprocessed_from_ts
+from rotkehlchen.accounting.cost_basis.pnl import (
+    get_unprocessed_from_ts,
+    is_internal_transfer_spend,
+    resolve_cost_basis_row_rule,
+)
 from rotkehlchen.accounting.cost_basis.report import (
     BUILTIN_RULE_LABEL,
     DEFAULT_PNL_EXPORT_FILES,
@@ -68,13 +72,11 @@ from rotkehlchen.accounting.cost_basis.report import (
     ignores_accounting_rule,
     includes_lot_disposals,
     is_acquisition_or_transfer_row,
-    is_internal_transfer_spend,
     is_valid_csv_delimiter,
     load_cost_basis_event_rows,
     parse_incomplete_swap_leg_ids,
     query_pnl_report_summary,
     query_unpriced_basis,
-    resolve_cost_basis_row_rule,
     resolve_effective_rule_label,
 )
 from rotkehlchen.accounting.cost_basis.rules import CostBasisRules
