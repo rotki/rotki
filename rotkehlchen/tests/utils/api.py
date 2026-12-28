@@ -1,3 +1,4 @@
+import asyncio
 import platform
 import sys
 import threading
@@ -7,6 +8,7 @@ from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
 
 import requests
+import uvicorn
 from flask import url_for
 
 from rotkehlchen.api.rest import RestAPI
@@ -15,6 +17,7 @@ from rotkehlchen.errors.cause import FailureCause
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
+    from socket import socket
 
     from rotkehlchen.rotkehlchen import Rotkehlchen
 
@@ -24,11 +27,74 @@ else:
     ASYNC_TASK_WAIT_TIMEOUT = 50
 
 
+class _FixtureServer(uvicorn.Server):
+    """Keep Uvicorn's regular ticks, but let fixture teardown wake the loop immediately."""
+
+    loop: asyncio.AbstractEventLoop | None = None
+
+    async def main_loop(self) -> None:
+        self.wake = asyncio.Event()
+        self.loop = asyncio.get_running_loop()
+        counter = 0
+        try:
+            while not await self.on_tick(counter):
+                try:
+                    async with asyncio.timeout(0.1):
+                        await self.wake.wait()
+                except TimeoutError:
+                    counter = (counter + 1) % 864000  # same daily rollover as Uvicorn
+                else:
+                    return
+        finally:
+            self.loop = None
+
+    async def shutdown(self, sockets: list[socket] | None = None) -> None:
+        """Skip Uvicorn's unconditional 100ms grace sleep only for fully idle listeners."""
+        for server in self.servers:
+            server.close()
+        await asyncio.sleep(0)  # let any already queued connection callbacks register
+        if sockets or len(self.server_state.connections) != 0:
+            await super().shutdown(sockets)
+            return
+
+        # A transport accepted just before close may not yet be registered with Uvicorn.
+        # wait_closed returns immediately for idle listeners. Otherwise allow registration
+        # before Uvicorn takes its single snapshot of connections to shut down.
+        try:
+            async with asyncio.timeout(0.1):
+                for server in self.servers:
+                    await server.wait_closed()
+        except TimeoutError:
+            await super().shutdown(sockets)
+            return
+
+        # A request task can outlive its transport.
+        if len(self.server_state.tasks) != 0:
+            await super().shutdown(sockets)
+        elif not self.force_exit:
+            await self.lifespan.shutdown()
+
+
+class _FixtureAPIServer(APIServer):
+    _server_class = _FixtureServer
+
+    def stop(self, timeout: int = 5) -> None:
+        if isinstance(server := self.uvicorn_server, _FixtureServer) and (loop := server.loop):
+            server.should_exit = True
+            try:
+                loop.call_soon_threadsafe(server.wake.set)
+            except RuntimeError:
+                if not loop.is_closed():
+                    raise
+
+        super().stop(timeout)
+
+
 def create_api_server(
         rotki: Rotkehlchen,
         rest_port_number: int,
 ) -> APIServer:
-    api_server = APIServer(RestAPI(rotkehlchen=rotki), rotki.rotki_notifier)
+    api_server = _FixtureAPIServer(RestAPI(rotkehlchen=rotki), rotki.rotki_notifier)
     api_server.flask_app.config['SERVER_NAME'] = f'127.0.0.1:{rest_port_number}'
     api_server.start(
         host='127.0.0.1',
