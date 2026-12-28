@@ -25,6 +25,7 @@ from rotkehlchen.chain.evm.token_query_failures import track_token_query_failure
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.constants import ONE
 from rotkehlchen.constants.assets import A_ETH, A_USDC, A_USDT, A_WETH_BASE
+from rotkehlchen.db.pending_transactions import TOKEN_QUERY_DEFERRAL_RETRY_AFTER
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.fval import FVal
@@ -50,7 +51,7 @@ from rotkehlchen.types import (
     TokenKind,
     deserialize_evm_tx_hash,
 )
-from rotkehlchen.utils.misc import address_to_bytes32
+from rotkehlchen.utils.misc import address_to_bytes32, ts_now
 
 if TYPE_CHECKING:
     from rotkehlchen.chain.base.decoding.decoder import BaseTransactionDecoder
@@ -172,7 +173,7 @@ def test_morpho_factory_discovery(
 
 @pytest.mark.parametrize('case', [
     'untracked', 'different_vault', 'before_accrual', 'short_data', 'other_protocol',
-    'not_vault', 'network_failure', 'failed_factory', 'malformed_asset',
+    'not_vault', 'network_failure', 'failed_factory', 'failed_asset', 'malformed_asset',
 ])
 def test_morpho_discovery_filters_and_retries(
         ethereum_transaction_decoder: EthereumTransactionDecoder,
@@ -206,6 +207,7 @@ def test_morpho_discovery_filters_and_retries(
     responses = {
         'network_failure': RemoteError('offline', cause=FailureCause.NETWORK),
         'failed_factory': [(False, b''), (True, address_to_bytes32(make_evm_address()))],
+        'failed_asset': [(True, (1).to_bytes(32)), (False, b'')],
         'malformed_asset': [(True, (1).to_bytes(32)), (True, b'')],
     }
     with patch.object(
@@ -218,7 +220,7 @@ def test_morpho_discovery_filters_and_retries(
                     decoded_events=[], action_items=[], all_logs=[accrual, deposit], strict=True,
                 )
                 assert failures.addresses == (
-                    {vault} if case == 'network_failure' and attempt == 0 else set()
+                    {vault} if case in responses and attempt == 0 else set()
                 )
 
     assert query.call_count == (2 if case in responses else int(case == 'not_vault'))
@@ -227,6 +229,65 @@ def test_morpho_discovery_filters_and_retries(
         assert token.protocol == CPT_KILN
     else:
         assert decoder.base.get_evm_token(vault) is None
+
+
+@pytest.mark.vcr(filter_query_parameters=['apikey'])
+@pytest.mark.parametrize('base_accounts', [['0x706A70067BE19BdadBea3600Db0626859Ff25D74']])
+@pytest.mark.parametrize('use_clean_caching_directory', [True])
+@pytest.mark.parametrize('vcr_cassette_name', ['test_morpho_deposit_base[True-base_accounts0]'])
+@pytest.mark.parametrize('recovers', [True, False])
+def test_morpho_bundler_discovery_retry(
+        base_inquirer: BaseInquirer,
+        vcr_cassette_name: str,  # pylint: disable=unused-argument
+        recovers: bool,
+) -> None:
+    """Retry an incomplete discovery before saving events. A persistently malformed reply
+    must leave both transfers visible even if the deposit cannot be classified.
+    """
+    tx_hash = deserialize_evm_tx_hash('0xf1bfb66819293de78d82ccf1d076ef4987114d01716ddc1d846f4c806df200c0')  # noqa: E501
+    failure = RemoteError('Invalid Morpho vault asset', cause=FailureCause.BAD_DATA)
+    with (
+        patch(
+            'rotkehlchen.chain.evm.decoding.morpho.decoder.query_morpho_vault_asset',
+            side_effect=[
+                failure, A_BASE_USDC.resolve_to_evm_token().evm_address if recovers else failure,
+            ],
+        ) as discover,
+        patch('rotkehlchen.chain.evm.decoding.kiln.decoder.has_beacon', return_value=False),
+        patch_decoder_reload_data(),
+    ):
+        events, decoder = get_decoded_events_of_transaction(
+            evm_inquirer=base_inquirer, tx_hash=tx_hash,
+        )
+        assert events == []
+        assert decoder.get_and_decode_undecoded_transactions() == []
+        with patch(
+            'rotkehlchen.chain.evm.decoding.decoder.ts_now',
+            return_value=ts_now() + TOKEN_QUERY_DEFERRAL_RETRY_AFTER + 1,
+        ):
+            assert decoder.get_and_decode_undecoded_transactions() == [tx_hash]
+
+        assert decoder.database.pending_txs_tracker.get_token_query_deferred_hashes(
+            base_inquirer.blockchain,
+        ) == []
+        events = decoder.decode_and_get_transaction_hashes(ignore_cache=False, tx_hashes=[tx_hash])
+
+    assert discover.call_count == 2
+    assert len(events) == 4
+    outgoing, incoming = events[-2:]
+    assert outgoing.asset == A_BASE_USDC
+    assert outgoing.amount == FVal('51.573591')
+    assert incoming.asset == Asset('eip155:8453/erc20:0xc1256Ae5FF1cf2719D4937adb3bbCCab2E00A2Ca')
+    assert incoming.amount == FVal('51.333358693113784641')
+    assert incoming.event_type == HistoryEventType.RECEIVE
+    if recovers:
+        assert outgoing.event_type == HistoryEventType.DEPOSIT
+        assert outgoing.event_subtype == HistoryEventSubType.DEPOSIT_FOR_WRAPPED
+        assert incoming.event_subtype == HistoryEventSubType.RECEIVE_WRAPPED
+        assert outgoing.counterparty == incoming.counterparty == CPT_MORPHO
+    else:
+        assert outgoing.event_type == HistoryEventType.SPEND
+        assert outgoing.event_subtype == incoming.event_subtype == HistoryEventSubType.NONE
 
 
 @pytest.mark.vcr(filter_query_parameters=['apikey'])

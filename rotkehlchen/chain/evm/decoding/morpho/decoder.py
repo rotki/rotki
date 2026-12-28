@@ -21,7 +21,7 @@ from rotkehlchen.chain.evm.token_query_failures import record_token_query_failur
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.constants.assets import A_ETH
-from rotkehlchen.errors.cause import TRANSIENT_FAILURE_CAUSES
+from rotkehlchen.errors.cause import TRANSIENT_FAILURE_CAUSES, FailureCause
 from rotkehlchen.errors.misc import NotERC20Conformant, NotERC721Conformant, RemoteError
 from rotkehlchen.globaldb.cache import globaldb_get_general_cache_values
 from rotkehlchen.globaldb.handler import GlobalDBHandler
@@ -307,7 +307,12 @@ class MorphoCommonDecoder(EvmDecoderInterface, ReloadableDecoderMixin):
             )],
         )
 
-    def _discover_vault(self, address: ChecksumEvmAddress, is_v2: bool) -> None:
+    def _discover_vault(
+            self,
+            address: ChecksumEvmAddress,
+            is_v2: bool,
+            transaction: EvmTransaction,
+    ) -> None:
         """Reuse verified underlying addresses to recover missing metadata after token edits."""
         if address in self.vault_checks and self.vault_checks[address] is None:
             return  # The factories ruled out this vault.
@@ -328,10 +333,17 @@ class MorphoCommonDecoder(EvmDecoderInterface, ReloadableDecoderMixin):
             underlying = query_morpho_vault_asset(self.node_inquirer, address, is_v2)
         except RemoteError as e:
             log.error(
-                'Failed to identify Morpho vault', address=address,
+                'Failed to identify Morpho vault', address=address, tx_hash=transaction.tx_hash,
                 chain=self.node_inquirer.chain_name, error=str(e),
             )
-            if e.cause in TRANSIENT_FAILURE_CAUSES:
+            # Give an incomplete multicall one retry. A persistently malformed response
+            # must not leave the transaction pending forever.
+            if e.cause in TRANSIENT_FAILURE_CAUSES or (
+                e.cause == FailureCause.BAD_DATA and
+                not self.base.database.pending_txs_tracker.is_token_query_deferred(
+                    self.node_inquirer.blockchain, transaction.tx_hash,
+                )
+            ):
                 record_token_query_failure(address)
             return
 
@@ -372,7 +384,7 @@ class MorphoCommonDecoder(EvmDecoderInterface, ReloadableDecoderMixin):
                 self._is_tracked_vault_operation(other)
                 for other in all_logs
             ):
-                self._discover_vault(tx_log.address, is_v2)
+                self._discover_vault(tx_log.address, is_v2, transaction)
         elif (
             self.vault_checks.get(tx_log.address) is not None and
             self._is_tracked_vault_operation(tx_log)
@@ -525,6 +537,16 @@ class MorphoCommonDecoder(EvmDecoderInterface, ReloadableDecoderMixin):
             all_logs: list[EvmTxReceiptLog],
     ) -> list[EvmEvent]:
         """Remove bundler transfers already covered by vault operations."""
+        unresolved = set()
+        for entry in all_logs:
+            if (
+                entry.topics and entry.topics[0] in (ACCRUE_INTEREST_V1, ACCRUE_INTEREST_V2) and
+                entry.address not in self.cached_vaults and entry.address not in self.vault_checks
+            ):
+                unresolved.add(entry.address)
+            elif entry.address in unresolved and self._is_tracked_vault_operation(entry):
+                return decoded_events  # This operation may still need the bundler transfers.
+
         self._decode_bundler_unwrap(transaction, decoded_events, all_logs)
         return [
             event for event in decoded_events if not (

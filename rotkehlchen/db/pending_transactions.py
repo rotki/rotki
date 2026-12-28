@@ -109,6 +109,11 @@ class PendingTransactionsTracker:
         with self._token_query_deferrals_lock:
             self.token_query_deferrals.get(blockchain, {}).pop(tx_hash, None)
 
+    def is_token_query_deferred(self, blockchain: SupportedBlockchain, tx_hash: EVMTxHash) -> bool:
+        """Whether the transaction is being retried, including after its cooldown expired."""
+        with self._token_query_deferrals_lock:
+            return tx_hash in self.token_query_deferrals.get(blockchain, {})
+
     def get_token_query_deferred_hashes(
             self,
             blockchain: SupportedBlockchain,
