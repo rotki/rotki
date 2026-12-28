@@ -16,9 +16,10 @@ from rotkehlchen.chain.evm.interest_index import (
     build_interest_index_batch,
     clear_caches,
 )
-from rotkehlchen.chain.evm.types import string_to_evm_address
+from rotkehlchen.chain.evm.types import NodeName, WeightedNode, string_to_evm_address
+from rotkehlchen.chain.mixins.rpc_nodes import RPCNode
 from rotkehlchen.chain.structures import EvmTokenDetectionData
-from rotkehlchen.constants import ZERO
+from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.constants.assets import A_DAI, A_USDC, A_WETH
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import RemoteError, RequestTooLargeError
@@ -672,7 +673,10 @@ def test_query_new_tokens_non_accruing_makes_zero_extra_calls(tokens, database) 
     assert obs.observation_index is None
 
 
-@pytest.mark.parametrize('failure', ['metadata', 'timeout', 'malformed', 'empty'])
+@pytest.mark.parametrize('failure', [
+    'metadata', 'timeout', 'malformed', 'empty',
+    'malformed_metadata_batch', 'malformed_balance_batch',
+])
 def test_query_new_tokens_followup_failure_degrades_gracefully(
         tokens,
         database,
@@ -689,19 +693,21 @@ def test_query_new_tokens_followup_failure_degrades_gracefully(
         flag=AssetFlag.ACCRUING_INTEREST_SUPPLY,
     )
     erc20_candidates = [EvmTokenDetectionData(sp_dai.identifier, sp_dai.evm_address, 18)]
-    bad_response = (
-        RemoteError('rpc unavailable', cause=FailureCause.NETWORK) if failure == 'timeout' else
-        [(True, b'x' if failure == 'malformed' else _encode_tokens_balance([])),
-         (True, _encode_uint256(RAY_SUPPLY))]
-    )
-    multicall_2_side_effect = (
-        [RemoteError('rpc unavailable', cause=FailureCause.NETWORK)]
-        if failure == 'metadata'
-        else [
-            [(True, _encode_address(SPARK_ETH_POOL))],
-            *([bad_response] * 2),
-        ]
-    )
+    responses: list[str | RemoteError] = []
+    if failure not in ('metadata', 'malformed_metadata_batch'):
+        responses.append('0x' + abi_encode(['(bool,bytes)[]'], [[
+            (True, _encode_address(SPARK_ETH_POOL)),
+        ]]).hex())
+
+    if failure in ('metadata', 'timeout'):
+        responses.append(RemoteError('rpc unavailable', cause=FailureCause.NETWORK))
+    elif failure in ('malformed_metadata_batch', 'malformed_balance_batch'):
+        responses.append('0x01')
+    else:
+        responses.append('0x' + abi_encode(['(bool,bytes)[]'], [[
+            (True, b'x' if failure == 'malformed' else _encode_tokens_balance([])),
+            (True, _encode_uint256(RAY_SUPPLY)),
+        ]]).hex())
 
     with (
         patch.object(
@@ -717,13 +723,15 @@ def test_query_new_tokens_followup_failure_degrades_gracefully(
         ),
         patch.object(tokens.evm_inquirer, 'multicall') as mock_multicall,
         patch.object(
-            tokens.evm_inquirer,
-            'multicall_2',
-            side_effect=multicall_2_side_effect,
+            tokens,
+            '_get_token_detection_chunk_size_call_order',
+            return_value=(100, [tokens.evm_inquirer.indexers_node]),
         ),
+        patch.object(tokens.evm_inquirer, '_try_indexers', side_effect=responses) as indexer,
     ):
         tokens._query_new_tokens([TEST_ADDR1])
 
+    assert indexer.call_count == len(responses)
     mock_multicall.assert_not_called()
     obs = get_wallet_observations(database)[LOCATION_ETHEREUM, TEST_ADDR1, sp_dai.identifier]
     assert obs.amount == FVal(12)
@@ -789,6 +797,52 @@ def test_query_new_tokens_atomic_zero_balance_drops_stale_detection(tokens, data
             token_exceptions=set(),
         )
     assert saved_tokens == []
+
+
+@pytest.mark.parametrize('first_response', [
+    [(False, b''), (True, _encode_uint256(RAY_SUPPLY + 1))],
+    RequestTooLargeError('too large'),
+])
+def test_failed_balance_retries_whole_batch_on_next_rpc(tokens, first_response) -> None:
+    sp_dai = _create_token(
+        symbol='spDAI_retry',
+        name='Spark DAI',
+        decimals=18,
+        protocol=CPT_SPARK,
+        underlying=A_DAI.resolve_to_evm_token().evm_address,
+        flag=AssetFlag.ACCRUING_INTEREST_SUPPLY,
+    )
+    nodes = [
+        WeightedNode(
+            node_info=NodeName(name, f'https://{name}.test', False, SupportedBlockchain.ETHEREUM),
+            active=True,
+            weight=ONE,
+        )
+        for name in ('first', 'second')
+    ]
+    first, second = MagicMock(), MagicMock()
+    first_call = first.eth.contract.return_value.caller.return_value.tryAggregate
+    second_call = second.eth.contract.return_value.caller.return_value.tryAggregate
+    first_call.side_effect = [[(True, _encode_address(SPARK_ETH_POOL))], first_response]
+    second_call.return_value = [
+        (True, _encode_tokens_balance([8 * 10**18])), (True, _encode_uint256(RAY_SUPPLY)),
+    ]
+    with (
+        patch.dict(tokens.evm_inquirer.rpc_mapping, {
+            nodes[0].node_info: RPCNode(rpc_client=first, is_pruned=False, is_archive=True),
+            nodes[1].node_info: RPCNode(rpc_client=second, is_pruned=False, is_archive=True),
+        }),
+        patch.object(tokens.evm_inquirer, '_try_indexers', side_effect=AssertionError),
+    ):
+        balances, indices = tokens._get_multicall_token_balances_and_indices(
+            chunk=[(TEST_ADDR1, [sp_dai])],
+            accruing_flags={sp_dai.identifier: AssetFlag.ACCRUING_INTEREST_SUPPLY},
+            call_order=[*nodes, tokens.evm_inquirer.indexers_node],
+        )
+
+    assert balances == {TEST_ADDR1: {sp_dai: FVal(8)}}
+    assert indices == {TEST_ADDR1: {sp_dai.identifier: RAY_SUPPLY}}
+    assert first_call.call_args == second_call.call_args
 
 
 @pytest.mark.parametrize('mixed_order', [False, True])

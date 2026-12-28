@@ -607,21 +607,22 @@ class EvmTokens(ABC):  # noqa: B024
 
         balance_calls, encode_arguments = self._balance_calls(chunk)
         all_calls = [*balance_calls, *index_batch.raw_calls]
-        # _query stops at the first successful outer call. Keep the indexer separate
-        # until the required balance subcalls from the RPC batch have been validated.
-        rpc_nodes = [
-            node for node in call_order or () if node.node_info.name != EVM_INDEXERS_NODE_NAME
-        ]
-        fallback_available = len(rpc_nodes) != 0
-        if fallback_available:
-            call_order = rpc_nodes
+        # _query accepts the first successful outer response. Validate each provider's
+        # required balances before accepting its indices or moving to the next provider.
+        if call_order is None:
+            call_order = self.evm_inquirer.default_call_order(skip_indexers=True)
+        rpc_nodes = [node for node in call_order if node.node_info.name != EVM_INDEXERS_NODE_NAME]
         balance_count = len(balance_calls)
-        while True:
+        split_required = False
+        for node in [*rpc_nodes, self.evm_inquirer.indexers_node]:
+            is_indexer = node.node_info.name == EVM_INDEXERS_NODE_NAME
+            if is_indexer and split_required:
+                break  # retry smaller chunks on RPC nodes first
             try:
                 outputs = self.evm_inquirer.multicall_2(
                     calls=all_calls,
                     require_success=False,
-                    call_order=call_order,
+                    call_order=[node],
                 )
                 if len(outputs) < balance_count:
                     raise RemoteError(
@@ -645,32 +646,34 @@ class EvmTokens(ABC):  # noqa: B024
                     raw_results=raw_balance_results_list,
                     encode_arguments=encode_arguments,
                 )
-                break
             except RequestTooLargeError:
-                return self._split_and_query_multicall_balances_and_indices(
-                    chunk=chunk,
-                    accruing_flags=accruing_flags,
-                    call_order=call_order,
-                    skip_if_no_indices=skip_if_no_indices,
-                )
-            except RemoteError:
-                if not fallback_available:
+                split_required = True
+                continue
+            except RemoteError as e:
+                if is_indexer:
                     raise
-                fallback_available = False
-                call_order = [self.evm_inquirer.indexers_node]
+                log.warning('Failed balance batch on %s: %s', node.node_info.name, e)
+                continue
 
-        token_indices = index_batch.decode(outputs[balance_count:])
-        observation_indices: dict[ChecksumEvmAddress, dict[str, int]] = {}
-        for address, tokens in chunk:
-            address_indices = {
-                token.identifier: token_index
-                for token in tokens
-                if (token_index := token_indices.get(token)) is not None
-            }
-            if len(address_indices) != 0:
-                observation_indices[address] = address_indices
+            token_indices = index_batch.decode(outputs[balance_count:])
+            observation_indices: dict[ChecksumEvmAddress, dict[str, int]] = {}
+            for address, tokens in chunk:
+                address_indices = {
+                    token.identifier: token_index
+                    for token in tokens
+                    if (token_index := token_indices.get(token)) is not None
+                }
+                if len(address_indices) != 0:
+                    observation_indices[address] = address_indices
 
-        return balances, observation_indices
+            return balances, observation_indices
+
+        return self._split_and_query_multicall_balances_and_indices(
+            chunk=chunk,
+            accruing_flags=accruing_flags,
+            call_order=call_order,
+            skip_if_no_indices=skip_if_no_indices,
+        )
 
     def _get_multicall_token_balances(
             self,
