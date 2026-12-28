@@ -422,8 +422,8 @@ function hasBundle(): boolean {
 async function run(options: RunOptions): Promise<void> {
   const { shards, resetTemplate, skipBuild, verbose, passthrough } = options;
 
-  if (shards < 1 || shards > MAX_SHARDS) {
-    consola.error(`The number of shards must be between 1 and ${MAX_SHARDS}`);
+  if (!Number.isInteger(shards) || shards < 1 || shards > MAX_SHARDS) {
+    consola.error(`The number of shards must be an integer between 1 and ${MAX_SHARDS}`);
     process.exit(1);
   }
 
