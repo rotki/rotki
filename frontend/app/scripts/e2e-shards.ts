@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import process from 'node:process';
+import { fileURLToPath } from 'node:url';
 import { cac } from 'cac';
 import consola from 'consola';
 
@@ -251,12 +252,7 @@ function buildFrontend(): void {
 /** Every shard process group started by this run, so they can all be cleaned up. */
 const shardGroups = new Set<number>();
 
-/**
- * Kills a shard and everything it started. Playwright's webServer children are in the
- * shard's process group, so killing the group takes starling, the rpc mock and the
- * preview server with it. Without this an interrupted run leaves a full stack per shard
- * resident indefinitely.
- */
+/** Playwright and its workers share a group. Playwright manages the separate server groups. */
 function killGroup(pgid: number, signal: NodeJS.Signals): void {
   try {
     process.kill(-pgid, signal);
@@ -276,12 +272,12 @@ function installCleanupHandlers(): void {
   for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) {
     process.on(signal, () => {
       consola.warn(`Received ${signal}, stopping ${shardGroups.size} shard(s)`);
-      killAllShards('SIGTERM');
-      // Give the stacks a moment to shut down cleanly, then insist.
+      // Playwright handles SIGINT by tearing down its servers. Starling alone gets up to 20s.
+      killAllShards('SIGINT');
       setTimeout(() => {
         killAllShards('SIGKILL');
         process.exit(130);
-      }, 5000).unref();
+      }, 30_000).unref();
     });
   }
 
@@ -349,10 +345,10 @@ async function runShard(
   passthrough: string[],
   verbose: boolean,
 ): Promise<ShardResult> {
-  const args = ['playwright', 'test', `--shard=${shard}/${shards}`, ...passthrough];
-  const child = spawn('npx', args, {
+  const cli = fileURLToPath(import.meta.resolve('@playwright/test/cli'));
+  const child = spawn(process.execPath, [cli, 'test', `--shard=${shard}/${shards}`, ...passthrough], {
     cwd: appDir,
-    // Its own process group, so cleanup and accounting reach the whole stack.
+    // Wait for Playwright itself. A wrapper can exit before the servers have stopped.
     detached: true,
     env: {
       ...process.env,
@@ -387,11 +383,10 @@ async function runShard(
     child.on('exit', (code) => {
       clearInterval(sampler);
       if (pgid !== undefined) {
-        // Playwright stops its own webServers, but a crashed or killed shard may not have.
         killGroup(pgid, 'SIGKILL');
         shardGroups.delete(pgid);
       }
-      consola.info(`Shard ${shard}/${shards} finished with code ${code ?? 0}, peak ${peakMemoryMb.toFixed(0)} MB`);
+      consola.info(`Shard ${shard}/${shards} finished with code ${code ?? 1}, peak ${peakMemoryMb.toFixed(0)} MB`);
       resolve({ code: code ?? 1, peakMemoryMb });
     });
   });
