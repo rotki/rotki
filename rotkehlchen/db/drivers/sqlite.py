@@ -869,14 +869,9 @@ class DBConnection:
         with self._transaction_slot(), self.critical_section():
             cursor = self.cursor()
             self.write_task_ident = current_id
-            cursor.execute('BEGIN TRANSACTION')
             try:
+                cursor.execute('BEGIN TRANSACTION')
                 yield cursor
-            except BaseException:  # also TaskCancelledError must roll back
-                with self.statement_lock:
-                    self._conn.rollback()
-                raise
-            else:
                 if commit_ts is True:
                     cursor.execute(
                         'INSERT OR REPLACE INTO settings(name, value) VALUES(?, ?)',
@@ -887,9 +882,13 @@ class DBConnection:
                     # detrimental effects in the entire codebase as everything calls this.
                 with self.statement_lock:
                     self._conn.commit()
+            except BaseException:  # cancellation and failed commits can leave a transaction open
+                with self.statement_lock:
+                    self._conn.rollback()
+                raise
             finally:
-                cursor.close()
                 self.write_task_ident = None
+                cursor.close()
 
     @contextmanager
     def savepoint_ctx(
