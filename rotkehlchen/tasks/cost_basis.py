@@ -109,6 +109,7 @@ from rotkehlchen.api.websockets.typedefs import (
     WSMessageType,
 )
 from rotkehlchen.assets.asset import Asset
+from rotkehlchen.assets.utils import CHAIN_TO_WRAPPED_TOKEN
 from rotkehlchen.balances.dust import is_dust_shortfall
 from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.chain.ethereum.constants import SHAPPELA_TIMESTAMP
@@ -177,6 +178,7 @@ from rotkehlchen.history.events.structures.types import (
 )
 from rotkehlchen.history.forks import ASSET_FORKS, fork_replay_start, is_prefork_bch, pending_forks
 from rotkehlchen.history.price import PriceHistorian
+from rotkehlchen.locations.chains import location_to_chain
 from rotkehlchen.locations.constants import (
     LOCATION_BITCOIN,
     LOCATION_BITCOIN_CASH,
@@ -498,6 +500,17 @@ def _build_incomplete_swap_candidate(
         excluded_assets=sorted(set(excluded_assets)),
     )
     return anchor_bucket, ts_start, ts_end, payload
+
+
+def _aave_reserve(bucket: Bucket) -> Bucket:
+    """The native gateway supplies and redeems the chain's wrapped reserve."""
+    chain = location_to_chain(bucket.location)
+    if (
+        bucket.asset == chain.get_native_token_id() and
+        (wrapped := CHAIN_TO_WRAPPED_TOKEN.get(chain)) is not None
+    ):
+        return bucket._replace(asset=wrapped.identifier)
+    return bucket
 
 
 class _CostBasisPass:
@@ -2327,12 +2340,15 @@ class _CostBasisPass:
         if (
             event.event_subtype != HistoryEventSubType.REDEEM_WRAPPED or
             event.event_type != HistoryEventType.WITHDRAWAL or
-            not isinstance(event, EvmEvent) or event.counterparty != CPT_AAVE_V2 or
-            (principal := self.aave_supply.get(bucket)) is None
+            not isinstance(event, EvmEvent) or event.counterparty != CPT_AAVE_V2
         ):
             return ZERO
 
-        self.aave_supply[bucket] = max(ZERO, principal - event.amount)
+        reserve = _aave_reserve(bucket)
+        if (principal := self.aave_supply.get(reserve)) is None:
+            return ZERO
+
+        self.aave_supply[reserve] = max(ZERO, principal - event.amount)
         return max(ZERO, event.amount - principal)
 
     def receive(
@@ -2426,7 +2442,8 @@ class _CostBasisPass:
             isinstance(event, EvmEvent) and event.counterparty == CPT_AAVE_V2 and
             event.location_label
         ):
-            self.aave_supply[bucket] = self.aave_supply.get(bucket, ZERO) + event.amount
+            reserve = _aave_reserve(bucket)
+            self.aave_supply[reserve] = self.aave_supply.get(reserve, ZERO) + event.amount
         interest = self.borrowing.apply(event)
         swap_proceeds = self._swap_proceeds.pop(event.identifier, None)
         result = self.lots.spend(
@@ -2783,7 +2800,9 @@ class _CostBasisPass:
         return json.dumps({
             'method': self.method,
             'wallet_based_cost_tracking': self.settings.wallet_based_cost_tracking,
-            'aave_supply': [[key, str(value)] for key, value in self.aave_supply.items()],
+            'aave_supply_by_reserve': [
+                [key, str(value)] for key, value in self.aave_supply.items()
+            ],
             'principal': [[key, str(value)] for key, value in self.borrowing.principal.items()],
             'next_order': next_order,
             'buckets': [[list(bucket), state] for bucket, state in buckets],
@@ -2805,6 +2824,7 @@ class _CostBasisPass:
 
         Returns the checkpoint's `events_since_interval` count, or None without changing the
         pass if the method or wallet setting differs.
+        Raises DeserializationError if the state cannot resume the calculation.
         """
         if (
             (state := json.loads(serialized))['method'] != self.method or
@@ -2812,6 +2832,10 @@ class _CostBasisPass:
             self.settings.wallet_based_cost_tracking
         ):
             return None
+
+        # Older checkpoints either omit principal or miss redemptions via the native gateway.
+        if 'aave_supply_by_reserve' not in state:
+            raise DeserializationError('Checkpoint predates Aave V2 reserve tracking')
 
         self.lots.restore_state(
             next_order=state['next_order'],
@@ -2831,7 +2855,7 @@ class _CostBasisPass:
         self.blocked_buckets = set(starmap(Bucket, state['blocked_buckets']))
         self.invalid_amount_event_ids = set(state['invalid_amount_event_ids'])
         self.aave_supply = {
-            Bucket(*key): FVal(value) for key, value in state.get('aave_supply', ())
+            Bucket(*key): FVal(value) for key, value in state['aave_supply_by_reserve']
         }
         self.borrowing.principal = {
             Loan(*key): FVal(value) for key, value in state.get('principal', ())

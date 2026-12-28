@@ -4316,8 +4316,67 @@ def test_ens_migration_skips_incomplete_swap(
     )
 
 
+@pytest.mark.parametrize(
+    ('supplied', 'redeemed', 'legacy_checkpoint'),
+    [(A_ETH, A_WETH, False), (A_WETH, A_ETH, False), (A_WETH, A_ETH, True)],
+    ids=['gateway-deposit', 'gateway-withdrawal', 'legacy-gateway-withdrawal'],
+)
+def test_aave_v2_native_reserve(
+        database: DBHandler,
+        supplied: Asset,
+        redeemed: Asset,
+        legacy_checkpoint: bool,
+) -> None:
+    """Gateway and direct redemptions share principal, but wallet lots use the asset moved."""
+    with patch('rotkehlchen.tasks.cost_basis.PriceHistorian') as historian:
+        historian.return_value.query_historical_price.return_value = Price(FVal(1))
+        ids = _process(database=database, method=CostBasisMethod.FIFO, events=[
+            _event(at=1, amount='100', asset=supplied, event_type=HistoryEventType.RECEIVE),
+            _event(
+                at=2, amount='100', asset=supplied, counterparty=CPT_AAVE_V2,
+                event_type=HistoryEventType.DEPOSIT,
+                event_subtype=HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+            ),
+            _event(
+                at=3, amount='40', asset=redeemed, counterparty=CPT_AAVE_V2,
+                event_type=HistoryEventType.WITHDRAWAL,
+                event_subtype=HistoryEventSubType.REDEEM_WRAPPED,
+            ),
+        ])
+        with database.user_write() as cursor:
+            if legacy_checkpoint:
+                # The old wallet key missed the ETH redemption and still held all 100 WETH.
+                old_bucket = Bucket(LOCATION_ETHEREUM, TEST_ADDR1, None, A_WETH.identifier)
+                cursor.execute(
+                    "UPDATE cost_basis_checkpoints SET state=json_set("
+                    "json_remove(state, '$.aave_supply_by_reserve'), '$.aave_supply', json(?))",
+                    (json.dumps([[old_bucket, '100']]),),
+                )
+                assert cursor.rowcount == 1
+
+            history = DBHistoryEvents(database)
+            withdrawal = _event(
+                at=4, amount='80', asset=redeemed, counterparty=CPT_AAVE_V2,
+                event_type=HistoryEventType.WITHDRAWAL,
+                event_subtype=HistoryEventSubType.REDEEM_WRAPPED,
+            )
+            sale = _event(at=5, amount='120', asset=redeemed, event_type=HistoryEventType.SPEND)
+            ids.extend(str(history.add_history_event(cursor, e)) for e in (withdrawal, sale))
+        assert process_cost_basis(database, database.msg_aggregator) is True
+        assert _rows(database) == _full_rebuild_rows(database)
+
+    assert _rows(database, 'asset, realized_pnl')[2:4] == [
+        (redeemed.identifier, None), (redeemed.identifier, '20'),
+    ]
+    assert _spend_row(database, ids[1])[0] == [(ids[0], FVal(100))]
+    assert _spend_row(database, ids[4]) == (
+        [(ids[2], FVal(40)), (ids[3], FVal(80))], ZERO, FVal(120), ZERO,
+    )
+
+
 @pytest.mark.usefixtures('queried_prices')
-def test_aave_v2_supply_replay(database: DBHandler) -> None:
+@pytest.mark.parametrize('legacy_checkpoint', [False, True])
+def test_aave_v2_supply_replay(database: DBHandler, legacy_checkpoint: bool) -> None:
     """Only withdrawals above the same wallet's remaining supply earn interest."""
     def withdraw(at: int, amount: str, account: ChecksumEvmAddress = TEST_ADDR1) -> EvmEvent:
         return _event(
@@ -4336,6 +4395,13 @@ def test_aave_v2_supply_replay(database: DBHandler) -> None:
         withdraw(3, '40'), withdraw(4, '90', TEST_ADDR2),
     ])
     with database.user_write() as cursor:
+        if legacy_checkpoint:
+            cursor.execute(
+                "UPDATE cost_basis_checkpoints "
+                "SET state=json_remove(state, '$.aave_supply_by_reserve')",
+            )
+            assert cursor.rowcount == 1
+
         history = DBHistoryEvents(database)
         withdrawal_id = history.add_history_event(cursor, withdraw(5, '65'))
         assert withdrawal_id is not None
