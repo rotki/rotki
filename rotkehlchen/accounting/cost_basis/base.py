@@ -205,6 +205,7 @@ class BaseCostBasisMethod(ABC):
     """The base class in which every other cost basis method inherits from."""
     def __init__(self) -> None:
         self._acquisitions_heap: list[AssetAcquisitionHeapElement] = []
+        self._excluded_count = 0
         self.lot_totals: LotTotals | None = None
 
     def clone(self) -> BaseCostBasisMethod:
@@ -252,9 +253,11 @@ class BaseCostBasisMethod(ABC):
             for lot in self.processing_iterator():
                 if exclude(lot):
                     skipped.append(heapq.heappop(self._acquisitions_heap))
+                    self._excluded_count += 1
                 else:
                     yield lot
         finally:
+            self._excluded_count -= len(skipped)
             for entry in skipped:
                 heapq.heappush(self._acquisitions_heap, entry)
 
@@ -629,13 +632,14 @@ class AverageCostBasisMethod(BaseCostBasisMethod):
         head_event = self._acquisitions_heap[0].acquisition_event
         before_remaining = head_event.remaining_amount.num
         super().consume_result(used_amount=used_amount, asset=asset, event=event)
-        if len(self._acquisitions_heap) == 0:
+        # Reserved transfer receipts are temporarily off the heap but still own pool basis.
+        if len(self._acquisitions_heap) == 0 and self._excluded_count == 0:
             self.current_amount = self.current_total_acb = ZERO
             self._amount_terms = ()
             return
 
         prev_amount = self.current_amount
-        if len(self._acquisitions_heap) == 1:
+        if len(self._acquisitions_heap) == 1 and self._excluded_count == 0:
             remaining = self._acquisitions_heap[0].acquisition_event.remaining_amount
             self._amount_terms = ()
             self.current_amount = remaining
