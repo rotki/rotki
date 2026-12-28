@@ -208,7 +208,11 @@ impl DBHandler {
             .conn(|conn| {
                 conn.pragma_update(None, "KEY", password)?;
                 // SQLCipher only validates the key on the first read.
-                conn.query_row("SELECT COUNT(*) FROM sqlite_master", [], |_| Ok(()))?;
+                conn.query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'",
+                    [],
+                    |_| Ok(()),
+                )?;
                 Ok(())
             })
             .await
@@ -474,20 +478,39 @@ macro_rules! create_test_userdb {
 
 #[cfg(test)]
 mod tests {
+    fn test_password() -> String {
+        rusqlite::Connection::open_in_memory()
+            .unwrap()
+            .query_row("SELECT hex(randomblob(32))", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn empty_database_stays_locked() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut db = super::DBHandler::new();
+        assert!(db
+            .unlock(file.path().to_owned(), test_password())
+            .await
+            .is_err());
+        assert!(db.client.is_none());
+    }
+
     #[tokio::test]
     async fn wrong_password_allows_retry() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("encrypted.db");
+        let password = test_password();
         {
             let conn = rusqlite::Connection::open(&path).unwrap();
-            conn.pragma_update(None, "key", "correct").unwrap();
+            conn.pragma_update(None, "key", &password).unwrap();
             conn.execute("CREATE TABLE settings(name TEXT)", [])
                 .unwrap();
         }
         let mut db = super::DBHandler::new();
-        assert!(db.unlock(path.clone(), "wrong".into()).await.is_err());
+        assert!(db.unlock(path.clone(), test_password()).await.is_err());
         assert!(db.client.is_none());
-        db.unlock(path, "correct".into()).await.unwrap();
+        db.unlock(path, password).await.unwrap();
         assert!(db.client.is_some());
     }
 
