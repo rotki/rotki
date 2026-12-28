@@ -14145,6 +14145,49 @@ def test_harvest_profit_sharing_exit(
     assert trace['summary']['stored_balance_mismatches'] == 0
 
 
+@pytest.mark.parametrize('counterparty', [None, CPT_HARVEST_FINANCE])
+@pytest.mark.parametrize('action', ['add', 'edit', 'remove'])
+def test_harvest_reward_rule_change(
+        database: DBHandler,
+        counterparty: str | None,
+        action: Literal['add', 'edit', 'remove'],
+) -> None:
+    """Without a separate reward event the exit itself depends on the reward rule."""
+    farm = Asset(FARM_TOKEN_ID)
+    prices = {(farm, _ts(1)): 2, (farm, _ts(3)): 5}
+    rules = DBAccountingRules(database)
+    if action != 'add':
+        rule_id = rules.add_accounting_rule(
+            event_type=HistoryEventType.RECEIVE, event_subtype=HistoryEventSubType.REWARD,
+            counterparty=counterparty, rule=BaseEventSettings(True, False, False), links={},
+        )
+    run_cost_basis(database, [
+        _event(1, '3', HistoryEventType.RECEIVE, asset=farm),
+        _harvest_stake(2, 3),
+        _event(3, '5', HistoryEventType.STAKING, HistoryEventSubType.REMOVE_ASSET,
+               asset=farm, counterparty=CPT_HARVEST_FINANCE, address=HARVEST_AUTO_STAKE),
+    ], prices, auto_create_profit_events=False)
+
+    def check_income(expected: str) -> None:
+        report = query_realized_pnl(database, HistoryEventFilterQuery.make(), group_by=None)
+        assert not report['stale']
+        assert report['total_realized_pnl'] == expected
+
+    check_income('0' if action == 'add' else '10')
+    if action == 'add':
+        _add_rule(database, HistoryEventType.RECEIVE, HistoryEventSubType.REWARD, counterparty)
+    elif action == 'edit':
+        rules.update_accounting_rule(
+            identifier=rule_id, event_type=HistoryEventType.RECEIVE,
+            event_subtype=HistoryEventSubType.REWARD, counterparty=counterparty,
+            rule=BaseEventSettings(False, False, False), links={},
+        )
+    else:
+        rules.remove_accounting_rule(rule_id)
+    run_cost_basis(database, price_map=prices)
+    check_income('10' if action == 'add' else '0')
+
+
 @pytest.mark.parametrize('method', list(CostBasisMethod))
 def test_harvest_full_exit_rounding(database: DBHandler, method: CostBasisMethod) -> None:
     """A rounded full exit moves all the basis even when the transfer is one wei short."""
