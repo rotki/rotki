@@ -188,3 +188,12 @@ Summary
      - Yes — auto-match runs when history event processing finishes
    * - Customized event duplicates
      - No — everything requires explicit user action
+
+Global database isolation in tests
+**********************************
+
+Each pytest worker takes a read-only in-memory snapshot of the packaged global
+database when first needed. Each test receives a writable copy before its own
+migrations and fixture setup. Custom database files and disk-backed tests bypass
+the snapshot. To reproduce a failure with a fresh disk read for every test, run
+``uv run pytest rotkehlchen/tests/api --no-globaldb-template``.
