@@ -1,5 +1,5 @@
 import logging
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from eth_abi import decode
 from eth_abi.exceptions import DecodingError
@@ -31,32 +31,16 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from rotkehlchen.chain.decoding.types import CounterpartyDetails
-    from rotkehlchen.chain.evm.decoding.base import BaseEvmDecoderTools
-    from rotkehlchen.chain.evm.node_inquirer import EvmNodeInquirer
     from rotkehlchen.chain.evm.structures import EvmTxReceiptLog
     from rotkehlchen.history.events.structures.evm_event import EvmEvent
     from rotkehlchen.types import ChecksumEvmAddress, EvmTransaction
-    from rotkehlchen.user_messages import MessagesAggregator
 
 logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
 
 
 class CrossCurveCommonDecoder(EvmDecoderInterface):
-
-    def __init__(
-            self,
-            evm_inquirer: EvmNodeInquirer,
-            base_tools: BaseEvmDecoderTools,
-            msg_aggregator: MessagesAggregator,
-            router_addresses: tuple[ChecksumEvmAddress, ...],
-    ) -> None:
-        super().__init__(
-            evm_inquirer=evm_inquirer,
-            base_tools=base_tools,
-            msg_aggregator=msg_aggregator,
-        )
-        self.router_addresses = router_addresses
+    router_addresses: ClassVar[tuple[ChecksumEvmAddress, ...]]
 
     @staticmethod
     def _extract_start_destination(

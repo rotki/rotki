@@ -1,5 +1,5 @@
 import logging
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from rotkehlchen.assets.utils import asset_normalized_value
 from rotkehlchen.chain.decoding.utils import maybe_reshuffle_events
@@ -34,10 +34,7 @@ from rotkehlchen.utils.misc import bytes_to_address, bytes_to_solana_address
 if TYPE_CHECKING:
     from rotkehlchen.assets.asset import Asset
     from rotkehlchen.chain.decoding.types import CounterpartyDetails
-    from rotkehlchen.chain.evm.decoding.base import BaseEvmDecoderTools
-    from rotkehlchen.chain.evm.node_inquirer import EvmNodeInquirer
     from rotkehlchen.types import ChecksumEvmAddress
-    from rotkehlchen.user_messages import MessagesAggregator
 
 logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
@@ -75,23 +72,9 @@ class AcrossCommonDecoder(EvmDecoderInterface):
     tokens to the recipient.
     """
 
-    def __init__(
-            self,
-            evm_inquirer: EvmNodeInquirer,
-            base_tools: BaseEvmDecoderTools,
-            msg_aggregator: MessagesAggregator,
-            spoke_pool: ChecksumEvmAddress,
-            hub_pools: tuple[ChecksumEvmAddress, ...] = (),
-            staking_contracts: tuple[ChecksumEvmAddress, ...] = (),
-    ) -> None:
-        super().__init__(
-            evm_inquirer=evm_inquirer,
-            base_tools=base_tools,
-            msg_aggregator=msg_aggregator,
-        )
-        self.spoke_pool = spoke_pool
-        self.hub_pools = hub_pools
-        self.staking_contracts = staking_contracts
+    spoke_pool: ClassVar[ChecksumEvmAddress]
+    hub_pools: ClassVar[tuple[ChecksumEvmAddress, ...]] = ()
+    staking_contracts: ClassVar[tuple[ChecksumEvmAddress, ...]] = ()
 
     def _decode_deposit(self, context: DecoderContext) -> EvmDecodingOutput:
         """Handle FundsDeposited — user sends tokens to SpokePool on the source chain."""
