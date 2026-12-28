@@ -1,5 +1,7 @@
+import json
 from copy import copy
 from dataclasses import replace
+from http import HTTPStatus
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
@@ -27,12 +29,15 @@ from rotkehlchen.chain.evm.token_query_failures import track_token_query_failure
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.constants import ONE
 from rotkehlchen.constants.assets import A_ETH, A_USDC, A_USDT, A_WETH_BASE
-from rotkehlchen.constants.timing import TOKEN_QUERY_FAILURE_COOLDOWN
+from rotkehlchen.constants.timing import ETH_PROTOCOLS_CACHE_REFRESH, TOKEN_QUERY_FAILURE_COOLDOWN
 from rotkehlchen.db.pending_transactions import TOKEN_QUERY_DEFERRAL_RETRY_AFTER
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import RemoteError, TokenQueryFailed
 from rotkehlchen.fval import FVal
-from rotkehlchen.globaldb.cache import globaldb_set_general_cache_values
+from rotkehlchen.globaldb.cache import (
+    globaldb_get_general_cache_values,
+    globaldb_set_general_cache_values,
+)
 from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
@@ -47,6 +52,7 @@ from rotkehlchen.tests.utils.cost_basis_report import make_evm_event
 from rotkehlchen.tests.utils.decoders import patch_decoder_reload_data
 from rotkehlchen.tests.utils.ethereum import get_decoded_events_of_transaction
 from rotkehlchen.tests.utils.factories import make_ethereum_transaction, make_evm_address
+from rotkehlchen.tests.utils.mock import MockResponse
 from rotkehlchen.types import (
     CacheType,
     ChainID,
@@ -89,6 +95,31 @@ def _add_morpho_vault(
             key_parts=(CacheType.MORPHO_VAULTS, str(chain_id.serialize())),
             values=[f'{vault},{underlying}'],
         )
+
+
+def test_morpho_empty_rewards_reload(base_transaction_decoder: BaseTransactionDecoder) -> None:
+    """Only a successful empty response can postpone the next rewards lookup."""
+    assert isinstance(decoder := base_transaction_decoder.decoders['Morpho'], MorphoDecoder)
+    path = 'rotkehlchen.chain.evm.decoding.morpho.decoder'
+    vault, distributor = make_evm_address(), make_evm_address()
+    with (
+        patch(f'{path}.should_update_protocol_cache', return_value=True),
+        patch(f'{path}.get_address_to_address_dict_from_cache', return_value={vault: make_evm_address()}) as vaults,  # noqa: E501
+        patch(f'{path}.globaldb_get_general_cache_values', wraps=globaldb_get_general_cache_values) as rewards,  # noqa: E501
+        patch('rotkehlchen.chain.evm.decoding.morpho.utils.requests.get', side_effect=[
+            MockResponse(HTTPStatus.SERVICE_UNAVAILABLE, '{"data":[]}'),
+            MockResponse(HTTPStatus.OK, '{"data":[]}'),
+            MockResponse(HTTPStatus.OK, json.dumps({'data': [{'distributor': {'address': distributor}}]})),  # noqa: E501
+        ]) as query,
+    ):
+        assert set(decoder.reload_data() or {}) == {vault}
+        assert set(decoder.reload_data() or {}) == {vault}
+        assert decoder.reload_data() is None
+        assert query.call_count == rewards.call_count == 2
+        with patch(f'{path}.ts_now', return_value=ts_now() + ETH_PROTOCOLS_CACHE_REFRESH + 1):
+            assert set(decoder.reload_data() or {}) == {vault, distributor}
+        assert query.call_count == rewards.call_count == 3
+        vaults.assert_called_once()
 
 
 @pytest.mark.parametrize('version', ['1.0', '1.1', '2', '2_after_v1_rejection', 'known'])

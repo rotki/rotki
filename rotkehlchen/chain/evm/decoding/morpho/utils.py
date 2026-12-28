@@ -1,4 +1,5 @@
 import logging
+from http import HTTPStatus
 from typing import TYPE_CHECKING, Final
 
 import requests
@@ -75,16 +76,24 @@ def query_morpho_vault_asset(
     return underlying
 
 
-def query_morpho_reward_distributors(chain_id: ChainID) -> None:
-    """Query Morpho reward distributor addresses from the api and cache them."""
+def query_morpho_reward_distributors(chain_id: ChainID) -> bool:
+    """Cache reward distributors and report whether the request succeeded, even if empty."""
     try:
-        response_data = requests.get(
+        response = requests.get(
             url=f'{MORPHO_REWARDS_API}?chains={chain_id.value}',
             timeout=CachedSettings().get_timeout_tuple(),
-        ).json().get('data', [])
-    except (requests.RequestException, AttributeError) as e:  # AttributeError to handle if the json is not a dict  # noqa: E501
+        )
+        response_data = response.json()['data']
+    except (requests.RequestException, KeyError, TypeError) as e:
         log.error(f'Failed to retrieve morpho reward distributors from api due to {e!s}')
-        return
+        return False
+
+    if response.status_code != HTTPStatus.OK or not isinstance(response_data, list):
+        log.error('Invalid Morpho rewards response', chain=chain_id, status=response.status_code)
+        return False
+
+    if len(response_data) == 0:
+        return True
 
     distributors = set()
     for item in response_data:
@@ -94,12 +103,16 @@ def query_morpho_reward_distributors(chain_id: ChainID) -> None:
             error = f'missing key {e!s}' if isinstance(e, KeyError) else f'{e!s}'
             log.error(f'Failed to deserialize morpho reward distributor entry from api due to {error}')  # noqa: E501
 
+    if len(distributors) == 0:
+        return False
+
     with GlobalDBHandler().conn.write_ctx() as write_cursor:
         globaldb_set_general_cache_values(
             write_cursor=write_cursor,
             key_parts=(CacheType.MORPHO_REWARD_DISTRIBUTORS, str(chain_id)),
             values=distributors,
         )
+    return True
 
 
 def get_morpho_vault_token_price(

@@ -26,6 +26,7 @@ from rotkehlchen.chain.evm.token_query_failures import (
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.constants.assets import A_ETH
+from rotkehlchen.constants.timing import ETH_PROTOCOLS_CACHE_REFRESH
 from rotkehlchen.errors.cause import TRANSIENT_FAILURE_CAUSES, FailureCause
 from rotkehlchen.errors.misc import NotERC20Conformant, NotERC721Conformant, RemoteError
 from rotkehlchen.globaldb.cache import globaldb_get_general_cache_values
@@ -90,17 +91,26 @@ class MorphoCommonDecoder(EvmDecoderInterface, ReloadableDecoderMixin):
         self.rejected_vaults: set[tuple[ChecksumEvmAddress, bool]] = set()
         self.bundlers = bundlers
         self.adapters = adapters
-        self.rewards_distributors: list[ChecksumEvmAddress] = []
+        self.rewards_distributors: list[ChecksumEvmAddress] | None = None
+        self.empty_rewards_until = 0
 
     def reload_data(self) -> Mapping[ChecksumEvmAddress, tuple[Any, ...]] | None:
         """Refresh reward distributors and preserve vaults cached before GraphQL retirement."""
-        if should_update_protocol_cache(
-                userdb=self.base.database,
-                cache_key=CacheType.MORPHO_REWARD_DISTRIBUTORS,
-                args=(str(self.node_inquirer.chain_id),),
-        ):
-            query_morpho_reward_distributors(chain_id=self.node_inquirer.chain_id)
-        elif self.rewards_distributors:
+        if ts_now() < self.empty_rewards_until:
+            return None
+
+        updated = should_update_protocol_cache(
+            userdb=self.base.database,
+            cache_key=CacheType.MORPHO_REWARD_DISTRIBUTORS,
+            args=(str(self.node_inquirer.chain_id),),
+        ) and query_morpho_reward_distributors(chain_id=self.node_inquirer.chain_id)
+        if self.rewards_distributors is None:
+            self.cached_vaults = get_address_to_address_dict_from_cache(
+                cache_type=CacheType.MORPHO_VAULTS,
+                chain_id=self.node_inquirer.chain_id,
+                description='Morpho vault',
+            )
+        elif not updated:
             return None
 
         with GlobalDBHandler().conn.read_ctx() as cursor:
@@ -114,11 +124,10 @@ class MorphoCommonDecoder(EvmDecoderInterface, ReloadableDecoderMixin):
                 )
             ]
 
-        self.cached_vaults = get_address_to_address_dict_from_cache(
-            cache_type=CacheType.MORPHO_VAULTS,
-            chain_id=self.node_inquirer.chain_id,
-            description='Morpho vault',
-        )
+        if updated and len(self.rewards_distributors) == 0:
+            # An empty general cache has no row to carry its refresh timestamp.
+            self.empty_rewards_until = ts_now() + ETH_PROTOCOLS_CACHE_REFRESH
+
         return self.addresses_to_decoders()
 
     def _get_vault_event_tokens_and_amounts(
@@ -595,7 +604,7 @@ class MorphoCommonDecoder(EvmDecoderInterface, ReloadableDecoderMixin):
         return [self._decode_uncached_vault]
 
     def addresses_to_decoders(self) -> dict[ChecksumEvmAddress, tuple[Any, ...]]:
-        return dict.fromkeys(self.rewards_distributors, (self._decode_reward_claim,)) | dict.fromkeys(self.cached_vaults, (self._decode_vault_events,))  # noqa: E501
+        return dict.fromkeys(self.rewards_distributors or (), (self._decode_reward_claim,)) | dict.fromkeys(self.cached_vaults, (self._decode_vault_events,))  # noqa: E501
 
     def addresses_to_counterparties(self) -> dict[ChecksumEvmAddress, str]:
         return dict.fromkeys(self.bundlers, CPT_MORPHO)
