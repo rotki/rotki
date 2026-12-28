@@ -352,16 +352,10 @@ fn url_encode_identifier(input: &str) -> String {
         .collect()
 }
 
-// Find the icon in the custom path if existing, otherwise find the icon in the normal path
-pub async fn find_icon(datadir: &Path, normalpath: &Path, asset_id: &str) -> Option<PathBuf> {
-    let custom_path = datadir
+pub fn custom_icon_path(datadir: &Path, asset_id: &str) -> PathBuf {
+    datadir
         .join("images/assets/custom/")
-        .join(url_encode_identifier(asset_id));
-    if let Some(asset_path) = search_icon_in_path(&custom_path).await {
-        return Some(asset_path);
-    }
-
-    search_icon_in_path(normalpath).await
+        .join(url_encode_identifier(asset_id))
 }
 
 /// Path of the icon file with the given extension. The extension is appended to the path,
@@ -375,7 +369,7 @@ fn icon_file_path(path: &Path, extension: &str) -> PathBuf {
 }
 
 /// Find the icon file of the extensionless path. Empty files are not icons and are skipped.
-async fn search_icon_in_path(path: &Path) -> Option<PathBuf> {
+pub async fn search_icon_in_path(path: &Path) -> Option<PathBuf> {
     for extension in ICON_EXTENSIONS {
         let icon_path = icon_file_path(path, extension);
         if tokio::fs::metadata(&icon_path)
@@ -440,23 +434,10 @@ pub async fn get_asset_path(
         .join(format!("{}_small", url_encode_identifier(&new_asset_id)))
 }
 
-pub async fn get_icon(
-    path: PathBuf,
-    match_header: Option<String>,
-) -> (StatusCode, Option<IconHeaders>, Option<Bytes>) {
-    let Some((bytes, extension)) = retrieve_icon_bytes(path).await else {
-        return (StatusCode::NOT_FOUND, None, None);
-    };
-    let headers = match get_headers(&extension) {
-        Err(FileTypeError::UnsupportedFileType) => {
-            return (StatusCode::NOT_FOUND, None, None);
-        }
-        Ok(headers) => headers,
-    };
-    if match_header.is_none_or(|h| h != format!("{:x}", md5::compute(&bytes))) {
-        return (StatusCode::OK, Some(headers), Some(bytes));
-    }
-    (StatusCode::NOT_MODIFIED, Some(headers), None)
+pub async fn get_icon(path: &Path) -> Option<(IconHeaders, Bytes)> {
+    let file = search_icon_in_path(path).await?;
+    let (bytes, extension) = retrieve_icon_bytes(file).await?;
+    Some((get_headers(&extension).ok()?, bytes))
 }
 
 /// Writes the icon with the given extension and removes the files of the icon with any
