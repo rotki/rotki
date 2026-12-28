@@ -211,12 +211,13 @@ def export_report(detail: dict[str, Any], *, wide: bool = False) -> bytes:
                 )))
             if positions := comparison['positions']:
                 _write_csv(archive, 'position_changes.csv', _records(positions, _POSITION_CHANGES))
+        pooled = report.get('pool_custody', False)
         _write_csv(archive, 'location_sums.csv', _records(
-            ({**position, 'eur_cost_basis': averages[position['pool']]}
+            ({**position, 'pooled': pooled, 'eur_cost_basis': averages[position['pool']]}
              for position in report['positions']),
             (
                 'location', 'address', 'asset', 'amount', 'eur cost basis', 'protocol', 'pool',
-                'receipt_asset', 'receipt_amount',
+                'receipt_asset', 'receipt_amount', 'pooled',
             ),
         ))
         _write_csv(archive, 'cost_data.csv', _cost_rows(report))

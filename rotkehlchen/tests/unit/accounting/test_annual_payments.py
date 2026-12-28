@@ -1,4 +1,6 @@
+import json
 from dataclasses import replace
+from hashlib import sha256
 from typing import TYPE_CHECKING, Any, Final
 from unittest.mock import MagicMock, patch
 
@@ -95,6 +97,7 @@ def test_native_receipt_eligibility(database: DBHandler) -> None:
         'payments': [{
             'location': 'ethereum', 'tx_hash': EVM_TX, 'occurrences': 1,
             'candidates': [{
+                'source_digest': sha256(json.dumps(leg.source_details).encode()).hexdigest(),
                 'ref': leg.ref, 'asset': 'ETH', 'amount': '0.000000000000000001',
                 'address': WALLET.location_label, 'timestamp': 1,
             } for leg in legs[1:3]],

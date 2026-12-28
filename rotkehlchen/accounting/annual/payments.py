@@ -1,6 +1,8 @@
 """Match external transaction references to native receipts without retaining upload data."""
 import csv
+import json
 import re
+from hashlib import sha256
 from io import StringIO
 from typing import TYPE_CHECKING, Any, Final, Literal
 
@@ -132,6 +134,8 @@ def _receipts(legs: Iterable[Movement]) -> Iterator[tuple[_PaymentKey, Movement]
 def _candidate(leg: Movement) -> dict[str, str | int]:
     bucket = leg.bucket
     return {
+        **({'source_digest': sha256(json.dumps(leg.source_details).encode()).hexdigest()}
+           if leg.source_details else {}),
         'ref': leg.ref,
         'asset': bucket.asset,
         'amount': serialize_quantity(leg.amount),

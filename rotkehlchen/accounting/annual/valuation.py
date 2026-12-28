@@ -28,6 +28,7 @@ _RELATIVE_TOLERANCE: Final = FVal('1e-70')
 class Quote(NamedTuple):
     price: FVal | None
     source: str
+    manual: bool = False
 
 
 type Quotes = dict[tuple[str, int], Quote]
@@ -57,7 +58,9 @@ def load_quotes(keys: set[tuple[str, int]], prices: list[dict[str, Any]]) -> Quo
             raise InputError(f'Unused manual quote for {key[0]} at {key[1]}')
         if key in quotes or key[0] == A_EUR.identifier:
             raise InputError(f'Duplicate or invalid EUR quote for {key[0]} at {key[1]}')
-        quotes[key] = Quote(number(entry['price'], 'price'), f'Manual: {entry["reason"]}')
+        quotes[key] = Quote(
+            number(entry['price'], 'price'), f'Manual: {entry["reason"]}', manual=True,
+        )
 
     missing = []
     for key in sorted(keys.difference(quotes)):

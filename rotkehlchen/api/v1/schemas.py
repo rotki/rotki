@@ -1096,6 +1096,7 @@ class AnnualClosePreviewSchema(_AnnualCloseYearSchema):
 
 
 class AnnualClosePaymentSchema(_AnnualCloseInputSchema):
+    source_digest = fields.String(validate=validate.Regexp(r'^[0-9a-f]{64}$'))
     location = fields.String(required=True, validate=validate.OneOf(BLOCKCHAIN_LOCATIONS))
     tx_hash = fields.String(required=True, validate=_ANNUAL_CLOSE_KEY)
     ref = fields.String(required=True, validate=_ANNUAL_CLOSE_NONBLANK)

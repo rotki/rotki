@@ -353,7 +353,9 @@ def test_cached_price_evidence_uses_observation_times(globaldb) -> None:
     globaldb.add_historical_prices([HistoricalPrice(
         A_ETH, A_EUR, HistoricalPriceOracle.MANUAL, Timestamp(ts - 60), Price(FVal(19)),
     )])
-    assert load_quotes({key}, [])[key] == (FVal(19), f'manual at {ts - 60}')
+    quote = load_quotes({key}, [])[key]
+    assert quote.price == FVal(19) and quote.source == f'manual at {ts - 60}'
+    assert quote.manual is False  # A cached manual oracle is not a user-supplied annual quote.
     assert (direct := PriceHistorian.get_cached_prices([(A_ETH, ts)], A_EUR, 43200)[0])
     assert direct.timestamp == ts
 
@@ -582,7 +584,10 @@ def test_same_pool_swap_policy(policy: str, carry: str) -> None:
 def test_protocol_principal_and_yield() -> None:
     vault = WALLET._replace(protocol='lender')
     report = replay(
-        opening=Opening(positions={WALLET: (FVal(2), FVal(4)), vault: (ONE, FVal(4))}),
+        opening=Opening(
+            positions={WALLET: (FVal(2), FVal(4)), vault: (ONE, FVal(4))},
+            receipts={vault: ('shares', FVal('0.4'))},
+        ),
         movements=[
             Movement(
                 'in', 1, ONE, WALLET, vault, 'deposit', 'principal_in',
@@ -599,7 +604,7 @@ def test_protocol_principal_and_yield() -> None:
     )
     assert report['issues'] == []
     assert [(row['ref'], row['amount'], row['wrapped_amount']) for row in report['journal']] == [
-        ('opening:0', '2', None), ('opening:1', '1', None), ('in', '1', '0.4'),
+        ('opening:0', '2', None), ('opening:1', '1', '0.4'), ('in', '1', '0.4'),
         ('out', '2', '0.8'), ('out:yield', '0.5', None),
     ]
     assert report['event_pnl'] == '5'

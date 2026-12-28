@@ -211,10 +211,18 @@ def compare_revisions(
     pools = _changes(before['pools'], after['pools'], 'asset', POOL_CHANGE_FIELDS, affected)
     categories = _changes(before['categories'], after['categories'], 'category', ('pnl',), set())
 
+    previous = {row['ref']: row for row in before['journal']}
+    evidence = next((
+        row['ref'] for row in after['journal']
+        if (prior := previous.get(row['ref'])) is not None and any(
+            row.get(key) != prior.get(key) for key in ('reason', 'notes', 'price_source')
+        )
+    ), None)
     return {
         'revision_id': identifier,
         **_mapping_changes(before, after.get('effective_mappings', [])),
         'first_change': _first_change(before['journal'], after['journal']),
+        **({'first_evidence_change': evidence} if evidence else {}),
         **({'settlements': changes} if (changes := _settlement_changes(before, after)) else {}),
         'changed_pools': len(pools),
         'changed_categories': len(categories),

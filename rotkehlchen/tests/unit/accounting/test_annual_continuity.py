@@ -390,7 +390,14 @@ def test_confirm_corrected_payment(database: DBHandler) -> None:
             'year': 1970, 'payments_csv': f'External ID\nethereum:{event.tx_ref}',
         })['payments'][0])
 
-    first = _approve(database, payments=[selection()], prices=[_quote(1)])
+    first = _approve(database, payments=[(original := selection())], prices=[_quote(1)])
+    with database.user_write() as cursor:
+        event.identifier = identifier
+        event.address = TEST_ADDR2
+        DBHistoryEvents(database).edit_history_event(cursor, event, mapping_state=None)
+    with pytest.raises(InputError, match='no longer matches'):
+        _draft(database, payments=[original], prices=[_quote(1)])
+    assert selection() != original
     with database.user_write() as cursor:
         cursor.execute('UPDATE history_events SET amount=? WHERE identifier=?', ('2', identifier))
     revised = _approve(
@@ -714,6 +721,17 @@ def test_partial_vault_redemption_yield(database: DBHandler) -> None:
     assert first['total_pnl'] == '10000'
     assert first['report']['positions'][1]['amount'] == '50'
     assert first['report']['positions'][1]['receipt_amount'] == '5'
+    duplicate = _draft(
+        database, **_opening(100), principal_protocols=['lender'], prices=[_quote(2, '1000')],
+        adjustments_csv=(
+            'timestamp,location,address,protocol,asset,amount,direction,price,category,'
+            f'treatment,reason\n2,ethereum,{TEST_ADDR1},,ETH,10,in,1000,interest,income,yield'
+        ),
+    )
+    assert any(
+        issue['blocking'] and 'Correction duplicates partial' in issue['message']
+        for issue in duplicate['report']['issues']
+    )
     second = _approve(
         database, year=1971, parent_id=first['identifier'], principal_protocols=['lender'],
         prices=[_quote(31536001)],
@@ -827,3 +845,74 @@ def test_real_history_change_during_settings_retry(database: DBHandler) -> None:
         assert cursor.execute(
             "SELECT name FROM sqlite_temp_master WHERE name LIKE 'annual_writes_%'",
         ).fetchone() is None
+
+
+def test_opening_vault_needs_share_evidence(database: DBHandler) -> None:
+    _store(database, _event(
+        'redeem', HistoryEventType.SPEND, HistoryEventSubType.RETURN_WRAPPED,
+        asset=A_CETH, amount='5', tx_ref=(tx_hash := make_evm_tx_hash()), counterparty='lender',
+    ), _event(
+        'redeem', HistoryEventType.WITHDRAWAL, HistoryEventSubType.REDEEM_WRAPPED,
+        amount='100', tx_ref=tx_hash, counterparty='lender', index=1,
+    ))
+    inputs = _opening(100, 'lender')
+    blocked = _draft(
+        database, **inputs, principal_protocols=['lender'], prices=[_quote(1, '1000')],
+    )
+    assert 'Missing opening receipt quantity' in blocked['report']['issues'][0]['message']
+    with pytest.raises(AnnualCloseConflict, match='blocking'):
+        approve_revision(database, blocked['identifier'])
+
+    inputs['positions_csv'] = inputs['positions_csv'].replace(
+        'basis\n', 'basis,receipt_asset,receipt_amount\n',
+    ) + f',{A_CETH.identifier},10'
+    close = _approve(
+        database, **inputs, principal_protocols=['lender'], prices=[_quote(1, '1000')],
+    )
+    assert close['total_pnl'] == '50000'
+    assert close['report']['pools'][0]['amount'] == '150'
+
+
+def test_pooled_schedule_cannot_establish_fork_entitlement(database: DBHandler) -> None:
+    parent = _approve(
+        database, year=2015, pool_custody=True, mappings=[{'asset': 'legacy', 'pool': 'ETH'}],
+        positions_csv=(
+            'location,address,asset,amount,eur cost basis,pool\nkraken,A,legacy,3,200,ETH'
+        ),
+        costs_csv='asset,avg cost,original avg cost,amount,depreciated\nETH,200,200,3,false',
+    )
+    with ZipFile(BytesIO(export_report(parent))) as archive:
+        files = {
+            'positions_csv': archive.read('location_sums.csv').decode(),
+            'costs_csv': archive.read('cost_data.csv').decode(),
+        }
+    legacy = files | {
+        'positions_csv': files['positions_csv'].replace(',pooled', '').replace(',true', ''),
+    }
+    for opening in ({'parent_id': parent['identifier']}, files, legacy):
+        draft = _draft(database, year=2016, pool_custody=True, **opening)
+        assert any(
+            issue['blocking'] and 'native ETH' in issue['message']
+            for issue in draft['report']['issues']
+        )
+
+
+def test_disposal_price_and_evidence(database: DBHandler) -> None:
+    _store(database, _event(
+        'sale', HistoryEventType.TRADE, HistoryEventSubType.SPEND,
+    ), _event(
+        'sale', HistoryEventType.TRADE, HistoryEventSubType.RECEIVE,
+        asset=A_CETH, amount='10', index=1,
+    ))
+    prices = [_quote(1), _quote(1, '100', A_CETH.identifier)]
+    draft = _draft(database, **_opening(1), prices=prices)
+    sale = draft['report']['journal'][1]
+    assert sale['price'] == sale['proceeds'] == '1000'
+    assert '2000' in sale['price_source']
+    assert draft['total_pnl'] == '0'
+    assert any('outgoing quote' in issue['message'] for issue in draft['report']['issues'])
+    prices[0]['reason'] = 'Desk'
+    revised = _draft(database, **_opening(1), prices=prices, compare_to=draft['identifier'])
+    comparison = revised['report']['comparison']
+    assert comparison['first_change'] is None
+    assert comparison['first_evidence_change'] == sale['ref']

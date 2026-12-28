@@ -85,10 +85,14 @@ def test_frozen_receipt_units_and_pooled_principal(globaldb) -> None:
     }))) as archive:
         journal = list(csv.DictReader(StringIO(archive.read('main.csv').decode())))
         assert [r['receipt_delta'] for r in journal if r['receipt_delta']] == ['-2', '0.5']
-        assert read_opening({
+        files = {
             'positions_csv': archive.read('location_sums.csv').decode(),
             'costs_csv': archive.read('cost_data.csv').decode(),
-        }, None).receipts == {_VAULT: ('BTC', FVal('8.5'))}
+        }
+        with pytest.raises(InputError, match='Enable pooled custody'):
+            read_opening(files, None)
+        opening = read_opening(files | {'pool_custody': True}, None)
+        assert opening.receipts == {_VAULT: ('BTC', FVal('8.5'))}
 
 
 @pytest.mark.parametrize(('bucket', 'amount'), [

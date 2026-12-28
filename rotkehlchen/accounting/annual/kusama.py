@@ -194,6 +194,7 @@ def _order(record: _Record) -> tuple[int, _Index, str, bool, int, str]:
 
 
 class _Extrinsic(NamedTuple):
+    signer: str | None
     success: bool
     action: str
     fee: FVal
@@ -223,7 +224,14 @@ class _Transaction:
         success = _row_success(row, kind, line)
         fee = _amount(row['Fee'], line, optional=True)
         if kind == 'extrinsics':
+            signers = {
+                _address(value) for name, value in row.items()
+                if _column_name(name) in ('from', 'signer', 'sender', 'signeraddress') and value
+            }
+            if len(signers) > 1:
+                raise InputError(f'Conflicting Kusama signer columns in row {line}.')
             extrinsic = _Extrinsic(
+                next(iter(signers), None),
                 success, row['Action'].casefold(), fee,
                 _amount(row['Earned'], line, optional=True) if success else ZERO,
             )
@@ -252,6 +260,12 @@ class _Transaction:
             raise InputError('Conflicting Kusama rewards for a failed extrinsic.')
         if transfer is not None and address not in (transfer.sender, transfer.recipient):
             return []
+
+        if extrinsic is not None and extrinsic.signer is not None:
+            if transfer is None and extrinsic.signer != address:
+                return []
+            if transfer is not None and extrinsic.signer != transfer.sender:
+                raise InputError('Conflicting Kusama signer and transfer sender.')
 
         fee = extrinsic.fee if extrinsic is not None else ZERO
         earned = extrinsic.earned if extrinsic is not None else ZERO

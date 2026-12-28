@@ -200,7 +200,8 @@ def test_export_opening_round_trip(detail: dict[str, Any], address: str, protoco
         row = _rows(archive, 'location_sums.csv')[1]
         assert (row['address'], row['protocol']) == (f"'{address}", f"'{protocol}")
     assert positions.splitlines()[0] == (
-        'location,address,asset,amount,eur cost basis,protocol,pool,receipt_asset,receipt_amount'
+        'location,address,asset,amount,eur cost basis,protocol,pool,'
+        'receipt_asset,receipt_amount,pooled'
     )
     assert costs.splitlines()[0] == (
         'asset,avg cost,original avg cost,amount,depreciated,carry,outstanding'

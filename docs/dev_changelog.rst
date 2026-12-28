@@ -39,7 +39,13 @@ block order when available. Verified EigenPod withdrawals and queued claims use 
 same ownership checks as historical balances. Changes to the journal, including
 its order, require a fresh draft.
 
-Annual close history version 5 requires recalculation of older drafts.
+Annual close history version 6 requires recalculation of older drafts.
+Reconfirm payments after a payer change. Saved CSV schedules now reject
+unknown columns. Pooled exports identify pooled quantities explicitly.
+Non-unit vault activity needs opening shares for existing principal.
+Derived yield participates in duplicate adjustment checks. Disposal prices
+use the same received consideration as proceeds, retaining observed quotes
+in the source. Comparisons flag changes in evidence even when totals agree.
 Recalculate older linked approvals or provide a reconciled replacement
 opening. Refunds require review. Split credits and manual adjustments are
 checked for duplicate postings, including under pooled custody. Mirrored

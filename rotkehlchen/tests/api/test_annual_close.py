@@ -362,6 +362,14 @@ def test_annual_close_adjusted_opening(
             _ADJUSTMENTS_HEADER + '1735689601,kraken,sample,,BTC,1,in,4,manual,neutral,Test'
         ),
     }
+    response = requests.put(url, json=inputs)
+    assert_error_response(response, contained_in_msg='Unexpected columns')
+    assert 'fictional-private-column' not in response.text
+    assert len(assert_proper_sync_response_with_result(requests.get(url))) == 2
+    inputs['positions_csv'] = (
+        'location,address,protocol,asset,amount,eur cost basis\n'
+        'kraken,sample,vault,ETH,3,9\nkraken,sample,,BTC,1,4\n'
+    )
     draft = _calculate(rotkehlchen_api_server, async_query=True, **inputs)
     assert draft['inputs'] == inputs and draft['parent_id'] == parent_id
     assert draft['total_pnl'] == draft['report']['event_pnl'] == '0'

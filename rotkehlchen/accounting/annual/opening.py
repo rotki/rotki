@@ -55,6 +55,15 @@ def check_rollover(report: dict[str, Any]) -> None:
         raise InputError(f'Cannot reopen the closing schedule: {opening.discrepancies[0]}')
 
 
+_OPTIONAL_COLUMNS: Final = {
+    'positions': {'protocol', 'pool', 'receipt_asset', 'receipt_amount', 'pooled'},
+    'costs': {'carry', 'outstanding', 'mapped to'},
+    'adjustments': {
+        'pair', 'to_location', 'to_address', 'to_protocol', 'to_asset', 'after_ref', 'additional',
+    },
+}
+
+
 def csv_rows(data: str, required: set[str], name: str) -> Iterator[tuple[int, dict[str, str]]]:
     try:
         reader = csv.DictReader(StringIO(data.removeprefix('\ufeff'), newline=''), strict=True)
@@ -62,6 +71,9 @@ def csv_rows(data: str, required: set[str], name: str) -> Iterator[tuple[int, di
             raise InputError(f'Missing columns in {name}: {", ".join(sorted(required.difference(headers)))}')  # noqa: E501
         if len(set(headers)) != len(headers):
             raise InputError(f'Duplicate columns in {name}')
+
+        if name != 'Kusama' and set(headers) - required - _OPTIONAL_COLUMNS.get(name, set()):
+            raise InputError(f'Unexpected columns in {name}. Remove unrelated data before saving.')
 
         for row in reader:
             checkpoint()
@@ -98,6 +110,7 @@ class Opening:
     arrivals: dict[Bucket, int] = field(default_factory=dict)
     discrepancies: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    pooled_export: bool | None = False  # None for legacy schedules with ambiguous custody.
 
     def bind(self, asset: str, pool: str) -> None:
         if asset != pool and A_EUR.identifier in (asset.upper(), pool.upper()):
@@ -204,6 +217,15 @@ class Opening:
         for index, row in csv_rows(
             positions, {'location', 'address', 'asset', 'amount', 'eur cost basis'}, 'positions',
         ):
+            if row.get('pooled', '') not in ('', 'true', 'false'):
+                raise InputError(f'Invalid pooled custody flag in positions row {index}')
+            if row.get('pooled') == 'true':
+                self.pooled_export = True
+            elif (
+                not row.get('pooled') and has_mappings and 'receipt_amount' in row and
+                row.get('pool') == row['asset'] and self.pooled_export is False
+            ):
+                self.pooled_export = None
             if not row['location']:
                 raise InputError(f'Missing location in positions row {index}')
             address, protocol = row['address'], row.get('protocol', '')
@@ -364,5 +386,7 @@ def read_opening(inputs: dict[str, Any], previous: dict[str, Any] | None) -> Ope
             raise InputError('Provide both opening files')
         opening._from_csv(positions, costs)
 
+    if opening.pooled_export and not inputs.get('pool_custody'):
+        raise InputError('Enable pooled custody or supply native quantities in the opening files.')
     opening.reconcile(allow_rounding=bool(positions and inputs.get('allow_opening_rounding')))
     return opening

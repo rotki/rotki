@@ -35,7 +35,7 @@ if TYPE_CHECKING:
     from rotkehlchen.tasks.historical_balances import Bucket
 
 
-HISTORY_VERSION: Final = 5
+HISTORY_VERSION: Final = 6
 
 
 class _PendingSwap(NamedTuple):
@@ -43,6 +43,7 @@ class _PendingSwap(NamedTuple):
     basis: FVal
     released: FVal
     journal_index: int
+    manual: bool
 
 
 class AnnualJournal:
@@ -64,6 +65,7 @@ class AnnualJournal:
         self.arrivals: dict[Bucket, tuple[int, FVal]] = {}
         self.positions: defaultdict[Bucket, FVal] = defaultdict(FVal)
         self.native_positions: defaultdict[Bucket, FVal] | None = None
+        self.derived_credits: list[Movement] | None = None
         self.split_credits: set[tuple[int, Bucket, FVal]] = set()
         self.cash_addresses: dict[str, str] = {}
         self.outstanding: defaultdict[str, FVal] = defaultdict(FVal)
@@ -131,12 +133,15 @@ class AnnualJournal:
         self.confirmed_splits = confirmed
         if self.pool_custody:
             self.native_positions = defaultdict(FVal)
-        if previous and previous.get('pool_custody'):
-            held = {pos['pool'] for pos in previous['positions']}
+        if self.opening.pooled_export is not False or (previous and previous.get('pool_custody')):
+            held = {self.opening.pool(bucket.asset) for bucket in self.opening.positions}
+            mappings = self.opening.effective_mappings()
+            if previous:
+                mappings.extend(previous.get('effective_mappings', ()))
             for fork in forks:
                 if any(
                     fork.parent in (mapping['asset'], mapping['pool']) and mapping['pool'] in held
-                    for mapping in previous.get('effective_mappings', ())
+                    for mapping in mappings
                 ):
                     self.issue(
                         'opening', f'Supply native {fork.parent} holdings before the split.',
@@ -195,6 +200,31 @@ class AnnualJournal:
         )
         self.outstanding[pool] -= released
         return basis, released
+
+    def _record_disposal(self, swap: _PendingSwap, sale: FVal, quote: Quote) -> None:
+        """Use received consideration for both proceeds and the outgoing unit price."""
+        disposal = self.journal[swap.journal_index]
+        observed, source = disposal['price'], disposal['price_source']
+        units = swap.movement.amount
+        if (
+            observed is not None and swap.manual and quote.manual and
+            abs(value_at(units, FVal(observed)) - sale) >= FVal('0.005')
+        ):
+            self.issues.append({
+                'ref': swap.movement.ref, 'blocking': False,
+                'message': (
+                    f'The outgoing quote of {observed} EUR per unit differs from '
+                    f'the received consideration of {sale} EUR. Check both prices.'
+                ),
+            })
+        disposal['price'] = serialize_quantity(sale / units)
+        disposal['price_source'] = 'Received consideration'
+        if observed is not None:
+            disposal['price_source'] += f' (observed {observed} EUR via {source})'
+        disposal['proceeds'] = serialize_quantity(sale)
+        disposal['pnl'] = serialize_quantity(gain := sale - swap.basis)
+        key = disposal['category']
+        self.categories[key] = adjust_units(self.categories[key], gain)
 
     def apply(
             self,
@@ -348,7 +378,7 @@ class AnnualJournal:
                     if movement.pair in self.swaps:
                         self.issue(movement.ref, 'Duplicate outgoing trade leg.')
                     self.swaps[movement.pair] = _PendingSwap(
-                        movement, basis, released, len(self.journal),
+                        movement, basis, released, len(self.journal), quote.manual,
                     )
                 elif treatment == 'expense':
                     pnl = FVal(basis.num.copy_negate())
@@ -384,13 +414,7 @@ class AnnualJournal:
                             self.outstanding[pool] += swap.released
                         # Market policy resets the acquired units' basis without realizing PnL.
                     elif rate is not None:
-                        disposal = self.journal[swap.journal_index]
-                        sale = value_at(amount, rate)
-                        gain = sale - swap.basis
-                        disposal['proceeds'] = serialize_quantity(sale)
-                        disposal['pnl'] = serialize_quantity(gain)
-                        key = disposal['category']
-                        self.categories[key] = adjust_units(self.categories[key], gain)
+                        self._record_disposal(swap, value_at(amount, rate), quote)
                 elif treatment in ('income', 'grant', 'donation') and rate is not None:
                     pnl = proceeds = value_at(amount, rate)
                 if rate is None:
@@ -458,7 +482,7 @@ class AnnualJournal:
         })
 
         if excess > ZERO:
-            self.apply(replace(
+            credit = replace(
                 movement,
                 ref=f'{movement.ref}:yield',
                 amount=excess,
@@ -468,7 +492,10 @@ class AnnualJournal:
                 matched_ref=movement.ref,
                 wrapped_asset='',
                 wrapped_amount=None,
-            ), quote=quote, generated=True)
+            )
+            if self.derived_credits is not None:
+                self.derived_credits.append(replace(credit, ref=movement.ref))
+            self.apply(credit, quote=quote, generated=True)
 
     def _position(self, bucket: Bucket, amount: FVal) -> dict[str, Any]:
         row: dict[str, Any] = {
@@ -544,15 +571,6 @@ class AnnualJournal:
                 self.issue('transfer', f'Unsettled transfer for {bucket.asset}: {amount}')
             asset = self.opening.pool(bucket.asset)
             quantities[asset] = adjust_units(quantities[asset], amount)
-            if bucket in self.receipts.unverified and self.receipts.balance(bucket) is None:
-                self.issues.append({
-                    'ref': f'close:{asset}',
-                    'message': (
-                        f'Missing opening receipt quantity for {asset} at {bucket.protocol} '
-                        f'{bucket.location_label or ""}. Verify outstanding shares separately.'
-                    ),
-                    'blocking': False,
-                })
             positions.append(self._position(bucket, amount))
 
         loss = reversal = ZERO
@@ -706,6 +724,8 @@ def replay(
         same_pool_swap=inputs.get('same_pool_swap', 'carry'),
         pool_custody=inputs.get('pool_custody', False),
     )
+    if corrections:
+        book.derived_credits = []
     if forks:
         book.prepare_splits(
             forks, legs, confirmed, None if 'opening_change_reason' in inputs else previous,
@@ -732,7 +752,7 @@ def replay(
         checkpoint()
         leg = book.receipts.attribute(movement)
         if leg.manual_price is not None:
-            quote = Quote(leg.manual_price, 'Adjustment')
+            quote = Quote(leg.manual_price, 'Adjustment', manual=True)
         else:
             quote = book.prices.get(
                 (_price_asset(leg, opening), leg.timestamp), Quote(None, ''),
@@ -746,6 +766,9 @@ def replay(
         book.inherit_fork(fork)
 
     if corrections:
+        # Match the generated yield using its native parent as the correction anchor.
+        assert book.derived_credits is not None
+        legs.extend(book.derived_credits)
         for ref, message in correction_conflicts(
                 legs, corrections, excluded, imported_matches, opening, book.pool_custody,
                 book.split_credits,

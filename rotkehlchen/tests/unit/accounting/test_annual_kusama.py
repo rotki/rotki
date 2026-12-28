@@ -855,3 +855,14 @@ def test_conflicting_transfer_success(reverse: bool) -> None:
     ]
     with pytest.raises(InputError, match='Conflicting Kusama transfer'):
         preview_kusama(files[::-1] if reverse else files, _START, _END, _ADDRESS)
+
+
+def test_extrinsic_signer_must_match_selected_account() -> None:
+    result = preview_kusama([{
+        'kind': 'extrinsics',
+        'csv': _EXTRINSICS.rstrip() + ',From\n' +
+        f'9-1,{_DATE},9,{_HASH},Success,transfer,0.2,0,{_OTHER}\n'
+        f'9-2,{_DATE},9,{_HASH2},Success,transfer,0.3,0,{_ADDRESS}\n',
+    }], _START, _END, _ADDRESS)
+    assert result['skipped'] == 1
+    assert [row['amount'] for row in result['kusama']] == ['0.3']

@@ -15259,6 +15259,8 @@ asynchronous tasks.
      ``first_change`` journal reference, PnL deltas, counts ``changed_pools``,
      ``changed_positions`` and ``changed_categories``, a ``changes`` list for pools
      and categories and a ``positions`` list with before and after balances.
+     Optional ``first_evidence_change`` identifies the first shared journal reference
+     whose notes, reason or price source changed, even when amounts stayed the same.
      If invoice settlements changed, ``settlements`` lists each affected ``ref``
      with ``before_`` and ``after_`` values for each side that exists, including
      ``invoice``, ``booked_eur``, ``settlement_eur`` and ``difference``.
@@ -15317,6 +15319,8 @@ asynchronous tasks.
    sends them under a fixed ``External ID`` header. It counts skipped and invalid
    entries locally. Other clients should also remove unrelated fields, original
    column names and URL parameters before sending payment data.
+   Preserve the optional ``source_digest`` on a selected candidate. Changes to
+   the source evidence require a new preview and confirmation.
 
    .. http:example:: curl wget httpie python-requests
 
@@ -15347,6 +15351,10 @@ asynchronous tasks.
    * ``relay`` and ``asset_hub`` use ``Event Index,Era,Date,Block,Extrinsic Index,Value,Action,Stash``.
    * ``extrinsics`` uses ``Extrinsic ID,Date,Block,Extrinsic Hash,Result,Action,Fee,Earned``.
    * ``transfers`` uses ``Extrinsic ID,Extrinsic Hash,Date,From,To,Amount,Fee``.
+
+   An optional ``From`` or ``Signer`` on an extrinsic must agree with the transfer
+   sender. Standalone extrinsics signed by another account are skipped.
+   Without signer or transfer evidence, verify the account before confirming.
 
    ``result.kusama`` contains records with ``network`` (``relay`` or ``asset_hub``),
    ``kind`` (``reward``, ``fee``, ``grant``, ``receipt`` or ``send``), SS58 ``address``,
@@ -15393,6 +15401,12 @@ asynchronous tasks.
 .. http:put:: /api/(version)/annual-close
 
    Calculate a draft for one UTC calendar year. Only ``year`` is required.
+   Remove unrelated columns from CSV schedules before saving. Unknown headers
+   are rejected because the revision retains the complete submitted CSV.
+   For a swap between different crypto pools, the disposal price is the received
+   consideration per outgoing unit. The observed quote stays in ``price_source``.
+   Existing principal in a non-unit vault requires opening receipt quantities
+   before a deposit or redemption. Do not book generated yield again manually.
    Omitting both the parent and opening CSVs starts with zero inventory, even
    if the previous year has an approved revision. Supply ``parent_id`` to roll
    forward the approved closing balances, or both opening CSVs to start an
@@ -15560,7 +15574,7 @@ asynchronous tasks.
    :reqjson int[optional] compare_to: Revision ID for the same year. Compare results with this frozen baseline independently of the opening. The optional comparison is saved with the new draft.
    :reqjson int[optional] parent_id: The highest approved revision ID for the immediately preceding year. Its frozen report supplies the opening unless a replacement is explicitly justified. A newer draft does not supersede an approval.
    :reqjson string[optional] opening_change_reason: Nonblank reason of at most 2,000 characters, saved with the inputs. Required only when combining ``parent_id`` with both nonempty opening CSVs and invalid in any other mode.
-   :reqjson string[optional] positions_csv: CSV text with columns ``location,address,asset,amount,eur cost basis``. The cost basis is per unit. May include ``protocol``, ``pool``, ``receipt_asset`` and ``receipt_amount``. A named receipt with a blank quantity denotes a mapped unit-equivalent token. Otherwise provide a positive share count.
+   :reqjson string[optional] positions_csv: CSV text with columns ``location,address,asset,amount,eur cost basis``. The cost basis is per unit. May include ``protocol``, ``pool``, ``pooled``, ``receipt_asset`` and ``receipt_amount``. A named receipt with a blank quantity denotes a mapped unit-equivalent token. Otherwise provide a positive share count.
    :reqjson string[optional] costs_csv: CSV text with columns ``asset,avg cost,original avg cost,amount,depreciated``. Use ``true`` or ``false`` for depreciation. Native exports include the exact totals ``carry`` and ``outstanding``. Preserve both for a lossless opening.
    :reqjson bool[optional] allow_opening_rounding: Only for CSV openings. Defaults to false. For non-EUR pools, permit rounding differences strictly below EUR 0.005, with a quantity difference of at most 0.0001 units and at most one part per million of the scheduled quantity. Accepted differences produce a warning and use the position quantities and values.
    :reqjson bool[optional] pool_custody: Group mapped identifiers by pool within a location, account and protocol. Defaults to false. Original identifiers stay on journal legs. Only group equivalent units. To leave this mode after approval, supply opening files with native quantities.
@@ -15630,6 +15644,10 @@ asynchronous tasks.
    the mapping rows when importing the file. Only ``asset`` and ``mapped to``
    are populated on these rows. They preserve native asset identities even when
    all custody quantities have been pooled.
+   The ``pooled`` column in ``location_sums.csv`` identifies pooled custody.
+   Rows with ``pooled=true`` require pooled custody on import. For an ambiguous
+   fork, supply verified native quantities with ``pooled=false``. Older mapped
+   exports without a custody flag can also require this verification.
    ``main.csv`` adds the columns ``receipt_protocol``, ``receipt_underlying`` and
    ``receipt_delta`` only when the journal contains a ``receipt_units`` row.
    Confirmed payments add ``payments.csv`` with ``location,tx_hash,ref,asset,amount,address,timestamp``.

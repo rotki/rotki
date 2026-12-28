@@ -30,7 +30,6 @@ class Receipts:
         # Only needed while several share classes coexist in one custody position.
         self._principal: dict[Bucket, dict[str, FVal]] = {}
         self._corrections: dict[str, tuple[Bucket, str]] = {}
-        self.unverified: set[Bucket] = set()
         self._wrappers: dict[Bucket, Bucket] = {}
         self._owners: dict[Bucket, Bucket] = {}
         self.rounding: dict[Bucket, FVal] = {}
@@ -65,7 +64,6 @@ class Receipts:
 
     def close_empty(self, account: Bucket) -> None:
         """Once principal and units are exhausted, a new deposit can use another token."""
-        self.unverified.discard(account)
         if (unit := self.units.pop(account, None)) is not None:
             del self._wrappers[account._replace(protocol=None, asset=unit)]
         if self.outstanding(account) == {}:
@@ -201,8 +199,10 @@ class Receipts:
             self._bind(account, asset)
             return None
         if shares is None and principal > ZERO:
-            self.unverified.add(account)
-            return None
+            return (
+                f'Missing opening receipt quantity for {account.asset} at {account.protocol}. '
+                'Supply receipt_asset and receipt_amount before booking vault activity.'
+            )
 
         assert leg.wrapped_amount is not None
         if leg.treatment == 'principal_in':
