@@ -200,6 +200,22 @@ describe('modules/balances/sortAndFilterManualBalance', () => {
       expect(result.data.map(item => item.label)).toEqual(['b', 'a']);
     });
 
+    it.each([
+      { ascending: true, expected: 'USD' },
+      { ascending: false, expected: 'BTC' },
+    ])('should sort by the resolved price before paging (ascending: $ascending)', ({ ascending, expected }) => {
+      const balances = [balance({ asset: 'ETH' }), balance({ asset: 'BTC' }), balance({ asset: 'USD' })];
+      const result = sortAndFilterManualBalance(
+        balances,
+        payload({ ascending: [ascending], limit: 1, orderByAttributes: ['price'] }),
+        pricesOf({ BTC: 50000, ETH: 3000, USD: 1 }),
+      );
+
+      expect(result.data.map(item => item.asset)).toEqual([expected]);
+      expect(result.totalValue?.toNumber()).toBe(53001);
+      expect(balances.map(item => item.asset)).toEqual(['ETH', 'BTC', 'USD']);
+    });
+
     it('should sort a text column ascending', () => {
       const balances = [balance({ label: 'b' }), balance({ label: 'a' })];
 

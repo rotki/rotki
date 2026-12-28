@@ -37,7 +37,7 @@ export type ManualBalances = z.infer<typeof ManualBalances>;
 
 export type ManualBalanceWithPrice = ManualBalanceWithValue & { price?: z.infer<typeof NumericString> };
 
-export interface ManualBalanceRequestPayload extends PaginationRequestPayload<ManualBalanceWithValue> {
+export interface ManualBalanceRequestPayload extends PaginationRequestPayload<ManualBalanceWithPrice> {
   readonly tags?: string[];
   readonly label?: string;
   readonly asset?: string;

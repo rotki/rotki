@@ -69,25 +69,21 @@ export function sortAndFilterManualBalance(
         }),
       );
 
-  const sorted
-    = orderByAttributes.length === 0
-      ? filtered
-      : [...filtered].sort((a, b) => compareByAttributes(a, b, orderByAttributes, ascending));
-
-  const total = filtered.reduce((acc, item) => {
-    const price = resolvers.resolveAssetPrice(item.asset);
+  let total = Zero;
+  const rows = filtered.map((balance) => {
+    const price = resolvers.resolveAssetPrice(balance.asset);
     if (price?.gt(0))
-      return acc.plus(price.times(item.amount));
+      total = total.plus(price.times(balance.amount));
 
-    return acc;
-  }, Zero);
+    return { ...balance, price };
+  });
+
+  if (orderByAttributes.length > 0)
+    rows.sort((a, b) => compareByAttributes(a, b, orderByAttributes, ascending));
 
   return {
-    data: sorted.slice(offset, offset + limit).map(balance => ({
-      ...balance,
-      price: resolvers.resolveAssetPrice(balance.asset),
-    })),
-    found: sorted.length,
+    data: rows.slice(offset, offset + limit),
+    found: rows.length,
     limit: -1,
     total: balances.length,
     totalValue: total,
