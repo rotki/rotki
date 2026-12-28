@@ -68,9 +68,6 @@ def test_query_info_version_when_up_to_date(rotkehlchen_api_server: APIServer) -
     expected_version = '1.1.0'
     rotki = rotkehlchen_api_server.rest_api.rotkehlchen
 
-    def patched_get_system_spec() -> dict[str, Any]:
-        return {'rotkehlchen': f'v{expected_version}'}
-
     def patched_get_latest_release(_klass: Any) -> tuple[str, str]:
         return expected_version, f'https://github.com/rotki/rotki/releases/tag/{expected_version}'
     release_patch = patch(
@@ -78,8 +75,8 @@ def test_query_info_version_when_up_to_date(rotkehlchen_api_server: APIServer) -
         patched_get_latest_release,
     )
     version_patch = patch(
-        'rotkehlchen.utils.version_check.get_system_spec',
-        patched_get_system_spec,
+        'rotkehlchen.utils.version_check.get_rotki_version',
+        return_value=f'v{expected_version}',
     )
 
     with version_patch, release_patch:

@@ -1,8 +1,8 @@
 import shutil
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from pathlib import Path
 from shutil import copyfile
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 from unittest.mock import patch
 
 import pytest
@@ -23,11 +23,32 @@ from rotkehlchen.tests.utils.globaldb import patch_for_globaldb_upgrade_to
 from rotkehlchen.types import Price, Timestamp
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Generator
 
     from rotkehlchen.assets.asset import EvmToken
     from rotkehlchen.globaldb.migrations.manager import MigrationRecord
     from rotkehlchen.utils.upgrades import UpgradeRecord
+
+
+PACKAGED_GLOBALDB: Final = Path(__file__).resolve().parents[2] / 'data' / GLOBALDB_NAME
+
+
+def _backup_from_disk(source: Path, destination: rsqlite.Connection) -> None:
+    with closing(rsqlite.connect(
+            database=source,
+            check_same_thread=False,
+            isolation_level=None,
+    )) as disk_conn:
+        disk_conn.backup(destination)
+
+
+@pytest.fixture(scope='session', name='globaldb_template')
+def fixture_globaldb_template() -> Generator[rsqlite.Connection]:
+    """Snapshot the packaged database once per worker, before migrations or test mutations."""
+    with closing(rsqlite.connect(':memory:', check_same_thread=False, isolation_level=None)) as db:
+        _backup_from_disk(PACKAGED_GLOBALDB, db)
+        db.execute('PRAGMA query_only=ON')
+        yield db
 
 
 @pytest.fixture(name='generatable_user_ethereum_tokens')
@@ -118,6 +139,7 @@ def create_globaldb(
 
 def _initialize_fixture_globaldb(
         custom_globaldb,
+        template: rsqlite.Connection | None,
         tmpdir_factory,
         sql_vm_instructions_cb: int,
         reload_user_assets,
@@ -132,13 +154,10 @@ def _initialize_fixture_globaldb(
         use_in_memory_globaldb,
         globaldb_cached_statements,
 ) -> tuple[GlobalDBHandler, Path]:
-    # clean the previous resolver memory cache, as it
-    # may have cached results from a discarded database
-    root_dir = Path(__file__).resolve().parent.parent.parent
-    if custom_globaldb is None:  # no specific version -- normal test
-        source_db_path = root_dir / 'data' / GLOBALDB_NAME
-    else:
-        source_db_path = root_dir / 'tests' / 'data' / custom_globaldb
+    source_db_path = (
+        PACKAGED_GLOBALDB if custom_globaldb is None else
+        Path(__file__).resolve().parents[1] / 'data' / custom_globaldb
+    )
     new_data_dir = Path(tmpdir_factory.mktemp('test_data_dir'))
     new_global_dir = new_data_dir / GLOBALDIR_NAME
     new_global_dir.mkdir(parents=True, exist_ok=True)
@@ -160,15 +179,10 @@ def _initialize_fixture_globaldb(
                     sql_vm_instructions_cb=sql_vm_instructions_cb,
                     cached_statements=cached_statements,
                 )
-                disk_conn = rsqlite.connect(
-                    database=source_db_path,
-                    check_same_thread=False,
-                    isolation_level=None,
-                )
-                try:
-                    disk_conn.backup(connection._conn)
-                finally:
-                    disk_conn.close()
+                if template is None:
+                    _backup_from_disk(source_db_path, connection._conn)
+                else:
+                    template.backup(connection._conn)
                 return connection, False
 
             stack.enter_context(patch(
@@ -221,6 +235,7 @@ def _initialize_fixture_globaldb(
 
 @pytest.fixture(name='globaldb')
 def fixture_globaldb(
+        request: pytest.FixtureRequest,
         custom_globaldb,
         tmpdir_factory,
         sql_vm_instructions_cb,
@@ -236,7 +251,16 @@ def fixture_globaldb(
         use_in_memory_globaldb,
         globaldb_cached_statements,
 ):
+    template = None
+    if (
+            use_in_memory_globaldb is True and
+            custom_globaldb is None and
+            request.config.getoption('no_globaldb_template') is False
+    ):
+        template = request.getfixturevalue('globaldb_template')
+
     globaldb, new_data_dir = _initialize_fixture_globaldb(
+        template=template,
         custom_globaldb=custom_globaldb,
         tmpdir_factory=tmpdir_factory,
         sql_vm_instructions_cb=sql_vm_instructions_cb,
