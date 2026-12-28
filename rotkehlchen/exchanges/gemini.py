@@ -69,9 +69,10 @@ from rotkehlchen.types import (
     AssetAmount,
     ExchangeAuthCredentials,
     Timestamp,
+    TimestampMS,
 )
 from rotkehlchen.user_messages import AuthFailure, BadData, NetworkFailure
-from rotkehlchen.utils.misc import ts_now_in_ms, ts_sec_to_ms
+from rotkehlchen.utils.misc import ts_now_in_ms
 from rotkehlchen.utils.mixins.cacheable import cache_response_timewise
 from rotkehlchen.utils.mixins.lockable import protect_with_lock
 from rotkehlchen.utils.serialization import jsonloads_dict, jsonloads_list
@@ -510,10 +511,6 @@ class Gemini(ExchangeInterface, SignatureGeneratorMixin):
             symbol_events: list[SwapEvent] = []
             for entry in gemini_trades:
                 try:
-                    timestamp = deserialize_timestamp(entry['timestamp'])
-                    if timestamp > end_ts:
-                        break
-
                     if (unique_id := str(entry['tid'])) in processed_ids:
                         continue  # Skip already processed trade
 
@@ -526,7 +523,7 @@ class Gemini(ExchangeInterface, SignatureGeneratorMixin):
                         rate=deserialize_price(entry['price']),
                     )
                     symbol_events.extend(create_swap_events(
-                        timestamp=ts_sec_to_ms(timestamp),
+                        timestamp=TimestampMS(deserialize_timestamp(entry['timestampms'])),
                         location=self.location,
                         spend=spend,
                         receive=receive,
@@ -594,8 +591,7 @@ class Gemini(ExchangeInterface, SignatureGeneratorMixin):
         movements: list[AssetMovement | HistoryEvent] = []
         for entry in result:
             try:
-                timestamp = deserialize_timestamp(entry['timestampms'])
-                timestamp = Timestamp(int(timestamp / 1000))
+                timestamp = TimestampMS(deserialize_timestamp(entry['timestampms']))
                 asset = asset_from_gemini(entry['currency'])
                 if entry['type'] == 'Reward':
                     amount = deserialize_fval_force_positive(entry['amount'])
@@ -605,7 +601,7 @@ class Gemini(ExchangeInterface, SignatureGeneratorMixin):
                             unique_id=str(entry['eid']),
                         ),
                         sequence_index=0,
-                        timestamp=ts_sec_to_ms(timestamp),
+                        timestamp=timestamp,
                         location=LOCATION_GEMINI,
                         location_label=self.name,
                         event_type=HistoryEventType.RECEIVE,
@@ -628,7 +624,7 @@ class Gemini(ExchangeInterface, SignatureGeneratorMixin):
                     )
 
                 movements.extend(create_asset_movement_with_fee(
-                    timestamp=ts_sec_to_ms(timestamp),
+                    timestamp=timestamp,
                     location=LOCATION_GEMINI,
                     event_subtype=deserialize_asset_movement_event_type(transfer_type),
                     asset=asset,
