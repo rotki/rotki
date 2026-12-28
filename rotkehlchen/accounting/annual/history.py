@@ -12,10 +12,12 @@ from rotkehlchen.accounting.annual.history_pairs import (
 )
 from rotkehlchen.accounting.annual.history_staking import consolidation, validator_movements
 from rotkehlchen.accounting.annual.types import UNPAIRED_CONVERSION, Movement
+from rotkehlchen.accounting.cost_basis.bitcoin_fork import exclude_shared_bitcoin_history
 from rotkehlchen.accounting.cost_basis.ordering import order_evm_blocks
 from rotkehlchen.accounting.eigenlayer import get_accounting_events
 from rotkehlchen.concurrency import checkpoint
 from rotkehlchen.constants import ZERO
+from rotkehlchen.constants.timing import BTC_BCH_FORK_TS
 from rotkehlchen.db.constants import HistoryMappingState
 from rotkehlchen.db.eth2 import DBEth2
 from rotkehlchen.db.filtering import HistoryEventFilterQuery
@@ -37,8 +39,10 @@ from rotkehlchen.types import Timestamp
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+    from rotkehlchen.accounting.cost_basis.bitcoin_fork import SharedBitcoinTransfer
     from rotkehlchen.accounting.eigenlayer import EigenpodMove
     from rotkehlchen.db.dbhandler import DBHandler
+    from rotkehlchen.fval import FVal
     from rotkehlchen.history.events.structures.base import HistoryBaseEntry
 
 
@@ -86,7 +90,7 @@ def _classify(event: HistoryBaseEntry, incoming: bool) -> tuple[str, str, str]:
         if subtype == HistoryEventSubType.SPAM:
             return 'spam', 'exclude', ''
         if subtype == HistoryEventSubType.REFUND:
-            return 'refund', 'neutral', ''
+            return 'refund', 'review', ''
     else:
         if subtype == HistoryEventSubType.PAYMENT:
             return 'payment', 'payment', ''
@@ -239,6 +243,23 @@ def iter_movements(
             return
 
         order_evm_blocks(cursor, events)
+        mirrored: set[int] = set()
+        ambiguous: set[int] = set()
+        if start < BTC_BCH_FORK_TS and ignored.isdisjoint({'BTC', 'BCH'}):
+            transfers: dict[int, SharedBitcoinTransfer] = {}
+            residuals: dict[int, FVal] = {}
+            filtered = exclude_shared_bitcoin_history(cursor, events, transfers, residuals)
+            # A partial match can split a payment across several wallets. A one-sided
+            # annual posting cannot express this, so retain every leg for reconciliation.
+            ambiguous = set(residuals)
+            for transfer in transfers.values():
+                ambiguous.update(transfer.event_ids())
+            if filtered is not events:
+                kept = {event.identifier for event in filtered}
+                mirrored = {
+                    event.identifier for event in events if event.identifier is not None and
+                    event.identifier not in kept and event.identifier not in ambiguous
+                }
         labels = get_single_exchange_labels(cursor=cursor, database=database)
         generated = set(DBHistoryEvents.get_event_mapping_states(
             cursor, location=None, mapping_state=HistoryMappingState.PROFIT_ADJUSTMENT,
@@ -306,6 +327,13 @@ def iter_movements(
         assert event.identifier is not None
         if (leg := legs.get(event.identifier)) is None:
             continue
+        if event.identifier in mirrored:
+            leg = replace(
+                leg, category='shared Bitcoin history', treatment='exclude', payment_tx='',
+                problem='Shared Bitcoin history is already included on the parent chain.',
+            )
+        elif event.identifier in ambiguous:
+            leg = replace(leg, problem='Reconcile the shared Bitcoin transfer across addresses.')
         if leg.matched_ref in boundary_refs and leg.treatment == 'transfer':
             leg = replace(leg, boundary_transfer=True)
         if isinstance(event, EthDepositEvent | EthWithdrawalEvent) and not leg.problem:

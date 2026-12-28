@@ -2,7 +2,7 @@
 from dataclasses import replace
 from typing import TYPE_CHECKING, Final
 
-from rotkehlchen.accounting.annual.quantities import adjust_units
+from rotkehlchen.accounting.annual.quantities import adjust_units, sum_units
 from rotkehlchen.accounting.annual.types import UNPAIRED_CONVERSION
 from rotkehlchen.constants import ZERO
 from rotkehlchen.errors.misc import InputError
@@ -27,6 +27,9 @@ class Receipts:
         self.pool_custody = pool_custody
         self.units: dict[Bucket, str] = {}
         self._shares: dict[Bucket, dict[str, FVal]] = {}
+        # Only needed while several share classes coexist in one custody position.
+        self._principal: dict[Bucket, dict[str, FVal]] = {}
+        self._corrections: dict[str, tuple[Bucket, str]] = {}
         self.unverified: set[Bucket] = set()
         self._wrappers: dict[Bucket, Bucket] = {}
         self._owners: dict[Bucket, Bucket] = {}
@@ -66,6 +69,7 @@ class Receipts:
         if (unit := self.units.pop(account, None)) is not None:
             del self._wrappers[account._replace(protocol=None, asset=unit)]
         if self.outstanding(account) == {}:
+            self._principal.pop(account, None)
             for asset in self._shares.pop(account):
                 del self._owners[account._replace(protocol=None, asset=asset)]
 
@@ -76,6 +80,30 @@ class Receipts:
         if (shares := self.outstanding(account)) is not None and len(shares) == 1:
             return next(iter(shares.items()))
         return None
+
+    def redemption(self, account: Bucket, leg: Movement, principal: FVal) -> FVal:
+        """Return the principal represented by the actual token and fraction surrendered."""
+        asset = leg.wrapped_asset
+        if (
+            leg.wrapped_amount is None or
+            (shares := self._shares.get(account, {}).get(asset, ZERO)) == ZERO
+        ):
+            return principal
+
+        if (amounts := self._principal.get(account)) is not None:
+            principal = amounts.get(asset, ZERO)
+        if leg.wrapped_amount >= shares:
+            return principal
+        return principal * leg.wrapped_amount / shares
+
+    def reconciled(self, account: Bucket) -> bool:
+        """A last manual debit cannot leave one token's principal behind another token."""
+        if (amounts := self._principal.get(account)) is None:
+            return True
+        return all(
+            (amount == ZERO) == (self._shares[account].get(asset, ZERO) == ZERO)
+            for asset, amount in amounts.items()
+        )
 
     def _bind(self, account: Bucket, asset: str) -> None:
         key = account._replace(protocol=None, asset=asset)
@@ -109,7 +137,20 @@ class Receipts:
         if remaining < ZERO:
             raise InputError(f'Movement {leg.ref} exceeds the recorded receipt units')
         shares[asset] = remaining
+        self._corrections[leg.ref] = account, asset
         return account, delta
+
+    def correct_principal(self, account: Bucket, leg: Movement, outgoing: bool) -> bool:
+        """A transfer changing shared principal must name the affected receipt adjustment."""
+        if (amounts := self._principal.get(account)) is None:
+            return True
+        if (
+            (owner := self._corrections.get(leg.matched_ref)) is None or
+            owner[0] != account or owner[1] not in amounts
+        ):
+            return False
+        amounts[owner[1]] = adjust_units(amounts[owner[1]], leg.amount, remove=outgoing)
+        return amounts[owner[1]] >= ZERO
 
     def attribute(self, leg: Movement) -> Movement:
         """Only effective earlier pairs in this wallet may redirect receipt-token payments."""
@@ -168,6 +209,13 @@ class Receipts:
             if shares and asset not in shares and not self.pool_custody:
                 return 'A second receipt token requires pooled custody.'
             self._bind_shares(account, asset)
+            if (
+                account not in self._principal and
+                (other := self.balance(account)) is not None and other[0] != asset
+            ):
+                self._principal[account] = {other[0]: principal}
+            if (amounts := self._principal.get(account)) is not None:
+                amounts[asset] = adjust_units(amounts.get(asset, ZERO), leg.amount)
             shares = self._shares.setdefault(account, {})
             shares[asset] = adjust_units(shares.get(asset, ZERO), leg.wrapped_amount)
             return None
@@ -176,6 +224,20 @@ class Receipts:
             return 'No recorded units for this receipt token.'
         if leg.wrapped_amount > shares[asset]:
             return 'Redemption exceeds the recorded receipt-token quantity.'
+        if (
+            leg.wrapped_amount < shares[asset] and
+            leg.amount < self.redemption(account, leg, principal)
+        ):
+            return 'Reconcile the unrecovered share of principal.'
+        if (amounts := self._principal.get(account)) is not None:
+            if sum_units(amounts.values()) != principal or asset not in amounts:
+                return 'Reconcile principal adjustments across multiple receipt tokens.'
+            amounts[asset] = adjust_units(amounts[asset], leg.amount, remove=True)
+            if shares[asset] == leg.wrapped_amount:
+                if amounts.pop(asset) != ZERO:
+                    return 'All shares were redeemed. Reconcile the unrecovered principal.'
+                if len(amounts) == 1:
+                    del self._principal[account]
         shares[asset] = adjust_units(shares[asset], leg.wrapped_amount, remove=True)
         outstanding = any(v != ZERO for v in shares.values())
         if not outstanding and leg.amount < principal:

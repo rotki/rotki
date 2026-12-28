@@ -8,14 +8,17 @@ from typing import TYPE_CHECKING, Any, Final, NamedTuple
 
 from rotkehlchen.accounting.cost_basis.lots import serialize_quantity
 from rotkehlchen.accounting.cost_basis.pools import ASSET_MOVEMENT_TRANSIT_LOCATION
+from rotkehlchen.chain.bitcoin.bch.utils import force_address_to_legacy_address
 from rotkehlchen.concurrency import checkpoint
 from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.constants.assets import A_EUR
 from rotkehlchen.errors.misc import InputError
 from rotkehlchen.fval import FVal
-from rotkehlchen.history.forks import ASSET_FORKS, AssetFork, pending_forks
+from rotkehlchen.history.forks import ASSET_FORKS, AssetFork, is_prefork_bch, pending_forks
+from rotkehlchen.locations.constants import LOCATION_BITCOIN_CASH
+from rotkehlchen.types import TimestampMS
 
-from .adjustments import adjustments, insert_adjustments, native_overlaps
+from .adjustments import adjustments, correction_conflicts, insert_adjustments
 from .decisions import Decisions
 from .lots import AnnualLots
 from .opening import Opening, check_rollover, number, read_opening
@@ -32,7 +35,7 @@ if TYPE_CHECKING:
     from rotkehlchen.tasks.historical_balances import Bucket
 
 
-HISTORY_VERSION: Final = 4
+HISTORY_VERSION: Final = 5
 
 
 class _PendingSwap(NamedTuple):
@@ -60,6 +63,9 @@ class AnnualJournal:
         self.lots = AnnualLots()
         self.arrivals: dict[Bucket, tuple[int, FVal]] = {}
         self.positions: defaultdict[Bucket, FVal] = defaultdict(FVal)
+        self.native_positions: defaultdict[Bucket, FVal] | None = None
+        self.split_credits: set[tuple[int, Bucket, FVal]] = set()
+        self.cash_addresses: dict[str, str] = {}
         self.outstanding: defaultdict[str, FVal] = defaultdict(FVal)
         self.journal: list[dict[str, Any]] = []
         self.issues: list[dict[str, Any]] = []
@@ -68,6 +74,7 @@ class AnnualJournal:
         self.missing_prices: set[tuple[str, int]] = set()
         self.csv_prices: set[tuple[str, int]] = set()
         self.fixed_decisions: set[str] = set()
+        self.confirmed_splits: set[str] = set()
 
     def issue(self, ref: str, message: str) -> None:
         self.issues.append({'ref': ref, 'message': message, 'blocking': True})
@@ -113,11 +120,51 @@ class AnnualJournal:
                 self.lots.restore_acb_totals(pool, prior_cost.amount, prior_cost.carry)
                 entry['cost'] = serialize_quantity(prior_cost.carry)
 
+    def prepare_splits(
+            self,
+            forks: list[AssetFork],
+            legs: list[Movement],
+            confirmed: set[str],
+            previous: dict[str, Any] | None,
+    ) -> None:
+        """Use native holdings at the split even if the journal groups custody by pool."""
+        self.confirmed_splits = confirmed
+        if self.pool_custody:
+            self.native_positions = defaultdict(FVal)
+        if previous and previous.get('pool_custody'):
+            held = {pos['pool'] for pos in previous['positions']}
+            for fork in forks:
+                if any(
+                    fork.parent in (mapping['asset'], mapping['pool']) and mapping['pool'] in held
+                    for mapping in previous.get('effective_mappings', ())
+                ):
+                    self.issue(
+                        'opening', f'Supply native {fork.parent} holdings before the split.',
+                    )
+        if any(fork.child == 'BCH' for fork in forks):
+            for leg in legs:
+                if leg.bucket.location == LOCATION_BITCOIN_CASH and (
+                    address := leg.bucket.location_label
+                ):
+                    self.cash_addresses[force_address_to_legacy_address(address)] = address
+
     def inherit_fork(self, fork: AssetFork) -> None:
         """Inherit the parent's moving average before any activity at the split instant."""
-        for index, (source, child) in enumerate(fork.destinations(self.positions)):
-            if (amount := self.positions[source]) <= ZERO:
+        positions = self.positions if self.native_positions is None else self.native_positions
+        for index, (source, target) in enumerate(fork.destinations(positions)):
+            if (amount := positions[source]) < ZERO:
+                self.issue(f'fork:{fork.child}', 'Reconcile native holdings before the split.')
                 continue
+            if amount == ZERO:
+                continue
+            child = target
+            if target.location == LOCATION_BITCOIN_CASH and target.location_label and (
+                address := self.cash_addresses.get(target.location_label)
+            ):
+                child = target._replace(location_label=address)
+            bucket = self._custody_key(child)
+            assert bucket is not None
+            self.split_credits.add((fork.timestamp // 1000, bucket, amount))
             pool = self.opening.pool(source.asset)
             if (held := self.lots.amount_remaining(pool)) <= ZERO:
                 self.issue(f'fork:{fork.child}', f'Missing {pool} basis at the chain split.')
@@ -163,7 +210,10 @@ class AnnualJournal:
         destination = self._custody_key(movement.destination)
         pool = self.opening.pool(movement.bucket.asset)
         amount = movement.amount
-        if amount == ZERO and movement.category == 'validator consolidation':
+        if (
+            amount == ZERO and treatment != 'exclude' and
+            movement.category == 'validator consolidation'
+        ):
             assert source is not None
             if (amount := self.positions[source]) <= ZERO:
                 self.issue(movement.ref, 'Missing principal for validator consolidation.')
@@ -191,16 +241,10 @@ class AnnualJournal:
             if (principal := self.positions[source]) <= ZERO:
                 self.issue(movement.ref, 'No recorded principal for this protocol withdrawal.')
             else:
-                if (
-                    (receipt := self.receipts.balance(source)) is not None and
-                    receipt[0] == movement.wrapped_asset and receipt[1] is not None and
-                    movement.wrapped_amount is not None and
-                    ZERO < movement.wrapped_amount < receipt[1]
-                ):
-                    principal = principal * movement.wrapped_amount / receipt[1]
-                    if amount < principal:
-                        self.issue(movement.ref, 'Reconcile the unrecovered share of principal.')
-                if principal < amount:
+                principal = self.receipts.redemption(source, movement, principal)
+                if principal <= ZERO:
+                    self.issue(movement.ref, 'Reconcile the principal for this receipt token.')
+                elif principal < amount:
                     movement = replace(movement, amount=principal)
                     excess = adjust_units(amount, principal, remove=True)
                     amount = principal
@@ -217,6 +261,22 @@ class AnnualJournal:
                 'receipt_delta': serialize_quantity(delta),
             }
         elif treatment != 'exclude':
+            if (
+                self.split_credits and not generated and
+                destination is not None and source is None and
+                (movement.timestamp, destination, amount) in self.split_credits and
+                not movement.additional and movement.ref not in self.confirmed_splits
+            ):
+                self.issue(
+                    movement.ref, 'This credit matches a chain split. Exclude the duplicate or '
+                    'confirm a separate credit with an explicit override or additional=true.',
+                )
+            if self.native_positions is not None:
+                for native, debit in ((movement.source, True), (movement.destination, False)):
+                    if native is not None:
+                        self.native_positions[native] = adjust_units(
+                            self.native_positions[native], amount, remove=debit,
+                        )
             if movement.problem and not movement.generated_profit:
                 self.issue(movement.ref, movement.problem)
             if treatment == 'review':
@@ -245,6 +305,14 @@ class AnnualJournal:
                         unit=self.opening.pool(movement.wrapped_asset) == pool,
                 ):
                     self.issue(movement.ref, message)
+
+            if treatment not in ('opening', 'principal_in', 'principal_out'):
+                for bucket, outgoing in ((source, True), (destination, False)):
+                    if (
+                        bucket is not None and bucket.protocol and
+                        not self.receipts.correct_principal(bucket, movement, outgoing)
+                    ):
+                        self.issue(movement.ref, 'Identify the receipt adjustment via after_ref.')
 
             if source is not None:
                 if (
@@ -286,8 +354,9 @@ class AnnualJournal:
                     pnl = FVal(basis.num.copy_negate())
                 elif treatment == 'payment':
                     if quote.price is None:
-                        self.missing_prices.add((pool, movement.timestamp))
-                        self.issue(movement.ref, f'Missing EUR quote {pool} at {movement.timestamp}')  # noqa: E501
+                        asset = _price_asset(movement, self.opening)
+                        self.missing_prices.add((asset, movement.timestamp))
+                        self.issue(movement.ref, f'Missing EUR quote {asset} at {movement.timestamp}')  # noqa: E501
                     else:
                         proceeds = value_at(amount, quote.price)
                         pnl = proceeds - basis
@@ -325,8 +394,9 @@ class AnnualJournal:
                 elif treatment in ('income', 'grant', 'donation') and rate is not None:
                     pnl = proceeds = value_at(amount, rate)
                 if rate is None:
-                    self.missing_prices.add((pool, movement.timestamp))
-                    self.issue(movement.ref, f'Missing EUR quote {pool} at {movement.timestamp}')
+                    asset = _price_asset(movement, self.opening)
+                    self.missing_prices.add((asset, movement.timestamp))
+                    self.issue(movement.ref, f'Missing EUR quote {asset} at {movement.timestamp}')
                 else:
                     self.lots.acquire(
                         bucket=pool,
@@ -451,6 +521,8 @@ class AnnualJournal:
         quantities: defaultdict[str, FVal] = defaultdict(FVal)
         for bucket, amount in self.positions.items():
             shares = self.receipts.outstanding(bucket)
+            if not self.receipts.reconciled(bucket):
+                self.issue(f'close:{bucket.asset}', 'Reconcile principal for each receipt token.')
             if amount == ZERO:
                 if shares:
                     self.issue(f'close:{bucket.asset}', 'Receipt tokens remain without principal.')
@@ -544,6 +616,12 @@ class AnnualJournal:
         }
 
 
+def _price_asset(leg: Movement, opening: Opening) -> str:
+    if is_prefork_bch(leg.bucket.location, leg.bucket.asset, TimestampMS(leg.timestamp * 1000)):
+        return opening.pool('BTC')
+    return opening.pool(leg.bucket.asset)
+
+
 def replay(
         opening: Opening,
         movements: Iterable[Movement],
@@ -567,13 +645,12 @@ def replay(
     corrections = (
         list(adjustments(data, opening)) if (data := inputs.get('adjustments_csv')) else []
     )
-    overlaps = native_overlaps(legs, corrections)
+    imported_matches: dict[str, str] = {}
     if entries := inputs.get('kusama'):
         from .kusama import check_kusama_duplicates, kusama_movements
 
         imported = kusama_movements(entries=entries, start=start, end=end)
-        for ref, original in check_kusama_duplicates(imported, legs + corrections).items():
-            overlaps[ref] = {original}
+        imported_matches = check_kusama_duplicates(imported, legs + corrections)
         legs.extend(imported)
         if not corrections:
             legs.sort(key=lambda leg: leg.timestamp)
@@ -583,6 +660,7 @@ def replay(
     keys.update((opening.pool(bucket.asset), end) for bucket in opening.positions)
     prices = manual_quotes(inputs)
     manual = {(entry['asset'], entry['timestamp']) for entry in prices}
+    confirmed = set(decisions.overrides)
     resolved = []
     seen: set[str] = set()
     excluded: set[str] = set()
@@ -596,6 +674,7 @@ def replay(
             raise InputError(f'Duplicate, out-of-period or non-positive movement {leg.ref}')
         seen.add(leg.ref)
         pool = opening.pool(leg.bucket.asset)
+        quote_asset = _price_asset(leg, opening)
         resolved.append(decision := decisions.resolve(leg))
         treatment = leg.treatment if decision is None else decision['treatment']
         if treatment == 'exclude':
@@ -607,10 +686,10 @@ def replay(
                     duplicates.add(leg.ref)
         # Keep manual observations even where a posting needs only carrying cost.
         if leg.manual_price is None and (
-            (pool, leg.timestamp) in manual or leg.ref in decisions.settlements or
+            (quote_asset, leg.timestamp) in manual or leg.ref in decisions.settlements or
             treatment not in ('expense', 'transfer', 'exclude', 'receipt_units', 'swap_out')
         ):
-            keys.add((pool, leg.timestamp))
+            keys.add((quote_asset, leg.timestamp))
         keys.add((pool, end))
 
     forks = [
@@ -627,6 +706,10 @@ def replay(
         same_pool_swap=inputs.get('same_pool_swap', 'carry'),
         pool_custody=inputs.get('pool_custody', False),
     )
+    if forks:
+        book.prepare_splits(
+            forks, legs, confirmed, None if 'opening_change_reason' in inputs else previous,
+        )
     book.fixed_decisions = decisions.fixed_refs | {
         ref for ref, settlement in decisions.settlements.items() if settlement['fee_booked']
     }
@@ -635,24 +718,6 @@ def replay(
     }
     for ref in sorted(duplicates):
         book.issue(ref, 'Duplicate native posting. Exclude the duplicate event before approval.')
-    replaced: set[str] = set()
-    for correction in corrections:
-        ref = correction.ref
-        matches = overlaps.get(ref, set())
-        if correction.additional:
-            if correction.matched_ref not in matches:
-                raise InputError('An additional posting needs an exact match via after_ref.')
-        elif matches and ref not in excluded:
-            available = (matches & excluded) - replaced
-            if correction.matched_ref in available:
-                replaced.add(correction.matched_ref)
-            elif not correction.matched_ref and len(matches) == len(available) == 1:
-                replaced.update(available)
-            else:
-                book.issue(
-                    ref, f'Correction duplicates {min(matches)}. Exclude one entry or '
-                    'confirm a separate posting with after_ref and additional=true.',
-                )
     book.seed(start)
     opening_changes = None
     if 'opening_change_reason' in inputs:
@@ -662,22 +727,30 @@ def replay(
     for movement, decision in zip(legs, resolved, strict=True):
         while forks and forks[0].timestamp <= movement.timestamp * 1000:
             book.inherit_fork(forks.pop(0))
+            if not forks:
+                book.native_positions = None
         checkpoint()
         leg = book.receipts.attribute(movement)
         if leg.manual_price is not None:
             quote = Quote(leg.manual_price, 'Adjustment')
         else:
             quote = book.prices.get(
-                (opening.pool(leg.bucket.asset), leg.timestamp), Quote(None, ''),
+                (_price_asset(leg, opening), leg.timestamp), Quote(None, ''),
             )
         if leg.ref in decisions.settlements and quote.price is None:
-            book.missing_prices.add((opening.pool(leg.bucket.asset), leg.timestamp))
+            book.missing_prices.add((_price_asset(leg, opening), leg.timestamp))
             book.issue(leg.ref, 'Missing price for invoice settlement.')
         book.apply(leg, decisions.reconcile(leg, decision, quote.price), quote)
 
     for fork in forks:
         book.inherit_fork(fork)
 
+    if corrections:
+        for ref, message in correction_conflicts(
+                legs, corrections, excluded, imported_matches, opening, book.pool_custody,
+                book.split_credits,
+        ):
+            book.issue(ref, message)
     decisions.check_references()
     report = book.close(valuation, end)
     if opening_changes is not None:
@@ -790,7 +863,7 @@ def calculate(
         'opening_assets': sorted(assets | closing),
         'history_digest': _digest(
             legs, include_payments=bool(inputs.get('payments')), start=start, end=end,
-            ignored=ignored,
+            ignored=ignored, version=HISTORY_VERSION,
         ),
         'history_version': HISTORY_VERSION,
     }

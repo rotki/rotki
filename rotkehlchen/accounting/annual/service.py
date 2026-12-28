@@ -245,7 +245,12 @@ def _check_movement(
     if (
             not isinstance(pool, str) or not pool or
             (source is None and destination is None) or
-            (amount := _nonnegative(entry, 'amount')) == ZERO
+            ((amount := _nonnegative(entry, 'amount')) == ZERO and not (
+                entry['treatment'] == 'exclude' and
+                entry.get('original_category') == 'validator consolidation' and
+                entry.get('original_treatment') == 'transfer' and entry.get('reason') and
+                source is not None and destination is not None
+            ))
     ):
         raise AnnualCloseConflict('Annual close report has an invalid journal movement')
 
@@ -555,7 +560,9 @@ def _read_parent(
         )
         _restore_history_checks(detail['report'], checks)
         checks.append(HistoryCheck.from_revision(detail))
-        recognized.update(key for key, _ in recognized_sources(detail['report']))
+        recognized.update(
+            key for key, _ in recognized_sources(detail['report'], detail['inputs'])
+        )
         if ancestor == parent_id:
             return detail['report']
     raise AnnualCloseConflict('Missing approved opening')
@@ -633,7 +640,7 @@ def calculate_revision(
     report.pop(_CHECKSUM_KEY, None)
     if recognized:
         for ref in dict.fromkeys(
-            ref for key, ref in recognized_sources(report) if key in recognized
+            ref for key, ref in recognized_sources(report, inputs) if key in recognized
         ):
             report['issues'].append({
                 'ref': ref, 'blocking': True,
@@ -646,7 +653,13 @@ def calculate_revision(
         ]
     else:
         for check in checks:
-            if check.current_digest(database) != check.digest:
+            if check.version != engine.HISTORY_VERSION:
+                report['issues'].append({
+                    'ref': 'opening', 'blocking': True,
+                    'message': f'The {check.year} close used older accounting rules. '
+                    'Recalculate it or reconcile the opening with replacement schedules.',
+                })
+            elif check.current_digest(database) != check.digest:
                 report['issues'].append({
                     'ref': 'opening', 'blocking': True,
                     'message': f'History for {check.year} has changed. Check for events moved '
@@ -802,13 +815,16 @@ def approve_revision(
             raise AnnualCloseConflict(f'Annual close revision {identifier} is already approved')
         if detail['parent_id'] is not None:
             _read_parent(cursor, detail['year'], detail['parent_id'], seals, recognized, checks)
-            if any(key in recognized for key, _ in recognized_sources(detail['report'])):
+            if any(
+                key in recognized
+                for key, _ in recognized_sources(detail['report'], detail['inputs'])
+            ):
                 raise AnnualCloseConflict('A linked year already recognized this entry')
 
     _restore_history_checks(detail['report'], checks)
     checks.append(HistoryCheck.from_revision(detail))
-    if checks[-1].version != engine.HISTORY_VERSION:
-        raise AnnualCloseConflict('Recalculate this draft to verify the current accounting rules.')
+    if any(check.version != engine.HISTORY_VERSION for check in checks):
+        raise AnnualCloseConflict('Recalculate or reconcile the close under current rules.')
 
     with _verified_write(database, access, checks) as cursor:
         if (current := _revision_row(cursor, identifier)) != row:

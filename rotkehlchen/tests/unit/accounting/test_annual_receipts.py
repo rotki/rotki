@@ -38,6 +38,7 @@ def test_frozen_receipt_units_and_pooled_principal(globaldb) -> None:
     inputs = {
         'year': 2024,
         'pool_custody': True,
+        'prices': [{'asset': 'ETH', 'timestamp': _START + 3, 'price': '1', 'reason': 'Sale'}],
         'overrides_csv': (
             'ref,treatment,reason\nshare,receipt_units,Spent shares\n'
             'refund,receipt_units,Partial refund'
@@ -58,10 +59,10 @@ def test_frozen_receipt_units_and_pooled_principal(globaldb) -> None:
                  wrapped_asset='DAI', wrapped_amount=FVal(4)),
     ], inputs, _START, _START + 4)
     assert not [issue for issue in report['issues'] if issue['blocking']]
-    assert report['event_pnl'] == report['total_pnl'] == '0'
+    assert report['event_pnl'] == report['total_pnl'] == '10'
     assert report['positions'][0]['receipt_amount'] == '8.5'
     assert report['positions'][0]['receipt_asset'] == 'BTC'
-    assert report['positions'][0]['amount'] == '70'
+    assert report['positions'][0]['amount'] == '80'
     assert report['positions'][1]['amount'] == '80'
     assert read_opening({'pool_custody': True}, report).receipts == {_VAULT: ('BTC', FVal('8.5'))}
     _check_journal(report, 'cost', 2024)
@@ -275,3 +276,33 @@ def test_multiple_receipts_never_hide_units_at_close(
                  wrapped_asset='DAI', wrapped_amount=ONE),
     ], {'pool_custody': group}, 1, 2)
     assert any(i['blocking'] and error in i['message'] for i in report['issues'])
+
+
+@pytest.mark.parametrize('other_first', [False, True])
+def test_redemption_uses_only_its_receipt_principal(globaldb, other_first: bool) -> None:
+    """An independent deposit before redemption must not absorb the redeemed vault's gain."""
+    deposit = Movement(
+        'deposit', _START, FVal(50), _WALLET, _VAULT, 'deposit', 'principal_in',
+        wrapped_asset='DAI', wrapped_amount=FVal(5),
+    )
+    other = Movement(
+        'other', _START + (1 if other_first else 3), FVal(100), _WALLET, _VAULT,
+        'deposit', 'principal_in', wrapped_asset='BTC', wrapped_amount=FVal(10),
+    )
+    redemption = Movement(
+        'redeem', _START + 2, FVal(60), _VAULT, _WALLET, 'redeem', 'principal_out',
+        wrapped_asset='DAI', wrapped_amount=FVal(5),
+    )
+    report = replay(
+        opening=Opening(positions={_WALLET: (FVal(150), ONE)}),
+        movements=[deposit, other, redemption] if other_first else [deposit, redemption, other],
+        inputs={'pool_custody': True, 'prices': [{
+            'asset': 'ETH', 'timestamp': _START + 2, 'price': '1000', 'reason': 'Statement',
+        }]},
+        start=_START, end=_START + 4,
+    )
+    assert report['issues'] == []
+    assert report['total_pnl'] == '10000'
+    assert read_opening({'pool_custody': True}, report).receipts == {_VAULT: ('BTC', FVal(10))}
+    assert next(row for row in report['positions'] if row['protocol'])['amount'] == '100'
+    _check_journal(report, 'cost', 2024)

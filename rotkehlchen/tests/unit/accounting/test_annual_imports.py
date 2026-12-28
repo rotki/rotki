@@ -1,10 +1,12 @@
 import json
+from dataclasses import replace
 from hashlib import sha256
 from typing import Any, Final
 from unittest.mock import patch
 
 import pytest
 
+from rotkehlchen.accounting.annual.adjustments import correction_conflicts
 from rotkehlchen.accounting.annual.engine import calculate, history_digest, replay
 from rotkehlchen.accounting.annual.imports import preview
 from rotkehlchen.accounting.annual.opening import Opening, read_opening
@@ -26,6 +28,21 @@ _PAYMENT: Final = {
     'ref': 'receipt', 'timestamp': 1704067202, 'amount': '1', 'asset': 'ETH',
     'address': 'A', 'location': 'ethereum', 'tx_hash': _RECEIPT.payment_tx,
 }
+
+
+def test_repeated_fills_have_independent_replacements() -> None:
+    legs = [replace(_RECEIPT, ref=f'fill:{idx}') for idx in range(1500)]
+    corrections = [
+        replace(leg, ref=f'replace:{leg.ref}', matched_ref=leg.ref) for leg in legs
+    ]
+    corrections.append(replace(corrections[0], ref='second replacement'))
+    assert list(correction_conflicts(
+        legs, corrections, {leg.ref for leg in legs}, {}, Opening(), False, set(),
+    )) == [(
+        'second replacement',
+        ('Correction duplicates fill:0. Exclude one entry or confirm a separate posting '
+        'with after_ref and additional=true.'),
+    )]
 
 
 def test_invalid_or_unrelated_rows_skip_history(database) -> None:

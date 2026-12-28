@@ -69,7 +69,9 @@ def csv_rows(data: str, required: set[str], name: str) -> Iterator[tuple[int, di
                 raise InputError(f'Unexpected field count in {name} row {reader.line_num}')
             yield reader.line_num, {
                 key: unescape_csv_text(value) if (
-                    name == 'positions' and 'pool' in row and key in ('address', 'protocol')
+                    name == 'positions' and 'pool' in row and key in (
+                        'address', 'protocol', 'asset', 'pool', 'receipt_asset',
+                    )
                 ) else value if key in ('ref', 'after_ref') else value.strip()
                 for key, value in row.items()
             }
@@ -176,7 +178,9 @@ class Opening:
                 self.map_asset(unescape_csv_text(row['asset']), unescape_csv_text(target))
                 has_mappings = True
                 continue
-            asset = self.identifier(row['asset'])
+            asset = self.identifier(
+                unescape_csv_text(row['asset']) if 'carry' in row else row['asset'],
+            )
             amount = number(row['amount'], f'costs row {index} amount')
             # A closed pool in an exported schedule keeps its historical name even if the
             # asset now maps to a different pool for new activity.

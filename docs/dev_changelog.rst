@@ -39,6 +39,15 @@ block order when available. Verified EigenPod withdrawals and queued claims use 
 same ownership checks as historical balances. Changes to the journal, including
 its order, require a fresh draft.
 
+Annual close history version 5 requires recalculation of older drafts.
+Recalculate older linked approvals or provide a reconciled replacement
+opening. Refunds require review. Split credits and manual adjustments are
+checked for duplicate postings, including under pooled custody. Mirrored
+pre-split Bitcoin payments count once. Redemptions use the principal of
+the specific receipt token. A Kusama block on one network cannot span
+multiple linked years. Excluded validator consolidations need no opening
+principal. Exported asset names retain their original spelling on reimport.
+
 Swaps within one pool realize zero PnL. The optional ``same_pool_swap`` policy
 carries the outgoing basis by default (``carry``) or uses the receipt price (``market``).
 Clients can combine ``prices_csv`` with individual quotes, opt into bounded

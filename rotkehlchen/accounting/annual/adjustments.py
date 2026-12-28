@@ -104,30 +104,79 @@ def adjustments(data: str, opening: Opening) -> Iterator[Movement]:
         raise InputError(f'Missing incoming trades for {", ".join(sorted(pairs))}')
 
 
-def native_overlaps(
+def correction_conflicts(
         legs: list[Movement],
         corrections: list[Movement],
-) -> dict[str, set[str]]:
-    """Match actual custody effects, including either side of a native transfer."""
-    if not corrections:
-        return {}
+        excluded: set[str],
+        imported: dict[str, str],
+        opening: Opening,
+        pool_custody: bool,
+        split_credits: set[tuple[int, Bucket, FVal]],
+) -> Iterator[tuple[str, str]]:
+    """Index each posting once, even when many equal fills share the same second."""
+    type Effect = tuple[int, Bucket, FVal, bool]
 
-    def effects(leg: Movement) -> Iterator[tuple[int, Bucket, FVal, bool]]:
-        if leg.source is not None:
-            yield leg.timestamp, leg.source, leg.amount, True
-        if leg.destination is not None:
-            yield leg.timestamp, leg.destination, leg.amount, False
+    def effects(leg: Movement) -> Iterator[Effect]:
+        for outgoing, bucket in ((True, leg.source), (False, leg.destination)):
+            if bucket is not None:
+                yield (
+                    leg.timestamp,
+                    bucket._replace(asset=opening.pool(bucket.asset)) if pool_custody else bucket,
+                    leg.amount, outgoing,
+                )
 
-    candidates: defaultdict[tuple[int, Bucket, FVal, bool], set[str]] = defaultdict(set)
-    for correction in corrections:
-        for effect in effects(correction):
-            candidates[effect].add(correction.ref)
-    matches: defaultdict[str, set[str]] = defaultdict(set)
+    matches: dict[Effect, dict[str, None]] = {
+        effect: {} for correction in corrections for effect in effects(correction)
+    }
+    manual = {leg.ref for leg in corrections}
     for leg in legs:
+        if leg.ref in manual:
+            continue
         for effect in effects(leg):
-            for ref in candidates.get(effect, ()):
-                matches[ref].add(leg.ref)
-    return matches
+            if (group := matches.get(effect)) is not None:
+                group[leg.ref] = None
+
+    replaced: set[str] = set()
+    posted: dict[Effect, str] = {}
+    for leg in corrections:
+        if leg.ref in excluded:
+            continue
+        anchor = leg.matched_ref
+        groups = [matches[key] for key in effects(leg) if matches[key]]
+        if leg.ref in imported:
+            groups.append({imported[leg.ref]: None})
+        if groups:
+            if leg.additional:
+                if not all(anchor in group for group in groups):
+                    raise InputError('An additional posting needs an exact match via after_ref.')
+                continue
+            candidate = anchor if anchor in groups[0] else next(iter(groups[0]))
+            if (
+                candidate in excluded and candidate not in replaced and
+                (not anchor or anchor == candidate) and
+                all(candidate in group and (anchor != '' or len(group) == 1) for group in groups)
+            ):
+                replaced.add(candidate)
+            else:
+                yield leg.ref, (
+                    f'Correction duplicates {candidate}. Exclude one entry or '
+                    'confirm a separate posting with after_ref and additional=true.'
+                )
+            continue
+
+        matched = False
+        for key in effects(leg):
+            prior = posted.setdefault(key, leg.ref)
+            if prior != leg.ref or (leg.source is None and key[:3] in split_credits):
+                matched = True
+            if prior != leg.ref and not leg.additional:
+                yield leg.ref, (
+                    f'Correction duplicates {prior}. Remove it or confirm a separate '
+                    'posting with additional=true.'
+                )
+                break
+        if leg.additional and not matched:
+            raise InputError('An additional posting needs a matching entry.')
 
 
 def insert_adjustments(legs: list[Movement], corrections: list[Movement]) -> list[Movement]:

@@ -54,13 +54,27 @@ class HistoryCheck:
         )
 
 
-def recognized_sources(report: dict[str, Any]) -> Iterator[tuple[str, str]]:
+def recognized_sources(
+        report: dict[str, Any],
+        inputs: dict[str, Any],
+) -> Iterator[tuple[str, str]]:
     """Include both sides of collapsed pairs. Each in-transit posting owns only its own side."""
+    # A block has a single timestamp. Even older revisions retain the confirmed index
+    # in the import, including for grants whose journal records only the extrinsic hash.
+    blocks = {
+        f"kusama:{item['network']}:{item['kind']}:{item['reference']}": (
+            f"ksm:block:{item['network']}:"
+            f"{(item.get('extrinsic_index') or item['reference']).partition('-')[0]}"
+        )
+        for item in inputs.get('kusama', ())
+    }
     for row in report['journal']:
         if row['treatment'] in ('opening', 'exclude') or not row.get('group'):
             continue
         ref = row['ref']
         if row.get('native_asset') == 'KSM' and row['group'].lower().startswith('ksm'):
+            if (block := blocks.get(ref)) is not None:
+                yield block, ref
             key = kusama_group_key(row['group'], ref)
             if key.startswith('ksm0x'):
                 # The network fee and the transfer can share an extrinsic.

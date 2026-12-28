@@ -15403,6 +15403,8 @@ asynchronous tasks.
    Derived fees and rewards may share the same source record.
    Linked closes check both database IDs and transaction or group references with
    their sequence numbers. Kusama rewards are identified by network and event
+   index. All imported entries for a block on one network must fall in the
+   same year, even when one import uses an extrinsic hash and another an event
    index. Reimporting a posting from a linked year can therefore block approval.
    Restore ignored opening or closing assets, their mapped pools and outstanding
    receipt tokens before approval. A bank position uses a stable ``bank-`` account
@@ -15413,13 +15415,23 @@ asynchronous tasks.
    Chain splits create a neutral acquisition at the parent's moving average
    immediately before events at the split time. The historical balance fork
    rules determine the destination, including existing pre-split BCH history.
+   Mirrored pre-split Bitcoin payments count once. Unpaired Bitcoin Cash
+   history before the split uses Bitcoin prices. Reconcile ambiguous transfers
+   between wallets before approval. Even with pooled custody, only native
+   parent units generate a split. If prior pooling obscures the native holdings,
+   supply a reconciled opening with native positions. Exclude an identical
+   credit at the split time or confirm a separate credit with a reasoned
+   override for native history or ``additional=true`` for a manual entry.
+
    A verified transfer spanning the year boundary
    carries the departing units in transit until the matching arrival. A linked
    position retains the verified ``arrival_timestamp`` through intervening
    years. Opening CSVs alone cannot establish a future arrival. Validator
    consolidations transfer the booked principal to the destination validator.
+   An excluded consolidation needs a reason and transfers no principal.
    Generated profit adjustments require an explicit decision for each entry.
-   Check these against opening principal before recognizing income.
+   Check these against opening principal before recognizing income. Review
+   refunds explicitly, including whether they reverse a booked expense.
 
    A draft checks copied decisions against the latest approved close of the same
    year and any additional revision selected with ``compare_to``. A changed source
@@ -15428,8 +15440,9 @@ asynchronous tasks.
    the corrected receipt again. Preserve whitespace in ``ref`` and ``after_ref``.
 
    Linked revisions verify history back to the last independent opening.
-   Correct a changed year and roll it forward again, or document a reconciled
-   replacement opening. An adjustment freezes the current digests of earlier
+   Earlier approvals remain readable. For a changed year or a close made under
+   older accounting rules, recalculate and roll it forward again, or document
+   a reconciled replacement opening. An adjustment freezes the current digests of earlier
    linked years in ``reconciled_history``, oldest first. Approval and subsequent
    rollovers check this baseline for later edits. Duplicate posting checks
    still cover all linked years after an adjustment.
@@ -15494,8 +15507,11 @@ asynchronous tasks.
    treatment. A ``receipt_units`` event cannot have an invoice settlement.
 
    Multiple receipt tokens for the same protocol, account and underlying asset
-   can coexist during the year only with ``pool_custody`` enabled. Principal is
-   pooled, but each receipt token keeps its own unit balance. A custody position
+   can coexist during the year only with ``pool_custody`` enabled. Each receipt
+   token keeps its own principal and unit balance. A partial redemption releases
+   principal in proportion to the units surrendered for that token. When several
+   receipt tokens are open, link a manual principal correction to the corresponding
+   ``receipt_units`` entry using ``after_ref``. A custody position
    can carry only one receipt token into the next opening. More than one outstanding
    non-unit-equivalent receipt type on that position blocks approval.
 
@@ -15511,9 +15527,12 @@ asynchronous tasks.
    Exclude the original before booking a replacement. For a genuinely separate
    posting with the same details, explicitly set the optional CSV field
    ``additional`` to ``true``. The same overlap check applies to native history
-   with the same timestamp, custody bucket, amount and direction. An additional
-   posting must name the matching ``after_ref``. A single excluded native match
-   can be replaced without an anchor.
+   with the same timestamp, custody bucket, amount and direction. This check
+   uses the mapped bucket when custody is pooled. An additional posting matching
+   native or imported history must name the matching ``after_ref``. A single
+   excluded native match can be replaced without an anchor. Changing the reason
+   does not distinguish two manual postings with the same effect. For a separate
+   second posting, set ``additional=true`` on that row.
 
    Both reviewed lists can be included in one calculation. They apply only to
    this year. A subsequent year's opening carries forward the resulting balances
