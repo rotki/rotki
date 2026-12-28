@@ -2980,14 +2980,18 @@ def test_summary_default_spend_rule_stays_disposal_while_fee_subtypes_classify_a
     _assert_breakdowns_reconcile(summary)
 
 
-def test_summary_single_snapshot_isolates_concurrent_reset(database: DBHandler) -> None:
-    """`query_pnl_report_summary` reads stale marker, settings, rules, rows, and issues from a
-    single deferred read transaction snapshot, so a concurrent cost-basis reset cannot produce
-    zero PnL with `health.stale=False`."""
+@pytest.mark.parametrize('query', ['summary', 'realized', 'cost_basis'])
+def test_pnl_snapshot_isolates_concurrent_reset(
+        database: DBHandler,
+        query: Literal['summary', 'realized', 'cost_basis'],
+) -> None:
+    """A reset between the stale check and the row reads must not show empty, current data."""
+    from rotkehlchen.accounting.cost_basis import pnl, report
+
     add_nontaxable_receive_rule(database)
     add_accounting_rule(database, HistoryEventType.SPEND)
 
-    run_cost_basis(
+    purchase, sale = run_cost_basis(
         database=database,
         events=[
             make_evm_event(Timestamp(TS_2025_JAN - 600), HistoryEventType.RECEIVE, amount='1'),
@@ -2996,9 +3000,8 @@ def test_summary_single_snapshot_isolates_concurrent_reset(database: DBHandler) 
         price_map=lambda _asset, _to, ts: Price(FVal('100') if ts < TS_2025_JAN else FVal('200')),
     )
 
-    from rotkehlchen.accounting.cost_basis import report as report_module
-
-    original_get_unprocessed = report_module.get_unprocessed_from_ts
+    module = report if query == 'summary' else pnl
+    original_get_unprocessed = module.get_unprocessed_from_ts
     reset_done = False
     worker_errors: list[BaseException] = []
 
@@ -3011,12 +3014,7 @@ def test_summary_single_snapshot_isolates_concurrent_reset(database: DBHandler) 
             def _reset_in_other_thread() -> None:
                 try:
                     with database.user_write() as write_cursor:
-                        write_cursor.execute('DELETE FROM event_cost_basis')
-                        database.set_static_cache(
-                            write_cursor=write_cursor,
-                            name=DBCacheStatic.STALE_COST_BASIS_FROM_TS,
-                            value='0',
-                        )
+                        database.wipe_cost_basis(write_cursor)
                 except BaseException as exc:
                     worker_errors.append(exc)
 
@@ -3026,21 +3024,30 @@ def test_summary_single_snapshot_isolates_concurrent_reset(database: DBHandler) 
             assert not worker.is_alive()
         return result
 
+    filters = HistoryEventFilterQuery.make(from_ts=TS_2025_JAN)
     with patch.object(
-        report_module,
-        'get_unprocessed_from_ts',
-        side_effect=get_unprocessed_then_concurrent_reset,
+        module, 'get_unprocessed_from_ts', side_effect=get_unprocessed_then_concurrent_reset,
     ):
-        summary = query_pnl_report_summary(
-            database=database,
-            filter_query=HistoryEventFilterQuery.make(from_ts=TS_2025_JAN),
-        )
+        if query == 'summary':
+            summary = query_pnl_report_summary(database, filters)
+            assert summary['health']['stale'] is False
+            assert summary['totals']['taxable_pnl'] == '100'
+            assert summary['totals']['num_events'] == 1
+        elif query == 'realized':
+            realized = query_realized_pnl(database, filters, group_by=None)
+            assert realized['stale'] is False
+            assert realized['total_realized_pnl'] == '100'
+            assert realized['breakdown'][0]['num_events'] == 1
+        else:
+            basis = pnl.query_events_cost_basis(database, [sale])
+            assert basis['stale'] == []
+            disposal, = basis['entries'][str(sale)]
+            assert disposal['realized_pnl'] == '100'
+            assert disposal['lots'][0]['acquisition']['identifier'] == purchase
 
     assert worker_errors == []
     assert reset_done is True
-    assert summary['health']['stale'] is False
-    assert summary['totals']['taxable_pnl'] == '100'
-    assert summary['totals']['num_events'] == 1
+    assert pnl.query_events_cost_basis(database, [sale])['stale'] == [sale]
 
 
 def test_summary_open_data_issues_follows_fiat_swap_leg_and_matched_movement_links(

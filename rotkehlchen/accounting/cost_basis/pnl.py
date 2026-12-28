@@ -322,7 +322,7 @@ def query_realized_pnl(
     evaluated_through_ts = evaluated_through_ts_ms(pnl_filter_query)
     groups: dict[str | None, tuple[FVal, FVal, FVal, set[int], set[int]]] = {}
     all_unpriced_events: set[int] = set()
-    with database.conn.read_ctx() as cursor:
+    with database.conn.read_snapshot_ctx() as cursor:
         is_stale = get_unprocessed_from_ts(cursor=cursor, database=database) is not None
         method = database.get_settings(cursor).cost_basis_method.serialize()
         for group_key, realized_pnl, taxfree_pnl, basis_removed, event_identifier in cursor.execute(  # noqa: E501
@@ -499,7 +499,7 @@ def query_events_cost_basis(
     entries: dict[str, list[dict[str, Any]]] = {}
     lots: list[dict[str, Any]] = []
     stale: list[int] = []
-    with database.conn.read_ctx() as cursor:
+    with database.conn.read_snapshot_ctx() as cursor:
         method = database.get_settings(cursor).cost_basis_method.serialize()
         unprocessed_from_ts = get_unprocessed_from_ts(cursor=cursor, database=database)
         for chunk, placeholders in get_query_chunks(data=event_identifiers):
