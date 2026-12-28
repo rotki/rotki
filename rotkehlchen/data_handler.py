@@ -35,6 +35,7 @@ from rotkehlchen.premium.backup_container import (
     decompress_entry,
     read_container,
 )
+from rotkehlchen.utils.atomic_export import atomic_export
 from rotkehlchen.utils.misc import timestamp_to_date, ts_now
 
 if TYPE_CHECKING:
@@ -444,16 +445,9 @@ class DataHandler:
         than the one supported.
         - SystemPermissionError if the DB file permissions are not correct
         - DataIntegrityError if the downloaded database fails the SQLite integrity check
+        - OSError if the local recovery copy cannot be written
         """
         log.info('Restore DB from remote backup')
-        # First make a backup of the DB we are about to replace
-        date = timestamp_to_date(ts=ts_now(), formatstr='%Y_%m_%d_%H_%M_%S', treat_as_local=True)
-        users_dir = self.data_directory / USERSDIR_NAME
-        shutil.copyfile(
-            users_dir / self.username / USERDB_NAME,
-            users_dir / self.username / f'rotkehlchen_db_{date}.backup',
-        )
-
         # Verify the downloaded plaintext DB before letting it overwrite the local one
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpdirname:  # needed on windows, see https://tinyurl.com/tmp-win-err  # noqa: E501
             tempdbpath = Path(tmpdirname) / 'remote.db'
@@ -463,4 +457,14 @@ class DataHandler:
             message = f'Downloaded database failed the integrity check: {integrity_error}'
             log.error(message)
             raise DataIntegrityError(message)
+
+        # A copy of the main file alone omits commits still in the WAL.
+        date = timestamp_to_date(ts=ts_now(), formatstr='%Y_%m_%d_%H_%M_%S', treat_as_local=True)
+        with atomic_export(self.db.user_data_dir / f'rotkehlchen_db_{date}.backup') as staged:
+            staged.close()  # SQLite opens the snapshot by path, including on Windows.
+            try:
+                self.db.conn.vacuum_into(Path(staged.name))
+            except sqlcipher.Error as e:  # pylint: disable=no-member
+                raise OSError(f'Failed to back up the local database: {e!s}') from e
+
         self.db.import_unencrypted(user_db)
