@@ -68,10 +68,16 @@ class _ImportContext:
     parents: dict[EVMTxHash, Timestamp] = field(default_factory=dict)
 
 
+def _validate_db_integer(value: int) -> None:
+    """Unsigned RPC fields stored as SQLite INTEGER must fit in a signed 64-bit column."""
+    if not 0 <= value < 2**63:
+        raise DeserializationError('Transaction or receipt integer is out of range.')
+
+
 def _validate_receipt_log_values(logs: list[dict[str, Any]]) -> None:
     """Validate receipt log fields that DBEvmTx.add_or_ignore_receipt_data deserializes."""
     for log_entry in logs:
-        _ = log_entry['logIndex']
+        _validate_db_integer(log_entry['logIndex'])
         hexstring_to_bytes(log_entry['data'])
         deserialize_evm_address(log_entry['address'])
 
@@ -326,7 +332,15 @@ class EvmTransactionsImporter:
         ):
             raise DeserializationError('Incomplete or mismatched transaction and receipt.')
 
-        deserialize_int_from_hex_or_int(raw.get('type', '0x0'), location='receipt data insertion')
+        _validate_db_integer(deserialize_int_from_hex_or_int(
+            raw.get('type', '0x0'), location='receipt data insertion',
+        ))
+        if existing is None:
+            _validate_db_integer(tx.block_number)
+            _validate_db_integer(tx.nonce)
+            if tx.authorization_list:
+                _validate_db_integer(tx.authorization_list[-1].nonce)
+
         contract_address = (
             deserialize_evm_address(raw['contractAddress']) if raw['contractAddress'] else None
         )

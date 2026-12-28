@@ -41,6 +41,7 @@ from rotkehlchen.types import (
     ChainID,
     EvmInternalTransaction,
     EvmTransaction,
+    EvmTransactionAuthorization,
     Timestamp,
     deserialize_evm_tx_hash,
 )
@@ -1029,6 +1030,40 @@ def test_csv_mid_file_error_accounting_redaction_and_page_limit() -> None:
             (TOKEN_HEADER + TOKEN_ROW).encode(), ACCOUNT, 0, redacted_report, ChainID.ETHEREUM,
         ) == {}
     assert redacted_report.errors == ['Row 2: Invalid row data.']
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[ACCOUNT]])
+@pytest.mark.parametrize('field', ['type', 'logIndex', 'nonce', 'authorization', 'blockNumber'])
+def test_csv_rpc_integer_overflow(ethereum_manager: EthereumManager, field: str) -> None:
+    """One out-of-range RPC integer must not roll back the other parents in the batch."""
+    overflow = 2**63
+    tx = EvmTransaction(**_parent())
+    receipt = _receipt()
+    if field == 'type':
+        receipt['type'] = hex(overflow)
+    elif field == 'logIndex':
+        receipt['logs'] = [{'logIndex': overflow, 'address': ROUTER, 'data': '0x', 'topics': []}]
+    elif field == 'nonce':
+        tx = replace(tx, nonce=overflow)
+    elif field == 'authorization':
+        tx = replace(tx, authorization_list=[EvmTransactionAuthorization(overflow, ROUTER)])
+    else:
+        tx = replace(tx, block_number=overflow)
+        receipt['blockNumber'] = overflow
+
+    valid = make_evm_tx_hash()
+    with patch.object(ethereum_manager.node_inquirer, 'get_transactions_by_hash', return_value=[
+        (EvmTransaction(**_parent(valid)), _receipt(valid)), (tx, receipt),
+    ]):
+        result = EvmTransactionsImporter(ethereum_manager, ACCOUNT).import_csv([(
+            ETH_HEADER + ETH_ROW.replace(str(HASH), str(valid)) +
+            ETH_ROW.replace(str(BLOCK), str(tx.block_number))
+        ).encode()])
+
+    assert result.failed_hashes == [str(HASH)]
+    assert result.fetched == result.files[0].failed == result.files[0].imported == 1
+    with ethereum_manager.transactions.database.conn.read_ctx() as cursor:
+        assert list(cursor.execute('SELECT tx_hash FROM evm_transactions')) == [(valid,)]
 
 
 @pytest.mark.parametrize('ethereum_accounts', [[ACCOUNT]])
