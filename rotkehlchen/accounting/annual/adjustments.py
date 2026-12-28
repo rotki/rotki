@@ -9,7 +9,7 @@ from rotkehlchen.errors.misc import InputError
 from rotkehlchen.locations.types import deserialize_location_identifier
 from rotkehlchen.tasks.historical_balances import Bucket
 
-from .opening import csv_rows, number
+from .opening import csv_rows, custody_label, number
 from .types import Movement
 
 if TYPE_CHECKING:
@@ -64,8 +64,8 @@ def adjustments(data: str, opening: Opening) -> Iterator[Movement]:
         if opening.pool(asset) == 'EUR' and price is not None and price != ONE:
             raise InputError(f'Invalid EUR price in adjustments row {line}')
         bucket = Bucket(
-            location=deserialize_location_identifier(row['location']),
-            location_label=row['address'] or None,
+            location=(location := deserialize_location_identifier(row['location'])),
+            location_label=custody_label(location, row['address']),
             protocol=row['protocol'] or None,
             asset=asset,
         )
@@ -74,8 +74,8 @@ def adjustments(data: str, opening: Opening) -> Iterator[Movement]:
             if not row.get('to_location') or price is not None:
                 raise InputError(f'Expected a destination and no price in adjustments row {line}')
             destination = Bucket(
-                location=deserialize_location_identifier(row['to_location']),
-                location_label=row.get('to_address') or None,
+                location=(location := deserialize_location_identifier(row['to_location'])),
+                location_label=custody_label(location, row.get('to_address')),
                 protocol=row.get('to_protocol') or None,
                 asset=opening.identifier(row.get('to_asset') or asset),
             )

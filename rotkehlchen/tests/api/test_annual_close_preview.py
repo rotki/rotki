@@ -1,5 +1,6 @@
 import json
 import logging
+from hashlib import sha256
 from http import HTTPStatus
 from io import BytesIO
 from typing import TYPE_CHECKING, Any, Final
@@ -102,6 +103,9 @@ def test_annual_close_payment_preview(
             )
             assert (event_id := history.add_history_event(write_cursor=cursor, event=event))
             candidates.append({
+                'source_digest': sha256(json.dumps((
+                    (), 'payment received', 'income', event.notes_or_auto() or '',
+                )).encode()).hexdigest(),
                 'ref': f'{event.group_identifier}:{index}:{event_id}', 'asset': 'ETH',
                 'amount': amount, 'address': _ACCOUNT, 'timestamp': _START,
             })

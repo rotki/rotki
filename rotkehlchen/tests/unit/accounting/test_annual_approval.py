@@ -212,3 +212,36 @@ def test_linked_kusama_summary_and_reward(database: DBHandler) -> None:
         kusama=[_entry(timestamp=31536000, network='asset_hub')],
         prices=[_quote(31536000, '20', 'KSM')],
     )
+
+
+@pytest.mark.parametrize('explicit_pool', [False, True])
+def test_legacy_fork_requires_native_evidence(database: DBHandler, explicit_pool: bool) -> None:
+    _blocked(
+        database, 'native ETH', year=2016, pool_custody=True,
+        mappings=[{'asset': 'legacy', 'pool': 'ETH'}],
+        positions_csv=(
+            'location,address,asset,amount,eur cost basis' + (',pool' if explicit_pool else '') +
+            '\nkraken,A,legacy,3,200' + (',ETH' if explicit_pool else '')
+        ),
+        costs_csv='asset,avg cost,original avg cost,amount,depreciated\nETH,200,200,3,false',
+    )
+
+
+def test_negative_fork_constituent(database: DBHandler) -> None:
+    _blocked(
+        database, 'native holdings', year=2017, pool_custody=True, **_BTC_OPENING,
+        mappings=[{'asset': A_WBTC.identifier, 'pool': 'BTC'}],
+        adjustments_csv=(
+            f'{_HEADER}\n1483228801,kraken,acct,,{A_WBTC.identifier},2,out,,cost,neutral,Debit'
+        ),
+    )
+
+
+def test_manual_evm_custody_identity(database: DBHandler) -> None:
+    row = f'1,ethereum,{TEST_ADDR1},,ETH,2,in,2000,grant,income,Grant'
+    other = row.replace(TEST_ADDR1, str(TEST_ADDR1).lower())
+    _blocked(database, 'duplicates', adjustments_csv=f'{_HEADER}\n{row}\n{other}')
+    close = _approve(database, adjustments_csv=(
+        f'{_HEADER}\n{row}\n{other}'.replace('ethereum', 'kraken')
+    ))
+    assert len(close['report']['positions']) == 2

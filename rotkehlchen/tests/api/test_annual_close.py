@@ -736,6 +736,8 @@ def test_compare_annual_revisions(rotkehlchen_api_server: APIServer) -> None:
     assert comparison['changes'] == [{
         'kind': 'asset', 'name': 'ETH', 'change': 'updated', 'amount': '0', 'cost': '0',
         'loss': '4', 'reversal': '0', 'carry': '-4', 'outstanding': '4', 'event_pnl': '0',
+        'before_price': '', 'before_price_source': '',
+        'after_price': '8', 'after_price_source': 'Manual: Closing price',
     }]
     changed = _calculate(
         rotkehlchen_api_server,

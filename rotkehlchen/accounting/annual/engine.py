@@ -8,10 +8,12 @@ from typing import TYPE_CHECKING, Any, Final, NamedTuple
 
 from rotkehlchen.accounting.cost_basis.lots import serialize_quantity
 from rotkehlchen.accounting.cost_basis.pools import ASSET_MOVEMENT_TRANSIT_LOCATION
+from rotkehlchen.assets.asset import Asset
 from rotkehlchen.chain.bitcoin.bch.utils import force_address_to_legacy_address
 from rotkehlchen.concurrency import checkpoint
 from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.constants.assets import A_EUR
+from rotkehlchen.errors.asset import UnknownAsset
 from rotkehlchen.errors.misc import InputError
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.forks import ASSET_FORKS, AssetFork, is_prefork_bch, pending_forks
@@ -35,7 +37,7 @@ if TYPE_CHECKING:
     from rotkehlchen.tasks.historical_balances import Bucket
 
 
-HISTORY_VERSION: Final = 6
+HISTORY_VERSION: Final = 7
 
 
 class _PendingSwap(NamedTuple):
@@ -156,11 +158,26 @@ class AnnualJournal:
     def inherit_fork(self, fork: AssetFork) -> None:
         """Inherit the parent's moving average before any activity at the split instant."""
         positions = self.positions if self.native_positions is None else self.native_positions
-        for index, (source, target) in enumerate(fork.destinations(positions)):
-            if (amount := positions[source]) < ZERO:
-                self.issue(f'fork:{fork.child}', 'Reconcile native holdings before the split.')
+        parent_pool = self.opening.pool(fork.parent)
+        known_assets = {fork.parent}
+        for constituent, units in positions.items():
+            if units == ZERO or self.opening.pool(constituent.asset) != parent_pool:
                 continue
-            if amount == ZERO:
+            if units < ZERO:
+                self.issue(f'fork:{fork.child}', 'Reconcile native holdings before the split.')
+                return
+            if constituent.asset not in known_assets:
+                try:
+                    Asset(constituent.asset).check_existence(query_packaged_db=False)
+                    known_assets.add(constituent.asset)
+                except UnknownAsset:
+                    self.issue(
+                        'opening', f'Supply native {fork.parent} holdings before the split.',
+                    )
+                    return
+
+        for index, (source, target) in enumerate(fork.destinations(positions)):
+            if (amount := positions[source]) == ZERO:
                 continue
             child = target
             if target.location == LOCATION_BITCOIN_CASH and target.location_label and (
@@ -494,7 +511,7 @@ class AnnualJournal:
                 wrapped_amount=None,
             )
             if self.derived_credits is not None:
-                self.derived_credits.append(replace(credit, ref=movement.ref))
+                self.derived_credits.append(credit)
             self.apply(credit, quote=quote, generated=True)
 
     def _position(self, bucket: Bucket, amount: FVal) -> dict[str, Any]:
@@ -766,9 +783,23 @@ def replay(
         book.inherit_fork(fork)
 
     if corrections:
-        # Match the generated yield using its native parent as the correction anchor.
+        # A non-adjacent redemption settles through a transit account. Match corrections
+        # at the actual wallet using the underlying receipt as the anchor.
         assert book.derived_credits is not None
-        legs.extend(book.derived_credits)
+        if book.derived_credits:
+            settlements = {
+                leg.source: leg for leg in legs if leg.source is not None and
+                leg.source.location == ASSET_MOVEMENT_TRANSIT_LOCATION
+            }
+            for credit in book.derived_credits:
+                if credit.destination is not None and (
+                    settlement := settlements.get(credit.destination)
+                ) is not None:
+                    legs.append(replace(
+                        credit, ref=settlement.ref, destination=settlement.destination,
+                    ))
+                else:
+                    legs.append(replace(credit, ref=credit.matched_ref))
         for ref, message in correction_conflicts(
                 legs, corrections, excluded, imported_matches, opening, book.pool_custody,
                 book.split_credits,

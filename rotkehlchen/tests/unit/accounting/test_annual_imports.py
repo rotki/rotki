@@ -25,6 +25,7 @@ _RECEIPT: Final = Movement(
     'receive', 'review', payment_tx='0x' + 'ab' * 32,
 )
 _PAYMENT: Final = {
+    'source_digest': sha256(json.dumps(((), 'receive', 'review', '')).encode()).hexdigest(),
     'ref': 'receipt', 'timestamp': 1704067202, 'amount': '1', 'asset': 'ETH',
     'address': 'A', 'location': 'ethereum', 'tx_hash': _RECEIPT.payment_tx,
 }
@@ -65,6 +66,7 @@ def test_review_and_confirm_annual_evidence(database) -> None:
             'payments_csv': f'customer,link\nprivate,ethereum:{_RECEIPT.payment_tx}',
         })
         assert payments['payments'][0]['candidates'] == [{
+            'source_digest': _PAYMENT['source_digest'],
             'ref': 'receipt', 'timestamp': 1704067202, 'amount': '1',
             'asset': 'ETH', 'address': 'A',
         }]

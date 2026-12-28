@@ -35,7 +35,7 @@ def test_opening_controls(globaldb) -> None:
 @pytest.mark.parametrize(('identifier', 'native'), [
     (A_WETH.identifier, A_WETH.identifier),
     (A_WETH.identifier.lower(), A_WETH.identifier),
-    ('legacy-wrapped-ether-symbol', 'ETH'),
+    ('legacy-wrapped-ether-symbol', 'legacy-wrapped-ether-symbol'),
 ])
 def test_five_column_opening_preserves_native_custody(
         globaldb,

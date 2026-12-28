@@ -134,8 +134,9 @@ def _receipts(legs: Iterable[Movement]) -> Iterator[tuple[_PaymentKey, Movement]
 def _candidate(leg: Movement) -> dict[str, str | int]:
     bucket = leg.bucket
     return {
-        **({'source_digest': sha256(json.dumps(leg.source_details).encode()).hexdigest()}
-           if leg.source_details else {}),
+        'source_digest': sha256(json.dumps((
+            leg.source_details, leg.category, leg.treatment, leg.notes,
+        )).encode()).hexdigest(),
         'ref': leg.ref,
         'asset': bucket.asset,
         'amount': serialize_quantity(leg.amount),

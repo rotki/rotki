@@ -398,6 +398,15 @@ def test_confirm_corrected_payment(database: DBHandler) -> None:
     with pytest.raises(InputError, match='no longer matches'):
         _draft(database, payments=[original], prices=[_quote(1)])
     assert selection() != original
+    for field, value in (
+        ('event_subtype', HistoryEventSubType.NONE), ('notes', 'New evidence'),
+    ):
+        copied = selection()
+        setattr(event, field, value)
+        with database.user_write() as cursor:
+            DBHistoryEvents(database).edit_history_event(cursor, event, mapping_state=None)
+        with pytest.raises(InputError, match='no longer matches'):
+            _draft(database, payments=[copied], prices=[_quote(1)])
     with database.user_write() as cursor:
         cursor.execute('UPDATE history_events SET amount=? WHERE identifier=?', ('2', identifier))
     revised = _approve(
@@ -941,3 +950,41 @@ def test_annual_access_tracks_profile_toggle(database: DBHandler) -> None:
         with database.user_write() as cursor:
             database.set_settings(cursor, ModifiableDBSettings(annual_close_enabled=enabled))
         assert database.annual_close_access is not previous
+
+
+@pytest.mark.parametrize('fee', [False, True])
+@pytest.mark.parametrize('lowercase', [False, True])
+def test_redemption_credit_identity(database: DBHandler, fee: bool, lowercase: bool) -> None:
+    events = [_event(
+        'redeem', HistoryEventType.SPEND, HistoryEventSubType.RETURN_WRAPPED,
+        asset=A_CETH, amount='5', tx_ref=(tx_hash := make_evm_tx_hash()), counterparty='lender',
+    )]
+    if fee:
+        events.append(_event(
+            'redeem', HistoryEventType.SPEND, HistoryEventSubType.FEE,
+            amount='0.1', index=1, tx_ref=tx_hash,
+        ))
+    events.append(_event(
+        'redeem', HistoryEventType.WITHDRAWAL, HistoryEventSubType.REDEEM_WRAPPED,
+        amount='60', tx_ref=tx_hash, counterparty='lender', index=len(events),
+    ))
+    _store(database, *events)
+    inputs = {
+        'principal_protocols': ['lender'], 'prices': [_quote(1, '1000')],
+        'positions_csv': (
+            'location,address,protocol,asset,amount,eur cost basis,receipt_asset,receipt_amount\n'
+            f'ethereum,{str(TEST_ADDR1).lower()},lender,ETH,100,1000,{A_CETH.identifier},10\n'
+            f'ethereum,{TEST_ADDR1},,ETH,1,1000,,'
+        ),
+        'costs_csv': _opening(101)['costs_csv'],
+    }
+    clean = _approve(database, **inputs)
+    assert clean['total_pnl'] == ('9900' if fee else '10000')
+    address = str(TEST_ADDR1).lower() if lowercase else TEST_ADDR1
+    duplicate = _draft(database, **inputs, adjustments_csv=(
+        'timestamp,location,address,protocol,asset,amount,direction,price,category,treatment,reason\n'
+        f'1,ethereum,{address},,ETH,10,in,1000,interest,income,yield'
+    ))
+    assert 'Correction duplicates redeem' in duplicate['report']['issues'][0]['message']
+    with pytest.raises(AnnualCloseConflict, match='blocking'):
+        approve_revision(database, duplicate['identifier'])

@@ -39,6 +39,12 @@ RECEIPT: Final = Movement(
 )
 
 
+def _expected_digest(leg: Movement) -> str:
+    return sha256(json.dumps((
+        leg.source_details, leg.category, leg.treatment, leg.notes,
+    )).encode()).hexdigest()
+
+
 def _selection(payment: dict[str, Any], index: int = 0) -> dict[str, Any]:
     return {
         'location': payment['location'], 'tx_hash': payment['tx_hash'],
@@ -97,7 +103,7 @@ def test_native_receipt_eligibility(database: DBHandler) -> None:
         'payments': [{
             'location': 'ethereum', 'tx_hash': EVM_TX, 'occurrences': 1,
             'candidates': [{
-                'source_digest': sha256(json.dumps(leg.source_details).encode()).hexdigest(),
+                'source_digest': _expected_digest(leg),
                 'ref': leg.ref, 'asset': 'ETH', 'amount': '0.000000000000000001',
                 'address': WALLET.location_label, 'timestamp': 1,
             } for leg in legs[1:3]],
@@ -140,9 +146,11 @@ def test_bitcoin_multiple_outputs(database: DBHandler) -> None:
             'location': 'bitcoin', 'tx_hash': BTC_TX, 'occurrences': 3,
             'candidates': [
                 {'ref': legs[1].ref, 'asset': 'BTC', 'amount': '0.01',
-                 'address': 'wallet-1', 'timestamp': 1},
+                 'address': 'wallet-1', 'timestamp': 1,
+                 'source_digest': _expected_digest(legs[1])},
                 {'ref': legs[2].ref, 'asset': 'BTC', 'amount': '0.02',
-                 'address': 'wallet-2', 'timestamp': 1},
+                 'address': 'wallet-2', 'timestamp': 1,
+                 'source_digest': _expected_digest(legs[2])},
             ],
         }],
         'skipped': 0, 'invalid': 0,
@@ -181,6 +189,7 @@ def test_explorer_and_explicit_references(host: str, location: str) -> None:
             'location': location, 'tx_hash': EVM_TX, 'occurrences': 2,
             'candidates': [{
                 'ref': 'receipt:1', 'asset': 'ETH', 'amount': '1',
+                'source_digest': _expected_digest(leg),
                 'address': WALLET.location_label, 'timestamp': 1,
             }],
         }],

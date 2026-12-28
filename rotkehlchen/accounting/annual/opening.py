@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 from io import StringIO
 from typing import TYPE_CHECKING, Any, Final
 
+from eth_utils import is_hex_address, to_checksum_address
+
 from rotkehlchen.accounting.annual.quantities import adjust_units
 from rotkehlchen.accounting.cost_basis.pools import ASSET_MOVEMENT_TRANSIT_LOCATION
 from rotkehlchen.assets.asset import Asset
@@ -16,6 +18,7 @@ from rotkehlchen.constants.assets import A_EUR
 from rotkehlchen.errors.asset import UnknownAsset
 from rotkehlchen.errors.misc import InputError
 from rotkehlchen.fval import FVal
+from rotkehlchen.locations.chains import is_evm_or_evmlike_location
 from rotkehlchen.locations.types import deserialize_location_identifier
 from rotkehlchen.tasks.historical_balances import Bucket
 
@@ -28,6 +31,13 @@ if TYPE_CHECKING:
 _HALF_CENT: Final = FVal('0.005')
 _MAX_UNIT_GAP: Final = FVal('0.0001')
 _RELATIVE_UNIT_GAP: Final = FVal('0.000001')
+
+
+def custody_label(location: str, label: str | None) -> str | None:
+    """Compare EVM addresses by identity, leaving exchange labels and other chains opaque."""
+    if label and is_evm_or_evmlike_location(location) and is_hex_address(label):
+        return to_checksum_address(label)
+    return label or None
 
 
 def number(value: str, name: str) -> FVal:
@@ -235,23 +245,15 @@ class Opening:
             asset = self.identifier(row['asset'])
             if row.get('pool'):
                 self.bind(asset, self.identifier(row['pool']))
-            elif (pool := self.pool(asset)) != asset:
-                # Legacy symbols have no native ID. A known token must keep its own custody
-                # until the journal applies the selected pooling policy.
-                try:
-                    asset = Asset(asset).check_existence(query_packaged_db=False).identifier
-                except UnknownAsset:
-                    asset = pool
-                else:
-                    self.bind(asset, pool)
 
+            location = (
+                ASSET_MOVEMENT_TRANSIT_LOCATION
+                if row['location'] == ASSET_MOVEMENT_TRANSIT_LOCATION else
+                deserialize_location_identifier(row['location'])
+            )
             bucket = Bucket(
-                location=(
-                    ASSET_MOVEMENT_TRANSIT_LOCATION
-                    if row['location'] == ASSET_MOVEMENT_TRANSIT_LOCATION else
-                    deserialize_location_identifier(row['location'])
-                ),
-                location_label=address or None,
+                location=location,
+                location_label=custody_label(location, address),
                 protocol=protocol or None,
                 asset=asset,
             )
@@ -285,7 +287,8 @@ class Opening:
         for row in previous['positions']:
             self.bind(row['asset'], row['pool'])
             bucket = Bucket(
-                row['location'], row['address'] or None, row['protocol'] or None, row['asset'],
+                row['location'], custody_label(row['location'], row['address']),
+                row['protocol'] or None, row['asset'],
             )
             self.positions[bucket] = (FVal(row['amount']), self.costs[row['pool']].average)
             if bucket.location == ASSET_MOVEMENT_TRANSIT_LOCATION and 'arrival_timestamp' in row:
