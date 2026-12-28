@@ -7598,6 +7598,11 @@ def test_aave_v2_supply_upgrade_without_new_events(
                 'DELETE FROM key_value_cache WHERE name=?',
                 (DBCacheStatic.AAVE_V2_SUPPLY_MIGRATION_TS.value,),
             )
+            # Reserve tracking was already checked before the principal split was stored.
+            cursor.execute(
+                "INSERT OR REPLACE INTO key_value_cache(name, value) "
+                "VALUES('aave_v2_supply_migration_ts', '1')",
+            )
             if via_backup:
                 cursor.execute('DELETE FROM cost_basis_checkpoints')
             else:

@@ -2411,6 +2411,13 @@ class _CostBasisPass:
                 realized_pnl=realized_pnl,
                 taxfree_pnl=taxfree_pnl,
                 is_taxable=taxable,
+                eth2_receive_breakdown=Eth2ReceiveBreakdown(
+                    principal_amount=(principal := event.amount - income),
+                    principal_basis=principal * basis,
+                    principal_lot_ids=(),
+                    reward_amount=income,
+                    reward_basis_per_unit=basis,
+                ) if income != event.amount else None,
                 basis_dependency_event_ids=() if swap_basis is None else swap_basis.dependency_event_ids,  # noqa: E501
                 swap_out_event_id=None if swap_basis is None else swap_basis.out_event_id,
                 pool_basis=None if swap_basis is None else swap_basis.pool_basis,
