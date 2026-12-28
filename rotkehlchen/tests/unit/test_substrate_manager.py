@@ -306,6 +306,56 @@ def test_set_malformed_websocket_endpoint(
     assert polkadot_manager.own_rpc_endpoint != endpoint
 
 
+@pytest.mark.parametrize('valid', [True, False])
+def test_replace_own_rpc_endpoint(polkadot_manager: SubstrateManager, valid: bool) -> None:
+    """Keep the original connection until a replacement has passed its checks."""
+    manager = _make_manager(polkadot_manager, SupportedBlockchain.POLKADOT, [])
+    original, replacement = [
+        MagicMock(
+            url=url,
+            system_chain=MagicMock(return_value=chain),
+            block_number=MagicMock(return_value=100),
+        ) for url, chain in (
+            ('https://first.node', 'Polkadot'),
+            ('https://second.node', 'Polkadot' if valid else 'Kusama'),
+        )
+    ]
+    with patch.object(manager, '_get_node_interface', side_effect=[original, replacement]):
+        manager.set_rpc_endpoint(original.url)
+        manager.set_rpc_endpoint(original.url)
+        if valid:
+            manager.set_rpc_endpoint(replacement.url)
+            active, closed = replacement, original
+        else:
+            with pytest.raises(RemoteError, match='unexpected chain'):
+                manager.set_rpc_endpoint(replacement.url)
+            active, closed = original, replacement
+
+    active.close.assert_not_called()
+    closed.close.assert_called_once_with()
+    assert manager.own_rpc_endpoint == active.url
+    assert manager.available_node_attributes_map[PolkadotNodeName.OWN].node_interface is active
+    assert manager.available_nodes_call_order[0][1].node_interface is active
+
+
+def test_cleared_own_rpc_ignores_pending_startup_connection(
+        polkadot_manager: SubstrateManager,
+) -> None:
+    manager = _make_manager(polkadot_manager, SupportedBlockchain.KUSAMA, [])
+    manager.own_rpc_endpoint = 'https://old.node'
+    endpoint = manager._get_node_endpoint(KusamaNodeName.OWN)
+    manager.set_rpc_endpoint('')
+    with patch.object(manager, '_get_node_interface', return_value=MagicMock(
+        url=endpoint,
+        system_chain=MagicMock(return_value='Kusama'),
+        block_number=MagicMock(return_value=100),
+    )):
+        manager._connect_node(KusamaNodeName.OWN, endpoint)
+
+    assert manager.available_nodes_call_order == []
+    assert manager.available_node_attributes_map == {}
+
+
 def test_close_closes_all_nodes(polkadot_manager: SubstrateManager) -> None:
     """Closing the manager closes every connected node, and also one whose connection
     was still being made at that time"""

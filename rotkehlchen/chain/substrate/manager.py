@@ -1,5 +1,6 @@
 import logging
 from functools import wraps
+from threading import Lock
 from time import monotonic
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 from urllib.parse import urlparse
@@ -158,6 +159,7 @@ class SubstrateManager(ChainManager[SubstrateAddress]):
         self.msg_aggregator = msg_aggregator
         self.connect_at_start = connect_at_start
         self.own_rpc_endpoint = own_rpc_endpoint
+        self._own_node_lock = Lock()
         self.available_node_attributes_map: DictNodeNameNodeAttributes = {}
         self.available_nodes_call_order: NodesCallOrder = []
         self.closed = False
@@ -224,7 +226,14 @@ class SubstrateManager(ChainManager[SubstrateAddress]):
         """Attempt to connect to a node in the background, logging a failure instead of
         raising it, since nobody waits on a connection made at start."""
         try:
-            self._connect_node_or_raise(node=node, endpoint=endpoint)
+            if not node.is_owned():
+                self._connect_node_or_raise(node=node, endpoint=endpoint)
+                return
+
+            with self._own_node_lock:
+                # The endpoint may have changed since this startup task was scheduled.
+                if self.own_rpc_endpoint and endpoint == self._get_node_endpoint(node):
+                    self._connect_node_or_raise(node=node, endpoint=endpoint)
         except RemoteError as e:
             log.warning(str(e))
 
@@ -235,7 +244,10 @@ class SubstrateManager(ChainManager[SubstrateAddress]):
         May raise:
         - RemoteError: connecting to the node failed, with the cause of that failure
         """
-        if node in self.available_node_attributes_map:
+        if (
+            (previous := self.available_node_attributes_map.get(node)) is not None and
+            previous.node_interface.url == endpoint
+        ):
             log.debug('%s already connected to %s at %s', self.chain, node, endpoint)
             return
 
@@ -261,6 +273,8 @@ class SubstrateManager(ChainManager[SubstrateAddress]):
         )
         self.available_node_attributes_map[node] = node_attributes
         self._set_available_nodes_call_order()
+        if previous is not None:
+            previous.node_interface.close()
         if self.closed:  # close() ran while connecting and may have missed this node
             node_interface.close()
 
@@ -618,19 +632,18 @@ class SubstrateManager(ChainManager[SubstrateAddress]):
             own_node = KusamaNodeName.OWN
         else:
             own_node = PolkadotNodeName.OWN
-        if endpoint == '':
-            log.debug(f'{self.chain} removing own node at endpoint: {self.own_rpc_endpoint}')
-            if (removed := self.available_node_attributes_map.pop(own_node, None)) is not None:
-                removed.node_interface.close()
-            self._set_available_nodes_call_order()
-            self.own_rpc_endpoint = ''
-            return
-
-        self._connect_node_or_raise(
-            node=own_node,
-            endpoint=self._format_own_rpc_endpoint(endpoint),
-        )
-        self.own_rpc_endpoint = endpoint
+        with self._own_node_lock:
+            if endpoint == '':
+                log.debug('%s removing own node at %s', self.chain, self.own_rpc_endpoint)
+                if (removed := self.available_node_attributes_map.pop(own_node, None)) is not None:
+                    removed.node_interface.close()
+                self._set_available_nodes_call_order()
+            else:
+                self._connect_node_or_raise(
+                    node=own_node,
+                    endpoint=self._format_own_rpc_endpoint(endpoint),
+                )
+            self.own_rpc_endpoint = endpoint
 
 
 def wait_until_a_node_is_available(
