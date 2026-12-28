@@ -230,6 +230,35 @@ describe('manualBalancesDialog', () => {
       expect(wrapper.findComponent(BigDialogStub).props('failureTitle')).toBe('actions.manual_balances.add.error.title');
     });
 
+    it('should clear field errors after a successful retry before editing another balance', async () => {
+      const errors = { amount: ['Amount must be positive'] };
+      saveBalance.mockResolvedValueOnce({ message: errors, success: false });
+      const wrapper = createWrapper(rawBalance());
+
+      await confirm(wrapper);
+      expect(wrapper.getComponent(FormStub).props('errorMessages')).toEqual(errors);
+      await confirm(wrapper);
+      expect(wrapper.emitted('update:modelValue')?.[0]).toEqual([undefined]);
+
+      await wrapper.setProps({ modelValue: undefined });
+      await wrapper.setProps({ modelValue: savedBalance() });
+      expect(wrapper.getComponent(FormStub).props('errorMessages')).toEqual({});
+    });
+
+    it('should drop a save failure when the user discards the balance', async () => {
+      saveBalance.mockResolvedValueOnce({ message: 'Save failed', success: false });
+      const wrapper = createWrapper(savedBalance());
+
+      await confirm(wrapper);
+      expect(wrapper.getComponent(BigDialogStub).props('failure')).toBe('Save failed');
+      await wrapper.get('[data-testid=stub-cancel]').trigger('click');
+      expect(wrapper.emitted('update:modelValue')?.[0]).toEqual([undefined]);
+
+      await wrapper.setProps({ modelValue: undefined });
+      await wrapper.setProps({ modelValue: rawBalance() });
+      expect(wrapper.getComponent(BigDialogStub).props('failure')).toBeUndefined();
+    });
+
     it('should drop the failure when the next save starts', async () => {
       saveBalance.mockResolvedValueOnce({ message: 'the backend said no', success: false });
       saveBalance.mockResolvedValueOnce({ message: { label: ['taken'] }, success: false });

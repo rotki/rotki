@@ -86,6 +86,13 @@ function reportSaveFailure(message: string | ValidationErrors, formRef: ManualBa
   set(saveFailure, message);
 }
 
+function closeDialog(): void {
+  set(modelValue, undefined);
+  set(errorMessages, {});
+  set(saveFailure, undefined);
+  set(stateUpdated, false);
+}
+
 async function save(): Promise<boolean> {
   if (!isDefined(modelValue))
     return false;
@@ -103,7 +110,7 @@ async function save(): Promise<boolean> {
   const status = await saveBalance(payload);
 
   if (status.success) {
-    set(modelValue, undefined);
+    closeDialog();
     set(loading, false);
     notifyTabChange(payload);
     return true;
@@ -129,7 +136,7 @@ async function save(): Promise<boolean> {
     :failure="saveFailure"
     :failure-title="failureTitle"
     @confirm="save()"
-    @cancel="modelValue = undefined"
+    @cancel="closeDialog()"
   >
     <ManualBalancesForm
       v-if="modelValue"
