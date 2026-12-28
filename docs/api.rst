@@ -3489,7 +3489,7 @@ Setup or remove an exchange
    :reqjson string name: A name to give to this exchange's key. Unique per connector.
    :reqjson string connector: The exchange connector to set up. One of the connectors returned by ``/exchanges/supported``.
    :reqjson string api_key: The api key with which to setup the exchange
-   :reqjson string api_secret: The API secret for the exchange. Required for all exchanges except Bitpanda, which only uses API key.
+   :reqjson string api_secret: The API secret for the exchange. Required for all exchanges except Bitpanda, which only uses API key. Kraken and Kraken Futures secrets must be base64-encoded.
    :reqjson string passphrase: An optional passphrase, only for exchanges, like coinbase pro, which need a passphrase.
    :reqjson string kraken_account_type: An optional setting for kraken. The type of the user's kraken account. Valid values are "starter", "intermediate" and "pro".
    :reqjson string region: An optional setting. The regional entity of the user's account, which decides the API endpoint used. Only for Bybit (valid values "global" and "eea"), Gate (valid values "global", "europe" and "us") and OKX (valid values "global", "eea" and "us"). Defaults to "global" when the exchange is set up. Gate and OKX also accept their legacy ``gate_location`` and ``okx_location`` fields, respectively. The legacy field and ``region`` must agree when both are supplied.
@@ -3569,7 +3569,7 @@ Edit an exchange entry
    :reqjson string identifier: The identifier of the connection to edit
    :reqjson string new_name: Optional. If given this will be the new name for the exchange credentials.
    :reqjson string api_key: Optional. If given this will be the new api key for the exchange credentials.
-   :reqjson string api_secret: Optional. If given this will be the new api secret for the exchange credentials.
+   :reqjson string api_secret: Optional. If given this will be the new api secret for the exchange credentials. Kraken and Kraken Futures secrets must be base64-encoded.
    :reqjson string passphrase: Optional. If given this will be the new passphrase. Only for exchanges, like coinbase pro, which need a passphrase.
    :reqjson string kraken_account_type: Optional. An optional setting for kraken. The type of the user's kraken account. Valid values are "starter", "intermediate" and "pro".
    :reqjson string region: Optional. The regional entity of the user's account, which decides the API endpoint used. Only for Bybit (valid values "global" and "eea"), Gate (valid values "global", "europe" and "us") and OKX (valid values "global", "eea" and "us"). Gate and OKX also accept their legacy ``gate_location`` and ``okx_location`` fields, respectively. The legacy field and ``region`` must agree when both are supplied.

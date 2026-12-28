@@ -1001,6 +1001,51 @@ def test_exchange_balances_with_no_exchange_connected(
 
 
 @pytest.mark.parametrize('number_of_eth_accounts', [0])
+@pytest.mark.parametrize('edit', [False, True])
+@pytest.mark.parametrize('futures', [False, True])
+def test_kraken_malformed_secret(
+        rotkehlchen_api_server: APIServer,
+        edit: bool,
+        futures: bool,
+) -> None:
+    """Reject bad encoding before touching either the live or saved connection."""
+    url = api_url_for(rotkehlchen_api_server, 'exchangesresource')
+    manager = rotkehlchen_api_server.rest_api.rotkehlchen.exchange_manager
+    data = {
+        'connector': 'kraken',
+        'name': 'my_kraken',
+        'api_key': 'original',
+        'api_secret': 'dGVzdA==',
+    }
+    if edit:
+        with mock_validate_api_key_success(LOCATION_KRAKEN):
+            data = {'identifier': _assert_connection_created(requests.put(url, json=data))}
+
+    data['api_key'] = 'updated'
+    if futures:
+        data.update(kraken_futures_api_key='future', kraken_futures_api_secret='invalid')
+    else:
+        data['api_secret'] = 'invalid'
+
+    with mock_validate_api_key_success(LOCATION_KRAKEN) as validate:
+        response = (requests.patch if edit else requests.put)(url, json=data)
+    assert_error_response(
+        response=response,
+        contained_in_msg=f'Invalid base64 encoding for the Kraken{" Futures" if futures else ""} API secret',  # noqa: E501
+        status_code=HTTPStatus.CONFLICT,
+    )
+    assert response.json()['cause'] == FailureCause.INVALID_INPUT
+    validate.assert_not_called()
+    if edit:
+        assert isinstance(exchange := manager.get_exchange(data['identifier']), Kraken)
+        assert exchange.api_key == exchange.session.headers['API-Key'] == 'original'
+        assert exchange.secret == b'test'
+        assert exchange.futures_api_key is exchange.futures_api_secret is None
+    else:
+        assert len(manager.connected_exchanges) == 0
+
+
+@pytest.mark.parametrize('number_of_eth_accounts', [0])
 @pytest.mark.parametrize('check_cause', [FailureCause.AUTH, FailureCause.NETWORK])
 def test_setup_and_edit_answer_why_the_key_check_failed(
         rotkehlchen_api_server: APIServer,
