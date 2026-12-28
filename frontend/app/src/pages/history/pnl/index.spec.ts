@@ -730,7 +730,11 @@ describe('history pnl report page', () => {
       summary: get(summaryRef),
     });
 
-    set(summaryRef, makePnlSummary({ health: { ...health, unprocessedFromTs: Date.UTC(2026, 5, 1) } }));
+    set(summaryRef, makePnlSummary({ health: { ...health, unprocessedFromTs: Date.UTC(2025, 11, 31, 23, 59, 59, 999) } }));
+    await nextTick();
+    expect(wrapper.getComponent(PnlKpiCardsStub).props('partial')).toBe(true);
+
+    set(summaryRef, makePnlSummary({ health: { ...health, unprocessedFromTs: Date.UTC(2026, 0, 1) } }));
     await nextTick();
     expect(wrapper.getComponent(PnlKpiCardsStub).props('partial')).toBe(false);
 

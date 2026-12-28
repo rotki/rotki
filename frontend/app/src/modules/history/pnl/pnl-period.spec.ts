@@ -65,7 +65,7 @@ describe('pnl period helpers', () => {
 
   it('should detect when unprocessed history starts strictly after the selected period end', () => {
     const periodEndSeconds = 1735689599;
-    const periodEndMs = periodEndSeconds * 1000;
+    const periodEndMs = periodEndSeconds * 1000 + 999;
 
     for (const invalidTs of [null, undefined, 0, -1000, Number.NaN, Number.POSITIVE_INFINITY, periodEndMs - 1, periodEndMs])
       expect(isStaleAfterPeriod(invalidTs, periodEndSeconds)).toBe(false);

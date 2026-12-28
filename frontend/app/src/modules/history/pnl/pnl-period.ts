@@ -194,7 +194,7 @@ export function isStaleAfterPeriod(
     && Number.isFinite(unprocessedFromTs)
     && unprocessedFromTs > 0
     && toTimestamp !== undefined
-    && toTimestamp * 1000 < unprocessedFromTs;
+    && unprocessedFromTs >= (toTimestamp + 1) * 1000;
 }
 
 /**
