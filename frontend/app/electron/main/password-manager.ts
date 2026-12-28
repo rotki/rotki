@@ -8,13 +8,13 @@ const ENCODING = 'latin1';
 
 export class PasswordManager {
   private readonly store = new PasswordStore(path.join(app.getPath('userData'), 'config.json'));
+  /** Only the most recent save for each profile may finish after an OS keyring prompt. */
+  private readonly pendingSaves = new Map<string, symbol>();
 
   private readonly getEncryptionAvailability = async (): Promise<boolean> => safeStorage.isAsyncEncryptionAvailable();
 
-  private readonly setPassword = async (key: string, password: string): Promise<void> => {
-    const buffer = await safeStorage.encryptStringAsync(password);
-    this.store.set(key, buffer.toString(ENCODING));
-  };
+  private readonly encryptPassword = async (password: string): Promise<string> =>
+    (await safeStorage.encryptStringAsync(password)).toString(ENCODING);
 
   private readonly clearPassword = () => {
     this.store.clear();
@@ -37,18 +37,33 @@ export class PasswordManager {
       return '';
 
     const { result, shouldReEncrypt } = await safeStorage.decryptStringAsync(Buffer.from(buffer, ENCODING));
-    if (shouldReEncrypt)
-      await this.setPassword(key, result);
+    if (shouldReEncrypt) {
+      const rotated = await this.encryptPassword(result);
+      if (this.store.get(key) === buffer)
+        this.store.set(key, rotated);
+    }
 
     return result;
   };
 
   async storePassword({ username, password }: Credentials): Promise<boolean> {
-    if (!(await this.getEncryptionAvailability()))
-      return false;
+    const save = Symbol('password save');
+    this.pendingSaves.set(username, save);
+    try {
+      if (!(await this.getEncryptionAvailability()) || this.pendingSaves.get(username) !== save)
+        return false;
 
-    await this.setPassword(username, password);
-    return true;
+      const encrypted = await this.encryptPassword(password);
+      if (this.pendingSaves.get(username) !== save)
+        return false;
+
+      this.store.set(username, encrypted);
+      return true;
+    }
+    finally {
+      if (this.pendingSaves.get(username) === save)
+        this.pendingSaves.delete(username);
+    }
   }
 
   /**
@@ -80,6 +95,7 @@ export class PasswordManager {
    * nothing saved from being shown an OS keyring prompt on their way out.
    */
   async clearPasswords(): Promise<void> {
+    this.pendingSaves.clear();
     if (this.hasAnyStoredPassword())
       this.clearPassword();
   }
