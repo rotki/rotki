@@ -29,6 +29,9 @@ multipart ``files``. The result separates per-file row counts from parent lookup
 reports failed, pending and protected transaction hashes. The ``evm_csv_import`` progress
 update reports the fetching and decoding phases.
 
+Automatic EVM redecoding preserves transactions with event-specific accounting rules.
+The importer includes these in ``protected_hashes`` when it saves new transaction data.
+
 Imported internal transactions use the existing ``evm_internal_transactions`` table with
 ``InternalTxSource.CSV`` (4). Negative trace IDs distinguish individual imported rows
 within a parent. Transaction diagnostics expose the source and report a null ``trace_id``

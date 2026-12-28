@@ -5705,7 +5705,7 @@
       "open_account": "Open this account on {explorer}",
       "pending": "1 transaction is saved but still needs decoding. | {count} transactions are saved but still need decoding.",
       "pending_hashes": "Transactions awaiting decoding",
-      "protected": "1 transaction has edited or matched events. rotki kept them unchanged. | {count} transactions have edited or matched events. rotki kept them unchanged.",
+      "protected": "1 transaction has edits, matches or event-specific accounting rules. rotki saved the new data and kept the existing events unchanged. | {count} transactions have edits, matches or event-specific accounting rules. rotki saved the new data and kept the existing events unchanged.",
       "protected_hashes": "Preserved transaction hashes",
       "replace": "Replace files",
       "retry": "Retry import",
