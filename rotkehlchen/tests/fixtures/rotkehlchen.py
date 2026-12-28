@@ -4,6 +4,7 @@ from contextlib import ExitStack
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
+import machineid
 import pytest
 
 import rotkehlchen.tests.utils.exchanges as exchange_tests
@@ -117,6 +118,16 @@ def fixture_rotki_premium_credentials() -> PremiumCredentials:
 def fixture_premium_limits_override() -> dict[str, int]:
     """Override specific premium limits. Return empty dict for defaults."""
     return {}
+
+
+@pytest.fixture(name='desktop_device_id')
+def fixture_desktop_device_id(username: str) -> Generator[str]:
+    """Use a fixed machine identity and the desktop registration path on any test host."""
+    with (
+        patch.object(machineid, 'id', return_value='rotki-test-machine'),
+        patch('rotkehlchen.premium.premium.check_docker_container', return_value=None),
+    ):
+        yield machineid.hashed_id(username)
 
 
 @pytest.fixture(name='rotki_premium_object')

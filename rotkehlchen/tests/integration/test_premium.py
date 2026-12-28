@@ -1658,6 +1658,7 @@ def test_upload_skipped_when_backup_limit_is_zero(rotkehlchen_instance: Rotkehlc
 
 @pytest.mark.parametrize('start_with_valid_premium', [True])
 @pytest.mark.parametrize('device_limit', [1, 2])
+@pytest.mark.usefixtures('desktop_device_id')
 def test_device_limits(rotkehlchen_instance: Rotkehlchen, device_limit: int) -> None:
     """
     Test that registering new devices works both when we can register a new device and when the
