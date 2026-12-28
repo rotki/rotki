@@ -6,7 +6,8 @@ from unittest.mock import patch
 import pytest
 from eth_utils import keccak
 
-from rotkehlchen.assets.asset import Asset, UnderlyingToken
+from rotkehlchen.assets.asset import Asset, EvmToken, UnderlyingToken
+from rotkehlchen.assets.resolver import AssetResolver
 from rotkehlchen.assets.utils import get_evm_token, get_or_create_evm_token
 from rotkehlchen.chain.base.modules.morpho.decoder import MorphoDecoder
 from rotkehlchen.chain.decoding.constants import CPT_GAS
@@ -39,6 +40,7 @@ from rotkehlchen.locations.constants import (
 )
 from rotkehlchen.tests.unit.decoders.test_zerox import A_BASE_USDC
 from rotkehlchen.tests.utils.cost_basis_report import make_evm_event
+from rotkehlchen.tests.utils.decoders import patch_decoder_reload_data
 from rotkehlchen.tests.utils.ethereum import get_decoded_events_of_transaction
 from rotkehlchen.tests.utils.factories import make_ethereum_transaction, make_evm_address
 from rotkehlchen.types import (
@@ -245,7 +247,9 @@ def test_morpho_deposit_base(
         ) as discover,
         patch('rotkehlchen.chain.evm.decoding.kiln.decoder.has_beacon') as beacon,
     ):
-        events, _ = get_decoded_events_of_transaction(evm_inquirer=base_inquirer, tx_hash=tx_hash)
+        events, decoder = get_decoded_events_of_transaction(
+            evm_inquirer=base_inquirer, tx_hash=tx_hash,
+        )
 
     discover.assert_called_once_with(base_inquirer, vault_addr, False)
     beacon.assert_not_called()
@@ -308,6 +312,26 @@ def test_morpho_deposit_base(
             address=ZERO_ADDRESS,
         ),
     ]
+
+    # Editing the token can clear its underlying while the decoder is still running.
+    GlobalDBHandler.edit_user_asset(EvmToken.initialize(
+        address=vault_addr, chain_id=ChainID.BASE, token_kind=TokenKind.ERC20,
+        name=vault_token.name, symbol=vault_token.symbol, decimals=vault_token.decimals,
+        protocol=CPT_MORPHO,
+    ))
+    AssetResolver.clean_memory_cache(vault_token.identifier)
+    assert EvmToken(vault_token.identifier).underlying_tokens == ()
+    with (
+        patch_decoder_reload_data(),
+        patch.object(base_inquirer, 'multicall_2') as query,
+        patch('rotkehlchen.chain.evm.decoding.kiln.decoder.has_beacon') as beacon,
+    ):
+        assert decoder.decode_and_get_transaction_hashes(
+            ignore_cache=True, tx_hashes=[tx_hash],
+        ) == events
+    query.assert_not_called()
+    beacon.assert_not_called()
+    assert EvmToken(vault_token.identifier).underlying_tokens == vault_token.underlying_tokens
 
 
 @pytest.mark.vcr(filter_query_parameters=['apikey'])

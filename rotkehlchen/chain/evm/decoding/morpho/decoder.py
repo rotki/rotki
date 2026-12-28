@@ -69,7 +69,8 @@ class MorphoCommonDecoder(EvmDecoderInterface, ReloadableDecoderMixin):
             msg_aggregator=msg_aggregator,
         )
         self.cached_vaults: dict[ChecksumEvmAddress, ChecksumEvmAddress] = {}
-        self.vault_checks: dict[ChecksumEvmAddress, bool] = {}
+        # A factory check records the underlying address, or None for a confirmed non-vault.
+        self.vault_checks: dict[ChecksumEvmAddress, ChecksumEvmAddress | None] = {}
         self.bundlers = bundlers
         self.adapters = adapters
         self.rewards_distributors: list[ChecksumEvmAddress] = []
@@ -307,13 +308,21 @@ class MorphoCommonDecoder(EvmDecoderInterface, ReloadableDecoderMixin):
         )
 
     def _discover_vault(self, address: ChecksumEvmAddress, is_v2: bool) -> None:
-        """Only remember conclusive checks. A node failure must leave the transaction retryable."""
+        """Reuse verified underlying addresses to recover missing metadata after token edits."""
+        if address in self.vault_checks and self.vault_checks[address] is None:
+            return  # The factories ruled out this vault.
+
         if (token := self.base.get_evm_token(address)) is not None and token.protocol is not None:
             if token.protocol != CPT_MORPHO:
+                self.vault_checks.pop(address, None)
                 return
             if len(token.underlying_tokens) == 1:
-                self.vault_checks[address] = True
+                self.vault_checks[address] = token.underlying_tokens[0].address
                 return
+
+        if (underlying := self.vault_checks.get(address)) is not None:
+            self._set_vault_underlying(address, underlying)
+            return
 
         try:
             underlying = query_morpho_vault_asset(self.node_inquirer, address, is_v2)
@@ -328,7 +337,7 @@ class MorphoCommonDecoder(EvmDecoderInterface, ReloadableDecoderMixin):
 
         if underlying is not None:
             self._set_vault_underlying(address, underlying)
-        self.vault_checks[address] = underlying is not None
+        self.vault_checks[address] = underlying
 
     def _is_tracked_vault_operation(self, tx_log: EvmTxReceiptLog) -> bool:
         """The share owner is the last indexed argument of both ERC-4626 events."""
@@ -353,17 +362,21 @@ class MorphoCommonDecoder(EvmDecoderInterface, ReloadableDecoderMixin):
         if (topic := tx_log.topics[0]) in (ACCRUE_INTEREST_V1, ACCRUE_INTEREST_V2):
             is_v2 = topic == ACCRUE_INTEREST_V2
             if (
-                len(tx_log.topics) == 1 and len(tx_log.data) == (128 if is_v2 else 64) and
-                tx_log.address not in self.cached_vaults and
-                tx_log.address not in self.vault_checks and
-                any(
-                    other.address == tx_log.address and other.log_index > tx_log.log_index and
-                    self._is_tracked_vault_operation(other)
-                    for other in all_logs
-                )
+                len(tx_log.topics) != 1 or len(tx_log.data) != (128 if is_v2 else 64) or
+                tx_log.address in self.cached_vaults
+            ):
+                return DEFAULT_EVM_DECODING_OUTPUT
+
+            if tx_log.address in self.vault_checks or any(
+                other.address == tx_log.address and other.log_index > tx_log.log_index and
+                self._is_tracked_vault_operation(other)
+                for other in all_logs
             ):
                 self._discover_vault(tx_log.address, is_v2)
-        elif self.vault_checks.get(tx_log.address) and self._is_tracked_vault_operation(tx_log):
+        elif (
+            self.vault_checks.get(tx_log.address) is not None and
+            self._is_tracked_vault_operation(tx_log)
+        ):
             return self._decode_vault_operation(DecoderContext(
                 tx_log=tx_log,
                 transaction=transaction,
