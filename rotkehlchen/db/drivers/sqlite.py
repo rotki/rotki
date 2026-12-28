@@ -174,6 +174,9 @@ class DBCursor:
         try:
             with self.connection.statement_lock:
                 self._cursor.execute(statement, *bindings)
+                if self.connection.change_observers and self._cursor.rowcount > 0:
+                    for observe in self.connection.change_observers:
+                        observe(statement, self._cursor.rowcount)
         except (sqlcipher.OperationalError, rsqlite.OperationalError) as e:  # pylint: disable=no-member
             _maybe_raise_cancelled(e)
             raise
@@ -201,6 +204,9 @@ class DBCursor:
         try:
             with self.connection.statement_lock:
                 self._cursor.executemany(statement, *bindings)
+                if self.connection.change_observers and self._cursor.rowcount > 0:
+                    for observe in self.connection.change_observers:
+                        observe(statement, self._cursor.rowcount)
         except (sqlcipher.OperationalError, rsqlite.OperationalError) as e:  # pylint: disable=no-member
             _maybe_raise_cancelled(e)
             raise
@@ -422,6 +428,7 @@ class DBConnection:
         # Keep this optional so cleanup-sensitive tests can opt in without slowing production.
         self._cached_statements = cached_statements
         self._cursors: WeakSet[DBCursor] = WeakSet()
+        self.change_observers: set[Callable[[str, int], None]] = set()
         # Pool of read-only connections configured by enable_read_pool() and created
         # lazily as concurrent reads need them. LIFO reuse keeps sequential reads on
         # the same warm SQLite page cache instead of rotating through every reader.
@@ -1210,6 +1217,21 @@ class DBConnection:
         """
         with self.statement_lock:
             return self._conn.in_transaction
+
+    @contextmanager
+    def observe_changes(self, observer: Callable[[str, int], None]) -> Generator[None]:
+        """Observe direct row counts on successful execute and executemany calls.
+
+        The callback runs under the statement lock. Trigger writes, failed statements and
+        scripts remain in total_changes but are never credited to the observer.
+        """
+        with self.statement_lock:
+            self.change_observers.add(observer)
+        try:
+            yield
+        finally:
+            with self.statement_lock:
+                self.change_observers.remove(observer)
 
     @property
     def total_changes(self) -> int:

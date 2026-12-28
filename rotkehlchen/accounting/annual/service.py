@@ -1,5 +1,6 @@
 """Persist annual closes independently of live history and its derived accounting data."""
 import json
+import re
 from collections import defaultdict
 from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
@@ -720,42 +721,29 @@ def _verify_history(database: DBHandler, checks: list[HistoryCheck]) -> None:
         raise AnnualCloseConflict(f'Cannot verify the annual close history: {e}') from e
 
 
-@contextmanager
-def _track_unrelated_writes(connection: DBConnection) -> Generator[str]:
-    """Only on contention, count local settings and cache writes during verification.
+_METADATA_WRITE: Final = re.compile(
+    r'(?:INSERT(?: OR (?:REPLACE|IGNORE))? INTO|UPDATE|DELETE FROM) '
+    r'(?:settings|key_value_cache)(?:\s|\(|$)', re.IGNORECASE | re.ASCII,
+)
 
-    Neither table supplies movements. Profile access is checked separately under the writer.
-    Each committed row accounts for two total_changes, the row itself and its counter update.
-    A rollback undoes only the counter, conservatively forcing another pass. Other connections
-    still invalidate verification via data_version. The normal write path has no triggers.
+
+class _VerificationCounter:
+    """Discount only direct metadata writes on the local writer during a retry.
+
+    Unrecognized SQL, secondary effects such as triggers and commits by other connections
+    still invalidate verification. Access is independently checked under the writer lock.
     """
-    triggers: list[str] = []
-    name = f'annual_writes_{id(triggers)}'
-    with connection.write_ctx() as cursor:
-        cursor.execute(f'CREATE TEMP TABLE {name}(changes INTEGER NOT NULL)')
-        cursor.execute(f'INSERT INTO {name} VALUES(0)')
-        for table in ('settings', 'key_value_cache'):
-            for action in ('INSERT', 'UPDATE', 'DELETE'):
-                trigger = f'{name}_{table}_{action}'
-                cursor.execute(
-                    f'CREATE TEMP TRIGGER {trigger} AFTER {action} ON main.{table} '
-                    f'BEGIN UPDATE {name} SET changes=changes+2; END',
-                )
-                triggers.append(trigger)
-    try:
-        yield name
-    finally:
-        with connection.write_ctx() as cursor:
-            for trigger in triggers:
-                cursor.execute(f'DROP TRIGGER temp.{trigger}')
-            cursor.execute(f'DROP TABLE temp.{name}')
 
+    def __init__(self) -> None:
+        self.metadata_rows = 0
 
-def _verification_state(cursor: DBCursor, counter: str | None) -> tuple[int, int]:
-    changes, version = _writer_state(cursor.connection)
-    if counter is not None:
-        changes -= cursor.execute(f'SELECT changes FROM temp.{counter}').fetchone()[0]
-    return changes, version
+    def observe(self, statement: str, rows: int) -> None:
+        if _METADATA_WRITE.match(statement):
+            self.metadata_rows += rows
+
+    def state(self, connection: DBConnection) -> tuple[int, int]:
+        changes, version = _writer_state(connection)
+        return changes - self.metadata_rows, version
 
 
 class _RetryVerification(Exception):
@@ -770,22 +758,22 @@ def _verified_write(
 ) -> Generator[DBCursor]:
     """Require one stable pass over history without ever scanning it under the writer."""
     with ExitStack() as stack:
-        counter = None
+        counter = _VerificationCounter()
         for attempt in range(3):
             if attempt == 1:
-                counter = stack.enter_context(_track_unrelated_writes(database.conn))
+                stack.enter_context(database.conn.observe_changes(counter.observe))
             # A pending writer can increment total_changes before its rows are visible.
-            if counter is None:
+            if attempt == 0:
                 changes = _writer_state(database.conn)
                 writer_busy = database.conn.transaction_lock.locked()
             else:
                 with database.conn.write_ctx() as cursor:
-                    changes = _verification_state(cursor, counter)
+                    changes = counter.state(cursor.connection)
                 writer_busy = False
             _verify_history(database, checks)
             try:
                 with _revision_write(database, access) as cursor:
-                    if writer_busy or _verification_state(cursor, counter) != changes:
+                    if writer_busy or counter.state(cursor.connection) != changes:
                         raise _RetryVerification
                     yield cursor
                     return

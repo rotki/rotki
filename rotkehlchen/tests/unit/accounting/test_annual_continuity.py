@@ -6,7 +6,7 @@ from zipfile import ZipFile
 
 import pytest
 
-from rotkehlchen.accounting.annual import engine
+from rotkehlchen.accounting.annual import engine, service
 from rotkehlchen.accounting.annual.export import export_report
 from rotkehlchen.accounting.annual.imports import preview
 from rotkehlchen.accounting.annual.service import (
@@ -472,6 +472,58 @@ def test_mappings_without_open_inventory(database: DBHandler) -> None:
     assert amended['report']['comparison']['mappings'] == [
         {'asset': '=legacy', 'before': 'ETH', 'after': '=legacy'},
     ]
+
+
+def test_approval_with_active_shared_reader(database: DBHandler) -> None:
+    draft = _draft(database, **_opening(1))
+    original = service._verify_history
+
+    def change_setting(db: DBHandler, checks: list[service.HistoryCheck]) -> None:
+        original(db, checks)
+        with db.user_write() as cursor:
+            cursor.execute("INSERT OR REPLACE INTO settings VALUES('ui_floating_precision', '6')")
+
+    database.conn.disable_read_pool()
+    with database.conn.read_ctx() as reader, patch.object(
+        service, '_verify_history', side_effect=change_setting,
+    ):
+        reader.execute('SELECT a.name FROM settings a CROSS JOIN settings b CROSS JOIN settings c')
+        assert reader.fetchone() is not None
+        assert approve_revision(database, draft['identifier'])['approved']
+        assert reader.fetchone() is not None
+        assert not database.conn.change_observers
+
+
+def test_triggered_history_write_during_approval(database: DBHandler) -> None:
+    """Discounting a preference save must not discount its trigger's history changes."""
+    identifier, = _store(database, _event('grant', subtype=HistoryEventSubType.GRANT))
+    draft = _draft(database, prices=[_quote(1)])
+    with database.user_write() as cursor:
+        cursor.execute(
+            "CREATE TEMP TRIGGER edit_history AFTER INSERT ON settings "
+            "WHEN NEW.name='ui_floating_precision' BEGIN "
+            f"UPDATE history_events SET amount='2' WHERE identifier={identifier}; END",
+        )
+    original = service._verify_history
+    calls = 0
+
+    def change_setting(db: DBHandler, checks: list[service.HistoryCheck]) -> None:
+        nonlocal calls
+        original(db, checks)
+        calls += 1
+        with db.user_write() as cursor:
+            cursor.execute(
+                'INSERT OR REPLACE INTO settings(name, value) VALUES(?, ?)',
+                ('ui_floating_precision' if calls == 2 else 'last_write_ts', '6'),
+            )
+
+    with (
+        patch.object(service, '_verify_history', side_effect=change_setting),
+        pytest.raises(AnnualCloseConflict, match='History has changed'),
+    ):
+        approve_revision(database, draft['identifier'])
+    assert not database.conn.change_observers
+    assert not service.get_revision(database, draft['identifier'])['approved']
 
 
 def test_new_approval_requires_refreshing_later_draft(database: DBHandler) -> None:
