@@ -467,6 +467,9 @@ def test_global_db_restore(globaldb, database):
     the database and checks that the added token is not in there and that
     the amount of assets is the expected
     """
+    packaged_flags = globaldb.get_asset_ids_with_flags(tuple(AssetFlag))
+    assert all(packaged_flags.values())
+
     # Add a custom eth token
     address_to_delete = make_evm_address()
     token_to_delete = EvmToken.initialize(
@@ -542,6 +545,7 @@ def test_global_db_restore(globaldb, database):
         )
     status, msg = GlobalDBHandler().hard_reset_assets_list(database, True)
     assert status, msg
+    assert globaldb.get_asset_ids_with_flags(tuple(AssetFlag)) == packaged_flags
     cursor = globaldb.conn.cursor()
     query = f"SELECT COUNT(*) FROM evm_tokens where address == '{address_to_delete}';"
     r = cursor.execute(query)

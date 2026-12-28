@@ -18,7 +18,7 @@ verified history-free zero when the account's history is fully synced, nothing i
 decoding, no processing stop exists and the bucket has no history events at all.
 """
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 from rotkehlchen.assets.types import AssetFlag
 from rotkehlchen.constants import ZERO
@@ -100,7 +100,7 @@ class WalletEvidenceContext:
     sync: dict[tuple[str, str], AccountSync]
     accounts_with_pending_decoding: set[tuple[str, str]]
     stopped_buckets: set[tuple[str, str, str, str]]
-    rebasing_assets: frozenset[str]
+    non_comparable_assets: frozenset[str]
     accruing_asset_protocols: Mapping[str, str | None]
     treat_eth2_as_eth: bool
     accounts_queried: set[tuple[str, str]]
@@ -109,12 +109,13 @@ class WalletEvidenceContext:
     tolerance: FVal
 
 
+NON_COMPARABLE_FLAGS: Final = (AssetFlag.REBASING, AssetFlag.UNSUPPORTED_INTEREST)
+
+
 def _non_comparable_assets() -> frozenset[str]:
     """Unsupported lending positions must not trigger historical rebase processing."""
-    flags = GlobalDBHandler.get_asset_ids_with_flags((
-        AssetFlag.REBASING, AssetFlag.UNSUPPORTED_INTEREST,
-    ))
-    return frozenset(flags[AssetFlag.REBASING] | flags[AssetFlag.UNSUPPORTED_INTEREST])
+    flags = GlobalDBHandler.get_asset_ids_with_flags(NON_COMPARABLE_FLAGS)
+    return frozenset().union(*flags.values())
 
 
 def get_swapped_asset_ids() -> frozenset[str]:
@@ -303,7 +304,7 @@ def load_wallet_evidence(
         sync=sync,
         accounts_with_pending_decoding=pending_decoding,
         stopped_buckets=stopped_buckets,
-        rebasing_assets=_non_comparable_assets(),
+        non_comparable_assets=_non_comparable_assets(),
         accruing_asset_protocols=GlobalDBHandler.get_accruing_asset_protocols(),
         treat_eth2_as_eth=CachedSettings().get_entry('treat_eth2_as_eth') is True,
         accounts_queried=accounts_queried,
@@ -374,7 +375,7 @@ def _assemble_evidence(
         is_queried: bool,
         has_stop: bool,
         has_history_events: bool,
-        rebasing_assets: frozenset[str],
+        is_non_comparable: bool,
         is_swapped_identity: bool,
         treat_eth2_as_eth: bool,
         cursor: DBCursor | None = None,
@@ -396,7 +397,7 @@ def _assemble_evidence(
     unsupported: list[BucketReason] = []
     if is_disabled:
         unsupported.append(BucketReason.QUERIES_DISABLED)
-    if asset in rebasing_assets:
+    if is_non_comparable:
         unsupported.append(BucketReason.REBASING)
 
     if is_swapped_identity:
@@ -508,7 +509,7 @@ def _get_bucket_evidence(
             is_queried=False,
             has_stop=False,
             has_history_events=False,
-            rebasing_assets=context.rebasing_assets,
+            is_non_comparable=asset in context.non_comparable_assets,
             is_swapped_identity=asset in context.swapped_assets,
             treat_eth2_as_eth=context.treat_eth2_as_eth,
         )
@@ -549,7 +550,7 @@ def _get_bucket_evidence(
             address=address,
             assets=bucket_assets,
         ) if derived is None else False,
-        rebasing_assets=context.rebasing_assets,
+        is_non_comparable=asset in context.non_comparable_assets,
         is_swapped_identity=asset in context.swapped_assets,
         treat_eth2_as_eth=context.treat_eth2_as_eth,
         cursor=cursor,
@@ -605,7 +606,7 @@ def get_wallet_evidence(
             is_queried=False,
             has_stop=False,
             has_history_events=False,
-            rebasing_assets=frozenset(),
+            is_non_comparable=False,
             is_swapped_identity=False,
             treat_eth2_as_eth=False,
         )
@@ -618,7 +619,7 @@ def get_wallet_evidence(
         asset=asset,
         treat_eth2_as_eth=treat_eth2_as_eth,
     )
-    rebasing_assets = _non_comparable_assets()
+    is_non_comparable = GlobalDBHandler.has_any_asset_flag(asset, NON_COMPARABLE_FLAGS)
     resolved_accruing = (
         GlobalDBHandler.get_accruing_asset_protocols()
         if accruing_asset_protocols is None else accruing_asset_protocols
@@ -682,7 +683,7 @@ def get_wallet_evidence(
             is_queried=is_queried,
             has_stop=has_stop,
             has_history_events=has_history_events,
-            rebasing_assets=rebasing_assets,
+            is_non_comparable=is_non_comparable,
             is_swapped_identity=is_swapped_identity,
             treat_eth2_as_eth=treat_eth2_as_eth,
             cursor=cursor,

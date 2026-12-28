@@ -1365,6 +1365,16 @@ class GlobalDBHandler:
             ))
 
     @staticmethod
+    def has_any_asset_flag(identifier: str, flags: Collection[AssetFlag]) -> bool:
+        """Check a single asset without loading every identifier with the requested flags."""
+        placeholders = ','.join('?' * len(flags))
+        with GlobalDBHandler().conn.read_ctx() as cursor:
+            return cursor.execute(
+                f'SELECT 1 FROM asset_flags WHERE identifier=? AND flag IN ({placeholders})',
+                (identifier, *(flag.value for flag in flags)),
+            ).fetchone() is not None
+
+    @staticmethod
     def get_asset_ids_with_flags(flags: Collection[AssetFlag]) -> dict[AssetFlag, set[str]]:
         """Return a mapping from each requested flag to the identifiers of assets carrying it."""
         result: dict[AssetFlag, set[str]] = {flag: set() for flag in flags}
@@ -2527,6 +2537,9 @@ class GlobalDBHandler:
                             # Copy assets
                             write_cursor.switch_foreign_keys('OFF')
                             write_cursor.execute('INSERT INTO assets SELECT * FROM clean_db.assets;')  # noqa: E501
+                            write_cursor.execute(
+                                'INSERT INTO asset_flags SELECT * FROM clean_db.asset_flags',
+                            )
                             write_cursor.execute('INSERT INTO evm_tokens SELECT * FROM clean_db.evm_tokens;')  # noqa: E501
                             write_cursor.execute('INSERT INTO solana_tokens SELECT * FROM clean_db.solana_tokens;')  # noqa: E501
                             if clean_db_has_hyperliquid_tokens:

@@ -4,6 +4,7 @@ from unittest.mock import patch
 
 import pytest
 
+from rotkehlchen.assets.types import AssetFlag
 from rotkehlchen.chain.structures import EvmTokenDetectionData
 from rotkehlchen.constants.assets import A_ETH, A_STETH
 from rotkehlchen.db.cache import DBCacheDynamic
@@ -11,6 +12,7 @@ from rotkehlchen.db.evmtx import evm_tx_query_range_prefixes
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.fval import FVal
+from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.data_issues.bucket_checks import (
     BucketBalanceCheck,
     BucketReason,
@@ -304,6 +306,23 @@ def test_rebasing_bucket_is_not_compared(database) -> None:
         assert get_balance_checks(cursor) == {}
 
 
+@pytest.mark.parametrize('flag', [AssetFlag.REBASING, AssetFlag.UNSUPPORTED_INTEREST])
+def test_single_bucket_rechecks_only_its_own_flags(database, flag: AssetFlag) -> None:
+    def unsupported() -> tuple[BucketReason, ...]:
+        return get_wallet_evidence(
+            database, LOCATION_ETHEREUM, TEST_ADDR1, A_ETH.identifier, derived=None,
+        ).unsupported
+
+    with patch.object(GlobalDBHandler, 'get_asset_ids_with_flags') as bulk_lookup:
+        assert unsupported() == ()
+        GlobalDBHandler.set_asset_flag(A_ETH.identifier, flag, enabled=True)
+        try:
+            assert unsupported() == (BucketReason.REBASING,)
+        finally:
+            GlobalDBHandler.set_asset_flag(A_ETH.identifier, flag, enabled=False)
+        bulk_lookup.assert_not_called()
+
+
 def test_bulk_evidence_matches_single_lookup(database) -> None:
     address = TEST_ADDR1
     now = ts_now()
@@ -463,8 +482,6 @@ def test_pending_decoding_only_blocks_the_mapped_address(database) -> None:
 
 def test_swapped_identity_invalidates_saved_match_without_processing(database) -> None:
     """A changed asset identity stops trusting old evidence immediately, before reprocessing."""
-    from rotkehlchen.globaldb.handler import GlobalDBHandler
-
     address = TEST_ADDR1
     now = ts_now()
     _sync(database, address, end=now)
