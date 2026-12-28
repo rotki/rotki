@@ -639,6 +639,64 @@ def test_query_all_balances_applies_exclusion_to_cached_balances(
         ).fetchall() == [(1, '20'), (2, '0')]
 
 
+@pytest.mark.parametrize('number_of_eth_accounts', [1])
+@pytest.mark.parametrize('ethereum_modules', [[]])
+@pytest.mark.parametrize('should_mock_current_price_queries', [False])
+def test_snapshot_after_including_asset_in_valuation(
+        rotkehlchen_api_server: APIServer,
+        ethereum_accounts: list[ChecksumEvmAddress],
+) -> None:
+    """Cached balances must follow valuation changes in both directions."""
+    rotki = rotkehlchen_api_server.rest_api.rotkehlchen
+    exchange = create_test_coinbase(database=rotki.data.db, msg_aggregator=rotki.msg_aggregator)
+    rotki.exchange_manager.connected_exchanges[LOCATION_COINBASE].append(exchange)
+    with rotki.data.db.user_write() as cursor:
+        rotki.data.db.set_settings(cursor, ModifiableDBSettings(
+            main_currency=A_USD.resolve_to_asset_with_oracles(),
+        ))
+
+    assert_proper_response(requests.put(
+        api_url_for(rotkehlchen_api_server, 'latestassetspriceresource'),
+        json={'from_asset': 'ETH', 'to_asset': 'USD', 'price': '10'},
+    ))
+    url = api_url_for(rotkehlchen_api_server, 'valuationexcludedassetsresource')
+    with (
+        patch.object(exchange, '_api_query', return_value=[
+            {'balance': {'currency': 'ETH', 'amount': '2'}},
+        ]) as coinbase_query,
+        patch.object(
+            rotki.chains_aggregator.ethereum.node_inquirer, 'get_multi_balance',
+            return_value={ethereum_accounts[0]: ONE},
+        ) as chain_query,
+        patch.object(
+            rotki.chains_aggregator, 'query_eth_balances',
+            side_effect=rotki.chains_aggregator.ethereum.query_evm_chain_balances,
+        ),
+    ):
+        initial = rotki.query_balances(requested_save_data=True, timestamp=Timestamp(1))
+        assert initial['net_value'] == 30
+        assert_proper_response(requests.put(url, json={'assets': ['ETH']}))
+        excluded = rotki.query_balances(requested_save_data=True, timestamp=Timestamp(2))
+        assert excluded['assets'][A_ETH]['amount'] == 3
+        assert excluded['net_value'] == ZERO
+        assert (balances := exchange.query_balances().balances) is not None
+        assert balances[A_ETH.resolve_to_asset_with_oracles()].value == ZERO
+        assert rotki.chains_aggregator.totals.assets[A_ETH][DEFAULT_BALANCE_LABEL].value == ZERO
+        assert_proper_response(requests.delete(url, json={'assets': ['ETH']}))
+        restored = rotki.query_balances(requested_save_data=True, timestamp=Timestamp(3))
+        assert restored['net_value'] == 30
+        assert restored['location'][str(LOCATION_COINBASE)]['value'] == 20
+        assert restored['location'][str(LOCATION_ETHEREUM)]['value'] == 10
+        assert_proper_response(requests.delete(url, json={'assets': ['ETH']}))
+        rotki.query_balances(requested_save_data=True, timestamp=Timestamp(4))
+        assert coinbase_query.call_count == chain_query.call_count == 3
+    with rotki.data.db.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT timestamp, usd_value FROM timed_balances WHERE currency=? ORDER BY timestamp',
+            (A_ETH.identifier,),
+        ).fetchall() == [(1, '30'), (2, '0'), (3, '30'), (4, '30')]
+
+
 @pytest.mark.parametrize('should_mock_price_queries', [False])
 @pytest.mark.parametrize('should_mock_current_price_queries', [False])
 def test_query_all_balances_saves_snapshot_when_fiat_apis_are_down(
