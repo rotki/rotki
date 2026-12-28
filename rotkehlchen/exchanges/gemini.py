@@ -412,7 +412,7 @@ class Gemini(ExchangeInterface, SignatureGeneratorMixin):
             options['limit_transfers'] = limit
         else:
             raise AssertionError('_get_paginated_query() used with invalid endpoint')
-        result = []
+        result: list[dict] = []
 
         while True:
             single_result = self._private_api_query(
@@ -421,6 +421,14 @@ class Gemini(ExchangeInterface, SignatureGeneratorMixin):
             )
             # Gemini results have the most recent entry first, so reverse each
             # page to keep the accumulated result strictly oldest-first.
+            if (
+                result and single_result and
+                single_result[0]['timestampms'] <= result[-1]['timestampms']
+            ):
+                raise RemoteError(
+                    f'Gemini {endpoint} pagination did not advance.',
+                    cause=FailureCause.BAD_DATA,
+                )
             result.extend(reversed(single_result))
             if len(single_result) < limit:
                 break

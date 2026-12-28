@@ -11,12 +11,14 @@ import requests
 
 from rotkehlchen.api.websockets.typedefs import WSMessageType
 from rotkehlchen.assets.asset import Asset
+from rotkehlchen.connections.types import connection_range_name
 from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.assets import A_BCH, A_BTC, A_ETH, A_GUSD, A_LINK, A_USD, A_USDC
 from rotkehlchen.db.filtering import HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.errors.asset import UnknownAsset, UnprocessableTradePair
 from rotkehlchen.errors.cause import FailureCause
+from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.exchanges.gemini import gemini_symbol_to_base_quote
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.events.structures.asset_movement import AssetMovement
@@ -641,6 +643,30 @@ def test_gemini_credit_card_reward(sandbox_gemini):
     )]
     held, _ = sandbox_gemini.msg_aggregator.consume_held()
     assert not any(message['type'] == WSMessageType.USER_MESSAGE for message in held)
+
+
+@pytest.mark.parametrize(('endpoint', 'limit'), [('transfers', 50), ('mytrades', 500)])
+def test_gemini_repeated_page(sandbox_gemini, endpoint: str, limit: int) -> None:
+    """A repeated full page must stop the sync without marking the range as queried."""
+    page = [{'timestampms': 1000000 - i} for i in range(limit)]
+    responses = [page, page]
+    if endpoint == 'mytrades':
+        responses.insert(0, [])  # transfers are queried before trades
+
+    with (
+        patch.object(sandbox_gemini, '_public_api_query', return_value=['btcusd']),
+        patch.object(sandbox_gemini, '_private_api_query', side_effect=responses) as query,
+        pytest.raises(RemoteError, match=f'{endpoint}.*did not advance') as error,
+    ):
+        sandbox_gemini.query_history_events()
+
+    assert error.value.cause == FailureCause.BAD_DATA
+    assert query.call_count == len(responses)
+    with sandbox_gemini.db.conn.read_ctx() as cursor:
+        assert sandbox_gemini.db.get_used_query_range(
+            cursor=cursor,
+            name=connection_range_name(sandbox_gemini.connection_identifier, 'history_events'),
+        ) is None
 
 
 def test_gemini_symbol_to_base_quote():
