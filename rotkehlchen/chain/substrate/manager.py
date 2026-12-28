@@ -160,6 +160,9 @@ class SubstrateManager(ChainManager[SubstrateAddress]):
         self.connect_at_start = connect_at_start
         self.own_rpc_endpoint = own_rpc_endpoint
         self._own_node_lock = Lock()
+        # Public nodes connect in parallel. Publish the map and its call order together
+        # so a late sort cannot put a retired client back into the request path.
+        self._node_order_lock = Lock()
         self.available_node_attributes_map: DictNodeNameNodeAttributes = {}
         self.available_nodes_call_order: NodesCallOrder = []
         self.closed = False
@@ -271,8 +274,9 @@ class SubstrateManager(ChainManager[SubstrateAddress]):
             node_interface=node_interface,
             weight_block=last_block,
         )
-        self.available_node_attributes_map[node] = node_attributes
-        self._set_available_nodes_call_order()
+        with self._node_order_lock:
+            self.available_node_attributes_map[node] = node_attributes
+            self._set_available_nodes_call_order()
         if previous is not None:
             previous.node_interface.close()
         if self.closed:  # close() ran while connecting and may have missed this node
@@ -635,9 +639,11 @@ class SubstrateManager(ChainManager[SubstrateAddress]):
         with self._own_node_lock:
             if endpoint == '':
                 log.debug('%s removing own node at %s', self.chain, self.own_rpc_endpoint)
-                if (removed := self.available_node_attributes_map.pop(own_node, None)) is not None:
+                with self._node_order_lock:
+                    removed = self.available_node_attributes_map.pop(own_node, None)
+                    self._set_available_nodes_call_order()
+                if removed is not None:
                     removed.node_interface.close()
-                self._set_available_nodes_call_order()
             else:
                 self._connect_node_or_raise(
                     node=own_node,

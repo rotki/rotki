@@ -1,4 +1,4 @@
-from threading import Barrier
+from threading import Barrier, Event
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, patch
 
@@ -354,6 +354,39 @@ def test_cleared_own_rpc_ignores_pending_startup_connection(
 
     assert manager.available_nodes_call_order == []
     assert manager.available_node_attributes_map == {}
+
+
+def test_public_node_startup_does_not_restore_retired_node(
+        polkadot_manager: SubstrateManager,
+) -> None:
+    manager = _make_manager(polkadot_manager, SupportedBlockchain.POLKADOT, [])
+    original, public, replacement = [
+        MagicMock(
+            url=f'https://{name}.node',
+            system_chain=MagicMock(return_value='Polkadot'),
+            block_number=MagicMock(return_value=100),
+        ) for name in ('original', 'public', 'replacement')
+    ]
+    sorting, retired = Event(), Event()
+    original.close.side_effect = retired.set
+
+    def pause_first_sort(*args, **kwargs):
+        if not sorting.is_set():
+            sorting.set()
+            retired.wait(timeout=0.25)
+        return sorted(*args, **kwargs)
+
+    with patch.object(manager, '_get_node_interface', side_effect=[original, public, replacement]):
+        manager.set_rpc_endpoint(original.url)
+        with patch('rotkehlchen.chain.substrate.manager.sorted', pause_first_sort, create=True):
+            task = spawn(manager._connect_node, PolkadotNodeName.DWELLIR, public.url)
+            assert sorting.wait(timeout=5)
+            manager.set_rpc_endpoint(replacement.url)
+            result_of(task)
+
+    assert [entry.node_interface for _, entry in manager.available_nodes_call_order] == [
+        replacement, public,
+    ]
 
 
 def test_close_closes_all_nodes(polkadot_manager: SubstrateManager) -> None:
