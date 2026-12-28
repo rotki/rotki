@@ -2526,7 +2526,7 @@ def test_aave_v3_debt_mint_in_withdraw_is_not_interest(ethereum_inquirer, ethere
     variable_debt_weth = Asset('eip155:1/erc20:0xeA51d7853EEFb32b6ee06b1C12E6dcCA88Be0fFE')
     events, _ = get_decoded_events_of_transaction(evm_inquirer=ethereum_inquirer, tx_hash=tx_hash)
     assert variable_debt_weth.resolve_to_evm_token().protocol == CPT_AAVE_V3
-    assert GlobalDBHandler.get_accruing_asset_protocols()[variable_debt_weth.identifier] == CPT_AAVE_V3  # noqa: E501
+    assert GlobalDBHandler.get_accruing_assets()[variable_debt_weth.identifier].protocol == CPT_AAVE_V3  # noqa: E501
     debt_interest = next(event for event in events if event.sequence_index == 741)
     assert debt_interest.interest_index is not None
 
@@ -2959,7 +2959,7 @@ def test_new_bsc_debt_classification(binance_sc_transaction_decoder, database, o
     ])
     if own_pool:
         assert event.interest_index == 10**27
-        assert GlobalDBHandler.get_accruing_asset_protocols()[debt.identifier] == CPT_AAVE_V3
+        assert GlobalDBHandler.get_accruing_assets()[debt.identifier].protocol == CPT_AAVE_V3
     else:
         assert event.interest_index is None
-        assert debt.identifier not in GlobalDBHandler.get_accruing_asset_protocols()
+        assert debt.identifier not in GlobalDBHandler.get_accruing_assets()

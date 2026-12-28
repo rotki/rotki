@@ -1,4 +1,5 @@
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 import pytest
 from eth_utils import keccak, to_canonical_address
@@ -321,6 +322,73 @@ def test_position_index_follows_only_the_original_account_and_transaction(
             event.tx_ref = make_evm_tx_hash()
         history.edit_history_event(cursor, event, mapping_state=None)
         assert cursor.execute(query, (identifier,)).fetchone() is None
+
+
+@pytest.mark.parametrize(('protocol', 'flag', 'start', 'end', 'expected_units'), [
+    (CPT_AAVE_V3, AssetFlag.ACCRUING_INTEREST_SUPPLY, 100, 105, 1),
+    (CPT_AAVE_V3, AssetFlag.ACCRUING_INTEREST_SUPPLY, 100, 175, 1),
+    (CPT_AAVE_V3, AssetFlag.ACCRUING_INTEREST_SUPPLY, 199, 201, 2),
+    (CPT_AAVE_V3, AssetFlag.ACCRUING_INTEREST_DEBT, 100, 105, 2),
+    (CPT_AAVE_V3, AssetFlag.ACCRUING_INTEREST_DEBT, 105, 106, 1),
+    (CPT_SPARK, AssetFlag.ACCRUING_INTEREST_SUPPLY, 100, 150, 2),
+])
+def test_interest_in_smallest_token_units(
+        rotkehlchen_instance,
+        protocol: str,
+        flag: AssetFlag,
+        start: int,
+        end: int,
+        expected_units: int,
+) -> None:
+    database = rotkehlchen_instance.data.db
+    now = ts_now()
+    token = _create_token(database, 'position', protocol, flag)
+    unit = FVal('0.000001')
+    _add_evm_balance_event_with_logs(
+        database, TEST_ADDR1, token, str(unit), now - 3600, index=RAY * start // 100,
+    )
+    add_complete_sync(database, TEST_ADDR1, now)
+    detector = CurrentBalanceMismatchDetector(database=database, tolerance=TOLERANCE)
+    for offset, (extra, status) in enumerate((
+        (0, BucketStatus.RECONCILED), (1, BucketStatus.MISMATCH), (-1, BucketStatus.MISMATCH),
+    )):
+        add_observation(
+            database, TEST_ADDR1, token, str(unit * (expected_units + extra)), now - 60 + offset,
+            observation_index=RAY * end // 100,
+        )
+        assert detector.run() == 1
+        bucket = _report_bucket(database, TEST_ADDR1, token, now)
+        assert bucket.status == status
+        assert bucket.check is not None
+        assert bucket.check.accrued_interest == unit * (expected_units - 1)
+        assert bucket.delta == unit * extra
+
+
+@pytest.mark.parametrize('observed', ['105', '0'])
+def test_reserve_discovery_during_comparison(rotkehlchen_instance, observed: str) -> None:
+    database = rotkehlchen_instance.data.db
+    now = ts_now()
+    token = _create_token(database, 'aEthUSDC', CPT_AAVE_V3)
+    _add_evm_balance_event_with_logs(database, TEST_ADDR1, token, '100', now - 3600, index=RAY)
+    add_complete_sync(database, TEST_ADDR1, now)
+    add_observation(database, TEST_ADDR1, token, observed, now - 60)
+    detector = CurrentBalanceMismatchDetector(database=database)
+    compare = detector._compare
+
+    def discover_then_compare(**kwargs) -> bool:
+        GlobalDBHandler.set_asset_flag(token.identifier, AssetFlag.ACCRUING_INTEREST_SUPPLY, True)
+        return compare(**kwargs)
+
+    with patch.object(detector, '_compare', side_effect=discover_then_compare) as comparison:
+        assert detector.run() == 0
+        comparison.assert_called_once()
+
+    bucket = _report_bucket(database, TEST_ADDR1, token, now)
+    assert bucket.status == BucketStatus.PENDING
+    assert bucket.accrues_interest is True
+    assert (BucketReason.INTEREST_INDEX_MISSING in bucket.reasons) == (observed != '0')
+    assert bucket.check is None
+    assert bucket.issue_id is None
 
 
 def test_real_missing_history_mismatch_preserves_unexplained_delta(rotkehlchen_instance) -> None:

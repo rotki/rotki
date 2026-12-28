@@ -53,6 +53,7 @@ from rotkehlchen.utils.misc import ts_sec_to_ms
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    from rotkehlchen.assets.types import AccruingAsset
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.drivers.sqlite import DBCursor
     from rotkehlchen.history.data_issues.bucket_checks import BucketBalanceCheck, CheckKey
@@ -89,6 +90,7 @@ class WalletEvidence:
     derived_snapshot: DerivedSnapshot | None
     observation_index: int | None = None
     adjustment: BalanceAdjustment | None = None
+    accrues_interest: bool = False
 
 
 @dataclass(frozen=True)
@@ -101,7 +103,7 @@ class WalletEvidenceContext:
     accounts_with_pending_decoding: set[tuple[str, str]]
     stopped_buckets: set[tuple[str, str, str, str]]
     non_comparable_assets: frozenset[str]
-    accruing_asset_protocols: Mapping[str, str | None]
+    accruing_assets: Mapping[str, AccruingAsset]
     treat_eth2_as_eth: bool
     accounts_queried: set[tuple[str, str]]
     balance_checks: dict[CheckKey, BucketBalanceCheck]
@@ -305,7 +307,7 @@ def load_wallet_evidence(
         accounts_with_pending_decoding=pending_decoding,
         stopped_buckets=stopped_buckets,
         non_comparable_assets=_non_comparable_assets(),
-        accruing_asset_protocols=GlobalDBHandler.get_accruing_asset_protocols(),
+        accruing_assets=GlobalDBHandler.get_accruing_assets(),
         treat_eth2_as_eth=CachedSettings().get_entry('treat_eth2_as_eth') is True,
         accounts_queried=accounts_queried,
         balance_checks=balance_checks,
@@ -379,7 +381,7 @@ def _assemble_evidence(
         is_swapped_identity: bool,
         treat_eth2_as_eth: bool,
         cursor: DBCursor | None = None,
-        accruing_asset_protocols: Mapping[str, str | None] | None = None,
+        accruing_asset: AccruingAsset | None = None,
         tolerance: FVal = ZERO,
 ) -> WalletEvidence:
     if is_evm_location(location) is False:
@@ -453,8 +455,7 @@ def _assemble_evidence(
         len(unsupported) == 0 and
         is_swapped_identity is False and
         snapshot is not None and
-        accruing_asset_protocols is not None and
-        asset in accruing_asset_protocols and
+        accruing_asset is not None and
         cursor is not None
     ):
         resolution = resolve_accrued_interest(
@@ -462,7 +463,7 @@ def _assemble_evidence(
             location=location,
             user_address=address,
             asset=asset,
-            protocol=accruing_asset_protocols[asset],
+            position=accruing_asset,
             derived=snapshot,
             observed_amount=None if observation is None else observation.amount,
             observation_index=None if observation is None else observation.observation_index,
@@ -485,6 +486,7 @@ def _assemble_evidence(
         derived_snapshot=snapshot,
         observation_index=None if observation is None else observation.observation_index,
         adjustment=adjustment,
+        accrues_interest=accruing_asset is not None,
     )
 
 
@@ -554,7 +556,7 @@ def _get_bucket_evidence(
         is_swapped_identity=asset in context.swapped_assets,
         treat_eth2_as_eth=context.treat_eth2_as_eth,
         cursor=cursor,
-        accruing_asset_protocols=context.accruing_asset_protocols,
+        accruing_asset=context.accruing_assets.get(asset),
         tolerance=context.tolerance,
     )
 
@@ -585,7 +587,6 @@ def get_wallet_evidence(
         asset: str,
         derived: DerivedSnapshot | None,
         swapped_assets: frozenset[str] | None = None,
-        accruing_asset_protocols: Mapping[str, str | None] | None = None,
         tolerance: FVal | None = None,
 ) -> WalletEvidence:
     """Fresh evidence for one bucket, read inside the caller's write transaction.
@@ -620,10 +621,6 @@ def get_wallet_evidence(
         treat_eth2_as_eth=treat_eth2_as_eth,
     )
     is_non_comparable = GlobalDBHandler.has_any_asset_flag(asset, NON_COMPARABLE_FLAGS)
-    resolved_accruing = (
-        GlobalDBHandler.get_accruing_asset_protocols()
-        if accruing_asset_protocols is None else accruing_asset_protocols
-    )
     is_swapped_identity = asset in (
         get_swapped_asset_ids() if swapped_assets is None else swapped_assets
     )
@@ -687,7 +684,7 @@ def get_wallet_evidence(
             is_swapped_identity=is_swapped_identity,
             treat_eth2_as_eth=treat_eth2_as_eth,
             cursor=cursor,
-            accruing_asset_protocols=resolved_accruing,
+            accruing_asset=GlobalDBHandler.get_accruing_assets(asset).get(asset),
             tolerance=tolerance,
         )
 

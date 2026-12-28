@@ -27,6 +27,7 @@ from rotkehlchen.assets.asset import (
 from rotkehlchen.assets.resolver import AssetResolver
 from rotkehlchen.assets.types import (
     ACCRUING_INTEREST_FLAGS,
+    AccruingAsset,
     AssetData,
     AssetFlag,
     AssetType,
@@ -1393,17 +1394,24 @@ class GlobalDBHandler:
         return result
 
     @staticmethod
-    def get_accruing_asset_protocols() -> dict[str, str | None]:
-        """Load all index-accruing assets and their protocol from the global DB in one query."""
+    def get_accruing_assets(identifier: str | None = None) -> dict[str, AccruingAsset]:
+        """Load reserve metadata in bulk, or for just the asset being revalidated."""
         placeholders = ','.join('?' * len(ACCRUING_INTEREST_FLAGS))
+        query = (
+            'SELECT F.identifier, E.protocol, E.decimals, F.flag FROM asset_flags AS F '
+            'LEFT JOIN evm_tokens AS E ON E.identifier = F.identifier '
+            f'WHERE F.flag IN ({placeholders})'
+        )
+        bindings = [flag.value for flag in ACCRUING_INTEREST_FLAGS]
+        if identifier is not None:
+            query += ' AND F.identifier = ?'
+            bindings.append(identifier)
+
         with GlobalDBHandler().conn.read_ctx() as cursor:
-            return dict(cursor.execute(
-                'SELECT F.identifier, E.protocol '
-                'FROM asset_flags AS F '
-                'LEFT JOIN evm_tokens AS E ON E.identifier = F.identifier '
-                f'WHERE F.flag IN ({placeholders})',
-                tuple(flag.value for flag in ACCRUING_INTEREST_FLAGS),
-            ))
+            return {
+                asset: AccruingAsset(protocol, decimals, AssetFlag(flag))
+                for asset, protocol, decimals, flag in cursor.execute(query, bindings)
+            }
 
     @staticmethod
     def set_asset_flag(identifier: str, flag: AssetFlag, enabled: bool) -> bool:

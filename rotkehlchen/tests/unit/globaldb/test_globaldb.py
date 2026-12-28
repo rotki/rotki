@@ -18,7 +18,7 @@ from rotkehlchen.assets.asset import (
     UnderlyingToken,
 )
 from rotkehlchen.assets.resolver import AssetResolver
-from rotkehlchen.assets.types import AssetFlag, AssetType
+from rotkehlchen.assets.types import AccruingAsset, AssetFlag, AssetType
 from rotkehlchen.assets.utils import (
     check_if_spam_token,
     get_or_create_evm_token,
@@ -1472,24 +1472,26 @@ def test_set_asset_flag_skips_write_ctx_on_noop(globaldb: GlobalDBHandler) -> No
         assert write_ctx_spy.call_count == 2
 
 
-def test_get_accruing_asset_protocols(globaldb: GlobalDBHandler) -> None:
-    """get_accruing_asset_protocols returns supply/debt accruing assets and their protocol."""
-    protocols = globaldb.get_accruing_asset_protocols()
-    # Packaged Aave v3 aToken & variableDebt token are included with protocol.
-    assert protocols['eip155:1/erc20:0x98C23E9d8f34FEFb1B7BD6a91B7FF122F4e16F5c'] == CPT_AAVE_V3
-    assert protocols['eip155:1/erc20:0x72E95b8931767C79bA4EeE721354d6E99a61D004'] == CPT_AAVE_V3
+def test_get_accruing_assets(globaldb: GlobalDBHandler) -> None:
+    supply = 'eip155:1/erc20:0x98C23E9d8f34FEFb1B7BD6a91B7FF122F4e16F5c'
+    debt = 'eip155:1/erc20:0x72E95b8931767C79bA4EeE721354d6E99a61D004'
+    assets = globaldb.get_accruing_assets()
+    assert assets[supply] == AccruingAsset(CPT_AAVE_V3, 6, AssetFlag.ACCRUING_INTEREST_SUPPLY)
+    assert assets[debt] == AccruingAsset(CPT_AAVE_V3, 6, AssetFlag.ACCRUING_INTEREST_DEBT)
+    assert globaldb.get_accruing_assets(supply) == {supply: assets[supply]}
+    assert globaldb.get_accruing_assets(A_ETH.identifier) == {}
     # Rebasing-only and unflagged assets are excluded.
-    assert 'eip155:1/erc20:0xfC1E690f61EFd961294b3e1Ce3313fBD8aa4f85d' not in protocols
-    assert 'eip155:100/erc20:0xaf204776c7245bF4147c2612BF6e5972Ee483701' not in protocols
+    assert 'eip155:1/erc20:0xfC1E690f61EFd961294b3e1Ce3313fBD8aa4f85d' not in assets
+    assert 'eip155:100/erc20:0xaf204776c7245bF4147c2612BF6e5972Ee483701' not in assets
 
-    # A flagged asset with no protocol in evm_tokens (or non-EVM asset) maps to None.
+    # Keep the classification even when the token metadata is missing.
     assert globaldb.set_asset_flag(
         A_ETH.identifier, AssetFlag.ACCRUING_INTEREST_SUPPLY, enabled=True,
     ) is True
     try:
-        updated = globaldb.get_accruing_asset_protocols()
-        assert A_ETH.identifier in updated
-        assert updated[A_ETH.identifier] is None
+        assert globaldb.get_accruing_assets(A_ETH.identifier) == {
+            A_ETH.identifier: AccruingAsset(None, None, AssetFlag.ACCRUING_INTEREST_SUPPLY),
+        }
     finally:
         globaldb.set_asset_flag(
             A_ETH.identifier, AssetFlag.ACCRUING_INTEREST_SUPPLY, enabled=False,

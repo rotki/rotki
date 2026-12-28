@@ -38,8 +38,6 @@ from rotkehlchen.types import (
 from rotkehlchen.utils.misc import ts_now, ts_sec_to_ms
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
-
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.drivers.sqlite import DBCursor
     from rotkehlchen.user_messages import MessagesAggregator
@@ -188,7 +186,6 @@ class CurrentBalanceMismatchDetector:
         self.issues_manager = DataIssuesManager(database)
         self.treat_eth2_as_eth = CachedSettings().get_entry('treat_eth2_as_eth') is True
         self.swapped_assets: frozenset[str] = frozenset()
-        self.accruing_asset_protocols: Mapping[str, str | None] = {}
         self.reached_end_of_scope = False  # False when the time budget cut the last run short
 
     def run(self, from_ts: TimestampMS | None = None) -> int:
@@ -211,7 +208,6 @@ class CurrentBalanceMismatchDetector:
 
         context = load_wallet_evidence(self.database, tolerance=self.tolerance)
         self.swapped_assets = context.swapped_assets
-        self.accruing_asset_protocols = context.accruing_asset_protocols
         derived = get_derived_wallet_balances(
             database=self.database,
             from_ts=from_ts,
@@ -433,7 +429,6 @@ class CurrentBalanceMismatchDetector:
             asset=asset,
             derived=None if derived.is_history_free else derived,
             swapped_assets=self.swapped_assets,
-            accruing_asset_protocols=self.accruing_asset_protocols,
             tolerance=self.tolerance,
         )
         if derived.is_history_free:
@@ -459,6 +454,7 @@ class CurrentBalanceMismatchDetector:
             fresh.observed_at != evidence.observed_at or
             fresh.observation_id != evidence.observation_id or
             fresh.observation_index != evidence.observation_index or
+            fresh.accrues_interest != evidence.accrues_interest or
             fresh.adjustment != evidence.adjustment
         )
 
