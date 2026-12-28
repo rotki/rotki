@@ -8,6 +8,7 @@ import logging
 import re
 import zlib
 from datetime import date
+from functools import partial
 from io import BytesIO, TextIOWrapper
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -102,6 +103,19 @@ def _download() -> bytes:
         return bytes(data)
 
 
+def _rate(rates: Rates, latest_day: int, base: str, quote: str, day: int) -> Price | None:
+    """Only bridge gaps between publications, using both legs from the same day."""
+    if day > latest_day:
+        return None
+
+    for offset in range(MAX_LOOKBACK + 1):
+        if (values := rates.get(day - offset)) is not None:
+            if base not in values or quote not in values:
+                return None
+            return Price(FVal(values[quote]) / FVal(values[base]))
+    return None
+
+
 class ECBRates:
     """Share one lazy archive download across all historical fiat pairs."""
 
@@ -125,11 +139,13 @@ class ECBRates:
         that used it until the next publication. Without the old archive we cannot
         distinguish revised ECB rows from unchanged ones.
         """
+        new_rate = partial(_rate, rates, latest_day := max(rates))
         if not self._rates:
-            GlobalDBHandler.invalidate_ecb_prices(None)
+            GlobalDBHandler.invalidate_ecb_prices(None, new_rate)
             return
 
-        changed = []
+        # A new publication can replace fallbacks even on intervening weekend days.
+        changed = list(range(self._latest_day + 1, latest_day + 1))
         for day, values in rates.items():
             if day > self._latest_day or self._rates.get(day) == values:
                 continue
@@ -140,7 +156,7 @@ class ECBRates:
                 changed.append(day + offset)
 
         if changed:
-            GlobalDBHandler.invalidate_ecb_prices(changed)
+            GlobalDBHandler.invalidate_ecb_prices(changed, new_rate)
 
     def _refresh(self, now: Timestamp) -> None:
         self._failure = None
@@ -183,18 +199,6 @@ class ECBRates:
                     self._failure = cause
             log.warning('Failed to refresh ECB rates', error=repr(e))
 
-    def _rate(self, base: str, quote: str, day: int) -> Price | None:
-        """Only bridge gaps between publications, using both legs from the same day."""
-        if day > self._latest_day:
-            return None
-
-        for offset in range(MAX_LOOKBACK + 1):
-            if (values := self._rates.get(day - offset)) is not None:
-                if base not in values or quote not in values:
-                    return None
-                return Price(FVal(values[quote]) / FVal(values[base]))
-        return None
-
     def query(self, base: str, quote: str, timestamp: Timestamp) -> Price | None:
         """Raise RemoteError on a retryable refresh failure only if stale rates cannot help."""
         day = timestamp // DAY_IN_SECONDS
@@ -204,7 +208,7 @@ class ECBRates:
         with self._lock:
             if now >= self._refresh_at:
                 self._refresh(now)
-            if (rate := self._rate(base, quote, day)) is None:
+            if (rate := _rate(self._rates, self._latest_day, base, quote, day)) is None:
                 if self._failure is not None:
                     raise RemoteError('Failed to refresh ECB rates', cause=self._failure)
                 return None

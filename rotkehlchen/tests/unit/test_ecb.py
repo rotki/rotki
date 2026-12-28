@@ -299,6 +299,39 @@ def test_ecb_revisions_invalidate_cached_cross_rates(inquirer: Inquirer, tmp_pat
             )
 
 
+@pytest.mark.parametrize('use_clean_caching_directory', [True])
+@pytest.mark.parametrize('first_download', [False, True])
+def test_ecb_supersedes_weekend_fallback(
+        globaldb: GlobalDBHandler,
+        tmp_path: Path,
+        first_download: bool,
+) -> None:
+    """Monday's publication covers Saturday. Friday's fallbacks still agree or lack a rate."""
+    ecb = ECBRates(tmp_path, persist=True)
+    if not first_download:
+        _write_cached_archive(ecb, archive())
+        os.utime(ecb.path, (0, 0))
+
+    saturday = Timestamp(FRIDAY + DAY_IN_SECONDS)
+    globaldb.add_historical_prices([
+        HistoricalPrice(A_EUR, quote, HistoricalPriceOracle.XRATESCOM, day, Price(FVal(price)))
+        for quote, day, price in (
+            (A_GBP, FRIDAY, '0.8'),
+            (A_JPY, FRIDAY, '129'),
+            (A_GBP, saturday, '0.7'),
+        )
+    ])
+    with patch(DOWNLOAD, return_value=archive('1999-01-11,1.3,0.7,130,\n' + LAST + FIRST)):
+        monday = Timestamp(FRIDAY + 3 * DAY_IN_SECONDS)
+        assert ecb.query('EUR', 'USD', monday) == FVal('1.3')
+        changes, _ = globaldb.get_manual_price_changes(-1)
+        assert len(changes) == 1
+        assert changes[0][1:] == ('EUR', 'GBP', saturday)
+        ecb._refresh_at = 0
+        assert ecb.query('EUR', 'USD', monday) == FVal('1.3')
+        assert globaldb.get_manual_price_changes(changes[0][0])[0] == []
+
+
 def test_stale_archive_remains_usable_during_outage(tmp_path: Path) -> None:
     ecb = ECBRates(tmp_path)
     _write_cached_archive(ecb, archive())
@@ -473,12 +506,14 @@ def test_refresh_preserves_edited_ecb_rate(inquirer: Inquirer, tmp_path: Path) -
 @pytest.mark.parametrize('should_mock_price_queries', [False])
 @pytest.mark.parametrize('historical_price_oracles_order', [(HistoricalPriceOracle.DEFILLAMA,)])
 @pytest.mark.parametrize('relogin', [False, True])
+@pytest.mark.parametrize('fallback_first', [False, True])
 def test_ecb_revision_reprices_stored_cost_basis(
         database: DBHandler,
         price_historian: PriceHistorian,
         inquirer: Inquirer,
         tmp_path: Path,
         relogin: bool,
+        fallback_first: bool,
 ) -> None:
     def stored_basis() -> FVal:
         with database.conn.read_ctx() as cursor:
@@ -496,15 +531,22 @@ def test_ecb_revision_reprices_stored_cost_basis(
 
     with (
         patch.object(inquirer, '_ecb', ecb := ECBRates(tmp_path, persist=True)),
-        patch(DOWNLOAD, side_effect=[archive(), archive(LAST.replace('1.2', '1.5') + FIRST)]),
+        patch(DOWNLOAD, side_effect=[
+            archive(FIRST) if fallback_first else archive(),
+            archive(LAST.replace('1.2', '1.5') + FIRST),
+        ]),
+        patch('rotkehlchen.inquirer.get_historical_xratescom_exchange_rates', return_value={
+            A_EUR: Price(FVal('0.75')),
+        }) as fallback,
         patch.object(price_historian._defillama, '_query', return_value={
             'coins': {'coingecko:ethereum': {'price': '120'}},
         }) as oracle,
     ):
         assert process_cost_basis(database, database.msg_aggregator) is True
-        assert stored_basis() == 100
+        assert stored_basis() == (90 if fallback_first else 100)
+        assert fallback.call_count == int(fallback_first)
         ecb._refresh_at = 0
-        assert price_historian.query_historical_price(A_ETH, A_EUR, FRIDAY) == 80
+        assert ecb.query('EUR', 'GBP', FRIDAY) == FVal('0.8')
         if relogin:
             DBHistoryEvents(database).apply_manual_price_changes()
             with database.conn.read_ctx() as cursor:
@@ -513,4 +555,5 @@ def test_ecb_revision_reprices_stored_cost_basis(
                 ) == str(FRIDAY * 1000)
         assert process_cost_basis(database, database.msg_aggregator) is True
         assert stored_basis() == 80
+        assert price_historian.query_historical_price(A_ETH, A_EUR, FRIDAY) == 80
         oracle.assert_called_once()

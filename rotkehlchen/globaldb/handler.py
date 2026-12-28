@@ -1686,10 +1686,13 @@ class GlobalDBHandler:
         return prices_results
 
     @staticmethod
-    def invalidate_ecb_prices(days: list[int] | None) -> None:
-        """Remove prices for the given UTC days, or all ECB prices if the archive was lost."""
-        query = 'DELETE FROM price_history WHERE source_type=?'
-        bindings = [HistoricalPriceOracle.ECB.serialize_for_db()]
+    def invalidate_ecb_prices(
+            days: list[int] | None,
+            new_rate: Callable[[str, str, int], Price | None],
+    ) -> None:
+        """Invalidate revised ECB prices and valuations using a superseded fallback."""
+        query = ' FROM price_history WHERE source_type=?'
+        bindings = []
         if days is not None:
             query += ' AND timestamp IN (SELECT value FROM json_each(?))'
             bindings.append(json.dumps([day * DAY_IN_SECONDS for day in days]))
@@ -1698,8 +1701,22 @@ class GlobalDBHandler:
             # One fiat change rewinds every potentially converted asset. Record
             # only the earliest day actually used, in the same transaction.
             earliest = min(cursor.execute(
-                query + ' RETURNING timestamp, from_asset, to_asset', bindings,
+                'DELETE' + query + ' RETURNING timestamp, from_asset, to_asset',
+                (HistoricalPriceOracle.ECB.serialize_for_db(), *bindings),
             ), default=None)
+            for timestamp, base, quote, price in cursor.execute(
+                'SELECT timestamp, from_asset, to_asset, price' + query + ' ORDER BY timestamp',
+                (HistoricalPriceOracle.XRATESCOM.serialize_for_db(), *bindings),
+            ):
+                if earliest is not None and timestamp >= earliest[0]:
+                    break
+                if (
+                    (rate := new_rate(base, quote, timestamp // DAY_IN_SECONDS)) is not None and
+                    rate != deserialize_price(price)
+                ):
+                    earliest = (timestamp, base, quote)
+                    break
+
             if earliest is not None:
                 GlobalDBHandler._record_price_change(
                     write_cursor=cursor,
