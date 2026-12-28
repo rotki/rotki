@@ -593,7 +593,10 @@ def fixture_uninitialized_rotkehlchen(cli_args, inquirer, asset_resolver, global
     rotki = Rotkehlchen(cli_args)
     with patch.object(Etherscan, 'detect_api_key_tier', return_value=None):
         yield rotki
-    rotki.data.logout()
+    if rotki.user_is_logged_in:
+        rotki.logout()  # clear the price historian and its references to this test's oracles
+    else:
+        rotki.data.logout()  # some tests only unlock the data handler
 
 
 @pytest.fixture(name='mocked_proxies')
