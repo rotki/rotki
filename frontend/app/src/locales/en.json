@@ -5328,7 +5328,7 @@
         "payment_column": "Transaction ID column",
         "payment_counts": "Single matches ({exact}) · Multiple matches ({ambiguous}) · Unmatched ({unmatched}) · Repeated IDs ({duplicates}) · Skipped ({skipped}) · Invalid ({invalid})",
         "payment_csv": "Payments CSV",
-        "payment_hint": "For privacy, export just the transaction ID column. Upload or paste the CSV. Transaction links are never opened.",
+        "payment_hint": "For privacy, export just the transaction ID column. Upload or paste the CSV. Transaction links are never opened. Put a link with a query or fragment last in its cell. Everything after ? or # stays on this device.",
         "payments": "Payments",
         "pending": "In Import external records, confirm your selection or clear the import before calculating.",
         "preview": "Preview records",

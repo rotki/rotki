@@ -13,6 +13,7 @@ import AnnualCloseForm from './AnnualCloseForm.vue';
 
 vi.mock('../annual-preview-api', () => ({ previewAnnualImports: vi.fn<typeof previewAnnualImports>() }));
 
+const loadParent = vi.fn<(identifier: number) => Promise<AnnualDetail>>();
 const calculate = vi.fn<(inputs: AnnualInputs) => Promise<AnnualDetail | undefined>>();
 
 const FileUpload = defineComponent({
@@ -47,7 +48,7 @@ function mountForm(inputs: AnnualInputs = { year: 2025 }, revisions: AnnualSumma
         },
       },
     },
-    props: { calculate, calculating: false, draft: { inputs }, revisions },
+    props: { calculate, calculating: false, draft: { inputs }, loadParent, revisions },
   });
 }
 
@@ -59,6 +60,7 @@ async function submit(wrapper: VueWrapper): Promise<void> {
 describe('annual close form', () => {
   beforeEach(() => {
     setActivePinia(createPinia());
+    loadParent.mockReset().mockImplementation(async identifier => makeAnnualDetail({ approved: true, identifier, year: identifier === 8 ? 2021 : 2024 }));
     calculate.mockReset().mockResolvedValue(makeAnnualDetail());
     vi.mocked(previewAnnualImports).mockReset();
   });
@@ -87,6 +89,40 @@ describe('annual close form', () => {
       await wrapper.get(`[data-testid="annual-${field}"] ${field === 'year' ? 'input' : 'select'}`).setValue(value);
     await submit(wrapper);
     expect(calculate).toHaveBeenCalledExactlyOnceWith({ ...expected, notes: 'Keep this memo' });
+  });
+
+  it('should inherit the selected approval settings and remember edits for that opening', async () => {
+    const parent = makeAnnualDetail({ approved: true, identifier: 7, inputs: { principalProtocols: ['vault'], threshold: '0.1', year: 2024 }, policy: 'lower_of_cost', year: 2024 });
+    loadParent.mockResolvedValueOnce(parent);
+    const wrapper = mountForm({ year: 2025 }, [parent]);
+    const opening = wrapper.get('[data-testid="annual-opening"] select');
+    await opening.setValue('parent');
+    await wrapper.get('[data-testid="annual-parent"] select').setValue('7');
+    await flushPromises();
+    expect(wrapper.get<HTMLInputElement>('[data-testid="annual-threshold"] input').element.value).toBe('0.1');
+    await wrapper.get('[data-testid="annual-threshold"] input').setValue('0.2');
+    await opening.setValue('zero');
+    await opening.setValue('parent');
+    await submit(wrapper);
+    expect(loadParent).toHaveBeenCalledExactlyOnceWith(7);
+    expect(calculate).toHaveBeenCalledExactlyOnceWith({ parentId: 7, policy: 'lower_of_cost', principalProtocols: ['vault'], threshold: '0.2', year: 2025 });
+  });
+
+  it('should clear the parent and show the error if its settings cannot be loaded', async () => {
+    loadParent.mockRejectedValueOnce(new Error('Opening unavailable'));
+    const wrapper = mountForm({ year: 2025 }, [makeAnnualSummary({ approved: true, identifier: 7, year: 2024 })]);
+    await wrapper.get('[data-testid="annual-opening"] select').setValue('parent');
+    await wrapper.get('[data-testid="annual-parent"] select').setValue('7');
+    await flushPromises();
+    expect(wrapper.text()).toContain('Opening unavailable');
+    expect(wrapper.get<HTMLSelectElement>('[data-testid="annual-parent"] select').element.value).toBe('');
+    expect(calculate).not.toHaveBeenCalled();
+    await wrapper.get('[data-testid="annual-parent"] select').setValue('7');
+    await flushPromises();
+    expect(wrapper.text()).not.toContain('Opening unavailable');
+    expect(loadParent).toHaveBeenCalledTimes(2);
+    await submit(wrapper);
+    expect(calculate).toHaveBeenCalledExactlyOnceWith({ parentId: 7, year: 2025 });
   });
 
   it('should submit the reason for reconfirming a changed invoice link', async () => {

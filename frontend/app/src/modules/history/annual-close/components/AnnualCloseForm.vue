@@ -14,10 +14,11 @@ import AnnualOpeningCsv from './AnnualOpeningCsv.vue';
 import AnnualParentOpening from './AnnualParentOpening.vue';
 import AnnualReconciliation from './AnnualReconciliation.vue';
 
-const { calculate, calculating, draft, refreshing = false, revisions } = defineProps<{
+const { calculate, calculating, draft, loadParent, refreshing = false, revisions } = defineProps<{
   calculate: (inputs: AnnualInputs) => Promise<AnnualDetail | undefined>;
   calculating: boolean;
   draft: Draft;
+  loadParent: (identifier: number) => Promise<AnnualDetail>;
   refreshing?: boolean;
   revisions: AnnualSummary[];
 }>();
@@ -37,6 +38,7 @@ const { busy, dirty, errorCount, errors, failure, importConflict, onCalculate, s
   calculated: revision => emit('calculated', revision),
   calculating: () => calculating || refreshing,
   draft,
+  loadParent,
   revisions: () => revisions,
   uploadPending: () => get(uploadPending),
 });

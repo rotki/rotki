@@ -4,6 +4,7 @@ import { nextTick } from 'vue';
 import AnnualCloseSettingsCategory from '@/modules/settings/accounting/AnnualCloseSettingsCategory.vue';
 import SettingsPage from '@/modules/settings/controls/SettingsPage.vue';
 import { SettingsCategoryIds, SettingsHighlightIds } from '@/modules/settings/setting-highlight-ids';
+import * as accountingSettings from '@/modules/settings/settings-registry-accounting';
 import AccountingSettingsPage from '@/pages/settings/accounting/index.vue';
 
 const { requestHighlight, route } = await vi.hoisted(async () => {
@@ -35,7 +36,7 @@ describe('accounting settings links', () => {
   });
 
   afterEach(() => {
-    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
   });
 
   async function openSettings(hash: string): Promise<VueWrapper> {
@@ -49,7 +50,7 @@ describe('accounting settings links', () => {
   }
 
   it('should show and highlight the annual close switch after loading rules', async () => {
-    vi.stubEnv('VITE_ACCOUNTING_UPDATE', 'true');
+    vi.spyOn(accountingSettings, 'isAnnualCloseAvailable').mockReturnValue(true);
     const page = await openSettings('#setting-annual-close');
     expect(page.getComponent(AnnualCloseSettingsCategory).attributes('id')).toBe(SettingsCategoryIds.ANNUAL_CLOSE);
     expect(page.getComponent(SettingsPage).props('navigation')).toContainEqual({
@@ -60,15 +61,15 @@ describe('accounting settings links', () => {
   });
 
   it('should honor an annual link from search while already on the accounting page', async () => {
-    vi.stubEnv('VITE_ACCOUNTING_UPDATE', 'true');
+    vi.spyOn(accountingSettings, 'isAnnualCloseAvailable').mockReturnValue(true);
     await openSettings('');
     route.hash = '#setting-annual-close';
     await nextTick();
     expect(requestHighlight).toHaveBeenCalledWith(SettingsCategoryIds.ANNUAL_CLOSE, SettingsHighlightIds.ANNUAL_CLOSE);
   });
 
-  it('should omit annual close and ignore its anchor in the legacy build', async () => {
-    vi.stubEnv('VITE_ACCOUNTING_UPDATE', '');
+  it('should omit annual close and ignore its anchor when unavailable', async () => {
+    vi.spyOn(accountingSettings, 'isAnnualCloseAvailable').mockReturnValue(false);
     const page = await openSettings('#setting-annual-close');
     expect(page.findComponent(AnnualCloseSettingsCategory).exists()).toBe(false);
     expect(page.getComponent(SettingsPage).props('navigation')).not.toContainEqual(expect.objectContaining({ id: SettingsCategoryIds.ANNUAL_CLOSE }));

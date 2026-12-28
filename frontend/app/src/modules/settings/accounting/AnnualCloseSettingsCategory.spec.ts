@@ -17,7 +17,6 @@ vi.mock('@/modules/settings/use-settings-highlight', () => ({
   useSettingsHighlight: (): { requestHighlight: typeof requestHighlight } => ({ requestHighlight }),
 }));
 vi.mock('@/modules/settings/settings-writer', () => ({ useSettingsWriter: (): { write: typeof write } => ({ write }) }));
-vi.mock('@/modules/core/common/feature-flags', () => ({ isAccountingUpdateEnabled: (): boolean => true }));
 
 describe('annual close settings', () => {
   beforeEach(() => {

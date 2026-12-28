@@ -9,10 +9,10 @@ import { get, set } from '@vueuse/shared';
 import { createPinia, setActivePinia } from 'pinia';
 import { afterEach, assert, beforeEach, describe, expect, it, vi } from 'vitest';
 import { computed, defineComponent, h, nextTick, readonly, type VNodeChild } from 'vue';
-import { ACCOUNTING_UPDATE_ROUTES } from '@/modules/core/common/feature-flags';
 import AccountingAssistant from '@/modules/history/data-issues/components/AccountingAssistant.vue';
 import { CustomRangeError } from '@/modules/history/pnl/pnl-period';
 import { usePnlReviewStore } from '@/modules/history/pnl/use-pnl-review-store';
+import * as accountingSettings from '@/modules/settings/settings-registry-accounting';
 import { useSettingsRepo } from '@/modules/settings/settings-repo';
 import { Quarter } from '@/modules/settings/types/frontend-settings';
 import { ProcessingState } from '@/modules/statistics/historical-balances/use-historical-balances-processing';
@@ -252,25 +252,24 @@ describe('history pnl report page', () => {
   });
 
   afterEach(() => {
-    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
   });
 
   function mountPage(): VueWrapper {
     return mount(PnlReportPage, { global: { stubs: PAGE_STUBS } });
   }
 
-  it('should hide both annual links outside the new accounting build even for opted-in profiles', () => {
-    vi.stubEnv('VITE_ACCOUNTING_UPDATE', '');
+  it('should hide both annual links when unavailable even for opted-in profiles', () => {
+    vi.spyOn(accountingSettings, 'isAnnualCloseAvailable').mockReturnValue(false);
     const repo = useSettingsRepo();
     repo.updateAccounting({ ...repo.accounting, annualCloseEnabled: true });
     const page = mountPage();
     expect(page.find('[data-testid="pnl-annual-setup"]').exists()).toBe(false);
     expect(page.find('[data-testid="pnl-annual-close"]').exists()).toBe(false);
-    expect(ACCOUNTING_UPDATE_ROUTES.has('/history/pnl/annual')).toBe(true);
   });
 
   it('should link to setup until this profile enables annual close', async () => {
-    vi.stubEnv('VITE_ACCOUNTING_UPDATE', 'true');
+    vi.spyOn(accountingSettings, 'isAnnualCloseAvailable').mockReturnValue(true);
     const page = mountPage();
     expect(page.get('[data-testid="pnl-annual-setup"]').text()).toBe('accounting_settings.annual_close.setup');
     expect(page.find('[data-testid="pnl-annual-close"]').exists()).toBe(false);

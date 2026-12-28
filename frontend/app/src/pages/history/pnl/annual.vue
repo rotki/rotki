@@ -266,6 +266,7 @@ onMounted(async () => refresh());
           :draft="draft"
           :revisions="revisions"
           :calculate="calculate"
+          :load-parent="load"
           :calculating="calculating"
           :refreshing="busy === 'load'"
           @calculated="show($event)"

@@ -44,6 +44,17 @@ describe('annual external record preview API', () => {
     expect(preview).toStrictEqual({ ...result, invalid: 4, skipped: 5 });
   });
 
+  it.each(['?', '#'])('should keep semicolon-separated URL metadata following %s on device', async (separator) => {
+    let body: unknown;
+    server.use(http.post(endpoint, async ({ request }) => {
+      body = await request.json();
+      return HttpResponse.json({ result: { invalid: 0, payments: [], skipped: 0 }, message: '' });
+    }));
+    const paymentsCsv = `External ID\nhttps://etherscan.io/tx/${evmHash}${separator}memo=abc;bitcoin:${bitcoinHash}`;
+    await previewAnnualImports({ paymentsCsv, year: 2025 }, new AbortController().signal);
+    expect(body).toEqual({ payments_csv: `"External ID"\n"ethereum:${evmHash}"`, year: 2025 });
+  });
+
   it('should preserve occurrence order across multiline quoted fields and count each empty semicolon item once', async () => {
     let body: unknown;
     const transaction = makePayment({ location: 'bitcoin', txHash: bitcoinHash });
@@ -56,7 +67,7 @@ describe('annual external record preview API', () => {
     }));
     const paymentsCsv = [
       '\u{FEFF}"Note",," External ID ",,Note',
-      `"customer, ""example""",contact,"https://mempool.space/tx/${bitcoinHash}?account=sample,42;bitcoin_cash:${bitcoinHash};\r\nbitcoin:${bitcoinHash.toUpperCase()};",name,invoice`,
+      `"customer, ""example""",contact,"https://mempool.space/tx/${bitcoinHash};bitcoin_cash:${bitcoinHash};\r\nbitcoin:${bitcoinHash.toUpperCase()};",name,invoice`,
       `"first\r\nsecond",mail,"a""b;  ;https://blockstream.info/tx/${bitcoinHash}#billing",,value`,
       '',
       'unrelated,private,,,',

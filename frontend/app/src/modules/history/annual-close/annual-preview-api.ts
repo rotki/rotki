@@ -42,6 +42,15 @@ function* paymentRows(csv: string): Generator<string[]> {
   }
 }
 
+/** A semicolon after a URL query or fragment belongs to private metadata. */
+function* paymentItems(cell: string): Generator<string> {
+  for (const item of cell.split(';')) {
+    yield item;
+    if (/[?#]/.test(item))
+      break;
+  }
+}
+
 function* paymentValues(csv: string, column = 'External ID'): Generator<string> {
   const rows = paymentRows(csv);
   const header = rows.next();
@@ -58,7 +67,7 @@ function* paymentValues(csv: string, column = 'External ID'): Generator<string> 
       continue;
     if (row.length !== names.length)
       throw new Error('Invalid payment CSV');
-    yield* row[index].split(';');
+    yield* paymentItems(row[index]);
   }
 }
 
