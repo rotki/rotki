@@ -7,8 +7,8 @@ import { defineConfig, devices, type PlaywrightTestConfig } from '@playwright/te
 /**
  * A shard is one complete stack of its own, started by `scripts/e2e-shards.ts`.
  * `E2E_SHARD` is its 1-based number and is set only by that runner; everything
- * below falls back to the single-stack behaviour when it is absent, so a plain
- * `pnpm test:e2e` and CI are untouched.
+ * below falls back to the single-stack behaviour when it is absent, including
+ * CI jobs that run one Playwright process per machine.
  */
 const shard = Number(process.env.E2E_SHARD ?? 0);
 
@@ -50,8 +50,8 @@ function isPortFree(port: number): boolean {
  * The services use fixed ports, so a second checkout running e2e at the same time
  * would collide (or worse, silently reuse the other checkout's servers via
  * `reuseExistingServer`). Move the whole block up in steps of 10 until every port in it
- * is free. CI is pinned to the base block: the build job bakes the backend/colibri URLs
- * into the frontend bundle from its own env, so the ports cannot be chosen here.
+ * is free. A single CI stack uses the base block baked into its frontend bundle.
+ * The shard runner builds a portable bundle and assigns each stack a block, even in CI.
  *
  * The offset must be resolved exactly once per run. Playwright loads this config in the
  * main process and again in every worker, and by the time a worker loads it the servers
@@ -61,7 +61,7 @@ function isPortFree(port: number): boolean {
  * children of the main process - inherit the decision instead of re-deciding.
  */
 function resolvePortOffset(): number {
-  if (process.env.CI)
+  if (process.env.CI && shard === 0)
     return 0;
 
   // Inherited from the main process or set in the shell to pin a block; `'0'` is truthy.
@@ -238,11 +238,11 @@ const frontendCommand = buildFrontendCommand();
 const reuseExistingServer = !process.env.CI && shard === 0;
 
 function getReporter(): PlaywrightTestConfig['reporter'] {
-  if (process.env.CI)
-    return [['github'], ['html', { open: 'never' }], ['json', { outputFile: path.join('tests', 'e2e', 'results.json') }]];
-
   if (shard > 0)
     return [['blob', { fileName: `shard-${shard}.zip`, outputDir: blobDir }], ['list']];
+
+  if (process.env.CI)
+    return [['github'], ['html', { open: 'never' }], ['json', { outputFile: path.join('tests', 'e2e', 'results.json') }]];
 
   return 'list';
 }
