@@ -421,6 +421,7 @@ class Gemini(ExchangeInterface, SignatureGeneratorMixin):
                 endpoint=endpoint,
                 options=options,
             )
+            previous_end = result[-1]['timestampms'] if result else -1
             try:
                 for entry in single_result:
                     timestamp = entry.get('timestampms') if isinstance(entry, dict) else None
@@ -428,22 +429,17 @@ class Gemini(ExchangeInterface, SignatureGeneratorMixin):
                         timestamp = deserialize_int_from_str(timestamp, location='Gemini history')
                     if type(timestamp) is not int or not 0 <= timestamp < 2**63:
                         raise DeserializationError('Expected a non-negative millisecond timestamp')
+                    if timestamp <= previous_end:
+                        raise RemoteError(
+                            f'Gemini {endpoint} history page did not advance past {previous_end}',
+                            cause=FailureCause.BAD_DATA,
+                        )
                     entry['timestampms'] = timestamp
             except DeserializationError as e:
                 raise RemoteError(
                     f'Invalid timestampms in Gemini {endpoint} response: {e!s}',
                     cause=FailureCause.BAD_DATA,
                 ) from e
-
-            if (
-                result and len(single_result) >= limit and
-                single_result[0]['timestampms'] <= result[-1]['timestampms']
-            ):
-                raise RemoteError(
-                    f'Gemini {endpoint} history page did not advance past '
-                    f'{result[-1]["timestampms"]}',
-                    cause=FailureCause.BAD_DATA,
-                )
 
             # Gemini results have the most recent entry first, so reverse each
             # page to keep the accumulated result strictly oldest-first.

@@ -11,6 +11,7 @@ import requests
 
 from rotkehlchen.api.websockets.typedefs import UserMessageKey, UserMessageRecord, WSMessageType
 from rotkehlchen.assets.asset import Asset
+from rotkehlchen.connections.types import connection_range_name
 from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.assets import A_BCH, A_BTC, A_ETH, A_GUSD, A_LINK, A_USD, A_USDC
 from rotkehlchen.db.filtering import HistoryEventFilterQuery
@@ -713,6 +714,36 @@ def test_gemini_credit_card_reward(sandbox_gemini):
     )]
     held, _ = sandbox_gemini.msg_aggregator.consume_held()
     assert not any(message['type'] == WSMessageType.USER_MESSAGE for message in held)
+
+
+@pytest.mark.parametrize(('endpoint', 'limit'), [('transfers', 50), ('mytrades', 500)])
+@pytest.mark.parametrize('repeat', ['full', 'short', 'overlap'])
+def test_gemini_repeated_page(sandbox_gemini, endpoint: str, limit: int, repeat: str) -> None:
+    """A repeated or overlapping page must leave the range available for a retry."""
+    page = [{'timestampms': 1000000 - i} for i in range(limit)]
+    if repeat == 'full':
+        responses = [page, page]
+    elif repeat == 'short':
+        responses = [page, page[:1]]
+    else:
+        responses = [page, [{'timestampms': 1000001}, {'timestampms': 1000000}]]
+    if endpoint == 'mytrades':
+        responses.insert(0, [])  # transfers are queried before trades
+
+    with (
+        patch.object(sandbox_gemini, '_public_api_query', return_value=['btcusd']),
+        patch.object(sandbox_gemini, '_private_api_query', side_effect=responses) as query,
+        pytest.raises(RemoteError, match=f'{endpoint}.*did not advance') as error,
+    ):
+        sandbox_gemini.query_history_events()
+
+    assert error.value.cause == FailureCause.BAD_DATA
+    assert query.call_count == len(responses)
+    with sandbox_gemini.db.conn.read_ctx() as cursor:
+        assert sandbox_gemini.db.get_used_query_range(
+            cursor=cursor,
+            name=connection_range_name(sandbox_gemini.connection_identifier, 'history_events'),
+        ) is None
 
 
 def test_gemini_symbol_to_base_quote():
