@@ -118,14 +118,25 @@ def test_query_rules(rotkehlchen_api_server: APIServer) -> None:
     assert result['entries_total'] != 0
 
 
+def _reset_to_mock_defaults(rotkehlchen_api_server: APIServer) -> None:
+    """Exercise the reset endpoint against a fixed set of remote accounting rules."""
+    from rotkehlchen.tests.unit.test_data_updates import make_single_mock_github_data_response
+
+    with patch(
+        'requests.get',
+        wraps=make_single_mock_github_data_response(UpdateType.ACCOUNTING_RULES),
+    ):
+        assert_simple_ok_response(requests.put(
+            api_url_for(rotkehlchen_api_server, 'accountingrulesresetresource'),
+        ))
+
+
 @pytest.mark.parametrize('initialize_accounting_rules', [False])
 def test_reset_accounting_rules(rotkehlchen_api_server: APIServer) -> None:
     """Test that resetting accounting rules wipes user customizations and restores the defaults
     pulled from the data repo."""
-    from rotkehlchen.tests.unit.test_data_updates import (  # local import to avoid test cycle
-        ACCOUNTING_RULES_DATA,
-        make_single_mock_github_data_response,
-    )
+    from rotkehlchen.tests.unit.test_data_updates import ACCOUNTING_RULES_DATA
+
     assert_simple_ok_response(requests.put(
         api_url_for(rotkehlchen_api_server, 'accountingrulesresource'),
         json={
@@ -138,13 +149,7 @@ def test_reset_accounting_rules(rotkehlchen_api_server: APIServer) -> None:
         },
     ))
 
-    with patch(  # reset to defaults, with the data repo network mocked
-        'requests.get',
-        wraps=make_single_mock_github_data_response(UpdateType.ACCOUNTING_RULES),
-    ):
-        assert_simple_ok_response(requests.put(
-            api_url_for(rotkehlchen_api_server, 'accountingrulesresetresource'),
-        ))
+    _reset_to_mock_defaults(rotkehlchen_api_server)
 
     result = assert_proper_sync_response_with_result(requests.post(
         api_url_for(rotkehlchen_api_server, 'accountingrulesresource'), json={},
@@ -642,7 +647,7 @@ def test_rule_changes_refresh_cached_statuses(rotkehlchen_api_server: APIServer)
         event_subtype=event_subtype,
         counterparty='my_custom_cpt',
     )], rotki.data.db)[0] for event_type, event_subtype in (
-        # MIGRATE/RECEIVE has no rule in the defaults of the data repo
+        # The mock defaults have no MIGRATE/RECEIVE rule.
         (HistoryEventType.MIGRATE, HistoryEventSubType.RECEIVE),
         (HistoryEventType.TRADE, HistoryEventSubType.FEE),
     ))
@@ -677,9 +682,7 @@ def test_rule_changes_refresh_cached_statuses(rotkehlchen_api_server: APIServer)
     assert query_status(trade_fee_event.group_identifier) == EventAccountingRuleStatus.HAS_RULE.serialize()  # noqa: E501
     assert query_status(migrate_event.group_identifier) == EventAccountingRuleStatus.HAS_RULE.serialize()  # noqa: E501
 
-    assert_simple_ok_response(requests.put(  # the defaults have no MIGRATE/RECEIVE rule
-        api_url_for(rotkehlchen_api_server, 'accountingrulesresetresource'),
-    ))
+    _reset_to_mock_defaults(rotkehlchen_api_server)
     assert query_status(migrate_event.group_identifier) == EventAccountingRuleStatus.NOT_PROCESSED.serialize()  # noqa: E501
 
 
