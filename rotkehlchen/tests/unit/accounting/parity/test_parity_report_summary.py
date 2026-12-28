@@ -39,8 +39,6 @@ if TYPE_CHECKING:
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.history.events.structures.base import HistoryBaseEntry
 
-pytestmark = pytest.mark.accounting_update
-
 
 def _shappela(offset: int) -> Timestamp:
     return Timestamp(SHAPPELA_TIMESTAMP + offset)

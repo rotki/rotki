@@ -153,18 +153,18 @@ describe('useTaskDock', () => {
     });
 
     it('should replace a clean run, dismissed or not, once a new run starts', async () => {
-      const report = (status: ActivityStatus): Activity => activity(ActivityKind.PNL_REPORT, 'report', status);
+      const csvImport = (status: ActivityStatus): Activity => activity(ActivityKind.CSV_IMPORT, 'csv-import', status);
       set(activities, refresh(ActivityStatus.RUNNING));
       const { acknowledge, dismissed, finished, state } = dock();
 
       await transition(refresh(ActivityStatus.COMPLETE));
       acknowledge(refreshId);
       await endBatch();
-      await transition([...refresh(ActivityStatus.COMPLETE), report(ActivityStatus.RUNNING)]);
-      await transition([...refresh(ActivityStatus.COMPLETE), report(ActivityStatus.COMPLETE)]);
+      await transition([...refresh(ActivityStatus.COMPLETE), csvImport(ActivityStatus.RUNNING)]);
+      await transition([...refresh(ActivityStatus.COMPLETE), csvImport(ActivityStatus.COMPLETE)]);
 
       expect(get(state)).toBe(DockState.DONE);
-      expect(get(finished).map(root => root.kind)).toEqual([ActivityKind.PNL_REPORT]);
+      expect(get(finished).map(root => root.kind)).toEqual([ActivityKind.CSV_IMPORT]);
       expect(get(dismissed)).toEqual([]);
     });
 
@@ -203,67 +203,67 @@ describe('useTaskDock', () => {
     });
 
     it('should keep a skip that asked for attention through the next run, as a failure is kept', async () => {
-      const report = (status: ActivityStatus): Activity => activity(ActivityKind.PNL_REPORT, 'report', status);
+      const csvImport = (status: ActivityStatus): Activity => activity(ActivityKind.CSV_IMPORT, 'csv-import', status);
       set(activities, refresh(ActivityStatus.RUNNING));
       const { finished, flagged, state } = dock();
 
       const held = attentionOnChain(refresh(ActivityStatus.COMPLETE, ActivityStatus.SKIPPED));
       await transition(held);
       await endBatch();
-      await transition([...held, report(ActivityStatus.RUNNING)]);
-      await transition([...held, report(ActivityStatus.COMPLETE)]);
+      await transition([...held, csvImport(ActivityStatus.RUNNING)]);
+      await transition([...held, csvImport(ActivityStatus.COMPLETE)]);
 
       expect(get(state)).toBe(DockState.ATTENTION);
       expect(get(flagged).map(root => root.id)).toEqual([refreshId]);
-      expect(get(finished).map(root => root.kind)).toEqual([ActivityKind.PNL_REPORT]);
+      expect(get(finished).map(root => root.kind)).toEqual([ActivityKind.CSV_IMPORT]);
     });
 
     it('should dismiss only the acknowledged job, keeping the panel open over the other failure', async () => {
-      const report = (status: ActivityStatus): Activity => activity(ActivityKind.PNL_REPORT, 'report', status);
-      set(activities, [...refresh(ActivityStatus.RUNNING), report(ActivityStatus.RUNNING)]);
+      const csvImport = (status: ActivityStatus): Activity => activity(ActivityKind.CSV_IMPORT, 'csv-import', status);
+      set(activities, [...refresh(ActivityStatus.RUNNING), csvImport(ActivityStatus.RUNNING)]);
       const { acknowledge, failed, modelExpanded, state } = dock();
       set(modelExpanded, true);
 
-      await transition([...refresh(ActivityStatus.COMPLETE, ActivityStatus.FAILED), report(ActivityStatus.FAILED)]);
+      await transition([...refresh(ActivityStatus.COMPLETE, ActivityStatus.FAILED), csvImport(ActivityStatus.FAILED)]);
       acknowledge(refreshId);
 
       expect(get(state)).toBe(DockState.FAILED);
-      expect(get(failed).map(root => root.kind)).toEqual([ActivityKind.PNL_REPORT]);
+      expect(get(failed).map(root => root.kind)).toEqual([ActivityKind.CSV_IMPORT]);
       expect(get(modelExpanded)).toBe(true);
 
-      acknowledge(makeActivityId(ActivityKind.PNL_REPORT, 'report'));
+      acknowledge(makeActivityId(ActivityKind.CSV_IMPORT, 'csv-import'));
 
       expect(get(state)).toBe(DockState.DISMISSED);
       expect(get(modelExpanded)).toBe(false);
     });
 
     it('should dismiss every finished job at once, keeping a failure and a skip that asked for attention', async () => {
-      const report = (status: ActivityStatus): Activity => activity(ActivityKind.PNL_REPORT, 'report', status);
+      const csvImport = (status: ActivityStatus): Activity => activity(ActivityKind.CSV_IMPORT, 'csv-import', status);
       const prices = (status: ActivityStatus): Activity => activity(ActivityKind.PRICES, 'latest', status);
       const assets = (status: ActivityStatus): Activity => activity(ActivityKind.ASSETS, 'update', status);
       const { COMPLETE, FAILED, RUNNING, SKIPPED } = ActivityStatus;
-      set(activities, [...refresh(RUNNING), report(RUNNING), prices(RUNNING), assets(RUNNING)]);
+      set(activities, [...refresh(RUNNING), csvImport(RUNNING), prices(RUNNING), assets(RUNNING)]);
       const { acknowledgeFinished, failed, finished, flagged, modelExpanded, state } = dock();
       set(modelExpanded, true);
 
-      await transition([...attentionOnChain(refresh(COMPLETE, SKIPPED)), report(FAILED), prices(COMPLETE), assets(COMPLETE)]);
+      await transition([...attentionOnChain(refresh(COMPLETE, SKIPPED)), csvImport(FAILED), prices(COMPLETE), assets(COMPLETE)]);
       expect(get(finished)).toHaveLength(2);
       acknowledgeFinished();
 
       expect(get(finished)).toEqual([]);
-      expect(get(failed).map(root => root.kind)).toEqual([ActivityKind.PNL_REPORT]);
+      expect(get(failed).map(root => root.kind)).toEqual([ActivityKind.CSV_IMPORT]);
       expect(get(flagged).map(root => root.id)).toEqual([refreshId]);
       expect(get(state)).toBe(DockState.FAILED);
       expect(get(modelExpanded)).toBe(true);
     });
 
     it('should close the panel once dismissing the finished jobs leaves nothing to read', async () => {
-      const report = (status: ActivityStatus): Activity => activity(ActivityKind.PNL_REPORT, 'report', status);
-      set(activities, [...refresh(ActivityStatus.RUNNING), report(ActivityStatus.RUNNING)]);
+      const csvImport = (status: ActivityStatus): Activity => activity(ActivityKind.CSV_IMPORT, 'csv-import', status);
+      set(activities, [...refresh(ActivityStatus.RUNNING), csvImport(ActivityStatus.RUNNING)]);
       const { acknowledgeFinished, dismissed, modelExpanded, state } = dock();
       set(modelExpanded, true);
 
-      await transition([...refresh(ActivityStatus.COMPLETE), report(ActivityStatus.COMPLETE)]);
+      await transition([...refresh(ActivityStatus.COMPLETE), csvImport(ActivityStatus.COMPLETE)]);
       acknowledgeFinished();
 
       expect(get(state)).toBe(DockState.DISMISSED);
@@ -285,19 +285,19 @@ describe('useTaskDock', () => {
     });
 
     it('should keep a dismissed failure through another job\'s clean run, and return to it once that is dismissed', async () => {
-      const report = (status: ActivityStatus): Activity => activity(ActivityKind.PNL_REPORT, 'report', status);
-      const reportId = makeActivityId(ActivityKind.PNL_REPORT, 'report');
+      const csvImport = (status: ActivityStatus): Activity => activity(ActivityKind.CSV_IMPORT, 'csv-import', status);
+      const importId = makeActivityId(ActivityKind.CSV_IMPORT, 'csv-import');
       set(activities, refresh(ActivityStatus.RUNNING));
       const { acknowledge, dismissedFailure, state } = dock();
 
       await transition(refresh(ActivityStatus.COMPLETE, ActivityStatus.FAILED));
       acknowledge(refreshId);
-      await transition([...refresh(ActivityStatus.COMPLETE, ActivityStatus.FAILED), report(ActivityStatus.RUNNING)]);
-      await transition([...refresh(ActivityStatus.COMPLETE, ActivityStatus.FAILED), report(ActivityStatus.COMPLETE)]);
+      await transition([...refresh(ActivityStatus.COMPLETE, ActivityStatus.FAILED), csvImport(ActivityStatus.RUNNING)]);
+      await transition([...refresh(ActivityStatus.COMPLETE, ActivityStatus.FAILED), csvImport(ActivityStatus.COMPLETE)]);
 
       expect(get(state)).toBe(DockState.DONE);
 
-      acknowledge(reportId);
+      acknowledge(importId);
 
       expect(get(state)).toBe(DockState.DISMISSED);
       expect(get(dismissedFailure)).toBe(true);
@@ -393,32 +393,32 @@ describe('useTaskDock', () => {
     });
 
     it('should summarize only the latest run, not the jobs of the one before', async () => {
-      const report = (status: ActivityStatus): Activity => activity(ActivityKind.PNL_REPORT, 'report', status);
+      const csvImport = (status: ActivityStatus): Activity => activity(ActivityKind.CSV_IMPORT, 'csv-import', status);
       const prices = (status: ActivityStatus): Activity => activity(ActivityKind.PRICES, 'latest', status);
-      set(activities, [report(ActivityStatus.RUNNING)]);
+      set(activities, [csvImport(ActivityStatus.RUNNING)]);
       const { finished } = dock();
 
-      await transition([report(ActivityStatus.COMPLETE)]);
+      await transition([csvImport(ActivityStatus.COMPLETE)]);
       await endBatch();
-      await transition([report(ActivityStatus.COMPLETE), prices(ActivityStatus.RUNNING)]);
-      await transition([report(ActivityStatus.COMPLETE), prices(ActivityStatus.COMPLETE)]);
+      await transition([csvImport(ActivityStatus.COMPLETE), prices(ActivityStatus.RUNNING)]);
+      await transition([csvImport(ActivityStatus.COMPLETE), prices(ActivityStatus.COMPLETE)]);
 
       expect(get(finished).map(root => root.kind)).toEqual([ActivityKind.PRICES]);
     });
 
     it('should keep a run\'s outcome when more work starts within a second of it, as the same batch', async () => {
-      const report = (status: ActivityStatus): Activity => activity(ActivityKind.PNL_REPORT, 'report', status);
+      const csvImport = (status: ActivityStatus): Activity => activity(ActivityKind.CSV_IMPORT, 'csv-import', status);
       const prices = (status: ActivityStatus): Activity => activity(ActivityKind.PRICES, 'latest', status);
-      set(activities, [report(ActivityStatus.RUNNING)]);
+      set(activities, [csvImport(ActivityStatus.RUNNING)]);
       const { finished } = dock();
 
-      await transition([report(ActivityStatus.COMPLETE)]);
+      await transition([csvImport(ActivityStatus.COMPLETE)]);
       await vi.advanceTimersByTimeAsync(50);
-      await transition([report(ActivityStatus.COMPLETE), prices(ActivityStatus.RUNNING)]);
-      await transition([report(ActivityStatus.COMPLETE), prices(ActivityStatus.COMPLETE)]);
+      await transition([csvImport(ActivityStatus.COMPLETE), prices(ActivityStatus.RUNNING)]);
+      await transition([csvImport(ActivityStatus.COMPLETE), prices(ActivityStatus.COMPLETE)]);
 
       expect(get(finished).map(root => root.kind)).toHaveLength(2);
-      expect(get(finished).map(root => root.kind)).toEqual(expect.arrayContaining([ActivityKind.PNL_REPORT, ActivityKind.PRICES]));
+      expect(get(finished).map(root => root.kind)).toEqual(expect.arrayContaining([ActivityKind.CSV_IMPORT, ActivityKind.PRICES]));
     });
   });
 
@@ -467,7 +467,7 @@ describe('useTaskDock', () => {
     });
 
     it('should report a failure of work that pauses for a moment between stages once, after the last stage', async () => {
-      const balances = (status: ActivityStatus): Activity => activity(ActivityKind.PNL_REPORT, 'balances', status);
+      const balances = (status: ActivityStatus): Activity => activity(ActivityKind.CSV_IMPORT, 'balances', status);
       const prices = (status: ActivityStatus): Activity => activity(ActivityKind.PRICES, 'latest', status);
       set(showSummary, true);
       set(activities, [balances(ActivityStatus.RUNNING)]);

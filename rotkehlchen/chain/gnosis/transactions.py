@@ -3,10 +3,9 @@ from contextlib import suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final
 
-from rotkehlchen.accounting.accountant import RemoteError
 from rotkehlchen.assets.asset import DeserializationError, RotkehlchenLogsAdapter
 from rotkehlchen.chain.evm.transactions import EvmTransactions
-from rotkehlchen.errors.misc import AlreadyExists
+from rotkehlchen.errors.misc import AlreadyExists, RemoteError
 from rotkehlchen.types import ChecksumEvmAddress, Timestamp, deserialize_evm_tx_hash
 from rotkehlchen.utils.misc import bytes32hexstr_to_address
 

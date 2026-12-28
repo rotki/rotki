@@ -34,8 +34,6 @@ if TYPE_CHECKING:
     from rotkehlchen.locations.types import LocationIdentifier
     from rotkehlchen.types import ChecksumEvmAddress
 
-pytestmark = pytest.mark.accounting_update
-
 
 def _at(offset: int) -> Timestamp:
     return Timestamp(1_750_000_000 + offset)

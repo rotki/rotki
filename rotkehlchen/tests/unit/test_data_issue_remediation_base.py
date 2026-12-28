@@ -37,7 +37,6 @@ if TYPE_CHECKING:
     from rotkehlchen.history.data_issues.types import DataIssue
 
 pytestmark = [
-    pytest.mark.accounting_update,
     pytest.mark.parametrize('use_clean_caching_directory', [True]),
 ]
 

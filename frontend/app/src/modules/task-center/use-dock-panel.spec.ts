@@ -63,8 +63,8 @@ function balances(run: ActivityStatus, eth: ActivityStatus, gnosis: ActivityStat
   ];
 }
 
-function report(status: ActivityStatus): Activity {
-  return activity(ActivityKind.PNL_REPORT, 'report', status);
+function csvImport(status: ActivityStatus): Activity {
+  return activity(ActivityKind.CSV_IMPORT, 'csv-import', status);
 }
 
 let scope: ReturnType<typeof effectScope> | undefined;
@@ -97,10 +97,10 @@ describe('useDockPanel', () => {
 
   describe('while working', () => {
     it('should list the jobs in flight, and count their leaves', () => {
-      set(activities, [...balances(RUNNING, COMPLETE, RUNNING, FAILED), report(RUNNING)]);
+      set(activities, [...balances(RUNNING, COMPLETE, RUNNING, FAILED), csvImport(RUNNING)]);
       const { roots, summary, tally, title, total } = panel();
 
-      expect(get(roots).map(root => root.kind)).toEqual([ActivityKind.BLOCKCHAIN_BALANCES, ActivityKind.PNL_REPORT]);
+      expect(get(roots).map(root => root.kind)).toEqual([ActivityKind.BLOCKCHAIN_BALANCES, ActivityKind.CSV_IMPORT]);
       expect(get(total)).toBe(4);
       expect(get(tally)[COMPLETE]).toBe(1);
       expect(get(tally)[RUNNING]).toBe(2);
@@ -121,24 +121,24 @@ describe('useDockPanel', () => {
         activity(ActivityKind.HISTORY_SYNC, 'refresh', RUNNING, undefined, { startedAt: long + 1000 }),
         activity(ActivityKind.TX_SYNC, 'eth', FAILED, history),
         activity(ActivityKind.TX_SYNC, 'gnosis', RUNNING, history),
-        report(RUNNING),
+        csvImport(RUNNING),
         ...balances(RUNNING, COMPLETE, RUNNING, RUNNING).map(item => ({ ...item, startedAt: long })),
-      ].map(item => (item.kind === ActivityKind.PNL_REPORT ? { ...item, startedAt: long + 2000 } : item)));
+      ].map(item => (item.kind === ActivityKind.CSV_IMPORT ? { ...item, startedAt: long + 2000 } : item)));
 
-      expect(get(panel().roots).map(root => root.kind)).toEqual([ActivityKind.BLOCKCHAIN_BALANCES, ActivityKind.HISTORY_SYNC, ActivityKind.PNL_REPORT]);
+      expect(get(panel().roots).map(root => root.kind)).toEqual([ActivityKind.BLOCKCHAIN_BALANCES, ActivityKind.HISTORY_SYNC, ActivityKind.CSV_IMPORT]);
     });
 
     it('should keep a job that finishes mid-run where it was until the run ends', async () => {
       const long = Date.now() - 60_000;
-      const pnl = (status: ActivityStatus): Activity => ({ ...report(status), startedAt: long });
+      const longImport = (status: ActivityStatus): Activity => ({ ...csvImport(status), startedAt: long });
       const later = balances(RUNNING, RUNNING, RUNNING, RUNNING).map(item => ({ ...item, startedAt: long + 1000 }));
-      set(activities, [pnl(RUNNING), ...later]);
+      set(activities, [longImport(RUNNING), ...later]);
       const { roots } = panel();
       await nextTick();
 
-      await transition([pnl(COMPLETE), ...later]);
+      await transition([longImport(COMPLETE), ...later]);
 
-      expect(get(roots).map(root => root.kind)).toEqual([ActivityKind.PNL_REPORT, ActivityKind.BLOCKCHAIN_BALANCES]);
+      expect(get(roots).map(root => root.kind)).toEqual([ActivityKind.CSV_IMPORT, ActivityKind.BLOCKCHAIN_BALANCES]);
     });
 
     it('should not list a job until it has run for a moment, unless it fails', async () => {
@@ -188,10 +188,10 @@ describe('useDockPanel', () => {
 
   describe('once the run settles', () => {
     it('should say the run finished with problems, counting failed leaves across every job', async () => {
-      set(activities, [report(RUNNING), ...balances(RUNNING, RUNNING, RUNNING, RUNNING)]);
+      set(activities, [csvImport(RUNNING), ...balances(RUNNING, RUNNING, RUNNING, RUNNING)]);
       const { tally, title } = panel();
 
-      await transition([report(FAILED), ...balances(COMPLETE, COMPLETE, FAILED, COMPLETE)]);
+      await transition([csvImport(FAILED), ...balances(COMPLETE, COMPLETE, FAILED, COMPLETE)]);
 
       expect(get(title)).toBe('task_dock.panel.title.problems');
       expect(get(tally)[FAILED]).toBe(2);
@@ -250,12 +250,12 @@ describe('useDockPanel', () => {
     });
 
     it('should say the run needs attention, listing only the job whose skip asked for it', async () => {
-      set(activities, [report(RUNNING), ...balances(RUNNING, RUNNING, RUNNING, RUNNING)]);
+      set(activities, [csvImport(RUNNING), ...balances(RUNNING, RUNNING, RUNNING, RUNNING)]);
       const { roots, title } = panel();
 
       const skipped = balances(COMPLETE, COMPLETE, SKIPPED, COMPLETE)
         .map(item => (item.status === SKIPPED ? { ...item, attention: true } : item));
-      await transition([report(COMPLETE), ...skipped]);
+      await transition([csvImport(COMPLETE), ...skipped]);
 
       expect(get(title)).toBe('task_dock.panel.title.attention');
       expect(get(roots).map(root => root.id)).toEqual([balancesId]);
@@ -267,61 +267,61 @@ describe('useDockPanel', () => {
     const briefPrices = (status: ActivityStatus): Activity => activity(ActivityKind.PRICES, 'latest', status, undefined, { startedAt: Date.now() });
 
     it('should offer a bulk dismiss for a clean run reported with more than one row', async () => {
-      set(activities, [report(RUNNING), ...balances(RUNNING, RUNNING, RUNNING, RUNNING)]);
+      set(activities, [csvImport(RUNNING), ...balances(RUNNING, RUNNING, RUNNING, RUNNING)]);
       const { canDismissAll } = panel();
       expect(get(canDismissAll)).toBe(false);
 
-      await transition([report(COMPLETE), ...balances(COMPLETE, COMPLETE, COMPLETE, COMPLETE)]);
+      await transition([csvImport(COMPLETE), ...balances(COMPLETE, COMPLETE, COMPLETE, COMPLETE)]);
 
       expect(get(canDismissAll)).toBe(true);
     });
 
     it('should not offer a bulk dismiss for a clean run with a single row', async () => {
-      set(activities, [report(RUNNING)]);
+      set(activities, [csvImport(RUNNING)]);
       const { canDismissAll } = panel();
 
-      await transition([report(COMPLETE)]);
+      await transition([csvImport(COMPLETE)]);
 
       expect(get(canDismissAll)).toBe(false);
     });
 
     it('should not offer a bulk dismiss while failures are reported, since only the failures are listed', async () => {
       const prices = (status: ActivityStatus): Activity => activity(ActivityKind.PRICES, 'latest', status);
-      set(activities, [report(RUNNING), prices(RUNNING), ...balances(RUNNING, RUNNING, RUNNING, RUNNING)]);
+      set(activities, [csvImport(RUNNING), prices(RUNNING), ...balances(RUNNING, RUNNING, RUNNING, RUNNING)]);
       const { canDismissAll, roots } = panel();
 
-      await transition([report(FAILED), prices(COMPLETE), ...balances(COMPLETE, COMPLETE, FAILED, COMPLETE)]);
+      await transition([csvImport(FAILED), prices(COMPLETE), ...balances(COMPLETE, COMPLETE, FAILED, COMPLETE)]);
 
-      expect(get(roots).map(root => root.kind).sort()).toEqual([ActivityKind.BLOCKCHAIN_BALANCES, ActivityKind.PNL_REPORT].sort());
+      expect(get(roots).map(root => root.kind).sort()).toEqual([ActivityKind.BLOCKCHAIN_BALANCES, ActivityKind.CSV_IMPORT].sort());
       expect(get(canDismissAll)).toBe(false);
     });
 
     it('should count rows rather than jobs, leaving out work too brief to list', async () => {
-      set(activities, [report(RUNNING), briefPrices(RUNNING)]);
+      set(activities, [csvImport(RUNNING), briefPrices(RUNNING)]);
       const { canDismissAll, roots } = panel();
 
-      await transition([report(COMPLETE), briefPrices(COMPLETE)]);
+      await transition([csvImport(COMPLETE), briefPrices(COMPLETE)]);
 
-      expect(get(roots).map(root => root.kind)).toEqual([ActivityKind.PNL_REPORT]);
+      expect(get(roots).map(root => root.kind)).toEqual([ActivityKind.CSV_IMPORT]);
       expect(get(canDismissAll)).toBe(false);
     });
 
     it('should keep listing only the rows that were shown once they are dismissed', async () => {
-      set(activities, [report(RUNNING), briefPrices(RUNNING)]);
+      set(activities, [csvImport(RUNNING), briefPrices(RUNNING)]);
       const { roots } = panel();
-      await transition([report(COMPLETE), briefPrices(COMPLETE)]);
+      await transition([csvImport(COMPLETE), briefPrices(COMPLETE)]);
 
       useTaskDock().acknowledgeFinished();
       await nextTick();
 
       expect(get(useTaskDock().state)).toBe(DockState.DISMISSED);
-      expect(get(roots).map(root => root.kind)).toEqual([ActivityKind.PNL_REPORT]);
+      expect(get(roots).map(root => root.kind)).toEqual([ActivityKind.CSV_IMPORT]);
     });
   });
 
   describe('sections', () => {
     it('should give no heading to a kind listed once, since its job already names it', () => {
-      set(activities, [...balances(RUNNING, RUNNING, RUNNING, RUNNING), report(RUNNING)]);
+      set(activities, [...balances(RUNNING, RUNNING, RUNNING, RUNNING), csvImport(RUNNING)]);
 
       expect(get(panel().sections).map(section => section.title)).toEqual([undefined, undefined]);
     });
@@ -329,7 +329,7 @@ describe('useDockPanel', () => {
     it('should keep every job its own untitled section while work runs, so none moves to join its kind', () => {
       set(activities, [
         activity(ActivityKind.EXCHANGE_BALANCES, 'kraken', RUNNING),
-        report(RUNNING),
+        csvImport(RUNNING),
         activity(ActivityKind.EXCHANGE_BALANCES, 'binance', RUNNING),
       ]);
 
@@ -342,7 +342,7 @@ describe('useDockPanel', () => {
     it('should head a kind reported more than once, grouping its jobs together, once the run settles', async () => {
       const jobs = (status: ActivityStatus): Activity[] => [
         activity(ActivityKind.EXCHANGE_BALANCES, 'kraken', status),
-        report(status),
+        activity(ActivityKind.PRICES, 'prices', status),
         activity(ActivityKind.EXCHANGE_BALANCES, 'binance', status),
       ];
       set(activities, jobs(RUNNING));

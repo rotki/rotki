@@ -23,7 +23,6 @@ vi.mock('@/modules/history/api/events/use-history-events-api', () => ({
 }));
 
 const mappings: HistoryEventTypeData = {
-  accountingEventsIcons: {},
   entryTypeMappings: {},
   eventCategoryDetails: {
     'bridge receive': {

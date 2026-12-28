@@ -360,9 +360,9 @@ describe('taskDock', () => {
       expect(panel.find('[data-testid=dismiss-activity]').exists()).toBe(false);
     });
 
-    const threeJobs = (refreshStatus: ActivityStatus, report: ActivityStatus, prices: ActivityStatus): Activity[] => [
+    const threeJobs = (refreshStatus: ActivityStatus, csvImport: ActivityStatus, prices: ActivityStatus): Activity[] => [
       ...refresh(refreshStatus),
-      activity(ActivityKind.PNL_REPORT, 'report', report),
+      activity(ActivityKind.CSV_IMPORT, 'csv-import', csvImport),
       activity(ActivityKind.PRICES, 'latest', prices),
     ];
 
@@ -372,11 +372,11 @@ describe('taskDock', () => {
     it('should dismiss every finished row from the footer, and the brief work the panel left out with them', async () => {
       vi.useFakeTimers();
       const { COMPLETE, RUNNING } = ActivityStatus;
-      const report = (status: ActivityStatus): Activity => activity(ActivityKind.PNL_REPORT, 'report', status);
-      set(activities, [...refresh(RUNNING), report(RUNNING), briefPrices(RUNNING)]);
+      const csvImport = (status: ActivityStatus): Activity => activity(ActivityKind.CSV_IMPORT, 'csv-import', status);
+      set(activities, [...refresh(RUNNING), csvImport(RUNNING), briefPrices(RUNNING)]);
       const wrapper = createWrapper();
 
-      await settle(wrapper, [...refresh(COMPLETE), report(COMPLETE), briefPrices(COMPLETE)]);
+      await settle(wrapper, [...refresh(COMPLETE), csvImport(COMPLETE), briefPrices(COMPLETE)]);
       await wrapper.find('[data-testid=task-dock-pill]').trigger('click');
       expect(wrapper.findAll('[data-testid=dismiss-activity]')).toHaveLength(2);
 
@@ -474,12 +474,12 @@ describe('taskDock', () => {
     });
 
     it('should name the job when the failure sits on the job itself, not on a leaf', async () => {
-      set(activities, [activity(ActivityKind.PNL_REPORT, 'report', ActivityStatus.RUNNING)]);
+      set(activities, [activity(ActivityKind.CSV_IMPORT, 'csv-import', ActivityStatus.RUNNING)]);
       const wrapper = createWrapper();
 
-      await settle(wrapper, [activity(ActivityKind.PNL_REPORT, 'report', ActivityStatus.FAILED)]);
+      await settle(wrapper, [activity(ActivityKind.CSV_IMPORT, 'csv-import', ActivityStatus.FAILED)]);
 
-      expect(wrapper.find('[data-testid=task-dock-caption]').text()).toBe('task_dock.failed::pnl-report title');
+      expect(wrapper.find('[data-testid=task-dock-caption]').text()).toBe('task_dock.failed::csv-import title');
     });
 
     it('should keep naming a finished job on the pill until its row is dismissed, then shrink to a check', async () => {

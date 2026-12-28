@@ -177,6 +177,25 @@ def test_querying_settings(rotkehlchen_api_server: APIServer, username: str) -> 
     )
 
 
+def test_obsolete_report_settings_in_existing_profile(rotkehlchen_api_server: APIServer) -> None:
+    db = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
+    obsolete = {
+        'pnl_csv_with_formulas', 'pnl_csv_have_summary',
+        'calculate_past_cost_basis', 'use_asset_collections_in_cost_basis',
+    }
+    with db.user_write() as cursor:
+        cursor.executemany(
+            'INSERT OR REPLACE INTO settings(name, value) VALUES(?, ?)',
+            [(key, 'True') for key in obsolete],
+        )
+
+    result = assert_proper_sync_response_with_result(requests.get(
+        api_url_for(rotkehlchen_api_server, 'settingsresource'),
+    ))
+    assert obsolete.isdisjoint(result)
+    assert 'cost_basis_method' in result
+
+
 def test_set_settings(rotkehlchen_api_server: APIServer) -> None:
     """Happy case settings modification test"""
     # Get the starting settings

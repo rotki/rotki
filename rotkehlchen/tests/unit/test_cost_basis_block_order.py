@@ -30,7 +30,6 @@ if TYPE_CHECKING:
     from rotkehlchen.history.events.structures.base import HistoryBaseEntry
 
 
-@pytest.mark.accounting_update
 @pytest.mark.parametrize('method', list(CostBasisMethod))
 @pytest.mark.parametrize('receive_hash_first', [False, True])
 @pytest.mark.parametrize('insert_sale_first', [False, True])
@@ -116,7 +115,6 @@ def test_order_preserves_whole_groups(database: DBHandler, case: str) -> None:
     )
 
 
-@pytest.mark.accounting_update
 def test_same_timestamp_replay(database: DBHandler) -> None:
     """Backfilling a receipt must repair the later sale even if its hash sorts last."""
     add_nontaxable_receive_rule(database)

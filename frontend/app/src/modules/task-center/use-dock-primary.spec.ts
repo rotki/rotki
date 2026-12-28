@@ -61,7 +61,7 @@ describe('useDockPrimary', () => {
   it('should name work that has started ahead of a job the user started that is still held back', () => {
     const { primary } = primaryOf([
       {
-        ...activity(ActivityKind.PNL_REPORT, 'report', ActivityStatus.PENDING),
+        ...activity(ActivityKind.CSV_IMPORT, 'csv-import', ActivityStatus.PENDING),
         userStarted: true,
         waiting: { reason: WaitingReason.DEPENDENCY },
       },
@@ -99,7 +99,7 @@ describe('useDockPrimary', () => {
   });
 
   it('should show no count for a single ranked activity that reports no steps', () => {
-    const { isPrimaryRanked, primarySteps } = primaryOf([activity(ActivityKind.PNL_REPORT, 'report', ActivityStatus.RUNNING)]);
+    const { isPrimaryRanked, primarySteps } = primaryOf([activity(ActivityKind.CSV_IMPORT, 'csv-import', ActivityStatus.RUNNING)]);
 
     expect(get(isPrimaryRanked)).toBe(true);
     expect(get(primarySteps)).toBeUndefined();
@@ -108,10 +108,10 @@ describe('useDockPrimary', () => {
   it('should name a job the user started ahead of a better-ranked one that started on its own', () => {
     const { primary } = primaryOf([
       activity(ActivityKind.HISTORY_SYNC, 'refresh', ActivityStatus.RUNNING),
-      { ...activity(ActivityKind.PNL_REPORT, 'report', ActivityStatus.RUNNING), userStarted: true },
+      { ...activity(ActivityKind.CSV_IMPORT, 'csv-import', ActivityStatus.RUNNING), userStarted: true },
     ]);
 
-    expect(get(primary)?.activity.kind).toBe(ActivityKind.PNL_REPORT);
+    expect(get(primary)?.activity.kind).toBe(ActivityKind.CSV_IMPORT);
   });
 
   it('should name upkeep work the user started, rather than describing it generically', () => {

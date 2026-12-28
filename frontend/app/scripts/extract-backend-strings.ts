@@ -43,7 +43,6 @@ const ENUM_SOURCES: EnumSource[] = [
   { enumName: 'HistoryEventSubType', file: 'rotkehlchen/history/events/structures/types.py', prefix: 'backend_mappings.events.history_event_subtype' },
   { enumName: 'EventCategoryGroup', file: 'rotkehlchen/history/events/structures/types.py', prefix: 'backend_mappings.events.group' },
   { enumName: 'EventDirection', file: 'rotkehlchen/history/events/structures/types.py', prefix: 'backend_mappings.events.type_direction.directions' },
-  { enumName: 'AccountingEventType', file: 'rotkehlchen/accounting/mixins/event.py', prefix: 'backend_mappings.profit_loss_event_type' },
 ];
 
 /** Built-in locations come from the location catalog rather than an enum. */

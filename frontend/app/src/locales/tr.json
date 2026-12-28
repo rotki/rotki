@@ -135,27 +135,7 @@
         "lifo": "Son giren, ilk çıkar"
       }
     },
-    "csv_export_settings": {
-      "descriptions": {
-        "export_csv_formulas": "Hücreler tablo formüllerini korur; dosyayı düzenlediğinizde toplamlar yeniden hesaplanır.",
-        "have_csv_summary": "Tüm olaylar CSV dosyasına bir toplamlar bölümü ekler."
-      },
-      "labels": {
-        "export_csv_formulas": "Formüller PnL CSV dosyasıyla birlikte dışa aktarılsın mı?",
-        "have_csv_summary": "Tüm olaylar CSV dışa aktarımına tüm olayların bir özeti eklensin mi?"
-      },
-      "title": "PnL CSV dışa aktarma",
-      "titles": {
-        "export_csv_formulas": "Formüller",
-        "have_csv_summary": "Özet"
-      }
-    },
     "messages": {
-      "cost_basis": {
-        "disabled": "Geçmiş maliyet esası hesaplaması başarıyla devre dışı bırakıldı",
-        "enabled": "Geçmiş maliyet esası hesaplaması başarıyla etkinleştirildi",
-        "error": "Maliyet esası hesaplaması değiştirilemedi: {message}"
-      },
       "cost_basis_method": {
         "error": "Maliyet esası yöntemi {method} olarak değiştirilemedi: {message}",
         "success": "Maliyet esası yöntemi başarıyla {method} olarak değiştirildi"
@@ -166,21 +146,14 @@
         "enabled": "ETH staking'in çekme sonrasında vergilendirilmesi ayarı başarıyla etkinleştirildi",
         "error": "ETH staking'in çekme sonrasında vergilendirilmesi ayarı değiştirilemedi: {message}"
       },
-      "export_csv_formulas": "Formüllerin CSV dışa aktarımına dahil edilmesi seçeneği ayarlanırken hata oluştu: {message}",
       "gas_costs": "Ethereum gas maliyetleri ayarlanırken hata oluştu: {message}",
-      "have_csv_summary": "Özetin CSV dışa aktarımına dahil edilmesi seçeneği ayarlanırken hata oluştu: {message}",
       "include_fees_in_cost_basis": {
         "disabled": "Ücretlerin maliyet esasına dahil edilmesi ayarı başarıyla devre dışı bırakıldı",
         "enabled": "Ücretlerin maliyet esasına dahil edilmesi ayarı başarıyla etkinleştirildi",
         "error": "Ücretlerin maliyet esasına dahil edilmesi ayarı değiştirilemedi: {message}"
       },
       "tax_free": "Vergiden muaf dönem: {enabled}",
-      "tax_free_period": "Vergiden muaf dönem {period} gün olarak ayarlandı",
-      "use_asset_collections_in_cost_basis": {
-        "disabled": "Maliyet esasında varlık koleksiyonlarının kullanılması başarıyla devre dışı bırakıldı",
-        "enabled": "Maliyet esasında varlık koleksiyonlarının kullanılması başarıyla etkinleştirildi",
-        "error": "Maliyet esasında varlık koleksiyonlarının kullanılması ayarı değiştirilemedi: {message}"
-      }
+      "tax_free_period": "Vergiden muaf dönem {period} gün olarak ayarlandı"
     },
     "validation": {
       "tax_free_days": "Lütfen gün sayısını girin",
@@ -194,7 +167,6 @@
     "days": "{days} gün",
     "eth_staking_taxable_after_withdrawal_enabled": "ETH staking olayları, çekme etkinleştirilene kadar hesaba katılmaz:",
     "gas_costs": "Gas maliyetleri hesaba katıldı:",
-    "past_cost_basis": "Rapor oluşturulurken geçmiş maliyet esası hesaplandı:",
     "profit_currency": "Kâr para birimi:",
     "subtitle": "Rapor oluşturulurken bu muhasebe ayarları kullanıldı",
     "tax_free_period": "Vergiden muaf dönem uygulandı:",
@@ -325,35 +297,29 @@
     },
     "trade": {
       "descriptions": {
-        "calculate_past_cost_basis": "Rapor döneminden önceki olayları da işler; böylece daha önce alınıp dönem içinde satılan varlıkların maliyet esası olur.",
         "cost_basis_method": "Bir satışın hangi önceki alımlarla eşleştirileceğini belirler; bu, gerçekleşen kâr/zararı değiştirir.",
         "eth_staking_taxable_after_withdrawal_enabled": "Shanghai güncellemesi çekimleri mümkün kılmadan önceki staking olayları raporlarda atlanır.",
         "include_crypto2crypto": "İki kripto varlık arasındaki takasları vergiye tabi işlemler olarak say. Yalnızca fiat satışlarının vergilendirildiği yerlerde kapatın.",
         "include_fees_in_cost_basis": "Bir işlemde ödenen ücretler ayrı bir gider yerine varlığın maliyet esasına eklenir.",
         "include_gas_costs": "Ethereum işlem ücretlerini kâr/zararda gider olarak say.",
-        "tax_free": "Bu süreden uzun tutulan varlıkların satışı, bazı yargı bölgelerinde olduğu gibi vergilendirilmez.",
-        "use_asset_collections_in_cost_basis": "rotki'nin tek bir koleksiyonda topladığı varlıklar (ör. bir token ve köprülenmiş sürümleri) tek bir maliyet esasını paylaşır."
+        "tax_free": "Bu süreden uzun tutulan varlıkların satışı, bazı yargı bölgelerinde olduğu gibi vergilendirilmez."
       },
       "labels": {
-        "calculate_past_cost_basis": "Rapor oluşturulurken geçmiş maliyet esasını hesapla",
         "cost_basis_method": "Maliyet esası yöntemi",
         "eth_staking_taxable_after_withdrawal_enabled": "ETH staking olaylarını, çekme etkinleştirilene kadar muhasebe dışında tut",
         "include_crypto2crypto": "Kriptodan kriptoya alım satımları hesaba kat",
         "include_fees_in_cost_basis": "Maliyet esasında ücretleri hesaba kat",
         "include_gas_costs": "Ethereum gas maliyetlerini hesaba kat",
         "tax_free": "Vergiden muaf bir dönem var mı?",
-        "taxfree_after_period": "Kaç gün sonra vergiden muaf olur",
-        "use_asset_collections_in_cost_basis": "Aynı koleksiyondaki varlıklar arasında maliyet esasını paylaş"
+        "taxfree_after_period": "Kaç gün sonra vergiden muaf olur"
       },
       "titles": {
-        "calculate_past_cost_basis": "Geçmiş maliyet esası",
         "cost_basis_method": "Maliyet esası yöntemi",
         "eth_staking_taxable_after_withdrawal_enabled": "ETH staking",
         "include_crypto2crypto": "Kriptodan kriptoya alım satımlar",
         "include_fees_in_cost_basis": "Maliyet esasındaki ücretler",
         "include_gas_costs": "Gas maliyetleri",
-        "tax_free": "Vergiden muaf dönem",
-        "use_asset_collections_in_cost_basis": "Varlık koleksiyonları"
+        "tax_free": "Vergiden muaf dönem"
       }
     }
   },
@@ -722,32 +688,6 @@
         "missing_api_key": {
           "beaconchain": "{queryType} atlandı: bu sorgu için Beaconcha.in API anahtarı gerekiyor. Anahtarınız varsa ayarlardan ekleyebilirsiniz.",
           "default": "{queryType} atlandı: gerekli bir API anahtarı eksik."
-        }
-      }
-    },
-    "reports": {
-      "csv_export": {
-        "message": {
-          "failure": "Geçmiş dışa aktarılamadı",
-          "success": "Geçmiş başarıyla CSV olarak dışa aktarıldı"
-        },
-        "title": "CSV dışa aktarma"
-      },
-      "delete": {
-        "error": {
-          "description": "Rapor geçmişi silinirken beklenmeyen bir yanıt alındı. Bu, raporlama mekanizmasında bir sorun olduğuna işaret ediyor olabilir. Lütfen günlüklerde hata mesajı olup olmadığını kontrol edin (önce hata ayıklama günlüğünü etkinleştirmeniz gerekebilir) ve bir sorun kaydı oluşturun.",
-          "title": "Raporlar silinirken bir hata oluştu."
-        }
-      },
-      "fetch": {
-        "error": {
-          "description": "Rapor geçmişi getirilirken beklenmeyen bir yanıt alındı. Bu, raporlama mekanizmasında bir sorun olduğuna işaret ediyor olabilir. Lütfen günlüklerde hata mesajı olup olmadığını kontrol edin (önce hata ayıklama günlüğünü etkinleştirmeniz gerekebilir) ve bir sorun kaydı oluşturun.",
-          "title": "İşlenmiş raporlar getirilirken bir hata oluştu."
-        }
-      },
-      "generate": {
-        "error": {
-          "description": "Kâr/zarar raporu oluşturulurken beklenmeyen bir yanıt alındı. Bu, rapor oluşturma mekanizmasında bir sorun olduğuna işaret ediyor olabilir. Lütfen günlüklerde hata mesajı olup olmadığını kontrol edin (önce hata ayıklama günlüğünü etkinleştirmeniz gerekebilir) ve bir sorun kaydı oluşturun."
         }
       }
     },
@@ -1463,16 +1403,6 @@
         }
       }
     },
-    "profit_loss_event_type": {
-      "asset_movement": "Varlık hareketi",
-      "fee": "Ücret",
-      "loan": "Borç",
-      "margin_position": "Marjin pozisyonu",
-      "prefork_acquisition": "Fork öncesi edinim",
-      "staking": "Staking",
-      "trade": "Alım satım",
-      "transaction_event": "İşlem olayı"
-    },
     "trade_location": {
       "banks": "Bankalar",
       "commodities": "Emtialar",
@@ -1961,17 +1891,13 @@
       "discard": "Vazgeç",
       "dismiss": "Kapat",
       "download": "İndir",
-      "download_csv": "CSV indir",
       "edit": "Düzenle",
       "export": "Dışa aktar",
       "export_csv": "CSV olarak dışa aktar",
       "filter": "Filtrele",
-      "finish": "Bitir",
-      "generate": "Oluştur",
       "import": "İçe aktar",
       "install": "Yükle",
       "more": "Diğer eylemler",
-      "next": "İleri",
       "no": "Hayır",
       "ok": "Tamam",
       "proceed": "Devam et",
@@ -2093,18 +2019,6 @@
       "unauthorized": "Oturumunuz artık geçerli değil. Lütfen tekrar giriş yapın.",
       "unavailable": "Bu eylemi yetkilendirmek için rotki backend'ine ulaşılamadı. Lütfen birazdan tekrar deneyin."
     }
-  },
-  "cost_basis_table": {
-    "complete": "Eksiksiz",
-    "cost_basis": "Maliyet esası",
-    "headers": {
-      "amount": "Satılan miktar",
-      "full_amount": "Olayla edinilen toplam",
-      "rate": "{currency} kuru",
-      "remaining_amount": "Satış sonrası kalan",
-      "taxable": "Vergiye tabi"
-    },
-    "incomplete": "Eksik"
   },
   "create_account": {
     "credentials": {
@@ -3745,20 +3659,11 @@
     }
   },
   "generate": {
-    "all_time": "Tüm zamanlar",
-    "custom_selection": "Özel",
     "labels": {
       "end_date": "Bitiş tarihi",
       "start_date": "Başlangıç tarihi"
     },
-    "period": "Dönem",
-    "sub_period": {
-      "all": "Tümü"
-    },
-    "sub_period_label": "Dönem ayrıntıları",
     "validation": {
-      "empty_end_date": "Bitiş tarihi boş bırakılamaz",
-      "empty_start_date": "Başlangıç tarihi boş bırakılamaz",
       "end_after_start": "Bitiş zamanı başlangıç zamanından sonra olmalıdır."
     }
   },
@@ -3913,7 +3818,7 @@
       "empty_message": "Bu tarihte bakiye bekliyorduysanız geçmiş olaylarınız henüz işlenmemiş olabilir.",
       "failed": "İşleme süreci başlatılamadı: {message}",
       "message": "Bazı geçmiş olayları henüz işlenmedi; bu nedenle bu bakiyeler güncel olmayabilir.",
-      "not_started": "Kâr/zarar raporu oluşturulurken işleme süreci başlatılamaz. Rapor tamamlandıktan sonra tekrar deneyin."
+      "not_started": "Başka bir geçmiş görevi çalışıyor. Görev tamamlandığında tekrar deneyin."
     },
     "table": {
       "locations": "Konumlar"
@@ -4685,7 +4590,6 @@
     "onchain_sub": {
       "send": "Gönder"
     },
-    "profit_loss_report": "Kâr/zarar raporu",
     "settings": "Ayarlar",
     "settings_sub": {
       "account": "Hesap",
@@ -5010,7 +4914,6 @@
       "events": "olay",
       "nfts": "NFT",
       "notes": "not",
-      "reports": "rapor",
       "validators": "doğrulayıcı"
     },
     "reached": "{plan} planınızın {limit} {label} limitine ulaştınız. {link} ve daha fazlasını ekleyin.",
@@ -5266,18 +5169,21 @@
   },
   "price_form": {
     "date_non_empty": "Fiyat tarihi boş bırakılamaz",
+    "edit_historic_price": "Geçmiş fiyatı güncelle",
     "from_asset": "Varlık",
     "from_non_empty": "Fiyatlandırılacak varlığı seçin",
     "historic": {
       "hint": "1 {fromAsset}, {price} {toAsset} değerindeydi"
     },
+    "input_price": "Fiyat girin",
     "latest": {
       "hint": "1 {fromAsset}, {price} {toAsset} değerinde"
     },
+    "price_is_saved": "Fiyat kaydedildi",
     "price_non_empty": "Fiyat boş bırakılamaz",
+    "price_not_found": "Fiyat bulunamadı",
     "to_asset": "Fiyat birimi",
-    "to_non_empty": "Fiyatın birimi olan varlığı seçin",
-    "update_price": "Fiyatı güncelle"
+    "to_non_empty": "Fiyatın birimi olan varlığı seçin"
   },
   "price_management": {
     "add": {
@@ -5354,117 +5260,6 @@
       "move_up": "Yukarı taşı"
     }
   },
-  "profit_loss_events": {
-    "cost_basis": {
-      "hide": "Maliyet esasını gizle",
-      "show": "Maliyet esasını göster"
-    },
-    "edit_historic_price": "Geçmiş fiyatı güncelle",
-    "edit_price_warning": "Güncellenen fiyatı rapor olaylarında görmek için raporu yeniden oluşturmanız gerekir.",
-    "headers": {
-      "pnl_free": "Vergiden muaf PnL",
-      "pnl_taxable": "Vergiye tabi PnL",
-      "tax_free_amount": "Vergiden muaf miktar",
-      "taxable_amount": "Vergiye tabi miktar"
-    },
-    "same_action": "Bu olaylar aynı eylem içinde gerçekleşir"
-  },
-  "profit_loss_overview": {
-    "headers": {
-      "tax_free_profit_loss": "Vergiden muaf kâr/zarar",
-      "taxable_profit_loss": "Vergiye tabi kâr/zarar"
-    },
-    "title": "Genel bakış"
-  },
-  "profit_loss_report": {
-    "actionable": {
-      "actions": {
-        "pin_section": "Bölümü sabitle",
-        "regenerate_report": "Raporu yeniden oluştur"
-      },
-      "issues_found": "Oluşturulan raporda {total} sorun bulundu",
-      "missing_acquisitions": {
-        "asset_is_ignored": "Bu varlık yok sayılıyor",
-        "headers": {
-          "found_amount": "Bulunan miktar",
-          "missing_acquisitions": "Eksik edinimler",
-          "missing_amount": "Eksik miktar",
-          "total_missing": "Toplam eksik miktar"
-        },
-        "hint": "Bazı varlık edinimleri eksik. Bu varlıkları nereden satın aldığınızı bulmanız ve ilgili edinim olaylarını içe aktarmanız ya da manuel olarak oluşturmanız gerekecek",
-        "show_in_history_event": "Geçmiş olaylarında göster",
-        "title": "Eksik edinimler ({total})",
-        "to": "ila"
-      },
-      "missing_prices": {
-        "all_prices_filled": "Tüm fiyatlar girildi",
-        "headers": {
-          "from_asset": "Kaynak varlık",
-          "to_asset": "Hedef varlık"
-        },
-        "hint": "İlgili varlıkların fiyatları bulunamadığı için bazı olaylar atlandı. Fiyatları manuel olarak girerek rotki'ye yardımcı olabilirsiniz. Doldurmadığınız kayıtlar atlanmaya devam edecek.",
-        "if_sure": "Eminseniz, ",
-        "input_price": "Fiyat girin",
-        "no_filled_prices": "Hiç fiyat girilmedi",
-        "price_is_saved": "Fiyat kaydedildi",
-        "price_not_found": "Fiyat bulunamadı",
-        "refresh_price_hint": "rotki geçmiş fiyatı almaya çalışırken istek sınırına takıldı. Geçmiş fiyatı manuel olarak yeniden alabilir ya da manuel bir fiyat girebilirsiniz.",
-        "regenerate_report_nudge": "raporu yeniden oluşturmak için aşağıdaki düğmeye tıklayın.",
-        "skipped_all_events_confirmation": "Varlık fiyatı eksik olan tüm olayları atlamak istediğinizden emin misiniz?",
-        "title": "Eksik fiyatlar ({total})",
-        "total_skipped_prices": "{total} fiyat atlandı"
-      },
-      "overview_warning": "Aşağıdaki toplamlar kazançlarınızı olduğundan yüksek gösteriyor olabilir. Sorunları incelemek ve düzeltmek için \"Sorunları göster\" seçeneğini kullanın.",
-      "overview_warning_acquisitions": "Edinim geçmişi eksik {count} elden çıkarma",
-      "overview_warning_prices": "{count} eksik fiyat",
-      "overview_warning_title": "Bu raporda eksik veriler var:",
-      "show_issues": "Sorunları göster",
-      "skipped_no_rule": "Muhasebe kuralı olmadığı için {count} geçmiş olayı bu rapordan hariç tutuldu. Bu olaylar Geçmiş görünümünde bir uyarı simgesiyle işaretlenmiştir. Rapora dahil etmek için orada bir kural atayın.",
-      "stale_details": "Eksik fiyat ve eksik edinim ayrıntıları yalnızca en son oluşturulan rapor için saklanır. Bunları incelemek için bu raporu yeniden oluşturun."
-    },
-    "binance_markets_alert": "Aşağıdaki Binance borsaları için piyasa çiftleri yapılandırılmamış: \n{exchanges}.\n\n Lütfen rapor oluşturmadan önce piyasa çiftlerini yapılandırın.",
-    "csv_export_error": "Dışa aktarma sırasında bir hata oluştu",
-    "download_failed": "Rapor indirilemiyor",
-    "error": {
-      "subtitle": "Bir hata nedeniyle rapor oluşturulamadı",
-      "title": "Kâr/zarar raporu oluşturma"
-    },
-    "go_to_exchanges": "Borsa ayarlarına git",
-    "loading": "Kâr/zarar raporunuz yüklenirken lütfen bekleyin",
-    "loading_hint": "Seçilen dönemde gerçekleştirdiğiniz alım satım ve diğer işlemlerin sayısına bağlı olarak raporunuzun oluşturulması biraz zaman alabilir.",
-    "loading_message": "Raporunuz oluşturulurken lütfen bekleyin...",
-    "out_of_sync_alert": "Geçmiş olaylarınızın verileri güncel değil. Lütfen rapor oluşturmadan önce geçmiş olaylarınızı güncelleyin.",
-    "processing_alert": "Geçmiş olayları şu anda işleniyor (%{percentage}). Lütfen işleme tamamlanana kadar bekleyin.",
-    "report_period": "Rapor dönemi: {start} - {end}",
-    "sync_history": "Geçmişi şimdi senkronize et"
-  },
-  "profit_loss_reports": {
-    "columns": {
-      "created": "Oluşturulma tarihi",
-      "taxable_profit_loss": "Vergiye tabi kâr/zarar",
-      "taxfree_profit_loss": "Vergiden muaf kâr/zarar"
-    },
-    "debug": {
-      "export_data": "Hata ayıklama verilerini dışa aktar",
-      "export_message": {
-        "title": "Kâr/zarar raporu hata ayıklama verilerini dışa aktar"
-      },
-      "import_data": "Hata ayıklama verilerini içe aktar",
-      "import_data_dialog": {
-        "title": "Kâr/zarar raporu hata ayıklama verilerini içe aktar"
-      },
-      "import_message": {
-        "title": "Kâr/zarar raporu hata ayıklama verilerini içe aktar"
-      },
-      "title": "Hata ayıklama"
-    },
-    "notification": {
-      "action": "Raporu görüntüle",
-      "message": "{start} - {end} dönemine ait kâr/zarar raporu oluşturuldu.",
-      "title": "Kâr/zarar raporu oluşturuldu"
-    },
-    "title": "Oluşturulan raporlar"
-  },
   "progress_screen": {
     "progress": "%{progress}"
   },
@@ -5504,10 +5299,6 @@
     "remove_tooltip": "Adresi sorgulanan adreslerden kaldır",
     "subtitle": "rotki'nin {module} modülü için sorgulayacağı Ethereum adreslerini seçin",
     "title": "Sorgulanan adresler"
-  },
-  "reports_table": {
-    "delete": "Raporu sil",
-    "load": "Raporu yükle"
   },
   "request_queue": {
     "loading_active": "Yükleniyor ({active} etkin)",
@@ -6018,11 +5809,6 @@
       "online_events": {
         "refresh": "{queryType} yenileniyor"
       },
-      "pnl_report": {
-        "export": "Rapor verileri dışa aktarılıyor",
-        "generate": "{period} dönemi için rapor oluşturuluyor",
-        "import": "Rapor verileri içe aktarılıyor"
-      },
       "prices": {
         "daily": "{asset} varlığı için günlük fiyatlar dolduruluyor",
         "exchange_rates": "{currency} para birimi için kurlar güncelleniyor",
@@ -6088,7 +5874,6 @@
       "nft_balances": "NFT bakiyeleri",
       "online_events": "Çevrim içi olaylar",
       "other": "Diğer",
-      "pnl_report": "Kâr/zarar raporu",
       "prices": "Fiyatlar",
       "protocol_cache": "Protokol önbelleği",
       "purge": "Veri temizleme",

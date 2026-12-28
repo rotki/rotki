@@ -159,7 +159,7 @@ describe('usePinnedPanel', () => {
       PinnedNames.DATA_ISSUES,
       PinnedNames.INTERNAL_TX_CONFLICTS,
       PinnedNames.MATCH_ASSET_MOVEMENTS,
-      PinnedNames.REPORT_ACTIONABLE_CARD,
+      PinnedNames.MATCH_BRIDGE_TRANSACTIONS,
     ] as const;
 
     for (const name of names)

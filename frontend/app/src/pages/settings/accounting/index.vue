@@ -6,7 +6,6 @@ import { definePage } from 'vue-router/experimental';
 import { msg } from '@/message-key';
 import { NoteLocation } from '@/modules/core/common/notes';
 import CostBasisSettingsCategory from '@/modules/settings/accounting/CostBasisSettingsCategory.vue';
-import PnlCsvSettingsCategory from '@/modules/settings/accounting/PnlCsvSettingsCategory.vue';
 import AccountingRuleSetting from '@/modules/settings/accounting/rule/AccountingRuleSetting.vue';
 import TaxSettingsCategory from '@/modules/settings/accounting/TaxSettingsCategory.vue';
 import SettingsPage from '@/modules/settings/controls/SettingsPage.vue';
@@ -30,7 +29,6 @@ const navigation = computed<{ id: string; label: string }[]>(() => [
   { id: SettingsCategoryIds.ACCOUNTING_RULES, label: t('accounting_settings.rule.title') },
   { id: SettingsCategoryIds.COST_BASIS, label: t('accounting_settings.cost_basis.title') },
   { id: SettingsCategoryIds.TAXES, label: t('accounting_settings.taxes.title') },
-  { id: SettingsCategoryIds.PNL_CSV, label: t('account_settings.csv_export_settings.title') },
 ]);
 
 /** The rules table above the destination reaches its initial height after its first fetch. */
@@ -47,6 +45,5 @@ function highlightLinkedSetting(): void {
     </div>
     <CostBasisSettingsCategory :id="SettingsCategoryIds.COST_BASIS" />
     <TaxSettingsCategory :id="SettingsCategoryIds.TAXES" />
-    <PnlCsvSettingsCategory :id="SettingsCategoryIds.PNL_CSV" />
   </SettingsPage>
 </template>

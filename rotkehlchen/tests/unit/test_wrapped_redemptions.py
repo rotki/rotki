@@ -29,8 +29,6 @@ if TYPE_CHECKING:
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.history.events.structures.evm_event import EvmEvent
 
-pytestmark = pytest.mark.accounting_update
-
 
 def _default_rules(database: DBHandler, protocol: str) -> None:
     """Curve v1 or generic v2 share rules with the v10 principal rules."""

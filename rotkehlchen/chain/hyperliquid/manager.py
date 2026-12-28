@@ -34,7 +34,6 @@ from rotkehlchen.user_messages import NetworkFailure
 from rotkehlchen.utils.misc import ts_ms_to_sec
 from rotkehlchen.utils.network import create_session
 
-from .accountant import HyperliquidAccountingAggregator
 from .decoding.decoder import HyperliquidTransactionDecoder
 from .tokens import HyperliquidTokens
 from .transactions import HyperliquidTransactions
@@ -95,10 +94,6 @@ class HyperliquidManager(EvmManager):
                 hyperliquid_inquirer=node_inquirer,
                 transactions=transactions,
                 premium=premium,
-            ),
-            accounting_aggregator=HyperliquidAccountingAggregator(
-                node_inquirer=node_inquirer,
-                msg_aggregator=transactions.msg_aggregator,
             ),
         )
         self.node_inquirer: HyperliquidInquirer

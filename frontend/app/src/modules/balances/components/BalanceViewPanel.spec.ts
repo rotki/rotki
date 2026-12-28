@@ -25,7 +25,6 @@ const h = await vi.hoisted(async () => {
   };
 });
 
-vi.mock('@/modules/core/common/feature-flags', () => ({ isAccountingUpdateEnabled: (): boolean => true }));
 vi.mock('@/modules/balances/view/use-balance-view', async () => {
   const { ref } = await import('vue');
   return { useBalanceView: (): object => ({ setView: h.setView, view: ref('queried') }) };

@@ -65,27 +65,6 @@ def test_snapshot_export_cross_site_other_forms(
         (tmp_path / BALANCES_FILENAME).unlink()
 
 
-@pytest.mark.parametrize('method', ['get', 'head'])
-def test_report_export_cross_site(
-        rotkehlchen_api_server: APIServer,
-        tmp_path: Path,
-        method: str,
-) -> None:
-    """A cross-site GET or HEAD can't reach the PnL report export, which writes to disk."""
-    url = api_url_for(
-        rotkehlchen_api_server,
-        'accountingreportexportresource',
-        report_id=1,
-        directory_path=str(tmp_path),
-    )
-    response = requests.request(method, url, headers=CROSS_SITE_NO_CORS)
-    assert response.status_code == HTTPStatus.FORBIDDEN
-
-    # control: without fetch metadata the request reaches the view (no report: 409)
-    response = requests.request(method, url)
-    assert response.status_code == HTTPStatus.CONFLICT
-
-
 def test_task_result_cross_site(rotkehlchen_api_server: APIServer, rest_api_port: int) -> None:
     """Reading a task result removes it, so a cross-site <img> polling task ids could
     take results meant for the app. Only the app's own origin, or a non-browser

@@ -5,7 +5,6 @@ from rotkehlchen.chain.ethereum.transactions import EthereumTransactions
 from rotkehlchen.chain.evm.manager import CurveManagerMixin, EvmManager
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 
-from .accountant import EthereumAccountingAggregator
 from .decoding.decoder import EthereumTransactionDecoder
 from .tokens import EthereumTokens
 
@@ -47,10 +46,6 @@ class EthereumManager(EvmManager, CurveManagerMixin):
                 premium=premium,
                 beacon_chain=beacon_chain,
                 monerium=monerium,
-            ),
-            accounting_aggregator=EthereumAccountingAggregator(
-                node_inquirer=node_inquirer,
-                msg_aggregator=transactions.msg_aggregator,
             ),
         )
         self.node_inquirer: EthereumInquirer  # just to make the type specific

@@ -33,7 +33,6 @@ if TYPE_CHECKING:
     from rotkehlchen.locations.types import LocationIdentifier
     from rotkehlchen.types import ChecksumEvmAddress
 
-pytestmark = pytest.mark.accounting_update
 
 JAN_10_2023: Timestamp = Timestamp(1673308800)
 JAN_12_2023: Timestamp = Timestamp(1673481600)  # same week as the 10th

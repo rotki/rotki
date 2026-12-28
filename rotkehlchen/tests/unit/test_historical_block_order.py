@@ -361,7 +361,6 @@ def test_profit_split_moves_preceding_slots(database: DBHandler) -> None:
                 ).fetchall() == [('3',), ('4',), ('5',), ('10',)]
 
 
-@pytest.mark.accounting_update
 @pytest.mark.parametrize('use_clean_caching_directory', [True])
 @pytest.mark.parametrize('replaced', [False, True])
 def test_replay_position_is_not_a_balance(database: DBHandler, replaced: bool) -> None:

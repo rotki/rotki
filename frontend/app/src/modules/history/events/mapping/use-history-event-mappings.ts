@@ -1,11 +1,10 @@
-import type { ActionDataEntry } from '@/modules/core/common/action';
 import type {
   EventTypeCombination,
   HistoryEventCategoryDetailWithId,
   HistoryEventCategoryMapping,
   HistoryEventTypeData,
 } from '@/modules/history/events/event-type';
-import { HistoryEventEntryType, NotificationKind, Severity, toCapitalCase, toSentenceCase, toSnakeCase } from '@rotki/common';
+import { HistoryEventEntryType, NotificationKind, Severity, toSentenceCase, toSnakeCase } from '@rotki/common';
 import { startPromise } from '@shared/utils';
 import { createSharedComposable, useArrayMap } from '@vueuse/core';
 import { get, set } from '@vueuse/shared';
@@ -41,7 +40,6 @@ export const useHistoryEventMappings = createSharedComposable(() => {
   const { t, te } = useI18n({ useScope: 'global' });
 
   const historyEventTypeData = ref<HistoryEventTypeData>(({
-    accountingEventsIcons: {},
     entryTypeMappings: {},
     eventCategoryDetails: {},
     eventCategoryGroups: {},
@@ -128,18 +126,6 @@ export const useHistoryEventMappings = createSharedComposable(() => {
     return out;
   });
 
-  const accountingEventsTypeData = computed<ActionDataEntry[]>(() =>
-    Object.entries(get(historyEventTypeData).accountingEventsIcons).map(([identifier, icon]) => {
-      const translationId = toSnakeCase(identifier);
-      const translationKey = `backend_mappings.profit_loss_event_type.${translationId}`;
-
-      return {
-        icon,
-        identifier,
-        label: te(translationKey) ? t(translationKey) : toCapitalCase(identifier),
-      };
-    }));
-
   /** Withdrawals are mapped per entry type, and split further by whether they are a full exit. */
   function findWithdrawalEventType(
     entryType: string | undefined,
@@ -223,17 +209,6 @@ export const useHistoryEventMappings = createSharedComposable(() => {
     findEventTypeData(toValue(event), showFallbackLabel),
   );
 
-  const getAccountingEventTypeData = (type: MaybeRefOrGetter<string>): ComputedRef<ActionDataEntry> => computed(() => {
-    const typeVal = toValue(type);
-    return (
-      get(accountingEventsTypeData).find(({ identifier }) => identifier === typeVal) ?? {
-        icon: 'lu-circle-question-mark',
-        identifier: typeVal,
-        label: toCapitalCase(typeVal),
-      }
-    );
-  });
-
   function getHistoryEventTypeName(eventType: string): string {
     return get(historyEventTypesData).find(item => item.identifier === eventType)?.label ?? toSentenceCase(eventType);
   }
@@ -270,12 +245,10 @@ export const useHistoryEventMappings = createSharedComposable(() => {
   });
 
   return {
-    accountingEventsTypeData,
     eventCategoryGroupsData,
     eventTypeCombinationsByVerb,
     findEventType,
     findEventTypeData,
-    getAccountingEventTypeData,
     getEventType,
     getEventTypeData,
     getHistoryEventSubTypeName,

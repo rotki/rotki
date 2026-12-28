@@ -94,12 +94,6 @@ dev = [
     "vcrpy==8.5.0",
     "pyyaml==6.0.4",  # 6.0.2's native extension re-enables the GIL under Python 3.14t
     "freezegun==1.5.5",
-    # To test google spreadsheet uploading
-    "google-api-python-client==2.201.0",
-    "google-auth-httplib2==0.4.4",
-    "google-api-core==2.43.2",
-    "google-auth-oauthlib==1.5.0",
-    "protobuf==6.33.6",  # enforced due to dependabot reports; only reached via google-api-core
     "pytest-benchmark==5.3.1",
     "websocket-client==1.9.2",  # websocket clients of the API in tests
 ]
@@ -233,13 +227,11 @@ module = [
     "rotkehlchen.tests.api.test_historical_assets_price",
     "rotkehlchen.tests.api.test_history_base_entry",
     "rotkehlchen.tests.api.test_history_events_export",
-    "rotkehlchen.tests.api.test_history",
     "rotkehlchen.tests.api.test_icons",
     "rotkehlchen.tests.api.test_ignored_actions",
     "rotkehlchen.tests.api.test_liquity",
     "rotkehlchen.tests.api.test_locations",
     "rotkehlchen.tests.api.test_periodic",
-    "rotkehlchen.tests.api.test_pnl_csv",
     "rotkehlchen.tests.api.test_premium",
     "rotkehlchen.tests.api.test_settings",
     "rotkehlchen.tests.api.test_skipped_events",
@@ -257,10 +249,6 @@ module = [
 ]
 check_untyped_defs = true
 disallow_untyped_defs = true
-
-[[tool.mypy.overrides]]
-module = "rotkehlchen.tests.fixtures.google"
-ignore_errors = true  # since this is seen differently locally with requirements dev and differently in the CI with only requirements lint
 
 # custom pylint checkers still need to be typed
 [[tool.mypy.overrides]]
@@ -555,7 +543,6 @@ pythonVersion = "3.14"
 # them with: pytest -m benchmark --benchmark-only rotkehlchen/tests/benchmarks
 addopts = '-m "not benchmark"'
 markers = [
-    "accounting_update: tests for the experimental accounting update",
     "asset_test: tests that check for asset coverage and definitions",
     "vcr: tests that use vcrpy cassettes",
 ]

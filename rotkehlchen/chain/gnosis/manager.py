@@ -3,7 +3,6 @@ from typing import TYPE_CHECKING
 from rotkehlchen.chain.evm.manager import CurveManagerMixin, EvmManager
 from rotkehlchen.chain.evm.types import string_to_evm_address
 
-from .accountant import GnosisAccountingAggregator
 from .decoding.decoder import GnosisTransactionDecoder
 from .tokens import GnosisTokens
 from .transactions import GnosisTransactions
@@ -44,10 +43,6 @@ class GnosisManager(EvmManager, CurveManagerMixin):
                 transactions=transactions,
                 premium=premium,
                 monerium=monerium,
-            ),
-            accounting_aggregator=GnosisAccountingAggregator(
-                node_inquirer=node_inquirer,
-                msg_aggregator=transactions.msg_aggregator,
             ),
         )
         self.node_inquirer: GnosisInquirer  # just to make the type specific

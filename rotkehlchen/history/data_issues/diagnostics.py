@@ -39,7 +39,6 @@ from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.settings import CachedSettings
 from rotkehlchen.db.utils import get_query_chunks
 from rotkehlchen.errors.asset import UnknownAsset, WrongAssetType
-from rotkehlchen.feature_flags import is_accounting_update_enabled
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.data_issues.actions import build_suggested_actions
@@ -339,8 +338,6 @@ def get_accounting_health(
     assumed to be spam: ``observed_only_with_asset_signals`` only counts those whose metadata
     looks deceptive, and a holding received through a transaction rotki missed looks the same.
     """
-    if is_accounting_update_enabled() is False:
-        return {'status': 'disabled', 'feature_enabled': False}
 
     settings = CachedSettings().get_settings()
     with database.conn.read_ctx() as cursor:

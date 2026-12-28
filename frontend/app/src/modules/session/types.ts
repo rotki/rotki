@@ -1,7 +1,6 @@
 import type { TimeFramePeriod } from '@rotki/common';
 import type { Module } from '@/modules/core/common/modules';
 import type { DataIssue } from '@/modules/history/data-issues/schemas';
-import type { Report } from '@/modules/reports/report-types';
 import { z } from 'zod';
 import { BackgroundTask, CostBasisStalled } from '@/modules/task-center/background/background-task-types';
 
@@ -64,7 +63,6 @@ export const PinnedNames = {
   INTERNAL_TX_CONFLICTS: 'internal-tx-conflicts-pinned',
   MATCH_ASSET_MOVEMENTS: 'match-asset-movements-pinned',
   MATCH_BRIDGE_TRANSACTIONS: 'match-bridge-transactions-pinned',
-  REPORT_ACTIONABLE_CARD: 'report-actionable-card',
 } as const;
 
 export type PinnedName = typeof PinnedNames[keyof typeof PinnedNames];
@@ -92,12 +90,6 @@ export interface PinnedPanelProps {
     highlightedGroupIdentifier?: string;
     highlightedPotentialMatchIdentifier?: number;
     potentialMatchGroupIdentifier?: string;
-  };
-  [PinnedNames.REPORT_ACTIONABLE_CARD]: {
-    report: Report;
-    /** The step to show. A new object on every pin, so pinning again applies it even when the number is the same. */
-    openAt?: { step: number };
-    isPinned?: boolean;
   };
 }
 
@@ -177,8 +169,6 @@ export const PremiumCapabilities = z.object({
   maxBackupSizeMb: z.number().optional(),
   mcp: PremiumFeatureCapability.optional(),
   monerium: PremiumFeatureCapability.optional(),
-  pnlEventsLimit: z.number().optional(),
-  reportsLookupLimit: z.number().optional(),
 });
 
 export type PremiumCapabilities = z.infer<typeof PremiumCapabilities>;

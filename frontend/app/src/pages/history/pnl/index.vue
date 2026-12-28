@@ -30,7 +30,7 @@ definePage({
       order: 30,
       parent: '/history/',
     },
-    noteLocation: NoteLocation.HISTORY,
+    noteLocation: NoteLocation.PROFIT_LOSS_REPORTS,
   },
 });
 

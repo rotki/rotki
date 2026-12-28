@@ -105,8 +105,6 @@ or UI review pass, follow `.agents/skills/rotki-ui-polish/SKILL.md`. Both are li
   shared default data dir, which holds real profiles.
 - Never stop or reuse a stack you did not start, and never `pkill` a script or process name:
   other agents run their own stacks on the same machine.
-- `ROTKI_ACCOUNTING_UPDATE=True` gates the accounting-update backend endpoints, the Vite flag, and
-  the backend tests (skipped without it).
 
 ## Frontend development
 

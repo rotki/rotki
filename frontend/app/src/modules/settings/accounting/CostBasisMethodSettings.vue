@@ -3,7 +3,7 @@ import type { ForwardedProps } from '@/modules/core/common/forwarded-props';
 import type { CostBasisMethod } from '@/modules/settings/types/user-settings';
 import { RuiMenuSelect } from '@rotki/ui-library';
 
-import { useCostBasisMethod } from '@/modules/reports/use-reports';
+import { useCostBasisMethod } from '@/modules/settings/accounting/use-cost-basis-method';
 import ListItem from '@/modules/shell/components/ListItem.vue';
 
 interface Props {

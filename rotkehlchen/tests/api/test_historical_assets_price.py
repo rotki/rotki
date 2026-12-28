@@ -618,7 +618,6 @@ def test_historical_price_cache_only(
         )
 
 
-@pytest.mark.accounting_update
 def test_manual_historical_price_mutations_mark_cost_basis_stale(
         rotkehlchen_api_server: APIServer,
 ) -> None:

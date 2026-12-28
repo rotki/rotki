@@ -7,13 +7,11 @@ import HistoryEventsFiltersChips from '@/modules/history/events/HistoryEventsFil
 
 const overlayMode = defineModel<OverlayMode>('overlayMode', { default: OverlayMode.NONE });
 
-const { duplicateHandlingStatus, groupIdentifiers, overlayAvailable } = defineProps<{
+const { duplicateHandlingStatus, groupIdentifiers } = defineProps<{
   /** Group identifiers the URL pins the table to. */
   groupIdentifiers?: string[];
   /** Duplicate handling filter the URL pins. */
   duplicateHandlingStatus?: DuplicateHandlingStatus;
-  /** Whether an accounting overlay can be shown for the current events. */
-  overlayAvailable: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -31,10 +29,9 @@ const emit = defineEmits<{
       @refresh="emit('refresh')"
     />
     <AccountingOverlayToggle
-      v-if="overlayAvailable"
       v-model="overlayMode"
       class="ml-auto"
     />
-    <BalanceDivergenceToggle v-if="overlayAvailable" />
+    <BalanceDivergenceToggle />
   </div>
 </template>

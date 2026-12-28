@@ -10,8 +10,7 @@ is what gets scheduled, so that a single processing pass advances both.
 Events use the same buckets as historical balances. Wallet lots are pooled by asset unless
 wallet-based tracking is enabled. What the accounting rules decide is what a
 spend realizes, and which events are the two sides of a swap or of a basis transfer. An event
-without a rule still moves lots, but realizes nothing. The per protocol accounting callbacks
-of the PnL report are not applied.
+without a rule still moves lots, but realizes nothing.
 """
 import json
 import logging
@@ -110,6 +109,7 @@ from rotkehlchen.api.websockets.typedefs import (
     WSMessageType,
 )
 from rotkehlchen.assets.asset import Asset
+from rotkehlchen.assets.utils import CHAIN_TO_WRAPPED_TOKEN
 from rotkehlchen.balances.dust import is_dust_shortfall
 from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.chain.ethereum.constants import SHAPPELA_TIMESTAMP
@@ -178,6 +178,7 @@ from rotkehlchen.history.events.structures.types import (
 )
 from rotkehlchen.history.forks import ASSET_FORKS, fork_replay_start, is_prefork_bch, pending_forks
 from rotkehlchen.history.price import PriceHistorian
+from rotkehlchen.locations.chains import location_to_chain
 from rotkehlchen.locations.constants import (
     LOCATION_BITCOIN,
     LOCATION_BITCOIN_CASH,
@@ -501,6 +502,17 @@ def _build_incomplete_swap_candidate(
     return anchor_bucket, ts_start, ts_end, payload
 
 
+def _aave_reserve(bucket: Bucket) -> Bucket:
+    """The native gateway supplies and redeems the chain's wrapped reserve."""
+    chain = location_to_chain(bucket.location)
+    if (
+        bucket.asset == chain.get_native_token_id() and
+        (wrapped := CHAIN_TO_WRAPPED_TOKEN.get(chain)) is not None
+    ):
+        return bucket._replace(asset=wrapped.identifier)
+    return bucket
+
+
 class _CostBasisPass:
     """The state of one walk over the events.
 
@@ -541,6 +553,7 @@ class _CostBasisPass:
         )
         self.harvest_principals: dict[int, FVal] = {}
         self._extrafi_reserves: defaultdict[Bucket, set[Bucket]] = defaultdict(set)
+        self.aave_supply: dict[Bucket, FVal] = {}
         self.rows: list[CostBasisRow] = []
         # A partial spend leaves every price in the average, even for fully consumed lots.
         self.acb_forks = {
@@ -2322,6 +2335,22 @@ class _CostBasisPass:
 
         return None, ZERO, ZERO
 
+    def _aave_withdrawal_interest(self, event: HistoryBaseEntry, bucket: Bucket) -> FVal:
+        """Only infer income when the wallet has a known supply history for this reserve."""
+        if (
+            event.event_subtype != HistoryEventSubType.REDEEM_WRAPPED or
+            event.event_type != HistoryEventType.WITHDRAWAL or
+            not isinstance(event, EvmEvent) or event.counterparty != CPT_AAVE_V2
+        ):
+            return ZERO
+
+        reserve = _aave_reserve(bucket)
+        if (principal := self.aave_supply.get(reserve)) is None:
+            return ZERO
+
+        self.aave_supply[reserve] = max(ZERO, principal - event.amount)
+        return max(ZERO, event.amount - principal)
+
     def receive(
             self,
             event: HistoryBaseEntry,
@@ -2348,6 +2377,7 @@ class _CostBasisPass:
             timestamp=timestamp,
             order=self.next_lot_order(),
         )
+        interest = self._aave_withdrawal_interest(event, bucket)
         if is_stale:
             if swap_basis is None and basis_source == BasisSource.ZERO_COST:
                 self.record_missing_price(event=event, bucket=bucket, direction='receive')
@@ -2355,8 +2385,14 @@ class _CostBasisPass:
                 swap_basis is None and self._is_taxable_receive(event, rule)
                 if is_taxable is None else is_taxable
             )
+            income = event.amount
+            if interest > ZERO and not taxable and swap_basis is None and not (
+                self.rules.has_event_override(event.identifier)
+            ):
+                taxable = True
+                income = interest
             realized_pnl, taxfree_pnl = self.compute_receive_pnl(
-                amount=event.amount,
+                amount=income,
                 basis=basis,
                 basis_source=basis_source,
                 is_taxable=taxable,
@@ -2400,6 +2436,14 @@ class _CostBasisPass:
             if source not in self.blocked_buckets and self.lots.has_bucket(source):
                 self.sync_prefork_bitcoin(source, child)
 
+        if (
+            event.event_subtype == HistoryEventSubType.DEPOSIT_FOR_WRAPPED and
+            event.event_type == HistoryEventType.DEPOSIT and event.amount > ZERO and
+            isinstance(event, EvmEvent) and event.counterparty == CPT_AAVE_V2 and
+            event.location_label
+        ):
+            reserve = _aave_reserve(bucket)
+            self.aave_supply[reserve] = self.aave_supply.get(reserve, ZERO) + event.amount
         interest = self.borrowing.apply(event)
         swap_proceeds = self._swap_proceeds.pop(event.identifier, None)
         result = self.lots.spend(
@@ -2756,6 +2800,9 @@ class _CostBasisPass:
         return json.dumps({
             'method': self.method,
             'wallet_based_cost_tracking': self.settings.wallet_based_cost_tracking,
+            'aave_supply_by_reserve': [
+                [key, str(value)] for key, value in self.aave_supply.items()
+            ],
             'principal': [[key, str(value)] for key, value in self.borrowing.principal.items()],
             'next_order': next_order,
             'buckets': [[list(bucket), state] for bucket, state in buckets],
@@ -2777,6 +2824,7 @@ class _CostBasisPass:
 
         Returns the checkpoint's `events_since_interval` count, or None without changing the
         pass if the method or wallet setting differs.
+        Raises DeserializationError if the state cannot resume the calculation.
         """
         if (
             (state := json.loads(serialized))['method'] != self.method or
@@ -2784,6 +2832,10 @@ class _CostBasisPass:
             self.settings.wallet_based_cost_tracking
         ):
             return None
+
+        # Older checkpoints either omit principal or miss redemptions via the native gateway.
+        if 'aave_supply_by_reserve' not in state:
+            raise DeserializationError('Checkpoint predates Aave V2 reserve tracking')
 
         self.lots.restore_state(
             next_order=state['next_order'],
@@ -2802,6 +2854,9 @@ class _CostBasisPass:
         }
         self.blocked_buckets = set(starmap(Bucket, state['blocked_buckets']))
         self.invalid_amount_event_ids = set(state['invalid_amount_event_ids'])
+        self.aave_supply = {
+            Bucket(*key): FVal(value) for key, value in state['aave_supply_by_reserve']
+        }
         self.borrowing.principal = {
             Loan(*key): FVal(value) for key, value in state.get('principal', ())
         }

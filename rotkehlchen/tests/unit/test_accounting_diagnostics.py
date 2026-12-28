@@ -83,7 +83,6 @@ if TYPE_CHECKING:
     from rotkehlchen.locations.types import LocationIdentifier
     from rotkehlchen.types import ChecksumEvmAddress, EVMTxHash
 
-pytestmark = pytest.mark.accounting_update
 
 WALLET: Bucket = Bucket(
     location=LOCATION_ETHEREUM,

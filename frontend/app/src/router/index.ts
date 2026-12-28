@@ -1,8 +1,7 @@
 import { useOverlayStack } from '@rotki/ui-library';
-import { createRouter, createWebHashHistory, type RouteLocationRaw, type RouteRecordNameGeneric, type RouteRecordRaw } from 'vue-router';
+import { createRouter, createWebHashHistory, type RouteLocationRaw, type RouteRecordRaw } from 'vue-router';
 import { handleHotUpdate, routes } from 'vue-router/auto-routes';
 import { useSessionAuthStore } from '@/modules/auth/use-session-auth-store';
-import { ACCOUNTING_UPDATE_ROUTES, isAccountingUpdateEnabled } from '@/modules/core/common/feature-flags';
 import { createBodyScrollRestoration } from '@/modules/shell/layout/body-scroll-restoration';
 import { loginRouteFor } from '@/modules/shell/layout/login-redirect';
 import { createBackNavigationTracker } from '@/modules/shell/overlay/use-back-navigation';
@@ -66,15 +65,6 @@ router.afterEach((_to, _from, failure) => {
 
 const userRoutes: RouteLocationRaw[] = ['/user/create', '/user/login', '/user'];
 
-/**
- * A flag-gated page is hidden from the drawer and the search palette, but its route stays
- * registered, so a bookmark, a restored location or a hand-typed hash would still open a
- * feature the rest of the app treats as absent. Send those to History instead.
- */
-function isDisabledByFlag(name: RouteRecordNameGeneric): boolean {
-  return typeof name === 'string' && ACCOUNTING_UPDATE_ROUTES.has(name) && !isAccountingUpdateEnabled();
-}
-
 router.beforeEach((to) => {
   document.title = to.meta?.title ? to.meta.title.toString() : 'rotki';
 
@@ -83,9 +73,6 @@ router.beforeEach((to) => {
   if (logged) {
     if (userRoutes.includes(to.path))
       return '/dashboard';
-
-    if (isDisabledByFlag(to.name))
-      return { name: '/history/events/' };
 
     return true;
   }

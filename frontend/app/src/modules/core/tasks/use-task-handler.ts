@@ -30,8 +30,7 @@ interface TaskActionResult<T> extends CompletedTaskOutcome<T> {
  * it carries.
  *
  * @remarks
- * A few endpoints answer a failure with `false` and the reason, and the PnL report with the id of
- * the report it stopped on. A task opts out with `conflictIsResult` for a 409, since asset updates
+ * A few endpoints answer a failure with `false` and the reason. A task opts out with `conflictIsResult` for a 409, since asset updates
  * answer one with conflicts to resolve.
  */
 function readFailedOutcome<R>(

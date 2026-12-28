@@ -1,6 +1,5 @@
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Final
-from unittest.mock import patch
 
 import pytest
 import requests
@@ -34,10 +33,18 @@ if TYPE_CHECKING:
     from rotkehlchen.api.server import APIServer
     from rotkehlchen.assets.asset import Asset
 
-pytestmark = pytest.mark.accounting_update
 
 JAN_10_2024: Final[Timestamp] = Timestamp(1704844800)
 FEB_20_2025: Final[Timestamp] = Timestamp(1740009600)
+
+
+def test_legacy_report_routes_removed(rotkehlchen_api_server: APIServer) -> None:
+    client = rotkehlchen_api_server.flask_app.test_client()
+    for path in (
+        'history', 'history/debug', 'history/status', 'history/actionable_items',
+        'reports', 'reports/1', 'reports/1/data', 'reports/1/export', 'reports/1/download',
+    ):
+        assert client.get(f'/api/1/{path}').status_code == HTTPStatus.NOT_FOUND, path
 
 
 @pytest.fixture(name='materialized_summary_pnl')
@@ -349,19 +356,6 @@ def test_pnl_report_summary_stale_marker_and_empty_period(
     stale = _query_summary(rotkehlchen_api_server)
     assert stale['health']['stale'] is True
     assert stale['health']['unprocessed_from_ts'] == stale_ts_ms
-
-
-def test_pnl_report_summary_feature_flag_disabled(rotkehlchen_api_server: APIServer) -> None:
-    with patch('rotkehlchen.api.rest.is_accounting_update_enabled', return_value=False):
-        response = requests.post(
-            api_url_for(rotkehlchen_api_server, 'pnlreportsummaryresource'),
-            json={},
-        )
-    assert_error_response(
-        response=response,
-        contained_in_msg='PnL report summary from history events is disabled',
-        status_code=HTTPStatus.NOT_FOUND,
-    )
 
 
 @pytest.mark.parametrize(('payload', 'expected_field'), [

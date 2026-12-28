@@ -10,8 +10,8 @@ from rotkehlchen.accounting.cost_basis.base import (
     AssetAcquisitionEvent,
     AverageCostBasisMethod,
     BaseCostBasisMethod,
-    CostBasisEvents,
     LotTotals,
+    create_cost_basis_method,
     remaining_after_consumption,
 )
 from rotkehlchen.constants import ONE, ZERO
@@ -350,7 +350,7 @@ class BucketLots[K: Hashable]:
     def _for_write(self, bucket: K) -> BaseCostBasisMethod:
         """Detach a shared heap before mutating it. Lot.remaining_amount is mutable."""
         if (manager := self._buckets.get(bucket)) is None:
-            manager = CostBasisEvents(self.settings.cost_basis_method).acquisitions_manager
+            manager = create_cost_basis_method(self.settings.cost_basis_method)
             if not isinstance(manager, AverageCostBasisMethod):
                 manager.lot_totals = LotTotals()
             self._buckets[bucket] = manager
@@ -540,10 +540,7 @@ class BucketLots[K: Hashable]:
             spending_amount=amount,
             spending_asset=asset,
             timestamp=timestamp,
-            missing_acquisitions=[],
-            used_acquisitions=[],
             settings=self.settings,
-            timestamp_to_date=str,
             event=event,
         )
         consumed = [ConsumedLot(

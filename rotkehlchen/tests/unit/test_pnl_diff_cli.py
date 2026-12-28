@@ -4,6 +4,7 @@ import json
 import subprocess  # noqa: S404
 import sys
 from decimal import getcontext
+from importlib import import_module
 from importlib.util import find_spec
 from typing import TYPE_CHECKING, Any, Final
 from unittest.mock import patch
@@ -76,8 +77,6 @@ if TYPE_CHECKING:
     from rotkehlchen.user_messages import MessagesAggregator
 
 HAS_LEGACY: Final = find_spec('rotkehlchen.accounting.accountant') is not None
-if HAS_LEGACY:  # The cutover also removes the accounting_update marker.
-    pytestmark = pytest.mark.accounting_update
 
 REQUIRES_LEGACY: Final = pytest.mark.skipif(
     not HAS_LEGACY,
@@ -447,7 +446,6 @@ def test_pnl_legacy_price_failure(
     """The first sale breaks even. Skipping it changes which lot the next sale consumes."""
     from rotkehlchen.history.price import PriceHistorian
     from tools.pnl_diff.compare import compare
-    from tools.pnl_diff.legacy import run_legacy
 
     _load_default_accounting_rules(database)
     events: list[HistoryBaseEntry] = [history_event(
@@ -477,7 +475,9 @@ def test_pnl_legacy_price_failure(
     prices = FrozenPrices(tmp_path / 'prices.json')
     prices.quotes['SOL', 'USD', ts(3)] = '50' if quoted else None
     with patch.object(PriceHistorian, '__new__', lambda _cls: prices):
-        run_legacy(database, ts(0), ts(4), legacy := Result(), prices)
+        import_module('tools.pnl_diff.legacy').run_legacy(
+            database, ts(0), ts(4), legacy := Result(), prices,
+        )
         history.run_history(database, ts(0), ts(4), current := Result())
 
     diff = compare(legacy, current)
@@ -506,7 +506,6 @@ def test_pnl_legacy_shared_fee_quote(
 ) -> None:
     """Expensing a third-asset fee prices it after both trade legs have been booked."""
     from rotkehlchen.history.price import PriceHistorian
-    from tools.pnl_diff.legacy import run_legacy
 
     _load_default_accounting_rules(database)
     with database.user_write() as cursor:
@@ -522,7 +521,9 @@ def test_pnl_legacy_shared_fee_quote(
     prices = FrozenPrices(tmp_path / 'prices.json')
     prices.quotes['ETH', 'USD', ts(10)] = None
     with patch.object(PriceHistorian, '__new__', lambda _cls: prices):
-        run_legacy(database, ts(11 if include_fees else 10), ts(20), report := Result(), prices)
+        import_module('tools.pnl_diff.legacy').run_legacy(
+            database, ts(11 if include_fees else 10), ts(20), report := Result(), prices,
+        )
     assert not report.failures
     assert report.gaps['missing_prices'] == 1
     failures = report.details['price_failures']
