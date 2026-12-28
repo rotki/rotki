@@ -614,6 +614,7 @@ def handle_request_field_remote_error(error: RequestFieldRemoteError) -> Respons
 class APIServer:
 
     _api_prefix = '/api/1'
+    _server_class = uvicorn.Server
 
     # Routes reachable without a session cookie in the Docker cookie deployment, keyed
     # by (rule, method): what the SPA needs *before* it can obtain a cookie — the
@@ -978,7 +979,7 @@ class APIServer:
             # loop thread instead of letting it wind down
             timeout_graceful_shutdown=4,
         )
-        self.uvicorn_server = uvicorn.Server(config)
+        self.uvicorn_server = self._server_class(config)
         self.uvicorn_task = Task(name='rotki api server', target=self.uvicorn_server.run).start()
         while not self.uvicorn_server.started:  # wait for the listening socket
             if self.uvicorn_task.dead:  # died at startup (e.g. port already bound)
