@@ -65,6 +65,7 @@ function seconds(value: string): number {
 }
 
 export interface RevisionConflict {
+  changedBaseline?: boolean;
   year: number;
   identifier?: number;
 }
@@ -96,11 +97,14 @@ function parentConflict(approvals: Map<number, AnnualSummary>, revision: AnnualS
   return undefined;
 }
 
-export function revisionConflict(revisions: AnnualSummary[], revision: AnnualSummary): RevisionConflict | undefined {
+export function revisionConflict(revisions: AnnualSummary[], revision: AnnualSummary & Partial<Pick<AnnualDetail, 'report'>>): RevisionConflict | undefined {
   const approvals = approvalsByYear(revisions);
   const replacement = approvals.get(revision.year);
   if (replacement && replacement.identifier > revision.identifier)
     return { identifier: replacement.identifier, year: revision.year };
+  const baseline = revision.report?.approvedBaselineId;
+  if (!revision.approved && replacement && baseline !== undefined && baseline !== replacement.identifier)
+    return { changedBaseline: true, identifier: replacement.identifier, year: revision.year };
   return parentConflict(approvals, revision);
 }
 
@@ -305,16 +309,14 @@ function initialOpening(inputs: AnnualInputs): Pick<AnnualFormState, 'allowOpeni
   };
 }
 
-function optionalSheets(inputs: AnnualInputs): Pick<AnnualFormState, 'adjustmentsCsv' | 'overridesCsv' | 'pricesCsv'> {
+function optionalImports(inputs: AnnualInputs): Pick<AnnualFormState, 'adjustmentsCsv' | 'kusama' | 'overridesCsv' | 'payments' | 'pricesCsv'> {
   return {
     adjustmentsCsv: inputs.adjustmentsCsv ?? '',
+    kusama: inputs.kusama ?? [],
     overridesCsv: inputs.overridesCsv ?? '',
+    payments: inputs.payments ?? [],
     pricesCsv: inputs.pricesCsv ?? '',
   };
-}
-
-function importedRecords(inputs: AnnualInputs): Pick<AnnualFormState, 'kusama' | 'payments'> {
-  return { kusama: inputs.kusama ?? [], payments: inputs.payments ?? [] };
 }
 
 export function annualFormState({ adjustment, inputs }: Draft): AnnualFormState {
@@ -322,9 +324,8 @@ export function annualFormState({ adjustment, inputs }: Draft): AnnualFormState 
   const state: AnnualFormState = {
     ...initialOpening(saved),
     ...valuation(saved),
-    ...optionalSheets(saved),
+    ...optionalImports(saved),
     ...mappingFields(saved.mappings),
-    ...importedRecords(saved),
     notes: saved.notes ?? '',
     overrides: saved.overrides ?? [],
     poolCustody: saved.poolCustody ?? defaults.poolCustody,

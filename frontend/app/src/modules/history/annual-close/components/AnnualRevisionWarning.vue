@@ -15,6 +15,8 @@ const message = computed<string>(() => {
   const { identifier, year: staleYear } = conflict;
   if (identifier === undefined)
     return t('history.annual_close.missing_parent', { year: staleYear });
+  if (conflict.changedBaseline)
+    return t('history.annual_close.changed_baseline', { year: staleYear, identifier });
   if (staleYear === year)
     return t('history.annual_close.superseded', { year: staleYear, identifier });
   if (staleYear === year - 1)

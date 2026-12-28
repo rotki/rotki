@@ -49,6 +49,7 @@ describe('annual Kusama import review', () => {
     const send = makeKusamaExtrinsic();
     const fee = makeKusamaExtrinsic({ kind: 'fee' });
     const wrapper = mountPreview({ kusama: [receipt, grant, send, fee, makeKusama()] });
+    expect(wrapper.text()).toContain('history.annual_close.external.verify_signer');
     const feeRef = `kusama:relay:fee:${fee.reference}`;
     expect(wrapper.text()).toContain('history.annual_close.external.journal_reference');
     expect(wrapper.text()).not.toContain('history.annual_close.external.sender');

@@ -115,6 +115,12 @@ function toggle(section: ComparisonSection): void {
           : t('history.annual_close.first_change', { ref: comparison.firstChange }) }}
       </span>
       <span v-else-if="opening">{{ t('history.annual_close.opening_effect') }}</span>
+      <span
+        v-if="'firstEvidenceChange' in comparison && comparison.firstEvidenceChange"
+        class="wrap-anywhere"
+      >
+        {{ t('history.annual_close.first_evidence_change', { ref: comparison.firstEvidenceChange }) }}
+      </span>
     </div>
     <div
       v-for="mapping in comparison.mappings"

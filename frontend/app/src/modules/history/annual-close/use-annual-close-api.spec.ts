@@ -8,6 +8,8 @@ import { isErr } from 'plainfp/result';
 import { hasTag } from 'plainfp/tagged';
 import { assert, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useSessionAuthStore } from '@/modules/auth/use-session-auth-store';
+import { TASKS_TIMEOUT } from '@/modules/core/api/constants';
+import { api as client } from '@/modules/core/api/rotki-api';
 import { snakeCaseTransformer } from '@/modules/core/api/transformers';
 import { ApiValidationError } from '@/modules/core/api/types/errors';
 import { downloadFileByBlob } from '@/modules/core/common/file/download';
@@ -41,6 +43,7 @@ describe('annual close API', () => {
 
   it('should list summaries and load the identified revision without recasing asset identifiers or event references', async () => {
     const inputs = makeAnnualInputs();
+    inputs.payments = [{ ...makePayment(), sourceDigest: 'a'.repeat(64) }];
     const detail = makeAnnualDetail({ inputs, policy: 'lower_of_cost' });
     detail.report.journal[0].canOverride = false;
     detail.report.journal[0].canPrice = true;
@@ -332,6 +335,16 @@ describe('annual close API', () => {
     useTaskHandler().handleResult({ result: { ...makeAnnualDetail(), report: {} }, message: '' }, 49);
     await expect(failed).rejects.toThrow('eventPnl');
     await expectPrivateFailure();
+  });
+
+  it('should recover a committed approval after a timeout without resubmitting', async () => {
+    const approved = makeAnnualDetail({ approved: true });
+    const post = vi.spyOn(client, 'post').mockRejectedValueOnce(new DOMException('Timed out', 'TimeoutError'));
+    server.use(http.get(endpoint, () => HttpResponse.json({ result: snakeCaseTransformer(approved), message: '' })));
+    const { result: api } = withSetup(useAnnualCloseApi);
+    expect(await api.approve(12)).toEqual(approved);
+    expect(post).toHaveBeenCalledExactlyOnceWith('/annual-close', { identifier: 12 }, { timeout: TASKS_TIMEOUT });
+    post.mockRestore();
   });
 
   it('should approve only the selected integer identifier and download its frozen ZIP', async () => {

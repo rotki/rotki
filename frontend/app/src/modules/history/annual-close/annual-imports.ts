@@ -14,6 +14,7 @@ const Candidate = z.object({
   amount: quantity,
   asset: z.string().min(1),
   ref: z.string().min(1),
+  sourceDigest: z.string().regex(/^[0-9a-f]{64}$/).optional(),
   timestamp: z.int(),
 });
 

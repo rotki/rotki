@@ -40,6 +40,12 @@ describe('annual close comparison', () => {
     setActivePinia(createPinia());
   });
 
+  it('should identify changed evidence independently of the economic comparison', () => {
+    const wrapper = mountComparison({ firstEvidenceChange: 'receipt:1' });
+    expect(wrapper.text()).toContain('history.annual_close.first_evidence_change::receipt:1');
+    expect(wrapper.text()).toContain('history.annual_close.journal_unchanged');
+  });
+
   it('should show changed invoice matches even with unchanged PnL', () => {
     const wrapper = mountComparison({
       settlements: [{

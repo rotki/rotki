@@ -693,6 +693,16 @@ describe('annual close page', () => {
     expect(api.calculate).toHaveBeenCalledExactlyOnceWith({ parentId: 12, policy: 'cost', year: 2026 });
   });
 
+  it('should block a later draft if an earlier draft was approved since calculation', async () => {
+    const draft = makeAnnualDetail();
+    draft.report.approvedBaselineId = null;
+    api.list.mockResolvedValue([draft, makeAnnualSummary({ approved: true, identifier: 7 })]);
+    api.load.mockResolvedValue(draft);
+    const wrapper = await mountPage();
+    expect(wrapper.get('[data-testid="annual-approve"]').attributes('disabled')).toBeDefined();
+    expect(wrapper.get('[data-testid="annual-superseded"]').text()).toBe('history.annual_close.changed_baseline::2025, 7');
+  });
+
   it('should block a draft after a grandparent is replaced but preserve its inputs for an independent recalculation', async () => {
     const ancestor = makeAnnualSummary({ approved: true, identifier: 1, year: 2023 });
     const parent = makeAnnualSummary({ approved: true, identifier: 2, parentId: 1, year: 2024 });

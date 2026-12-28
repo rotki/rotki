@@ -124,6 +124,7 @@ const Comparison = OpeningChanges.pick({ changedPools: true, mappings: true, rev
     Change.extend({ kind: z.literal('category'), pnl: z.string() }),
   ])).optional(),
   firstChange: z.string().nullable(),
+  firstEvidenceChange: z.string().optional(),
   positions: z.array(PositionChange).optional(),
   settlements: z.array(z.object({
     afterAmount: z.string().optional(),
@@ -150,6 +151,7 @@ const Comparison = OpeningChanges.pick({ changedPools: true, mappings: true, rev
 });
 
 const Report = z.object({
+  approvedBaselineId: z.int().positive().nullish(),
   categories: z.array(z.object({ category: z.string(), pnl: z.string() })),
   comparison: Comparison.nullish(),
   effectiveMappings: z.array(z.object({ asset: z.string(), pool: z.string() })).optional(),

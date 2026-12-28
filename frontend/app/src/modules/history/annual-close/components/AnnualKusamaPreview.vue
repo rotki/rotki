@@ -59,6 +59,12 @@ watch(review, () => set(selection, new Set<string>()));
 
 <template>
   <div class="flex min-w-0 flex-col gap-3">
+    <RuiAlert
+      v-if="rows.some(row => row.kind === 'fee' || row.kind === 'grant')"
+      type="warning"
+    >
+      {{ t('history.annual_close.external.verify_signer') }}
+    </RuiAlert>
     <dl
       class="flex flex-wrap gap-x-6 gap-y-2"
       data-testid="annual-kusama-totals"

@@ -4,6 +4,8 @@ import { err, isErr, ok, type Result } from 'plainfp/result';
 import { type ComputedRef, onScopeDispose, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useSessionAuthStore } from '@/modules/auth/use-session-auth-store';
+import { TASKS_TIMEOUT } from '@/modules/core/api/constants';
+import { isRequestCancellation } from '@/modules/core/api/request-queue/is-request-cancellation';
 import { api } from '@/modules/core/api/rotki-api';
 import { downloadFileByBlob } from '@/modules/core/common/file/download';
 import { errorOf, isCancellation, type TaskError, TaskFailed } from '@/modules/core/tasks/task-result';
@@ -92,7 +94,22 @@ export function useAnnualCloseApi(): AnnualCloseApi {
   }
 
   async function approve(identifier: number): Promise<AnnualDetail> {
-    return AnnualDetailSchema.parse(await api.post(endpoint, { identifier }));
+    const origin = access;
+    try {
+      return AnnualDetailSchema.parse(await api.post(endpoint, { identifier }, { timeout: TASKS_TIMEOUT }));
+    }
+    catch (error: unknown) {
+      const cause = error instanceof Error ? error.cause : undefined;
+      if (!origin || origin !== access || isRequestCancellation(error)
+        || ![error, cause].some(item => (item instanceof Error || item instanceof DOMException) && item.name === 'TimeoutError')) {
+        throw error;
+      }
+
+      const current = await load(identifier);
+      if (origin === access && current.identifier === identifier && current.approved)
+        return current;
+      throw error;
+    }
   }
 
   async function download({ identifier, year }: AnnualSummary): Promise<void> {
