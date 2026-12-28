@@ -3521,6 +3521,56 @@ def test_negative_rebasing_token_without_archive_node_writes_specific_issue(
         GlobalDBHandler.set_asset_flag(A_DAI.identifier, AssetFlag.REBASING, enabled=False)
 
 
+@pytest.mark.parametrize('repair', ['deposit', 'remove_flag'])
+def test_replay_resolves_obsolete_rebasing_issue(database: DBHandler, repair: str) -> None:
+    """Replaying the triggering event must retire a warning that no longer applies."""
+    events = DBHistoryEvents(database)
+    manager = DataIssuesManager(database)
+    with database.user_write() as cursor:
+        events.add_history_event(cursor, HistoryEvent(
+            group_identifier='withdrawal',
+            sequence_index=0,
+            timestamp=TimestampMS(2000),
+            location=LOCATION_KRAKEN,
+            event_type=HistoryEventType.SPEND,
+            event_subtype=HistoryEventSubType.NONE,
+            asset=A_DAI,
+            amount=ONE,
+        ))
+    replay = partial(process_historical_balances, database, database.msg_aggregator)
+    with patch.object(
+        GlobalDBHandler, 'get_asset_ids_with_flag', return_value=frozenset({A_DAI.identifier}),
+    ) as flags:
+        assert replay() is True
+        issue, = manager.list_issues()
+        assert issue.kind == IssueKind.REBASING_TOKEN
+        assert replay(from_ts=TimestampMS(3000)) is True
+        assert manager.get_issue(issue.id).state == IssueState.OPEN
+        assert replay() is True
+        assert manager.get_issue(issue.id).state == IssueState.OPEN
+
+        if repair == 'deposit':
+            with database.user_write() as cursor:
+                events.add_history_event(cursor, HistoryEvent(
+                    group_identifier='deposit',
+                    sequence_index=0,
+                    timestamp=TimestampMS(1000),
+                    location=LOCATION_KRAKEN,
+                    event_type=HistoryEventType.RECEIVE,
+                    event_subtype=HistoryEventSubType.NONE,
+                    asset=A_DAI,
+                    amount=ONE,
+                ))
+        else:
+            flags.return_value = frozenset()
+
+        assert replay(from_ts=TimestampMS(1000)) is True
+        assert manager.get_issue(issue.id).state == IssueState.RESOLVED
+        assert [row.kind for row in manager.list_issues() if row.state == IssueState.OPEN] == (
+            [] if repair == 'deposit' else [IssueKind.NEGATIVE_BALANCE]
+        )
+
+
 def test_rebasing_reconciliation_resumes_after_transient_query_failure(
         database: DBHandler,
         messages_aggregator: MessagesAggregator,
