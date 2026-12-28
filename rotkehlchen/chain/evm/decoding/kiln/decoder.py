@@ -11,6 +11,7 @@ from rotkehlchen.assets.utils import (
 from rotkehlchen.chain.decoding.utils import maybe_reshuffle_events
 from rotkehlchen.chain.evm.constants import DEPOSIT_TOPIC, WITHDRAW_TOPIC_V3, ZERO_ADDRESS
 from rotkehlchen.chain.evm.decoding.interfaces import EvmDecoderInterface
+from rotkehlchen.chain.evm.decoding.morpho.constants import CPT_MORPHO
 from rotkehlchen.chain.evm.decoding.structures import (
     DEFAULT_EVM_DECODING_OUTPUT,
     EvmDecodingOutput,
@@ -71,6 +72,12 @@ class KilnDefiCommonDecoder(EvmDecoderInterface):
     def _is_kiln_vault(self, address: ChecksumEvmAddress) -> bool:
         if (is_vault := self.vault_checks.get(address)) is not None:
             return is_vault
+
+        if (
+            (token := self.base.get_evm_token(address)) is not None and
+            token.protocol == CPT_MORPHO
+        ):
+            return False
 
         try:
             is_vault = has_beacon(

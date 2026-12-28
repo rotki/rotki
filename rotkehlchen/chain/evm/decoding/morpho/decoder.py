@@ -17,10 +17,12 @@ from rotkehlchen.chain.evm.decoding.structures import (
 from rotkehlchen.chain.evm.decoding.utils import get_address_to_address_dict_from_cache
 from rotkehlchen.chain.evm.decoding.weth.constants import CPT_WETH
 from rotkehlchen.chain.evm.decoding.weth.decoder import WETH_WITHDRAW_TOPIC
+from rotkehlchen.chain.evm.token_query_failures import record_token_query_failure
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.constants.assets import A_ETH
-from rotkehlchen.errors.misc import NotERC20Conformant, NotERC721Conformant
+from rotkehlchen.errors.cause import TRANSIENT_FAILURE_CAUSES
+from rotkehlchen.errors.misc import NotERC20Conformant, NotERC721Conformant, RemoteError
 from rotkehlchen.globaldb.cache import globaldb_get_general_cache_values
 from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
@@ -28,14 +30,15 @@ from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.types import CacheType, ChecksumEvmAddress, EvmTransaction, TokenKind
 from rotkehlchen.utils.misc import address_to_bytes32, bytes_to_address
 
-from .constants import CPT_MORPHO
-from .utils import query_morpho_reward_distributors, query_morpho_vaults
+from .constants import ACCRUE_INTEREST_V1, ACCRUE_INTEREST_V2, CPT_MORPHO
+from .utils import query_morpho_reward_distributors, query_morpho_vault_asset
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
     from rotkehlchen.assets.asset import EvmToken
     from rotkehlchen.chain.evm.decoding.base import BaseEvmDecoderTools
+    from rotkehlchen.chain.evm.decoding.structures import ActionItem
     from rotkehlchen.chain.evm.node_inquirer import EvmNodeInquirer
     from rotkehlchen.chain.evm.structures import EvmTxReceiptLog
     from rotkehlchen.fval import FVal
@@ -58,42 +61,29 @@ class MorphoCommonDecoder(EvmDecoderInterface, ReloadableDecoderMixin):
     ) -> None:
         """Initialize the Morpho common decoder.
         For bundler and adapter addresses on each chain see
-        https://docs.morpho.org/get-started/resources/addresses/
+        https://docs.morpho.org/developers/contracts/addresses/
         """
         super().__init__(
             evm_inquirer=evm_inquirer,
             base_tools=base_tools,
             msg_aggregator=msg_aggregator,
         )
-        self.vaults: dict[ChecksumEvmAddress, ChecksumEvmAddress] = {}
+        self.cached_vaults: dict[ChecksumEvmAddress, ChecksumEvmAddress] = {}
+        self.vault_checks: dict[ChecksumEvmAddress, bool] = {}
         self.bundlers = bundlers
         self.adapters = adapters
         self.rewards_distributors: list[ChecksumEvmAddress] = []
 
     def reload_data(self) -> Mapping[ChecksumEvmAddress, tuple[Any, ...]] | None:
-        """Check that cache is up to date and refresh cache from db.
-        Returns a fresh addresses to decoders mapping.
-        """
-        updated = False
-        if should_update_protocol_cache(
-                userdb=self.base.database,
-                cache_key=CacheType.MORPHO_VAULTS,
-                args=(str(self.node_inquirer.chain_id.serialize()),),
-        ) is True:
-            query_morpho_vaults(
-                chain_id=self.node_inquirer.chain_id,
-                msg_aggregator=self.msg_aggregator,
-            )
-            updated = True
+        """Refresh reward distributors and preserve vaults cached before GraphQL retirement."""
         if should_update_protocol_cache(
                 userdb=self.base.database,
                 cache_key=CacheType.MORPHO_REWARD_DISTRIBUTORS,
                 args=(str(self.node_inquirer.chain_id),),
-        ) is True:
+        ):
             query_morpho_reward_distributors(chain_id=self.node_inquirer.chain_id)
-            updated = True
-        if updated is False and len(self.vaults) != 0 and len(self.rewards_distributors) != 0:
-            return None  # we didn't update the globaldb cache, and we have the data already
+        elif self.rewards_distributors:
+            return None
 
         with GlobalDBHandler().conn.read_ctx() as cursor:
             self.rewards_distributors = [
@@ -106,7 +96,7 @@ class MorphoCommonDecoder(EvmDecoderInterface, ReloadableDecoderMixin):
                 )
             ]
 
-        self.vaults = get_address_to_address_dict_from_cache(
+        self.cached_vaults = get_address_to_address_dict_from_cache(
             cache_type=CacheType.MORPHO_VAULTS,
             chain_id=self.node_inquirer.chain_id,
             description='Morpho vault',
@@ -298,25 +288,101 @@ class MorphoCommonDecoder(EvmDecoderInterface, ReloadableDecoderMixin):
 
         return spend_event, receive_event
 
-    def _decode_vault_events(self, context: DecoderContext) -> EvmDecodingOutput:
-        """Decode events from Morpho vaults. First ensures the vault token is created with the
-        proper underlying token and protocol, then decodes depending on the topic0.
-        """
+    def _set_vault_underlying(
+            self,
+            address: ChecksumEvmAddress,
+            underlying: ChecksumEvmAddress,
+    ) -> None:
         get_or_create_evm_token(
             userdb=self.base.database,
-            evm_address=context.tx_log.address,
+            evm_address=address,
             chain_id=self.node_inquirer.chain_id,
             evm_inquirer=self.node_inquirer,
             protocol=CPT_MORPHO,
             underlying_tokens=[UnderlyingToken(
-                address=self.base.get_or_create_evm_token(
-                    address=self.vaults[context.tx_log.address],
-                ).evm_address,
+                address=self.base.get_or_create_evm_token(address=underlying).evm_address,
                 token_kind=TokenKind.ERC20,
                 weight=ONE,
             )],
         )
 
+    def _discover_vault(self, address: ChecksumEvmAddress, is_v2: bool) -> None:
+        """Only remember conclusive checks. A node failure must leave the transaction retryable."""
+        if (token := self.base.get_evm_token(address)) is not None and token.protocol is not None:
+            if token.protocol != CPT_MORPHO:
+                return
+            if len(token.underlying_tokens) == 1:
+                self.vault_checks[address] = True
+                return
+
+        try:
+            underlying = query_morpho_vault_asset(self.node_inquirer, address, is_v2)
+        except RemoteError as e:
+            log.error(
+                'Failed to identify Morpho vault', address=address,
+                chain=self.node_inquirer.chain_name, error=str(e),
+            )
+            if e.cause in TRANSIENT_FAILURE_CAUSES:
+                record_token_query_failure(address)
+            return
+
+        if underlying is not None:
+            self._set_vault_underlying(address, underlying)
+        self.vault_checks[address] = underlying is not None
+
+    def _is_tracked_vault_operation(self, tx_log: EvmTxReceiptLog) -> bool:
+        """The share owner is the last indexed argument of both ERC-4626 events."""
+        return len(tx_log.data) == 64 and (
+            (len(tx_log.topics) == 3 and tx_log.topics[0] == DEPOSIT_TOPIC) or
+            (len(tx_log.topics) == 4 and tx_log.topics[0] == WITHDRAW_TOPIC_V3)
+        ) and self.base.is_tracked(bytes_to_address(tx_log.topics[-1]))
+
+    def _decode_uncached_vault(
+            self,
+            token: EvmToken | None,  # pylint: disable=unused-argument
+            tx_log: EvmTxReceiptLog,
+            transaction: EvmTransaction,
+            decoded_events: list[EvmEvent],
+            action_items: list[ActionItem],
+            all_logs: list[EvmTxReceiptLog],
+            strict: bool = False,  # pylint: disable=unused-argument
+    ) -> EvmDecodingOutput:
+        """Morpho accrues interest before minting or burning shares. Verify the emitter
+        before the ERC-4626 event so other vault decoders can skip the identified token.
+        """
+        if (topic := tx_log.topics[0]) in (ACCRUE_INTEREST_V1, ACCRUE_INTEREST_V2):
+            is_v2 = topic == ACCRUE_INTEREST_V2
+            if (
+                len(tx_log.topics) == 1 and len(tx_log.data) == (128 if is_v2 else 64) and
+                tx_log.address not in self.cached_vaults and
+                tx_log.address not in self.vault_checks and
+                any(
+                    other.address == tx_log.address and other.log_index > tx_log.log_index and
+                    self._is_tracked_vault_operation(other)
+                    for other in all_logs
+                )
+            ):
+                self._discover_vault(tx_log.address, is_v2)
+        elif self.vault_checks.get(tx_log.address) and self._is_tracked_vault_operation(tx_log):
+            return self._decode_vault_operation(DecoderContext(
+                tx_log=tx_log,
+                transaction=transaction,
+                decoded_events=decoded_events,
+                action_items=action_items,
+                all_logs=all_logs,
+            ))
+
+        return DEFAULT_EVM_DECODING_OUTPUT
+
+    def _decode_vault_events(self, context: DecoderContext) -> EvmDecodingOutput:
+        """Also tag standalone share transfers for vaults in the existing address cache."""
+        self._set_vault_underlying(
+            address=context.tx_log.address,
+            underlying=self.cached_vaults[context.tx_log.address],
+        )
+        return self._decode_vault_operation(context)
+
+    def _decode_vault_operation(self, context: DecoderContext) -> EvmDecodingOutput:
         if context.tx_log.topics[0] == DEPOSIT_TOPIC:
             out_events, in_event = self._decode_deposit(context=context)
         elif context.tx_log.topics[0] == WITHDRAW_TOPIC_V3:
@@ -460,8 +526,11 @@ class MorphoCommonDecoder(EvmDecoderInterface, ReloadableDecoderMixin):
 
     # -- DecoderInterface methods
 
+    def decoding_rules(self) -> list[Callable]:
+        return [self._decode_uncached_vault]
+
     def addresses_to_decoders(self) -> dict[ChecksumEvmAddress, tuple[Any, ...]]:
-        return dict.fromkeys(self.rewards_distributors, (self._decode_reward_claim,)) | dict.fromkeys(self.vaults, (self._decode_vault_events,))  # noqa: E501
+        return dict.fromkeys(self.rewards_distributors, (self._decode_reward_claim,)) | dict.fromkeys(self.cached_vaults, (self._decode_vault_events,))  # noqa: E501
 
     def addresses_to_counterparties(self) -> dict[ChecksumEvmAddress, str]:
         return dict.fromkeys(self.bundlers, CPT_MORPHO)
