@@ -83,6 +83,10 @@ to the applicable ``receive/reward`` rule.
 Automatic balance investigations
 --------------------------------
 
+Historical balance queries now set ``processing_required`` while balances are partially
+rebuilt, including after an interruption. Empty grouped snapshots and series return HTTP 200
+with that flag during this interval. A completed rebuild restores the usual empty-result behavior.
+
 Data issues can now include a ``balance_divergence`` attempt with the saved on-chain comparison.
 The latest comparison for each strategy is retained independently. The on-chain divergence
 endpoint accepts an optional ``issue_id`` for an exact comparison through the issue cutoff,

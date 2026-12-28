@@ -14,6 +14,7 @@ from rotkehlchen.assets.utils import get_or_create_evm_token
 from rotkehlchen.balances.historical import HistoricalBalancesManager
 from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.chain.evm.types import string_to_evm_address
+from rotkehlchen.concurrency import TaskCancelledError
 from rotkehlchen.constants import DAY_IN_SECONDS, HOUR_IN_SECONDS, ONE
 from rotkehlchen.constants.assets import A_BTC, A_ETH, A_EUR, A_USD, A_USDC
 from rotkehlchen.db.cache import DBCacheStatic
@@ -164,6 +165,65 @@ def fixture_setup_historical_data(rotkehlchen_api_server: APIServer) -> None:
         )
 
     process_historical_balances(database=db, msg_aggregator=db.msg_aggregator)
+
+
+@pytest.mark.parametrize('start_with_valid_premium', [True])
+@pytest.mark.parametrize('have_decoders', [True])
+@pytest.mark.parametrize('resource', [
+    'timestamphistoricalbalanceresource',
+    'currenthistoricalbalanceresource',
+    'historicalbalanceseriesresource',
+    'historicalbalanceassetsresource',
+    'historicalbalancesateventsresource',
+    'historicalnetvalueresource',
+])
+def test_interrupted_balance_reads(
+        rotkehlchen_api_server: APIServer,
+        setup_historical_data: None,
+        resource: str,
+) -> None:
+    """A cancelled full replay has written BTC but has yet to restore the ETH receipt."""
+    db = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
+    with db.conn.read_ctx() as cursor:
+        identifier, account = cursor.execute(
+            "SELECT identifier, location_label FROM history_events WHERE asset='ETH' "
+            'ORDER BY timestamp LIMIT 1',
+        ).fetchone()
+
+    def needs_processing() -> bool:
+        result = assert_proper_sync_response_with_result(requests.post(
+            api_url_for(rotkehlchen_api_server, resource),
+            json={
+                'timestamphistoricalbalanceresource': {
+                    'timestamp': DAY_AFTER_START_TS, 'group_by_account': True,
+                },
+                'currenthistoricalbalanceresource': {'location_label': account},
+                'historicalbalanceseriesresource': {
+                    'asset': 'ETH', 'location_label': account,
+                    'from_timestamp': START_TS, 'to_timestamp': DAY_AFTER_START_TS,
+                },
+                'historicalbalanceassetsresource': {'location_label': account},
+                'historicalbalancesateventsresource': {'event_identifiers': [identifier]},
+                'historicalnetvalueresource': {
+                    'from_timestamp': START_TS, 'to_timestamp': DAY_AFTER_START_TS,
+                },
+            }[resource],
+        ))
+        if resource == 'historicalbalancesateventsresource':
+            result = result['entries'][str(identifier)]
+        return result['processing_required']
+
+    assert needs_processing() is False
+    with (
+        patch('rotkehlchen.tasks.historical_balances.METRICS_BATCH_SIZE', 1),
+        patch('rotkehlchen.tasks.historical_balances.checkpoint', side_effect=TaskCancelledError),
+        pytest.raises(TaskCancelledError),
+    ):
+        process_historical_balances(db, db.msg_aggregator)
+
+    assert needs_processing() is True
+    assert process_historical_balances(db, db.msg_aggregator)
+    assert needs_processing() is False
 
 
 @pytest.mark.parametrize('start_with_valid_premium', [True])

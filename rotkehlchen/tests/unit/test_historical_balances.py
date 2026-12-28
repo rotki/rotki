@@ -7001,6 +7001,12 @@ def test_legacy_self_transfer_metrics(database: DBHandler) -> None:
     )
     manager = HistoricalBalancesManager(database)
     query = HistoricalBalancesFilterQuery.make(timestamp=Timestamp(2))
+    assert manager.get_balances(query) == (True, {A_ETH: FVal(9)})
+    with database.user_write() as cursor:  # Model a completed legacy replay.
+        cursor.execute(
+            'DELETE FROM key_value_cache WHERE name=?',
+            (DBCacheStatic.INCOMPLETE_BALANCE_METRICS.value,),
+        )
     assert manager.get_balances(query) == (False, {A_ETH: FVal(9)})
     assert manager.get_historical_netvalue(Timestamp(0), Timestamp(2)) == (
         False, ([Timestamp(0)], [{'ETH': FVal(9)}]),

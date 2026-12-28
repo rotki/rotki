@@ -17196,6 +17196,11 @@ eligible counterpart).
 Historical Balance Queries
 ==============================
 
+When a rebuild has committed only some of its results, snapshots, asset lists, event balances,
+series and daily net values all report ``processing_required: true``. Any returned balances
+are provisional. An empty result during a rebuild can mean that the balance has yet to be
+restored. Retry after processing finishes.
+
   .. http:post:: /api/(version)/balances/historical
 
     Gets historical balance data at a specific timestamp, calculated from processing of historical events.
@@ -17531,7 +17536,7 @@ Historical Balance Queries
     guaranteed. Duplicate event identifiers produce only one entry. An unknown event
     identifier rejects the entire request with HTTP 404.
 
-    ``processing_required`` is evaluated separately at each event's cutoff. It can be
+    Outside a partial rebuild, ``processing_required`` is evaluated separately at each event's cutoff. It can be
     true even when some bucket balances are available; those balances may be incomplete.
     No balance time series or fiat prices are included.
 
