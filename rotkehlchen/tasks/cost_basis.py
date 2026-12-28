@@ -117,6 +117,8 @@ from rotkehlchen.chain.ethereum.modules.ens.constants import CPT_ENS
 from rotkehlchen.chain.ethereum.modules.eth2.constants import UNKNOWN_VALIDATOR_INDEX
 from rotkehlchen.chain.ethereum.modules.eth2.structures import ValidatorType
 from rotkehlchen.chain.ethereum.modules.harvest_finance.staking import harvest_exit_principals
+from rotkehlchen.chain.ethereum.modules.lockedgno.constants import CPT_LOCKEDGNO
+from rotkehlchen.chain.ethereum.modules.yearn.constants import CPT_YEARN_V1, CPT_YEARN_V2
 from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAccountingTreatment
 from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V2, CPT_AAVE_V3
 from rotkehlchen.chain.evm.decoding.aave.v3.constants import DEBT_TOKEN_SYMBOL_REGEX
@@ -3553,16 +3555,19 @@ def _can_transfer_redemption(
     ):
         return False
 
-    for event, counterparty, treatment in (
-        (burn, CPT_CURVE if burn.counterparty == CPT_CURVE else None, None),
-        (receipt, None, TxAccountingTreatment.BASIS_TRANSFER),
+    for event, counterparties, treatment in (
+        (burn, (CPT_CURVE,) if burn.counterparty == CPT_CURVE else (None,), None),
+        (
+            receipt, (None, CPT_YEARN_V1, CPT_YEARN_V2, CPT_LOCKEDGNO),
+            TxAccountingTreatment.BASIS_TRANSFER,
+        ),
     ):
         if (
             (info := rules.resolve_info(
                 event_identifier=event.identifier, event_type=event.event_type,
                 event_subtype=event.event_subtype, counterparty=event.counterparty,
             )) is None or info.is_event_specific or info.links or
-            info.event_key[2] != counterparty or info.rule.taxable or
+            info.event_key[2] not in counterparties or info.rule.taxable or
             info.rule.count_entire_amount_spend or info.rule.count_cost_basis_pnl or
             info.rule.accounting_treatment != treatment
         ):
@@ -3844,7 +3849,7 @@ def _is_standalone_non_swap_slice(
 
 
 def _detect_incomplete_swaps(
-        events: Sequence[HistoryBaseEntry],
+        events: list[HistoryBaseEntry],
         rules: _Rules,
         ignored_asset_ids: set[str],
         standalone_resolutions: _StandaloneSwapResolutions,
@@ -3858,16 +3863,19 @@ def _detect_incomplete_swaps(
         bucket_cache: EventBucketsCache | None = None,
         single_exchange_labels: Mapping[str, str] | None = None,
 ) -> set[int]:
-    """Record INCOMPLETE_SWAP data issues and return active leg IDs confirmed as standalone."""
+    """Reserve pool and redemption legs, record incomplete swaps and return standalone IDs.
+
+    An adjacent matched redemption is ordered burn first in the replay list only.
+    """
     groups: dict[str, list[HistoryBaseEntry]] = {}
-    redemptions: dict[str, dict[str, list[HistoryBaseEntry]]] = {}
-    for ev in events:
+    redemptions: dict[str, dict[str, list[int]]] = {}
+    for idx, ev in enumerate(events):
         groups.setdefault(ev.group_identifier, []).append(ev)
         if ev.event_subtype in (
             HistoryEventSubType.RETURN_WRAPPED, HistoryEventSubType.REDEEM_WRAPPED,
         ):
             protocol = getattr(ev, 'counterparty', None) or ''
-            redemptions.setdefault(ev.group_identifier, {}).setdefault(protocol, []).append(ev)
+            redemptions.setdefault(ev.group_identifier, {}).setdefault(protocol, []).append(idx)
 
     confirmed_standalone_ids: set[int] = set()
     pool_legs = group_liquidity_pool_operations(
@@ -3927,17 +3935,21 @@ def _detect_incomplete_swaps(
         if '' in by_protocol or any(len(pair) != 2 for pair in by_protocol.values()):
             continue
 
-        for pair in by_protocol.values():
+        for first, last in by_protocol.values():
+            burn, receipt = events[first], events[last]
             if any(
                 ev.identifier in cost_basis_pass.reserved_leg_ids or
-                ev.identifier in confirmed_standalone_ids for ev in pair
+                ev.identifier in confirmed_standalone_ids for ev in (burn, receipt)
             ):
                 continue  # Pool grouping and debt repayment take precedence.
 
-            burn, receipt = pair
+            # Locked GNO pays out first. Never move a leg past another event.
+            if first + 1 == last and burn.event_subtype == HistoryEventSubType.REDEEM_WRAPPED:
+                burn, receipt = receipt, burn
             if _can_transfer_redemption(rules, burn, receipt):
+                events[first], events[last] = burn, receipt
                 cost_basis_pass.redemptions[_leg_id(burn)] = receipt
-                cost_basis_pass.reserved_leg_ids.update(map(_leg_id, pair))
+                cost_basis_pass.reserved_leg_ids.update((_leg_id(burn), _leg_id(receipt)))
 
     reserved_ids = confirmed_standalone_ids | cost_basis_pass.reserved_leg_ids
     for group_events in groups.values():
