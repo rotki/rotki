@@ -86,6 +86,15 @@ function reportSaveFailure(message: string | ValidationErrors, formRef: ManualBa
   set(saveFailure, message);
 }
 
+function closeDialog(): void {
+  set(modelValue, undefined);
+  set(errorMessages, {});
+  set(saveFailure, undefined);
+  set(stateUpdated, false);
+  set(loading, false);
+}
+
+/** Each opening mounts its own form. A discarded save must never submit or close a later one. */
 async function save(): Promise<boolean> {
   if (!isDefined(modelValue))
     return false;
@@ -97,14 +106,17 @@ async function save(): Promise<boolean> {
 
   set(loading, true);
   set(saveFailure, undefined);
-  await refreshSavedPrices(formRef, get(modelValue).asset);
-
   const payload = get(modelValue);
+  await refreshSavedPrices(formRef, payload.asset);
+  if (get(form) !== formRef)
+    return false;
+
   const status = await saveBalance(payload);
+  if (get(form) !== formRef)
+    return false;
 
   if (status.success) {
-    set(modelValue, undefined);
-    set(loading, false);
+    closeDialog();
     notifyTabChange(payload);
     return true;
   }
@@ -129,7 +141,7 @@ async function save(): Promise<boolean> {
     :failure="saveFailure"
     :failure-title="failureTitle"
     @confirm="save()"
-    @cancel="modelValue = undefined"
+    @cancel="closeDialog()"
   >
     <ManualBalancesForm
       v-if="modelValue"
