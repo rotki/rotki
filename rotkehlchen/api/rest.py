@@ -87,6 +87,7 @@ from rotkehlchen.assets.asset import (
     SolanaToken,
 )
 from rotkehlchen.assets.resolver import AssetResolver
+from rotkehlchen.assets.types import AssetFlag
 from rotkehlchen.balances.historical import (
     HistoricalBalanceEntry,
     HistoricalBalancesManager,
@@ -1837,6 +1838,7 @@ class RestAPI:
             ignore_warnings: bool,
     ) -> ApiResult:
         msg = 'Invalid value for reset'
+        rebasing_before = GlobalDBHandler.get_asset_ids_with_flag(AssetFlag.REBASING)
         if reset == 'soft':
             success, msg = GlobalDBHandler().soft_reset_assets_list()
         elif reset == 'hard':
@@ -1847,6 +1849,12 @@ class RestAPI:
 
         if success:
             AssetResolver.clean_memory_cache()  # clean the cache after deleting any possible asset
+            if changed := rebasing_before ^ GlobalDBHandler.get_asset_ids_with_flag(AssetFlag.REBASING):  # noqa: E501
+                events = DBHistoryEvents(self.rotkehlchen.data.db)
+                with events.db.user_write() as write_cursor:
+                    for asset in changed:
+                        events.mark_asset_events_modified(write_cursor=write_cursor, asset=asset)
+
             return OkResult(True)
         return FailResult(msg, HTTPStatus.CONFLICT, FailureCause.CONFLICT)
 
