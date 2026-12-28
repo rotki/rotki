@@ -3691,6 +3691,13 @@ def test_harvest_profit_sharing_rule(database: DBHandler, tmp_path: Path, taxabl
         row['amount'] for row in parsed[events_file][1]
         if row['rule_applied'] == f'receive/reward ({CPT_HARVEST_FINANCE})'
     ] == ['2']
+    acquisitions = PnlExportFile.ACQUISITIONS_AND_TRANSFERS
+    _, rows = _export_and_parse(database, tmp_path, {acquisitions})[acquisitions]
+    assert len(rows) == summary['export_counts'][acquisitions.value]
+    assert [
+        row['amount'] for row in rows
+        if row['direction'] == 'receive' and row['event_subtype'] == 'remove asset'
+    ] == (['6'] if taxable else ['6', '2'])
 
 
 @pytest.mark.parametrize('taxable', [True, False])
@@ -3739,3 +3746,6 @@ def test_thegraph_withdrawal_reward_rule(
     ] == ['5', '3']
     rule_rows = parsed[PnlExportFile.RULES_AND_SETTINGS][1]
     assert [row['key'] for row in rule_rows if row['section'] == 'rule'] == [reward_label]
+    acquisitions = PnlExportFile.ACQUISITIONS_AND_TRANSFERS
+    standalone = _export_and_parse(database, tmp_path, {acquisitions})[acquisitions]
+    assert standalone == _export_and_parse(database, tmp_path, list(PnlExportFile))[acquisitions]

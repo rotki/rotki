@@ -448,7 +448,7 @@ def iter_cost_basis_event_rows(
         is_taxable: int | None = None,
         direction: CostBasisDirection | None = None,
         priced_only: bool = False,
-        include_eth2_mixed_rows: bool = False,
+        include_mixed_rows: bool = False,
 ) -> Iterator[CostBasisEventRow]:
     """Stream ordered `event_cost_basis` rows with joined history event metadata."""
     pnl_filter_query = with_pnl_timestamp_bounds(filter_query)
@@ -456,12 +456,18 @@ def iter_cost_basis_event_rows(
     extra_clauses: list[str] = []
     extra_bindings: list[Any] = []
     if is_taxable is not None:
-        if is_taxable == 0 and include_eth2_mixed_rows:
+        if is_taxable == 0 and include_mixed_rows:
+            # Staking exits can combine taxable rewards and non-taxable principal.
+            # ETH2 also has mixed spend rows for slashing and validator cleanup.
             extra_clauses.append(
-                '(cost_basis.is_taxable = 0 OR '
-                '(cost_basis.is_taxable = 1 AND history_events.entry_type = ?))',
+                '(cost_basis.is_taxable = 0 OR history_events.entry_type = ? OR '
+                '(cost_basis.direction = ? AND '
+                f"json_extract(cost_basis.lots_consumed_json, '$.{ETH2_REWARD_AMOUNT}') IS NOT NULL))",  # noqa: E501
             )
-            extra_bindings.append(HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT.serialize_for_db())
+            extra_bindings.extend((
+                HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT.serialize_for_db(),
+                CostBasisDirection.RECEIVE.value,
+            ))
         else:
             extra_clauses.append('cost_basis.is_taxable = ?')
             extra_bindings.append(is_taxable)
@@ -566,7 +572,7 @@ def load_cost_basis_event_rows(
         is_taxable: int | None = None,
         direction: CostBasisDirection | None = None,
         priced_only: bool = False,
-        include_eth2_mixed_rows: bool = False,
+        include_mixed_rows: bool = False,
 ) -> list[CostBasisEventRow]:
     """Materialize ordered `event_cost_basis` rows for multi-pass consumers (e.g. export)."""
     return list(iter_cost_basis_event_rows(
@@ -575,7 +581,7 @@ def load_cost_basis_event_rows(
         is_taxable=is_taxable,
         direction=direction,
         priced_only=priced_only,
-        include_eth2_mixed_rows=include_eth2_mixed_rows,
+        include_mixed_rows=include_mixed_rows,
     ))
 
 
