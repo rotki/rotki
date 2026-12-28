@@ -60,6 +60,7 @@ from rotkehlchen.serialization.deserialize import (
     deserialize_fval,
     deserialize_fval_force_positive,
     deserialize_fval_or_zero,
+    deserialize_int_from_str,
     deserialize_timestamp,
 )
 from rotkehlchen.types import (
@@ -419,16 +420,28 @@ class Gemini(ExchangeInterface, SignatureGeneratorMixin):
                 endpoint=endpoint,
                 options=options,
             )
+            previous_end = result[-1]['timestampms'] if result else -1
+            try:
+                for entry in single_result:
+                    timestamp = entry.get('timestampms') if isinstance(entry, dict) else None
+                    if isinstance(timestamp, str) and timestamp.isdecimal():
+                        timestamp = deserialize_int_from_str(timestamp, location='Gemini history')
+                    if type(timestamp) is not int or not 0 <= timestamp < 2**63:
+                        raise DeserializationError('Expected a non-negative millisecond timestamp')
+                    if timestamp <= previous_end:
+                        raise RemoteError(
+                            f'Gemini {endpoint} history page did not advance past {previous_end}',
+                            cause=FailureCause.BAD_DATA,
+                        )
+                    entry['timestampms'] = timestamp
+            except DeserializationError as e:
+                raise RemoteError(
+                    f'Invalid timestampms in Gemini {endpoint} response: {e!s}',
+                    cause=FailureCause.BAD_DATA,
+                ) from e
+
             # Gemini results have the most recent entry first, so reverse each
             # page to keep the accumulated result strictly oldest-first.
-            if (
-                result and single_result and
-                single_result[0]['timestampms'] <= result[-1]['timestampms']
-            ):
-                raise RemoteError(
-                    f'Gemini {endpoint} pagination did not advance.',
-                    cause=FailureCause.BAD_DATA,
-                )
             result.extend(reversed(single_result))
             if len(single_result) < limit:
                 break
@@ -470,9 +483,10 @@ class Gemini(ExchangeInterface, SignatureGeneratorMixin):
             )
             raise
         except RemoteError as e:
+            classification = BadData if e.cause == FailureCause.BAD_DATA else NetworkFailure
             self.add_classified_error(
                 f'Got remote error while querying Gemini for trades: {e!s}',
-                NetworkFailure(record=UserMessageRecord.TRADE, error=str(e)),
+                classification(record=UserMessageRecord.TRADE, error=str(e)),
             )
             raise
         return trades
