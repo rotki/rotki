@@ -33,22 +33,44 @@ if TYPE_CHECKING:
     from rotkehlchen.db.drivers.sqlite import DBCursor
 
 
-def maybe_include_etherscan_key(db: DBHandler, include_etherscan_key: bool) -> None:
-    if not include_etherscan_key:
-        return
+def _etherscan_test_api_key() -> ApiKey:
     # Add the tests only etherscan API key
     eth_api_key = os.environ.get('ETHERSCAN_API_KEY') or (
         'R7QNMZJF1Z5EZM96GMSZSQKHQK3V2TBKW5'
         if os.environ.get('MATRIX_JOB', 'others') == 'api'
         else '8JT7WQBB2VQP5C3416Y8X3S8GBA3CVZKP4'
     )
+    return ApiKey(eth_api_key)
+
+
+def _blockscout_test_api_key() -> ApiKey:
+    return ApiKey(base64.b64decode(
+        b'cHJvYXBpX2h5Mm1ycDNsbDFwQlVrUWxqR3RNVHNPWXVodEswdUJRaXhLOXNIM1JaSlBWRHBlVjBZMThaMzJnYmg5V0FTZlV4X0NvMnBo',
+    ).decode())
+
+
+def _beaconchain_test_api_key() -> ApiKey:
+    return ApiKey(os.environ.get('BEACONCHAIN_API_KEY', 'MTlZNWEvN2ZXN2hnVVNNZzhHaGxP'))  # added by isaac  # noqa: E501
+
+
+def _cryptocompare_test_api_key() -> ApiKey:
+    return ApiKey('test-api-key')
+
+
+def _opensea_test_api_key() -> ApiKey:
+    return ApiKey(os.environ.get('OPENSEA_API_KEY', 'test-opensea-key'))
+
+
+def maybe_include_etherscan_key(db: DBHandler, include_etherscan_key: bool) -> None:
+    if not include_etherscan_key:
+        return
 
     with db.user_write() as write_cursor:
         db.add_external_service_credentials(
             write_cursor=write_cursor,
             credentials=[ExternalServiceApiCredentials(
                 service=ExternalService.ETHERSCAN,
-                api_key=ApiKey(eth_api_key),
+                api_key=_etherscan_test_api_key(),
             )])
 
 
@@ -61,7 +83,7 @@ def maybe_include_blockscout_key(db: DBHandler, include_blockscout_key: bool) ->
             write_cursor=write_cursor,
             credentials=[ExternalServiceApiCredentials(
                 service=ExternalService.BLOCKSCOUT,
-                api_key=ApiKey(base64.b64decode(b'cHJvYXBpX2h5Mm1ycDNsbDFwQlVrUWxqR3RNVHNPWXVodEswdUJRaXhLOXNIM1JaSlBWRHBlVjBZMThaMzJnYmg5V0FTZlV4X0NvMnBo').decode()),
+                api_key=_blockscout_test_api_key(),
             )])
 
 
@@ -74,7 +96,7 @@ def maybe_include_beaconchain_key(db: DBHandler, include_beaconchain_key: bool) 
             write_cursor=write_cursor,
             credentials=[ExternalServiceApiCredentials(
                 service=ExternalService.BEACONCHAIN,
-                api_key=ApiKey(os.environ.get('BEACONCHAIN_API_KEY', 'MTlZNWEvN2ZXN2hnVVNNZzhHaGxP')),  # added by isaac  # noqa: E501
+                api_key=_beaconchain_test_api_key(),
             )])
 
 
@@ -86,7 +108,7 @@ def maybe_include_cryptocompare_key(db: DBHandler, include_cryptocompare_key: bo
             write_cursor=write_cursor,
             credentials=[ExternalServiceApiCredentials(
                 service=ExternalService.CRYPTOCOMPARE,
-                api_key=ApiKey('test-api-key'),
+                api_key=_cryptocompare_test_api_key(),
             )])
 
 
@@ -100,7 +122,7 @@ def maybe_include_opensea_key(db: DBHandler, include_opensea_key: bool) -> None:
             write_cursor=write_cursor,
             credentials=[ExternalServiceApiCredentials(
                 service=ExternalService.OPENSEA,
-                api_key=ApiKey(os.environ.get('OPENSEA_API_KEY', 'test-opensea-key')),
+                api_key=_opensea_test_api_key(),
             )])
 
 
@@ -201,8 +223,125 @@ def mock_db_schema_sanity_check() -> _patch:
     )
 
 
+def populate_test_db(
+        db: DBHandler,
+        *,
+        db_settings: dict[str, Any] | None,
+        ignored_assets: list[Asset] | None,
+        data_migration_version: int | None,
+        blockchain_accounts: BlockchainAccounts,
+        add_accounts_to_db: bool,
+        include_etherscan_key: bool,
+        include_blockscout_key: bool,
+        include_beaconchain_key: bool,
+        include_cryptocompare_key: bool,
+        include_opensea_key: bool,
+        tags: list[dict[str, Any]],
+        manually_tracked_balances: list[ManuallyTrackedBalance],
+        new_db_unlock_actions: tuple[str, ...] | None = None,
+) -> None:
+    """Apply all fixture-provided user DB setup in one write transaction."""
+    settings: dict[str, Any] = {
+        # Do not submit usage analytics during tests
+        'submit_usage_analytics': False,
+        'main_currency': DEFAULT_TESTS_MAIN_CURRENCY,
+        'historical_price_oracles': [
+            HistoricalPriceOracle.COINGECKO,
+            HistoricalPriceOracle.DEFILLAMA,
+            HistoricalPriceOracle.UNISWAPV3,
+            HistoricalPriceOracle.UNISWAPV2,
+        ],
+    }
+    if db_settings is not None:
+        settings.update(db_settings)
+
+    credentials: list[ExternalServiceApiCredentials] = []
+    if include_etherscan_key:
+        credentials.append(ExternalServiceApiCredentials(
+            service=ExternalService.ETHERSCAN,
+            api_key=_etherscan_test_api_key(),
+        ))
+    if include_blockscout_key:
+        credentials.append(ExternalServiceApiCredentials(
+            service=ExternalService.BLOCKSCOUT,
+            api_key=_blockscout_test_api_key(),
+        ))
+    if include_beaconchain_key:
+        credentials.append(ExternalServiceApiCredentials(
+            service=ExternalService.BEACONCHAIN,
+            api_key=_beaconchain_test_api_key(),
+        ))
+    if include_cryptocompare_key:
+        credentials.append(ExternalServiceApiCredentials(
+            service=ExternalService.CRYPTOCOMPARE,
+            api_key=_cryptocompare_test_api_key(),
+        ))
+    if include_opensea_key:
+        credentials.append(ExternalServiceApiCredentials(
+            service=ExternalService.OPENSEA,
+            api_key=_opensea_test_api_key(),
+        ))
+
+    try:
+        with db.user_write() as write_cursor:
+            db.set_settings(write_cursor=write_cursor, settings=ModifiableDBSettings(**settings))
+            if ignored_assets:
+                for asset in ignored_assets:
+                    db.add_to_ignored_assets(write_cursor=write_cursor, asset=asset)
+            if data_migration_version is not None:
+                write_cursor.execute(
+                    'INSERT OR REPLACE INTO settings(name, value) VALUES(?, ?)',
+                    ('last_data_migration', data_migration_version),
+                )
+            if add_accounts_to_db:
+                for name, value in asdict(blockchain_accounts).items():
+                    if len(value) == 0:
+                        continue
+                    db.add_blockchain_accounts(
+                        write_cursor=write_cursor,
+                        account_data=[BlockchainAccountData(
+                            chain=SupportedBlockchain(name.upper()),
+                            address=x,
+                        ) for x in value],
+                    )
+            if len(credentials) > 0:
+                db.add_external_service_credentials(
+                    write_cursor=write_cursor,
+                    credentials=credentials,
+                )
+            for tag in tags:
+                db.add_tag(
+                    write_cursor,
+                    name=tag['name'],
+                    description=tag.get('description', None),
+                    background_color=tag['background_color'],
+                    foreground_color=tag['foreground_color'],
+                )
+            if len(manually_tracked_balances) > 0:
+                db.add_manually_tracked_balances(write_cursor, manually_tracked_balances)
+            if new_db_unlock_actions is not None and 'rpc_nodes' in new_db_unlock_actions:
+                with GlobalDBHandler().conn.read_ctx() as globaldb_cursor:
+                    populate_rpc_nodes_in_database(
+                        db_write_cursor=write_cursor,
+                        globaldb_cursor=globaldb_cursor,
+                    )
+    except InputError as e:
+        raise AssertionError(
+            f'Got error at test setup blockchain account addition: {e!s} '
+            f'Probably using two different databases or too many fixtures initialized. '
+            f'For example do not initialize both a rotki api server and another DB at same time',
+        ) from e
+
+
+DEFAULT_TEST_DB_PASSWORD: Final = '123'
 SQLCIPHER_DEFAULT_KDF_ITER: Final = 256000  # SQLCipher 4's default PBKDF2 iteration count
 TEST_KDF_ITER: Final = 1000
+
+
+def get_sqlcipher_default_kdf_iter() -> int:
+    """Return the library-wide PBKDF2 iteration count SQLCipher currently uses."""
+    with closing(sqlcipher.connect(':memory:')) as conn:  # pylint: disable=no-member
+        return int(conn.execute('PRAGMA cipher_default_kdf_iter').fetchone()[0])
 
 
 def set_sqlcipher_default_kdf_iter(kdf_iter: int) -> int:

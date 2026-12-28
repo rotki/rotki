@@ -219,6 +219,15 @@ def _initialize_fixture_globaldb(
             cached_statements=globaldb_cached_statements,
         )
 
+    if (
+            custom_globaldb is None and
+            reload_user_assets is True and
+            target_globaldb_version == GLOBAL_DB_VERSION and
+            len(globaldb_migrations) == 0 and
+            len(remove_global_assets) == 0
+    ):
+        globaldb._test_packaged_initial_changes = globaldb.conn._conn.total_changes  # type: ignore[attr-defined]
+
     if empty_global_addressbook is True:
         with globaldb.conn.write_ctx() as cursor:
             cursor.execute('DELETE FROM address_book')
@@ -231,6 +240,15 @@ def _initialize_fixture_globaldb(
             )
 
     return globaldb, new_data_dir
+
+
+def is_pristine_packaged_globaldb(globaldb: GlobalDBHandler) -> bool:
+    """Whether `globaldb` still has the exact unmodified packaged assets and spam tokens."""
+    initial_changes = getattr(globaldb, '_test_packaged_initial_changes', None)
+    return (
+        initial_changes is not None and
+        globaldb.conn._conn.total_changes == initial_changes
+    )
 
 
 @pytest.fixture(name='globaldb')
