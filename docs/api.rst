@@ -2721,6 +2721,8 @@ Get latest raw blockchain transaction timestamps
    :reqjson str tx_ref: The transaction reference (hash for EVM chains, signature for Solana) to be added.
    :reqjson str associated_address: The address to be associated with the transaction. The address must be one that is already tracked by rotki.
 
+   :reqjson bool return_status: Optional, defaults to false. On EVM chains, resume incomplete imports and report decoding status. Already decoded transactions are left unchanged. Solana retains the boolean response and duplicate validation.
+
    **Example Response**:
 
    .. sourcecode:: http
@@ -2729,11 +2731,11 @@ Get latest raw blockchain transaction timestamps
       Content-Type: application/json
 
       {
-          "result": true
+          "result": true,
           "message": ""
       }
 
-   :resjson bool result: It contains a boolean representing the status of the request.
+   :resjson result: By default, true on success. With ``return_status`` on EVM chains the result is ``decoded``, ``already_decoded``, or ``pending`` if the transaction was saved but decoding has not finished. Submit the same request to retry. Asynchronous calls return the result through the task endpoint.
 
    :statuscode 200: The transaction was saved successfully.
    :statuscode 400: Provided JSON is in some way malformed. Transaction is already present in DB. Address provided is not tracked by rotki.

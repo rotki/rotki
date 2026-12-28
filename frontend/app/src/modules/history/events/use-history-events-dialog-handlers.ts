@@ -82,6 +82,6 @@ export function useHistoryEventsDialogHandlers(deps: UseHistoryEventsDialogHandl
     onResetUndecodedTransactions: (): void => {
       resetUndecodedTransactionsStatus();
     },
-    onTransactionAdded: handleTransactionRedecode,
+    onTransactionAdded: fetchDataAndLocations,
   };
 }
