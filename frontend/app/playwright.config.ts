@@ -112,8 +112,6 @@ const testDir = path.join(process.cwd(), '.e2e');
 const shardDir = shard > 0 ? path.join(testDir, `shard-${shard}`) : testDir;
 const dataDir = path.join(shardDir, 'data');
 const logDir = path.join(shardDir, 'logs');
-/** Shards report here under distinct names; the runner merges the blobs into one html report. */
-const blobDir = path.join(testDir, 'blob-report');
 
 function ensureDirectories(): void {
   if (!fs.existsSync(dataDir)) {
@@ -242,7 +240,7 @@ const reuseExistingServer = !process.env.CI && shard === 0;
 
 function getReporter(): PlaywrightTestConfig['reporter'] {
   if (shard > 0)
-    return [['blob', { fileName: `shard-${shard}.zip`, outputDir: blobDir }], ['list']];
+    return [['blob'], ['list']];
 
   if (process.env.CI)
     return [['github'], ['html', { open: 'never' }], ['json', { outputFile: path.join('tests', 'e2e', 'results.json') }]];

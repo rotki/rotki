@@ -358,6 +358,8 @@ async function runShard(
       ...process.env,
       E2E_SHARD: String(shard),
       E2E_PORT_OFFSET: String(portOffsetFor(shard)),
+      // Playwright clears a reporter's output directory before writing. Give each shard a file.
+      PLAYWRIGHT_BLOB_OUTPUT_FILE: path.join(blobDir, `shard-${shard}.zip`),
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
