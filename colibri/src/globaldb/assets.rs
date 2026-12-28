@@ -27,8 +27,7 @@ LEFT JOIN evm_tokens         AS et  ON et.identifier  = a.identifier
 LEFT JOIN custom_assets      AS ca  ON ca.identifier  = a.identifier
 LEFT JOIN solana_tokens      AS st  ON st.identifier  = a.identifier
 LEFT JOIN multiasset_mappings ON a.identifier=multiasset_mappings.asset
-LEFT JOIN asset_collections ON multiasset_mappings.collection_id=asset_collections.id
-LEFT JOIN asset_collections  AS ac  ON ac.id          = collection_id
+LEFT JOIN asset_collections  AS ac  ON ac.id = multiasset_mappings.collection_id
 "#;
 
 #[derive(Serialize)]
@@ -84,77 +83,84 @@ impl GlobalDB {
         HashMap<String, AssetMappings>,
         HashMap<String, CollectionInfo>,
     )> {
-        let mut collections: HashMap<String, CollectionInfo> = HashMap::new();
-        let mut assets: HashMap<String, AssetMappings> = HashMap::new();
-        let params = std::iter::repeat_n("?", identifiers.len())
-            .collect::<Vec<_>>()
-            .join(",");
+        let identifiers = identifiers.to_vec();
+        self.read(move |conn_guard| {
+            let mut collections: HashMap<String, CollectionInfo> = HashMap::new();
+            let mut assets: HashMap<String, AssetMappings> = HashMap::new();
+            for identifiers in
+                identifiers.chunks(crate::database::sql_utils::SQLITE_SAFE_VARIABLE_LIMIT)
+            {
+                let params = std::iter::repeat_n("?", identifiers.len())
+                    .collect::<Vec<_>>()
+                    .join(",");
 
-        let conn_guard = self.conn.lock().await;
+                let mut stmt = conn_guard.prepare(
+                    format!(
+                        "{} WHERE a.identifier IN ({})",
+                        ALL_ASSETS_TABLES_QUERY_WITH_COLLECTIONS, params,
+                    )
+                    .as_str(),
+                )?;
+                let mut rows = stmt.query(rusqlite::params_from_iter(identifiers.iter()))?;
+                while let Some(row) = rows.next()? {
+                    // Pull out IDs once so we can reuse without re-reading columns
+                    let collection_id: Option<u32> = row.get("collection_id")?;
+                    let identifier: String = row.get("identifier")?;
 
-        let mut stmt = conn_guard.prepare(
-            format!(
-                "{} WHERE a.identifier IN ({})",
-                ALL_ASSETS_TABLES_QUERY_WITH_COLLECTIONS, params,
-            )
-            .as_str(),
-        )?;
-        let mut rows = stmt.query(rusqlite::params_from_iter(identifiers.iter()))?;
-        while let Some(row) = rows.next()? {
-            // Pull out IDs once so we can reuse without re-reading columns
-            let collection_id: Option<u32> = row.get("collection_id")?;
-            let identifier: String = row.get("identifier")?;
+                    // Insert the collection only once (keeps the first seen value)
+                    if let Some(id) = collection_id {
+                        collections
+                            .entry(id.to_string())
+                            .or_insert_with(|| CollectionInfo {
+                                name: row.get("collection_name").unwrap_or_default(),
+                                symbol: row.get("collection_symbol").unwrap_or_default(),
+                                main_asset: row.get("main_asset").unwrap_or_default(),
+                            });
+                    }
 
-            // Insert the collection only once (keeps the first seen value)
-            if let Some(id) = collection_id {
-                collections
-                    .entry(id.to_string())
-                    .or_insert_with(|| CollectionInfo {
-                        name: row.get("collection_name").unwrap_or_default(),
-                        symbol: row.get("collection_symbol").unwrap_or_default(),
-                        main_asset: row.get("main_asset").unwrap_or_default(),
+                    // Insert the asset only once
+                    assets.entry(identifier).or_insert_with(|| {
+                        let custom_type: Option<String> =
+                            row.get("custom_type").unwrap_or_default();
+                        let asset_type = if custom_type.is_some() {
+                            "custom asset".to_string()
+                        } else if let Ok(type_str) = row.get::<_, String>("type") {
+                            AssetType::deserialize_from_db(&type_str)
+                                .map(|t| t.serialize())
+                                .unwrap_or_else(|_| type_str)
+                        } else {
+                            String::new()
+                        };
+
+                        let evm_chain = row
+                            .get::<_, Option<u32>>("chain")
+                            .unwrap_or_default()
+                            .and_then(|id| ChainID::deserialize_from_db(id).ok())
+                            .map(|chain| chain.to_name());
+                        let protocol: Option<String> = row.get("protocol").unwrap_or_default();
+                        let symbol: String = row.get("symbol").unwrap_or_default();
+                        let is_liability =
+                            is_liability_token(&asset_type, protocol.as_deref(), &symbol);
+
+                        AssetMappings {
+                            name: row.get("name").unwrap_or_default(),
+                            symbol,
+                            collection_id: collection_id.map(|id| id.to_string()),
+                            asset_type,
+                            evm_chain,
+                            custom_asset_type: custom_type,
+                            protocol: protocol.clone(),
+                            is_spam: protocol.as_deref() == Some("spam"),
+                            is_liability,
+                            coingecko: row.get("coingecko").unwrap_or_default(),
+                            cryptocompare: row.get("cryptocompare").unwrap_or_default(),
+                        }
                     });
-            }
-
-            // Insert the asset only once
-            assets.entry(identifier).or_insert_with(|| {
-                let custom_type: Option<String> = row.get("custom_type").unwrap_or_default();
-                let asset_type = if custom_type.is_some() {
-                    "custom asset".to_string()
-                } else if let Ok(type_str) = row.get::<_, String>("type") {
-                    AssetType::deserialize_from_db(&type_str)
-                        .map(|t| t.serialize())
-                        .unwrap_or_else(|_| type_str)
-                } else {
-                    String::new()
-                };
-
-                let evm_chain = row
-                    .get::<_, Option<u32>>("chain")
-                    .unwrap_or_default()
-                    .and_then(|id| ChainID::deserialize_from_db(id).ok())
-                    .map(|chain| chain.to_name());
-                let protocol: Option<String> = row.get("protocol").unwrap_or_default();
-                let symbol: String = row.get("symbol").unwrap_or_default();
-                let is_liability = is_liability_token(&asset_type, protocol.as_deref(), &symbol);
-
-                AssetMappings {
-                    name: row.get("name").unwrap_or_default(),
-                    symbol,
-                    collection_id: collection_id.map(|id| id.to_string()),
-                    asset_type,
-                    evm_chain,
-                    custom_asset_type: custom_type,
-                    protocol: protocol.clone(),
-                    is_spam: protocol.as_deref() == Some("spam"),
-                    is_liability,
-                    coingecko: row.get("coingecko").unwrap_or_default(),
-                    cryptocompare: row.get("cryptocompare").unwrap_or_default(),
                 }
-            });
-        }
-
-        Ok((assets, collections))
+            }
+            Ok((assets, collections))
+        })
+        .await
     }
 }
 
@@ -162,6 +168,17 @@ impl GlobalDB {
 mod tests {
     use crate::create_globaldb;
     use crate::types::AssetType;
+
+    #[tokio::test]
+    async fn mappings_include_assets_from_multiple_batches() {
+        let (db, _dir) = create_globaldb!().await.unwrap();
+        let mut ids =
+            vec!["BTC".to_string(); crate::database::sql_utils::SQLITE_SAFE_VARIABLE_LIMIT];
+        ids.push("EUR".into());
+        let (assets, _) = db.get_assets_mappings(&ids).await.unwrap();
+        assert_eq!(assets.len(), 2);
+        assert!(assets.contains_key("BTC") && assets.contains_key("EUR"));
+    }
 
     #[tokio::test]
     async fn test_get_assets_mappings() {
