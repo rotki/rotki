@@ -1,6 +1,14 @@
 import astroid
+import pytest
 
 from tools.pylint import NotBooleanChecker
+
+
+@pytest.mark.parametrize(('constructor', 'reports'), [('list', 1), ('bool', 0)])
+def test_not_on_constructor(pylint_test_linter, constructor, reports):
+    checker = NotBooleanChecker(linter=pylint_test_linter)
+    checker.visit_unaryop(astroid.extract_node(f'not {constructor}([])'))
+    assert len(checker.linter.release_messages()) == reports
 
 
 def test_detect_list_as_nonboolean_not(pylint_test_linter):
