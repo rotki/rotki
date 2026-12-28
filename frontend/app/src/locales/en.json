@@ -453,6 +453,19 @@
       "hints": {
         "negative_balance_dust_threshold": "Set to 0 to disable. Accepts decimals or scientific notation (e.g. 1e-18)."
       },
+      "holding_period": {
+        "days": "Days",
+        "description": "Classify each lot by how long you held it, using UTC dates. Both short-term and long-term gains remain taxable.",
+        "disable_exemption": "Turn off the tax-free period above to separate gains by holding period.",
+        "disable_split": "Turn off the short-term and long-term split below to use a tax-free period.",
+        "invalid": "Enter a whole number between 1 and 36,500.",
+        "length": "Long-term after",
+        "months": "Months",
+        "title": "Capital gains by holding period",
+        "toggle": "Separate short-term and long-term gains",
+        "unit": "Unit",
+        "years": "Years"
+      },
       "labels": {
         "cost_basis_method": "Cost basis method",
         "eth_staking_taxable_after_withdrawal_enabled": "Leave ETH staking events out of accounting until withdrawals were enabled",
@@ -5265,6 +5278,17 @@
         "stale_title": "Cost basis needs reprocessing",
         "unpriced_events": "event without a price, its gain or loss is not counted | events without a price, their gains or losses are not counted",
         "unruled_events": "event without an accounting rule, counted as 0 | events without an accounting rule, counted as 0"
+      },
+      "holding_period": {
+        "days": "{count} day | {count} days",
+        "description": "Lots held for more than {threshold} are long-term, based on UTC dates. Figures cover priced disposals before expense deductions.",
+        "long_term": "Long-term",
+        "months": "{count} month | {count} months",
+        "short_term": "Short-term",
+        "term": "Holding period",
+        "title": "Capital gains by holding period",
+        "unclassified": "Unclassified",
+        "years": "{count} year | {count} years"
       },
       "insights": {
         "bar_aria_label": "{label}: {amount}",

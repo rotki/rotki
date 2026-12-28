@@ -16,7 +16,7 @@ export type PnlBreakdownTab = typeof PnlBreakdownTab[keyof typeof PnlBreakdownTa
 
 export interface BreakdownTabConfig {
   columnLabelKey: MessageKey;
-  field: Exclude<keyof PnlBreakdowns, 'byAccount'>;
+  field: Exclude<keyof PnlBreakdowns, 'byAccount' | 'byHoldingPeriod'>;
   tab: PnlBreakdownTab;
   tabLabelKey: MessageKey;
   testId: string;

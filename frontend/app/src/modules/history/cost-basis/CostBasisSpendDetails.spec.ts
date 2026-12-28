@@ -64,6 +64,12 @@ describe('costBasisSpendDetails.vue', () => {
     set(shouldShowAmount, true);
   });
 
+  it('should show a holding term only for classified lots', () => {
+    const wrapper = mountDetails({ lots: [lot, { ...lot, holdingPeriod: 'long_term', lotId: '13' }] });
+    const terms = wrapper.findAll('[data-testid="cost-basis-lot-term"]');
+    expect(terms.map(term => term.text())).toEqual(['history.pnl.holding_period.long_term']);
+  });
+
   it('should show the proceeds, cost value, cost basis per unit and taxable gain of a disposal', () => {
     const wrapper = mountDetails();
     expect(figure(wrapper, 'proceeds')).toBe('900');

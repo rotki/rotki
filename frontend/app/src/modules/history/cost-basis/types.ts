@@ -1,5 +1,6 @@
 import { NumericString } from '@rotki/common';
 import { z } from 'zod';
+import { HoldingTerm } from '@/modules/history/cost-basis/holding-term';
 
 export const CostBasisDirection = {
   RECEIVE: 'receive',
@@ -33,6 +34,7 @@ const CostBasisLot = z.object({
   acquisition: CostBasisAcquisition.nullable(),
   amount: NumericString,
   basisPerUnit: NumericString,
+  holdingPeriod: HoldingTerm.optional(),
   lotId: z.string(),
   /** False when the lot was held for longer than the tax free period. */
   taxable: z.boolean(),
