@@ -160,6 +160,7 @@ from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.data_issues.bucket_state import (
     delete_balance_checks,
     get_evm_location_code,
+    invalidate_swapped_asset_identities,
 )
 from rotkehlchen.history.data_issues.constants import IssueKind
 from rotkehlchen.history.data_issues.observations import (
@@ -876,16 +877,16 @@ class DBHandler:
         return assets
 
     def invalidate_outdated_historical_balances(self) -> None:
-        """Mark historical balances computed by an older `HISTORICAL_BALANCES_CALCULATION_VERSION`
-        stale from the start.
+        """Invalidate balances after a calculation change or an asset upgrade.
 
-        Runs at login and after restoring a backup via `import_unencrypted`, since a pass only
-        runs once something is stale and would otherwise keep stored metrics and bucket stops an
-        older calculation got wrong. Uses `write_ctx` directly so restoring a backup does not
-        bump `last_write_ts`.
+        Check the global upgrade mapping on login, restore and asset updates. An upgrade
+        changes the lots of ordinary sales even when there are no matched transfers to
+        invalidate and the next balance pass isn't due yet. Use `write_ctx` directly so
+        restoring a backup does not bump `last_write_ts`.
         """
         with self.conn.write_ctx() as write_cursor:
             self.refresh_rebasing_assets(write_cursor)
+            invalidate_swapped_asset_identities(write_cursor)
             if self.get_static_cache(
                 cursor=write_cursor,
                 name=DBCacheStatic.HISTORICAL_BALANCES_CALCULATION_VERSION,
