@@ -2,13 +2,14 @@ import type { LocationQuery } from 'vue-router';
 import { z } from 'zod';
 import { ApiValidationError } from '@/modules/core/api/types/errors';
 import { getErrorMessage } from '@/modules/core/common/logging/error-handling';
-import { RouterLocationLabelsSchema } from '@/modules/core/table/route';
+import { locationLabelQuery, RouterLocationLabelsSchema } from '@/modules/core/table/route';
 
 const single = z.union([z.string(), z.array(z.string()).transform(values => values[0])]);
 const list = z.union([z.string().transform(value => [value]), z.array(z.string())]);
 
 /** The History pills supported by PnL. The period picker owns both timestamps. */
-export const PnlEventFilters = RouterLocationLabelsSchema.extend({
+export const PnlEventFilters = z.object({
+  locationLabels: list,
   addresses: list,
   asset: single,
   counterparties: list,
@@ -33,7 +34,11 @@ export function readPnlFilters(query: LocationQuery): PnlEventFilters {
     if (items.length > 0)
       values[key] = items;
   }
-  return PnlEventFilters.parse(values);
+  return PnlEventFilters.parse({ ...values, ...RouterLocationLabelsSchema.parse(values) });
+}
+
+export function pnlFilterQuery({ locationLabels, ...events }: PnlEventFilters): Record<string, string | string[]> {
+  return { ...events, ...locationLabelQuery(locationLabels) };
 }
 
 export function pnlFilterKey(filter: PnlEventFilters & { fromTimestamp?: number; toTimestamp?: number } = {}): string {

@@ -9,7 +9,7 @@ import { usePillBarLabels } from '@/modules/core/table/pill/composables/use-pill
 import PillFilterBar from '@/modules/core/table/pill/PillFilterBar.vue';
 import { type Filters, HistoryEventFilterKeys } from '@/modules/history/events/history-event-filter-keys';
 import { useHistoryEventFields } from '@/modules/history/events/use-history-event-fields';
-import { PnlEventFilters, readPnlFilters } from '@/modules/history/pnl/pnl-filters';
+import { PnlEventFilters, pnlFilterQuery, readPnlFilters } from '@/modules/history/pnl/pnl-filters';
 import { useHistoryDataFetching } from '@/modules/history/use-history-data-fetching';
 
 const route = useRoute();
@@ -48,11 +48,11 @@ function updateMatches(matches: Filters): void {
 }
 
 function updateQuery(): void {
-  const query = omit(route.query, Object.keys(PnlEventFilters.shape));
+  const query = omit(route.query, [...Object.keys(PnlEventFilters.shape), 'exactLocationLabels']);
   const events = PnlEventFilters.parse({ ...get(modelFilters), ...get(params) });
   if (isEqual(events, readPnlFilters(route.query)))
     return;
-  startPromise(router.replace({ query: { ...query, ...events } }));
+  startPromise(router.replace({ query: { ...query, ...pnlFilterQuery(events) } }));
 }
 
 watch(() => route.query, (query) => {

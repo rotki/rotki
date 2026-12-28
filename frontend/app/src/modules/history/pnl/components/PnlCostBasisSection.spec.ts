@@ -103,11 +103,11 @@ describe('pnl cost basis details', () => {
     await wrapper.get('[data-testid="pnl-account-expand"]').trigger('click');
     const assets = wrapper.getComponent(PnlAccountAssets);
     expect(assets.text()).toContain('history.pnl.cost_basis.view_account_events');
-    expect(assets.text()).toContain('history.pnl.cost_basis.view_location_events');
+    expect(assets.text()).not.toContain('history.pnl.cost_basis.view_location_events');
     expect(assets.findAllComponents(RouterLinkStub).map(link => link.props('to'))).toEqual([
       { asset: 'ETH2', location: 'ethereum', locationLabels: '0x456', overlay: 'cost_basis' },
       { location: 'ethereum', locationLabels: '0x456', overlay: 'cost_basis' },
-      { asset: 'DAI', location: 'ethereum', overlay: 'cost_basis' },
+      { asset: 'DAI', exactLocationLabels: 'Name, Inc.', location: 'ethereum', overlay: 'cost_basis' },
     ].map(query => ({ name: '/history/events/', query })));
   });
 
