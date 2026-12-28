@@ -164,8 +164,12 @@ def _reconcile(database: DBHandler, filters: HistoryEventFilterQuery, result: Re
             result.details['reconciled_at_precision'] = context.prec
 
 
-def _unpriced_receipts(cursor: DBCursor, through: int) -> tuple[dict[str, int], set[str]]:
-    """Identify unpriced acquisitions, including rewards mixed with a principal transfer."""
+def _unpriced_receipts(cursor: DBCursor) -> tuple[dict[str, int], set[str]]:
+    """Find unpriced lots for in-period disposals.
+
+    A matched transfer can carry a purchase dated after the sale. Only the disposal
+    is bounded by the report dates, and its consumed lot IDs select the receipts.
+    """
     receipts: dict[str, int] = {}
     shared_ids = set()
     # Unary + keeps the asset check but prevents SQLite from scanning every receipt
@@ -173,10 +177,10 @@ def _unpriced_receipts(cursor: DBCursor, through: int) -> tuple[dict[str, int], 
     for created, event_id, raw_metadata in cursor.execute(
         'SELECT b.lot_created_id, b.event_identifier, b.lots_consumed_json FROM data_issues i '
         'JOIN event_cost_basis b ON b.event_identifier=i.event_identifier '
-        'AND +b.asset=i.asset WHERE i.kind=? AND i.state IN (?, ?, ?) AND i.ts_start<=? '
+        'AND +b.asset=i.asset WHERE i.kind=? AND i.state IN (?, ?, ?) '
         'AND b.direction=? AND b.basis_source=? AND b.lot_created_id IS NOT NULL',
         (
-            IssueKind.MISSING_PRICE.value, *OPEN_ISSUE_STATES, through,
+            IssueKind.MISSING_PRICE.value, *OPEN_ISSUE_STATES,
             CostBasisDirection.RECEIVE.value, BasisSource.ZERO_COST.value,
         ),
     ):
@@ -258,9 +262,7 @@ def run_history(
         # A transfer retains the original lot ID even if the acquisition predates the report.
         # ACB spreads the missing cost over the pool, so it cannot be attributed by lot ID.
         trace_lots = report['method'] != CostBasisMethod.ACB.serialize()
-        missing_receipts, shared_ids = _unpriced_receipts(
-            cursor, readiness['evaluated_through_ts'],
-        ) if trace_lots else ({}, set())
+        missing_receipts, shared_ids = _unpriced_receipts(cursor) if trace_lots else ({}, set())
         ambiguous: dict[tuple[int, str, int], None] = {}
         provisional: defaultdict[tuple[int, str, int], FVal] = defaultdict(FVal)
         for event in iter_cost_basis_event_rows(cursor, filters):
