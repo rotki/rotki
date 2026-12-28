@@ -7,6 +7,7 @@ import { computed, useTemplateRef } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useCountFormatter } from '@/modules/assets/amount-display/use-count-formatter';
 import PnlIncompleteInputsAlert from '@/modules/history/pnl/components/PnlIncompleteInputsAlert.vue';
+import { pnlFilterKey } from '@/modules/history/pnl/pnl-filters';
 import { formatUtcDate, isStaleAfterPeriod } from '@/modules/history/pnl/pnl-period';
 import { ProcessingState } from '@/modules/statistics/historical-balances/use-historical-balances-processing';
 
@@ -200,7 +201,7 @@ defineExpose({ reviewUnruled });
   </RuiAlert>
 
   <PnlIncompleteInputsAlert
-    :key="`${filter?.fromTimestamp}:${filter?.toTimestamp}`"
+    :key="pnlFilterKey(filter)"
     ref="incompleteAlert"
     :filter="filter"
     :open-data-issues="summary?.health.openDataIssues"

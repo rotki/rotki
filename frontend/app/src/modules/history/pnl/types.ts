@@ -1,3 +1,4 @@
+import type { PnlEventFilters } from '@/modules/history/pnl/pnl-filters';
 import { NumericString } from '@rotki/common';
 import { z } from 'zod';
 import { AccountingTreatment } from '@/modules/settings/types/accounting';
@@ -213,6 +214,12 @@ export const PnlReportSummarySchema = z.object({
   profitCurrency: z.string(),
   rulesAttributionComplete: z.boolean(),
   settings: PnlCostBasisSettingsSchema,
+  spending: z.object({
+    assets: z.array(z.object({ amount: NumericString, asset: z.string() })),
+    priced: z.number(),
+    unpriced: z.number(),
+    value: NumericString,
+  }).optional(),
   totals: PnlTotalsSchema,
   unruledEventGroups: z.array(PnlUnruledEventGroupSchema).default([]),
   unruledEventsCount: z.number(),
@@ -220,7 +227,7 @@ export const PnlReportSummarySchema = z.object({
 
 export type PnlReportSummary = z.infer<typeof PnlReportSummarySchema>;
 
-export interface PnlSummaryFilter {
+export interface PnlSummaryFilter extends PnlEventFilters {
   /** Period start in Unix seconds (inclusive). Omit for all-time start. */
   fromTimestamp?: number;
   /** Period end in Unix seconds (inclusive). Omit for all-time end. */

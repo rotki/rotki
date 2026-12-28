@@ -35,6 +35,15 @@ describe('accountingAssistant', () => {
     return wrapper;
   }
 
+  it('should preserve asset and location and prevent copying a prompt for an unsupported report scope', async () => {
+    const wrapper = await open({ filter: { asset: 'ETH', location: 'ethereum' }, report: 'drivers' });
+    expect(wrapper.get(preview).text()).toContain('{"asset":"ETH","location":"ethereum"}');
+    await wrapper.setProps({ context: { filter: { locationLabels: ['private account'] }, report: 'readiness' } });
+    expect(wrapper.text()).toContain('ai_assistant.pnl_filters_unsupported');
+    expect(wrapper.find(preview).exists()).toBe(false);
+    expect(wrapper.find(copyButton).exists()).toBe(false);
+  });
+
   it('should copy the loaded PnL period and update the prompt for open bounds and all time', async () => {
     const wrapper = await open({ filter: { fromTimestamp: 1735689600, toTimestamp: 1767225599 }, report: 'readiness' });
     await wrapper.get(copyButton).trigger('click');

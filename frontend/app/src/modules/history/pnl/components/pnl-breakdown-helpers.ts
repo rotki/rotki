@@ -3,7 +3,7 @@ import { type MessageKey, msg } from '@/message-key';
 import { OverlayMode } from '@/modules/history/balances/use-accounting-overlay';
 import { HistoryEventFilterKeys } from '@/modules/history/events/history-event-filter-keys';
 import { formatUtcMonth } from '@/modules/history/pnl/pnl-period';
-import { type PnlBreakdownRow, type PnlBreakdowns, PnlEventCategory } from '@/modules/history/pnl/types';
+import { type PnlBreakdownRow, type PnlBreakdowns, PnlEventCategory, type PnlSummaryFilter } from '@/modules/history/pnl/types';
 
 export const PnlBreakdownTab = {
   ASSET: 'asset',
@@ -192,14 +192,9 @@ export function formatMonthKey(monthKey: string, locale?: string): string {
   });
 }
 
-export interface CostBasisEventsRouteOptions {
-  asset?: string;
+export interface CostBasisEventsRouteOptions extends PnlSummaryFilter {
   eventSubtype?: string;
-  eventTypes?: string[];
-  fromTimestamp?: number;
-  location?: string;
   locationLabel?: string;
-  toTimestamp?: number;
 }
 
 /**
@@ -213,8 +208,10 @@ export function buildCostBasisEventsRoute({
   location,
   locationLabel,
   toTimestamp,
+  ...events
 }: CostBasisEventsRouteOptions): RouteLocationRaw {
   const query: Record<string, string | string[]> = {
+    ...events,
     overlay: OverlayMode.COST_BASIS,
   };
 
@@ -241,11 +238,9 @@ export function buildCostBasisEventsRoute({
   };
 }
 
-export interface BreakdownInspectRouteOptions {
-  fromTimestamp?: number;
+export interface BreakdownInspectRouteOptions extends PnlSummaryFilter {
   rowKey: string;
   tab: PnlBreakdownTab;
-  toTimestamp?: number;
 }
 
 function resolveInspectTimestamps({
@@ -272,13 +267,14 @@ function resolveInspectTimestamps({
  * Builds the `/history/events/` route location for a breakdown row with matching period and slice filters.
  */
 export function buildBreakdownInspectRoute(options: BreakdownInspectRouteOptions): RouteLocationRaw {
-  const { rowKey, tab } = options;
+  const { rowKey, tab, ...filter } = options;
   const { end, start } = resolveInspectTimestamps(options);
 
   return buildCostBasisEventsRoute({
-    asset: tab === PnlBreakdownTab.ASSET ? rowKey : undefined,
+    ...filter,
+    asset: tab === PnlBreakdownTab.ASSET ? rowKey : filter.asset,
     fromTimestamp: start,
-    location: tab === PnlBreakdownTab.LOCATION ? rowKey : undefined,
+    location: tab === PnlBreakdownTab.LOCATION ? rowKey : filter.location,
     toTimestamp: end,
   });
 }

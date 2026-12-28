@@ -2,8 +2,11 @@
 import type { PnlIssueReview } from '@/modules/history/data-issues/use-data-issues-page-list';
 import type { DataIssuesPnlScope } from '@/modules/history/data-issues/use-data-issues-pnl-scope';
 import { RuiButton, RuiIcon } from '@rotki/ui-library';
+import { get } from '@vueuse/shared';
+import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { type LocationQueryRaw, useRouter } from 'vue-router';
+import { PnlEventFilters } from '@/modules/history/pnl/pnl-filters';
 import { ALL_TIME_YEAR, CUSTOM_YEAR, getQuarterUtcBounds, serializePeriodQuery } from '@/modules/history/pnl/pnl-period';
 import { usePnlReviewStore } from '@/modules/history/pnl/use-pnl-review-store';
 import { Quarter } from '@/modules/settings/types/frontend-settings';
@@ -36,8 +39,25 @@ function periodQuery({ fromTimestamp, toTimestamp }: DataIssuesPnlScope): Locati
   return serializePeriodQuery({ customEnd: toTimestamp, customStart: fromTimestamp, quarter: Quarter.ALL, year: CUSTOM_YEAR });
 }
 
+const reportFilters = computed<PnlEventFilters | undefined>(() => {
+  const { eventFilters } = review.scope;
+  if (!eventFilters)
+    return {};
+  try {
+    return PnlEventFilters.strict().safeParse(JSON.parse(eventFilters)).data;
+  }
+  catch {
+    // The failed issue request already reports the malformed link. Never widen its scope.
+    return undefined;
+  }
+});
+
 async function backToReport(): Promise<void> {
-  const query = getReturnQuery(review.scope) ?? periodQuery(review.scope);
+  const { fromTimestamp, toTimestamp } = review.scope;
+  const events = get(reportFilters);
+  if (!events)
+    return;
+  const query = getReturnQuery({ ...events, fromTimestamp, toTimestamp }) ?? { ...periodQuery(review.scope), ...events };
   await router.push({ name: '/history/pnl/', query });
 }
 </script>
@@ -50,6 +70,12 @@ async function backToReport(): Promise<void> {
     <div class="flex flex-col gap-1 flex-1 min-w-64">
       <div class="text-caption text-rui-text-secondary">
         {{ review.rangeLabel ? t('data_issues.pnl_scope.description_range', { range: review.rangeLabel }) : t('data_issues.pnl_scope.description_all_time') }}
+        <span
+          v-if="review.scope.eventFilters"
+          class="ml-2 font-medium"
+        >
+          {{ t('data_issues.pnl_scope.filtered') }}
+        </span>
       </div>
       <div
         class="flex flex-col gap-1 tabular-nums"
@@ -99,6 +125,7 @@ async function backToReport(): Promise<void> {
         color="primary"
         variant="outlined"
         size="sm"
+        :disabled="!reportFilters"
         data-testid="data-issues-back-to-report"
         @click="backToReport()"
       >

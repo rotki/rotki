@@ -1,9 +1,13 @@
 <script setup lang="ts">
+import type { PnlReportSummary, PnlSummaryFilter } from '@/modules/history/pnl/types';
 import type { CostBasisMethod } from '@/modules/settings/types/user-settings';
 import { RuiButton, RuiButtonGroup, RuiIcon, RuiMenu } from '@rotki/ui-library';
 import { get, set } from '@vueuse/shared';
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
+import PnlFilters from '@/modules/history/pnl/components/PnlFilters.vue';
+import PnlSpending from '@/modules/history/pnl/components/PnlSpending.vue';
+import { pnlFilterKey } from '@/modules/history/pnl/pnl-filters';
 import {
   ALL_TIME_YEAR,
   CUSTOM_YEAR,
@@ -22,14 +26,20 @@ const customEnd = defineModel<number | undefined>('customEnd');
 
 const {
   customRangeError = null,
+  filter,
   method,
   profitCurrency,
+  spending,
+  updating = false,
   utcRangeLabel,
   walletBased = undefined,
 } = defineProps<{
   customRangeError?: CustomRangeError | null;
+  filter?: PnlSummaryFilter;
   method?: CostBasisMethod;
   profitCurrency?: string;
+  spending?: PnlReportSummary['spending'];
+  updating?: boolean;
   utcRangeLabel: string | null;
   walletBased?: boolean;
 }>();
@@ -210,5 +220,14 @@ function selectOlderYear(selectedYear: string): void {
         {{ t('history.pnl.period.custom_utc_hint') }}
       </p>
     </div>
+    <PnlFilters />
+    <PnlSpending
+      v-if="spending?.assets.length && profitCurrency"
+      :key="pnlFilterKey(filter)"
+      :filter="filter"
+      :updating="updating"
+      :spending="spending"
+      :currency="profitCurrency"
+    />
   </div>
 </template>

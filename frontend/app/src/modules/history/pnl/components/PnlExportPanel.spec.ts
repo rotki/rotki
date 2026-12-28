@@ -110,6 +110,17 @@ describe('pnlExportPanel', () => {
     openDirectory.mockResolvedValue('/tmp/out');
   });
 
+  it('should export the same protocol and account selection on web and desktop', async () => {
+    const filter = { counterparties: ['gas'], locationLabels: ['alice'] };
+    await mountPanel({ filter }).get('[data-testid="pnl-export-submit"]').trigger('click');
+    await flushPromises();
+    expect(downloadPnlReport).toHaveBeenCalledWith(expect.objectContaining(filter), expect.any(String));
+    appSessionState.value = true;
+    await mountPanel({ filter }).get('[data-testid="pnl-export-submit"]').trigger('click');
+    await flushPromises();
+    expect(exportPnlReportToDirectory).toHaveBeenCalledWith(expect.objectContaining(filter));
+  });
+
   it('should select the 4 core CSV files by default and leave acquisitions_and_transfers unchecked', () => {
     const wrapper = mountPanel();
 

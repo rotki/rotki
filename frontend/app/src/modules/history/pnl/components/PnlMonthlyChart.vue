@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { RouteLocationRaw } from 'vue-router';
-import type { PnlBreakdownRow } from '@/modules/history/pnl/types';
+import type { PnlBreakdownRow, PnlSummaryFilter } from '@/modules/history/pnl/types';
 import { type BigNumber, Zero } from '@rotki/common';
 import { RuiIcon, RuiTooltip } from '@rotki/ui-library';
 import { createReusableTemplate, useElementSize } from '@vueuse/core';
@@ -44,12 +44,14 @@ interface YAxisScale {
 
 const {
   byMonth,
+  filter,
   fromTimestamp,
   profitCurrency,
   shouldShowAmount,
   toTimestamp,
 } = defineProps<{
   byMonth: PnlBreakdownRow[];
+  filter?: PnlSummaryFilter;
   fromTimestamp?: number;
   profitCurrency: string;
   shouldShowAmount: boolean;
@@ -243,6 +245,7 @@ function buildBarEntry(bar: PnlChartBar, groupedByYear: boolean): ChartBarEntry 
       trackComponent: 'RouterLink',
       trackProps: {
         to: buildBreakdownInspectRoute({
+          ...filter,
           fromTimestamp,
           rowKey: bar.key,
           tab: PnlBreakdownTab.MONTH,

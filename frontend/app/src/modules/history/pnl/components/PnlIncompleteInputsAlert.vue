@@ -7,9 +7,10 @@ import { computed, ref, useId, useTemplateRef } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useCountFormatter } from '@/modules/assets/amount-display/use-count-formatter';
 import { isKnownIssueKind, IssueKind } from '@/modules/history/data-issues/constants';
-import { DataIssuesFilterKeys, DataIssuesPnlScopeKeys } from '@/modules/history/data-issues/data-issue-filter-keys';
+import { DataIssuesFilterKeys } from '@/modules/history/data-issues/data-issue-filter-keys';
 import { dataIssuesRoute } from '@/modules/history/data-issues/transforms';
 import { useDataIssuesFormat } from '@/modules/history/data-issues/use-data-issues-format';
+import { pnlIssueQuery } from '@/modules/history/data-issues/use-data-issues-pnl-scope';
 import { buildCostBasisEventsRoute } from '@/modules/history/pnl/components/pnl-breakdown-helpers';
 import PnlActionLink from '@/modules/history/pnl/components/PnlActionLink.vue';
 import PnlUnruledEvents from '@/modules/history/pnl/components/PnlUnruledEvents.vue';
@@ -65,14 +66,7 @@ const unruledRef = useTemplateRef<InstanceType<typeof PnlUnruledEvents>>('unrule
 const unruledExpanded = ref<boolean>(false);
 const unruledDialogOpen = ref<boolean>(false);
 
-const pnlScopeQuery = computed<Record<string, string>>(() => {
-  const { fromTimestamp, toTimestamp } = filter ?? {};
-  return {
-    [DataIssuesPnlScopeKeys.SCOPE]: 'true',
-    ...(fromTimestamp !== undefined ? { [DataIssuesPnlScopeKeys.START]: String(fromTimestamp) } : {}),
-    ...(toTimestamp !== undefined ? { [DataIssuesPnlScopeKeys.END]: String(toTimestamp) } : {}),
-  };
-});
+const pnlScopeQuery = computed<Record<string, string>>(() => pnlIssueQuery(filter));
 
 const missingPriceCount = computed<number>(() => openDataIssues.byKind[IssueKind.MISSING_PRICE] ?? 0);
 const missingCostBasisCount = computed<number>(() => openDataIssues.byKind[IssueKind.MISSING_COST_BASIS] ?? 0);

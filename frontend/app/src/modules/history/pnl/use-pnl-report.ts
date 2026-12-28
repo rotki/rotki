@@ -16,10 +16,10 @@ import { useI18n } from 'vue-i18n';
 import { useRoute, useRouter } from 'vue-router';
 import { isRequestCancellation } from '@/modules/core/api/request-queue/is-request-cancellation';
 import { isSessionExpired } from '@/modules/core/api/response-handlers';
-import { getErrorMessage } from '@/modules/core/common/logging/error-handling';
 import { type HistoricalBalanceProcessingProgress, useHistoricalBalanceProcessingStore } from '@/modules/history/balances/use-historical-balance-processing-store';
 import { useDataIssuesAutoReload } from '@/modules/history/data-issues/use-data-issues-auto-reload';
 import { useDataIssuesSummary } from '@/modules/history/data-issues/use-data-issues-summary';
+import { pnlFilterKey, pnlReportError, readPnlFilters } from '@/modules/history/pnl/pnl-filters';
 import {
   ALL_TIME_YEAR,
   CUSTOM_YEAR,
@@ -67,7 +67,7 @@ interface UsePnlReportReturn {
 }
 
 function isSameFilter(a: PnlSummaryFilter | undefined, b: PnlSummaryFilter | undefined): boolean {
-  return a?.fromTimestamp === b?.fromTimestamp && a?.toTimestamp === b?.toTimestamp;
+  return pnlFilterKey(a) === pnlFilterKey(b);
 }
 
 /**
@@ -117,8 +117,10 @@ export function usePnlReport(initialYear: string = String(new Date().getUTCFullY
 
   const isInvalidCustomRange = computed<boolean>(() => get(customRangeError) !== null);
 
-  const filter = computed<PnlSummaryFilter>(() =>
-    resolvePeriodFilter(get(modelYear), get(modelQuarter), get(modelCustomStart), get(modelCustomEnd)));
+  const filter = computed<PnlSummaryFilter>(() => ({
+    ...resolvePeriodFilter(get(modelYear), get(modelQuarter), get(modelCustomStart), get(modelCustomEnd)),
+    ...readPnlFilters(route.query),
+  }));
 
   const hasProcessedSinceLoad = computed<boolean>(() => {
     const snapshot = get(loadedSnapshot);
@@ -257,7 +259,7 @@ export function usePnlReport(initialYear: string = String(new Date().getUTCFullY
       }
       removeSnapshot(activeFilter);
       set(loadedSnapshot, undefined);
-      set(error, getErrorMessage(error_));
+      set(error, pnlReportError(error_));
     }
     finally {
       if (activeController === controller)
@@ -282,7 +284,7 @@ export function usePnlReport(initialYear: string = String(new Date().getUTCFullY
   }
 
   watch(
-    [(): number | undefined => get(filter).fromTimestamp, (): number | undefined => get(filter).toTimestamp],
+    () => pnlFilterKey(get(filter)),
     () => {
       if (get(isInvalidCustomRange))
         return;

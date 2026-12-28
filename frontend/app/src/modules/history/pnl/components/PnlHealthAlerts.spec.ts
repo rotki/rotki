@@ -114,6 +114,19 @@ describe('pnl health alerts', () => {
     set(mockLocale, '');
   });
 
+  it('should pass the report event filters to the contributing issues query', () => {
+    const wrapper = mountAlerts({
+      filter: { counterparties: ['gas'], locationLabels: ['alice'] },
+      health: makeHealth({ openDataIssues: { byKind: { [IssueKind.MISSING_PRICE]: 1 }, total: 1 } }),
+    });
+    expect(getLink(wrapper, 'pnl-missing-prices-link').props('to')).toMatchObject({
+      query: {
+        pnlEventFilters: JSON.stringify({ locationLabels: ['alice'], counterparties: ['gas'] }),
+        pnlReportScope: 'true',
+      },
+    });
+  });
+
   it('should render nothing when cost basis is fresh and inputs are complete', () => {
     const wrapper = mountAlerts();
 

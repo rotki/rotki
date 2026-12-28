@@ -1,5 +1,6 @@
 import { get } from '@vueuse/shared';
 import { computed, type ComputedRef } from 'vue';
+import { pnlFilterKey } from '@/modules/history/pnl/pnl-filters';
 import { isStaleAfterPeriod } from '@/modules/history/pnl/pnl-period';
 import { usePnlReport } from '@/modules/history/pnl/use-pnl-report';
 import { usePnlReviewStore } from '@/modules/history/pnl/use-pnl-review-store';
@@ -65,10 +66,7 @@ export function usePnlReportActions(): PnlReportActions {
     return !!current && current.totals.numEvents > 0;
   });
 
-  const loadedPeriodKey = computed<string>(() => {
-    const filter = get(report.loadedFilter);
-    return `${filter?.fromTimestamp ?? ''}:${filter?.toTimestamp ?? ''}`;
-  });
+  const loadedPeriodKey = computed<string>(() => pnlFilterKey(get(report.loadedFilter)));
 
   function startReview(ruleSaved: boolean): void {
     const current = get(report.summary);
@@ -79,7 +77,7 @@ export function usePnlReportActions(): PnlReportActions {
       customStart: get(report.modelCustomStart),
       quarter: get(report.modelQuarter),
       year: get(report.modelYear),
-    }, ruleSaved);
+    }, ruleSaved, get(report.loadedFilter));
   }
 
   /** Rule saves invalidate affected history. A deferred or failed start still needs a fresh stale marker. */

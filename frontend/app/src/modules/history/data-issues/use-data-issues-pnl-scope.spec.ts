@@ -7,6 +7,15 @@ import { useDataIssuesPnlScope } from '@/modules/history/data-issues/use-data-is
 import { formatUtcRangeLabel } from '@/modules/history/pnl/pnl-period';
 
 describe('useDataIssuesPnlScope', () => {
+  it('should preserve event filters on report issue requests and drop them when clearing scope', () => {
+    const { result: scope } = withSetup(() => useDataIssuesPnlScope(true));
+    const pnlEventFilters = JSON.stringify({ asset: 'ETH' });
+    scope.pnlScopeParamSource.fromQuery?.({ pnlEventFilters, pnlReportScope: 'true' });
+    expect(toValue(scope.pnlScopeParamSource.values)).toEqual({ pnlEventFilters, pnlReportScope: true });
+    scope.resetPnlScope();
+    expect(toValue(scope.pnlScopeParamSource.values)).toEqual({});
+  });
+
   it('should stay inactive when disabled or when pnlReportScope is not true', () => {
     const { result: disabled } = withSetup(() => useDataIssuesPnlScope(false));
     disabled.pnlScopeParamSource.fromQuery?.({
