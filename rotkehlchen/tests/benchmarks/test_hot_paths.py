@@ -50,9 +50,9 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
+    from rotkehlchen import rotkehlchen
     from rotkehlchen.chain.ethereum.decoding.decoder import EthereumTransactionDecoder
     from rotkehlchen.db.dbhandler import DBHandler
-    from rotkehlchen.rotkehlchen import Rotkehlchen
 
 N_EVENTS = 1_000
 N_CUSTOMIZED_TXS = 1_000
@@ -157,7 +157,7 @@ def test_history_event_api_serialization(benchmark: Callable) -> None:
 @pytest.mark.benchmark
 def test_history_export_missing_prices(
         benchmark: Callable,
-        rotkehlchen_instance: Rotkehlchen,
+        rotkehlchen_instance: rotkehlchen.Rotkehlchen,
         tmp_path: Path,
 ) -> None:
     """Export a full page of events with an empty price cache, excluding oracle latency."""
