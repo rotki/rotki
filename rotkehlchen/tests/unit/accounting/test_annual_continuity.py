@@ -445,11 +445,10 @@ def test_approval_after_unrelated_write(database: DBHandler) -> None:
     def change_display_setting(**kwargs: Any) -> str:
         digest = original(**kwargs)
         scans.append(database.conn.write_task_ident)
-        if len(scans) == 1:
-            with database.user_write() as cursor:
-                database.set_settings(
-                    write_cursor=cursor, settings=ModifiableDBSettings(ui_floating_precision=6),
-                )
+        with database.user_write() as cursor:
+            database.set_settings(
+                write_cursor=cursor, settings=ModifiableDBSettings(ui_floating_precision=6),
+            )
         return digest
 
     with patch.object(engine, 'history_digest', side_effect=change_display_setting):
@@ -749,3 +748,30 @@ def test_private_deserialization_error(
         _draft(database)
     assert 'Failed to deserialize history event' in caplog.text
     assert 'CONFIDENTIAL-MARKER' not in caplog.text
+
+
+def test_real_history_change_during_settings_retry(database: DBHandler) -> None:
+    draft = _draft(database)
+    original = engine.history_digest
+    calls = 0
+
+    def change_after_snapshot(**kwargs: Any) -> str:
+        nonlocal calls
+        digest = original(**kwargs)
+        calls += 1
+        with database.user_write() as cursor:
+            cursor.execute("INSERT OR REPLACE INTO settings VALUES('ui_floating_precision', '6')")
+        if calls == 2:
+            _store(database, _event('late', subtype=HistoryEventSubType.GRANT))
+        return digest
+
+    with (
+        patch.object(engine, 'history_digest', side_effect=change_after_snapshot),
+        pytest.raises(AnnualCloseConflict, match='History has changed'),
+    ):
+        approve_revision(database, draft['identifier'])
+    assert calls == 3
+    with database.conn.cursor() as cursor:
+        assert cursor.execute(
+            "SELECT name FROM sqlite_temp_master WHERE name LIKE 'annual_writes_%'",
+        ).fetchone() is None

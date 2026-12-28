@@ -1,7 +1,7 @@
 """Persist annual closes independently of live history and its derived accounting data."""
 import json
 from collections import defaultdict
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
 from decimal import DecimalException
 from hashlib import sha256
@@ -720,6 +720,44 @@ def _verify_history(database: DBHandler, checks: list[HistoryCheck]) -> None:
         raise AnnualCloseConflict(f'Cannot verify the annual close history: {e}') from e
 
 
+@contextmanager
+def _track_unrelated_writes(connection: DBConnection) -> Generator[str]:
+    """Only on contention, count local settings and cache writes during verification.
+
+    Neither table supplies movements. Profile access is checked separately under the writer.
+    Each committed row accounts for two total_changes, the row itself and its counter update.
+    A rollback undoes only the counter, conservatively forcing another pass. Other connections
+    still invalidate verification via data_version. The normal write path has no triggers.
+    """
+    triggers: list[str] = []
+    name = f'annual_writes_{id(triggers)}'
+    with connection.write_ctx() as cursor:
+        cursor.execute(f'CREATE TEMP TABLE {name}(changes INTEGER NOT NULL)')
+        cursor.execute(f'INSERT INTO {name} VALUES(0)')
+        for table in ('settings', 'key_value_cache'):
+            for action in ('INSERT', 'UPDATE', 'DELETE'):
+                trigger = f'{name}_{table}_{action}'
+                cursor.execute(
+                    f'CREATE TEMP TRIGGER {trigger} AFTER {action} ON main.{table} '
+                    f'BEGIN UPDATE {name} SET changes=changes+2; END',
+                )
+                triggers.append(trigger)
+    try:
+        yield name
+    finally:
+        with connection.write_ctx() as cursor:
+            for trigger in triggers:
+                cursor.execute(f'DROP TRIGGER temp.{trigger}')
+            cursor.execute(f'DROP TABLE temp.{name}')
+
+
+def _verification_state(cursor: DBCursor, counter: str | None) -> tuple[int, int]:
+    changes, version = _writer_state(cursor.connection)
+    if counter is not None:
+        changes -= cursor.execute(f'SELECT changes FROM temp.{counter}').fetchone()[0]
+    return changes, version
+
+
 class _RetryVerification(Exception):
     """Roll back an empty write without advancing last_write_ts."""
 
@@ -731,19 +769,28 @@ def _verified_write(
         checks: list[HistoryCheck],
 ) -> Generator[DBCursor]:
     """Require one stable pass over history without ever scanning it under the writer."""
-    for _ in range(3):
-        changes = _writer_state(database.conn)
-        # A pending writer may have incremented total_changes before its rows are visible.
-        writer_busy = database.conn.transaction_lock.locked()
-        _verify_history(database, checks)
-        try:
-            with _revision_write(database, access) as cursor:
-                if writer_busy or _writer_state(cursor.connection) != changes:
-                    raise _RetryVerification
-                yield cursor
-                return
-        except _RetryVerification:
-            continue
+    with ExitStack() as stack:
+        counter = None
+        for attempt in range(3):
+            if attempt == 1:
+                counter = stack.enter_context(_track_unrelated_writes(database.conn))
+            # A pending writer can increment total_changes before its rows are visible.
+            if counter is None:
+                changes = _writer_state(database.conn)
+                writer_busy = database.conn.transaction_lock.locked()
+            else:
+                with database.conn.write_ctx() as cursor:
+                    changes = _verification_state(cursor, counter)
+                writer_busy = False
+            _verify_history(database, checks)
+            try:
+                with _revision_write(database, access) as cursor:
+                    if writer_busy or _verification_state(cursor, counter) != changes:
+                        raise _RetryVerification
+                    yield cursor
+                    return
+            except _RetryVerification:
+                continue
     raise AnnualCloseConflict('Database changed during verification. Retry approval.')
 
 
