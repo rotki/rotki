@@ -4304,7 +4304,7 @@ def _earliest_straddling_group_ts(
     if (group_row := cursor.execute(
         'SELECT MIN(earlier.timestamp) FROM history_events AS earlier '
         'WHERE earlier.timestamp < ? AND earlier.group_identifier IN ('
-        'SELECT DISTINCT group_identifier FROM history_events WHERE timestamp >= ?)',
+        'SELECT group_identifier FROM history_events WHERE timestamp >= ?)',
         (from_ts, from_ts),
     ).fetchone()) is not None and group_row[0] is not None:
         candidates.append(TimestampMS(group_row[0]))

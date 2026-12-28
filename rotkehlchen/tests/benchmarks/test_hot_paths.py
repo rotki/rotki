@@ -31,6 +31,7 @@ from rotkehlchen.locations.constants import (
     LOCATION_ETHEREUM,
 )
 from rotkehlchen.serialization.deserialize import deserialize_evm_tx_hash
+from rotkehlchen.tasks.cost_basis import _earliest_straddling_group_ts
 from rotkehlchen.tasks.historical_balances import process_historical_balances
 from rotkehlchen.tests.utils.ethereum import txreceipt_to_data
 from rotkehlchen.tests.utils.factories import make_evm_tx_hash
@@ -401,6 +402,22 @@ def test_history_events_db_deserialization(benchmark: Callable, database: DBHand
         return len(loaded)
 
     assert benchmark(run) == N_EVENTS
+
+
+@pytest.mark.benchmark
+def test_cost_basis_replay_boundary(benchmark: Callable, database: DBHandler) -> None:
+    """An incremental pass only needs groups with a leg in the stale tail."""
+    events = _make_events()
+    events[-2].group_identifier = events[-3].group_identifier = events[-1].group_identifier
+    db = DBHistoryEvents(database)
+    with database.user_write() as write_cursor:
+        for event in events:
+            db.add_history_event(write_cursor=write_cursor, event=event)
+
+    with database.conn.read_ctx() as cursor:
+        assert benchmark(
+            _earliest_straddling_group_ts, cursor, events[-2].timestamp,
+        ) == events[-3].timestamp
 
 
 @pytest.mark.benchmark
