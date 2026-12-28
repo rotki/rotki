@@ -933,3 +933,11 @@ def test_unchanged_ancestors_are_verified_once(database: DBHandler) -> None:
     assert any(
         issue['blocking'] and '1970' in issue['message'] for issue in stale['report']['issues']
     )
+
+
+def test_annual_access_tracks_profile_toggle(database: DBHandler) -> None:
+    for enabled in (False, True):
+        previous = database.annual_close_access
+        with database.user_write() as cursor:
+            database.set_settings(cursor, ModifiableDBSettings(annual_close_enabled=enabled))
+        assert database.annual_close_access is not previous

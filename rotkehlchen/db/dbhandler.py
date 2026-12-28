@@ -991,11 +991,14 @@ class DBHandler:
                 'negative_balance_dust_threshold',
             )
         )
+        annual_access_changed = (
+            settings.annual_close_enabled is not None and
+            settings.annual_close_enabled != self.get_setting(write_cursor, 'annual_close_enabled')
+        )
         previous_settings = (
             self.get_settings(write_cursor)
             if (
                 is_accounting_update_enabled() or
-                settings.annual_close_enabled is not None or
                 settings.lp_profit_calculation_method is not None or
                 settings.wallet_based_cost_tracking is not None
             )
@@ -1028,12 +1031,11 @@ class DBHandler:
             delete_wallet_observations(write_cursor=write_cursor, assets=(A_ETH.identifier, A_ETH2.identifier))  # noqa: E501
         if dust_threshold_changed:
             mark_stale_from_ts(write_cursor=write_cursor, from_ts=0, include_cost_basis=False)
+        if annual_access_changed:
+            # A WAL reader may see the new marker while still reading the old enabled setting.
+            self.annual_close_access = object()
         if previous_settings is not None:
             new_settings = self.get_settings(write_cursor)
-            if previous_settings.annual_close_enabled != new_settings.annual_close_enabled:
-                # Rotate on both transitions. A WAL reader can take the new marker during
-                # a disable while still reading the previous committed enabled setting.
-                self.annual_close_access = object()
             if (
                 previous_settings.lp_profit_calculation_method !=
                 new_settings.lp_profit_calculation_method
