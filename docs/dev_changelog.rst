@@ -13,7 +13,8 @@ Realized PnL spending
 Added ``spending`` to ``POST /api/1/history/events/pnl/summary``. Reports can now show
 asset quantities and historical values for filtered spends and fees separately from
 realized PnL. The ``priced`` and ``unpriced`` counts describe price coverage. Repayment
-quantities reflect the expense portion of the payment.
+quantities reflect the expense portion of the payment. Spending includes capitalized
+fiat and crypto swap fees at their value before fee adjustments.
 
 Realized PnL queries, summaries and exports now reject validator filters combined with
 transaction references, addresses or protocols other than ETH2. Data Issues accepts

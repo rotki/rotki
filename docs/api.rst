@@ -14232,7 +14232,8 @@ PnL report summary of history events
    The ``spending`` object covers matching spend events and fees, excluding trade principal.
    Its ``assets`` array contains an ``asset`` identifier and total ``amount`` for each asset.
    The ``value`` field sums known historical values in the profit currency before expense
-   adjustments. The ``priced`` and ``unpriced`` counts distinguish a known zero value from
+   adjustments. Capitalized swap fees include fiat fees and use the gross fee value.
+   The ``priced`` and ``unpriced`` counts distinguish a known zero value from
    a missing price. Quantities include unpriced spends. For debt repayments the report
    counts the amount treated as an expense, excluding returned principal.
 

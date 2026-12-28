@@ -4653,6 +4653,15 @@ def test_swap_fee_uses_trade_value_when_its_own_quote_is_missing(
             (A_ETH, TS_2025_FEB): 2500,
         },
     )
+    fee_filter = HistoryEventFilterQuery.make(event_subtypes=[_S.FEE])
+    fees = query_pnl_report_summary(database, fee_filter)
+    assert_preloaded_parity(database, fee_filter, fees)
+    assert fees['spending'] == {
+        'assets': [{'asset': 'ETH', 'amount': '0.02'}],
+        'value': str(FVal('0.02') * (2000 if fee_quote is None else fee_quote)),
+        'priced': 1,
+        'unpriced': 0,
+    }
     filters = HistoryEventFilterQuery.make(from_ts=TS_2025_JAN if selling else TS_2025_FEB)
     summary = query_pnl_report_summary(database, filters)
     assert_preloaded_parity(database, filters, summary)
