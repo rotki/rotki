@@ -916,3 +916,20 @@ def test_disposal_price_and_evidence(database: DBHandler) -> None:
     comparison = revised['report']['comparison']
     assert comparison['first_change'] is None
     assert comparison['first_evidence_change'] == sale['ref']
+
+
+def test_unchanged_ancestors_are_verified_once(database: DBHandler) -> None:
+    with patch.object(engine, 'history_digest', wraps=engine.history_digest) as digest:
+        first = _approve(database)
+        second = _approve(database, year=1971, parent_id=first['identifier'])
+        third = _approve(database, year=1972, parent_id=second['identifier'])
+        assert [call.kwargs['year'] for call in digest.call_args_list] == [1970, 1971, 1972]
+
+    draft = _draft(database, year=1973, parent_id=third['identifier'])
+    _store(database, _event('late', subtype=HistoryEventSubType.REWARD))
+    with pytest.raises(AnnualCloseConflict, match='History has changed for 1970'):
+        approve_revision(database, draft['identifier'])
+    stale = _draft(database, year=1973, parent_id=third['identifier'])
+    assert any(
+        issue['blocking'] and '1970' in issue['message'] for issue in stale['report']['issues']
+    )

@@ -6,7 +6,9 @@ from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
 from decimal import DecimalException
 from hashlib import sha256
+from threading import Lock
 from typing import TYPE_CHECKING, Any, Final
+from weakref import WeakKeyDictionary
 
 from rotkehlchen.accounting.annual import engine
 from rotkehlchen.accounting.annual.continuity import (
@@ -578,6 +580,41 @@ def _writer_state(connection: DBConnection) -> tuple[int, int]:
         return connection.total_changes, cursor.execute('PRAGMA data_version').fetchone()[0]
 
 
+# Keep one verified chain per open writer. Any unrelated row change, including a trigger
+# or a rolled-back edit, or a commit on another connection makes this a cache miss.
+_verified_chains: WeakKeyDictionary[
+    DBConnection, tuple[tuple[int, int], frozenset[HistoryCheck]],
+] = WeakKeyDictionary()
+_chain_lock: Final = Lock()
+
+
+def _verified_ancestors(
+        connection: DBConnection,
+        state: tuple[int, int],
+) -> frozenset[HistoryCheck]:
+    with _chain_lock:
+        cached = _verified_chains.get(connection)
+    if cached is None or cached[0] != state or connection.transaction_lock.locked():
+        return frozenset()
+    return cached[1]
+
+
+def _remember_chain(
+        connection: DBConnection,
+        state: tuple[int, int],
+        checks: frozenset[HistoryCheck],
+        revision_rows: int,
+) -> None:
+    # user_write also writes last_write_ts. Never advance past any other write.
+    expected = (state[0] + revision_rows + 1, state[1])
+    if (
+        checks and not connection.transaction_lock.locked() and
+        _writer_state(connection) == expected
+    ):
+        with _chain_lock:
+            _verified_chains[connection] = expected, checks
+
+
 def _recheck_parents(
         cursor: DBCursor,
         year: int,
@@ -647,11 +684,14 @@ def calculate_revision(
                 'message': 'Already recognized in a linked year. Reconcile the earlier close '
                 'or exclude the duplicate entry.',
             })
+    verified = _verified_ancestors(database.conn, changes)
+    writer_busy = database.conn.transaction_lock.locked()
     if 'opening_change_reason' in inputs:
         report['reconciled_history'] = [
             check.current_digest(database, reconcile=True) for check in checks
         ]
     else:
+        matched: set[HistoryCheck] = set()
         for check in checks:
             if check.version != engine.HISTORY_VERSION:
                 report['issues'].append({
@@ -659,12 +699,16 @@ def calculate_revision(
                     'message': f'The {check.year} close used older accounting rules. '
                     'Recalculate it or reconcile the opening with replacement schedules.',
                 })
-            elif check.current_digest(database) != check.digest:
+            elif check not in verified and check.current_digest(database) != check.digest:
                 report['issues'].append({
                     'ref': 'opening', 'blocking': True,
                     'message': f'History for {check.year} has changed. Check for events moved '
                     'before this year. Recalculate the earlier close or reconcile the opening.',
                 })
+            else:
+                matched.add(check)
+        if not writer_busy:
+            verified = frozenset(matched)
 
     comparison_id = inputs.get('compare_to')
     confirmed = {entry['ref'] for entry in inputs.get('payments', ())}
@@ -720,6 +764,7 @@ def calculate_revision(
         )
         before_commit()  # A cancellation during serialization must roll back the reserved ID too.
 
+    _remember_chain(cursor.connection, changes, verified, revision_rows=2)
     return summary | {'inputs': inputs, 'report': report}
 
 
@@ -783,7 +828,11 @@ def _verified_write(
                 with database.conn.write_ctx() as cursor:
                     changes = counter.state(cursor.connection)
                 writer_busy = False
-            _verify_history(database, checks)
+            pending = checks
+            if attempt == 0 and len(checks) > 1:
+                verified = _verified_ancestors(database.conn, changes)
+                pending = [check for check in checks[:-1] if check not in verified] + checks[-1:]
+            _verify_history(database, pending)
             try:
                 with _revision_write(database, access) as cursor:
                     if writer_busy or counter.state(cursor.connection) != changes:
@@ -847,6 +896,7 @@ def approve_revision(
                 )
         ):
             raise AnnualCloseConflict('Annual inventory includes an ignored asset.')
+        verified_state = _writer_state(cursor.connection)
         cursor.execute(
             'UPDATE annual_close_revisions SET approved=1 WHERE identifier=? AND approved=0',
             (identifier,),
@@ -854,5 +904,6 @@ def approve_revision(
         if cursor.rowcount != 1:
             raise AnnualCloseConflict(f'Annual close revision {identifier} is already approved')
 
+    _remember_chain(cursor.connection, verified_state, frozenset(checks), revision_rows=1)
     detail['approved'] = True
     return detail
