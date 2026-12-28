@@ -97,8 +97,9 @@ def lp_transaction_order(
 ) -> dict[str, int] | None:
     """Rank tied transactions on one chain. A hash or DB insertion ID has no time meaning.
 
-    Receipt log indexes are block-wide. Without logs, nonces are comparable only
-    for transactions sent by the same account.
+    A placeholder block or a parent timestamp that disagrees with the tied events
+    cannot establish their order. Receipt log indexes are block-wide. Without logs,
+    nonces are comparable only for transactions sent by the same account.
     """
     groups = {event.tx_ref: event.group_identifier for event in events}
     if len(groups) != len({event.group_identifier for event in events}):
@@ -110,8 +111,9 @@ def lp_transaction_order(
     for tx_hash, block, first_log, sender, nonce in cursor.execute(
         'SELECT tx_hash, block_number, (SELECT MIN(log_index) FROM evmtx_receipt_logs '
         'WHERE tx_id=tx.identifier), from_address, nonce FROM evm_transactions AS tx '
-        f'WHERE chain_id=? AND tx_hash IN ({",".join("?" * len(groups))})',
-        (location_to_chain_id(events[0].location), *groups),
+        'WHERE chain_id=? AND block_number>0 AND timestamp*1000=? '
+        f'AND tx_hash IN ({",".join("?" * len(groups))})',
+        (location_to_chain_id(events[0].location), events[0].timestamp, *groups),
     ):
         blocks[block].append((groups[tx_hash], first_log, sender, nonce))
 
