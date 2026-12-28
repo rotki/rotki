@@ -401,6 +401,7 @@ class Gemini(ExchangeInterface, SignatureGeneratorMixin):
     ) -> list[dict]:
         """Gets all possible results of a paginated gemini query"""
         options: dict[str, Any] = {'timestamp': start_ts, **kwargs}
+        end_ms = (end_ts + 1) * 1000 - 1
         # set maximum limits per endpoint as per API docs
         if endpoint == 'mytrades':
             # https://docs.gemini.com/rest-api/?python#get-past-trades
@@ -428,15 +429,14 @@ class Gemini(ExchangeInterface, SignatureGeneratorMixin):
             # Most recent entry is first
             # https://github.com/PyCQA/pylint/issues/4739
             last_ts_ms = single_result[0]['timestampms']
-            # also if we are already over the end timestamp stop
-            if int(last_ts_ms / 1000) > end_ts:
+            if last_ts_ms >= end_ms:
                 break
             options['timestamp'] = last_ts_ms + 1
 
         # If any entry falls outside the end_ts skip it
         checked_result = []
         for entry in result:
-            if (entry['timestampms'] / 1000) > end_ts:
+            if entry['timestampms'] > end_ms:
                 break
             checked_result.append(entry)
 
