@@ -2568,7 +2568,7 @@ class DBHandler:
             DBConnections.delete_progress(
                 write_cursor,
                 connection_ids,
-                kinds=['history_events', 'history_events_futures'],
+                kinds=['history_events', 'history_events_futures', 'margins'],
             )
         where_clause = 'WHERE location = ?'
         where_bindings: tuple[str, ...] = (location,)
