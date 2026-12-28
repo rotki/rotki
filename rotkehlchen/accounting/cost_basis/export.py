@@ -1675,7 +1675,7 @@ def _load_export_rows(
                 cursor=cursor,
                 filter_query=filter_query,
                 is_taxable=0,
-                include_eth2_mixed_rows=True,
+                include_mixed_rows=True,
             )
     return load_cost_basis_event_rows(cursor=cursor, filter_query=filter_query)
 
