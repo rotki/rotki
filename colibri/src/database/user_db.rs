@@ -207,6 +207,8 @@ impl DBHandler {
         match client
             .conn(|conn| {
                 conn.pragma_update(None, "KEY", password)?;
+                // SQLCipher only validates the key on the first read.
+                conn.query_row("SELECT COUNT(*) FROM sqlite_master", [], |_| Ok(()))?;
                 Ok(())
             })
             .await
@@ -472,6 +474,23 @@ macro_rules! create_test_userdb {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn wrong_password_allows_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("encrypted.db");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.pragma_update(None, "key", "correct").unwrap();
+            conn.execute("CREATE TABLE settings(name TEXT)", [])
+                .unwrap();
+        }
+        let mut db = super::DBHandler::new();
+        assert!(db.unlock(path.clone(), "wrong".into()).await.is_err());
+        assert!(db.client.is_none());
+        db.unlock(path, "correct".into()).await.unwrap();
+        assert!(db.client.is_some());
+    }
+
     #[tokio::test]
     async fn test_get_nft_mappings() {
         let (db_handler, _tmp_dir) = create_test_userdb!();
