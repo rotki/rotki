@@ -84,8 +84,7 @@ class EvmTransactionsImporter:
         self.dbtx = manager.transactions.dbevmtx
         self.address = address
 
-    def import_csv(self, files: Sequence[bytes]) -> EvmImportResult:
-        """Group all the files before fetching. Never record a query range for an export."""
+    def _ensure_account_tracked(self) -> None:
         with self.db.conn.read_ctx() as cursor:
             if not self.db.is_blockchain_account_tracked(
                 cursor=cursor,
@@ -96,6 +95,9 @@ class EvmTransactionsImporter:
                     f'The address {self.address} is not tracked on {self.chain_id.to_name()}.',
                 )
 
+    def import_csv(self, files: Sequence[bytes]) -> EvmImportResult:
+        """Group all the files before fetching. Never record a query range for an export."""
+        self._ensure_account_tracked()
         context = _ImportContext()
         grouped: defaultdict[EVMTxHash, list[ExplorerRow]] = defaultdict(list)
         for index, data in enumerate(files):
@@ -110,6 +112,8 @@ class EvmTransactionsImporter:
 
         context.result.unique_hashes = len(grouped)
         with self.manager.transactions.wait_until_no_query_for([self.address]):
+            # Account removal shares this lock and may have finished while we parsed or waited.
+            self._ensure_account_tracked()
             processed = 0
             for chunk in get_chunks(list(grouped), n=RECEIPTS_QUERY_BATCH_SIZE):
                 checkpoint()

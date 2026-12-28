@@ -47,6 +47,8 @@ from rotkehlchen.types import (
 from rotkehlchen.utils.misc import address_to_bytes32
 
 if TYPE_CHECKING:
+    from contextlib import AbstractContextManager
+
     from rotkehlchen.chain.base.manager import BaseManager
     from rotkehlchen.chain.ethereum.manager import EthereumManager
     from rotkehlchen.chain.evm.manager import EvmManager
@@ -623,6 +625,36 @@ def test_csv_header_and_parse_errors(ethereum_manager: EthereumManager) -> None:
         report = FileResult()
         assert parse_explorer_csv(data, ACCOUNT, 0, report, ChainID.ETHEREUM) == {}
         assert reason in report.errors[0]
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[ACCOUNT]])
+def test_csv_account_removed_while_waiting(ethereum_manager: EthereumManager) -> None:
+    """An import queued behind account removal must not bring back that account's data."""
+    transactions = ethereum_manager.transactions
+    db = transactions.database
+    acquire = transactions.wait_until_no_query_for
+
+    def remove_first(addresses: list[ChecksumEvmAddress]) -> AbstractContextManager[None]:
+        with acquire(addresses), db.user_write() as cursor:
+            db.remove_single_blockchain_accounts(
+                cursor, ethereum_manager.node_inquirer.blockchain, [ACCOUNT],
+            )
+        return acquire(addresses)
+
+    with (
+        patch.object(transactions, 'wait_until_no_query_for', side_effect=remove_first),
+        patch.object(ethereum_manager.node_inquirer, 'get_transactions_by_hash', return_value=[
+            (EvmTransaction(**_parent()), _receipt()),
+        ]) as fetch,
+        pytest.raises(InputError, match='not tracked'),
+    ):
+        EvmTransactionsImporter(ethereum_manager, ACCOUNT).import_csv([
+            (ETH_HEADER + ETH_ROW).encode(),
+        ])
+
+    fetch.assert_not_called()
+    with db.conn.read_ctx() as cursor:
+        assert cursor.execute('SELECT COUNT(*) FROM evm_transactions').fetchone()[0] == 0
 
 
 @pytest.mark.parametrize('ethereum_accounts', [[ACCOUNT]])
