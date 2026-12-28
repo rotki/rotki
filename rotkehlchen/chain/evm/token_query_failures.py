@@ -1,4 +1,4 @@
-"""Per transaction record of token queries that failed because the nodes could not be reached.
+"""Per transaction record of token queries that failed or returned malformed data.
 
 A failed token query raises TokenQueryFailed, which is a subclass of the non conformant token
 errors that many decoders catch, so it can't be used to stop the decoding of a transaction.
@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 @dataclass
 class TokenQueryFailures:
     addresses: set[ChecksumEvmAddress] = field(default_factory=set)
+    malformed_addresses: set[ChecksumEvmAddress] = field(default_factory=set)
 
 
 _token_query_failures: ContextVar[TokenQueryFailures | None] = ContextVar(
@@ -45,6 +46,21 @@ def track_token_query_failures() -> Generator[TokenQueryFailures]:
 def record_token_query_failure(address: ChecksumEvmAddress) -> None:
     if (failures := _token_query_failures.get()) is not None:
         failures.addresses.add(address)
+
+
+def record_malformed_token_query(address: ChecksumEvmAddress, *, retry: bool) -> None:
+    """Remember even a final failure so later logs don't repeat the failed discovery."""
+    if (failures := _token_query_failures.get()) is not None:
+        failures.malformed_addresses.add(address)
+        if retry:
+            failures.addresses.add(address)
+
+
+def has_malformed_token_query(address: ChecksumEvmAddress) -> bool:
+    return (
+        (failures := _token_query_failures.get()) is not None and
+        address in failures.malformed_addresses
+    )
 
 
 def is_token_query_deferring() -> bool:
