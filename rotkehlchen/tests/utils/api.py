@@ -1,4 +1,3 @@
-import os
 import platform
 import sys
 import threading
@@ -7,7 +6,6 @@ import traceback
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
 
-import psutil
 import requests
 from flask import url_for
 
@@ -26,23 +24,6 @@ else:
     ASYNC_TASK_WAIT_TIMEOUT = 50
 
 
-def _wait_for_listening_port(
-        port_number: int, tries: int = 10, sleep: float = 0.1, pid: int | None = None,
-) -> None:
-    if pid is None:
-        pid = os.getpid()
-    for _ in range(tries):
-        time.sleep(sleep)
-        # macOS requires root access for the connections api to work
-        # so get connections of the current process only
-        connections = psutil.Process(pid).net_connections()
-        for conn in connections:
-            if conn.status == 'LISTEN' and conn.laddr[1] == port_number:
-                return
-
-    raise RuntimeError(f'{port_number} is not bound')
-
-
 def create_api_server(
         rotki: Rotkehlchen,
         rest_port_number: int,
@@ -58,11 +39,6 @@ def create_api_server(
         ws_ping_interval=None,
         ws_ping_timeout=None,
     )
-
-    # Fixes flaky test, where requests are done prior to the server initializing
-    # the listening socket.
-    # https://github.com/raiden-network/raiden/issues/389#issuecomment-305551563
-    _wait_for_listening_port(rest_port_number)
     return api_server
 
 
