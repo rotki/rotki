@@ -419,6 +419,17 @@ class Gemini(ExchangeInterface, SignatureGeneratorMixin):
                 endpoint=endpoint,
                 options=options,
             )
+            try:
+                for entry in single_result:
+                    if not isinstance(entry, dict) or isinstance(entry.get('timestampms'), bool):
+                        raise DeserializationError('Expected a millisecond timestamp')
+                    entry['timestampms'] = deserialize_timestamp(entry.get('timestampms'))
+            except DeserializationError as e:
+                raise RemoteError(
+                    f'Invalid timestampms in Gemini {endpoint} response: {e!s}',
+                    cause=FailureCause.BAD_DATA,
+                ) from e
+
             # Gemini results have the most recent entry first, so reverse each
             # page to keep the accumulated result strictly oldest-first.
             result.extend(reversed(single_result))
