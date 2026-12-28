@@ -3,19 +3,21 @@ import type { FieldDef } from '@/modules/core/table/pill/core/types';
 import { startPromise } from '@shared/utils';
 import { get, set } from '@vueuse/shared';
 import { isEqual, omit } from 'es-toolkit';
-import { computed, ref, watch } from 'vue';
+import { computed, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { usePillBarLabels } from '@/modules/core/table/pill/composables/use-pill-bar-labels';
 import PillFilterBar from '@/modules/core/table/pill/PillFilterBar.vue';
 import { type Filters, HistoryEventFilterKeys } from '@/modules/history/events/history-event-filter-keys';
 import { useHistoryEventFields } from '@/modules/history/events/use-history-event-fields';
 import { PnlEventFilters, readPnlFilters } from '@/modules/history/pnl/pnl-filters';
+import { useHistoryDataFetching } from '@/modules/history/use-history-data-fetching';
 
 const route = useRoute();
 const router = useRouter();
 const modelFilters = ref<Filters>({});
 const params = ref<Record<string, string | string[] | boolean>>({});
 const labels = usePillBarLabels();
+const { fetchAssociatedLocations, fetchLocationLabels } = useHistoryDataFetching();
 const historyFields = useHistoryEventFields({ modelFilters, restrictions: { period: {} } });
 
 /** Keep conflicting pills from a restored URL editable while the API reports the conflict. */
@@ -60,6 +62,11 @@ watch(() => route.query, (query) => {
 }, { immediate: true });
 
 watch([modelFilters, params], updateQuery);
+
+onMounted(() => {
+  startPromise(fetchAssociatedLocations());
+  startPromise(fetchLocationLabels());
+});
 </script>
 
 <template>

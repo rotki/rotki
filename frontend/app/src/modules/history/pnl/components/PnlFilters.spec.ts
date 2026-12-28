@@ -1,5 +1,6 @@
 import type { LocationQuery, Router } from 'vue-router';
 import type { FieldDef } from '@/modules/core/table/pill/core/types';
+import type { useHistoryDataFetching } from '@/modules/history/use-history-data-fetching';
 import { createCustomPinia } from '@test/utils/create-pinia';
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -7,9 +8,17 @@ import { computed, type ComputedRef } from 'vue';
 import { toMatchFieldDef } from '@/modules/core/table/pill/core/field-adapter';
 import PnlFilters from '@/modules/history/pnl/components/PnlFilters.vue';
 
-const { replace, route } = await vi.hoisted(async () => ({
+type FilterChoices = Pick<ReturnType<typeof useHistoryDataFetching>, 'fetchAssociatedLocations' | 'fetchLocationLabels'>;
+
+const { fetchAssociatedLocations, fetchLocationLabels, replace, route } = await vi.hoisted(async () => ({
+  fetchAssociatedLocations: vi.fn<FilterChoices['fetchAssociatedLocations']>().mockResolvedValue(undefined),
+  fetchLocationLabels: vi.fn<FilterChoices['fetchLocationLabels']>().mockResolvedValue(undefined),
   replace: vi.fn<Router['replace']>().mockResolvedValue(undefined),
   route: (await import('vue')).reactive<{ query: LocationQuery }>({ query: {} }),
+}));
+
+vi.mock('@/modules/history/use-history-data-fetching', () => ({
+  useHistoryDataFetching: (): FilterChoices => ({ fetchAssociatedLocations, fetchLocationLabels }),
 }));
 
 vi.mock('vue-router', () => ({
@@ -46,7 +55,17 @@ function mountFilters(query: LocationQuery): VueWrapper {
 
 describe('pnlFilters', () => {
   beforeEach(() => {
+    fetchAssociatedLocations.mockClear();
+    fetchLocationLabels.mockClear();
     replace.mockClear();
+  });
+
+  it('should load account and location choices on a direct visit and reuse them when the period changes', async () => {
+    mountFilters({ year: '2025' });
+    route.query = { year: '2024' };
+    await flushPromises();
+    expect(fetchLocationLabels).toHaveBeenCalledOnce();
+    expect(fetchAssociatedLocations).toHaveBeenCalledOnce();
   });
 
   it('should settle after restoring a validator in the real pill bar', async () => {
