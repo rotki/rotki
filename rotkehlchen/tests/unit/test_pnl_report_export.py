@@ -3620,6 +3620,58 @@ def test_lp_csv_reconciliation(database: DBHandler, tmp_path: Path, scenario: st
         assert {acquisitions[i]['lot_ids'] for i in payouts} == {str(ids[0])}
 
 
+@pytest.mark.parametrize('price', ['1200', None])
+def test_aave_v2_withdrawal_export(
+        database: DBHandler,
+        tmp_path: Path,
+        price: str | None,
+) -> None:
+    """Only the excess is income, even when the redemption has no price yet."""
+    ids = _run_usd_cost_basis(
+        database=database,
+        events=[
+            make_evm_event(JAN_01_2024, HistoryEventType.RECEIVE, '10'),
+            make_evm_event(
+                JAN_10_2024, HistoryEventType.DEPOSIT, '10',
+                HistoryEventSubType.DEPOSIT_FOR_WRAPPED, counterparty=CPT_AAVE_V2,
+            ), make_evm_event(
+                FEB_15_2024, HistoryEventType.WITHDRAWAL, '11',
+                HistoryEventSubType.REDEEM_WRAPPED, counterparty=CPT_AAVE_V2,
+            ),
+        ],
+        price_map={
+            (A_ETH, JAN_01_2024): '900',
+            (A_ETH, JAN_10_2024): '1000',
+            (A_ETH, FEB_15_2024): price,
+        },
+    )
+    query = HistoryEventFilterQuery.make(identifiers=[ids[-1]])
+    acquisitions = PnlExportFile.ACQUISITIONS_AND_TRANSFERS
+    parsed = _export_and_parse(
+        database, tmp_path, {PnlExportFile.PNL_EVENTS, acquisitions}, filter_query=query,
+    )
+    income, = parsed[PnlExportFile.PNL_EVENTS][1]
+    _assert_subset(income, {
+        'amount': '1',
+        'unit_price_usd': price or '',
+        'taxable_pnl_usd': price or '',
+        'tax_status': 'taxable' if price else 'unpriced',
+    })
+    principal, = parsed[acquisitions][1]
+    _assert_subset(principal, {
+        'movement_type': 'acquisition',
+        'amount': '10',
+        'basis_per_unit_usd': price or '0',
+        'total_basis_usd': '12000' if price else '0',
+        'basis_source': 'price_oracle' if price else 'zero_cost',
+        'lot_ids': str(ids[-1]),
+    })
+    assert query_pnl_report_summary(database, query)['export_counts'][acquisitions.value] == 1
+    assert _export_and_parse(
+        database, tmp_path, {acquisitions}, filter_query=query,
+    )[acquisitions][1] == [principal]
+
+
 def test_borrowing_expense_export(database: DBHandler, tmp_path: Path) -> None:
     """Only the interest is valued at the repayment price in the PnL export."""
     ids = _run_usd_cost_basis(

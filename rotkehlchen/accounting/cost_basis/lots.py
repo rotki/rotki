@@ -107,7 +107,11 @@ class Eth2TransferSlice(NamedTuple):
 
 
 class Eth2ReceiveBreakdown(NamedTuple):
-    """Persisted principal/reward split for a mixed ETH2 exit/withdrawal receive row."""
+    """Principal and reward on a single receipt.
+
+    Principal lot IDs identify carried lots. When empty, the entire receipt
+    entered one new lot at the withdrawal price, as on Aave V2.
+    """
     principal_amount: FVal
     principal_basis: FVal
     principal_lot_ids: tuple[str, ...]

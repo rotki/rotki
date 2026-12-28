@@ -1294,8 +1294,7 @@ def _make_eth2_principal_spend_row(
 def _iter_acquisitions_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
     for row in ctx.rows:
         if not is_acquisition_or_transfer_row(row.is_taxable):
-            # A mixed principal+reward ETH2 exit has `is_taxable=1` for its reward leg; emit the
-            # non-taxable principal transfer-in component here so quantities reconcile end-to-end.
+            # Mixed withdrawals report the reward in pnl_events and the principal here.
             if (
                 row.direction == CostBasisDirection.RECEIVE.value and
                 (bd := row.eth2_receive_breakdown) is not None
@@ -1303,11 +1302,17 @@ def _iter_acquisitions_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
                 yield _make_eth2_acquisition_row(
                     ctx,
                     row,
-                    movement_type=AcquisitionMovementType.TRANSFER,
+                    movement_type=(
+                        AcquisitionMovementType.TRANSFER if bd.principal_lot_ids
+                        else AcquisitionMovementType.ACQUISITION
+                    ),
                     amount=bd.principal_amount,
                     total_basis=bd.principal_basis,
-                    lot_ids=bd.principal_lot_ids,
-                    basis_source=BasisSource.TRANSFER_IN.value,
+                    lot_ids=bd.principal_lot_ids or (str(row.event_identifier),),
+                    basis_source=(
+                        BasisSource.TRANSFER_IN.value if bd.principal_lot_ids
+                        else row.basis_source or ''
+                    ),
                 )
             elif (
                 row.entry_type == HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT and
@@ -1675,7 +1680,7 @@ def _load_export_rows(
                 cursor=cursor,
                 filter_query=filter_query,
                 is_taxable=0,
-                include_eth2_mixed_rows=True,
+                include_mixed_rows=True,
             )
     return load_cost_basis_event_rows(cursor=cursor, filter_query=filter_query)
 
