@@ -49,6 +49,17 @@ logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
 
 
+def _accrual_is_v2(tx_log: EvmTxReceiptLog) -> bool | None:
+    """Return the vault generation flag, or None for a non-Morpho log shape."""
+    if len(tx_log.topics) == 1:
+        if tx_log.topics[0] == ACCRUE_INTEREST_V1 and len(tx_log.data) == 64:
+            return False
+        if tx_log.topics[0] == ACCRUE_INTEREST_V2 and len(tx_log.data) == 128:
+            return True
+
+    return None
+
+
 class MorphoCommonDecoder(EvmDecoderInterface, ReloadableDecoderMixin):
 
     def __init__(
@@ -69,8 +80,9 @@ class MorphoCommonDecoder(EvmDecoderInterface, ReloadableDecoderMixin):
             msg_aggregator=msg_aggregator,
         )
         self.cached_vaults: dict[ChecksumEvmAddress, ChecksumEvmAddress] = {}
-        # A factory check records the underlying address, or None for a confirmed non-vault.
-        self.vault_checks: dict[ChecksumEvmAddress, ChecksumEvmAddress | None] = {}
+        self.vault_checks: dict[ChecksumEvmAddress, ChecksumEvmAddress] = {}
+        # A negative result only rules out the factories of the checked generation.
+        self.rejected_vaults: set[tuple[ChecksumEvmAddress, bool]] = set()
         self.bundlers = bundlers
         self.adapters = adapters
         self.rewards_distributors: list[ChecksumEvmAddress] = []
@@ -314,9 +326,6 @@ class MorphoCommonDecoder(EvmDecoderInterface, ReloadableDecoderMixin):
             transaction: EvmTransaction,
     ) -> None:
         """Reuse verified underlying addresses to recover missing metadata after token edits."""
-        if address in self.vault_checks and self.vault_checks[address] is None:
-            return  # The factories ruled out this vault.
-
         if (token := self.base.get_evm_token(address)) is not None and token.protocol is not None:
             if token.protocol != CPT_MORPHO:
                 self.vault_checks.pop(address, None)
@@ -347,8 +356,11 @@ class MorphoCommonDecoder(EvmDecoderInterface, ReloadableDecoderMixin):
                 record_token_query_failure(address)
             return
 
-        if underlying is not None:
-            self._set_vault_underlying(address, underlying)
+        if underlying is None:
+            self.rejected_vaults.add((address, is_v2))
+            return
+
+        self._set_vault_underlying(address, underlying)
         self.vault_checks[address] = underlying
 
     def _is_tracked_vault_operation(self, tx_log: EvmTxReceiptLog) -> bool:
@@ -371,11 +383,10 @@ class MorphoCommonDecoder(EvmDecoderInterface, ReloadableDecoderMixin):
         """Morpho accrues interest before minting or burning shares. Verify the emitter
         before the ERC-4626 event so other vault decoders can skip the identified token.
         """
-        if (topic := tx_log.topics[0]) in (ACCRUE_INTEREST_V1, ACCRUE_INTEREST_V2):
-            is_v2 = topic == ACCRUE_INTEREST_V2
+        if (is_v2 := _accrual_is_v2(tx_log)) is not None:
             if (
-                len(tx_log.topics) != 1 or len(tx_log.data) != (128 if is_v2 else 64) or
-                tx_log.address in self.cached_vaults
+                tx_log.address in self.cached_vaults or
+                (tx_log.address, is_v2) in self.rejected_vaults
             ):
                 return DEFAULT_EVM_DECODING_OUTPUT
 
@@ -386,7 +397,7 @@ class MorphoCommonDecoder(EvmDecoderInterface, ReloadableDecoderMixin):
             ):
                 self._discover_vault(tx_log.address, is_v2, transaction)
         elif (
-            self.vault_checks.get(tx_log.address) is not None and
+            tx_log.address in self.vault_checks and
             self._is_tracked_vault_operation(tx_log)
         ):
             return self._decode_vault_operation(DecoderContext(
@@ -540,8 +551,10 @@ class MorphoCommonDecoder(EvmDecoderInterface, ReloadableDecoderMixin):
         unresolved = set()
         for entry in all_logs:
             if (
-                entry.topics and entry.topics[0] in (ACCRUE_INTEREST_V1, ACCRUE_INTEREST_V2) and
-                entry.address not in self.cached_vaults and entry.address not in self.vault_checks
+                (is_v2 := _accrual_is_v2(entry)) is not None and
+                entry.address not in self.cached_vaults and
+                entry.address not in self.vault_checks and
+                (entry.address, is_v2) not in self.rejected_vaults
             ):
                 unresolved.add(entry.address)
             elif entry.address in unresolved and self._is_tracked_vault_operation(entry):
