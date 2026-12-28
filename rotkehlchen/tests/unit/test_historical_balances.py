@@ -870,6 +870,54 @@ def test_process_historical_balances_clears_stale_marker(
         ).fetchone() is None
 
 
+@pytest.mark.parametrize('enabled', [True, False])
+@pytest.mark.parametrize('has_snapshot', [True, False])
+def test_rebasing_change_in_another_profile(
+        database: DBHandler,
+        enabled: bool,
+        has_snapshot: bool,
+) -> None:
+    """A global flag edit while logged out invalidates this profile's affected history."""
+    database.invalidate_outdated_historical_balances()
+    spend = _make_balance_event(2000)
+    spend.asset = A_DAI
+    spend.event_type = HistoryEventType.SPEND
+    with database.user_write() as cursor:
+        DBHistoryEvents(database).add_history_events(cursor, [_make_balance_event(1000), spend])
+
+    GlobalDBHandler.set_asset_flag(A_DAI.identifier, AssetFlag.REBASING, enabled=not enabled)
+    try:
+        assert process_historical_balances(database, database.msg_aggregator) is True
+        with database.conn.write_ctx() as cursor:
+            if not has_snapshot:
+                cursor.execute(
+                    'DELETE FROM key_value_cache WHERE name = ?',
+                    (DBCacheStatic.HISTORICAL_BALANCE_REBASING_ASSETS.value,),
+                )
+            cursor.execute(
+                'DELETE FROM key_value_cache WHERE name = ?',
+                (DBCacheStatic.STALE_COST_BASIS_FROM_TS.value,),
+            )
+        stale_from, previous_revision = _get_stale_cache_values(database)
+        assert stale_from is None and previous_revision is not None
+
+        assert GlobalDBHandler.set_asset_flag(
+            A_DAI.identifier, AssetFlag.REBASING, enabled=enabled,
+        )
+        database.invalidate_outdated_historical_balances()
+        with database.conn.read_ctx() as cursor:
+            assert database.get_static_cache(
+                cursor, DBCacheStatic.STALE_COST_BASIS_FROM_TS,
+            ) == '2000'
+        _assert_resume_from_stale_timestamp(database, database.msg_aggregator, 2000)
+        assert (revision := _get_stale_cache_values(database)[1]) is not None
+        assert revision > previous_revision
+        database.invalidate_outdated_historical_balances()
+        assert _get_stale_cache_values(database) == (None, revision)
+    finally:
+        GlobalDBHandler.set_asset_flag(A_DAI.identifier, AssetFlag.REBASING, enabled=False)
+
+
 def test_add_history_event_marks_balances_stale(
         database: DBHandler,
         messages_aggregator: MessagesAggregator,

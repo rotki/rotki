@@ -21,7 +21,7 @@ from rotkehlchen.accounting.structures.balance import (
 from rotkehlchen.api.websockets.typedefs import UserMessageEntry
 from rotkehlchen.assets.asset import Asset, EvmToken, Nft
 from rotkehlchen.assets.resolver import AssetResolver
-from rotkehlchen.assets.types import AssetType
+from rotkehlchen.assets.types import AssetFlag, AssetType
 from rotkehlchen.balances.manual import ManuallyTrackedBalance
 from rotkehlchen.chain.accounts import (
     BlockchainAccountData,
@@ -161,6 +161,7 @@ from rotkehlchen.history.data_issues.bucket_state import (
     delete_balance_checks,
     get_evm_location_code,
 )
+from rotkehlchen.history.data_issues.constants import IssueKind
 from rotkehlchen.history.data_issues.observations import (
     delete_wallet_observations,
     record_token_detection_observations,
@@ -210,6 +211,7 @@ from rotkehlchen.types import (
     BTCAddress,
     ChainID,
     ChecksumEvmAddress,
+    EventMetricKey,
     ExchangeAuthCredentials,
     ExchangePurgeType,
     ExternalService,
@@ -835,6 +837,44 @@ class DBHandler:
         bump_cost_basis_match_cache_version(write_cursor)
         mark_stale_from_ts(write_cursor=write_cursor, from_ts=0, include_balances=False)
 
+    def refresh_rebasing_assets(self, write_cursor: DBCursor) -> frozenset[str]:
+        """Invalidate balances and cost basis affected by flag edits in another profile.
+
+        The global database is shared, but only the profile that made an edit could mark its
+        own events stale. Keep the snapshot and stale markers in the same user transaction.
+        """
+        assets = GlobalDBHandler.get_asset_ids_with_flag(AssetFlag.REBASING)
+        previous = self.get_static_cache(
+            write_cursor, DBCacheStatic.HISTORICAL_BALANCE_REBASING_ASSETS,
+        )
+        if previous == (snapshot := json.dumps(sorted(assets))):
+            return assets
+
+        self.set_static_cache(
+            write_cursor, DBCacheStatic.HISTORICAL_BALANCE_REBASING_ASSETS, snapshot,
+        )
+        if previous is not None:
+            changed = assets.symmetric_difference(json.loads(previous))
+        elif self.get_static_cache(
+            write_cursor, DBCacheStatic.LAST_HISTORICAL_BALANCE_PROCESSING_TS,
+        ) is None:
+            return assets
+        else:
+            # A pre-snapshot profile may also have reconciled an asset whose flag was removed.
+            changed = assets.union(row[0] for row in write_cursor.execute(
+                'SELECT asset FROM event_metrics WHERE metric_key=? '
+                'UNION SELECT asset FROM data_issues WHERE kind=?',
+                (EventMetricKey.REBASE_YIELD.serialize(), IssueKind.REBASING_TOKEN.value),
+            ))
+
+        if (first := write_cursor.execute(
+            'SELECT MIN(timestamp) FROM history_events '
+            'WHERE asset IN (SELECT value FROM json_each(?))',
+            (json.dumps(list(changed)),),
+        ).fetchone()[0]) is not None:
+            mark_stale_from_ts(write_cursor=write_cursor, from_ts=first)
+        return assets
+
     def invalidate_outdated_historical_balances(self) -> None:
         """Mark historical balances computed by an older `HISTORICAL_BALANCES_CALCULATION_VERSION`
         stale from the start.
@@ -845,6 +885,7 @@ class DBHandler:
         bump `last_write_ts`.
         """
         with self.conn.write_ctx() as write_cursor:
+            self.refresh_rebasing_assets(write_cursor)
             if self.get_static_cache(
                 cursor=write_cursor,
                 name=DBCacheStatic.HISTORICAL_BALANCES_CALCULATION_VERSION,
@@ -1053,6 +1094,7 @@ class DBHandler:
             DBCacheStatic.HISTORICAL_BALANCES_CALCULATION_VERSION,
             DBCacheStatic.HISTORICAL_BALANCE_SINGLE_EXCHANGE_LABELS,
             DBCacheStatic.HISTORICAL_BALANCE_ASSET_REPLACEMENTS,
+            DBCacheStatic.HISTORICAL_BALANCE_REBASING_ASSETS,
             DBCacheStatic.STALE_COST_BASIS_FROM_TS,
             DBCacheStatic.STALE_COST_BASIS_MODIFICATION_TS,
             DBCacheStatic.COST_BASIS_PASS_PROCESSED_TS,
@@ -1088,6 +1130,7 @@ class DBHandler:
                 DBCacheStatic.HISTORICAL_BALANCES_CALCULATION_VERSION,
                 DBCacheStatic.HISTORICAL_BALANCE_SINGLE_EXCHANGE_LABELS,
                 DBCacheStatic.HISTORICAL_BALANCE_ASSET_REPLACEMENTS,
+                DBCacheStatic.HISTORICAL_BALANCE_REBASING_ASSETS,
                 DBCacheStatic.STALE_COST_BASIS_FROM_TS,
                 DBCacheStatic.STALE_COST_BASIS_MODIFICATION_TS,
                 DBCacheStatic.COST_BASIS_PASS_PROCESSED_TS,
