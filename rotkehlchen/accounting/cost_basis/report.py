@@ -38,10 +38,11 @@ from rotkehlchen.accounting.cost_basis.lots import (
     Eth2TransferSlice,
 )
 from rotkehlchen.accounting.cost_basis.pnl import (
-    BUILTIN_RULE_FREE_ENTRY_TYPES,
-    BUILTIN_RULE_FREE_EVENT_TYPES,
     evaluated_through_ts_ms,
     get_unprocessed_from_ts,
+    is_builtin_cost_basis_event,
+    is_internal_transfer_spend,
+    resolve_cost_basis_row_rule,
     with_pnl_timestamp_bounds,
 )
 from rotkehlchen.accounting.cost_basis.pools import pool_filter, pool_key_for
@@ -50,9 +51,7 @@ from rotkehlchen.accounting.cost_basis.rules import CostBasisRules
 from rotkehlchen.accounting.cost_basis.swap_lookahead import event_buckets
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.chain.ethereum.modules.eth2.constants import CPT_ETH2
-from rotkehlchen.chain.ethereum.modules.harvest_finance.constants import CPT_HARVEST_FINANCE
 from rotkehlchen.chain.evm.accounting.structures import TxAccountingTreatment
-from rotkehlchen.chain.evm.decoding.thegraph.constants import CPT_THEGRAPH
 from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.assets import A_KFEE
 from rotkehlchen.db.constants import COST_BASIS_SETTINGS
@@ -61,7 +60,6 @@ from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.settings import serialize_db_setting
 from rotkehlchen.db.utils import get_query_chunks
 from rotkehlchen.errors.asset import UnknownAsset
-from rotkehlchen.exchanges.margin import MARGIN_GROUP_PREFIX
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.data_issues.constants import OPEN_ISSUE_STATES, IssueKind
 from rotkehlchen.history.events.structures.base import HistoryBaseEntryType
@@ -600,26 +598,6 @@ def format_rule_label(rule_info: RuleInformation | None) -> str:
     if counterparty is not None:
         return f'{base} ({counterparty})'
     return base
-
-
-def is_internal_transfer_spend(
-        direction: str,
-        is_taxable: int,
-        proceeds: str | None,
-        taxfree_pnl: str | None,
-) -> bool:
-    """Whether an event_cost_basis row is the spend side of a non-taxable internal transfer.
-
-    `_CostBasisPass.transfer()` and principal-only ETH2 withdrawals write spend rows with
-    `is_taxable=0`, `proceeds=None`, `realized_pnl='0'`, and `taxfree_pnl=None`, whereas
-    non-taxable `_spend()` rows always write `taxfree_pnl='0'`.
-    """
-    return (
-        direction == CostBasisDirection.SPEND.value and
-        is_taxable == 0 and
-        proceeds is None and
-        taxfree_pnl is None
-    )
 
 
 def is_acquisition_or_transfer_row(is_taxable: int) -> bool:
@@ -1278,21 +1256,6 @@ def _ignores_accounting_rule(row: _SummaryRow) -> bool:
     )
 
 
-def is_builtin_cost_basis_event(
-        entry_type: HistoryBaseEntryType,
-        event_type: HistoryEventType,
-        asset_id: str,
-        group_identifier: str,
-) -> bool:
-    """Whether an event without a matching rule is handled by built-in cost-basis mechanics."""
-    return (
-        entry_type in BUILTIN_RULE_FREE_ENTRY_TYPES or
-        event_type in BUILTIN_RULE_FREE_EVENT_TYPES or
-        (event_type == HistoryEventType.MARGIN and group_identifier.startswith(MARGIN_GROUP_PREFIX)) or  # noqa: E501
-        asset_id == A_KFEE.identifier
-    )
-
-
 def _is_builtin_cost_basis_event(row: _SummaryRow) -> bool:
     return is_builtin_cost_basis_event(
         entry_type=row.entry_type,
@@ -1355,51 +1318,6 @@ def count_acquisitions_rows(
             return int(has_eth2_principal_spend) + int(has_eth2_cleanup_spend)
 
     return 1
-
-
-def resolve_cost_basis_row_rule(
-        rules: CostBasisRules,
-        *,
-        event_identifier: int,
-        event_type: HistoryEventType,
-        event_subtype: HistoryEventSubType,
-        counterparty: str | None,
-        basis_source: str | None,
-        position_disposal_amount: FVal | None = None,
-) -> RuleInformation | None:
-    """Resolve the rule used to price this row, including inferred staking rewards."""
-    if (
-        counterparty in (CPT_THEGRAPH, CPT_HARVEST_FINANCE) and
-        basis_source in (BasisSource.PRICE_ORACLE.value, BasisSource.ZERO_COST.value) and (
-            (event_type, event_subtype) == (
-                HistoryEventType.STAKING, HistoryEventSubType.REMOVE_ASSET,
-            ) or (
-                counterparty == CPT_THEGRAPH and
-                event_type == HistoryEventType.INFORMATIONAL and
-                event_subtype == HistoryEventSubType.NONE
-            )
-        )
-    ):
-        event_type, event_subtype = HistoryEventType.RECEIVE, HistoryEventSubType.REWARD
-
-    rule_info = rules.resolve_info(
-        event_identifier=event_identifier,
-        event_type=event_type,
-        event_subtype=event_subtype,
-        counterparty=counterparty,
-    )
-    if (
-        position_disposal_amount is not None and
-        event_subtype != HistoryEventSubType.PAYBACK_DEBT and
-        (rule_info is None or rule_info.rule.accounting_treatment is None)
-    ):
-        return rules.resolve_info(
-            event_identifier=None,
-            event_type=HistoryEventType.SPEND,
-            event_subtype=HistoryEventSubType.RETURN_WRAPPED,
-            counterparty=counterparty,
-        ) or rule_info
-    return rule_info
 
 
 def resolve_effective_rule_label(
