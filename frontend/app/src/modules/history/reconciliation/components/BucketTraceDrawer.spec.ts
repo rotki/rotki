@@ -187,6 +187,26 @@ describe('bucketTraceDrawer', () => {
     expect(summary.find('.text-rui-warning').exists()).toBe(false);
   });
 
+  it.each(['interest_index_missing', 'interest_anchor_unavailable'])(
+    'should leave the difference unavailable for %s',
+    async (reason) => {
+      fetchBucketTrace.mockResolvedValueOnce(traceResponse());
+      const wrapper = mountDrawer({
+        ...TARGET,
+        bucket: {
+          ...TARGET.bucket,
+          derivedBalance: bigNumberify('100'),
+          observedBalance: bigNumberify('105'),
+          reasons: ['observation_superseded', reason],
+        },
+      });
+      await flushPromises();
+
+      const summary = wrapper.get('[data-testid="bucket-trace-summary"]');
+      expect(summary.text()).toContain('data_issues.reconciliation.no_value');
+    },
+  );
+
   it('should render chronological trace rows with localized statuses, protocol label, mismatch tone, and event links', async () => {
     fetchBucketTrace.mockResolvedValueOnce(traceResponse({
       summary: { ...traceResponse().summary, rebasingAsset: true },

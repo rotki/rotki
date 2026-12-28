@@ -60,11 +60,16 @@ const {
 const amounts = computed<BucketAmounts>(() =>
   target ? amountsFor(target.bucket) : { accruedInterest: null, comparedAt: null, delta: null, derived: null, observed: null, observedAt: null });
 
-/** Signed observed minus expected difference, computed even while a bucket awaits re-checking. */
+/** A pending comparison can still show a difference when its expected balance is known. */
 const effectiveDelta = computed<BigNumber | null>(() => {
   const current = get(amounts);
   if (current.delta !== null)
     return current.delta;
+  if (target?.bucket.status === 'pending' && target.bucket.reasons.some(reason =>
+    reason === 'interest_index_missing' || reason === 'interest_anchor_unavailable',
+  )) {
+    return null;
+  }
   return current.derived !== null && current.observed !== null
     ? current.observed.minus(current.derived).minus(current.accruedInterest ?? 0)
     : null;
