@@ -60,16 +60,22 @@ const {
 const amounts = computed<BucketAmounts>(() =>
   target ? amountsFor(target.bucket) : { accruedInterest: null, comparedAt: null, delta: null, derived: null, observed: null, observedAt: null });
 
+const pendingInterest = computed<boolean>(() => {
+  const bucket = target?.bucket;
+  if (bucket?.status !== 'pending')
+    return false;
+
+  return bucket.accruesInterest ?? (
+    bucket.check?.accruedInterest != null
+    || bucket.reasons.some(reason => reason === 'interest_index_missing' || reason === 'interest_anchor_unavailable')
+  );
+});
+
 /** A pending comparison can still show a difference when its expected balance is known. */
 const effectiveDelta = computed<BigNumber | null>(() => {
   const current = get(amounts);
-  if (current.delta !== null)
+  if (current.delta !== null || get(pendingInterest))
     return current.delta;
-  if (target?.bucket.status === 'pending' && target.bucket.reasons.some(reason =>
-    reason === 'interest_index_missing' || reason === 'interest_anchor_unavailable',
-  )) {
-    return null;
-  }
   return current.derived !== null && current.observed !== null
     ? current.observed.minus(current.derived).minus(current.accruedInterest ?? 0)
     : null;
@@ -234,6 +240,7 @@ function eventTypeLabel(row: BucketTraceRow): string {
             v-if="effectiveDelta !== null && !effectiveDelta.isZero()"
             class="text-sm font-medium"
             :class="deltaToneClass"
+            data-testid="bucket-trace-difference"
             :amount="effectiveDelta"
             :asset="target.bucket.asset"
             signed

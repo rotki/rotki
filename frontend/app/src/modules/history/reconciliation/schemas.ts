@@ -61,6 +61,7 @@ const BucketStop = z.object({
 });
 
 export const ReconciliationBucket = z.object({
+  accruesInterest: z.boolean().optional(),
   protocol: z.string().nullable(),
   asset: z.string(),
   status: BucketStatus,

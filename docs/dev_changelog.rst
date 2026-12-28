@@ -26,6 +26,7 @@ Lending balance reconciliation
 
 Wallet reconciliation checks and current balance mismatch payloads can include
 ``accrued_interest`` for Aave v3 and Spark Lend. The difference excludes this interest.
+The bucket field ``accrues_interest`` identifies these positions even before a check is saved.
 The wallet observation stores the reserve index from the balance query. Checks store the
 adjustment separately from the historical balance.
 

@@ -118,6 +118,7 @@ class ReconciliationBucket:
     check: BucketBalanceCheck | None
     stop: BucketStop | None
     issue_kind: IssueKind | None = None
+    accrues_interest: bool = False
 
     @property
     def delta(self) -> FVal | None:
@@ -681,6 +682,7 @@ def get_reconciliation_report(  # one branch per scope rule
             check=check,
             stop=stop,
             issue_kind=issue_kind,
+            accrues_interest=wallet_evidence is not None and wallet_evidence.accrues_interest,
         )
 
     totals: dict[BucketStatus, int] = dict(ZERO_STATUS_COUNTS)

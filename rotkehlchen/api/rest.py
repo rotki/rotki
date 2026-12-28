@@ -4397,6 +4397,7 @@ class RestAPI:
         return {
             'protocol': bucket.protocol,
             'asset': bucket.asset,
+            'accrues_interest': bucket.accrues_interest,
             'status': bucket.status.value,
             'reasons': [reason.value for reason in bucket.reasons],
             'derived_balance': None if bucket.derived_balance is None else str(bucket.derived_balance),  # noqa: E501

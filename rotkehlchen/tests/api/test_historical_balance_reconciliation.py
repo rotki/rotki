@@ -215,6 +215,7 @@ def test_summary_counts_and_scoped_detail(rotkehlchen_api_server: APIServer) -> 
     assert reconciled['observed_balance'] == '5'
     assert reconciled['check']['derived_balance'] == '5'
     assert reconciled['check']['observed_balance'] == '5'
+    assert reconciled['accrues_interest'] is False
     assert reconciled['check']['accrued_interest'] is None
     assert reconciled['check']['delta'] == '0'
     assert reconciled['observed_at'] is not None
@@ -1050,6 +1051,7 @@ def test_accrued_interest_serialization_and_pending_reasons(
     missing_idx_bucket = _bucket(account, atoken_missing_idx.identifier)
     assert missing_idx_bucket['status'] == BucketStatus.PENDING
     assert BucketReason.INTEREST_INDEX_MISSING in missing_idx_bucket['reasons']
+    assert missing_idx_bucket['accrues_interest'] is True
     assert missing_idx_bucket['check'] is None
 
     missing_anchor_bucket = _bucket(account, atoken_missing_anchor.identifier)

@@ -90,6 +90,7 @@ describe('useBucketReconciliationApi', () => {
     server.use(http.get(ENDPOINT, () => HttpResponse.json(summaryBody([
       accountSummary({
         buckets: [{
+          accrues_interest: true,
           asset: 'eip155:1/erc20:0x0000000000000000000000000000000000000001',
           check: {
             accrued_interest: '5.25',
@@ -136,6 +137,7 @@ describe('useBucketReconciliationApi', () => {
 
     const response = await useBucketReconciliationApi().fetchSummary();
 
+    expect(response.accounts[0].buckets?.[0].accruesInterest).toBe(true);
     expect(response.accounts[0].buckets?.[0].check?.accruedInterest?.toFixed()).toBe('5.25');
     expect(response.accounts[0].buckets?.[1].check?.accruedInterest).toBeNull();
   });
