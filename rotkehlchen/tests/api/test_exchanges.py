@@ -1003,10 +1003,12 @@ def test_exchange_balances_with_no_exchange_connected(
 @pytest.mark.parametrize('number_of_eth_accounts', [0])
 @pytest.mark.parametrize('edit', [False, True])
 @pytest.mark.parametrize('futures', [False, True])
+@pytest.mark.parametrize('secret', ['invalid', 'bad!input', ''])
 def test_kraken_malformed_secret(
         rotkehlchen_api_server: APIServer,
         edit: bool,
         futures: bool,
+        secret: str,
 ) -> None:
     """Reject bad encoding before touching either the live or saved connection."""
     url = api_url_for(rotkehlchen_api_server, 'exchangesresource')
@@ -1018,29 +1020,46 @@ def test_kraken_malformed_secret(
         'api_secret': 'dGVzdA==',
     }
     if edit:
+        data.update(kraken_futures_api_key='prior', kraken_futures_api_secret='ZnV0dXJlcw==')
         with mock_validate_api_key_success(LOCATION_KRAKEN):
             data = {'identifier': _assert_connection_created(requests.put(url, json=data))}
 
-    data['api_key'] = 'updated'
+    with manager.database.conn.read_ctx() as cursor:
+        saved = DBConnections.get_all(cursor)
+        settings = DBConnections.get_settings(cursor, data['identifier']) if edit else {}
+
+    if not futures or secret:
+        data['api_key'] = 'updated'
     if futures:
-        data.update(kraken_futures_api_key='future', kraken_futures_api_secret='invalid')
+        data.update(kraken_futures_api_key='future', kraken_futures_api_secret=secret)
     else:
-        data['api_secret'] = 'invalid'
+        data['api_secret'] = secret
 
     with mock_validate_api_key_success(LOCATION_KRAKEN) as validate:
         response = (requests.patch if edit else requests.put)(url, json=data)
+    name = 'Kraken Futures' if futures else 'Kraken'
     assert_error_response(
         response=response,
-        contained_in_msg=f'Invalid base64 encoding for the Kraken{" Futures" if futures else ""} API secret',  # noqa: E501
+        contained_in_msg=(
+            f'Invalid base64 encoding for the {name} API secret' if secret else
+            f'The {name} API secret cannot be empty'
+        ),
         status_code=HTTPStatus.CONFLICT,
     )
     assert response.json()['cause'] == FailureCause.INVALID_INPUT
+    if secret:
+        assert secret not in response.json()['message']
     validate.assert_not_called()
+    with manager.database.conn.read_ctx() as cursor:
+        assert DBConnections.get_all(cursor) == saved
+        if edit:
+            assert DBConnections.get_settings(cursor, data['identifier']) == settings
     if edit:
         assert isinstance(exchange := manager.get_exchange(data['identifier']), Kraken)
         assert exchange.api_key == exchange.session.headers['API-Key'] == 'original'
         assert exchange.secret == b'test'
-        assert exchange.futures_api_key is exchange.futures_api_secret is None
+        assert exchange.futures_api_key == 'prior'
+        assert exchange.futures_api_secret == b'futures'
     else:
         assert len(manager.connected_exchanges) == 0
 

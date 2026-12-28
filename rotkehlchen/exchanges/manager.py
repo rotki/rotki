@@ -136,6 +136,8 @@ def _validate_kraken_secrets(
     for name, value in (('Kraken', secret), ('Kraken Futures', futures_secret)):
         if value is None:
             continue
+        if not value:
+            return f'The {name} API secret cannot be empty.'
         try:
             base64.b64decode(value, validate=True)
         except binascii.Error:
