@@ -635,10 +635,11 @@ class Bitget(ExchangeInterface, SignatureGeneratorMixin):
             end_ts: Timestamp,
     ) -> list[MarginPosition]:
         positions: list[MarginPosition] = []
-        now = ts_now()
-        effective_end_ts = Timestamp(min(end_ts, now))
-        earliest_ts = Timestamp(max(start_ts, now - BITGET_MAX_HISTORY_WINDOW))
-        if earliest_ts >= effective_end_ts:
+        # A re-query includes its last second, subject to Bitget's rolling history window.
+        now = ts_now_in_ms()
+        start_ms = max(ts_sec_to_ms(start_ts), now - BITGET_MAX_HISTORY_WINDOW * 1000)
+        end_ms = min(ts_sec_to_ms(end_ts) + 999, now)
+        if start_ms > end_ms:
             return positions
 
         for product_type in BITGET_PRODUCT_TYPES:
@@ -647,8 +648,8 @@ class Bitget(ExchangeInterface, SignatureGeneratorMixin):
                     '/api/v2/mix/position/history-position',
                     {
                         'productType': product_type,
-                        'startTime': ts_sec_to_ms(earliest_ts),
-                        'endTime': ts_sec_to_ms(effective_end_ts),
+                        'startTime': start_ms,
+                        'endTime': end_ms,
                     },
                     'positionId',
                 )

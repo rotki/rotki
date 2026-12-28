@@ -629,6 +629,38 @@ def test_query_margin_history(bitget_exchange: Bitget, migrated: bool) -> None:
         assert queue.saved_events == 2
 
 
+@pytest.mark.freeze_time('2025-01-02 00:00:00 GMT')
+@pytest.mark.parametrize('start', [1735603200, 1735689599])
+def test_requery_margin_history_last_second(bitget_exchange: Bitget, start: int) -> None:
+    """Re-querying through Dec 31 includes its last millisecond and no January positions."""
+    def positions(endpoint: str, options: dict[str, Any], id_key: str) -> list[dict[str, str]]:
+        assert endpoint == '/api/v2/mix/position/history-position'
+        if options['productType'] != 'USDT-FUTURES':
+            return []
+        return [
+            {
+                id_key: str(close), 'utime': str(close), 'ctime': '1735603200000',
+                'pnl': '4', 'marginCoin': 'USDT', 'symbol': 'ETHUSDT',
+            } for close in (1735689599999, 1735689600000)
+            if options['startTime'] <= close <= options['endTime']
+        ]
+
+    queue = HistoryEventQueue(bitget_exchange.db, 'requery', Timestamp(start))
+    with (
+        patch.object(bitget_exchange, 'query_online_history_events_into_queue'),
+        patch.object(bitget_exchange, '_paginated_query', side_effect=positions),
+    ):
+        bitget_exchange.requery_online_history_events_into_queue(
+            Timestamp(start), Timestamp(1735689599), queue,
+        )
+
+    with bitget_exchange.db.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            "SELECT timestamp, amount FROM history_events WHERE type='margin'",
+        ).fetchall() == [(1735689599999, '4')]
+        assert bitget_exchange.db.get_used_query_range(cursor, 'requery') is None
+
+
 @pytest.mark.freeze_time('2025-01-01 00:00:00 GMT')
 def test_query_margin_history_clamps_future_end(bitget_exchange: Bitget) -> None:
     with patch.object(bitget_exchange, '_paginated_query', return_value=[]) as query:
@@ -645,12 +677,26 @@ def test_query_margin_history_clamps_future_end(bitget_exchange: Bitget) -> None
         assert call.args[1]['endTime'] == ts_sec_to_ms(Timestamp(ts_now()))
 
 
+@pytest.mark.freeze_time('2025-01-01 00:00:00.500 GMT')
+def test_query_margin_history_partial_first_second(bitget_exchange: Bitget) -> None:
+    """Only the last half of the requested second is still inside the history window."""
+    with patch.object(bitget_exchange, '_paginated_query', return_value=[]) as query:
+        bitget_exchange.query_online_margin_history(
+            BITGET_LAUNCH_TS, (cutoff := Timestamp(ts_now() - BITGET_MAX_HISTORY_WINDOW)),
+        )
+
+    assert query.call_count == 3
+    for call in query.call_args_list:
+        assert call.args[1]['startTime'] == ts_sec_to_ms(cutoff) + 500
+        assert call.args[1]['endTime'] == ts_sec_to_ms(cutoff) + 999
+
+
 @pytest.mark.freeze_time('2025-01-01 00:00:00 GMT')
 def test_query_margin_history_before_available_range(bitget_exchange: Bitget) -> None:
     with patch.object(bitget_exchange, '_paginated_query') as query:
         assert bitget_exchange.query_online_margin_history(
             start_ts=BITGET_LAUNCH_TS,
-            end_ts=Timestamp(ts_now() - BITGET_MAX_HISTORY_WINDOW),
+            end_ts=Timestamp(ts_now() - BITGET_MAX_HISTORY_WINDOW - 1),
         ) == []
 
     query.assert_not_called()
