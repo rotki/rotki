@@ -23,7 +23,7 @@ import random
 import threading
 import time
 from collections import deque
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from enum import Enum, auto
 from functools import partial
 from pathlib import Path
@@ -849,7 +849,29 @@ class DBConnection:
             checkpoint()  # cancelled tasks should not keep waiting for the DB
 
     @contextmanager
-    def write_ctx(self, commit_ts: bool = False) -> Generator[DBCursor]:
+    def _disable_foreign_keys(self) -> Generator[None]:
+        """Suspend cascades under the write lock, outside the transaction on both sides."""
+        with self.cursor() as cursor:
+            if cursor.execute('PRAGMA foreign_keys').fetchone() == (0,):
+                yield
+                return
+
+            try:
+                cursor.execute('PRAGMA foreign_keys=OFF')
+                yield
+            finally:
+                # SQLite silently ignores foreign_keys changes inside a transaction.
+                if self._in_transaction():
+                    self.rollback()
+                cursor.execute('PRAGMA foreign_keys=ON')
+
+    @contextmanager
+    def write_ctx(
+            self,
+            commit_ts: bool = False,
+            *,
+            disable_foreign_keys: bool = False,
+    ) -> Generator[DBCursor]:
         """Opens a transaction to the database. This should be used kept open for
         as little time as possible.
 
@@ -862,11 +884,17 @@ class DBConnection:
                 (self.write_task_ident == current_id and self._in_transaction()) or
                 self.savepoint_task_ident == current_id
         ):  # this task already owns the transaction slot: nest via a savepoint
+            if disable_foreign_keys:
+                raise ContextError('Cannot disable foreign keys inside a transaction')
             with self.savepoint_ctx() as cursor:
                 yield cursor
                 return
 
-        with self._transaction_slot(), self.critical_section():
+        with (
+            self._transaction_slot(),
+            self.critical_section(),
+            self._disable_foreign_keys() if disable_foreign_keys else nullcontext(),
+        ):
             cursor = self.cursor()
             self.write_task_ident = current_id
             cursor.execute('BEGIN TRANSACTION')

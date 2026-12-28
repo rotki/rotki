@@ -224,3 +224,18 @@ def test_rollback_in_savepoints(conn: DBConnection):
     # again the savepoint should raise an error because we have already released it.
     with pytest.raises(rsqlite.OperationalError), conn.write_ctx() as write_cursor:
         write_cursor.execute("RELEASE SAVEPOINT 'mysave'")
+
+
+@pytest.mark.parametrize('enabled', [True, False])
+def test_suspend_foreign_keys(conn: DBConnection, enabled: bool) -> None:
+    """Only an outer write can change the pragma and it must restore the previous setting."""
+    with conn.cursor() as cursor:
+        cursor.execute(f'PRAGMA foreign_keys={int(enabled)}')
+
+    with conn.write_ctx(disable_foreign_keys=True) as cursor:
+        assert cursor.execute('PRAGMA foreign_keys').fetchone() == (0,)
+        with pytest.raises(ContextError, match='Cannot disable foreign keys'), conn.write_ctx(disable_foreign_keys=True):  # noqa: E501
+            pytest.fail('A nested transaction cannot change foreign key enforcement')
+
+    with conn.write_ctx() as cursor:
+        assert cursor.execute('PRAGMA foreign_keys').fetchone() == (int(enabled),)
