@@ -49,6 +49,7 @@ if TYPE_CHECKING:
 
     from rotkehlchen.chain.ethereum.decoding.decoder import EthereumTransactionDecoder
     from rotkehlchen.db.dbhandler import DBHandler
+    from rotkehlchen.globaldb.handler import GlobalDBHandler
 
 N_EVENTS = 1_000
 N_CUSTOMIZED_TXS = 1_000
@@ -383,6 +384,16 @@ def test_bucket_lots_spend_and_basis_remaining(
 
     result = benchmark(run)
     assert result > 0
+
+
+@pytest.mark.benchmark
+def test_hard_asset_reset(
+        benchmark: Callable,
+        globaldb: GlobalDBHandler,
+        database: DBHandler,
+) -> None:
+    """Replace the asset catalog and user identifiers from the packaged database."""
+    assert benchmark(globaldb.hard_reset_assets_list, user_db=database, force=True) == (True, '')
 
 
 @pytest.mark.benchmark

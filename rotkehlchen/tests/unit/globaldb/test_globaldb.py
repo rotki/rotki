@@ -532,7 +532,9 @@ def test_global_db_restore(globaldb, database):
                 ),
             ),
         )
-    status, _ = GlobalDBHandler().hard_reset_assets_list(database)
+    with patch.object(database, 'query_owned_assets', wraps=database.query_owned_assets) as query:
+        status, _ = GlobalDBHandler().hard_reset_assets_list(database)
+        query.assert_called_once()
     assert status is False
     with database.user_write() as write_cursor:
         write_cursor.execute(
