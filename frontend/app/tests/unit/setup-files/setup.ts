@@ -11,7 +11,7 @@ import consola, { type ConsolaReporter } from 'consola';
 import { HttpNetworkFrame } from 'msw/experimental';
 import { afterAll, afterEach, beforeAll, beforeEach, onTestFailed, vi } from 'vitest';
 import { computed, ref } from 'vue';
-import { beginSession } from '@/modules/core/session/session-lifecycle';
+import { beginSession, endSession } from '@/modules/core/session/session-lifecycle';
 import { server } from './server';
 import 'fake-indexeddb/auto';
 
@@ -222,7 +222,11 @@ beforeAll(() => {
   globalThis.ResizeObserver = ResizeObserverMock;
 });
 
-afterEach(() => server.resetHandlers());
+/* A pending request from a mounted component can reach the real backend once MSW closes. */
+afterEach(() => {
+  endSession();
+  server.resetHandlers();
+});
 
 afterAll(() => server.close());
 
