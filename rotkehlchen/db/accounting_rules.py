@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 from sqlcipher3 import dbapi2 as sqlcipher
 
 from rotkehlchen.accounting.cost_basis.swap_lookahead import IgnoredAwarePairLookup
+from rotkehlchen.accounting.cost_basis.uniswap import NFT_POOLS
 from rotkehlchen.accounting.types import EventAccountingRuleStatus
 from rotkehlchen.chain.evm.accounting.structures import (
     BaseEventSettings,
@@ -32,6 +33,7 @@ from rotkehlchen.history.events.structures.eth2 import EthStakingEvent
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.logging import RotkehlchenLogsAdapter
+from rotkehlchen.tasks.historical_balances import STAKING_REWARD_PROTOCOLS
 from rotkehlchen.utils.misc import get_chunks
 
 if TYPE_CHECKING:
@@ -79,8 +81,8 @@ class DBAccountingRules:
         """Mark the materialized cost basis as stale from the first event a rule change affects.
 
         A rule affects the events linked to it, and a rule of a type the events of that type
-        and subtype, whatever their counterparty. The rule of an event also decides whether it
-        pairs with the event after it, which is never earlier. Without either argument, as
+        and subtype, including exits that use a reward or position rule indirectly.
+        The rule also decides whether the event pairs with a later one. Without either argument, as
         for an import or reset, everything is stale. The balances are not affected by the rules.
         """
 
@@ -101,16 +103,30 @@ class DBAccountingRules:
                 ).fetchone()) is not None
             ]
             if (HistoryEventType.RECEIVE, HistoryEventSubType.REWARD) in event_keys:
-                # A delegation withdrawal or migration uses the reward rule without a reward event.
+                # Stake exits and Graph migrations can include a reward without a reward event.
+                placeholders = ','.join('?' * len(STAKING_REWARD_PROTOCOLS))
                 timestamps.append(write_cursor.execute(
                     'SELECT MIN(H.timestamp) FROM chain_events_info C '
                     'JOIN history_events H ON H.identifier=C.identifier '
-                    'WHERE C.counterparty=? AND ((H.type=? AND H.subtype=?) OR '
-                    '(H.type=? AND H.subtype=?))',
+                    f'WHERE (C.counterparty IN ({placeholders}) AND H.type=? AND H.subtype=?) '
+                    'OR (C.counterparty=? AND H.type=? AND H.subtype=?)',
                     (
-                        CPT_THEGRAPH, HistoryEventType.STAKING.serialize(),
+                        *STAKING_REWARD_PROTOCOLS, HistoryEventType.STAKING.serialize(),
                         HistoryEventSubType.REMOVE_ASSET.serialize(),
-                        HistoryEventType.INFORMATIONAL.serialize(), HistoryEventSubType.NONE.serialize(),  # noqa: E501
+                        CPT_THEGRAPH, HistoryEventType.INFORMATIONAL.serialize(),
+                        HistoryEventSubType.NONE.serialize(),
+                    ),
+                ).fetchone()[0])
+            if (HistoryEventType.SPEND, HistoryEventSubType.RETURN_WRAPPED) in event_keys:
+                # Partial withdrawals use the exit rule while the NFT stays in the wallet.
+                placeholders = ','.join('?' * len(NFT_POOLS))
+                timestamps.append(write_cursor.execute(
+                    'SELECT MIN(H.timestamp) FROM chain_events_info C '
+                    'JOIN history_events H ON H.identifier=C.identifier '
+                    f'WHERE C.counterparty IN ({placeholders}) AND H.type=? AND H.subtype=?',
+                    (
+                        *NFT_POOLS, HistoryEventType.WITHDRAWAL.serialize(),
+                        HistoryEventSubType.WITHDRAW_FROM_PROTOCOL.serialize(),
                     ),
                 ).fetchone()[0])
             if (min_ts := min((ts for ts in timestamps if ts is not None), default=None)) is None:

@@ -628,6 +628,46 @@ def test_partial_swap_withdrawal_pnl_summary_and_export(
     assert nft_disposals[0]['proceeds_eur'] == expected_proceeds
 
 
+@pytest.mark.parametrize('protocol', [CPT_UNISWAP_V3, CPT_UNISWAP_V4])
+def test_partial_withdrawal_rule_change(database, protocol):
+    """Collecting part of the position uses the exit rule without burning the NFT."""
+    join, _ = _legs(database, protocol)
+    partial = _update(protocol, JANUARY, '20')
+    _record_change(database, protocol, join[0], 1, 100)
+    _record_change(database, protocol, partial[0], 2, -25)
+    add_accounting_rule(
+        database, HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED, protocol,
+        taxable=False, accounting_treatment=TxAccountingTreatment.BASIS_TRANSFER,
+    )
+    seeds = []
+    for idx, asset in enumerate((A_DAI, A_USDC)):
+        seed = _share_transfer(HistoryEventType.RECEIVE, '50')
+        seed.timestamp, seed.asset = DECEMBER - 1000 - idx, asset
+        seeds.append(seed)
+
+    prices = {
+        (a, Timestamp(t // 1000)): 1
+        for a in (A_DAI, A_USDC)
+        for t in (DECEMBER - 1001, DECEMBER - 1000, DECEMBER, JANUARY)
+    }
+    run_cost_basis(
+        database, [*seeds, *join, *partial], price_map=prices, main_currency=A_EUR,
+        include_crypto2crypto=True, taxfree_after_period=-1, auto_create_profit_events=False,
+    )
+    add_accounting_rule(
+        database, HistoryEventType.SPEND, HistoryEventSubType.RETURN_WRAPPED, protocol,
+        taxable=True, accounting_treatment=TxAccountingTreatment.SWAP,
+    )
+    run_cost_basis(database, price_map=prices)
+    updated = query_pnl_report_summary(database, HistoryEventFilterQuery.make())
+    with database.user_write() as cursor:
+        mark_stale_from_ts(cursor, from_ts=0, include_balances=False)
+    run_cost_basis(database, price_map=prices)
+    replayed = query_pnl_report_summary(database, HistoryEventFilterQuery.make())
+    assert replayed['totals']['total_pnl'] == '15'
+    assert updated['totals']['total_pnl'] == replayed['totals']['total_pnl']
+
+
 def test_incremental_replay_non_stale_swap_increase(database):
     """Non-stale V3 SWAP increases restore persisted proceeds without live price queries."""
     join, burn = _legs(database, CPT_UNISWAP_V3)
