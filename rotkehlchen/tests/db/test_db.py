@@ -33,7 +33,7 @@ from rotkehlchen.constants.assets import (
     A_USD,
     A_USDC,
 )
-from rotkehlchen.constants.misc import USERSDIR_NAME
+from rotkehlchen.constants.misc import USERDB_NAME, USERSDIR_NAME
 from rotkehlchen.data_handler import DataHandler
 from rotkehlchen.db.addressbook import DBAddressbook
 from rotkehlchen.db.cache import DBCacheDynamic, DBCacheStatic
@@ -343,7 +343,7 @@ def test_add_remove_exchange(database: DBHandler) -> None:
 
 
 def test_export_import_db(data_dir: Path, username: str, sql_vm_instructions_cb: int) -> None:
-    """Create a DB, write some data and then after export/import confirm it's there"""
+    """Restore the exported balance and recover the last local edit from the safety copy."""
     msg_aggregator = MessagesAggregator()
     data = DataHandler(data_dir, msg_aggregator, sql_vm_instructions_cb)
     data.unlock(username, '123', create_new=True, resume_from_backup=False)
@@ -366,10 +366,48 @@ def test_export_import_db(data_dir: Path, username: str, sql_vm_instructions_cb:
     backup = data.decrypt_db(bytes(encoded_data))
     assert backup.legacy is False
     assert backup.last_modify_ts == 1700000000
-    data.restore_db(backup.user_db)
     with data.db.user_write() as cursor:
-        balances = data.db.get_manually_tracked_balances(cursor)
-    assert balances == [starting_balance]
+        data.db.edit_manually_tracked_balances(
+            cursor, [(local_balance := dataclasses.replace(starting_balance, amount=FVal(11)))],
+        )
+
+    data.restore_db(backup.user_db)
+    with data.db.conn.read_ctx() as cursor:
+        assert data.db.get_manually_tracked_balances(cursor) == [starting_balance]
+    recovery_copy, = data.db.user_data_dir.glob('rotkehlchen_db_*.backup')
+    data.logout()
+
+    (recovered_dir := data_dir / USERSDIR_NAME / 'recovered').mkdir()
+    recovery_copy.rename(recovered_dir / USERDB_NAME)
+    data.unlock('recovered', '123', create_new=False, resume_from_backup=False)
+    with data.db.conn.read_ctx() as cursor:
+        assert data.db.get_manually_tracked_balances(cursor) == [local_balance]
+    data.logout()
+
+
+def test_restore_aborts_on_local_backup_failure(
+        data_dir: Path,
+        username: str,
+        sql_vm_instructions_cb: int,
+) -> None:
+    data = DataHandler(data_dir, MessagesAggregator(), sql_vm_instructions_cb)
+    data.unlock(username, '123', create_new=True, resume_from_backup=False)
+    with tempfile.NamedTemporaryFile(suffix='.db', delete_on_close=False) as tempdbfile:
+        backup = data.db.export_unencrypted(tempdbfile).read_bytes()
+
+    with (
+        patch.object(data.db, 'import_unencrypted') as replace_db,
+        patch.object(
+            data.db.conn,
+            'vacuum_into',
+            side_effect=sqlcipher.OperationalError('disk full'),  # pylint: disable=no-member
+        ),
+        pytest.raises(OSError, match='Failed to back up the local database: disk full'),
+    ):
+        data.restore_db(backup)
+
+    replace_db.assert_not_called()
+    assert list(data.db.user_data_dir.glob('rotkehlchen_db_*.backup')) == []
     data.logout()
 
 
