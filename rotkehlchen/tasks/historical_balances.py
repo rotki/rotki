@@ -85,6 +85,7 @@ from rotkehlchen.history.data_issues.bucket_state import (
 from rotkehlchen.history.data_issues.constants import IssueKind, IssueState
 from rotkehlchen.history.data_issues.manager import (
     DataIssuesManager,
+    EventIssueKey,
     make_auto_remediation_attempt,
 )
 from rotkehlchen.history.data_issues.types import (
@@ -688,7 +689,6 @@ class Bucket(NamedTuple):
 
 type ModifiedBucketData = tuple[TimestampMS, int]
 type ModifiedBuckets = dict[Bucket, ModifiedBucketData]
-type EventIssueScope = tuple[str, str | None, str | None, str, int]
 type RebasingReconciliationPoints = dict[tuple[int, Bucket], int | None]
 
 
@@ -985,6 +985,7 @@ def _query_rebasing_balance(
 
 def _write_rebasing_issue(
         database: DBHandler,
+        active_rebasing_keys: set[EventIssueKey],
         event: HistoryBaseEntry,
         bucket: Bucket,
         block_number: int | None,
@@ -992,6 +993,7 @@ def _write_rebasing_issue(
 ) -> None:
     """Persist why a rebasing balance could not be verified."""
     assert event.identifier is not None, 'Processed history events should have identifiers'
+    active_rebasing_keys.add((*_bucket_key(bucket), event.identifier))
     issues_manager = DataIssuesManager(database)
     issue_id, issue_state = issues_manager.write_issue_with_state(
         kind=IssueKind.REBASING_TOKEN,
@@ -1123,11 +1125,11 @@ def process_historical_balances(
         # Ignoring the last parent can leave derived metrics with no event to replay.
         with database.user_write() as write_cursor:
             _write_metrics_batch(write_cursor, [], from_ts, first_batch_written=False)
-        DataIssuesManager(database).resolve_event_issues_except(
-            kind=IssueKind.NEGATIVE_BALANCE,
-            still_active_keys=set(),
-            from_ts=from_ts,
-        )
+        issues_manager = DataIssuesManager(database)
+        for kind in (IssueKind.NEGATIVE_BALANCE, IssueKind.REBASING_TOKEN):
+            issues_manager.resolve_event_issues_except(
+                kind=kind, still_active_keys=set(), from_ts=from_ts,
+            )
         _finalize_processing(
             database=database,
             modification_ts_at_start=modification_ts_at_start,
@@ -1200,7 +1202,7 @@ def process_historical_balances(
                 ))
 
     run_state = BucketRunState[Bucket](make_key=_bucket_key)
-    resolved_rebasing_events: list[EventIssueScope] = []
+    active_rebasing_keys: set[EventIssueKey] = set()
     first_batch_written, send_ws_every = False, msg_aggregator.how_many_events_per_ws(total_events)
 
     def ordered_events() -> Iterator[tuple[HistoryBaseEntry, BucketEffects]]:
@@ -1279,7 +1281,7 @@ def process_historical_balances(
                     metrics_batch=metrics_batch,
                     modified_buckets=modified_buckets,
                     run_state=run_state,
-                    resolved_rebasing_events=resolved_rebasing_events,
+                    active_rebasing_keys=active_rebasing_keys,
                     last_run_ts=last_run_ts,
                     rebasing_assets=rebasing_assets,
                     rebasing_reconciliation_points=rebasing_reconciliation_points,
@@ -1331,9 +1333,10 @@ def process_historical_balances(
 
         issues_manager = DataIssuesManager(database)
         issues_manager.resolve_superseded_negative_balance_issues(assets=rebasing_assets)
-        issues_manager.resolve_event_issues(
+        issues_manager.resolve_event_issues_except(
             kind=IssueKind.REBASING_TOKEN,
-            issues=resolved_rebasing_events,
+            still_active_keys=active_rebasing_keys,
+            from_ts=from_ts,
         )
         active_nb_stop_keys = {
             (location, location_label, protocol, asset, stop.event_identifier)
@@ -1770,7 +1773,7 @@ def _apply_to_buckets(
         metrics_batch: list[MetricRow],
         modified_buckets: ModifiedBuckets,
         run_state: BucketRunState[Bucket],
-        resolved_rebasing_events: list[EventIssueScope],
+        active_rebasing_keys: set[EventIssueKey],
         last_run_ts: Timestamp | None,
         rebasing_assets: frozenset[str],
         rebasing_reconciliation_points: RebasingReconciliationPoints,
@@ -1893,18 +1896,6 @@ def _apply_to_buckets(
                 bucket,
                 negative_balance_dust_threshold,
             )
-            if (
-                event.identifier is not None and
-                bucket.asset in rebasing_assets and
-                event.asset.identifier in rebasing_assets
-            ):
-                resolved_rebasing_events.append((
-                    bucket.location,
-                    bucket.location_label,
-                    bucket.protocol,
-                    bucket.asset,
-                    event.identifier,
-                ))
         if (
             bucket.asset in rebasing_assets and
             event.asset.identifier in rebasing_assets
@@ -1913,6 +1904,7 @@ def _apply_to_buckets(
             if new_balance < ZERO and not isinstance(event, EvmEvent):
                 _write_rebasing_issue(
                     database=database,
+                    active_rebasing_keys=active_rebasing_keys,
                     event=event,
                     bucket=bucket,
                     block_number=None,
@@ -1948,6 +1940,7 @@ def _apply_to_buckets(
                     if run_state.report_failure_once(bucket):
                         _write_rebasing_issue(
                             database=database,
+                            active_rebasing_keys=active_rebasing_keys,
                             event=negative_event,
                             bucket=bucket,
                             block_number=block_number,
@@ -1959,13 +1952,7 @@ def _apply_to_buckets(
                 assert onchain_balance is not None
                 assert negative_event.identifier is not None
                 run_state.reconcile(bucket)
-                resolved_rebasing_events.append((
-                    bucket.location,
-                    bucket.location_label,
-                    bucket.protocol,
-                    bucket.asset,
-                    negative_event.identifier,
-                ))
+                active_rebasing_keys.discard((*_bucket_key(bucket), negative_event.identifier))
                 metrics_batch.append((
                     event.identifier,
                     bucket.location,
