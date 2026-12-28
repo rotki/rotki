@@ -407,7 +407,17 @@ def test_pnl_validator_filters(rotkehlchen_api_server: APIServer, resource: str)
             status_code=HTTPStatus.BAD_REQUEST,
         )
 
-    for payload in (validators, {**validators, 'counterparties': ['eth2']}):
+    for index in (-1, str(2**63)):
+        assert_error_response(
+            response=requests.post(url, json={'validator_indices': [index]}),
+            contained_in_msg='Must be greater than or equal to 0 and less than or equal to',
+            status_code=HTTPStatus.BAD_REQUEST,
+        )
+
+    for payload in (
+        validators, {**validators, 'counterparties': ['eth2']},
+        {'validator_indices': [0, 2**63 - 1]},
+    ):
         assert (response := requests.post(url, json=payload)).status_code == HTTPStatus.OK, (
             response.text
         )

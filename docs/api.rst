@@ -14237,7 +14237,8 @@ PnL report summary of history events
    a missing price. Quantities include unpriced spends. For debt repayments the report
    counts the amount treated as an expense, excluding returned principal.
 
-   Realized PnL, summary and export queries reject validator indices combined with
+   Realized PnL, summary and export queries accept validator indices from 0 through
+   9223372036854775807 and reject validator indices combined with
    transaction references, addresses or counterparties other than ETH2.
 
    Doing a POST on this endpoint will return everything the PnL report page shows for the history events that match the given filter: the totals, their breakdown by category, asset, location and month, the settings and accounting rules that were applied, and whether the data behind them is complete. As with the realized PnL endpoint, the amounts are read from the materialized cost basis and are in the profit currency.

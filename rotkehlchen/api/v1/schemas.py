@@ -961,6 +961,11 @@ class PnlFilterSchema(HistoryEventFilterSchema):
     """The transaction query paths do not apply validator indices."""
     INCLUSIVE_END_SECOND: ClassVar[bool] = True
 
+    validator_indices = DelimitedOrNormalList(
+        fields.Integer(validate=validate.Range(min=0, max=2**63 - 1)),
+        load_default=None,
+    )
+
     @validates_schema
     def validate_validator_filters(self, data: dict[str, Any], **_kwargs: Any) -> None:
         if data['validator_indices'] and (

@@ -1298,6 +1298,7 @@ def test_data_issues_pnl_report_scope_includes_lineage_and_excludes_unrelated_ac
         ('{"from_timestamp":0}', 'without timestamp bounds'),
         ('{"unknown":1}', 'Unknown field'),
         ('{"entry_types":1}', "'values' key is missing"),
+        ('{"validator_indices":["9223372036854775808"]}', 'less than or equal to'),
         ('{"entry_types":{"values":[],"behaviour":[]}}', 'Behaviour must be either'),
     ):
         assert_error_response(
