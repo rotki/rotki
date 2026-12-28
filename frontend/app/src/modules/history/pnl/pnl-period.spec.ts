@@ -157,6 +157,14 @@ describe('pnl period helpers', () => {
       .toBe(`${expectedDeDate} – ${expectedDeRangeEnd} · UTC`);
   });
 
+  it('should ignore unrepresentable dates in custom links while keeping the valid bound', () => {
+    const from = parsePeriodQuery({ from: '0', to: '8640000000001', year: CUSTOM_YEAR }, '2025');
+    expect(serializePeriodQuery(from)).toEqual({ from: '0', year: CUSTOM_YEAR });
+
+    const to = parsePeriodQuery({ from: '9007199254740991', to: '1705000000', year: CUSTOM_YEAR }, '2025');
+    expect(serializePeriodQuery(to)).toEqual({ to: '1705000000', year: CUSTOM_YEAR });
+  });
+
   it('should parse, serialize, and merge route query parameters while preserving unrelated keys', () => {
     const midMay2025 = Date.UTC(2025, 4, 15, 0, 0, 0) / 1000;
     const period = (
