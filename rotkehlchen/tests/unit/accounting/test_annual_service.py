@@ -53,10 +53,15 @@ def test_annual_close_verifies_each_snapshot_once_before_writing(database: DBHan
 
     with patch.object(service, '_decode_revision', side_effect=observe):
         child = service.calculate_revision(database, inputs)
-        assert sorted(observed) == list(range(2020, 2024))
+        assert observed == [2023]
         observed.clear()
         service.approve_revision(database, child['identifier'])
-        assert sorted(observed) == list(range(2020, 2025))
+        assert observed == [2024, 2023]
+
+    with database.user_write() as cursor:
+        cursor.execute("UPDATE annual_close_revisions SET report_json=report_json || ' ' WHERE year=2020")  # noqa: E501
+    with pytest.raises(service.AnnualCloseConflict, match='changed since calculation'):
+        service.calculate_revision(database, {'year': 2025, 'parent_id': child['identifier']})
 
 
 @pytest.mark.parametrize('change_parent', [True, False])

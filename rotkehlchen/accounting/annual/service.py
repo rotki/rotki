@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from decimal import DecimalException
 from hashlib import sha256
 from threading import Lock
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, NamedTuple
 from weakref import WeakKeyDictionary
 
 from rotkehlchen.accounting.annual import engine
@@ -547,6 +547,20 @@ def _restore_history_checks(report: dict[str, Any], checks: list[HistoryCheck]) 
         ]
 
 
+class _Ancestors(NamedTuple):
+    """Only sealed, approved revisions older than the next immediate opening."""
+
+    seals: tuple[tuple[int, tuple[Any, ...]], ...] = ()
+    checks: tuple[HistoryCheck, ...] = ()
+    sources: frozenset[str] = frozenset()
+
+
+class _VerifiedChain(NamedTuple):
+    state: tuple[int, int]
+    verified: frozenset[HistoryCheck]
+    ancestors: _Ancestors
+
+
 def _read_parent(
         cursor: DBCursor,
         year: int,
@@ -554,9 +568,19 @@ def _read_parent(
         seals: dict[int, tuple[Any, ...]],
         recognized: set[str],
         checks: list[HistoryCheck],
+        cached: _VerifiedChain | None,
 ) -> dict[str, Any]:
-    """Validate ancestors one at a time, retaining only their source identifiers."""
-    for ancestor in reversed(_parent_chain(cursor, year, parent_id)):
+    """Always reconcile the immediate parent. Reuse an unchanged approved prefix."""
+    chain = _parent_chain(cursor, year, parent_id)
+    if cached is not None and tuple(reversed(chain[1:])) == tuple(
+        identifier for identifier, _ in cached.ancestors.seals
+    ):
+        seals.update(cached.ancestors.seals)
+        checks.extend(cached.ancestors.checks)
+        recognized.update(cached.ancestors.sources)
+        chain = [parent_id]
+
+    for ancestor in reversed(chain):
         detail = _decode_revision(
             _revision_row(cursor, ancestor), check_journal=ancestor == parent_id, seals=seals,
         )
@@ -582,21 +606,19 @@ def _writer_state(connection: DBConnection) -> tuple[int, int]:
 
 # Keep one verified chain per open writer. Any unrelated row change, including a trigger
 # or a rolled-back edit, or a commit on another connection makes this a cache miss.
-_verified_chains: WeakKeyDictionary[
-    DBConnection, tuple[tuple[int, int], frozenset[HistoryCheck]],
-] = WeakKeyDictionary()
+_verified_chains: WeakKeyDictionary[DBConnection, _VerifiedChain] = WeakKeyDictionary()
 _chain_lock: Final = Lock()
 
 
-def _verified_ancestors(
+def _verified_chain(
         connection: DBConnection,
         state: tuple[int, int],
-) -> frozenset[HistoryCheck]:
+) -> _VerifiedChain | None:
     with _chain_lock:
         cached = _verified_chains.get(connection)
-    if cached is None or cached[0] != state or connection.transaction_lock.locked():
-        return frozenset()
-    return cached[1]
+    if cached is None or cached.state != state or connection.transaction_lock.locked():
+        return None
+    return cached
 
 
 def _remember_chain(
@@ -604,6 +626,7 @@ def _remember_chain(
         state: tuple[int, int],
         checks: frozenset[HistoryCheck],
         revision_rows: int,
+        ancestors: _Ancestors,
 ) -> None:
     # user_write also writes last_write_ts. Never advance past any other write.
     expected = (state[0] + revision_rows + 1, state[1])
@@ -612,7 +635,7 @@ def _remember_chain(
         _writer_state(connection) == expected
     ):
         with _chain_lock:
-            _verified_chains[connection] = expected, checks
+            _verified_chains[connection] = _VerifiedChain(expected, checks, ancestors)
 
 
 def _recheck_parents(
@@ -658,6 +681,7 @@ def calculate_revision(
         raise InputError('Annual close checksums cannot be supplied by the caller')
     previous = None
     changes = _writer_state(database.conn)
+    cached = _verified_chain(database.conn, changes)
     seals: dict[int, tuple[Any, ...]] = {}
     recognized: set[str] = set()
     checks: list[HistoryCheck] = []
@@ -669,7 +693,9 @@ def calculate_revision(
                     (parent_id, inputs['year'] - 1),
             ).fetchone() is None:
                 raise InputError('parent_id must identify an approved close for the previous year')
-            previous = _read_parent(cursor, inputs['year'], parent_id, seals, recognized, checks)
+            previous = _read_parent(
+                cursor, inputs['year'], parent_id, seals, recognized, checks, cached,
+            )
 
     inputs_json = json.dumps(inputs, separators=(',', ':'))
     report = engine.calculate(database=database, inputs=inputs, previous=previous)
@@ -684,7 +710,7 @@ def calculate_revision(
                 'message': 'Already recognized in a linked year. Reconcile the earlier close '
                 'or exclude the duplicate entry.',
             })
-    verified = _verified_ancestors(database.conn, changes)
+    verified = cached.verified if cached else frozenset()
     writer_busy = database.conn.transaction_lock.locked()
     if 'opening_change_reason' in inputs:
         report['reconciled_history'] = [
@@ -764,7 +790,10 @@ def calculate_revision(
         )
         before_commit()  # A cancellation during serialization must roll back the reserved ID too.
 
-    _remember_chain(cursor.connection, changes, verified, revision_rows=2)
+    _remember_chain(
+        cursor.connection, changes, verified, revision_rows=2,
+        ancestors=cached.ancestors if cached else _Ancestors(),
+    )
     return summary | {'inputs': inputs, 'report': report}
 
 
@@ -829,9 +858,12 @@ def _verified_write(
                     changes = counter.state(cursor.connection)
                 writer_busy = False
             pending = checks
-            if attempt == 0 and len(checks) > 1:
-                verified = _verified_ancestors(database.conn, changes)
-                pending = [check for check in checks[:-1] if check not in verified] + checks[-1:]
+            if attempt == 0 and len(checks) > 1 and (
+                cached := _verified_chain(database.conn, changes)
+            ) is not None:
+                pending = [
+                    check for check in checks[:-1] if check not in cached.verified
+                ] + checks[-1:]
             _verify_history(database, pending)
             try:
                 with _revision_write(database, access) as cursor:
@@ -863,13 +895,18 @@ def approve_revision(
         if detail['approved']:
             raise AnnualCloseConflict(f'Annual close revision {identifier} is already approved')
         if detail['parent_id'] is not None:
-            _read_parent(cursor, detail['year'], detail['parent_id'], seals, recognized, checks)
+            _read_parent(
+                cursor, detail['year'], detail['parent_id'], seals, recognized, checks,
+                _verified_chain(database.conn, changes),
+            )
             if any(
                 key in recognized
                 for key, _ in recognized_sources(detail['report'], detail['inputs'])
             ):
                 raise AnnualCloseConflict('A linked year already recognized this entry')
 
+    # A replacement opening reconciles earlier history only for its own descendants.
+    ancestors = _Ancestors(tuple(seals.items()), tuple(checks), frozenset(recognized))
     _restore_history_checks(detail['report'], checks)
     checks.append(HistoryCheck.from_revision(detail))
     if any(check.version != engine.HISTORY_VERSION for check in checks):
@@ -904,6 +941,8 @@ def approve_revision(
         if cursor.rowcount != 1:
             raise AnnualCloseConflict(f'Annual close revision {identifier} is already approved')
 
-    _remember_chain(cursor.connection, verified_state, frozenset(checks), revision_rows=1)
+    _remember_chain(
+        cursor.connection, verified_state, frozenset(checks), revision_rows=1, ancestors=ancestors,
+    )
     detail['approved'] = True
     return detail
