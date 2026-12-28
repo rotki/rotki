@@ -5,7 +5,7 @@ import type { HistoryEventRequestPayload } from '@/modules/history/events/reques
 import { type HistoryEventEntryType, toSnakeCase, type Writeable } from '@rotki/common';
 import { get, set } from '@vueuse/shared';
 import { computed, type ComputedRef, type MaybeRefOrGetter, type Ref, toValue } from 'vue';
-import { type LocationQuery, RouterLocationLabelsSchema } from '@/modules/core/table/route';
+import { locationLabelQuery, type LocationQuery, RouterLocationLabelsSchema } from '@/modules/core/table/route';
 import { OverlayMode, parseOverlayMode } from '@/modules/history/balances/use-accounting-overlay';
 import { useEventActionPicker } from '@/modules/history/events/action-picker/use-event-action-picker';
 import { isValidHistoryEventState } from '@/modules/history/events/mapping/use-history-event-state-mapping';
@@ -200,7 +200,7 @@ export function buildHistoryEventSources({
               }
             : {}),
           ...(get(inclusiveEndSecond) ? { inclusiveEndSecond: 'true' } : {}),
-          locationLabels: get(usedLocationLabels),
+          ...locationLabelQuery(get(usedLocationLabels)),
           missingAcquisitionIdentifier: get(missingAcquisitionFromQuery)?.join(','),
           // 'none' never lands in the URL, where it would be stripped as an empty value anyway.
           ...(get(overlayMode) === OverlayMode.NONE ? {} : { overlay: get(overlayMode) }),

@@ -6,7 +6,7 @@ import { get } from '@vueuse/shared';
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { type LocationQueryRaw, useRouter } from 'vue-router';
-import { PnlEventFilters } from '@/modules/history/pnl/pnl-filters';
+import { PnlEventFilters, pnlFilterQuery } from '@/modules/history/pnl/pnl-filters';
 import { ALL_TIME_YEAR, CUSTOM_YEAR, getQuarterUtcBounds, serializePeriodQuery } from '@/modules/history/pnl/pnl-period';
 import { usePnlReviewStore } from '@/modules/history/pnl/use-pnl-review-store';
 import { Quarter } from '@/modules/settings/types/frontend-settings';
@@ -57,7 +57,7 @@ async function backToReport(): Promise<void> {
   const events = get(reportFilters);
   if (!events)
     return;
-  const query = getReturnQuery({ ...events, fromTimestamp, toTimestamp }) ?? { ...periodQuery(review.scope), ...events };
+  const query = getReturnQuery({ ...events, fromTimestamp, toTimestamp }) ?? { ...periodQuery(review.scope), ...pnlFilterQuery(events) };
   await router.push({ name: '/history/pnl/', query });
 }
 </script>

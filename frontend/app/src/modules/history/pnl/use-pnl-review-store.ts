@@ -3,7 +3,7 @@ import type { PnlReportSummary, PnlSummaryFilter } from '@/modules/history/pnl/t
 import { get, set } from '@vueuse/shared';
 import { acceptHMRUpdate, defineStore } from 'pinia';
 import { shallowRef } from 'vue';
-import { PnlEventFilters, pnlFilterKey } from '@/modules/history/pnl/pnl-filters';
+import { PnlEventFilters, pnlFilterKey, pnlFilterQuery } from '@/modules/history/pnl/pnl-filters';
 import { type PnlPeriodState, resolvePeriodFilter, serializePeriodQuery } from '@/modules/history/pnl/pnl-period';
 
 interface PnlReview {
@@ -60,7 +60,7 @@ export const usePnlReviewStore = defineStore('history/pnl-review', () => {
     const current = reviewForPeriod(filter);
     if (!current)
       return undefined;
-    return { ...serializePeriodQuery(current.period), ...PnlEventFilters.parse(current.filter) };
+    return { ...serializePeriodQuery(current.period), ...pnlFilterQuery(PnlEventFilters.parse(current.filter)) };
   }
 
   function dismiss(): void {

@@ -1,5 +1,6 @@
 import { makePnlBreakdownRow } from '@test/fixtures/pnl-report';
-import { describe, expect, it } from 'vitest';
+import { assert, describe, expect, it } from 'vitest';
+import { RouterLocationLabelsSchema } from '@/modules/core/table/route';
 import {
   buildBreakdownInspectRoute,
   buildCostBasisEventsRoute,
@@ -21,6 +22,12 @@ describe('pnl-breakdown-helpers', () => {
     })).toMatchObject({
       query: { asset: 'ETH', counterparties: ['gas'], location: 'arbitrum_one', locationLabels: ['alice'] },
     });
+  });
+
+  it('should keep the report account intact when inspecting an asset', () => {
+    const route = buildBreakdownInspectRoute({ locationLabels: ['Day, two'], rowKey: 'ETH', tab: PnlBreakdownTab.ASSET });
+    assert(typeof route !== 'string');
+    expect(RouterLocationLabelsSchema.parse(route.query)).toEqual({ locationLabels: ['Day, two'] });
   });
 
   it('should identify known PnL event categories and reject unknown strings', () => {

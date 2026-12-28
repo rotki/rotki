@@ -1,5 +1,6 @@
 import type { RouteLocationRaw } from 'vue-router';
 import { type MessageKey, msg } from '@/message-key';
+import { locationLabelQuery } from '@/modules/core/table/route';
 import { OverlayMode } from '@/modules/history/balances/use-accounting-overlay';
 import { HistoryEventFilterKeys } from '@/modules/history/events/history-event-filter-keys';
 import { formatUtcMonth } from '@/modules/history/pnl/pnl-period';
@@ -207,11 +208,13 @@ export function buildCostBasisEventsRoute({
   fromTimestamp,
   location,
   locationLabel,
+  locationLabels,
   toTimestamp,
   ...events
 }: CostBasisEventsRouteOptions): RouteLocationRaw {
   const query: Record<string, string | string[]> = {
     ...events,
+    ...locationLabelQuery(locationLabel ?? locationLabels),
     overlay: OverlayMode.COST_BASIS,
   };
 
@@ -225,8 +228,6 @@ export function buildCostBasisEventsRoute({
     query[HistoryEventFilterKeys.ASSET] = asset;
   if (location !== undefined)
     query[HistoryEventFilterKeys.LOCATION] = location;
-  if (locationLabel)
-    query.locationLabels = locationLabel;
   if (eventTypes !== undefined)
     query[HistoryEventFilterKeys.EVENT_TYPE] = eventTypes;
   if (eventSubtype !== undefined)
