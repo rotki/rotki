@@ -813,20 +813,16 @@ def _assert_resume_from_stale_timestamp(
         messages_aggregator: MessagesAggregator,
         expected_from_ts: int,
 ) -> None:
-    """Assert stale balances resume from the stored timestamp and clear both cache markers.
-
-    The helper reads the tuple returned by _get_stale_cache_values(), where the first item is
-    expected_from_ts: the expected recalculation start timestamp stored in the stale marker.
-    The second item is the marker modification timestamp. After processing, both tuple items
-    are expected to be None.
-    """
-    assert _get_stale_cache_values(database)[0] == expected_from_ts
+    """Replaying the stale range clears its start but keeps the history revision."""
+    stale_from, revision = _get_stale_cache_values(database)
+    assert stale_from == expected_from_ts
+    assert revision is not None
     process_historical_balances(
         database=database,
         msg_aggregator=messages_aggregator,
         from_ts=TimestampMS(expected_from_ts),
     )
-    assert _get_stale_cache_values(database) == (None, None)
+    assert _get_stale_cache_values(database) == (None, revision)
 
 
 def test_process_historical_balances_clears_stale_marker(
@@ -1000,6 +996,7 @@ def test_edit_history_event_notes_only_does_not_mark_balances_stale(
         )) is not None
     process_historical_balances(database, messages_aggregator)
 
+    assert (revision := _get_stale_cache_values(database)[1]) is not None
     event.identifier = event_id
     event.notes = 'Only notes changed'
     with database.user_write() as write_cursor:
@@ -1009,7 +1006,7 @@ def test_edit_history_event_notes_only_does_not_mark_balances_stale(
             mapping_state=HistoryMappingState.CUSTOMIZED,
         )
 
-    assert _get_stale_cache_values(database) == (None, None)
+    assert _get_stale_cache_values(database) == (None, revision)
 
 
 def test_has_unprocessed_events(
@@ -6032,14 +6029,16 @@ def test_profit_adjustment_rechecks_scheduled_range(database: DBHandler, raw_del
             cursor.execute('DELETE FROM history_events WHERE identifier=?', (earlier,))
     else:
         assert events_db.delete_history_events_by_identifier([earlier], force_delete=True) is None
-    assert _get_stale_cache_values(database)[0] == 3000
+    stale_from, revision = _get_stale_cache_values(database)
+    assert stale_from == 3000
+    assert revision is not None
 
     assert process_historical_balances(
         database=database,
         msg_aggregator=database.msg_aggregator,
         from_ts=TimestampMS(scheduled),
     ) is True
-    assert _get_stale_cache_values(database) == (None, None)
+    assert _get_stale_cache_values(database) == (None, revision)
     with database.conn.read_ctx() as cursor:
         assert cursor.execute(
             'SELECT type, subtype, amount FROM history_events WHERE timestamp=5000',

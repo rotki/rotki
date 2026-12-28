@@ -1577,10 +1577,11 @@ def _finalize_processing(
                 )
             return
 
+        # Keep the modification revision so investigations can distinguish histories
+        # processed in the same second. Only the range start schedules another replay.
         write_cursor.execute(
-            'DELETE FROM key_value_cache WHERE name IN (?, ?)',
-            (DBCacheStatic.STALE_BALANCES_FROM_TS.value,
-             DBCacheStatic.STALE_BALANCES_MODIFICATION_TS.value),
+            'DELETE FROM key_value_cache WHERE name=?',
+            (DBCacheStatic.STALE_BALANCES_FROM_TS.value,),
         )
 
 
