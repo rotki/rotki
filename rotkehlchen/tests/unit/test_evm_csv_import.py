@@ -118,6 +118,16 @@ def _receipt(tx_hash: EVMTxHash = HASH) -> dict[str, Any]:
     }
 
 
+def _transfer_log(index: int, amount: int) -> dict[str, Any]:
+    return {
+        'logIndex': index, 'address': A_USDC.resolve_to_evm_token().evm_address,
+        'data': '0x' + amount.to_bytes(32).hex(),
+        'topics': ['0x' + topic.hex() for topic in (
+            ERC20_OR_ERC721_TRANSFER, address_to_bytes32(OTHER), address_to_bytes32(ACCOUNT),
+        )],
+    }
+
+
 @pytest.fixture(autouse=True)
 def _no_remote_caches():
     with patch_decoder_reload_data():
@@ -361,13 +371,7 @@ def test_csv_discovery_and_retry(ethereum_manager: EthereumManager) -> None:
     second = make_evm_tx_hash()
     data = (TOKEN_HEADER + TOKEN_ROW * 2 + TOKEN_ROW.replace(str(HASH), str(second))).encode()
     receipt = _receipt()
-    receipt['logs'] = [{
-        'logIndex': index, 'address': A_USDC.resolve_to_evm_token().evm_address,
-        'data': '0x' + amount.to_bytes(32).hex(),
-        'topics': ['0x' + topic.hex() for topic in (
-            ERC20_OR_ERC721_TRANSFER, address_to_bytes32(OTHER), address_to_bytes32(ACCOUNT),
-        )],
-    } for index, amount in enumerate((1234567, 42))]
+    receipt['logs'] = [_transfer_log(0, 1234567), _transfer_log(1, 42)]
     manager = ethereum_manager
     db = manager.transactions.database
     importer = EvmTransactionsImporter(manager, ACCOUNT)
@@ -1033,9 +1037,11 @@ def test_csv_mid_file_error_accounting_redaction_and_page_limit() -> None:
 
 
 @pytest.mark.parametrize('ethereum_accounts', [[ACCOUNT]])
-@pytest.mark.parametrize('field', ['type', 'logIndex', 'nonce', 'authorization', 'blockNumber'])
-def test_csv_rpc_integer_overflow(ethereum_manager: EthereumManager, field: str) -> None:
-    """One out-of-range RPC integer must not roll back the other parents in the batch."""
+@pytest.mark.parametrize('field', [
+    'type', 'logIndex', 'sequenceIndex', 'nonce', 'authorization', 'blockNumber', 'boolean',
+])
+def test_csv_invalid_rpc_integer(ethereum_manager: EthereumManager, field: str) -> None:
+    """One invalid RPC integer must not roll back the other parents in the batch."""
     overflow = 2**63
     tx = EvmTransaction(**_parent())
     receipt = _receipt()
@@ -1043,6 +1049,10 @@ def test_csv_rpc_integer_overflow(ethereum_manager: EthereumManager, field: str)
         receipt['type'] = hex(overflow)
     elif field == 'logIndex':
         receipt['logs'] = [{'logIndex': overflow, 'address': ROUTER, 'data': '0x', 'topics': []}]
+    elif field == 'sequenceIndex':
+        receipt['logs'] = [_transfer_log(overflow - 1, 1234567)]
+    elif field == 'boolean':
+        receipt['type'] = True
     elif field == 'nonce':
         tx = replace(tx, nonce=overflow)
     elif field == 'authorization':
