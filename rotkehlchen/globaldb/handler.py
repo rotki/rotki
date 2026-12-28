@@ -2486,13 +2486,15 @@ class GlobalDBHandler:
                             # Copy assets
                             write_cursor.switch_foreign_keys('OFF')
                             write_cursor.execute('INSERT INTO assets SELECT * FROM clean_db.assets;')  # noqa: E501
+                            write_cursor.execute(
+                                'INSERT INTO asset_flags SELECT * FROM clean_db.asset_flags',
+                            )
                             write_cursor.execute('INSERT INTO evm_tokens SELECT * FROM clean_db.evm_tokens;')  # noqa: E501
                             write_cursor.execute('INSERT INTO solana_tokens SELECT * FROM clean_db.solana_tokens;')  # noqa: E501
                             if clean_db_has_hyperliquid_tokens:
                                 write_cursor.execute('INSERT INTO hyperliquid_tokens SELECT * FROM clean_db.hyperliquid_tokens;')  # noqa: E501
                             write_cursor.execute('INSERT INTO underlying_tokens_list SELECT * FROM clean_db.underlying_tokens_list;')  # noqa: E501
                             write_cursor.execute('INSERT INTO common_asset_details SELECT * FROM clean_db.common_asset_details;')  # noqa: E501
-                            write_cursor.execute('INSERT INTO asset_flags SELECT * FROM clean_db.asset_flags')  # noqa: E501
                             write_cursor.execute('INSERT INTO asset_collections SELECT * FROM clean_db.asset_collections')  # noqa: E501
                             write_cursor.execute('INSERT INTO multiasset_mappings SELECT * FROM clean_db.multiasset_mappings')  # noqa: E501
                             self._invalidate_pool_import_checkpoints(write_cursor)
