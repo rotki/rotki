@@ -224,7 +224,10 @@ function buildFrontendCommand(): string {
     return `tsx scripts/serve.ts --web --no-open --port ${FRONTEND_PORT}`;
 
   const preview = `vite preview --port ${FRONTEND_PORT} --strictPort`;
-  return process.env.CI || shard > 0 ? preview : `pnpm run build:app --mode e2e && ${preview}`;
+  if (shard > 0)
+    return `${preview} --bypass-lock`;
+
+  return process.env.CI ? preview : `pnpm run build:app --mode e2e && ${preview}`;
 }
 
 const frontendCommand = buildFrontendCommand();
