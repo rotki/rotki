@@ -24,7 +24,6 @@ from rotkehlchen.accounting.cost_basis.report import (
     is_valid_csv_delimiter,
 )
 from rotkehlchen.accounting.structures.balance import BalanceType
-from rotkehlchen.accounting.types import SchemaEventType
 from rotkehlchen.assets.asset import (
     Asset,
     AssetWithNameAndType,
@@ -95,7 +94,6 @@ from rotkehlchen.db.filtering import (
     InternalTxConflictsFilterQuery,
     NFTFilterQuery,
     PaginatedFilterQuery,
-    ReportDataFilterQuery,
     SolanaEventFilterQuery,
     UserNotesFilterQuery,
     is_valid_order_by_attribute,
@@ -1040,6 +1038,7 @@ class AnnualCloseSettlementSchema(Schema):
     currency = fields.String(required=True, validate=_ANNUAL_CLOSE_KEY)
     amount = fields.String(required=True, validate=_ANNUAL_CLOSE_DECIMAL)
     booked_eur = fields.String(required=True, validate=_ANNUAL_CLOSE_DECIMAL)
+    allocated_eur = fields.String(validate=_ANNUAL_CLOSE_DECIMAL)
     fee_booked = fields.Raw(required=True, validate=_ANNUAL_CLOSE_BOOL)
     review_reason = fields.String(validate=_ANNUAL_CLOSE_KEY)
 
@@ -2277,7 +2276,6 @@ class ModifiableSettingsSchema(Schema):
         ),
         load_default=None,
     )
-    calculate_past_cost_basis = fields.Bool(load_default=None)
     display_date_in_localtime = fields.Bool(load_default=None)
     current_price_oracles = fields.List(
         CurrentPriceOracleField,
@@ -2295,8 +2293,6 @@ class ModifiableSettingsSchema(Schema):
         validate=_validate_indexers_list,
         load_default=None,
     )
-    pnl_csv_with_formulas = fields.Bool(load_default=None)
-    pnl_csv_have_summary = fields.Bool(load_default=None)
     ssf_graph_multiplier = fields.Integer(
         strict=True,
         validate=webargs.validate.Range(
@@ -2369,7 +2365,6 @@ class ModifiableSettingsSchema(Schema):
     auto_delete_calendar_entries = fields.Boolean(load_default=None)
     auto_create_calendar_reminders = fields.Boolean(load_default=None)
     auto_create_profit_events = fields.Boolean(load_default=None)
-    use_asset_collections_in_cost_basis = fields.Boolean(load_default=None)
     wallet_based_cost_tracking = fields.Boolean(load_default=None)
     annual_close_enabled = fields.Boolean(load_default=None)
     ask_user_upon_size_discrepancy = fields.Boolean(load_default=None)
@@ -2477,14 +2472,11 @@ class ModifiableSettingsSchema(Schema):
             submit_usage_analytics=data['submit_usage_analytics'],
             active_modules=data['active_modules'],
             btc_derivation_gap_limit=data['btc_derivation_gap_limit'],
-            calculate_past_cost_basis=data['calculate_past_cost_basis'],
             display_date_in_localtime=data['display_date_in_localtime'],
             historical_price_oracles=data['historical_price_oracles'],
             evm_indexers_order=data['evm_indexers_order'],
             default_evm_indexer_order=data['default_evm_indexer_order'],
             current_price_oracles=data['current_price_oracles'],
-            pnl_csv_with_formulas=data['pnl_csv_with_formulas'],
-            pnl_csv_have_summary=data['pnl_csv_have_summary'],
             ssf_graph_multiplier=data['ssf_graph_multiplier'],
             non_syncing_exchanges=data['non_syncing_exchanges'],
             evmchains_to_skip_detection=data['evmchains_to_skip_detection'],
@@ -2513,7 +2505,6 @@ class ModifiableSettingsSchema(Schema):
             negative_balance_dust_threshold=FVal(data['negative_balance_dust_threshold']) if data['negative_balance_dust_threshold'] is not None else None,  # noqa: E501
             suppress_missing_key_msg_services=data['suppress_missing_key_msg_services'],
             auto_create_profit_events=data['auto_create_profit_events'],
-            use_asset_collections_in_cost_basis=data['use_asset_collections_in_cost_basis'],
             wallet_based_cost_tracking=data['wallet_based_cost_tracking'],
             annual_close_enabled=data['annual_close_enabled'],
             internal_txs_to_repull=data['internal_txs_to_repull'],
@@ -2993,85 +2984,6 @@ class AsyncFilePathSchema(AsyncQueryArgumentSchema):
             data['filepath'] = Path(tmpfilepath)
 
         return data
-
-
-class HistoryProcessingExportSchema(AsyncDirectoryPathSchema, TimestampRangeSchema):
-    """Schema for exporting history events"""
-
-
-class AccountingReportsSchema(Schema):
-    report_id = fields.Integer(load_default=None)
-
-    def __init__(self, required_report_id: bool):
-        super().__init__()
-        self.required_report_id = required_report_id
-
-    @validates_schema
-    def validate_accounting_reports_schema(
-            self,
-            data: dict[str, Any],
-            **_kwargs: Any,
-    ) -> None:
-        if self.required_report_id and data['report_id'] is None:
-            raise ValidationError('A report id should be given')
-
-
-class AccountingReportDataSchema(TimestampRangeSchema, DBPaginationSchema, DBOrderBySchema):
-    report_id = fields.Integer(load_default=None)
-    event_type = SerializableEnumField(enum_class=SchemaEventType, load_default=None)
-
-    @validates_schema
-    def validate_report_schema(
-            self,
-            data: dict[str, Any],
-            **_kwargs: Any,
-    ) -> None:
-        valid_ordering_attr = {None, 'timestamp', 'pnl_taxable', 'pnl_free', 'asset'}
-
-        if (
-            data['order_by_attributes'] is not None and
-            not set(data['order_by_attributes']).issubset(valid_ordering_attr)
-        ):
-            error_msg = (
-                f'order_by_attributes for accounting report data can not be '
-                f'{",".join(set(data["order_by_attributes"]) - valid_ordering_attr)}'
-            )
-            raise ValidationError(
-                message=error_msg,
-                field_name='order_by_attributes',
-            )
-
-    @post_load
-    def make_report_data_query(
-            self,
-            data: dict[str, Any],
-            **_kwargs: Any,
-    ) -> dict[str, Any]:
-        report_id = data.get('report_id')
-        event_type = data.get('event_type')
-        filter_query = ReportDataFilterQuery.make(
-            order_by_rules=create_order_by_rules_list(
-                data=data,
-                default_order_by_fields=['timestamp'],
-                default_ascending=[False],
-            ),
-            limit=data['limit'],
-            offset=data['offset'],
-            report_id=report_id,
-            event_type=event_type,
-            from_ts=data['from_timestamp'],
-            to_ts=data['to_timestamp'],
-        )
-        return {
-            'filter_query': filter_query,
-        }
-
-
-class AccountingReportExportSchema(AccountingReportsSchema):
-    directory_path = DirectoryField(required=True)
-
-    def __init__(self) -> None:
-        super().__init__(required_report_id=True)
 
 
 class BlockchainAccountDataSchema(TagsSettingSchema):
@@ -3622,6 +3534,16 @@ class LidoCsmNodeOperatorSchema(Schema):
     def transform_data(self, data: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
         data['staking_module'] = LidoCsmStakingModule(data['staking_module'])
         return data
+
+
+class EvmTransactionsImportSchema(AsyncQueryArgumentSchema):
+    evm_chain = EvmChainNameField(required=True, limit_to=list(EVM_CHAIN_IDS_WITH_TRANSACTIONS))
+    address = EvmAddressField(required=True)
+    files = fields.List(
+        FileField(allowed_extensions=('.csv', '.CSV')),
+        required=True,
+        validate=validate.Length(min=1),
+    )
 
 
 class DataImportPreflightSchema(Schema):
@@ -4830,11 +4752,11 @@ class TransactionReferenceAdditionSchema(AsyncQueryArgumentSchema):
                     field_name='tx_ref',
                 )
 
-            accounts_count = cursor.execute(
-                'SELECT COUNT(*) FROM blockchain_accounts WHERE blockchain=? AND account=?',
-                (blockchain.value, (associated_address := data['associated_address'])),
-            ).fetchone()[0]
-            if accounts_count == 0:
+            if not self.db.is_blockchain_account_tracked(
+                cursor=cursor,
+                blockchain=blockchain,
+                account=(associated_address := data['associated_address']),
+            ):
                 raise ValidationError(
                     message=f'address {associated_address} provided is not tracked by rotki for {blockchain.serialize()}',  # noqa: E501
                     field_name='associated_address',
@@ -6029,10 +5951,11 @@ class RefetchTransactionsSchema(AsyncQueryArgumentSchema, TimestampRangeSchema):
             # Only validate address belongs to chain if chain is specified
             if (chain := data['chain']) is not None:
                 with self.db.conn.read_ctx() as cursor:
-                    if cursor.execute(
-                        'SELECT COUNT(*) FROM blockchain_accounts WHERE account=? AND blockchain=?',  # noqa: E501
-                        (address, chain.value),
-                    ).fetchone()[0] == 0:
+                    if not self.db.is_blockchain_account_tracked(
+                        cursor=cursor,
+                        blockchain=chain,
+                        account=address,
+                    ):
                         raise ValidationError(
                             message=f'Account {address} with chain {chain.name.lower()} is not tracked by rotki',  # noqa: E501
                             field_name='address',

@@ -2,14 +2,11 @@ import { Buffer } from 'node:buffer';
 import { execFileSync } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
-import process from 'node:process';
 import { expect, type Page } from '@playwright/test';
 import { backendUrl } from '../../../../playwright.config';
 import { cleanupContext, createLoggedInContext, type SharedTestContext, test } from '../../fixtures/test-fixtures';
 import { TEST_TIMEOUT_STANDARD } from '../../helpers/constants';
 import { RotkiApp } from '../../pages/rotki-app';
-
-const enabled = process.env.ROTKI_ACCOUNTING_UPDATE === 'True';
 
 async function openAnnualClose(page: Page): Promise<void> {
   await RotkiApp.navigateTo(page, 'history', 'history-pnl');
@@ -90,28 +87,7 @@ test.describe('annual close', () => {
     await cleanupContext(ctx);
   });
 
-  test.describe('without the accounting update', () => {
-    test.skip(enabled, 'Requires the default build');
-
-    test('redirects bookmarks to history and denies the API to a logged-in user', async () => {
-      await page.goto('/#/history/pnl/annual');
-      await expect(page.getByTestId('history-events-container')).toBeVisible();
-      await expect(page).toHaveURL(/#\/history\/events\/?(?:\?.*)?$/);
-      await expect(page.getByRole('link', { exact: true, name: 'History' })).toHaveAttribute('href', /^#\/history\/events\/?$/);
-      await expect(page.locator('[data-testid=navigation][data-key="history-pnl"]')).toHaveCount(0);
-      await expect(page.getByTestId('annual-form')).toHaveCount(0);
-      const response = await ctx.sharedRequest.get(`${backendUrl}/api/1/annual-close`);
-      expect(response.status()).toBe(404);
-      expect(await response.json()).toMatchObject({ message: 'Annual close is disabled' });
-      await page.goto('/#/settings/accounting');
-      await expect(page.getByTestId('settings-search')).toBeVisible();
-      await expect(page.getByTestId('annual-close-switch')).toHaveCount(0);
-    });
-  });
-
-  test.describe('with the accounting update', () => {
-    test.skip(!enabled, 'Run with ROTKI_ACCOUNTING_UPDATE=True on both the app and backend');
-
+  test.describe('profile opt-in', () => {
     test('finds annual close by purpose and redirects bookmarks without opting in', async () => {
       const annualRequests: string[] = [];
       page.on('request', (request) => {
@@ -185,6 +161,7 @@ test.describe('annual close', () => {
       await page.getByTestId('annual-approve').click();
       await page.getByTestId('inline-confirm-accept').click();
       await expect(page.getByTestId('annual-status')).toHaveText('Approved');
+      await expect(page.getByTestId('annual-delete-draft')).toHaveCount(0);
       const directory = test.info().outputPath('approved');
       const { identifier, manifest } = await downloadCsvRevision(page, 2022, directory);
       expect(manifest).toMatchObject({ approved: true, event_pnl: '2100', loss: '600', total_pnl: '1500' });
@@ -227,6 +204,9 @@ test.describe('annual close', () => {
       await expect(page.getByTestId('annual-approve')).toBeEnabled();
       const reimported = await downloadCsvRevision(page, 2023, test.info().outputPath('reimported'));
       expect(reimported.manifest).toMatchObject({ approved: false, event_pnl: '0', reversal: '600', total_pnl: '600' });
+      await page.getByTestId('annual-delete-draft').click();
+      await page.getByTestId('inline-confirm-accept').click();
+      await expect(page.getByText(`Opening · ${parent}`, { exact: true })).toBeVisible();
     });
   });
 });

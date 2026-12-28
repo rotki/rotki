@@ -228,7 +228,7 @@ function reviseInputs(row: Row): boolean {
         :pnl="field === 'pnl'"
       />
       <span
-        v-else
+        v-else-if="field !== 'allocatedEur'"
         class="text-rui-text-secondary"
       >
         {{ t('history.annual_close.unpriced') }}

@@ -14,16 +14,17 @@ import AnnualReviewTable from './AnnualReviewTable.vue';
 import AnnualRevisionWarning from './AnnualRevisionWarning.vue';
 
 const { busy, conflict, detail } = defineProps<{
-  busy?: 'approve' | 'download' | 'load';
+  busy?: 'approve' | 'delete' | 'download' | 'load';
   conflict?: RevisionConflict;
   detail: AnnualDetail;
 }>();
 
 const emit = defineEmits<{
-  approve: [identifier: number];
-  adjust: [adjustment?: Adjustment];
-  download: [];
-  rollover: [];
+  'approve': [identifier: number];
+  'adjust': [adjustment?: Adjustment];
+  'delete-draft': [identifier: number];
+  'download': [];
+  'rollover': [];
 }>();
 
 const { t, locale } = useI18n({ useScope: 'global' });
@@ -112,6 +113,28 @@ const opening = computed<string>(() => {
           >
             {{ t('history.annual_close.adjust') }}
           </RuiButton>
+          <ConfirmPopover
+            v-if="!detail.approved"
+            :question="{
+              message: t('history.annual_close.delete_hint', { year: detail.year, identifier: detail.identifier }),
+              confirmLabel: t('history.annual_close.delete_draft'),
+              tone: 'error',
+            }"
+            @confirm="emit('delete-draft', detail.identifier)"
+          >
+            <template #activator="{ attrs }">
+              <RuiButton
+                v-bind="attrs"
+                color="error"
+                variant="text"
+                :disabled="!!busy"
+                :loading="busy === 'delete'"
+                data-testid="annual-delete-draft"
+              >
+                {{ t('history.annual_close.delete_draft') }}
+              </RuiButton>
+            </template>
+          </ConfirmPopover>
           <RuiButton
             variant="outlined"
             :disabled="!!busy"

@@ -42,7 +42,6 @@ const KINDS: readonly KindDescriptor[] = [
   { groupTitle: t => t('task_center.group.liquidity_pools'), kind: Kind.LIQUIDITY_POOLS },
   { groupTitle: t => t('task_center.group.liquity'), kind: Kind.LIQUITY },
   { groupTitle: t => t('task_center.group.prices'), kind: Kind.PRICES },
-  { groupTitle: t => t('task_center.group.pnl_report'), kind: Kind.PNL_REPORT },
   { groupTitle: t => t('task_center.group.historical_balances'), kind: Kind.HISTORICAL_BALANCES },
   { groupTitle: t => t('task_center.group.assets'), kind: Kind.ASSETS },
   { groupTitle: t => t('task_center.group.accounting_rules'), kind: Kind.ACCOUNTING_RULES },
@@ -73,7 +72,6 @@ const GLOBAL_KINDS: readonly ActivityKind[] = [
   Kind.EXCHANGE_BALANCES,
   Kind.BANK_BALANCES,
   Kind.HISTORICAL_BALANCES,
-  Kind.PNL_REPORT,
   Kind.CSV_IMPORT,
 ];
 
@@ -89,8 +87,7 @@ export function globalKindRank(kind: ActivityKind): number | undefined {
  *
  * @remarks
  * Chosen per kind, so a kind is only here when all of its producers are safe. `PRICES` is left out
- * because it also saves and removes manual prices, `PNL_REPORT` because it also imports report
- * data, `STAKING` because it also adds validators, and `MANUAL_BALANCES` because it also saves them.
+ * because it also saves and removes manual prices, `STAKING` because it also adds validators, and `MANUAL_BALANCES` because it also saves them.
  * Work that deletes before it re-derives declares `resets`, which excludes it whatever its kind.
  */
 const SAFE_TO_STOP_KINDS: ReadonlySet<ActivityKind> = new Set([

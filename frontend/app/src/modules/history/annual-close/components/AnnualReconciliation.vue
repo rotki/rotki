@@ -18,7 +18,7 @@ defineProps<{
 const { t } = useI18n({ useScope: 'global' });
 
 function addSettlement(): void {
-  get(settlements).push({ amount: '', bookedEur: '', currency: 'EUR', date: '', feeBooked: false, invoice: '', ref: '', reviewReason: '' });
+  get(settlements).push({ allocatedEur: '', amount: '', bookedEur: '', currency: 'EUR', date: '', feeBooked: false, invoice: '', ref: '', reviewReason: '' });
 }
 </script>
 
@@ -159,6 +159,14 @@ function addSettlement(): void {
           :label="t('history.annual_close.booked_eur')"
           :error-messages="errors(`settlements.${index}.bookedEur`)"
           data-testid="annual-settlement-booked"
+          dense
+        />
+        <RuiTextField
+          v-model.trim="row.allocatedEur"
+          inputmode="decimal"
+          :label="t('history.annual_close.allocated_eur')"
+          :error-messages="errors(`settlements.${index}.allocatedEur`)"
+          data-testid="annual-settlement-allocated"
           dense
         />
         <RuiTextField

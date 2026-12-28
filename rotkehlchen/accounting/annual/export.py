@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Final
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from rotkehlchen.errors.misc import InputError
+from rotkehlchen.locations.constants import LOCATION_BANKS
 
 from .reconciliation import (
     OPENING_CHANGE_FIELDS,
@@ -29,6 +30,13 @@ _JOURNAL_FIELDS: Final = (
     'wrapped_asset', 'wrapped_amount',
 )
 _COST_FIELDS: Final = ('asset', 'avg cost', 'original avg cost', 'amount', 'depreciated')
+_POSITION_FIELDS: Final = (
+    'location', 'address', 'asset', 'amount', 'eur cost basis', 'protocol', 'pool',
+    'receipt_asset', 'receipt_amount', 'pooled',
+)
+_CLOSING_FIELDS: Final = (*_COST_FIELDS, 'carry', 'outstanding')
+POSITION_HEADER: Final = ','.join(_POSITION_FIELDS)
+COST_HEADER: Final = ','.join(_CLOSING_FIELDS)
 _PNL_TOTALS: Final = ('event_pnl', 'loss', 'reversal', 'total_pnl')
 _SIGNED_NUMBER: Final = re.compile(r'[+-](?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?')
 
@@ -76,7 +84,7 @@ def _position_changes(rows: list[dict[str, Any]]) -> Iterator[tuple[str, ...]]:
 
 def _cost_rows(report: dict[str, Any]) -> Iterator[tuple[str, ...]]:
     """Keep mappings even when pooled custody or a full disposal removed all native units."""
-    fields = (*_COST_FIELDS, 'carry', 'outstanding')
+    fields = _CLOSING_FIELDS
     if not (mappings := report.get('effective_mappings')):
         yield from _records(report['pools'], fields)
         return
@@ -122,7 +130,8 @@ def _journal_rows(report: dict[str, Any], wide: bool) -> Iterator[tuple[str, ...
         'destination_location', 'destination_address', 'destination_protocol', 'destination_asset',
         'balance', 'cost', *columns,
     )
-    for event in report['journal']:
+    for row in report['journal']:
+        event = {**row, 'notes': ''} if row.get('location') == LOCATION_BANKS else row
         totals = (_csv_cell(event['balance']), _csv_cell(event['cost']))
         if wide:
             running[event['asset']] = totals
@@ -204,6 +213,9 @@ def export_report(detail: dict[str, Any], *, wide: bool = False) -> bytes:
                 archive, 'opening_position_changes.csv',
                 _position_changes(opening_changes['positions']),
             )
+        allocations = ('allocated_eur',) if any(
+            'allocated_eur' in entry for entry in report.get('settlements', ())
+        ) else ()
         if comparison := report.get('comparison'):
             _write_csv(archive, 'changes.csv', _records(comparison['changes'], (
                 'kind', 'name', 'change', *POOL_CHANGE_FIELDS, 'pnl',
@@ -213,19 +225,23 @@ def export_report(detail: dict[str, Any], *, wide: bool = False) -> bytes:
                 _write_csv(archive, 'settlement_changes.csv', _records(settlements, (
                     'ref', *(f'{side}_{key}' for side in ('before', 'after') for key in (
                         'invoice', 'date', 'currency', 'amount', 'booked_eur', 'fee_booked',
-                        'settlement_eur', 'difference', 'review_reason',
+                        'settlement_eur', 'difference', 'review_reason', 'allocated_eur',
                     )),
                 )))
             if positions := comparison['positions']:
                 _write_csv(archive, 'position_changes.csv', _position_changes(positions))
         pooled = report.get('pool_custody', False)
+        deferred = report.get('deferred_splits', ())
         _write_csv(archive, 'location_sums.csv', _records(
-            ({**position, 'pooled': pooled, 'eur_cost_basis': averages[position['pool']]}
-             for position in report['positions']),
-            (
-                'location', 'address', 'asset', 'amount', 'eur cost basis', 'protocol', 'pool',
-                'receipt_asset', 'receipt_amount', 'pooled',
+            chain(
+                ({**position, 'pooled': pooled, 'eur_cost_basis': averages[position['pool']]}
+                 for position in report['positions']),
+                ({
+                    **row['bucket'], 'address': row['bucket']['location_label'],
+                    'amount': row['amount'], 'eur_cost_basis': row['rate'], 'deferred_for': 'BSV',
+                } for row in deferred),
             ),
+            (*_POSITION_FIELDS, 'deferred_for') if deferred else _POSITION_FIELDS,
         ))
         _write_csv(archive, 'cost_data.csv', _cost_rows(report))
         if opening := report.get('opening_costs'):
@@ -239,7 +255,7 @@ def export_report(detail: dict[str, Any], *, wide: bool = False) -> bytes:
         ))
         _write_csv(archive, 'settlements.csv', _records(report.get('settlements', []), (
             'ref', 'invoice', 'date', 'currency', 'amount', 'booked_eur', 'fee_booked',
-            'settlement_eur', 'difference', 'review_reason',
+            'settlement_eur', 'difference', 'review_reason', *allocations,
         )))
         if payments := detail['inputs'].get('payments'):
             _write_csv(archive, 'payments.csv', _records(payments, (

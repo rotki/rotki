@@ -15,9 +15,6 @@ from rotkehlchen.constants import ONE
 from rotkehlchen.errors.misc import InputError
 from rotkehlchen.fval import FVal
 from rotkehlchen.tasks.historical_balances import Bucket
-from rotkehlchen.tests.utils.annual_close import ANNUAL_CLOSE_MARKS
-
-pytestmark = ANNUAL_CLOSE_MARKS
 
 _WALLET: Final = Bucket('ethereum', 'A', None, 'ETH')
 _VAULT: Final = _WALLET._replace(protocol='lender')

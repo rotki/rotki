@@ -1,7 +1,12 @@
 from typing import TYPE_CHECKING, Final
 
 from rotkehlchen.db.cache import invalidate_deleted_event_caches
-from rotkehlchen.db.constants import HISTORY_MAPPING_KEY_STATE, TX_DECODED, HistoryMappingState
+from rotkehlchen.db.constants import (
+    HISTORY_MAPPING_KEY_STATE,
+    TX_DECODED,
+    HistoryMappingState,
+    InternalTxSource,
+)
 from rotkehlchen.db.filtering import INTERNAL_TX_CONFLICTS_JOIN
 from rotkehlchen.locations.chains import (
     location_from_chain_id,
@@ -27,11 +32,12 @@ INTERNAL_TX_CONFLICT_REDECODE_REASON_DUPLICATE_EXACT_ROWS: Final = 'duplicate_ex
 INTERNAL_TX_CONFLICT_REDECODE_REASON_MIXED_ZERO_GAS_AND_DUPLICATE: Final = 'mixed_zero_gas_and_duplicate'  # noqa: E501
 
 
-POPULATE_INTERNAL_TX_CONFLICTS_QUERY: Final = """
+# CSV rows use zero for unknown gas and can represent identical internal transactions.
+POPULATE_INTERNAL_TX_CONFLICTS_QUERY: Final = f"""
 WITH considered_rows AS (
   SELECT *
   FROM evm_internal_transactions
-  WHERE NOT (gas != '0' AND gas_used = '0')
+  WHERE source != {InternalTxSource.CSV.serialize_for_db()} AND NOT (gas != '0' AND gas_used = '0')
 ),
 key_stats AS (
   SELECT
@@ -145,6 +151,7 @@ def clean_internal_tx_rows(
         ) AS rn
       FROM evm_internal_transactions AS eit
       JOIN fix_txs AS ft ON ft.parent_tx = eit.parent_tx
+      WHERE eit.source != ?
     )
     DELETE FROM evm_internal_transactions
     WHERE rowid IN (
@@ -152,7 +159,7 @@ def clean_internal_tx_rows(
       FROM ranked
       WHERE gas = '0' OR rn > 1
     )
-    """, (tx_hash, chain_id.serialize_for_db()))
+    """, (tx_hash, chain_id.serialize_for_db(), InternalTxSource.CSV.serialize_for_db()))
 
 
 def clean_internal_tx_conflict(

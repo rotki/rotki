@@ -16,9 +16,6 @@ from rotkehlchen.chain.substrate.utils import KUSAMA_SS58_FORMAT
 from rotkehlchen.constants import ONE
 from rotkehlchen.errors.misc import InputError
 from rotkehlchen.tasks.historical_balances import Bucket
-from rotkehlchen.tests.utils.annual_close import ANNUAL_CLOSE_MARKS
-
-pytestmark = ANNUAL_CLOSE_MARKS
 
 _RECEIPT: Final = Movement(
     'receipt', 1704067202, ONE, None, Bucket('ethereum', 'A', None, 'ETH'),
@@ -38,7 +35,7 @@ def test_repeated_fills_have_independent_replacements() -> None:
     ]
     corrections.append(replace(corrections[0], ref='second replacement'))
     assert list(correction_conflicts(
-        legs, corrections, {leg.ref for leg in legs}, {}, Opening(), False, set(),
+        legs, corrections, {leg.ref for leg in legs}, {}, Opening(), False, {},
     )) == [(
         'second replacement',
         ('Correction duplicates fill:0. Exclude one entry or confirm a separate posting '

@@ -12,13 +12,14 @@ from rotkehlchen.chain.discovery import discover_submodules
 from rotkehlchen.chain.solana.types import SolanaTransaction
 from rotkehlchen.concurrency import checkpoint
 from rotkehlchen.db.cache import DBCacheDynamic
-from rotkehlchen.db.constants import TX_DECODED, TX_SPAM
+from rotkehlchen.db.constants import TX_CSV_PENDING, TX_DECODED, TX_SPAM
 from rotkehlchen.db.dbtx import DBCommonTx
 from rotkehlchen.db.history_events import (
     HISTORY_EVENT_BULK_BATCH_SIZES,
     DBHistoryEvents,
     iter_fixed_size_batches,
 )
+from rotkehlchen.db.utils import get_query_chunks
 from rotkehlchen.errors.asset import UnknownAsset, WrongAssetType
 from rotkehlchen.errors.misc import InputError, RemoteError
 from rotkehlchen.errors.serialization import ConversionError, DeserializationError
@@ -70,6 +71,19 @@ KEY_VALUE_CACHE_LOOKUP_SQL_BY_SIZE: Final[dict[int, str]] = {
 }
 
 
+@contextmanager
+def decoding_lock(lock: Semaphore) -> Generator[None]:
+    """Acquire the decoder lock cooperatively, releasing it if cancellation wins the race."""
+    checkpoint()
+    while not lock.acquire(timeout=0.1):
+        checkpoint()
+    try:
+        checkpoint()
+        yield
+    finally:
+        lock.release()
+
+
 class TransactionDecoder[
         T_Transaction: 'SolanaTransaction | EvmTransaction',
         T_DecodingRules: DecodingRulesBase,
@@ -94,6 +108,7 @@ class TransactionDecoder[
             base_tools: T_DecoderTools,
             premium: Premium | None = None,
             possible_decoding_exceptions: tuple[type[Exception], ...] | None = None,
+            undecoded_tx_query_lock: Semaphore | None = None,
     ) -> None:
         """Initialize a transaction decoder module for a particular blockchain.
 
@@ -134,7 +149,7 @@ class TransactionDecoder[
         self._add_builtin_decoders(self.rules)
         # Recursively check all submodules to get all decoder address mappings and rules
         self.rules += self._initialize_decoders()
-        self.undecoded_tx_query_lock = Semaphore()
+        self.undecoded_tx_query_lock = undecoded_tx_query_lock or Semaphore()
 
     def get_all_counterparties(self) -> set[CounterpartyDetails]:
         """Return all known counterparties for this decoder instance."""
@@ -224,18 +239,6 @@ class TransactionDecoder[
             filter_query=self._get_tx_not_decoded_filter_query(limit=None),
         )
 
-    @contextmanager
-    def _decoding_lock(self) -> Generator[None]:
-        """Acquire the decoder lock cooperatively, releasing it if cancellation wins the race."""
-        checkpoint()
-        while not self.undecoded_tx_query_lock.acquire(timeout=0.1):
-            checkpoint()
-        try:
-            checkpoint()
-            yield
-        finally:
-            self.undecoded_tx_query_lock.release()
-
     def get_and_decode_undecoded_transactions(
             self,
             limit: int | None = None,
@@ -248,7 +251,7 @@ class TransactionDecoder[
         was recently deferred, for requests of the user.
 
         This is protected by concurrent access from a lock"""
-        with self._decoding_lock():
+        with decoding_lock(self.undecoded_tx_query_lock):
             if retry_deferred:
                 self._prepare_retry_of_deferred()
             log.debug(f'Starting task to process undecoded transactions for {self.chain_name} with {limit=}')  # noqa: E501
@@ -482,7 +485,7 @@ class TransactionDecoder[
         - RemoteError if there is a problem with contacting a remote to get receipts
         - InputError if the transaction hash is not found in the DB
         """
-        with self._decoding_lock() if ignore_cache else nullcontext():
+        with decoding_lock(self.undecoded_tx_query_lock) if ignore_cache else nullcontext():
             if ignore_cache and retry_deferred:
                 self._prepare_retry_of_deferred()
             return self._do_decode_transaction_hashes(
@@ -661,15 +664,36 @@ class TransactionDecoder[
     ) -> None:
         """Write one or more decoded transactions' events, ignored action IDs, and
         tx_mappings rows in batched SQL statements using the given write cursor."""
+        # A partial address export may reveal a real payment in a later file. Never
+        # auto-ignore an empty decode of one, since user ignores must survive redecoding.
+        csv_parents: set[int] = set()
+        if self.tx_mappings_table == 'evm_tx_mappings':
+            for ids, placeholders in get_query_chunks([tx_id for _, _, tx_id in batch]):
+                csv_parents.update(row[0] for row in write_cursor.execute(
+                    'SELECT tx_id FROM evm_tx_mappings '
+                    f'WHERE tx_id IN ({placeholders}) AND value=?',
+                    (*ids, TX_CSV_PENDING),
+                ))
+
         empty_action_ids: list[str] = []
         all_events: list[T_Event] = []
         tx_mapping_rows: list[tuple[int, int]] = []
         for events, action_id, db_id in batch:
             if len(events) == 0:
-                empty_action_ids.append(action_id)
+                if db_id not in csv_parents:
+                    empty_action_ids.append(action_id)
             else:
                 all_events.extend(events)
             tx_mapping_rows.append((db_id, TX_DECODED))
+
+        if csv_parents:
+            write_cursor.executemany(
+                'DELETE FROM evm_tx_mappings WHERE tx_id=? AND value=?',
+                [
+                    (tx_id, TX_CSV_PENDING) for events, _, tx_id in batch
+                    if events and tx_id in csv_parents
+                ],
+            )
 
         if len(empty_action_ids) != 0:
             # These are probably phishing zero value token transfer txs.

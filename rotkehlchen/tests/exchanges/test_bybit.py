@@ -395,7 +395,6 @@ def test_spot_rebate(bybit_exchange: Bybit, side: str, fees: dict[str, Any], ass
     )
 
 
-@pytest.mark.accounting_update
 def test_spot_rebate_balance(bybit_exchange: Bybit) -> None:
     """A maker rebate credits the spent coin without stopping balance processing."""
     with bybit_exchange.db.user_write() as cursor:

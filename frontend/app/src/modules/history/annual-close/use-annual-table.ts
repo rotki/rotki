@@ -24,7 +24,7 @@ interface AnnualTable {
   tabs: ComputedRef<{ key: Tab; label: string; count: number }[]>;
 }
 
-export const MONEY_FIELDS = ['avgCost', 'basis', 'bookedEur', 'carry', 'cost', 'difference', 'loss', 'originalAvgCost', 'pnl', 'price', 'proceeds', 'reversal', 'settlementEur'] as const;
+export const MONEY_FIELDS = ['allocatedEur', 'avgCost', 'basis', 'bookedEur', 'carry', 'cost', 'difference', 'loss', 'originalAvgCost', 'pnl', 'price', 'proceeds', 'reversal', 'settlementEur'] as const;
 
 function issueRows({ issues, journal, pools }: AnnualReport): Row[] {
   if (issues.length === 0)
@@ -117,6 +117,7 @@ export function useAnnualTable(report: () => AnnualReport): AnnualTable {
           { key: 'currency', label: t('history.annual_close.invoice_currency') },
           amount,
           { align: 'end', key: 'bookedEur', label: t('history.annual_close.booked_eur') },
+          { align: 'end', key: 'allocatedEur', label: t('history.annual_close.allocated_eur') },
           { key: 'feeBooked', label: t('history.annual_close.fee_booked') },
           { key: 'reviewReason', label: t('history.annual_close.settlement_review') },
           { align: 'end', key: 'settlementEur', label: t('history.annual_close.settlement_eur') },

@@ -59,7 +59,6 @@ export interface EventTypeCombination {
 }
 
 export const HistoryEventTypeData = z.object({
-  accountingEventsIcons: z.record(z.string(), RuiIcon),
   entryTypeMappings: z.partialRecord(z.enum(HistoryEventEntryType), z.record(z.string(), HistoryEventTypeMapping)),
   eventCategoryDetails: HistoryEventCategoryMapping,
   eventCategoryGroups: EventCategoryGroups,

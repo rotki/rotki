@@ -788,7 +788,6 @@ def test_query_and_save_internal_transactions_returns_only_new_hashes(
     assert queried_hashes == [new_parent_tx.tx_hash]
 
 
-@pytest.mark.accounting_update
 @pytest.mark.parametrize('case', [
     'fresh', 'legacy', 'call', 'empty', 'wrong hash', 'wrong trace', 'missing trace',
     'wrong gas', 'wrong recipient', 'wrong value', 'duplicate', 'both call types',

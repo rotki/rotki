@@ -104,6 +104,20 @@ def adjustments(data: str, opening: Opening) -> Iterator[Movement]:
         raise InputError(f'Missing incoming trades for {", ".join(sorted(pairs))}')
 
 
+def matches_split(
+        leg: Movement,
+        bucket: Bucket,
+        split_credits: dict[tuple[Bucket, FVal], int],
+) -> bool:
+    """An exchange can distribute the forked asset after the split instant."""
+    if (timestamp := split_credits.get((bucket, leg.amount))) is None:
+        return False
+    return leg.timestamp == timestamp or (
+        leg.timestamp > timestamp and
+        leg.category.casefold() in ('airdrop', 'split', 'chain split')
+    )
+
+
 def correction_conflicts(
         legs: list[Movement],
         corrections: list[Movement],
@@ -111,7 +125,7 @@ def correction_conflicts(
         imported: dict[str, str],
         opening: Opening,
         pool_custody: bool,
-        split_credits: set[tuple[int, Bucket, FVal]],
+        split_credits: dict[tuple[Bucket, FVal], int],
 ) -> Iterator[tuple[str, str]]:
     """Index each posting once, even when many equal fills share the same second."""
     type Effect = tuple[int, Bucket, FVal, bool]
@@ -125,10 +139,12 @@ def correction_conflicts(
                     leg.amount, outgoing,
                 )
 
+    manual = {leg.ref for leg in corrections}
+    effective = {leg.ref: leg for leg in legs if leg.ref in manual}
+    corrections = [effective.get(leg.ref, leg) for leg in corrections]
     matches: dict[Effect, dict[str, None]] = {
         effect: {} for correction in corrections for effect in effects(correction)
     }
-    manual = {leg.ref for leg in corrections}
     for leg in legs:
         if leg.ref in manual:
             continue
@@ -167,7 +183,9 @@ def correction_conflicts(
         matched = False
         for key in effects(leg):
             prior = posted.setdefault(key, leg.ref)
-            if prior != leg.ref or (leg.source is None and key[:3] in split_credits):
+            if prior != leg.ref or (
+                leg.source is None and matches_split(leg, key[1], split_credits)
+            ):
                 matched = True
             if prior != leg.ref and not leg.additional:
                 yield leg.ref, (

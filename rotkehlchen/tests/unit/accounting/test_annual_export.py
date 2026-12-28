@@ -17,9 +17,6 @@ from rotkehlchen.accounting.annual.service import (
 )
 from rotkehlchen.assets.resolver import AssetResolver
 from rotkehlchen.tasks.historical_balances import Bucket
-from rotkehlchen.tests.utils.annual_close import ANNUAL_CLOSE_MARKS
-
-pytestmark = ANNUAL_CLOSE_MARKS
 
 
 @pytest.fixture(name='detail')

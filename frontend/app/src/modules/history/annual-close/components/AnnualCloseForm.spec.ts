@@ -128,10 +128,11 @@ describe('annual close form', () => {
   it('should submit the reason for reconfirming a changed invoice link', async () => {
     const { settlements } = makeAnnualInputs();
     const wrapper = mountForm({ settlements, year: 2025 });
+    await wrapper.get('[data-testid="annual-settlement-allocated"] input').setValue('5.25');
     await wrapper.get('[data-testid="annual-settlement-review"] input').setValue('Verified corrected transaction');
     await submit(wrapper);
     expect(calculate).toHaveBeenCalledExactlyOnceWith({
-      settlements: settlements?.map(row => ({ ...row, reviewReason: 'Verified corrected transaction' })),
+      settlements: settlements?.map(row => ({ ...row, allocatedEur: '5.25', reviewReason: 'Verified corrected transaction' })),
       year: 2025,
     });
   });

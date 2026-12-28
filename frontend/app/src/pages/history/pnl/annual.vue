@@ -35,7 +35,7 @@ definePage({
   },
 });
 
-type Action = 'approve' | 'download' | 'load';
+type Action = 'approve' | 'delete' | 'download' | 'load';
 
 const { t } = useI18n({ useScope: 'global' });
 const busy = ref<Action>();
@@ -45,7 +45,7 @@ const draft = shallowRef<Draft>();
 const revisions = shallowRef<AnnualSummary[]>([]);
 const selected = ref<number>();
 
-const { approve, calculate, calculating, download, list, load } = useAnnualCloseApi();
+const { approve, calculate, calculating, deleteDraft, download, list, load } = useAnnualCloseApi();
 const { clear, failure, report } = useFailureSlot();
 const { scrambleData } = useScramble();
 const enabled = useSetting('annualCloseEnabled');
@@ -163,6 +163,21 @@ async function approveSelected(identifier: number): Promise<void> {
   if (!current || current.identifier !== identifier || current.approved || get(conflict) || current.report.issues.some(issue => issue.blocking))
     return;
   await run('approve', t('history.annual_close.approve_failed'), async () => show(await approve(identifier)));
+}
+
+async function deleteSelected(identifier: number): Promise<void> {
+  const current = get(detail);
+  if (!get(showReport) || !current || current.identifier !== identifier || current.approved)
+    return;
+
+  await run('delete', t('history.annual_close.delete_failed'), async () => {
+    await deleteDraft(identifier);
+    set(detail, undefined);
+    set(revisions, get(revisions).filter(item => item.identifier !== identifier));
+    set(selected, undefined);
+  });
+  if (!get(detail) && get(showReport))
+    await refresh();
 }
 
 async function downloadSelected(): Promise<void> {
@@ -283,6 +298,7 @@ onMounted(async () => refresh());
         :busy="busy"
         @adjust="adjust($event)"
         @approve="approveSelected($event)"
+        @delete-draft="deleteSelected($event)"
         @download="downloadSelected()"
         @rollover="rollover()"
       />

@@ -35,8 +35,6 @@ if TYPE_CHECKING:
     from rotkehlchen.locations.types import LocationIdentifier
     from rotkehlchen.tasks.manager import TaskManager
 
-pytestmark = pytest.mark.accounting_update
-
 
 @pytest.fixture(name='checks')
 def fixture_checks(database: DBHandler) -> Iterator[BalanceInvestigations]:

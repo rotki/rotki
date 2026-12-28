@@ -76,6 +76,10 @@ class Decisions:
             raise InputError(f'Cannot attach an invoice to a transfer, trade or excluded leg {leg.ref}')  # noqa: E501
         booked = number(entry['booked_eur'], 'invoice EUR value')
         number(entry['amount'], 'invoice amount')
+        if 'allocated_eur' in entry:
+            if leg.destination is None:
+                raise InputError('Only incoming payments can allocate part of an invoice.')
+            booked = number(entry['allocated_eur'], 'invoice allocation')
         value = value_at(leg.amount, price) if price is not None else None
         self.invoices.append({
             **entry,

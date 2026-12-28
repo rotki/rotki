@@ -26,10 +26,6 @@ const settingsRoutes = [
   { name: '/settings/interface/', meta: { nav: { icon: 'lu-monitor', labelKey: 'Interface' } } },
 ];
 
-vi.mock('@/modules/core/common/feature-flags', () => ({
-  isAccountingUpdateEnabled: (): boolean => true,
-}));
-
 vi.mock('vue-router', () => ({
   useRouter: vi.fn(() => ({
     getRoutes: (): typeof settingsRoutes => settingsRoutes,

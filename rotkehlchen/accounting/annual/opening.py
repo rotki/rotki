@@ -22,7 +22,7 @@ from rotkehlchen.locations.chains import is_evm_or_evmlike_location
 from rotkehlchen.locations.types import deserialize_location_identifier
 from rotkehlchen.tasks.historical_balances import Bucket
 
-from .export import unescape_csv_text
+from .export import COST_HEADER, POSITION_HEADER, unescape_csv_text
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -57,6 +57,9 @@ def check_rollover(report: dict[str, Any]) -> None:
     for pool in report['pools']:
         for field_name in ('amount', 'avg_cost', 'original_avg_cost', 'carry', 'outstanding'):
             number(pool[field_name], f'{pool["asset"]} closing {field_name}')
+    for snapshot in report.get('deferred_splits', ()):
+        number(snapshot['amount'], 'deferred split amount')
+        number(snapshot['rate'], 'deferred split rate')
     for position in report['positions']:
         number(position['amount'], 'closing position')
         if amount := position.get('receipt_amount'):
@@ -66,7 +69,7 @@ def check_rollover(report: dict[str, Any]) -> None:
 
 
 _OPTIONAL_COLUMNS: Final = {
-    'positions': {'protocol', 'pool', 'receipt_asset', 'receipt_amount', 'pooled'},
+    'positions': {'protocol', 'pool', 'receipt_asset', 'receipt_amount', 'pooled', 'deferred_for'},
     'costs': {'carry', 'outstanding', 'mapped to'},
     'adjustments': {
         'pair', 'to_location', 'to_address', 'to_protocol', 'to_asset', 'after_ref', 'additional',
@@ -114,6 +117,7 @@ class PriorCost:
 @dataclass
 class Opening:
     positions: dict[Bucket, tuple[FVal, FVal]] = field(default_factory=dict)
+    deferred: dict[Bucket, tuple[FVal, FVal]] = field(default_factory=dict)
     costs: dict[str, PriorCost] = field(default_factory=dict)
     pools: dict[str, str] = field(default_factory=dict)
     receipts: dict[Bucket, tuple[str, FVal | None]] = field(default_factory=dict)
@@ -257,8 +261,17 @@ class Opening:
                 protocol=protocol or None,
                 asset=asset,
             )
-            if bucket in self.positions:
+            if bucket in self.positions or bucket in self.deferred:
                 raise InputError(f'Duplicate opening position in row {index}')
+            if child := row.get('deferred_for'):
+                if (
+                    (asset, child) != ('BCH', 'BSV') or row.get('pool') or
+                    row.get('receipt_asset') or row.get('receipt_amount') or
+                    (amount := number(row['amount'], 'deferred split amount')) == ZERO
+                ):
+                    raise InputError(f'Invalid deferred split in positions row {index}')
+                self.deferred[bucket] = amount, number(row['eur cost basis'], 'split rate')
+                continue
             if (amount := number(row['amount'], f'positions row {index} amount')) != ZERO:
                 self.positions[bucket] = (
                     amount, number(row['eur cost basis'], f'positions row {index} unit cost'),
@@ -269,7 +282,10 @@ class Opening:
                 row.get('receipt_amount', ''),
             )
 
-        if not self.positions and not self.costs and not has_mappings:
+        if not (self.positions or self.deferred or self.costs or has_mappings) and not (
+            positions.removeprefix('\ufeff').strip() == POSITION_HEADER and
+            costs.removeprefix('\ufeff').strip() == COST_HEADER
+        ):
             raise InputError('Empty opening files. Omit both files for a zero opening.')
 
     def _from_previous(self, previous: dict[str, Any]) -> None:
@@ -284,6 +300,10 @@ class Opening:
                 outstanding=FVal(row['outstanding']),
             )
 
+        for snapshot in previous.get('deferred_splits', ()):
+            self.deferred[Bucket(**snapshot['bucket'])] = (
+                FVal(snapshot['amount']), FVal(snapshot['rate']),
+            )
         for row in previous['positions']:
             self.bind(row['asset'], row['pool'])
             bucket = Bucket(

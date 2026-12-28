@@ -41,6 +41,17 @@ describe('annual close API', () => {
     useSessionAuthStore().logged = true;
   });
 
+  it('should delete only the requested draft', async () => {
+    const bodies: unknown[] = [];
+    server.use(http.delete(endpoint, async ({ request }) => {
+      bodies.push(await request.json());
+      return HttpResponse.json({ message: '', result: true });
+    }));
+    const { result } = withSetup(() => useAnnualCloseApi());
+    await result.deleteDraft(12);
+    expect(bodies).toEqual([{ identifier: 12 }]);
+  });
+
   it('should list summaries and load the identified revision without recasing asset identifiers or event references', async () => {
     const inputs = makeAnnualInputs();
     inputs.payments = [{ ...makePayment(), sourceDigest: 'a'.repeat(64) }];

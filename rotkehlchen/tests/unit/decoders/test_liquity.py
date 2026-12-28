@@ -760,7 +760,6 @@ def test_ds_proxy_borrow_lusd(ethereum_inquirer, ethereum_accounts):
     assert events == expected_events
 
 
-@pytest.mark.accounting_update
 @pytest.mark.parametrize('db_settings', [{'auto_create_profit_events': True}])
 @pytest.mark.parametrize('number_of_eth_accounts', [2])
 @pytest.mark.parametrize('case', [

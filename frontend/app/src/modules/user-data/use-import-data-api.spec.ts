@@ -117,6 +117,23 @@ describe('composables/api/import/index', () => {
     });
   });
 
+  it('should send the selected chain and account with every explorer file in order', async () => {
+    const forms: FormData[] = [];
+    server.use(http.post(`${backendUrl}/api/1/import/evm`, async ({ request }) => {
+      forms.push(await request.formData());
+      return HttpResponse.json({ result: { task_id: 17 }, message: '' });
+    }));
+
+    const address = '0x1111111111111111111111111111111111111111';
+    const files = [new File(['first'], 'first.csv'), new File(['second'], 'second.csv')];
+    expect(await useImportDataApi().importEvmTransactions({ address, evmChain: 'base', files })).toEqual({ taskId: 17 });
+    expect(forms).toHaveLength(1);
+    expect(forms[0].get('address')).toBe(address);
+    expect(forms[0].get('evm_chain')).toBe('base');
+    expect(forms[0].get('async_query')).toBe('true');
+    expect(forms[0].getAll('files').map(file => typeof file === 'string' ? file : file.name)).toEqual(['first.csv', 'second.csv']);
+  });
+
   describe('importDataFrom', () => {
     it('should send PUT request with snake_case payload', async () => {
       let capturedBody: DefaultBodyType = null;

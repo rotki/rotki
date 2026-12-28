@@ -26,9 +26,6 @@ vi.mock('@/modules/balances/api/use-historical-balances-api', () => ({
 vi.mock('@/modules/history/balances/use-historical-balances', () => ({
   useHistoricalBalances: (): object => ({ triggerHistoricalBalancesProcessing: h.triggerHistoricalBalancesProcessing }),
 }));
-vi.mock('@/modules/core/common/feature-flags', () => ({
-  isAccountingUpdateEnabled: (): boolean => true,
-}));
 vi.mock('@/modules/shell/sync-progress/use-sync-completed', () => ({
   useSyncCompleted: (): object => ({ syncCompleted: h.syncCompleted }),
 }));

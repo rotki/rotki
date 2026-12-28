@@ -30,7 +30,6 @@ from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.logging import TRACE
 from rotkehlchen.tests.fixtures.rotkehlchen import patch_no_op_unlock
-from rotkehlchen.tests.utils.annual_close import ANNUAL_CLOSE_MARKS, disable_annual_close_build
 from rotkehlchen.tests.utils.api import (
     api_url_for,
     assert_error_async_response,
@@ -52,8 +51,6 @@ if TYPE_CHECKING:
     from rotkehlchen.api.server import APIServer
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.drivers.sqlite import DBCursor
-
-pytestmark = ANNUAL_CLOSE_MARKS
 
 
 _CLOSE_PRICE: Final[dict[str, str | int]] = {
@@ -1237,7 +1234,7 @@ def test_annual_close_inconsistent_report(rotkehlchen_api_server: APIServer) -> 
 
 
 @pytest.mark.parametrize('revocation', [
-    'disabled', 'error', 'reenabled', 'build', 'unloaded', 'closed_db', 'shutdown',
+    'disabled', 'error', 'reenabled', 'unloaded', 'closed_db', 'shutdown',
 ])
 def test_annual_close_revoked_task_outcome(
         rotkehlchen_api_server: APIServer,
@@ -1268,9 +1265,7 @@ def test_annual_close_revoked_task_outcome(
 
     url = api_url_for(server, 'specific_async_tasks_resource', task_id=task_id)
     with monkeypatch.context() as changes:
-        if revocation == 'build':
-            disable_annual_close_build(changes)
-        elif revocation == 'unloaded':
+        if revocation == 'unloaded':
             changes.setattr(rest_api.rotkehlchen, 'user_is_logged_in', False)
         elif revocation == 'closed_db':
             changes.setattr(rest_api.rotkehlchen.data, 'logged_in', False)
@@ -1322,10 +1317,9 @@ def test_annual_close_task_keeps_uninterrupted_access(rotkehlchen_api_server: AP
     assert outcome['result']['inputs']['notes'] == 'fictional memo'
 
 
-@pytest.mark.parametrize('revocation', ['profile', 'build', 'final_check'])
+@pytest.mark.parametrize('revocation', ['profile', 'final_check'])
 def test_annual_close_disable_during_poll(
         rotkehlchen_api_server: APIServer,
-        monkeypatch: pytest.MonkeyPatch,
         revocation: str,
 ) -> None:
     """A slow poll claims its result once and loses access if disabled while serializing."""
@@ -1368,12 +1362,9 @@ def test_annual_close_disable_during_poll(
                 requests.get(url, timeout=5), status_code=HTTPStatus.NOT_FOUND,
                 contained_in_msg='No task', result_exists=True,
             )
-            if revocation == 'build':
-                disable_annual_close_build(monkeypatch)
-            else:
-                _set_annual_close(server, False)
-                if revocation == 'final_check':
-                    _set_annual_close(server, True)
+            _set_annual_close(server, False)
+            if revocation == 'final_check':
+                _set_annual_close(server, True)
         finally:
             resume.set()
         response = poll.result(timeout=10)
@@ -1807,20 +1798,13 @@ def test_annual_close_identifiers(rotkehlchen_api_server: APIServer) -> None:
     )) == draft
 
 
-@pytest.mark.parametrize(('start_with_logged_in_user', 'accounting_enabled', 'db_settings'), [
-    (False, False, None),
-    (True, False, {'annual_close_enabled': True}),
-    (True, True, None),
-], ids=['logged_out', 'build_disabled', 'profile_disabled'])
+@pytest.mark.parametrize('db_settings', [None])
+@pytest.mark.parametrize('start_with_logged_in_user', [False, True])
 def test_annual_close_access_before_validation(
         rotkehlchen_api_server: APIServer,
         start_with_logged_in_user: bool,
-        accounting_enabled: bool,
-        monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A disabled close must not parse, look up an asset or enqueue work before refusing."""
-    if start_with_logged_in_user and not accounting_enabled:
-        disable_annual_close_build(monkeypatch)
     url = api_url_for(rotkehlchen_api_server, 'annualcloseresource')
     rest_api = rotkehlchen_api_server.rest_api
     with (
@@ -1842,6 +1826,7 @@ def test_annual_close_access_before_validation(
             }),
             requests.put(url, data='{"year":', headers={'Content-Type': 'application/json'}),
             requests.post(url, json={'identifier': False}),
+            requests.delete(url, json={'identifier': False}),
             requests.post(
                 api_url_for(rotkehlchen_api_server, 'annualclosepreviewresource'),
                 json={'year': 'bad', 'payments_csv': 'fictional-disabled-csv'},
@@ -1867,13 +1852,11 @@ def test_annual_close_access_before_validation(
 
 
 @pytest.mark.parametrize('start_with_logged_in_user', [False, True])
+@pytest.mark.parametrize('db_settings', [None])
 def test_annual_close_access(
         rotkehlchen_api_server: APIServer,
         start_with_logged_in_user: bool,
-        monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    if start_with_logged_in_user:
-        disable_annual_close_build(monkeypatch)
     _assert_annual_close_denied(rotkehlchen_api_server, logged_in=start_with_logged_in_user)
 
 
@@ -2032,3 +2015,28 @@ def test_annual_spend_privacy(
     )
     assert result['report']['issues'] == [] and result['report']['positions'] == []
     assert '9876.54321' not in caplog.text
+
+
+def test_annual_delete_draft(rotkehlchen_api_server: APIServer) -> None:
+    server = rotkehlchen_api_server
+    url = api_url_for(server, 'annualcloseresource')
+    first = _calculate(server, year=2024)['identifier']
+    second = _calculate(server, year=2024, compare_to=first)['identifier']
+    assert_error_response(
+        requests.delete(url, json={'identifier': first}),
+        status_code=HTTPStatus.CONFLICT, contained_in_msg='compares against',
+    )
+    assert assert_proper_sync_response_with_result(
+        requests.delete(url, json={'identifier': second}),
+    ) is True
+    assert_error_response(
+        requests.get(url, params={'identifier': second}),
+        status_code=HTTPStatus.NOT_FOUND, contained_in_msg='not found',
+    )
+    assert assert_proper_sync_response_with_result(
+        requests.post(url, json={'identifier': first}),
+    )['approved']
+    assert_error_response(
+        requests.delete(url, json={'identifier': first}),
+        status_code=HTTPStatus.CONFLICT, contained_in_msg='approved',
+    )

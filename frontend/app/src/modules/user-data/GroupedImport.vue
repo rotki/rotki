@@ -16,6 +16,12 @@ const route = useRoute();
 
 const sources = computed<ImportSource[]>(() => [
   {
+    form: markRaw(defineAsyncComponent(() => import('@/modules/user-data/components/EvmTransactionsImport.vue'))),
+    icon: 'lu-evm-accounts',
+    key: 'evm_transactions',
+    label: t('import_data.evm.name'),
+  },
+  {
     form: markRaw(defineAsyncComponent(() => import('@/modules/user-data/CointrackingImport.vue'))),
     key: 'cointracking.info',
     label: t('import_data.cointracking.name'),
@@ -121,6 +127,14 @@ const sources = computed<ImportSource[]>(() => [
 
 const selectedSource = ref<ImportSource>();
 
+const explorerNames = ['Etherscan', 'Blockscout', 'BaseScan', 'Arbiscan', 'PolygonScan', 'BscScan', 'HyperEVMScan', 'Monadscan', 'SonicScan', 'GnosisScan', 'Scrollscan'];
+
+function matchesSource(source: ImportSource, query: string): boolean {
+  const search = query.trim().toLowerCase();
+  return source.label.toLowerCase().includes(search)
+    || (source.key === 'evm_transactions' && explorerNames.some(name => name.toLowerCase().includes(search)));
+}
+
 watch(route, ({ query }) => {
   if (typeof query.source !== 'string')
     return;
@@ -139,23 +153,23 @@ const [DefineDisplay, ReuseDisplay] = createReusableTemplate<{
 
 <template>
   <TablePageLayout :title="[t('import_data.title')]">
-    <DefineDisplay #default="{ logo, icon, label }">
-      <div class="flex items-center gap-3">
-        <IconMark
-          v-if="logo"
-          :src="logo"
-          size="1.5rem"
-        />
-        <RuiIcon
-          v-else-if="icon"
-          size="28"
-          class="text-rui-light-text-secondary"
-          :name="icon"
-        />
-        {{ label }}
-      </div>
-    </DefineDisplay>
     <template #buttons>
+      <DefineDisplay #default="{ logo, icon, label }">
+        <div class="flex items-center gap-3">
+          <IconMark
+            v-if="logo"
+            :src="logo"
+            size="1.5rem"
+          />
+          <RuiIcon
+            v-else-if="icon"
+            size="28"
+            class="text-rui-light-text-secondary"
+            :name="icon"
+          />
+          {{ label }}
+        </div>
+      </DefineDisplay>
       <div class="w-full sm:w-72">
         <RuiAutoComplete
           v-model="selectedSource"
@@ -163,6 +177,7 @@ const [DefineDisplay, ReuseDisplay] = createReusableTemplate<{
           label-placement="hidden"
           :placeholder="t('import_data.select_source.title')"
           :append-width="1.75"
+          :filter="matchesSource"
           :options="sources"
           text-attr="label"
           dense

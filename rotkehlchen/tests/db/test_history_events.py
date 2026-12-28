@@ -1252,7 +1252,6 @@ def test_counterparty_filter_starts_from_counterparty_index(database: DBHandler)
         )] == [0, 1]
 
 
-@pytest.mark.accounting_update
 def test_event_modification_tracks_earliest_timestamp(database: DBHandler) -> None:
     db = DBHistoryEvents(database)
     event_ts_key = DBCacheStatic.STALE_BALANCES_FROM_TS.value
@@ -1387,7 +1386,6 @@ def test_event_modification_tracks_earliest_timestamp(database: DBHandler) -> No
         ).fetchone()[0]) == ts_500  # updated to deleted event's timestamp
 
 
-@pytest.mark.accounting_update
 def test_modification_ts_updated_on_each_modification(database: DBHandler) -> None:
     db = DBHistoryEvents(database)
     event_ts_key = DBCacheStatic.STALE_BALANCES_FROM_TS.value

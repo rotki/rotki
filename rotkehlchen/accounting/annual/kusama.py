@@ -175,6 +175,9 @@ class _Record(NamedTuple):
         return Movement(
             ref=f'kusama:{self.network}:{self.kind}:{self.reference}',
             group=f'ksm{self.reference}',
+            source_details=(
+                () if self.kind == 'reward' else ((self.network, str(self.extrinsic_index)),)
+            ),
             timestamp=self.timestamp,
             amount=self.amount,
             source=account if outgoing else None,

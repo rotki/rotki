@@ -112,7 +112,7 @@ def test_rainbow_swap_eth_to_token(ethereum_inquirer, ethereum_accounts):
 def test_rainbow_swap_token_to_eth(ethereum_inquirer, ethereum_accounts):
     tx_hash = deserialize_evm_tx_hash('0xd34d7393151a3c0f2d23d0df4d8f0b4a000be7613277e831ef0860191e68f855')  # noqa: E501
     events, _ = get_decoded_events_of_transaction(evm_inquirer=ethereum_inquirer, tx_hash=tx_hash)
-    swap_amount, received_amount, gas_fees, fee_amount, timestamp, user_address = '1010.887928111872496631', '0.089068967427375408', '0.000147805218572058', '0.000763576624440434', TimestampMS(1741892171000), ethereum_accounts[0]  # noqa: E501
+    swap_amount, received_amount, gas_fees, fee_amount, timestamp, user_address = '1010.887928111872496631', '0.089832544051815842', '0.000147805218572058', '0.000763576624440434', TimestampMS(1741892171000), ethereum_accounts[0]  # noqa: E501
     assert events == [EvmEvent(
         tx_ref=tx_hash,
         sequence_index=0,
@@ -563,7 +563,7 @@ def test_rainbow_swap_on_polygon_pos(polygon_pos_inquirer, polygon_pos_accounts)
 def test_rainbow_swap_token_to_eth_on_base(base_inquirer, base_accounts):
     tx_hash = deserialize_evm_tx_hash('0x1dadb9930dfd8732fe2281435fabf3b32d0a1317b02c4484153e3c9c8e5aa5ce')  # noqa: E501
     events, _ = get_decoded_events_of_transaction(evm_inquirer=base_inquirer, tx_hash=tx_hash)
-    gas_fees, swap_amount, received_amount, fee_amount, timestamp, user_address = '0.000764710318845322', '2043495.674885273676574334', '0.168875532937728981', '0.001447747887010283', TimestampMS(1710032189000), base_accounts[0]  # noqa: E501
+    gas_fees, swap_amount, received_amount, fee_amount, timestamp, user_address = '0.000764710318845322', '2043495.674885273676574334', '0.170323280824739264', '0.001447747887010283', TimestampMS(1710032189000), base_accounts[0]  # noqa: E501
     assert events == [EvmEvent(
         tx_ref=tx_hash,
         sequence_index=0,

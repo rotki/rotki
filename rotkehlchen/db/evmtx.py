@@ -1,5 +1,5 @@
 import logging
-from collections import defaultdict
+from collections import Counter, defaultdict
 from typing import TYPE_CHECKING, Any, ClassVar, get_args
 
 from sqlcipher3 import dbapi2 as sqlcipher
@@ -20,6 +20,7 @@ from rotkehlchen.chain.evm.decoding.erc4337.constants import (
     USER_OPERATION_EVENT,
 )
 from rotkehlchen.chain.evm.decoding.safe.constants import SAFE_EXECUTION_SUCCESS
+from rotkehlchen.chain.evm.decoding_trace import get_decoding_trace
 from rotkehlchen.chain.evm.structures import EvmTransactionContext, EvmTxReceipt, EvmTxReceiptLog
 from rotkehlchen.chain.evm.types import EvmAccount, string_to_evm_address
 from rotkehlchen.chain.gnosis.constants import GNOSIS_GENESIS
@@ -32,6 +33,7 @@ from rotkehlchen.chain.scroll.constants import SCROLL_GENESIS
 from rotkehlchen.chain.sonic.constants import SONIC_GENESIS
 from rotkehlchen.db.constants import (
     EXTRAINTERNALTXPREFIX,
+    TX_CSV_PENDING,
     TX_DECODED,
     TX_INTERNALS_QUERIED,
     TX_SPAM,
@@ -77,7 +79,7 @@ logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence, ValuesView
+    from collections.abc import Mapping, Sequence, ValuesView
 
     from rotkehlchen.db.drivers.sqlite import DBCursor
     from rotkehlchen.types import EvmTxRangeType
@@ -206,25 +208,35 @@ class DBEvmTx(DBCommonTx[ChecksumEvmAddress, EvmTransaction, EVMTxHash, EvmTrans
             self.db.pending_txs_tracker.mark_receipts_dirty(dirty_chain_id.to_blockchain())
         return newly_inserted
 
+    @staticmethod
+    def _get_tx_ids_with_mapping(
+            cursor: DBCursor,
+            tx_ids: Sequence[int],
+            value: int,
+    ) -> set[int]:
+        """Return the subset of transaction IDs that have the given mapping value."""
+        matched: set[int] = set()
+        for tx_id_chunk, placeholders in get_query_chunks(list(tx_ids)):
+            matched.update(row[0] for row in cursor.execute(
+                f'SELECT tx_id FROM evm_tx_mappings '
+                f'WHERE value=? AND tx_id IN ({placeholders})',
+                (value, *tx_id_chunk),
+            ))
+        return matched
+
     def flag_transactions_for_redecoding(
             self,
             write_cursor: DBCursor,
             transactions: dict[int, EVMTxHash],
             chain_id: SUPPORTED_CHAIN_IDS,
-    ) -> None:
-        """Clear decoded state in bulk, excluding transactions with edited or matched events."""
+    ) -> set[bytes]:
+        """Clear decoded state in bulk and return hashes protected by edits or matches."""
         if len(transactions) == 0:
-            return
+            return set()
 
-        decoded_tx_ids: set[int] = set()
-        for tx_id_chunk, placeholders in get_query_chunks(list(transactions)):
-            decoded_tx_ids.update(row[0] for row in write_cursor.execute(
-                f'SELECT tx_id FROM evm_tx_mappings '
-                f'WHERE value=? AND tx_id IN ({placeholders})',
-                (TX_DECODED, *tx_id_chunk),
-            ))
+        decoded_tx_ids = self._get_tx_ids_with_mapping(write_cursor, list(transactions), TX_DECODED)  # noqa: E501
         if len(decoded_tx_ids) == 0:
-            return
+            return set()
 
         location = location_from_chain_id(chain_id)
         dbevents = DBHistoryEvents(self.db)
@@ -238,7 +250,7 @@ class DBEvmTx(DBCommonTx[ChecksumEvmAddress, EvmTransaction, EVMTxHash, EvmTrans
             if (tx_hash := transactions[tx_id]) not in protected
         }
         if len(transactions_to_redecode) == 0:
-            return
+            return protected
 
         for tx_hash_chunk, _ in get_query_chunks(list(transactions_to_redecode.values())):
             dbevents.delete_events_by_tx_ref(
@@ -255,6 +267,7 @@ class DBEvmTx(DBCommonTx[ChecksumEvmAddress, EvmTransaction, EVMTxHash, EvmTrans
             ],
         )
         self.db.pending_txs_tracker.mark_decoding_dirty(chain_id.to_blockchain())
+        return protected
 
     def add_evm_internal_transactions(
             self,
@@ -328,6 +341,155 @@ class DBEvmTx(DBCommonTx[ChecksumEvmAddress, EvmTransaction, EVMTxHash, EvmTrans
             (parent_tx_hash, chain_id.serialize_for_db(), address, address),
         )
 
+    def refresh_partial_internal_transactions(
+            self,
+            cursor: DBCursor,
+            chain_id: SUPPORTED_CHAIN_IDS,
+            transactions: list[EvmInternalTransaction],
+            source: InternalTxSource,
+            address: ChecksumEvmAddress | None,
+            replaced: set[EVMTxHash],
+    ) -> None:
+        """Reconcile address-scoped indexer results with prior imports at write time.
+
+        Indexer pages can overlap CSVs or split identical calls across pages. Keep the
+        previous count for each CSV-backed tuple until a full parent trace replaces it.
+        A decoded parent may have only a receipt and no internal transactions yet.
+        """
+        hashes = {tx.parent_tx_hash for tx in transactions}
+        decoded: dict[int, EVMTxHash] = {}
+        previous: defaultdict[int, Counter[tuple[str, str, int]]] = defaultdict(Counter)
+        imported: defaultdict[int, set[tuple[str, str, int]]] = defaultdict(set)
+        csv_source = InternalTxSource.CSV.serialize_for_db()
+        for chunk, placeholders in get_query_chunks(list(hashes)):
+            for tx_id, tx_hash, marker, sender, recipient, value, origin in cursor.execute(
+                'SELECT t.identifier, t.tx_hash, m.tx_id, i.from_address, i.to_address, '
+                'i.value, i.source FROM evm_transactions t '
+                'LEFT JOIN evm_tx_mappings m ON m.tx_id=t.identifier AND m.value=? '
+                'LEFT JOIN evm_internal_transactions i ON i.parent_tx=t.identifier '
+                f'WHERE t.chain_id=? AND t.tx_hash IN ({placeholders})',
+                (TX_DECODED, chain_id.serialize_for_db(), *chunk),
+            ):
+                if marker is not None and tx_id not in decoded:
+                    decoded[tx_id] = deserialize_evm_tx_hash(tx_hash)
+                if recipient is not None:
+                    key = (sender, recipient, int(value))
+                    previous[tx_id][key] += 1
+                    if origin == csv_source:
+                        imported[tx_id].add(key)
+
+        if imported:
+            cursor.executemany(
+                'DELETE FROM evm_internal_transactions WHERE parent_tx=? AND source=?',
+                [(tx_id, csv_source) for tx_id in imported],
+            )
+
+        for tx_hash in hashes - replaced:
+            if address is None:
+                self.delete_evm_internal_transactions_by_parent_tx_hash(cursor, tx_hash, chain_id)
+            else:
+                self.delete_evm_internal_transactions_by_parent_tx_hash_and_address(
+                    cursor, tx_hash, chain_id, address,
+                )
+        replaced.update(hashes)
+        self.add_evm_internal_transactions(cursor, transactions, None, source)
+
+        for tx_id, keys in imported.items():
+            self.add_internal_transactions_from_csv(
+                cursor, tx_id, {key: previous[tx_id][key] for key in sorted(keys)},
+            )
+
+        for ids, placeholders in get_query_chunks(list(decoded)):
+            for tx_id, sender, recipient, value in cursor.execute(
+                'SELECT parent_tx, from_address, to_address, value FROM evm_internal_transactions '
+                f'WHERE parent_tx IN ({placeholders}) AND to_address IS NOT NULL',
+                ids,
+            ):
+                previous[tx_id][sender, recipient, int(value)] -= 1
+
+        self.flag_transactions_for_redecoding(
+            write_cursor=cursor,
+            transactions={
+                tx_id: tx_hash for tx_id, tx_hash in decoded.items()
+                if any(previous[tx_id].values())
+            },
+            chain_id=chain_id,
+        )
+
+    @staticmethod
+    def add_internal_transactions_from_csv(
+            write_cursor: DBCursor,
+            parent_tx_id: int,
+            transfers: Mapping[tuple[str, str, int], int],
+    ) -> int:
+        """Insert only occurrences missing from previous exports and indexer results.
+
+        Reserve negative IDs per parent for CSV rows. Indexer trace IDs are nonnegative.
+        Gas fields are unknown and represented by zero.
+        """
+        if write_cursor.execute(
+            'SELECT 1 FROM evm_tx_mappings WHERE tx_id=? AND value=?',
+            (parent_tx_id, TX_INTERNALS_QUERIED),
+        ).fetchone() is not None:
+            return 0
+
+        trace_id = 0
+        existing: Counter[tuple[str, str, int]] = Counter()
+        for trace, sender, recipient, value in write_cursor.execute(
+            'SELECT trace_id, from_address, to_address, value FROM evm_internal_transactions '
+            'WHERE parent_tx=?',
+            (parent_tx_id,),
+        ):
+            trace_id = min(trace_id, trace)
+            existing[sender, recipient, int(value)] += 1
+
+        rows = []
+        source = InternalTxSource.CSV.serialize_for_db()
+        for (sender, recipient, value), count in transfers.items():
+            for _ in range(count - existing[sender, recipient, value]):
+                trace_id -= 1
+                rows.append((parent_tx_id, trace_id, sender, recipient, str(value), source))
+
+        if rows:
+            write_cursor.executemany(
+                'INSERT INTO evm_internal_transactions('
+                'parent_tx, trace_id, from_address, to_address, value, source, gas, gas_used) '
+                "VALUES (?, ?, ?, ?, ?, ?, '0', '0')",
+                rows,
+            )
+        return len(rows)
+
+    @staticmethod
+    def add_address_mapping(
+            write_cursor: DBCursor,
+            tx_id: int,
+            address: ChecksumEvmAddress,
+    ) -> bool:
+        """Associate an EVM transaction with an address and return whether it is new."""
+        write_cursor.execute(
+            'INSERT OR IGNORE INTO evmtx_address_mappings(tx_id, address) VALUES (?, ?)',
+            (tx_id, address),
+        )
+        return write_cursor.rowcount == 1
+
+    @staticmethod
+    def mark_csv_pending_decoding(
+            write_cursor: DBCursor,
+            tx_ids: Sequence[int],
+    ) -> set[int]:
+        """Mark undecoded CSV-imported transactions pending and return their DB identifiers."""
+        if len(tx_ids) == 0:
+            return set()
+
+        decoded = DBEvmTx._get_tx_ids_with_mapping(write_cursor, tx_ids, TX_DECODED)
+        undecoded = {tx_id for tx_id in tx_ids if tx_id not in decoded}
+        if undecoded:
+            write_cursor.executemany(
+                'INSERT OR IGNORE INTO evm_tx_mappings(tx_id, value) VALUES (?, ?)',
+                [(tx_id, TX_CSV_PENDING) for tx_id in undecoded],
+            )
+        return undecoded
+
     def get_evm_internal_transactions(
             self,
             parent_tx_hash: EVMTxHash,
@@ -339,6 +501,16 @@ class DBEvmTx(DBCommonTx[ChecksumEvmAddress, EvmTransaction, EVMTxHash, EvmTrans
         """Get all internal transactions under a parent tx for a given chain.
         Uses parent_tx_id to query directly by foreign key without joining."""
         chain_id = blockchain.to_chain_id()
+        if (
+            (trace := get_decoding_trace(chain_id, parent_tx_hash)) is not None and
+            trace.preview_rows is not None
+        ):
+            return [
+                tx for tx in trace.preview_rows
+                if (from_address is None or tx.from_address == from_address) and
+                (to_address is None or tx.to_address == to_address)
+            ]
+
         address_filter: str = ''
         bindings: list = [parent_tx_id]
         if from_address is not None:
@@ -414,16 +586,16 @@ class DBEvmTx(DBCommonTx[ChecksumEvmAddress, EvmTransaction, EVMTxHash, EvmTrans
 
         return grouped.values()
 
-    def get_transactions_with_receipts(
+    def get_transactions_with_receipt_headers(
             self,
             cursor: DBCursor,
             chain_id: ChainID,
             tx_hashes: Sequence[EVMTxHash],
-    ) -> dict[EVMTxHash, EvmTransactionContext]:
-        """Load a bounded batch of local transactions with receipts from one snapshot.
+    ) -> dict[EVMTxHash, tuple[EvmTransaction, EvmTxReceipt | None]]:
+        """Load a bounded batch, including incomplete pairs, without reading any logs.
 
-        Join only the receipt header to the chain-specific query. Joining logs here would
-        repeat the entire transaction input for each topic and multiply authorization rows.
+        For decoding use get_transactions_with_receipts instead. Joining logs here would
+        repeat transaction input for each topic and multiply authorization rows.
         """
         query, bindings = self._form_evm_transaction_dbquery(
             f'WHERE evm_transactions.chain_id=? AND evm_transactions.tx_hash IN '
@@ -432,11 +604,10 @@ class DBEvmTx(DBCommonTx[ChecksumEvmAddress, EvmTransaction, EVMTxHash, EvmTrans
         )
         rows = cursor.execute(
             f'SELECT tx.*, r.contract_address, r.status, r.type FROM ({query}) AS tx '
-            'JOIN evmtx_receipts AS r ON r.tx_id=tx.identifier',
+            'LEFT JOIN evmtx_receipts AS r ON r.tx_id=tx.identifier',
             bindings,
         )
         result = {}
-        receipts = {}
         for row, authorizations in self._group_transactions(rows):
             try:
                 tx = self._build_evm_transaction(row, authorizations)
@@ -444,13 +615,30 @@ class DBEvmTx(DBCommonTx[ChecksumEvmAddress, EvmTransaction, EVMTxHash, EvmTrans
                 # Let the single read report corrupt rows when their turn comes.
                 continue
 
-            receipt = EvmTxReceipt(
+            result[tx.tx_hash] = (tx, None if row[-2] is None else EvmTxReceipt(
                 tx_hash=tx.tx_hash,
                 chain_id=chain_id,
                 contract_address=row[-3],
                 status=bool(row[-2]),
                 tx_type=row[-1],
-            )
+            ))
+        return result
+
+    def get_transactions_with_receipts(
+            self,
+            cursor: DBCursor,
+            chain_id: ChainID,
+            tx_hashes: Sequence[EVMTxHash],
+    ) -> dict[EVMTxHash, EvmTransactionContext]:
+        """Load only complete local pairs with their logs from one snapshot."""
+        result = {}
+        receipts = {}
+        for tx, receipt in self.get_transactions_with_receipt_headers(
+            cursor, chain_id, tx_hashes,
+        ).values():
+            if receipt is None:
+                continue
+
             receipts[tx.db_id] = receipt
             result[tx.tx_hash] = EvmTransactionContext(tx, receipt)
 

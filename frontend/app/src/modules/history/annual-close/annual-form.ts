@@ -3,7 +3,7 @@ import { omit } from 'es-toolkit';
 import { z } from 'zod';
 import { msg } from '@/message-key';
 import { kusamaKey, KusamaRecord, manualReferences, paymentKey, PaymentRecord, previewOnlyFields } from './annual-imports';
-import { mappingFields, readMappings } from './annual-mappings';
+import { checkMappings, mappingFields, readMappings } from './annual-mappings';
 import { type Adjustment, type AnnualDetail, type AnnualInputs, AnnualInputsSchema, AnnualPolicy, type AnnualSummary, OverrideTreatment, SamePoolSwap, Treatment, validAnnualYear } from './types';
 
 const required = msg.$t('history.annual_close.validation.required');
@@ -155,6 +155,7 @@ const fields = z.object({
   rules: z.array(z.object({ category: text, contains: text, reason: text, treatment: Treatment.optional().refine(value => !!value, required) })),
   samePoolSwap: SamePoolSwap,
   settlements: z.array(z.object({
+    allocatedEur: decimal.or(z.literal('')),
     amount: decimal,
     bookedEur: decimal,
     currency: text,
@@ -203,22 +204,6 @@ function checkImports(state: AnnualFormState, ctx: z.RefinementCtx): void {
     }
     refs.add(payment.ref);
     transactions.add(key);
-  }
-}
-
-function checkMappings(state: AnnualFormState, ctx: z.RefinementCtx): void {
-  const rows = readMappings(state.mappingsCsv);
-  if (!rows) {
-    ctx.addIssue({ code: 'custom', message: msg.$t('history.annual_close.validation.mappings'), path: ['mappingsCsv'] });
-    return;
-  }
-  const sources = new Set(state.mappings.map(row => row.asset));
-  for (const { asset } of rows) {
-    if (sources.has(asset)) {
-      ctx.addIssue({ code: 'custom', message: msg.$t('history.annual_close.validation.duplicate'), path: ['mappingsCsv'] });
-      return;
-    }
-    sources.add(asset);
   }
 }
 
@@ -332,7 +317,7 @@ export function annualFormState({ adjustment, inputs }: Draft): AnnualFormState 
     prices: (saved.prices ?? []).map(row => ({ ...row, timestamp: utcDateTime(row.timestamp) })),
     principalProtocols: saved.principalProtocols?.join(', ') ?? '',
     rules: saved.rules ?? [],
-    settlements: saved.settlements?.map(row => ({ ...row, reviewReason: row.reviewReason ?? '' })) ?? [],
+    settlements: saved.settlements?.map(row => ({ ...row, allocatedEur: row.allocatedEur ?? '', reviewReason: row.reviewReason ?? '' })) ?? [],
     year: String(saved.year),
   };
   prefill(state, adjustment);
@@ -377,7 +362,12 @@ export function annualPayload(state: AnnualFormState, original: AnnualInputs, so
     prices: prices.map(row => ({ ...row, timestamp: seconds(row.timestamp) })),
     principalProtocols: protocols(state.principalProtocols),
     rules: state.rules.map(row => ({ ...row, category: row.category.trim(), contains: row.contains.trim(), reason: row.reason.trim() })),
-    settlements: state.settlements.map(row => ({ ...row.reviewReason ? row : omit(row, ['reviewReason']), invoice: row.invoice.trim() })),
+    settlements: state.settlements.map(row => ({
+      ...omit(row, ['allocatedEur', 'reviewReason']),
+      ...row.allocatedEur ? { allocatedEur: row.allocatedEur } : {},
+      ...row.reviewReason ? { reviewReason: row.reviewReason } : {},
+      invoice: row.invoice.trim(),
+    })),
     year: Number(year),
   });
   for (const field of ['payments', 'kusama'] as const) {

@@ -463,17 +463,6 @@
     },
     "event_category_groups": {
       "other": { "icon": "lu-circle-question-mark", "order": 999 }
-    },
-    "accounting_events_icons": {
-      "trade": "lu-send-to-back",
-      "fee": "lu-banknote",
-      "asset movement": "lu-coins-exchange",
-      "margin position": "lu-percent",
-      "loan": "lu-handshake",
-      "prefork acquisition": "lu-git-branch",
-      "staking": "lu-layers",
-      "history event": "lu-history-events",
-      "transaction event": "lu-arrow-left-right"
     }
   },
   "message": ""

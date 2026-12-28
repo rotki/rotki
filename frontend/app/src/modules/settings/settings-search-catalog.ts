@@ -1,7 +1,6 @@
 import type { RouteName } from '@/types/router';
 import { type MessageKey, msg } from '@/message-key';
 import { type SettingsCategoryId, SettingsCategoryIds } from '@/modules/settings/setting-highlight-ids';
-import { isAnnualCloseAvailable } from '@/modules/settings/settings-registry-accounting';
 
 /**
  * A settings category that sources its per-setting rows from the registry. It declares the owning tab
@@ -86,22 +85,15 @@ export const SEARCH_CATEGORIES: readonly SearchCategory[] = [
     tab: '/settings/accounting/',
     titleKey: msg.$t('accounting_settings.cost_basis.title'),
   },
-  ...(isAnnualCloseAvailable()
-    ? [{
-        id: SettingsCategoryIds.ANNUAL_CLOSE,
-        tab: '/settings/accounting/',
-        titleKey: msg.$t('history.annual_close.title'),
-      } satisfies SearchCategory]
-    : []),
+  {
+    id: SettingsCategoryIds.ANNUAL_CLOSE,
+    tab: '/settings/accounting/',
+    titleKey: msg.$t('history.annual_close.title'),
+  },
   {
     id: SettingsCategoryIds.TAXES,
     tab: '/settings/accounting/',
     titleKey: msg.$t('accounting_settings.taxes.title'),
-  },
-  {
-    id: SettingsCategoryIds.PNL_CSV,
-    tab: '/settings/accounting/',
-    titleKey: msg.$t('account_settings.csv_export_settings.title'),
   },
   // chains
   {

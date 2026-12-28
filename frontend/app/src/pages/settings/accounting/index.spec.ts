@@ -4,7 +4,6 @@ import { nextTick } from 'vue';
 import AnnualCloseSettingsCategory from '@/modules/settings/accounting/AnnualCloseSettingsCategory.vue';
 import SettingsPage from '@/modules/settings/controls/SettingsPage.vue';
 import { SettingsCategoryIds, SettingsHighlightIds } from '@/modules/settings/setting-highlight-ids';
-import * as accountingSettings from '@/modules/settings/settings-registry-accounting';
 import AccountingSettingsPage from '@/pages/settings/accounting/index.vue';
 
 const { requestHighlight, route } = await vi.hoisted(async () => {
@@ -21,10 +20,10 @@ vi.mock('@/modules/settings/accounting/rule/use-accounting-rule-editor', () => (
   useAccountingRuleEditor: vi.fn(() => ({ actionDialog: { open: false }, applyRouteIntent: vi.fn() })),
 }));
 vi.mock('@/modules/settings/accounting/rule/use-accounting-rule-conflicts', () => ({
-  useAccountingRuleConflicts: vi.fn(() => ({ checkConflicts: vi.fn() })),
+  useAccountingRuleConflicts: vi.fn(() => ({ checkConflicts: vi.fn(), conflictsNumber: 0, modelConflictsDialogOpen: false })),
 }));
 vi.mock('@/modules/settings/accounting/rule/use-accounting-rule-maintenance', () => ({
-  useAccountingRuleMaintenance: vi.fn(() => ({})),
+  useAccountingRuleMaintenance: vi.fn(() => ({ exportFileLoading: false, importFileLoading: false, modelImportDialogOpen: false, resetLoading: false })),
 }));
 vi.mock('@/modules/settings/accounting/rule/use-rule-events-link', () => ({
   useRuleEventsLink: vi.fn(() => ({})),
@@ -50,7 +49,6 @@ describe('accounting settings links', () => {
   }
 
   it('should show and highlight the annual close switch after loading rules', async () => {
-    vi.spyOn(accountingSettings, 'isAnnualCloseAvailable').mockReturnValue(true);
     const page = await openSettings('#setting-annual-close');
     expect(page.getComponent(AnnualCloseSettingsCategory).attributes('id')).toBe(SettingsCategoryIds.ANNUAL_CLOSE);
     expect(page.getComponent(SettingsPage).props('navigation')).toContainEqual({
@@ -61,19 +59,10 @@ describe('accounting settings links', () => {
   });
 
   it('should honor an annual link from search while already on the accounting page', async () => {
-    vi.spyOn(accountingSettings, 'isAnnualCloseAvailable').mockReturnValue(true);
     await openSettings('');
     route.hash = '#setting-annual-close';
     await nextTick();
     expect(requestHighlight).toHaveBeenCalledWith(SettingsCategoryIds.ANNUAL_CLOSE, SettingsHighlightIds.ANNUAL_CLOSE);
-  });
-
-  it('should omit annual close and ignore its anchor when unavailable', async () => {
-    vi.spyOn(accountingSettings, 'isAnnualCloseAvailable').mockReturnValue(false);
-    const page = await openSettings('#setting-annual-close');
-    expect(page.findComponent(AnnualCloseSettingsCategory).exists()).toBe(false);
-    expect(page.getComponent(SettingsPage).props('navigation')).not.toContainEqual(expect.objectContaining({ id: SettingsCategoryIds.ANNUAL_CLOSE }));
-    expect(requestHighlight).not.toHaveBeenCalled();
   });
 
   it('should highlight the wallet setting after loading rules', async () => {

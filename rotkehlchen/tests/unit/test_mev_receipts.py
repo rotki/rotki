@@ -16,7 +16,6 @@ from rotkehlchen.db.constants import (
 from rotkehlchen.db.eth2 import DBEth2
 from rotkehlchen.db.evmtx import DBEvmTx
 from rotkehlchen.db.history_events import DBHistoryEvents
-from rotkehlchen.feature_flags import is_accounting_update_enabled
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.events.structures.eth2 import EthBlockEvent
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
@@ -161,9 +160,8 @@ def test_mev_receipt_grouping(
                     'mev reward',
                 )
                 assert json.loads(row[6]) == {'validator_index': 17, 'memo': 'keep'}
-            if is_accounting_update_enabled():
-                assert database.get_static_cache(cursor, DBCacheStatic.STALE_BALANCES_FROM_TS) == str(first.timestamp)  # noqa: E501
-                assert database.get_static_cache(cursor, DBCacheStatic.STALE_COST_BASIS_FROM_TS) == str(first.timestamp)  # noqa: E501
+            assert database.get_static_cache(cursor, DBCacheStatic.STALE_BALANCES_FROM_TS) == str(first.timestamp)  # noqa: E501
+            assert database.get_static_cache(cursor, DBCacheStatic.STALE_COST_BASIS_FROM_TS) == str(first.timestamp)  # noqa: E501
 
     with database.user_write() as cursor:
         dbevents.add_history_events(cursor, [first, second])

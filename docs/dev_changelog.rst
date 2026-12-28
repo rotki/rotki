@@ -7,6 +7,19 @@ This changelog documents API changes, schema modifications, and other developer-
 Unreleased
 ==========
 
+EVM explorer CSV imports
+------------------------
+
+Added ``POST /api/1/import/evm`` for one tracked ``address``, an ``evm_chain`` and repeated
+multipart ``files``. The result separates per-file row counts from parent lookups and
+reports failed, pending and protected transaction hashes. The ``evm_csv_import`` progress
+update reports the fetching and decoding phases.
+
+Imported internal transactions use the existing ``evm_internal_transactions`` table with
+``InternalTxSource.CSV`` (4). Negative trace IDs distinguish individual imported rows
+within a parent. Transaction diagnostics expose the source and report a null ``trace_id``
+for CSV rows. An import leaves the parent trace and account history range incomplete.
+
 Price validation
 ----------------
 
@@ -16,18 +29,17 @@ including ``Infinity``, ``-Infinity`` and ``NaN``. Zero remains valid.
 Annual close revisions
 ----------------------
 
-Annual close requires both ``ROTKI_ACCOUNTING_UPDATE=True`` and a per-profile
-opt-in. Login and ``GET /api/1/settings`` return ``annual_close_enabled``, which
+Annual close requires a per-profile opt-in. Login and ``GET /api/1/settings`` return ``annual_close_enabled``, which
 defaults to false even for profiles with saved revisions. Enable it with
 ``PUT /api/1/settings`` and ``{"settings":{"annual_close_enabled":true}}``.
-When either switch is off, annual endpoints return HTTP 404 after authentication
+When the setting is off, annual endpoints return HTTP 404 after authentication
 and before input validation. Disabling preserves all revisions for later access
 and leaves daily PnL and accounting caches unchanged. Disabling the setting
 invalidates pending calculations and approvals that have yet to acquire the
 database writer, even after re-enabling. It also revokes unread annual task
 results. The owner's next poll of a completed task returns HTTP 200 with
 ``status_code: 404`` and ``Annual close is disabled``, withholding both report
-data and original errors. PnL debug imports leave the profile's opt-in unchanged.
+data and original errors.
 Partial settings updates also preserve an omitted ``address_name_priority``.
 
 Authenticated clients can calculate a UTC year in EUR with
@@ -39,7 +51,7 @@ block order when available. Verified EigenPod withdrawals and queued claims use 
 same ownership checks as historical balances. Changes to the journal, including
 its order, require a fresh draft.
 
-Annual close history version 7 requires recalculation of older drafts.
+Annual close history version 8 requires recalculation of older drafts.
 Saved reports remain readable. Refresh payment previews and reconfirm receipts
 when notes, classification or payer evidence changes. Revision comparisons
 and exports include closing quote sources and transit arrival changes.
@@ -59,8 +71,22 @@ the specific receipt token. A Kusama block on one network cannot span
 multiple linked years. Excluded validator consolidations need no opening
 principal. Exported asset names retain their original spelling on reimport.
 
-Swaps within one pool realize zero PnL. The optional ``same_pool_swap`` policy
-carries the outgoing basis by default (``carry``) or uses the receipt price (``market``).
+For same-pool swaps, ``same_pool_swap=carry`` retains the basis and defers PnL
+by default. With ``market``, the difference between the receipt value and the
+outgoing basis is realized on the swap. Aave gateway movements use the same
+reserve identity as daily cost basis. Duplicate checks include principal, yield,
+mapped interest and delayed split credits. The split plan is part of the approval
+digest. Keep ``deferred_for=BSV`` rows when reopening a 2017 schedule with ignored
+BCH. A pair of empty exported schedules can replace an opening with zero inventory.
+Kusama extrinsic indexes participate in review and the same transaction cannot
+supply different legs to separate years.
+
+Partial invoice receipts accept a positive ``allocated_eur``. Omission uses
+the full booked value. Each invoice must have consistent details across linked
+years and the sum of incoming allocations cannot exceed its booked value.
+The settlement difference uses the allocated amount. Bank notes are omitted
+from both journal export layouts.
+
 Clients can combine ``prices_csv`` with individual quotes, opt into bounded
 CSV opening differences with ``allow_opening_rounding`` and select counterparties
 in ``principal_protocols`` for supported paired and direct deposits and redemptions.
@@ -140,6 +166,10 @@ the ``opening_changes`` summary. Raw CSV inputs stay out of the ZIP.
 ``GET`` lists summaries or returns the frozen detail for ``?identifier=<id>``.
 ``POST`` permanently approves a draft after checking its totals, blocking issues,
 history digest and selected parent. Corrections require a new revision.
+``DELETE /api/1/annual-close`` accepts an ``identifier`` and removes an unapproved
+draft. Approved revisions and comparison baselines return HTTP 409.
+Large journals are compressed in the user database. The API response format
+and support for reading uncompressed reports are unchanged.
 ``GET /api/1/annual-close/<identifier>/export`` downloads the saved revision as a ZIP.
 
 The default ``main.csv`` retains the affected pool's running balance and cost.
@@ -173,7 +203,7 @@ and extrinsic outcomes fail preview. Payment CSV clients should place links
 with query strings or fragments last in the cell. The remainder of the cell
 after ``?`` or ``#`` is private URL metadata.
 
-Recalculate drafts created before ``history_version`` 7 or before an intervening
+Recalculate drafts created before ``history_version`` 8 or before an intervening
 same-year approval. Approval retries concurrent writes outside the writer
 and returns HTTP 409 after three unstable attempts. Disabling annual close
 revokes pending downloads and task outcomes even after re-enabling it.
@@ -298,6 +328,14 @@ Solana transaction sync
 
 * ``POST /api/(version)/blockchains/transactions`` now reports incomplete Solana queries through the existing HTTP 503 failure response. Sync logs and skips a signature after five null RPC responses or deserialization failures per account. Network errors and rate limits do not count toward this limit.
 
+History-based accounting
+------------------------
+
+* Historical balances, cost basis, liquidity pools, data issues and PnL no longer require a feature flag.
+* Use ``POST /api/(version)/history/events/pnl/summary`` and ``POST /api/(version)/history/events/pnl/export`` for reports. The saved-report endpoints under ``/reports`` and the old ``/history``, ``/history/status``, ``/history/actionable_items`` and ``/history/debug`` endpoints have been removed.
+* Event mappings no longer include the saved report field ``accounting_events_icons``.
+* Removed the ``calculate_past_cost_basis``, ``use_asset_collections_in_cost_basis``, ``pnl_csv_with_formulas`` and ``pnl_csv_have_summary`` settings and the ``pnl_events_limit`` and ``reports_lookup_limit`` premium capability fields.
+
 Liquidity Pool Accounting
 -------------------------
 
@@ -310,9 +348,9 @@ File exports
 ------------
 
 * Snapshot CSV exports require an absolute directory path without ``..`` components. Invalid paths return ``400``.
-* Asset ZIPs, accounting rules, history debug JSON and CSV exports now replace each file only after writing it successfully.
+* Asset ZIPs, accounting rules and CSV exports now replace each file only after writing it successfully.
 * ``PUT /api/(version)/history/skipped_external_events`` now replaces a previous export with an empty file when there are no skipped events.
-* ``POST /api/(version)/history/debug`` with ``directory_path`` and ``PUT /api/(version)/history/skipped_external_events`` return ``409`` when the file can't be replaced, for example if the directory is read-only. The previous file is kept.
+* ``PUT /api/(version)/history/skipped_external_events`` returns ``409`` when the file can't be replaced, for example if the directory is read-only. The previous file is kept.
 
 Asset icons
 -----------
@@ -475,8 +513,6 @@ Accounting Rules
 Realized PnL and Historical Balances
 ------------------------------------
 
-These endpoints are only available when the experimental accounting update is enabled.
-
 * **New Endpoint**: ``POST /api/(version)/history/events/pnl`` returns the realized PnL of the events matching a filter.
 * **New Endpoint**: ``POST /api/(version)/history/events/pnl/summary`` returns the totals, breakdowns, settings, rules and readiness shown in the PnL report. The ``unruled_event_groups`` list groups the events behind ``unruled_events_count`` by type, subtype and counterparty (up to 100 largest groups with up to 20 newest events each) and includes ``default_rule_count`` for the full type and subtype across counterparties before truncation.
 * **New Endpoint**: ``POST /api/(version)/history/events/pnl/export`` exports the PnL report. The event and lot CSVs include ``basis_status`` for provisional gains. The event CSV also includes ``unpriced_basis_amount`` and ``unpriced_basis_event_ids``.
@@ -489,8 +525,6 @@ These endpoints are only available when the experimental accounting update is en
 
 Data Issue Diagnostics and Repairs
 ----------------------------------
-
-These endpoints are only available when the experimental accounting update is enabled.
 
 * **New Endpoints**: ``/api/(version)/data_issues/diagnostics/``: ``GET health`` and ``issues``, ``POST bucket_trace``, ``transaction``, ``bridge_match`` and ``exchange_transfer_match``.
   The health response includes ``processing.cost_basis_pending`` even when the overall status reports a blocked or mismatched balance.

@@ -31,7 +31,6 @@ from rotkehlchen.types import (
 )
 
 if TYPE_CHECKING:
-    from rotkehlchen.accounting.accountant import Accountant
     from rotkehlchen.db.dbhandler import DBHandler
 
 POOL: Final = to_checksum_address('0x5A0b54D5dc17e0AadC383d2db43B0a0D3E029c4c')
@@ -48,11 +47,8 @@ def test_accounting_treatment_storage() -> None:
         assert TxAccountingTreatment.deserialize(treatment.serialize()) == treatment
 
 
-@pytest.mark.parametrize('accountant_without_rules', [True])
-@pytest.mark.parametrize('use_dummy_pot', [True])
 def test_lp_rule_does_not_consume_unrelated_event(
         database: DBHandler,
-        accountant: Accountant,
 ) -> None:
     deposit = make_ethereum_event(
         index=0,
@@ -78,8 +74,6 @@ def test_lp_rule_does_not_consume_unrelated_event(
     )
     assert query_missing_accounting_rules(
         db=database,
-        accountant=accountant,
-        pot_factory=lambda: accountant.pots[0],
         events=store_and_retrieve_events([deposit, unrelated], database),
     ) == [EventAccountingRuleStatus.HAS_RULE, EventAccountingRuleStatus.NOT_PROCESSED]
 

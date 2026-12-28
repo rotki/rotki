@@ -37,7 +37,6 @@ from rotkehlchen.tasks.historical_balances import process_historical_balances
 from rotkehlchen.tests.unit.accounting.test_annual_history import TEST_ADDR1, _event, _link, _store
 from rotkehlchen.tests.unit.accounting.test_annual_kusama import _entry
 from rotkehlchen.tests.unit.accounting.test_annual_payments import EVM_TX, _selection
-from rotkehlchen.tests.utils.annual_close import ANNUAL_CLOSE_MARKS
 from rotkehlchen.tests.utils.ethereum import TEST_ADDR2
 from rotkehlchen.tests.utils.factories import make_evm_tx_hash
 from rotkehlchen.types import TimestampMS, deserialize_evm_tx_hash
@@ -47,7 +46,6 @@ if TYPE_CHECKING:
     from rotkehlchen.history.events.structures.bank_transaction import BankTransactionEvent
 
 pytestmark = [
-    *ANNUAL_CLOSE_MARKS,
     pytest.mark.parametrize('db_settings', [{
         'annual_close_enabled': True, 'auto_create_profit_events': True,
     }]),
@@ -781,7 +779,7 @@ def _bank_event(account: str, fee: bool = False) -> BankTransactionEvent:
             asset=A_EUR.resolve_to_asset_with_oracles(), amount=FVal(100),
             side=BankTransactionSide.DEBIT if fee else BankTransactionSide.CREDIT,
             kind=BankTransactionKind.FEE if fee else BankTransactionKind.TRANSFER,
-            counterparty_account='IBAN-A', reference='ABC',
+            counterparty_account='IBAN-A', counterparty_name='Private payer', reference='ABC',
         ),
         location=LOCATION_BANKS, location_label='Operating', source_label='Test',
         connection_identifier='connection',
@@ -984,7 +982,13 @@ def test_closing_quote_evidence(database: DBHandler, price: str) -> None:
 
 @pytest.mark.parametrize('fee', [False, True])
 @pytest.mark.parametrize('lowercase', [False, True])
-def test_redemption_credit_identity(database: DBHandler, fee: bool, lowercase: bool) -> None:
+@pytest.mark.parametrize('amount', [10, 50, 60])
+def test_redemption_credit_identity(
+        database: DBHandler,
+        fee: bool,
+        lowercase: bool,
+        amount: int,
+) -> None:
     events = [_event(
         'redeem', HistoryEventType.SPEND, HistoryEventSubType.RETURN_WRAPPED,
         asset=A_CETH, amount='5', tx_ref=(tx_hash := make_evm_tx_hash()), counterparty='lender',
@@ -1013,8 +1017,38 @@ def test_redemption_credit_identity(database: DBHandler, fee: bool, lowercase: b
     address = str(TEST_ADDR1).lower() if lowercase else TEST_ADDR1
     duplicate = _draft(database, **inputs, adjustments_csv=(
         'timestamp,location,address,protocol,asset,amount,direction,price,category,treatment,reason\n'
-        f'1,ethereum,{address},,ETH,10,in,1000,interest,income,yield'
+        f'1,ethereum,{address},,ETH,{amount},in,1000,interest,income,yield'
     ))
     assert 'Correction duplicates redeem' in duplicate['report']['issues'][0]['message']
     with pytest.raises(AnnualCloseConflict, match='blocking'):
         approve_revision(database, duplicate['identifier'])
+
+
+@pytest.mark.parametrize('excluded', [False, True])
+def test_bank_export_omits_personal_notes(database: DBHandler, excluded: bool) -> None:
+    identifier, = _store(database, (event := _bank_event('A')))
+    detail = _approve(database, overrides=[{
+        'ref': f'{event.group_identifier}:0:{identifier}',
+        'reason': 'Reviewed', 'treatment': 'exclude' if excluded else 'income',
+    }])
+    assert 'Private payer' in detail['report']['journal'][0]['notes']
+    for wide in (False, True):
+        with ZipFile(BytesIO(export_report(detail, wide=wide))) as archive:
+            row, = csv.DictReader(StringIO(archive.read('main.csv').decode()))
+            assert row['notes'] == '' and row['address'].startswith('bank-')
+            assert all(b'Private payer' not in archive.read(name) for name in archive.namelist())
+
+
+def test_large_journal_roundtrip(database: DBHandler) -> None:
+    draft = _draft(database, adjustments_csv=(
+        'timestamp,location,address,protocol,asset,amount,direction,price,category,treatment,reason'
+        + ''.join(f'\n{i},kraken,acct,,EUR,1,in,1,reward,income,Recorded' for i in range(1, 501))
+    ))
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT length(report_json) FROM annual_close_revisions',
+        ).fetchone()[0] < 100000
+    assert service.get_revision(database, draft['identifier']) == draft
+    assert approve_revision(database, draft['identifier'])['total_pnl'] == '500'
+    child = _approve(database, year=1971, parent_id=draft['identifier'])
+    assert child['report']['positions'][0]['amount'] == '500'

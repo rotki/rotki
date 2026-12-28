@@ -31,15 +31,6 @@
       "blockchain": "Επιλέξτε blockchain | Επιλέξτε blockchains"
     }
   },
-  "account_settings": {
-    "csv_export_settings": {
-      "labels": {
-        "export_csv_formulas": "Θα πρέπει οι τύποι να εξάγονται ως μέρος του CSV PnL;",
-        "have_csv_summary": "Θα πρέπει να περιλαμβάνεται σύνοψη όλων των συμβάντων στην εξαγωγή όλων των συμβάντων CSV;"
-      },
-      "title": "Ρυθμίσεις εξαγωγής CSV"
-    }
-  },
   "actions": {
     "balances": {
       "all_balances": {
@@ -217,9 +208,7 @@
       }
     },
     "refresh_cache": {
-      "confirm": {
-
-      },
+      "confirm": {},
       "error": "Αποτυχία εκκαθάρισης δεδομένων πρωτοκόλλου για {source}: {message}",
       "select_cache": "Επιλέξτε δεδομένα πρωτοκόλλου για ανανέωση",
       "subtitle": "Επιτρέπει την ανανέωση δεδομένων πρωτοκόλλου στο rotki",
@@ -398,7 +387,6 @@
       "historic_prices": "Ιστορικές τιμές",
       "latest_prices": "Πρόσφατε τιμές"
     },
-    "profit_loss_report": "Λογαριασμός Κερδών και Ζημιών",
     "settings": "Ρυθμίσεις",
     "statistics": "Στατιστικά"
   },
@@ -408,13 +396,6 @@
       "price_in_asset": "Τιμή σε αγαθό"
     },
     "title": "Υπολοιπα NFT"
-  },
-  "profit_loss_reports": {
-    "notification": {
-      "action": "Δείτε την αναφορά",
-      "message": "Η αναφορά PnL από {start} έως {end} έχει δημιουργηθεί.",
-      "title": "Η αναφορά PnL έχει δημιουργηθεί"
-    }
   },
   "purge_selector": {
     "centralized_exchange": "Κεντρικοποιημένο ανταλλακτήριο",
@@ -491,10 +472,6 @@
       "manual_balances": {
         "fetch": "Ανάκτηση χειροκίνητων υπολοίπων"
       },
-      "pnl_report": {
-        "export": "Εξαγωγή δεδομένων αναφοράς",
-        "import": "Εισαγωγή δεδομένων αναφοράς"
-      },
       "prices": {
         "latest": "Λήψη τιμών για {count} asset | Λήψη τιμών για {count} assets"
       },
@@ -529,9 +506,7 @@
       }
     },
     "events": {
-      "export": {
-
-      },
+      "export": {},
       "skipped": {
         "csv_export_error": "Παρουσιάστηκε σφάλμα κατά την εξαγωγή σε CSV",
         "download_failed": "Η λήψη του CSV δεν είναι δυνατή",

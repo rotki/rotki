@@ -68,8 +68,6 @@ if TYPE_CHECKING:
     from rotkehlchen.history.events.structures.evm_event import EvmEvent
     from rotkehlchen.types import ChecksumEvmAddress
 
-pytestmark = pytest.mark.accounting_update
-
 
 def _deploy(
         database: DBHandler,

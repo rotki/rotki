@@ -44,7 +44,6 @@ describe('useHistoricalBalances', () => {
     setActivePinia(createPinia());
     vi.clearAllMocks();
     runTaskMock.mockReset();
-    vi.stubEnv('VITE_ACCOUNTING_UPDATE', 'true');
     ({
       triggerCostBasisReprocessing: triggerCostBasis,
       triggerHistoricalBalancesProcessing: trigger,
@@ -108,15 +107,6 @@ describe('useHistoricalBalances', () => {
     const results = await Promise.all([first, samePass, afterRuleSave]);
     expect(processHistoricalBalancesMock).toHaveBeenCalledOnce();
     expect(results).toEqual([false, false, false]);
-  });
-
-  it('should do nothing when the accounting update flag is off', async () => {
-    vi.stubEnv('VITE_ACCOUNTING_UPDATE', '');
-    runTaskMock.mockResolvedValue(ok(true));
-
-    await expect(trigger()).resolves.toBe(false);
-
-    expect(processHistoricalBalancesMock).not.toHaveBeenCalled();
   });
 
   it('should rethrow an actionable processing failure', async () => {

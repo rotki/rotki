@@ -10,7 +10,6 @@ from rotkehlchen.accounting.annual import service
 from rotkehlchen.constants.misc import USERDB_NAME
 from rotkehlchen.db.utils import protect_password_sqlcipher
 from rotkehlchen.errors.misc import NotFoundError
-from rotkehlchen.tests.utils.annual_close import ANNUAL_CLOSE_MARKS
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -19,7 +18,6 @@ if TYPE_CHECKING:
     from rotkehlchen.db.drivers.sqlite import DBCursor
 
 pytestmark = [
-    *ANNUAL_CLOSE_MARKS,
     pytest.mark.parametrize('db_settings', [{'annual_close_enabled': True}]),
 ]
 

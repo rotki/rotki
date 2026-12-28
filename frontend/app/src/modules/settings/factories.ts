@@ -62,7 +62,6 @@ export function defaultGeneralSettings(mainCurrency: Currency): GeneralSettings 
 export function defaultAccountingSettings(): AccountingSettings {
   return {
     annualCloseEnabled: false,
-    calculatePastCostBasis: true,
     costBasisMethod: CostBasisMethod.FIFO,
     ethStakingTaxableAfterWithdrawalEnabled: false,
     includeCrypto2crypto: true,
@@ -70,10 +69,7 @@ export function defaultAccountingSettings(): AccountingSettings {
     includeGasCosts: true,
     lpProfitCalculationMethod: LiquidityPoolProfitCalculationMethod.VALUE,
     negativeBalanceDustThreshold: Defaults.NEGATIVE_BALANCE_DUST_THRESHOLD,
-    pnlCsvHaveSummary: false,
-    pnlCsvWithFormulas: true,
     taxfreeAfterPeriod: null,
-    useAssetCollectionsInCostBasis: true,
     walletBasedCostTracking: false,
   };
 }

@@ -23,6 +23,8 @@ export const useBlockchainAccountsStore = defineStore('blockchain/accounts', () 
    */
   const isChainSettled = (chain: string): boolean => chain in get(accounts) || get(failedChains).has(chain);
 
+  const hasFetchFailed = (chain: string): boolean => get(failedChains).has(chain);
+
   const markFetchFailed = (chain: string): void => {
     set(failedChains, new Set([...get(failedChains), chain]));
   };
@@ -126,6 +128,7 @@ export const useBlockchainAccountsStore = defineStore('blockchain/accounts', () 
     accounts,
     getAccountByAddress,
     getAccounts,
+    hasFetchFailed,
     invalidateChain,
     isChainSettled,
     markFetchFailed,

@@ -2,12 +2,10 @@ import logging
 from abc import abstractmethod
 from typing import TYPE_CHECKING, Any, Self, TypeVar, cast
 
-from rotkehlchen.accounting.mixins.event import AccountingEventMixin, AccountingEventType
 from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.history.events.structures.base import (
     HISTORY_EVENT_DB_TUPLE_WRITE,
     HistoryBaseEntry,
-    get_event_type_identifier,
 )
 from rotkehlchen.history.events.structures.types import (
     CHAIN_EVENT_FIELDS_TYPE,
@@ -21,9 +19,7 @@ from rotkehlchen.types import FVal, TimestampMS
 from rotkehlchen.utils.misc import timestamp_to_date, ts_ms_to_sec
 
 if TYPE_CHECKING:
-    from more_itertools import peekable
 
-    from rotkehlchen.accounting.pot import AccountingPot
     from rotkehlchen.accounting.types import EventAccountingRuleStatus
     from rotkehlchen.assets.asset import Asset
     from rotkehlchen.db.constants import HistoryMappingState
@@ -96,17 +92,6 @@ class OnchainEvent[T_TxRef, T_Address](HistoryBaseEntry):
         self.counterparty = counterparty
         self.address = address
         self.tx_ref = tx_ref
-
-    def get_type_identifier(self, include_counterparty: bool = True, **kwargs: Any) -> int:
-        """
-        Computes the identifier from event type, event subtype and counterparty if
-        `include_counterparty` is True.
-        """
-        return get_event_type_identifier(
-            event_type=self.event_type,
-            event_subtype=self.event_subtype,
-            counterparty=self.counterparty if include_counterparty is True else None,
-        )
 
     @staticmethod
     @abstractmethod
@@ -274,15 +259,3 @@ class OnchainEvent[T_TxRef, T_Address](HistoryBaseEntry):
             f'in {self.location} with tx_ref={self.tx_ref!s} and time '
             f'{timestamp_to_date(ts_ms_to_sec(self.timestamp))} using {self.asset}'
         )
-
-    # -- Methods of AccountingEventMixin
-    @staticmethod
-    def get_accounting_event_type() -> AccountingEventType:
-        return AccountingEventType.TRANSACTION_EVENT
-
-    def process(
-            self,
-            accounting: AccountingPot,
-            events_iterator: peekable[AccountingEventMixin],  # pylint: disable=unused-argument
-    ) -> int:
-        return accounting.events_accountant.process(self, events_iterator)

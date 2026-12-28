@@ -332,7 +332,7 @@ describe('annual close review schedules', () => {
     assert(settlement);
     report.settlements = [
       { ...settlement, difference: '0', settlementEur: '16.45' },
-      { ...settlement, difference: null, feeBooked: false, invoice: 'INV-10', ref: 'event_456', settlementEur: null },
+      { ...settlement, allocatedEur: '6.45', difference: null, feeBooked: false, invoice: 'INV-10', ref: 'event_456', settlementEur: null },
     ];
     const wrapper = mountTable(report);
     await wrapper.get('[data-testid="annual-tab-settlements"]').trigger('click');
@@ -343,6 +343,6 @@ describe('annual close review schedules', () => {
     expect(wrapper.text()).toContain('common.actions.yes');
     expect(wrapper.text()).toContain('common.actions.no');
     expect(wrapper.text().match(/history\.annual_close\.unpriced/g)).toHaveLength(2);
-    expect(wrapper.findAll('[data-currency="EUR"]').map(entry => entry.text())).toEqual(['16.45', '16.45', '0', '16.45']);
+    expect(wrapper.findAll('[data-currency="EUR"]').map(entry => entry.text())).toEqual(['16.45', '16.45', '0', '16.45', '6.45']);
   });
 });

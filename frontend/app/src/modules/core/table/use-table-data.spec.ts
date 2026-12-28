@@ -29,7 +29,7 @@ describe('useTableData', () => {
   });
 
   it('should leave a failed response to the table, filing no drawer entry', async () => {
-    const failure = RequestFailed({ cause: undefined, message: 'Report 3 does not exist', path: '/api/1/reports/3', status: 409 });
+    const failure = RequestFailed({ cause: undefined, message: 'Task 3 does not exist', path: '/api/1/tasks/3', status: 409 });
     const { error, refetch } = useTableData(vi.fn().mockResolvedValue(err(failure)), () => ({}));
 
     await refetch();

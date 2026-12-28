@@ -29,6 +29,7 @@ interface AnnualCloseApi {
   calculate: (inputs: AnnualInputs) => Promise<AnnualDetail | undefined>;
   calculating: ComputedRef<boolean>;
   approve: (identifier: number) => Promise<AnnualDetail>;
+  deleteDraft: (identifier: number) => Promise<void>;
   download: (revision: AnnualSummary) => Promise<void>;
 }
 
@@ -112,6 +113,10 @@ export function useAnnualCloseApi(): AnnualCloseApi {
     }
   }
 
+  async function deleteDraft(identifier: number): Promise<void> {
+    await api.delete<boolean>(endpoint, { body: { identifier } });
+  }
+
   async function download({ identifier, year }: AnnualSummary): Promise<void> {
     const origin = access;
     if (!origin || !auth.logged || !get(enabled) || get(scrambleData))
@@ -121,5 +126,5 @@ export function useAnnualCloseApi(): AnnualCloseApi {
       downloadFileByBlob(blob, `rotki_annual_close_${year}_${identifier}.zip`);
   }
 
-  return { approve, calculate, calculating, download, list, load };
+  return { approve, calculate, calculating, deleteDraft, download, list, load };
 }

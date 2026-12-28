@@ -126,13 +126,11 @@ export const LiquidityPoolProfitCalculationMethodEnum = z.enum([
 ]);
 
 export const BaseAccountingSettings = z.object({
-  calculatePastCostBasis: z.boolean(),
   costBasisMethod: CostBasisMethodEnum.nullish(),
   ethStakingTaxableAfterWithdrawalEnabled: z.boolean().nullish(),
   includeCrypto2crypto: z.boolean(),
   includeFeesInCostBasis: z.boolean().nullish(),
   lpProfitCalculationMethod: LiquidityPoolProfitCalculationMethodEnum.nullish(),
-  useAssetCollectionsInCostBasis: z.boolean().nullish(),
   includeGasCosts: z.boolean(),
   profitCurrency: z.string().nullish(),
   taxfreeAfterPeriod: z.number().nullish(),
@@ -147,8 +145,6 @@ const AccountingSettings = z.object({
   costBasisMethod: CostBasisMethodEnum.default(CostBasisMethod.FIFO),
   lpProfitCalculationMethod: LiquidityPoolProfitCalculationMethodEnum.default(LiquidityPoolProfitCalculationMethod.VALUE),
   negativeBalanceDustThreshold: z.string().default(Defaults.NEGATIVE_BALANCE_DUST_THRESHOLD),
-  pnlCsvHaveSummary: z.boolean(),
-  pnlCsvWithFormulas: z.boolean(),
   walletBasedCostTracking: z.boolean().default(false),
 });
 
@@ -181,7 +177,6 @@ type UserSettings = z.infer<typeof UserSettings>;
 function getAccountingSettings(settings: UserSettings): AccountingSettings {
   return {
     annualCloseEnabled: settings.annualCloseEnabled,
-    calculatePastCostBasis: settings.calculatePastCostBasis,
     costBasisMethod: settings.costBasisMethod,
     ethStakingTaxableAfterWithdrawalEnabled: settings.ethStakingTaxableAfterWithdrawalEnabled,
     includeCrypto2crypto: settings.includeCrypto2crypto,
@@ -189,10 +184,7 @@ function getAccountingSettings(settings: UserSettings): AccountingSettings {
     includeGasCosts: settings.includeGasCosts,
     lpProfitCalculationMethod: settings.lpProfitCalculationMethod,
     negativeBalanceDustThreshold: settings.negativeBalanceDustThreshold,
-    pnlCsvHaveSummary: settings.pnlCsvHaveSummary,
-    pnlCsvWithFormulas: settings.pnlCsvWithFormulas,
     taxfreeAfterPeriod: settings.taxfreeAfterPeriod,
-    useAssetCollectionsInCostBasis: settings.useAssetCollectionsInCostBasis,
     walletBasedCostTracking: settings.walletBasedCostTracking,
   };
 }

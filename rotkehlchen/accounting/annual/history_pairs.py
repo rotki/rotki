@@ -5,6 +5,8 @@ from itertools import batched
 from typing import TYPE_CHECKING, Final
 
 from rotkehlchen.accounting.cost_basis.matched_transfers import asset_movement_transit_bucket
+from rotkehlchen.accounting.cost_basis.pools import aave_reserve
+from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V2, CPT_AAVE_V3
 from rotkehlchen.constants import ZERO
 from rotkehlchen.db.constants import HistoryEventLinkType
 from rotkehlchen.db.filtering import HistoryEventFilterQuery
@@ -15,6 +17,7 @@ from rotkehlchen.history.events.structures.types import (
     HistoryEventSubType,
     HistoryEventType,
 )
+from rotkehlchen.locations.chains import is_evm_or_evmlike_location
 from rotkehlchen.tasks.bridges import MATCHED_BRIDGE_KEY
 
 if TYPE_CHECKING:
@@ -266,6 +269,8 @@ def _record_principal(
     underlying = legs[underlying_id]
     wrapped = legs[wrapped_id]
     principal = underlying.bucket._replace(protocol=protocol)
+    if protocol in (CPT_AAVE_V2, CPT_AAVE_V3) and is_evm_or_evmlike_location(principal.location):
+        principal = aave_reserve(principal)
     if order[in_id] == order[out_id] + 1:
         posting_id, matched_ref = underlying_id, wrapped.ref
         settlement = underlying.bucket

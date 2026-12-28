@@ -279,8 +279,7 @@ export function useBucketReconciliation(): UseBucketReconciliationReturn {
    * Names an account's failure on its row, or the whole report as unavailable.
    *
    * @remarks
-   * A cancellation names nothing. A not-found cause means the backend runs without the accounting
-   * update, which no single row can recover from.
+   * A cancellation names nothing. A missing endpoint affects every row.
    */
   function applyAccountFailure(key: string, base: AccountDetailState, error: unknown): void {
     if (isRequestCancellation(error)) {

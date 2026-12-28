@@ -20,7 +20,7 @@ from rotkehlchen.history.forks import ASSET_FORKS, AssetFork, is_prefork_bch, pe
 from rotkehlchen.locations.constants import LOCATION_BITCOIN_CASH
 from rotkehlchen.types import TimestampMS
 
-from .adjustments import adjustments, correction_conflicts, insert_adjustments
+from .adjustments import adjustments, correction_conflicts, insert_adjustments, matches_split
 from .decisions import Decisions
 from .lots import AnnualLots
 from .opening import Opening, check_rollover, number, read_opening
@@ -37,7 +37,7 @@ if TYPE_CHECKING:
     from rotkehlchen.tasks.historical_balances import Bucket
 
 
-HISTORY_VERSION: Final = 7
+HISTORY_VERSION: Final = 8
 
 
 class _PendingSwap(NamedTuple):
@@ -67,8 +67,10 @@ class AnnualJournal:
         self.arrivals: dict[Bucket, tuple[int, FVal]] = {}
         self.positions: defaultdict[Bucket, FVal] = defaultdict(FVal)
         self.native_positions: defaultdict[Bucket, FVal] | None = None
-        self.derived_credits: list[Movement] | None = None
-        self.split_credits: set[tuple[int, Bucket, FVal]] = set()
+        self.derived_postings: list[Movement] | None = None
+        self.deferred_splits: list[dict[str, Any]] = []
+        self.ignored_children: set[str] = set()
+        self.split_credits: dict[tuple[Bucket, FVal], int] = {}
         self.cash_addresses: dict[str, str] = {}
         self.outstanding: defaultdict[str, FVal] = defaultdict(FVal)
         self.journal: list[dict[str, Any]] = []
@@ -157,6 +159,11 @@ class AnnualJournal:
 
     def inherit_fork(self, fork: AssetFork) -> None:
         """Inherit the parent's moving average before any activity at the split instant."""
+        for idx, (bucket, (units, rate)) in enumerate(self.opening.deferred.items()):
+            if bucket.asset == fork.parent:
+                self._credit_split(
+                    fork, f'deferred-{idx}', fork.destination(bucket), units, rate,
+                )
         positions = self.positions if self.native_positions is None else self.native_positions
         parent_pool = self.opening.pool(fork.parent)
         known_assets = {fork.parent}
@@ -184,22 +191,41 @@ class AnnualJournal:
                 address := self.cash_addresses.get(target.location_label)
             ):
                 child = target._replace(location_label=address)
-            bucket = self._custody_key(child)
-            assert bucket is not None
-            self.split_credits.add((fork.timestamp // 1000, bucket, amount))
             pool = self.opening.pool(source.asset)
             if (held := self.lots.amount_remaining(pool)) <= ZERO:
                 self.issue(f'fork:{fork.child}', f'Missing {pool} basis at the chain split.')
                 continue
-            self.apply(Movement(
-                ref=f'fork:{fork.child}:{index}',
-                timestamp=fork.timestamp // 1000,
-                amount=amount,
-                source=None,
-                destination=child,
-                category='chain split',
-                treatment='neutral',
-            ), quote=Quote(self.lots.basis_remaining(pool) / held, 'Fork basis'), generated=True)
+            self._credit_split(
+                fork, str(index), child, amount, self.lots.basis_remaining(pool) / held,
+            )
+
+    def _credit_split(
+            self,
+            fork: AssetFork,
+            index: str,
+            child: Bucket,
+            amount: FVal,
+            rate: FVal,
+    ) -> None:
+        if child.asset in self.ignored_children:
+            # pending_forks retains ignored BCH solely for the following BSV split.
+            self.deferred_splits.append({
+                'bucket': child.serialize(), 'amount': serialize_quantity(amount),
+                'rate': serialize_quantity(rate),
+            })
+            return
+        bucket = self._custody_key(child)
+        assert bucket is not None
+        self.split_credits[bucket, amount] = fork.timestamp // 1000
+        self.apply(Movement(
+            ref=f'fork:{fork.child}:{index}',
+            timestamp=fork.timestamp // 1000,
+            amount=amount,
+            source=None,
+            destination=child,
+            category='chain split',
+            treatment='neutral',
+        ), quote=Quote(rate, 'Fork basis'), generated=True)
 
     def _spend(self, movement: Movement, pool: str) -> tuple[FVal, FVal]:
         if (held := self.lots.amount_remaining(pool)) < movement.amount:
@@ -293,6 +319,8 @@ class AnnualJournal:
                     self.issue(movement.ref, 'Reconcile the principal for this receipt token.')
                 elif principal < amount:
                     movement = replace(movement, amount=principal)
+                    if self.derived_postings is not None:
+                        self.derived_postings.append(movement)
                     excess = adjust_units(amount, principal, remove=True)
                     amount = principal
 
@@ -311,7 +339,7 @@ class AnnualJournal:
             if (
                 self.split_credits and not generated and
                 destination is not None and source is None and
-                (movement.timestamp, destination, amount) in self.split_credits and
+                matches_split(movement, destination, self.split_credits) and
                 not movement.additional and movement.ref not in self.confirmed_splits
             ):
                 self.issue(
@@ -423,13 +451,14 @@ class AnnualJournal:
                             )
                             rate = consideration / amount
                             quote = Quote(rate, 'EUR consideration')
-                    elif self.opening.pool(swap.movement.bucket.asset) == pool:
-                        if self.same_pool_swap == 'carry':
-                            consideration = swap.basis
-                            rate = consideration / amount
-                            quote = Quote(rate, 'Carried basis')
-                            self.outstanding[pool] += swap.released
-                        # Market policy resets the acquired units' basis without realizing PnL.
+                    elif (
+                        self.same_pool_swap == 'carry' and
+                        self.opening.pool(swap.movement.bucket.asset) == pool
+                    ):
+                        consideration = swap.basis
+                        rate = consideration / amount
+                        quote = Quote(rate, 'Carried basis')
+                        self.outstanding[pool] += swap.released
                     elif rate is not None:
                         self._record_disposal(swap, value_at(amount, rate), quote)
                 elif treatment in ('income', 'grant', 'donation') and rate is not None:
@@ -510,8 +539,8 @@ class AnnualJournal:
                 wrapped_asset='',
                 wrapped_amount=None,
             )
-            if self.derived_credits is not None:
-                self.derived_credits.append(credit)
+            if self.derived_postings is not None:
+                self.derived_postings.append(replace(credit, ref=movement.ref))
             self.apply(credit, quote=quote, generated=True)
 
     def _position(self, bucket: Bucket, amount: FVal) -> dict[str, Any]:
@@ -731,8 +760,16 @@ def replay(
         fork for fork in pending_forks(start * 1000, ignored_assets or set())
         if fork.timestamp < end * 1000
     ]
+    if opening.deferred and not (
+        ignored_assets and 'BCH' in ignored_assets and any(fork.child == 'BSV' for fork in forks)
+    ):
+        opening.discrepancies.append(
+            'Deferred BCH holdings require a BSV split in this year with BCH ignored.',
+        )
     for fork in forks:
-        if (opening.pool(fork.parent), end) in keys:
+        if (opening.pool(fork.parent), end) in keys or any(
+            bucket.asset == fork.parent for bucket in opening.deferred
+        ):
             keys.add((opening.pool(fork.child), end))
 
     book = AnnualJournal(
@@ -741,8 +778,9 @@ def replay(
         same_pool_swap=inputs.get('same_pool_swap', 'carry'),
         pool_custody=inputs.get('pool_custody', False),
     )
+    book.ignored_children = ignored_assets or set()
     if corrections:
-        book.derived_credits = []
+        book.derived_postings = []
     if forks:
         book.prepare_splits(
             forks, legs, confirmed, None if 'opening_change_reason' in inputs else previous,
@@ -768,6 +806,8 @@ def replay(
                 book.native_positions = None
         checkpoint()
         leg = book.receipts.attribute(movement)
+        if leg is not movement and book.derived_postings is not None:
+            book.derived_postings.append(leg)
         if leg.manual_price is not None:
             quote = Quote(leg.manual_price, 'Adjustment', manual=True)
         else:
@@ -785,21 +825,21 @@ def replay(
     if corrections:
         # A non-adjacent redemption settles through a transit account. Match corrections
         # at the actual wallet using the underlying receipt as the anchor.
-        assert book.derived_credits is not None
-        if book.derived_credits:
+        assert book.derived_postings is not None
+        if book.derived_postings:
             settlements = {
                 leg.source: leg for leg in legs if leg.source is not None and
                 leg.source.location == ASSET_MOVEMENT_TRANSIT_LOCATION
             }
-            for credit in book.derived_credits:
-                if credit.destination is not None and (
-                    settlement := settlements.get(credit.destination)
+            for posting in book.derived_postings:
+                legs.append(posting)
+                if posting.destination is not None and (
+                    settlement := settlements.get(posting.destination)
                 ) is not None:
                     legs.append(replace(
-                        credit, ref=settlement.ref, destination=settlement.destination,
+                        posting, ref=settlement.ref, source=None,
+                        destination=settlement.destination,
                     ))
-                else:
-                    legs.append(replace(credit, ref=credit.matched_ref))
         for ref, message in correction_conflicts(
                 legs, corrections, excluded, imported_matches, opening, book.pool_custody,
                 book.split_credits,
@@ -807,6 +847,8 @@ def replay(
             book.issue(ref, message)
     decisions.check_references()
     report = book.close(valuation, end)
+    if book.deferred_splits:
+        report['deferred_splits'] = book.deferred_splits
     if opening_changes is not None:
         report['opening_changes'] = opening_changes
     if not any(issue['blocking'] for issue in report['issues']):
@@ -848,6 +890,12 @@ def _digest(
             # Keep the original fingerprint for revisions without external receipt matches.
             attributes.pop('payment_tx', None)
         digest.update(json.dumps(attributes, default=serialize_quantity, sort_keys=True).encode())
+    if version >= 8 and start * 1000 <= ASSET_FORKS[-1].timestamp:
+        # A later child can require an otherwise ignored intermediate fork.
+        digest.update(json.dumps([
+            fork.child for fork in pending_forks(start * 1000, ignored)
+            if fork.timestamp < end * 1000
+        ]).encode())
     if version >= 4:
         # Even with no events, ignored children change which split positions are inherited.
         for fork in ASSET_FORKS:

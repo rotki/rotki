@@ -53,8 +53,6 @@ if TYPE_CHECKING:
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.history.events.structures.base import HistoryBaseEntry
 
-pytestmark = pytest.mark.accounting_update
-
 
 @pytest.mark.parametrize(('method', 'basis', 'remaining'), [
     (CostBasisMethod.FIFO, 10, 60),

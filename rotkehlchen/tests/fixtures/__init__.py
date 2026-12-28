@@ -8,7 +8,6 @@ from rotkehlchen.tests.fixtures.eth2 import *  # noqa: F403
 from rotkehlchen.tests.fixtures.exchanges import *  # noqa: F403
 from rotkehlchen.tests.fixtures.external_apis import *  # noqa: F403
 from rotkehlchen.tests.fixtures.globaldb import *  # noqa: F403
-from rotkehlchen.tests.fixtures.google import *  # noqa: F403
 from rotkehlchen.tests.fixtures.history import *  # noqa: F403
 from rotkehlchen.tests.fixtures.messages import *  # noqa: F403
 from rotkehlchen.tests.fixtures.networking import *  # noqa: F403

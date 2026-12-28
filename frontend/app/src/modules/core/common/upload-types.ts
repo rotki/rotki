@@ -5,6 +5,7 @@ export type ImportSourceType =
   | 'cointracking'
   | 'coinledger'
   | 'cryptocom'
+  | 'evm_transactions'
   | 'icon'
   | 'zip'
   | 'csv'

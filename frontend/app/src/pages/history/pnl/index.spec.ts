@@ -12,7 +12,6 @@ import { computed, defineComponent, h, nextTick, readonly, type VNodeChild } fro
 import AccountingAssistant from '@/modules/history/data-issues/components/AccountingAssistant.vue';
 import { CustomRangeError } from '@/modules/history/pnl/pnl-period';
 import { usePnlReviewStore } from '@/modules/history/pnl/use-pnl-review-store';
-import * as accountingSettings from '@/modules/settings/settings-registry-accounting';
 import { useSettingsRepo } from '@/modules/settings/settings-repo';
 import { Quarter } from '@/modules/settings/types/frontend-settings';
 import { ProcessingState } from '@/modules/statistics/historical-balances/use-historical-balances-processing';
@@ -259,17 +258,7 @@ describe('history pnl report page', () => {
     return mount(PnlReportPage, { global: { stubs: PAGE_STUBS } });
   }
 
-  it('should hide both annual links when unavailable even for opted-in profiles', () => {
-    vi.spyOn(accountingSettings, 'isAnnualCloseAvailable').mockReturnValue(false);
-    const repo = useSettingsRepo();
-    repo.updateAccounting({ ...repo.accounting, annualCloseEnabled: true });
-    const page = mountPage();
-    expect(page.find('[data-testid="pnl-annual-setup"]').exists()).toBe(false);
-    expect(page.find('[data-testid="pnl-annual-close"]').exists()).toBe(false);
-  });
-
   it('should link to setup until this profile enables annual close', async () => {
-    vi.spyOn(accountingSettings, 'isAnnualCloseAvailable').mockReturnValue(true);
     const page = mountPage();
     expect(page.get('[data-testid="pnl-annual-setup"]').text()).toBe('accounting_settings.annual_close.setup');
     expect(page.find('[data-testid="pnl-annual-close"]').exists()).toBe(false);

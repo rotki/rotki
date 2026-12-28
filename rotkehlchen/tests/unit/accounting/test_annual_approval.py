@@ -9,7 +9,8 @@ import pytest
 from rotkehlchen.accounting.annual import engine, service
 from rotkehlchen.accounting.annual.export import export_report
 from rotkehlchen.accounting.annual.service import AnnualCloseConflict, approve_revision
-from rotkehlchen.constants.assets import A_BCH, A_BTC, A_EUR, A_WBTC, A_WETH
+from rotkehlchen.assets.asset import Asset, EvmToken
+from rotkehlchen.constants.assets import A_BCH, A_BTC, A_ETH, A_EUR, A_WBTC, A_WETH
 from rotkehlchen.constants.timing import BTC_BCH_FORK_TS
 from rotkehlchen.errors.misc import InputError
 from rotkehlchen.fval import FVal
@@ -24,18 +25,18 @@ from rotkehlchen.locations.constants import (
 from rotkehlchen.tests.unit.accounting.test_annual_continuity import (
     _approve,
     _draft,
+    _opening,
     _quote,
 )
 from rotkehlchen.tests.unit.accounting.test_annual_history import TEST_ADDR1, _event, _store
 from rotkehlchen.tests.unit.accounting.test_annual_kusama import _HASH, _entry
-from rotkehlchen.tests.utils.annual_close import ANNUAL_CLOSE_MARKS
+from rotkehlchen.tests.utils.factories import make_evm_tx_hash
 from rotkehlchen.types import BTCTxId, TimestampMS
 
 if TYPE_CHECKING:
     from rotkehlchen.db.dbhandler import DBHandler
 
 pytestmark = [
-    *ANNUAL_CLOSE_MARKS,
     pytest.mark.parametrize('db_settings', [{'annual_close_enabled': True}]),
 ]
 
@@ -98,8 +99,9 @@ def test_shared_bitcoin_payment(database: DBHandler, mirrored: bool) -> None:
     assert next(p for p in result['report']['positions'] if p['asset'] == 'BCH')['address'] == cash
 
 
-def test_native_and_manual_split_credits(database: DBHandler) -> None:
-    correction = f'{BTC_BCH_FORK_TS},kraken,acct,,BCH,3,in,200,split,neutral,Exchange credit'
+@pytest.mark.parametrize('delay', [0, 1, 86400])
+def test_native_and_manual_split_credits(database: DBHandler, delay: int) -> None:
+    correction = f'{(ts := BTC_BCH_FORK_TS + delay)},kraken,acct,,BCH,3,in,200,split,neutral,Exchange credit'  # noqa: E501
     _blocked(database, 'chain split', year=2017, **_BTC_OPENING,
              adjustments_csv=f'{_HEADER}\n{correction}')
     separate = _approve(database, year=2017, **_BTC_OPENING,
@@ -109,11 +111,11 @@ def test_native_and_manual_split_credits(database: DBHandler) -> None:
     identifier, = _store(database, HistoryEvent(
         group_identifier='split', sequence_index=0, location=LOCATION_KRAKEN,
         location_label='acct',
-        timestamp=TimestampMS(BTC_BCH_FORK_TS * 1000), event_type=HistoryEventType.RECEIVE,
+        timestamp=TimestampMS(ts * 1000), event_type=HistoryEventType.RECEIVE,
         event_subtype=HistoryEventSubType.AIRDROP, asset=A_BCH, amount=FVal(3),
     ))
     _blocked(database, 'chain split', year=2017, **_BTC_OPENING,
-             prices=[_quote(BTC_BCH_FORK_TS, '200', 'BCH')])
+             prices=[_quote(ts, '200', 'BCH')])
     fixed = _approve(database, year=2017, **_BTC_OPENING, overrides=[{
         'ref': f'split:0:{identifier}', 'treatment': 'exclude', 'reason': 'Already inherited',
     }])
@@ -245,3 +247,164 @@ def test_manual_evm_custody_identity(database: DBHandler) -> None:
         f'{_HEADER}\n{row}\n{other}'.replace('ethereum', 'kraken')
     ))
     assert len(close['report']['positions']) == 2
+
+
+def test_fork_plan_changes_after_draft(database: DBHandler) -> None:
+    with database.user_write() as cursor:
+        database.add_to_ignored_assets(cursor, A_BCH)
+        database.add_to_ignored_assets(cursor, (bsv := Asset('BSV')))
+    stale = _draft(database, year=2017, **_BTC_OPENING)
+    with database.user_write() as cursor:
+        database.remove_from_ignored_assets(cursor, bsv)
+    with pytest.raises(AnnualCloseConflict, match='History has changed'):
+        approve_revision(database, stale['identifier'])
+    parent = _approve(database, year=2017, **_BTC_OPENING)
+    assert [row['asset'] for row in parent['report']['positions']] == ['BTC']
+    args = {
+        'year': 2018, 'policy': 'lower_of_cost',
+        'prices': [_quote(1546300800, '150', asset) for asset in ('BTC', 'BSV')],
+    }
+    child = _approve(database, parent_id=parent['identifier'], **args)
+    with ZipFile(BytesIO(export_report(parent))) as archive:
+        files = {
+            'positions_csv': archive.read('location_sums.csv').decode(),
+            'costs_csv': archive.read('cost_data.csv').decode(),
+        }
+    restored = _approve(database, **files, **args)
+    assert restored['report']['pools'] == child['report']['pools']
+    _blocked(database, 'Deferred BCH', year=2019, **files)
+    assert {row['asset']: row['carry'] for row in child['report']['pools']} == {
+        'BTC': '450', 'BSV': '450',
+    }
+
+
+def test_empty_schedules_can_replace_a_linked_opening(database: DBHandler) -> None:
+    with ZipFile(BytesIO(export_report(_approve(database)))) as archive:
+        files = {
+            'positions_csv': archive.read('location_sums.csv').decode(),
+            'costs_csv': archive.read('cost_data.csv').decode(),
+        }
+    assert _approve(database, **files)['report']['positions'] == []
+    parent = _approve(database, **_opening(1))
+    child = _approve(
+        database, year=1971, parent_id=parent['identifier'], **files,
+        opening_change_reason='Remove personal holdings',
+    )
+    assert child['report']['opening_changes']['carry'] == '-1000'
+    assert child['report']['positions'] == []
+
+
+def test_kusama_extrinsic_identity_across_revisions(database: DBHandler) -> None:
+    inputs = {
+        'prices': [_quote(1, '100', 'KSM')],
+        'overrides': [{'ref': (ref := f'kusama:relay:grant:{_HASH}'), 'treatment': 'income',
+                       'reason': 'Reviewed grant'}],
+    }
+    grant = _entry(kind='grant', reference=_HASH, timestamp=1)
+    first = _approve(database, **inputs, kusama=[grant])
+    changed = _draft(
+        database, **inputs, compare_to=first['identifier'],
+        kusama=[grant | {'extrinsic_index': '10-1'}],
+    )
+    assert changed['report']['comparison']['first_change'] == ref
+    assert changed['report']['journal'][0]['stale_decision'] is True
+    _blocked(
+        database, 'Already recognized', year=1971, parent_id=first['identifier'],
+        kusama=[_entry(
+            kind='fee', reference=_HASH, index='10-1', timestamp=31536001, amount='0.01',
+        )],
+    )
+
+
+@pytest.mark.parametrize('policy', ['market', 'carry'])
+@pytest.mark.parametrize('price', ['500', '2000'])
+def test_swap_cumulative_gain(database: DBHandler, policy: str, price: str) -> None:
+    _store(database, _event('swap', HistoryEventType.TRADE, HistoryEventSubType.SPEND), _event(
+        'swap', HistoryEventType.TRADE, HistoryEventSubType.RECEIVE, asset=A_WETH, index=1,
+    ), _event(
+        'sale', HistoryEventType.TRADE, HistoryEventSubType.SPEND, asset=A_WETH, at=31536001000,
+    ), _event(
+        'sale', HistoryEventType.TRADE, HistoryEventSubType.RECEIVE,
+        asset=A_EUR, amount='3000', at=31536001000, index=1,
+    ))
+    parent = _approve(
+        database, **_opening(1), same_pool_swap=policy, prices=[_quote(1, price)],
+        mappings=[{'asset': A_WETH.identifier, 'pool': 'ETH'}],
+    )
+    child = _approve(database, year=1971, parent_id=parent['identifier'])
+    assert FVal(parent['total_pnl']) + FVal(child['total_pnl']) == 2000
+
+
+def test_mapped_interest_correction(database: DBHandler) -> None:
+    _store(database, _event(
+        'deposit', HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+        counterparty='lender', tx_ref=(tx_hash := make_evm_tx_hash()),
+    ), _event(
+        'deposit', HistoryEventType.RECEIVE, HistoryEventSubType.RECEIVE_WRAPPED,
+        asset=A_WETH, index=1, counterparty='lender', tx_ref=tx_hash,
+    ), _event(
+        'bonus', subtype=HistoryEventSubType.INTEREST, asset=A_WETH, amount='0.1',
+        at=2000, counterparty='lender',
+    ))
+    inputs = {
+        **_opening(1), 'mappings': [{'asset': A_WETH.identifier, 'pool': 'ETH'}],
+        'principal_protocols': ['lender'], 'prices': [_quote(2)],
+    }
+    assert _approve(database, **inputs)['total_pnl'] == '200'
+    _blocked(database, 'duplicates bonus', **inputs, adjustments_csv=(
+        f'{_HEADER}\n2,ethereum,{TEST_ADDR1},lender,ETH,0.1,in,2000,interest,income,Duplicate'
+    ))
+
+
+@pytest.mark.parametrize('native_first', [False, True])
+def test_aave_gateway_across_years(database: DBHandler, native_first: bool) -> None:
+    token = EvmToken('eip155:1/erc20:0x030bA81f1c18d280636F32af80b9AAd02Cf0854e')
+    supplied, redeemed = (A_ETH, A_WETH) if native_first else (A_WETH, A_ETH)
+    _store(database, _event(
+        'grant', subtype=HistoryEventSubType.GRANT, asset=supplied,
+    ), _event(
+        'deposit', HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+        asset=supplied, at=2000, counterparty='aave-v2', tx_ref=(tx_hash := make_evm_tx_hash()),
+    ), _event(
+        'deposit', HistoryEventType.RECEIVE, HistoryEventSubType.RECEIVE_WRAPPED,
+        index=1, asset=token, at=2000, counterparty='aave-v2', tx_ref=tx_hash,
+    ), _event(
+        'redeem', HistoryEventType.SPEND, HistoryEventSubType.RETURN_WRAPPED,
+        asset=token, counterparty='aave-v2', at=31536001000,
+        tx_ref=(tx_hash := make_evm_tx_hash()),
+    ), _event(
+        'redeem', HistoryEventType.WITHDRAWAL, HistoryEventSubType.REDEEM_WRAPPED,
+        index=1, asset=redeemed, at=31536001000, counterparty='aave-v2', tx_ref=tx_hash,
+    ))
+    parent = _approve(
+        database, principal_protocols=['aave-v2'], prices=[_quote(1)],
+        mappings=[{'asset': asset.identifier, 'pool': 'ETH'} for asset in (A_WETH, token)],
+    )
+    child = _approve(
+        database, principal_protocols=['aave-v2'], year=1971, parent_id=parent['identifier'],
+    )
+    position, = child['report']['positions']
+    assert position['asset'] == redeemed.identifier and position['protocol'] == ''
+    assert child['total_pnl'] == '0'
+
+
+def test_invoice_allocation_across_years(database: DBHandler) -> None:
+    ids = _store(database, *(
+        _event(f'p{i}', subtype=HistoryEventSubType.PAYMENT, at=ts)
+        for i, ts in enumerate((1000, 2000, 31536001000))
+    ))
+    first, second, third = [{
+        'ref': f'p{i}:0:{identifier}', 'date': '1970-01-01', 'invoice': 'ACME-1',
+        'currency': 'EUR', 'amount': '2000', 'booked_eur': '2000', 'fee_booked': False,
+    } for i, identifier in enumerate(ids)]
+    prices = [_quote(1), _quote(2)]
+    _blocked(database, 'allocations', prices=prices, settlements=[first, second])
+    parent = _approve(
+        database, prices=prices, settlements=[first | {'allocated_eur': '1250'}],
+    )
+    assert parent['report']['settlements'][0]['difference'] == '750'
+    args = {'year': 1971, 'parent_id': parent['identifier'], 'prices': [_quote(31536001)]}
+    _blocked(database, 'allocations', **args, settlements=[third])
+    _blocked(database, 'allocations', **args, settlements=[third | {'allocated_eur': '750.01'}])
+    child = _approve(database, **args, settlements=[third | {'allocated_eur': '750'}])
+    assert child['report']['settlements'][0]['difference'] == '1250'

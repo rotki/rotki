@@ -30,8 +30,6 @@ from rotkehlchen.utils.misc import ts_now
 if TYPE_CHECKING:
     from rotkehlchen.api.server import APIServer
 
-pytestmark = pytest.mark.accounting_update
-
 
 @pytest.mark.parametrize(('running', 'active'), [
     (HISTORICAL_BALANCE_PROCESSING_TASK_NAME, True),

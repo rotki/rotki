@@ -1,7 +1,6 @@
 import logging
 from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict
 
-from rotkehlchen.accounting.mixins.event import AccountingEventType
 from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.location_details import get_formatted_location_name
 from rotkehlchen.errors.serialization import DeserializationError
@@ -24,13 +23,9 @@ from rotkehlchen.locations.types import LocationIdentifier
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.serialization.deserialize import deserialize_fval
 from rotkehlchen.types import AssetAmount, TimestampMS
-from rotkehlchen.utils.misc import ts_ms_to_sec
 
 if TYPE_CHECKING:
-    from more_itertools import peekable
 
-    from rotkehlchen.accounting.mixins.event import AccountingEventMixin
-    from rotkehlchen.accounting.pot import AccountingPot
     from rotkehlchen.assets.asset import Asset
     from rotkehlchen.fval import FVal
 
@@ -220,47 +215,6 @@ class AssetMovement(HistoryBaseEntry[AssetMovementExtraData | None]):
 
     def __repr__(self) -> str:
         return f'AssetMovement({", ".join(self._history_base_entry_repr_fields())})'
-
-    # -- Methods of AccountingEventMixin
-
-    @staticmethod
-    def get_accounting_event_type() -> AccountingEventType:
-        return AccountingEventType.ASSET_MOVEMENT
-
-    def process(
-            self,
-            accounting: AccountingPot,
-            events_iterator: peekable[AccountingEventMixin],  # pylint: disable=unused-argument
-    ) -> int:
-        if self.asset.identifier == 'KFEE' or self.amount == ZERO:
-            # There is no reason to process deposits of KFEE for kraken as it has only value
-            # internal to kraken and KFEE has no value and will error at cryptocompare price query.
-            return 1
-
-        if self.event_subtype == HistoryEventSubType.FEE:
-            event_settings, _ = accounting.events_accountant.rules_manager.get_event_settings(self)
-            if event_settings is None:
-                taxable = count_entire_amount_spend = count_cost_basis_pnl = True
-            else:
-                taxable = event_settings.taxable
-                count_entire_amount_spend = event_settings.count_entire_amount_spend
-                count_cost_basis_pnl = event_settings.count_cost_basis_pnl
-
-            accounting.add_out_event(
-                originating_event_id=self.identifier,
-                event_type=AccountingEventType.ASSET_MOVEMENT,
-                notes=self.notes_or_auto() or '',
-                location=self.location,
-                timestamp=ts_ms_to_sec(self.timestamp),
-                asset=self.asset,
-                amount=self.amount,
-                taxable=taxable,
-                count_entire_amount_spend=count_entire_amount_spend,
-                count_cost_basis_pnl=count_cost_basis_pnl,
-                event=self,
-            )
-
-        return 1
 
 
 def create_asset_movement_with_fee(

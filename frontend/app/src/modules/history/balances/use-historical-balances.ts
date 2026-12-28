@@ -30,16 +30,15 @@ interface ProcessingTrigger {
 interface UseHistoricalBalancesReturn {
   /**
    * @returns whether processing started or was already running, so a completion message will
-   * follow; false when the backend could not start it, such as while a profit and loss report is
-   * gathering history
+   * follow. A history fetch or data issue remediation can prevent it from starting.
    */
   triggerHistoricalBalancesProcessing: () => Promise<boolean>;
   /**
    * Wipes materialized cost basis and triggers reprocessing.
    *
    * @returns whether a pass started or was already running (in which case cost basis is still
-   * wiped so the scheduler picks it up next), so a completion message will follow; false when
-   * history fetching is running or the feature is disabled
+   * wiped so the scheduler picks it up next). A history fetch or data issue remediation can
+   * prevent it from starting.
    */
   triggerCostBasisReprocessing: () => Promise<boolean>;
 }
@@ -73,10 +72,6 @@ export function useHistoricalBalances(): UseHistoricalBalancesReturn {
     startTask,
     subtitleKey,
   }: ProcessingTaskOptions): Promise<boolean> {
-    if (!import.meta.env.VITE_ACCOUNTING_UPDATE) {
-      return false;
-    }
-
     const sameSession = captureSession();
     const completedAtRequest = processing.historicalBalanceProcessingCompleted;
     const activity: NativeActivitySpec<ProcessingTrigger> = {

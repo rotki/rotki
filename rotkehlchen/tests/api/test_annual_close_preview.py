@@ -17,7 +17,6 @@ from rotkehlchen.chain.substrate.utils import KUSAMA_SS58_FORMAT
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.errors.misc import InputError
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
-from rotkehlchen.tests.utils.annual_close import ANNUAL_CLOSE_MARKS
 from rotkehlchen.tests.utils.api import (
     api_url_for,
     assert_error_response,
@@ -32,7 +31,6 @@ if TYPE_CHECKING:
     from rotkehlchen.db.dbhandler import DBHandler
 
 pytestmark = [
-    *ANNUAL_CLOSE_MARKS,
     pytest.mark.parametrize('db_settings', [{'annual_close_enabled': True}]),
 ]
 
@@ -632,7 +630,7 @@ def test_annual_close_import_validation(rotkehlchen_api_server: APIServer) -> No
 @pytest.mark.parametrize(('method', 'path', 'status'), [
     ('POST', '/api/1/annual-close/preview/', HTTPStatus.NOT_FOUND),
     ('PUT', '/api/1/annual-close/preview', HTTPStatus.METHOD_NOT_ALLOWED),
-    ('DELETE', '/api/1/annual-close', HTTPStatus.METHOD_NOT_ALLOWED),
+    ('PATCH', '/api/1/annual-close', HTTPStatus.METHOD_NOT_ALLOWED),
     ('POST', f'/api/1/annual-close/{_PRIVATE}/unexpected', HTTPStatus.NOT_FOUND),
     ('POST', '/api/1//annual-close/preview', HTTPStatus.PERMANENT_REDIRECT),
     ('POST', '/api//1/annual-close/preview', HTTPStatus.PERMANENT_REDIRECT),

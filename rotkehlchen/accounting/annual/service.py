@@ -1,6 +1,8 @@
 """Persist annual closes independently of live history and its derived accounting data."""
 import json
 import re
+import zlib
+from base64 import b64decode, b64encode
 from collections import defaultdict
 from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
@@ -14,6 +16,7 @@ from rotkehlchen.accounting.annual import engine
 from rotkehlchen.accounting.annual.continuity import (
     HistoryCheck,
     check_decisions,
+    invoice_conflicts,
     recognized_sources,
 )
 from rotkehlchen.accounting.annual.quantities import adjust_units, net_pnl, sum_units
@@ -435,6 +438,16 @@ def _check_journal(report: dict[str, Any], policy: str, year: int) -> None:
         raise AnnualCloseConflict('Annual close report is missing journal categories')
 
 
+def _encode_report(report: dict[str, Any]) -> str:
+    """Compress large journals before taking the writer. Small revisions retain plain JSON."""
+    if len(report['journal']) >= 256:
+        data = json.dumps(report['journal'], separators=(',', ':'), allow_nan=False)
+        report = {**report, 'journal': {
+            'zlib': b64encode(zlib.compress(data.encode(), level=1)).decode('ascii'),
+        }}
+    return json.dumps(report, separators=(',', ':'), allow_nan=False).removesuffix('}')
+
+
 def _verify_seal(row: tuple[Any, ...]) -> tuple[Any, ...]:
     """Keep the verified metadata and checksum without retaining every ancestor's journal."""
     inputs_json, report_json = row[-2:]
@@ -460,9 +473,14 @@ def _decode_revision(
         inputs = json.loads(inputs_json)
     except (ValueError, TypeError, RecursionError) as e:
         raise AnnualCloseConflict('Cannot read the saved annual close inputs') from e
+    seal = None
     try:
         report = json.loads(report_json)
-    except (ValueError, TypeError, RecursionError) as e:
+        if isinstance(report, dict) and isinstance(journal := report.get('journal'), dict):
+            seal = _verify_seal(row)
+            compressed = b64decode(journal['zlib'], validate=True)
+            report['journal'] = json.loads(zlib.decompress(compressed))
+    except (KeyError, ValueError, TypeError, RecursionError, zlib.error) as e:
         raise AnnualCloseConflict('Cannot read the saved annual close report') from e
     _check_report(report)
     report.pop(_CHECKSUM_KEY, None)
@@ -484,7 +502,8 @@ def _decode_revision(
             )
         _check_journal(report, summary['policy'], summary['year'])
 
-    seal = _verify_seal(row)
+    if seal is None:
+        seal = _verify_seal(row)
     if seals is not None:
         seals[summary['identifier']] = seal
     return summary | {'inputs': inputs, 'report': report}
@@ -666,6 +685,25 @@ def _revision_write(database: DBHandler, access: object) -> Generator[DBCursor]:
         yield cursor
 
 
+def delete_draft(database: DBHandler, identifier: int, access: object) -> None:
+    """Keep approved evidence and any baseline still used by a saved comparison."""
+    with _revision_write(database, access) as cursor:
+        if (row := cursor.execute(
+            'SELECT approved, year FROM annual_close_revisions WHERE identifier=?',
+            (identifier,),
+        ).fetchone()) is None:
+            raise NotFoundError(f'Annual close revision {identifier} not found')
+        if row[0]:
+            raise AnnualCloseConflict('An approved annual close cannot be deleted.')
+        if cursor.execute(
+            'SELECT 1 FROM annual_close_revisions WHERE year=? AND identifier>? '
+            "AND json_extract(inputs_json, '$.compare_to')=? LIMIT 1",
+            (row[1], identifier, identifier),
+        ).fetchone():
+            raise AnnualCloseConflict('Another saved revision compares against this draft.')
+        cursor.execute('DELETE FROM annual_close_revisions WHERE identifier=?', (identifier,))
+
+
 def calculate_revision(
         database: DBHandler,
         inputs: dict[str, Any],
@@ -710,6 +748,12 @@ def calculate_revision(
                 'message': 'Already recognized in a linked year. Reconcile the earlier close '
                 'or exclude the duplicate entry.',
             })
+    for ref in invoice_conflicts(report, checks):
+        report['issues'].append({
+            'ref': ref, 'blocking': True,
+            'message': 'Check invoice details and allocations across linked years. Each receipt '
+            'needs a positive allocation within the remaining booked EUR total.',
+        })
     verified = cached.verified if cached else frozenset()
     writer_busy = database.conn.transaction_lock.locked()
     if 'opening_change_reason' in inputs:
@@ -764,10 +808,14 @@ def calculate_revision(
             except (KeyError, TypeError, ValueError, DecimalException) as e:
                 raise AnnualCloseConflict('Invalid annual close comparison data') from e
 
-    report_prefix = json.dumps(report, separators=(',', ':'), allow_nan=False).removesuffix('}')
+    report_prefix = _encode_report(report)
     checkpoint()
     with _revision_write(database, access) as cursor:
         _recheck_parents(cursor, inputs['year'], parent_id, seals, changes)
+        if comparison_id is not None and cursor.execute(
+            'SELECT 1 FROM annual_close_revisions WHERE identifier=?', (comparison_id,),
+        ).fetchone() is None:
+            raise AnnualCloseConflict('Comparison draft was deleted. Recalculate the close.')
         # Obtain the SQLite-assigned ID before sealing the JSON in the same transaction.
         summary = _summary(cursor.execute(
             'INSERT INTO annual_close_revisions(year, parent_id, created_at, policy, '
@@ -904,6 +952,9 @@ def approve_revision(
                 for key, _ in recognized_sources(detail['report'], detail['inputs'])
             ):
                 raise AnnualCloseConflict('A linked year already recognized this entry')
+
+    if any(invoice_conflicts(detail['report'], checks)):
+        raise AnnualCloseConflict('Invoice allocations do not reconcile across linked years.')
 
     # A replacement opening reconciles earlier history only for its own descendants.
     ancestors = _Ancestors(tuple(seals.items()), tuple(checks), frozenset(recognized))

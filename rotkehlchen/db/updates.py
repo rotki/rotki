@@ -51,7 +51,6 @@ from rotkehlchen.utils.version_check import get_current_version
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
-    from rotkehlchen.accounting.accountant import Accountant
     from rotkehlchen.chain.aggregator import ChainsAggregator
     from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings
     from rotkehlchen.db.dbhandler import DBCursor, DBHandler
@@ -160,12 +159,10 @@ class RotkiDataUpdater:
             msg_aggregator: MessagesAggregator,
             user_db: DBHandler,
             chains_aggregator: ChainsAggregator | None = None,
-            accountant: Accountant | None = None,
     ) -> None:
         self.msg_aggregator = msg_aggregator
         self.user_db = user_db
         self.chains_aggregator = chains_aggregator
-        self.accountant = accountant  # its cached accounting rule statuses go stale on updates
         # an empty base ref is what the CI gives when the run is not triggered by a PR
         self.branch = os.getenv('GITHUB_BASE_REF') or 'develop'
         if is_production() or self.branch == 'master':
@@ -478,16 +475,12 @@ class RotkiDataUpdater:
                 value=json.dumps([rule.data for rule in defaults.values()]),
             )
 
-        self._clear_cached_accounting_rule_statuses()
+        self.user_db.processable_events_cache.clear()
         if conflicts:
             self.msg_aggregator.add_message(
                 message_type=WSMessageType.ACCOUNTING_RULE_CONFLICT,
                 data={'num_of_conflicts': len(conflicts)},
             )
-
-    def _clear_cached_accounting_rule_statuses(self) -> None:
-        if self.accountant is not None:
-            self.accountant.clear_processable_events_cache()
 
     def _fetch_accounting_rules(
             self,
@@ -591,7 +584,7 @@ class RotkiDataUpdater:
                 value=json.dumps([rule.data for rule in defaults.values()]),
             )
 
-        self._clear_cached_accounting_rule_statuses()
+        self.user_db.processable_events_cache.clear()
 
     def update_contracts(self, data: dict[str, Any], version: int) -> None:
         """

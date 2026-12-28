@@ -164,7 +164,7 @@ describe('modules::shell::use-navigation-menu', () => {
     expect(groupAt(get(menuItems), 0).items.map(item => item.labelKey)).toStrictEqual(['evm', 'banks']);
   });
 
-  describe('history / data-issues gate', () => {
+  describe('history navigation', () => {
     function historyRoutes(): FakeRoute[] {
       return [
         route('/history/', { labelKey: 'history', order: 40, section: 1, drawer: 'history' }),
@@ -173,26 +173,13 @@ describe('modules::shell::use-navigation-menu', () => {
       ];
     }
 
-    it('should render history as a group with both children when enabled', () => {
-      vi.stubEnv('VITE_ACCOUNTING_UPDATE', 'true');
+    it('should render history as a group with both children', () => {
       set(routes, historyRoutes());
 
       const { menuItems } = useNavigationMenu();
       const group = groupAt(get(menuItems), 0);
 
       expect(group.items.map(item => item.testId)).toStrictEqual(['history-events', 'history-data-issues']);
-    });
-
-    it('should collapse history to an item linking to events when disabled', () => {
-      vi.stubEnv('VITE_ACCOUNTING_UPDATE', '');
-      set(routes, historyRoutes());
-
-      const { menuItems } = useNavigationMenu();
-      const item = itemAt(get(menuItems), 0);
-
-      expect(item.testId).toBe('history');
-      expect(item.path).toBe('/history/events/');
-      expect(get(menuItems)).toHaveLength(1);
     });
   });
 });

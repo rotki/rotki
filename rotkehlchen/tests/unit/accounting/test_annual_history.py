@@ -35,7 +35,6 @@ from rotkehlchen.locations.constants import (
     LOCATION_KRAKEN,
 )
 from rotkehlchen.tasks.historical_balances import Bucket
-from rotkehlchen.tests.utils.annual_close import ANNUAL_CLOSE_MARKS
 from rotkehlchen.tests.utils.cost_basis_report import add_eth2_validators
 from rotkehlchen.tests.utils.ethereum import TEST_ADDR1, TEST_ADDR2
 from rotkehlchen.tests.utils.factories import make_ethereum_transaction, make_evm_tx_hash
@@ -47,8 +46,6 @@ if TYPE_CHECKING:
     from rotkehlchen.history.events.structures.base import HistoryBaseEntry
     from rotkehlchen.locations.types import LocationIdentifier
     from rotkehlchen.types import ChecksumEvmAddress, EVMTxHash
-
-pytestmark = ANNUAL_CLOSE_MARKS
 
 WALLET: Final = Bucket(LOCATION_ETHEREUM, TEST_ADDR1, None, A_ETH.identifier)
 

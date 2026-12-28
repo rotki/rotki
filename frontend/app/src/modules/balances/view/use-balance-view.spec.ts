@@ -12,7 +12,6 @@ const h = await vi.hoisted(async () => {
   const { ref } = await import('vue');
   return {
     ensureLoaded: vi.fn<() => Promise<void>>(),
-    flag: { enabled: true },
     premium: ref<boolean>(true),
     query: ref<LocationQuery>({}),
     replace: vi.fn<(location: { query: LocationQuery }) => Promise<void>>(),
@@ -27,7 +26,6 @@ vi.mock('vue-router', async () => {
   };
 });
 vi.mock('@/modules/premium/use-premium', () => ({ usePremium: (): object => h.premium }));
-vi.mock('@/modules/core/common/feature-flags', () => ({ isAccountingUpdateEnabled: (): boolean => h.flag.enabled }));
 vi.mock('@/modules/balances/use-current-historical-balances', () => ({
   useCurrentHistoricalBalances: (): object => ({ ensureLoaded: h.ensureLoaded }),
 }));
@@ -50,7 +48,6 @@ describe('useBalanceView', () => {
       stale: false,
     });
     scope = effectScope();
-    h.flag.enabled = true;
     h.premium.value = true;
     h.query.value = {};
     h.replace.mockReset().mockResolvedValue(undefined);
@@ -76,13 +73,6 @@ describe('useBalanceView', () => {
 
     expect(get(available)).toBe(false);
     expect(get(isHistory)).toBe(false);
-  });
-
-  it('should read queried for a history query when the accounting update is off', () => {
-    h.flag.enabled = false;
-    h.query.value = { view: 'history' };
-
-    expect(get(create().isHistory)).toBe(false);
   });
 
   it('should read queried for a history query before history has been processed', () => {

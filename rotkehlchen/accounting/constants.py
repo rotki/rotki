@@ -1,6 +1,5 @@
 from typing import Final, Literal
 
-from rotkehlchen.accounting.mixins.event import AccountingEventType
 from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.history.events.structures.types import (
     EventCategory,
@@ -12,8 +11,6 @@ from rotkehlchen.history.events.structures.types import (
     HistoryEventType,
 )
 
-FREE_PNL_EVENTS_LIMIT: Final = 1000
-FREE_REPORTS_LOOKUP_LIMIT: Final = 20
 DEFAULT: Final = 'default'
 EXCHANGE: Final = 'exchange'
 
@@ -431,16 +428,4 @@ EVENT_CATEGORY_GROUP_DETAILS: Final = {  # user-facing group metadata for the ac
     EventCategoryGroup.APPROVAL: EventCategoryGroupDetails(icon='lu-check', order=140),
     EventCategoryGroup.LOSS: EventCategoryGroupDetails(icon='lu-trending-down', order=150),
     EventCategoryGroup.OTHER: EventCategoryGroupDetails(icon='lu-circle-question-mark', order=999),
-}
-
-ACCOUNTING_EVENTS_ICONS = {
-    AccountingEventType.TRADE: 'lu-send-to-back',
-    AccountingEventType.FEE: 'lu-banknote',
-    AccountingEventType.ASSET_MOVEMENT: 'lu-coins-exchange',
-    AccountingEventType.MARGIN_POSITION: 'lu-percent',
-    AccountingEventType.LOAN: 'lu-handshake',
-    AccountingEventType.PREFORK_ACQUISITION: 'lu-git-branch',
-    AccountingEventType.STAKING: 'lu-layers',
-    AccountingEventType.HISTORY_EVENT: 'lu-history-events',
-    AccountingEventType.TRANSACTION_EVENT: 'lu-arrow-left-right',
 }

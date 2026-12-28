@@ -37,8 +37,6 @@ from rotkehlchen.tests.utils.constants import (
     TEST_PREMIUM_DEVICE_LIMIT,
     TEST_PREMIUM_ETH_STAKED_LIMIT,
     TEST_PREMIUM_HISTORY_EVENTS_LIMIT,
-    TEST_PREMIUM_PNL_EVENTS_LIMIT,
-    TEST_PREMIUM_PNL_REPORTS_LOOKUP_LIMIT,
 )
 from rotkehlchen.tests.utils.database import (
     _use_prepared_db,
@@ -136,9 +134,7 @@ def fixture_rotki_premium_object(
     default_limits = {
         'limit_of_devices': TEST_PREMIUM_DEVICE_LIMIT,
         'max_backup_size_mb': TEST_PREMIUM_DB_SIZE_LIMIT,
-        'pnl_events_limit': TEST_PREMIUM_PNL_EVENTS_LIMIT,
         'history_events_limit': TEST_PREMIUM_HISTORY_EVENTS_LIMIT,
-        'reports_lookup_limit': TEST_PREMIUM_PNL_REPORTS_LOOKUP_LIMIT,
         'eth_staked_limit': TEST_PREMIUM_ETH_STAKED_LIMIT,
     }
     default_limits.update(premium_limits_override)
@@ -563,7 +559,6 @@ def initialize_mock_rotkehlchen_instance(
 
     if initialize_accounting_rules:
         # add information for accounting rules
-        accountant = rotki.accountant
         data_updater = RotkiDataUpdater(
             msg_aggregator=rotki.msg_aggregator,
             user_db=rotki.data.db,
@@ -581,16 +576,6 @@ def initialize_mock_rotkehlchen_instance(
                     data=rules,
                     version=version,
                 )
-        with accountant.db.conn.read_ctx() as cursor:
-            db_settings = accountant.db.get_settings(cursor)
-
-        for pot in accountant.pots:
-            pot.reset(
-                settings=db_settings,
-                start_ts=Timestamp(0),
-                end_ts=Timestamp(0),
-                report_id=1,
-            )
 
 
 @pytest.fixture(name='uninitialized_rotkehlchen')

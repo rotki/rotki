@@ -5,7 +5,6 @@ import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import PnlExportAction from '@/modules/history/pnl/components/PnlExportAction.vue';
 import { ANNUAL_CLOSE_SETTINGS } from '@/modules/settings/accounting/annual-close';
-import { isAnnualCloseAvailable } from '@/modules/settings/settings-registry-accounting';
 import { useSetting } from '@/modules/settings/use-setting';
 import ConfirmPopover from '@/modules/shell/components/ConfirmPopover.vue';
 
@@ -23,7 +22,6 @@ const emit = defineEmits<{
 
 const { t } = useI18n({ useScope: 'global' });
 
-const showAnnualClose = isAnnualCloseAvailable();
 const annualCloseEnabled = useSetting('annualCloseEnabled');
 
 const recalculateQuestion = computed<InstanceType<typeof ConfirmPopover>['$props']['question']>(() => ({
@@ -64,7 +62,6 @@ const recalculateQuestion = computed<InstanceType<typeof ConfirmPopover>['$props
   />
 
   <RouterLink
-    v-if="showAnnualClose"
     #default="{ href, navigate }"
     :to="annualCloseEnabled ? { name: '/history/pnl/annual' } : ANNUAL_CLOSE_SETTINGS"
     custom

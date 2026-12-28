@@ -1,4 +1,6 @@
+import type { z } from 'zod';
 import type { AnnualInputs } from './types';
+import { msg } from '@/message-key';
 import { useCsvImportExport } from '@/modules/core/common/use-csv-import-export';
 
 type Mappings = NonNullable<AnnualInputs['mappings']>;
@@ -36,4 +38,20 @@ export function readMappings(csv: string): Mappings | undefined {
       return undefined;
   }
   return rows.length > 0 ? rows : undefined;
+}
+
+export function checkMappings(state: MappingFields, ctx: z.RefinementCtx): void {
+  const rows = readMappings(state.mappingsCsv);
+  if (!rows) {
+    ctx.addIssue({ code: 'custom', message: msg.$t('history.annual_close.validation.mappings'), path: ['mappingsCsv'] });
+    return;
+  }
+  const sources = new Set(state.mappings.map(row => row.asset));
+  for (const { asset } of rows) {
+    if (sources.has(asset)) {
+      ctx.addIssue({ code: 'custom', message: msg.$t('history.annual_close.validation.duplicate'), path: ['mappingsCsv'] });
+      return;
+    }
+    sources.add(asset);
+  }
 }

@@ -21,7 +21,6 @@ from rotkehlchen.chain.manager import (
 from rotkehlchen.constants import DEFAULT_BALANCE_LABEL, ZERO
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.errors.misc import EthSyncError, InputError, RemoteError
-from rotkehlchen.feature_flags import is_accounting_update_enabled
 from rotkehlchen.history.data_issues.observations import (
     ObservationSource,
     record_wallet_observations,
@@ -44,7 +43,6 @@ if TYPE_CHECKING:
     from rotkehlchen.chain.evm.proxies_inquirer import ProxyType
     from rotkehlchen.fval import FVal
 
-    from .accounting.aggregator import EVMAccountingAggregator
     from .decoding.decoder import EVMTransactionDecoder
     from .node_inquirer import EvmNodeInquirer
     from .tokens import EvmTokens
@@ -67,13 +65,11 @@ class EvmManager(
             transactions: EvmTransactions,
             tokens: EvmTokens,
             transactions_decoder: EVMTransactionDecoder,
-            accounting_aggregator: EVMAccountingAggregator,
     ) -> None:
         super().__init__(node_inquirer=node_inquirer)
         self.transactions = transactions
         self.tokens = tokens
         self.transactions_decoder = transactions_decoder
-        self.accounting_aggregator = accounting_aggregator
         self.active_management = ActiveManager(node_inquirer=node_inquirer)
 
     def query_balances(
@@ -231,18 +227,16 @@ class EvmManager(
         native_token = self.node_inquirer.native_token
         # The native balance was queried for every requested address, so a missing result is an
         # explicit zero and not unknown coverage. Publish it only from this successful output.
-        # Only the accounting update reads the observations, so skip the write without it.
-        if is_accounting_update_enabled():
-            with self.node_inquirer.database.user_write() as write_cursor:
-                for account in accounts:
-                    record_wallet_observations(
-                        write_cursor=write_cursor,
-                        blockchain=self.node_inquirer.blockchain,
-                        address=account,
-                        amounts={native_token.identifier: native_balances.get(account, ZERO)},
-                        observed_at=observed_at,
-                        source=ObservationSource.BALANCE_QUERY,
-                    )
+        with self.node_inquirer.database.user_write() as write_cursor:
+            for account in accounts:
+                record_wallet_observations(
+                    write_cursor=write_cursor,
+                    blockchain=self.node_inquirer.blockchain,
+                    address=account,
+                    amounts={native_token.identifier: native_balances.get(account, ZERO)},
+                    observed_at=observed_at,
+                    source=ObservationSource.BALANCE_QUERY,
+                )
 
         nonzero_native_balances = {
             account: balance for account, balance in native_balances.items() if balance != ZERO

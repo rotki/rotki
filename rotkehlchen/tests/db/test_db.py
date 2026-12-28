@@ -72,7 +72,6 @@ from rotkehlchen.db.settings import (
     DEFAULT_BRIDGE_MATCH_AMOUNT_TOLERANCE,
     DEFAULT_BRIDGE_MATCH_TIME_RANGE,
     DEFAULT_BTC_DERIVATION_GAP_LIMIT,
-    DEFAULT_CALCULATE_PAST_COST_BASIS,
     DEFAULT_CHAINS_TO_SKIP_DETECTION,
     DEFAULT_CONNECT_TIMEOUT,
     DEFAULT_CSV_EXPORT_DELIMITER,
@@ -95,14 +94,11 @@ from rotkehlchen.db.settings import (
     DEFAULT_NFT_MEDIA_POLICY,
     DEFAULT_ORACLE_PENALTY_DURATION,
     DEFAULT_ORACLE_PENALTY_THRESHOLD_COUNT,
-    DEFAULT_PNL_CSV_HAVE_SUMMARY,
-    DEFAULT_PNL_CSV_WITH_FORMULAS,
     DEFAULT_QUERY_RETRY_LIMIT,
     DEFAULT_READ_TIMEOUT,
     DEFAULT_SSF_GRAPH_MULTIPLIER,
     DEFAULT_TREAT_ETH2_AS_ETH,
     DEFAULT_UI_FLOATING_PRECISION,
-    DEFAULT_USE_ASSET_COLLECTIONS_IN_COST_BASIS,
     ROTKEHLCHEN_DB_VERSION,
     CachedSettings,
     DBSettings,
@@ -113,7 +109,6 @@ from rotkehlchen.db.utils import DBAssetBalance, LocationData, SingleDBAssetBala
 from rotkehlchen.errors.api import AuthenticationError
 from rotkehlchen.errors.misc import BackupTooLargeError, DBSchemaError, InputError
 from rotkehlchen.exchanges.data_structures import MarginPosition
-from rotkehlchen.feature_flags import ROTKI_ACCOUNTING_UPDATE
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.events.structures.base import HistoryEvent
 from rotkehlchen.history.events.structures.swap import create_swap_events
@@ -593,14 +588,11 @@ def test_writing_fetching_data(data_dir, username, sql_vm_instructions_cb):
         'active_modules': DEFAULT_ACTIVE_MODULES,
         'frontend_settings': '',
         'btc_derivation_gap_limit': DEFAULT_BTC_DERIVATION_GAP_LIMIT,
-        'calculate_past_cost_basis': DEFAULT_CALCULATE_PAST_COST_BASIS,
         'display_date_in_localtime': DEFAULT_DISPLAY_DATE_IN_LOCALTIME,
         'current_price_oracles': DEFAULT_CURRENT_PRICE_ORACLES,
         'historical_price_oracles': DEFAULT_HISTORICAL_PRICE_ORACLES,
         'evm_indexers_order': DEFAULT_INDEXERS_ORDER,
         'default_evm_indexer_order': DEFAULT_EVM_INDEXER_ORDER,
-        'pnl_csv_with_formulas': DEFAULT_PNL_CSV_WITH_FORMULAS,
-        'pnl_csv_have_summary': DEFAULT_PNL_CSV_HAVE_SUMMARY,
         'ssf_graph_multiplier': DEFAULT_SSF_GRAPH_MULTIPLIER,
         'last_data_migration': DEFAULT_LAST_DATA_MIGRATION,
         'non_syncing_exchanges': frozenset(),
@@ -630,7 +622,6 @@ def test_writing_fetching_data(data_dir, username, sql_vm_instructions_cb):
         'negative_balance_dust_threshold': DEFAULT_NEGATIVE_BALANCE_DUST_THRESHOLD,
         'suppress_missing_key_msg_services': [],
         'auto_create_profit_events': DEFAULT_AUTO_CREATE_PROFIT_EVENTS,
-        'use_asset_collections_in_cost_basis': DEFAULT_USE_ASSET_COLLECTIONS_IN_COST_BASIS,
         'wallet_based_cost_tracking': False,
         'annual_close_enabled': False,
         'internal_txs_to_repull': DEFAULT_INTERNAL_TXS_TO_REPULL,
@@ -2414,12 +2405,8 @@ def test_fresh_db_adds_version(user_data_dir, sql_vm_instructions_cb):
     db.logout()
 
 
-def test_startup_early_v54_annual_close(
-        database: DBHandler,
-        monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Profiles opened on an earlier v54 build must still unlock with accounting disabled."""
-    monkeypatch.delenv(ROTKI_ACCOUNTING_UPDATE, raising=False)
+def test_startup_early_v54_annual_close(database: DBHandler) -> None:
+    """Earlier v54 profiles must unlock even without opting into annual close."""
     with database.user_write() as cursor:
         cursor.execute('DROP TABLE annual_close_revisions')
     with pytest.raises(DBSchemaError, match='annual_close_revisions'):
@@ -2810,7 +2797,6 @@ def test_invalidate_outdated_historical_balances_skips_fresh_db(database: DBHand
         assert database.get_setting(cursor, name='last_write_ts') == last_write_ts_before
 
 
-@pytest.mark.accounting_update
 @pytest.mark.parametrize('via_backup', [False, True])
 @pytest.mark.parametrize('missing_wallet_setting', [False, True])
 def test_invalidate_outdated_cost_basis_rebuilds_once(

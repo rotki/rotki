@@ -2,14 +2,13 @@ import datetime
 import hmac
 import logging
 import os
-import sys
 import tempfile
 import threading
 import time
 import traceback
 from collections import defaultdict
 from contextlib import contextmanager, nullcontext, suppress
-from functools import wraps
+from dataclasses import asdict
 from http import HTTPStatus
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal, overload
@@ -41,7 +40,6 @@ from rotkehlchen.accounting.export.csv import (
     CSVWriteError,
 )
 from rotkehlchen.accounting.structures.balance import Balance, BalanceSheet, BalanceType
-from rotkehlchen.accounting.structures.processed_event import AccountingEventExportType
 from rotkehlchen.api.rest_helpers.downloads import (
     close_stream_before_last_chunk,
     discard_pending_downloads,
@@ -128,6 +126,7 @@ from rotkehlchen.constants.misc import (
     GLOBALDIR_NAME,
     HTTP_STATUS_INTERNAL_DB_ERROR,
 )
+from rotkehlchen.data_import.importers.evm_transactions import EvmTransactionsImporter
 from rotkehlchen.db.cache import (
     IGNORED_CUSTOMIZED_EVENT_DUPLICATE_PREFIX,
     DBCacheStatic,
@@ -155,7 +154,6 @@ from rotkehlchen.db.filtering import (
     HistoryEventFilterQuery,
     InternalTxConflictsFilterQuery,
     NFTFilterQuery,
-    ReportDataFilterQuery,
     TimestampProximityOrder,
     UserNotesFilterQuery,
 )
@@ -163,7 +161,6 @@ from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.lido_csm import DBLidoCsm, LidoCsmNodeOperator
 from rotkehlchen.db.liquidity_pools import DBLiquidityPools
 from rotkehlchen.db.locations import DBLocations
-from rotkehlchen.db.reports import DBAccountingReports
 from rotkehlchen.db.settings import CachedSettings
 from rotkehlchen.errors.api import (
     AuthenticationError,
@@ -198,7 +195,6 @@ from rotkehlchen.exchanges.constants import (
 )
 from rotkehlchen.exchanges.utils import query_binance_exchange_pairs
 from rotkehlchen.externalapis.github import Github
-from rotkehlchen.feature_flags import is_accounting_update_enabled
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.asset_updates.manager import ASSETS_VERSION_KEY
 from rotkehlchen.globaldb.handler import GlobalDBHandler
@@ -256,9 +252,7 @@ from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.premium.premium import (
     ASSET_MOVEMENT_MATCHING_CAPABILITY,
     PremiumCredentials,
-    UserLimitType,
     get_free_capabilities,
-    get_user_limit,
     has_premium_capability,
 )
 from rotkehlchen.premium.sync import NO_REMOTE_BACKUP_MSG
@@ -548,22 +542,6 @@ def login_lock() -> Callable:
         def inner(rest_api: RestAPI, **kwargs: Any) -> Response:
             with rest_api.login_lock:
                 return func(rest_api, **kwargs)
-        return inner
-    return wrapper
-
-
-def accounting_update_required(message: str, response: bool = False) -> Callable:
-    """Require the accounting update feature flag for an API endpoint."""
-    def wrapper(func: Callable) -> Callable:
-        @wraps(func)
-        def inner(*args: Any, **kwargs: Any) -> ApiResult | Response:
-            if is_accounting_update_enabled() is False:
-                fail_result = FailResult(message, HTTPStatus.NOT_FOUND, FailureCause.NOT_FOUND)
-                if response is True:
-                    return api_response(fail_result)
-                return fail_result
-
-            return func(*args, **kwargs)
         return inner
     return wrapper
 
@@ -1985,39 +1963,6 @@ class RestAPI:
         return api_response(OkResult(result))
 
     @async_api_call()
-    def process_history(
-            self,
-            from_timestamp: Timestamp,
-            to_timestamp: Timestamp,
-    ) -> ApiResult:
-        return self.history_service.process_history(
-            from_timestamp=from_timestamp,
-            to_timestamp=to_timestamp,
-        )
-
-    @async_api_call()
-    def get_history_debug(
-            self,
-            from_timestamp: Timestamp,
-            to_timestamp: Timestamp,
-            directory_path: Path | None,
-    ) -> ApiResult:
-        """This method exports all history events for a timestamp range.
-        It also exports the user settings & ignored action identifiers for PnL debugging.
-        """
-        return self.history_service.get_history_debug(
-            from_timestamp=from_timestamp,
-            to_timestamp=to_timestamp,
-            directory_path=directory_path,
-        )
-
-    if getattr(sys, 'frozen', False) is False:
-        @async_api_call()
-        def import_history_debug(self, filepath: Path) -> ApiResult:
-            """Imports the PnL debug data for processing and report generation"""
-            return self.history_service.import_history_debug(filepath=filepath)
-
-    @async_api_call()
     def export_accounting_rules(self, directory_path: Path | None) -> ApiResult:
         """Exports all the accounting rules and linked properties into a json file
         in the given directory."""
@@ -2032,14 +1977,6 @@ class RestAPI:
     def reset_accounting_rules(self) -> ApiResult:
         """Resets all accounting rules to rotki's current defaults from the data repo."""
         return self.accounting_service.reset_accounting_rules()
-
-    def get_history_actionable_items(self) -> Response:
-        response_data = self.history_service.get_history_actionable_items()
-        return api_response(response_data)
-
-    def get_history_status(self) -> Response:
-        response_data = self.history_service.get_history_status()
-        return api_response(response_data)
 
     def query_periodic_data(self) -> Response:
         data = self.rotkehlchen.query_periodic_data()
@@ -2479,6 +2416,22 @@ class RestAPI:
     @staticmethod
     def ping() -> Response:
         return api_response(OkResult(True))
+
+    @async_api_call()
+    def import_evm_transactions(
+            self,
+            evm_chain: EVM_CHAIN_IDS_WITH_TRANSACTIONS_TYPE,
+            address: ChecksumEvmAddress,
+            files: list[bytes],
+    ) -> ApiResult:
+        importer = EvmTransactionsImporter(
+            manager=self.rotkehlchen.chains_aggregator.get_evm_manager(chain_id=evm_chain),
+            address=address,
+        )
+        try:
+            return OkResult(asdict(importer.import_csv(files)))
+        except InputError as e:
+            return FailResult(str(e), HTTPStatus.BAD_REQUEST, FailureCause.INVALID_INPUT)
 
     def _unresolved_import_locations(
             self,
@@ -3441,71 +3394,6 @@ class RestAPI:
                 ))
         return api_response(OkResult(True))
 
-    def purge_pnl_report_data(self, report_id: int) -> Response:
-        dbreports = DBAccountingReports(self.rotkehlchen.data.db)
-        try:
-            dbreports.purge_report_data(report_id=report_id)
-        except InputError as e:
-            return api_response(FailResult(
-                str(e),
-                HTTPStatus.BAD_REQUEST,
-                FailureCause.INVALID_INPUT,
-            ))
-
-        return api_response(OkResult(True))
-
-    def get_pnl_reports(
-            self,
-            report_id: int | None,
-    ) -> Response:
-        entries_limit, _ = get_user_limit(
-            premium=self.rotkehlchen.premium,
-            limit_type=UserLimitType.PNL_REPORTS_LOOKUP,
-        )
-
-        dbreports = DBAccountingReports(self.rotkehlchen.data.db)
-        reports, entries_found = dbreports.get_reports(
-            report_id=report_id,
-            limit=entries_limit,
-        )
-
-        # success
-        return api_response(OkResult({
-            'entries': reports,
-            'entries_found': entries_found,
-            'entries_limit': entries_limit,
-        }))
-
-    def get_report_data(self, filter_query: ReportDataFilterQuery) -> Response:
-        entries_limit, _ = get_user_limit(
-            premium=self.rotkehlchen.premium,
-            limit_type=UserLimitType.PNL_EVENTS,
-        )
-
-        dbreports = DBAccountingReports(self.rotkehlchen.data.db)
-        try:
-            report_data, entries_found, entries_total = dbreports.get_report_data(
-                filter_=filter_query,
-                limit=entries_limit,
-            )
-        except InputError as e:
-            return api_response(FailResult(
-                str(e),
-                HTTPStatus.BAD_REQUEST,
-                FailureCause.INVALID_INPUT,
-            ))
-
-        result = {
-            'entries': PreSerializedList(x.to_exported_dict(
-                ts_converter=self.rotkehlchen.accountant.pots[0].timestamp_to_date,
-                export_type=AccountingEventExportType.API,
-            ) for x in report_data),
-            'entries_found': entries_found,
-            'entries_total': entries_total,
-            'entries_limit': entries_limit,
-        }
-        return api_response(OkResult(result))
-
     def get_associated_locations(self) -> Response:
         locations = self.rotkehlchen.data.db.get_associated_locations()
         with self.rotkehlchen.data.db.conn.read_ctx() as cursor:
@@ -3934,7 +3822,6 @@ class RestAPI:
                     task.api_commit_started = True
                     return
 
-    @accounting_update_required(ANNUAL_CLOSE_DISABLED)
     def check_annual_close_access(self, access: object | None = None) -> FailResult | None:
         with (database := self.rotkehlchen.data.db).conn.read_ctx() as cursor:
             if (
@@ -3982,6 +3869,17 @@ class RestAPI:
 
         summaries = list_revisions(database=self.rotkehlchen.data.db)
         return api_response(OkResult(PreSerializedList(summaries)))
+
+    def delete_annual_draft(self, identifier: int, access: object) -> Response:
+        from rotkehlchen.accounting.annual.service import AnnualCloseConflict, delete_draft
+
+        try:
+            delete_draft(self.rotkehlchen.data.db, identifier, access)
+        except NotFoundError as e:
+            return api_response(FailResult(str(e), HTTPStatus.NOT_FOUND, FailureCause.NOT_FOUND))
+        except AnnualCloseConflict as e:
+            return api_response(FailResult(str(e), HTTPStatus.CONFLICT, FailureCause.CONFLICT))
+        return api_response(OkResult(True))
 
     def preview_annual_close(self, inputs: dict[str, Any]) -> Response:
         from rotkehlchen.accounting.annual import imports
@@ -4070,7 +3968,6 @@ class RestAPI:
             },
         )
 
-    @accounting_update_required('Realized PnL from history events is disabled', response=True)
     def get_realized_pnl(
             self,
             filter_query: HistoryBaseEntryFilterQuery,
@@ -4082,10 +3979,6 @@ class RestAPI:
             group_by=group_by,
         )))
 
-    @accounting_update_required(
-        'PnL report summary from history events is disabled',
-        response=True,
-    )
     def get_pnl_report_summary(
             self,
             filter_query: HistoryBaseEntryFilterQuery,
@@ -4121,10 +4014,6 @@ class RestAPI:
             raise
         return register_post_download_cleanup(response, path)
 
-    @accounting_update_required(
-        'PnL report export from history events is disabled',
-        response=True,
-    )
     def export_pnl_report(
             self,
             filter_query: HistoryBaseEntryFilterQuery,
@@ -4169,7 +4058,6 @@ class RestAPI:
             download_name=export_result.download_name,
         )
 
-    @accounting_update_required('Cost basis of history events is disabled', response=True)
     def get_events_cost_basis(self, event_identifiers: list[int]) -> Response:
         return api_response(OkResult(query_events_cost_basis(
             database=self.rotkehlchen.data.db,
@@ -4291,12 +4179,10 @@ class RestAPI:
         """Download history events data CSV file."""
         return self.history_service.download_history_events_csv(file_path)
 
-    @accounting_update_required('Liquidity pools are disabled', response=True)
     def get_liquidity_pools(self, chain_id: ChainID | None) -> Response:
         pools = DBLiquidityPools(self.rotkehlchen.data.db).get_pools(chain_id=chain_id)
         return api_response(OkResult([pool.serialize() for pool in pools]))
 
-    @accounting_update_required('Liquidity pools are disabled', response=True)
     def add_liquidity_pool(
             self,
             chain_id: ChainID,
@@ -4316,7 +4202,6 @@ class RestAPI:
 
         return api_response(OkResult(pool.serialize()))
 
-    @accounting_update_required('Liquidity pools are disabled', response=True)
     def remove_liquidity_pool(self, chain_id: ChainID, address: ChecksumEvmAddress) -> Response:
         try:
             DBLiquidityPools(self.rotkehlchen.data.db).remove_pool(chain_id, address)
@@ -4531,7 +4416,6 @@ class RestAPI:
             result['missing_price_impact'] = price_impact
         return result
 
-    @accounting_update_required('Data issues are disabled', response=True)
     def get_data_issues(
             self,
             filter_query: DataIssuesFilterQuery,
@@ -4596,7 +4480,6 @@ class RestAPI:
         ]
         return api_response(OkResult(result))
 
-    @accounting_update_required('Data issues are disabled', response=True)
     def get_data_issue(self, issue_id: int) -> Response:
         database = self.rotkehlchen.data.db
         manager = DataIssuesManager(database)
@@ -4615,7 +4498,6 @@ class RestAPI:
             cost_basis_context=cost_basis_context,
         )))
 
-    @accounting_update_required('Data issues are disabled', response=True)
     def dismiss_data_issue(self, issue_id: int) -> Response:
         try:
             DataIssuesManager(self.rotkehlchen.data.db).dismiss(issue_id)
@@ -4624,7 +4506,6 @@ class RestAPI:
 
         return self.get_data_issue(issue_id)
 
-    @accounting_update_required('Data issues are disabled', response=True)
     def resolve_data_issue_manually(
             self,
             issue_id: int,
@@ -4646,7 +4527,6 @@ class RestAPI:
 
         return self.get_data_issue(issue_id)
 
-    @accounting_update_required('Data issues are disabled', response=True)
     def reopen_data_issue(self, issue_id: int) -> Response:
         database = self.rotkehlchen.data.db
         try:
@@ -4662,7 +4542,6 @@ class RestAPI:
 
         return self.get_data_issue(issue_id)
 
-    @accounting_update_required('Data issues are disabled', response=True)
     def retry_data_issue_auto_remediation(self, issue_id: int) -> Response:
         if (task_manager := self.rotkehlchen.task_manager) is None:
             return api_response(FailResult(
@@ -4733,7 +4612,6 @@ class RestAPI:
             },
         }
 
-    @accounting_update_required('Data issues are disabled', response=True)
     def get_accounting_health(self) -> Response:
         return api_response(OkResult(get_accounting_health(
             database=self.rotkehlchen.data.db,
@@ -4744,7 +4622,6 @@ class RestAPI:
             ),
         )))
 
-    @accounting_update_required('Data issues are disabled', response=True)
     def get_data_issues_diagnosis(
             self,
             filter_query: DataIssuesFilterQuery,
@@ -4756,7 +4633,6 @@ class RestAPI:
             pnl_report_filter=pnl_report_filter,
         )))
 
-    @accounting_update_required('Data issues are disabled', response=True)
     def explain_data_issue(self, issue_id: int) -> Response:
         try:
             result = explain_data_issue(database=self.rotkehlchen.data.db, issue_id=issue_id)
@@ -4765,7 +4641,6 @@ class RestAPI:
 
         return api_response(OkResult(result))
 
-    @accounting_update_required('Data issues are disabled', response=True)
     def trace_bucket(
             self,
             location: LocationIdentifier,
@@ -4789,7 +4664,6 @@ class RestAPI:
             offset=offset,
         )))
 
-    @accounting_update_required('Data issues are disabled', response=True)
     def inspect_transaction(self, group_identifier: str) -> Response:
         if (result := inspect_transaction(
             database=self.rotkehlchen.data.db,
@@ -4803,7 +4677,6 @@ class RestAPI:
 
         return api_response(OkResult(result))
 
-    @accounting_update_required('Data issues are disabled', response=True)
     def explain_bridge_match(self, event_identifier: int) -> Response:
         if (result := explain_bridge_match(
             database=self.rotkehlchen.data.db,
@@ -4817,7 +4690,6 @@ class RestAPI:
 
         return api_response(OkResult(result))
 
-    @accounting_update_required('Data issues are disabled', response=True)
     def explain_exchange_transfer_match(self, event_identifier: int) -> Response:
         if (result := explain_exchange_transfer_match(
             database=self.rotkehlchen.data.db,
@@ -4843,7 +4715,6 @@ class RestAPI:
         )
 
     @async_api_call()
-    @accounting_update_required('Data issues are disabled')
     def create_remediation_plan(
             self,
             kind: PlanKind,
@@ -4874,7 +4745,6 @@ class RestAPI:
 
         return OkResult(plan)
 
-    @accounting_update_required('Data issues are disabled', response=True)
     def get_remediation_plan(self, plan_id: str) -> Response:
         try:
             result = get_remediation_plan(database=self.rotkehlchen.data.db, plan_id=plan_id)
@@ -4884,7 +4754,6 @@ class RestAPI:
         return api_response(OkResult(result))
 
     @async_api_call()
-    @accounting_update_required('Data issues are disabled')
     def apply_remediation_plan(
             self,
             plan_id: str,
@@ -4904,7 +4773,6 @@ class RestAPI:
 
         return OkResult(result)
 
-    @accounting_update_required('Data issues are disabled', response=True)
     def reject_remediation_plan(self, plan_id: str, reason: str) -> Response:
         try:
             result = reject_remediation_plan(
@@ -4917,7 +4785,6 @@ class RestAPI:
 
         return api_response(OkResult(result))
 
-    @accounting_update_required('Data issues are disabled', response=True)
     def verify_remediation_plan(self, plan_id: str) -> Response:
         try:
             result = verify_remediation_plan(database=self.rotkehlchen.data.db, plan_id=plan_id)
@@ -4971,7 +4838,6 @@ class RestAPI:
             'accounts': accounts,
         }
 
-    @accounting_update_required('Historical balance reconciliation is disabled', response=True)
     def get_historical_balance_reconciliation(
             self,
             location: str | None,
@@ -5005,7 +4871,6 @@ class RestAPI:
             return False
 
     @async_api_call()
-    @accounting_update_required('Historical balances are disabled')
     def get_historical_balance(
             self,
             filter_query: HistoricalBalancesFilterQuery,
@@ -5058,7 +4923,6 @@ class RestAPI:
         return OkResult(result)
 
     @async_api_call()
-    @accounting_update_required('Historical balance series is disabled')
     def get_historical_balance_series(
             self,
             filter_query: HistoricalBalancesFilterQuery,
@@ -5090,7 +4954,6 @@ class RestAPI:
 
         return OkResult(result)
 
-    @accounting_update_required('Historical balance assets are disabled', response=True)
     def get_historical_balance_assets(
             self,
             filter_query: HistoricalBalancesFilterQuery,
@@ -5105,7 +4968,6 @@ class RestAPI:
         }))
 
     @async_api_call()
-    @accounting_update_required('Historical balances at events is disabled')
     def get_historical_balances_at_events(self, event_identifiers: list[int]) -> ApiResult:
         try:
             processing, balances, stops = HistoricalBalancesManager(
@@ -5141,10 +5003,6 @@ class RestAPI:
             to_timestamp: Timestamp,
     ) -> Response:
         """Return graph balances by calculating them from history events on demand.
-
-        Keep this legacy graph endpoint outside the accounting-update feature flag.
-        Its event-metrics replacement depends on background processing that remains
-        experimental, whereas the frontend still exposes this historical source.
         """
         assets: tuple[Asset, ...]
         try:
@@ -5183,7 +5041,6 @@ class RestAPI:
 
         return api_response(OkResult(result))
 
-    @accounting_update_required('Historical balance processing is disabled')
     def _trigger_historical_balance_processing(self) -> ApiResult:
         return OkResult(
             # task_manager is None if logout races us
@@ -5191,7 +5048,6 @@ class RestAPI:
             task_manager.trigger_historical_balance_processing(),
         )
 
-    @accounting_update_required('Cost basis reprocessing is disabled')
     def _trigger_cost_basis_reprocessing(self) -> ApiResult:
         return OkResult(
             # task_manager is None if logout races us
@@ -5199,7 +5055,6 @@ class RestAPI:
             task_manager.trigger_cost_basis_reprocessing(),
         )
 
-    @accounting_update_required('Liquidity pool profit processing is disabled')
     def _trigger_liquidity_pool_profit_processing(
             self,
             protocol: str | None,
@@ -5231,7 +5086,7 @@ class RestAPI:
         elif task == TaskName.LIQUIDITY_POOL_PROFIT_PROCESSING:
             return self._trigger_liquidity_pool_profit_processing(protocol, chain_id, pool_address)
         elif task == TaskName.DATA_ISSUE_REMEDIATION:
-            if not __debug__ or is_accounting_update_enabled() is False:
+            if not __debug__:
                 return FailResult(
                     'Data issue remediation is disabled',
                     HTTPStatus.NOT_FOUND,
@@ -5248,12 +5103,6 @@ class RestAPI:
                     FailureCause.CONFLICT,
                 )
         elif task == TaskName.CURRENT_BALANCE_DETECTION:
-            if is_accounting_update_enabled() is False:
-                return FailResult(
-                    'Current balance detection is disabled',
-                    HTTPStatus.NOT_FOUND,
-                    FailureCause.CONFLICT,
-                )
             if (
                 (task_manager := self.rotkehlchen.task_manager) is None or
                 (tasks := task_manager.trigger_current_balance_detection()) is None
@@ -5408,7 +5257,6 @@ class RestAPI:
         )
 
     @async_api_call()
-    @accounting_update_required('Historical balance comparison is disabled')
     def compare_onchain_balance_changes(
             self,
             evm_chain: EVM_CHAIN_IDS_WITH_TRANSACTIONS_TYPE,
@@ -5438,7 +5286,6 @@ class RestAPI:
             )
 
     @async_api_call()
-    @accounting_update_required('Historical balance divergence search is disabled')
     def find_onchain_historical_balance_divergence(
             self,
             evm_chain: EVM_CHAIN_IDS_WITH_TRANSACTIONS_TYPE,

@@ -26,6 +26,7 @@ const { api, calculating, scrambleData } = await vi.hoisted(async () => {
       approve: vi.fn<Api['approve']>(),
       calculate: vi.fn<Api['calculate']>(),
       calculating: computed<boolean>(() => get(calculating)),
+      deleteDraft: vi.fn<Api['deleteDraft']>(),
       download: vi.fn<Api['download']>(),
       list: vi.fn<Api['list']>(),
       load: vi.fn<Api['load']>(),
@@ -105,10 +106,39 @@ describe('annual close page', () => {
     set(calculating, false);
     api.approve.mockReset().mockResolvedValue(makeAnnualDetail({ approved: true }));
     api.calculate.mockReset().mockResolvedValue(makeAnnualDetail({ identifier: 13 }));
+    api.deleteDraft.mockReset().mockResolvedValue(undefined);
     api.download.mockReset().mockResolvedValue(undefined);
     api.list.mockReset().mockResolvedValue([makeAnnualSummary()]);
     api.load.mockReset().mockResolvedValue(makeAnnualDetail());
     vi.mocked(previewAnnualImports).mockReset();
+  });
+
+  it('should confirm draft deletion and return to the form after deleting the last draft', async () => {
+    const wrapper = await mountPage();
+    api.list.mockResolvedValue([]);
+    await wrapper.get('[data-testid="annual-delete-draft"]').trigger('click');
+    expect(api.deleteDraft).not.toHaveBeenCalled();
+    await wrapper.get('[data-testid="inline-confirm-accept"]').trigger('click');
+    await flushPromises();
+    expect(api.deleteDraft).toHaveBeenCalledExactlyOnceWith(12);
+    expect(wrapper.find('[data-testid="annual-form"]').exists()).toBe(true);
+  });
+
+  it('should keep the draft visible when a comparison still needs it', async () => {
+    api.deleteDraft.mockRejectedValue(new Error('Comparison needs this draft'));
+    const wrapper = await mountPage();
+    await wrapper.get('[data-testid="annual-delete-draft"]').trigger('click');
+    await wrapper.get('[data-testid="inline-confirm-accept"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.text()).toContain('Comparison needs this draft');
+    expect(wrapper.find('[data-testid="annual-review"]').exists()).toBe(true);
+  });
+
+  it('should never offer to delete approved evidence', async () => {
+    api.load.mockResolvedValue(makeAnnualDetail({ approved: true }));
+    const wrapper = await mountPage();
+    expect(wrapper.find('[data-testid="annual-rollover"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="annual-delete-draft"]').exists()).toBe(false);
   });
 
   it('should keep a disabled profile out of the report even if the page mounts', async () => {

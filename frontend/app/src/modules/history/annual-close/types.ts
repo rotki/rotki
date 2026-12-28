@@ -70,6 +70,7 @@ const Pool = z.object({
 });
 
 const Settlement = z.object({
+  allocatedEur: z.string().optional(),
   amount: z.string(),
   bookedEur: z.string(),
   currency: z.string(),
@@ -134,6 +135,7 @@ const Comparison = OpeningChanges.pick({ changedPools: true, mappings: true, rev
   positions: z.array(PositionChange).optional(),
   settlements: z.array(z.object({
     afterAmount: z.string().optional(),
+    afterAllocatedEur: z.string().optional(),
     afterBookedEur: z.string().optional(),
     afterCurrency: z.string().optional(),
     afterDate: z.string().optional(),
@@ -143,6 +145,7 @@ const Comparison = OpeningChanges.pick({ changedPools: true, mappings: true, rev
     afterReviewReason: z.string().optional(),
     afterSettlementEur: z.string().nullish(),
     beforeAmount: z.string().optional(),
+    beforeAllocatedEur: z.string().optional(),
     beforeBookedEur: z.string().optional(),
     beforeCurrency: z.string().optional(),
     beforeDate: z.string().optional(),
