@@ -1,4 +1,3 @@
-import type { BigNumber } from '@rotki/common';
 import type { ResultAsync } from 'plainfp/result-async';
 import type { MaybeRef } from 'vue';
 import type { ManualBalanceRequestPayload, ManualBalanceWithPrice } from '@/modules/balances/types/manual-balances';
@@ -18,15 +17,8 @@ interface UseManualBalancePaginationReturn {
 
 export function useManualBalancePagination(): UseManualBalancePaginationReturn {
   const { manualBalances, manualLiabilities } = storeToRefs(useBalancesStore());
-  const { getAssetPrice } = usePriceUtils();
-
-  const resolvers: {
-    resolveAssetPrice: (asset: string) => BigNumber | undefined;
-  } = {
-    resolveAssetPrice(asset: string): BigNumber | undefined {
-      return getAssetPrice(asset);
-    },
-  };
+  const { getAssetPrice, isPricePending } = usePriceUtils();
+  const resolvers = { isPricePending, resolveAssetPrice: getAssetPrice };
 
   const fetchLiabilities = async (
     payload: MaybeRef<ManualBalanceRequestPayload>,

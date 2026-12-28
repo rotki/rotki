@@ -1,6 +1,6 @@
 import type { ManualBalanceWithPrice } from '@/modules/balances/types/manual-balances';
 import type { NamedFailure } from '@/modules/shell/components/named-failure';
-import { bigNumberify } from '@rotki/common';
+import { type BigNumber, bigNumberify } from '@rotki/common';
 import { mount, type VueWrapper } from '@vue/test-utils';
 import { set } from '@vueuse/shared';
 import { createPinia, setActivePinia } from 'pinia';
@@ -18,6 +18,7 @@ const {
   pricesLoading,
   refetch,
   rows,
+  totalValue,
 } = await vi.hoisted(async () => {
   const { ref } = await import('vue');
   return {
@@ -29,6 +30,7 @@ const {
     pricesLoading: ref<boolean>(false),
     refetch: vi.fn(async () => {}),
     rows: ref<unknown[]>([]),
+    totalValue: ref<BigNumber>(),
   };
 });
 
@@ -73,7 +75,13 @@ vi.mock('@/modules/core/table/use-server-table', async () => {
   const { useTableEmptyState } = await import('@/modules/core/table/use-table-empty-state');
   return {
     useServerTable: (): Record<string, unknown> => ({
-      collection: computed(() => ({ data: rows.value, found: rows.value.length, limit: 10, total: rows.value.length })),
+      collection: computed(() => ({
+        data: rows.value,
+        found: rows.value.length,
+        limit: 10,
+        total: rows.value.length,
+        totalValue: totalValue.value,
+      })),
       error: ref(undefined),
       filter: ref({}),
       isLoading: ref(false),
@@ -94,7 +102,13 @@ const TableStub = defineComponent({
     <template v-for="row in rows" :key="row.identifier">
       <slot name="item.actions" :row="row" />
     </template>
+    <slot name="body.append" />
   </div>`,
+});
+
+const FiatDisplayStub = defineComponent({
+  props: ['loading', 'value'],
+  template: '<span />',
 });
 
 const RowActionsStub = defineComponent({
@@ -122,7 +136,9 @@ function createWrapper(type: 'balances' | 'liabilities' = 'balances'): VueWrappe
   return mount(ManualBalanceTable, {
     global: {
       stubs: {
+        FiatDisplay: FiatDisplayStub,
         PillFilterBar: true,
+        RowAppend: { template: '<div><slot /></div>' },
         RowActions: RowActionsStub,
         RuiDataTable: TableStub,
       },
@@ -144,7 +160,20 @@ describe('manualBalanceTable', () => {
     set(pricesLoading, false);
     set(deleteFailure, undefined);
     set(rows, [balance()]);
+    set(totalValue, undefined);
     prepareForEdit.mockImplementation((value: unknown) => value);
+  });
+
+  it('should show a pending total until prices settle, including a final total of zero', async () => {
+    const wrapper = createWrapper();
+    expect(wrapper.getComponent(FiatDisplayStub).props('loading')).toBe(true);
+
+    set(totalValue, bigNumberify(0));
+    await nextTick();
+
+    const total = wrapper.getComponent(FiatDisplayStub);
+    expect(total.props('loading')).toBe(false);
+    expect(total.props('value')).toEqual(bigNumberify(0));
   });
 
   describe('a row', () => {

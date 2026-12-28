@@ -1,5 +1,5 @@
 import type { ManualBalanceRequestPayload, ManualBalanceWithValue } from '@/modules/balances/types/manual-balances';
-import { type BigNumber, bigNumberify } from '@rotki/common';
+import { bigNumberify } from '@rotki/common';
 import { describe, expect, it } from 'vitest';
 import { BalanceType } from '@/modules/balances/types/balances';
 import { sortAndFilterManualBalance } from './manual-balances';
@@ -24,8 +24,9 @@ function payload(overrides: Partial<ManualBalanceRequestPayload> = {}): ManualBa
   return { limit: 10, offset: 0, ...overrides };
 }
 
-function pricesOf(prices: Record<string, number>): { resolveAssetPrice: (asset: string) => BigNumber | undefined } {
+function pricesOf(prices: Record<string, number>, pending?: string): Parameters<typeof sortAndFilterManualBalance>[2] {
   return {
+    isPricePending: (asset: string) => asset === pending,
     resolveAssetPrice: (asset: string) => asset in prices ? bigNumberify(prices[asset]) : undefined,
   };
 }
@@ -89,6 +90,34 @@ describe('modules/balances/sortAndFilterManualBalance', () => {
 
       expect(result.data).toHaveLength(1);
       expect(result.totalValue?.toNumber()).toBe(500);
+    });
+
+    it('should wait for a pending price on another page only while that row matches', () => {
+      const balances = [balance({ asset: 'ETH' }), balance({ asset: 'BTC' })];
+      const prices = pricesOf({ ETH: 100 }, 'BTC');
+
+      const page = sortAndFilterManualBalance(balances, payload({ limit: 1 }), prices);
+      expect(page.data.map(row => row.asset)).toEqual(['ETH']);
+      expect(page.totalValue).toBeUndefined();
+
+      const filtered = sortAndFilterManualBalance(balances, payload({ asset: 'ETH' }), prices);
+      expect(filtered.totalValue?.toNumber()).toBe(100);
+    });
+
+    it('should wait for a placeholder zero until the oracle has answered', () => {
+      const result = sortAndFilterManualBalance([balance()], payload(), pricesOf({ ETH: 0 }, 'ETH'));
+
+      expect(result.totalValue).toBeUndefined();
+    });
+
+    it('should skip deleted assets even when they have no price entry', () => {
+      const balances = [balance({ asset: 'ETH' }), balance({ asset: 'DELETED', assetIsMissing: true })];
+      const prices = pricesOf({ ETH: 100 }, 'DELETED');
+
+      expect(sortAndFilterManualBalance(balances, payload(), prices).totalValue?.toNumber()).toBe(100);
+      const cached = sortAndFilterManualBalance(balances, payload(), pricesOf({ DELETED: 20, ETH: 100 }));
+      expect(cached.totalValue?.toNumber()).toBe(100);
+      expect(cached.data[1].price).toBeUndefined();
     });
 
     it('should skip an unpriced asset rather than counting its amount', () => {
@@ -198,6 +227,22 @@ describe('modules/balances/sortAndFilterManualBalance', () => {
       const result = sortAndFilterManualBalance(balances, payload(), noPrices);
 
       expect(result.data.map(item => item.label)).toEqual(['b', 'a']);
+    });
+
+    it.each([
+      { ascending: true, expected: 'USD' },
+      { ascending: false, expected: 'BTC' },
+    ])('should sort by the resolved price before paging (ascending: $ascending)', ({ ascending, expected }) => {
+      const balances = [balance({ asset: 'ETH' }), balance({ asset: 'BTC' }), balance({ asset: 'USD' })];
+      const result = sortAndFilterManualBalance(
+        balances,
+        payload({ ascending: [ascending], limit: 1, orderByAttributes: ['price'] }),
+        pricesOf({ BTC: 50000, ETH: 3000, USD: 1 }),
+      );
+
+      expect(result.data.map(item => item.asset)).toEqual([expected]);
+      expect(result.totalValue?.toNumber()).toBe(53001);
+      expect(balances.map(item => item.asset)).toEqual(['ETH', 'BTC', 'USD']);
     });
 
     it('should sort a text column ascending', () => {

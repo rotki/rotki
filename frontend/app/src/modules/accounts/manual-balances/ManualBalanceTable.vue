@@ -229,10 +229,10 @@ useRememberTableSorting<ManualBalanceWithPrice>(TableId.MANUAL_BALANCES, sort, c
         :right-patch-colspan="1"
       >
         <FiatDisplay
-          v-if="state.totalValue"
           class="font-bold"
           data-testid="manual-balance-total"
-          :value="state.totalValue"
+          :loading="!state.totalValue"
+          :value="state.totalValue ?? undefined"
         />
       </RowAppend>
     </template>
