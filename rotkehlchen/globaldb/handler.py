@@ -2433,9 +2433,6 @@ class GlobalDBHandler:
         """
         root_dir = Path(__file__).resolve().parent.parent
         builtin_database = root_dir / 'data' / GLOBALDB_NAME
-        # Update owned assets
-        with user_db.conn.read_ctx() as cursor:
-            user_db.update_owned_assets_in_globaldb(cursor)
 
         # A cursor of the write connection and not read_ctx: the ATTACH below is
         # connection-level state that the nested write_ctx must see, so it cannot
@@ -2479,9 +2476,14 @@ class GlobalDBHandler:
                     # against such a thread (each waiting on the lock the other holds).
                     with user_db.user_write() as user_db_cursor:
                         with self.conn.write_ctx() as write_cursor:
-                            # If versions match drop tables
-                            write_cursor.execute('DELETE FROM assets')
+                            # These rows all cascade away. Clear them in bulk to avoid scanning
+                            # the remaining child rows for each asset or underlying token.
+                            write_cursor.execute('DELETE FROM underlying_tokens_list')
+                            write_cursor.execute('DELETE FROM common_asset_details')
                             write_cursor.execute('DELETE FROM asset_collections')
+                            write_cursor.execute('DELETE FROM price_history')
+                            write_cursor.execute('DELETE FROM binance_pairs')
+                            write_cursor.execute('DELETE FROM assets')
                             GlobalDBHandler.bump_price_misses_generation()
                             # Copy assets
                             write_cursor.switch_foreign_keys('OFF')
