@@ -1106,7 +1106,9 @@ def test_sold_and_repurchased_shares(
 
 
 @pytest.mark.parametrize('reverse_hashes', [False, True])
-@pytest.mark.parametrize('ordering', ['blocks', 'logs', 'nonce', 'unknown'])
+@pytest.mark.parametrize('ordering', [
+    'blocks', 'logs', 'nonce', 'unknown', 'edited', 'placeholder',
+])
 def test_same_block_lp_order(
         database: DBHandler, historian: Mock, reverse_hashes: bool, ordering: str,
 ) -> None:
@@ -1130,9 +1132,15 @@ def test_same_block_lp_order(
         with database.user_write() as cursor:
             for index, event in enumerate((join[0], exit_legs[0])):
                 tx = replace(
-                    make_ethereum_transaction(event.tx_ref, Timestamp(JANUARY // 1000)),
+                    make_ethereum_transaction(
+                        event.tx_ref,
+                        Timestamp(JANUARY // 1000 + (index if ordering == 'edited' else 0)),
+                    ),
                     chain_id=ChainID.GNOSIS,
-                    block_number=123 + (index if ordering == 'blocks' else 0),
+                    block_number=(
+                        index if ordering == 'placeholder' else
+                        123 + (index if ordering in ('blocks', 'edited') else 0)
+                    ),
                     from_address=TEST_ADDR1 if ordering == 'nonce' or index == 0 else TEST_ADDR2,
                     nonce=index if ordering == 'nonce' else 0,
                 )
@@ -1146,9 +1154,9 @@ def test_same_block_lp_order(
                     })
 
     result = process_liquidity_pool_profits(database, historian)
-    if ordering == 'unknown':
+    if ordering in ('unknown', 'edited', 'placeholder'):
+        assert [(event.asset, event.amount) for event in _generated(database)] == []
         assert {gap.reason for gap in result.gaps} == {'ambiguous_transaction_order'}
-        assert _generated(database) == []
         with patch.object(database.msg_aggregator, 'add_warning') as warn:
             run_cost_basis(database, price_map={(A_DAI, Timestamp(seed.timestamp // 1000)): 1})
         assert 'Could not verify the transaction order' in warn.call_args.args[0]
