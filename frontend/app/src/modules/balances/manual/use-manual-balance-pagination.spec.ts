@@ -15,6 +15,7 @@ const { spies } = vi.hoisted(() => ({
   spies: {
     sortAndFilterManualBalance: vi.fn(),
     getAssetPrice: vi.fn(),
+    isPricePending: vi.fn<(asset: string) => boolean>(),
   },
 }));
 
@@ -22,7 +23,7 @@ vi.mock('@/modules/balances/use-balances-store', () => ({
   useBalancesStore: vi.fn(() => ({ manualBalances, manualLiabilities })),
 }));
 vi.mock('@/modules/assets/prices/use-price-utils', () => ({
-  usePriceUtils: (): object => ({ getAssetPrice: spies.getAssetPrice }),
+  usePriceUtils: (): object => ({ getAssetPrice: spies.getAssetPrice, isPricePending: spies.isPricePending }),
 }));
 vi.mock('@/modules/balances/manual-balances', () => ({
   sortAndFilterManualBalance: spies.sortAndFilterManualBalance,
@@ -48,6 +49,14 @@ describe('useManualBalancePagination', () => {
   it('should sort and filter the manual liabilities', async () => {
     await useManualBalancePagination().fetchLiabilities(payload);
     expect(spies.sortAndFilterManualBalance).toHaveBeenCalledWith(get(manualLiabilities), payload, expect.any(Object));
+  });
+
+  it('should check pending prices through the price utils', async () => {
+    spies.isPricePending.mockReturnValue(true);
+    await useManualBalancePagination().fetchLiabilities(payload);
+    const resolvers = spies.sortAndFilterManualBalance.mock.calls[0][2];
+    expect(resolvers.isPricePending('ETH')).toBe(true);
+    expect(spies.isPricePending).toHaveBeenCalledWith('ETH');
   });
 
   it('should resolve asset prices through the price utils', async () => {

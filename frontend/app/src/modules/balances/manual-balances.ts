@@ -51,6 +51,7 @@ export function sortAndFilterManualBalance(
   balances: ManualBalanceWithValue[],
   params: ManualBalanceRequestPayload,
   resolvers: {
+    isPricePending: (asset: string) => boolean;
     resolveAssetPrice: (asset: string) => BigNumber | undefined;
   },
 ): Collection<ManualBalanceWithPrice> {
@@ -69,11 +70,13 @@ export function sortAndFilterManualBalance(
         }),
       );
 
-  let total = Zero;
+  let total: BigNumber | undefined = Zero;
   const rows = filtered.map((balance) => {
-    const price = resolvers.resolveAssetPrice(balance.asset);
+    const price = balance.assetIsMissing ? undefined : resolvers.resolveAssetPrice(balance.asset);
     if (price?.gt(0))
-      total = total.plus(price.times(balance.amount));
+      total = total?.plus(price.times(balance.amount));
+    else if (!balance.assetIsMissing && resolvers.isPricePending(balance.asset))
+      total = undefined;
 
     return { ...balance, price };
   });
