@@ -60,6 +60,7 @@ from rotkehlchen.serialization.deserialize import (
     deserialize_fval,
     deserialize_fval_force_positive,
     deserialize_fval_or_zero,
+    deserialize_int_from_str,
     deserialize_timestamp,
 )
 from rotkehlchen.types import (
@@ -412,7 +413,7 @@ class Gemini(ExchangeInterface, SignatureGeneratorMixin):
             options['limit_transfers'] = limit
         else:
             raise AssertionError('_get_paginated_query() used with invalid endpoint')
-        result = []
+        result: list[dict] = []
 
         while True:
             single_result = self._private_api_query(
@@ -421,14 +422,27 @@ class Gemini(ExchangeInterface, SignatureGeneratorMixin):
             )
             try:
                 for entry in single_result:
-                    if not isinstance(entry, dict) or isinstance(entry.get('timestampms'), bool):
-                        raise DeserializationError('Expected a millisecond timestamp')
-                    entry['timestampms'] = deserialize_timestamp(entry.get('timestampms'))
+                    timestamp = entry.get('timestampms') if isinstance(entry, dict) else None
+                    if isinstance(timestamp, str) and timestamp.isdecimal():
+                        timestamp = deserialize_int_from_str(timestamp, location='Gemini history')
+                    if type(timestamp) is not int or not 0 <= timestamp < 2**63:
+                        raise DeserializationError('Expected a non-negative millisecond timestamp')
+                    entry['timestampms'] = timestamp
             except DeserializationError as e:
                 raise RemoteError(
                     f'Invalid timestampms in Gemini {endpoint} response: {e!s}',
                     cause=FailureCause.BAD_DATA,
                 ) from e
+
+            if (
+                result and len(single_result) >= limit and
+                single_result[0]['timestampms'] <= result[-1]['timestampms']
+            ):
+                raise RemoteError(
+                    f'Gemini {endpoint} history page did not advance past '
+                    f'{result[-1]["timestampms"]}',
+                    cause=FailureCause.BAD_DATA,
+                )
 
             # Gemini results have the most recent entry first, so reverse each
             # page to keep the accumulated result strictly oldest-first.
@@ -473,9 +487,10 @@ class Gemini(ExchangeInterface, SignatureGeneratorMixin):
             )
             raise
         except RemoteError as e:
+            classification = BadData if e.cause == FailureCause.BAD_DATA else NetworkFailure
             self.add_classified_error(
                 f'Got remote error while querying Gemini for trades: {e!s}',
-                NetworkFailure(record=UserMessageRecord.TRADE, error=str(e)),
+                classification(record=UserMessageRecord.TRADE, error=str(e)),
             )
             raise
         return trades
