@@ -1691,6 +1691,9 @@ def test_summary_excludes_non_taxable_spends_and_builtin_unruled(database: DBHan
     # + KFEE + unruled spend + unruled airdrop + override spend
     assert summary['export_counts']['acquisitions_and_transfers'] == 11
     assert summary['unruled_events_count'] == 2
+    assert query_realized_pnl(
+        database, HistoryEventFilterQuery.make(from_ts=TS_2025_JAN), group_by=None,
+    )['num_unruled_events'] == 2
 
     rules_by_id = {rule['identifier']: rule for rule in summary['applied_rules']}
     assert set(rules_by_id.keys()) == {
@@ -2044,6 +2047,11 @@ def test_summary_unruled_events_group_companion_resolution(database: DBHandler) 
         filter_query=HistoryEventFilterQuery.make(from_ts=TS_2025_JAN),
     )
     assert full_summary['unruled_events_count'] == 2
+    realized = query_realized_pnl(
+        database, HistoryEventFilterQuery.make(from_ts=TS_2025_JAN), group_by=None,
+    )
+    assert realized['num_unruled_events'] == 2
+    assert realized['report_readiness']['num_unruled_events'] == 2
 
 
 def test_summary_builtin_rule_ignored_events_bypass_matching_user_rules(
@@ -2453,6 +2461,7 @@ def test_summary_basis_transfer_rule_attribution_and_non_masking(database: DBHan
     assert_preloaded_parity(database, matched_filter, matched_summary)
     assert matched_summary['applied_rules'] == []
     assert matched_summary['unruled_events_count'] == 0
+    assert query_realized_pnl(database, matched_filter, group_by=None)['num_unruled_events'] == 0
 
     dai_summary = query_pnl_report_summary(
         database=database,
@@ -2460,11 +2469,10 @@ def test_summary_basis_transfer_rule_attribution_and_non_masking(database: DBHan
     )
     assert dai_summary['unruled_events_count'] == 0
 
-    usdc_summary = query_pnl_report_summary(
-        database=database,
-        filter_query=HistoryEventFilterQuery.make(from_ts=TS_2025_JAN, assets=(A_USDC,)),
-    )
+    usdc_filter = HistoryEventFilterQuery.make(from_ts=TS_2025_JAN, assets=(A_USDC,))
+    usdc_summary = query_pnl_report_summary(database, usdc_filter)
     assert usdc_summary['unruled_events_count'] == 1
+    assert query_realized_pnl(database, usdc_filter, group_by=None)['num_unruled_events'] == 1
 
 
 def test_summary_swap_groups_ignore_ignored_zero_amount_and_receive_swap_rules(
@@ -3353,11 +3361,28 @@ def test_summary_unpaired_receive_sharing_swap_group_remains_unruled(
     usdc_summary = query_pnl_report_summary(database=database, filter_query=usdc_filter)
     assert_preloaded_parity(database, usdc_filter, usdc_summary)
     assert usdc_summary['unruled_events_count'] == 1
+    assert query_realized_pnl(database, usdc_filter, group_by=None)['num_unruled_events'] == 1
 
     dai_filter = HistoryEventFilterQuery.make(from_ts=TS_2025_JAN, assets=(A_DAI,))
     dai_summary = query_pnl_report_summary(database=database, filter_query=dai_filter)
     assert_preloaded_parity(database, dai_filter, dai_summary)
     assert dai_summary['unruled_events_count'] == 0
+    assert query_realized_pnl(database, dai_filter, group_by=None)['num_unruled_events'] == 0
+
+    with database.user_write() as write_cursor:
+        DBHistoryEvents(database).add_history_event(
+            write_cursor=write_cursor,
+            event=make_evm_event(TS_2025_JAN, HistoryEventType.RECEIVE),
+        )
+    stale_summary = query_pnl_report_summary(database, usdc_filter)
+    assert stale_summary['health']['unprocessed_from_ts'] == TS_2025_JAN * 1000
+    assert stale_summary['unruled_events_count'] == 0
+    stale = query_realized_pnl(database, usdc_filter, group_by=None)
+    assert stale['num_unruled_events'] == stale['report_readiness']['num_unruled_events'] == 0
+    # The earlier ETH receipt is still processed and has no rule.
+    assert query_realized_pnl(
+        database, HistoryEventFilterQuery.make(), group_by=None,
+    )['num_unruled_events'] == 1
 
 
 @pytest.mark.parametrize(('method', 'funding'), [

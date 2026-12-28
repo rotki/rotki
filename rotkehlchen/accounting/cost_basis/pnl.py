@@ -5,10 +5,18 @@ from dataclasses import replace
 from enum import StrEnum, auto
 from typing import TYPE_CHECKING, Any, Final
 
-from rotkehlchen.accounting.cost_basis.lots import BasisSource, CostBasisDirection
+from rotkehlchen.accounting.cost_basis.lots import (
+    POSITION_DISPOSAL_AMOUNT,
+    SWAP_OUT_EVENT_ID,
+    BasisSource,
+    CostBasisDirection,
+)
 from rotkehlchen.accounting.cost_basis.matched_transfers import get_collections_stale_from_ts
 from rotkehlchen.accounting.cost_basis.rules import CostBasisRules
+from rotkehlchen.chain.ethereum.modules.harvest_finance.constants import CPT_HARVEST_FINANCE
+from rotkehlchen.chain.evm.decoding.thegraph.constants import CPT_THEGRAPH
 from rotkehlchen.constants import ZERO
+from rotkehlchen.constants.assets import A_KFEE
 from rotkehlchen.db.cache import DBCacheStatic
 from rotkehlchen.db.filtering import (
     ALL_EVENTS_DATA_JOIN,
@@ -19,6 +27,7 @@ from rotkehlchen.db.filtering import (
     DBNestedFilter,
 )
 from rotkehlchen.db.utils import get_query_chunks
+from rotkehlchen.exchanges.margin import MARGIN_GROUP_PREFIX
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.data_issues.constants import OPEN_ISSUE_STATES
 from rotkehlchen.history.events.structures.base import HistoryBaseEntryType
@@ -31,6 +40,7 @@ from rotkehlchen.types import TimestampMS
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
 
+    from rotkehlchen.db.accounting_rules import RuleInformation
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.drivers.sqlite import DBCursor
     from rotkehlchen.db.filtering import DBFilter, HistoryBaseEntryFilterQuery
@@ -45,9 +55,86 @@ BUILTIN_RULE_FREE_EVENT_TYPES: Final = frozenset((
     HistoryEventType.TRANSFER,
     HistoryEventType.EXCHANGE_TRANSFER,
 ))
-SPECIAL_ENTRY_TYPES_WITHOUT_RULES: Final = frozenset(
-    entry_type.serialize_for_db() for entry_type in BUILTIN_RULE_FREE_ENTRY_TYPES
-)
+
+
+def is_builtin_cost_basis_event(
+        entry_type: HistoryBaseEntryType,
+        event_type: HistoryEventType,
+        asset_id: str,
+        group_identifier: str,
+) -> bool:
+    """Whether an event without a matching rule is handled by built-in cost-basis mechanics."""
+    return (
+        entry_type in BUILTIN_RULE_FREE_ENTRY_TYPES or
+        event_type in BUILTIN_RULE_FREE_EVENT_TYPES or
+        (event_type == HistoryEventType.MARGIN and group_identifier.startswith(MARGIN_GROUP_PREFIX)) or  # noqa: E501
+        asset_id == A_KFEE.identifier
+    )
+
+
+def is_internal_transfer_spend(
+        direction: str,
+        is_taxable: int,
+        proceeds: str | None,
+        taxfree_pnl: str | None,
+) -> bool:
+    """Whether an event_cost_basis row is the spend side of a non-taxable internal transfer.
+
+    `_CostBasisPass.transfer()` and principal-only ETH2 withdrawals write spend rows with
+    `is_taxable=0`, `proceeds=None`, `realized_pnl='0'`, and `taxfree_pnl=None`, whereas
+    non-taxable `_spend()` rows always write `taxfree_pnl='0'`.
+    """
+    return (
+        direction == CostBasisDirection.SPEND.value and
+        is_taxable == 0 and
+        proceeds is None and
+        taxfree_pnl is None
+    )
+
+
+def resolve_cost_basis_row_rule(
+        rules: CostBasisRules,
+        *,
+        event_identifier: int,
+        event_type: HistoryEventType,
+        event_subtype: HistoryEventSubType,
+        counterparty: str | None,
+        basis_source: str | None,
+        position_disposal_amount: FVal | None = None,
+) -> RuleInformation | None:
+    """Resolve the rule used to price this row, including inferred staking rewards."""
+    if (
+        counterparty in (CPT_THEGRAPH, CPT_HARVEST_FINANCE) and
+        basis_source in (BasisSource.PRICE_ORACLE.value, BasisSource.ZERO_COST.value) and (
+            (event_type, event_subtype) == (
+                HistoryEventType.STAKING, HistoryEventSubType.REMOVE_ASSET,
+            ) or (
+                counterparty == CPT_THEGRAPH and
+                event_type == HistoryEventType.INFORMATIONAL and
+                event_subtype == HistoryEventSubType.NONE
+            )
+        )
+    ):
+        event_type, event_subtype = HistoryEventType.RECEIVE, HistoryEventSubType.REWARD
+
+    rule_info = rules.resolve_info(
+        event_identifier=event_identifier,
+        event_type=event_type,
+        event_subtype=event_subtype,
+        counterparty=counterparty,
+    )
+    if (
+        position_disposal_amount is not None and
+        event_subtype != HistoryEventSubType.PAYBACK_DEBT and
+        (rule_info is None or rule_info.rule.accounting_treatment is None)
+    ):
+        return rules.resolve_info(
+            event_identifier=None,
+            event_type=HistoryEventType.SPEND,
+            event_subtype=HistoryEventSubType.RETURN_WRAPPED,
+            counterparty=counterparty,
+        ) or rule_info
+    return rule_info
 
 
 def evaluated_through_ts_ms(filter_query: HistoryBaseEntryFilterQuery) -> int | None:
@@ -161,117 +248,60 @@ def _count_unruled_events(
         database: DBHandler,
         filters: str,
         bindings: list[Any],
+        unprocessed_from_ts: TimestampMS | None,
 ) -> int:
-    """Count distinct lot-affecting events matching `filters` that have no accounting rule.
+    """Count processed, distinct non-taxable events without a rule or built-in treatment.
 
-    Excludes internal transfers (both `TRANSFER` events and dual-bucket / `transfer_in`
-    carryover rows), asset movements, ETH2 staking events, and swap/basis-transfer companion
-    legs whose group already carries a treatment rule on its spend leg.
+    A transaction may contain several unrelated actions. Only the paired receipts and
+    fees carry a swap's outgoing event ID, even if a filter hides the outgoing leg.
     """
     rules = CostBasisRules(database=database, cursor=cursor)
-    event_rows: dict[int, tuple[str, str, str, int, str | None, set[str], set[str | None]]] = {}
+    unruled: set[int] = set()
     for (
-        event_id,
-        group_id,
-        event_type_raw,
-        event_subtype_raw,
-        entry_type_raw,
-        counterparty,
-        direction,
-        basis_source,
+        event_id, group_id, event_type_raw, event_subtype_raw, entry_type_raw, counterparty,
+        asset, direction, basis_source, proceeds, taxfree_pnl, position_amount,
     ) in cursor.execute(
         'SELECT cost_basis.event_identifier, he.group_identifier, he.type, he.subtype, '
-        'he.entry_type, cei.counterparty, cost_basis.direction, cost_basis.basis_source '
+        'he.entry_type, cei.counterparty, cost_basis.asset, cost_basis.direction, '
+        'cost_basis.basis_source, cost_basis.proceeds, cost_basis.taxfree_pnl, '
+        f"json_extract(cost_basis.lots_consumed_json, '$[0].{POSITION_DISPOSAL_AMOUNT}') "
         'FROM event_cost_basis AS cost_basis '
         'JOIN history_events AS he ON he.identifier = cost_basis.event_identifier '
         'LEFT JOIN chain_events_info AS cei ON cei.identifier = he.identifier '
-        'WHERE cost_basis.event_identifier IN '
+        'WHERE cost_basis.is_taxable = 0 AND cost_basis.basis_source IS NOT ? '
+        'AND (? IS NULL OR cost_basis.timestamp < ?) '
+        'AND json_extract(cost_basis.lots_consumed_json, CASE cost_basis.direction '
+        f"WHEN ? THEN '$.{SWAP_OUT_EVENT_ID}' ELSE '$[0].{SWAP_OUT_EVENT_ID}' END) IS NULL "
+        'AND cost_basis.event_identifier IN '
         '(SELECT history_events.identifier AS history_events_identifier '
         f'{ALL_EVENTS_DATA_JOIN} {filters})',
-        bindings,
+        (
+            BasisSource.TRANSFER_IN.value, unprocessed_from_ts, unprocessed_from_ts,
+            CostBasisDirection.RECEIVE.value, *bindings,
+        ),
     ):
-        entry = event_rows.get(event_id)
-        if entry is None:
-            event_rows[event_id] = (
-                group_id,
-                event_type_raw,
-                event_subtype_raw,
-                entry_type_raw,
-                counterparty,
-                {direction},
-                {basis_source},
-            )
-        else:
-            entry[5].add(direction)
-            entry[6].add(basis_source)
+        if event_id in unruled or is_internal_transfer_spend(direction, 0, proceeds, taxfree_pnl):
+            continue
 
-    if len(event_rows) == 0:
-        return 0
-
-    ruled_groups: set[str] = set()
-    candidate_unruled: list[tuple[int, str]] = []
-    for (
-        event_id,
-        (group_id, event_type_raw, event_subtype_raw, entry_type_raw, counterparty, dirs, sources),
-    ) in event_rows.items():
         try:
             event_type = HistoryEventType.deserialize(event_type_raw)
             event_subtype = HistoryEventSubType.deserialize(event_subtype_raw)
         except ValueError:
             continue
-        rule = rules.get_for_fields(
-            group_identifier=group_id,
+        if not is_builtin_cost_basis_event(
+            HistoryBaseEntryType.deserialize_from_db(entry_type_raw), event_type, asset, group_id,
+        ) and resolve_cost_basis_row_rule(
+            rules,
             event_identifier=event_id,
             event_type=event_type,
             event_subtype=event_subtype,
             counterparty=counterparty,
-        )
-        if rule is not None and rule.accounting_treatment is not None:
-            ruled_groups.add(group_id)
-        if (
-            rule is not None or
-            entry_type_raw in SPECIAL_ENTRY_TYPES_WITHOUT_RULES or
-            event_type in BUILTIN_RULE_FREE_EVENT_TYPES or
-            len(dirs) > 1 or
-            BasisSource.TRANSFER_IN.value in sources
-        ):
-            continue
-        candidate_unruled.append((event_id, group_id))
+            basis_source=basis_source,
+            position_disposal_amount=None if position_amount is None else FVal(position_amount),
+        ) is None:
+            unruled.add(event_id)
 
-    if len(candidate_unruled) == 0:
-        return 0
-
-    # A filter (e.g. by asset) can exclude a swap/basis-transfer's spend leg whose rule governs
-    # the group. Inspect sibling events of candidate groups so ruled companion legs aren't
-    # falsely counted as unruled.
-    unresolved_groups = sorted({
-        group_id for _event_id, group_id in candidate_unruled if group_id not in ruled_groups
-    })
-    for chunk, placeholders in get_query_chunks(data=unresolved_groups):
-        for sib_id, sib_group, sib_type_raw, sib_subtype_raw, sib_cpt in cursor.execute(
-            'SELECT he.identifier, he.group_identifier, he.type, he.subtype, cei.counterparty '
-            'FROM history_events AS he '
-            'LEFT JOIN chain_events_info AS cei ON cei.identifier = he.identifier '
-            f'WHERE he.group_identifier IN ({placeholders})',
-            chunk,
-        ):
-            if sib_group in ruled_groups:
-                continue
-            try:
-                sib_type = HistoryEventType.deserialize(sib_type_raw)
-                sib_subtype = HistoryEventSubType.deserialize(sib_subtype_raw)
-            except ValueError:
-                continue
-            sib_rule = rules.get_for_fields(
-                event_identifier=sib_id,
-                event_type=sib_type,
-                event_subtype=sib_subtype,
-                counterparty=sib_cpt,
-            )
-            if sib_rule is not None and sib_rule.accounting_treatment is not None:
-                ruled_groups.add(sib_group)
-
-    return sum(1 for _event_id, group_id in candidate_unruled if group_id not in ruled_groups)
+    return len(unruled)
 
 
 class RealizedPnlGroupBy(StrEnum):
@@ -323,7 +353,8 @@ def query_realized_pnl(
     groups: dict[str | None, tuple[FVal, FVal, FVal, set[int], set[int]]] = {}
     all_unpriced_events: set[int] = set()
     with database.conn.read_ctx() as cursor:
-        is_stale = get_unprocessed_from_ts(cursor=cursor, database=database) is not None
+        unprocessed_from_ts = get_unprocessed_from_ts(cursor=cursor, database=database)
+        is_stale = unprocessed_from_ts is not None
         method = database.get_settings(cursor).cost_basis_method.serialize()
         for group_key, realized_pnl, taxfree_pnl, basis_removed, event_identifier in cursor.execute(  # noqa: E501
             f'SELECT {"NULL" if group_by is None else GROUP_KEY_SQL[group_by]}, '
@@ -367,6 +398,7 @@ def query_realized_pnl(
             database=database,
             filters=filters,
             bindings=bindings,
+            unprocessed_from_ts=unprocessed_from_ts,
         )
 
     open_issues_count = sum(open_issues_by_kind.values())

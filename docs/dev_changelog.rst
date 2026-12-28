@@ -328,6 +328,7 @@ Realized PnL and Historical Balances
 ------------------------------------
 
 * **New Endpoint**: ``POST /api/(version)/history/events/pnl`` returns the realized PnL of the events matching a filter.
+* ``num_unruled_events`` and its copy in ``report_readiness`` now use the recorded swap and basis-transfer pairings. A treatment on one leg no longer hides unrelated events in the same transaction. Both counts exclude events awaiting reprocessing, matching the report summary.
 * **New Endpoint**: ``POST /api/(version)/history/events/pnl/summary`` returns the totals, breakdowns, settings, rules and readiness shown in the PnL report. The ``unruled_event_groups`` list groups the events behind ``unruled_events_count`` by type, subtype and counterparty (up to 100 largest groups with up to 20 newest events each) and includes ``default_rule_count`` for the full type and subtype across counterparties before truncation.
 * **New Endpoint**: ``POST /api/(version)/history/events/pnl/export`` exports the PnL report. The event and lot CSVs include ``basis_status`` for provisional gains. The event CSV also includes ``unpriced_basis_amount`` and ``unpriced_basis_event_ids``.
 * **New Endpoint**: ``POST /api/(version)/history/events/cost_basis`` returns the cost basis saved for the given events.
