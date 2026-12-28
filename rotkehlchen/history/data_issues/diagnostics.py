@@ -899,8 +899,7 @@ def _action(tool: str, why: str, **arguments: Any) -> dict[str, Any]:
 def _stop_matches_issue_kind(stop: BucketStop, issue_kind: str) -> bool:
     """Whether ``stop`` is the kind of stop that corresponds to ``issue_kind``.
 
-    Off-chain rebasing failures record their stop with ``NEGATIVE_BALANCE``, so
-    ``REBASING_TOKEN`` issues match both ``NEGATIVE_BALANCE`` and ``REBASING_TOKEN`` stops.
+    Older passes stored rebasing failures as ``NEGATIVE_BALANCE`` until the bucket is replayed.
     """
     if issue_kind == IssueKind.REBASING_TOKEN:
         return stop.issue_kind in (IssueKind.NEGATIVE_BALANCE, IssueKind.REBASING_TOKEN)

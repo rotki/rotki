@@ -379,10 +379,11 @@ def _read_issue_ids(
     stop_candidates: dict[tuple[BucketKey, int, IssueKind], tuple[int, int]] = {}
     for issue_id, kind, location, label, protocol, asset, event_identifier, state in cursor.execute(  # noqa: E501
         'SELECT id, kind, location, location_label, protocol, asset, event_identifier, state '
-        'FROM data_issues WHERE kind IN (?, ?, ?)',
+        'FROM data_issues WHERE kind IN (?, ?, ?, ?)',
         (
             IssueKind.CURRENT_BALANCE_MISMATCH.value,
             IssueKind.NEGATIVE_BALANCE.value,
+            IssueKind.REBASING_TOKEN.value,
             IssueKind.INVALID_EVENT_AMOUNT.value,
         ),
     ):

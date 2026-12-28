@@ -181,7 +181,7 @@ def get_missing_cost_basis_contexts(
         f'    he.group_identifier, {BALANCE_REPLAY_SEQUENCE}, '
         '    ('
         '        SELECT d.id FROM data_issues d '
-        '        WHERE d.kind = ? '
+        '        WHERE d.kind = s.issue_kind '
         f'       AND d.state IN ({_OPEN_STATE_PLACEHOLDERS}) '
         '        AND d.location = s.location '
         '        AND d.location_label = s.location_label '
@@ -197,12 +197,12 @@ def get_missing_cost_basis_contexts(
         '    AND s.protocol = tb.protocol '
         '    AND s.asset = tb.asset '
         'LEFT JOIN history_events he ON he.identifier = s.event_identifier '
-        'WHERE s.issue_kind = ?',
+        'WHERE s.issue_kind IN (?, ?)',
         (
             active_buckets_json,
-            IssueKind.NEGATIVE_BALANCE.value,
             *_OPEN_STATE_VALUES,
             IssueKind.NEGATIVE_BALANCE.value,
+            IssueKind.REBASING_TOKEN.value,
         ),
     ):
         key = make_bucket_key(location, location_label, protocol, asset)

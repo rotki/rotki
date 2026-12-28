@@ -7,6 +7,13 @@ This changelog documents API changes, schema modifications, and other developer-
 Unreleased
 ==========
 
+Rebasing balance stops
+-----------------------
+
+Historical balances and reconciliation now report ``rebasing_token`` and link to the
+corresponding data issue when a rebasing balance cannot be verified. Missing cost
+basis details also link to this issue when the stop explains a shortfall.
+
 Realized PnL spending
 ---------------------
 
