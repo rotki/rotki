@@ -1,7 +1,7 @@
 # Some example checkers that have complicated logic
 # https://github.com/PyCQA/pylint/tree/master/pylint/checkers
 
-import astroid
+from astroid import nodes
 from pylint.checkers import BaseChecker, utils
 
 NONBOOLEANNOT_SYMBOL = 'rotki-nonbooleannot'
@@ -32,10 +32,11 @@ class NotBooleanChecker(BaseChecker):
         if node.op != 'not':
             return
 
-        if isinstance(node.operand, astroid.Call):
+        if isinstance(node.operand, nodes.Call):
             operand_type = utils.node_type(node.operand.func)
-            operand_type = operand_type.returns if operand_type else None
-            if isinstance(operand_type, astroid.Subscript):
+            if not isinstance(operand_type, nodes.ClassDef):
+                operand_type = getattr(operand_type, 'returns', None)
+            if isinstance(operand_type, nodes.Subscript):
                 # This means return is like Optional[Something]. Ignore these cases
                 # as it's not possible to determine the type as far as I can see
                 return
