@@ -644,6 +644,55 @@ def test_multi_lot_split_fifo_lifo_hifo_reconciles(
     _assert_lot_totals_reconcile(pnl_rows[0], lot_rows)
 
 
+@pytest.mark.parametrize(('amount', 'missing'), [('11', []), ('11.000001', ['0.000001'])])
+def test_export_scaled_lot_remainder(
+        database: DBHandler,
+        tmp_path: Path,
+        amount: str,
+        missing: list[str],
+) -> None:
+    """Adding three one-third lots to ten units must preserve their exact coverage."""
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    add_accounting_rule(
+        database, HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+        accounting_treatment=TxAccountingTreatment.BASIS_TRANSFER,
+    )
+    ids = _run_usd_cost_basis(
+        database=database,
+        events=[
+            make_evm_event(JAN_01_2024, HistoryEventType.RECEIVE, '10', asset=A_USDC),
+            *(make_evm_event(JAN_10_2024, HistoryEventType.RECEIVE) for _ in range(3)),
+            make_evm_event(
+                FEB_15_2024, HistoryEventType.DEPOSIT, '3',
+                HistoryEventSubType.DEPOSIT_FOR_WRAPPED, tx_ref=(tx_ref := make_evm_tx_hash()),
+            ), make_evm_event(
+                FEB_15_2024, HistoryEventType.RECEIVE, '1',
+                HistoryEventSubType.RECEIVE_WRAPPED, asset=A_USDC, tx_ref=tx_ref, sequence_index=1,
+            ),
+            make_evm_event(MAR_20_2024, HistoryEventType.SPEND, amount, asset=A_USDC),
+        ],
+        price_map={
+            (A_USDC, JAN_01_2024): '1',
+            (A_ETH, JAN_10_2024): '1',
+            (A_USDC, MAR_20_2024): '2',
+        },
+        taxfree_after_period=DAY,
+    )
+    query = HistoryEventFilterQuery.make(identifiers=[ids[-1]])
+    parsed = _export_and_parse(
+        database, tmp_path, {PnlExportFile.PNL_EVENTS, PnlExportFile.LOT_DISPOSALS},
+        filter_query=query,
+    )
+    lots = parsed[PnlExportFile.LOT_DISPOSALS][1]
+    assert [
+        row['amount_disposed'] for row in lots if row['acquired_event_id'] == 'missing_lot'
+    ] == missing
+    assert len(lots) == 4 + len(missing)
+    assert query_pnl_report_summary(database, query)['export_counts']['lot_disposals'] == len(lots)
+    if not missing:
+        assert parsed[PnlExportFile.PNL_EVENTS][1][0]['tax_status'] == 'tax_free'
+
+
 def test_missing_lot_remainder_reconciles_with_pnl_events(
         database: DBHandler,
         tmp_path: Path,

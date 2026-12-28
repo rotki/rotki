@@ -36,6 +36,7 @@ from rotkehlchen.accounting.cost_basis.lots import (
     CostBasisDirection,
     Eth2ReceiveBreakdown,
     Eth2TransferSlice,
+    sum_lot_quantities,
 )
 from rotkehlchen.accounting.cost_basis.pnl import (
     BUILTIN_RULE_FREE_ENTRY_TYPES,
@@ -775,11 +776,14 @@ def get_missing_lot_remainder(
     if _is_fiat_asset(asset_identifier, {} if fiat_cache is None else fiat_cache):
         return ZERO
 
-    consumed_sum = sum(
-        (FVal(lot['amount_consumed']) for lot in consumed_lots),
-        start=ZERO,
+    if not consumed_lots:
+        return max(ZERO, event_amount)
+
+    covered = (
+        FVal(consumed_lots[0]['amount_consumed']) if len(consumed_lots) == 1
+        else sum_lot_quantities([FVal(lot['amount_consumed']).num for lot in consumed_lots])
     )
-    return max(ZERO, event_amount - consumed_sum)
+    return ZERO if covered >= event_amount else event_amount - covered
 
 
 def _to_fval(value: FVal | str) -> FVal:
