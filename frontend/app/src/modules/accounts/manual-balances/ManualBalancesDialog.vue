@@ -91,8 +91,10 @@ function closeDialog(): void {
   set(errorMessages, {});
   set(saveFailure, undefined);
   set(stateUpdated, false);
+  set(loading, false);
 }
 
+/** Each opening mounts its own form. A discarded save must never submit or close a later one. */
 async function save(): Promise<boolean> {
   if (!isDefined(modelValue))
     return false;
@@ -104,14 +106,17 @@ async function save(): Promise<boolean> {
 
   set(loading, true);
   set(saveFailure, undefined);
-  await refreshSavedPrices(formRef, get(modelValue).asset);
-
   const payload = get(modelValue);
+  await refreshSavedPrices(formRef, payload.asset);
+  if (get(form) !== formRef)
+    return false;
+
   const status = await saveBalance(payload);
+  if (get(form) !== formRef)
+    return false;
 
   if (status.success) {
     closeDialog();
-    set(loading, false);
     notifyTabChange(payload);
     return true;
   }
