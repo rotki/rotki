@@ -3479,6 +3479,21 @@ def test_negative_rebasing_token_without_archive_node_writes_specific_issue(
         )
         assert stops[spend_id].issue_id == issue.id
         assert stops[spend_id].issue_kind == IssueKind.REBASING_TOKEN
+
+        # Comparing the previous checkpoint (10) instead of the stopped balance (-1)
+        # would hide a divergence when the wallet still holds 10 at the end of the period.
+        node_inquirer.query_archive_balance.return_value = FVal(10)
+        divergence = HistoricalBalancesManager(database).find_onchain_balance_divergence(
+            evm_manager=chains_aggregator.get_evm_manager.return_value,
+            evm_chain=ChainID.ETHEREUM,
+            address=TEST_ADDR1,
+            asset=A_DAI,
+            to_timestamp=Timestamp(2),
+        )
+        assert divergence.status == 'diverged'
+        assert divergence.first_diverged is not None
+        assert divergence.first_diverged.event_identifier == spend_id
+        assert divergence.first_diverged.tracked_balance == FVal(-1)
         with database.conn.read_ctx() as cursor:
             group_identifier = cursor.execute(
                 'SELECT group_identifier FROM history_events WHERE identifier = ?',

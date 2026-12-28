@@ -1141,7 +1141,7 @@ class HistoricalBalancesManager:
                         SELECT event_identifier, event_timestamp, negative_amount, NULL, NULL
                         FROM bucket_processing_stops
                         WHERE location = ?2 AND location_label = ?3 AND protocol = ''
-                        AND asset = ?4 AND issue_kind = ?6
+                        AND asset = ?4 AND issue_kind IN (?6, ?7)
                         AND event_timestamp BETWEEN ?5 - 999 AND ?5
                         AND EXISTS (SELECT 1 FROM metrics)
                     )
@@ -1150,7 +1150,7 @@ class HistoricalBalancesManager:
                     FROM checkpoints c
                     JOIN history_events he ON he.identifier = c.event_identifier
                     LEFT JOIN chain_events_info cei ON cei.identifier = c.event_identifier
-                    LEFT JOIN evm_transactions et ON et.tx_hash = cei.tx_ref AND et.chain_id = ?7
+                    LEFT JOIN evm_transactions et ON et.tx_hash = cei.tx_ref AND et.chain_id = ?8
                     ORDER BY c.timestamp, COALESCE(c.sequence_index, {BALANCE_REPLAY_SEQUENCE}),
                         c.event_identifier, c.id
                     """,
@@ -1161,6 +1161,7 @@ class HistoricalBalancesManager:
                         asset.resolve_swapped_for().identifier,
                         to_timestamp,
                         IssueKind.NEGATIVE_BALANCE,
+                        IssueKind.REBASING_TOKEN,
                         evm_chain.serialize_for_db(),
                     ),
                 )
