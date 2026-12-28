@@ -81,7 +81,7 @@ describe('pnl-breakdown-helpers', () => {
     });
   });
 
-  it('should clamp month breakdown bounds and fall back to full month on equal, disjoint, or invalid keys', () => {
+  it('should limit month links to the inclusive overlap with the report period', () => {
     const febStart = Math.floor(Date.UTC(2025, 1, 1, 0, 0, 0) / 1000);
     const febEnd = Math.floor(Date.UTC(2025, 2, 1, 0, 0, 0) / 1000) - 1;
     const midStart = Math.floor(Date.UTC(2025, 1, 10, 0, 0, 0) / 1000);
@@ -104,7 +104,6 @@ describe('pnl-breakdown-helpers', () => {
       },
     });
 
-    // Equal clamped bounds (single second, start === monthEnd, or end === monthStart) fall back to full month
     const fullFebRoute = {
       name: '/history/events/',
       query: {
@@ -114,24 +113,26 @@ describe('pnl-breakdown-helpers', () => {
         toTimestamp: String(febEnd),
       },
     };
-    expect(buildBreakdownInspectRoute({
-      fromTimestamp: singleSecond,
-      rowKey: '2025-02',
-      tab: PnlBreakdownTab.MONTH,
-      toTimestamp: singleSecond,
-    })).toEqual(fullFebRoute);
-    expect(buildBreakdownInspectRoute({
-      fromTimestamp: febEnd,
-      rowKey: '2025-02',
-      tab: PnlBreakdownTab.MONTH,
-      toTimestamp: febEnd + 86400,
-    })).toEqual(fullFebRoute);
-    expect(buildBreakdownInspectRoute({
-      fromTimestamp: febStart - 86400,
-      rowKey: '2025-02',
-      tab: PnlBreakdownTab.MONTH,
-      toTimestamp: febStart,
-    })).toEqual(fullFebRoute);
+    for (const [fromTimestamp, toTimestamp, overlap] of [
+      [singleSecond, singleSecond, singleSecond],
+      [febEnd, febEnd + 86400, febEnd],
+      [febStart - 86400, febStart, febStart],
+    ] as const) {
+      expect(buildBreakdownInspectRoute({
+        fromTimestamp,
+        rowKey: '2025-02',
+        tab: PnlBreakdownTab.MONTH,
+        toTimestamp,
+      })).toEqual({
+        name: '/history/events/',
+        query: {
+          fromTimestamp: String(overlap),
+          inclusiveEndSecond: 'true',
+          overlay: 'cost_basis',
+          toTimestamp: String(overlap),
+        },
+      });
+    }
 
     // Disjoint period falls back to full month range
     const marchStart = Math.floor(Date.UTC(2025, 2, 1, 0, 0, 0) / 1000);
