@@ -847,6 +847,7 @@ def test_failed_balance_retries_whole_batch_on_next_rpc(tokens, first_response) 
 
 @pytest.mark.parametrize('mixed_order', [False, True])
 @pytest.mark.parametrize('first_response', [
+    RequestTooLargeError('too large'),
     RemoteError('rpc timeout', cause=FailureCause.NETWORK),
     [(False, b''), (True, _encode_uint256(RAY_SUPPLY + 1))],
     [(True, b'x'), (True, _encode_uint256(RAY_SUPPLY + 1))],

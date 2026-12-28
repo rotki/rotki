@@ -616,7 +616,7 @@ class EvmTokens(ABC):  # noqa: B024
         split_required = False
         for node in [*rpc_nodes, self.evm_inquirer.indexers_node]:
             is_indexer = node.node_info.name == EVM_INDEXERS_NODE_NAME
-            if is_indexer and split_required:
+            if is_indexer and split_required and (len(chunk) > 1 or len(chunk[0][1]) > 1):
                 break  # retry smaller chunks on RPC nodes first
             try:
                 outputs = self.evm_inquirer.multicall_2(
