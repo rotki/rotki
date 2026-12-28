@@ -63,6 +63,9 @@ export function defaultAccountingSettings(): AccountingSettings {
   return {
     costBasisMethod: CostBasisMethod.FIFO,
     ethStakingTaxableAfterWithdrawalEnabled: false,
+    holdingPeriodEnabled: false,
+    holdingPeriodLength: 1,
+    holdingPeriodUnit: 'years',
     includeCrypto2crypto: true,
     includeFeesInCostBasis: false,
     includeGasCosts: true,

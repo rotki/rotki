@@ -1,9 +1,11 @@
 import type { PnlEventFilters } from '@/modules/history/pnl/pnl-filters';
 import { NumericString } from '@rotki/common';
 import { z } from 'zod';
+import { HoldingTerm } from '@/modules/history/cost-basis/holding-term';
 import { AccountingTreatment } from '@/modules/settings/types/accounting';
 import {
   CostBasisMethod,
+  HoldingPeriodUnit,
   LiquidityPoolProfitCalculationMethod,
   LiquidityPoolProfitCalculationMethodEnum,
 } from '@/modules/settings/types/user-settings';
@@ -117,6 +119,7 @@ const PnlBreakdownsSchema = z.object({
   byAccount: z.array(PnlAccountSchema).optional(),
   byAsset: z.array(PnlBreakdownRowSchema),
   byCategory: z.array(PnlBreakdownRowSchema),
+  byHoldingPeriod: z.array(PnlBreakdownRowSchema.extend({ key: HoldingTerm })).optional(),
   byLocation: z.array(PnlBreakdownRowSchema),
   byMonth: z.array(PnlBreakdownRowSchema),
 });
@@ -127,6 +130,9 @@ export type PnlBreakdowns = z.infer<typeof PnlBreakdownsSchema>;
 const PnlCostBasisSettingsSchema = z.object({
   costBasisMethod: CostBasisMethodSchema,
   ethStakingTaxableAfterWithdrawalEnabled: z.boolean(),
+  holdingPeriodEnabled: z.boolean().optional(),
+  holdingPeriodLength: z.number().optional(),
+  holdingPeriodUnit: HoldingPeriodUnit.optional(),
   includeCrypto2crypto: z.boolean(),
   includeFeesInCostBasis: z.boolean(),
   includeGasCosts: z.boolean(),
