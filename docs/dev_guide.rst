@@ -197,3 +197,14 @@ database when first needed. Each test receives a writable copy before its own
 migrations and fixture setup. Custom database files and disk-backed tests bypass
 the snapshot. To reproduce a failure with a fresh disk read for every test, run
 ``uv run pytest rotkehlchen/tests/api --no-globaldb-template``.
+
+User database isolation in tests
+********************************
+
+Each pytest worker builds one fresh encrypted user database against the packaged
+global database snapshot and keeps its closed file bytes in memory. Each test
+that uses default encryption settings and an unmodified packaged global database
+writes its own isolated copy before fixture setup. Custom databases, non-default
+passwords or KDF settings, and customized global databases bypass the template.
+To reproduce a failure with a freshly created user database for every test, run
+``uv run pytest rotkehlchen/tests/unit --no-userdb-template``.

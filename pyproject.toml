@@ -541,7 +541,9 @@ pythonVersion = "3.14"
 [tool.pytest.ini_options]
 # benchmarks (rotkehlchen/tests/benchmarks) are excluded from normal runs; run
 # them with: pytest -m benchmark --benchmark-only rotkehlchen/tests/benchmarks
-addopts = '-m "not benchmark"'
+# pytest-deadfixtures records every fixture teardown even when --dead-fixtures is
+# not passed; re-enable it with: pytest -p deadfixtures --dead-fixtures
+addopts = '-m "not benchmark" -p no:deadfixtures'
 markers = [
     "asset_test: tests that check for asset coverage and definitions",
     "vcr: tests that use vcrpy cassettes",

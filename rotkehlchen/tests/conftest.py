@@ -244,6 +244,11 @@ def pytest_addoption(parser):
         action='store_true',
         help='Load each in-memory global database directly from disk.',
     )
+    parser.addoption(
+        '--no-userdb-template',
+        action='store_true',
+        help='Create each fresh user database from scratch instead of cloning the worker template.',  # noqa: E501
+    )
     parser.addoption('--profiler', default=None, choices=['flamegraph-trace'])
 
 
