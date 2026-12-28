@@ -2641,6 +2641,9 @@ class GlobalDBHandler:
                     write_cursor.execute(f'DELETE FROM hyperliquid_tokens WHERE identifier IN ({asset_ids});')  # noqa: E501
                     write_cursor.execute(f'DELETE FROM underlying_tokens_list WHERE parent_token_entry IN ({asset_ids});')  # noqa: E501
                     write_cursor.execute(f'DELETE FROM common_asset_details WHERE identifier IN ({asset_ids});')  # noqa: E501
+                    write_cursor.execute(
+                        'DELETE FROM asset_flags WHERE identifier IN (SELECT identifier FROM clean_db.assets)',  # noqa: E501
+                    )
                     write_cursor.execute(f'DELETE FROM historical_price_misses WHERE from_asset IN ({asset_ids});')  # noqa: E501
                     GlobalDBHandler.bump_price_misses_generation()
                     write_cursor.execute(f'DELETE FROM asset_collections WHERE id IN ({collection_ids})')  # noqa: E501
@@ -2653,6 +2656,7 @@ class GlobalDBHandler:
                         write_cursor.execute('INSERT INTO hyperliquid_tokens SELECT * FROM clean_db.hyperliquid_tokens;')  # noqa: E501
                     write_cursor.execute('INSERT INTO underlying_tokens_list SELECT * FROM clean_db.underlying_tokens_list;')  # noqa: E501
                     write_cursor.execute('INSERT INTO common_asset_details SELECT * FROM clean_db.common_asset_details;')  # noqa: E501
+                    write_cursor.execute('INSERT INTO asset_flags SELECT * FROM clean_db.asset_flags')  # noqa: E501
                     write_cursor.execute('INSERT INTO asset_collections SELECT * FROM clean_db.asset_collections')  # noqa: E501
                     write_cursor.execute('INSERT INTO multiasset_mappings SELECT * FROM clean_db.multiasset_mappings')  # noqa: E501
                     self._invalidate_pool_import_checkpoints(write_cursor)
