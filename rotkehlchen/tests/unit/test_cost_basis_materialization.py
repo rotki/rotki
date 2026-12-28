@@ -7535,6 +7535,96 @@ def test_swap_pairing_and_fees_across_ignored_events(
         ) == []
 
 
+def _check_cost_basis_on_login_or_restore(database: DBHandler, via_backup: bool) -> None:
+    if not via_backup:
+        database.invalidate_outdated_cost_basis()
+        return
+
+    with tempfile.NamedTemporaryFile(delete=False) as tempdbfile:
+        exported_path = database.export_unencrypted(tempdbfile)
+    try:
+        backup_bytes = exported_path.read_bytes()
+    finally:
+        exported_path.unlink(missing_ok=True)
+    database.import_unencrypted(backup_bytes)
+
+
+@pytest.mark.parametrize('via_backup', [False, True], ids=['login', 'backup_restore'])
+@pytest.mark.parametrize('protocol', [CPT_AAVE_V2, CPT_AAVE_V3])
+@pytest.mark.parametrize('db_settings', [
+    {'wallet_based_cost_tracking': False},
+    {'wallet_based_cost_tracking': True},
+])
+def test_aave_v2_supply_upgrade_without_new_events(
+        database: DBHandler,
+        via_backup: bool,
+        protocol: str,
+) -> None:
+    """Recalculate previously missed interest once, even with no stale history or checkpoint."""
+    with patch('rotkehlchen.tasks.cost_basis.PriceHistorian') as historian:
+        historian.return_value.query_historical_price.return_value = Price(FVal(1))
+        with patch.object(_CostBasisPass, '_aave_withdrawal_interest', return_value=ZERO):
+            _process(database=database, method=CostBasisMethod.FIFO, events=[
+                _event(at=1, amount='100', asset=A_ETH, event_type=HistoryEventType.RECEIVE),
+                _event(
+                    at=2, amount='100', asset=A_ETH, counterparty=protocol,
+                    event_type=HistoryEventType.DEPOSIT,
+                    event_subtype=HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+                ),
+                _event(
+                    at=3, amount='120', asset=A_WETH, counterparty=protocol,
+                    event_type=HistoryEventType.WITHDRAWAL,
+                    event_subtype=HistoryEventSubType.REDEEM_WRAPPED,
+                ),
+            ])
+
+        with database.conn.write_ctx() as cursor:
+            database.set_static_cache(
+                write_cursor=cursor,
+                name=DBCacheStatic.COST_BASIS_CALCULATION_VERSION,
+                value=str(COST_BASIS_CALCULATION_VERSION),
+            )
+            cursor.execute(
+                'DELETE FROM key_value_cache WHERE name=?',
+                (DBCacheStatic.AAVE_V2_SUPPLY_MIGRATION_TS.value,),
+            )
+            if via_backup:
+                cursor.execute('DELETE FROM cost_basis_checkpoints')
+            else:
+                cursor.execute(
+                    "UPDATE cost_basis_checkpoints "
+                    "SET state=json_remove(state, '$.aave_supply_by_reserve')",
+                )
+                assert cursor.rowcount == 1
+            assert get_unprocessed_from_ts(cursor=cursor, database=database) is None
+
+        previous_rows = _rows(database)
+        assert query_pnl_report_summary(
+            database, HistoryEventFilterQuery.make(),
+        )['totals']['total_pnl'] == '0'
+        _check_cost_basis_on_login_or_restore(database, via_backup)
+        with database.conn.read_ctx() as cursor:
+            assert database.get_static_cache(
+                cursor, DBCacheStatic.AAVE_V2_SUPPLY_MIGRATION_TS,
+            ) is not None
+
+        if protocol == CPT_AAVE_V3:
+            assert _rows(database) == previous_rows
+            assert _process_counting_applied(database) == []
+            return
+
+        assert _rows(database) == []
+        assert _checkpoint_timestamps(database) == []
+        assert _process_counting_applied(database) == [_ts_ms(1), _ts_ms(2), _ts_ms(3)]
+        assert query_pnl_report_summary(
+            database, HistoryEventFilterQuery.make(),
+        )['totals']['total_pnl'] == '20'
+        rebuilt = _rows(database)
+        database.invalidate_outdated_cost_basis()
+        assert _rows(database) == rebuilt
+        assert _process_counting_applied(database) == []
+
+
 @pytest.mark.parametrize('via_backup', [False, True], ids=['direct', 'backup_restore'])
 @pytest.mark.usefixtures('queried_prices')
 def test_outdated_calculation_version_wipes_cost_basis(
@@ -7560,16 +7650,7 @@ def test_outdated_calculation_version_wipes_cost_basis(
             ),
         )
 
-    if via_backup:
-        with tempfile.NamedTemporaryFile(delete=False) as tempdbfile:
-            exported_path = database.export_unencrypted(tempdbfile)
-        try:
-            backup_bytes = exported_path.read_bytes()
-        finally:
-            exported_path.unlink(missing_ok=True)
-        database.import_unencrypted(backup_bytes)
-    else:
-        database.invalidate_outdated_cost_basis()
+    _check_cost_basis_on_login_or_restore(database, via_backup)
 
     assert _rows(database) == []
     with database.conn.read_ctx() as cursor:

@@ -41,6 +41,7 @@ from rotkehlchen.chain.ethereum.modules.eigenlayer.constants import (
     EIGENPOD_DELAYED_WITHDRAWAL_ROUTER,
     EIGENPOD_MANAGER,
 )
+from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V2
 from rotkehlchen.chain.evm.liquidity_positions import POSITION_PREFIXES
 from rotkehlchen.chain.evm.types import NodeName, WeightedNode
 from rotkehlchen.chain.gnosis.constants import BRIDGE_QUERIED_ADDRESS_PREFIX
@@ -165,7 +166,7 @@ from rotkehlchen.history.data_issues.observations import (
     record_token_detection_observations,
 )
 from rotkehlchen.history.events.structures.base import HistoryBaseEntryType
-from rotkehlchen.history.events.structures.types import HistoryEventType
+from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.locations.chains import (
     location_from_chain,
     location_from_chain_id,
@@ -868,7 +869,7 @@ class DBHandler:
             )
 
     def invalidate_outdated_cost_basis(self) -> None:
-        """Drop cost basis materialized by an older `COST_BASIS_CALCULATION_VERSION`.
+        """Drop cost basis materialized by an incompatible calculation.
 
         Runs at login and after restoring a backup via `import_unencrypted`, since a pass only
         runs once something is stale and would otherwise keep the rows an older calculation got
@@ -877,34 +878,59 @@ class DBHandler:
         """
 
         with self.conn.write_ctx() as write_cursor:
+            version, aave_checked = self.get_static_caches(
+                cursor=write_cursor,
+                names=(
+                    DBCacheStatic.COST_BASIS_CALCULATION_VERSION,
+                    DBCacheStatic.AAVE_V2_SUPPLY_MIGRATION_TS,
+                ),
+            )
             # Before the setting existed all results were per-wallet, even though the
             # calculation version is unchanged. Record the default and rebuild them once.
             write_cursor.execute(
                 'INSERT OR IGNORE INTO settings(name, value) VALUES(?, ?)',
                 ('wallet_based_cost_tracking', str(DBSettings.wallet_based_cost_tracking)),
             )
-            if write_cursor.rowcount == 0 and self.get_static_cache(
-                cursor=write_cursor,
-                name=DBCacheStatic.COST_BASIS_CALCULATION_VERSION,
-            ) == str(COST_BASIS_CALCULATION_VERSION):
-                return
+            if write_cursor.rowcount == 0 and version == str(COST_BASIS_CALCULATION_VERSION):
+                # Pre-release version 1 also covered passes without Aave V2 reserve tracking.
+                # Unchanged history never reaches the checkpoint compatibility check.
+                if aave_checked is not None:
+                    return
 
-            if write_cursor.execute(
-                'SELECT EXISTS(SELECT 1 FROM event_cost_basis) OR '
-                'EXISTS(SELECT 1 FROM cost_basis_checkpoints) OR '
-                'EXISTS(SELECT 1 FROM key_value_cache WHERE name IN (?, ?, ?, ?))',
-                (
-                    DBCacheStatic.LAST_COST_BASIS_PROCESSING_TS.value,
-                    DBCacheStatic.LAST_COST_BASIS_FAILURE_TS.value,
-                    DBCacheStatic.COST_BASIS_PASS_PROCESSED_TS.value,
-                    DBCacheStatic.COST_BASIS_MATCH_SNAPSHOT.value,
-                ),
-            ).fetchone()[0] == 1:
+                needs_rebuild = write_cursor.execute(
+                    'SELECT 1 FROM chain_events_info c JOIN history_events h USING(identifier) '
+                    'JOIN event_cost_basis b ON b.event_identifier=h.identifier '
+                    'WHERE c.counterparty=? AND h.type=? AND h.subtype=? LIMIT 1',
+                    (
+                        CPT_AAVE_V2,
+                        HistoryEventType.WITHDRAWAL.serialize(),
+                        HistoryEventSubType.REDEEM_WRAPPED.serialize(),
+                    ),
+                ).fetchone() is not None
+            else:
+                needs_rebuild = write_cursor.execute(
+                    'SELECT EXISTS(SELECT 1 FROM event_cost_basis) OR '
+                    'EXISTS(SELECT 1 FROM cost_basis_checkpoints) OR '
+                    'EXISTS(SELECT 1 FROM key_value_cache WHERE name IN (?, ?, ?, ?))',
+                    (
+                        DBCacheStatic.LAST_COST_BASIS_PROCESSING_TS.value,
+                        DBCacheStatic.LAST_COST_BASIS_FAILURE_TS.value,
+                        DBCacheStatic.COST_BASIS_PASS_PROCESSED_TS.value,
+                        DBCacheStatic.COST_BASIS_MATCH_SNAPSHOT.value,
+                    ),
+                ).fetchone()[0] == 1
+                self.set_static_cache(
+                    write_cursor=write_cursor,
+                    name=DBCacheStatic.COST_BASIS_CALCULATION_VERSION,
+                    value=str(COST_BASIS_CALCULATION_VERSION),
+                )
+
+            if needs_rebuild:
                 self.wipe_cost_basis(write_cursor)
             self.set_static_cache(
                 write_cursor=write_cursor,
-                name=DBCacheStatic.COST_BASIS_CALCULATION_VERSION,
-                value=str(COST_BASIS_CALCULATION_VERSION),
+                name=DBCacheStatic.AAVE_V2_SUPPLY_MIGRATION_TS,
+                value=ts_now(),
             )
 
     def set_settings(self, write_cursor: DBCursor, settings: ModifiableDBSettings) -> None:
@@ -1098,6 +1124,7 @@ class DBHandler:
                 DBCacheStatic.LAST_WITHDRAWALS_EXIT_QUERY_TS,
                 DBCacheStatic.LAST_MONERIUM_QUERY_TS,
                 DBCacheStatic.LAST_AAVE_V3_ASSETS_UPDATE,
+                DBCacheStatic.AAVE_V2_SUPPLY_MIGRATION_TS,
                 DBCacheStatic.LAST_DELETE_PAST_CALENDAR_EVENTS,
                 DBCacheStatic.LAST_CREATE_REMINDER_CHECK_TS,
                 DBCacheStatic.LAST_GRAPH_DELEGATIONS_CHECK_TS,
