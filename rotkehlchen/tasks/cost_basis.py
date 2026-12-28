@@ -3681,11 +3681,14 @@ def _partition_group_slices(
                 if treatment == TxAccountingTreatment.SWAP:
                     slice_events = [event, next_ev, *lookahead.swap_fee_events]
                     claimed_indices.update((idx, next_idx))
-                    if len(lookahead.swap_fee_events) > 0:
-                        fee_obj_ids = {id(ev) for ev in lookahead.swap_fee_events}
-                        for fee_idx in range(next_idx + 1, total):
-                            if id(group_events[fee_idx]) in fee_obj_ids:
-                                claimed_indices.add(fee_idx)
+                    # Lookahead returns the same objects in group order, skipping approvals
+                    # and unrelated ignored events. Stop at this swap's last fee.
+                    fee_idx = next_idx
+                    for fee in lookahead.swap_fee_events:
+                        fee_idx += 1
+                        while group_events[fee_idx] is not fee:
+                            fee_idx += 1
+                        claimed_indices.add(fee_idx)
                     swap_slices.append(slice_events)
                     idx += 1
                     continue

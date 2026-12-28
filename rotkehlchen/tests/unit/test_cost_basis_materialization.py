@@ -127,6 +127,7 @@ from rotkehlchen.tasks.cost_basis import (
     COST_BASIS_PROCESSING_RETRY,
     COST_BASIS_RATE_LIMIT_RETRY,
     _CostBasisPass,
+    _partition_group_slices,
     _process_cost_basis,
     _Rules,
     get_cost_basis_stalled_info,
@@ -2552,6 +2553,35 @@ def test_edit_history_event_invalidates_cost_basis_on_all_consumed_fields(
 
     consolidate_event.extra_data = {'source_validator_index': 11, 'target_validator_index': 21}
     edit_and_assert_stale(consolidate_event, str(_ts_ms(5)))
+
+
+def test_swap_fee_partition_reads_each_slice_once(database: DBHandler) -> None:
+    """A fee in an early swap should not require visiting every later swap again."""
+    _init_cost_basis_db(database, swap_rule=True)
+    tx_ref = make_evm_tx_hash()
+    events: list[EvmEvent] = []
+    for _ in range(25):
+        for subtype, asset in (
+            (HistoryEventSubType.SPEND, A_ETH),
+            (HistoryEventSubType.RECEIVE, A_DAI),
+            (HistoryEventSubType.FEE, A_ETH),
+        ):
+            event = _event(
+                1, '1', HistoryEventType.TRADE, subtype, asset=asset,
+                tx_ref=tx_ref, sequence_index=len(events),
+            )
+            event.identifier = len(events) + 1
+            events.append(event)
+
+    group = MagicMock(spec=list)
+    group.__iter__.side_effect = lambda: iter(events)
+    group.__len__.return_value = len(events)
+    group.__getitem__.side_effect = events.__getitem__
+    assert _partition_group_slices(
+        group_events=group, rules=_Rules(database), ignored_asset_ids=set(),
+        treat_eth2_as_eth=False, standalone_ids=set(),
+    ) == ([events[i:i + 3] for i in range(0, len(events), 3)], [], [], [])
+    assert group.__getitem__.call_count < 4 * len(events)
 
 
 @pytest.mark.usefixtures('queried_prices')
