@@ -833,6 +833,8 @@ class AssetsService:
             return FailResult(str(e), HTTPStatus.BAD_GATEWAY, e.cause)
 
         if result is None:
+            if self.rotkehlchen.user_is_logged_in:
+                self.rotkehlchen.data.db.invalidate_outdated_historical_balances()
             return OkResult(True)
 
         return FailResult(

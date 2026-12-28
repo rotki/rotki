@@ -1848,6 +1848,7 @@ class RestAPI:
             )
 
         if success:
+            self.rotkehlchen.data.db.invalidate_outdated_historical_balances()
             AssetResolver.clean_memory_cache()  # clean the cache after deleting any possible asset
             if changed := rebasing_before ^ GlobalDBHandler.get_asset_ids_with_flag(AssetFlag.REBASING):  # noqa: E501
                 events = DBHistoryEvents(self.rotkehlchen.data.db)

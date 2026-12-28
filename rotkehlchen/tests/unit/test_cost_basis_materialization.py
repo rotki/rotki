@@ -36,6 +36,7 @@ from rotkehlchen.accounting.cost_basis.swap_lookahead import (
     can_start_pair,
 )
 from rotkehlchen.api.rest import RestAPI
+from rotkehlchen.api.services.assets import AssetsService
 from rotkehlchen.api.websockets.typedefs import WSMessageType
 from rotkehlchen.assets.asset import Asset, CryptoAsset
 from rotkehlchen.assets.resolver import AssetResolver
@@ -8793,6 +8794,84 @@ def test_matched_transfer_asset_compatibility_rules(
         expected_basis_per_unit, expected_source,
     )
     assert _spend_row(database, str(sale_ev.identifier))[1] == expected_sale_pnl
+
+
+@pytest.mark.parametrize('use_clean_caching_directory', [True])
+@pytest.mark.parametrize('add_upgrade', [True, False])
+@pytest.mark.parametrize('refresh', ['login', 'update', 'reset'])
+def test_asset_upgrade_without_matched_transfers(
+        database: DBHandler,
+        add_upgrade: bool,
+        refresh: Literal['login', 'update', 'reset'],
+) -> None:
+    """Correcting an intermediate upgrade also affects ordinary acquisitions and sales."""
+    events = _init_cost_basis_db(database)
+    for identifier, target in (
+        ('current', None), ('intermediate', None if add_upgrade else 'current'),
+        ('original', 'intermediate'),
+    ):
+        GlobalDBHandler.add_asset(CryptoAsset.initialize(
+            identifier=identifier,
+            name=identifier,
+            symbol=identifier,
+            asset_type=AssetType.OWN_CHAIN,
+            swapped_for=CryptoAsset(target) if target is not None else None,
+        ))
+
+    database.invalidate_outdated_historical_balances()
+    with database.user_write() as cursor:
+        database.add_asset_identifiers(cursor, ['original', 'intermediate', 'current'])
+        _add_exchange_event(
+            cursor, events, at=1, event_type=HistoryEventType.RECEIVE, asset=Asset('original'),
+        )
+        sale = _add_exchange_event(
+            cursor, events, at=2, event_type=HistoryEventType.SPEND, asset=Asset('current'),
+        )
+
+    with patch('rotkehlchen.tasks.cost_basis.PriceHistorian') as historian:
+        historian.return_value.query_historical_price.side_effect = (
+            lambda from_asset, to_asset, timestamp: Price(
+                FVal(1000 if timestamp == _ts(1) else 1500),
+            )
+        )
+        assert process_balances_and_cost_basis(database, database.msg_aggregator)
+        assert _spend_row(database, str(sale))[1] == (1500 if add_upgrade else 500)
+        with GlobalDBHandler().conn.write_ctx() as cursor:
+            cursor.execute(
+                "UPDATE common_asset_details SET swapped_for=? WHERE identifier='intermediate'",
+                ('current' if add_upgrade else None,),
+            )
+        AssetResolver.clean_memory_cache(identifier='intermediate')
+        if refresh == 'login':
+            database.invalidate_outdated_historical_balances()
+        else:
+            rest = MagicMock()
+            rest.rotkehlchen.data.db = database
+            rest.rotkehlchen.user_is_logged_in = True
+            if refresh == 'update':
+                rest.rotkehlchen.assets_updater.perform_update.return_value = None
+                AssetsService(rest.rotkehlchen).perform_assets_updates(
+                    up_to_version=None, conflicts=None,
+                )
+            else:
+                with (
+                    patch.object(
+                        GlobalDBHandler, 'soft_reset_assets_list', return_value=(True, ''),
+                    ),
+                    patch('rotkehlchen.api.rest.api_response') as response,
+                ):
+                    RestAPI.rebuild_assets_information(rest, reset='soft', ignore_warnings=False)
+                assert response.call_args.args[0].result is True
+
+        with database.conn.read_ctx() as cursor:
+            assert get_unprocessed_from_ts(cursor, database) == 0
+            assert database.get_static_cache(cursor, DBCacheStatic.STALE_BALANCES_FROM_TS) == '0'
+        assert process_balances_and_cost_basis(database, database.msg_aggregator)
+        assert _spend_row(database, str(sale))[1] == (500 if add_upgrade else 1500)
+        database.invalidate_outdated_historical_balances()
+        with database.conn.read_ctx() as cursor:
+            assert get_unprocessed_from_ts(cursor, database) is None
+            assert database.get_static_cache(cursor, DBCacheStatic.STALE_BALANCES_FROM_TS) is None
 
 
 @pytest.mark.parametrize('use_clean_caching_directory', [True])
