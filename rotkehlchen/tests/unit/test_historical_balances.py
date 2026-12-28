@@ -1,5 +1,6 @@
 import json
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from functools import partial
 from typing import TYPE_CHECKING, Any
@@ -1149,6 +1150,40 @@ def test_has_unprocessed_events(
             ),
         )
     assert manager._has_unprocessed_events('timestamp <= ?', [TimestampMS(9999)]) is True
+
+
+def test_balance_snapshot_during_replay(database: DBHandler) -> None:
+    """Finishing a replay while the read pool drains must not certify a partial balance."""
+    from rotkehlchen.tasks import historical_balances
+
+    with database.user_write() as cursor:
+        DBHistoryEvents(database).add_history_events(cursor, [
+            _make_balance_event(1000, '3'), _make_balance_event(2000, '5'),
+        ])
+    assert process_historical_balances(database, database.msg_aggregator)
+    with (
+        patch.object(historical_balances, 'METRICS_BATCH_SIZE', 1),
+        patch.object(historical_balances, 'checkpoint', side_effect=TaskCancelledError),
+        pytest.raises(TaskCancelledError),
+    ):
+        process_historical_balances(database, database.msg_aggregator)
+
+    manager = HistoricalBalancesManager(database)
+    check = manager._has_unprocessed_events
+    query = HistoricalBalancesFilterQuery.make(timestamp=Timestamp(2))
+
+    def finish_before_check(**kwargs: Any) -> bool:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            assert executor.submit(
+                process_historical_balances, database, database.msg_aggregator,
+            ).result(timeout=10)
+        # A password change disables new borrows before the existing readers return.
+        with patch.object(database.conn, '_read_pool', None):
+            return check(**kwargs)
+
+    with patch.object(manager, '_has_unprocessed_events', side_effect=finish_before_check):
+        assert manager.get_balances(query) == (True, {A_ETH: FVal(3)})
+    assert manager.get_balances(query) == (False, {A_ETH: FVal(8)})
 
 
 def test_process_historical_balances_resumes_at_exact_millisecond(
