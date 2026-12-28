@@ -3347,6 +3347,21 @@ def test_summary_unpaired_receive_sharing_swap_group_remains_unruled(
     assert dai_summary['unruled_events_count'] == 0
     assert query_realized_pnl(database, dai_filter, group_by=None)['num_unruled_events'] == 0
 
+    with database.user_write() as write_cursor:
+        DBHistoryEvents(database).add_history_event(
+            write_cursor=write_cursor,
+            event=make_evm_event(TS_2025_JAN, HistoryEventType.RECEIVE),
+        )
+    stale_summary = query_pnl_report_summary(database, usdc_filter)
+    assert stale_summary['health']['unprocessed_from_ts'] == TS_2025_JAN * 1000
+    assert stale_summary['unruled_events_count'] == 0
+    stale = query_realized_pnl(database, usdc_filter, group_by=None)
+    assert stale['num_unruled_events'] == stale['report_readiness']['num_unruled_events'] == 0
+    # The earlier ETH receipt is still processed and has no rule.
+    assert query_realized_pnl(
+        database, HistoryEventFilterQuery.make(), group_by=None,
+    )['num_unruled_events'] == 1
+
 
 @pytest.mark.parametrize(('method', 'funding'), [
     (CostBasisMethod.FIFO, 'uncovered'),

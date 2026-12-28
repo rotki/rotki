@@ -248,8 +248,9 @@ def _count_unruled_events(
         database: DBHandler,
         filters: str,
         bindings: list[Any],
+        unprocessed_from_ts: TimestampMS | None,
 ) -> int:
-    """Count the distinct non-taxable events without a rule or built-in treatment.
+    """Count processed, distinct non-taxable events without a rule or built-in treatment.
 
     A transaction may contain several unrelated actions. Only the paired receipts and
     fees carry a swap's outgoing event ID, even if a filter hides the outgoing leg.
@@ -268,12 +269,16 @@ def _count_unruled_events(
         'JOIN history_events AS he ON he.identifier = cost_basis.event_identifier '
         'LEFT JOIN chain_events_info AS cei ON cei.identifier = he.identifier '
         'WHERE cost_basis.is_taxable = 0 AND cost_basis.basis_source IS NOT ? '
+        'AND (? IS NULL OR cost_basis.timestamp < ?) '
         'AND json_extract(cost_basis.lots_consumed_json, CASE cost_basis.direction '
         f"WHEN ? THEN '$.{SWAP_OUT_EVENT_ID}' ELSE '$[0].{SWAP_OUT_EVENT_ID}' END) IS NULL "
         'AND cost_basis.event_identifier IN '
         '(SELECT history_events.identifier AS history_events_identifier '
         f'{ALL_EVENTS_DATA_JOIN} {filters})',
-        (BasisSource.TRANSFER_IN.value, CostBasisDirection.RECEIVE.value, *bindings),
+        (
+            BasisSource.TRANSFER_IN.value, unprocessed_from_ts, unprocessed_from_ts,
+            CostBasisDirection.RECEIVE.value, *bindings,
+        ),
     ):
         if event_id in unruled or is_internal_transfer_spend(direction, 0, proceeds, taxfree_pnl):
             continue
@@ -348,7 +353,8 @@ def query_realized_pnl(
     groups: dict[str | None, tuple[FVal, FVal, FVal, set[int], set[int]]] = {}
     all_unpriced_events: set[int] = set()
     with database.conn.read_ctx() as cursor:
-        is_stale = get_unprocessed_from_ts(cursor=cursor, database=database) is not None
+        unprocessed_from_ts = get_unprocessed_from_ts(cursor=cursor, database=database)
+        is_stale = unprocessed_from_ts is not None
         method = database.get_settings(cursor).cost_basis_method.serialize()
         for group_key, realized_pnl, taxfree_pnl, basis_removed, event_identifier in cursor.execute(  # noqa: E501
             f'SELECT {"NULL" if group_by is None else GROUP_KEY_SQL[group_by]}, '
@@ -392,6 +398,7 @@ def query_realized_pnl(
             database=database,
             filters=filters,
             bindings=bindings,
+            unprocessed_from_ts=unprocessed_from_ts,
         )
 
     open_issues_count = sum(open_issues_by_kind.values())
