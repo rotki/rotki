@@ -1,10 +1,8 @@
 import type { APIRequestContext } from '@playwright/test';
 import { createConsola } from 'consola';
-import { backendUrl } from '../../../playwright.config';
-import { MOCK_RPC_PORT } from './constants';
+import { backendUrl, mockRpcUrl } from '../../../playwright.config';
 
 const logger = createConsola({ defaults: { tag: 'rpc-mock' } });
-const mockRpcUrl = `http://127.0.0.1:${MOCK_RPC_PORT}`;
 
 interface RpcNode {
   identifier: number;
