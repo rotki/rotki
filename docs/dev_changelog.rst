@@ -7,6 +7,14 @@ This changelog documents API changes, schema modifications, and other developer-
 Unreleased
 ==========
 
+Kraken credential validation
+----------------------------
+
+``PUT`` and ``PATCH /api/1/exchanges`` return HTTP 409 with cause ``invalid_input``
+for empty or malformed base64 secrets for Kraken or Kraken Futures. Omit
+credentials that should remain unchanged. A rejected edit leaves both the
+active connection and its saved settings unchanged.
+
 Realized PnL spending
 ---------------------
 

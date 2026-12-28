@@ -1,3 +1,5 @@
+import base64
+import binascii
 import logging
 import threading
 import time
@@ -122,6 +124,28 @@ def exchange_connector_class(connector: str) -> type[ExchangeInterface]:
     return getattr(import_module(module_name), class_name)
 
 
+def _validate_kraken_secrets(
+        connector: str,
+        secret: ApiSecret | None,
+        futures_secret: ApiSecret | None,
+) -> str | None:
+    """Check both secrets before constructing Kraken or changing a live connection."""
+    if connector != LOCATION_KRAKEN:
+        return None
+
+    for name, value in (('Kraken', secret), ('Kraken Futures', futures_secret)):
+        if value is None:
+            continue
+        if not value:
+            return f'The {name} API secret cannot be empty.'
+        try:
+            base64.b64decode(value, validate=True)
+        except binascii.Error:
+            return f'Invalid base64 encoding for the {name} API secret.'
+
+    return None
+
+
 def _checked_api_key(exchange: ExchangeInterface) -> ApiKeyCheck:
     """Validate an exchange's credentials, reporting anything it raises as a failed check"""
     try:
@@ -210,6 +234,11 @@ class ExchangeManager:
                 f'{exchangeobj.location!s} exchange {new_name} is already registered',
                 FailureCause.CONFLICT,
             )
+
+        if (error := _validate_kraken_secrets(
+            exchangeobj.location, api_secret, kraken_futures_api_secret,
+        )) is not None:
+            return False, error, FailureCause.INVALID_INPUT
 
         deadline = None
         # Keep a regional edit from switching endpoints during a balance or history query.
@@ -421,6 +450,11 @@ class ExchangeManager:
 
         if self.get_exchange_by_name(connector=connector, name=name) is not None:
             return None, f'{connector!s} exchange {name} is already registered', FailureCause.CONFLICT  # noqa: E501
+
+        if (error := _validate_kraken_secrets(
+            connector, api_secret, kwargs.get(KRAKEN_FUTURES_API_SECRET_KEY),
+        )) is not None:
+            return None, error, FailureCause.INVALID_INPUT
 
         exchange: ExchangeInterface = self.initialize_exchange(
             connector=connector,
