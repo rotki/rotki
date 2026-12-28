@@ -1928,7 +1928,7 @@ class DBHistoryEvents:
         old_data = write_cursor.execute(
             'SELECT he.timestamp, he.asset, he.amount, he.type, he.subtype, he.location_label, '
             'he.sequence_index, he.extra_data, he.location, he.group_identifier, he.notes, '
-            'he.entry_type, cei.counterparty, cei.address '
+            'he.entry_type, cei.counterparty, cei.address, cei.tx_ref '
             'FROM history_events AS he '
             'LEFT JOIN chain_events_info AS cei ON cei.identifier = he.identifier '
             'WHERE he.identifier=?',
@@ -1982,7 +1982,8 @@ class DBHistoryEvents:
         # An index belongs to the original token, account and transaction.
         if (
             old_data[1] != event.asset.identifier or old_data[5] != event.location_label or
-            old_data[8] != event.location or old_data[9] != event.group_identifier
+            old_data[8] != event.location or old_data[9] != event.group_identifier or
+            (isinstance(event, EvmEvent) and old_data[14] != event.tx_ref)
         ):
             write_cursor.execute(
                 'DELETE FROM event_interest_indices WHERE event_identifier=?',
@@ -2035,7 +2036,7 @@ class DBHistoryEvents:
                 event.sequence_index,
             ) and
             old_data[8:10] == (event.location, event.group_identifier) and
-            old_data[11:] == (
+            old_data[11:14] == (
                 event.entry_type.value,
                 getattr(event, 'counterparty', None),
                 new_address,

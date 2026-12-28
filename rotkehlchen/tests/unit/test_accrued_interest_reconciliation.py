@@ -298,7 +298,11 @@ def test_aave_v3_debt_and_atoken_reconcile_with_mint_and_burn_logs(rotkehlchen_i
     ) == []
 
 
-def test_position_index_follows_only_the_original_account(database: DBHandler) -> None:
+@pytest.mark.parametrize('change', ['account', 'tx_ref'])
+def test_position_index_follows_only_the_original_account_and_transaction(
+        database: DBHandler,
+        change: str,
+) -> None:
     token = _create_token(database, 'aEthUSDC', CPT_AAVE_V3, AssetFlag.ACCRUING_INTEREST_SUPPLY)
     identifier = _add_evm_balance_event_with_logs(
         database, TEST_ADDR1, token, '100', ts_now(), index=RAY,
@@ -311,7 +315,10 @@ def test_position_index_follows_only_the_original_account(database: DBHandler) -
         history.edit_history_event(cursor, event, mapping_state=None)
         query = 'SELECT interest_index FROM event_interest_indices WHERE event_identifier=?'
         assert cursor.execute(query, (identifier,)).fetchone() == (str(RAY),)
-        event.location_label = TEST_ADDR2
+        if change == 'account':
+            event.location_label = TEST_ADDR2
+        else:
+            event.tx_ref = make_evm_tx_hash()
         history.edit_history_event(cursor, event, mapping_state=None)
         assert cursor.execute(query, (identifier,)).fetchone() is None
 
