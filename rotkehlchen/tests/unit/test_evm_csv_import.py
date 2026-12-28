@@ -7,6 +7,7 @@ from unittest.mock import patch
 import pytest
 
 from rotkehlchen.api.websockets.typedefs import WSMessageType
+from rotkehlchen.chain.evm.constants import ZERO_ADDRESS
 from rotkehlchen.chain.evm.decoding.across.constants import CPT_ACROSS
 from rotkehlchen.chain.evm.decoding.constants import ERC20_OR_ERC721_TRANSFER
 from rotkehlchen.chain.evm.l2_with_l1_fees.types import L2WithL1FeesTransaction
@@ -15,7 +16,7 @@ from rotkehlchen.chain.evm.types import EvmIndexer
 from rotkehlchen.chain.structures import TimestampOrBlockRange
 from rotkehlchen.concurrency import spawn
 from rotkehlchen.constants.assets import A_ETH, A_USDC
-from rotkehlchen.data_import.evm_csv import FileResult, parse_explorer_csv
+from rotkehlchen.data_import.evm_csv import ExplorerRow, FileResult, parse_explorer_csv
 from rotkehlchen.data_import.importers.evm_transactions import EvmTransactionsImporter
 from rotkehlchen.db.constants import (
     HISTORY_MAPPING_KEY_STATE,
@@ -492,6 +493,7 @@ def test_csv_reverted_parent_and_wrong_chain(ethereum_manager: EthereumManager) 
             (ETH_HEADER + ETH_ROW.replace(str(BLOCK), '123456')).encode(),
         ])
     assert result.files[0].skipped == 1
+    assert result.fetched == 1
     assert 'does not involve' in result.files[1].errors[0]
     assert 'Block or time' in result.files[2].errors[0]
     with db.conn.read_ctx() as cursor:
@@ -943,3 +945,136 @@ def test_csv_sync_during_buffered_decode(ethereum_manager: EthereumManager) -> N
         (ACCOUNT, FVal('0.000000000000021')),
         (OTHER, FVal(AMOUNT)),
     ]
+
+
+@pytest.mark.parametrize('nft_type', ['ERC721', 'erc-721', '721', 'ERC1155', 'erc-1155', '1155'])
+def test_csv_nft_spam_type_normalization_and_lazy_filter(nft_type: str) -> None:
+    header = (
+        'Transaction Hash,Blockno,UnixTimestamp,DateTime (UTC),From,To,ContractAddress,'
+        'TokenName,TokenSymbol,Token ID,Type,Quantity\n'
+    )
+    row = f'{HASH},{BLOCK},{TIME},,{OTHER},{ACCOUNT},{ROUTER},Claim example.com,Claim,42,{nft_type},0\n'  # noqa: E501
+    report = FileResult()
+    assert parse_explorer_csv(
+        (header + row).encode(), ACCOUNT, 0, report, ChainID.ETHEREUM,
+    ) == {}
+    assert report.skipped == 1
+
+    with patch(
+        'rotkehlchen.data_import.evm_csv.make_spam_nft_transfer_filter',
+        side_effect=AssertionError,
+    ):
+        empty_report = FileResult()
+        assert parse_explorer_csv(header.encode(), ACCOUNT, 0, empty_report, ChainID.ETHEREUM) == {}  # noqa: E501
+        assert empty_report.rows == 0
+
+
+def test_csv_etherscan_transactions_without_value_columns_and_zero_address_creation() -> None:
+    etherscan_tx_header = (
+        'Transaction Hash,Blockno,UnixTimestamp,DateTime (UTC),From,To,ContractAddress,'
+        'Status,ErrCode,Method\n'
+    )
+    etherscan_tx_row = (
+        f'{HASH},{BLOCK},{TIME},2025-02-20 14:09:59,{OTHER},{ZERO_ADDRESS},{ACCOUNT},0,,Deploy\n'
+    )
+    report = FileResult()
+    parsed = parse_explorer_csv(
+        (etherscan_tx_header + etherscan_tx_row).encode(), ACCOUNT, 0, report, ChainID.ETHEREUM,
+    )
+    assert report == FileResult(explorer='etherscan', kind='transactions', rows=1)
+    assert parsed == {
+        HASH: [ExplorerRow(0, 2, 'transactions', BLOCK, TIME, None)],
+    }
+
+    bs_creation_row = TX_ROW.replace(
+        f'{ACCOUNT},{ROUTER},', f'{OTHER},{ZERO_ADDRESS},{ACCOUNT}',
+    )
+    bs_report = FileResult()
+    assert parse_explorer_csv(
+        (TX_HEADER + bs_creation_row).encode(), ACCOUNT, 0, bs_report, ChainID.ETHEREUM,
+    ) == {
+        HASH: [ExplorerRow(0, 2, 'transactions', BLOCK, TIME, None)],
+    }
+
+
+def test_csv_mid_file_error_accounting_redaction_and_page_limit() -> None:
+    report = FileResult()
+    assert parse_explorer_csv(
+        (TOKEN_HEADER + TOKEN_ROW + '"unclosed').encode(),
+        ACCOUNT, 0, report, ChainID.ETHEREUM,
+    ) == {}
+    assert report.rows == 2 and report.invalid == 2 and report.skipped == 0
+    assert report.errors == ['Invalid CSV. Use the original UTF-8 export.']
+
+    page_header = (
+        'Transaction Hash,Status,Method,BlockNo,DateTime (UTC),From,From_Nametag,To,'
+        'To_Nametag,Amount,Value (USD),Txn Fee\n'
+    )
+    page_row = (
+        f'{HASH},Success,Call,{BLOCK},2025-02-20 14:09:59,{OTHER},"Label",{ACCOUNT},,0.1,$1,0\n'
+    )
+    page_report = FileResult()
+    rows = parse_explorer_csv(
+        (page_header + page_row * 5000).encode(), ACCOUNT, 0, page_report, ChainID.ETHEREUM,
+    )
+    assert len(rows[HASH]) == 5000
+    assert page_report.rows == 5000 and page_report.limit is None
+
+    redacted_report = FileResult()
+    with patch(
+        'rotkehlchen.data_import.evm_csv._parse_row',
+        side_effect=ValueError('secret-cell-value'),
+    ):
+        assert parse_explorer_csv(
+            (TOKEN_HEADER + TOKEN_ROW).encode(), ACCOUNT, 0, redacted_report, ChainID.ETHEREUM,
+        ) == {}
+    assert redacted_report.errors == ['Row 2: Invalid row data.']
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[ACCOUNT]])
+def test_csv_invalid_receipt_type_does_not_mutate_db_generation(
+        ethereum_manager: EthereumManager,
+) -> None:
+    db = ethereum_manager.transactions.database
+    blockchain = ethereum_manager.node_inquirer.blockchain
+    db.pending_txs_tracker.mark_receipts_clean(blockchain, Timestamp(1000))
+    generation_before = db.evm_transaction_generation
+    tx = EvmTransaction(**_parent())
+    with patch.object(
+        ethereum_manager.node_inquirer,
+        'get_transactions_by_hash',
+        return_value=[(tx, _receipt() | {'type': 'not-a-hex-type'})],
+    ):
+        result = EvmTransactionsImporter(ethereum_manager, ACCOUNT).import_csv([
+            (ETH_HEADER + ETH_ROW).encode(),
+        ])
+
+    assert result.failed_hashes == [str(HASH)]
+    assert result.fetched == 0
+    assert db.evm_transaction_generation == generation_before
+    assert not db.pending_txs_tracker.should_scan_receipts(blockchain, Timestamp(1000))
+    with db.conn.read_ctx() as cursor:
+        assert cursor.execute('SELECT COUNT(*) FROM evm_transactions').fetchone()[0] == 0
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[ACCOUNT]])
+def test_csv_duplicate_decoded_import_skips_decode_query(
+        ethereum_manager: EthereumManager,
+) -> None:
+    manager = ethereum_manager
+    tx = EvmTransaction(**_parent())
+    with patch.object(manager.node_inquirer, 'get_transactions_by_hash', return_value=[
+        (tx, _receipt()),
+    ]):
+        EvmTransactionsImporter(manager, ACCOUNT).import_csv([(ETH_HEADER + ETH_ROW).encode()])
+
+    with patch.object(
+        manager.transactions.dbevmtx,
+        'get_transaction_hashes_not_decoded',
+        side_effect=AssertionError,
+    ):
+        result = EvmTransactionsImporter(manager, ACCOUNT).import_csv([
+            (ETH_HEADER + ETH_ROW).encode(),
+        ])
+    assert result.files[0].duplicates == 1
+    assert result.pending_hashes == []

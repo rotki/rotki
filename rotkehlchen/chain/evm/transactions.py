@@ -395,12 +395,11 @@ class EvmTransactions(ABC):  # noqa: B024
                 location = location_from_chain_id(self.evm_inquirer.chain_id)
                 dbevents = DBHistoryEvents(self.database)
                 for tx_hash, (tx_id, has_mapping) in unmapped_tx_data.items():
-                    write_cursor.execute(
-                        'INSERT OR IGNORE INTO evmtx_address_mappings(tx_id, address) '
-                        'VALUES (?, ?)',
-                        (tx_id, relevant_address),
-                    )
-                    if write_cursor.rowcount == 1 and (
+                    if self.dbevmtx.add_address_mapping(
+                        write_cursor=write_cursor,
+                        tx_id=tx_id,
+                        address=relevant_address,
+                    ) and (
                         has_mapping or dbevents.transaction_events_reference_address(
                             cursor=write_cursor,
                             tx_ref=tx_hash,

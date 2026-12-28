@@ -2,11 +2,7 @@
 import logging
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
-from itertools import groupby
-from operator import attrgetter
 from typing import TYPE_CHECKING, Any, Final, Literal
-
-from sqlcipher3 import dbapi2 as sqlcipher
 
 from rotkehlchen.api.websockets.typedefs import ProgressUpdateSubType, WSMessageType
 from rotkehlchen.chain.decoding.decoder import decoding_lock
@@ -17,22 +13,34 @@ from rotkehlchen.chain.evm.l2_with_l1_fees.types import (
 from rotkehlchen.chain.evm.node_inquirer import RPC_ONLY, valid_receipt_logs
 from rotkehlchen.chain.evm.transactions import RECEIPTS_QUERY_BATCH_SIZE
 from rotkehlchen.concurrency import checkpoint
-from rotkehlchen.data_import.evm_csv import HASH_RE, ExplorerRow, FileResult, parse_explorer_csv
-from rotkehlchen.db.constants import TX_CSV_PENDING, TX_DECODED
+from rotkehlchen.data_import.evm_csv import (
+    HASH_RE,
+    ExplorerRow,
+    ExportKind,
+    FileResult,
+    parse_explorer_csv,
+)
 from rotkehlchen.db.filtering import DBMultiBytesFilter, EvmTransactionsNotDecodedFilterQuery
 from rotkehlchen.errors.misc import InputError, RemoteError
 from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.externalapis.utils import maybe_read_integer, read_integer
 from rotkehlchen.logging import RotkehlchenLogsAdapter
-from rotkehlchen.serialization.deserialize import deserialize_evm_address
+from rotkehlchen.serialization.deserialize import (
+    deserialize_evm_address,
+    deserialize_int_from_hex_or_int,
+)
 from rotkehlchen.types import (
     ChainID,
     EVMTxHash,
+    Timestamp,
     deserialize_evm_tx_hash,
 )
+from rotkehlchen.utils.hexbytes import hexstring_to_bytes
 from rotkehlchen.utils.misc import get_chunks
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from rotkehlchen.chain.evm.manager import EvmManager
     from rotkehlchen.db.drivers.sqlite import DBCursor
     from rotkehlchen.types import ChecksumEvmAddress, EvmTransaction
@@ -54,6 +62,20 @@ class EvmImportResult:
     protected_hashes: list[str] = field(default_factory=list)
 
 
+@dataclass(slots=True)
+class _ImportContext:
+    result: EvmImportResult = field(default_factory=EvmImportResult)
+    parents: dict[EVMTxHash, Timestamp] = field(default_factory=dict)
+
+
+def _validate_receipt_log_values(logs: list[dict[str, Any]]) -> None:
+    """Validate receipt log fields that DBEvmTx.add_or_ignore_receipt_data deserializes."""
+    for log_entry in logs:
+        _ = log_entry['logIndex']
+        hexstring_to_bytes(log_entry['data'])
+        deserialize_evm_address(log_entry['address'])
+
+
 class EvmTransactionsImporter:
     def __init__(self, manager: EvmManager, address: ChecksumEvmAddress) -> None:
         self.manager = manager
@@ -61,42 +83,43 @@ class EvmTransactionsImporter:
         self.db = manager.transactions.database
         self.dbtx = manager.transactions.dbevmtx
         self.address = address
-        self.result: EvmImportResult
-        self.parents: dict[EVMTxHash, int] = {}
 
-    def import_csv(self, files: list[bytes]) -> EvmImportResult:
+    def import_csv(self, files: Sequence[bytes]) -> EvmImportResult:
         """Group all the files before fetching. Never record a query range for an export."""
-        self.result = EvmImportResult()
-        self.parents.clear()
+        with self.db.conn.read_ctx() as cursor:
+            if not self.db.is_blockchain_account_tracked(
+                cursor=cursor,
+                blockchain=self.manager.node_inquirer.blockchain,
+                account=self.address,
+            ):
+                raise InputError(
+                    f'The address {self.address} is not tracked on {self.chain_id.to_name()}.',
+                )
+
+        context = _ImportContext()
         grouped: defaultdict[EVMTxHash, list[ExplorerRow]] = defaultdict(list)
         for index, data in enumerate(files):
             checkpoint()
-            self.result.files.append(report := FileResult())
+            context.result.files.append(report := FileResult())
             parsed = parse_explorer_csv(data, self.address, index, report, self.chain_id)
             for tx_hash, rows in parsed.items():
                 grouped[tx_hash].extend(rows)
 
-        self.result.unique_hashes = len(grouped)
-        with self.manager.transactions.wait_until_no_query_for([self.address]):
-            with self.db.conn.read_ctx() as cursor:
-                if cursor.execute(
-                    'SELECT 1 FROM blockchain_accounts WHERE blockchain=? AND account=?',
-                    (self.manager.node_inquirer.blockchain.value, self.address),
-                ).fetchone() is None:
-                    raise InputError(
-                        f'The address {self.address} is not tracked on {self.chain_id.to_name()}.',
-                    )
+        if len(grouped) == 0:
+            return context.result
 
+        context.result.unique_hashes = len(grouped)
+        with self.manager.transactions.wait_until_no_query_for([self.address]):
             processed = 0
             for chunk in get_chunks(list(grouped), n=RECEIPTS_QUERY_BATCH_SIZE):
                 checkpoint()
-                self._progress('fetching', processed, self.result.unique_hashes)
-                self._import_batch(chunk, grouped)
+                self._progress('fetching', processed, context.result.unique_hashes)
+                self._import_batch(chunk, grouped, context)
                 processed += len(chunk)
 
-            self._decode_imported_parents()
+            self._decode_imported_parents(context)
 
-        return self.result
+        return context.result
 
     def _progress(
             self,
@@ -114,19 +137,21 @@ class EvmTransactionsImporter:
             },
         )
 
-    def _decode_imported_parents(self) -> None:
+    def _decode_imported_parents(self, context: _ImportContext) -> None:
         """Decode just this import, even before the background scheduler starts after login.
 
         Check the decoded marker under the decoder lock. A concurrent sync may have picked
         up some of these hashes already. Any deferred ones remain eligible for a later sync.
         """
+        if not context.parents:
+            return
+
         decoder = self.manager.transactions_decoder
-        ordered = sorted(self.parents, key=self.parents.__getitem__)
-        retry_tokens = any(
-            tx_hash in self.parents
-            for tx_hash in self.db.pending_txs_tracker.get_token_query_deferred_hashes(
+        ordered = sorted(context.parents, key=context.parents.__getitem__)
+        retry_tokens = not context.parents.keys().isdisjoint(
+            self.db.pending_txs_tracker.get_token_query_deferred_hashes(
                 self.manager.node_inquirer.blockchain,
-            )
+            ),
         )
         for index, batch in enumerate(get_chunks(ordered, n=DECODE_BATCH_SIZE)):
             checkpoint()
@@ -143,14 +168,20 @@ class EvmTransactionsImporter:
                     decoder.decode_transaction_hashes(ignore_cache=False, tx_hashes=pending)
                 except (RemoteError, InputError, DeserializationError) as e:
                     log.warning('Could not decode %s imports: %s', self.chain_id, e)
-                self.result.pending_hashes.extend(
-                    str(tx_hash) for tx_hash in self.dbtx.get_transaction_hashes_not_decoded(query)
+                pending_query = EvmTransactionsNotDecodedFilterQuery.make(chain_id=self.chain_id)
+                pending_query.filters.append(
+                    DBMultiBytesFilter(and_op=True, column='C.tx_hash', values=pending),
+                )
+                context.result.pending_hashes.extend(
+                    str(tx_hash)
+                    for tx_hash in self.dbtx.get_transaction_hashes_not_decoded(pending_query)
                 )
 
     def _import_batch(
             self,
             hashes: list[EVMTxHash],
             grouped: dict[EVMTxHash, list[ExplorerRow]],
+            context: _ImportContext,
     ) -> None:
         # Keep network requests outside the write transaction and the decoder lock.
         generation = self.db.evm_transaction_generation
@@ -171,6 +202,7 @@ class EvmTransactionsImporter:
                     fetched[tx_hash] = (cached[tx_hash][0], raw)
 
         accepted_ids: list[int] = []
+        batch_parents: dict[int, tuple[EVMTxHash, Timestamp]] = {}
         redecode: dict[int, EVMTxHash] = {}
         with (
             decoding_lock(self.manager.transactions_decoder.undecoded_tx_query_lock),
@@ -187,90 +219,90 @@ class EvmTransactionsImporter:
                 tx, receipt = cached.get(tx_hash, (None, None))
                 if tx is not None and receipt is not None:
                     accepted = self._accepted_rows(
-                        rows, tx, receipt.contract_address, receipt.status,
+                        rows, tx, receipt.contract_address, receipt.status, context.result,
                     )
                     tx_id = tx.db_id
                 elif (pair := fetched.get(tx_hash)) is not None:
                     accepted = rows
                     try:
-                        transaction, raw = self._validated_pair(tx_hash, pair, existing=tx)
-                        contract = raw['contractAddress']
+                        transaction, raw, contract_address = self._validated_pair(
+                            tx_hash, pair, existing=tx,
+                        )
                         accepted = self._accepted_rows(
                             rows=rows,
                             tx=transaction,
-                            contract=deserialize_evm_address(contract) if contract else None,
+                            contract=contract_address,
                             success=bool(raw['status']),
+                            result=context.result,
                         )
                         if len(accepted) == 0:
-                            self.result.fetched += 1
+                            context.result.fetched += 1
                             continue
-
-                        with self.db.conn.savepoint_ctx() as write_cursor:
-                            if tx is None:
-                                self.dbtx.add_transactions(
-                                    write_cursor, [transaction], relevant_address=None,
-                                )
-                            tx_id = self.dbtx.add_or_ignore_receipt_data(
-                                write_cursor, self.chain_id, raw,
-                            )
+                        _validate_receipt_log_values(raw['logs'])
                     except (
                             DeserializationError, KeyError, ValueError, TypeError, OverflowError,
-                            sqlcipher.IntegrityError,  # pylint: disable=no-member
                     ) as e:
                         log.warning(
                             'Invalid %s RPC response for %s: %s', self.chain_id, tx_hash, e,
                         )
-                        self._failed_lookup(tx_hash, accepted)
+                        self._failed_lookup(tx_hash, accepted, context.result)
                         continue
 
-                    self.result.fetched += 1
+                    if tx is None:
+                        self.dbtx.add_transactions(
+                            cursor, [transaction], relevant_address=None,
+                        )
+                    tx_id = self.dbtx.add_or_ignore_receipt_data(
+                        cursor, self.chain_id, raw,
+                    )
+                    context.result.fetched += 1
                 else:
-                    self._failed_lookup(tx_hash, rows)
+                    self._failed_lookup(tx_hash, rows, context.result)
                     continue
 
                 if len(accepted) == 0:
                     continue
 
-                self.parents[tx_hash] = accepted[0].timestamp
                 accepted_ids.append(tx_id)
-                cursor.execute(
-                    'INSERT OR IGNORE INTO evmtx_address_mappings(tx_id, address) VALUES (?, ?)',
-                    (tx_id, self.address),
-                )
-                new_mapping = cursor.rowcount == 1
+                batch_parents[tx_id] = (tx_hash, accepted[0].timestamp)
+                new_mapping = self.dbtx.add_address_mapping(cursor, tx_id, self.address)
                 new_internals = self._record_rows(
-                    cursor, tx_id, accepted, new_parent=new_mapping or receipt is None,
+                    cursor,
+                    tx_id,
+                    accepted,
+                    new_parent=new_mapping or receipt is None,
+                    result=context.result,
                 )
                 if new_mapping or new_internals:
                     redecode[tx_id] = tx_hash
 
             protected = self.dbtx.flag_transactions_for_redecoding(cursor, redecode, self.chain_id)
-            if accepted_ids:
-                # Persist the scope before releasing the lock. A background decoder can
-                # pick up the batch before this import, or retry it after a restart.
-                cursor.execute(
-                    'INSERT OR IGNORE INTO evm_tx_mappings(tx_id, value) '
-                    'SELECT identifier, ? FROM evm_transactions '
-                    f'WHERE identifier IN ({",".join("?" * len(accepted_ids))}) '
-                    'AND NOT EXISTS (SELECT 1 FROM evm_tx_mappings '
-                    'WHERE tx_id=evm_transactions.identifier AND value=?)',
-                    (TX_CSV_PENDING, *accepted_ids, TX_DECODED),
-                )
-            self.result.protected_hashes.extend(
+            # Persist the scope before releasing the lock. A background decoder can
+            # pick up the batch before this import, or retry it after a restart.
+            undecoded_ids = self.dbtx.mark_csv_pending_decoding(cursor, accepted_ids)
+            for tx_id in undecoded_ids:
+                tx_hash, timestamp = batch_parents[tx_id]
+                context.parents[tx_hash] = timestamp
+            context.result.protected_hashes.extend(
                 str(tx_hash) for tx_hash in hashes if tx_hash in protected
             )
 
-    def _failed_lookup(self, tx_hash: EVMTxHash, rows: list[ExplorerRow]) -> None:
-        self.result.failed_hashes.append(str(tx_hash))
+    def _failed_lookup(
+            self,
+            tx_hash: EVMTxHash,
+            rows: list[ExplorerRow],
+            result: EvmImportResult,
+    ) -> None:
+        result.failed_hashes.append(str(tx_hash))
         for row in rows:
-            self.result.files[row.file_index].failed += 1
+            result.files[row.file_index].failed += 1
 
     def _validated_pair(
             self,
             tx_hash: EVMTxHash,
             pair: tuple[EvmTransaction, dict[str, Any]],
             existing: EvmTransaction | None,
-    ) -> tuple[EvmTransaction, dict[str, Any]]:
+    ) -> tuple[EvmTransaction, dict[str, Any], ChecksumEvmAddress | None]:
         """Validate both RPC results before storing either part of a newly discovered parent."""
         tx, raw = pair
         # Before EIP-658 receipts carried a state root instead of a status. Match
@@ -294,6 +326,11 @@ class EvmTransactionsImporter:
         ):
             raise DeserializationError('Incomplete or mismatched transaction and receipt.')
 
+        deserialize_int_from_hex_or_int(raw.get('type', '0x0'), location='receipt data insertion')
+        contract_address = (
+            deserialize_evm_address(raw['contractAddress']) if raw['contractAddress'] else None
+        )
+
         if existing is not None:
             tx = existing
         if isinstance(tx, L2WithL1FeesTransaction):
@@ -305,7 +342,7 @@ class EvmTransactionsImporter:
             else:
                 read_integer(raw, 'l1Fee')  # reject a receipt which would leave the fee unresolved
 
-        return tx, raw
+        return tx, raw, contract_address
 
     def _accepted_rows(
             self,
@@ -313,13 +350,14 @@ class EvmTransactionsImporter:
             tx: EvmTransaction,
             contract: ChecksumEvmAddress | None,
             success: bool,
+            result: EvmImportResult,
     ) -> list[ExplorerRow]:
         accepted = []
         for row in rows:
-            report = self.result.files[row.file_index]
+            report = result.files[row.file_index]
             if row.block != tx.block_number or row.timestamp != tx.timestamp:
                 report.reject(row.line, 'Block or time does not match this chain.')
-            elif report.kind == 'transactions' and self.address not in (
+            elif row.kind == 'transactions' and self.address not in (
                 tx.from_address, tx.to_address, contract,
             ):
                 report.reject(row.line, 'The transaction does not involve the selected account.')
@@ -335,13 +373,19 @@ class EvmTransactionsImporter:
             tx_id: int,
             rows: list[ExplorerRow],
             new_parent: bool,
+            result: EvmImportResult,
     ) -> bool:
         """Count repeated internal transactions separately within each file."""
         changed = False
-        discovered: set[str] = set()
-        for file_index, entries in groupby(rows, key=attrgetter('file_index')):
-            report = self.result.files[file_index]
-            if report.kind == 'internal':
+        discovered: set[ExportKind] = set()
+        by_file: defaultdict[int, list[ExplorerRow]] = defaultdict(list)
+        for row in rows:
+            by_file[row.file_index].append(row)
+
+        for file_index, entries in by_file.items():
+            report = result.files[file_index]
+            kind = entries[0].kind
+            if kind == 'internal':
                 transfers: Counter[tuple[str, str, int]] = Counter(
                     row.transfer for row in entries if row.transfer is not None
                 )
@@ -352,11 +396,11 @@ class EvmTransactionsImporter:
             else:
                 # Several token logs can share a parent. All are discovered on its first
                 # import, and the receipt decoder determines the actual number of events.
-                count = sum(1 for _ in entries)
+                count = len(entries)
                 added = 0
-                if new_parent and report.kind not in discovered:
-                    added = 1 if report.kind == 'transactions' else count
-                    discovered.add(report.kind)
+                if new_parent and kind not in discovered:
+                    added = 1 if kind == 'transactions' else count
+                    discovered.add(kind)
                 report.imported += added
                 report.duplicates += count - added
 

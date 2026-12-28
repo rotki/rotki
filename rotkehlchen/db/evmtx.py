@@ -33,6 +33,7 @@ from rotkehlchen.chain.scroll.constants import SCROLL_GENESIS
 from rotkehlchen.chain.sonic.constants import SONIC_GENESIS
 from rotkehlchen.db.constants import (
     EXTRAINTERNALTXPREFIX,
+    TX_CSV_PENDING,
     TX_DECODED,
     TX_INTERNALS_QUERIED,
     TX_SPAM,
@@ -207,6 +208,22 @@ class DBEvmTx(DBCommonTx[ChecksumEvmAddress, EvmTransaction, EVMTxHash, EvmTrans
             self.db.pending_txs_tracker.mark_receipts_dirty(dirty_chain_id.to_blockchain())
         return newly_inserted
 
+    @staticmethod
+    def _get_tx_ids_with_mapping(
+            cursor: DBCursor,
+            tx_ids: Sequence[int],
+            value: int,
+    ) -> set[int]:
+        """Return the subset of transaction IDs that have the given mapping value."""
+        matched: set[int] = set()
+        for tx_id_chunk, placeholders in get_query_chunks(list(tx_ids)):
+            matched.update(row[0] for row in cursor.execute(
+                f'SELECT tx_id FROM evm_tx_mappings '
+                f'WHERE value=? AND tx_id IN ({placeholders})',
+                (value, *tx_id_chunk),
+            ))
+        return matched
+
     def flag_transactions_for_redecoding(
             self,
             write_cursor: DBCursor,
@@ -217,13 +234,7 @@ class DBEvmTx(DBCommonTx[ChecksumEvmAddress, EvmTransaction, EVMTxHash, EvmTrans
         if len(transactions) == 0:
             return set()
 
-        decoded_tx_ids: set[int] = set()
-        for tx_id_chunk, placeholders in get_query_chunks(list(transactions)):
-            decoded_tx_ids.update(row[0] for row in write_cursor.execute(
-                f'SELECT tx_id FROM evm_tx_mappings '
-                f'WHERE value=? AND tx_id IN ({placeholders})',
-                (TX_DECODED, *tx_id_chunk),
-            ))
+        decoded_tx_ids = self._get_tx_ids_with_mapping(write_cursor, list(transactions), TX_DECODED)  # noqa: E501
         if len(decoded_tx_ids) == 0:
             return set()
 
@@ -447,6 +458,37 @@ class DBEvmTx(DBCommonTx[ChecksumEvmAddress, EvmTransaction, EVMTxHash, EvmTrans
                 rows,
             )
         return len(rows)
+
+    @staticmethod
+    def add_address_mapping(
+            write_cursor: DBCursor,
+            tx_id: int,
+            address: ChecksumEvmAddress,
+    ) -> bool:
+        """Associate an EVM transaction with an address and return whether it is new."""
+        write_cursor.execute(
+            'INSERT OR IGNORE INTO evmtx_address_mappings(tx_id, address) VALUES (?, ?)',
+            (tx_id, address),
+        )
+        return write_cursor.rowcount == 1
+
+    @staticmethod
+    def mark_csv_pending_decoding(
+            write_cursor: DBCursor,
+            tx_ids: Sequence[int],
+    ) -> set[int]:
+        """Mark undecoded CSV-imported transactions pending and return their DB identifiers."""
+        if len(tx_ids) == 0:
+            return set()
+
+        decoded = DBEvmTx._get_tx_ids_with_mapping(write_cursor, tx_ids, TX_DECODED)
+        undecoded = {tx_id for tx_id in tx_ids if tx_id not in decoded}
+        if undecoded:
+            write_cursor.executemany(
+                'INSERT OR IGNORE INTO evm_tx_mappings(tx_id, value) VALUES (?, ?)',
+                [(tx_id, TX_CSV_PENDING) for tx_id in undecoded],
+            )
+        return undecoded
 
     def get_evm_internal_transactions(
             self,
