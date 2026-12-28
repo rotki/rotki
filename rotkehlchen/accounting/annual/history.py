@@ -1,6 +1,8 @@
 """Read the year's native history without running balance, matching or pricing tasks."""
+import json
 from collections import defaultdict
 from dataclasses import replace
+from hashlib import sha256
 from typing import TYPE_CHECKING, Final
 
 from rotkehlchen.accounting.annual.history_pairs import (
@@ -20,6 +22,7 @@ from rotkehlchen.db.filtering import HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.utils import get_query_chunks
 from rotkehlchen.errors.misc import InputError
+from rotkehlchen.history.events.structures.bank_transaction import BankTransactionEvent
 from rotkehlchen.history.events.structures.bitcoin_event import BitcoinEvent
 from rotkehlchen.history.events.structures.eth2 import EthDepositEvent, EthWithdrawalEvent
 from rotkehlchen.history.events.structures.onchain_event import OnchainEvent
@@ -118,13 +121,30 @@ def _movement(
     if event.amount == ZERO:
         return consolidation(event, key)
 
+    details: tuple[tuple[str, str], ...] = ()
+    bank_account = None
+    if isinstance(event, BankTransactionEvent):
+        data = event.extra_data or {}
+        if not all(
+                isinstance(data.get(field), str) and data[field]
+                for field in ('connection_identifier', 'bank_account_id')
+        ):
+            raise InputError(f'Missing bank account identity for event {event.identifier}.')
+        # Account IDs may be IBANs. Keep stable custody and payer evidence out of cleartext.
+        identity = json.dumps([data['connection_identifier'], data['bank_account_id']])
+        bank_account = f'bank-{sha256(identity.encode()).hexdigest()[:32]}'
+        details = (('bank', sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()),)
+    elif isinstance(event, OnchainEvent) and (event.address or event.counterparty):
+        details = ((str(event.address or ''), event.counterparty or ''),)
+
     source = destination = None
-    for bucket, direction in Bucket.from_event(
+    for native, direction in Bucket.from_event(
         event=event,
         single_exchange_labels=labels,
         swapped_asset_ids=native_assets,
         eigenpod_moves=eigenpod_moves,
     ):
+        bucket = native if bank_account is None else native._replace(location_label=bank_account)
         if direction == EventDirection.OUT:
             source = bucket
         else:
@@ -154,10 +174,7 @@ def _movement(
     return Movement(
         source_ids=(event.identifier,),
         source_keys=(key,),
-        source_details=(
-            ((str(event.address or ''), event.counterparty or ''),)
-            if isinstance(event, OnchainEvent) and (event.address or event.counterparty) else ()
-        ),
+        source_details=details,
         ref=f'{event.group_identifier}:{event.sequence_index}:{event.identifier}',
         timestamp=event.get_timestamp_in_sec(),
         amount=abs(event.amount),

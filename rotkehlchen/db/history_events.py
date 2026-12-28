@@ -50,6 +50,7 @@ from rotkehlchen.db.constants import (
     HistoryEventLinkType,
     HistoryMappingState,
 )
+from rotkehlchen.db.drivers.sqlite import REDACT_SQL_BINDINGS
 from rotkehlchen.db.filtering import (
     ALL_EVENTS_DATA_JOIN,
     EVENTS_BY_COUNTERPARTY_JOIN,
@@ -3209,7 +3210,13 @@ class DBHistoryEvents:
                         asset_cache=asset_cache,
                     )
             except (DeserializationError, UnknownAsset) as e:
-                log.error(f'Failed to deserialize history event {entry} due to {e!s}')
+                if REDACT_SQL_BINDINGS.get():
+                    log.error(
+                        'Failed to deserialize history event %s (%s)',
+                        entry[data_start_idx], type(e).__name__,
+                    )
+                else:
+                    log.error('Failed to deserialize history event %s due to %s', entry, e)
                 failed_to_deserialize = True
                 continue
 

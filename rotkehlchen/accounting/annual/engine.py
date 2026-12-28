@@ -13,8 +13,9 @@ from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.constants.assets import A_EUR
 from rotkehlchen.errors.misc import InputError
 from rotkehlchen.fval import FVal
+from rotkehlchen.history.forks import ASSET_FORKS, AssetFork, pending_forks
 
-from .adjustments import adjustments, insert_adjustments
+from .adjustments import adjustments, insert_adjustments, native_overlaps
 from .decisions import Decisions
 from .lots import AnnualLots
 from .opening import Opening, check_rollover, number, read_opening
@@ -31,7 +32,7 @@ if TYPE_CHECKING:
     from rotkehlchen.tasks.historical_balances import Bucket
 
 
-HISTORY_VERSION: Final = 3
+HISTORY_VERSION: Final = 4
 
 
 class _PendingSwap(NamedTuple):
@@ -112,6 +113,25 @@ class AnnualJournal:
                 self.lots.restore_acb_totals(pool, prior_cost.amount, prior_cost.carry)
                 entry['cost'] = serialize_quantity(prior_cost.carry)
 
+    def inherit_fork(self, fork: AssetFork) -> None:
+        """Inherit the parent's moving average before any activity at the split instant."""
+        for index, (source, child) in enumerate(fork.destinations(self.positions)):
+            if (amount := self.positions[source]) <= ZERO:
+                continue
+            pool = self.opening.pool(source.asset)
+            if (held := self.lots.amount_remaining(pool)) <= ZERO:
+                self.issue(f'fork:{fork.child}', f'Missing {pool} basis at the chain split.')
+                continue
+            self.apply(Movement(
+                ref=f'fork:{fork.child}:{index}',
+                timestamp=fork.timestamp // 1000,
+                amount=amount,
+                source=None,
+                destination=child,
+                category='chain split',
+                treatment='neutral',
+            ), quote=Quote(self.lots.basis_remaining(pool) / held, 'Fork basis'), generated=True)
+
     def _spend(self, movement: Movement, pool: str) -> tuple[FVal, FVal]:
         if (held := self.lots.amount_remaining(pool)) < movement.amount:
             self.issue(
@@ -170,10 +190,20 @@ class AnnualJournal:
             assert source is not None
             if (principal := self.positions[source]) <= ZERO:
                 self.issue(movement.ref, 'No recorded principal for this protocol withdrawal.')
-            elif principal < amount:
-                movement = replace(movement, amount=principal)
-                excess = adjust_units(amount, principal, remove=True)
-                amount = principal
+            else:
+                if (
+                    (receipt := self.receipts.balance(source)) is not None and
+                    receipt[0] == movement.wrapped_asset and receipt[1] is not None and
+                    movement.wrapped_amount is not None and
+                    ZERO < movement.wrapped_amount < receipt[1]
+                ):
+                    principal = principal * movement.wrapped_amount / receipt[1]
+                    if amount < principal:
+                        self.issue(movement.ref, 'Reconcile the unrecovered share of principal.')
+                if principal < amount:
+                    movement = replace(movement, amount=principal)
+                    excess = adjust_units(amount, principal, remove=True)
+                    amount = principal
 
         if treatment == 'receipt_units':
             account, delta = self.receipts.adjust_shares(movement)
@@ -522,6 +552,7 @@ def replay(
         end: int,
         *,
         previous: dict[str, Any] | None = None,
+        ignored_assets: set[str] | None = None,
 ) -> dict[str, Any]:
     """Freeze quotes before replay. Preserve native ordering within each timestamp."""
     if (threshold := number(inputs.get('threshold', '0.05'), 'threshold')) > ONE:
@@ -536,12 +567,13 @@ def replay(
     corrections = (
         list(adjustments(data, opening)) if (data := inputs.get('adjustments_csv')) else []
     )
-    overlaps: dict[str, str] = {}
+    overlaps = native_overlaps(legs, corrections)
     if entries := inputs.get('kusama'):
         from .kusama import check_kusama_duplicates, kusama_movements
 
         imported = kusama_movements(entries=entries, start=start, end=end)
-        overlaps = check_kusama_duplicates(imported=imported, existing=legs + corrections)
+        for ref, original in check_kusama_duplicates(imported, legs + corrections).items():
+            overlaps[ref] = {original}
         legs.extend(imported)
         if not corrections:
             legs.sort(key=lambda leg: leg.timestamp)
@@ -581,6 +613,14 @@ def replay(
             keys.add((pool, leg.timestamp))
         keys.add((pool, end))
 
+    forks = [
+        fork for fork in pending_forks(start * 1000, ignored_assets or set())
+        if fork.timestamp < end * 1000
+    ]
+    for fork in forks:
+        if (opening.pool(fork.parent), end) in keys:
+            keys.add((opening.pool(fork.child), end))
+
     book = AnnualJournal(
         opening=opening,
         prices=load_quotes(keys, prices),
@@ -598,14 +638,21 @@ def replay(
     replaced: set[str] = set()
     for correction in corrections:
         ref = correction.ref
+        matches = overlaps.get(ref, set())
         if correction.additional:
-            if ref not in overlaps:
-                raise InputError('An additional posting needs an exact Kusama match.')
-        elif ref in overlaps and ref not in excluded:
-            original = overlaps[ref]
-            if original not in excluded or original in replaced:
-                book.issue(ref, f'Correction duplicates {original}. Exclude one entry.')
-            replaced.add(original)
+            if correction.matched_ref not in matches:
+                raise InputError('An additional posting needs an exact match via after_ref.')
+        elif matches and ref not in excluded:
+            available = (matches & excluded) - replaced
+            if correction.matched_ref in available:
+                replaced.add(correction.matched_ref)
+            elif not correction.matched_ref and len(matches) == len(available) == 1:
+                replaced.update(available)
+            else:
+                book.issue(
+                    ref, f'Correction duplicates {min(matches)}. Exclude one entry or '
+                    'confirm a separate posting with after_ref and additional=true.',
+                )
     book.seed(start)
     opening_changes = None
     if 'opening_change_reason' in inputs:
@@ -613,6 +660,8 @@ def replay(
             raise InputError('An adjusted opening needs an approved prior close')
         opening_changes = book.opening_changes(inputs['parent_id'], previous)
     for movement, decision in zip(legs, resolved, strict=True):
+        while forks and forks[0].timestamp <= movement.timestamp * 1000:
+            book.inherit_fork(forks.pop(0))
         checkpoint()
         leg = book.receipts.attribute(movement)
         if leg.manual_price is not None:
@@ -625,6 +674,9 @@ def replay(
             book.missing_prices.add((opening.pool(leg.bucket.asset), leg.timestamp))
             book.issue(leg.ref, 'Missing price for invoice settlement.')
         book.apply(leg, decisions.reconcile(leg, decision, quote.price), quote)
+
+    for fork in forks:
+        book.inherit_fork(fork)
 
     decisions.check_references()
     report = book.close(valuation, end)
@@ -647,6 +699,9 @@ def _digest(
         *,
         include_payments: bool = False,
         version: int = HISTORY_VERSION,
+        start: int,
+        end: int,
+        ignored: set[str],
 ) -> str:
     """Include effective amounts, order, treatments and notes used by classification rules."""
     digest = sha256()
@@ -666,6 +721,11 @@ def _digest(
             # Keep the original fingerprint for revisions without external receipt matches.
             attributes.pop('payment_tx', None)
         digest.update(json.dumps(attributes, default=serialize_quantity, sort_keys=True).encode())
+    if version >= 4:
+        # Even with no events, ignored children change which split positions are inherited.
+        for fork in ASSET_FORKS:
+            if start * 1000 <= fork.timestamp < end * 1000:
+                digest.update(json.dumps(sorted(ignored & {fork.parent, fork.child})).encode())
     return digest.hexdigest()
 
 
@@ -680,9 +740,10 @@ def history_digest(
     from .history import iter_movements
 
     start, end = year_bounds(year)
+    ignored: set[str] = set()
     return _digest(iter_movements(
-        database, start, end, principal_protocols=principal_protocols,
-    ), include_payments=include_payments, version=version)
+        database, start, end, principal_protocols=principal_protocols, ignored_assets=ignored,
+    ), include_payments=include_payments, version=version, start=start, end=end, ignored=ignored)
 
 
 def calculate(
@@ -706,15 +767,30 @@ def calculate(
         opening.discrepancies.append(
             f'Opening inventory includes ignored asset {asset}. Unignore it before closing.',
         )
-    return replay(
+    report = replay(
         opening=opening,
         movements=legs,
         inputs=inputs,
         start=start,
         end=end,
         previous=previous,
-    ) | {
-        'opening_assets': sorted(assets),
-        'history_digest': _digest(legs, include_payments=bool(inputs.get('payments'))),
+        ignored_assets=ignored,
+    )
+    closing_pools = {row['pool'] for row in report['positions']}
+    closing = closing_pools | {
+        asset for asset, pool in opening.pools.items() if pool in closing_pools
+    }
+    closing.update(row['receipt_asset'] for row in report['positions'] if 'receipt_asset' in row)
+    for asset in sorted((closing - assets) & ignored):
+        report['issues'].append({
+            'ref': f'close:{asset}', 'blocking': True,
+            'message': f'Closing inventory includes ignored asset {asset}. Unignore it first.',
+        })
+    return report | {
+        'opening_assets': sorted(assets | closing),
+        'history_digest': _digest(
+            legs, include_payments=bool(inputs.get('payments')), start=start, end=end,
+            ignored=ignored,
+        ),
         'history_version': HISTORY_VERSION,
     }

@@ -773,7 +773,7 @@ def approve_revision(
     _restore_history_checks(detail['report'], checks)
     checks.append(HistoryCheck.from_revision(detail))
     if checks[-1].version != engine.HISTORY_VERSION:
-        raise AnnualCloseConflict('Recalculate this draft to verify transaction references.')
+        raise AnnualCloseConflict('Recalculate this draft to verify the current accounting rules.')
 
     with _verified_write(database, access, checks) as cursor:
         if (current := _revision_row(cursor, identifier)) != row:
@@ -795,7 +795,7 @@ def approve_revision(
                     "SELECT value FROM multisettings WHERE name='ignored_asset'",
                 )
         ):
-            raise AnnualCloseConflict('Opening inventory includes an ignored asset.')
+            raise AnnualCloseConflict('Annual inventory includes an ignored asset.')
         cursor.execute(
             'UPDATE annual_close_revisions SET approved=1 WHERE identifier=? AND approved=0',
             (identifier,),

@@ -16,24 +16,35 @@ from rotkehlchen.accounting.annual.service import (
 )
 from rotkehlchen.accounting.cost_basis.pools import ASSET_MOVEMENT_TRANSIT_LOCATION
 from rotkehlchen.api.v1.schemas import AnnualCloseCalculateSchema
+from rotkehlchen.banks.normalization import (
+    BankTransaction,
+    BankTransactionKind,
+    BankTransactionSide,
+    bank_transaction_to_event,
+)
 from rotkehlchen.constants import ONE
-from rotkehlchen.constants.assets import A_ETH, A_KSM, A_WETH
+from rotkehlchen.constants.assets import A_CETH, A_ETH, A_EUR, A_KSM, A_WETH
 from rotkehlchen.db.constants import HistoryEventLinkType
+from rotkehlchen.db.drivers.sqlite import REDACT_SQL_BINDINGS
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.settings import ModifiableDBSettings
+from rotkehlchen.errors.misc import InputError
+from rotkehlchen.fval import FVal
 from rotkehlchen.history.events.structures.base import HistoryEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
-from rotkehlchen.locations.constants import LOCATION_ARBITRUM_ONE, LOCATION_KUSAMA
+from rotkehlchen.locations.constants import LOCATION_ARBITRUM_ONE, LOCATION_BANKS, LOCATION_KUSAMA
 from rotkehlchen.tasks.historical_balances import process_historical_balances
 from rotkehlchen.tests.unit.accounting.test_annual_history import TEST_ADDR1, _event, _link, _store
 from rotkehlchen.tests.unit.accounting.test_annual_kusama import _entry
 from rotkehlchen.tests.unit.accounting.test_annual_payments import EVM_TX, _selection
 from rotkehlchen.tests.utils.annual_close import ANNUAL_CLOSE_MARKS
 from rotkehlchen.tests.utils.ethereum import TEST_ADDR2
+from rotkehlchen.tests.utils.factories import make_evm_tx_hash
 from rotkehlchen.types import TimestampMS, deserialize_evm_tx_hash
 
 if TYPE_CHECKING:
     from rotkehlchen.db.dbhandler import DBHandler
+    from rotkehlchen.history.events.structures.bank_transaction import BankTransactionEvent
 
 pytestmark = [
     *ANNUAL_CLOSE_MARKS,
@@ -589,3 +600,152 @@ def test_kusama_replacement_requires_exclusion(database: DBHandler) -> None:
     }])
     assert fixed['total_pnl'] == '20'
     assert fixed['report']['positions'][0]['amount'] == '1'
+
+
+def test_native_correction_overlap(database: DBHandler) -> None:
+    correction = (
+        'timestamp,location,address,protocol,asset,amount,direction,price,category,treatment,'
+        'reason,after_ref,additional\n'
+        f'1,ethereum,{TEST_ADDR1},,ETH,2,in,2000,grant,income,Missing grant,'
+    )
+    first = _approve(database, adjustments_csv=correction + ',')
+    identifier, = _store(database, _event('grant', subtype=HistoryEventSubType.GRANT, amount='2'))
+    inputs = {'compare_to': first['identifier'], 'prices': [_quote(1)]}
+    duplicate = _draft(database, adjustments_csv=correction + ',', **inputs)
+    assert 'Correction duplicates' in duplicate['report']['issues'][0]['message']
+    with pytest.raises(AnnualCloseConflict, match='blocking'):
+        approve_revision(database, duplicate['identifier'])
+
+    ref = f'grant:0:{identifier}'
+    replacement = _approve(database, adjustments_csv=correction + ',', overrides=[{
+        'ref': ref, 'treatment': 'exclude', 'reason': 'Replaced by statement',
+    }], **inputs)
+    assert replacement['total_pnl'] == first['total_pnl'] == '4000'
+    assert _approve(
+        database, adjustments_csv=f'{correction}{ref},true', **inputs,
+    )['total_pnl'] == '8000'
+
+
+def test_split_inventory_across_empty_years(database: DBHandler) -> None:
+    parent = _approve(
+        database, year=2017,
+        positions_csv='location,address,asset,amount,eur cost basis\nkraken,acct,BTC,3,200',
+        costs_csv='asset,avg cost,original avg cost,amount,depreciated\nBTC,200,200,3,false',
+    )
+    assert {row['asset'] for row in parent['report']['positions']} == {'BTC', 'BCH'}
+    child = _approve(database, year=2018, parent_id=parent['identifier'])
+    assert {row['asset']: row['carry'] for row in child['report']['pools']} == {
+        'BTC': '600', 'BCH': '600', 'BSV': '600',
+    }
+    assert parent['total_pnl'] == child['total_pnl'] == '0'
+
+
+def test_partial_vault_redemption_yield(database: DBHandler) -> None:
+    for group, at, amount, shares in (
+            ('deposit', 1000, '100', '10'), ('partial', 2000, '60', '5'),
+            ('rest', 31536001000, '60', '5'),
+    ):
+        deposit = group == 'deposit'
+        _store(database, _event(
+            group, HistoryEventType.DEPOSIT if deposit else HistoryEventType.SPEND,
+            HistoryEventSubType.DEPOSIT_FOR_WRAPPED if deposit else HistoryEventSubType.RETURN_WRAPPED,  # noqa: E501
+            asset=A_ETH if deposit else A_CETH, amount=amount if deposit else shares,
+            at=at, tx_ref=(tx_hash := make_evm_tx_hash()), counterparty='lender',
+        ), _event(
+            group, HistoryEventType.RECEIVE if deposit else HistoryEventType.WITHDRAWAL,
+            HistoryEventSubType.RECEIVE_WRAPPED if deposit else HistoryEventSubType.REDEEM_WRAPPED,
+            asset=A_CETH if deposit else A_ETH, amount=shares if deposit else amount,
+            at=at, tx_ref=tx_hash, counterparty='lender', index=1,
+        ))
+    first = _approve(
+        database, **_opening(100), principal_protocols=['lender'], prices=[_quote(2, '1000')],
+    )
+    assert first['total_pnl'] == '10000'
+    assert first['report']['positions'][1]['amount'] == '50'
+    assert first['report']['positions'][1]['receipt_amount'] == '5'
+    second = _approve(
+        database, year=1971, parent_id=first['identifier'], principal_protocols=['lender'],
+        prices=[_quote(31536001)],
+    )
+    assert second['total_pnl'] == '20000'
+    assert second['report']['positions'][0]['amount'] == '120'
+
+
+def test_ignored_closing_pool(database: DBHandler) -> None:
+    _store(database, _event('grant', subtype=HistoryEventSubType.GRANT, asset=A_WETH))
+    inputs = {'prices': [_quote(1)], 'mappings': [{'asset': A_WETH.identifier, 'pool': 'ETH'}]}
+    first = _draft(database, **inputs)
+    with database.user_write() as cursor:
+        database.add_to_ignored_assets(write_cursor=cursor, asset=A_ETH)
+    with pytest.raises(AnnualCloseConflict, match='ignored asset'):
+        approve_revision(database, first['identifier'])
+    issue, = _draft(database, **inputs)['report']['issues']
+    assert issue['blocking'] and 'Closing inventory includes ignored asset ETH' in issue['message']
+
+
+def _bank_event(account: str, fee: bool = False) -> BankTransactionEvent:
+    return bank_transaction_to_event(
+        transaction=BankTransaction(
+            source_id=f'source-{account}', account_id=account,
+            timestamp=TimestampMS(2000 if fee else 1000),
+            asset=A_EUR.resolve_to_asset_with_oracles(), amount=FVal(100),
+            side=BankTransactionSide.DEBIT if fee else BankTransactionSide.CREDIT,
+            kind=BankTransactionKind.FEE if fee else BankTransactionKind.TRANSFER,
+            counterparty_account='IBAN-A', reference='ABC',
+        ),
+        location=LOCATION_BANKS, location_label='Operating', source_label='Test',
+        connection_identifier='connection',
+    )
+
+
+def test_separate_bank_custody(database: DBHandler) -> None:
+    identifier, _ = _store(database, (event := _bank_event('A')), _bank_event('B', fee=True))
+    draft = _draft(database, overrides=[{
+        'ref': f'{event.group_identifier}:0:{identifier}',
+        'reason': 'Grant', 'treatment': 'income',
+    }])
+    assert 'Negative EUR position' in draft['report']['issues'][0]['message']
+    assert {p['amount'] for p in draft['report']['positions']} == {'100', '-100'}
+    with pytest.raises(AnnualCloseConflict, match='blocking'):
+        approve_revision(database, draft['identifier'])
+
+
+def test_bank_invoice_evidence(database: DBHandler) -> None:
+    identifier, = _store(database, (event := _bank_event('A')))
+    settlement = {
+        'invoice': 'ABC', 'ref': f'{event.group_identifier}:0:{identifier}',
+        'date': '1970-01-01', 'currency': 'EUR', 'amount': '100', 'booked_eur': '100',
+        'fee_booked': False,
+    }
+    first = _approve(database, settlements=[settlement])
+    assert 'IBAN-A' not in str(first['report'])
+    assert _approve(database, year=1971, parent_id=first['identifier'])['report']['positions'] == (
+        first['report']['positions']
+    )
+    draft = _draft(database, settlements=[settlement])
+    with database.user_write() as cursor:
+        cursor.execute(
+            "UPDATE history_events SET extra_data=json_set(extra_data, "
+            "'$.counterparty_account', 'IBAN-B') WHERE identifier=?", (identifier,),
+        )
+    with pytest.raises(AnnualCloseConflict, match='History has changed'):
+        approve_revision(database, draft['identifier'])
+    issue, = _draft(database, settlements=[settlement])['report']['issues']
+    assert issue['blocking'] and 'invoice review reason' in issue['message']
+    _approve(database, settlements=[settlement | {'review_reason': 'Verified payer'}])
+
+
+def test_private_deserialization_error(
+        database: DBHandler,
+        caplog: pytest.LogCaptureFixture,
+) -> None:
+    identifier, = _store(database, _event('badrow'))
+    with database.user_write() as cursor:
+        cursor.execute(
+            "UPDATE history_events SET amount='bad', notes='CONFIDENTIAL-MARKER' "
+            "WHERE identifier=?", (identifier,),
+        )
+    with REDACT_SQL_BINDINGS.set(True), pytest.raises(InputError):
+        _draft(database)
+    assert 'Failed to deserialize history event' in caplog.text
+    assert 'CONFIDENTIAL-MARKER' not in caplog.text

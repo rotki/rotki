@@ -843,3 +843,15 @@ def test_kusama_processing_honors_cancellation(stage: str) -> None:
 
     with pytest.raises(TaskCancelledError, match='stop'):
         Context().run(run_cancellable, token, cancel_during_processing)
+
+
+@pytest.mark.parametrize('reverse', [True, False])
+def test_conflicting_transfer_success(reverse: bool) -> None:
+    files = [
+        {'kind': 'extrinsics', 'csv': _EXTRINSICS +
+            f'7-1,{_DATE},7,{_HASH},Failed,transfer,0.1,0'},
+        {'kind': 'transfers', 'csv': _TRANSFERS.rstrip() + ',Status\n' +
+            f'7-1,{_HASH},{_DATE},{_ADDRESS},{_OTHER},5,0.1,Success'},
+    ]
+    with pytest.raises(InputError, match='Conflicting Kusama transfer'):
+        preview_kusama(files[::-1] if reverse else files, _START, _END, _ADDRESS)

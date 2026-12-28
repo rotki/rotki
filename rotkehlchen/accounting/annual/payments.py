@@ -110,6 +110,8 @@ def _external_ids(data: str, column: str) -> Iterator[str]:
             for value in row[index].split(';'):
                 checkpoint()
                 yield value.strip()
+                if '?' in value or '#' in value:
+                    break
     except csv.Error:
         raise InputError('Invalid payment CSV. Check the quoting and field lengths.') from None
 

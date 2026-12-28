@@ -206,6 +206,7 @@ class _Transfer(NamedTuple):
     amount: FVal
     fee: FVal
     event: _Index | None
+    explicit_success: bool
 
 
 @dataclass
@@ -235,6 +236,7 @@ class _Transaction:
             transfer = _Transfer(
                 _address(row['From']), _address(row['To']),
                 _amount(row['Amount'], line), fee, event,
+                any(_column_name(name) in _STATUS_COLUMNS for name in row),
             )
             if self.transfer is None:
                 self.transfer = transfer
@@ -264,6 +266,8 @@ class _Transaction:
                 'relay', 'grant', address, reference, self.timestamp, earned, self.index,
             ))
         if transfer is not None:
+            if transfer.explicit_success and extrinsic is not None and not extrinsic.success:
+                raise InputError('Conflicting Kusama transfer and extrinsic statuses.')
             sending = transfer.sender == address
             if sending:
                 if extrinsic is not None and fee != transfer.fee:

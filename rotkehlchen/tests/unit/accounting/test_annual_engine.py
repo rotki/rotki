@@ -654,7 +654,8 @@ def test_mapped_interest_and_payment_from_lender() -> None:
 @pytest.mark.parametrize(('quantity', 'receipt', 'error'), [
     ('80', '10', 'unrecovered principal'),
     ('110', '11', 'exceeds the recorded'),
-    ('110', '9', 'tokens remain'),
+    ('110', '9', ''),
+    ('79', '8', 'unrecovered share'),
     ('80', '8', ''),
     ('110', '10', ''),
 ])
@@ -686,7 +687,11 @@ def test_vault_share_rollover(quantity: str, receipt: str, error: str) -> None:
         assert second['issues'][0]['blocking']
     else:
         assert second['issues'] == []
-        if receipt == '8':
+        if receipt == '9':
+            assert second['positions'][0]['receipt_amount'] == '1'
+            assert second['positions'][0]['amount'] == '10'
+            assert second['event_pnl'] == '20'
+        elif receipt == '8':
             assert second['positions'][0]['receipt_amount'] == '2'
             assert second['positions'][0]['amount'] == '20'
         else:

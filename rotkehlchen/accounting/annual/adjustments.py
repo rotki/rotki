@@ -15,6 +15,8 @@ from .types import Movement
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+    from rotkehlchen.fval import FVal
+
     from .opening import Opening
 
 _TREATMENTS: Final = {
@@ -100,6 +102,32 @@ def adjustments(data: str, opening: Opening) -> Iterator[Movement]:
 
     if pairs:
         raise InputError(f'Missing incoming trades for {", ".join(sorted(pairs))}')
+
+
+def native_overlaps(
+        legs: list[Movement],
+        corrections: list[Movement],
+) -> dict[str, set[str]]:
+    """Match actual custody effects, including either side of a native transfer."""
+    if not corrections:
+        return {}
+
+    def effects(leg: Movement) -> Iterator[tuple[int, Bucket, FVal, bool]]:
+        if leg.source is not None:
+            yield leg.timestamp, leg.source, leg.amount, True
+        if leg.destination is not None:
+            yield leg.timestamp, leg.destination, leg.amount, False
+
+    candidates: defaultdict[tuple[int, Bucket, FVal, bool], set[str]] = defaultdict(set)
+    for correction in corrections:
+        for effect in effects(correction):
+            candidates[effect].add(correction.ref)
+    matches: defaultdict[str, set[str]] = defaultdict(set)
+    for leg in legs:
+        for effect in effects(leg):
+            for ref in candidates.get(effect, ()):
+                matches[ref].add(leg.ref)
+    return matches
 
 
 def insert_adjustments(legs: list[Movement], corrections: list[Movement]) -> list[Movement]:

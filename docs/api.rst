@@ -15307,7 +15307,9 @@ asynchronous tasks.
 
    The selected column accepts a supported transaction explorer URL or an explicit
    ``location:transaction`` identifier, with semicolons between multiple IDs in a
-   cell. EVM hashes start with ``0x``, Bitcoin and Bitcoin Cash IDs use bare hex,
+   cell. Put links with a query or fragment last or on a separate row. Everything
+   after the first ``?`` or ``#`` in an item is private metadata through the end
+   of that cell, including any semicolons. EVM hashes start with ``0x``, Bitcoin and Bitcoin Cash IDs use bare hex,
    and Solana signatures are case-sensitive. The lookup uses local history.
 
    The configured backend receives the entire request, even for a preview.
@@ -15402,8 +15404,16 @@ asynchronous tasks.
    Linked closes check both database IDs and transaction or group references with
    their sequence numbers. Kusama rewards are identified by network and event
    index. Reimporting a posting from a linked year can therefore block approval.
-   A profile that ignores an asset in the opening inventory or its mapped pool
-   must restore it before approval. A verified transfer spanning the year boundary
+   Restore ignored opening or closing assets, their mapped pools and outstanding
+   receipt tokens before approval. A bank position uses a stable ``bank-`` account
+   fingerprint in the address column. Copy this value into any opening or correction
+   for that account. It is derived from the connection and account identifiers.
+   Separate accounts at the same bank retain independent custody balances.
+
+   Chain splits create a neutral acquisition at the parent's moving average
+   immediately before events at the split time. The historical balance fork
+   rules determine the destination, including existing pre-split BCH history.
+   A verified transfer spanning the year boundary
    carries the departing units in transit until the matching arrival. A linked
    position retains the verified ``arrival_timestamp`` through intervening
    years. Opening CSVs alone cannot establish a future arrival. Validator
@@ -15500,7 +15510,10 @@ asynchronous tasks.
    it is rejected unless ``after_ref`` names that exact imported entry's ``ref``.
    Exclude the original before booking a replacement. For a genuinely separate
    posting with the same details, explicitly set the optional CSV field
-   ``additional`` to ``true``. This flag requires an exact Kusama match.
+   ``additional`` to ``true``. The same overlap check applies to native history
+   with the same timestamp, custody bucket, amount and direction. An additional
+   posting must name the matching ``after_ref``. A single excluded native match
+   can be replaced without an anchor.
 
    Both reviewed lists can be included in one calculation. They apply only to
    this year. A subsequent year's opening carries forward the resulting balances
@@ -15537,7 +15550,7 @@ asynchronous tasks.
    :reqjson string[optional] same_pool_swap: Swaps within one pool realize zero PnL. The default ``carry`` transfers the outgoing cost basis to the incoming units. With ``market``, the receipt price sets their cost basis.
    :reqjson string[optional] threshold: Fraction from ``"0"`` to ``"1"`` for the write-down threshold. Defaults to ``"0.05"`` (5 percent).
    :reqjson list[optional] mappings: Each record maps a native identifier or imported symbol in ``asset`` to a canonical rotki identifier in ``pool``. Each source can appear once.
-   :reqjson list[optional] principal_protocols: Unique, nonblank counterparty identifiers. Book supported paired and direct protocol deposits and redemptions as principal. A withdrawal above principal creates a separate yield entry. Outstanding shares without principal or exhausted shares with principal require reconciliation. Defaults to an empty list.
+   :reqjson list[optional] principal_protocols: Unique, nonblank counterparty identifiers. Book supported paired and direct protocol deposits and redemptions as principal. For a known single share balance, a partial redemption releases principal in proportion to shares returned. A shortfall requires reconciliation. Proceeds above the released principal create a separate yield entry. Outstanding shares without principal or exhausted shares with principal require reconciliation. Defaults to an empty list.
    :reqjson list[optional] prices: Each record has ``asset``, integer ``timestamp``, non-negative decimal string ``price`` and ``reason``. Supply one EUR price per asset and timestamp within the year. For the closing quote use exactly midnight on January 1 of the following year.
    :reqjson string[optional] prices_csv: Bulk EUR quotes as CSV text with columns ``asset,timestamp,price,reason``. May accompany ``prices``. Asset and timestamp pairs must be unique across both sources.
    :reqjson list[optional] rules: Each record has non-empty, trimmed strings ``category``, ``contains``, ``treatment`` and ``reason``. Category and the substring in the event notes match case-insensitively. Choose ``income``, ``expense``, ``payment``, ``neutral``, ``exclude``, ``grant``, ``donation`` or ``invoiced``. Resolve overlapping matches with an explicit override.
@@ -15564,8 +15577,10 @@ asynchronous tasks.
    digest using the same ``principal_protocols`` selection. This includes transaction
    references and counterparty evidence for native onchain events. The journal
    stores available address and counterparty pairs in ``source_details``.
-   Approval also checks the linked history again.
-   Recalculate drafts that predate ``history_version`` 3 or whose same-year
+   Bank rows include a fingerprint of the bank transaction metadata in that
+   evidence. A changed payer requires a new invoice review. Approval also checks
+   the linked history again.
+   Recalculate drafts that predate ``history_version`` 4 or whose same-year
    approval has changed. Each linked opening must
    still reference the highest approved ID for its year. If a prior year changes,
    recalculate the affected years in order, starting with the first one that used

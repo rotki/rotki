@@ -344,3 +344,11 @@ def test_payment_cancellation(selection: dict[str, Any]) -> None:
         pytest.raises(TaskCancelledError),
     ):
         confirmed_payments([RECEIPT], [selection])
+
+
+@pytest.mark.parametrize('separator', ['?', '#'])
+def test_private_url_metadata(separator: str) -> None:
+    assert preview_payments(
+        [RECEIPT],
+        f'External ID\nhttps://etherscan.io/tx/{EVM_TX}{separator}memo;bitcoin:{BTC_TX}',
+    ) == preview_payments([RECEIPT], f'External ID\nethereum:{EVM_TX}')

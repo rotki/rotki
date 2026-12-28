@@ -134,7 +134,11 @@ Annual close checks for duplicate postings within a year and across linked
 years. Kusama reward identity uses the network and event index. Linked transit
 positions retain the verified ``arrival_timestamp``. Adjusted openings record
 ``reconciled_history`` so later edits to earlier years still require review.
-Ignored opening assets block approval. Generated profit adjustments require
+Ignored opening and closing assets block approval. Chain splits inherit the
+parent pool's moving average before same-time events. A partial redemption of
+a single known vault share balance releases proportional principal. Bank
+custody uses stable account fingerprints. A change to the payer's account
+requires another settlement review. Generated profit adjustments require
 individual review. Each component of a converted cached quote must be finite,
 positive and within the supported magnitude.
 
@@ -143,7 +147,13 @@ without ``compare_to``. Reconfirm changed payment selections from a fresh
 preview. Provide a new ``review_reason`` to reconfirm an invoice after its
 source changes. The settlement CSVs include this optional field. Native
 counterparty evidence is included in ``source_details`` and the history digest.
-Recalculate drafts created before ``history_version`` 3 or before an intervening
+A correction overlapping a native movement requires exclusion of one entry
+or an explicit ``after_ref`` with ``additional=true``. Conflicting Kusama transfer
+and extrinsic outcomes fail preview. Payment CSV clients should place links
+with query strings or fragments last in the cell. The remainder of the cell
+after ``?`` or ``#`` is private URL metadata.
+
+Recalculate drafts created before ``history_version`` 4 or before an intervening
 same-year approval. Approval retries concurrent writes outside the writer
 and returns HTTP 409 after three unstable attempts. Disabling annual close
 revokes pending downloads and task outcomes even after re-enabling it.
