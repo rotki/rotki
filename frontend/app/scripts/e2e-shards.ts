@@ -499,6 +499,12 @@ function splitArguments(): { own: string[]; forwarded: string[] } {
     : { own: argv.slice(0, separator), forwarded: argv.slice(separator + 1) };
 }
 
+/** cac matches boolean options by camelCase name before deciding whether to consume a spec path. */
+function normalizeBooleanFlag(arg: string): string {
+  return arg.replace(/^--skip-build(?==|$)/, '--skipBuild')
+    .replace(/^--reset-template(?==|$)/, '--resetTemplate');
+}
+
 const { own, forwarded } = splitArguments();
 const cli = cac();
 
@@ -518,4 +524,4 @@ cli.command('[...specs]', 'Run the e2e suite as parallel shards')
   });
 
 cli.help();
-cli.parse([process.argv[0], process.argv[1], ...own]);
+cli.parse([process.argv[0], process.argv[1], ...own.map(normalizeBooleanFlag)]);
