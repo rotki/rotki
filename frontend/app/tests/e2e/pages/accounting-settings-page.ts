@@ -51,16 +51,16 @@ export class AccountingSettingsPage {
       .toStrictEqual([eventType]);
   }
 
-  /**
-   * Waits until a rule of this event type is on the page.
-   *
-   * Polled rather than read once: the table keeps showing the previous filter's rules until the
-   * next response lands, so a single read after clearing a filter can still see them.
-   */
-  async expectEventTypePresent(eventType: string): Promise<void> {
-    await expect
-      .poll(async () => this.visibleEventTypes(), { timeout: TIMEOUT_MEDIUM })
-      .toContain(eventType);
+  /** A seeded rule may be on a later page once the default rules have loaded. */
+  async expectUnfilteredRules(): Promise<void> {
+    const response = await this.page.waitForResponse(response =>
+      response.url().endsWith('/accounting/rules') && response.request().method() === 'POST');
+    expect(response.request().postDataJSON()).not.toHaveProperty('event_types');
+    const { result } = await response.json();
+    expect(result.entries_found).toBeGreaterThan(1);
+    expect(result.entries_found).toBe(result.entries_total);
+    await expect(this.rulesTable.getByText(`of ${result.entries_found}`, { exact: true }).first())
+      .toBeVisible({ timeout: TIMEOUT_MEDIUM });
   }
 
   /**
