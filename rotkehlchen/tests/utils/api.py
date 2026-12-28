@@ -1,4 +1,3 @@
-import os
 import platform
 import sys
 import threading
@@ -7,7 +6,6 @@ import traceback
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
 
-import psutil
 import requests
 from flask import url_for
 
@@ -16,7 +14,7 @@ from rotkehlchen.api.server import APIServer
 from rotkehlchen.errors.cause import FailureCause
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterator, Sequence
 
     from rotkehlchen.rotkehlchen import Rotkehlchen
 
@@ -24,23 +22,6 @@ if platform.system() == 'Darwin':
     ASYNC_TASK_WAIT_TIMEOUT = 60
 else:
     ASYNC_TASK_WAIT_TIMEOUT = 50
-
-
-def _wait_for_listening_port(
-        port_number: int, tries: int = 10, sleep: float = 0.1, pid: int | None = None,
-) -> None:
-    if pid is None:
-        pid = os.getpid()
-    for _ in range(tries):
-        time.sleep(sleep)
-        # macOS requires root access for the connections api to work
-        # so get connections of the current process only
-        connections = psutil.Process(pid).net_connections()
-        for conn in connections:
-            if conn.status == 'LISTEN' and conn.laddr[1] == port_number:
-                return
-
-    raise RuntimeError(f'{port_number} is not bound')
 
 
 def create_api_server(
@@ -58,11 +39,6 @@ def create_api_server(
         ws_ping_interval=None,
         ws_ping_timeout=None,
     )
-
-    # Fixes flaky test, where requests are done prior to the server initializing
-    # the listening socket.
-    # https://github.com/raiden-network/raiden/issues/389#issuecomment-305551563
-    _wait_for_listening_port(rest_port_number)
     return api_server
 
 
@@ -207,6 +183,19 @@ def _async_task_timeout_message(server: APIServer, task_id: int) -> str:
     return '\n'.join(details)
 
 
+def _task_poll_attempts(timeout: float) -> Iterator[None]:
+    """Poll immediately, then back off from 10 ms to 250 ms while the task is pending."""
+    deadline = time.monotonic() + timeout
+    delay = 0.01
+    while time.monotonic() < deadline:
+        yield
+        if (remaining := deadline - time.monotonic()) <= 0:
+            return
+
+        time.sleep(min(delay, remaining))
+        delay = min(delay * 2, 0.25)
+
+
 def wait_for_async_task(
         server: APIServer,
         task_id: int,
@@ -216,9 +205,7 @@ def wait_for_async_task(
 
     If the task's outcome is not ready within timeout seconds then the test fails
     with its tracked task state and thread stacks."""
-    deadline = time.monotonic() + timeout
-    while True:
-        assert time.monotonic() < deadline, _async_task_timeout_message(server, task_id)
+    for _ in _task_poll_attempts(timeout):
         response = requests.get(
             api_url_for(server, 'specific_async_tasks_resource', task_id=task_id),
         )
@@ -239,12 +226,12 @@ def wait_for_async_task(
             return json_data['result']['outcome']
         if status == 'not-found':
             raise AssertionError(f'Tried to wait for task id {task_id} but it is not found')
-        if status == 'pending':
-            time.sleep(1)
-        else:
+        if status != 'pending':
             raise AssertionError(
                 f'Waiting for task id {task_id} returned unexpected status {status}',
             )
+
+    raise AssertionError(_async_task_timeout_message(server, task_id))
 
 
 def wait_for_async_tasks(
@@ -256,18 +243,17 @@ def wait_for_async_tasks(
     """Waits until a number of async tasks are ready. Pass the headers of the
     client that spawned them, since a client only sees its own tasks."""
     searching_set = set(task_ids)
-    deadline = time.monotonic() + timeout
-    while True:
-        assert time.monotonic() < deadline, f'Timed out waiting for task ids {task_ids}'
+    for _ in _task_poll_attempts(timeout):
         response = requests.get(
             api_url_for(server, 'asynctasksresource', task_id=None),
             headers=headers,
         )
         json_data = response.json()
         data = json_data['result']
-        if searching_set - set(data['completed']) == set():
-            break
-        time.sleep(1)
+        if searching_set.issubset(data['completed']):
+            return
+
+    raise AssertionError(f'Timed out waiting for task ids {task_ids}')
 
 
 def wait_for_async_task_with_result(
