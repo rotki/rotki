@@ -352,16 +352,10 @@ fn url_encode_identifier(input: &str) -> String {
         .collect()
 }
 
-// Find the icon in the custom path if existing, otherwise find the icon in the normal path
-pub async fn find_icon(datadir: &Path, normalpath: &Path, asset_id: &str) -> Option<PathBuf> {
-    let custom_path = datadir
+pub fn custom_icon_path(datadir: &Path, asset_id: &str) -> PathBuf {
+    datadir
         .join("images/assets/custom/")
-        .join(url_encode_identifier(asset_id));
-    if let Some(asset_path) = search_icon_in_path(&custom_path).await {
-        return Some(asset_path);
-    }
-
-    search_icon_in_path(normalpath).await
+        .join(url_encode_identifier(asset_id))
 }
 
 /// Path of the icon file with the given extension. The extension is appended to the path,
@@ -375,7 +369,7 @@ fn icon_file_path(path: &Path, extension: &str) -> PathBuf {
 }
 
 /// Find the icon file of the extensionless path. Empty files are not icons and are skipped.
-async fn search_icon_in_path(path: &Path) -> Option<PathBuf> {
+pub async fn search_icon_in_path(path: &Path) -> Option<PathBuf> {
     for extension in ICON_EXTENSIONS {
         let icon_path = icon_file_path(path, extension);
         if tokio::fs::metadata(&icon_path)
@@ -440,70 +434,10 @@ pub async fn get_asset_path(
         .join(format!("{}_small", url_encode_identifier(&new_asset_id)))
 }
 
-/// Gets the given icon from the user's system if it's already
-/// downloaded or asks for it from the icon sources. Returns it if found
-pub async fn get_icon(
-    data_dir: PathBuf,
-    asset_id: &str,
-    match_header: Option<String>,
-    asset_path: PathBuf,
-    globaldb: &globaldb::GlobalDB,
-) -> (StatusCode, Option<IconHeaders>, Option<Bytes>) {
-    let Some((bytes, extension)) =
-        resolve_icon_bytes(data_dir.as_path(), asset_id, &asset_path, globaldb).await
-    else {
-        return (StatusCode::NOT_FOUND, None, None);
-    };
-    let headers = match get_headers(&extension) {
-        Err(FileTypeError::UnsupportedFileType) => {
-            return (StatusCode::NOT_FOUND, None, None);
-        }
-        Ok(headers) => headers,
-    };
-    let hash = format!("{:x}", md5::compute(&bytes));
-    if match_header.as_ref().is_none_or(|h| hash != *h) {
-        return (StatusCode::OK, Some(headers), Some(bytes));
-    }
-    (StatusCode::NOT_MODIFIED, Some(headers), None)
-}
-
-async fn resolve_icon_bytes(
-    data_dir: &Path,
-    asset_id: &str,
-    asset_path: &Path,
-    globaldb: &globaldb::GlobalDB,
-) -> Option<(Bytes, String)> {
-    if let Some(result) = read_icon_bytes(data_dir, asset_path, asset_id).await {
-        if !result.0.is_empty() {
-            return Some(result);
-        }
-    }
-
-    let underlying_id = match globaldb
-        .get_single_underlying_token_with_protocol(asset_id)
-        .await
-    {
-        Ok(Some(underlying_id)) => underlying_id,
-        Ok(None) => return None,
-        Err(e) => {
-            error!(
-                "Failed to query underlying token for {} due to {}",
-                asset_id, e
-            );
-            return None;
-        }
-    };
-    let underlying_path = get_asset_path(&underlying_id, data_dir, false, globaldb).await;
-    read_icon_bytes(data_dir, &underlying_path, &underlying_id).await
-}
-
-async fn read_icon_bytes(
-    data_dir: &Path,
-    asset_path: &Path,
-    asset_id: &str,
-) -> Option<(Bytes, String)> {
-    let found_path = find_icon(data_dir, asset_path, asset_id).await?;
-    retrieve_icon_bytes(found_path).await
+pub async fn get_icon(path: &Path) -> Option<(IconHeaders, Bytes)> {
+    let file = search_icon_in_path(path).await?;
+    let (bytes, extension) = retrieve_icon_bytes(file).await?;
+    Some((get_headers(&extension).ok()?, bytes))
 }
 
 /// Writes the icon with the given extension and removes the files of the icon with any
