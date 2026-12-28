@@ -1918,7 +1918,10 @@ def _apply_to_buckets(
                     block_number=None,
                     reason='unsupported_bucket',
                 )
-                run_state.record_stop(bucket, event, current_balance, new_balance)
+                run_state.record_stop(
+                    bucket, event, current_balance, new_balance,
+                    issue_kind=IssueKind.REBASING_TOKEN,
+                )
                 bucket_balances[bucket] = new_balance
                 continue
 

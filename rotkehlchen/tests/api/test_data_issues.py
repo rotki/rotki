@@ -2221,7 +2221,11 @@ def test_same_timestamp_shortfall_order(rotkehlchen_api_server: APIServer) -> No
     assert issue['suggested_actions'][0]['params'] == {'issue_id': first}
 
 
-def test_cost_basis_stop_event_order(rotkehlchen_api_server: APIServer) -> None:
+@pytest.mark.parametrize('stop_kind', [IssueKind.NEGATIVE_BALANCE, IssueKind.REBASING_TOKEN])
+def test_cost_basis_stop_event_order(
+        rotkehlchen_api_server: APIServer,
+        stop_kind: IssueKind,
+) -> None:
     """A later event in the same millisecond cannot explain the first shortfall."""
     server = rotkehlchen_api_server
     database = server.rest_api.rotkehlchen.data.db
@@ -2241,11 +2245,8 @@ def test_cost_basis_stop_event_order(rotkehlchen_api_server: APIServer) -> None:
         event = first if group == 'order' and sequence == 1 else _add_history_event(
             server, group, location_label=TEST_ADDR1, sequence_index=sequence,
         )
-        manager.write_issue(
-            IssueKind.NEGATIVE_BALANCE, location=LOCATION_ETHEREUM, location_label=TEST_ADDR1,
-            protocol=None, asset='ETH', ts_start=ts, ts_end=ts,
-            payload={'event_identifier': event, 'in_memory_negative_amount': '-1',
-                     'derived_balance_before_event': '0'},
+        stop_issue_id = _write_issue(
+            server, event_identifier=event, kind=stop_kind, location_label=TEST_ADDR1,
         )
         with database.user_write() as cursor:
             replace_bucket_stops(
@@ -2254,7 +2255,7 @@ def test_cost_basis_stop_event_order(rotkehlchen_api_server: APIServer) -> None:
                     event_identifier=event, event_timestamp=ts,
                     derived_balance_before_event=FVal(0),
                     negative_amount=FVal(-1), group_identifier=group,
-                    issue_kind=IssueKind.NEGATIVE_BALANCE,
+                    issue_kind=stop_kind,
                 )},
                 from_ts=None,
             )
@@ -2264,4 +2265,6 @@ def test_cost_basis_stop_event_order(rotkehlchen_api_server: APIServer) -> None:
         assert entry['suggested_actions'][0]['action'] == (
             'review_negative_balance' if applies else 'add_acquisition'
         )
-        assert entry['missing_cost_basis_context']['balance_stop']['applies_to_first_shortfall'] is applies  # noqa: E501
+        stop = entry['missing_cost_basis_context']['balance_stop']
+        assert stop['issue_id'] == stop_issue_id
+        assert stop['applies_to_first_shortfall'] is applies

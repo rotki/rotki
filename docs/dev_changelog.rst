@@ -353,6 +353,7 @@ Realized PnL and Historical Balances
 * **New Endpoint**: ``POST /api/(version)/balances/historical/assets`` lists every asset an account ever had a positive balance in.
 * **New Endpoint**: ``POST /api/(version)/balances/historical/events`` returns the balances after each of the given events.
 * **New Endpoint**: ``GET /api/(version)/balances/historical/reconciliation`` reports which derived balances agree with the observed ones, and why the others don't.
+* Historical balances and reconciliation now report ``rebasing_token`` and link to the corresponding data issue when a rebasing balance cannot be verified. Missing cost basis details also link to this issue when the stop explains a shortfall.
 * **New Setting**: ``negative_balance_dust_threshold``, the largest shortfall that is treated as dust instead of a negative balance.
 * **Changed Endpoints**: History-event queries, exports, deletion and group positioning accept ``inclusive_end_second``, which includes all of the second given in ``to_timestamp``.
 

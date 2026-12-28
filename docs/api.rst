@@ -17592,7 +17592,7 @@ Historical Balance Queries
           }
         }
 
-      :resjson object entries: Results keyed by the string form of each requested event identifier. Each result contains ``processing_required``, ``buckets`` and nullable ``stop``. Each bucket contains ``location``, nullable ``protocol``, and an exact decimal ``balance`` string. A stop contains ``event_identifier``, ``group_identifier`` (null when the stopping event was deleted) and ``issue_id`` (the negative balance data issue of the stop, null when there is none).
+      :resjson object entries: Results keyed by the string form of each requested event identifier. Each result contains ``processing_required``, ``buckets`` and nullable ``stop``. Each bucket contains ``location``, nullable ``protocol``, and an exact decimal ``balance`` string. A stop contains ``event_identifier``, ``group_identifier`` (null when the stopping event was deleted), ``issue_kind`` (``negative_balance``, ``rebasing_token`` or ``invalid_event_amount``) and ``issue_id`` (the matching data issue, null when there is none).
       :statuscode 200: Bucket snapshots returned, including empty results
       :statuscode 400: Malformed query or event count outside 1 to 500
       :statuscode 403: User does not have premium access

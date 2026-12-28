@@ -112,7 +112,10 @@ class BucketRunState[BucketT: Hashable]:
     ) -> None:
         """Stop the bucket at the event, until an on-chain balance reconciles it."""
         self._awaiting_reconciliation[bucket] = event
-        self.record_stop(bucket, event, balance_before_event, negative_amount)
+        self.record_stop(
+            bucket, event, balance_before_event, negative_amount,
+            issue_kind=IssueKind.REBASING_TOKEN,
+        )
 
     def report_failure_once(self, bucket: BucketT) -> bool:
         """Whether this is the first failed reconciliation attempt of the bucket."""

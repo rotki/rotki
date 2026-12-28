@@ -3519,6 +3519,26 @@ def test_negative_rebasing_token_without_archive_node_writes_specific_issue(
         }
         node_inquirer.get_historical_token_balance.assert_called_once()
         assert spend_id is not None
+        _, _, stops = HistoricalBalancesManager(database).get_balances_at_events(
+            event_identifiers=[spend_id],
+        )
+        assert stops[spend_id].issue_id == issue.id
+        assert stops[spend_id].issue_kind == IssueKind.REBASING_TOKEN
+
+        # Comparing the previous checkpoint (10) instead of the stopped balance (-1)
+        # would hide a divergence when the wallet still holds 10 at the end of the period.
+        node_inquirer.query_archive_balance.return_value = FVal(10)
+        divergence = HistoricalBalancesManager(database).find_onchain_balance_divergence(
+            evm_manager=chains_aggregator.get_evm_manager.return_value,
+            evm_chain=ChainID.ETHEREUM,
+            address=TEST_ADDR1,
+            asset=A_DAI,
+            to_timestamp=Timestamp(2),
+        )
+        assert divergence.status == 'diverged'
+        assert divergence.first_diverged is not None
+        assert divergence.first_diverged.event_identifier == spend_id
+        assert divergence.first_diverged.tracked_balance == FVal(-1)
         with database.conn.read_ctx() as cursor:
             group_identifier = cursor.execute(
                 'SELECT group_identifier FROM history_events WHERE identifier = ?',
@@ -3526,7 +3546,10 @@ def test_negative_rebasing_token_without_archive_node_writes_specific_issue(
             ).fetchone()[0]
             assert get_bucket_stops(cursor) == {(
                 LOCATION_ETHEREUM, TEST_ADDR1, '', A_DAI.identifier,
-            ): BucketStop(spend_id, TimestampMS(2000), FVal(10), FVal(-1), group_identifier)}
+            ): BucketStop(
+                spend_id, TimestampMS(2000), FVal(10), FVal(-1), group_identifier,
+                IssueKind.REBASING_TOKEN,
+            )}
 
         DataIssuesManager(database).retry_auto_remediation(issue.id)
         process_historical_balances(
@@ -3700,7 +3723,10 @@ def test_rebasing_reconciliation_reports_only_first_failure(
             ).fetchone()[0]
             assert get_bucket_stops(cursor) == {(
                 LOCATION_ETHEREUM, TEST_ADDR1, '', A_DAI.identifier,
-            ): BucketStop(stop_id, TimestampMS(2000), FVal(10), FVal(-1), group_identifier)}
+            ): BucketStop(
+                stop_id, TimestampMS(2000), FVal(10), FVal(-1), group_identifier,
+                IssueKind.REBASING_TOKEN,
+            )}
     finally:
         GlobalDBHandler.set_asset_flag(A_DAI.identifier, AssetFlag.REBASING, enabled=False)
 
