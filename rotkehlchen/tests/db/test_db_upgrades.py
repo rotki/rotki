@@ -3420,6 +3420,7 @@ def test_latest_upgrade_correctness(user_data_dir):
         'locations', 'location_aliases', 'integration_connections',
         'integration_connection_settings', 'remediation_plans', 'remediation_plan_audit',
         'event_cost_basis', 'cost_basis_checkpoints', 'sqlite_sequence', 'user_liquidity_pools',
+        'event_interest_indices',
     }
     new_views = views_after_upgrade - views_before
     assert new_views == set()
