@@ -627,6 +627,16 @@ class EvmTokens(ABC):  # noqa: B024
         return addresses_info
 
     def _query_new_tokens(self, addresses: Sequence[ChecksumEvmAddress]) -> None:
+        """Lock each batch before taking its candidate snapshot, including proxy batches.
+
+        Release the owner's locks before scanning proxies, which can be tracked themselves.
+        """
+        with ExitStack() as locks:
+            for address in sorted(set(addresses)):
+                locks.enter_context(self._detection_locks.setdefault(address, Lock()))
+            self._detect_and_save_tokens(addresses)
+
+    def _detect_and_save_tokens(self, addresses: Sequence[ChecksumEvmAddress]) -> None:
         """Run token detection and persist results for the given addresses.
 
         Cache-safety behavior:
@@ -1137,12 +1147,7 @@ class EvmTokens(ABC):  # noqa: B024
           token has no code. That means the chain is not synced
         """
         if only_cache is False:
-            # Redetection replaces the whole list from a snapshot of the candidates.
-            # Serialize overlapping searches before that snapshot, in stable address order.
-            with ExitStack() as locks:
-                for address in sorted(set(addresses)):
-                    locks.enter_context(self._detection_locks.setdefault(address, Lock()))
-                self._query_new_tokens(addresses)
+            self._query_new_tokens(addresses)
 
         return self._compute_detected_tokens_info(addresses, only_cache=only_cache)
 

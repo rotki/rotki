@@ -1188,52 +1188,72 @@ def test_uniswap_v3_inconsistent_enumeration(
 
 
 @pytest.mark.parametrize('base_accounts', [[make_evm_address(), make_evm_address()]])
+@pytest.mark.parametrize('number_of_eth_accounts', [3])
+@pytest.mark.parametrize('via_proxy', [False, True])
 def test_overlapping_position_detection(
+        tokens: EthereumTokens,
+        ethereum_accounts: list[ChecksumEvmAddress],
+        via_proxy: bool,
         base_manager: BaseManager,
         base_accounts: list[ChecksumEvmAddress],
 ) -> None:
     """Redetection with an older candidate list must not erase a successful position search."""
-    tokens = base_manager.tokens
-    address, other = base_accounts
+    owner, proxy, unrelated = ethereum_accounts
+    proxies = {
+        proxy_type: {owner: {proxy}} if proxy_type == ProxyType.DS else {}
+        for proxy_type in ProxyType
+    }
+    detector = tokens if via_proxy else base_manager.tokens
+    address, other = (proxy, unrelated) if via_proxy else base_accounts
+    weth = A_WETH if via_proxy else A_WETH_BASE
     scanning, resume, searching = Event(), Event(), Event()
 
-    def scan(**_kwargs: Any) -> tuple[
+    def scan(addresses: list[ChecksumEvmAddress], **_kwargs: Any) -> tuple[
             dict[ChecksumEvmAddress, list[Asset]],
             set[ChecksumEvmAddress],
             DetectedTokenBalancesType,
     ]:
-        scanning.set()
-        assert resume.wait(timeout=10)
-        return {address: [A_WETH_BASE]}, set(), {address: {A_WETH_BASE: ONE}}
+        if address in addresses:
+            scanning.set()
+            assert resume.wait(timeout=10)
+        return {addresses[0]: [weth]}, set(), {addresses[0]: {weth: ONE}}
 
     def search() -> int:
         searching.set()
-        return tokens.detect_uniswap_v3_positions(address)
+        return detector.detect_uniswap_v3_positions(address)
 
     with (
-        patch.object(tokens, '_detect_tokens', side_effect=scan),
         patch.object(
-            tokens,
+            tokens.evm_inquirer.proxies_inquirer,
+            'get_accounts_having_proxy',
+            return_value=proxies,
+        ),
+        patch.object(GlobalDBHandler, 'get_token_detection_data', return_value=([], [])),
+        patch.object(detector, '_detect_tokens', side_effect=scan),
+        patch.object(
+            detector,
             '_query_uniswap_v3_positions',
             side_effect=lambda _, owner: [123, 456] if owner == address else [789],
         ),
         ThreadPoolExecutor(max_workers=3) as pool,
     ):
-        detection = pool.submit(tokens.detect_tokens, False, [address])
+        detection = pool.submit(
+            detector.detect_tokens, False, [owner if via_proxy else address],
+        )
         try:
             assert scanning.wait(timeout=5)
             discovery = pool.submit(search)
             assert searching.wait(timeout=5)
-            assert pool.submit(tokens.detect_uniswap_v3_positions, other).result(timeout=5) == 1
+            assert pool.submit(detector.detect_uniswap_v3_positions, other).result(timeout=5) == 1
             wait([discovery], timeout=0.5)  # let an unguarded scan finish before redetection
         finally:
             resume.set()
         detection.result(timeout=5)
         assert discovery.result(timeout=5) == 2
 
-    cached, _ = tokens.detect_tokens(True, [address])[address]
-    assert cached is not None and A_WETH_BASE in cached
-    assert {token.symbol for token in cached if token != A_WETH_BASE} == {
+    cached, _ = detector.detect_tokens(True, [address])[address]
+    assert cached is not None and weth in cached
+    assert {token.symbol for token in cached if token != weth} == {
         'UNI-V3-POS-123', 'UNI-V3-POS-456',
     }
 
