@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { RuiAlert, RuiButton, RuiChip, RuiIcon, RuiProgress, RuiTooltip } from '@rotki/ui-library';
-import { get, useTimeout, watchImmediate } from '@vueuse/shared';
+import { get, set, useTimeoutFn } from '@vueuse/shared';
 import dayjs from 'dayjs';
 import { storeToRefs } from 'pinia';
-import { computed } from 'vue';
+import { computed, shallowRef } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { FiatDisplay } from '@/modules/assets/amount-display/components';
 import { useHistoricalBalanceProcessingStore } from '@/modules/history/balances/use-historical-balance-processing-store';
@@ -37,10 +37,12 @@ const {
   waitingForProcessing,
 } = useHistoricalBalancesAt(timestamp);
 const shownAt = computed<number>(() => get(loadedAt) ?? get(timestamp));
-const { isPending: shownIsToday, start: startLivePricing, stop: stopLivePricing } = useTimeout(
-  () => dayjs.unix(get(shownAt)).endOf('day').valueOf() + 1 - Date.now(),
-  { controls: true, immediate: false },
-);
+const today = shallowRef<number>(dayjs().unix());
+const { start: scheduleMidnight } = useTimeoutFn(() => {
+  set(today, dayjs().unix());
+  scheduleMidnight();
+}, () => dayjs().endOf('day').valueOf() + 1 - Date.now());
+const shownIsToday = computed<boolean>(() => dayjs.unix(get(shownAt)).isSame(dayjs.unix(get(today)), 'day'));
 const { rows: pricedRows } = useHistoricalBalanceValues(groups, shownAt, shownIsToday);
 const {
   accounts,
@@ -97,13 +99,6 @@ async function reload(): Promise<void> {
   if (!restamp())
     await refresh();
 }
-
-watchImmediate(shownAt, (at) => {
-  if (dayjs.unix(at).isSame(dayjs(), 'day'))
-    startLivePricing();
-  else
-    stopLivePricing();
-}, { flush: 'sync' });
 </script>
 
 <template>
@@ -145,7 +140,10 @@ watchImmediate(shownAt, (at) => {
     </template>
 
     <div class="flex flex-col gap-4">
-      <HistoricalBalancesAsOf v-model="modelDay" />
+      <HistoricalBalancesAsOf
+        v-model="modelDay"
+        :today="today"
+      />
 
       <RuiAlert
         v-if="provisional || empty"

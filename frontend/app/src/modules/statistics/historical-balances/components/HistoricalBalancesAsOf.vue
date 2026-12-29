@@ -19,6 +19,7 @@ interface PresetOption {
 }
 
 const day = defineModel<DateKey>({ required: true });
+const { today } = defineProps<{ today: number }>();
 
 const { t } = useI18n({ useScope: 'global' });
 
@@ -37,15 +38,14 @@ const pickerValue = computed<number | undefined>({
 });
 
 const presets = computed<PresetOption[]>(() => {
-  const now = dayjs().unix();
   const yearEnd = (preset: AsOfPreset): { day: DateKey; year: number } => {
-    const presetDay = presetDateKey(preset, now);
+    const presetDay = presetDateKey(preset, today);
     return { day: presetDay, year: dayjs(presetDay).year() };
   };
   const lastYear = yearEnd(AsOfPreset.END_OF_LAST_YEAR);
   const yearBefore = yearEnd(AsOfPreset.END_OF_YEAR_BEFORE);
   return [
-    { day: presetDateKey(AsOfPreset.TODAY, now), label: t('historical_balances.as_of.today'), preset: AsOfPreset.TODAY },
+    { day: presetDateKey(AsOfPreset.TODAY, today), label: t('historical_balances.as_of.today'), preset: AsOfPreset.TODAY },
     { day: lastYear.day, label: t('historical_balances.as_of.end_of_year', { year: lastYear.year }), preset: AsOfPreset.END_OF_LAST_YEAR },
     { day: yearBefore.day, label: t('historical_balances.as_of.end_of_year', { year: yearBefore.year }), preset: AsOfPreset.END_OF_YEAR_BEFORE },
   ];
