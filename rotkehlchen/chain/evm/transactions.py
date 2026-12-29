@@ -121,6 +121,19 @@ TOKEN_TRANSFER_RANGES: Final[dict[TokenTransferAction, EvmTxRangeType]] = {
 }
 
 
+def _is_transfer_participant(
+        topics: Sequence[str],
+        action: TokenTransferAction,
+        address_topic: str,
+) -> bool:
+    """Match only the indexed sender and recipient. ERC1155 indexes the operator first."""
+    if len(topics) != (3 if action == 'tokentx' else 4):
+        return False
+
+    sender = 2 if action == 'token1155tx' else 1
+    return topics[sender].lower() == address_topic or topics[sender + 1].lower() == address_topic
+
+
 def _has_indexed_transfer(
         logs: Iterable[dict[str, Any]],
         action: TokenTransferAction,
@@ -128,20 +141,13 @@ def _has_indexed_transfer(
 ) -> bool:
     """Check that the batch contains the kind of transfer the indexer found for this account."""
     for entry in logs:
-        topics = entry['topics']
+        if not _is_transfer_participant(topics := entry['topics'], action, address_topic):
+            continue
+
         if action == 'token1155tx':
-            # TransferSingle and TransferBatch index the operator before the sender and recipient.
-            if (
-                len(topics) == 4 and
-                address_topic in topics[2:4] and
-                hexstring_to_bytes(topics[0]) in ERC1155_TRANSFER_TOPICS
-            ):
+            if hexstring_to_bytes(topics[0]) in ERC1155_TRANSFER_TOPICS:
                 return True
-        elif (
-            len(topics) == (4 if action == 'tokennfttx' else 3) and
-            address_topic in topics[1:3] and
-            hexstring_to_bytes(topics[0]) == ERC20_OR_ERC721_TRANSFER
-        ):
+        elif hexstring_to_bytes(topics[0]) == ERC20_OR_ERC721_TRANSFER:
             return True
 
     return False
@@ -1891,12 +1897,12 @@ class EvmTransactions(ABC):  # noqa: B024
                     logs = self._token_logs(raw_receipt_data, action)
                     detected_transfers = 0
                     # per receipt, since a contract's verdict depends on its recipients here
-                    erc1155_verdicts: dict[ChecksumEvmAddress, bool] = {}
+                    spam_collections: set[ChecksumEvmAddress] = set()
                     for log_entry in logs:
-                        if len(log_entry['topics']) == 0:
+                        if len(topics := log_entry['topics']) == 0:
                             continue
 
-                        topic_raw = log_entry['topics'][0]
+                        topic_raw = topics[0]
                         try:
                             topic = hexstring_to_bytes(topic_raw)
                         except DeserializationError as e:
@@ -1904,7 +1910,10 @@ class EvmTransactions(ABC):  # noqa: B024
                             continue
 
                         if action == 'token1155tx':
-                            if topic not in ERC1155_TRANSFER_TOPICS:
+                            if (
+                                topic not in ERC1155_TRANSFER_TOPICS or
+                                not _is_transfer_participant(topics, action, address_topic)
+                            ):
                                 continue
 
                             log_address = deserialize_evm_address(log_entry['address'])
@@ -1919,12 +1928,12 @@ class EvmTransactions(ABC):  # noqa: B024
                             ):
                                 continue  # only tokens the user ignored
 
-                            if log_address not in erc1155_verdicts:
-                                erc1155_verdicts[log_address] = self._is_spam_erc1155_receipt(
-                                    address=log_address,
-                                    logs=raw_receipt_data['logs'],
-                                )
-                            if erc1155_verdicts[log_address] is False:
+                            if not self._is_spam_nft_receipt(
+                                address=log_address,
+                                token_kind=TokenKind.ERC1155,
+                                logs=raw_receipt_data['logs'],
+                                spam_collections=spam_collections,
+                            ):
                                 return False
 
                             continue
@@ -1933,13 +1942,18 @@ class EvmTransactions(ABC):  # noqa: B024
                             continue
 
                         detected_transfers += 1
+                        if action == 'tokennfttx' and not _is_transfer_participant(
+                            topics, action, address_topic,
+                        ):
+                            continue
+
                         log_address = deserialize_evm_address(log_entry['address'])
-                        is_erc721 = len(log_entry['topics']) == 4  # only they index the amount/id
+                        is_erc721 = len(topics) == 4  # only they index the amount/id
                         identifier = evm_address_to_identifier(
                             address=log_address,
                             chain_id=self.evm_inquirer.chain_id,
                             token_type=TokenKind.ERC721 if is_erc721 else TokenKind.ERC20,
-                            collectible_id=str(deserialize_int_from_hex(log_entry['topics'][3], location='ERC721 transfer')) if is_erc721 else None,  # noqa: E501
+                            collectible_id=str(deserialize_int_from_hex(topics[3], location='ERC721 transfer')) if is_erc721 else None,  # noqa: E501
                         )
                         if identifier in checked_tokens or identifier in ignored_assets:
                             continue
@@ -1947,6 +1961,17 @@ class EvmTransactions(ABC):  # noqa: B024
                         try:
                             token = EvmToken(identifier)
                         except UnknownAsset:
+                            if action == 'tokennfttx':
+                                if not self._is_spam_nft_receipt(
+                                    address=log_address,
+                                    token_kind=TokenKind.ERC721,
+                                    logs=raw_receipt_data['logs'],
+                                    spam_collections=spam_collections,
+                                ):
+                                    return False
+
+                                continue
+
                             # Count the remaining transfers only until the multisend threshold.
                             for following_log_entry in logs:
                                 if (
@@ -1989,30 +2014,40 @@ class EvmTransactions(ABC):  # noqa: B024
 
         return True
 
-    def _is_spam_erc1155_receipt(
+    def _is_spam_nft_receipt(
             self,
             address: ChecksumEvmAddress,
+            token_kind: Literal[TokenKind.ERC721, TokenKind.ERC1155],
             logs: list[dict[str, Any]],
+            spam_collections: set[ChecksumEvmAddress],
     ) -> bool:
-        """Check if the ERC1155 transfers of a contract in a raw receipt are spam.
+        """Check the transfers of one NFT contract in a raw receipt.
 
-        They are if all tokens rotki knows of the contract are spam, or if the contract sent
-        tokens to many recipients in the transaction. They are not if the user marked any of its
-        tokens as not being spam.
+        As in decoding, only distinct wallets receiving this collection count towards a
+        multisend. Remember spam collections for the rest of this receipt. A non-spam
+        transfer establishes activity and ends the scan.
         """
+        if address in spam_collections:
+            return True
+
         if (is_spam := is_spam_contract(
             address=address,
             chain_id=self.evm_inquirer.chain_id,
-            token_kind=TokenKind.ERC1155,
-        )) is not None:
-            return is_spam
+            token_kind=token_kind,
+        )) is None:
+            recipient, signatures = (
+                (2, (ERC20_OR_ERC721_TRANSFER,)) if token_kind == TokenKind.ERC721 else
+                (3, ERC1155_TRANSFER_TOPICS)
+            )
+            is_spam = len({
+                entry['topics'][recipient].lower() for entry in logs
+                if len(entry['topics']) == 4 and entry['address'].lower() == address.lower() and
+                hexstring_to_bytes(entry['topics'][0]) in signatures
+            } - {'0x' + '00' * 32}) > MULTISEND_SPAM_THRESHOLD
 
-        return len({
-            log_entry['topics'][3].lower() for log_entry in logs
-            if len(log_entry['topics']) == 4 and
-            log_entry['address'].lower() == address.lower() and
-            hexstring_to_bytes(log_entry['topics'][0]) in ERC1155_TRANSFER_TOPICS
-        }) > MULTISEND_SPAM_THRESHOLD
+        if is_spam:
+            spam_collections.add(address)
+        return is_spam
 
     def ensure_tx_data_exists(
             self,
