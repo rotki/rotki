@@ -220,16 +220,30 @@ def test_compound_v3_underlying_update(
 
 @pytest.mark.usefixtures('globaldb')
 def test_compound_v3_bulker_payouts() -> None:
-    """Two equal borrows pay separate wallets. A same-sized refund goes to the caller."""
+    """A WETH withdrawal to the bulker between two ETH payouts must not claim either
+    payout or an equal refund to the caller.
+    """
     decode, token = _optimism_decoder().addresses_to_decoders()[OPTIMISM_CWETH]
+    native_types = ['address', 'address', 'uint256']
     caller, first, second = make_evm_address(), make_evm_address(), make_evm_address()
     tx = Mock(
         tx_hash=make_evm_tx_hash(), from_address=caller, to_address=OPTIMISM_BULKER_ADDRESS,
         input_data=keccak(text='invoke(bytes32[],bytes[])')[:4] + encode_abi(
-            ['bytes32[]', 'bytes[]'], [[b'ACTION_WITHDRAW_NATIVE_TOKEN'] * 2, [
-                encode_abi(['address', 'address', 'uint256'], [OPTIMISM_CWETH, target, 10**18])
-                for target in (first, second)
-            ]],
+            ['bytes32[]', 'bytes[]'], [
+                [
+                    b'ACTION_WITHDRAW_NATIVE_TOKEN',
+                    b'ACTION_WITHDRAW_ASSET',
+                    b'ACTION_WITHDRAW_NATIVE_TOKEN',
+                ],
+                [
+                    encode_abi(native_types, [OPTIMISM_CWETH, first, 10**18]),
+                    encode_abi(['address', 'address', 'address', 'uint256'], [
+                        OPTIMISM_CWETH, OPTIMISM_BULKER_ADDRESS,
+                        A_WETH_OPT.resolve_to_evm_token().evm_address, 10**18,
+                    ]),
+                    encode_abi(native_types, [OPTIMISM_CWETH, second, 10**18]),
+                ],
+            ],
         ),
     )
     logs = [EvmTxReceiptLog(
@@ -239,7 +253,7 @@ def test_compound_v3_bulker_payouts() -> None:
             address_to_bytes32(caller),
             address_to_bytes32(OPTIMISM_BULKER_ADDRESS),
         ],
-    ) for index in (1, 4)]
+    ) for index in (1, 4, 6)]
     events = [make_evm_event(
         timestamp=Timestamp(1), tx_ref=tx.tx_hash, sequence_index=index,
         event_type=HistoryEventType.RECEIVE, location=LOCATION_OPTIMISM,
@@ -249,8 +263,12 @@ def test_compound_v3_bulker_payouts() -> None:
         decode(DecoderContext(
             tx_log=entry, transaction=tx, decoded_events=events, action_items=[], all_logs=logs,
         ), token)
-        assert events[index].event_subtype == HistoryEventSubType.GENERATE_DEBT
-        assert events[index].counterparty == CPT_COMPOUND_V3
+        assert events[0].event_subtype == HistoryEventSubType.GENERATE_DEBT
+        assert events[0].counterparty == CPT_COMPOUND_V3
+        assert events[1].event_subtype == (
+            HistoryEventSubType.GENERATE_DEBT if index == 2 else HistoryEventSubType.NONE
+        )
+        assert events[1].counterparty == (CPT_COMPOUND_V3 if index == 2 else None)
         assert events[-1].event_subtype == HistoryEventSubType.NONE
 
 

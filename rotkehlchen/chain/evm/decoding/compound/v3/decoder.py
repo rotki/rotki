@@ -36,6 +36,7 @@ from .constants import (
     COMPOUND_V3_WITHDRAW_COLLATERAL,
     CPT_COMPOUND_V3,
     REWARD_CLAIMED,
+    WITHDRAW_ASSET,
     WITHDRAW_NATIVE_TOKEN,
 )
 
@@ -145,7 +146,10 @@ class Compoundv3CommonDecoder(EvmDecoderInterface):
         return decoded_events
 
     @staticmethod
-    def _bulker_withdrawal_recipient(context: DecoderContext) -> ChecksumEvmAddress | None:
+    def _bulker_withdrawal_recipient(
+            context: DecoderContext,
+            wrapped_native: ChecksumEvmAddress,
+    ) -> ChecksumEvmAddress | None:
         """The bulker unwraps WETH and pays the action's recipient. Any refund goes to
         the caller, which can be a different wallet receiving exactly the same amount.
         """
@@ -163,13 +167,23 @@ class Compoundv3CommonDecoder(EvmDecoderInterface):
             for log_entry in context.all_logs
         )
         market = address_to_bytes32(context.tx_log.address)
-        withdrawals = [
-            data for action, data in zip(actions, payloads, strict=True)
-            if action == WITHDRAW_NATIVE_TOKEN and data[:32] == market
-        ]
+        withdrawals: list[bytes | None] = []
+        for action, payload in zip(actions, payloads, strict=True):
+            if payload[:32] != market:
+                continue
+            if action == WITHDRAW_NATIVE_TOKEN:
+                withdrawals.append(payload)
+            elif (
+                action == WITHDRAW_ASSET and payload[32:64] == context.tx_log.topics[2] and
+                payload[64:96] == address_to_bytes32(wrapped_native)
+            ):
+                # A WETH withdrawal to the bulker emits the same log without paying ETH.
+                withdrawals.append(None)
+
+        # The maximum uint256 requests the entire balance.
         if (
-            index >= len(withdrawals) or len(data := withdrawals[index]) != 96 or
-            data[64:] not in (context.tx_log.data, b'\xff' * 32)  # max uint withdraws all
+            index >= len(withdrawals) or (data := withdrawals[index]) is None or
+            len(data) != 96 or data[64:] not in (context.tx_log.data, b'\xff' * 32)
         ):
             return None
 
@@ -206,7 +220,9 @@ class Compoundv3CommonDecoder(EvmDecoderInterface):
                 wallet = bytes_to_address(share_owner)
             elif supply:
                 wallet = context.transaction.from_address
-            elif (recipient := self._bulker_withdrawal_recipient(context)) is not None:
+            elif (recipient := self._bulker_withdrawal_recipient(
+                context=context, wrapped_native=underlying.evm_address,
+            )) is not None:
                 wallet = recipient
             else:
                 return DEFAULT_EVM_DECODING_OUTPUT

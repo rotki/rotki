@@ -2,6 +2,7 @@ from typing import Final
 
 CPT_COMPOUND_V3: Final = 'compound-v3'
 BULKER_INVOKE: Final = b'\x55\x50\x29\xa6'  # invoke(bytes32[],bytes[])
+WITHDRAW_ASSET: Final = b'ACTION_WITHDRAW_ASSET'.ljust(32, b'\x00')
 WITHDRAW_NATIVE_TOKEN: Final = b'ACTION_WITHDRAW_NATIVE_TOKEN'.ljust(32, b'\x00')
 REWARD_CLAIMED = b'$"\xca\xc5\xe2<F\xc8\x90\xfd\xcfB\xd0\xc6GW@\x9d\xf6\x83!t\xdfc\x937U\x8f\t\xd9\x9ch'  # noqa: E501
 COMPOUND_V3_SUPPLY_COLLATERAL: Final = b'\xfaV\xf7\xb2O\x17\x18=\x81\x89M:\xc2\xeeeN<&8\x8d\x17\xa2\x8d\xbd\x95I\xb8\x11C\x04\xe1\xf4'  # noqa: E501
