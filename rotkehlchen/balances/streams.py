@@ -44,10 +44,12 @@ def stream_deltas(
         at: Timestamp | None,
         filters: str,
         bindings: Sequence,
+        *,
+        before_settlement: bool = False,
 ) -> dict[tuple[str, str, str | None, str], FVal]:
     """Only interpolate strictly inside an applied settlement. At its end the metric
-    already includes the full amount. Project the requested time before applying the
-    caller's location, account, protocol and asset filters.
+    already includes the full amount. A relative chart includes events at its lower
+    bound, so its opening offset also includes the accrual settling at that instant.
     """
     if at is None:
         return {}
@@ -58,12 +60,75 @@ def stream_deltas(
         f"""SELECT location,location_label,protocol,asset,start,rate,sender FROM (
             SELECT *, ? AS timestamp FROM ({_INTERVALS})
         ) em WHERE start < ? {filters}""",
-        (timestamp, *_bindings(timestamp), timestamp, *bindings),
+        (timestamp, *_bindings(timestamp - int(before_settlement)), timestamp, *bindings),
     ):
         key = location, label, protocol, asset
         amount = FVal(rate) * (timestamp - start) / 1000
         deltas[key] = deltas.get(key, ZERO) + (-amount if label == sender else amount)
     return deltas
+
+
+def stream_event_deltas(
+        cursor: DBCursor,
+        requested: str,
+        bindings: Sequence,
+) -> dict[tuple[int, str, str, str | None, str], FVal]:
+    """Project a batch of event snapshots, including approvals between settlements."""
+    deltas: dict[tuple[int, str, str, str | None, str], FVal] = {}
+    for identifier, location, label, protocol, asset, elapsed, rate, sender in cursor.execute(
+        requested + f"""
+        SELECT r.identifier, s.location, s.location_label, s.protocol, s.asset,
+               r.timestamp - s.start, s.rate, s.sender
+        FROM ({_INTERVALS}) s JOIN requested r
+            ON r.location_label=s.location_label AND r.asset=s.asset
+            AND r.timestamp>s.start AND r.timestamp<s.end_ms""",
+        (*bindings, *_bindings(0)),
+    ):
+        key = identifier, location, label, protocol, asset
+        amount = FVal(rate) * elapsed / 1000
+        deltas[key] = deltas.get(key, ZERO) + (-amount if label == sender else amount)
+    return deltas
+
+
+def stale_stream_events(
+        cursor: DBCursor,
+        requested: str,
+        bindings: Sequence,
+        stale: int,
+) -> set[int]:
+    """An edited or deleted source can affect snapshots after its settlement too."""
+    return {row[0] for row in cursor.execute(
+        requested + f"""
+        SELECT DISTINCT r.identifier FROM ({_INTERVALS}) s JOIN requested r
+            ON r.location_label=s.location_label AND r.asset=s.asset
+            AND r.timestamp>=? AND r.timestamp>s.start""",
+        (*bindings, *_bindings(stale - 1), stale),
+    )}
+
+
+def stale_stream_metrics(
+        cursor: DBCursor,
+        stale: int,
+        through: Timestamp | None,
+        where_clause: str,
+        bindings: Sequence,
+) -> bool:
+    """A changed source may be neutral or deleted while its old accrual still has a metric.
+
+    Match the affected bucket at the query's upper bound. An interval ending after the
+    query can still be the source of a projected value inside the requested window.
+    """
+    upper = None if through is None else ts_sec_to_ms(through)
+    if upper is not None and stale > upper:
+        return False
+
+    return cursor.execute(
+        f"""SELECT 1 FROM (
+            SELECT location, location_label, asset, COALESCE(?, end_ms) AS timestamp, start
+            FROM ({_INTERVALS})
+        ) he WHERE start <= timestamp AND ({where_clause}) LIMIT 1""",
+        (upper, *_bindings(stale - 1), *bindings),
+    ).fetchone() is not None
 
 
 def stream_boundaries(

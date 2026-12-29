@@ -55,9 +55,11 @@ is required. A continuous wallet credit is specific to these Superfluid cases.
 Ordinary transaction, internal transfer and ERC20 transfer indexes can miss a
 `FlowUpdated` emitted when someone else starts a stream. For accounts with decoded
 Superfluid activity, transaction sync queries the CFA contract by indexed sender and
-receiver. It imports the transactions and receipts for normal decoding. A wallet whose
-only activity is an otherwise invisible incoming flow needs a known transaction, such
-as a manually imported start or a decoded unwrap, before the next sync can backfill it.
+receiver. Either decoded endpoint can trigger discovery, including the receiver after
+the sender is removed. Sync imports transactions and receipts for normal decoding.
+A wallet whose only activity is an otherwise invisible incoming flow needs a known
+transaction, such as a manually imported start or a decoded unwrap, before the next
+sync can backfill it.
 
 The user database caches raw changes and the last scanned block and timestamp by chain
 and account. A failed filter or receipt import keeps the previous limit. Replay matches
@@ -68,18 +70,24 @@ start a new interval. Purging transactions also clears the corresponding coverag
 A verified rate credits or debits wallet inventory continuously. The engines share
 sparse, calculated history rows at changes of rate and other activity in the same asset.
 This allows all wallets in a shared cost pool to spend what has accrued so far.
-A balance query between rows adds the exact elapsed fraction. The last verified block
-can temporarily close an open interval for inventory purposes. Advancing that limit
-replaces this provisional row and does not create an income date.
+A balance query between rows adds the exact elapsed fraction, including at approvals.
+Relative charts subtract accrual through the opening timestamp even when a rate changes
+at that instant. The last verified block can temporarily close an open interval for
+inventory purposes. Advancing that limit replaces this provisional row and does not
+create an income date.
 
 External receipts follow the receive/reward rule, taxable by default, at each economic
 settlement. Reporting cutoffs alone do not realize income. External payments follow
 spend rules. Transfers between tracked wallets and matched redemptions carry acquisition
-dates and basis forward. At a fixed price of 3, eight streamed units give 24 of income.
+dates and basis forward. When a cycle of tracked wallets streams the same token, only
+the rate in excess of the common circulating rate moves lots over the shared interval.
+At a fixed price of 3, eight streamed units give 24 of income.
 With two ordinary units acquired at 1, the ten redeemed units carry 26 of basis. A sale
 at 5 realizes a further 24. A missing cached quote for the token and its one-to-one
 underlying leaves inventory intact, records a missing-price issue and prevents a gain
-from being inferred on an affected sale.
+from being inferred on an affected sale. With HIFO, an unknown price can change which
+lot is selected. Withdrawals from that pool carry the uncertainty until the pool empties
+or a price correction triggers replay.
 
 Replay uses local data only. It reconciles the calculated rows before selecting a
 checkpoint, preserving unchanged identifiers and invalidating changed settlements.
@@ -94,7 +102,7 @@ block hash queries and a log endpoint supporting 10-million-block ranges.
 Override them with `ARBITRUM_ARCHIVE_RPC` and `ARBITRUM_LOG_RPC`.
 
 ```sh
-uv run pytest -q rotkehlchen/tests/unit/decoders/test_superfluid_archive.py rotkehlchen/tests/unit/accounting/test_superfluid.py
+uv run pytest -q rotkehlchen/tests/unit/decoders/test_superfluid_archive.py rotkehlchen/tests/unit/accounting/test_superfluid*.py
 uv run python -m tools.scripts.capture_superfluid > /tmp/superfluid-arbitrum.json
 diff -u rotkehlchen/tests/data/superfluid_arbitrum.json /tmp/superfluid-arbitrum.json
 ```
