@@ -664,13 +664,17 @@ class SolanaInquirer(SolanaRPCMixin):
 
             token_accounts_mapping: dict[SolanaAddress, tuple[SolanaAddress, SolanaAddress]] = {}
             pre_wsol_balances: dict[SolanaAddress, int] = {}
-            if raw_tx.transaction.meta.pre_token_balances is not None:
-                for token_balance in raw_tx.transaction.meta.pre_token_balances:
-                    if (
-                        pubkey_to_solana_address(token_balance.mint) in A_WSOL.identifier and
-                        token_balance.amount is not None and token_balance.amount >= 0
-                    ):
-                        pre_wsol_balances[account_keys[token_balance.account_index]] = token_balance.amount  # noqa: E501
+            incomplete_wsol = raw_tx.transaction.meta.pre_token_balances is None
+            for token_balance in raw_tx.transaction.meta.pre_token_balances or ():
+                if pubkey_to_solana_address(token_balance.mint) not in A_WSOL.identifier:
+                    continue
+
+                # The decoder treats absent accounts in a cached map as having zero balance.
+                if token_balance.amount is None or token_balance.amount < 0:
+                    incomplete_wsol = True
+                    break
+
+                pre_wsol_balances[account_keys[token_balance.account_index]] = token_balance.amount
 
             for token_balances in (
                     raw_tx.transaction.meta.pre_token_balances,
@@ -700,7 +704,7 @@ class SolanaInquirer(SolanaRPCMixin):
                 block_time=deserialize_timestamp(raw_tx.block_time),
                 account_keys=account_keys,
                 instructions=instructions,
-                pre_wsol_balances=pre_wsol_balances,
+                pre_wsol_balances=None if incomplete_wsol else pre_wsol_balances,
             ), token_accounts_mapping)
         except (IndexError, ValueError, TypeError, DeserializationError) as e:
             raise DeserializationError(f'Failed to deserialize solana tx due to {e!s}') from e

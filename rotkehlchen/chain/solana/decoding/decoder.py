@@ -803,7 +803,9 @@ class SolanaTransactionDecoder(TransactionDecoder[SolanaTransaction, SolanaDecod
                 return cached
 
         fetched_tx, _ = self.node_inquirer.get_transaction_for_signature(transaction.signature)
-        pre_balances = fetched_tx.pre_wsol_balances or {}
+        if (pre_balances := fetched_tx.pre_wsol_balances) is None:
+            raise DeserializationError(f'Incomplete WSOL opening balances for {sig_str}')
+
         with self.database.conn.write_ctx() as write_cursor:
             write_cursor.execute(
                 'INSERT OR REPLACE INTO key_value_cache(name, value) VALUES(?, ?)',

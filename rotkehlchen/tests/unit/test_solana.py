@@ -395,15 +395,29 @@ def test_query_tx_with_closed_lookup_table(solana_inquirer: SolanaInquirer) -> N
 
 
 @pytest.mark.parametrize('solana_accounts', [['399WCXP1i2V2VM5DvCz1U5jN8jE4U8cuor9W7h8ri3Wu']])
-@pytest.mark.parametrize('amount', ['0', '1000000000', None])
+@pytest.mark.parametrize(('amount', 'other_amount'), [
+    ('0', None), ('1000000000', None), (None, None), (None, '0'), (None, '1000000000'),
+    (False, None), (0.25, None),
+])
 def test_decode_wsol_close_from_saved_balances(
         solana_manager: SolanaManager,
         solana_accounts: list[SolanaAddress],
-        amount: str | None,
+        amount: str | bool | float | None,
+        other_amount: str | None,
 ) -> None:
     """Only an unknown opening balance needs a second RPC call when decoding from the DB."""
     owner = solana_accounts[0]
     client = Client(endpoint='http://example.invalid', timeout=1)
+    balances = [{
+        'accountIndex': 1,
+        'mint': 'So11111111111111111111111111111111111111112',
+        'owner': owner,
+        'uiTokenAmount': {} if amount is None else {'amount': amount},
+    }]
+    if other_amount is not None:
+        balances.append(dict(balances[0], accountIndex=3, uiTokenAmount={'amount': other_amount}))
+
+    meta: dict[str, Any] = {'fee': 5000, 'preTokenBalances': balances, 'postTokenBalances': []}
     response = mock_solana_rpc_response({'result': {
         'slot': 300000001,
         'blockTime': 1735931000,
@@ -412,6 +426,7 @@ def test_decode_wsol_close_from_saved_balances(
             'message': {
                 'accountKeys': [
                     owner, 'ESMaZb2wUiMw85eeXR2SaeLWsYvbdohZzsNkyZiHyW9a', SPL_TOKEN_PROGRAM,
+                    '9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin',
                 ],
                 'instructions': [{
                     'programIdIndex': 2,
@@ -420,16 +435,7 @@ def test_decode_wsol_close_from_saved_balances(
                 }],
             },
         },
-        'meta': {
-            'fee': 5000,
-            'preTokenBalances': [{
-                'accountIndex': 1,
-                'mint': 'So11111111111111111111111111111111111111112',
-                'owner': owner,
-                'uiTokenAmount': {} if amount is None else {'amount': amount},
-            }],
-            'postTokenBalances': [],
-        },
+        'meta': meta,
     }})
     with (
         patch.object(client.session, 'post', return_value=response),
@@ -437,6 +443,11 @@ def test_decode_wsol_close_from_saved_balances(
             solana_manager.node_inquirer, 'query', side_effect=lambda method, **_: method(client),
         ) as query,
     ):
+        if isinstance(amount, (bool, float)):
+            with pytest.raises(SerdeJSONError, match='Invalid solana token amount'):
+                solana_manager.transactions.get_or_create_transaction(signature, owner)
+            return
+
         solana_manager.transactions.get_or_create_transaction(signature, owner)
         query.side_effect = RemoteError('offline', cause=FailureCause.NETWORK)
         decode = partial(
@@ -448,6 +459,17 @@ def test_decode_wsol_close_from_saved_balances(
             with pytest.raises(RemoteError, match='offline'):
                 decode()
             assert query.call_count == 2
+            query.side_effect = lambda method, **_: method(client)
+            for partial_balances in (balances, None):
+                meta['preTokenBalances'] = partial_balances
+                with pytest.raises(DeserializationError, match='Incomplete WSOL'):
+                    decode()
+
+            meta['preTokenBalances'] = balances
+            balances[0]['uiTokenAmount'] = {'amount': '1000000000'}
+            assert [(event.asset, event.amount) for event in decode()] == [
+                (A_SOL, FVal('0.000005')), (A_WSOL, ONE), (A_SOL, ONE),
+            ]
             return
 
         expected = [(A_SOL, FVal('0.000005'))]
