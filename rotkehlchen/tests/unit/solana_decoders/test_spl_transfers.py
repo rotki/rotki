@@ -364,56 +364,65 @@ def test_wsol_receive_and_close_unwrap(
 ])
 @pytest.mark.parametrize('checked', [False, True])
 @pytest.mark.parametrize('close_order', [(0,), (1,), (0, 1), (1, 0)])
+@pytest.mark.parametrize('extra_spend', [False, True])
 def test_wsol_transfer_before_close(
         solana_inquirer: SolanaInquirer,
         solana_accounts: list[SolanaAddress],
         close_order: tuple[int, ...],
         checked: bool,
+        extra_spend: bool,
 ) -> None:
     """Unwrap each account's remainder in the order of its CloseAccount instruction."""
     sender, recipient = solana_accounts[0], solana_accounts[-1]
     source = SolanaAddress('ESMaZb2wUiMw85eeXR2SaeLWsYvbdohZzsNkyZiHyW9a')
     target = SolanaAddress('9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin')
     mint = SolanaAddress('So11111111111111111111111111111111111111112')
-    accounts = [(source, sender, 2), (target, recipient, 5)]
+    pool = SolanaAddress('3fe6jZ7rXiNcu5qicSg4kcrQLrtgQ23DDjZTBpHDKTar')
+    pool_owner = SolanaAddress('7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU')
+    accounts = [(source, sender, 1 if extra_spend else 2), (target, recipient, 5)]
     closes = [accounts[index] for index in close_order]
     amount = (3_000_000_000).to_bytes(8, 'little')
+    instructions = [SolanaInstruction(
+        0, None, SPL_TOKEN_PROGRAM,
+        SPL_TOKEN_TRANSFER_CHECKED_DISCRIMINATOR + amount + b'\x09' if checked
+        else SPL_TOKEN_TRANSFER_DISCRIMINATOR + amount,
+        [source, mint, target, sender] if checked else [source, target, sender],
+    )]
+    if extra_spend:
+        instructions.append(SolanaInstruction(
+            1, None, SPL_TOKEN_PROGRAM,
+            SPL_TOKEN_TRANSFER_DISCRIMINATOR + (1_000_000_000).to_bytes(8, 'little'),
+            [source, pool, sender],
+        ))
+
+    for closed, owner, _ in closes:
+        instructions.append(SolanaInstruction(
+            len(instructions), None, SPL_TOKEN_PROGRAM, SPL_TOKEN_CLOSE_ACCOUNT_DISCRIMINATOR,
+            [closed, owner, owner],
+        ))
+
     tx = SolanaTransaction(
         signature=deserialize_tx_signature(bytes([42] * 64)),
         slot=300_000_000,
         fee=0,
         success=True,
         block_time=Timestamp(1735931000),
-        account_keys=[*solana_accounts, source, target, mint, SPL_TOKEN_PROGRAM],
-        instructions=[
-            SolanaInstruction(
-                0, None, SPL_TOKEN_PROGRAM,
-                SPL_TOKEN_TRANSFER_CHECKED_DISCRIMINATOR + amount + b'\x09' if checked
-                else SPL_TOKEN_TRANSFER_DISCRIMINATOR + amount,
-                [source, mint, target, sender] if checked else [source, target, sender],
-            ),
-            *[SolanaInstruction(
-                index, None, SPL_TOKEN_PROGRAM, SPL_TOKEN_CLOSE_ACCOUNT_DISCRIMINATOR,
-                [closed, owner, owner],
-            ) for index, (closed, owner, _) in enumerate(closes, start=1)],
-        ],
+        account_keys=[*solana_accounts, source, target, pool, mint, SPL_TOKEN_PROGRAM],
+        instructions=instructions,
         pre_wsol_balances={source: 5_000_000_000, target: 2_000_000_000},
     )
-    with solana_inquirer.database.conn.write_ctx() as cursor:
-        for address, wallet, _ in accounts:
-            cursor.execute(
-                'INSERT OR REPLACE INTO key_value_cache(name, value) VALUES(?, ?)',
-                (
-                    DBCacheDynamic.SOLANA_TOKEN_ACCOUNT.get_db_key(address=address),
-                    f'{wallet},{mint}',
-                ),
-            )
-        DBSolanaTx(solana_inquirer.database).add_transactions(
-            write_cursor=cursor, solana_transactions=[tx], relevant_address=sender,
-        )
+    db = solana_inquirer.database
+    with db.user_write() as cursor:
+        dbtx = DBSolanaTx(db)
+        dbtx.add_token_account_mappings(cursor, {
+            source: (sender, mint), target: (recipient, mint), pool: (pool_owner, mint),
+        })
+        dbtx.add_transactions(cursor, [tx], sender)
 
     events = get_decoded_events_of_solana_tx(solana_inquirer, tx.signature)
     expected = [(HistoryEventSubType.NONE, A_WSOL, FVal(3), sender)]
+    if extra_spend:
+        expected.append((HistoryEventSubType.NONE, A_WSOL, FVal(1), sender))
     for _, owner, remainder in closes:
         expected.extend((
             (HistoryEventSubType.RETURN_WRAPPED, A_WSOL, FVal(remainder), owner),
@@ -421,6 +430,8 @@ def test_wsol_transfer_before_close(
         ))
     assert [(e.event_subtype, e.asset, e.amount, e.location_label) for e in events] == expected
     assert events[0].event_type == HistoryEventType.TRANSFER
+    if extra_spend:
+        assert events[1].event_type == HistoryEventType.SPEND
 
 
 @pytest.mark.parametrize('solana_accounts', [['399WCXP1i2V2VM5DvCz1U5jN8jE4U8cuor9W7h8ri3Wu']])

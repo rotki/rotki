@@ -990,7 +990,7 @@ class SolanaTransactionDecoder(TransactionDecoder[SolanaTransaction, SolanaDecod
 
         rent_reserve = lamports_to_sol(SPL_TOKEN_ACCOUNT_RENT_RESERVE_LAMPORTS)
         events_to_drop: set[int] = set()
-        synthetic_pairs: list[tuple[tuple[int, int], int | None, list[SolanaEvent]]] = []
+        synthetic_pairs: list[tuple[tuple[int, int], int, list[SolanaEvent]]] = []
         inserted_after: defaultdict[int, list[SolanaEvent]] = defaultdict(list)
         modified = False
 
@@ -1154,11 +1154,7 @@ class SolanaTransactionDecoder(TransactionDecoder[SolanaTransaction, SolanaDecod
                                 wsol_ata=wsol_ata,
                                 amount=wrapped_from_create,
                             )
-                            first_wsol_idx = min(
-                                (idx for idx, _, _, _ in seg_wsol_events),
-                                default=None,
-                            )
-                            synthetic_pairs.append((seg_init_key, first_wsol_idx, wrap_pair))
+                            synthetic_pairs.append((seg_init_key, 0, wrap_pair))
                             modified = True
 
                         for funding_idx, event, _ in pre_init_transfers:
@@ -1281,7 +1277,7 @@ class SolanaTransactionDecoder(TransactionDecoder[SolanaTransaction, SolanaDecod
                     ]
                     synthetic_pairs.append((
                         seg_end,
-                        max(kept_seg_indices) + 1 if kept_seg_indices else None,
+                        max(kept_seg_indices, default=-1) + 1,
                         unwrap_pair,
                     ))
                     modified = True
@@ -1289,13 +1285,14 @@ class SolanaTransactionDecoder(TransactionDecoder[SolanaTransaction, SolanaDecod
         if not modified:
             return events
 
-        # A close can fund the next account. Pairs sharing an insertion point must follow
-        # their instructions, regardless of the order in which the accounts were visited.
+        # A close can fund the next account. Insert pairs in instruction order, keeping
+        # each refund after its transfers even if a decoder has reordered the events.
         inserted_before: defaultdict[int, list[SolanaEvent]] = defaultdict(list)
-        for key, anchor, pair in sorted(synthetic_pairs, key=itemgetter(0)):
-            position = anchor if anchor is not None else next((
-                idx for idx, ev in enumerate(events)
-                if (ix := self.base.event_instructions.get(ev)) is not None
+        position = 0
+        for key, earliest, pair in sorted(synthetic_pairs, key=itemgetter(0)):
+            position = next((
+                idx for idx in range(max(position, earliest), len(events))
+                if (ix := self.base.event_instructions.get(events[idx])) is not None
                 and _instruction_order_key(ix) >= key
             ), len(events))
             inserted_before[position].extend(pair)
