@@ -134,8 +134,10 @@ describe('modules::account::use-logout', () => {
       mockWaitForDownload.mockReturnValueOnce(promise);
       const pending = useLogout().logout(true, { forgetSavedPassword: true });
       const marker = sessionStorage.getItem('rotki.session-transition');
+      const clearedBeforeDownload = mockClearPassword.mock.calls.length;
       resolve();
       await pending;
+      expect(clearedBeforeDownload).toBe(1);
       expect(JSON.parse(marker ?? 'null')).toEqual({
         kind: 'lock',
         username: 'testuser',
