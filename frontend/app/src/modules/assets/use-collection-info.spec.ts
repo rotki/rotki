@@ -339,6 +339,31 @@ describe('useCollectionInfo', () => {
       expect(assetMapping).toHaveBeenCalledWith(ids.slice(0, 50), { retry: false, timeout: 3_000 });
     });
 
+    it.each([
+      { count: 1, delay: 4_000, reason: 'waiting for a queue slot' },
+      { count: 51, delay: 2_000, reason: 'fetching successive chunks' },
+    ])('should release balance writes after three seconds when $reason', async ({ count, delay }) => {
+      assetMapping.mockImplementation(async identifiers => new Promise<AssetMap>((resolve) => {
+        setTimeout(() => resolve(mapping(Object.fromEntries(identifiers.map(id => [id, '38'])))), delay);
+      }));
+      const { useCollectionInfo } = await importFresh();
+      const { ensureCollectionInfo, getCollectionId } = useCollectionInfo();
+      const ids = Array.from({ length: count }, (_, i) => `asset-${i}`);
+      const settled = vi.fn<() => void>();
+      const first = ensureCollectionInfo(ids).then(settled);
+      const joined = ensureCollectionInfo(['asset-0']).then(settled);
+
+      await vi.advanceTimersByTimeAsync(2_999);
+      expect(settled).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(settled).toHaveBeenCalledTimes(2);
+      await Promise.all([first, joined]);
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(getCollectionId(`asset-${count - 1}`)).toBe('38');
+      expect(assetMapping).toHaveBeenCalledTimes(Math.ceil(count / 50));
+    });
+
     it('should not wait indefinitely when joining an in-flight lazy batch', async () => {
       assetMapping.mockImplementationOnce(async () => new Promise<AssetMap>(() => {}));
       const { useCollectionInfo } = await importFresh();
