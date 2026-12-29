@@ -1232,7 +1232,7 @@ def process_historical_balances(
                 assert event.identifier is not None
                 lending_event = event if is_native_lending_event(event) else None
                 if lending_event is not None and extrafi is None:
-                    extrafi = ExtrafiPrincipal(database, from_ts)
+                    extrafi = ExtrafiPrincipal(database, from_ts, negative_balance_dust_threshold)
                 if directions and (adjustment := _maybe_add_profit_event(
                     database=database,
                     event=event,

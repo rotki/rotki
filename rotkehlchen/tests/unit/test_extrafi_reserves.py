@@ -140,6 +140,45 @@ def test_extrafi_native_profit(
         )]
 
 
+@pytest.mark.parametrize(('db_settings', 'first_payout'), [
+    ({'auto_create_profit_events': True}, '1.000000000000000001'),
+    ({
+        'auto_create_profit_events': True, 'negative_balance_dust_threshold': FVal('1e-8'),
+    }, '1.00000001'),
+])
+@pytest.mark.parametrize('incremental', [False, True])
+def test_extrafi_principal_after_dust(
+        database: DBHandler,
+        first_payout: str,
+        incremental: bool,
+) -> None:
+    """A shortfall within the dust threshold must not hide a later reward in that reserve."""
+    opening = [
+        make_evm_event(_at(1), HistoryEventType.RECEIVE, '5', location=LOCATION_OPTIMISM),
+        _lend(2, A_ETH, '1', 9),
+        _lend(3, A_ETH, first_payout, 9, withdraw=True),
+        _lend(4, A_ETH, '4', 9),
+    ]
+    payout = _lend(5, A_WETH_OPT, '4.25', 9, withdraw=True)
+    if incremental:
+        _apply(database, opening)
+        _apply(database, [payout], incremental=True)
+    else:
+        _apply(database, [*opening, payout])
+
+    add_accounting_rule(
+        database, HistoryEventType.RECEIVE, HistoryEventSubType.REWARD, CPT_EXTRAFI,
+    )
+    run_cost_basis(database, price_map={(A_ETH, _at(1)): 1000, (A_WETH_OPT, _at(5)): 2000})
+    summary = query_pnl_report_summary(database, HistoryEventFilterQuery.make(from_ts=_at(5)))
+    assert summary['totals']['taxable_pnl'] == '500'
+    assert _withdrawals(database) == [
+        (3, A_ETH.identifier, 'withdraw from protocol', FVal(first_payout)),
+        (5, A_WETH_OPT.identifier, 'reward', FVal('0.25')),
+        (5, A_WETH_OPT.identifier, 'withdraw from protocol', FVal(4)),
+    ]
+
+
 @pytest.mark.parametrize('db_settings', [{'auto_create_profit_events': True}])
 @pytest.mark.parametrize('incremental', [False, True])
 def test_extrafi_separate_principal(database: DBHandler, incremental: bool) -> None:
