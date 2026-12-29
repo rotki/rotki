@@ -2,6 +2,7 @@ import type { ActionResult } from '@rotki/common';
 import { isEmpty } from 'es-toolkit/compat';
 import { ofetch } from 'ofetch';
 import { IncompleteUpgradeError, SyncConflictError, SyncConflictPayload } from '@/modules/auth/login';
+import { combineAbortSignals } from '@/modules/core/api/abort-signals';
 import { CHAIN_KEYED_SETTINGS, DEFAULT_TIMEOUT, TASKS_TIMEOUT } from '@/modules/core/api/constants';
 import { type CarriesFailureCause, parseFailureCause } from '@/modules/core/api/failure-cause';
 import { transformRequestHeaders } from '@/modules/core/api/request-transformers';
@@ -74,7 +75,8 @@ export function useTaskApi(): UseTaskApiReturn {
   });
 
   /** Reading consumes the outcome, even a failed one. Never parse an abandoned payload into JS objects. */
-  const discardTaskResult = async (id: number, signal?: AbortSignal): Promise<void> => {
+  const discardTaskResult = async (id: number, cancellation = new AbortController().signal): Promise<void> => {
+    const { dispose, signal } = combineAbortSignals(cancellation, undefined, TASKS_TIMEOUT);
     const response = await ofetch.raw(`/tasks/${id}`, {
       baseURL: api.baseURL,
       headers: transformRequestHeaders(),
@@ -82,8 +84,7 @@ export function useTaskApi(): UseTaskApiReturn {
       responseType: 'blob',
       retry: false,
       signal,
-      timeout: TASKS_TIMEOUT,
-    });
+    }).finally(dispose);
     if (!response.ok && response.status !== HTTPStatus.NOT_FOUND)
       throw new Error(`Failed to discard task ${id} (HTTP ${response.status})`);
   };
