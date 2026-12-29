@@ -364,6 +364,8 @@ class PriceField(fields.Field[FVal]):
         except DeserializationError as e:
             raise ValidationError(str(e)) from e
 
+        if not price.num.is_finite():  # pylint: disable=no-member  # Price is an FVal NewType
+            raise ValidationError('Price must be finite')
         if price < ZERO:
             raise ValidationError('A negative price is not allowed')
 

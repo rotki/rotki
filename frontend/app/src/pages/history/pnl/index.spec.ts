@@ -7,11 +7,12 @@ import { RuiAlertStub } from '@test/stubs/RuiAlert';
 import { mount, type VueWrapper } from '@vue/test-utils';
 import { get, set } from '@vueuse/shared';
 import { createPinia, setActivePinia } from 'pinia';
-import { assert, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, assert, beforeEach, describe, expect, it, vi } from 'vitest';
 import { computed, defineComponent, h, nextTick, readonly, type VNodeChild } from 'vue';
 import AccountingAssistant from '@/modules/history/data-issues/components/AccountingAssistant.vue';
 import { CustomRangeError } from '@/modules/history/pnl/pnl-period';
 import { usePnlReviewStore } from '@/modules/history/pnl/use-pnl-review-store';
+import { useSettingsRepo } from '@/modules/settings/settings-repo';
 import { Quarter } from '@/modules/settings/types/frontend-settings';
 import { ProcessingState } from '@/modules/statistics/historical-balances/use-historical-balances-processing';
 import PnlReportPage from '@/pages/history/pnl/index.vue';
@@ -249,9 +250,30 @@ describe('history pnl report page', () => {
     selectYear.mockReset();
   });
 
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   function mountPage(): VueWrapper {
     return mount(PnlReportPage, { global: { stubs: PAGE_STUBS } });
   }
+
+  it('should link to setup until this profile enables annual close', async () => {
+    const page = mountPage();
+    expect(page.get('[data-testid="pnl-annual-setup"]').text()).toBe('accounting_settings.annual_close.setup');
+    expect(page.find('[data-testid="pnl-annual-close"]').exists()).toBe(false);
+    expect(page.findAllComponents(RouterLinkStub).map(link => link.props('to'))).toContainEqual({
+      hash: '#setting-annual-close',
+      name: '/settings/accounting/',
+    });
+
+    const repo = useSettingsRepo();
+    repo.updateAccounting({ ...repo.accounting, annualCloseEnabled: true });
+    await nextTick();
+    expect(page.find('[data-testid="pnl-annual-setup"]').exists()).toBe(false);
+    expect(page.get('[data-testid="pnl-annual-close"]').text()).toBe('history.annual_close.title');
+    expect(page.findAllComponents(RouterLinkStub).map(link => link.props('to'))).toContainEqual({ name: '/history/pnl/annual' });
+  });
 
   it('should pass the loaded report and period to the account breakdown and disable expansion while loading', async () => {
     const summary = makePnlSummary();
@@ -345,7 +367,7 @@ describe('history pnl report page', () => {
     });
     expect(wrapper.find('[data-testid="pnl-empty-state"]').exists()).toBe(false);
     expect(wrapper.find('[data-testid="pnl-stale-empty-state"]').exists()).toBe(false);
-    expect(wrapper.getComponent(RouterLinkStub).props('to')).toEqual({ name: '/settings/accounting/' });
+    expect(wrapper.findAllComponents(RouterLinkStub).map(link => link.props('to'))).toContainEqual({ name: '/settings/accounting/' });
 
     await wrapper.get('[data-testid="pnl-insights-stub"]').trigger('click');
     expect(selectYear).toHaveBeenCalledExactlyOnceWith('2024');

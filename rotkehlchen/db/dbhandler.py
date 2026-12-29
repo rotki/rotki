@@ -320,6 +320,8 @@ class DBHandler:
         self.user_data_dir = user_data_dir
         self.sql_vm_instructions_cb = sql_vm_instructions_cb
         self.sqlcipher_version = detect_sqlcipher_version()
+        # Identifies one uninterrupted opt-in for this unlocked profile. Never persisted.
+        self.annual_close_access = object()
         self.setting_to_default_type = {
             'version': (int, ROTKEHLCHEN_DB_VERSION),
             'last_write_ts': (int, Timestamp(0)),
@@ -332,6 +334,7 @@ class DBHandler:
             'btc_mempool_api': (str, None),
             'ask_user_upon_size_discrepancy': (str_to_bool, DEFAULT_ASK_USER_UPON_SIZE_DISCREPANCY),  # noqa: E501
             'treat_eth2_as_eth': (str_to_bool, DEFAULT_TREAT_ETH2_AS_ETH),
+            'annual_close_enabled': (str_to_bool, DBSettings.annual_close_enabled),
             'negative_balance_dust_threshold': (FVal, DEFAULT_NEGATIVE_BALANCE_DUST_THRESHOLD),
         }
         self.conn: DBConnection = None  # type: ignore
@@ -570,7 +573,11 @@ class DBHandler:
         ...
 
     @overload
-    def get_setting(self, cursor: DBCursor, name: Literal['treat_eth2_as_eth']) -> bool:
+    def get_setting(
+            self,
+            cursor: DBCursor,
+            name: Literal['treat_eth2_as_eth', 'annual_close_enabled'],
+    ) -> bool:
         ...
 
     @overload
@@ -592,6 +599,7 @@ class DBHandler:
                 'btc_mempool_api',
                 'ask_user_upon_size_discrepancy',
                 'treat_eth2_as_eth',
+                'annual_close_enabled',
                 'negative_balance_dust_threshold',
             ],
     ) -> int | Timestamp | bool | Asset | frozenset[ConnectionIdentifier] | str | FVal | None:
@@ -1093,6 +1101,8 @@ class DBHandler:
         if dust_threshold_changed:
             mark_stale_from_ts(write_cursor=write_cursor, from_ts=0, include_cost_basis=False)
         new_settings = self.get_settings(write_cursor)
+        if previous_settings.annual_close_enabled != new_settings.annual_close_enabled:
+            self.annual_close_access = object()
         if previous_settings.asset_movement_time_range != new_settings.asset_movement_time_range:
             self.set_static_cache(
                 write_cursor, DBCacheStatic.NEXT_UNMATCHED_TRANSFER_CHECK_TS, Timestamp(0),

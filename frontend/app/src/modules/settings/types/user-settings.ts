@@ -143,6 +143,7 @@ export const HoldingPeriodUnit = z.enum(['days', 'months', 'years']);
 
 const AccountingSettings = z.object({
   ...BaseAccountingSettings.shape,
+  annualCloseEnabled: z.boolean().default(false),
   holdingPeriodEnabled: z.boolean().default(false),
   holdingPeriodLength: z.number().default(1),
   holdingPeriodUnit: HoldingPeriodUnit.default('years'),
@@ -180,6 +181,7 @@ type UserSettings = z.infer<typeof UserSettings>;
 
 function getAccountingSettings(settings: UserSettings): AccountingSettings {
   return {
+    annualCloseEnabled: settings.annualCloseEnabled,
     costBasisMethod: settings.costBasisMethod,
     ethStakingTaxableAfterWithdrawalEnabled: settings.ethStakingTaxableAfterWithdrawalEnabled,
     holdingPeriodEnabled: settings.holdingPeriodEnabled,

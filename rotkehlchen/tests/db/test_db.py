@@ -202,6 +202,7 @@ TABLES_AT_INIT = [
     'event_cost_basis',
     'event_interest_indices',
     'cost_basis_checkpoints',
+    'annual_close_revisions',
     'user_liquidity_pools',
     'ignored_actions',
     'nfts',
@@ -689,6 +690,7 @@ def test_writing_fetching_data(data_dir, username, sql_vm_instructions_cb):
         'suppress_missing_key_msg_services': [],
         'auto_create_profit_events': DEFAULT_AUTO_CREATE_PROFIT_EVENTS,
         'wallet_based_cost_tracking': False,
+        'annual_close_enabled': False,
         'internal_txs_to_repull': DEFAULT_INTERNAL_TXS_TO_REPULL,
         'internal_tx_conflict_repull_frequency': DEFAULT_INTERNAL_TX_CONFLICT_REPULL_FREQUENCY,
         'mcp_privacy_mode': DEFAULT_MCP_PRIVACY_MODE,
@@ -2505,6 +2507,29 @@ def test_fresh_db_adds_version(user_data_dir, sql_vm_instructions_cb):
     assert len(query) != 0
     assert int(query[0][0]) == ROTKEHLCHEN_DB_VERSION
     db.logout()
+
+
+def test_startup_early_v54_annual_close(database: DBHandler) -> None:
+    """Earlier v54 profiles must unlock even without opting into annual close."""
+    with database.user_write() as cursor:
+        cursor.execute('DROP TABLE annual_close_revisions')
+    with pytest.raises(DBSchemaError, match='annual_close_revisions'):
+        database.conn.schema_sanity_check()
+
+    database._run_actions_after_first_connection()
+    with database.user_write() as cursor:
+        assert database.get_setting(cursor, 'version') == ROTKEHLCHEN_DB_VERSION
+        cursor.execute(
+            'INSERT INTO annual_close_revisions(year, created_at, policy, issue_count, '
+            'total_pnl, inputs_json, report_json) VALUES(?, ?, ?, ?, ?, ?, ?)',
+            (2024, 1, 'annual_reset', 0, '0', '{"year":2024,"policy":"annual_reset"}', '{}'),
+        )
+    database._run_actions_after_first_connection()
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute('SELECT policy FROM annual_close_revisions').fetchone() == (
+            'annual_reset',
+        )
+        assert database.get_setting(cursor, 'annual_close_enabled') is False
 
 
 def test_db_schema_sanity_check(database: DBHandler, caplog) -> None:

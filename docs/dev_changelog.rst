@@ -127,6 +127,214 @@ Imported internal transactions use the existing ``evm_internal_transactions`` ta
 within a parent. Transaction diagnostics expose the source and report a null ``trace_id``
 for CSV rows. An import leaves the parent trace and account history range incomplete.
 
+Price validation
+----------------
+
+Current and historical price writes return HTTP 400 for non-finite prices,
+including ``Infinity``, ``-Infinity`` and ``NaN``. Zero remains valid.
+
+Annual close revisions
+----------------------
+
+Annual close requires a per-profile opt-in. Login and ``GET /api/1/settings`` return ``annual_close_enabled``, which
+defaults to false even for profiles with saved revisions. Enable it with
+``PUT /api/1/settings`` and ``{"settings":{"annual_close_enabled":true}}``.
+When the setting is off, annual endpoints return HTTP 404 after authentication
+and before input validation. Disabling preserves all revisions for later access
+and leaves daily PnL and accounting caches unchanged. Disabling the setting
+invalidates pending calculations and approvals that have yet to acquire the
+database writer, even after re-enabling. It also revokes unread annual task
+results. The owner's next poll of a completed task returns HTTP 200 with
+``status_code: 404`` and ``Annual close is disabled``, withholding both report
+data and original errors.
+Partial settings updates also preserve an omitted ``address_name_priority``.
+
+Authenticated clients can calculate a UTC year in EUR with
+``PUT /api/1/annual-close``, optionally as a task. Each calculation
+creates a revision with its own opening, mappings, prices, classification rules,
+overrides, invoice settlements, adjustments and memo. As in cost basis replay,
+same-chain EVM transaction groups with matching timestamps use the verified
+block order when available. Verified EigenPod withdrawals and queued claims use the
+same ownership checks as historical balances. Changes to the journal, including
+its order, require a fresh draft.
+
+Annual close history version 8 requires recalculation of older drafts.
+Saved reports remain readable. Refresh payment previews and reconfirm receipts
+when notes, classification or payer evidence changes. Revision comparisons
+and exports include closing quote sources and transit arrival changes.
+Mapped opening rows retain their native identifiers in both CSV formats.
+Approval reuses verified ancestor metadata only while the database is unchanged.
+Saved CSV schedules now reject
+unknown columns. Pooled exports identify pooled quantities explicitly.
+Non-unit vault activity needs opening shares for existing principal.
+Derived yield participates in duplicate adjustment checks. Disposal prices
+use the same received consideration as proceeds, retaining observed quotes
+in the source. Comparisons flag changes in evidence even when totals agree.
+Recalculate older linked approvals or provide a reconciled replacement
+opening. Refunds require review. Split credits and manual adjustments are
+checked for duplicate postings, including under pooled custody. Mirrored
+pre-split Bitcoin payments count once. Redemptions use the principal of
+the specific receipt token. A Kusama block on one network cannot span
+multiple linked years. Excluded validator consolidations need no opening
+principal. Exported asset names retain their original spelling on reimport.
+
+For same-pool swaps, ``same_pool_swap=carry`` retains the basis and defers PnL
+by default. With ``market``, the difference between the receipt value and the
+outgoing basis is realized on the swap. Aave gateway movements use the same
+reserve identity as daily cost basis. Duplicate checks include principal, yield,
+mapped interest and delayed split credits. The split plan is part of the approval
+digest. Keep ``deferred_for=BSV`` rows when reopening a 2017 schedule with ignored
+BCH. A pair of empty exported schedules can replace an opening with zero inventory.
+Kusama extrinsic indexes participate in review and the same transaction cannot
+supply different legs to separate years.
+
+Partial invoice receipts accept a positive ``allocated_eur``. Omission uses
+the full booked value. Each invoice must have consistent details across linked
+years and the sum of incoming allocations cannot exceed its booked value.
+The settlement difference uses the allocated amount. Bank notes are omitted
+from both journal export layouts.
+
+Clients can combine ``prices_csv`` with individual quotes, opt into bounded
+CSV opening differences with ``allow_opening_rounding`` and select counterparties
+in ``principal_protocols`` for supported paired and direct deposits and redemptions.
+Use ``pool_custody`` to group equivalent assets within each account and protocol.
+Bulk decisions use ``overrides_csv``. Corrections support transfers, explicitly paired
+trades and same-second anchors. Journal entries expose applicable review actions.
+Cancelling an annual close task rolls back its draft. Once the commit starts,
+task cancellation returns HTTP 409 and clients can continue polling.
+
+``overrides`` and ``overrides_csv`` accept ``receipt_units`` for a one-sided event
+that adjusts an existing receipt token balance without changing principal or PnL.
+Reusable rules, invoice settlements and paired principal movements cannot use
+this treatment. Affected journal rows retain the original token and account
+and add ``receipt_protocol``, ``receipt_underlying`` and signed ``receipt_delta``.
+``main.csv`` includes these columns only when at least one such row exists.
+With ``pool_custody``, multiple receipt tokens can share principal during the year
+while retaining separate unit balances. Approval requires at most one outstanding
+non-unit-equivalent receipt type per custody position for rollover.
+
+``POST /api/1/annual-close/preview`` synchronously previews either a payments CSV
+or Kusama staking and activity files for one year. Preview saves no uploads,
+history entries or revisions. Require explicit review and confirmation before
+sending the selected ``payments`` and ``kusama`` records with a calculation.
+Confirmed receipts are invoiced and their transaction references are checked
+again at approval. Imports never book duplicate movements. A correction that
+matches an imported movement must identify that exact row in ``after_ref``.
+Exclude the original for a replacement. Set the optional adjustment CSV column
+``additional`` to ``true`` only for a separate, identical posting.
+The revision ZIP adds ``payments.csv`` and ``kusama.csv`` when the respective
+confirmed lists are nonempty. These lists apply only to the selected year.
+
+The selected payments header must appear exactly once after trimming whitespace.
+Other column names may repeat. The optional Kusama preview list ``senders`` gives
+the sender's ``address`` for each incoming receipt, keyed by its transaction hash
+in ``reference``. Keep these details out of PUT requests. Saved revisions and
+ZIP files exclude them. Journal references retain the full
+``kusama:<network>:<kind>:<reference>`` format.
+
+Keep the exact payment candidate ``ref`` and ``address``, including whitespace.
+For Kusama fees, grants, receipts and sends, preserve the transaction hash in
+``reference`` and send the required ``extrinsic_index`` string, for example
+``"120-3"``. Repeat preview for older selections missing that field. Rewards
+derive their order from ``reference`` and omit ``extrinsic_index``. Same-second
+movements follow numeric chain order with fees last within each extrinsic.
+``kusama.csv`` includes the index as its last column, blank for rewards.
+The annual close API redacts uploads even on routing errors and marks responses
+``Cache-Control: no-store``. Authentication and both access checks precede
+input validation. SQL traces redact bindings throughout annual requests
+and their background calculations.
+
+For cached conversions via USD, both the asset price and the exchange rate
+must be within 12 hours of the requested time. The exchange rate must also
+fall on the requested UTC day. The frozen ``price_source`` includes both
+observations and their sources and timestamps.
+
+The default valuation policy is ``cost``. ``lower_of_cost`` tracks remaining recoverable
+losses on held units. ``annual_reset`` carries forward only current-year write-downs.
+Opening from an approved close or its exported CSVs retains exact carrying values,
+outstanding losses and known lending receipts. Both paths preserve fully disposed
+pools in the opening cost schedule without creating positions. PnL CSV rows
+distinguish event categories from annual totals.
+Set ``compare_to`` to an earlier revision of the same year to freeze the first
+journal change and the differences by asset, category and custody position.
+
+To correct a rollover, send ``parent_id``, both nonempty opening CSVs and a
+nonblank ``opening_change_reason`` of at most 2,000 characters together. The
+files replace all opening positions, costs and receipt evidence for this
+revision without changing the approved parent or generating PnL. The latest
+approved parent requirement still applies. CSV rounding and a separate
+same-year comparison remain available. Only this mode returns
+``report.opening_changes``, with signed pool deltas from the parent, total
+EUR carry change and before and after custody positions. The ZIP adds
+``opening_changes.csv`` and ``opening_position_changes.csv``. Its manifest
+records ``opening`` as ``adjusted_parent``, the ``opening_change_reason`` and
+the ``opening_changes`` summary. Raw CSV inputs stay out of the ZIP.
+
+``GET`` lists summaries or returns the frozen detail for ``?identifier=<id>``.
+``POST`` permanently approves a draft after checking its totals, blocking issues,
+history digest and selected parent. Corrections require a new revision.
+``DELETE /api/1/annual-close`` accepts an ``identifier`` and removes an unapproved
+draft. Approved revisions and comparison baselines return HTTP 409.
+Large journals are compressed in the user database. The API response format
+and support for reading uncompressed reports are unchanged.
+``GET /api/1/annual-close/<identifier>/export`` downloads the saved revision as a ZIP.
+
+The default ``main.csv`` retains the affected pool's running balance and cost.
+To append columns for all pools, request ``?wide=true``. This returns HTTP 400
+above 4,096 pools or 1,000,000 journal rows times pools. New reports include
+``effective_mappings`` and journal fields ``source_ids``, ``pair``, ``original_category``
+and ``original_treatment``. Cross-pool proceeds and PnL belong to the outgoing
+trade leg. Changed settlements appear in ``comparison.settlements`` and
+``settlement_changes.csv``. Preserve exact ``ref`` and ``after_ref`` strings.
+
+Annual close checks for duplicate postings within a year and across linked
+years. Kusama reward identity uses the network and event index. Linked transit
+positions retain the verified ``arrival_timestamp``. Adjusted openings record
+``reconciled_history`` so later edits to earlier years still require review.
+Ignored opening and closing assets block approval. Chain splits inherit the
+parent pool's moving average before same-time events. A partial redemption of
+a single known vault share balance releases proportional principal. Bank
+custody uses stable account fingerprints. A change to the payer's account
+requires another settlement review. Generated profit adjustments require
+individual review. Each component of a converted cached quote must be finite,
+positive and within the supported magnitude.
+
+Copied decisions and settlements are checked against the latest approval even
+without ``compare_to``. Reconfirm changed payment selections from a fresh
+preview. Provide a new ``review_reason`` to reconfirm an invoice after its
+source changes. The settlement CSVs include this optional field. Native
+counterparty evidence is included in ``source_details`` and the history digest.
+A correction overlapping a native movement requires exclusion of one entry
+or an explicit ``after_ref`` with ``additional=true``. Conflicting Kusama transfer
+and extrinsic outcomes fail preview. Payment CSV clients should place links
+with query strings or fragments last in the cell. The remainder of the cell
+after ``?`` or ``#`` is private URL metadata.
+
+Provisional streams require individual review. Both endpoints of manual transfers
+are checked for duplicate postings. Outgoing settlements must match the invoice
+details but do not consume its receivable balance. Unused mappings no longer
+block an unpooled close when the mapped asset is ignored.
+
+Recalculate drafts created before ``history_version`` 9 or before an intervening
+same-year approval. Approval retries concurrent writes outside the writer
+and returns HTTP 409 after three unstable attempts. Disabling annual close
+revokes pending downloads and task outcomes even after re-enabling it.
+
+The cost schedule can include mapping rows populated only in ``asset`` and
+``mapped to``. Retain them for CSV rollover. Adjusted openings inherit parent
+mappings. Comparisons report mapping changes and per-pool ``event_pnl`` changes
+even for closed positions. Pool comparisons and ``changes.csv`` include changes
+to opening, acquired and disposed amounts and costs. Journal entries with a
+different quote asset expose ``price_asset`` for price edits.
+The journal skips redundant market queries for
+basis-only postings while retaining manual quotes and invoice valuations.
+
+User DB v54 adds ``annual_close_revisions``. It stores snapshots independently
+of live history. Each linked opening must use the latest approved revision
+of its year at calculation and approval. Replacing an earlier close leaves
+existing records readable and requires rebuilding the affected chain before
+rolling forward. A cancelled save rolls back the draft.
+
 EigenPod withdrawals
 --------------------
 

@@ -77,6 +77,7 @@ def test_cached_settings(
     # Make sure that the cached settings are initialized with the default values
     assert CachedSettings().get_query_retry_limit() == DEFAULT_QUERY_RETRY_LIMIT
     assert CachedSettings().get_timeout_tuple() == (DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT)
+    assert CachedSettings().get_entry('annual_close_enabled') is False
 
     # update a few settings
     data: dict[str, Any] = {
@@ -86,6 +87,7 @@ def test_cached_settings(
             'read_timeout': 45,
             'submit_usage_analytics': True,
             'mcp_privacy_mode': 'strict',
+            'annual_close_enabled': True,
         },
     }
     response = requests.put(api_url_for(rotkehlchen_api_server, 'settingsresource'), json=data)
@@ -98,12 +100,14 @@ def test_cached_settings(
     assert json_data['result']['read_timeout'] == 45
     assert json_data['result']['submit_usage_analytics'] is True
     assert json_data['result']['mcp_privacy_mode'] == 'strict'
+    assert json_data['result']['annual_close_enabled'] is True
 
     # Now make sure that the cached settings are also updated
     assert CachedSettings().get_query_retry_limit() == 3
     assert CachedSettings().get_timeout_tuple() == (45, 45)
     assert CachedSettings().get_entry('submit_usage_analytics') is True
     assert CachedSettings().get_entry('mcp_privacy_mode') == 'strict'
+    assert CachedSettings().get_entry('annual_close_enabled') is True
 
     # log the user out and make sure cached settings are reset to default values
     data = {'action': 'logout'}
@@ -124,10 +128,12 @@ def test_cached_settings(
         json=data,
     )
     assert_proper_response(response)
-    assert rotki.user_is_logged_in is True
+    user_is_logged_in: bool = rotki.user_is_logged_in
+    assert user_is_logged_in is True
+    assert response.json()['result']['settings']['annual_close_enabled'] is True
 
     # Cached settings and DBSettings match
-    with rotki.data.db.conn.read_ctx() as cursor:  # type: ignore
+    with rotki.data.db.conn.read_ctx() as cursor:
         db_settings = rotki.data.db.get_settings(cursor)
 
     cached_settings = CachedSettings().get_settings()
@@ -145,6 +151,27 @@ def test_cached_settings(
     assert json_data['result']['connect_timeout'] == 45
     assert json_data['result']['read_timeout'] == 45
     assert json_data['result']['submit_usage_analytics'] is True
+    assert json_data['result']['annual_close_enabled'] is True
+
+
+def test_annual_close_partial_setting(rotkehlchen_api_server: APIServer) -> None:
+    """Omitting the opt-in or another preference must leave the saved value intact."""
+    url = api_url_for(rotkehlchen_api_server, 'settingsresource')
+    for settings in (
+            {'address_name_priority': ['hardcoded_mappings', 'ethereum_tokens']},
+            {'annual_close_enabled': True},
+            {'display_date_in_localtime': True},
+    ):
+        updated = assert_proper_sync_response_with_result(requests.put(
+            url, json={'settings': settings},
+        ))
+        assert updated['address_name_priority'] == ['hardcoded_mappings', 'ethereum_tokens']
+    assert updated['annual_close_enabled'] is True
+    assert_error_response(
+        requests.put(url, json={'settings': {'annual_close_enabled': 'invalid'}}),
+        status_code=HTTPStatus.BAD_REQUEST,
+        contained_in_msg='Not a valid boolean',
+    )
 
 
 def test_querying_settings(rotkehlchen_api_server: APIServer, username: str) -> None:

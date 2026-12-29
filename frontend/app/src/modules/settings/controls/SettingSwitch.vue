@@ -47,7 +47,7 @@ const emit = defineEmits<{
   updated: [value: boolean];
 }>();
 
-const { error: writeError, model, success: writeSuccess } = useSettingModel(setting, { debounce });
+const { error: writeError, model, pending, success: writeSuccess } = useSettingModel(setting, { debounce });
 
 /**
  * The switch position, as the plain boolean the control needs.
@@ -71,6 +71,8 @@ const { error, success } = useSettingWriteFeedback(
   () => resolveSettingMessage(successMessage, get(enabled)),
   { errorPrefix: () => errorMessage, onSaved: () => emit('updated', get(enabled)) },
 );
+
+defineExpose({ pending, saved: writeSuccess });
 </script>
 
 <template>

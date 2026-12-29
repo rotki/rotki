@@ -19,6 +19,7 @@ from sqlcipher3 import dbapi2 as sqlcipher
 from web3.exceptions import BadFunctionCallOutput
 from werkzeug.datastructures import FileStorage
 
+from rotkehlchen.accounting.annual.types import ANNUAL_CLOSE_DISABLED
 from rotkehlchen.accounting.cost_basis.export import (
     StaleCostBasisError,
     export_pnl_report as run_pnl_report_export,
@@ -51,6 +52,7 @@ from rotkehlchen.api.result import (
     FailResult,
     OkResult,
     api_response,
+    redacted_internal_error,
     serialize_result,
 )
 from rotkehlchen.api.services.accounting import AccountingService
@@ -108,6 +110,7 @@ from rotkehlchen.concurrency import (
     CancellationToken,
     Task,
     TaskCancelledError,
+    current_token,
     exception_of,
     join_forwarding_cancellation,
     result_of,
@@ -137,6 +140,7 @@ from rotkehlchen.db.constants import (
     HistoryEventLinkType,
     HistoryMappingState,
 )
+from rotkehlchen.db.drivers.sqlite import REDACT_SQL_BINDINGS
 from rotkehlchen.db.eth2 import DBEth2
 from rotkehlchen.db.filtering import (
     AccountingRulesFilterQuery,
@@ -256,6 +260,7 @@ from rotkehlchen.premium.premium import (
 from rotkehlchen.premium.sync import NO_REMOTE_BACKUP_MSG
 from rotkehlchen.serialization.serialize import (
     PreSerializedDict,
+    PreSerializedList,
     process_result,
 )
 from rotkehlchen.tasks.bridges import (
@@ -380,6 +385,10 @@ CLIENT_ID_HEADER: Final = 'X-Rotki-Client-Id'
 # the spawning client can read it, so a client that went away for good would
 # otherwise leave it in memory until logout. A live client reads it within seconds.
 UNREAD_TASK_RESULT_TTL_SECONDS: Final = 1800
+
+_ANNUAL_CLOSE_DISABLED: Final = FailResult(
+    ANNUAL_CLOSE_DISABLED, HTTPStatus.NOT_FOUND, FailureCause.NOT_FOUND,
+)
 
 
 def _request_client_id() -> str | None:
@@ -621,7 +630,7 @@ class RestAPI:
         good for the user unlocked now.
 
         The gate only ties a credential to the unlocked user while one is logged in. It runs
-        after the JSON body has been parsed, so a request whose body is held back is judged
+        after the JSON body has been read, so a request whose body is held back is judged
         against the user logged in once the body has arrived. The gate still runs before the
         handler, and a login or a revocation can land in between, and a non-JSON body is
         only read by the handler itself. Handlers that touch user data therefore call this
@@ -734,12 +743,20 @@ class RestAPI:
                 # closed DB of a logged-out user -- expected, not an error
                 ((token := task.cancellation_token) is not None and token.cancelled)
         ):
-            log.debug('%s was cancelled. %s', task_str, task.exception)
+            log.debug(
+                '%s was cancelled. %s',
+                task_str,
+                '' if task.redact_api_payload else task.exception,
+            )
             if task_id is not None:
                 self._write_task_result(
                     task_id,
                     FailResult('', HTTPStatus.OK, FailureCause.CANCELLED),
                 )
+            return
+
+        if task.redact_api_payload and task_id is not None:
+            self._write_task_result(task_id, redacted_internal_error(task.exception))
             return
 
         log.error(
@@ -775,6 +792,7 @@ class RestAPI:
         )
         task.task_id = task_id
         task.client_id = _request_client_id()
+        task.redact_api_payload = getattr(g, 'redact_api_payload', False)
         task.api_command = command  # inspected by maybe_cancel_running_tx_query_tasks
         task.add_done_callback(self._handle_task_death)
         with self.task_lock:
@@ -881,6 +899,7 @@ class RestAPI:
             return api_response(OkResult({'pending': pending, 'completed': completed}))
 
         task_result: ApiResult | None = None
+        annual_close_access: object | None = None
         with self.task_lock:
             for idx, task in enumerate(self.rotkehlchen.api_tasks):
                 if task.task_id == task_id and task.client_id == client_id:
@@ -891,10 +910,16 @@ class RestAPI:
                         ))
 
                     task_result = self.task_results.pop(int(task_id))
+                    if 'annual_close_access' in task.kwargs:
+                        annual_close_access = task.kwargs['annual_close_access']
+                    if task.redact_api_payload or annual_close_access is not None:
+                        g.redact_api_payload = True
                     self.rotkehlchen.api_tasks.pop(idx)
                     break
 
         if task_result is not None:  # serialized outside the lock that every task waits on
+            if annual_close_access is not None:
+                return self._annual_close_task_response(annual_close_access, task_result)
             return api_response(OkResult(_serialize_task_outcome(task_result)))
 
         # The task has not been found
@@ -911,7 +936,15 @@ class RestAPI:
         client_id = _request_client_id()
         with self.task_lock:
             for idx, task in enumerate(self.rotkehlchen.api_tasks):  # noqa: B007 # var used right after loop
-                if task.dead is False and task.task_id == task_id and task.client_id == client_id:
+                if task.task_id != task_id or task.client_id != client_id:
+                    continue
+                if task.api_commit_started:
+                    return api_response(FailResult(
+                        'Task is already committing its result. Continue polling the task.',
+                        HTTPStatus.CONFLICT,
+                        FailureCause.CONFLICT,
+                    ))
+                if task.dead is False:
                     log.debug('Cancelling api task with task_id=%s', task_id)
                     task.request_cancellation('Cancelled due to api request')
                     break
@@ -3794,6 +3827,164 @@ class RestAPI:
         return api_response(OkResult(
             {'position': position if position is not None else -1},
         ))
+
+    def _begin_task_commit(self) -> None:
+        """Check cancellation and close the cancellation window under the same lock as DELETE."""
+        if (token := current_token()) is None:
+            return
+
+        with self.task_lock:
+            token.check()
+            for task in self.rotkehlchen.api_tasks:
+                if task.cancellation_token is token:
+                    task.api_commit_started = True
+                    return
+
+    def check_annual_close_access(self, access: object | None = None) -> FailResult | None:
+        with (database := self.rotkehlchen.data.db).conn.read_ctx() as cursor:
+            if (
+                not database.get_setting(cursor, 'annual_close_enabled') or
+                (access is not None and access is not database.annual_close_access)
+            ):
+                return _ANNUAL_CLOSE_DISABLED
+        return None
+
+    def _annual_close_task_response(self, access: object, result: ApiResult) -> Response:
+        """Check only after releasing task_lock. The annual writer takes that lock at commit."""
+        def can_collect() -> bool:
+            return (
+                self.api_tasks_stop_reason is None and
+                self.rotkehlchen.data.logged_in and
+                not self.session_is_for_another_user() and
+                self.check_annual_close_access(access) is None
+            )
+
+        with self.session_usage() as usable, REDACT_SQL_BINDINGS.set(True):
+            if usable and can_collect():
+                response = api_response(OkResult(_serialize_task_outcome(result)))
+                if can_collect():  # Access can be revoked while encoding a large journal.
+                    return response
+
+        return api_response(OkResult(_serialize_task_outcome(_ANNUAL_CLOSE_DISABLED)))
+
+    def _annual_close_detail(self, identifier: int) -> ApiResult:
+        from rotkehlchen.accounting.annual.service import AnnualCloseConflict, get_revision
+
+        try:
+            detail = get_revision(database=self.rotkehlchen.data.db, identifier=identifier)
+        except NotFoundError as e:
+            return FailResult(str(e), HTTPStatus.NOT_FOUND, FailureCause.NOT_FOUND)
+        except AnnualCloseConflict as e:
+            return FailResult(str(e), HTTPStatus.CONFLICT, FailureCause.CONFLICT)
+
+        return OkResult(PreSerializedDict(detail))
+
+    def get_annual_close(self, identifier: int | None) -> Response:
+        from rotkehlchen.accounting.annual.service import list_revisions
+
+        if identifier is not None:
+            return api_response(self._annual_close_detail(identifier))
+
+        summaries = list_revisions(database=self.rotkehlchen.data.db)
+        return api_response(OkResult(PreSerializedList(summaries)))
+
+    def delete_annual_draft(self, identifier: int, access: object) -> Response:
+        from rotkehlchen.accounting.annual.service import AnnualCloseConflict, delete_draft
+
+        try:
+            delete_draft(self.rotkehlchen.data.db, identifier, access)
+        except NotFoundError as e:
+            return api_response(FailResult(str(e), HTTPStatus.NOT_FOUND, FailureCause.NOT_FOUND))
+        except AnnualCloseConflict as e:
+            return api_response(FailResult(str(e), HTTPStatus.CONFLICT, FailureCause.CONFLICT))
+        return api_response(OkResult(True))
+
+    def preview_annual_close(self, inputs: dict[str, Any]) -> Response:
+        from rotkehlchen.accounting.annual import imports
+
+        try:
+            result = imports.preview(database=self.rotkehlchen.data.db, inputs=inputs)
+        except InputError:
+            # CSV parser errors can contain arbitrary uploaded headers or cell values.
+            return api_response(FailResult(
+                'Check the payments CSV and selected column.' if 'payments_csv' in inputs else
+                'Check the Kusama files, their formats and the selected address.',
+                HTTPStatus.BAD_REQUEST,
+                FailureCause.INVALID_INPUT,
+            ))
+
+        return api_response(OkResult(PreSerializedDict(result)))
+
+    @async_api_call()
+    def calculate_annual_close(
+            self,
+            inputs: dict[str, Any],
+            annual_close_access: object,
+    ) -> ApiResult:
+        from rotkehlchen.accounting.annual.service import AnnualCloseConflict, calculate_revision
+
+        try:
+            # The async worker can run outside the requesting thread's context.
+            with REDACT_SQL_BINDINGS.set(True):
+                if current_token() is not None and (
+                        annual_close_access is not self.rotkehlchen.data.db.annual_close_access or
+                        self.check_annual_close_access() is not None
+                ):
+                    return _ANNUAL_CLOSE_DISABLED
+                detail = calculate_revision(
+                    database=self.rotkehlchen.data.db,
+                    inputs=inputs,
+                    access=annual_close_access,
+                    before_commit=self._begin_task_commit,
+                )
+        except NotFoundError as e:
+            return FailResult(str(e), HTTPStatus.NOT_FOUND, FailureCause.NOT_FOUND)
+        except InputError as e:
+            return FailResult(str(e), HTTPStatus.BAD_REQUEST, FailureCause.INVALID_INPUT)
+        except AnnualCloseConflict as e:
+            return FailResult(str(e), HTTPStatus.CONFLICT, FailureCause.CONFLICT)
+
+        return OkResult(PreSerializedDict(detail))
+
+    def approve_annual_close(self, identifier: int, annual_close_access: object) -> Response:
+        from rotkehlchen.accounting.annual.service import AnnualCloseConflict, approve_revision
+
+        try:
+            detail = approve_revision(
+                database=self.rotkehlchen.data.db,
+                identifier=identifier,
+                access=annual_close_access,
+            )
+        except NotFoundError as e:
+            return api_response(FailResult(str(e), HTTPStatus.NOT_FOUND, FailureCause.NOT_FOUND))
+        except AnnualCloseConflict as e:
+            return api_response(FailResult(str(e), HTTPStatus.CONFLICT, FailureCause.CONFLICT))
+
+        return api_response(OkResult(PreSerializedDict(detail)))
+
+    def export_annual_close(self, identifier: int, wide: bool) -> Response:
+        from rotkehlchen.accounting.annual.export import export_report
+
+        if isinstance(result := self._annual_close_detail(identifier), FailResult):
+            return api_response(result)
+
+        try:
+            archive = export_report(detail := result.result, wide=wide)
+        except InputError as e:
+            return api_response(FailResult(
+                str(e), HTTPStatus.BAD_REQUEST, FailureCause.INVALID_INPUT,
+            ))
+
+        return Response(
+            archive,
+            mimetype='application/zip',
+            headers={
+                'Content-Disposition': (
+                    f'attachment; filename=rotki_annual_close_{detail["year"]}_{identifier}.zip'
+                ),
+                'Cache-Control': 'no-store',
+            },
+        )
 
     def get_realized_pnl(
             self,

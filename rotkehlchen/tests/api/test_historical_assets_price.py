@@ -6,6 +6,7 @@ from unittest.mock import patch
 import pytest
 import requests
 
+from rotkehlchen.api.v1.schemas import ManualPriceSchema, TimedHistoricalPriceSchema
 from rotkehlchen.constants import DAY_IN_SECONDS, HOUR_IN_SECONDS, ONE, ZERO
 from rotkehlchen.constants.assets import A_BTC, A_CRV, A_ETH, A_ETH_EURE, A_EUR, A_USD, A_WETH_ARB
 from rotkehlchen.constants.prices import ZERO_PRICE
@@ -98,6 +99,29 @@ def test_get_historical_assets_price(
                 'subtype': 'multiple_prices_query_status',
             },
         }
+
+
+@pytest.mark.usefixtures('globaldb')
+@pytest.mark.parametrize(('schema', 'extra'), [
+    (ManualPriceSchema(), {}),
+    (TimedHistoricalPriceSchema(), {
+        'timestamp': 1611166335, 'source_type': str(HistoricalPriceOracle.MANUAL),
+    }),
+], ids=['latest', 'historical'])
+def test_price_schema_validation(schema: ManualPriceSchema, extra: dict[str, Any]) -> None:
+    """Current and historical price writes accept finite, non-negative decimals."""
+    data = {'from_asset': 'ETH', 'to_asset': 'USD', **extra}
+    for raw in (
+            'Infinity', '-Infinity', '  +iNf ', 'NaN', '-sNaN42',
+            float('inf'), float('-inf'), float('nan'),
+    ):
+        assert schema.validate(data | {'price': raw}) == {'price': ['Price must be finite']}, raw
+
+    assert schema.validate(data | {'price': '-0.01'}) == {
+        'price': ['A negative price is not allowed'],
+    }
+    for value in ('0', '-0.00', '1.25', '1e400'):
+        assert schema.load(data | {'price': value})['price'] == FVal(value)
 
 
 @pytest.mark.freeze_time('2025-08-13 08:00:00 GMT')

@@ -61,6 +61,7 @@ export function defaultGeneralSettings(mainCurrency: Currency): GeneralSettings 
 
 export function defaultAccountingSettings(): AccountingSettings {
   return {
+    annualCloseEnabled: false,
     costBasisMethod: CostBasisMethod.FIFO,
     ethStakingTaxableAfterWithdrawalEnabled: false,
     holdingPeriodEnabled: false,

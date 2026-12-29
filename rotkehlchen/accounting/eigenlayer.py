@@ -1,6 +1,8 @@
 """Account for verified EigenPods without tracking them as general-purpose wallets."""
 
 from collections import defaultdict
+from itertools import groupby
+from operator import attrgetter, itemgetter
 from typing import TYPE_CHECKING, NamedTuple
 
 from rotkehlchen.chain.ethereum.modules.eigenlayer.constants import (
@@ -19,6 +21,7 @@ from rotkehlchen.db.filtering import (
     DBUntrackedWithdrawalsFilter,
     EvmEventFilterQuery,
 )
+from rotkehlchen.errors.misc import InputError
 from rotkehlchen.history.events.structures.base import HistoryBaseEntryType
 from rotkehlchen.history.events.structures.eth2 import EthWithdrawalEvent
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
@@ -28,7 +31,7 @@ from rotkehlchen.types import ChainID, SupportedBlockchain
 from rotkehlchen.utils.misc import bytes_to_address
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Container, Iterator, Sequence
 
     from rotkehlchen.db.drivers.sqlite import DBCursor
     from rotkehlchen.db.filtering import HistoryEventFilterQuery
@@ -56,10 +59,58 @@ class EigenpodInventory(NamedTuple):
     moves: dict[int, EigenpodMove]
 
 
+def _queue_recipient(event: HistoryBaseEntry) -> str | None:
+    if event.event_type != HistoryEventType.INFORMATIONAL:
+        return event.location_label
+
+    data = event.extra_data if isinstance(event.extra_data, dict) else {}
+    return owner if isinstance(owner := data.get('recipient'), str) else None
+
+
+def _annual_queue_order(
+        router: Sequence[HistoryBaseEntry],
+        protected: Container[int],
+) -> Iterator[HistoryBaseEntry]:
+    """Resolve simultaneous requests per recipient for the pooled annual ledger.
+
+    Database IDs reflect import order. Never reorder across claims or use unverified
+    data to sort a batch. Lot-based passes need the same order during lot reservation
+    and must keep their own replay order.
+    """
+    queues: defaultdict[str, list[HistoryBaseEntry]] = defaultdict(list)
+    for event in router:
+        if (owner := _queue_recipient(event)) is not None:
+            queues[owner].append(event)
+
+    for owner, queue in queues.items():
+        for (_, kind), group in groupby(queue, key=attrgetter('timestamp', 'event_type')):
+            batch = list(group)
+            if kind != HistoryEventType.INFORMATIONAL or len(batch) == 1:
+                yield from batch
+                continue
+
+            requests: list[tuple[int, HistoryBaseEntry]] = []
+            for event in batch:
+                if (
+                    event.identifier is None or event.identifier in protected or
+                    event.event_subtype != HistoryEventSubType.NONE or event.amount <= ZERO or
+                    event.location_label != owner or not isinstance(event.extra_data, dict) or
+                    type(index := event.extra_data.get('delayed_withdrawal_index')) is not int
+                ):
+                    yield from batch
+                    break
+
+                requests.append((index, event))
+            else:
+                yield from (event for _, event in sorted(requests, key=itemgetter(0)))
+
+
 def _queue_moves(
         cursor: DBCursor,
         events_db: DBHistoryEvents,
         pods: dict[str, _Pod],
+        *,
+        annual_close: bool = False,
 ) -> dict[int, EigenpodMove]:
     """Resolve the recipient's queue across checkpoints. A claim's count is cumulative.
 
@@ -91,11 +142,8 @@ def _queue_moves(
     amounts: defaultdict[str, list[FVal]] = defaultdict(list)
     completed: defaultdict[str, int] = defaultdict(int)
     moves: dict[int, EigenpodMove] = {}
-    for event in router:
-        data = event.extra_data if isinstance(event.extra_data, dict) else {}
-        request = event.event_type == HistoryEventType.INFORMATIONAL
-        owner = data.get('recipient') if request else event.location_label
-        if not isinstance(owner, str) or (pod := by_owner.get(owner)) is None:
+    for event in _annual_queue_order(router, protected) if annual_close else router:
+        if (owner := _queue_recipient(event)) is None or (pod := by_owner.get(owner)) is None:
             continue
 
         pending = amounts[owner]
@@ -107,7 +155,8 @@ def _queue_moves(
             del by_owner[owner]
             continue
 
-        if request:
+        data = event.extra_data if isinstance(event.extra_data, dict) else {}
+        if (request := event.event_type == HistoryEventType.INFORMATIONAL):
             index = data.get('delayed_withdrawal_index')
             if type(index) is not int or index != len(pending):
                 del by_owner[owner]
@@ -213,11 +262,15 @@ def get_accounting_events(
         events_db: DBHistoryEvents,
         event_filter: HistoryEventFilterQuery,
         include_eigenpods: bool = True,
+        *,
+        annual_close: bool = False,
 ) -> tuple[list[HistoryBaseEntry], EigenpodInventory]:
     """Include verified validator withdrawals in both accounting passes.
 
     A pod can be explicitly tracked. Its existing withdrawals then follow the ordinary
     account filter once, regardless of whether a deployment was decoded.
+    For annual close, check for deserialization failures before excluding unverified
+    withdrawals and use queue indices to resolve simultaneous requests.
     """
     pods = get_verified_eigenpods(cursor) if include_eigenpods else {}
     untracked = pods.keys() - {
@@ -232,7 +285,12 @@ def get_accounting_events(
         DBMultiStringFilter(and_op=True, column='location_label', values=list(untracked)),
     ]) if untracked else tracked)
     events = events_db.get_history_events_internal(cursor=cursor, filter_query=event_filter)
-    moves = _queue_moves(cursor, events_db, pods) if pods else {}
+    if annual_close and len(events) != events_db.get_history_events_count(
+            cursor=cursor, query_filter=event_filter,
+    )[0]:
+        raise InputError('Could not read every history event in the accounting period.')
+
+    moves = _queue_moves(cursor, events_db, pods, annual_close=annual_close) if pods else {}
     if len(untracked) == 0:
         return events, EigenpodInventory(set(), moves)
 

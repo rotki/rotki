@@ -8,6 +8,7 @@ from sqlcipher3 import dbapi2 as sqlcipher
 
 from rotkehlchen.constants.misc import USERDB_NAME
 from rotkehlchen.db.cache import DBCacheStatic
+from rotkehlchen.db.schema import DB_CREATE_ANNUAL_CLOSE_REVISIONS
 from rotkehlchen.db.settings import ROTKEHLCHEN_DB_VERSION
 from rotkehlchen.db.upgrades.v26_v27 import upgrade_v26_to_v27
 from rotkehlchen.db.upgrades.v27_v28 import upgrade_v27_to_v28
@@ -104,6 +105,11 @@ class DBUpgradeManager:
                 our_version = self.db.get_setting(cursor, 'version')
             except sqlcipher.OperationalError:  # pylint: disable=no-member
                 return True  # fresh database. Nothing to upgrade.
+
+            # Early development builds had already upgraded to v54 before annual closes
+            # were added. The schema check requires the table even with accounting disabled.
+            if our_version == 54:
+                cursor.execute(DB_CREATE_ANNUAL_CLOSE_REVISIONS)
 
             if our_version == ROTKEHLCHEN_DB_VERSION:
                 return False  # rewriting the version would replace last_write_ts on every login

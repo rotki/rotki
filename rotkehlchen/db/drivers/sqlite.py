@@ -24,10 +24,11 @@ import threading
 import time
 from collections import deque
 from contextlib import contextmanager, nullcontext, suppress
+from contextvars import ContextVar
 from enum import Enum, auto
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, Self
+from typing import TYPE_CHECKING, Any, Final, Literal, Self
 from uuid import uuid4
 from weakref import WeakSet
 
@@ -41,6 +42,7 @@ from rotkehlchen.globaldb.minimized_schema import (
     MINIMIZED_GLOBAL_DB_INDEXES,
     MINIMIZED_GLOBAL_DB_SCHEMA,
 )
+from rotkehlchen.logging import TRACE
 from rotkehlchen.utils.misc import ts_now
 
 if TYPE_CHECKING:
@@ -68,6 +70,7 @@ DISABLE_READ_POOL_DRAIN_SECONDS = 3.0
 DISABLE_READ_POOL_INTERRUPT_GRACE_SECONDS = 1.0
 
 logger: RotkehlchenLogger = logging.getLogger(__name__)  # type: ignore
+REDACT_SQL_BINDINGS: Final = ContextVar('redact_sql_bindings', default=False)
 
 
 class ContextError(Exception):
@@ -153,21 +156,36 @@ class DBCursor:
         self.close()
         return False
 
-    def execute(self, statement: str, *bindings: Sequence) -> DBCursor:
-        if __debug__:
+    def execute(
+            self,
+            statement: str,
+            *bindings: Sequence,
+            redact_bindings: bool = False,
+    ) -> DBCursor:
+        logged_bindings = None
+        if __debug__ and logger.isEnabledFor(TRACE):
+            logged_bindings = (
+                '<redacted>' if redact_bindings or REDACT_SQL_BINDINGS.get() else bindings
+            )
             logger.trace(
-                'EXECUTE %s with bindings %s for cursor %s', statement, bindings, id(self),
+                'EXECUTE %s with bindings %s for cursor %s', statement, logged_bindings, id(self),
             )
         self._prefetched_rows.clear()  # a new statement discards the previous result set
         try:
             with self.connection.statement_lock:
                 self._cursor.execute(statement, *bindings)
+                if self.connection.change_observers and self._cursor.rowcount > 0:
+                    for observe in self.connection.change_observers:
+                        observe(statement, self._cursor.rowcount)
         except (sqlcipher.OperationalError, rsqlite.OperationalError) as e:  # pylint: disable=no-member
             _maybe_raise_cancelled(e)
             raise
 
-        if __debug__:
-            logger.trace('FINISH EXECUTE %s with bindings %s for cursor %s', statement, bindings, id(self))  # noqa: E501
+        if logged_bindings is not None:
+            logger.trace(
+                'FINISH EXECUTE %s with bindings %s for cursor %s',
+                statement, logged_bindings, id(self),
+            )
         return self
 
     def executemany(
@@ -175,17 +193,28 @@ class DBCursor:
             statement: str,
             *bindings: Sequence[Sequence] | Generator[Sequence],
     ) -> DBCursor:
-        if __debug__:
-            logger.trace('EXECUTEMANY %s with bindings %s for cursor %s', statement, bindings, id(self))  # noqa: E501
+        logged_bindings = None
+        if __debug__ and logger.isEnabledFor(TRACE):
+            logged_bindings = '<redacted>' if REDACT_SQL_BINDINGS.get() else bindings
+            logger.trace(
+                'EXECUTEMANY %s with bindings %s for cursor %s',
+                statement, logged_bindings, id(self),
+            )
         self._prefetched_rows.clear()  # a new statement discards the previous result set
         try:
             with self.connection.statement_lock:
                 self._cursor.executemany(statement, *bindings)
+                if self.connection.change_observers and self._cursor.rowcount > 0:
+                    for observe in self.connection.change_observers:
+                        observe(statement, self._cursor.rowcount)
         except (sqlcipher.OperationalError, rsqlite.OperationalError) as e:  # pylint: disable=no-member
             _maybe_raise_cancelled(e)
             raise
-        if __debug__:
-            logger.trace('FINISH EXECUTEMANY %s with bindings %s for cursor %s', statement, bindings, id(self))  # noqa: E501
+        if logged_bindings is not None:
+            logger.trace(
+                'FINISH EXECUTEMANY %s with bindings %s for cursor %s',
+                statement, logged_bindings, id(self),
+            )
         return self
 
     def executescript(self, script: str) -> DBCursor:
@@ -399,6 +428,7 @@ class DBConnection:
         # Keep this optional so cleanup-sensitive tests can opt in without slowing production.
         self._cached_statements = cached_statements
         self._cursors: WeakSet[DBCursor] = WeakSet()
+        self.change_observers: set[Callable[[str, int], None]] = set()
         # Pool of read-only connections configured by enable_read_pool() and created
         # lazily as concurrent reads need them. LIFO reuse keeps sequential reads on
         # the same warm SQLite page cache instead of rotating through every reader.
@@ -1216,6 +1246,21 @@ class DBConnection:
         """
         with self.statement_lock:
             return self._conn.in_transaction
+
+    @contextmanager
+    def observe_changes(self, observer: Callable[[str, int], None]) -> Generator[None]:
+        """Observe direct row counts on successful execute and executemany calls.
+
+        The callback runs under the statement lock. Trigger writes, failed statements and
+        scripts remain in total_changes but are never credited to the observer.
+        """
+        with self.statement_lock:
+            self.change_observers.add(observer)
+        try:
+            yield
+        finally:
+            with self.statement_lock:
+                self.change_observers.remove(observer)
 
     @property
     def total_changes(self) -> int:

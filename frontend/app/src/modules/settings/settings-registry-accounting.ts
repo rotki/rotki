@@ -4,10 +4,18 @@ import { accounting, type RegistryEntry } from '@/modules/settings/settings-chan
 
 /**
  * The `accounting` channel's registry slice: settings persisted on the backend `AccountingSettings`.
- * Each setting is a row of its own under the cost basis, taxes or CSV export section, titled by its
+ * Each setting is a row of its own under the corresponding accounting section, titled by its
  * short name and found by its longer switch label too.
  */
 export const accountingRegistry = {
+  annualCloseEnabled: accounting('annualCloseEnabled', {
+    anchor: SettingsHighlightIds.ANNUAL_CLOSE,
+    search: {
+      category: SettingsCategoryIds.ANNUAL_CLOSE,
+      keywords: [msg.$t('accounting_settings.annual_close.keywords')],
+      titleKey: msg.$t('accounting_settings.annual_close.title'),
+    },
+  }),
   costBasisMethod: accounting('costBasisMethod', {
     anchor: SettingsHighlightIds.COST_BASIS_METHOD,
     search: {

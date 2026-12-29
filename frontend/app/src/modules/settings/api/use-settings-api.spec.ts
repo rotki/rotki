@@ -129,6 +129,7 @@ describe('composables/api/settings/settings-api', () => {
 
       expect(result.general.mainCurrency).toBeDefined();
       expect(result.other.havePremium).toBe(false);
+      expect(result.accounting.annualCloseEnabled).toBe(false);
       expect(result.accounting.includeCrypto2crypto).toBe(true);
       expect(result.accounting.negativeBalanceDustThreshold).toBe('0.000000000000000001');
     });
@@ -163,6 +164,19 @@ describe('composables/api/settings/settings-api', () => {
   });
 
   describe('setSettings', () => {
+    it('should send only the annual close opt-in and read the confirmed profile value', async () => {
+      let payload: unknown;
+      server.use(
+        http.put(`${backendUrl}/api/1/settings`, async ({ request }) => {
+          payload = await request.json();
+          return HttpResponse.json(createSettingsResponse({ annual_close_enabled: true }));
+        }),
+      );
+      const { accounting } = await useSettingsApi().setSettings({ annualCloseEnabled: true });
+      expect(payload).toEqual({ settings: { annual_close_enabled: true } });
+      expect(accounting.annualCloseEnabled).toBe(true);
+    });
+
     it('should send PUT request with snake_case payload', async () => {
       let capturedRequest: CapturedRequest | null = null;
       let capturedBody: unknown = null;

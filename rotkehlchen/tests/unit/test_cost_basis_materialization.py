@@ -1257,6 +1257,24 @@ def test_global_multi_out_matched_transfer_allocates_distinct_lots(database: DBH
 
 
 @pytest.mark.usefixtures('queried_prices')
+def test_annual_close_setting_preserves_cost_basis(database: DBHandler) -> None:
+    """Annual close access has no effect on daily PnL or the cost basis processing cursor."""
+    _process(database=database, method=CostBasisMethod.FIFO, events=[
+        _event(at=1, amount='2', event_type=HistoryEventType.RECEIVE),
+        _event(at=2, amount='1', event_type=HistoryEventType.SPEND),
+    ])
+    original = _rows(database)
+    assert len(original) == 2
+    for enabled in (True, False):
+        with database.user_write() as cursor:
+            database.set_settings(cursor, ModifiableDBSettings(annual_close_enabled=enabled))
+        with database.conn.read_ctx() as cursor:
+            assert database.get_setting(cursor, 'annual_close_enabled') is enabled
+            assert get_unprocessed_from_ts(cursor=cursor, database=database) is None
+        assert _rows(database) == original
+
+
+@pytest.mark.usefixtures('queried_prices')
 def test_wallet_tracking_switch_rebuilds_matched_transfer_lots(database: DBHandler) -> None:
     """Global FIFO sells both old units. Per-wallet FIFO leaves the transferred one untouched."""
     events = _init_cost_basis_db(database, taxfree_after_period=4)

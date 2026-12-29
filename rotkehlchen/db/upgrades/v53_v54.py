@@ -1151,6 +1151,23 @@ CREATE TABLE IF NOT EXISTS cost_basis_checkpoints (
 );
         """)
 
+    @progress_step(description='Add annual close revisions.')
+    def _add_annual_close_revisions(write_cursor: DBCursor) -> None:
+        write_cursor.execute("""
+CREATE TABLE IF NOT EXISTS annual_close_revisions (
+    identifier INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    year INTEGER NOT NULL CHECK(year BETWEEN 1970 AND 2099),
+    parent_id INTEGER REFERENCES annual_close_revisions(identifier) ON DELETE RESTRICT,
+    approved INTEGER NOT NULL DEFAULT 0 CHECK(approved IN (0, 1)),
+    created_at INTEGER NOT NULL,
+    policy TEXT NOT NULL CHECK(policy IN ('cost', 'lower_of_cost', 'annual_reset')),
+    issue_count INTEGER NOT NULL,
+    total_pnl TEXT NOT NULL,
+    inputs_json TEXT NOT NULL,
+    report_json TEXT NOT NULL
+);
+        """)
+
     @progress_step(description='Remove obsolete adjustment accounting rule conflicts.')
     def _remove_obsolete_accounting_rule_conflicts(write_cursor: DBCursor) -> None:
         identifiers = []

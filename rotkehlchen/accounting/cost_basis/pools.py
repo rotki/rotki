@@ -1,10 +1,12 @@
 """Map history buckets to the same acquisition pools for materialization and report queries."""
 from typing import TYPE_CHECKING, Final
 
+from rotkehlchen.assets.utils import CHAIN_TO_WRAPPED_TOKEN
 from rotkehlchen.chain.bitcoin.bch.utils import (
     force_address_to_legacy_address,
     legacy_to_cash_address,
 )
+from rotkehlchen.locations.chains import location_to_chain
 from rotkehlchen.locations.constants import LOCATION_BITCOIN_CASH
 from rotkehlchen.tasks.historical_balances import HYPERCORE_BUCKET_PROTOCOL, Bucket
 
@@ -15,6 +17,17 @@ ASSET_MOVEMENT_TRANSIT_LOCATION: Final = 'asset_movement_match'
 BASIS_TRANSFER_TRANSIT_LOCATION: Final = 'basis_transfer'
 _GLOBAL_LOCATION: Final = ''
 _WALLET_PROTOCOLS: Final = (None, HYPERCORE_BUCKET_PROTOCOL)
+
+
+def aave_reserve(bucket: Bucket) -> Bucket:
+    """The native gateway supplies and redeems the chain's wrapped reserve."""
+    chain = location_to_chain(bucket.location)
+    if (
+        bucket.asset == chain.get_native_token_id() and
+        (wrapped := CHAIN_TO_WRAPPED_TOKEN.get(chain)) is not None
+    ):
+        return bucket._replace(asset=wrapped.identifier)
+    return bucket
 
 
 def wallet_pool(bucket: Bucket) -> Bucket:

@@ -741,14 +741,22 @@ class PriceHistorian:
             max_seconds_distance: int,
             *,
             same_day: bool = False,
+            observations: dict[int, tuple[HistoricalPrice, ...]] | None = None,
     ) -> list[HistoricalPrice | None]:
-        """Prefer direct prices, then convert cached native quotes without network lookups."""
+        """Prefer direct prices, then convert cached native quotes without network lookups.
+
+        Pass an empty observations dict to retain the source quotes and their actual
+        timestamps by result index, including both components of any conversion.
+        """
         prices = GlobalDBHandler.get_historical_prices(
             query_data=[(asset, target_asset, ts) for asset, ts in assets_timestamp],
             max_seconds_distance=max_seconds_distance,
             include_current=False,
             same_day=same_day,
+            preserve_timestamp=observations is not None,
         )
+        if observations is not None:
+            observations.update((i, (p,)) for i, p in enumerate(prices) if p is not None)
         missing = [
             (idx, asset, ts) for idx, (asset, ts) in enumerate(assets_timestamp)
             if prices[idx] is None and not asset.is_fiat()
@@ -782,6 +790,7 @@ class PriceHistorian:
                 query_data=[(asset, quote, ts) for _, asset, ts in candidates],
                 max_seconds_distance=max_seconds_distance,
                 same_day=same_day,
+                preserve_timestamp=observations is not None,
                 source=(
                     USD_PRICE_ORACLES | {HistoricalPriceOracle.COINBASE}
                     if use_usd else HistoricalPriceOracle.COINBASE
@@ -796,13 +805,18 @@ class PriceHistorian:
                 continue
 
             rates = GlobalDBHandler.get_historical_prices(
-                query_data=[(quote, target_asset, native.timestamp) for _, native in conversions],
+                query_data=[
+                    (quote, target_asset, assets_timestamp[idx][1]) for idx, _ in conversions
+                ],
                 max_seconds_distance=max_seconds_distance,
                 include_current=False,
                 same_day=True,
+                preserve_timestamp=observations is not None,
             )
             for (idx, native), rate in zip(conversions, rates, strict=True):
                 if rate is not None:
+                    if observations is not None:
+                        observations[idx] = native, rate
                     prices[idx] = native._replace(
                         to_asset=target_asset,
                         price=Price(native.price * rate.price),

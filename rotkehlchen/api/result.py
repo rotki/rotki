@@ -1,4 +1,6 @@
 import json
+import logging
+import traceback
 from dataclasses import dataclass
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Final
@@ -59,6 +61,20 @@ def api_response(result: ApiResult, log_result: bool = True) -> Response:
                 'Content-Type': 'application/json',
                 'rotki-log-result': log_result,  # popped by after request callback
             }),
+    )
+
+
+def redacted_internal_error(error: BaseException) -> FailResult:
+    """Keep the stack for debugging private requests without printing the exception payload."""
+    logging.getLogger(__name__).error(
+        'Private API request failed with %s. Traceback:\n%s',
+        type(error).__name__,
+        ''.join(traceback.format_tb(error.__traceback__)),
+    )
+    return FailResult(
+        'Request failed unexpectedly. See the backend log for details.',
+        HTTPStatus.INTERNAL_SERVER_ERROR,
+        FailureCause.INTERNAL,
     )
 
 

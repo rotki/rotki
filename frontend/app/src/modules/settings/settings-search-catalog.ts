@@ -86,6 +86,11 @@ export const SEARCH_CATEGORIES: readonly SearchCategory[] = [
     titleKey: msg.$t('accounting_settings.cost_basis.title'),
   },
   {
+    id: SettingsCategoryIds.ANNUAL_CLOSE,
+    tab: '/settings/accounting/',
+    titleKey: msg.$t('history.annual_close.title'),
+  },
+  {
     id: SettingsCategoryIds.TAXES,
     tab: '/settings/accounting/',
     titleKey: msg.$t('accounting_settings.taxes.title'),

@@ -5,6 +5,12 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from rotkehlchen.accounting.annual.history import iter_movements
+from rotkehlchen.accounting.annual.service import (
+    AnnualCloseConflict,
+    approve_revision,
+    calculate_revision,
+)
 from rotkehlchen.chain.accounts import BlockchainAccountData
 from rotkehlchen.chain.ethereum.modules.eigenlayer.constants import (
     CPT_EIGENLAYER,
@@ -158,6 +164,11 @@ def test_eigenpod_ownership(
         eth_staking_taxable_after_withdrawal_enabled=True,
     )
     included = case in ('owned', 'tracked_pod')
+    assert [
+        (leg.category, leg.destination, leg.amount)
+        for leg in iter_movements(database, 1720000000, 1720000300)
+    ] == ([('staking reward', Bucket(LOCATION_ETHEREUM, pod, None, 'ETH'), FVal('0.125'))]
+          if included else [])
     with database.conn.read_ctx() as cursor:
         assert list(cursor.execute(
             "SELECT location_label, metric_value FROM event_metrics WHERE event_identifier=? "
@@ -295,6 +306,71 @@ def _queue_event(
         {'recipient': recipient or owner, 'delayed_withdrawal_index': index}
     )
     return event
+
+
+@pytest.mark.parametrize('reverse_insertion', [False, True])
+@pytest.mark.parametrize('other_recipient', [False, True])
+@pytest.mark.parametrize('db_settings', [{'annual_close_enabled': True}])
+def test_annual_eigenpod_queue_across_close(
+        database: DBHandler,
+        ethereum_accounts: list[ChecksumEvmAddress],
+        reverse_insertion: bool,
+        other_recipient: bool,
+) -> None:
+    """Keep tied requests in the queue until next year's claim, regardless of import order."""
+    _deploy(database, owner := ethereum_accounts[0], pod := make_evm_address())
+    requests = [
+        _queue_event(owner, 1720000200, 0, amount='0.1'),
+        _queue_event(owner, 1720000200, 1, amount='0.025'),
+    ]
+    if reverse_insertion:
+        requests.reverse()
+    if other_recipient:
+        unrelated = _queue_event(make_evm_address(), 1720000200, 0)
+        unrelated.extra_data = {'recipient': unrelated.location_label}
+        requests.insert(1, unrelated)
+    with database.user_write() as cursor:
+        DBHistoryEvents(database).add_history_events(write_cursor=cursor, history=[
+            _sweep(pod), *requests, _queue_event(owner, 1735689700, 2, claim=True),
+        ])
+
+    draft = calculate_revision(database, {
+        'year': 2024,
+        'prices': [{
+            'asset': 'ETH', 'timestamp': 1720000100, 'price': '2000', 'reason': 'Synthetic quote',
+        }],
+    })
+    assert draft['report']['issues'] == []
+    assert draft['total_pnl'] == '250'
+    position = {
+        'location': LOCATION_ETHEREUM, 'asset': 'ETH', 'amount': '0.125', 'pool': 'ETH',
+        'address': pod, 'protocol': CPT_EIGENLAYER,
+    }
+    assert draft['report']['positions'] == [position]
+    approve_revision(database, draft['identifier'])
+    following = calculate_revision(database, {'year': 2025, 'parent_id': draft['identifier']})
+    assert following['report']['issues'] == []
+    assert following['total_pnl'] == '0'
+    assert following['report']['pools'][0]['carry'] == '250'
+    assert following['report']['positions'] == [position | {'address': owner, 'protocol': ''}]
+    approve_revision(database, following['identifier'])
+
+
+@pytest.mark.parametrize('db_settings', [{'annual_close_enabled': True}])
+def test_annual_eigenpod_new_evidence(
+        database: DBHandler,
+        ethereum_accounts: list[ChecksumEvmAddress],
+) -> None:
+    """A newly verified withdrawal must invalidate a draft which omitted it."""
+    _deploy(database, ethereum_accounts[0], pod := make_evm_address(), case='fraction')
+    with database.user_write() as cursor:
+        DBHistoryEvents(database).add_history_event(cursor, _sweep(pod))
+    draft = calculate_revision(database, {'year': 2024})
+    assert draft['report']['journal'] == []
+    with database.user_write() as cursor:
+        DBEth2(database).edit_validator_ownership(cursor, 17, ONE)
+    with pytest.raises(AnnualCloseConflict, match='History has changed'):
+        approve_revision(database, draft['identifier'])
 
 
 @pytest.mark.parametrize('change', ['deployment', 'request', 'claim', 'backfill'])

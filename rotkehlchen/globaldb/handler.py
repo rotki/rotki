@@ -1622,12 +1622,14 @@ class GlobalDBHandler:
             same_day: bool = False,
             *,
             include_current: bool = True,
+            preserve_timestamp: bool = False,
     ) -> list[HistoricalPrice | None]:
         """Given a list of from/to/timestamp data to query returns all values
         that could be found in the DB and None for those that could not be found.
 
         Select the nearest quote among the requested sources. Without explicit sources,
         include_current controls manual current-only overrides.
+        Set preserve_timestamp to return the actual observation time for audit reports.
         Uses O(log N) nearest-timestamp index lookups on each side of every unique
         `(from_asset, to_asset, timestamp)` so dense historical caches never scan
         or materialize unrequested rows in SQLite or Python.
@@ -1772,12 +1774,10 @@ class GlobalDBHandler:
                     result: HistoricalPrice | None = None
                 else:
                     db_price = HistoricalPrice.deserialize_from_db(best_row)
-                    result = HistoricalPrice(
-                        from_asset=db_price.from_asset,
-                        to_asset=db_price.to_asset,
-                        source=db_price.source,
-                        timestamp=queried_timestamp,  # Use original queried timestamp
-                        price=db_price.price,
+                    result = db_price if (
+                        preserve_timestamp or db_price.timestamp == queried_timestamp
+                    ) else db_price._replace(
+                        timestamp=queried_timestamp,
                     )
 
                 query_cache[cache_key] = result

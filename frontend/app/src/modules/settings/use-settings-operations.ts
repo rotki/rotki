@@ -8,6 +8,7 @@ import { isErr } from 'plainfp/result';
 import { useI18n } from 'vue-i18n';
 import { useQueriedAddressOperations } from '@/modules/accounts/use-queried-address-operations';
 import { ApiValidationError } from '@/modules/core/api/types/errors';
+import { objectKeys } from '@/modules/core/common/data/array';
 import { uniqueStrings } from '@/modules/core/common/data/data';
 import { logger } from '@/modules/core/common/logging/logging';
 import { getErrorMessage, useNotifications } from '@/modules/core/notifications/use-notifications';
@@ -19,6 +20,22 @@ import { useItemsPerPageWriter } from '@/modules/settings/use-items-per-page-wri
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * A PUT returns a full snapshot. If another save landed while this request was in flight,
+ * applying its unrelated fields could undo a confirmed change such as an opt-out.
+ */
+function confirmedSettings<T extends object>(before: T, current: T, response: T, payload: SettingsUpdate): T {
+  if (before === current)
+    return response;
+
+  const merged = { ...current };
+  for (const key of objectKeys(response)) {
+    if (Object.hasOwn(payload, key))
+      merged[key] = response[key];
+  }
+  return merged;
 }
 
 function extractSettingsFieldError(errors: Record<string, string | string[]>, key: string): string | undefined {
@@ -66,6 +83,7 @@ export function useSettingsOperations(): UseSettingsOperationsReturn {
   }
 
   const update = async (payload: SettingsUpdate): Promise<ActionStatus> => {
+    const { accounting: previousAccounting, general: previousGeneral } = repo;
     let success = false;
     let message = '';
     try {
@@ -76,8 +94,8 @@ export function useSettingsOperations(): UseSettingsOperationsReturn {
       } = await api.setSettings(payload);
       set(premium, havePremium);
       set(premiumSync, premiumShouldSync);
-      repo.updateGeneral(general);
-      repo.updateAccounting(accounting);
+      repo.updateGeneral(confirmedSettings(previousGeneral, repo.general, general, payload));
+      repo.updateAccounting(confirmedSettings(previousAccounting, repo.accounting, accounting, payload));
       success = true;
     }
     catch (error: unknown) {

@@ -80,6 +80,7 @@ from rotkehlchen.accounting.cost_basis.ordering import order_evm_blocks
 from rotkehlchen.accounting.cost_basis.pnl import get_unprocessed_from_ts
 from rotkehlchen.accounting.cost_basis.pools import (
     BASIS_TRANSFER_TRANSIT_LOCATION,
+    aave_reserve,
     pool_key_for,
 )
 from rotkehlchen.accounting.cost_basis.rules import CostBasisRules as _Rules
@@ -110,7 +111,6 @@ from rotkehlchen.api.websockets.typedefs import (
     WSMessageType,
 )
 from rotkehlchen.assets.asset import Asset
-from rotkehlchen.assets.utils import CHAIN_TO_WRAPPED_TOKEN
 from rotkehlchen.balances.dust import is_dust_shortfall
 from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.chain.ethereum.constants import SHAPPELA_TIMESTAMP
@@ -182,7 +182,6 @@ from rotkehlchen.history.events.structures.types import (
 from rotkehlchen.history.forks import ASSET_FORKS, fork_replay_start, is_prefork_bch, pending_forks
 from rotkehlchen.history.price import PriceHistorian
 from rotkehlchen.history.streams import is_stream
-from rotkehlchen.locations.chains import location_to_chain
 from rotkehlchen.locations.constants import (
     LOCATION_BITCOIN,
     LOCATION_BITCOIN_CASH,
@@ -506,17 +505,6 @@ def _build_incomplete_swap_candidate(
         excluded_assets=sorted(set(excluded_assets)),
     )
     return anchor_bucket, ts_start, ts_end, payload
-
-
-def _aave_reserve(bucket: Bucket) -> Bucket:
-    """The native gateway supplies and redeems the chain's wrapped reserve."""
-    chain = location_to_chain(bucket.location)
-    if (
-        bucket.asset == chain.get_native_token_id() and
-        (wrapped := CHAIN_TO_WRAPPED_TOKEN.get(chain)) is not None
-    ):
-        return bucket._replace(asset=wrapped.identifier)
-    return bucket
 
 
 class _CostBasisPass:
@@ -2373,7 +2361,7 @@ class _CostBasisPass:
         ):
             return ZERO
 
-        reserve = _aave_reserve(bucket)
+        reserve = aave_reserve(bucket)
         if (principal := self.aave_supply.get(reserve)) is None:
             return ZERO
 
@@ -2490,7 +2478,7 @@ class _CostBasisPass:
             isinstance(event, EvmEvent) and event.counterparty == CPT_AAVE_V2 and
             event.location_label
         ):
-            reserve = _aave_reserve(bucket)
+            reserve = aave_reserve(bucket)
             self.aave_supply[reserve] = self.aave_supply.get(reserve, ZERO) + event.amount
         interest = self.borrowing.apply(event)
         swap_proceeds = self._swap_proceeds.pop(event.identifier, None)

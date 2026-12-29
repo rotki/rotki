@@ -133,6 +133,7 @@ BOOLEAN_KEYS: Final = (
     'auto_detect_tokens',
     'auto_create_profit_events',
     'wallet_based_cost_tracking',
+    'annual_close_enabled',
 )
 INTEGER_KEYS: Final = (
     'holding_period_length',
@@ -238,6 +239,7 @@ CachedDBSettingsFieldNames = Literal[
     'suppress_missing_key_msg_services',
     'auto_create_profit_events',
     'wallet_based_cost_tracking',
+    'annual_close_enabled',
     'internal_txs_to_repull',
     'internal_tx_conflict_repull_frequency',
     'disabled_chain_queries',
@@ -330,6 +332,7 @@ class DBSettings:
     suppress_missing_key_msg_services: list[ExternalService] = field(default_factory=list)
     auto_create_profit_events: bool = DEFAULT_AUTO_CREATE_PROFIT_EVENTS
     wallet_based_cost_tracking: bool = False
+    annual_close_enabled: bool = False
     internal_txs_to_repull: int = DEFAULT_INTERNAL_TXS_TO_REPULL
     internal_tx_conflict_repull_frequency: int = DEFAULT_INTERNAL_TX_CONFLICT_REPULL_FREQUENCY
     mcp_privacy_mode: str = DEFAULT_MCP_PRIVACY_MODE
@@ -421,6 +424,7 @@ class ModifiableDBSettings(NamedTuple):
     suppress_missing_key_msg_services: list[ExternalService] | None = None
     auto_create_profit_events: bool | None = None
     wallet_based_cost_tracking: bool | None = None
+    annual_close_enabled: bool | None = None
     internal_txs_to_repull: int | None = None
     internal_tx_conflict_repull_frequency: int | None = None
     mcp_privacy_mode: str | None = None
