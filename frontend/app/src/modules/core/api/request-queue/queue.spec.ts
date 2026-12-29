@@ -288,6 +288,72 @@ describe('requestQueue', () => {
   });
 
   describe('cancellation', () => {
+    it('should skip requests cancelled before enqueue', async () => {
+      const controller = new AbortController();
+      controller.abort();
+
+      await expect(queue.enqueue('/test', { signal: controller.signal })).rejects.toBe(controller.signal.reason);
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+
+    it('should drop a waiting request when its caller aborts', async () => {
+      const controller = new AbortController();
+      const first = queue.enqueue('/first');
+      const second = queue.enqueue('/second');
+      const waiting = queue.enqueue('/waiting', { signal: controller.signal });
+      expect(queue.state.queued).toBe(1);
+
+      controller.abort();
+      await expect(waiting).rejects.toBe(controller.signal.reason);
+      await Promise.all([first, second]);
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+      expect(queue.state.queued).toBe(0);
+    });
+
+    it('should release an active slot immediately when the caller cancels', async () => {
+      mockFetch.mockImplementationOnce(async () => neverSettles());
+      const controller = new AbortController();
+      const obsolete = queue.enqueue('/obsolete', { signal: controller.signal });
+      const second = queue.enqueue('/second');
+      const latest = queue.enqueue('/latest');
+      const signal = mockFetch.mock.calls[0][1]?.signal;
+      expect(signal?.aborted).toBe(false);
+
+      controller.abort();
+      expect(signal?.aborted).toBe(true);
+      expect(mockFetch).toHaveBeenCalledTimes(3);
+      await expect(obsolete).rejects.toBe(controller.signal.reason);
+      await Promise.all([second, latest]);
+      expect(queue.state.active).toBe(0);
+    });
+
+    it('should not start another request on the same aborted signal when a slot opens', async () => {
+      const controller = new AbortController();
+      const { signal } = controller;
+      const active = queue.enqueue('/active', { signal });
+      const other = queue.enqueue('/other');
+      const waiting = queue.enqueue('/waiting', { signal });
+      const latest = queue.enqueue('/latest');
+      expect(queue.state.queued).toBe(2);
+
+      controller.abort();
+      await expect(active).rejects.toBe(signal.reason);
+      await expect(waiting).rejects.toBe(signal.reason);
+      await Promise.all([other, latest]);
+      expect(mockFetch.mock.calls.map(([url]) => url)).toEqual(['/active', '/other', '/latest']);
+      expect(queue.state.requestsThisSecond).toBe(3);
+    });
+
+    it('should keep a caller cancellation independent of a shared request', async () => {
+      const controller = new AbortController();
+      const individual = queue.enqueue('/test', { dedupe: true, signal: controller.signal });
+      const shared = queue.enqueue('/test', { dedupe: true });
+
+      controller.abort();
+      await expect(individual).rejects.toBe(controller.signal.reason);
+      await expect(shared).resolves.toEqual({ data: 'success' });
+    });
+
     it('should cancel requests by tag', async () => {
       mockFetch.mockImplementation(async () => neverSettles());
 

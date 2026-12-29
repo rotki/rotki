@@ -79,7 +79,10 @@ export class RequestQueue {
 
   async enqueue<T>(url: string, options: EnqueueOptions = {}): Promise<T> {
     const { dedupe, fetchOptions, maxQueueTime, priority, tags } = this.resolveEnqueueSettings(options);
-    const dedupeKey = dedupe ? createDedupeKey(url, fetchOptions) : null;
+    const { signal } = fetchOptions;
+    signal?.throwIfAborted();
+
+    const dedupeKey = dedupe && !signal ? createDedupeKey(url, fetchOptions) : null;
 
     if (dedupeKey) {
       const pending = this.subscribeToPending<T>(dedupeKey);
@@ -91,14 +94,16 @@ export class RequestQueue {
 
     const id = generateId();
     const abortController = new AbortController();
+    const cancel = (): void => this.cancelById(id, signal?.reason);
+    signal?.addEventListener('abort', cancel, { once: true, signal: abortController.signal });
 
-    return new Promise<T>((resolve, reject) => {
+    const result = new Promise<T>((resolve, reject) => {
       const request: QueuedRequest<T> = {
         abortController,
         dedupeKey,
         id,
         maxQueueTime,
-        options: { ...fetchOptions, signal: abortController.signal },
+        options: fetchOptions,
         priority,
         queuedAt: Date.now(),
         reject,
@@ -112,6 +117,8 @@ export class RequestQueue {
       this.updateState();
       this.processQueue().catch(error => logger.error(error));
     });
+
+    return signal ? result.finally(() => signal.removeEventListener('abort', cancel)) : result;
   }
 
   cancelByTag(tag: string): void {
@@ -140,8 +147,7 @@ export class RequestQueue {
     this.updateState();
   }
 
-  cancelById(id: string): void {
-    const error = new RequestCancelledError(`Cancelled by id: ${id}`);
+  cancelById(id: string, error: unknown = new RequestCancelledError(`Cancelled by id: ${id}`)): void {
     const queueIndex = this.queue.findIndex(r => r.id === id);
     if (queueIndex !== -1) {
       const request = this.queue[queueIndex];
@@ -161,6 +167,7 @@ export class RequestQueue {
         this.pendingByKey.delete(activeRequest.dedupeKey);
       this.activeRequests.delete(id);
       this.updateState();
+      this.processQueue().catch(error => logger.error(error));
     }
   }
 
@@ -250,6 +257,12 @@ export class RequestQueue {
         const [request] = this.queue.splice(index, 1);
         if (!request)
           break;
+        // An earlier abort listener on the same signal can free a slot before this request's listener runs.
+        if (request.options.signal?.aborted) {
+          this.rejectWithSubscribers(request, request.options.signal.reason);
+          this.updateState();
+          continue;
+        }
         this.activeRequests.set(request.id, request);
         this.recordRequestTimestamp();
         this.updateState();
@@ -272,7 +285,7 @@ export class RequestQueue {
    */
   private async executeRequest<T>(request: QueuedRequest<T>): Promise<void> {
     try {
-      const response = await this.fetchFn<T>(request.url, request.options);
+      const response = await this.fetchFn<T>(request.url, { ...request.options, signal: request.abortController.signal });
       this.cleanupRequest(request);
       this.resolveWithSubscribers(request, response);
     }
