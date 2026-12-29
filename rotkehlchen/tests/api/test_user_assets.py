@@ -20,6 +20,7 @@ from rotkehlchen.api.rest_helpers.downloads import (
 from rotkehlchen.assets.asset import Asset, CustomAsset, EvmToken, SolanaToken
 from rotkehlchen.assets.types import ASSET_TYPES_EXCLUDED_FOR_USERS, AssetType
 from rotkehlchen.balances.manual import ManuallyTrackedBalance
+from rotkehlchen.chain.evm.decoding.constants import ERC1155_DECIMALS
 from rotkehlchen.constants.assets import A_BCH, A_BTC, A_DAI, A_DOT, A_EUR, A_USDC
 from rotkehlchen.constants.misc import ONE
 from rotkehlchen.constants.resolver import (
@@ -1440,6 +1441,36 @@ def test_underlying_token_is_found_by_kind(
             (parent_id,),
         ).fetchall() == [(f'eip155:1/erc20:{address}',)]
     assert EvmToken(parent_id).underlying_tokens[0].token_kind == TokenKind.ERC20
+
+
+def test_circles_token_decimals(rotkehlchen_api_server: APIServer) -> None:
+    """Adding or renaming a Circles token must use the same units as decoded transfers."""
+    (chain_id, circles), = ERC1155_DECIMALS
+    data = {
+        'asset_type': 'evm token',
+        'address': circles,
+        'evm_chain': chain_id.to_name(),
+        'token_kind': 'erc1155',
+        'name': 'Circles',
+        'symbol': 'CRC',
+        'decimals': 0,
+        'collectible_id': '7',
+    }
+    url = api_url_for(rotkehlchen_api_server, 'allassetsresource')
+    token_id = assert_proper_sync_response_with_result(requests.put(url, json=data))['identifier']
+    assert EvmToken(token_id).decimals == 18
+    assert_simple_ok_response(requests.patch(url, json=data | {
+        'identifier': token_id, 'name': 'Renamed Circles',
+    }))
+    with patch.object(
+        rotkehlchen_api_server.rest_api.rotkehlchen.chains_aggregator.gnosis.node_inquirer,
+        'call_contract',
+        return_value=15 * 10 ** 17,
+    ):
+        assert assert_proper_sync_response_with_result(requests.post(
+            api_url_for(rotkehlchen_api_server, 'accounttokenbalanceresource'),
+            json={'address': make_evm_address(), 'evm_chain': 'gnosis', 'asset': token_id},
+        )) == '1.5'
 
 
 @pytest.mark.parametrize('start_with_valid_premium', [True])
