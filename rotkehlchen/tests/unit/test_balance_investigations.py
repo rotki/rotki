@@ -16,10 +16,13 @@ from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import InputError, RemoteError
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.data_issues.constants import IssueKind, IssueState
+from rotkehlchen.history.data_issues.detectors.current_balance import run_current_balance_detection
+from rotkehlchen.history.data_issues.diagnostics import get_processing_state
 from rotkehlchen.history.data_issues.observations import (
     ObservationSource,
     record_wallet_observations,
 )
+from rotkehlchen.history.events.structures.types import HistoryEventType
 from rotkehlchen.locations.constants import LOCATION_ETHEREUM, LOCATION_OPTIMISM
 from rotkehlchen.tasks.balance_investigations import BalanceInvestigations
 from rotkehlchen.tasks.historical_balances import _flush_metrics_batch, process_historical_balances
@@ -246,6 +249,37 @@ def test_stale_evidence_and_refresh(checks: BalanceInvestigations) -> None:
     old, new = checks.manager.get_issue(issue_id).auto_remediation_attempts
     assert 'divergence' not in old
     assert new['divergence']['status'] == 'no_checkpoints'
+
+
+def test_same_second_balance_rebuild(checks: BalanceInvestigations) -> None:
+    """A new receipt can replace a saved no-checkpoints result in the same second."""
+    database = checks.db
+    with patch('rotkehlchen.tasks.historical_balances.ts_now', return_value=Timestamp(42)):
+        assert process_historical_balances(database, database.msg_aggregator)
+        run_current_balance_detection(database, database.msg_aggregator)
+        issue_id = _add(checks, 1)
+        checks.run(lambda: False)
+        with database.conn.read_snapshot_ctx() as cursor:
+            revision = get_processing_state(cursor, database)['revision']
+            attempt, = checks.manager.get_issue(issue_id, cursor).auto_remediation_attempts
+            assert attempt['divergence']['status'] == 'no_checkpoints'
+
+        receipt = _add_history_event(database, event_type=HistoryEventType.RECEIVE)
+        assert process_historical_balances(database, database.msg_aggregator)
+        run_current_balance_detection(database, database.msg_aggregator)
+
+    with database.conn.read_snapshot_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT metric_value FROM event_metrics WHERE event_identifier=? '
+            "AND metric_key='balance'",
+            (receipt,),
+        ).fetchone() == ('1',)
+        issue = checks.manager.get_issue(issue_id, cursor)
+        checks.hide_stale_results(cursor, (issue,), {})
+        attempt, = issue.auto_remediation_attempts
+        assert attempt['outcome'] == 'stale'
+        assert 'divergence' not in attempt
+        assert get_processing_state(cursor, database)['revision'] != revision
 
 
 def test_failure_retry_and_next_issue(checks: BalanceInvestigations) -> None:

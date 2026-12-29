@@ -1951,7 +1951,9 @@ def test_method_switch_wipes_and_reprocesses_only_the_cost_basis(database: DBHan
     _process(database=database, method=CostBasisMethod.FIFO, events=_three_lots_and_a_spend())
     process_historical_balances(database, database.msg_aggregator)
     fifo_rows, balances = _rows(database), balance_state()
-    assert len(balances) == 4  # one balance per event, and no stale marker
+    assert sorted(key for key, _ in balances) == ['balance'] * 4 + [
+        DBCacheStatic.STALE_BALANCES_MODIFICATION_TS.value,
+    ]
 
     _set_method(database, CostBasisMethod.FIFO)  # setting the same method changes nothing
     assert _rows(database) == fifo_rows
