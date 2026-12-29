@@ -4,7 +4,7 @@ import { get, set } from '@vueuse/shared';
 import { storeToRefs } from 'pinia';
 import { nextTick, readonly, type Ref, shallowRef, watch } from 'vue';
 import { lastLogin } from '@/modules/auth/account-management';
-import { reconcileSession } from '@/modules/auth/renderer-session';
+import { reconcileSession, useRecoveryDeadline } from '@/modules/auth/renderer-session';
 import { UnlockPhase } from '@/modules/auth/unlock-flow/use-unlock-flow';
 import { useUnlockFlowController } from '@/modules/auth/unlock-flow/use-unlock-flow-controller';
 import { onLogoutCompleted } from '@/modules/auth/use-logout';
@@ -46,6 +46,7 @@ export function createAutoLogin(): UseAutoLoginReturn {
   const { logged, username } = storeToRefs(useSessionAuthStore());
   const { resetSessionBackend } = useBackendManagement();
   const { checkIfPasswordConfirmationNeeded, confirmPassword, needsPasswordConfirmation } = usePasswordConfirmation();
+  useRecoveryDeadline();
 
   async function showForm(): Promise<void> {
     set(autolog, false);

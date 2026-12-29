@@ -3,6 +3,7 @@ import { get, set } from '@vueuse/shared';
 import { createPinia, setActivePinia, storeToRefs } from 'pinia';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { type EffectScope, effectScope, nextTick } from 'vue';
+import { setIdleExpiry } from '@/modules/auth/renderer-session';
 import { useLogout } from '@/modules/auth/use-logout';
 import { useSessionAuthStore } from '@/modules/auth/use-session-auth-store';
 import { useMainStore } from '@/modules/core/common/use-main-store';
@@ -198,6 +199,20 @@ describe('createAutoLogin', () => {
     expect(startAuto).not.toHaveBeenCalled();
     expect(get(autoLogin!.autolog)).toBe(false);
     expect(rendererRecovered).toHaveBeenCalledOnce();
+  });
+
+  it('should forget the password at the idle deadline even before the backend connects', async () => {
+    vi.useFakeTimers();
+    const clearPassword = vi.fn<() => Promise<void>>();
+    vi.stubGlobal('interop', { clearPassword, isRecovering: () => true });
+    setIdleExpiry(Date.now() + 500);
+    scope.run(() => createAutoLogin());
+
+    await vi.advanceTimersByTimeAsync(499);
+    expect(clearPassword).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(clearPassword).toHaveBeenCalledOnce();
+    expect(startAuto).not.toHaveBeenCalled();
   });
 
   it('should leave recovery armed until the authenticated layout mounts', async () => {

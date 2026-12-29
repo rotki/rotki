@@ -1,6 +1,6 @@
 import type { TaskStatus } from '@/modules/core/tasks/types';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { finishTransition, markLogout, reconcileSession, setIdleExpiry, trackUnlock } from './renderer-session';
+import { finishTransition, markLogout, reconcileSession, recordRestoreTask, setIdleExpiry, trackUnlock } from './renderer-session';
 
 const { checkIfLogged, discardTaskResult, logout, queryTasks } = vi.hoisted(() => ({
   checkIfLogged: vi.fn<(name: string) => Promise<boolean>>(),
@@ -64,6 +64,41 @@ describe('desktop session recovery', () => {
     expect(logout).toHaveBeenCalledExactlyOnceWith('alice');
     expect(clearPassword).toHaveBeenCalledOnce();
     expect(await reconcileSession('bob')).toBe(false);
+  });
+
+  it.each([
+    { reason: 'lock', interrupt: (): void => markLogout('alice', true) },
+    { reason: 'expiry', interrupt: (): void => setIdleExpiry(Date.now()) },
+  ])('should forget the password before waiting for a restore on $reason', async ({ interrupt }) => {
+    recordRestoreTask(12);
+    interrupt();
+    queryTasks.mockResolvedValueOnce({ pending: [12], completed: [] })
+      .mockResolvedValueOnce({ pending: [], completed: [12] });
+
+    const recovered = reconcileSession('alice');
+    await vi.advanceTimersByTimeAsync(100);
+    expect(clearPassword).toHaveBeenCalledOnce();
+    expect(logout).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(500);
+    expect(await recovered).toBe(true);
+    expect(clearPassword).toHaveBeenCalledOnce();
+    expect(logout).toHaveBeenCalledExactlyOnceWith('alice');
+  });
+
+  it('should also forget the password if the idle deadline passes while settling a restore', async () => {
+    recordRestoreTask(12);
+    setIdleExpiry(Date.now() + 200);
+    queryTasks.mockResolvedValueOnce({ pending: [12], completed: [] })
+      .mockResolvedValueOnce({ pending: [], completed: [12] });
+
+    const recovered = reconcileSession('alice');
+    await vi.advanceTimersByTimeAsync(100);
+    expect(clearPassword).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(await recovered).toBe(true);
+    expect(clearPassword).toHaveBeenCalledOnce();
+    expect(logout).toHaveBeenCalledExactlyOnceWith('alice');
   });
 
   it('should leave a completed unlock alone', async () => {

@@ -1,5 +1,6 @@
 import type { PendingTask } from '@/modules/core/tasks/types';
-import { promiseTimeout } from '@vueuse/core';
+import { startPromise } from '@shared/utils';
+import { promiseTimeout, useTimeoutFn } from '@vueuse/core';
 import { z } from 'zod';
 import { useUsersApi } from '@/modules/auth/use-users-api';
 import { useTaskApi } from '@/modules/core/tasks/use-task-api';
@@ -110,15 +111,38 @@ async function settleSessionTask(taskId?: number): Promise<void> {
 }
 
 async function settleInterruptedWork(transition: z.infer<typeof Transition>, restore: string | null): Promise<void> {
+  const { clearPassword } = useInterop();
+  const forgetPassword = idleExpired() || transition.kind === 'lock' || transition.kind === 'password';
+  if (forgetPassword)
+    await clearPassword();
+
   if (transition.kind === 'unlock')
     await settleSessionTask(transition.taskId);
   if (restore !== null)
     await settleSessionTask(restore === '' ? undefined : Number(restore));
+
+  if (!forgetPassword && idleExpired())
+    await clearPassword();
 }
 
 function idleExpired(): boolean {
   const expiry = idleExpiry();
   return expiry > 0 && Date.now() >= expiry;
+}
+
+/** A stalled connection or restore must not keep auto-login enabled past the idle deadline. */
+export function useRecoveryDeadline(): void {
+  if (!isRendererRecovering())
+    return;
+
+  const deadline = idleExpiry();
+  if (!deadline)
+    return;
+
+  useTimeoutFn(() => {
+    if (isRendererRecovering() && idleExpired())
+      startPromise(useInterop().clearPassword());
+  }, Math.max(0, deadline - Date.now()));
 }
 
 /** Returns true when the replacement must show the login form instead of resuming. */
@@ -133,10 +157,8 @@ export async function reconcileSession(lastLogin: string): Promise<boolean> {
     ? Transition.parse(JSON.parse(raw))
     : { kind: 'logout', username: lastLogin };
   const { checkIfLogged, logout } = useUsersApi();
-  const { clearPassword, notifyUserLogout, resetMcpSession, resetTray } = useInterop();
+  const { notifyUserLogout, resetMcpSession, resetTray } = useInterop();
   await settleInterruptedWork(transition, restore);
-  if (idleExpired() || transition.kind === 'lock' || transition.kind === 'password')
-    await clearPassword();
 
   notifyUserLogout();
   resetTray();

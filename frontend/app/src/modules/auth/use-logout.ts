@@ -99,12 +99,9 @@ export function useLogout(): UseLogoutReturn {
   const performLogout = async (navigate: boolean, options: LogoutOptions): Promise<void> => {
     const forgetPassword = !!options.forgetSavedPassword && isPackaged && !!get(savedRememberPassword);
     markLogout(get(username), forgetPassword);
-    await waitForDownload();
+    await Promise.all([waitForDownload(), forgetPassword ? clearPassword() : undefined]);
     await finishPendingWrites();
     endSession();
-
-    if (forgetPassword)
-      await clearPassword();
 
     await closeWalletBridge();
 
