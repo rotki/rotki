@@ -8,7 +8,7 @@ from collections import defaultdict
 from contextlib import contextmanager
 from pathlib import Path
 from threading import Semaphore
-from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Unpack, cast, overload
+from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, Unpack, cast, overload
 
 from sqlcipher3 import dbapi2 as sqlcipher
 
@@ -248,6 +248,10 @@ logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
 
 DBINFO_FILENAME = 'dbinfo.json'
+# Legacy price:currency entries have no owner suffix.
+_POSITION_PRICE_OWNER_FILTER: Final = (
+    " AND (instr(value, '|') = 0 OR substr(value, instr(value, '|') + 1) = ?)"
+)
 
 # Tuples that contain first the name of a table and then the columns that
 # reference assets ids. This is used to query all assets that a user has ever owned.
@@ -1848,6 +1852,19 @@ class DBHandler:
                     str(amount),
                 ))
 
+            # Detection also replaces position balances, but supplies no new prices.
+            if removed_quotes := [
+                (f'{POSITION_PRICE_PREFIX}{token.identifier}', address)
+                for token in previous_tokens if (
+                    is_liquidity_position(token.identifier) and
+                    token.identifier not in unknown and token.identifier not in observation_amounts
+                )
+            ]:
+                write_cursor.executemany(
+                    'DELETE FROM key_value_cache WHERE name=?' + _POSITION_PRICE_OWNER_FILTER,
+                    removed_quotes,
+                )
+
             # Token detection replaces the token rows without touching the address-wide balance
             # stamp. Publish token-specific provenance instead: the tokens it found, and an
             # explicit zero for the previously detected tokens it no longer finds. Only assets
@@ -1945,13 +1962,11 @@ class DBHandler:
 
         if blockchain is None or blockchain.is_evm():
             # A transfer can leave a stale balance at the sender after the recipient
-            # updated the quote. Legacy price:currency entries have no owner suffix.
+            # updated the quote.
             price_bindings = [POSITION_PRICE_PREFIX, 'eip155:*/erc721:*', *bindings]
             owner_filter = ''
             if address is not None:
-                owner_filter = (
-                    " AND (instr(value, '|') = 0 OR substr(value, instr(value, '|') + 1) = ?)"
-                )
+                owner_filter = _POSITION_PRICE_OWNER_FILTER
                 price_bindings.append(address)
 
             write_cursor.execute(

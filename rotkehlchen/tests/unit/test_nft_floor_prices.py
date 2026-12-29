@@ -516,10 +516,12 @@ def test_cached_position_price(
 @pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1, TEST_ACC2]])
 @pytest.mark.parametrize('recipient_first', [True, False])
 @pytest.mark.parametrize('new_price', [FVal(780), ZERO])
+@pytest.mark.parametrize('redetect', [False, True])
 def test_transferred_position_price(
         blockchain: ChainsAggregator,
         recipient_first: bool,
         new_price: FVal,
+        redetect: bool,
 ) -> None:
     """The recipient's last quote must survive a separate refresh of the previous owner."""
     token = get_or_create_evm_token(
@@ -552,6 +554,26 @@ def test_transferred_position_price(
             blockchain.query_balances(blockchain=chain, addresses=[address])
         Inquirer.remove_cache_prices_for_asset({token})
 
+    def remove_position(address: ChecksumEvmAddress) -> None:
+        if not redetect:
+            refresh(address, None)
+            return
+
+        with blockchain.database.user_write() as cursor:
+            blockchain.database.save_tokens_for_address(
+                write_cursor=cursor, address=address, blockchain=chain, tokens=[token],
+            )
+            blockchain.database.set_blockchain_detected_token_balances_cache(
+                write_cursor=cursor,
+                blockchain=chain,
+                balances_per_address={address: {}},
+                failed_detection_addresses=set(),
+                queried_assets=(),
+                queried_nfts={address: {token.identifier}},
+                unknown_nfts={},
+                observed_at=ts_now(),
+            )
+
     def cached_balance(address: ChecksumEvmAddress) -> Balance:
         update = blockchain.get_balances_update(chain=chain, from_cache=True, only_cache=True)
         return update.per_account.eth[address].assets[token][protocol]
@@ -566,14 +588,14 @@ def test_transferred_position_price(
         assert cursor.rowcount == 1
     assert cached_balance(TEST_ACC1) == Balance(amount=ONE, value=FVal(500))
     if recipient_first is False:
-        refresh(TEST_ACC1, None)
+        remove_position(TEST_ACC1)
     refresh(TEST_ACC2, new_price)
     assert cached_balance(TEST_ACC2) == (expected := Balance(amount=ONE, value=new_price))
     if recipient_first:
-        refresh(TEST_ACC1, None)
+        remove_position(TEST_ACC1)
         assert cached_balance(TEST_ACC2) == expected
 
-    refresh(TEST_ACC2, None)
+    remove_position(TEST_ACC2)
     with blockchain.database.conn.read_ctx() as cursor:
         assert token.identifier not in blockchain.database.get_cached_position_prices(
             cursor=cursor,
