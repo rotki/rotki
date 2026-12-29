@@ -14,6 +14,14 @@ describe('composables/api/task', () => {
     vi.clearAllMocks();
   });
 
+  it('should discard unread outcomes without parsing their payloads', async () => {
+    server.use(http.get(`${backendUrl}/api/1/tasks/35`, ({ request }) => {
+      expect(request.headers.get('X-Rotki-Client-Id')).toBe(getClientId());
+      return HttpResponse.json({ result: { outcome: { message: 'down', result: null }, status_code: 502 } });
+    }));
+    await expect(useTaskApi().discardTaskResult(35)).resolves.toBeUndefined();
+  });
+
   describe('queryTasks', () => {
     it('should fetch list of pending and completed tasks', async () => {
       server.use(
