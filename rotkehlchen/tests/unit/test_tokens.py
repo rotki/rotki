@@ -1,6 +1,8 @@
 import datetime
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import suppress
+from threading import Event
 from typing import TYPE_CHECKING, Any, get_args
 from unittest.mock import MagicMock, call, patch
 
@@ -28,7 +30,7 @@ from rotkehlchen.chain.evm.tokens import (
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.chain.structures import EvmTokenDetectionData
 from rotkehlchen.constants import DEFAULT_BALANCE_LABEL, ONE, ZERO
-from rotkehlchen.constants.assets import A_CRV, A_DAI, A_ETH, A_OMG, A_WETH
+from rotkehlchen.constants.assets import A_CRV, A_DAI, A_ETH, A_OMG, A_WETH, A_WETH_BASE
 from rotkehlchen.constants.resolver import evm_address_to_identifier
 from rotkehlchen.db.constants import EVM_ACCOUNTS_DETAILS_TOKENS
 from rotkehlchen.db.history_events import DBHistoryEvents
@@ -63,7 +65,9 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from rotkehlchen.chain.aggregator import ChainsAggregator
+    from rotkehlchen.chain.base.manager import BaseManager
     from rotkehlchen.chain.ethereum.node_inquirer import EthereumInquirer
+    from rotkehlchen.chain.evm.tokens import DetectedTokenBalancesType
     from rotkehlchen.chain.gnosis.manager import GnosisManager
     from rotkehlchen.db.dbhandler import DBHandler
 
@@ -1181,6 +1185,57 @@ def test_uniswap_v3_inconsistent_enumeration(
             with pytest.raises(RemoteError, match='Incomplete Uniswap V3'):
                 tokens.detect_uniswap_v3_positions(address)
             assert tokens.detect_tokens(True, [address])[address][0] == cached
+
+
+@pytest.mark.parametrize('base_accounts', [[make_evm_address(), make_evm_address()]])
+def test_overlapping_position_detection(
+        base_manager: BaseManager,
+        base_accounts: list[ChecksumEvmAddress],
+) -> None:
+    """Redetection with an older candidate list must not erase a successful position search."""
+    tokens = base_manager.tokens
+    address, other = base_accounts
+    scanning, resume, searching = Event(), Event(), Event()
+
+    def scan(**_kwargs: Any) -> tuple[
+            dict[ChecksumEvmAddress, list[Asset]],
+            set[ChecksumEvmAddress],
+            DetectedTokenBalancesType,
+    ]:
+        scanning.set()
+        assert resume.wait(timeout=10)
+        return {address: [A_WETH_BASE]}, set(), {address: {A_WETH_BASE: ONE}}
+
+    def search() -> int:
+        searching.set()
+        return tokens.detect_uniswap_v3_positions(address)
+
+    with (
+        patch.object(tokens, '_detect_tokens', side_effect=scan),
+        patch.object(
+            tokens,
+            '_query_uniswap_v3_positions',
+            side_effect=lambda _, owner: [123, 456] if owner == address else [789],
+        ),
+        ThreadPoolExecutor(max_workers=3) as pool,
+    ):
+        detection = pool.submit(tokens.detect_tokens, False, [address])
+        try:
+            assert scanning.wait(timeout=5)
+            discovery = pool.submit(search)
+            assert searching.wait(timeout=5)
+            assert pool.submit(tokens.detect_uniswap_v3_positions, other).result(timeout=5) == 1
+            wait([discovery], timeout=0.5)  # let an unguarded scan finish before redetection
+        finally:
+            resume.set()
+        detection.result(timeout=5)
+        assert discovery.result(timeout=5) == 2
+
+    cached, _ = tokens.detect_tokens(True, [address])[address]
+    assert cached is not None and A_WETH_BASE in cached
+    assert {token.symbol for token in cached if token != A_WETH_BASE} == {
+        'UNI-V3-POS-123', 'UNI-V3-POS-456',
+    }
 
 
 def test_erc721_detection_appends_only_missing_uniswap_positions(

@@ -2,7 +2,9 @@ import logging
 import sys
 from abc import ABC
 from collections import Counter, defaultdict, deque
+from contextlib import ExitStack
 from dataclasses import dataclass
+from threading import Lock
 from typing import TYPE_CHECKING, Final, overload
 
 from rotkehlchen.accounting.structures.balance import BalanceType
@@ -413,6 +415,7 @@ class EvmTokens(ABC):  # noqa: B024
         self.db = database
         self.evm_inquirer = evm_inquirer
         self.token_exceptions = token_exceptions if token_exceptions is not None else set()
+        self._detection_locks: dict[ChecksumEvmAddress, Lock] = {}
         self.INDEXER_CHUNK_SIZE = evm_inquirer.INDEXER_CHUNK_SIZE
 
     def get_token_balances(
@@ -1062,6 +1065,10 @@ class EvmTokens(ABC):  # noqa: B024
         Finish every batch before replacing this account's position candidates. An incomplete
         enumeration (including transfers between batches) must not clear known positions.
         """
+        with self._detection_locks.setdefault(address, Lock()):
+            return self._detect_uniswap_v3_positions(address)
+
+    def _detect_uniswap_v3_positions(self, address: ChecksumEvmAddress) -> int:
         chain_id = self.evm_inquirer.chain_id
         manager = EvmContract(
             address=UNISWAP_V3_NFT_MANAGER_ADDRESSES[chain_id],
@@ -1130,7 +1137,12 @@ class EvmTokens(ABC):  # noqa: B024
           token has no code. That means the chain is not synced
         """
         if only_cache is False:
-            self._query_new_tokens(addresses)
+            # Redetection replaces the whole list from a snapshot of the candidates.
+            # Serialize overlapping searches before that snapshot, in stable address order.
+            with ExitStack() as locks:
+                for address in sorted(set(addresses)):
+                    locks.enter_context(self._detection_locks.setdefault(address, Lock()))
+                self._query_new_tokens(addresses)
 
         return self._compute_detected_tokens_info(addresses, only_cache=only_cache)
 
