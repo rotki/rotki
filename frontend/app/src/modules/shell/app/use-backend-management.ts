@@ -188,11 +188,7 @@ export function useBackendManagement(loaded: () => void = () => {}): UseBackendM
       return;
 
     const { sessionOnly, url } = getBackendUrl();
-    if (isRendererRecovering()) {
-      connect(url || undefined);
-      return;
-    }
-    if (!!url && !sessionOnly) {
+    if (url && (!sessionOnly || isRendererRecovering())) {
       await backendChanged(url);
     }
     else if (interop.isPackaged) {

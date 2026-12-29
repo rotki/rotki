@@ -151,7 +151,8 @@ export class IpcManager {
     });
 
     // Backend handlers
-    this.handle(IpcCommands.INVOKE_SUBPROCESS_START, async (_event, options) => this.backendHandlers.restartBackend(options));
+    this.handle(IpcCommands.INVOKE_SUBPROCESS_START, async (_event, options, forceRestart, recovering) =>
+      this.backendHandlers.restartBackend(options, recovering && !forceRestart));
 
     // Update handlers
     this.handle(IpcCommands.INVOKE_UPDATE_CHECK, this.updateHandlers.checkForUpdates);
