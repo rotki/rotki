@@ -12,7 +12,7 @@ const EXPIRY = 'rotki.idle-expiry';
 
 const Transition = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('unlock'), taskId: z.number().optional(), username: z.string() }),
-  z.object({ kind: z.enum(['logout', 'lock']), username: z.string() }),
+  z.object({ kind: z.enum(['logout', 'lock', 'password']), username: z.string() }),
 ]);
 
 /** Same window only. Never persist credentials or replay the interrupted request. */
@@ -55,6 +55,18 @@ export function recordRestoreTask(taskId: number): void {
 export function markLogout(username: string, forgetPassword: boolean): void {
   record({ kind: forgetPassword ? 'lock' : 'logout', username });
   setIdleExpiry(0);
+}
+
+/** A rekey can leave Core open and Colibri locked. A concurrent logout owns its own marker. */
+export function markPasswordChange(username: string): () => void {
+  const marker = JSON.stringify({ kind: 'password', username } satisfies z.infer<typeof Transition>);
+  if (window.interop && !sessionStorage.getItem(TRANSITION))
+    sessionStorage.setItem(TRANSITION, marker);
+
+  return () => {
+    if (window.interop && sessionStorage.getItem(TRANSITION) === marker)
+      sessionStorage.removeItem(TRANSITION);
+  };
 }
 
 /** Core can already report loggedin before the task completes and before Colibri opens. */
@@ -123,7 +135,7 @@ export async function reconcileSession(lastLogin: string): Promise<boolean> {
   const { checkIfLogged, logout } = useUsersApi();
   const { clearPassword, notifyUserLogout, resetMcpSession, resetTray } = useInterop();
   await settleInterruptedWork(transition, restore);
-  if (idleExpired() || transition.kind === 'lock')
+  if (idleExpired() || transition.kind === 'lock' || transition.kind === 'password')
     await clearPassword();
 
   notifyUserLogout();
