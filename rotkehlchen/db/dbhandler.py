@@ -8,7 +8,7 @@ from collections import defaultdict
 from contextlib import contextmanager
 from pathlib import Path
 from threading import Semaphore
-from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Unpack, cast, overload
+from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, Unpack, cast, overload
 
 from sqlcipher3 import dbapi2 as sqlcipher
 
@@ -42,7 +42,7 @@ from rotkehlchen.chain.ethereum.modules.eigenlayer.constants import (
     EIGENPOD_MANAGER,
 )
 from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V2
-from rotkehlchen.chain.evm.liquidity_positions import POSITION_PREFIXES
+from rotkehlchen.chain.evm.liquidity_positions import POSITION_PREFIXES, is_liquidity_position
 from rotkehlchen.chain.evm.types import NodeName, WeightedNode
 from rotkehlchen.chain.gnosis.constants import BRIDGE_QUERIED_ADDRESS_PREFIX
 from rotkehlchen.connections.types import (
@@ -251,6 +251,10 @@ logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
 
 DBINFO_FILENAME = 'dbinfo.json'
+# Legacy price:currency entries have no owner suffix.
+_POSITION_PRICE_OWNER_FILTER: Final = (
+    " AND (instr(value, '|') = 0 OR substr(value, instr(value, '|') + 1) = ?)"
+)
 
 # Tuples that contain first the name of a table and then the columns that
 # reference assets ids. This is used to query all assets that a user has ever owned.
@@ -1757,7 +1761,7 @@ class DBHandler:
             for name, value in cursor.execute(
                 'SELECT name, value FROM key_value_cache WHERE name GLOB ?',
                 (f'{POSITION_PRICE_PREFIX}*',),
-            ) if (parts := value.partition(':'))[2] == currency.identifier
+            ) if (parts := value.partition(':'))[2].partition('|')[0] == currency.identifier
         }
 
     def set_blockchain_balances_cache(
@@ -1768,6 +1772,9 @@ class DBHandler:
             position_prices: dict[str, Price] | None = None,
     ) -> None:
         rows: list[tuple[str, str, str, str, str, str, str, str]] = []
+        quotes: list[tuple[str, str]] = []
+        unpriced: list[tuple[str]] = []
+        currency = CachedSettings().main_currency.identifier if position_prices else ''
         for address, entry in balances.items():
             if isinstance(entry, Balance):
                 rows.append((
@@ -1787,6 +1794,13 @@ class DBHandler:
                 (BalanceType.LIABILITY, entry.liabilities),
             ):
                 for asset, labeled_balances in balance_mapping.items():
+                    if position_prices is not None and is_liquidity_position(asset.identifier):
+                        name = f'{POSITION_PRICE_PREFIX}{asset.identifier}'
+                        if (price := position_prices.get(asset.identifier)) is not None:
+                            quotes.append((name, f'{price}:{currency}|{address}'))
+                        else:  # Do not inherit a previous owner's quote after a transfer.
+                            unpriced.append((name,))
+
                     for label, balance in labeled_balances.items():
                         rows.append((
                             blockchain.serialize(),
@@ -1802,12 +1816,11 @@ class DBHandler:
         if len(rows) == 0:
             return
 
-        if position_prices:
-            currency = CachedSettings().main_currency.identifier
+        if unpriced:
+            write_cursor.executemany('DELETE FROM key_value_cache WHERE name=?', unpriced)
+        if quotes:
             write_cursor.executemany(
-                'INSERT OR REPLACE INTO key_value_cache(name, value) VALUES(?, ?)',
-                [(f'{POSITION_PRICE_PREFIX}{asset}', f'{price}:{currency}')
-                 for asset, price in position_prices.items()],
+                'INSERT OR REPLACE INTO key_value_cache(name, value) VALUES(?, ?)', quotes,
             )
 
         self.add_asset_identifiers(
@@ -1888,6 +1901,19 @@ class DBHandler:
                     liability_category if token.is_liability() else asset_category,
                     str(amount),
                 ))
+
+            # Detection also replaces position balances, but supplies no new prices.
+            if removed_quotes := [
+                (f'{POSITION_PRICE_PREFIX}{token.identifier}', address)
+                for token in previous_tokens if (
+                    is_liquidity_position(token.identifier) and
+                    token.identifier not in unknown and token.identifier not in observation_amounts
+                )
+            ]:
+                write_cursor.executemany(
+                    'DELETE FROM key_value_cache WHERE name=?' + _POSITION_PRICE_OWNER_FILTER,
+                    removed_quotes,
+                )
 
             # Token detection replaces the token rows without touching the address-wide balance
             # stamp. Publish token-specific provenance instead: the tokens it found, and an
@@ -1989,12 +2015,19 @@ class DBHandler:
             query += f' WHERE {" AND ".join(conditions)}'
 
         if blockchain is None or blockchain.is_evm():
-            # Drop the quotes of the positions being removed or refreshed in the same transaction.
+            # A transfer can leave a stale balance at the sender after the recipient
+            # updated the quote.
+            price_bindings = [POSITION_PRICE_PREFIX, 'eip155:*/erc721:*', *bindings]
+            owner_filter = ''
+            if address is not None:
+                owner_filter = _POSITION_PRICE_OWNER_FILTER
+                price_bindings.append(address)
+
             write_cursor.execute(
                 'DELETE FROM key_value_cache WHERE name IN (SELECT ? || asset FROM '
                 'blockchain_balances_cache WHERE asset GLOB ?' +
-                (f' AND {" AND ".join(conditions)}' if conditions else '') + ')',
-                (POSITION_PRICE_PREFIX, 'eip155:*/erc721:*', *bindings),
+                (f' AND {" AND ".join(conditions)}' if conditions else '') + ')' + owner_filter,
+                price_bindings,
             )
 
         write_cursor.execute(query, bindings)
