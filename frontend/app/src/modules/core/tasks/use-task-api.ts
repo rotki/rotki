@@ -24,7 +24,8 @@ interface SchedulerStateResponse {
 }
 
 interface UseTaskApiReturn {
-  queryTasks: () => Promise<TaskStatus>;
+  discardTaskResult: (id: number, signal?: AbortSignal) => Promise<void>;
+  queryTasks: (sessionless?: boolean) => Promise<TaskStatus>;
   queryTaskResult: <T>(id: number) => Promise<CompletedTaskOutcome<T>>;
   cancelAsyncTask: (id: number) => Promise<boolean>;
   triggerTask: (task: TriggerTaskType) => Promise<PendingTask>;
@@ -65,11 +66,27 @@ function raiseForOutcomeStatus<T>(statusCode: number | undefined, outcome: Actio
 }
 
 export function useTaskApi(): UseTaskApiReturn {
-  const queryTasks = async (): Promise<TaskStatus> => api.get<TaskStatus>('/tasks', {
+  const queryTasks = async (sessionless = false): Promise<TaskStatus> => api.get<TaskStatus>('/tasks', {
+    sessionless,
     timeout: TASKS_TIMEOUT,
     validStatuses: VALID_TASK_STATUS,
     retry: true,
   });
+
+  /** Reading consumes the outcome, even a failed one. Never parse an abandoned payload into JS objects. */
+  const discardTaskResult = async (id: number, signal?: AbortSignal): Promise<void> => {
+    const response = await ofetch.raw(`/tasks/${id}`, {
+      baseURL: api.baseURL,
+      headers: transformRequestHeaders(),
+      ignoreResponseError: true,
+      responseType: 'blob',
+      retry: false,
+      signal,
+      timeout: TASKS_TIMEOUT,
+    });
+    if (!response.ok && response.status !== HTTPStatus.NOT_FOUND)
+      throw new Error(`Failed to discard task ${id} (HTTP ${response.status})`);
+  };
 
   /**
    * Fetches a task result by id, translating the task-specific status codes into errors.
@@ -169,6 +186,7 @@ export function useTaskApi(): UseTaskApiReturn {
 
   return {
     cancelAsyncTask,
+    discardTaskResult,
     queryTaskResult,
     queryTasks,
     setSchedulerState,

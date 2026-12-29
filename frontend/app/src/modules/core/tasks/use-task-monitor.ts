@@ -1,4 +1,5 @@
 import { type ActionResult, assert } from '@rotki/common';
+import { startPromise } from '@shared/utils';
 import { createSharedComposable, tryOnScopeDispose } from '@vueuse/core';
 import { get, set } from '@vueuse/shared';
 import dayjs from 'dayjs';
@@ -15,6 +16,7 @@ import { useTaskStore } from '@/modules/core/tasks/use-task-store';
 import { isRendererRecovering } from '@/modules/shell/app/renderer-recovery';
 
 const UNKNOWN_TASK_THRESHOLD_SECONDS = 30;
+const MAX_CONCURRENT_DISCARDS = 2;
 const INITIAL_BACKOFF_MS = 1000;
 const MAX_BACKOFF_MS = 8000;
 
@@ -51,6 +53,9 @@ function useTaskMonitorInternal(): {
   const { handleResult } = useTaskHandler();
   const api = useTaskApi();
   const { error } = useError();
+  const cleanup = new AbortController();
+  const discarding = new Set<number>();
+  let queue: number[] = [];
   const retryTimers = new Map<number, ReturnType<typeof setTimeout>>();
 
   onSessionEnd('task-monitor', cancelRetries);
@@ -78,6 +83,8 @@ function useTaskMonitorInternal(): {
 
   function cancelRetries(): void {
     recovering = false;
+    cleanup.abort();
+    queue = [];
     for (const timer of retryTimers.values())
       clearTimeout(timer);
     retryTimers.clear();
@@ -143,15 +150,29 @@ function useTaskMonitorInternal(): {
     return Promise.allSettled(ids.map(async id => processTask(taskMap[id])));
   }
 
-  async function consumeUnknownTasks(ids: number[]): Promise<void> {
-    if (ids.length === 0)
-      return;
+  /** Leave failed reads in the next listing, without holding up live task polling. */
+  async function discard(id: number): Promise<void> {
+    discarding.add(id);
+    try {
+      await api.discardTaskResult(id, cleanup.signal);
+      if (!cleanup.signal.aborted)
+        store.removeFromUnknownTasks(id);
+    }
+    catch (error: unknown) {
+      if (!cleanup.signal.aborted)
+        logger.error(`Could not collect abandoned task ${id}`, error);
+    }
+    finally {
+      discarding.delete(id);
+      drainQueue();
+    }
+  }
 
-    logger.warn(`the following task ids were not known to the frontend ${ids.join(', ')}`);
-
-    for (const id of ids) {
-      await api.queryTaskResult(id);
-      store.remove(id);
+  function drainQueue(): void {
+    while (discarding.size < MAX_CONCURRENT_DISCARDS && queue.length > 0) {
+      const id = queue.pop();
+      if (id !== undefined && !get(store.taskById)[id])
+        startPromise(discard(id));
     }
   }
 
@@ -164,13 +185,12 @@ function useTaskMonitorInternal(): {
    *
    * @param ids - the unknown completed task ids seen in this poll
    * @param pending - tasks whose results are not ready to fetch
-   * @returns those that have been unknown for longer than the threshold
    */
-  function checkUnknownTasksPastThreshold(ids: number[], pending: number[]): number[] {
+  function trackUnknownTasks(ids: number[], pending: number[]): void {
     const previous = get(store.unknownTasks);
     const tasks: Record<number, number> = {};
 
-    const pastThreshold: number[] = [];
+    const ready: number[] = [];
     const epoch = dayjs().unix();
     const known = get(store.taskById);
     for (const id of pending) {
@@ -179,14 +199,14 @@ function useTaskMonitorInternal(): {
     }
     recovering = false;
     for (const id of ids) {
-      if (previous[id] < epoch - UNKNOWN_TASK_THRESHOLD_SECONDS)
-        pastThreshold.push(id);
-      else
-        tasks[id] = previous[id] ?? epoch;
+      tasks[id] = previous[id] ?? epoch;
+      if (tasks[id] < epoch - UNKNOWN_TASK_THRESHOLD_SECONDS && !discarding.has(id))
+        ready.push(id);
     }
 
     store.setUnknownTasks(tasks);
-    return pastThreshold;
+    queue = ready.reverse();
+    drainQueue();
   }
 
   async function monitor(): Promise<void> {
@@ -201,7 +221,8 @@ function useTaskMonitorInternal(): {
       const { ready, unknown } = store.filterTasks(completed);
       await handleTasks(ready);
       const trackPending = recovering || get(store.hasUnknownTasks);
-      await consumeUnknownTasks(checkUnknownTasksPastThreshold(unknown, trackPending ? pending : []));
+      if (!cleanup.signal.aborted)
+        trackUnknownTasks(unknown, trackPending ? pending : []);
     }
     catch (error_: any) {
       logger.error(error_);
