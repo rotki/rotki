@@ -1,14 +1,12 @@
-import logging
 from typing import TYPE_CHECKING, Any, Final
 
-from rotkehlchen.concurrency import cancellable_sleep
 from rotkehlchen.errors.cause import FailureCause
-from rotkehlchen.errors.misc import ChainNotSupported, RecoverableRemoteError, RemoteError
+from rotkehlchen.errors.misc import ChainNotSupported, RemoteError
 from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.externalapis.etherscan_like import EtherscanLikeApi
+from rotkehlchen.externalapis.indexer_limits import IndexerRateLimiter, IndexerRetry
 from rotkehlchen.externalapis.interface import ExternalServiceWithApiKey
 from rotkehlchen.externalapis.utils import read_integer
-from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.types import (
     SUPPORTED_CHAIN_IDS,
     ApiKey,
@@ -17,7 +15,6 @@ from rotkehlchen.types import (
     EVMTxHash,
     ExternalService,
 )
-from rotkehlchen.utils.rate_limiter import TokenBucket
 
 if TYPE_CHECKING:
     from requests import Response
@@ -26,9 +23,6 @@ if TYPE_CHECKING:
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.indexer_stats import IndexerStats
     from rotkehlchen.user_messages import MessagesAggregator
-
-logger = logging.getLogger(__name__)
-log = RotkehlchenLogsAdapter(logger)
 
 # This limit isn't specified in the docs, but requesting an offset greater than this errors as
 # follows: `Result window is too large, PageNo x Offset size must be less than or equal to 10000`
@@ -62,7 +56,7 @@ class Routescan(ExternalServiceWithApiKey, EtherscanLikeApi):
             name='Routescan',
             pagination_limit=ROUTESCAN_PAGINATION_LIMIT,
             default_api_key=ApiKey('placeholder'),  # free tier can use any placeholder api key as mentioned in their docs https://routescan.io/documentation  # noqa: E501
-            rate_limiter=TokenBucket(
+            rate_limiter=IndexerRateLimiter(
                 rps=ROUTESCAN_RATE_LIMIT_RPS,
                 capacity=ROUTESCAN_RATE_LIMIT_BURST,
             ),
@@ -110,53 +104,94 @@ class Routescan(ExternalServiceWithApiKey, EtherscanLikeApi):
             return {'page': '1', 'offset': str(self.pagination_limit)}
         return None
 
+    def on_api_key_changed(self) -> None:
+        self.api_key = None
+        super().on_api_key_changed()
+
     def _handle_rate_limit(
             self,
             response: Response,
-            current_backoff: int,
-            backoff_limit: int,
+            retry: IndexerRetry,
             chain_id: ChainID,
-    ) -> int:
-        """Handles rate limit responses from routescan. Returns the new backoff time.
-        May raise RemoteError if the time until reset for the rate-limited time period is greater
-        than the backoff limit, or if the response is not as expected.
-        """
-        for remaining_key, reset_key, display_name in (
-            ('x-ratelimit-rpd-remaining', 'x-ratelimit-rpd-reset', 'Daily'),  # day
-            ('x-ratelimit-rpm-remaining', 'x-ratelimit-rpm-reset', 'Per minute'),  # minute
-        ):
+    ) -> None:
+        exhausted: dict[str, int] = {}
+        for period in ('rpd', 'rpm'):
             try:
-                if int(response.headers[remaining_key]) > 0:
-                    continue  # there are still requests remaining for this time period.
-
-                time_until_reset = int(response.headers[reset_key])
+                if int(response.headers[f'x-ratelimit-{period}-remaining']) != 0:
+                    continue
             except (KeyError, ValueError, TypeError):
                 continue
 
-            if time_until_reset >= backoff_limit:
-                # A per minute limit resets soon enough for a later retry, a daily one doesn't
-                error_cls = RecoverableRemoteError if display_name == 'Per minute' else RemoteError
-                raise error_cls(
-                    f'{display_name} rate limit reached for {self.name} on '
-                    f'{chain_id.name.capitalize()} with {time_until_reset} seconds until reset '
-                    f'while max backoff is {backoff_limit} seconds.',
-                    cause=FailureCause.RATE_LIMITED,
-                )
-            else:
-                cancellable_sleep(time_until_reset)
-                return time_until_reset
+            try:
+                exhausted[period] = int(response.headers[f'x-ratelimit-{period}-reset'])
+            except (KeyError, ValueError, TypeError):
+                exhausted[period] = 0  # keep the quota type if the reset time is unknown
 
-        # If the ratelimit headers are missing or still have requests remaining (shouldn't happen),
-        # log the response info and fail with a RemoteError.
-        msg = f'Unexpected rate limit response from {self.name} on {chain_id.name.capitalize()}.'
-        log.error(
-            f'{msg} Expected rate limit headers with no remaining requests but got: '
-            f'{response.headers}. Response body: {response.text}.',
+        if len(exhausted) == 0:
+            super()._handle_rate_limit(response=response, retry=retry, chain_id=chain_id)
+            return
+
+        daily = 'rpd' in exhausted
+        period_name = 'Daily' if daily else 'Per minute'
+        message = (
+            f'{period_name} rate limit reached for {self.name} on {chain_id.name.capitalize()}'
         )
-        raise RecoverableRemoteError(
-            f'{msg} Check logs for details.',
-            cause=FailureCause.RATE_LIMITED,
+        if (reset_after := max(exhausted.values())) > 0:
+            message += f' with {reset_after} seconds until reset'
+
+        retry.rate_limited(
+            message=message + '.',
+            response=response,
+            reset_after=reset_after,
+            daily=daily,
         )
+
+    def _additional_json_response_handling(
+            self,
+            action: str,
+            chain_id: ChainID,
+            response: Response,
+            json_ret: dict[str, Any],
+            result: Any,
+            retry: IndexerRetry,
+    ) -> bool | None:
+        """Reject error envelopes before a nonempty error string can count as activity."""
+        message = json_ret.get('message')
+        if 'error' not in json_ret and str(json_ret.get('status')) == '0':
+            if action == 'getabi' and result == 'Contract source code not verified':
+                return None
+
+            if result == [] and message in (
+                'No transactions found', 'No records found', 'No blocks found',
+            ):
+                return False
+
+        if (
+            str(json_ret.get('status', 1)) != '1' or
+            message == 'NOTOK' or
+            'error' in json_ret
+        ):
+            if isinstance(result, str) and result.lower().startswith((
+                'max rate limit', 'max calls per sec', 'rate limit', 'too many requests',
+            )):
+                self._handle_rate_limit(response=response, retry=retry, chain_id=chain_id)
+                return True
+
+            raise RemoteError(
+                f'{self.name} rejected {action} on {chain_id}.',
+                cause=FailureCause.REMOTE_REJECTED,
+            )
+
+        if action in (
+            'txlist', 'txlistinternal', 'tokentx', 'tokennfttx', 'token1155tx',
+            'getLogs', 'getminedblocks', 'txsBeaconWithdrawal', 'balancemulti',
+        ) and not isinstance(result, list):
+            raise RemoteError(
+                f'Expected a list from {self.name} for {action} on {chain_id}.',
+                cause=FailureCause.BAD_DATA,
+            )
+
+        return False
 
     def get_l1_fee(
             self,

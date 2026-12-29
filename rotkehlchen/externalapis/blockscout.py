@@ -7,7 +7,6 @@ import requests
 
 from rotkehlchen.chain.optimism.constants import OP_BEDROCK_BLOCK, OP_BEDROCK_UPGRADE
 from rotkehlchen.chain.structures import TimestampOrBlockRange
-from rotkehlchen.concurrency import cancellable_sleep
 from rotkehlchen.constants.timing import HOUR_IN_SECONDS
 from rotkehlchen.db.cache import DBCacheDynamic
 from rotkehlchen.db.history_events import DBHistoryEvents
@@ -25,6 +24,7 @@ from rotkehlchen.errors.misc import (
 )
 from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.externalapis.etherscan_like import EtherscanLikeApi, HasChainActivity
+from rotkehlchen.externalapis.indexer_limits import IndexerRateLimiter, IndexerRetry
 from rotkehlchen.externalapis.interface import ExternalServiceWithRecommendedApiKey
 from rotkehlchen.externalapis.utils import get_earliest_ts, read_integer
 from rotkehlchen.history.events.structures.eth2 import EthWithdrawalEvent
@@ -43,12 +43,10 @@ from rotkehlchen.types import (
 from rotkehlchen.utils.misc import (
     from_wei,
     iso8601ts_to_timestamp,
-    set_user_agent,
     ts_now,
     ts_sec_to_ms,
 )
-from rotkehlchen.utils.network import create_session, redact_params, redact_secret
-from rotkehlchen.utils.rate_limiter import TokenBucket
+from rotkehlchen.utils.network import redact_params, redact_secret
 from rotkehlchen.utils.serialization import jsonloads_dict
 
 if TYPE_CHECKING:
@@ -86,6 +84,11 @@ BLOCKSCOUT_INCOMPLETE_RANGES_PER_CHAIN: Final = 50
 
 logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
+
+
+def _is_empty_result(message: Any) -> bool:
+    """Blockscout reports empty transaction and transfer lists as status 0."""
+    return isinstance(message, str) and message.startswith('No') and message.endswith('found')
 
 
 def _withdrawal_integer(data: dict[str, Any], key: str) -> int:
@@ -130,14 +133,12 @@ class Blockscout(ExternalServiceWithRecommendedApiKey, EtherscanLikeApi):
             name='Blockscout',
             pagination_limit=BLOCKSCOUT_PAGINATION_LIMIT,
             default_api_key=ApiKey(''),  # no default api key used for blockscout
-            rate_limiter=TokenBucket(
+            rate_limiter=IndexerRateLimiter(
                 rps=BLOCKSCOUT_RATE_LIMIT_RPS,
                 capacity=BLOCKSCOUT_RATE_LIMIT_BURST,
             ),
             indexer_stats=indexer_stats,
         )
-        self.session = create_session()
-        set_user_agent(self.session)
         self.api_urls: dict[ChainID, str] = {}
         self.rpc_urls: dict[ChainID, str] = {}
         # Chains whose requests were rejected for the configured key, and when that happened
@@ -329,19 +330,16 @@ class Blockscout(ExternalServiceWithRecommendedApiKey, EtherscanLikeApi):
 
         Attaches the API key itself, so a rejection can be checked against the key it sent.
         """
+        retry = IndexerRetry(self._rate_limiter, CachedSettings().get_query_retry_limit())
         if (api_key := self._get_api_key_for_chain(chain_id)) is not None:
             if http_method == 'get':
                 params = (params or {}) | {'apikey': api_key}
             else:  # the json body of a post is the rpc payload, so the key goes in the url
                 query_params = (query_params or {}) | {'apikey': api_key}
 
-        times = (cached_settings := CachedSettings()).get_query_retry_limit()
-        retries_num = times
-        timeout = timeout or cached_settings.get_timeout_tuple()
-        backoff_in_seconds = 10
-
+        timeout = timeout or CachedSettings().get_timeout_tuple()
         while True:
-            self._rate_limiter.acquire()
+            retry.limiter.acquire()
             log.debug(
                 'Querying blockscout API for %s with body %s '
                 'and query params %s',
@@ -368,26 +366,7 @@ class Blockscout(ExternalServiceWithRecommendedApiKey, EtherscanLikeApi):
             request_url = redact_secret(response.url, api_key)
 
             if response.status_code == 429:
-                self._rate_limiter.shrink_after_429()
-                if times == 0:
-                    msg = (
-                        f'Blockscout API request {request_url} failed '
-                        f'with HTTP status code {response.status_code} and text '
-                        f'{response.text} after {retries_num} retries'
-                    )
-                    log.debug(msg)
-                    raise RecoverableRemoteError(msg, cause=FailureCause.RATE_LIMITED)
-
-                # Rate limited. Try incremental backoff
-                sleep_seconds = backoff_in_seconds * (retries_num - times + 1)
-                times -= 1
-                log.debug(
-                    'Blockscout API request got rate limited',
-                    url=request_url,
-                    sleep_seconds=sleep_seconds,
-                    tries_left=times,
-                )
-                cancellable_sleep(sleep_seconds)
+                self._handle_rate_limit(response=response, retry=retry, chain_id=chain_id)
                 continue
 
             if response.status_code in KEY_REJECTED_STATUS_CODES:
@@ -502,6 +481,7 @@ class Blockscout(ExternalServiceWithRecommendedApiKey, EtherscanLikeApi):
                 f'reported blocks {failed_range[0]} - {failed_range[1]} as not yet processed',
             )
 
+        limiter = self._rate_limiter
         response = self._query_and_process(
             chain_id=chain_id,
             endpoint=f'{module}.{action}',
@@ -514,15 +494,19 @@ class Blockscout(ExternalServiceWithRecommendedApiKey, EtherscanLikeApi):
                 self._record_incomplete_range(chain_id, *block_range)
             raise BlockscoutIncompleteResponse(f'Blockscout is missing data for {query_args}: {response}')  # noqa: E501
 
-        if (
-            (message := response.get('message')) is not None and
-            message.startswith('No') and
-            message.endswith('found')
-        ):  # tokentx "No token transfers found", "No internal transactions found" and "No transactions found"  # noqa: E501
+        if 'error' in response:
+            raise RemoteError(
+                f'Blockscout returned an error for {action} on {chain_id}.',
+                cause=FailureCause.REMOTE_REJECTED,
+            )
+
+        if _is_empty_result(message := response.get('message')):
+            limiter.note_success()
             return []
         elif message == 'Contract source code not verified':
+            limiter.note_success()
             return None
-        elif message != 'OK':
+        elif message != 'OK' or str(response.get('status', 1)) != '1':
             raise RemoteError(
                 f'Non ok response from blockscout v1 with {query_args}: {response}',
                 cause=FailureCause.REMOTE_REJECTED,
@@ -561,6 +545,8 @@ class Blockscout(ExternalServiceWithRecommendedApiKey, EtherscanLikeApi):
                 cause=FailureCause.BAD_DATA,
             )
 
+        if action != 'getblocknobytime':  # the caller still needs to validate blockNumber
+            limiter.note_success()
         return result
 
     @overload
@@ -674,6 +660,7 @@ class Blockscout(ExternalServiceWithRecommendedApiKey, EtherscanLikeApi):
         else:
             params = list(options.values())
 
+        limiter = self._rate_limiter
         if 'result' not in (response := self._query_and_process(
             chain_id=chain_id,
             endpoint=f'rpc.{method}',
@@ -694,6 +681,8 @@ class Blockscout(ExternalServiceWithRecommendedApiKey, EtherscanLikeApi):
                 cause=FailureCause.BAD_DATA,
             )
 
+        if 'error' not in response:
+            limiter.note_success()
         return response['result']
 
     def get_block_reward(
@@ -706,21 +695,25 @@ class Blockscout(ExternalServiceWithRecommendedApiKey, EtherscanLikeApi):
         May raise:
         - RemoteError if the query fails or the response misses expected reward fields.
         """
+        limiter = self._rate_limiter
         result = self._query_v2(
             chain_id=chain_id,
             module='blocks',
             encoded_args=str(block_number),
         )
         try:
-            return {
+            reward = {
                 'blockMiner': result['miner']['hash'],
                 'blockReward': result['priority_fee'],
             }
-        except KeyError as e:
+        except (KeyError, TypeError) as e:
             raise RemoteError(
-                f'Malformed Blockscout block reward response for block {block_number}: missing {e!s}',  # noqa: E501
+                f'Malformed Blockscout block reward response for block {block_number}: {e!s}',
                 cause=FailureCause.BAD_DATA,
             ) from e
+
+        limiter.note_success()
+        return reward
 
     def get_validated_blocks(
             self,
@@ -792,6 +785,7 @@ class Blockscout(ExternalServiceWithRecommendedApiKey, EtherscanLikeApi):
             raise DeserializationError('Invalid saved withdrawal index')
 
         while True:
+            limiter = self._rate_limiter
             result = self._query_v2(
                 chain_id=ChainID.ETHEREUM,  # querying withdrawals is always on ethereum
                 module='addresses',
@@ -807,6 +801,7 @@ class Blockscout(ExternalServiceWithRecommendedApiKey, EtherscanLikeApi):
                     raise BlockscoutIncompleteResponse(
                         'Blockscout withdrawals are behind the saved withdrawal index',
                     )
+                limiter.note_success()
                 break
 
             withdrawals: list[EthWithdrawalEvent] = []
@@ -863,6 +858,7 @@ class Blockscout(ExternalServiceWithRecommendedApiKey, EtherscanLikeApi):
             if reached_known or (
                 'next_page_params' in result and result['next_page_params'] is None
             ):
+                limiter.note_success()
                 break
 
             if not isinstance(params := result.get('next_page_params'), dict):
@@ -876,6 +872,7 @@ class Blockscout(ExternalServiceWithRecommendedApiKey, EtherscanLikeApi):
             # Before Blockscout v12 items_count is a cursor to send back. v12 omits it.
             if params.get('items_count') is not None:
                 extra_args['items_count'] = _withdrawal_integer(params, 'items_count')
+            limiter.note_success()
 
         if index_to_write is None:
             return set()
@@ -965,6 +962,7 @@ class Blockscout(ExternalServiceWithRecommendedApiKey, EtherscanLikeApi):
                 f'Blockscout cannot reliably resolve Optimism blocks before Bedrock ({ts}).',
             )
 
+        limiter = self._rate_limiter
         response = self._query(
             chain_id=chain_id,
             module='block',
@@ -973,6 +971,7 @@ class Blockscout(ExternalServiceWithRecommendedApiKey, EtherscanLikeApi):
         )
 
         if isinstance(response, int):
+            limiter.note_success()
             return response
 
         elif (blocknumber := response.get('blockNumber')) is None:
@@ -982,7 +981,7 @@ class Blockscout(ExternalServiceWithRecommendedApiKey, EtherscanLikeApi):
             )
 
         try:
-            return deserialize_int(
+            block = deserialize_int(
                 value=blocknumber,
                 location='blockscout blocknumber query',
             )
@@ -991,6 +990,9 @@ class Blockscout(ExternalServiceWithRecommendedApiKey, EtherscanLikeApi):
                 f'Failed to deserialize blocknumber from blockscout response {response}',
                 cause=FailureCause.BAD_DATA,
             ) from e
+
+        limiter.note_success()
+        return block
 
     def has_activity(
             self,
@@ -1093,13 +1095,14 @@ class Blockscout(ExternalServiceWithRecommendedApiKey, EtherscanLikeApi):
         May raise:
         - RemoteError if unable to get the L1 fee amount or query fails.
         """
+        limiter = self._rate_limiter
         response = self._query_v2(
             chain_id=chain_id,
             module='transactions',
             encoded_args=str(tx_hash),
         )
         try:
-            return read_integer(
+            fee = read_integer(
                 data=response['scroll'] if chain_id == ChainID.SCROLL else response,
                 key='l1_fee',
                 api=self.name,
@@ -1109,3 +1112,6 @@ class Blockscout(ExternalServiceWithRecommendedApiKey, EtherscanLikeApi):
                 f'Failed to get L1 fee for tx {tx_hash!s} from {self.name} due to {e!r}',
                 cause=FailureCause.BAD_DATA,
             ) from e
+
+        limiter.note_success()
+        return fee
