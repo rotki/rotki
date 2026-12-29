@@ -1,5 +1,5 @@
 import logging
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from rotkehlchen.assets.asset import Asset, EvmToken
 from rotkehlchen.assets.utils import asset_normalized_value, get_or_create_evm_token
@@ -38,12 +38,9 @@ from .constants import (
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from rotkehlchen.chain.evm.decoding.base import BaseEvmDecoderTools
-    from rotkehlchen.chain.evm.node_inquirer import EvmNodeInquirer
     from rotkehlchen.chain.evm.structures import EvmTxReceiptLog
     from rotkehlchen.fval import FVal
     from rotkehlchen.history.events.structures.evm_event import EvmEvent
-    from rotkehlchen.user_messages import MessagesAggregator
 
 logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
@@ -59,24 +56,9 @@ def _is_valid_base_log(tx_log: EvmTxReceiptLog) -> bool:
 
 
 class Compoundv3CommonDecoder(EvmDecoderInterface):
-
-    def __init__(
-            self,
-            evm_inquirer: EvmNodeInquirer,
-            base_tools: BaseEvmDecoderTools,
-            msg_aggregator: MessagesAggregator,
-            rewards_address: ChecksumEvmAddress,
-            bulker_address: ChecksumEvmAddress,
-            wrapped_native_counterparty: str = CPT_WETH,
-    ) -> None:
-        super().__init__(
-            evm_inquirer=evm_inquirer,
-            base_tools=base_tools,
-            msg_aggregator=msg_aggregator,
-        )
-        self.rewards_address = rewards_address
-        self.bulker_address = bulker_address
-        self.wrapped_native_counterparty = wrapped_native_counterparty
+    rewards_address: ClassVar[ChecksumEvmAddress]
+    bulker_address: ClassVar[ChecksumEvmAddress]
+    wrapped_native_counterparty: ClassVar[str] = CPT_WETH
 
     @staticmethod
     def _get_compound_underlying_token(compound_token: EvmToken) -> EvmToken | None:

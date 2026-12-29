@@ -1,4 +1,4 @@
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from rotkehlchen.assets.utils import asset_normalized_value
 from rotkehlchen.chain.decoding.types import CounterpartyDetails
@@ -17,25 +17,12 @@ from rotkehlchen.utils.misc import bytes_to_address
 from .constants import CPT_METAMASK_SWAPS, METAMASK_FEE_TOPIC, SWAP_SIGNATURE
 
 if TYPE_CHECKING:
-    from rotkehlchen.chain.evm.decoding.base import BaseEvmDecoderTools
-    from rotkehlchen.chain.evm.node_inquirer import EvmNodeInquirer
     from rotkehlchen.types import ChecksumEvmAddress
-    from rotkehlchen.user_messages import MessagesAggregator
 
 
 class MetamaskCommonDecoder(EvmDecoderInterface):
-
-    def __init__(
-            self,
-            evm_inquirer: EvmNodeInquirer,
-            base_tools: BaseEvmDecoderTools,
-            msg_aggregator: MessagesAggregator,
-            router_address: ChecksumEvmAddress,
-            fee_receiver_address: ChecksumEvmAddress,
-    ) -> None:
-        super().__init__(evm_inquirer, base_tools, msg_aggregator)
-        self.router_address = router_address
-        self.fee_receiver_address = fee_receiver_address
+    router_address: ClassVar[ChecksumEvmAddress]
+    fee_receiver_address: ClassVar[ChecksumEvmAddress]
 
     def _decode_swap(self, context: DecoderContext) -> EvmDecodingOutput:
         """

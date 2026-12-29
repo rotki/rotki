@@ -1,4 +1,4 @@
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, ClassVar, Final
 
 from rotkehlchen.chain.decoding.types import CounterpartyDetails
 from rotkehlchen.chain.evm.constants import BURN_TOPIC, MINT_TOPIC
@@ -22,33 +22,16 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from rotkehlchen.assets.asset import EvmToken
-    from rotkehlchen.chain.evm.decoding.base import BaseEvmDecoderTools
-    from rotkehlchen.chain.evm.node_inquirer import EvmNodeInquirer
     from rotkehlchen.chain.evm.structures import EvmTxReceiptLog
     from rotkehlchen.history.events.structures.evm_event import EvmEvent
     from rotkehlchen.types import ChecksumEvmAddress, EvmTransaction
-    from rotkehlchen.user_messages import MessagesAggregator
 
 UNISWAP_V2_INIT_CODE_HASH: Final = '0x96e8ac4277198ff8b6f785478aa9a39f403cb768dd02cbee326c3e7da348845f'  # noqa: E501
 
 
 class Uniswapv2CommonDecoder(EvmDecoderInterface):
-
-    def __init__(
-            self,
-            evm_inquirer: EvmNodeInquirer,
-            base_tools: BaseEvmDecoderTools,
-            msg_aggregator: MessagesAggregator,
-            router_address: ChecksumEvmAddress,
-            factory_address: ChecksumEvmAddress,
-    ) -> None:
-        super().__init__(
-            evm_inquirer=evm_inquirer,
-            base_tools=base_tools,
-            msg_aggregator=msg_aggregator,
-        )
-        self.router_address = router_address
-        self.factory_address = factory_address
+    router_address: ClassVar[ChecksumEvmAddress]
+    factory_address: ClassVar[ChecksumEvmAddress]
 
     def _decode_basic_swap_info(
             self,

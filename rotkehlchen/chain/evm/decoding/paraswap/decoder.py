@@ -1,6 +1,6 @@
 import logging
 from abc import ABC
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 from rotkehlchen.assets.asset import CryptoAsset, EvmToken
 from rotkehlchen.assets.utils import asset_normalized_value, token_normalized_value_decimals
@@ -35,19 +35,17 @@ log = RotkehlchenLogsAdapter(logger)
 
 
 class ParaswapCommonDecoder(EvmDecoderInterface, ABC):
+    router_address: ClassVar[ChecksumEvmAddress]
+    fee_receiver_address: ClassVar[ChecksumEvmAddress]
 
     def __init__(
             self,
             evm_inquirer: EvmNodeInquirer,
             base_tools: BaseEvmDecoderTools,
             msg_aggregator: MessagesAggregator,
-            router_address: ChecksumEvmAddress,
-            fee_receiver_address: ChecksumEvmAddress,
     ) -> None:
         super().__init__(evm_inquirer, base_tools, msg_aggregator)
         self.evm_txns = EvmTransactions(self.node_inquirer, self.base.database)
-        self.router_address = router_address
-        self.fee_receiver_address = fee_receiver_address
 
     def _swap_token_identifier(self, address: ChecksumEvmAddress) -> str:
         """Identifier of a token named in a swap log, without querying or creating the token"""

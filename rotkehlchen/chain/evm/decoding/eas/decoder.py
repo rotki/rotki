@@ -1,6 +1,6 @@
 import logging
 from abc import ABC
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from rotkehlchen.chain.evm.decoding.interfaces import EvmDecoderInterface
 from rotkehlchen.chain.evm.decoding.structures import (
@@ -19,10 +19,7 @@ from .constants import CPT_EAS, EAS_CPT_DETAILS
 
 if TYPE_CHECKING:
     from rotkehlchen.chain.decoding.types import CounterpartyDetails
-    from rotkehlchen.chain.evm.decoding.base import BaseEvmDecoderTools
-    from rotkehlchen.chain.evm.node_inquirer import EvmNodeInquirer
     from rotkehlchen.types import ChecksumEvmAddress
-    from rotkehlchen.user_messages import MessagesAggregator
 
 logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
@@ -38,19 +35,7 @@ class EASCommonDecoder(EvmDecoderInterface, ABC):
     https://docs.attest.sh/docs/quick--start/contracts
     """
 
-    def __init__(  # pylint: disable=super-init-not-called
-            self,
-            evm_inquirer: EvmNodeInquirer,
-            base_tools: BaseEvmDecoderTools,
-            msg_aggregator: MessagesAggregator,
-            attestation_service_address: ChecksumEvmAddress,
-    ) -> None:
-        super().__init__(
-            evm_inquirer=evm_inquirer,
-            base_tools=base_tools,
-            msg_aggregator=msg_aggregator,
-        )
-        self.attestation_service_address = attestation_service_address
+    attestation_service_address: ClassVar[ChecksumEvmAddress]
 
     def _decode_attestation_action(self, context: DecoderContext) -> EvmDecodingOutput:
         if context.tx_log.topics[0] != ATTESTED:
