@@ -322,9 +322,20 @@ class DBSolanaTx(DBCommonTx[SolanaAddress, SolanaTransaction, Signature, SolanaT
             address: SolanaAddress,
             from_timestamp: Timestamp,
             to_timestamp: Timestamp,
+            cached_signatures: set[Signature] | None = None,
     ) -> bool:
-        """Check the refetched wallet and its token accounts for transactions awaiting decoding."""
+        """Check the wallet's interval and any extra signatures discovered by this refetch."""
         with self.db.conn.read_ctx() as cursor:
+            for chunk, placeholders in get_query_chunks(list(cached_signatures or ())):
+                if cursor.execute(
+                    'SELECT 1 FROM solana_transactions t '
+                    f'WHERE t.signature IN ({placeholders}) AND NOT EXISTS ('
+                    'SELECT 1 FROM solana_tx_mappings d WHERE d.tx_id=t.identifier AND d.value=?'
+                    ') LIMIT 1',
+                    (*(sig.to_bytes() for sig in chunk), TX_DECODED),
+                ).fetchone() is not None:
+                    return True
+
             return cursor.execute(
                 'SELECT 1 FROM solanatx_address_mappings m '
                 'JOIN solana_transactions t ON t.identifier=m.tx_id '

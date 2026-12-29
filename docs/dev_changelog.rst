@@ -42,7 +42,11 @@ Solana transaction refetches
 
 A refetch for one Solana wallet now returns ``needs_decoding: true`` when it adds
 no new signatures but transactions for the wallet or its token accounts still
-need decoding in the requested interval.
+need decoding in the requested interval. This also covers cached transactions
+discovered outside that interval when Solana pagination has no boundary.
+
+Bulk refetches count Solana transactions saved before a failure and list
+affected wallets under ``incomplete_addresses.solana`` in the response.
 
 EVM RPC timeout recovery
 ------------------------

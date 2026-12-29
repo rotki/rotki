@@ -13,6 +13,7 @@ from rotkehlchen.chain.evm.decoding.monerium.constants import CPT_MONERIUM
 from rotkehlchen.chain.evm.types import NodeName, string_to_evm_address
 from rotkehlchen.chain.gnosis.modules.gnosis_pay.constants import CPT_GNOSIS_PAY
 from rotkehlchen.chain.mixins.rpc_nodes import NodeStatus
+from rotkehlchen.chain.solana.transactions import SolanaRangeQueryResult
 from rotkehlchen.concurrency import exception_of, spawn, wait
 from rotkehlchen.db.bitcointx import DBBitcoinTx
 from rotkehlchen.db.cache import DBCacheDynamic, DBCacheStatic
@@ -83,8 +84,6 @@ from rotkehlchen.types import (
 from rotkehlchen.utils.misc import ts_now
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     from rotkehlchen.assets.asset import CryptoAsset, EvmToken
     from rotkehlchen.chain.accounts import OptionalBlockchainAccount
     from rotkehlchen.chain.evm.types import EvmIndexer, WeightedNode
@@ -981,51 +980,26 @@ class TransactionsService:
                 ])
 
         targeted = chain is not None and address is not None
+        solana_result = SolanaRangeQueryResult(cached_signatures=set() if targeted else None)
         try:
             new_transactions: set[tuple[str, str]] = set()
             new_history_events_count = 0
             for query_chain in chains_to_query:
-                if query_chain == SupportedBlockchain.SOLANA:
-                    new_transactions |= self._query_txs_for_range(
+                new_transactions |= self._query_txs_for_range(
+                    from_timestamp=from_timestamp,
+                    to_timestamp=to_timestamp,
+                    address=address,
+                    blockchain=query_chain,
+                    targeted=targeted,
+                    solana_result=solana_result,
+                )
+                if query_chain == SupportedBlockchain.HYPERLIQUID:
+                    new_history_events_count += self._refetch_hyperliquid_core_history(
                         from_timestamp=from_timestamp,
                         to_timestamp=to_timestamp,
                         address=address,
-                        blockchain=SupportedBlockchain.SOLANA,
                         targeted=targeted,
-                        query_for_range_fn=lambda addr, start_ts, end_ts: (
-                            self.rotkehlchen.chains_aggregator.solana.transactions.query_transactions_in_range(
-                                address=addr,
-                                start_ts=start_ts,
-                                end_ts=end_ts,
-                                return_queried_hashes=True,
-                            ) or []
-                        ),
                     )
-                else:
-                    new_transactions |= self._query_txs_for_range(
-                        from_timestamp=from_timestamp,
-                        to_timestamp=to_timestamp,
-                        address=address,
-                        blockchain=query_chain,
-                        targeted=targeted,
-                        query_for_range_fn=lambda addr, start_ts, end_ts, qc=query_chain: (
-                            self.rotkehlchen.chains_aggregator.get_evm_manager(
-                                chain_id=qc.to_chain_id(),
-                            ).transactions.refetch_transactions_for_address(
-                                address=addr,
-                                start_ts=start_ts,
-                                end_ts=end_ts,
-                                return_queried_hashes=True,
-                            ) or []
-                        ),
-                    )
-                    if query_chain == SupportedBlockchain.HYPERLIQUID:
-                        new_history_events_count += self._refetch_hyperliquid_core_history(
-                            from_timestamp=from_timestamp,
-                            to_timestamp=to_timestamp,
-                            address=address,
-                            targeted=targeted,
-                        )
         except RemoteError as e:
             return FailResult(str(e), HTTPStatus.BAD_GATEWAY, e.cause)
         except DeserializationError as e:
@@ -1044,10 +1018,15 @@ class TransactionsService:
             'new_transactions_count': new_transactions_count,
             'new_history_events_count': new_history_events_count,
         }
+        if solana_result.incomplete_addresses:
+            result['incomplete_addresses'] = {
+                SupportedBlockchain.SOLANA.serialize(): solana_result.incomplete_addresses,
+            }
         if new_transactions_count == 0 and chain is not None and address is not None:
             if chain == SupportedBlockchain.SOLANA:
                 needs_decoding = DBSolanaTx(self.rotkehlchen.data.db).has_pending_transactions(
                     address=cast('SolanaAddress', address),
+                    cached_signatures=solana_result.cached_signatures,
                     from_timestamp=from_timestamp,
                     to_timestamp=to_timestamp,
                 )
@@ -1125,10 +1104,7 @@ class TransactionsService:
             targeted: bool,
             address: ChecksumEvmAddress | SolanaAddress | None,
             blockchain: CHAINS_WITH_TRANSACTION_DECODERS_TYPE,
-            query_for_range_fn: (
-                Callable[[ChecksumEvmAddress, Timestamp, Timestamp], list[EVMTxHash]] |
-                Callable[[SolanaAddress, Timestamp, Timestamp], list[Signature]]
-            ),
+            solana_result: SolanaRangeQueryResult,
     ) -> set[tuple[str, str]]:
         if not (addresses_to_query := self._get_addresses_to_query(
             blockchain=blockchain,
@@ -1140,21 +1116,42 @@ class TransactionsService:
         chain_key = blockchain.serialize()
         for addr in addresses_to_query:
             try:
-                new_hashes = query_for_range_fn(addr, from_timestamp, to_timestamp)  # type: ignore[arg-type]
+                if blockchain == SupportedBlockchain.SOLANA:
+                    self.rotkehlchen.chains_aggregator.solana.transactions.query_transactions_in_range(
+                        address=cast('SolanaAddress', addr),
+                        start_ts=from_timestamp,
+                        end_ts=to_timestamp,
+                        result=solana_result,
+                    )
+                    continue
+
+                new_hashes = self.rotkehlchen.chains_aggregator.get_evm_manager(
+                    chain_id=blockchain.to_chain_id(),
+                ).transactions.refetch_transactions_for_address(
+                    address=cast('ChecksumEvmAddress', addr),
+                    start_ts=from_timestamp,
+                    end_ts=to_timestamp,
+                    return_queried_hashes=True,
+                )
             except (sqlcipher.OperationalError, RemoteError, DeserializationError) as e:  # pylint: disable=no-member
                 if targeted:
                     raise
+                if blockchain == SupportedBlockchain.SOLANA:
+                    solana_result.incomplete_addresses.append(cast('SolanaAddress', addr))
                 log.debug(
                     f'Skipping transaction refetching for {addr} on {blockchain.name.lower()} '
                     f'due to: {e!s}',
                 )
                 continue
-            if len(new_hashes) == 0:
+            if not new_hashes:
                 continue
             new_transactions.update(
                 (chain_key, str(tx_hash))
                 for tx_hash in new_hashes
             )
+
+        if blockchain == SupportedBlockchain.SOLANA:
+            new_transactions.update((chain_key, str(sig)) for sig in solana_result.new_signatures)
 
         return new_transactions
 

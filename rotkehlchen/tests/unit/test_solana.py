@@ -298,8 +298,8 @@ def test_solana_recovery_through_another_account(
     ):
         if source == 'range':
             assert transactions.query_transactions_in_range(
-                address, Timestamp(0), Timestamp(3), return_queried_hashes=True,
-            ) == [tx.signature]
+                address, Timestamp(0), Timestamp(3),
+            ).new_signatures == [tx.signature]
         else:
             transactions.query_transactions_for_address(address)
         assert fetch.call_count == (0 if source == 'exhausted' else 2)

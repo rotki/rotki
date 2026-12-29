@@ -1,7 +1,8 @@
 import logging
 from collections import defaultdict
+from dataclasses import dataclass, field
 from threading import Lock
-from typing import TYPE_CHECKING, Final, Literal, overload
+from typing import TYPE_CHECKING, Final
 
 from rotkehlchen.api.websockets.typedefs import (
     TransactionStatusStep,
@@ -43,6 +44,14 @@ MAX_SIGNATURE_FAILED_ATTEMPTS: Final = 5
 
 
 type PendingSignatures = dict[SolanaAddress, tuple[dict[Signature, int], set[Signature]]]
+
+
+@dataclass
+class SolanaRangeQueryResult:
+    """Keep committed signatures available even if a later account query fails."""
+    new_signatures: list[Signature] = field(default_factory=list)
+    incomplete_addresses: list[SolanaAddress] = field(default_factory=list)
+    cached_signatures: set[Signature] | None = None
 
 
 class SolanaTransactions:
@@ -563,33 +572,13 @@ class SolanaTransactions:
                 )
         return queried_signatures, data_errors
 
-    @overload
     def query_transactions_in_range(
             self,
             address: SolanaAddress,
             start_ts: Timestamp,
             end_ts: Timestamp,
-            return_queried_hashes: Literal[True],
-    ) -> list[Signature]:
-        ...
-
-    @overload
-    def query_transactions_in_range(
-            self,
-            address: SolanaAddress,
-            start_ts: Timestamp,
-            end_ts: Timestamp,
-            return_queried_hashes: Literal[False] = False,
-    ) -> None:
-        ...
-
-    def query_transactions_in_range(
-            self,
-            address: SolanaAddress,
-            start_ts: Timestamp,
-            end_ts: Timestamp,
-            return_queried_hashes: bool = False,
-    ) -> list[Signature] | None:
+            result: SolanaRangeQueryResult | None = None,
+    ) -> SolanaRangeQueryResult:
         """Query any missing transactions for the given address and its ATAs in the given range
         and save them to the DB.
 
@@ -598,24 +587,23 @@ class SolanaTransactions:
         present in the DB for one or both sides of the range, then we query all txs on that side
         to ensure we get all missed transactions for the given range.
 
-        Returns the signatures queried in this run when requested.
-        May raise RemoteError if there is a problem querying an external service.
+        Supply a result to retain partial progress on RemoteError.
         """
+        if result is None:
+            result = SolanaRangeQueryResult()
         with self.address_tx_lock(address):
-            if not self._is_tracked(address):
-                return [] if return_queried_hashes else None
+            if self._is_tracked(address):
+                self._query_transactions_in_range(address, start_ts, end_ts, result)
 
-            return self._query_transactions_in_range(
-                address, start_ts, end_ts, return_queried_hashes,
-            )
+        return result
 
     def _query_transactions_in_range(
             self,
             address: SolanaAddress,
             start_ts: Timestamp,
             end_ts: Timestamp,
-            return_queried_hashes: bool,
-    ) -> list[Signature] | None:
+            result: SolanaRangeQueryResult,
+    ) -> None:
         self._send_tx_status_message(
             address=address,
             period=(start_ts, end_ts),
@@ -651,7 +639,6 @@ class SolanaTransactions:
                 ):
                     txs_by_address[addr].append((sig, block_time))
 
-        new_signatures: list[Signature] = []
         pending_range: dict[SolanaAddress, list[Signature]] = {}
         log.debug(
             f'Starting solana transaction range query for {address} from {start_ts} to {end_ts}. '
@@ -692,8 +679,7 @@ class SolanaTransactions:
                         relevant_address=ata_or_account,
                     )
                     pending_range[ata_or_account] = sigs_to_query
-                    if return_queried_hashes:
-                        new_signatures.extend(queried_signatures)
+                    result.new_signatures.extend(queried_signatures)
 
                     log.debug(
                         'Finished querying solana transactions for %s belonging to %s. Queried %s '
@@ -713,6 +699,10 @@ class SolanaTransactions:
             for account, requested in pending_range.items():
                 saved = self.dbtx.map_existing_transactions(requested, account)
                 self._save_pending_signatures(account, remove=saved)
+                if not result.new_signatures and result.cached_signatures is not None:
+                    # Missing pagination boundaries can put newly mapped transactions
+                    # outside the requested time window.
+                    result.cached_signatures.update(saved)
                 missing.update(set(requested) - saved)
 
             if missing:
@@ -725,4 +715,3 @@ class SolanaTransactions:
                 period=(start_ts, end_ts),
                 status=TransactionStatusStep.QUERYING_TRANSACTIONS_FINISHED,
             )
-        return new_signatures if return_queried_hashes else None
