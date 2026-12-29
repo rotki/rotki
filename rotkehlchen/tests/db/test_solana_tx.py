@@ -243,10 +243,13 @@ def test_first_solana_mapping_keeps_events_already_referencing_address(
         ).fetchone()[0] == 1
 
 
-@pytest.mark.parametrize('shared_token_account', [False, True])
+@pytest.mark.parametrize(('shared_token_account', 'token_only'), [
+    (False, False), (True, False), (True, True),
+])
 def test_remove_wallet_with_shared_solana_transaction(
         database: DBHandler,
         shared_token_account: bool,
+        token_only: bool,
 ) -> None:
     """Removing a wallet must clear its cursors even when another wallet keeps the transaction."""
     txs, first, second, ata = create_test_solana_transactions()
@@ -271,17 +274,36 @@ def test_remove_wallet_with_shared_solana_transaction(
             write_cursor=cursor, name=DBCacheDynamic.SOLANA_PENDING_SIGNATURES,
             address=ata, value=(pending := f'{txs[1].signature}:0'),
         )
-        dbtx.add_transactions(cursor, [tx], first)
-        dbtx.map_existing_transactions([tx.signature], ata)
-        dbtx.map_existing_transactions([tx.signature], second)
+        dbtx.add_transactions(cursor, [tx], ata)
+        if not token_only:
+            dbtx.map_existing_transactions([tx.signature], first)
+            dbtx.map_existing_transactions([tx.signature], second)
+        event_id = DBHistoryEvents(database).add_history_event(
+            write_cursor=cursor,
+            event=SolanaEvent(
+                tx_ref=tx.signature,
+                sequence_index=0,
+                timestamp=TimestampMS(tx.block_time * 1000),
+                event_type=HistoryEventType.RECEIVE,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_SOL,
+                amount=ONE,
+                location_label=first,
+            ),
+        )
+        assert event_id is not None
         cursor.execute(
             'INSERT INTO solana_tx_mappings(tx_id, value) VALUES(?, ?)',
             (tx.get_or_query_db_id(cursor), TX_DECODED),
         )
         database.remove_single_blockchain_accounts(cursor, chain, [first])
-        assert set(cursor.execute('SELECT address FROM solanatx_address_mappings')) == (
-            {(second,), (ata,)} if shared_token_account else {(second,)}
-        )
+        expected = set() if token_only else {(second,)}
+        if shared_token_account:
+            expected.add((ata,))
+        assert set(cursor.execute('SELECT address FROM solanatx_address_mappings')) == expected
+        assert cursor.execute(
+            'SELECT 1 FROM history_events WHERE identifier=?', (event_id,),
+        ).fetchone() is None
         assert database.get_dynamic_cache(
             cursor=cursor, name=DBCacheDynamic.SOLANA_PENDING_SIGNATURES, address=ata,
         ) == (pending if shared_token_account else None)

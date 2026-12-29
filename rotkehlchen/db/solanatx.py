@@ -362,6 +362,11 @@ class DBSolanaTx(DBCommonTx[SolanaAddress, SolanaTransaction, Signature, SolanaT
             )}
             for account in chunk:
                 if account in retained:
+                    # The cursor survives, but its events may still name the removed owner.
+                    affected_ids.update(row[0] for row in write_cursor.execute(
+                        'SELECT tx_id FROM solanatx_address_mappings WHERE address=?',
+                        (account,),
+                    ))
                     continue
 
                 self.db.delete_dynamic_cache(
