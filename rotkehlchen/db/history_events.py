@@ -1177,12 +1177,14 @@ class DBHistoryEvents:
                 'UPDATE history_events SET sequence_index=? WHERE identifier=?', moves,
             )
 
-        if len(protected) == 0:
-            return history
-
+        # If an order repeats across pages, upsert only the final breakdown used
+        # for matching. Older rows can otherwise reinsert a rebate at its old index.
         return [
             event for event in history
-            if event.sequence_index < 2 or event.group_identifier not in protected
+            if event.sequence_index < 2 or event.group_identifier not in fee_counts or (
+                event.group_identifier not in protected and
+                incoming.get((event.group_identifier, event.sequence_index)) is event
+            )
         ]
 
     def add_history_events(

@@ -325,13 +325,13 @@ def _spot_order(timestamp: int, **kwargs: Any) -> dict[str, Any]:
     }
 
 
-def _repull_spot_order(bybit_exchange: Bybit, order: dict[str, Any]) -> list[HistoryBaseEntry]:
+def _repull_spot_order(bybit_exchange: Bybit, *orders: dict[str, Any]) -> list[HistoryBaseEntry]:
     with patch.object(bybit_exchange, '_api_query', side_effect=bybit_account_mock(
         is_unified=True,
         calls={
             'asset/deposit/query-record': [{'rows': []}],
             'asset/withdraw/query-record': [{'rows': []}],
-            'order/history': [{'list': [order]}],
+            'order/history': [{'list': list(orders)}],
         },
     )):
         bybit_exchange.requery_online_history_events_into_queue(
@@ -476,6 +476,15 @@ def test_repull_spot_rebate_rule(bybit_exchange: Bybit, add_fee: bool) -> None:
     assert events[-1].identifier == rebate.identifier
     assert events[-1].event_subtype == HistoryEventSubType.CASHBACK
     assert events[-1].sequence_index == len(events) - 1
+
+
+def test_repeated_spot_fee_breakdown(bybit_exchange: Bybit) -> None:
+    """A shorter final breakdown must not leave the same rebate at both positions."""
+    order = _spot_order(ts_now() * 1000, cumFeeDetail={'BTC': '0.000002', 'USDT': '-1'})
+    *_, rebate = _repull_spot_order(bybit_exchange, order)
+    events = _repull_spot_order(bybit_exchange, order, dict(order, cumFeeDetail={'USDT': '-1'}))
+    assert len(events) == 3
+    assert (events[2].identifier, events[2].sequence_index) == (rebate.identifier, 2)
 
 
 def test_repull_spot_fee_positions(bybit_exchange: Bybit) -> None:
