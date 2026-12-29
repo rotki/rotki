@@ -1699,7 +1699,7 @@ mod tests {
 
         let evm_addr = "0x1111111111111111111111111111111111111111";
         let evm_id = format!("eip155:1/erc20:{evm_addr}");
-        let u1_addr = "0x2222222222222222222222222222222222222222";
+        let u1_addr = "0x222222222222222222222222222222222222Aabb";
         let u1_id = format!("eip155:1/erc20:{u1_addr}");
         let u2_addr = "0x3333333333333333333333333333333333333333";
         let u2_id = format!("eip155:1/erc20:{u2_addr}");
@@ -1744,7 +1744,7 @@ mod tests {
                 conn.execute(
                     "INSERT INTO underlying_tokens_list(parent_token_entry, identifier, weight) \
                      VALUES(?, ?, ?)",
-                    rusqlite::params![&evm_id, uid, weight],
+                    rusqlite::params![&evm_id, uid.to_ascii_lowercase(), weight],
                 )
                 .unwrap();
             }
@@ -1866,6 +1866,7 @@ mod tests {
         assert_eq!(entry["protocol"], "balancer");
         let ut = entry["underlying_tokens"].as_array().unwrap();
         assert_eq!(ut.len(), 3);
+        assert_eq!(ut[0]["address"], u1_addr);
         let weights: Vec<&str> = ut.iter().map(|t| t["weight"].as_str().unwrap()).collect();
         assert_eq!(weights, vec!["29", "57", "14"]);
 
@@ -1925,6 +1926,24 @@ mod tests {
             "hyperliquid token"
         );
 
+        // Two 1/12 shares and the remainder exercise FVal rounding when the sum crosses 0.1.
+        state
+            .globaldb
+            .conn
+            .lock()
+            .await
+            .execute(
+                "UPDATE underlying_tokens_list SET weight=CASE WHEN identifier=? THEN ? ELSE ? END \
+                 WHERE parent_token_entry=?",
+                rusqlite::params![
+                    &u3_id,
+                    format!("0.8{}", "3".repeat(77)),
+                    format!("0.08{}", "3".repeat(77)),
+                    &evm_id
+                ],
+            )
+            .unwrap();
+
         // Custom asset + DESC ordering
         let (status, body) = call_query_all(
             state,
@@ -1939,6 +1958,10 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["result"]["entries_found"], 2);
         assert_eq!(body["result"]["entries"][0]["identifier"], evm_id); // "Pool Token" > "My House"
+        let tokens = &body["result"]["entries"][0]["underlying_tokens"];
+        assert_eq!(tokens[0]["weight"], format!("8.{}", "3".repeat(77)));
+        assert_eq!(tokens[1]["weight"], tokens[0]["weight"]);
+        assert_eq!(tokens[2]["weight"], format!("83.{}", "3".repeat(76)));
         assert_eq!(body["result"]["entries"][1]["identifier"], custom_id);
         assert_eq!(body["result"]["entries"][1]["notes"], "Primary");
         assert_eq!(

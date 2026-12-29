@@ -3,64 +3,23 @@ use crate::database::sql_utils::escape_like_pattern;
 use crate::database::sql_utils::SQLITE_SAFE_VARIABLE_LIMIT;
 use crate::globaldb::GlobalDB;
 use crate::types::{AssetType, ChainID, TokenKind};
+use bigdecimal::{BigDecimal, Context, RoundingMode};
 use rusqlite::types::Value;
 use serde_json::{json, Map as JsonMap, Value as JsonValue};
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroU64;
 use strsim::levenshtein;
 
-fn parse_decimal_scaled(raw: &str) -> Result<(i128, u32), String> {
+fn parse_weight(raw: &str) -> Result<BigDecimal, String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    // Only accept plain decimals as written by FVal, without exponents or separators.
+    let unsigned = trimmed.strip_prefix(['+', '-']).unwrap_or(trimmed);
+    if !unsigned.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
         return Err(format!("Invalid decimal weight: {raw}"));
     }
-    let (negative, unsigned) = if let Some(rest) = trimmed.strip_prefix('-') {
-        (true, rest)
-    } else if let Some(rest) = trimmed.strip_prefix('+') {
-        (false, rest)
-    } else {
-        (false, trimmed)
-    };
-    let mut parts = unsigned.split('.');
-    let int_part = parts.next().unwrap_or("");
-    let frac_part = parts.next().unwrap_or("");
-    if parts.next().is_some()
-        || (int_part.is_empty() && frac_part.is_empty())
-        || !int_part.bytes().all(|b| b.is_ascii_digit())
-        || !frac_part.bytes().all(|b| b.is_ascii_digit())
-    {
-        return Err(format!("Invalid decimal weight: {raw}"));
-    }
-    let scale = u32::try_from(frac_part.len())
-        .map_err(|_| format!("Decimal weight precision overflow: {raw}"))?;
-    let mut combined = String::with_capacity(int_part.len() + frac_part.len());
-    combined.push_str(int_part);
-    combined.push_str(frac_part);
-    let magnitude: i128 = combined
+    trimmed
         .parse()
-        .map_err(|e| format!("Invalid decimal weight {raw}: {e}"))?;
-    Ok((if negative { -magnitude } else { magnitude }, scale))
-}
-
-fn format_scaled_percentage(scaled_weight: i128, scale: u32) -> Result<String, String> {
-    let pct_scaled = scaled_weight
-        .checked_mul(100)
-        .ok_or_else(|| "Underlying token weight percentage overflow".to_string())?;
-    if scale == 0 {
-        return Ok(pct_scaled.to_string());
-    }
-    let sign = if pct_scaled < 0 { "-" } else { "" };
-    let abs = pct_scaled.unsigned_abs();
-    let denom = 10_u128
-        .checked_pow(scale)
-        .ok_or_else(|| "Underlying token weight scale overflow".to_string())?;
-    let int_part = abs / denom;
-    let frac_part = abs % denom;
-    if frac_part == 0 {
-        return Ok(format!("{sign}{int_part}"));
-    }
-    let frac_str = format!("{frac_part:0width$}", width = scale as usize);
-    let trimmed_frac = frac_str.trim_end_matches('0');
-    Ok(format!("{sign}{int_part}.{trimmed_frac}"))
+        .map_err(|e| format!("Invalid decimal weight {raw}: {e}"))
 }
 
 fn read_all_asset_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawAllAssetRow> {
@@ -475,18 +434,18 @@ pub(super) fn list(
     }
 
     if !evm_identifiers.is_empty() {
-        type ScaledDecimal = (i128, u32);
-        type UnderlyingTokenEntry = (String, TokenKind, ScaledDecimal);
+        type UnderlyingTokenEntry = (String, TokenKind, BigDecimal);
         let conn = globaldb.conn.blocking_lock();
         let mut underlying_map: HashMap<String, Vec<UnderlyingTokenEntry>> = HashMap::new();
         for chunk in evm_identifiers.chunks(SQLITE_SAFE_VARIABLE_LIMIT) {
             let placeholders = std::iter::repeat_n("?", chunk.len())
                 .collect::<Vec<_>>()
                 .join(",");
+            // The token identifier owns the NOCASE collation and its matching index.
             let ut_query = format!(
                 "SELECT parent_token_entry, address, token_kind, weight FROM \
                  underlying_tokens_list LEFT JOIN evm_tokens ON \
-                 underlying_tokens_list.identifier=evm_tokens.identifier \
+                 evm_tokens.identifier=underlying_tokens_list.identifier \
                  WHERE parent_token_entry IN ({placeholders})"
             );
             let mut stmt = conn.prepare(&ut_query).map_err(|e| e.to_string())?;
@@ -499,7 +458,7 @@ pub(super) fn list(
                 let kind_raw: String = row.get(2).map_err(|e| e.to_string())?;
                 let weight_str: String = row.get(3).map_err(|e| e.to_string())?;
                 let token_kind = TokenKind::deserialize_evm_from_db(&kind_raw)?;
-                let weight = parse_decimal_scaled(&weight_str)?;
+                let weight = parse_weight(&weight_str)?;
                 underlying_map
                     .entry(parent)
                     .or_default()
@@ -508,30 +467,24 @@ pub(super) fn list(
         }
         drop(conn);
 
+        // FVal rounds the running sum to 78 significant digits. The edit API checks the
+        // sum at that precision, so rounding only the final percentage can fail validation.
+        let context = Context::new(NonZeroU64::new(78).unwrap(), RoundingMode::HalfEven);
         for (parent, tokens) in underlying_map {
-            let max_scale = tokens.iter().map(|(_, _, (_, s))| *s).max().unwrap_or(0);
-            let one_scaled = 10_i128
-                .checked_pow(max_scale)
-                .ok_or_else(|| "Underlying token weight scale overflow".to_string())?;
-            let last_idx = tokens.len().saturating_sub(1);
-            let mut weight_sum: i128 = 0;
+            let mut weight_sum = BigDecimal::from(0);
+            let last_idx = tokens.len() - 1;
             let mut serialized_tokens = Vec::with_capacity(tokens.len());
-            for (idx, (addr, token_kind, (val, scale))) in tokens.into_iter().enumerate() {
-                let factor = 10_i128
-                    .checked_pow(max_scale - scale)
-                    .ok_or_else(|| "Underlying token weight scale overflow".to_string())?;
-                let scaled = val
-                    .checked_mul(factor)
-                    .ok_or_else(|| "Underlying token weight overflow".to_string())?;
+            for (idx, (addr, token_kind, weight)) in tokens.into_iter().enumerate() {
                 let normalized = if idx == last_idx {
-                    one_scaled - weight_sum
+                    BigDecimal::from(1) - &weight_sum
                 } else {
-                    scaled
+                    weight_sum = context.add_refs(&weight_sum, &weight);
+                    weight
                 };
-                weight_sum = weight_sum
-                    .checked_add(scaled)
-                    .ok_or_else(|| "Underlying token weight sum overflow".to_string())?;
-                let weight_pct = format_scaled_percentage(normalized, max_scale)?;
+                let weight_pct = context
+                    .round_decimal(normalized * 100u32)
+                    .normalized()
+                    .to_plain_string();
                 serialized_tokens.push(json!({
                     "address": addr,
                     "token_kind": token_kind.serialize(),
