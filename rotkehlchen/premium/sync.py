@@ -98,6 +98,9 @@ class PremiumSyncManager:
     def __init__(self, migration_manager: DataMigrationManager, data: DataHandler) -> None:
         # Initialize this with the value saved in the DB
         with data.db.conn.read_ctx() as cursor:
+            data.db.conn.minimum_write_ts = (data.db.get_static_cache(
+                cursor=cursor, name=DBCacheStatic.LAST_BACKED_UP_WRITE_TS,
+            ) or 0) + 1
             # These 2 vars contain the timestamp of our side. When did this DB try to upload
             self.last_data_upload_ts = data.db.get_static_cache(
                 cursor=cursor, name=DBCacheStatic.LAST_DATA_UPLOAD_TS,
@@ -311,8 +314,9 @@ class PremiumSyncManager:
             self.data.db.set_static_cache(
                 write_cursor=write_cursor,
                 name=DBCacheStatic.LAST_BACKED_UP_WRITE_TS,
-                value=self.data.db.get_setting(write_cursor, name='last_write_ts'),
+                value=(restored_ts := self.data.db.get_setting(write_cursor, 'last_write_ts')),
             )
+            self.data.db.conn.minimum_write_ts = restored_ts + 1
             self.delete_failure_streak(write_cursor=write_cursor)
 
     def finish_restore_after_migrations(self) -> None:
@@ -429,8 +433,11 @@ class PremiumSyncManager:
                 reason=_remote_failure_reason(e),
             )
 
-        with self.data.db.conn.read_ctx() as cursor:
+        # Reserve the writer just for the boundary, so no edit can commit between reading
+        # last_write_ts and making later writes sort after it, even in the same second.
+        with self.data.db.conn.write_ctx() as cursor:
             our_last_write_ts = self.data.db.get_setting(cursor=cursor, name='last_write_ts')
+            self.data.db.conn.minimum_write_ts = our_last_write_ts + 1
         if our_last_write_ts <= metadata.last_modify_ts and not force_upload:
             message = 'Remote database is more recent than local'
             log.debug(

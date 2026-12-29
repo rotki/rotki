@@ -1530,6 +1530,76 @@ def test_successful_upload_ends_the_failure_streak(rotkehlchen_instance: Rotkehl
 
 @pytest.mark.parametrize('start_with_valid_premium', [True])
 @pytest.mark.parametrize('db_settings', [{'premium_should_sync': True}])
+@pytest.mark.parametrize('edit', ['during', 'after', 'restore', 'restart', 'remote'])
+def test_same_second_edit_remains_unbacked(
+        rotkehlchen_instance: Rotkehlchen,
+        edit: str,
+) -> None:
+    """Writes after the snapshot must be visible to failed and successful backup attempts."""
+    db, sync_manager = rotkehlchen_instance.data.db, rotkehlchen_instance.premium_sync_manager
+    assert (premium := rotkehlchen_instance.premium) is not None
+    _set_backup_state(db, last_write_ts=(written_ts := ts_now()))
+
+    def edit_settings(**_kwargs: object) -> None:
+        for delimiter in (';', '|'):
+            with db.user_write() as cursor:
+                db.set_settings(cursor, ModifiableDBSettings(csv_export_delimiter=delimiter))
+
+    with patch('rotkehlchen.db.drivers.sqlite.ts_now', return_value=written_ts):
+        if edit == 'restart':
+            with db.conn.write_ctx() as cursor:
+                db.set_static_cache(cursor, DBCacheStatic.LAST_BACKED_UP_WRITE_TS, written_ts)
+            sync_manager = PremiumSyncManager(
+                migration_manager=sync_manager.migration_manager,
+                data=rotkehlchen_instance.data,
+            )
+            sync_manager.premium = premium
+        elif edit == 'restore':
+            sync_manager._mark_restored_db_backed_up()
+        else:
+            with (
+                create_patched_requests_get_for_premium(
+                    session=premium.session,
+                    metadata_last_modify_ts=written_ts if edit == 'remote' else 0,
+                    metadata_data_hash='remote_hash',
+                    metadata_data_size=2,
+                ),
+                patch.object(premium, 'upload_data', side_effect=(
+                    edit_settings if edit == 'during' else None
+                )),
+            ):
+                assert sync_manager.maybe_upload_data_to_server() == (
+                    (False, 'Remote database is more recent than local')
+                    if edit == 'remote' else (True, None)
+                )
+
+        if edit != 'during':
+            edit_settings()
+
+    with patch.object(
+        premium,
+        'query_last_data_metadata',
+        side_effect=RemoteError('server down', cause=FailureCause.NETWORK),
+    ):
+        assert sync_manager.maybe_upload_data_to_server() == (False, 'Fetching metadata error')
+    assert _upload_failure_cache(db)[1] == 'server_error'
+
+    with (
+        create_patched_requests_get_for_premium(
+            session=premium.session,
+            metadata_last_modify_ts=written_ts,
+            metadata_data_hash='remote_hash',
+            metadata_data_size=2,
+        ),
+        patch.object(premium, 'upload_data') as upload,
+    ):
+        assert sync_manager.maybe_upload_data_to_server() == (True, None)
+    assert upload.call_args.kwargs['last_modify_ts'] == written_ts + 1
+    assert sync_manager.get_upload_failure() is None
+
+
+@pytest.mark.parametrize('start_with_valid_premium', [True])
+@pytest.mark.parametrize('db_settings', [{'premium_should_sync': True}])
 @pytest.mark.parametrize('perform_migrations', [True, False])
 def test_restored_db_migrations_are_not_at_risk(
         rotkehlchen_instance: Rotkehlchen,
