@@ -3,6 +3,7 @@ import type { UserSettingsModel } from '@/modules/settings/types/user-settings';
 import { TimeFramePersist } from '@rotki/common';
 import { set } from '@vueuse/shared';
 import { storeToRefs } from 'pinia';
+import { isRecoveringSession } from '@/modules/auth/renderer-session';
 import { useConnectedExchangesStore } from '@/modules/balances/exchanges/use-connected-exchanges-store';
 import { usePremiumStore } from '@/modules/premium/use-premium-store';
 import { usePremiumWatchers } from '@/modules/premium/use-premium-watchers';
@@ -62,7 +63,7 @@ export function useSessionSettings(): UseSessionSettingsReturn {
       checkDefaultThemeVersion();
       await checkForSuggestions(frontendSettings, general, newAccount);
 
-      if (!persistPrivacySettings) {
+      if (!persistPrivacySettings && !isRecoveringSession()) {
         await updateFrontendSetting({
           privacyMode: PrivacyMode.NORMAL,
           scrambleData: false,

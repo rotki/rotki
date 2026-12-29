@@ -7,6 +7,17 @@ import { useSessionAuthStore } from '@/modules/auth/use-session-auth-store';
 import { useMainStore } from '@/modules/core/common/use-main-store';
 import { createAutoLogin } from './use-auto-login';
 
+const { navigateToUserLogin, reconcileSession } = vi.hoisted(() => ({
+  navigateToUserLogin: vi.fn<() => Promise<void>>(),
+  reconcileSession: vi.fn<(lastLogin: string) => Promise<boolean>>(),
+}));
+
+vi.mock('@/modules/auth/renderer-session', () => ({ reconcileSession }));
+
+vi.mock('@/modules/shell/layout/use-navigation', () => ({
+  useAppNavigation: (): object => ({ navigateToUserLogin }),
+}));
+
 const { checkIfPasswordConfirmationNeeded, confirmPassword, controllerStateRef, lastLoginRef, needsPasswordConfirmationRef, resetSessionBackend, startAuto } = await vi.hoisted(async () => {
   const { ref: vueRef } = await import('vue');
   return {
@@ -48,6 +59,7 @@ describe('createAutoLogin', () => {
   beforeEach(() => {
     setActivePinia(createPinia());
     vi.clearAllMocks();
+    reconcileSession.mockResolvedValue(false);
     startAuto.mockReset().mockResolvedValue(undefined);
     resetSessionBackend.mockReset().mockResolvedValue(undefined);
     set(lastLoginRef, '');
@@ -151,7 +163,24 @@ describe('createAutoLogin', () => {
     expect(startAuto).not.toHaveBeenCalled();
   });
 
-  it('should acknowledge recovery only after the session probe settles', async () => {
+  it('should return to login without probing the previous account after completing an interrupted logout', async () => {
+    const rendererRecovered = vi.fn<() => void>();
+    vi.stubGlobal('interop', { isRecovering: () => true, rendererRecovered });
+    set(lastLoginRef, 'alice');
+    reconcileSession.mockResolvedValueOnce(true);
+    const autoLogin = scope.run(() => createAutoLogin());
+
+    connect(true);
+    await flushPromises();
+
+    expect(reconcileSession).toHaveBeenCalledWith('alice');
+    expect(navigateToUserLogin).toHaveBeenCalledOnce();
+    expect(startAuto).not.toHaveBeenCalled();
+    expect(get(autoLogin!.autolog)).toBe(false);
+    expect(rendererRecovered).toHaveBeenCalledOnce();
+  });
+
+  it('should leave recovery armed until the authenticated layout mounts', async () => {
     const rendererRecovered = vi.fn<() => void>();
     vi.stubGlobal('interop', { isRecovering: () => true, rendererRecovered });
     let resolveProbe: () => void = () => {};
@@ -169,7 +198,7 @@ describe('createAutoLogin', () => {
     set(controllerStateRef, { kind: 'ready' });
     resolveProbe();
     await flushPromises();
-    expect(rendererRecovered).toHaveBeenCalledOnce();
+    expect(rendererRecovered).not.toHaveBeenCalled();
   });
 
   it('should ignore the disconnect transition', async () => {
