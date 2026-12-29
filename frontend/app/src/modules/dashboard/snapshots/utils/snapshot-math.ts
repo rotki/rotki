@@ -368,6 +368,7 @@ export {
  */
 export function cloneSnapshot(snapshot: Snapshot): Snapshot {
   return {
+    ...snapshot,
     balancesSnapshot: snapshot.balancesSnapshot.map(item => ({ ...item })),
     locationDataSnapshot: snapshot.locationDataSnapshot.map(item => ({ ...item })),
   };

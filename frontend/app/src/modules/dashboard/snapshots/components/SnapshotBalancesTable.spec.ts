@@ -2,9 +2,11 @@ import type { BalanceMutation } from '@/modules/dashboard/snapshots/utils/snapsh
 import { bigNumberify } from '@rotki/common';
 import { libraryDefaults } from '@test/utils/provide-defaults';
 import { mount, type VueWrapper } from '@vue/test-utils';
+import { set } from '@vueuse/shared';
 import { createPinia, setActivePinia } from 'pinia';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { nextTick } from 'vue';
+import { useAssetInfoCacheStore } from '@/modules/assets/use-asset-info-cache-store';
 import { BalanceType } from '@/modules/balances/types/balances';
 import PillFilterBar from '@/modules/core/table/pill/PillFilterBar.vue';
 import EditBalancesSnapshotForm from '@/modules/dashboard/edit-snapshot/EditBalancesSnapshotForm.vue';
@@ -14,14 +16,6 @@ import SnapshotBalancesTable from '@/modules/dashboard/snapshots/components/Snap
 import { SnapshotBalanceFilterKeys } from '@/modules/dashboard/snapshots/composables/snapshot-balance-filter';
 import BigDialog from '@/modules/shell/components/dialogs/BigDialog.vue';
 import ConfirmDialog from '@/modules/shell/components/dialogs/ConfirmDialog.vue';
-
-let spamIds: string[] = [];
-vi.mock('@/modules/dashboard/snapshots/composables/use-snapshot-asset-filters', () => ({
-  useSnapshotAssetFilters: (): { isSpamAsset: (id: string) => boolean; isIgnoredAsset: (id: string) => boolean } => ({
-    isIgnoredAsset: (): boolean => false,
-    isSpamAsset: (id: string): boolean => spamIds.includes(id),
-  }),
-}));
 
 const TS = 1_600_000_000;
 
@@ -71,7 +65,7 @@ describe('modules/dashboard/snapshots/components/SnapshotBalancesTable', () => {
   beforeEach(() => {
     pinia = createPinia();
     setActivePinia(pinia);
-    spamIds = ['SAITAMA'];
+    set(useAssetInfoCacheStore().storage.cache, { SAITAMA: { isSpam: true, name: 'Saitama', symbol: 'SAITAMA' } });
   });
 
   afterEach(() => {
@@ -135,6 +129,26 @@ describe('modules/dashboard/snapshots/components/SnapshotBalancesTable', () => {
     // USDC is the only zero-value row of the five; everything else is filtered out.
     expect(wrapper.findAll('tbody tr')).toHaveLength(1);
     expect(wrapper.find('[data-testid=snapshot-balances-hidden-count]').exists()).toBe(false);
+  });
+
+  it('should reveal an ignored NFT token with the ignored filter', async () => {
+    const token = 'eip155:1/erc1155:0x495f947276749Ce646f68AC8c248420045cb7b5e/21';
+    wrapper = createWrapper();
+    await wrapper.setProps({
+      snapshot: {
+        balancesSnapshot: [balance('ETH', 100), balance(token, 75)],
+        ignoredNftTokens: [token],
+        locationDataSnapshot: [{ location: 'total', timestamp: TS, usdValue: bigNumberify(175) }],
+      },
+    });
+
+    expect(wrapper.text()).toContain('hidden_reason.ignored::1');
+    expect(wrapper.findAll('tbody tr')).toHaveLength(1);
+    expect(wrapper.find('tbody').text()).toContain('100.00');
+    await wrapper.setProps({ filters: { [SnapshotBalanceFilterKeys.SHOW_IGNORED]: true } });
+    expect(wrapper.find('[data-testid=snapshot-balances-hidden-count]').exists()).toBe(false);
+    expect(wrapper.findAll('tbody tr')).toHaveLength(2);
+    expect(wrapper.find('tbody').text()).toContain('75.00');
   });
 
   it('should name what hides each row in the hidden-count chip', () => {

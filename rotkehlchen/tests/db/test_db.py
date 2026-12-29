@@ -1421,6 +1421,43 @@ def test_get_netvalue_without_nfts_uses_exact_prefix(
     data.logout()
 
 
+@pytest.mark.parametrize(('category', 'first', 'second', 'total'), [
+    (BalanceType.ASSET, '0.1', '0.2', '200.3'),
+    (BalanceType.LIABILITY, '125.10', '49.80', '25.10'),
+    (BalanceType.ASSET, '10000000000000001', '0.25', '10000000000000201.25'),
+    (BalanceType.ASSET, '0.1', 'NaN', '200.1'),  # a non-finite price from an imported CSV
+])
+def test_netvalue_ignored_positions_keep_exact_remainder(
+        database: DBHandler,
+        category: BalanceType,
+        first: str,
+        second: str,
+        total: str,
+) -> None:
+    """Ignoring two positions leaves the third at exactly $200 under either NFT setting."""
+    manager = '0xC36442b4a4522E871399CD717aBDD847Ab11FE88'
+    tokens = [f'eip155:1/erc721:{manager}/{i}' for i in range(3)]
+    with database.user_write() as cursor:
+        database.add_asset_identifiers(cursor, tokens)
+        cursor.executemany(
+            'INSERT INTO timed_balances(category, timestamp, currency, amount, usd_value) '
+            'VALUES(?, 100, ?, 1, ?)',
+            [
+                (BalanceType.ASSET.serialize_for_db(), tokens[0], '200'),
+                (category.serialize_for_db(), tokens[1], first),
+                (category.serialize_for_db(), tokens[2], second),
+            ],
+        )
+        database.add_multiple_location_data(cursor, [LocationData(
+            time=Timestamp(100), location=LOCATION_TOTAL, usd_value=total,
+        )])
+        for i in (1, 2):
+            database.add_to_ignored_assets(cursor, Asset(f'_nft_{manager}_{i}'))
+
+    for include_nfts in (False, True):
+        assert database.get_netvalue_data(Timestamp(100), include_nfts) == ([100], ['200'])
+
+
 def test_get_netvalue_with_liquidity_positions(database: DBHandler) -> None:
     """The NFT setting affects collectibles only. An ignored position is still excluded."""
     positions = (

@@ -42,7 +42,7 @@ export function rebuildSnapshotAfterBalanceChange(params: {
   }
 
   setTotalRow(locationDataSnapshot, timestamp, assetsTotal(balancesSnapshot));
-  return { balancesSnapshot, locationDataSnapshot };
+  return { ...snapshot, balancesSnapshot, locationDataSnapshot };
 }
 
 /**

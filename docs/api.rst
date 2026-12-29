@@ -13075,6 +13075,11 @@ Handling snapshot manipulation
 
    Doing a GET on this endpoint without any action query parameter will return the database snapshot for the specified timestamp in JSON.
 
+   The optional ``ignored_nft_tokens`` lists the tokens that the net value graph excludes because
+   the corresponding NFTs are ignored. An ERC1155 token with another owner whose NFT remains
+   visible is omitted. These are current display settings. Keep the original balances and totals
+   when editing and omit this field from PATCH requests.
+
    **Example Request**:
 
    .. http:example:: curl wget httpie python-requests

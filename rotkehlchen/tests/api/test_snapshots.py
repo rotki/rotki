@@ -12,7 +12,7 @@ import requests
 from freezegun import freeze_time
 
 from rotkehlchen.api.server import cors_origin_patterns
-from rotkehlchen.assets.asset import Asset, AssetWithOracles
+from rotkehlchen.assets.asset import Asset, AssetWithOracles, Nft
 from rotkehlchen.constants import ONE
 from rotkehlchen.constants.assets import A_AVAX, A_BTC, A_ETH, A_EUR, A_USD
 from rotkehlchen.db.settings import ModifiableDBSettings
@@ -34,7 +34,9 @@ from rotkehlchen.tests.utils.api import (
     assert_proper_sync_response_with_result,
     assert_simple_ok_response,
 )
+from rotkehlchen.tests.utils.factories import make_evm_address
 from rotkehlchen.tests.utils.messages import consume_errors
+from rotkehlchen.tests.utils.nfts import hold_nfts_on_chain
 from rotkehlchen.types import Timestamp
 from rotkehlchen.utils.misc import ts_now
 
@@ -42,6 +44,7 @@ if TYPE_CHECKING:
     from rotkehlchen.api.server import APIServer
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.drivers.sqlite import DBCursor
+    from rotkehlchen.types import ChecksumEvmAddress
 
 BALANCES_IMPORT_HEADERS = ['timestamp', 'category', 'asset_identifier', 'amount', 'usd_value']
 BALANCES_IMPORT_INVALID_HEADERS = ['timestamp', 'category', 'asset', 'amount', 'value']
@@ -844,6 +847,45 @@ def test_get_snapshot_json(rotkehlchen_api_server: APIServer) -> None:
         'No snapshot data found for the given timestamp',
         status_code=HTTPStatus.NOT_FOUND,
     )
+
+
+@pytest.mark.parametrize('number_of_eth_accounts', [2])
+@pytest.mark.parametrize('ethereum_modules', [['nfts']])
+def test_snapshot_ignored_nft_tokens(
+        rotkehlchen_api_server: APIServer,
+        ethereum_accounts: list[ChecksumEvmAddress],
+) -> None:
+    """The editor and graph must agree even when only one owner of an ERC1155 is ignored."""
+    rotki = rotkehlchen_api_server.rest_api.rotkehlchen
+    db = rotki.data.db
+    owner, other = ethereum_accounts
+    nft = f'_nft_{make_evm_address()}_1'
+    store = make_evm_address()
+    first, second = (f'_nft_{store}_2_{address}' for address in ethereum_accounts)
+    hold_nfts_on_chain(db, {nft: owner, first: owner, second: other})
+    assert (module := rotki.chains_aggregator.get_module('nfts')) is not None
+    module._save_held_nfts()
+    assert (token := Nft(nft).to_token_identifier()) is not None
+    assert (shared := Nft(first).to_token_identifier()) is not None
+    with db.user_write() as cursor:
+        db.add_multiple_balances(cursor, [
+            DBAssetBalance(BalanceType.ASSET, (ts := ts_now()), A_USD, FVal(200), FVal(200)),
+            DBAssetBalance(BalanceType.ASSET, ts, Asset(token), ONE, FVal(100)),
+            DBAssetBalance(BalanceType.ASSET, ts, Asset(shared), FVal(2), FVal(50)),
+        ])
+        db.add_multiple_location_data(cursor, [LocationData(ts, LOCATION_TOTAL, '350')])
+        db.add_to_ignored_assets(cursor, Asset(nft))
+
+    url = api_url_for(rotkehlchen_api_server, 'per_timestamp_db_snapshots_resource', timestamp=ts)
+    for ignored, expected, net_value in (
+            (first, {token}, '250'), (second, {token, shared}, '200'),
+    ):
+        with db.user_write() as cursor:
+            db.add_to_ignored_assets(cursor, Asset(ignored))
+        result = assert_proper_sync_response_with_result(requests.get(url))
+        assert set(result['ignored_nft_tokens']) == expected
+        assert len(result['balances_snapshot']) == 3
+        assert db.get_netvalue_data(ts) == ([ts], [net_value])
 
 
 def test_edit_snapshot(rotkehlchen_api_server: APIServer) -> None:

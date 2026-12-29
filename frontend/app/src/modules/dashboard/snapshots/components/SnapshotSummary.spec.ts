@@ -1,5 +1,4 @@
 // The summary shows the listed net worth, explains exclusions and emits reconciliation actions.
-import type { BalanceSnapshot, LocationDataSnapshot, Snapshot } from '@/modules/dashboard/snapshots';
 import { BigNumber, bigNumberify, One } from '@rotki/common';
 import { libraryDefaults } from '@test/utils/provide-defaults';
 import { mount, type VueWrapper } from '@vue/test-utils';
@@ -7,8 +6,10 @@ import { get } from '@vueuse/shared';
 import { createPinia, type Pinia, setActivePinia } from 'pinia';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { nextTick, type Ref, ref } from 'vue';
+import { useAssetsStore } from '@/modules/assets/use-assets-store';
 import LocationSelector from '@/modules/balances/LocationSelector.vue';
 import { BalanceType } from '@/modules/balances/types/balances';
+import { type BalanceSnapshot, type LocationDataSnapshot, type Snapshot, SnapshotSchema } from '@/modules/dashboard/snapshots';
 import SnapshotFiatDisplay from '@/modules/dashboard/snapshots/components/SnapshotFiatDisplay.vue';
 import SnapshotSummary from '@/modules/dashboard/snapshots/components/SnapshotSummary.vue';
 import { useSnapshotDraft } from '@/modules/dashboard/snapshots/composables/use-snapshot-draft';
@@ -17,13 +18,6 @@ import { useSettingsRepo } from '@/modules/settings/settings-repo';
 const TIMESTAMP = 1_600_000_000;
 
 let pinia: Pinia;
-let ignoredIds: string[] = [];
-vi.mock('@/modules/dashboard/snapshots/composables/use-snapshot-asset-filters', () => ({
-  useSnapshotAssetFilters: (): { isSpamAsset: (id: string) => boolean; isIgnoredAsset: (id: string) => boolean } => ({
-    isIgnoredAsset: (id: string): boolean => ignoredIds.includes(id),
-    isSpamAsset: (): boolean => false,
-  }),
-}));
 
 vi.mock('@/modules/assets/use-asset-info-retrieval', () => ({
   useAssetInfoRetrieval: (): { getAssetField: (id: string) => string } => ({
@@ -84,7 +78,6 @@ describe('snapshotSummary', () => {
   beforeEach(() => {
     pinia = createPinia();
     setActivePinia(pinia);
-    ignoredIds = [];
   });
 
   it('should derive and show the net worth from the snapshot', () => {
@@ -92,11 +85,37 @@ describe('snapshotSummary', () => {
   });
 
   it('should headline the net worth the snapshot list shows, without ignored assets', () => {
-    ignoredIds = ['SPAM'];
+    useAssetsStore().addIgnoredAsset('SPAM');
     const wrapper = mountSummary({ snapshot: snapshot([balance('ETH', 100), balance('SPAM', 1000)], [location('total', 1100)]) });
 
     expect(fiatValue(wrapper, 'snapshot-summary-net-worth')).toBe(100);
     expect(fiatValue(wrapper, 'snapshot-summary-excluded-ignored')).toBe(1000);
+  });
+
+  it('should count ignored NFT tokens once across edits and undo', async () => {
+    const token = 'eip155:1/erc721:0x524cAB2ec69124574082676e6F654a18df49A048/21';
+    useAssetsStore().addIgnoredAsset('_nft_0x524cAB2ec69124574082676e6F654a18df49A048_21');
+    const { addBalance, draft, undo } = useSnapshotDraft(SnapshotSchema.parse({
+      balancesSnapshot: [
+        { amount: '200', assetIdentifier: 'USD', category: 'asset', timestamp: TIMESTAMP, usdValue: '200' },
+        { amount: '1', assetIdentifier: token, category: 'asset', timestamp: TIMESTAMP, usdValue: '100' },
+      ],
+      ignoredNftTokens: [token],
+      locationDataSnapshot: [{ location: 'total', timestamp: TIMESTAMP, usdValue: '300' }],
+    }));
+    const wrapper = mountSummary({ snapshot: get(draft) });
+    expect(fiatValue(wrapper, 'snapshot-summary-net-worth')).toBe(200);
+    expect(fiatValue(wrapper, 'snapshot-summary-excluded-ignored')).toBe(100);
+
+    addBalance({ balance: balance('ETH', 40), location: '' });
+    await wrapper.setProps({ snapshot: get(draft) });
+    expect(fiatValue(wrapper, 'snapshot-summary-net-worth')).toBe(240);
+    undo();
+    useSettingsRepo().updateFrontend({ nftsInNetValue: false });
+    await wrapper.setProps({ snapshot: get(draft) });
+    expect(fiatValue(wrapper, 'snapshot-summary-net-worth')).toBe(200);
+    expect(fiatValue(wrapper, 'snapshot-summary-excluded-ignored')).toBe(100);
+    expect(wrapper.find('[data-testid=snapshot-summary-excluded-nfts]').exists()).toBe(false);
   });
 
   it('should apply the global NFT setting once without offering a second exclusion', async () => {
@@ -123,7 +142,7 @@ describe('snapshotSummary', () => {
   });
 
   it('should measure the delta between the values the snapshot list shows', () => {
-    ignoredIds = ['SPAM'];
+    useAssetsStore().addIgnoredAsset('SPAM');
     const wrapper = mountSummary({
       previous: { timestamp: TIMESTAMP - 86400, value: bigNumberify(80) },
       snapshot: snapshot([balance('ETH', 100), balance('SPAM', 1000)], [location('total', 1100)]),
@@ -221,7 +240,7 @@ describe('snapshotSummary', () => {
   });
 
   it('should offer to remove the ignored rows when the locations were lowered to leave only their value out', async () => {
-    ignoredIds = ['SPAM'];
+    useAssetsStore().addIgnoredAsset('SPAM');
     const wrapper = mountSummary({
       snapshot: snapshot([balance('ETH', 100), balance('SPAM', 1e30), balance('BTC', 50)], [location('blockchain', 150), location('total', 1e30)]),
       mismatch: { balancesSum: bigNumberify(1e30).plus(150), locationsSum: bigNumberify(150), storedTotal: bigNumberify(1e30).plus(150) },
@@ -246,7 +265,7 @@ describe('snapshotSummary', () => {
   });
 
   it('should say what a spam removal leaves to reconcile when the typed totals are a little off', () => {
-    ignoredIds = ['SPAM'];
+    useAssetsStore().addIgnoredAsset('SPAM');
     const wrapper = mountSummary({
       snapshot: snapshot([balance('ETH', 100), balance('SPAM', 1000)], [location('blockchain', 90), location('total', 90)]),
       mismatch: { balancesSum: bigNumberify(1100), locationsSum: bigNumberify(90), storedTotal: bigNumberify(90) },
@@ -257,7 +276,7 @@ describe('snapshotSummary', () => {
   });
 
   it('should not offer the removal when no row explains the mismatch', () => {
-    ignoredIds = ['SPAM'];
+    useAssetsStore().addIgnoredAsset('SPAM');
     const wrapper = mountSummary({
       snapshot: snapshot([balance('ETH', 100), balance('SPAM', 1000)], [location('blockchain', 1050), location('total', 1100)]),
       mismatch: { balancesSum: bigNumberify(1100), locationsSum: bigNumberify(1050), storedTotal: bigNumberify(1100) },
@@ -290,7 +309,7 @@ describe('snapshotSummary', () => {
   });
 
   it('should offer to remove a spam liability instead of pointing to the locations', () => {
-    ignoredIds = ['SPAM'];
+    useAssetsStore().addIgnoredAsset('SPAM');
     const wrapper = mountSummary({
       snapshot: snapshot([balance('ETH', 100), balance('SPAM', 1e30, BalanceType.LIABILITY)], [location('blockchain', 100), location('total', 100)]),
       mismatch: { balancesSum: bigNumberify(100).minus(1e30), locationsSum: bigNumberify(100), storedTotal: bigNumberify(100) },
@@ -302,7 +321,7 @@ describe('snapshotSummary', () => {
   });
 
   it('should offer an action that shows the ignored rows it excludes', async () => {
-    ignoredIds = ['SPAM'];
+    useAssetsStore().addIgnoredAsset('SPAM');
     const wrapper = mountSummary({ snapshot: snapshot([balance('ETH', 100), balance('SPAM', 1000)], [location('total', 1100)]) });
 
     await wrapper.find('[data-testid=snapshot-summary-show-excluded]').trigger('click');

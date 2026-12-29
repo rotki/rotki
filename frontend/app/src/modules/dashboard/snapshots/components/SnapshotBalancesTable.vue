@@ -62,7 +62,7 @@ const {
   warningsByIndex,
 } = useSnapshotBalanceDisplay(() => snapshot);
 
-const { fields, filteredData, hidden, hiddenCount, zeroValueCount } = useSnapshotBalanceRows(data, filters);
+const { fields, filteredData, hidden, hiddenCount, zeroValueCount } = useSnapshotBalanceRows(data, filters, () => snapshot.ignoredNftTokens);
 
 const hiddenReasons = computed<string>(() => {
   const { ignored, spam, zeroValue } = get(hidden);

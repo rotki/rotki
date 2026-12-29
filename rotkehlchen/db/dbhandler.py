@@ -6,6 +6,7 @@ import shutil
 import tempfile
 from collections import defaultdict
 from contextlib import contextmanager
+from decimal import Decimal
 from pathlib import Path
 from threading import Semaphore
 from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, Unpack, cast, overload
@@ -2498,16 +2499,24 @@ class DBHandler:
             except ValueError:
                 return None
 
+        def collectible(nft_id: str) -> tuple[str, str]:
+            """Filter possible co-owners before checksumming each token's address."""
+            address, _, suffix = nft_id[len(NFT_DIRECTIVE):].partition('_')
+            return address.lower().removeprefix('0x'), suffix.partition('_')[0]
+
+        nft_ids = {nft_id for nft_id in nft_ids if nft_id.startswith(NFT_DIRECTIVE)}
         tokens = {
             token_id for nft_id in nft_ids
-            if nft_id.startswith(NFT_DIRECTIVE) and (token_id := get_token(nft_id)) is not None
+            if (token_id := get_token(nft_id)) is not None
         }
         if len(tokens) == 0:
             return tokens
 
+        requested = {collectible(nft_id) for nft_id in nft_ids}
         return tokens - {
-            token_id for (nft_id,) in cursor.execute('SELECT identifier FROM nfts').fetchall()
-            if nft_id not in nft_ids and (token_id := get_token(nft_id)) is not None
+            token_id for (nft_id,) in cursor.execute('SELECT identifier FROM nfts')
+            if nft_id not in nft_ids and collectible(nft_id) in requested and
+            (token_id := get_token(nft_id)) is not None
         }
 
     @staticmethod
@@ -4161,9 +4170,8 @@ class DBHandler:
         per-asset rows have to stay in timed_balances for the value to come back if the asset
         is unignored later.
 
-        Summing in sqlite goes through a float since usd_value is TEXT, which is the same
-        tradeoff the nft exclusion already made. The error is ~1e-16 relative and the stored
-        total it gets subtracted from stays exact, so it can't show up in a rendered graph.
+        Keep the grouped query but add the decimal strings exactly. SQLite SUM converts
+        them to floats, so even subtracting 0.1 and 0.2 from 200.3 can display as 199.99.
         """
         with self.conn.read_ctx() as cursor:
             excluded_values: defaultdict[Timestamp, FVal] = defaultdict(FVal)
@@ -4195,18 +4203,22 @@ class DBHandler:
                 )
 
             query = (
-                'SELECT timestamp, category, SUM(usd_value) FROM timed_balances '
+                'SELECT timestamp, category, group_concat(usd_value) FROM timed_balances '
                 f'WHERE timestamp >= ? AND currency IN ({excluded_query}) '
-                'GROUP BY timestamp, category'
+                "AND usd_value != '0' GROUP BY timestamp, category"
             )
 
             asset_category = BalanceType.ASSET.serialize_for_db()  # pylint: disable=no-member
-            for timestamp, category, usd_value in cursor.execute(query, bindings):
+            for timestamp, category, usd_values in cursor.execute(query, bindings):
+                # FVal strings never contain commas. As with SUM, an imported NaN or
+                # Infinity must not turn a whole snapshot into a non-finite value.
+                values = map(Decimal, usd_values.split(','))
+                subtotal = FVal(sum(filter(Decimal.is_finite, values)))
                 # The total is assets minus liabilities, so an excluded liability adds back.
                 if category == asset_category:
-                    excluded_values[timestamp] += FVal(usd_value)
+                    excluded_values[timestamp] += subtotal
                 else:
-                    excluded_values[timestamp] -= FVal(usd_value)
+                    excluded_values[timestamp] -= subtotal
 
             data, times_int = [], []
             for entry in cursor.execute(  # the total entries in ascending time
