@@ -10,6 +10,7 @@ from rotkehlchen.accounting.cost_basis.base import (
     AssetAcquisitionEvent,
     AverageCostBasisMethod,
     BaseCostBasisMethod,
+    HIFOCostBasisMethod,
     LotTotals,
     create_cost_basis_method,
     remaining_after_consumption,
@@ -390,9 +391,12 @@ class BucketLots[K: Hashable]:
     def _add_lot(self, manager: BaseCostBasisMethod, lot: Lot) -> None:
         if lot.basis_source == BasisSource.UNPRICED:
             self.has_unpriced_lots = True
-        if self.has_unpriced_lots and isinstance(manager, AverageCostBasisMethod):
-            # One missing input affects every unit of the average until the pool empties.
-            # Mark the existing lots only once, when the first such input joins the pool.
+        if self.has_unpriced_lots and isinstance(
+            manager, AverageCostBasisMethod | HIFOCostBasisMethod,
+        ):
+            # A missing price changes the pool average or which HIFO lot is selected.
+            # Every withdrawal can inherit this uncertainty until the pool empties.
+            # Mark existing lots only once, when the first missing input joins the pool.
             first = next(manager.processing_iterator(), None)
             if isinstance(first, Lot) and first.basis_source == BasisSource.UNPRICED:
                 lot.basis_source = BasisSource.UNPRICED

@@ -294,6 +294,7 @@ def test_stream_accounting_archive(
 
     pnl = _pnl(database, opening['timestamp'], points[-1]['timestamp'])
     if case == 'stream_to_unwrap':
+        assert 1755590377000 in resumed  # Block 370000000, before the final unwrap.
         assert pnl['total_realized_pnl'] == '65355.783557363000823807'
     elif len(arbitrum_one_accounts) == 2:
         assert pnl['total_realized_pnl'] == '0'
@@ -343,6 +344,26 @@ def _pnl(database: DBHandler, start: int, end: int) -> dict[str, Any]:
     return result
 
 
+def _sale_events(token: Asset, initial_units: str = '2') -> list[EvmEvent]:
+    underlying = Asset(USDC_IDENTIFIER_ARB)
+    unwrap = make_evm_tx_hash()
+    return [
+        make_evm_event(
+            timestamp=Timestamp(at), event_type=kind, event_subtype=subtype,
+            amount=amount, asset=asset, location=LOCATION_ARBITRUM_ONE,
+            location_label=TEST_ADDR2, tx_ref=unwrap if at == 1700000501 else None,
+            sequence_index=int(kind == HistoryEventType.WITHDRAWAL),
+            counterparty=CPT_SUPERFLUID if at == 1700000501 else None,
+        ) for at, kind, subtype, amount, asset in (
+            (1700000000, HistoryEventType.RECEIVE, HistoryEventSubType.NONE, initial_units, token),
+            (1700000501, HistoryEventType.SPEND, HistoryEventSubType.RETURN_WRAPPED, '10', token),
+            (1700000501, HistoryEventType.WITHDRAWAL, HistoryEventSubType.REDEEM_WRAPPED,
+             '10', underlying),
+            (1700000502, HistoryEventType.SPEND, HistoryEventSubType.NONE, '10', underlying),
+        )
+    ]
+
+
 @pytest.mark.parametrize('arbitrum_one_accounts', [[TEST_ADDR2]])
 @pytest.mark.parametrize('quote', [3, 0, None])
 def test_stream_to_sale(database: DBHandler, quote: int | None) -> None:
@@ -351,22 +372,7 @@ def test_stream_to_sale(database: DBHandler, quote: int | None) -> None:
     start, opening = _flow(token, 1700000100, '0.02')
     stop, closing = _flow(token, 1700000500, '0')
     underlying = Asset(USDC_IDENTIFIER_ARB)
-    unwrap = make_evm_tx_hash()
-    ordinary, burn, redeem, sale = [
-        make_evm_event(
-            timestamp=Timestamp(at), event_type=kind, event_subtype=subtype,
-            amount=amount, asset=asset, location=LOCATION_ARBITRUM_ONE,
-            location_label=TEST_ADDR2, tx_ref=unwrap if at == 1700000501 else None,
-            sequence_index=int(kind == HistoryEventType.WITHDRAWAL),
-            counterparty=CPT_SUPERFLUID if at == 1700000501 else None,
-        ) for at, kind, subtype, amount, asset in (
-            (1700000000, HistoryEventType.RECEIVE, HistoryEventSubType.NONE, '2', token),
-            (1700000501, HistoryEventType.SPEND, HistoryEventSubType.RETURN_WRAPPED, '10', token),
-            (1700000501, HistoryEventType.WITHDRAWAL, HistoryEventSubType.REDEEM_WRAPPED,
-             '10', underlying),
-            (1700000502, HistoryEventType.SPEND, HistoryEventSubType.NONE, '10', underlying),
-        )
-    ]
+    ordinary, burn, redeem, sale = _sale_events(token)
     with database.user_write() as cursor:
         for event in (ordinary, start, stop, burn, redeem, sale):
             event.identifier = DBHistoryEvents(database).add_history_event(cursor, event)
@@ -700,3 +706,79 @@ def test_unpriced_stream_average(database: DBHandler) -> None:
     pnl = _pnl(database, 1700000011, 1700000011)
     assert pnl['num_unpriced_events'] == 1
     assert pnl['total_realized_pnl'] == '0'
+
+
+@pytest.mark.parametrize('arbitrum_one_accounts', [[TEST_ADDR2]])
+@pytest.mark.parametrize('method', [CostBasisMethod.HIFO, CostBasisMethod.FIFO])
+def test_unpriced_stream_lot_selection(database: DBHandler, method: CostBasisMethod) -> None:
+    """Only HIFO needs the missing price to decide which ten units fund the unwrap."""
+    token = _setup(database, synthetic=True)
+    start, opening = _flow(token, 1700000100, '0.025')
+    stop, closing = _flow(token, 1700000500, '0')
+    with database.user_write() as cursor:
+        database.set_settings(cursor, ModifiableDBSettings(cost_basis_method=method))
+        DBHistoryEvents(database).add_history_events(cursor, [
+            *_sale_events(token, initial_units='10'), start, stop,
+        ])
+    _index(database, TEST_ADDR2, [opening, closing])
+    prices = {1700000000: 1, 1700000502: 5}
+    _replay(database, prices=prices)
+    query = HistoryEventFilterQuery.make(
+        from_ts=Timestamp(1700000502), assets=(Asset(USDC_IDENTIFIER_ARB),),
+    )
+    filtered = query_realized_pnl(database, query, None)
+    hifo = method == CostBasisMethod.HIFO
+    assert filtered['report_readiness']['ready'] is not hifo
+    assert filtered['num_unpriced_events'] == int(hifo)
+    assert filtered['total_realized_pnl'] == ('0' if hifo else '40')
+    with database.user_write() as cursor:
+        mark_stale_from_ts(cursor, 1700000502000)
+    assert _replay(database, prices=prices)
+    assert query_realized_pnl(database, query, None) == filtered
+    assert GlobalDBHandler.add_single_historical_price(HistoricalPrice(
+        token, A_USD, HistoricalPriceOracle.MANUAL, Timestamp(1700000500), Price(FVal(3)),
+    ))
+    _replay(database, prices=prices)
+    priced = query_realized_pnl(database, query, None)
+    assert priced['report_readiness']['ready']
+    assert priced['total_realized_pnl'] == ('20' if hifo else '40')
+
+
+@pytest.mark.parametrize('arbitrum_one_accounts', [[USDC, TEST_ADDR2, USDCX]])
+@pytest.mark.parametrize('cycle', ['equal', 'unequal', 'triangle'])
+def test_cyclic_streams(database: DBHandler, cycle: str) -> None:
+    """The circulating quantity can exceed every wallet's starting balance."""
+    token = _setup(database, synthetic=True)
+    wallets = [USDC, TEST_ADDR2, USDCX] if cycle == 'triangle' else [USDC, TEST_ADDR2]
+    events = [
+        make_evm_event(
+            timestamp=Timestamp(1699999997 + i), event_type=HistoryEventType.RECEIVE,
+            location=LOCATION_ARBITRUM_ONE, location_label=account, asset=token, amount='4',
+        ) for i, account in enumerate(wallets)
+    ]
+    points = []
+    for at in (1700000000, 1700100000):
+        for index, sender in enumerate(wallets):
+            rate = '0.00012' if cycle == 'unequal' and index == 0 else '0.0001'
+            event, point = _flow(
+                token, at, rate if at == 1700000000 else '0',
+                sender, wallets[(index + 1) % len(wallets)],
+            )
+            event.location_label = sender
+            point['logs'][0]['index'] = index
+            events.append(event)
+            points.append(point)
+    with database.user_write() as cursor:
+        DBHistoryEvents(database).add_history_events(cursor, events)
+    for account in wallets:
+        _index(database, account, points)
+    _replay(database, prices={1699999997: 2, 1699999998: 3, 1699999999: 4})
+    delta = 2 if cycle == 'unequal' else 0
+    expected = {(USDC, token.identifier): (4 - delta, 8 - 2 * delta),
+                (TEST_ADDR2, token.identifier): (4 + delta, 12 + 2 * delta)}
+    if cycle == 'triangle':
+        expected[USDCX, token.identifier] = (4, 16)
+    assert _lots(database) == expected
+    assert _balance(database, token, TEST_ADDR2, Timestamp(1700050000)) == 4 + delta // 2
+    assert _balance(database, token, USDC, Timestamp(1700100000)) == 4 - delta
+    assert _pnl(database, 1700000000, 1700100000)['report_readiness']['ready']
