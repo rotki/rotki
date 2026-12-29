@@ -192,6 +192,31 @@ def test_historical_lookups_exclude_current_overrides(
     assert globaldb.get_historical_price(A_CDAI, A_USD, now, 0, (current.source,)) == current
 
 
+@pytest.mark.parametrize('offset', [-60, 0, 60])
+@pytest.mark.parametrize('source', [
+    HistoricalPriceOracle.DEFILLAMA,
+    HistoricalPriceOracle.COINBASE,
+])
+def test_cached_conversion_uses_eligible_usd_price(
+        globaldb: GlobalDBHandler,
+        offset: int,
+        source: HistoricalPriceOracle,
+) -> None:
+    """Another oracle's USD quote must not hide a usable native quote in the cache window."""
+    ts = Timestamp(1704153600)
+    globaldb.add_historical_prices([
+        HistoricalPrice(A_ETH, A_USD, source, Timestamp(ts + offset), Price(FVal(120))),
+        HistoricalPrice(A_USD, A_EUR, HistoricalPriceOracle.ECB, ts, Price(FVal('0.75'))),
+        HistoricalPrice(A_ETH, A_USD, HistoricalPriceOracle.COINGECKO, ts, Price(FVal(150))),
+    ])
+    query = [(A_ETH, ts)]
+    assert PriceHistorian.get_cached_prices(query, A_EUR, 60) == [
+        HistoricalPrice(A_ETH, A_EUR, source, ts, Price(FVal(90))),
+    ]
+    if offset != 0:
+        assert PriceHistorian.get_cached_prices(query, A_EUR, 59) == [None]
+
+
 @pytest.mark.parametrize('bad_entry', [False, True])
 def test_compound_share_cache_changes(globaldb: GlobalDBHandler, bad_entry: bool) -> None:
     """Track only newly cached share prices, including the per-row retry of a bad batch."""

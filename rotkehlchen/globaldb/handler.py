@@ -1599,7 +1599,7 @@ class GlobalDBHandler:
     def get_historical_prices(
             query_data: list[tuple[Asset, Asset, Timestamp]],
             max_seconds_distance: int,
-            source: HistoricalPriceOracle | None = None,
+            source: HistoricalPriceOracle | set[HistoricalPriceOracle] | None = None,
             same_day: bool = False,
             *,
             include_current: bool = True,
@@ -1607,7 +1607,8 @@ class GlobalDBHandler:
         """Given a list of from/to/timestamp data to query returns all values
         that could be found in the DB and None for those that could not be found.
 
-        Without an explicit source, include_current controls manual current-only overrides.
+        Select the nearest quote among the requested sources. Without explicit sources,
+        include_current controls manual current-only overrides.
         Uses O(log N) nearest-timestamp index lookups on each side of every unique
         `(from_asset, to_asset, timestamp)` so dense historical caches never scan
         or materialize unrequested rows in SQLite or Python.
@@ -1617,14 +1618,35 @@ class GlobalDBHandler:
         if max_seconds_distance < 0:
             return [None] * len(query_data)
 
-        serialized_source = source.serialize_for_db() if source is not None else None
-        if serialized_source is None:
+        serialized_source = (
+            source.serialize_for_db() if isinstance(source, HistoricalPriceOracle) else None
+        )
+        daily_sources = (
+            f"'{HistoricalPriceOracle.XRATESCOM.serialize_for_db()}',"
+            f"'{HistoricalPriceOracle.ECB.serialize_for_db()}'"
+        )
+        if isinstance(source, set):
+            if len(source) == 0:
+                return [None] * len(query_data)
+
+            # Seek one neighbor per eligible oracle. Filtering the whole window can scan
+            # thousands of quotes from unrelated sources when none of them are usable.
+            values = ','.join(f"('{x.serialize_for_db()}')" for x in source)
+            nearest = (
+                f'WITH eligible(oracle) AS (VALUES {values}) '
+                'SELECT from_asset, to_asset, source_type, timestamp, price '
+                'FROM eligible JOIN price_history ON price_history.rowid=('
+                '    SELECT rowid FROM price_history WHERE from_asset=? AND to_asset=? '
+                '    AND source_type=oracle AND timestamp BETWEEN ? AND ? '
+                '    AND (timestamp {boundary} ? OR source_type NOT IN (' + daily_sources + ')) '
+                '    ORDER BY timestamp {order} LIMIT 1'
+                ') ORDER BY timestamp {order}, ' + DEFAULT_PRICE_ORDER + ', source_type LIMIT 1'
+            )
+            right_query = nearest.format(order='ASC', boundary='<')
+            left_query = nearest.format(order='DESC', boundary='>=')
+        elif source is None:
             current_filter = '' if include_current else (
                 f"AND source_type != '{HistoricalPriceOracle.MANUAL_CURRENT.serialize_for_db()}' "
-            )
-            daily_sources = (
-                f"'{HistoricalPriceOracle.XRATESCOM.serialize_for_db()}',"
-                f"'{HistoricalPriceOracle.ECB.serialize_for_db()}'"
             )
             right_query = (
                 'SELECT from_asset, to_asset, source_type, timestamp, price '
@@ -1639,12 +1661,12 @@ class GlobalDBHandler:
                 'FROM price_history '
                 'WHERE from_asset=? AND to_asset=? AND timestamp = ('
                 '    SELECT timestamp FROM price_history '
-                '    WHERE from_asset=? AND to_asset=? AND timestamp BETWEEN ? AND ? '
+                '    WHERE from_asset=?1 AND to_asset=?2 AND timestamp BETWEEN ? AND ? '
                 f'    {current_filter}'
                 f'    AND (timestamp >= ? OR source_type NOT IN ({daily_sources})) '
                 '    ORDER BY timestamp DESC LIMIT 1'
                 f') {current_filter}'
-                f'AND (timestamp >= ? OR source_type NOT IN ({daily_sources})) '
+                f'AND (timestamp >= ?5 OR source_type NOT IN ({daily_sources})) '
                 f'ORDER BY {DEFAULT_PRICE_ORDER}, source_type ASC LIMIT 1'
             )
         else:
@@ -1704,8 +1726,7 @@ class GlobalDBHandler:
                         if serialized_source is None:
                             left_row = cursor.execute(
                                 left_query,
-                                (from_key, to_key, from_key, to_key, left_lo, left_hi,
-                                 daystart, daystart),
+                                (from_key, to_key, left_lo, left_hi, daystart),
                             ).fetchone()
                         else:
                             left_row = cursor.execute(
