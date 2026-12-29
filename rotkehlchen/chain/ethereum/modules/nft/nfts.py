@@ -821,6 +821,65 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
             'total_value': sum((prices[x[0]].price * held_nfts[x[0]].amount for x in rows), ZERO),
         }
 
+    def _remove_unowned_nfts(
+            self,
+            cursor: DBCursor,
+            addresses: Sequence[ChecksumEvmAddress],
+            kept_identifiers: set[str],
+    ) -> None:
+        """Drop stale OpenSea entries, carrying a shared ERC1155 price to its current owners."""
+        removed = set()
+        quotes: defaultdict[str, dict[str, tuple[str, str]]] = defaultdict(dict)
+        for identifier, owner, manual, price, price_asset in cursor.execute(
+            'SELECT identifier, owner_address, manual_price, last_price, last_price_asset '
+            'FROM nfts',
+        ):
+            if owner in addresses and identifier not in kept_identifiers and not (
+                manual and is_uniswap_position(identifier)
+            ):
+                removed.add(identifier)
+            if (
+                manual and (token_id := Nft(identifier).to_token_identifier()) is not None and
+                token_id.startswith(NFT_TOKEN_PREFIXES[1])
+            ):
+                quotes[token_id][identifier] = (price, price_asset)
+
+        if any(not removed.isdisjoint(entries) for entries in quotes.values()):
+            module_accounts = self._get_queried_addresses(cursor)
+            hidden = self.db.get_ignored_asset_ids(cursor, only_nfts=True)
+            hidden.update(self.db.get_valuation_excluded_asset_ids(cursor))
+            moved = []
+            for owner, token_id in self._get_held_balances(cursor):
+                if (
+                    owner not in module_accounts or
+                    (entries := quotes.get(token_id)) is None or
+                    removed.isdisjoint(entries) or
+                    _get_shown_token(token_id) is None
+                ):
+                    continue
+
+                # Older profiles can have different quotes per owner. Keep their identifiers
+                # so the usual price selection and per-owner exclusions still apply.
+                if not hidden.isdisjoint(entries) or len(prices := set(entries.values())) > 1:
+                    removed.difference_update(entries)
+                    continue
+
+                # The recipient may be missing from OpenSea and not have an entry yet.
+                if (identifier := _nft_identifier(token_id, owner)) not in entries:
+                    moved.append((identifier, owner, *prices.pop()))
+
+            self.db.add_asset_identifiers(cursor, [x[0] for x in moved])
+            cursor.executemany(
+                'INSERT INTO nfts(identifier, owner_address, last_price, last_price_asset, '
+                'manual_price, is_lp) VALUES(?, ?, ?, ?, 1, 0) ON CONFLICT(identifier) '
+                'DO UPDATE SET last_price=excluded.last_price, '
+                'last_price_asset=excluded.last_price_asset, manual_price=1, '
+                'price_source=NULL WHERE manual_price=0',
+                moved,
+            )
+
+        cursor.executemany('DELETE FROM nfts WHERE identifier=?', [(x,) for x in removed])
+
     def query_balances(
             self,
             addresses: Sequence[ChecksumEvmAddress],
@@ -888,16 +947,7 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
                 'UPDATE OR IGNORE nfts SET identifier=? WHERE identifier=?',
                 [(x, x.lower()) for x in receipts if x != x.lower()],
             )
-            # Remove NFTs that the user no longer owns from the DB cache
-            write_cursor.executemany(
-                'DELETE FROM nfts WHERE identifier=?',
-                [(identifier,) for identifier, owner, manual in write_cursor.execute(
-                    'SELECT identifier, owner_address, manual_price FROM nfts',
-                ).fetchall() if (
-                    owner in addresses and identifier not in kept_identifiers and
-                    not (manual and is_uniswap_position(identifier))
-                )],
-            )
+            self._remove_unowned_nfts(write_cursor, addresses, kept_identifiers)
 
             # Add new NFTs to the DB cache
             write_cursor.executemany(

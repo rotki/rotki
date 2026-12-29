@@ -682,6 +682,78 @@ def test_gallery_rereads_the_nfts_only_after_new_metadata(
 @pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1, TEST_ACC2]])
 @pytest.mark.parametrize('ethereum_modules', [['nfts']])
 @pytest.mark.parametrize('mocked_current_prices', [{A_ETH: 2000}])
+@pytest.mark.parametrize('opensea_knows_recipient', [False, True])
+def test_manual_price_follows_erc1155_transfer(
+        blockchain: ChainsAggregator,
+        inquirer: Any,  # pylint: disable=unused-argument
+        opensea_knows_recipient: bool,
+) -> None:
+    """A transfer between tracked accounts keeps the user's price for the token."""
+    database = blockchain.database
+    token = _create_token(database, '3', TokenKind.ERC1155)
+    first, second = _nft_id(token, TEST_ACC1), _nft_id(token, TEST_ACC2)
+    hold_nfts_on_chain(database, {first: TEST_ACC1}, amount=FVal(2))
+    assert (nfts := blockchain.get_module('nfts')) is not None
+    nfts._save_held_nfts()
+    nfts.add_nft_with_price(Asset(first), A_ETH, Price(FVal(5)))
+
+    hold_nfts_on_chain(database, {first: TEST_ACC1}, amount=FVal(0))
+    hold_nfts_on_chain(database, {second: TEST_ACC2}, amount=FVal(2))
+    sale = Mock(
+        token_identifier=second, collection=None, price_in_asset=ONE,
+        price_asset=A_ETH, image_url=None, is_floor_price=False,
+    )
+    sale.name = 'Ape'
+    fresh = {TEST_ACC2: [sale]} if opensea_knows_recipient else {}
+    with patch.object(nfts, '_get_all_nft_data', return_value=(fresh, len(fresh))):
+        nfts.query_balances([TEST_ACC1, TEST_ACC2])
+
+    balances = nfts.get_db_nft_balances(NFTFilterQuery.make())
+    assert [(x['id'], x['price_in_asset'], x['manually_input']) for x in balances['entries']] == [
+        (second, FVal(5), True),
+    ]
+    assert balances['total_value'] == 10 * Inquirer.find_main_currency_price(A_ETH)
+    assert [x['asset'] for x in nfts.get_nfts_with_price(only_with_manual_prices=True)] == [second]
+    assert nfts.delete_price_for_nft(Asset(second)) is True
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1, TEST_ACC2]])
+@pytest.mark.parametrize('ethereum_modules', [['nfts']])
+@pytest.mark.parametrize('mocked_current_prices', [{A_ETH: 2000}])
+@pytest.mark.parametrize('ignore_first', [False, True])
+def test_legacy_erc1155_prices_after_transfer(
+        blockchain: ChainsAggregator,
+        inquirer: Any,  # pylint: disable=unused-argument
+        ignore_first: bool,
+) -> None:
+    """Keep the lowest eligible quote from older profiles with different prices per owner."""
+    database = blockchain.database
+    token = _create_token(database, '3', TokenKind.ERC1155)
+    first, second = _nft_id(token, TEST_ACC1), _nft_id(token, TEST_ACC2)
+    hold_nfts_on_chain(database, {first: TEST_ACC1, second: TEST_ACC2})
+    assert (nfts := blockchain.get_module('nfts')) is not None
+    nfts._save_held_nfts()
+    nfts.add_nft_with_price(Asset(first), A_ETH, Price(FVal(5)))
+    with database.user_write() as cursor:
+        cursor.execute("UPDATE nfts SET last_price='2' WHERE identifier=?", (first,))
+        if ignore_first:
+            database.add_to_ignored_assets(cursor, Asset(first))
+
+    hold_nfts_on_chain(database, {first: TEST_ACC1}, amount=FVal(0))
+    hold_nfts_on_chain(database, {second: TEST_ACC2}, amount=FVal(2))
+    with patch.object(nfts, '_get_all_nft_data', return_value=({}, 0)):
+        nfts.query_balances([TEST_ACC1, TEST_ACC2])
+        balances = nfts.get_db_nft_balances(NFTFilterQuery.make())
+        assert balances['total_value'] == (10 if ignore_first else 4) * Inquirer.find_main_currency_price(A_ETH)  # noqa: E501
+
+        hold_nfts_on_chain(database, {second: TEST_ACC2}, amount=FVal(0))
+        nfts.query_balances([TEST_ACC1, TEST_ACC2])
+        assert nfts.get_nfts_with_price(only_with_manual_prices=True) == []
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1, TEST_ACC2]])
+@pytest.mark.parametrize('ethereum_modules', [['nfts']])
+@pytest.mark.parametrize('mocked_current_prices', [{A_ETH: 2000}])
 def test_manual_price_if_opensea_knows_some_owners(
         blockchain: ChainsAggregator,
         inquirer: Any,  # pylint: disable=unused-argument
