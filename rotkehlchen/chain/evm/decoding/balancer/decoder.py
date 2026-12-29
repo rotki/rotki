@@ -23,7 +23,10 @@ from rotkehlchen.chain.evm.decoding.structures import (
     EvmDecodingOutput,
 )
 from rotkehlchen.chain.evm.types import RemoteDataQueryStatus
-from rotkehlchen.history.events.structures.evm_event import LP_OPERATION_EXTRA_DATA_KEY
+from rotkehlchen.history.events.structures.evm_event import (
+    LP_OPERATION_EXTRA_DATA_KEY,
+    LiquidityPoolOperationExtraData,
+)
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.types import ChainID
@@ -95,6 +98,12 @@ class BalancerCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoder
             amount=(raw_amount := int.from_bytes(context.tx_log.data[:32])),
             asset=gauge_asset,
         )
+        # A relayer or wallet can combine multiple gauge calls in one transaction.
+        gauge_data = {LP_OPERATION_EXTRA_DATA_KEY: LiquidityPoolOperationExtraData(
+            operation_id=f'log:{context.tx_log.log_index}',
+            operation_type='join' if context.tx_log.topics[0] == DEPOSIT_TOPIC_V2 else 'exit',
+            lp_token=gauge_asset.identifier,
+        )}
         if (
             context.tx_log.topics[0] == WITHDRAW_TOPIC_V2 and
             (output := self._decode_relayed_gauge_withdrawal(
@@ -102,6 +111,7 @@ class BalancerCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoder
                 gauge_asset=gauge_asset,
                 amount=amount,
                 raw_amount=raw_amount,
+                gauge_data=gauge_data,
             )) is not None
         ):
             return output
@@ -139,6 +149,10 @@ class BalancerCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoder
                 event.event_type = HistoryEventType.WITHDRAWAL
                 event.event_subtype = HistoryEventSubType.REDEEM_WRAPPED
                 event.notes = f'Withdraw {amount} {evm_asset.symbol} from {self.counterparty} gauge'  # noqa: E501
+            else:
+                continue
+
+            event.extra_data = (event.extra_data or {}) | gauge_data
 
         return EvmDecodingOutput(action_items=[] if paired_events_data is None else [
             ActionItem(
@@ -149,6 +163,7 @@ class BalancerCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoder
                 amount=amount,
                 to_counterparty=self.counterparty,
                 to_notes=to_notes,
+                extra_data=gauge_data,
                 paired_events_data=paired_events_data,
                 to_event_type=to_event_type,
                 to_event_subtype=to_event_subtype,
@@ -161,6 +176,7 @@ class BalancerCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoder
             gauge_asset: EvmToken,
             amount: FVal,
             raw_amount: int,
+            gauge_data: dict[str, LiquidityPoolOperationExtraData],
     ) -> EvmDecodingOutput | None:
         """Decode a gauge withdrawal made through a contract, such as the Balancer relayer.
 
@@ -211,6 +227,7 @@ class BalancerCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoder
         event.counterparty = self.counterparty
         event.event_subtype = HistoryEventSubType.RETURN_WRAPPED
         event.notes = f'Return {amount} {gauge_asset.symbol} to withdraw from {self.counterparty} gauge'  # noqa: E501
+        event.extra_data = (event.extra_data or {}) | gauge_data
         return EvmDecodingOutput(action_items=[ActionItem(
             action='transform',
             from_event_type=HistoryEventType.RECEIVE,
@@ -221,6 +238,7 @@ class BalancerCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoder
             to_event_subtype=HistoryEventSubType.REDEEM_WRAPPED,
             to_counterparty=self.counterparty,
             to_notes=f'Withdraw {amount} {pool_token.symbol} from {self.counterparty} gauge',
+            extra_data=gauge_data,
             paired_events_data=([event], True),
         )])
 
