@@ -82,6 +82,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence, ValuesView
 
     from rotkehlchen.db.drivers.sqlite import DBCursor
+    from rotkehlchen.locations.types import LocationIdentifier
     from rotkehlchen.types import EvmTxRangeType
 
 
@@ -224,6 +225,26 @@ class DBEvmTx(DBCommonTx[ChecksumEvmAddress, EvmTransaction, EVMTxHash, EvmTrans
             ))
         return matched
 
+    @staticmethod
+    def get_tx_hashes_with_event_rules(
+            cursor: DBCursor,
+            tx_hashes: Sequence[EVMTxHash],
+            location: LocationIdentifier,
+    ) -> set[bytes]:
+        """Refreshing payments can reorder events. Deleting them cascades to the user's rule
+        bindings, which cannot be restored by sequence index.
+        """
+        protected: set[bytes] = set()
+        for chunk, placeholders in get_query_chunks(tx_hashes):
+            protected.update(row[0] for row in cursor.execute(
+                'SELECT C.tx_ref FROM chain_events_info C '
+                'CROSS JOIN history_events H ON H.identifier=C.identifier '
+                f'WHERE C.tx_ref IN ({placeholders}) AND H.location=? '
+                'AND C.identifier IN (SELECT event_id FROM accounting_rule_events)',
+                (*chunk, location),
+            ))
+        return protected
+
     def flag_transactions_for_redecoding(
             self,
             write_cursor: DBCursor,
@@ -245,16 +266,9 @@ class DBEvmTx(DBCommonTx[ChecksumEvmAddress, EvmTransaction, EVMTxHash, EvmTrans
             tx_refs=(decoded_hashes := [transactions[tx_id] for tx_id in decoded_tx_ids]),
             location=location,
         )
-        # A new payment can reorder the decoded events. Deleting the old ones would
-        # cascade to the user's rule bindings, and sequence indices cannot restore them.
-        for chunk, placeholders in get_query_chunks(decoded_hashes):
-            protected.update(row[0] for row in write_cursor.execute(
-                'SELECT C.tx_ref FROM chain_events_info C '
-                'CROSS JOIN history_events H ON H.identifier=C.identifier '
-                f'WHERE C.tx_ref IN ({placeholders}) AND H.location=? '
-                'AND C.identifier IN (SELECT event_id FROM accounting_rule_events)',
-                (*chunk, location),
-            ))
+        protected.update(self.get_tx_hashes_with_event_rules(
+            cursor=write_cursor, tx_hashes=decoded_hashes, location=location,
+        ))
         transactions_to_redecode = {
             tx_id: tx_hash for tx_id in decoded_tx_ids
             if (tx_hash := transactions[tx_id]) not in protected

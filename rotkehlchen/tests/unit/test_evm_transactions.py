@@ -56,6 +56,7 @@ from rotkehlchen.history.events.structures.types import HistoryEventSubType, His
 from rotkehlchen.locations.constants import LOCATION_ETHEREUM
 from rotkehlchen.tasks.internal_tx_conflicts import _repull_internal_tx_data
 from rotkehlchen.tests.fixtures.messages import MockRotkiNotifier
+from rotkehlchen.tests.utils.cost_basis_report import add_accounting_rule
 from rotkehlchen.tests.utils.decoders import patch_decoder_reload_data
 from rotkehlchen.tests.utils.ethereum import (
     INFURA_ETH_NODE,
@@ -795,7 +796,7 @@ def test_query_and_save_internal_transactions_returns_only_new_hashes(
     'zero delegate', 'zero collision', 'missing call ID', 'duplicate calls', 'wrong call hash',
     'broken call', 'unexplained omission', 'partial account query', 'gas correction',
     'missing timestamp', 'non-record', 'malformed gas', 'invalid trace', 'reindexed call',
-    'one of two', 'trace overflow',
+    'one of two', 'trace overflow', 'accounting rule',
 ])
 def test_refresh_filtered_delegatecalls(
         database: DBHandler,
@@ -845,6 +846,14 @@ def test_refresh_filtered_delegatecalls(
             cursor.execute(
                 'INSERT INTO evm_tx_mappings(tx_id, value) VALUES(?, ?)', (parent_id, TX_DECODED),
             )
+
+    if case == 'accounting rule':
+        assert event_id is not None
+        rule_id = add_accounting_rule(
+            database, HistoryEventType.SPEND, taxable=False, event_ids=[event_id],
+        )
+    if case != 'fresh':
+        with database.user_write() as cursor:
             cursor.execute(
                 'DELETE FROM key_value_cache WHERE name IN (?, ?)',
                 (DBCacheStatic.STALE_BALANCES_FROM_TS.value, DBCacheStatic.STALE_COST_BASIS_FROM_TS.value),  # noqa: E501
@@ -948,6 +957,10 @@ def test_refresh_filtered_delegatecalls(
         assert (cursor.execute(
             'SELECT 1 FROM evm_tx_mappings WHERE tx_id=? AND value=?', (parent_id, TX_DECODED),
         ).fetchone() is None) is repair
+        if case == 'accounting rule':
+            assert cursor.execute(
+                'SELECT event_id FROM accounting_rule_events WHERE rule_id=?', (rule_id,),
+            ).fetchone() == (event_id,)
         for key in (DBCacheStatic.STALE_BALANCES_FROM_TS, DBCacheStatic.STALE_COST_BASIS_FROM_TS):
             assert database.get_static_cache(cursor, key) == (
                 str(parent.timestamp * 1000) if repair else None

@@ -1374,9 +1374,15 @@ class EvmTransactions(ABC):  # noqa: B024
         if validate_only:
             return
 
+        location = location_from_chain_id(chain_id)
+        if self.dbevmtx.get_tx_hashes_with_event_rules(cursor, [parent_tx_hash], location):
+            raise DataIntegrityError(
+                f'Cannot refresh internal calls for {parent_tx_hash!s} with event-specific '
+                'accounting rules',
+            )
+
         if DBHistoryEvents(self.database).delete_events_by_tx_ref(
-            write_cursor=cursor, tx_refs=[parent_tx_hash],
-            location=location_from_chain_id(chain_id),
+            write_cursor=cursor, tx_refs=[parent_tx_hash], location=location,
             customized_handling='preserve_transactions',
         ):
             raise DataIntegrityError(
