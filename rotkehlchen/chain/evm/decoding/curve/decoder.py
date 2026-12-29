@@ -571,8 +571,8 @@ class CurveCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoderMix
             all_logs: list[EvmTxReceiptLog],
             depositor: ChecksumEvmAddress,
             zap: ChecksumEvmAddress,
-    ) -> set[tuple[ChecksumEvmAddress, int]]:
-        """Match wallet → zap → pool transfers within the current liquidity addition."""
+    ) -> tuple[set[tuple[ChecksumEvmAddress, int]], set[tuple[ChecksumEvmAddress, int]]]:
+        """Return the wallet's inputs and all tokens the zap forwarded to this pool."""
         forwarded = set()
         inputs = set()
         for idx in range(all_logs.index(tx_log) - 1, -1, -1):
@@ -594,7 +594,7 @@ class CurveCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoderMix
             elif sender == depositor and recipient == zap and key in forwarded:
                 inputs.add(key)
 
-        return inputs
+        return inputs, forwarded
 
     def _relayed_gauge_mint(
             self,
@@ -667,7 +667,7 @@ class CurveCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoderMix
         lp_address = self._pool_lp_address(pool_log.address)
         # A relayer may submit the transaction for the wallet supplying the coins.
         depositor = transaction.from_address
-        relayed_mint = relayed_inputs = None
+        relayed_mint = None
         if (
             user_or_contract_address in zap_addresses and
             transaction.to_address != user_or_contract_address and
@@ -686,10 +686,6 @@ class CurveCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoderMix
             )
             if any(count > 1 for count in spends.values()):
                 return DEFAULT_EVM_DECODING_OUTPUT
-
-            relayed_inputs = self._relayed_inputs(
-                tx_log, all_logs, depositor, user_or_contract_address,
-            )
 
         is_deposit_and_stake = transaction.to_address == DEPOSIT_AND_STAKE_ZAP and any(
             log.topics and log.topics[0] == ADD_LIQUIDITY_IN_DEPOSIT_AND_STAKE for log in all_logs
@@ -712,10 +708,27 @@ class CurveCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoderMix
         else:
             token_count = ADD_LIQUIDITY_TOKEN_COUNTS.get(tx_log.topics[0], 0)
 
-        token_amounts = {
+        token_amounts = [
             int.from_bytes(tx_log.data[i:i + 32])
             for i in range(offset, min(len(tx_log.data), offset + token_count * 32), 32)
-        }
+        ]
+        relayed_inputs = None
+        relayed_native_amount = 0
+        if relayed_mint is not None:
+            relayed_inputs, forwarded = self._relayed_inputs(
+                tx_log, all_logs, depositor, user_or_contract_address,
+            )
+            if len(coins := self.pools.get(tx_log.address, [])) == len(token_amounts):
+                for coin, amount in zip(coins, token_amounts, strict=True):
+                    # Some pools accept ETH in the WETH slot. An actual WETH transfer
+                    # rules out a native payment even if a different join spent as much ETH.
+                    if coin == ETH_SPECIAL_ADDRESS or (
+                        coin == self.node_inquirer.wrapped_native_token.evm_address and
+                        (coin, amount) not in forwarded
+                    ):
+                        relayed_native_amount = amount
+                        break
+
         deposit_events: list[EvmEvent] = []
         deposited_assets: set[Asset] = set()
         receive_event: EvmEvent | None = None
@@ -790,7 +803,14 @@ class CurveCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoderMix
                     if relayed_inputs is not None:
                         if (
                             event.address != user_or_contract_address or
-                            event.location_label != depositor or
+                            event.location_label != depositor
+                        ):
+                            continue
+
+                        if event.asset == self.native_currency:
+                            if relayed_native_amount == 0 or raw_amount != relayed_native_amount:
+                                continue
+                        elif (
                             not event.asset.is_evm_token() or
                             (event.asset.resolve_to_evm_token().evm_address, raw_amount)
                             not in relayed_inputs
@@ -888,6 +908,11 @@ class CurveCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoderMix
                 operation = self._tag_liquidity_operation(
                     pool_log, received_asset, 'join', deposit_events,
                 )
+                if relayed_mint is not None and len(deposit_events) < sum(
+                    amount > 0 for amount in token_amounts
+                ):
+                    operation['incomplete'] = True
+
                 return EvmDecodingOutput(action_items=[ActionItem(
                     action='transform',
                     from_event_type=HistoryEventType.RECEIVE,
