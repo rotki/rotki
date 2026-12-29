@@ -580,7 +580,7 @@ def test_transient_server_busy_response_is_retried(temp_etherscan: Etherscan) ->
             ),
             MockResponse(HTTPStatus.OK, '{"status":"1","message":"OK","result":[]}'),
         ]) as get_mock,
-        patch('rotkehlchen.externalapis.etherscan_like.cancellable_sleep') as sleep_mock,
+        patch('rotkehlchen.externalapis.indexer_limits.cancellable_sleep') as sleep_mock,
     ):
         assert temp_etherscan._query(
             chain_id=ChainID.BASE,
@@ -605,8 +605,8 @@ def test_persistent_server_busy_response_fails_without_a_trailing_sleep(
             HTTPStatus.OK,
             '{"status":"0","message":"Unexpected error, timeout or server too busy. Please try again later","result":null}',  # noqa: E501
         )) as get_mock,
-        patch('rotkehlchen.externalapis.etherscan_like.cancellable_sleep') as sleep_mock,
-        pytest.raises(RemoteError, match='backing off longer than the max backoff'),
+        patch('rotkehlchen.externalapis.indexer_limits.cancellable_sleep') as sleep_mock,
+        pytest.raises(RemoteError, match='exhausted its retry budget'),
     ):
         temp_etherscan._query(
             chain_id=ChainID.BASE,
@@ -643,10 +643,10 @@ def test_overloaded_etherscan_fails_fast_until_it_recovers(temp_etherscan: Ether
 
     with (
         patch.object(temp_etherscan.session, 'get', return_value=busy) as get_mock,
-        patch('rotkehlchen.externalapis.etherscan_like.cancellable_sleep') as sleep_mock,
+        patch('rotkehlchen.externalapis.indexer_limits.cancellable_sleep') as sleep_mock,
         freeze_time(start := datetime.datetime(2026, 10, 1, tzinfo=datetime.UTC)) as frozen,
     ):
-        with pytest.raises(RemoteError, match='backing off longer than the max backoff'):
+        with pytest.raises(RemoteError, match='exhausted its retry budget'):
             query()
 
         assert (get_mock.call_count, sleep_mock.call_count) == (3, 2)
@@ -660,7 +660,7 @@ def test_overloaded_etherscan_fails_fast_until_it_recovers(temp_etherscan: Ether
         assert sleep_mock.call_count == 3
 
         get_mock.side_effect = None
-        with pytest.raises(RemoteError, match='backing off longer than the max backoff'):
+        with pytest.raises(RemoteError, match='exhausted its retry budget'):
             query()
 
         frozen.move_to(start + datetime.timedelta(seconds=OVERLOADED_FAIL_FAST_SECONDS))
