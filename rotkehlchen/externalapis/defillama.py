@@ -8,6 +8,7 @@ import requests
 from rotkehlchen.constants import ONE
 from rotkehlchen.constants.assets import A_USD
 from rotkehlchen.constants.prices import ZERO_PRICE
+from rotkehlchen.constants.timing import HOUR_IN_SECONDS
 from rotkehlchen.db.settings import CachedSettings
 from rotkehlchen.errors.asset import UnknownAsset, UnsupportedAsset
 from rotkehlchen.errors.cause import FailureCause
@@ -56,6 +57,8 @@ DEFILLAMA_PRO_RATE_LIMIT_BURST: Final = 50
 DEFILLAMA_MISSING_PRICE_CACHE_SECS: Final = 300
 DEFILLAMA_MISSING_PRICE_CACHE_SIZE: Final = 2048
 DEFILLAMA_FIRST_PRICE_TS_CACHE_SIZE: Final = 2048
+# /prices/historical can return the first sample up to six hours before its timestamp.
+DEFILLAMA_HISTORY_WINDOW: Final = 6 * HOUR_IN_SECONDS
 DEFILLAMA_UNTRACKED_HISTORY_CACHE_SECS: Final = 3600
 
 
@@ -454,7 +457,7 @@ class Defillama(
             self._first_price_ts_cache.remove(coin_id)
             return False
 
-        return timestamp < first_ts
+        return timestamp < first_ts - DEFILLAMA_HISTORY_WINDOW
 
     def _cache_first_price_timestamp(self, coin_id: str) -> None:
         """Query `/prices/first/{coin_id}` once after a confirmed historical miss and
@@ -482,15 +485,15 @@ class Defillama(
             return
 
         now = ts_now()
-        if (coin_entry := coins_result.get(coin_id)) is None:
+        if coin_id not in coins_result:
             self._first_price_ts_cache.add(coin_id, (None, now))
             return
 
         if (
-            isinstance(coin_entry, dict) and
+            isinstance(coin_entry := coins_result[coin_id], dict) and
             isinstance(raw_ts := coin_entry.get('timestamp'), int) and
             not isinstance(raw_ts, bool) and
-            raw_ts > 0
+            0 < raw_ts <= now
         ):
             self._first_price_ts_cache.add(coin_id, (Timestamp(raw_ts), now))
 
