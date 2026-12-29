@@ -27,6 +27,7 @@ from rotkehlchen.chain.ethereum.manager import EthereumManager
 from rotkehlchen.chain.ethereum.node_inquirer import EthereumInquirer
 from rotkehlchen.chain.ethereum.transactions import EthereumTransactions
 from rotkehlchen.chain.evm.contracts import EvmContracts
+from rotkehlchen.chain.evm.node_inquirer import EvmNodeInquirer
 from rotkehlchen.chain.gnosis.manager import GnosisManager
 from rotkehlchen.chain.gnosis.node_inquirer import GnosisInquirer
 from rotkehlchen.chain.gnosis.transactions import GnosisTransactions
@@ -78,10 +79,17 @@ from rotkehlchen.tests.utils.substrate import (
 from rotkehlchen.types import BTCAddress, ChecksumEvmAddress, SolanaAddress, SupportedBlockchain
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterator, Sequence
 
     from rotkehlchen.chain.evm.types import NodeName, WeightedNode
     from rotkehlchen.chain.substrate.types import SubstrateAddress
+
+
+@pytest.fixture(name='individual_receipt_queries')
+def fixture_individual_receipt_queries() -> Iterator[None]:
+    """Use the per-hash fallback for cassettes recorded with individual receipt requests."""
+    with patch.object(EvmNodeInquirer, 'get_transaction_receipts', return_value=None):
+        yield
 
 
 def _initialize_and_yield_evm_inquirer_fixture(

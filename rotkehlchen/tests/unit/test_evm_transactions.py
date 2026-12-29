@@ -1,5 +1,6 @@
 import time
 from contextlib import ExitStack, nullcontext
+from dataclasses import replace
 from itertools import count
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,6 +18,7 @@ from rotkehlchen.chain.evm.node_inquirer import DEGRADED_INDEXERS, QueryEnd
 from rotkehlchen.chain.evm.transactions import (
     CHAIN_TOP_LAG,
     MIN_SPLITTABLE_QUERY_RANGE,
+    RECEIPTS_QUERY_BATCH_SIZE,
     RangeQueryOutcome,
 )
 from rotkehlchen.chain.evm.types import (
@@ -73,6 +75,7 @@ from rotkehlchen.types import (
     ChainID,
     EvmInternalTransaction,
     EvmTransaction,
+    EvmTransactionAuthorization,
     EVMTxHash,
     EvmTxRangeType,
     SupportedBlockchain,
@@ -399,6 +402,228 @@ def test_first_evm_mapping_keeps_events_already_referencing_address(
             'SELECT COUNT(*) FROM evmtx_address_mappings WHERE tx_id=? AND address=?',
             (tx_id, relevant_address),
         ).fetchone()[0] == 1
+
+
+def test_sync_batches_only_missing_receipts(
+        database: DBHandler,
+        ethereum_manager: EthereumManager,
+) -> None:
+    transactions = ethereum_manager.transactions
+    inquirer = ethereum_manager.node_inquirer
+    address = make_evm_address()
+    txs = [
+        make_ethereum_transaction(timestamp=Timestamp(i))
+        for i in range(RECEIPTS_QUERY_BATCH_SIZE + 1)
+    ]
+    hashes = [tx.tx_hash for tx in txs]
+    with database.user_write() as cursor:
+        transactions.dbevmtx.add_transactions(cursor, txs, relevant_address=address)
+
+    with (
+        patch.object(inquirer, 'get_transactions_by_hash', side_effect=AssertionError),
+        patch.object(inquirer, 'get_transaction_receipts', side_effect=lambda tx_hashes: [
+            _make_receipt_data(h) for h in tx_hashes
+        ]) as receipts,
+    ):
+        for _ in range(2):
+            assert transactions._batch_ensure_evm_txns_in_db(
+                tx_hashes=[*hashes, hashes[0]],
+                relevant_address=address,
+            ) == ({tx.tx_hash: tx.timestamp for tx in txs}, [])
+
+    assert [query.kwargs['tx_hashes'] for query in receipts.call_args_list] == [
+        hashes[:-1], hashes[-1:],
+    ]
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute('SELECT COUNT(*) FROM evmtx_receipts').fetchone() == (len(txs),)
+
+
+def test_sync_mixed_parent_states(
+        database: DBHandler,
+        ethereum_manager: EthereumManager,
+) -> None:
+    transactions = ethereum_manager.transactions
+    inquirer = ethereum_manager.node_inquirer
+    address = make_evm_address()
+    complete, pending, missing = txs = [make_ethereum_transaction() for _ in range(3)]
+    with database.user_write() as cursor:
+        transactions.dbevmtx.add_transactions(cursor, [complete, pending], relevant_address=None)
+        transactions.dbevmtx.add_or_ignore_receipt_data(
+            cursor, ChainID.ETHEREUM, _make_receipt_data(complete.tx_hash),
+        )
+
+    with (
+        patch.object(inquirer, 'get_transactions_by_hash', return_value=[
+            (missing, _make_receipt_data(missing.tx_hash)),
+        ]) as full,
+        patch.object(inquirer, 'get_transaction_receipts', return_value=None) as batch,
+        patch.object(inquirer, 'get_transaction_receipt', return_value=_make_receipt_data(
+            pending.tx_hash,
+        )) as single,
+    ):
+        timestamps, inserted = transactions._batch_ensure_evm_txns_in_db(
+            tx_hashes=[tx.tx_hash for tx in txs],
+            relevant_address=address,
+        )
+
+    full.assert_called_once_with(tx_hashes=[missing.tx_hash])
+    batch.assert_called_once_with(tx_hashes=[pending.tx_hash])
+    single.assert_called_once_with(tx_hash=pending.tx_hash)
+    assert timestamps == {tx.tx_hash: tx.timestamp for tx in txs}
+    assert inserted == [missing.tx_hash]
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT COUNT(*) FROM evmtx_address_mappings m JOIN evmtx_receipts r '
+            'ON m.tx_id=r.tx_id WHERE m.address=?', (address,),
+        ).fetchone() == (3,)
+
+
+@pytest.mark.parametrize(('gas_used', 'price', 'actual_used', 'actual_price'), [
+    (263316, 37000000000, 279040, 36873562580),
+    (147791, 0, 147791, 4862300),
+    (47688, 1500000000, 81016, None),
+])
+def test_sync_reconciles_indexer_gas_with_receipt(
+        database: DBHandler,
+        ethereum_manager: EthereumManager,
+        gas_used: int,
+        price: int,
+        actual_used: int,
+        actual_price: int | None,
+) -> None:
+    transactions = ethereum_manager.transactions
+    tx = replace(make_ethereum_transaction(), gas=310000, gas_used=gas_used, gas_price=price)
+    with database.user_write() as cursor:
+        transactions.dbevmtx.add_transactions(cursor, [tx], relevant_address=None)
+
+    receipt = _make_receipt_data(tx.tx_hash) | {
+        'from': tx.from_address.lower(), 'to': tx.to_address,
+        'blockNumber': tx.block_number, 'gasUsed': actual_used,
+    }
+    if actual_price is not None:
+        receipt['effectiveGasPrice'] = hex(actual_price)
+    with (
+        patch.object(ethereum_manager.node_inquirer, 'get_transactions_by_hash', side_effect=AssertionError),  # noqa: E501
+        patch.object(ethereum_manager.node_inquirer, 'get_transaction_receipts', return_value=[receipt]),  # noqa: E501
+    ):
+        transactions._batch_ensure_evm_txns_in_db([tx.tx_hash], relevant_address=None)
+
+    with database.conn.read_ctx() as cursor:
+        stored = transactions.dbevmtx.get_transactions_with_receipts(
+            cursor, tx.chain_id, [tx.tx_hash],
+        )[tx.tx_hash].transaction
+    assert stored.gas_used == actual_used
+    assert stored.gas_price == (price if actual_price is None else actual_price)
+
+
+@pytest.mark.parametrize('failure', [
+    'unavailable', 'wrong_hash', 'wrong_block', 'wrong_sender', 'wrong_recipient', 'invalid_gas',
+    'missing_authorization',
+])
+def test_sync_incomplete_receipts_leave_range_open(
+        database: DBHandler,
+        ethereum_manager: EthereumManager,
+        failure: str,
+) -> None:
+    transactions = ethereum_manager.transactions
+    inquirer = ethereum_manager.node_inquirer
+    address = make_evm_address()
+    first, second = make_ethereum_transaction(), make_ethereum_transaction()
+    with database.user_write() as cursor:
+        transactions.dbevmtx.add_transactions(cursor, [first, second], relevant_address=address)
+
+    failed_receipt = {
+        'unavailable': RemoteError('Unavailable receipt', cause=FailureCause.NETWORK),
+        'wrong_hash': _make_receipt_data(first.tx_hash),
+        'wrong_block': _make_receipt_data(second.tx_hash) | {'blockNumber': 123},
+        'wrong_sender': _make_receipt_data(second.tx_hash) | {'from': make_evm_address()},
+        'wrong_recipient': _make_receipt_data(second.tx_hash) | {'to': None},
+        'invalid_gas': _make_receipt_data(second.tx_hash) | {'gasUsed': -1},
+        'missing_authorization': _make_receipt_data(second.tx_hash) | {'type': 4},
+    }[failure]
+    with (
+        patch.object(inquirer, '_resolve_timestamp_range', return_value=(1, 2, frozenset())),
+        patch.object(inquirer, 'get_token_transaction_hashes', return_value=[
+            [first.tx_hash, second.tx_hash],
+        ]),
+        patch.object(inquirer, 'get_transactions_by_hash', return_value=[
+            (second, failed_receipt),
+        ]) as full,
+        patch.object(inquirer, 'get_transaction_receipts', return_value=None),
+        patch.object(inquirer, 'get_transaction_receipt', side_effect=[
+            _make_receipt_data(first.tx_hash), failed_receipt,
+        ]),
+    ):
+        assert transactions._get_token_transfers_for_ranges(
+            address, Timestamp(0), Timestamp(1000),
+        ) is RangeQueryOutcome.FAILED
+
+    if failure == 'missing_authorization':
+        full.assert_called_once_with(tx_hashes=[second.tx_hash])
+    else:
+        full.assert_not_called()
+    with database.conn.read_ctx() as cursor:
+        assert database.get_used_query_range(
+            cursor, name=f'{inquirer.blockchain.to_range_prefix("tokentxs")}_{address}',
+        ) is None
+        assert cursor.execute('SELECT COUNT(*) FROM evmtx_receipts').fetchone() == (0,)
+
+
+def test_sync_parent_purged_during_receipt_lookup(
+        database: DBHandler,
+        ethereum_manager: EthereumManager,
+) -> None:
+    transactions = ethereum_manager.transactions
+    tx = make_ethereum_transaction()
+    with database.user_write() as cursor:
+        transactions.dbevmtx.add_transactions(cursor, [tx], relevant_address=None)
+
+    def purge_parent(tx_hashes: list[EVMTxHash]) -> list[dict[str, Any]]:
+        with database.user_write() as cursor:
+            transactions.dbevmtx.delete_evm_transaction_data(
+                cursor, SupportedBlockchain.ETHEREUM, tx.tx_hash,
+            )
+        return [_make_receipt_data(h) for h in tx_hashes]
+
+    with (
+        patch.object(ethereum_manager.node_inquirer, 'get_transaction_receipts', purge_parent),
+        pytest.raises(RemoteError, match='Transactions purged'),
+    ):
+        transactions._batch_ensure_evm_txns_in_db([tx.tx_hash], relevant_address=None)
+
+
+def test_sync_refreshes_missing_and_stale_authorizations(
+        database: DBHandler,
+        ethereum_manager: EthereumManager,
+) -> None:
+    transactions = ethereum_manager.transactions
+    inquirer = ethereum_manager.node_inquirer
+    auth = EvmTransactionAuthorization(nonce=1, delegated_address=make_evm_address())
+    stale = EvmTransactionAuthorization(nonce=0, delegated_address=make_evm_address())
+    stored = replace(make_ethereum_transaction(), authorization_list=[stale])
+    incomplete = make_ethereum_transaction()
+    with database.user_write() as cursor:
+        transactions.dbevmtx.add_transactions(cursor, [stored, incomplete], relevant_address=None)
+
+    hashes = [stored.tx_hash, incomplete.tx_hash]
+    receipts = [_make_receipt_data(h) | {'type': '0x4'} for h in hashes]
+    with (
+        patch.object(inquirer, 'get_transaction_receipts', return_value=receipts),
+        patch.object(inquirer, 'get_transactions_by_hash', return_value=[
+            (replace(stored, authorization_list=[stale, auth]), receipts[0]),
+            (replace(incomplete, authorization_list=[auth]), receipts[1]),
+        ]) as full,
+    ):
+        _, inserted = transactions._batch_ensure_evm_txns_in_db(hashes, relevant_address=None)
+
+    full.assert_called_once_with(tx_hashes=hashes)
+    assert inserted == []
+    with database.conn.read_ctx() as cursor:
+        contexts = transactions.dbevmtx.get_transactions_with_receipts(
+            cursor, ChainID.ETHEREUM, hashes,
+        )
+        for tx_hash in hashes:
+            assert contexts[tx_hash].transaction.authorization_list == [auth]
 
 
 @pytest.mark.vcr(match_on=['uri', 'method', 'rpc_body_matcher'])
@@ -1540,7 +1765,8 @@ def test_chain_purge_clears_nft_ranges(
         assert all(database.get_used_query_range(cursor=write_cursor, name=name) is None for name in names)  # noqa: E501
 
 
-@pytest.mark.vcr(filter_query_parameters=['apikey'])
+@pytest.mark.vcr(match_on=['etherscan_matcher', 'rpc_body_matcher'])
+@pytest.mark.usefixtures('individual_receipt_queries')
 @pytest.mark.parametrize('db_settings', [{'evm_indexers_order': SerializableChainIndexerOrder(
     order={ChainID.OPTIMISM: [EvmIndexer.ETHERSCAN, EvmIndexer.BLOCKSCOUT, EvmIndexer.ROUTESCAN]},
 )}])

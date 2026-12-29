@@ -7,7 +7,7 @@ from copy import copy
 from enum import IntEnum
 from functools import wraps
 from threading import Lock, Semaphore
-from typing import TYPE_CHECKING, Any, Final, Literal, cast, overload
+from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, cast, overload
 
 from eth_abi import decode as decode_abi
 from eth_abi.exceptions import DecodingError
@@ -37,6 +37,7 @@ from rotkehlchen.chain.evm.decoding_trace import get_decoding_trace
 from rotkehlchen.chain.evm.l2_with_l1_fees.types import L2WithL1FeesTransaction
 from rotkehlchen.chain.evm.node_inquirer import RPC_ONLY
 from rotkehlchen.chain.evm.types import EvmAccount, EvmIndexer, ReceiptScan
+from rotkehlchen.chain.optimism.constants import OP_BEDROCK_BLOCK
 from rotkehlchen.chain.structures import TimestampOrBlockRange
 from rotkehlchen.concurrency import checkpoint
 from rotkehlchen.constants.resolver import evm_address_to_identifier
@@ -120,6 +121,51 @@ TOKEN_TRANSFER_RANGES: Final[dict[TokenTransferAction, EvmTxRangeType]] = {
     'tokennfttx': 'nfttxs',
     'token1155tx': 'erc1155txs',
 }
+
+
+class _StoredParent(NamedTuple):
+    tx_id: int
+    block: int
+    sender: str
+    recipient: str | None
+    gas_used: int
+    gas_price: int
+
+    def check_receipt(
+            self,
+            tx_hash: EVMTxHash,
+            receipt: dict[str, Any],
+    ) -> tuple[str, str, int] | None:
+        """Check the parent identity and return a gas correction for the same DB write.
+
+        Indexer listings can report different gas usage or a bid instead of the paid price.
+        A second INSERT OR IGNORE of the full transaction would leave those values unchanged.
+        """
+        try:
+            if (
+                maybe_read_integer(
+                    receipt, 'blockNumber', default_value=self.block,
+                ) != self.block or
+                ('from' in receipt and deserialize_evm_address(receipt['from']) != self.sender) or
+                ('to' in receipt and (
+                    deserialize_evm_address(receipt['to']) if receipt['to'] else None
+                ) != self.recipient)
+            ):
+                raise DeserializationError('Receipt does not match the stored transaction')
+
+            used = maybe_read_integer(receipt, 'gasUsed', default_value=self.gas_used)
+            price = maybe_read_integer(receipt, 'effectiveGasPrice', default_value=self.gas_price)
+            if used < 0 or price < 0:
+                raise DeserializationError('Negative gas usage or price')
+        except DeserializationError as e:
+            raise RemoteError(
+                f'Invalid receipt for {tx_hash!s}: {e}', cause=FailureCause.BAD_DATA,
+            ) from e
+
+        if used == self.gas_used and price == self.gas_price:
+            return None
+
+        return str(used), str(price), self.tx_id
 
 
 def _is_transfer_participant(
@@ -317,85 +363,171 @@ class EvmTransactions(ABC):  # noqa: B024
                 )
         return fetched
 
+    def _fetch_sync_receipts(
+            self,
+            tx_hashes: list[EVMTxHash],
+    ) -> tuple[dict[EVMTxHash, dict[str, Any]], set[EVMTxHash]]:
+        """Return standalone receipts and hashes requiring authorization lookups.
+
+        EIP-7702 needs the final authorization from the transaction, even if a partial
+        authorization list was previously saved by an indexer.
+        """
+        receipts: dict[EVMTxHash, dict[str, Any]] = {}
+        needs_authorization: set[EVMTxHash] = set()
+        for chunk in get_chunks(tx_hashes, n=RECEIPTS_QUERY_BATCH_SIZE):
+            checkpoint()
+            batch = self.fetch_receipt_batch(chunk, allow_partial=False)
+            for tx_hash in chunk:
+                try:
+                    receipt = batch[tx_hash]
+                    if receipt.get('transactionHash') != tx_hash.hex():
+                        raise DeserializationError('Receipt hash differs from the requested hash')
+                    if maybe_read_integer(receipt, 'type') == 4:
+                        needs_authorization.add(tx_hash)
+                        continue
+                except (KeyError, DeserializationError) as e:
+                    raise RemoteError(
+                        f'Invalid {self.evm_inquirer.chain_name} receipt for {tx_hash!s}: {e}',
+                        cause=FailureCause.BAD_DATA,
+                    ) from e
+
+                receipts[tx_hash] = receipt
+
+        return receipts, needs_authorization
+
     def _batch_ensure_evm_txns_in_db(
             self,
             tx_hashes: list[EVMTxHash],
             relevant_address: ChecksumEvmAddress | None,
     ) -> tuple[dict[EVMTxHash, Timestamp], list[EVMTxHash]]:
-        """Ensure all tx hashes exist in DB with receipts.
+        """Fetch missing parents and receipts in batches, reusing stored transactions.
 
-        Bulk-reads pairs that already have both tx + receipt; fetches+persists missing
-        ones from the chain in batches, falling back to one query per tx. Handles
-        GENESIS_HASH via the dedicated helper.
-
-        Returns (hash→timestamp mapping for all hashes, list of newly-inserted tx hashes).
-
-        May raise:
-        - RemoteError if a missing transaction cannot be fetched from the data source.
+        Return timestamps for all hashes and the hashes of newly inserted transactions.
+        Raise RemoteError if a transaction or receipt cannot be fetched.
         """
-        if not tx_hashes:
-            return {}, []
-
-        unique_hashes: set[EVMTxHash] = set(tx_hashes)
+        # Preserve the input order for deterministic batches.
+        unique_hashes = dict.fromkeys(tx_hashes)
         timestamps: dict[EVMTxHash, Timestamp] = {}
-
-        has_genesis = GENESIS_HASH in unique_hashes
-        non_genesis = unique_hashes - {GENESIS_HASH} if has_genesis else unique_hashes
-
-        if has_genesis:
+        if GENESIS_HASH in unique_hashes:
+            del unique_hashes[GENESIS_HASH]
             genesis_tx, _ = self.ensure_genesis_tx_data_exists()
             timestamps[GENESIS_HASH] = genesis_tx.timestamp
 
-        if len(non_genesis) == 0:
+        if len(unique_hashes) == 0:
             return timestamps, []
 
+        generation = self.database.evm_transaction_purge_generation
         chain_id_db = self.evm_inquirer.chain_id.serialize_for_db()
         unmapped_tx_data: dict[EVMTxHash, tuple[int, bool]] = {}
+        pending: dict[EVMTxHash, _StoredParent] = {}
         with self.database.conn.read_ctx() as cursor:
-            for chunk, placeholders in get_query_chunks(list(non_genesis)):
-                for tx_id, tx_hash, timestamp, has_address_mapping, has_mapping in cursor.execute(
-                    f'SELECT et.identifier, et.tx_hash, et.timestamp, EXISTS('
+            for chunk, placeholders in get_query_chunks(list(unique_hashes)):
+                for (
+                    tx_id, tx_hash, timestamp, block, sender, recipient, gas_used, gas_price,
+                    receipt_id, has_address_mapping, has_mapping,
+                ) in cursor.execute(
+                    f'SELECT et.identifier, et.tx_hash, et.timestamp, et.block_number, '
+                    f'et.from_address, et.to_address, et.gas_used, et.gas_price, etr.tx_id, '
+                    f'EXISTS('
                     f'SELECT 1 FROM evmtx_address_mappings WHERE tx_id=et.identifier AND address=?'
                     f'), EXISTS('
                     f'SELECT 1 FROM evmtx_address_mappings WHERE tx_id=et.identifier'
                     f') FROM evm_transactions et '
-                    f'JOIN evmtx_receipts etr ON et.identifier = etr.tx_id '
+                    f'LEFT JOIN evmtx_receipts etr ON et.identifier=etr.tx_id '
                     f'WHERE et.chain_id=? AND et.tx_hash IN ({placeholders})',
                     (relevant_address, chain_id_db, *chunk),
                 ):
                     deserialized_hash = deserialize_evm_tx_hash(tx_hash)
                     timestamps[deserialized_hash] = Timestamp(timestamp)
-                    if has_address_mapping == 0:
+                    if receipt_id is None:
+                        pending[deserialized_hash] = _StoredParent(
+                            tx_id, block, sender, recipient, int(gas_used), int(gas_price),
+                        )
+                    if relevant_address is not None and has_address_mapping == 0:
                         unmapped_tx_data[deserialized_hash] = tx_id, has_mapping == 1
 
-        # Keep the order of the given hashes so that the batched requests are deterministic.
-        # Genesis, if given, is already in timestamps.
-        missing = [x for x in dict.fromkeys(tx_hashes) if x not in timestamps]
-        new_txs: list[Any] = []
-        receipt_data_list: list[dict[str, Any]] = []
+        # The full query prefers the official node for pre-Bedrock Optimism receipts.
+        receipt_only = []
+        missing = []
+        for tx_hash in unique_hashes:
+            if tx_hash not in timestamps:
+                missing.append(tx_hash)
+            elif (stored := pending.get(tx_hash)) is not None:
+                if (
+                    self.evm_inquirer.chain_id == ChainID.OPTIMISM and
+                    stored.block < OP_BEDROCK_BLOCK
+                ):
+                    missing.append(tx_hash)
+                else:
+                    receipt_only.append(tx_hash)
+
+        receipts, needs_authorization = self._fetch_sync_receipts(receipt_only)
+        missing.extend(h for h in receipt_only if h in needs_authorization)
+        standalone_receipts = list(receipts.values())
+        new_txs: list[EvmTransaction] = []
         for chunk in get_chunks(missing, n=RECEIPTS_QUERY_BATCH_SIZE):
-            for transaction, raw_receipt in self.fetch_transaction_batch(chunk).values():
+            for tx_hash, (transaction, raw_receipt) in self.fetch_transaction_batch(chunk).items():
+                if (
+                    transaction.tx_hash != tx_hash or
+                    transaction.chain_id != self.evm_inquirer.chain_id or
+                    raw_receipt.get('transactionHash') != tx_hash.hex()
+                ):
+                    raise RemoteError(
+                        f'Mismatched transaction or receipt for {tx_hash!s}',
+                        cause=FailureCause.BAD_DATA,
+                    )
+
+                if tx_hash in needs_authorization and (
+                    transaction.authorization_list is None or
+                    len(transaction.authorization_list) == 0
+                ):
+                    raise RemoteError(
+                        f'Missing EIP-7702 authorization for {tx_hash!s}',
+                        cause=FailureCause.BAD_DATA,
+                    )
+
                 new_txs.append(transaction)
-                receipt_data_list.append(raw_receipt)
-                timestamps[transaction.tx_hash] = transaction.timestamp
+                receipts[tx_hash] = raw_receipt
+                timestamps[tx_hash] = transaction.timestamp
+
+        gas_updates = [
+            update for h, parent in pending.items()
+            if (update := parent.check_receipt(h, receipts[h])) is not None
+        ]
+        for receipt_batch in get_chunks(standalone_receipts, n=RECEIPTS_QUERY_BATCH_SIZE):
+            self._enrich_receipts(receipt_batch, retry_zero_fee=True)
 
         newly_inserted: list[EVMTxHash] = []
-        if len(new_txs) == 0 and (relevant_address is None or len(unmapped_tx_data) == 0):
+        if len(receipts) == 0 and len(unmapped_tx_data) == 0:
             return timestamps, newly_inserted
 
         with self.database.user_write() as write_cursor:
-            if len(new_txs) != 0:
+            if generation != self.database.evm_transaction_purge_generation:
+                raise RemoteError(
+                    f'Transactions purged during {self.evm_inquirer.chain_name} sync',
+                    cause=FailureCause.CONFLICT,
+                )
+
+            if new_txs:
                 newly_inserted = self.dbevmtx.add_transactions(
                     write_cursor=write_cursor,
                     evm_transactions=new_txs,
                     relevant_address=relevant_address,
                 )
-                for receipt_data in receipt_data_list:
-                    self.dbevmtx.add_or_ignore_receipt_data(
-                        write_cursor=write_cursor,
-                        chain_id=self.evm_inquirer.chain_id,
-                        data=receipt_data,
-                    )
+            if gas_updates:
+                self.database.evm_transaction_generation += 1
+                write_cursor.executemany(
+                    'UPDATE evm_transactions SET gas_used=?, gas_price=? WHERE identifier=? '
+                    'AND NOT EXISTS (SELECT 1 FROM evmtx_receipts '
+                    'WHERE tx_id=evm_transactions.identifier)',
+                    gas_updates,
+                )
+            for receipt_data in receipts.values():
+                self.dbevmtx.add_or_ignore_receipt_data(
+                    write_cursor=write_cursor,
+                    chain_id=self.evm_inquirer.chain_id,
+                    data=receipt_data,
+                )
 
             if relevant_address is not None:
                 transactions_to_redecode: dict[int, EVMTxHash] = {}
@@ -2320,12 +2452,26 @@ class EvmTransactions(ABC):  # noqa: B024
                 )
         return tx_receipt
 
-    def _enrich_receipts(self, receipts: list[dict[str, Any]]) -> None:
+    def _enrich_receipts(
+            self,
+            receipts: list[dict[str, Any]],
+            *,
+            retry_zero_fee: bool = False,
+    ) -> None:
         """Allow chain-specific data to be resolved before receipts are saved."""
         return None
 
-    def fetch_receipt_batch(self, tx_hashes: list[EVMTxHash]) -> dict[EVMTxHash, dict[str, Any]]:
-        """Fetch receipts for known parents. Keep independent successes on a partial failure."""
+    def fetch_receipt_batch(
+            self,
+            tx_hashes: list[EVMTxHash],
+            *,
+            allow_partial: bool = True,
+    ) -> dict[EVMTxHash, dict[str, Any]]:
+        """Fetch receipts for known parents, retrying failed batches individually.
+
+        Imports and background receipt queries can keep independent successes. Range syncs
+        need all receipts before advancing their coverage.
+        """
         try:
             batch = self.evm_inquirer.get_transaction_receipts(tx_hashes=tx_hashes)
         except (RemoteError, DeserializationError, KeyError) as e:
@@ -2340,6 +2486,13 @@ class EvmTransactions(ABC):  # noqa: B024
             try:
                 receipts[tx_hash] = self.evm_inquirer.get_transaction_receipt(tx_hash=tx_hash)
             except (RemoteError, InputError, DeserializationError, KeyError) as e:
+                if not allow_partial:
+                    if isinstance(e, RemoteError):
+                        raise
+                    raise RemoteError(
+                        f'Invalid {self.evm_inquirer.chain_name} receipt for {tx_hash!s}: {e}',
+                        cause=FailureCause.BAD_DATA,
+                    ) from e
                 log.warning(
                     'Failed to fetch %s receipt for %s: %s',
                     self.evm_inquirer.chain_name, tx_hash, e,

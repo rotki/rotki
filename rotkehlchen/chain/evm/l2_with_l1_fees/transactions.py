@@ -40,8 +40,17 @@ class L2WithL1FeesTransactions(EvmTransactions, ABC):
         super().__init__(evm_inquirer=node_inquirer, database=database)
         self.dbevmtx = DBL2WithL1FeesTx(database)
 
-    def _enrich_receipts(self, receipts: list[dict[str, Any]]) -> None:
-        """Fill missing receipt fees from indexers before writing the receipt batch."""
+    def _enrich_receipts(
+            self,
+            receipts: list[dict[str, Any]],
+            *,
+            retry_zero_fee: bool = False,
+    ) -> None:
+        """Fill missing receipt fees from indexers before writing the receipt batch.
+
+        Range sync can repair a zero from an indexer listing when the receipt omits the fee.
+        Background queries keep already resolved zeros.
+        """
         missing: dict[EVMTxHash, dict[str, Any]] = {}
         for receipt in receipts:
             tx_hash = deserialize_evm_tx_hash(receipt['transactionHash'])
@@ -71,7 +80,7 @@ class L2WithL1FeesTransactions(EvmTransactions, ABC):
             ).fetchall()
 
         for raw_hash, account, block_number, saved_fee in rows:
-            if saved_fee is not None:
+            if saved_fee is not None and not (retry_zero_fee and saved_fee == '0'):
                 continue
             tx_hash = deserialize_evm_tx_hash(raw_hash)
             if (fee := self.evm_inquirer.maybe_get_l1_fees(
