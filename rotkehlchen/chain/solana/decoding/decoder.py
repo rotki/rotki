@@ -993,6 +993,7 @@ class SolanaTransactionDecoder(TransactionDecoder[SolanaTransaction, SolanaDecod
         inserted_before: defaultdict[int, list[SolanaEvent]] = defaultdict(list)
         inserted_after: defaultdict[int, list[SolanaEvent]] = defaultdict(list)
         trailing_events: list[SolanaEvent] = []
+        unwraps_after: list[tuple[tuple[int, int], int, list[SolanaEvent]]] = []
         modified = False
 
         for wsol_ata in wsol_atas:
@@ -1267,7 +1268,7 @@ class SolanaTransactionDecoder(TransactionDecoder[SolanaTransaction, SolanaDecod
                     start=ZERO,
                 )
                 if (
-                    closed_to_owner and
+                    closed_to_owner and seg_end is not None and
                     (unwrapped_amount := opening_wsol + total_wsol_funded + total_wsol_received - total_wsol_spent) > ZERO  # noqa: E501
                 ):
                     unwrap_pair = [
@@ -1298,10 +1299,10 @@ class SolanaTransactionDecoder(TransactionDecoder[SolanaTransaction, SolanaDecod
                         idx for idx, _, _ in seg_sol_transfers if idx not in events_to_drop
                     ]
                     if len(kept_seg_indices) > 0:
-                        inserted_after[max(kept_seg_indices)].extend(unwrap_pair)
+                        unwraps_after.append((seg_end, max(kept_seg_indices), unwrap_pair))
                     elif synthesized_wrap_target is not None:
                         synthesized_wrap_target.extend(unwrap_pair)
-                    elif seg_end is not None and (first_after_close_idx := next(
+                    elif (first_after_close_idx := next(
                         (
                             idx for idx, ev in enumerate(events)
                             if (ix := self.base.event_instructions.get(ev)) is not None
@@ -1316,6 +1317,11 @@ class SolanaTransactionDecoder(TransactionDecoder[SolanaTransaction, SolanaDecod
 
         if not modified:
             return events
+
+        # A transfer can be the last event of both accounts. Order their unwraps by
+        # CloseAccount instruction, regardless of which account was visited first.
+        for _, idx, pair in sorted(unwraps_after, key=itemgetter(0)):
+            inserted_after[idx].extend(pair)
 
         reconciled: list[SolanaEvent] = []
         for idx, event in enumerate(events):
