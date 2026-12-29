@@ -8,6 +8,14 @@ from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 from rotkehlchen.accounting.constants import EVENT_CATEGORY_MAPPINGS
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.balances.dust import clamp_dust_negative_balance
+from rotkehlchen.balances.streams import (
+    apply_daily_streams,
+    stale_stream_events,
+    stale_stream_metrics,
+    stream_boundaries,
+    stream_deltas,
+    stream_event_deltas,
+)
 from rotkehlchen.concurrency import checkpoint
 from rotkehlchen.constants import DAY_IN_MILLISECONDS, ZERO
 from rotkehlchen.db.cache import DBCacheStatic
@@ -29,6 +37,7 @@ from rotkehlchen.history.events.structures.base import (
     is_protocol_liquidation_debt_settlement,
 )
 from rotkehlchen.history.events.structures.types import EventDirection, HistoryEventSubType
+from rotkehlchen.history.streams import is_stream
 from rotkehlchen.locations.chains import (
     location_from_chain_id,
 )
@@ -188,6 +197,9 @@ class HistoricalBalancesManager:
         entries: list[HistoricalBalanceEntry] = []
         totals: dict[Asset, FVal] = {}
         with self.db.conn.read_snapshot_ctx() as cursor:
+            deltas = stream_deltas(
+                cursor, filter_query.timestamp_filter.to_ts, filter_str, filter_bindings,
+            )
             for location, label, protocol, asset_id, value, _, _ in latest_balance_metrics(
                 cursor,
                 f"{filter_str} AND asset NOT IN ("
@@ -195,6 +207,8 @@ class HistoricalBalancesManager:
                 filter_bindings,
             ):
                 amount = FVal(value)
+                if deltas:
+                    amount += deltas.pop((location, label, protocol, asset_id), ZERO)
                 asset = Asset(asset_id)
                 if group_by_account:
                     if amount > ZERO:
@@ -208,8 +222,20 @@ class HistoricalBalancesManager:
                 else:
                     totals[asset] = totals.get(asset, ZERO) + amount
 
+            # A first incoming stream can precede every ordinary wallet event.
+            for (location, label, protocol, asset_id), amount in deltas.items():
+                asset = Asset(asset_id)
+                if group_by_account:
+                    if amount > ZERO:
+                        entries.append(HistoricalBalanceEntry(
+                            LocationIdentifier(location), label, protocol, asset, amount,
+                        ))
+                else:
+                    totals[asset] = totals.get(asset, ZERO) + amount
+
             processing_required = self._has_unprocessed_events(
                 cursor=cursor,
+                through=filter_query.timestamp_filter.to_ts,
                 where_clause=filter_query.unprocessed_where_clause,
                 bindings=filter_query.unprocessed_bindings,
             )
@@ -280,8 +306,22 @@ class HistoricalBalancesManager:
                     values=values,
                 ))
 
+            if boundaries := stream_boundaries(cursor, filter_query):
+                by_key = {(e.location, e.location_label, e.protocol, e.asset): e for e in entries}
+                for key, points in boundaries.items():
+                    if (entry := by_key.get(key)) is None:
+                        entries.append(entry := HistoricalBalanceSeriesEntry(*key, [], []))
+                    for at, value in points:
+                        if not entry.times or entry.times[-1] < at:
+                            entry.times.append(at)
+                            entry.values.append(value)
+                        elif entry.times[0] > at:
+                            entry.times.insert(0, at)
+                            entry.values.insert(0, value)
+
             return self._has_unprocessed_events(
                 cursor=cursor,
+                through=filter_query.timestamp_filter.to_ts,
                 where_clause=filter_query.unprocessed_where_clause,
                 bindings=filter_query.unprocessed_bindings,
             ), entries or None
@@ -312,8 +352,15 @@ class HistoricalBalancesManager:
                 [EventMetricKey.BALANCE.serialize(), *filter_bindings],
             )]
 
+            if boundaries := stream_boundaries(cursor, filter_query):
+                assets = sorted(set(assets) | {
+                    key[3].identifier for key, points in boundaries.items()
+                    if any(value > ZERO for _, value in points)
+                })
+
             return self._has_unprocessed_events(
                 cursor=cursor,
+                through=filter_query.timestamp_filter.to_ts,
                 where_clause=filter_query.unprocessed_where_clause,
                 bindings=filter_query.unprocessed_bindings,
             ), assets
@@ -360,6 +407,7 @@ class HistoricalBalancesManager:
                 f'(VALUES {",".join(["(?, ?, ?, ?, ?)"] * len(events))}) '
             )
             metric_key = EventMetricKey.BALANCE.serialize()
+            deltas = stream_event_deltas(cursor, requested, bindings)
             cursor.execute(
                 requested + """, scopes AS (
                     SELECT DISTINCT em.location, em.location_label, em.protocol, em.asset
@@ -396,12 +444,20 @@ class HistoricalBalancesManager:
                 [*bindings, metric_key, metric_key],
             )
             for identifier, location, label, protocol, asset, amount in cursor:
+                balance = FVal(amount)
+                if deltas:
+                    balance += deltas.pop((identifier, location, label, protocol, asset), ZERO)
                 balances[identifier].append(HistoricalBalanceEntry(
                     location=LocationIdentifier(location),
                     location_label=label,
                     protocol=protocol,
                     asset=Asset(asset),
-                    amount=FVal(amount),
+                    amount=balance,
+                ))
+
+            for (identifier, location, label, protocol, asset), delta in deltas.items():
+                balances[identifier].append(HistoricalBalanceEntry(
+                    LocationIdentifier(location), label, protocol, Asset(asset), delta,
                 ))
 
             stops = self._get_stops_at_events(
@@ -452,6 +508,8 @@ class HistoricalBalancesManager:
                  *[value for pair in self._neutral_balance_tracking_pairs for value in pair],
                  metric_key],
             )}
+            if stale is not None:
+                processing.update(stale_stream_events(cursor, requested, bindings, int(stale)))
         return processing, balances, stops
 
     @staticmethod
@@ -890,6 +948,27 @@ class HistoricalBalancesManager:
 
         return {asset.resolve_to_evm_token(): balance for asset, balance in current_balances.items() if balance > ZERO}  # noqa: E501
 
+    def _stream_offsets(
+            self,
+            assets: tuple[Asset, ...],
+            from_ts: Timestamp,
+            to_ts: Timestamp,
+    ) -> tuple[FVal, FVal]:
+        """Aggregate charts show change since the lower bound. Remove accrual before
+        that bound and include the unsettled fraction at the upper bound.
+        """
+        identifiers = {asset.identifier for asset in assets}
+        with self.db.conn.read_ctx() as cursor:
+            def offset(at: Timestamp, opening: bool) -> FVal:
+                return sum((
+                    amount for (_, _, _, asset), amount in stream_deltas(
+                        cursor, at, '', (), before_settlement=opening,
+                    ).items()
+                    if asset in identifiers
+                ), start=ZERO)
+
+            return offset(from_ts, True), offset(to_ts, False)
+
     def get_assets_amounts(
             self,
             assets: tuple[Asset, ...],
@@ -909,13 +988,28 @@ class HistoricalBalancesManager:
         - DeserializationError if there is a problem deserializing an event from DB.
         """
         events, _ = self._get_events_and_currency(from_ts=from_ts, to_ts=to_ts, assets=assets)
-        if len(events) == 0:
+        opening, closing = self._stream_offsets(assets, from_ts, to_ts)
+        if len(events) == 0 and opening == closing:
             raise NotFoundError(f'No historical data found for {assets} within {from_ts=} and {to_ts=}.')  # noqa: E501
 
         dust_threshold = CachedSettings().get_settings().negative_balance_dust_threshold
         negative_balance_data = None
         current_balances: dict[Asset, FVal] = defaultdict(FVal)
         amounts: dict[Timestamp, FVal] = defaultdict(lambda: ZERO)
+        if streamed := {event.asset.identifier for event in events if is_stream(event)}:
+            # A funded stream can settle inside a window whose opening deposit is
+            # outside it. Check solvency against the opening inventory and remove
+            # that seed from the relative series together with pre-window accrual.
+            with self.db.conn.read_ctx() as cursor:
+                for chunk, placeholders in get_query_chunks(data=list(streamed)):
+                    for _, _, _, asset_id, value, _, _ in latest_balance_metrics(
+                        cursor, f'AND timestamp < ? AND protocol IS NULL '
+                        f'AND asset IN ({placeholders})',
+                        (ts_sec_to_ms(from_ts), *chunk),
+                    ):
+                        current_balances[Asset(asset_id)] += FVal(value)
+            opening += sum(current_balances.values(), start=ZERO)
+            events.sort(key=lambda e: (e.timestamp, min(0, e.sequence_index)))
         for event in events:
             if (negative_balance_data := self._update_balances(
                     event=event,
@@ -927,6 +1021,12 @@ class HistoricalBalancesManager:
             # Combine balances of all assets. Overwrite any existing value for this timestamp
             # so the final amount per timestamp is the cumulative result of all processed events.
             amounts[ts_ms_to_sec(event.timestamp)] = FVal(sum(current_balances[asset] for asset in assets))  # noqa: E501
+
+        if opening != ZERO or closing != ZERO:
+            if negative_balance_data is None and closing != ZERO:
+                amounts[to_ts] = sum(current_balances.values(), start=closing)
+            for timestamp in amounts:
+                amounts[timestamp] -= opening
 
         return amounts, negative_balance_data
 
@@ -1005,10 +1105,19 @@ class HistoricalBalancesManager:
                 running += delta
                 data[ts_ms_to_sec(TimestampMS(ts))] = running
 
+        opening, closing = self._stream_offsets(assets, from_ts, to_ts)
+        if data and opening != ZERO:
+            data = {ts: value - opening for ts, value in data.items()}
+        if closing != ZERO:
+            if data is None:
+                data = {}
+            data[to_ts] = next(reversed(data.values()), -opening) + closing
+
         for chunk, placeholders in get_query_chunks(data=asset_ids):
             if self._has_unprocessed_events(
                 where_clause=f'asset IN ({placeholders}) AND timestamp >= ? AND timestamp <= ?',
                 bindings=[*chunk, from_ts_ms, to_ts_ms],
+                through=to_ts,
             ):
                 return True, data
         return False, data
@@ -1061,10 +1170,12 @@ class HistoricalBalancesManager:
                     buckets[key] = balance
                 snapshots[ts_ms_to_sec(TimestampMS(day))] = running.copy()
 
+            apply_daily_streams(cursor, from_ts_ms, to_ts_ms, snapshots)
             processing_required = self._has_unprocessed_events(
                 cursor=cursor,
                 where_clause='timestamp <= ?',
                 bindings=[to_ts_ms],
+                through=to_ts,
             )
         data = (list(snapshots), list(snapshots.values())) if snapshots else None
         return processing_required, data
@@ -1074,6 +1185,7 @@ class HistoricalBalancesManager:
             where_clause: str,
             bindings: Sequence[str | TimestampMS],
             cursor: DBCursor | None = None,
+            through: Timestamp | None = None,
     ) -> bool:
         """Return True if events that should have metrics are missing them.
 
@@ -1098,10 +1210,15 @@ class HistoricalBalancesManager:
             )
             if incomplete is not None:
                 return True
+            where_clause = where_clause or '1=1'
             if last_processing_ts is not None:  # events before stale_event_ts were already evaluated  # noqa: E501
                 if stale_value is None:
                     return False
 
+                if stale_stream_metrics(
+                    read_cursor, int(stale_value), through, where_clause, bindings,
+                ):
+                    return True
                 where_clause = f'({where_clause}) AND he.timestamp >= {stale_value}'
 
             exclusions = ' OR '.join(['(he.type = ? AND he.subtype = ?)'] * len(self._neutral_balance_tracking_pairs))  # noqa: E501

@@ -102,6 +102,7 @@ from rotkehlchen.accounting.eigenlayer import (
     EigenpodMove,
     get_accounting_events,
 )
+from rotkehlchen.accounting.streams import has_stream_history, reconcile_streams
 from rotkehlchen.api.websockets.typedefs import (
     HistoricalBalanceProcessingPhase,
     ProgressUpdateSubType,
@@ -180,6 +181,7 @@ from rotkehlchen.history.events.structures.types import (
 )
 from rotkehlchen.history.forks import ASSET_FORKS, fork_replay_start, is_prefork_bch, pending_forks
 from rotkehlchen.history.price import PriceHistorian
+from rotkehlchen.history.streams import is_stream
 from rotkehlchen.locations.chains import location_to_chain
 from rotkehlchen.locations.constants import (
     LOCATION_BITCOIN,
@@ -788,6 +790,13 @@ class _CostBasisPass:
         return price
 
     def _event_price(self, event: HistoryBaseEntry, timestamp: Timestamp) -> Price | None:
+        if is_stream(event):
+            candidates = [(event.asset, timestamp)]
+            if (underlying := (event.extra_data or {}).get('stream_underlying')) is not None:
+                candidates.append((Asset(underlying), timestamp))
+            return next((quote.price for quote in PriceHistorian.get_cached_prices(
+                candidates, self.profit_currency, HOUR_IN_SECONDS,
+            ) if quote is not None), None)
         asset = A_BTC if is_prefork_bch(
             event.location, event.asset.identifier, event.timestamp,
         ) else event.asset
@@ -2242,6 +2251,11 @@ class _CostBasisPass:
             rule: BaseEventSettings | None,
     ) -> bool:
         """Whether an incoming non-swap, non-transfer event realizes taxable income."""
+        if is_stream(event):
+            return (
+                not (event.extra_data or {}).get('provisional') and (rule is None or rule.taxable)
+            )
+
         if isinstance(event, AssetMovement):
             return False
 
@@ -2391,6 +2405,10 @@ class _CostBasisPass:
             basis_per_unit=basis,
             timestamp=timestamp,
             order=self.next_lot_order(),
+            basis_source=(
+                BasisSource.UNPRICED
+                if basis_source == BasisSource.ZERO_COST and is_stream(event) else None
+            ),
             # A standalone transfer may have a price at arrival but no purchase date.
             # Resolving a bridge withdrawal as external income changes its type to RECEIVE.
             acquisition_date_known=not (
@@ -2530,6 +2548,10 @@ class _CostBasisPass:
             result=result,
             pool_proceeds=None if swap_proceeds is None else swap_proceeds.pool_proceeds,
         )
+        if counts_cost_basis and self.lots.has_unpriced_lots and any(
+            entry.lot.basis_source == BasisSource.UNPRICED for entry in result.consumed
+        ):
+            realized_pnl = taxfree_pnl = None
         is_taxable = counts_cost_basis or count_entire_amount_spend
         self.add_row(
             event=event,
@@ -3201,6 +3223,8 @@ class _CostBasisPass:
                     self.borrowing.apply(event)
                     self.receive(event, bucket, timestamp, is_stale, rule)
             else:
+                if is_stream(event) and (event.extra_data or {}).get('provisional'):
+                    rule = None
                 self.spend(event, bucket, timestamp, is_stale, rule)
             return
 
@@ -4432,6 +4456,11 @@ def process_cost_basis(
     failure. The stale marker is kept so the next pass redoes the affected range. The
     ``skip_if_running`` decorator returns None instead when another pass is running.
     """
+    with database.conn.read_ctx() as cursor:
+        streams = has_stream_history(cursor)
+    if streams:
+        with database.user_write() as cursor:
+            reconcile_streams(database, cursor)
     DBHistoryEvents(database).apply_manual_price_changes()
     standalone: dict[str, TimestampMS] = {}
     while True:

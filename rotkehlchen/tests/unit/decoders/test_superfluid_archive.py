@@ -32,6 +32,7 @@ from tools.scripts import capture_superfluid
 if TYPE_CHECKING:
     from rotkehlchen.chain.arbitrum_one.decoding.decoder import ArbitrumOneTransactionDecoder
     from rotkehlchen.db.dbhandler import DBHandler
+    from rotkehlchen.history.events.structures.evm_event import EvmEvent
     from rotkehlchen.types import ChecksumEvmAddress
 
 USDCX: Final = string_to_evm_address('0xFc55F2854e74b4f42D01a6d3DAAC4c52D9dfdcFf')
@@ -75,7 +76,7 @@ def _check_unwrap(
         point: dict[str, Any],
         owner: ChecksumEvmAddress,
         amount: int,
-) -> None:
+) -> tuple[EvmEvent, EvmEvent]:
     """Replay the three redemption logs in a fee-free transaction envelope."""
     assert len(point['logs']) == 3, point['block']
     tx_hash, = {raw['tx'] for raw in point['logs']}
@@ -110,6 +111,7 @@ def _check_unwrap(
     assert returned.amount == redeemed.amount == amount
     assert returned.location_label == redeemed.location_label == owner
     assert returned.counterparty == redeemed.counterparty == CPT_SUPERFLUID
+    return returned, redeemed
 
 
 @pytest.mark.parametrize(('case', 'arbitrum_one_accounts', 'blocks'), [
