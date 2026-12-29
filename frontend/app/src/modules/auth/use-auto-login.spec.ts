@@ -56,6 +56,7 @@ describe('createAutoLogin', () => {
   });
 
   afterEach(() => {
+    vi.unstubAllGlobals();
     scope.stop();
   });
 
@@ -136,6 +137,39 @@ describe('createAutoLogin', () => {
 
     expect(resetSessionBackend).toHaveBeenCalled();
     expect(startAuto).not.toHaveBeenCalled();
+  });
+
+  it('should acknowledge recovery on the login screen without a saved profile', async () => {
+    const rendererRecovered = vi.fn<() => void>();
+    vi.stubGlobal('interop', { isRecovering: () => true, rendererRecovered });
+    scope.run(() => createAutoLogin());
+
+    connect(true);
+    await flushPromises();
+
+    expect(rendererRecovered).toHaveBeenCalledOnce();
+    expect(startAuto).not.toHaveBeenCalled();
+  });
+
+  it('should acknowledge recovery only after the session probe settles', async () => {
+    const rendererRecovered = vi.fn<() => void>();
+    vi.stubGlobal('interop', { isRecovering: () => true, rendererRecovered });
+    let resolveProbe: () => void = () => {};
+    startAuto.mockReturnValue(new Promise<void>((resolve) => {
+      resolveProbe = resolve;
+    }));
+    set(lastLoginRef, 'alice');
+    scope.run(() => createAutoLogin());
+
+    connect(true);
+    await flushPromises();
+    expect(startAuto).toHaveBeenCalledOnce();
+    expect(rendererRecovered).not.toHaveBeenCalled();
+
+    set(controllerStateRef, { kind: 'ready' });
+    resolveProbe();
+    await flushPromises();
+    expect(rendererRecovered).toHaveBeenCalledOnce();
   });
 
   it('should ignore the disconnect transition', async () => {

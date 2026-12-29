@@ -26,7 +26,7 @@ describe('useTaskMonitor', () => {
   let monitor: ReturnType<typeof import('@/modules/core/tasks/use-task-monitor').useTaskMonitor>;
   let store: ReturnType<typeof import('@/modules/core/tasks/use-task-store').useTaskStore>;
 
-  beforeEach(async () => {
+  async function setupMonitor(): Promise<void> {
     vi.resetModules();
     setActivePinia(createCustomPinia());
     vi.clearAllMocks();
@@ -35,6 +35,31 @@ describe('useTaskMonitor', () => {
     const { useTaskMonitor } = await import('@/modules/core/tasks/use-task-monitor');
     store = useTaskStore();
     monitor = useTaskMonitor();
+  }
+
+  beforeEach(setupMonitor);
+
+  it('should poll tasks inherited from a crashed renderer until they finish or disappear', async () => {
+    vi.stubGlobal('interop', { isRecovering: () => true });
+    await setupMonitor();
+    vi.unstubAllGlobals();
+
+    mockQueryTasks.mockResolvedValue({ pending: [41, 42], completed: [43] });
+    await monitor.monitor();
+    expect(get(store.unknownTasks)).toEqual({ 41: expect.any(Number), 42: expect.any(Number), 43: expect.any(Number) });
+    expect(mockQueryTaskResult).not.toHaveBeenCalled();
+
+    store.setUnknownTasks({ 41: 1, 42: 1, 43: 1 });
+    mockQueryTasks.mockResolvedValue({ pending: [41], completed: [43] });
+    await monitor.monitor();
+    expect(get(store.unknownTasks)).toEqual({ 41: 1 });
+    expect(mockQueryTaskResult).toHaveBeenCalledExactlyOnceWith(43);
+
+    mockQueryTasks.mockResolvedValue({ pending: [], completed: [41] });
+    await monitor.monitor();
+    expect(mockQueryTaskResult).toHaveBeenLastCalledWith(41);
+    expect(mockHandleResult).not.toHaveBeenCalled();
+    expect(get(store.hasUnknownTasks)).toBe(false);
   });
 
   it('should do nothing when there are no running tasks', async () => {

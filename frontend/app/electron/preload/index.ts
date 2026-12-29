@@ -19,7 +19,16 @@ if (isDevelopment) {
   });
 }
 
+let recovering: boolean = ipcRenderer.sendSync(IpcCommands.SYNC_RENDERER_RECOVERY);
+
 contextBridge.exposeInMainWorld('interop', {
+  isRecovering: () => recovering,
+  rendererRecovered: () => {
+    if (recovering) {
+      recovering = false;
+      ipcRenderer.send(IpcCommands.RENDERER_RECOVERED);
+    }
+  },
   openUrl: async (url: string) => ipcRenderer.invoke(IpcCommands.INVOKE_OPEN_URL, url),
   closeApp: async () => ipcRenderer.invoke(IpcCommands.INVOKE_CLOSE_APP),
   openDirectory: async (title: string) => ipcRenderer.invoke(IpcCommands.INVOKE_OPEN_DIRECTORY, title),
