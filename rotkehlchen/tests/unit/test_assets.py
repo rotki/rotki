@@ -3,6 +3,7 @@ import shutil
 import threading
 import warnings as test_warnings
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier
@@ -40,6 +41,7 @@ from rotkehlchen.assets.utils import (
     token_raw_value_decimals,
 )
 from rotkehlchen.chain.evm.types import string_to_evm_address
+from rotkehlchen.concurrency import TaskCancelledError
 from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.constants.assets import A_DAI, A_USDT
 from rotkehlchen.constants.misc import GLOBALDB_NAME
@@ -59,7 +61,7 @@ from rotkehlchen.history.data_issues.manager import DataIssuesManager
 from rotkehlchen.locations.constants import LOCATION_ETHEREUM
 from rotkehlchen.tasks.assets import autodetect_spam_assets_in_db
 from rotkehlchen.tasks.manager import should_run_periodic_task
-from rotkehlchen.tests.utils.factories import make_evm_address
+from rotkehlchen.tests.utils.factories import make_evm_address, make_solana_address
 from rotkehlchen.types import (
     SPAM_PROTOCOL,
     CacheType,
@@ -72,7 +74,10 @@ from rotkehlchen.types import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Generator
+
     from rotkehlchen.db.dbhandler import DBHandler
+    from rotkehlchen.db.drivers.sqlite import DBCursor
 
 
 def query_all_asset_data() -> list[AssetData]:
@@ -1218,6 +1223,90 @@ def test_get_or_create_token_read_only_fast_path(
             token_kind=TokenKind.SPL_TOKEN,
         ) == sol_token
         assert edit_mock.call_count == 0
+
+
+def test_cached_token_waits_for_profile_insert(database: DBHandler) -> None:
+    """A concurrent lookup must be safe to use as a foreign key in the user database."""
+    address = make_evm_address()
+    dai = A_DAI.resolve_to_evm_token()
+    published, resume = threading.Event(), threading.Event()
+    user_write = database.user_write
+
+    @contextmanager
+    def pause_before_insert() -> Generator[DBCursor]:
+        published.set()
+        assert resume.wait(timeout=5)
+        with user_write() as cursor:
+            yield cursor
+
+    class ObservedLock(threading.Semaphore):
+        def __enter__(self, blocking: bool = True, timeout: float | None = None) -> bool:
+            if published.is_set():
+                resume.set()
+            return super().__enter__(blocking, timeout)
+
+    with (
+        patch.object(database, 'get_or_create_token_lock', ObservedLock()),
+        patch.object(database, 'user_write', pause_before_insert),
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        creator = pool.submit(
+            get_or_create_evm_token, userdb=database, evm_address=address,
+            chain_id=ChainID.ETHEREUM, name='Palm', symbol='PALM', decimals=18,
+        )
+        try:
+            assert published.wait(timeout=5)
+            assert get_or_create_evm_token(database, dai.evm_address, ChainID.ETHEREUM) == dai
+            assert not resume.is_set()
+            token = get_or_create_evm_token(database, address, ChainID.ETHEREUM)
+            with database.conn.read_ctx() as cursor:
+                assert cursor.execute(
+                    'SELECT identifier FROM assets WHERE identifier=?', (token.identifier,),
+                ).fetchone() == (token.identifier,)
+        finally:
+            resume.set()
+        assert creator.result() == token
+
+
+def test_concurrent_solana_token_discovery(database: DBHandler) -> None:
+    """Another task discovers the token kind while this lookup is waiting for the lock."""
+    address = make_solana_address()
+    lock = database.get_or_create_token_lock
+
+    @contextmanager
+    def finish_discovery() -> Generator[None]:
+        with patch.object(database, 'get_or_create_token_lock', lock):
+            get_or_create_solana_token(database, address, TokenKind.SPL_TOKEN, name='Palm')
+        yield
+
+    with patch.object(database, 'get_or_create_token_lock', finish_discovery()):
+        token = get_or_create_solana_token(database, address)
+    assert token.name == 'Palm'
+
+
+def test_interrupted_token_profile_write(database: DBHandler) -> None:
+    """A cancelled profile transaction must be retried even after another token is created."""
+    with (
+        patch.object(database, 'add_to_ignored_assets', side_effect=TaskCancelledError),
+        pytest.raises(TaskCancelledError),
+    ):
+        get_or_create_evm_token(
+            userdb=database,
+            evm_address=(address := make_evm_address()),
+            chain_id=ChainID.ETHEREUM,
+            name='Palm',
+            symbol='PALM',
+            decimals=18,
+            protocol=SPAM_PROTOCOL,
+        )
+
+    get_or_create_evm_token(database, make_evm_address(), ChainID.ETHEREUM, name='Pine')
+    token = get_or_create_evm_token(database, address, ChainID.ETHEREUM)
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT identifier FROM assets WHERE identifier=?', (token.identifier,),
+        ).fetchone() == (token.identifier,)
+        assert token.identifier in database.get_ignored_asset_ids(cursor)
 
 
 def test_get_or_create_token_concurrent_packaged_recovery(

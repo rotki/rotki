@@ -334,6 +334,9 @@ class DBHandler:
         self.conn: DBConnection = None  # type: ignore
         # Lock to make sure that 2 callers of get_or_create_evm_token do not go in at the same time
         self.get_or_create_token_lock = Semaphore()
+        # A global token can be cached before its profile transaction commits. Keep
+        # interrupted inserts pending so the next lookup retries them under the same lock.
+        self.pending_token_identifiers: set[str] = set()
         self.match_asset_movements_lock = Semaphore()
         self.match_bridge_transactions_lock = Semaphore()
         self.processable_events_cache: LRUCacheWithRemove[
