@@ -317,7 +317,8 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
         Adds the NFTs that are not in it yet. The shown name and image are those of the metadata,
         else those of OpenSea, which only knows part of the NFTs and only answers to users with a
         key, and they are worked out again each time, so that one the metadata no longer has
-        gives way to the one of OpenSea at once. Prices are not touched.
+        gives way to the one of OpenSea at once. Prices are not touched. These cached holdings
+        and names must not advance the last user edit that premium sync compares with the backup.
         """
         with self.db.conn.read_ctx() as cursor:
             balances = self._get_held_balances(cursor)
@@ -372,7 +373,7 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
         if len(new_rows) == 0 and len(changed_rows) == 0:
             return
 
-        with self.db.user_write() as write_cursor:
+        with self.db.conn.write_ctx() as write_cursor:
             write_cursor.executemany(
                 'INSERT OR IGNORE INTO assets(identifier) VALUES(?)',
                 [(x.identifier,) for x in new_rows],
@@ -790,7 +791,7 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
             main_currency=(main_currency := CachedSettings().main_currency),
         )
         usd_rate = ONE if main_currency == A_USD else Inquirer.find_main_currency_price(A_USD)
-        with self.db.user_write() as write_ctx:
+        with self.db.conn.write_ctx() as write_ctx:
             write_ctx.executemany(
                 'UPDATE nfts SET usd_price=? WHERE identifier=?',
                 [(
@@ -937,7 +938,7 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
                     (nft.token_id, _owner_in_id(nft.token_id, owner)) not in fresh_nfts
                 )
             }
-        with self.db.user_write() as write_cursor:
+        with self.db.conn.write_ctx() as write_cursor:
             write_cursor.executemany(
                 'INSERT OR IGNORE INTO assets(identifier) VALUES(?)',
                 [(x,) for x in fresh_nfts_identifiers],

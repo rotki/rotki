@@ -363,12 +363,13 @@ def test_floor_prices_are_not_edits_of_the_user(
 
     ape = _create_token(database)
     hold_nfts_on_chain(database, {_nft_id(ape): TEST_ACC1})
-    nfts._save_held_nfts()
     with database.conn.read_ctx() as cursor:
         last_write = database.get_setting(cursor, 'last_write_ts')
     coingecko.prices[ape.evm_address] = NftFloorPrice(price=FVal(2), asset=A_ETH)
     freezer.tick(HOUR_IN_SECONDS)
     nfts.update_floor_prices(coingecko)  # type: ignore[arg-type]
+    with database.conn.read_ctx() as cursor:
+        assert database.get_setting(cursor, 'last_write_ts') == last_write  # newly detected NFT
     with patch.object(database.conn, 'write_ctx', wraps=database.conn.write_ctx) as write_ctx:
         freezer.tick(DAY_IN_SECONDS)
         nfts.update_floor_prices(coingecko)  # type: ignore[arg-type]
@@ -379,6 +380,8 @@ def test_floor_prices_are_not_edits_of_the_user(
 
     entries = nfts.get_db_nft_balances(NFTFilterQuery.make())['entries']
     assert [(x['price_in_asset'], x['price_source']) for x in entries] == [(FVal(2), 'floor')]
+    with database.conn.read_ctx() as cursor:
+        assert database.get_setting(cursor, 'last_write_ts') == last_write  # sorting price cache
 
 
 @pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1]])

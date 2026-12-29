@@ -1,4 +1,4 @@
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import patch
 
 import pytest
@@ -913,6 +913,7 @@ def test_detection_checks_nfts_of_the_module(
 def test_new_nfts_of_the_module_are_saved(
         blockchain: ChainsAggregator,
         ethereum_accounts: list[ChecksumEvmAddress],
+        freezer: Any,
 ) -> None:
     """The NFTs of the module that are not in the cached balances are saved if they are held,
     keeping the tokens that the address already has. One that is only in the detected tokens was
@@ -948,6 +949,10 @@ def test_new_nfts_of_the_module_are_saved(
         )
 
     hold_nfts_on_chain(db, {f'_nft_{contract}_1': address})
+    with db.conn.read_ctx() as cursor:
+        last_write = db.get_setting(cursor, 'last_write_ts')
+
+    freezer.tick(60)
     with (
         patch(
             'rotkehlchen.chain.evm.tokens.query_owned_erc721_tokens',
@@ -969,6 +974,7 @@ def test_new_nfts_of_the_module_are_saved(
         (address, held), (address, sold), (address, bought_back),
     ]
     with db.conn.read_ctx() as cursor:
+        assert db.get_setting(cursor, 'last_write_ts') == last_write
         detected, _ = db.get_tokens_for_address(
             cursor=cursor,
             address=address,
