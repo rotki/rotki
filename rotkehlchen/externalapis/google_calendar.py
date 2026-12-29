@@ -338,15 +338,18 @@ def _match_legacy_events(
 
         exact: dict[str, list[str]] = {}
         for event_id, candidate in group.items():
-            ids = by_description.get(candidate.get('description', '').strip(), [])
-            if len(ids) == 1 and _event_matches_managed_fields(candidate, payloads[ids[0]]):
-                exact.setdefault(ids[0], []).append(event_id)
+            description = candidate.get('description', '').strip()
+            if (ids := by_description.get(description)) and _event_matches_managed_fields(
+                candidate, payloads[ids[0]],
+            ):
+                exact.setdefault(description, []).append(event_id)
 
-        for sync_id, event_ids in exact.items():
-            if sync_id in remaining:
+        for description, event_ids in exact.items():
+            if len(pending := remaining.intersection(by_description[description])) == 1:
+                sync_id = pending.pop()
                 matches[sync_id] = group[min(event_ids)]
                 remaining.remove(sync_id)
-            # Keep the other copies out of the fallback for a different wallet.
+            # Keep all exact copies out of the fallback, even when their owners are linked.
             for event_id in event_ids:
                 del group[event_id]
 
