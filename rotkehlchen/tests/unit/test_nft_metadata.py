@@ -18,6 +18,7 @@ from rotkehlchen.chain.evm.nft_metadata import (
     get_nft_metadata,
     update_nft_metadata,
 )
+from rotkehlchen.chain.evm.tokens import NftBalancesResult
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.concurrency import wait
 from rotkehlchen.constants import ONE
@@ -689,11 +690,14 @@ def test_gallery_rereads_the_nfts_only_after_new_metadata(
 @pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1, TEST_ACC2]])
 @pytest.mark.parametrize('ethereum_modules', [['nfts']])
 @pytest.mark.parametrize('mocked_current_prices', [{A_ETH: 2000}])
-@pytest.mark.parametrize('opensea_knows_recipient', [False, True])
+@pytest.mark.parametrize(('opensea_knows_recipient', 'cached_recipient'), [
+    (False, True), (True, True), (True, False),
+])
 def test_manual_price_follows_erc1155_transfer(
         blockchain: ChainsAggregator,
         inquirer: Any,  # pylint: disable=unused-argument
         opensea_knows_recipient: bool,
+        cached_recipient: bool,
 ) -> None:
     """A transfer between tracked accounts keeps the user's price for the token."""
     database = blockchain.database
@@ -705,7 +709,8 @@ def test_manual_price_follows_erc1155_transfer(
     nfts.add_nft_with_price(Asset(first), A_ETH, Price(FVal(5)))
 
     hold_nfts_on_chain(database, {first: TEST_ACC1}, amount=FVal(0))
-    hold_nfts_on_chain(database, {second: TEST_ACC2}, amount=FVal(2))
+    if cached_recipient:
+        hold_nfts_on_chain(database, {second: TEST_ACC2}, amount=FVal(2))
     sale = Mock(
         token_identifier=second, collection=None, price_in_asset=ONE,
         price_asset=A_ETH, image_url=None, is_floor_price=False,
@@ -714,6 +719,14 @@ def test_manual_price_follows_erc1155_transfer(
     fresh = {TEST_ACC2: [sale]} if opensea_knows_recipient else {}
     with patch.object(nfts, '_get_all_nft_data', return_value=(fresh, len(fresh))):
         nfts.query_balances([TEST_ACC1, TEST_ACC2])
+
+    if not cached_recipient:
+        # A forced refresh checks new OpenSea entries on chain after saving them.
+        with patch(
+            'rotkehlchen.chain.evm.tokens.query_erc1155_balances',
+            return_value=NftBalancesResult(balances={(TEST_ACC2, token): FVal(2)}, unknown=set()),
+        ):
+            blockchain.ethereum.tokens.save_held_nft_module_tokens([TEST_ACC1, TEST_ACC2])
 
     balances = nfts.get_db_nft_balances(NFTFilterQuery.make())
     assert [(x['id'], x['price_in_asset'], x['manually_input']) for x in balances['entries']] == [

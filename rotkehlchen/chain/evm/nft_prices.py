@@ -25,8 +25,8 @@ NFT_TOKEN_PREFIXES: Final = tuple(
 )
 
 
-def nft_rows_of_token(token_id: str) -> tuple[str, str] | None:
-    """Returns the SQL condition and its binding that match the entries of the NFT module for the
+def nft_rows_of_token(token_id: str) -> tuple[str, tuple[str, ...]] | None:
+    """Returns the SQL condition and its bindings that match the entries of the NFT module for the
     given ERC721 or ERC1155 token. There is one for each owner of an ERC1155 token.
 
     Returns None if the module can't have any entry for it.
@@ -40,8 +40,12 @@ def nft_rows_of_token(token_id: str) -> tuple[str, str] | None:
     address = token_id.rsplit(':', maxsplit=1)[-1].split('/', maxsplit=1)[0]
     nft_id = f'{NFT_DIRECTIVE}{address}_{collectible_id}'
     if token_id.startswith(NFT_TOKEN_PREFIXES[0]):
-        return 'identifier=?', nft_id
-    return 'identifier GLOB ?', f'{nft_id}_*'
+        return 'identifier=?', (nft_id,)
+
+    # Match old lowercase contract addresses without a scan of all NFTs.
+    return '(identifier GLOB ? OR identifier GLOB ?)', (
+        f'{nft_id}_*', f'{NFT_DIRECTIVE}{address.lower()}_{collectible_id}_*',
+    )
 
 
 def delete_nft_token_manual_price(db: DBHandler, token_id: str) -> bool:
@@ -54,7 +58,7 @@ def delete_nft_token_manual_price(db: DBHandler, token_id: str) -> bool:
         write_cursor.execute(
             'UPDATE nfts SET last_price=?, last_price_asset=?, manual_price=0, price_source=NULL '
             f'WHERE manual_price=1 AND {condition[0]}',
-            ('0', A_ETH.identifier, condition[1]),
+            ('0', A_ETH.identifier, *condition[1]),
         )
         return write_cursor.rowcount > 0
 
