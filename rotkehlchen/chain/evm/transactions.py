@@ -1941,14 +1941,13 @@ class EvmTransactions(ABC):  # noqa: B024
                         if topic != ERC20_OR_ERC721_TRANSFER:
                             continue
 
-                        detected_transfers += 1
-                        if action == 'tokennfttx' and not _is_transfer_participant(
-                            topics, action, address_topic,
-                        ):
+                        if len(topics) == 3:
+                            detected_transfers += 1  # include earlier ERC20 transfers to others
+                        if not _is_transfer_participant(topics, action, address_topic):
                             continue
 
                         log_address = deserialize_evm_address(log_entry['address'])
-                        is_erc721 = len(topics) == 4  # only they index the amount/id
+                        is_erc721 = action == 'tokennfttx'
                         identifier = evm_address_to_identifier(
                             address=log_address,
                             chain_id=self.evm_inquirer.chain_id,
@@ -1961,7 +1960,7 @@ class EvmTransactions(ABC):  # noqa: B024
                         try:
                             token = EvmToken(identifier)
                         except UnknownAsset:
-                            if action == 'tokennfttx':
+                            if is_erc721:
                                 if not self._is_spam_nft_receipt(
                                     address=log_address,
                                     token_kind=TokenKind.ERC721,
@@ -1972,11 +1971,14 @@ class EvmTransactions(ABC):  # noqa: B024
 
                                 continue
 
-                            # Count the remaining transfers only until the multisend threshold.
+                            if detected_transfers > MULTISEND_SPAM_THRESHOLD:
+                                break
+
+                            # Stop counting ERC20 transfers at the multisend threshold.
                             for following_log_entry in logs:
                                 if (
-                                    len(following_log_entry['topics']) == 0 or
-                                    hexstring_to_bytes(following_log_entry['topics'][0]) != ERC20_OR_ERC721_TRANSFER  # noqa: E501
+                                    len(following_topics := following_log_entry['topics']) != 3 or
+                                    hexstring_to_bytes(following_topics[0]) != ERC20_OR_ERC721_TRANSFER  # noqa: E501
                                 ):
                                     continue
 

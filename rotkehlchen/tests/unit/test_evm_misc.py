@@ -70,7 +70,7 @@ from rotkehlchen.types import (
 from rotkehlchen.utils.misc import address_to_bytes32
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Iterable, Iterator, Sequence
 
     from rotkehlchen.chain.aggregator import ChainsAggregator
     from rotkehlchen.chain.ethereum.manager import EthereumManager
@@ -501,6 +501,25 @@ def test_spam_receipt_batching(
     assert [call.args[0] for call in single.call_args_list] == [hashes[i] for i in single_indices]
 
 
+def _is_spammed_by_erc20(
+        manager: EthereumManager,
+        address: ChecksumEvmAddress,
+        logs: Iterable[dict[str, Any]],
+) -> bool:
+    inquirer = manager.node_inquirer
+    tx_hash = make_evm_tx_hash()
+    with (
+        patch.object(inquirer, 'get_blocknumber_by_time', return_value=1),
+        patch.object(inquirer, 'get_token_transaction_hashes', return_value=[[tx_hash]]),
+        patch.object(inquirer, 'get_transaction_receipt', return_value={'logs': logs}),
+    ):
+        return manager.transactions._has_only_spam_transfers(
+            address=address,
+            action='tokentx',
+            end_ts=Timestamp(1700000000),
+        )
+
+
 @pytest.mark.parametrize(('token_transfers', 'only_spam'), [
     (0, True),
     (MULTISEND_SPAM_THRESHOLD, False),
@@ -512,24 +531,60 @@ def test_spam_check_ignores_eip7708_logs(
         only_spam: bool,
 ) -> None:
     """ETH logs neither establish token activity nor count towards the multisend threshold."""
-    inquirer = ethereum_manager.node_inquirer
     transfer = _erc20_transfer_log(address := make_evm_address())
     system_log = dict(transfer, address=str(SYSTEM_ADDRESS).lower())
     logs = iter([transfer] * token_transfers + [system_log])
-    tx_hash = make_evm_tx_hash()
-    with (
-        patch.object(inquirer, 'get_blocknumber_by_time', return_value=1),
-        patch.object(inquirer, 'get_token_transaction_hashes', return_value=[[tx_hash]]),
-        patch.object(inquirer, 'get_transaction_receipt', return_value={'logs': logs}),
-    ):
-        assert ethereum_manager.transactions._has_only_spam_transfers(
-            address=address,
-            action='tokentx',
-            end_ts=Timestamp(1700000000),
-        ) is only_spam
+    assert _is_spammed_by_erc20(ethereum_manager, address, logs) is only_spam
 
     # Once the threshold is exceeded the rest of the receipt should stay unread.
     assert list(logs) == ([system_log] if token_transfers > MULTISEND_SPAM_THRESHOLD else [])
+
+
+@pytest.mark.parametrize('nft', [False, True])
+def test_spam_check_ignores_other_wallets(ethereum_manager: EthereumManager, nft: bool) -> None:
+    """An ignored ERC20 and another wallet's transfer do not establish activity."""
+    inquirer = ethereum_manager.node_inquirer
+    ignored = _erc20_transfer_log(account := make_evm_address())
+    other = _erc20_transfer_log(make_evm_address())
+    if nft:
+        other['topics'].append('0x' + address_to_bytes32(account).hex())
+
+    with inquirer.database.user_write() as cursor:
+        inquirer.database.ignore_multiple_assets(cursor, [f'eip155:1/erc20:{ignored["address"]}'])
+
+    assert _is_spammed_by_erc20(ethereum_manager, account, [ignored, other]) is True
+
+
+@pytest.mark.parametrize(('count', 'spam'), [
+    (MULTISEND_SPAM_THRESHOLD, False),
+    (MULTISEND_SPAM_THRESHOLD + 1, True),
+])
+def test_spam_check_mixed_transfers(
+        ethereum_manager: EthereumManager,
+        count: int,
+        spam: bool,
+) -> None:
+    """Only ERC20 transfers count towards the ERC20 threshold, even if ours is last."""
+    transfer = _erc20_transfer_log(account := make_evm_address())
+    other = _erc20_transfer_log(make_evm_address())
+    other['address'] = transfer['address']
+    nft = _erc20_transfer_log(make_evm_address())
+    nft['topics'].append('0x' + '00' * 32)
+    logs = [nft, *([other] * (count - 1)), transfer, nft]
+    assert _is_spammed_by_erc20(ethereum_manager, account, logs) is spam
+
+
+def test_spam_check_invalid_single_topic(ethereum_inquirer: EthereumInquirer) -> None:
+    """A malformed individual receipt must be retried before recording the scan."""
+    transfer = _erc20_transfer_log(make_evm_address())
+    transfer['topics'][2] = None
+    with (
+        patch.object(
+            ethereum_inquirer, '_get_transaction_receipt', return_value={'logs': [transfer]},
+        ),
+        pytest.raises(RemoteError, match='Invalid or removed log'),
+    ):
+        ethereum_inquirer._get_spam_check_receipt(None, make_evm_tx_hash(), True)
 
 
 def test_spam_receipt_batch_nft_topics() -> None:
