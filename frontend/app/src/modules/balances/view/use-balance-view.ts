@@ -9,11 +9,11 @@ import { BALANCE_VIEW_QUERY, BalanceView } from '@/modules/balances/view/balance
 import { usePremium } from '@/modules/premium/use-premium';
 
 interface UseBalanceViewReturn {
-  /** The history view can be offered: the user has premium. */
+  /** Whether the user has premium access to the history view. */
   readonly available: ComputedRef<boolean>;
   /** The page shows history-derived balances. */
   readonly isHistory: ComputedRef<boolean>;
-  /** History-derived balances exist to show; until then the history view cannot be picked. */
+  /** Whether a processed balance snapshot is available, even after the last sale. */
   readonly historyReady: ComputedRef<boolean>;
   readonly view: ComputedRef<BalanceView>;
   readonly setView: (view: BalanceView) => Promise<void>;
@@ -23,11 +23,8 @@ interface UseBalanceViewReturn {
  * The balance view of the current page, read from and written to its route query.
  *
  * @remarks
- * The current history-derived balances are premium-only, so the view is only offered to premium
- * users; a `view=history` query without premium reads as queried, as does one before history has
- * been processed, so the page never shows an empty snapshot as a portfolio worth nothing. While the
- * view is available the snapshot is loaded once, which the comparison lines need even in the
- * queried view.
+ * A `view=history` query falls back to queried balances without premium access or processed
+ * history. Premium users need the snapshot even in the queried view for comparisons.
  */
 export function useBalanceView(): UseBalanceViewReturn {
   const route = useRoute();

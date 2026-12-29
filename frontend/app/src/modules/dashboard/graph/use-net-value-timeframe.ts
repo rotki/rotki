@@ -1,9 +1,9 @@
-import type { NetValueZoomRange } from '@/modules/dashboard/graph/net-value-stats';
 import type { NetValueChartData } from '@/modules/dashboard/graph/types';
-import { assert, TimeFramePeriod, TimeFramePersist, timeframes, type TimeFrameSetting, TimeUnit } from '@rotki/common';
+import { assert, type BigNumber, TimeFramePeriod, TimeFramePersist, timeframes, type TimeFrameSetting, TimeUnit } from '@rotki/common';
 import { get, set } from '@vueuse/shared';
 import dayjs from 'dayjs';
-import { computed, type ComputedRef, onMounted, type Ref, watch } from 'vue';
+import { computed, type ComputedRef, onMounted, type Ref, ref, watch } from 'vue';
+import { computeNetValueDelta, netValueChangePercent, type NetValueZoomRange } from '@/modules/dashboard/graph/net-value-stats';
 import { usePremium } from '@/modules/premium/use-premium';
 import { useSettingsRepo } from '@/modules/settings/settings-repo';
 import { isPeriodAllowed } from '@/modules/settings/settings-utils';
@@ -12,15 +12,18 @@ import { useSettingsOperations } from '@/modules/settings/use-settings-operation
 import { useStatisticsStore } from '@/modules/statistics/use-statistics-store';
 
 interface UseNetValueTimeframeOptions {
-  /** The chart's zoom window, cleared whenever the timeframe changes. */
-  readonly zoomRange: Ref<NetValueZoomRange | undefined>;
   /** Runs after a new timeframe is put in the session and before it is persisted, e.g. to reset the chart zoom. */
   readonly onTimeframeChange?: () => void;
 }
 
 interface UseNetValueTimeframeReturn {
+  readonly balanceDelta: ComputedRef<BigNumber>;
+  readonly modelZoomRange: Ref<NetValueZoomRange | undefined>;
+  readonly percentage: ComputedRef<string>;
   readonly timeframe: Readonly<Ref<SettingValue<'timeframe'>>>;
   readonly visibleTimeframes: Readonly<Ref<SettingValue<'visibleTimeframes'>>>;
+  /** Historical balances are grouped by UTC day, while snapshots use the local day. */
+  readonly startingDate: ComputedRef<number>;
   readonly timeframeData: ComputedRef<NetValueChartData>;
   readonly setTimeframe: (value: TimeFrameSetting) => Promise<void>;
 }
@@ -30,25 +33,28 @@ interface UseNetValueTimeframeReturn {
  * handler that switches it, and the guard that drops a premium-only period for non-premium users.
  */
 export function useNetValueTimeframe(options: UseNetValueTimeframeOptions): UseNetValueTimeframeReturn {
-  const { onTimeframeChange, zoomRange } = options;
+  const { onTimeframeChange } = options;
+  const modelZoomRange = ref<NetValueZoomRange>();
 
   const settingsRepo = useSettingsRepo();
-  const { getNetValue } = useStatisticsStore();
+  const statistics = useStatisticsStore();
   const timeframe = useSetting('timeframe');
   const visibleTimeframes = useSetting('visibleTimeframes');
   const premium = usePremium();
   const { updateFrontendSetting } = useSettingsOperations();
 
-  const allTimeframes = computed(() =>
-    timeframes((unit, amount) => dayjs().subtract(amount, unit).startOf(TimeUnit.DAY).unix()),
-  );
+  const snapshots = timeframes((unit, amount) => dayjs().subtract(amount, unit).startOf(TimeUnit.DAY).unix());
+  const history = timeframes((unit, amount) => dayjs.utc().subtract(amount, unit).startOf(TimeUnit.DAY).unix());
+  const startingDate = computed<number>(() => history[get(timeframe)].startingDate());
+  const timeframeData = computed<NetValueChartData>(() => statistics.getNetValue(snapshots[get(timeframe)].startingDate()));
 
-  const timeframeData = computed<NetValueChartData>(() => {
-    const all = get(allTimeframes);
-    const selection = get(timeframe);
-    const startingDate = all[selection].startingDate();
-    return getNetValue(startingDate);
+  const stats = computed(() => {
+    const { data, times } = get(timeframeData);
+    return computeNetValueDelta(data, times, statistics.totalNetWorth, get(modelZoomRange));
   });
+
+  const balanceDelta = computed<BigNumber>(() => get(stats).balanceDelta);
+  const percentage = computed<string>(() => netValueChangePercent(get(stats)));
 
   async function setTimeframe(value: TimeFrameSetting): Promise<void> {
     assert(value !== TimeFramePersist.REMEMBER);
@@ -63,7 +69,7 @@ export function useNetValueTimeframe(options: UseNetValueTimeframeOptions): UseN
    * alone across routine balance refreshes.
    */
   function clearZoomForNewTimeframe(): void {
-    set(zoomRange, undefined);
+    set(modelZoomRange, undefined);
   }
 
   watch(timeframe, clearZoomForNewTimeframe);
@@ -74,7 +80,11 @@ export function useNetValueTimeframe(options: UseNetValueTimeframeOptions): UseN
   });
 
   return {
+    balanceDelta,
+    modelZoomRange,
+    percentage,
     setTimeframe,
+    startingDate,
     timeframe,
     timeframeData,
     visibleTimeframes,

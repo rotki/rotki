@@ -1,31 +1,19 @@
-import type { HistoricalBalanceEntry } from '@/modules/history/balances/types';
+import type { CurrentHistoricalBalancesResponse, HistoricalBalanceEntry } from '@/modules/history/balances/types';
 import { get, set } from '@vueuse/shared';
 import { acceptHMRUpdate, defineStore } from 'pinia';
 import { computed, type ComputedRef, type Ref, ref, type ShallowRef, shallowRef } from 'vue';
 
-interface HistoricalSnapshot {
-  entries: HistoricalBalanceEntry[];
-  processingRequired: boolean;
-  stale: boolean;
-}
-
 interface UseHistoricalSnapshotStoreReturn {
-  entries: ShallowRef<HistoricalBalanceEntry[]>;
+  snapshot: ShallowRef<CurrentHistoricalBalancesResponse | undefined>;
+  entries: ComputedRef<HistoricalBalanceEntry[]>;
   loading: Ref<boolean>;
   error: Ref<string | undefined>;
-  processingRequired: Ref<boolean>;
-  stale: Ref<boolean>;
-  loaded: Ref<boolean>;
-  /**
-   * The snapshot holds history-derived balances to show.
-   *
-   * @remarks
-   * An empty snapshot means history was never processed, or there are no history events at all;
-   * reading it as a portfolio worth nothing would be wrong, so the history view and every
-   * comparison wait for this.
-   */
+  processingRequired: ComputedRef<boolean>;
+  stale: ComputedRef<boolean>;
+  loaded: ComputedRef<boolean>;
+  /** An empty snapshot is meaningful only if the backend confirms processed history. */
   hasData: ComputedRef<boolean>;
-  setSnapshot: (snapshot: HistoricalSnapshot) => void;
+  setSnapshot: (snapshot: CurrentHistoricalBalancesResponse) => void;
   setLoading: (loading: boolean) => void;
   setError: (error: string | undefined) => void;
 }
@@ -39,20 +27,18 @@ interface UseHistoricalSnapshotStoreReturn {
  * outside a page that opted in can be switched by it.
  */
 export const useHistoricalSnapshotStore = defineStore('balances/historical-snapshot', (): UseHistoricalSnapshotStoreReturn => {
-  const entries = shallowRef<HistoricalBalanceEntry[]>([]);
+  const snapshot = shallowRef<CurrentHistoricalBalancesResponse>();
   const loading = ref<boolean>(false);
   const error = ref<string>();
-  const processingRequired = ref<boolean>(false);
-  const stale = ref<boolean>(false);
-  const loaded = ref<boolean>(false);
 
-  const hasData = computed<boolean>(() => get(loaded) && get(entries).length > 0);
+  const entries = computed<HistoricalBalanceEntry[]>(() => get(snapshot)?.entries ?? []);
+  const processingRequired = computed<boolean>(() => get(snapshot)?.processingRequired ?? false);
+  const stale = computed<boolean>(() => get(snapshot)?.stale ?? false);
+  const loaded = computed<boolean>(() => get(snapshot) !== undefined);
+  const hasData = computed<boolean>(() => get(entries).length > 0 || get(snapshot)?.hasHistory === true);
 
-  function setSnapshot(snapshot: HistoricalSnapshot): void {
-    set(entries, snapshot.entries);
-    set(processingRequired, snapshot.processingRequired);
-    set(stale, snapshot.stale);
-    set(loaded, true);
+  function setSnapshot(value: CurrentHistoricalBalancesResponse): void {
+    set(snapshot, value);
   }
 
   function setLoading(value: boolean): void {
@@ -73,6 +59,7 @@ export const useHistoricalSnapshotStore = defineStore('balances/historical-snaps
     setError,
     setLoading,
     setSnapshot,
+    snapshot,
     stale,
   };
 });

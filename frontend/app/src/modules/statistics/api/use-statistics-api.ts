@@ -9,8 +9,10 @@ import {
 import { isDefined } from '@vueuse/core';
 import { api } from '@/modules/core/api/rotki-api';
 import { type PendingTask, PendingTaskSchema } from '@/modules/core/tasks/types';
+import { HistoricalNetValue } from '@/modules/statistics/net-worth/historical-net-value';
 
 interface UseStatisticsApiReturn {
+  queryHistoricalNetValue: (fromTimestamp: number, toTimestamp: number) => Promise<HistoricalNetValue>;
   queryNetValueData: (includeNfts: boolean) => Promise<NetValue>;
   queryTimedBalancesData: (asset: string, fromTimestamp: number, toTimestamp: number, collectionId?: number) => Promise<TimedBalances>;
   queryTimedHistoricalBalancesData: (asset: string, fromTimestamp: number, toTimestamp: number, collectionId?: number) => Promise<TimedAssetHistoricalBalances>;
@@ -21,6 +23,16 @@ interface UseStatisticsApiReturn {
 }
 
 export function useStatisticsApi(): UseStatisticsApiReturn {
+  const queryHistoricalNetValue = async (fromTimestamp: number, toTimestamp: number): Promise<HistoricalNetValue> => {
+    const response = await api.post<HistoricalNetValue>('/balances/historical/netvalue', {
+      changesOnly: true,
+      fromTimestamp,
+      toTimestamp,
+    }, { skipCamelCaseKeys: ['debts', 'values'] });
+
+    return HistoricalNetValue.parse(response);
+  };
+
   const queryNetValueData = async (includeNfts: boolean): Promise<NetValue> => {
     const response = await api.get<NetValue>('/statistics/netvalue', {
       query: { includeNfts },
@@ -88,6 +100,7 @@ export function useStatisticsApi(): UseStatisticsApiReturn {
 
   return {
     queryHistoricalAssetPrices,
+    queryHistoricalNetValue,
     queryLatestAssetValueDistribution,
     queryLatestLocationValueDistribution,
     queryNetValueData,

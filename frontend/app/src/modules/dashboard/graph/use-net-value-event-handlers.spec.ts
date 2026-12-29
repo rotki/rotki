@@ -175,6 +175,25 @@ describe('useNetValueEventHandlers', () => {
     unmount();
   });
 
+  it('should date the last history point, hide unpriced values and leave the snapshot editor disabled', () => {
+    set(chartData, {
+      data: [bigNumberify(10), bigNumberify(0), bigNumberify(0)],
+      historical: true,
+      missingValues: [false, true, false],
+      snapshotCount: 0,
+      times: [1, 2, 3],
+    });
+    const { setupChartEventHandlers, tooltipData } = setupHarness();
+    setupChartEventHandlers();
+    fake.handlers.get('updateAxisPointer')?.({ axesInfo: [{ value: 3000 }], dataIndex: 2 });
+    expect(get(tooltipData)).toMatchObject({ currentBalance: false, timestamp: 3000, value: bigNumberify(0), visible: true });
+
+    fake.handlers.get('updateAxisPointer')?.({ axesInfo: [{ value: 2000 }], dataIndex: 1 });
+    expect(get(tooltipData).visible).toBe(false);
+    expect(containerHandlers.has('click')).toBe(false);
+    expect(fake.handlers.has('datazoom')).toBe(true);
+  });
+
   it('should flip the tooltip position near the container edges', () => {
     const { setupChartEventHandlers, tooltipData, unmount } = setupHarness();
     setupChartEventHandlers();

@@ -65,6 +65,9 @@ watchImmediate(chartOption, () => {
 
 /** The hovered point's index in `chartData`; the axis pointer snaps to a point, so times match. */
 const hoveredIndex = computed<number>(() => chartData.times.indexOf(Math.round(get(tooltipData).timestamp / 1000)));
+const calendarDate = computed<string | undefined>(() => chartData.historical
+  ? new Date(get(tooltipData).timestamp).toISOString().slice(0, 10)
+  : undefined);
 const hoveredEstimated = computed<boolean>(() => chartData.estimated?.[get(hoveredIndex)] === true);
 /** When the stand-in rate of the hovered point was quoted; undefined when it is today's rate. */
 const hoveredRateTime = computed<number | undefined>(() => chartData.rateTimes?.[get(hoveredIndex)]);
@@ -96,6 +99,8 @@ defineExpose({ resetZoom });
       <DateDisplay
         v-if="!tooltipData.currentBalance"
         :timestamp="tooltipData.timestamp"
+        :calendar-date="calendarDate"
+        :no-time="chartData.historical"
         milliseconds
       />
       <template v-else>
@@ -136,9 +141,9 @@ defineExpose({ resetZoom });
         class="text-rui-text-secondary text-xs mt-1"
         data-testid="net-worth-chart-tooltip-estimated"
       >
-        {{ t('net_worth_chart.estimated_today') }}
+        {{ chartData.historical ? t('net_worth_chart.partial_value') : t('net_worth_chart.estimated_today') }}
       </div>
     </template>
   </NewGraphTooltipWrapper>
-  <NetValueRateStatus />
+  <NetValueRateStatus v-if="!chartData.historical" />
 </template>

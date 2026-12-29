@@ -115,6 +115,16 @@ describe('balanceViewPanel', () => {
     expect(h.setView).toHaveBeenCalledExactlyOnceWith('history');
   });
 
+  it('should allow selecting history when processed balances have returned to zero', async () => {
+    useHistoricalSnapshotStore().setSnapshot({ entries: [], hasHistory: true, processingRequired: false, stale: false });
+    const panel = mountPanel();
+
+    await panel.get('[data-testid="balance-view-history"]').trigger('click');
+
+    expect(h.setView).toHaveBeenCalledExactlyOnceWith('history');
+    expect(panel.find('[data-testid="balance-view-panel-no-events"]').exists()).toBe(false);
+  });
+
   it('should describe both views in one cell, showing the selected one, so the panel keeps its height', () => {
     const description = mountPanel().get('[data-testid="balance-view-panel-description"]');
     const [queried, history] = description.findAll('span');
