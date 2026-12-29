@@ -1,6 +1,7 @@
 from contextlib import ExitStack
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Literal
+from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
@@ -10,6 +11,7 @@ from rotkehlchen.accounting.structures.balance import Balance, BalanceType
 from rotkehlchen.assets.asset import Asset, CustomAsset, EvmToken, HyperliquidToken
 from rotkehlchen.assets.resolver import AssetResolver
 from rotkehlchen.assets.types import AssetFlag, AssetType
+from rotkehlchen.assets.utils import get_or_create_evm_token
 from rotkehlchen.balances.manual import ManuallyTrackedBalance
 from rotkehlchen.chain.evm.constants import (
     LAST_SPAM_ERC1155_TXS_CACHE,
@@ -25,6 +27,7 @@ from rotkehlchen.constants.resolver import (
 from rotkehlchen.db.cache import DBCacheDynamic, DBCacheStatic
 from rotkehlchen.db.custom_assets import DBCustomAssets
 from rotkehlchen.db.history_events import DBHistoryEvents
+from rotkehlchen.errors.misc import TokenQueryFailed
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.cache import (
     globaldb_get_general_cache_values,
@@ -396,6 +399,35 @@ def test_get_assets_mappings(rotkehlchen_api_server: APIServer) -> None:
     assert all(identifier in {'BTC', 'TRY'} for identifier in assets)
 
 
+def test_unmark_spam_nft_when_node_is_unreachable(rotkehlchen_api_server: APIServer) -> None:
+    """An unavailable node must not prevent the user from restoring an ignored collectible."""
+    rotki = rotkehlchen_api_server.rest_api.rotkehlchen
+    nft = get_or_create_evm_token(
+        userdb=rotki.data.db,
+        evm_address=make_evm_address(),
+        chain_id=ChainID.ETHEREUM,
+        token_kind=TokenKind.ERC1155,
+        collectible_id='1',
+        protocol=SPAM_PROTOCOL,
+    )
+    with patch.object(
+        rotki.chains_aggregator.ethereum.node_inquirer,
+        'get_erc721_contract_info',
+        side_effect=TokenQueryFailed('no node'),
+    ) as query:
+        assert_proper_response(requests.delete(
+            api_url_for(rotkehlchen_api_server, 'spamtokenresource'),
+            json={'token': nft.identifier},
+        ))
+    query.assert_called_once_with(nft.evm_address)
+    restored = GlobalDBHandler.get_evm_token_by_identifier(nft.identifier)
+    assert restored is not None
+    assert restored.protocol is None
+    assert restored.name == nft.identifier
+    with rotki.data.db.conn.read_ctx() as cursor:
+        assert nft.identifier not in rotki.data.db.get_ignored_asset_ids(cursor)
+
+
 @pytest.mark.parametrize(('method', 'endpoint'), [
     ('post', 'falsepositivespamtokenresource'),
     ('delete', 'spamtokenresource'),
@@ -420,20 +452,18 @@ def test_unmarking_spam_nft_resets_ranges(
     other ranges, timestamps and chains are kept.
     """
     db = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
-    nft = EvmToken.initialize(
-        address=make_evm_address(),
+    nft = get_or_create_evm_token(
+        userdb=db,
+        evm_address=make_evm_address(),
         chain_id=ChainID.ETHEREUM,
         token_kind=token_kind,
         collectible_id='1',
-        name='NFT',
-        symbol='NFT',
         decimals=0,
         protocol=SPAM_PROTOCOL,
     )
-    globaldb.add_asset(nft)
+    assert nft.name == nft.identifier
     address = make_evm_address()
     with db.user_write() as write_cursor:
-        db.add_asset_identifiers(write_cursor, [nft.identifier])
         write_cursor.executemany(
             'INSERT INTO used_query_ranges(name, start_ts, end_ts) VALUES(?, 0, 1)',
             [(f'{name}_{address}',) for name in (
@@ -454,11 +484,19 @@ def test_unmarking_spam_nft_resets_ranges(
                 account_id=address,
             )
 
-    assert_proper_response(requests.request(
-        method=method,
-        url=api_url_for(rotkehlchen_api_server, endpoint),
-        json={'token': nft.identifier},
-    ))
+    with patch.object(
+        rotkehlchen_api_server.rest_api.rotkehlchen.chains_aggregator.ethereum.node_inquirer,
+        'get_erc721_contract_info',
+        return_value={'name': 'Game items', 'symbol': 'ITEM'},
+    ):
+        assert_proper_response(requests.request(
+            method=method,
+            url=api_url_for(rotkehlchen_api_server, endpoint),
+            json={'token': nft.identifier},
+        ))
+    restored = globaldb.get_evm_token_by_identifier(nft.identifier)
+    assert restored is not None
+    assert (restored.name, restored.symbol, restored.protocol) == ('Game items', 'ITEM', None)
     with db.conn.read_ctx() as cursor:
         assert {row[0] for row in cursor.execute(
             'SELECT name FROM used_query_ranges WHERE name LIKE ?', (f'%{address}',),
