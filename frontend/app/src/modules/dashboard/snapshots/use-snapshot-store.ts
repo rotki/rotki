@@ -1,9 +1,11 @@
 import type { Snapshot } from '@/modules/dashboard/snapshots';
 import { acceptHMRUpdate, defineStore, storeToRefs } from 'pinia';
 import { watch } from 'vue';
+import { isNft } from '@/modules/assets/nft-utils';
 import { useAssetsStore } from '@/modules/assets/use-assets-store';
 import { toSnapshotPayload } from '@/modules/dashboard/snapshots/utils/snapshot-math';
 import { useSnapshotApi } from '@/modules/settings/api/use-snapshot-api';
+import { useStatisticsStore } from '@/modules/statistics/use-statistics-store';
 
 /**
  * Owns snapshot detail I/O for the Snapshot Manager: fetch (with a small
@@ -14,6 +16,8 @@ import { useSnapshotApi } from '@/modules/settings/api/use-snapshot-api';
 export const useSnapshotStore = defineStore('snapshots', () => {
   const { deleteSnapshot, getSnapshotData, updateSnapshotData } = useSnapshotApi();
   const { ignoredAssets } = storeToRefs(useAssetsStore());
+  const { netValue } = storeToRefs(useStatisticsStore());
+  let exclusionRevision = 0;
 
   /**
    * Deliberately a plain map rather than reactive state: a caller is handed either a fresh fetch or
@@ -26,14 +30,19 @@ export const useSnapshotStore = defineStore('snapshots', () => {
     if (!refresh && cached)
       return cached;
 
+    const revision = exclusionRevision;
     const data = await getSnapshotData(timestamp);
+    if (revision !== exclusionRevision)
+      return fetchSnapshot(timestamp);
+
     cache.set(timestamp, data);
     return data;
   }
 
   async function persist(timestamp: number, snapshot: Snapshot): Promise<boolean> {
+    const revision = exclusionRevision;
     const success = await updateSnapshotData(timestamp, toSnapshotPayload(snapshot));
-    if (success)
+    if (success && revision === exclusionRevision)
       cache.set(timestamp, snapshot);
     return success;
   }
@@ -52,7 +61,13 @@ export const useSnapshotStore = defineStore('snapshots', () => {
       cache.delete(timestamp);
   }
 
-  watch(ignoredAssets, () => invalidate(), { flush: 'sync' });
+  // A new ERC1155 co-owner can change which tokens the graph excludes without an ignore edit.
+  watch([ignoredAssets, netValue], ([ignored], [previous]) => {
+    if (ignored !== previous || ignored.some(isNft)) {
+      exclusionRevision++;
+      invalidate();
+    }
+  }, { flush: 'sync' });
 
   return {
     fetchSnapshot,

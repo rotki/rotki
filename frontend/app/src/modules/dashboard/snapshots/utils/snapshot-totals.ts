@@ -79,14 +79,19 @@ export function listedNetWorth(
   snapshot: Snapshot,
   { includeNfts, isIgnored }: { includeNfts: boolean; isIgnored: (identifier: string) => boolean },
 ): ListedNetWorth {
-  const ignored = bigNumberSum(snapshot.balancesSnapshot.map(item =>
-    isIgnored(item.assetIdentifier) ? signedUsdValue(item) : Zero,
-  ));
-  const nfts = includeNfts
-    ? Zero
-    : bigNumberSum(snapshot.balancesSnapshot.map(item =>
-        isCollectible(item.assetIdentifier) && !isIgnored(item.assetIdentifier) ? signedUsdValue(item) : Zero,
-      ));
+  let ignored = Zero;
+  let nfts = Zero;
+  for (const item of snapshot.balancesSnapshot) {
+    // Imported non-finite prices do not contribute to the graph's exclusions.
+    if (!item.usdValue.isFinite())
+      continue;
+
+    if (isIgnored(item.assetIdentifier))
+      ignored = ignored.plus(signedUsdValue(item));
+    else if (!includeNfts && isCollectible(item.assetIdentifier))
+      nfts = nfts.plus(signedUsdValue(item));
+  }
+
   const value = getTotalValue(snapshot.locationDataSnapshot).minus(ignored).minus(nfts);
   return { ignored, nfts, value };
 }
