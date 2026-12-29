@@ -1,5 +1,5 @@
 import type { ActionStatus } from '@/modules/core/common/action';
-import { promiseTimeout } from '@vueuse/core';
+import { createEventHook, promiseTimeout } from '@vueuse/core';
 import { get, set } from '@vueuse/shared';
 import { storeToRefs } from 'pinia';
 import { finishTransition, markLogout } from '@/modules/auth/renderer-session';
@@ -62,6 +62,10 @@ function cancelInFlightRequests(): void {
 /** The logout in progress, so a second call joins it instead of tearing the session down twice. */
 let activeLogout: Promise<void> | undefined;
 
+const logoutCompleted = createEventHook<void>();
+
+export const onLogoutCompleted = logoutCompleted.on;
+
 export function useLogout(): UseLogoutReturn {
   const { navigateToUserLogin } = useAppNavigation();
   const { logged, username } = storeToRefs(useSessionAuthStore());
@@ -109,11 +113,11 @@ export function useLogout(): UseLogoutReturn {
     await promiseTimeout(DOM_TEARDOWN_MS);
     resetTray();
 
-    let backendLoggedOut = false;
+    let completed = false;
     try {
       if (!options.skipBackendCall)
         await callLogout(user);
-      backendLoggedOut = true;
+      completed = true;
     }
     catch (error: unknown) {
       logger.error(error);
@@ -122,16 +126,20 @@ export function useLogout(): UseLogoutReturn {
 
     try {
       await resetMcpSession();
-      if (backendLoggedOut)
+      if (completed)
         finishTransition();
     }
     catch (error: unknown) {
+      completed = false;
       logger.error(error);
       showErrorMessage('MCP logout failed', getErrorMessage(error), SESSIONLESS);
     }
 
-    if (navigate)
+    if (navigate) {
       await navigateToUserLogin();
+      if (completed)
+        await logoutCompleted.trigger();
+    }
   };
 
   const logout = async (navigate: boolean = true, options: LogoutOptions = {}): Promise<void> => {
