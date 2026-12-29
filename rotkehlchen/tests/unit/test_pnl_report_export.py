@@ -54,6 +54,7 @@ from rotkehlchen.chain.ethereum.modules.harvest_finance.constants import (
 )
 from rotkehlchen.chain.evm.accounting.structures import TxAccountingTreatment
 from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V2
+from rotkehlchen.chain.evm.decoding.across.constants import CPT_ACROSS
 from rotkehlchen.chain.evm.decoding.thegraph.constants import CPT_THEGRAPH
 from rotkehlchen.chain.solana.rpc import Signature
 from rotkehlchen.constants import ZERO
@@ -81,7 +82,16 @@ from rotkehlchen.history.events.structures.eth2 import EthDepositEvent, EthWithd
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.history.events.structures.swap import SwapEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
-from rotkehlchen.locations.constants import LOCATION_ETHEREUM, LOCATION_KRAKEN
+from rotkehlchen.locations.constants import (
+    LOCATION_ARBITRUM_ONE,
+    LOCATION_ETHEREUM,
+    LOCATION_KRAKEN,
+)
+from rotkehlchen.tasks.bridges import (
+    match_bridge_transactions,
+    resolve_bridge_event_external,
+    update_bridge_matched_event,
+)
 from rotkehlchen.tasks.cost_basis import process_cost_basis
 from rotkehlchen.tasks.events import update_asset_movement_matched_event
 from rotkehlchen.tests.unit.accounting.parity.harness import (
@@ -119,6 +129,7 @@ if TYPE_CHECKING:
 
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.filtering import HistoryBaseEntryFilterQuery
+    from rotkehlchen.history.events.structures.base import HistoryBaseEntry
 
 
 JAN_01_2024: Final = Timestamp(1_704_067_200)  # 2024-01-01T00:00:00Z
@@ -402,22 +413,131 @@ def test_holding_period_unmatched_deposit(database: DBHandler, tmp_path: Path) -
     assert parsed[PnlExportFile.PNL_EVENTS][1][0]['unclassified_gain_usd'] == '2000'
 
 
-@pytest.mark.parametrize('deposit', [True, False])
-def test_holding_period_legacy_receipts(database: DBHandler, deposit: bool) -> None:
-    """Only legacy deposits and unpriced exit rewards need a one-time replay."""
+@pytest.mark.parametrize(('received', 'unmatched_gain', 'gain'), [
+    ('1', '1000', '2000'),
+    ('0.8', '800', '1400'),  # The bridge kept 0.2 ETH. The whole cost carries to the receipt.
+])
+@pytest.mark.parametrize('wallet_based', [True, False])
+def test_holding_period_bridge(
+        database: DBHandler,
+        tmp_path: Path,
+        wallet_based: bool,
+        received: str,
+        unmatched_gain: str,
+        gain: str,
+) -> None:
+    """Matching two already decoded legs must replay both sides, including checkpointed lots."""
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    bought = Timestamp(JAN_01_2024 - 400 * DAY)
+    arrived = Timestamp(JAN_01_2024 + 300)
+    deposit = make_evm_event(
+        JAN_01_2024, HistoryEventType.DEPOSIT, event_subtype=HistoryEventSubType.BRIDGE,
+        counterparty=CPT_ACROSS,
+    )
+    receipt = make_evm_event(
+        arrived, HistoryEventType.WITHDRAWAL, event_subtype=HistoryEventSubType.BRIDGE,
+        counterparty=CPT_ACROSS, location=LOCATION_ARBITRUM_ONE, amount=received,
+    )
+    for leg in (deposit, receipt):
+        leg.extra_data = {'bridge': {'transfer_id': '4024312'}}
+    prices = {
+        (A_ETH, bought): '1000', (A_ETH, JAN_01_2024): '2000',
+        (A_ETH, arrived): '2000', (A_ETH, JAN_10_2024): '3000',
+    }
+    with patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', 1):
+        buy, deposit.identifier, receipt.identifier, sale = _run_usd_cost_basis(
+            database, [
+                make_evm_event(bought, HistoryEventType.RECEIVE), deposit, receipt,
+                make_evm_event(
+                    JAN_10_2024, HistoryEventType.SPEND,
+                    location=LOCATION_ARBITRUM_ONE, amount=received,
+                ),
+            ], prices, taxfree_after_period=-1, holding_period_enabled=True,
+            wallet_based_cost_tracking=wallet_based,
+        )
+    query = HistoryEventFilterQuery.make(identifiers=[sale])
+    term, = query_pnl_report_summary(database, query)['breakdowns']['by_holding_period']
+    assert (term['key'], term['realized_pnl']) == ('unclassified', unmatched_gain)
+
+    match_bridge_transactions(database)
+    assert query_events_cost_basis(database, [deposit.identifier])['stale'] == [deposit.identifier]
+    run_cost_basis(database, price_map=prices)
+    term, = query_pnl_report_summary(database, query)['breakdowns']['by_holding_period']
+    assert (term['key'], term['realized_pnl']) == ('long_term', gain)
+    lot, = query_events_cost_basis(database, [sale])['entries'][str(sale)][0]['lots']
+    assert (lot['lot_id'], lot['acquired_at'], lot['holding_period']) == (
+        str(buy), bought, 'long_term',
+    )
+    files = {PnlExportFile.LOT_DISPOSALS, PnlExportFile.PNL_EVENTS}
+    parsed = _export_and_parse(database, tmp_path, files, filter_query=query)
+    assert parsed[PnlExportFile.LOT_DISPOSALS][1][0]['holding_period'] == 'long_term'
+    assert parsed[PnlExportFile.PNL_EVENTS][1][0]['long_term_gain_usd'] == gain
+
+    with database.user_write() as cursor:
+        database.add_to_ignored_action_ids(cursor, [receipt.group_identifier])
+    assert query_events_cost_basis(database, [deposit.identifier])['stale'] == [deposit.identifier]
+
+
+def test_holding_period_external_bridge_receipt(database: DBHandler) -> None:
+    """An explicitly external bridge receipt is an acquisition at arrival."""
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    receipt = make_evm_event(
+        JAN_01_2024, HistoryEventType.WITHDRAWAL,
+        event_subtype=HistoryEventSubType.BRIDGE, counterparty=CPT_ACROSS,
+    )
+    prices = {(A_ETH, JAN_01_2024): '1000', (A_ETH, JAN_10_2024): '3000'}
+    receipt.identifier, sale = _run_usd_cost_basis(
+        database, [receipt, make_evm_event(JAN_10_2024, HistoryEventType.SPEND)],
+        prices, taxfree_after_period=-1, holding_period_enabled=True,
+    )
+    assert resolve_bridge_event_external(DBHistoryEvents(database), receipt)
+    run_cost_basis(database, price_map=prices)
+    lot, = query_events_cost_basis(database, [sale])['entries'][str(sale)][0]['lots']
+    assert lot['holding_period'] == 'short_term'
+
+
+@pytest.mark.parametrize('kind', [
+    'deposit', 'exchange_receipt', 'bridge', 'matched_bridge', 'exit',
+])
+def test_holding_period_legacy_receipts(database: DBHandler, kind: str) -> None:
+    """Replay once from the first transfer with changed date provenance or unpriced exit reward."""
     database.invalidate_outdated_cost_basis()
-    if deposit:
-        _run_usd_cost_basis(database, [
-            make_evm_event(JAN_01_2024, HistoryEventType.RECEIVE),
-            *asset_movement(
-                at=JAN_10_2024, location=LOCATION_KRAKEN, location_label='kraken',
-                subtype=HistoryEventSubType.RECEIVE, asset=A_ETH, amount='1',
-            ),
-        ], {(A_ETH, JAN_01_2024): '900', (A_ETH, JAN_10_2024): '1000'})
-        expected = JAN_10_2024
-    else:
+    if kind == 'exit':
         _run_eth2_exit(database, deposit_amount='32', exit_amount='33', exit_price=None)
         expected = FEB_15_2024
+    else:
+        events: list[HistoryBaseEntry] = [make_evm_event(JAN_01_2024, HistoryEventType.RECEIVE)]
+        if kind == 'deposit':
+            events.extend(asset_movement(
+                at=JAN_10_2024, location=LOCATION_KRAKEN, location_label='kraken',
+                subtype=HistoryEventSubType.RECEIVE, asset=A_ETH, amount='1',
+            ))
+        elif kind == 'exchange_receipt':
+            events.append(make_evm_event(
+                JAN_10_2024, HistoryEventType.EXCHANGE_TRANSFER,
+                event_subtype=HistoryEventSubType.RECEIVE,
+            ))
+        else:
+            if kind == 'matched_bridge':
+                events.append(make_evm_event(
+                    JAN_10_2024, HistoryEventType.DEPOSIT,
+                    event_subtype=HistoryEventSubType.BRIDGE,
+                ))
+            events.append(make_evm_event(
+                FEB_15_2024, HistoryEventType.WITHDRAWAL, event_subtype=HistoryEventSubType.BRIDGE,
+                location=LOCATION_ARBITRUM_ONE,
+            ))
+        prices = {
+            (A_ETH, JAN_01_2024): '900',
+            (A_ETH, JAN_10_2024): '1000',
+            (A_ETH, FEB_15_2024): '1200',
+        }
+        ids = _run_usd_cost_basis(database, events, prices)
+        if kind == 'matched_bridge':
+            events[1].identifier, events[2].identifier = ids[1:]
+            update_bridge_matched_event(DBHistoryEvents(database), events[1], events[2])
+            run_cost_basis(database, price_map=prices)
+        expected = FEB_15_2024 if kind == 'bridge' else JAN_10_2024
 
     with database.user_write() as cursor:
         cursor.execute(

@@ -95,6 +95,7 @@ from rotkehlchen.db.constants import (
     SQL_VARIABLE_CHUNK_SIZE,
     USER_CREDENTIAL_MAPPING_KEYS,
     VALUATION_EXCLUDED_ASSET_SETTING,
+    HistoryEventLinkType,
     HistoryMappingState,
 )
 from rotkehlchen.db.drivers.sqlite import DBConnection, DBConnectionType, DBCursor
@@ -244,7 +245,6 @@ if TYPE_CHECKING:
 
     from rotkehlchen.accounting.types import EventAccountingRuleStatus
     from rotkehlchen.chain.substrate.types import SubstrateAddress
-    from rotkehlchen.db.constants import HistoryEventLinkType
     from rotkehlchen.db.filtering import UserNotesFilterQuery
     from rotkehlchen.history.price import Price
     from rotkehlchen.user_messages import MessagesAggregator
@@ -1017,21 +1017,25 @@ class DBHandler:
                     value=ts_now(),
                 )
             if dates_checked is None:
-                # Earlier passes priced standalone deposits at arrival and gave unpriced
-                # exit rewards the same provenance as missing principal. Replay only from
-                # the first affected receipt, including when restoring an older backup.
+                # Standalone exchange and bridge receipts used to assume a purchase at
+                # arrival. Include the source of a linked bridge, whose lots now carry over,
+                # and unpriced exit rewards previously treated as missing principal.
                 if not needs_rebuild and (earliest := write_cursor.execute(
                     'SELECT MIN(h.timestamp) FROM history_events h '
                     'JOIN event_cost_basis b ON b.event_identifier=h.identifier '
-                    'WHERE b.direction=? AND ('
-                    '(h.entry_type=? AND b.basis_source!=?) OR '
-                    '(h.entry_type=? AND b.basis_source=?))',
+                    'WHERE (b.direction=? AND ('
+                    '((h.type=? OR (h.type=? AND h.subtype=?)) AND b.basis_source!=?) OR '
+                    '(h.entry_type=? AND b.basis_source=?))) OR h.identifier IN ('
+                    'SELECT left_event_id FROM history_event_links WHERE link_type=?)',
                     (
                         CostBasisDirection.RECEIVE.value,
-                        HistoryBaseEntryType.ASSET_MOVEMENT_EVENT.serialize_for_db(),
+                        HistoryEventType.EXCHANGE_TRANSFER.serialize(),
+                        HistoryEventType.WITHDRAWAL.serialize(),
+                        HistoryEventSubType.BRIDGE.serialize(),
                         BasisSource.TRANSFER_IN.value,
                         HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT.serialize_for_db(),
                         BasisSource.ZERO_COST.value,
+                        HistoryEventLinkType.BRIDGE_MATCH.serialize_for_db(),
                     ),
                 ).fetchone()[0]) is not None:
                     mark_stale_from_ts(write_cursor, earliest, include_balances=False)
@@ -2270,7 +2274,7 @@ class DBHandler:
             include_balances: bool = False,
     ) -> None:
         """Invalidate cost basis and optionally balances from the earliest event in these
-        groups or any connected ``ASSET_MOVEMENT_MATCH`` components.
+        groups or any connected exchange and bridge transfers.
         """
         if len(group_identifiers) == 0:
             return

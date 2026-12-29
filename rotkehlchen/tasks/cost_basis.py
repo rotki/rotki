@@ -2391,7 +2391,14 @@ class _CostBasisPass:
             basis_per_unit=basis,
             timestamp=timestamp,
             order=self.next_lot_order(),
-            acquisition_date_known=not isinstance(event, AssetMovement),
+            # A standalone transfer may have a price at arrival but no purchase date.
+            # Resolving a bridge withdrawal as external income changes its type to RECEIVE.
+            acquisition_date_known=not (
+                event.event_type == HistoryEventType.EXCHANGE_TRANSFER or (
+                    event.event_type == HistoryEventType.WITHDRAWAL and
+                    event.event_subtype == HistoryEventSubType.BRIDGE
+                )
+            ),
         )
         interest = self._aave_withdrawal_interest(event, bucket)
         if is_stale:

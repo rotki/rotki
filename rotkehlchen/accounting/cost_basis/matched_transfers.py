@@ -27,14 +27,18 @@ from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAcc
 from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.assets import A_DAI, A_GLM, A_MKR, A_REP, A_SAI
 from rotkehlchen.db.cache import DBCacheStatic
-from rotkehlchen.db.constants import HistoryEventLinkType
+from rotkehlchen.db.constants import COST_BASIS_LINK_TYPES, HistoryEventLinkType
 from rotkehlchen.db.filtering import HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.utils import get_query_chunks
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.events.structures.base import HistoryBaseEntryType
-from rotkehlchen.history.events.structures.types import EventDirection
+from rotkehlchen.history.events.structures.types import (
+    EventDirection,
+    HistoryEventSubType,
+    HistoryEventType,
+)
 from rotkehlchen.tasks.events import (
     OLD_GNT_ASSET,
     OLD_REP_ASSET,
@@ -163,7 +167,7 @@ ONE_TO_ONE_MANUAL_GROUPS: Final = (
 
 
 def asset_movement_transit_bucket(match_key: str) -> Bucket:
-    """Internal in-flight lot bucket for a matched exchange transfer group."""
+    """Internal in-flight lot bucket for a matched transfer group."""
     return Bucket(
         location=ASSET_MOVEMENT_TRANSIT_LOCATION,
         location_label=f'match:{match_key}',
@@ -174,7 +178,7 @@ def asset_movement_transit_bucket(match_key: str) -> Bucket:
 
 @dataclass(frozen=True, slots=True)
 class AssetMovementMatch:
-    """A validated connected component of ASSET_MOVEMENT_MATCH linked events."""
+    """A validated connected component of exchange or bridge transfers."""
 
     match_key: str
     out_ids: tuple[int, ...]
@@ -583,7 +587,7 @@ def load_asset_movement_matches(
         treat_eth2_as_eth: bool,
         single_exchange_labels: Mapping[str, str] | None = None,
 ) -> AssetMovementMatches:
-    """Load validated ASSET_MOVEMENT_MATCH links grouped by connected component.
+    """Load validated exchange and bridge transfer links grouped by connected component.
 
     Symmetric exchange-to-exchange links collapse into one component, and 1-to-many / many-to-1
     matches share a single transit bucket. Components with ignored assets, ignored actions,
@@ -598,8 +602,14 @@ def load_asset_movement_matches(
             'FROM history_event_links l '
             'LEFT JOIN history_events le ON le.identifier = l.left_event_id '
             'LEFT JOIN history_events re ON re.identifier = l.right_event_id '
-            'WHERE l.link_type = ?',
-            (HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db(),),
+            'WHERE l.link_type = ? OR (l.link_type = ? AND le.type = ? AND le.subtype = ? '
+            'AND re.type = ? AND re.subtype = ?)',
+            (
+                HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db(),
+                HistoryEventLinkType.BRIDGE_MATCH.serialize_for_db(),
+                HistoryEventType.DEPOSIT.serialize(), HistoryEventSubType.BRIDGE.serialize(),
+                HistoryEventType.WITHDRAWAL.serialize(), HistoryEventSubType.BRIDGE.serialize(),
+            ),
         )
     ]
     if len(raw_edges) == 0:
@@ -695,7 +705,6 @@ def get_or_load_asset_movement_matches(
     `tracked_eth_accounts`, `ignored_asset_ids`, and `ignored_actions`), and GlobalDB asset
     collection mappings and upgrades (`collections_revision`).
     """
-    link_type_db = HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db()
     cache_version = database.get_static_cache(
         cursor=cursor,
         name=DBCacheStatic.COST_BASIS_MATCH_CACHE_VERSION,
@@ -705,8 +714,8 @@ def get_or_load_asset_movement_matches(
     )
     links_fingerprint = cursor.execute(
         'SELECT COUNT(*), COALESCE(SUM(left_event_id), 0), COALESCE(SUM(right_event_id), 0) '
-        'FROM history_event_links WHERE link_type = ?',
-        (link_type_db,),
+        'FROM history_event_links WHERE link_type IN (?, ?)',
+        COST_BASIS_LINK_TYPES,
     ).fetchone()
     if collections_revision is None:
         collections_revision = get_global_collections_revision()
@@ -749,7 +758,7 @@ def get_collections_stale_from_ts(
     """Earliest timestamp invalidated by a GlobalDB asset collection change, or None.
 
     Fast-paths without querying GlobalDB when the user DB has neither stored validated matches
-    nor any asset-movement match links, and returns None immediately when the stored
+    nor any transfer match links, and returns None immediately when the stored
     `COST_BASIS_COLLECTIONS_REVISION` already matches GlobalDB's live revision. Otherwise
     compares live validated matches (cached per connection and revision) against the stored
     `COST_BASIS_MATCH_SNAPSHOT` so unrelated collection edits do not mark rows stale.
@@ -762,10 +771,9 @@ def get_collections_stale_from_ts(
         ),
     )
     raw_stored_snapshot = raw_snapshot if isinstance(raw_snapshot, str) else None
-    link_type_db = HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db()
     if raw_stored_snapshot in (None, '{}') and cursor.execute(
-        'SELECT 1 FROM history_event_links WHERE link_type = ? LIMIT 1',
-        (link_type_db,),
+        'SELECT 1 FROM history_event_links WHERE link_type IN (?, ?) LIMIT 1',
+        COST_BASIS_LINK_TYPES,
     ).fetchone() is None:
         return None
 
