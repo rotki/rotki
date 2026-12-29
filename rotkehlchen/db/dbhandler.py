@@ -327,6 +327,9 @@ class DBHandler:
         self.conn: DBConnection = None  # type: ignore
         # Lock to make sure that 2 callers of get_or_create_evm_token do not go in at the same time
         self.get_or_create_token_lock = Semaphore()
+        # Only the lock holder adds a token. It can already be cached in the global DB
+        # before this profile can use its identifier as a foreign key.
+        self.pending_token_identifier: str | None = None
         self.match_asset_movements_lock = Semaphore()
         self.match_bridge_transactions_lock = Semaphore()
         # Five pages of 100 groups averaging three events each.

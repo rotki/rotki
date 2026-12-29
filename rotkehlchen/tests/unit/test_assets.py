@@ -3,6 +3,7 @@ import shutil
 import threading
 import warnings as test_warnings
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier
@@ -72,7 +73,10 @@ from rotkehlchen.types import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Generator
+
     from rotkehlchen.db.dbhandler import DBHandler
+    from rotkehlchen.db.drivers.sqlite import DBCursor
 
 
 def query_all_asset_data() -> list[AssetData]:
@@ -1218,6 +1222,49 @@ def test_get_or_create_token_read_only_fast_path(
             token_kind=TokenKind.SPL_TOKEN,
         ) == sol_token
         assert edit_mock.call_count == 0
+
+
+def test_cached_token_waits_for_profile_insert(database: DBHandler) -> None:
+    """A concurrent lookup must be safe to use as a foreign key in the user database."""
+    address = make_evm_address()
+    dai = A_DAI.resolve_to_evm_token()
+    published, resume = threading.Event(), threading.Event()
+    user_write = database.user_write
+
+    @contextmanager
+    def pause_before_insert() -> Generator[DBCursor]:
+        published.set()
+        assert resume.wait(timeout=5)
+        with user_write() as cursor:
+            yield cursor
+
+    class ObservedLock(threading.Semaphore):
+        def __enter__(self, blocking: bool = True, timeout: float | None = None) -> bool:
+            if published.is_set():
+                resume.set()
+            return super().__enter__(blocking, timeout)
+
+    with (
+        patch.object(database, 'get_or_create_token_lock', ObservedLock()),
+        patch.object(database, 'user_write', pause_before_insert),
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        creator = pool.submit(
+            get_or_create_evm_token, userdb=database, evm_address=address,
+            chain_id=ChainID.ETHEREUM, name='Palm', symbol='PALM', decimals=18,
+        )
+        try:
+            assert published.wait(timeout=5)
+            assert get_or_create_evm_token(database, dai.evm_address, ChainID.ETHEREUM) == dai
+            assert not resume.is_set()
+            token = get_or_create_evm_token(database, address, ChainID.ETHEREUM)
+            with database.conn.read_ctx() as cursor:
+                assert cursor.execute(
+                    'SELECT identifier FROM assets WHERE identifier=?', (token.identifier,),
+                ).fetchone() == (token.identifier,)
+        finally:
+            resume.set()
+        assert creator.result() == token
 
 
 def test_get_or_create_token_concurrent_packaged_recovery(

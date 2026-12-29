@@ -646,7 +646,8 @@ def _get_or_create_token(
         cryptocompare is None and
         protocol is None and
         isinstance(cached_token := AssetResolver.assets_cache.get(identifier), token_class) and
-        cached_token.name != cached_token.identifier
+        cached_token.name != cached_token.identifier and
+        ((new_id := userdb.pending_token_identifier) is None or cached_token.identifier != new_id)
     ):
         return cached_token
 
@@ -775,16 +776,16 @@ def _get_or_create_token(
                     message_type=WSMessageType.NEW_TOKEN_DETECTED,
                     data=data,
                 )
-            # This can but should not raise InputError since it should not already exist.
-            GlobalDBHandler.add_asset(token)
-            # This can, but should not raise UnknownAsset, DeserializationError
-            token = token_class(token.identifier)
-
-            with userdb.user_write() as write_cursor:
-                userdb.add_asset_identifiers(write_cursor, [token.identifier])
-                # at this point the newly detected asset has just been added to the DB
-                if is_spam_token:
-                    userdb.add_to_ignored_assets(write_cursor=write_cursor, asset=token)
+            userdb.pending_token_identifier = token.identifier
+            try:
+                GlobalDBHandler.add_asset(token)
+                token = token_class(token.identifier)
+                with userdb.user_write() as write_cursor:
+                    userdb.add_asset_identifiers(write_cursor, [token.identifier])
+                    if is_spam_token:
+                        userdb.add_to_ignored_assets(write_cursor=write_cursor, asset=token)
+            finally:
+                userdb.pending_token_identifier = None
 
         if without_decimals:
             with GlobalDBHandler().conn.write_ctx() as write_cursor:
