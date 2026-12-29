@@ -1699,7 +1699,7 @@ mod tests {
 
         let evm_addr = "0x1111111111111111111111111111111111111111";
         let evm_id = format!("eip155:1/erc20:{evm_addr}");
-        let u1_addr = "0x2222222222222222222222222222222222222222";
+        let u1_addr = "0x222222222222222222222222222222222222Aabb";
         let u1_id = format!("eip155:1/erc20:{u1_addr}");
         let u2_addr = "0x3333333333333333333333333333333333333333";
         let u2_id = format!("eip155:1/erc20:{u2_addr}");
@@ -1744,7 +1744,7 @@ mod tests {
                 conn.execute(
                     "INSERT INTO underlying_tokens_list(parent_token_entry, identifier, weight) \
                      VALUES(?, ?, ?)",
-                    rusqlite::params![&evm_id, uid, weight],
+                    rusqlite::params![&evm_id, uid.to_ascii_lowercase(), weight],
                 )
                 .unwrap();
             }
@@ -1866,6 +1866,7 @@ mod tests {
         assert_eq!(entry["protocol"], "balancer");
         let ut = entry["underlying_tokens"].as_array().unwrap();
         assert_eq!(ut.len(), 3);
+        assert_eq!(ut[0]["address"], u1_addr);
         let weights: Vec<&str> = ut.iter().map(|t| t["weight"].as_str().unwrap()).collect();
         assert_eq!(weights, vec!["29", "57", "14"]);
 

@@ -483,10 +483,11 @@ pub(super) fn list(
             let placeholders = std::iter::repeat_n("?", chunk.len())
                 .collect::<Vec<_>>()
                 .join(",");
+            // The token identifier owns the NOCASE collation and its matching index.
             let ut_query = format!(
                 "SELECT parent_token_entry, address, token_kind, weight FROM \
                  underlying_tokens_list LEFT JOIN evm_tokens ON \
-                 underlying_tokens_list.identifier=evm_tokens.identifier \
+                 evm_tokens.identifier=underlying_tokens_list.identifier \
                  WHERE parent_token_entry IN ({placeholders})"
             );
             let mut stmt = conn.prepare(&ut_query).map_err(|e| e.to_string())?;
