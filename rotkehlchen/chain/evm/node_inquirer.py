@@ -54,6 +54,7 @@ from rotkehlchen.chain.evm.contracts import (
 )
 from rotkehlchen.chain.evm.l2_with_l1_fees.types import L2_CHAINIDS_WITH_L1_FEES
 from rotkehlchen.chain.evm.proxies_inquirer import EvmProxiesInquirer
+from rotkehlchen.chain.evm.rpc_provider import RETRY_READ_TIMEOUT
 from rotkehlchen.chain.evm.token_query_failures import (
     is_token_query_deferring,
     record_token_query_failure,
@@ -872,6 +873,20 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
                 return None  # indexers manage their own availability
             return self.node_cooldown_cause(node)
 
+        def only_eligible_rpc() -> bool:
+            """Check lazily on timeout. Indexers cannot serve every RPC method or block."""
+            endpoint = self._endpoint_key(node_info)
+            for entry in call_order:
+                other = entry.node_info
+                if (
+                    other.name != EVM_INDEXERS_NODE_NAME and other not in self._removed_nodes and
+                    self._endpoint_key(other) != endpoint and
+                    skip_cause(other, self.rpc_mapping.get(other)) is None
+                ):
+                    return False
+            return True
+
+        tried_rpc = False
         gas_limit_error_seen = False
         transaction_not_found_seen = False
         revert_error: ContractReverted | None = None
@@ -914,7 +929,10 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
 
             try:
                 web3 = rpc_node.rpc_client if rpc_node is not None else None
-                result = method(web3, **kwargs)
+                retry_timeout = only_eligible_rpc if web3 is not None and not tried_rpc else None
+                tried_rpc |= web3 is not None
+                with RETRY_READ_TIMEOUT.set(retry_timeout):
+                    result = method(web3, **kwargs)
             except TransactionNotFound:
                 transaction_not_found_seen = True
                 if kwargs.get('must_exist', False) is True:

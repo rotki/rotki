@@ -11,11 +11,12 @@ from urllib.parse import urlparse
 
 import requests
 from ens import ENS
-from web3 import HTTPProvider, Web3
+from web3 import Web3
 from web3.exceptions import ProviderConnectionError, Web3Exception
 from web3.middleware import ExtraDataToPOAMiddleware
 
 from rotkehlchen.chain.ethereum.constants import EVM_INDEXERS_NODE
+from rotkehlchen.chain.evm.rpc_provider import EvmHTTPProvider
 from rotkehlchen.chain.evm.types import NodeName, WeightedNode
 from rotkehlchen.chain.solana.constants import (
     SOLANA_GENESIS_BLOCK_HASH,
@@ -457,10 +458,8 @@ class EVMRPCMixin(RPCManagerMixin['Web3']):
 
     def _init_web3(self, node: NodeName) -> tuple[Web3, str]:
         """Initialize a new Web3 object based on a given endpoint"""
-        provider = HTTPProvider(
-            endpoint_uri=(rpc_endpoint := f'http://{node.endpoint}' if not urlparse(node.endpoint).scheme else node.endpoint),  # noqa: E501
-            request_kwargs={'timeout': self.rpc_timeout},
-        )
+        rpc_endpoint = node.endpoint if urlparse(node.endpoint).scheme else f'http://{node.endpoint}'
+        provider = EvmHTTPProvider(endpoint_uri=rpc_endpoint, timeout=self.rpc_timeout)
         ens = ENS(provider) if self.chain_id == ChainID.ETHEREUM else None
         web3 = Web3(provider, ens=ens)
         for middleware in (
