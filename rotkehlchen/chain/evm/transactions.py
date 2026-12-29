@@ -71,6 +71,7 @@ from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.serialization.deserialize import (
     deserialize_evm_address,
     deserialize_int_from_hex,
+    deserialize_int_from_hex_or_int,
 )
 from rotkehlchen.tasks.assets import MULTISEND_SPAM_THRESHOLD
 from rotkehlchen.types import (
@@ -176,6 +177,18 @@ class _StoredParent(NamedTuple):
             return None
 
         return gas_used, gas_price, self.tx_id
+
+
+def _sync_receipt_type(tx_hash: EVMTxHash, receipt: dict[str, Any]) -> int:
+    """Check receipt identity and read the type as it will be stored for decoding."""
+    try:
+        if receipt.get('transactionHash') != tx_hash.hex():
+            raise DeserializationError('Receipt hash differs from the requested hash')
+        return deserialize_int_from_hex_or_int(receipt.get('type', 0), location='receipt sync')
+    except DeserializationError as e:
+        raise RemoteError(
+            f'Invalid receipt for {tx_hash!s}: {e}', cause=FailureCause.BAD_DATA,
+        ) from e
 
 
 def _is_transfer_participant(
@@ -388,20 +401,15 @@ class EvmTransactions(ABC):  # noqa: B024
             checkpoint()
             batch = self.fetch_receipt_batch(chunk, allow_partial=False)
             for tx_hash in chunk:
-                try:
-                    receipt = batch[tx_hash]
-                    if receipt.get('transactionHash') != tx_hash.hex():
-                        raise DeserializationError('Receipt hash differs from the requested hash')
-                    if maybe_read_integer(receipt, 'type') == 4:
-                        needs_authorization.add(tx_hash)
-                        continue
-                except (KeyError, DeserializationError) as e:
+                if (receipt := batch.get(tx_hash)) is None:
                     raise RemoteError(
-                        f'Invalid {self.evm_inquirer.chain_name} receipt for {tx_hash!s}: {e}',
+                        f'Missing {self.evm_inquirer.chain_name} receipt for {tx_hash!s}',
                         cause=FailureCause.BAD_DATA,
-                    ) from e
-
-                receipts[tx_hash] = receipt
+                    )
+                if _sync_receipt_type(tx_hash, receipt) == 4:
+                    needs_authorization.add(tx_hash)
+                else:
+                    receipts[tx_hash] = receipt
 
         return receipts, needs_authorization
 
@@ -480,20 +488,19 @@ class EvmTransactions(ABC):  # noqa: B024
             for tx_hash, (transaction, raw_receipt) in self.fetch_transaction_batch(chunk).items():
                 if (
                     transaction.tx_hash != tx_hash or
-                    transaction.chain_id != self.evm_inquirer.chain_id or
-                    raw_receipt.get('transactionHash') != tx_hash.hex()
+                    transaction.chain_id != self.evm_inquirer.chain_id
                 ):
                     raise RemoteError(
-                        f'Mismatched transaction or receipt for {tx_hash!s}',
+                        f'Mismatched transaction for {tx_hash!s}',
                         cause=FailureCause.BAD_DATA,
                     )
 
+                receipt_type = _sync_receipt_type(tx_hash, raw_receipt)
                 if tx_hash in needs_authorization and (
-                    transaction.authorization_list is None or
-                    len(transaction.authorization_list) == 0
+                    receipt_type != 4 or not transaction.authorization_list
                 ):
                     raise RemoteError(
-                        f'Missing EIP-7702 authorization for {tx_hash!s}',
+                        f'Missing authorization or conflicting EIP-7702 receipt for {tx_hash!s}',
                         cause=FailureCause.BAD_DATA,
                     )
 

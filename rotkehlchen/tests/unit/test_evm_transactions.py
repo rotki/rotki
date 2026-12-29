@@ -755,6 +755,43 @@ def test_sync_parent_purged_during_receipt_lookup(
         transactions._batch_ensure_evm_txns_in_db([tx.tx_hash], relevant_address=None)
 
 
+@pytest.mark.parametrize('replacement_type', [None, '0x2'])
+def test_sync_conflicting_authorization_receipt(
+        database: DBHandler,
+        ethereum_manager: EthereumManager,
+        replacement_type: str | None,
+) -> None:
+    transactions = ethereum_manager.transactions
+    inquirer = ethereum_manager.node_inquirer
+    parent = make_ethereum_transaction()
+    with database.user_write() as cursor:
+        transactions.dbevmtx.add_transactions(cursor, [parent], relevant_address=None)
+
+    authorized = replace(parent, authorization_list=[EvmTransactionAuthorization(
+        nonce=1, delegated_address=make_evm_address(),
+    )])
+    initial = _make_receipt_data(parent.tx_hash) | {'type': '0x4'}
+    replacement = initial.copy()
+    if replacement_type is None:
+        del replacement['type']
+    else:
+        replacement['type'] = replacement_type
+    with (
+        patch.object(inquirer, 'get_transaction_receipts', return_value=[initial]),
+        patch.object(
+            inquirer, 'get_transactions_by_hash', return_value=[(authorized, replacement)],
+        ),
+        pytest.raises(RemoteError, match='EIP-7702'),
+    ):
+        transactions._batch_ensure_evm_txns_in_db([parent.tx_hash], relevant_address=None)
+
+    with database.conn.read_ctx() as cursor:
+        stored, receipt = transactions.dbevmtx.get_transactions_with_receipt_headers(
+            cursor, parent.chain_id, [parent.tx_hash],
+        )[parent.tx_hash]
+        assert stored.authorization_list is None and receipt is None
+
+
 def test_sync_refreshes_missing_and_stale_authorizations(
         database: DBHandler,
         ethereum_manager: EthereumManager,
