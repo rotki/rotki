@@ -668,7 +668,7 @@ class SolanaInquirer(SolanaRPCMixin):
                 for token_balance in raw_tx.transaction.meta.pre_token_balances:
                     if (
                         pubkey_to_solana_address(token_balance.mint) in A_WSOL.identifier and
-                        token_balance.amount > 0
+                        token_balance.amount is not None and token_balance.amount >= 0
                     ):
                         pre_wsol_balances[account_keys[token_balance.account_index]] = token_balance.amount  # noqa: E501
 

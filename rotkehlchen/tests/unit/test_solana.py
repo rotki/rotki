@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, call, patch
 
 import pytest
 import requests
-from base58 import b58decode
+from base58 import b58decode, b58encode
 
 from rotkehlchen.accounting.structures.balance import Balance
 from rotkehlchen.api.websockets.typedefs import TransactionStatusStep
@@ -16,6 +16,10 @@ from rotkehlchen.assets.utils import get_or_create_solana_token, get_solana_toke
 from rotkehlchen.chain.evm.types import NodeName, WeightedNode
 from rotkehlchen.chain.mixins.rpc_nodes import RPCNode, SolanaNodeCapabilities
 from rotkehlchen.chain.solana.constants import SOLANA_V1_ACTIVATION_SLOT
+from rotkehlchen.chain.solana.decoding.constants import (
+    SPL_TOKEN_CLOSE_ACCOUNT_DISCRIMINATOR,
+    SPL_TOKEN_PROGRAM,
+)
 from rotkehlchen.chain.solana.rpc import (
     Client,
     MemcmpOpts,
@@ -37,7 +41,7 @@ from rotkehlchen.chain.solana.utils import (
     is_solana_token_nft,
 )
 from rotkehlchen.constants import DEFAULT_BALANCE_LABEL
-from rotkehlchen.constants.assets import A_SOL
+from rotkehlchen.constants.assets import A_SOL, A_WSOL
 from rotkehlchen.constants.misc import ONE, ZERO
 from rotkehlchen.db.cache import DBCacheDynamic
 from rotkehlchen.db.solanatx import DBSolanaTx
@@ -388,6 +392,69 @@ def test_query_tx_with_closed_lookup_table(solana_inquirer: SolanaInquirer) -> N
         'pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ',
     ]
     assert len(tx.instructions) == 25
+
+
+@pytest.mark.parametrize('solana_accounts', [['399WCXP1i2V2VM5DvCz1U5jN8jE4U8cuor9W7h8ri3Wu']])
+@pytest.mark.parametrize('amount', ['0', '1000000000', None])
+def test_decode_wsol_close_from_saved_balances(
+        solana_manager: SolanaManager,
+        solana_accounts: list[SolanaAddress],
+        amount: str | None,
+) -> None:
+    """Only an unknown opening balance needs a second RPC call when decoding from the DB."""
+    owner = solana_accounts[0]
+    client = Client(endpoint='http://example.invalid', timeout=1)
+    response = mock_solana_rpc_response({'result': {
+        'slot': 300000001,
+        'blockTime': 1735931000,
+        'transaction': {
+            'signatures': [str(signature := Signature.new_unique())],
+            'message': {
+                'accountKeys': [
+                    owner, 'ESMaZb2wUiMw85eeXR2SaeLWsYvbdohZzsNkyZiHyW9a', SPL_TOKEN_PROGRAM,
+                ],
+                'instructions': [{
+                    'programIdIndex': 2,
+                    'accounts': [1, 0, 0],
+                    'data': b58encode(SPL_TOKEN_CLOSE_ACCOUNT_DISCRIMINATOR).decode(),
+                }],
+            },
+        },
+        'meta': {
+            'fee': 5000,
+            'preTokenBalances': [{
+                'accountIndex': 1,
+                'mint': 'So11111111111111111111111111111111111111112',
+                'owner': owner,
+                'uiTokenAmount': {} if amount is None else {'amount': amount},
+            }],
+            'postTokenBalances': [],
+        },
+    }})
+    with (
+        patch.object(client.session, 'post', return_value=response),
+        patch.object(
+            solana_manager.node_inquirer, 'query', side_effect=lambda method, **_: method(client),
+        ) as query,
+    ):
+        solana_manager.transactions.get_or_create_transaction(signature, owner)
+        query.side_effect = RemoteError('offline', cause=FailureCause.NETWORK)
+        decode = partial(
+            solana_manager.transactions_decoder.decode_and_get_transaction_hashes,
+            ignore_cache=False,
+            tx_hashes=[signature],
+        )
+        if amount is None:
+            with pytest.raises(RemoteError, match='offline'):
+                decode()
+            assert query.call_count == 2
+            return
+
+        expected = [(A_SOL, FVal('0.000005'))]
+        if amount != '0':
+            expected.extend([(A_WSOL, ONE), (A_SOL, ONE)])
+        assert [(event.asset, event.amount) for event in decode()] == expected
+        query.assert_called_once()
 
 
 def test_query_tx_without_loaded_addresses_uses_lookup_table(

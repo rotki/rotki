@@ -218,7 +218,7 @@ class UiTokenBalance:
     account_index: int
     mint: Pubkey
     owner: Pubkey | None
-    amount: int = 0
+    amount: int | None = None
 
 
 @dataclass(frozen=True)
@@ -332,11 +332,12 @@ def _parse_token_balance(raw_balance: dict[str, Any]) -> UiTokenBalance:
     """Parse a token balance JSON object.
     May raise SerdeJSONError from the RPC method wrapper if the balance data is invalid.
     """
+    raw_amount = (raw_balance.get('uiTokenAmount') or {}).get('amount')
     return UiTokenBalance(
         account_index=raw_balance['accountIndex'],
         mint=Pubkey.from_string(raw_balance['mint']),
         owner=None if (owner := raw_balance.get('owner')) is None else Pubkey.from_string(owner),
-        amount=int((raw_balance.get('uiTokenAmount') or {}).get('amount', 0)),
+        amount=None if raw_amount is None else int(raw_amount),
     )
 
 
