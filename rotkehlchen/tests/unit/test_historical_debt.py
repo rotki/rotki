@@ -3,18 +3,21 @@ from typing import TYPE_CHECKING
 import pytest
 
 from rotkehlchen.assets.asset import is_liability_token
+from rotkehlchen.balances.historical import HistoricalBalancesManager
 from rotkehlchen.balances.historical_debt import daily_loan_balances
 from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V2, CPT_AAVE_V3
+from rotkehlchen.chain.evm.decoding.compound.v3.constants import CPT_COMPOUND_V3
 from rotkehlchen.chain.evm.decoding.morpho_blue.constants import CPT_MORPHO_BLUE
 from rotkehlchen.chain.evm.decoding.spark.constants import CPT_SPARK
-from rotkehlchen.constants.assets import A_USDC
+from rotkehlchen.constants.assets import A_ETH, A_USDC, A_WETH_OPT
 from rotkehlchen.constants.timing import DAY_IN_MILLISECONDS, DAY_IN_SECONDS
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
-from rotkehlchen.locations.constants import LOCATION_ETHEREUM
+from rotkehlchen.locations.constants import LOCATION_ETHEREUM, LOCATION_OPTIMISM
 from rotkehlchen.tasks.historical_balances import process_historical_balances
+from rotkehlchen.tests.utils.cost_basis_report import make_evm_event
 from rotkehlchen.tests.utils.ethereum import TEST_ADDR1
 from rotkehlchen.tests.utils.factories import make_evm_tx_hash
 from rotkehlchen.types import Timestamp, TimestampMS
@@ -77,3 +80,36 @@ def test_principal_by_market(database: DBHandler, messages_aggregator: MessagesA
             2 * DAY_IN_SECONDS: {A_USDC.identifier: FVal(140)},
             3 * DAY_IN_SECONDS: {A_USDC.identifier: FVal(40)},
         }
+
+
+@pytest.mark.parametrize('native_borrow', [True, False])
+def test_compound_native_debt(database: DBHandler, native_borrow: bool) -> None:
+    """The bulker pays ETH, but the same Comet loan can settle in WETH."""
+    borrowed, repaid = (A_ETH, A_WETH_OPT) if native_borrow else (A_WETH_OPT, A_ETH)
+    events = [
+        make_evm_event(
+            timestamp=Timestamp(day * DAY_IN_SECONDS), location=LOCATION_OPTIMISM,
+            event_type=HistoryEventType.SPEND if day > 2 else HistoryEventType.RECEIVE,
+            event_subtype=subtype, asset=asset, amount=amount,
+            counterparty=CPT_COMPOUND_V3 if day != 2 else None,
+        ) for day, asset, amount, subtype in (
+            (1, borrowed, '2', HistoryEventSubType.GENERATE_DEBT),
+            (2, repaid, '1', HistoryEventSubType.NONE),
+            (3, repaid, '1', HistoryEventSubType.PAYBACK_DEBT),
+            (4, A_WETH_OPT, '1', HistoryEventSubType.PAYBACK_DEBT),
+        )
+    ]
+    events[-1].extra_data = {'is_liquidation': True}
+    with database.user_write() as cursor:
+        DBHistoryEvents(database).add_history_events(cursor, events)
+    assert process_historical_balances(database, database.msg_aggregator)
+    result = HistoricalBalancesManager(database).get_historical_netvalue(
+        Timestamp(0), Timestamp(4 * DAY_IN_SECONDS), changes_only=True,
+    )
+    assert result.processing_stops == 0
+    assert result.debts == {
+        day * DAY_IN_SECONDS: {borrowed.identifier: amount}
+        for day, amount in [(1, 2), (3, 1), (4, 0)]
+    }
+    assert result.balances[Timestamp(3 * DAY_IN_SECONDS)] == {repaid.identifier: 0}
+    assert result.balances[Timestamp(4 * DAY_IN_SECONDS)] == {}

@@ -1,18 +1,26 @@
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 from rotkehlchen.assets.asset import LIABILITY_PROTOCOLS
 from rotkehlchen.chain.ethereum.modules.makerdao.constants import CPT_VAULT
 from rotkehlchen.chain.evm.decoding.compound.v3.constants import CPT_COMPOUND_V3
+from rotkehlchen.chain.evm.decoding.weth.constants import CHAIN_ID_TO_WETH_MAPPING
 from rotkehlchen.constants import DAY_IN_MILLISECONDS, DAY_IN_SECONDS, ZERO
+from rotkehlchen.constants.assets import A_ETH
 from rotkehlchen.db.event_metrics import BALANCE_REPLAY_SEQUENCE
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.events.structures.base import HistoryBaseEntry, is_compound_v3_settlement
 from rotkehlchen.history.events.structures.types import HistoryEventSubType
+from rotkehlchen.locations.chains import EVM_CHAIN_ID_TO_LOCATION
 from rotkehlchen.types import EventMetricKey, Timestamp
 
 if TYPE_CHECKING:
     from rotkehlchen.db.drivers.sqlite import DBCursor
     from rotkehlchen.types import TimestampMS
+
+_WETH_BY_LOCATION: Final = {
+    EVM_CHAIN_ID_TO_LOCATION[chain]: token.identifier
+    for chain, token in CHAIN_ID_TO_WETH_MAPPING.items()
+}
 
 
 def daily_loan_balances(
@@ -48,7 +56,7 @@ def daily_loan_balances(
             HistoryEventSubType.PAYBACK_DEBT.serialize(), end_ms, *LIABILITY_PROTOCOLS, *bindings,
         ),
     )
-    principal: dict[tuple[str, str, str, str, str], FVal] = {}
+    principal: dict[tuple[str, str, str, str, str], tuple[str, FVal]] = {}
     totals: dict[str, FVal] = {}
     changes: dict[Timestamp, dict[str, FVal]] = {}
     for ts, location, label, protocol, asset, subtype, raw, extra, notes, event_id, metric in rows:
@@ -67,8 +75,16 @@ def daily_loan_balances(
         if protocol == CPT_VAULT and (vault := metadata.get('cdp_id')) is not None:
             market = str(vault).lstrip('0')
             account = ''  # A vault can be repaid through a different wallet.
-        key = (location, account, protocol, asset, market)
-        outstanding = principal.get(key, ZERO)
+        # The bulker unwraps Comet's WETH. Match both routes to the same market but
+        # keep the opening denomination so the loan can offset the borrowed wallet funds.
+        underlying = asset
+        if protocol == CPT_COMPOUND_V3:
+            if isinstance(borrower := metadata.get('borrower'), str) and borrower:
+                account = borrower
+            if asset == A_ETH.identifier:
+                underlying = _WETH_BY_LOCATION.get(location, asset)
+        key = (location, account, protocol, underlying, market)
+        denomination, outstanding = principal.get(key, (asset, ZERO))
         amount = FVal(raw)
         if amount <= ZERO:
             continue
@@ -76,9 +92,12 @@ def daily_loan_balances(
         if delta == ZERO:
             continue
 
-        principal[key] = outstanding + delta
-        totals[asset] = totals.get(asset, ZERO) + delta
+        if (remaining := outstanding + delta) == ZERO:
+            del principal[key]
+        else:
+            principal[key] = (denomination, remaining)
+        totals[denomination] = totals.get(denomination, ZERO) + delta
         day = max(opening_day, Timestamp(ts // DAY_IN_MILLISECONDS * DAY_IN_SECONDS))
-        changes.setdefault(day, {})[asset] = totals[asset]
+        changes.setdefault(day, {})[denomination] = totals[denomination]
 
     return changes
