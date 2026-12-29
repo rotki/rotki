@@ -1,6 +1,7 @@
 import { get, set } from '@vueuse/shared';
 import { storeToRefs } from 'pinia';
 import { lastLogin } from '@/modules/auth/account-management';
+import { finishTransition } from '@/modules/auth/renderer-session';
 import { useSessionAuthStore } from '@/modules/auth/use-session-auth-store';
 import { useSupportedChains } from '@/modules/core/common/use-supported-chains';
 import { useUpdateMessage } from '@/modules/core/messaging/use-update-message';
@@ -40,6 +41,7 @@ export function useSessionReady(): UseSessionReadyReturn {
   async function handleSessionReady(): Promise<void> {
     set(canRequestData, true);
     set(lastLogin, get(username));
+    finishTransition();
     showGetPremiumButton();
     try {
       await refreshSupportedChains();

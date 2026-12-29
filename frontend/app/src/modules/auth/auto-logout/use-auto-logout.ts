@@ -4,8 +4,10 @@ import { get } from '@vueuse/shared';
 import { storeToRefs } from 'pinia';
 import { computed, onScopeDispose, watch } from 'vue';
 import { useAutoLogoutNotice } from '@/modules/auth/auto-logout/use-auto-logout-notice';
+import { idleExpiry, setIdleExpiry } from '@/modules/auth/renderer-session';
 import { useLogout } from '@/modules/auth/use-logout';
 import { useSessionAuthStore } from '@/modules/auth/use-session-auth-store';
+import { useThrottleFn } from '@/modules/core/common/async/scoped-timers';
 import { useSingleTab } from '@/modules/session/single-tab/use-single-tab';
 import { useSetting } from '@/modules/settings/use-setting';
 
@@ -74,32 +76,50 @@ export function useAutoLogout(): void {
     timer = setTimeout(checkIdle, lastActive + get(periodMs) - now);
   }
 
+  const saveDeadline = useThrottleFn(() => {
+    if (get(armed) && !locking)
+      setIdleExpiry(lastActive + get(periodMs));
+  }, 250, true);
+
   function onActivity(): void {
     if (!get(armed) || locking)
       return;
 
     const now = Date.now();
-    if (hasExpired(now))
+    if (hasExpired(now)) {
       lockSession();
-    else
+    }
+    else {
       lastActive = now;
+      if (typeof window !== 'undefined' && window.interop)
+        startPromise(saveDeadline());
+    }
   }
 
-  /** Starts the period afresh on login, on a change of period, and when this tab takes the session over. */
+  /** The session deadline survives both renderer replacement and the switch from login to the dashboard. */
   function restart(isArmed: boolean): void {
     clearTimer();
     locking = false;
-    if (!isArmed)
+    if (!isArmed) {
+      if (get(logged))
+        setIdleExpiry(0);
       return;
+    }
 
-    lastActive = Date.now();
+    const deadline = idleExpiry();
+    lastActive = deadline ? deadline - get(periodMs) : Date.now();
+    setIdleExpiry(lastActive + get(periodMs));
     checkIdle();
   }
 
   useEventListener(window, ACTIVITY_EVENTS, onActivity, { capture: true, passive: true });
   useEventListener(window, 'focus', checkIdle);
 
-  watch([armed, periodMs], ([isArmed]) => restart(isArmed), { immediate: true });
+  watch([armed, periodMs], ([isArmed, period], [wasArmed, previousPeriod]) => {
+    if (wasArmed && previousPeriod !== period)
+      setIdleExpiry(0);
+    restart(isArmed);
+  }, { immediate: true });
 
   watch(useDocumentVisibility(), (visibility) => {
     if (visibility === 'visible')

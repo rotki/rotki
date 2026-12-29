@@ -5,6 +5,7 @@ import { storeToRefs } from 'pinia';
 import { err, none, ok, type OptionType as Option, type ResultType as Result } from 'plainfp';
 import { lastLogin } from '@/modules/auth/account-management';
 import { type CreateAccountPayload, IncompleteUpgradeError, SyncConflictError } from '@/modules/auth/login';
+import { trackUnlock } from '@/modules/auth/renderer-session';
 import { useSessionAuthStore } from '@/modules/auth/use-session-auth-store';
 import { useUsersApi } from '@/modules/auth/use-users-api';
 import { getErrorMessage } from '@/modules/core/common/logging/error-handling';
@@ -100,7 +101,7 @@ export function useUnlockSteps(): UseUnlockStepsReturn {
       kind: sessionLoginActivity.kind,
       lane: sessionLoginActivity.laneOf?.(),
       run: async ({ runTask }) => runTask<{ settings: SettingsUpdate; exchanges: Exchange[] }>(
-        async () => callLogin(credentials),
+        async () => trackUnlock(name, async () => callLogin(credentials)),
       ),
       title: 'login',
     });
@@ -229,7 +230,7 @@ export function useUnlockSteps(): UseUnlockStepsReturn {
         lane: sessionCreateActivity.laneOf?.(),
         run: async ({ runTask }) => runTask<UserAccount>(
           async () => {
-            const pending = await callCreateAccount(payload);
+            const pending = await trackUnlock(payload.credentials.username, async () => callCreateAccount(payload));
             useMonitorService().start();
             return pending;
           },

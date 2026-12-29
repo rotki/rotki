@@ -169,6 +169,21 @@ describe('useSessionSettings', () => {
     });
   });
 
+  it('should preserve temporary privacy settings when restoring the same desktop session', async () => {
+    vi.stubGlobal('interop', { isRecovering: () => true });
+    try {
+      const { initialize } = useSessionSettings();
+      await initialize(buildModel({
+        frontendSettings: frontend({ persistPrivacySettings: false, privacyMode: PrivacyMode.PRIVATE, scrambleData: true }),
+      }), []);
+
+      expect(mockUpdateFrontendSetting).not.toHaveBeenCalled();
+    }
+    finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('should keep privacy settings when they should persist', async () => {
     const { initialize } = useSessionSettings();
     await initialize(buildModel({ frontendSettings: frontend({ persistPrivacySettings: true }) }), []);

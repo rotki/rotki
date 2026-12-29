@@ -3,13 +3,16 @@ import { get, set } from '@vueuse/shared';
 import { storeToRefs } from 'pinia';
 import { nextTick, readonly, type Ref, shallowRef, watch } from 'vue';
 import { lastLogin } from '@/modules/auth/account-management';
+import { reconcileSession } from '@/modules/auth/renderer-session';
 import { UnlockPhase } from '@/modules/auth/unlock-flow/use-unlock-flow';
 import { useUnlockFlowController } from '@/modules/auth/unlock-flow/use-unlock-flow-controller';
 import { usePasswordConfirmation } from '@/modules/auth/use-password-confirmation';
 import { useSessionAuthStore } from '@/modules/auth/use-session-auth-store';
+import { logger } from '@/modules/core/common/logging/logging';
 import { useMainStore } from '@/modules/core/common/use-main-store';
 import { isRendererRecovering } from '@/modules/shell/app/renderer-recovery';
 import { useBackendManagement } from '@/modules/shell/app/use-backend-management';
+import { useAppNavigation } from '@/modules/shell/layout/use-navigation';
 
 interface UseAutoLoginReturn {
   autolog: Readonly<Ref<boolean>>;
@@ -35,11 +38,36 @@ interface UseAutoLoginReturn {
 export function createAutoLogin(): UseAutoLoginReturn {
   const autolog = shallowRef<boolean>(false);
 
+  const { navigateToUserLogin } = useAppNavigation();
   const controller = useUnlockFlowController();
   const { connected } = storeToRefs(useMainStore());
   const { logged, username } = storeToRefs(useSessionAuthStore());
   const { resetSessionBackend } = useBackendManagement();
   const { checkIfPasswordConfirmationNeeded, confirmPassword, needsPasswordConfirmation } = usePasswordConfirmation();
+
+  async function showForm(): Promise<void> {
+    set(autolog, false);
+    if (isRendererRecovering()) {
+      await nextTick();
+      window.interop?.rendererRecovered();
+    }
+  }
+
+  /** Keep the loader and native timeout armed if the previous session could not be secured. */
+  async function recoverProfile(): Promise<boolean> {
+    try {
+      if (!await reconcileSession(get(lastLogin) ?? ''))
+        return true;
+
+      await navigateToUserLogin();
+      await showForm();
+      return false;
+    }
+    catch (error: unknown) {
+      logger.error('Could not restore the profile', error);
+      return false;
+    }
+  }
 
   /**
    * Attempts to unlock the last profile as soon as the backend is reachable.
@@ -64,16 +92,14 @@ export function createAutoLogin(): UseAutoLoginReturn {
 
     await resetSessionBackend();
 
+    if (isRendererRecovering() && !await recoverProfile())
+      return;
+
     if (get(lastLogin) && !get(logged))
       await controller.startAuto();
 
     if (get(controller.state).kind !== UnlockPhase.ready)
-      set(autolog, false);
-
-    if (isRendererRecovering()) {
-      await nextTick();
-      window.interop?.rendererRecovered();
-    }
+      await showForm();
   }
 
   watch(connected, unlockLastProfile, { immediate: true });

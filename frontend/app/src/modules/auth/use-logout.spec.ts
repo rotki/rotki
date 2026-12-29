@@ -118,9 +118,32 @@ describe('modules::account::use-logout', () => {
 
   afterEach(() => {
     vi.clearAllMocks();
+    vi.unstubAllGlobals();
+    sessionStorage.clear();
   });
 
   describe('logout', () => {
+    it('should record desktop logout intent before waiting for pending work and clear it after logout', async () => {
+      vi.stubGlobal('interop', {});
+      mockInterop.isPackaged = true;
+      set(mockSavedRememberPassword, 'true');
+      let resolve: () => void = () => {};
+      const promise = new Promise<void>((complete) => {
+        resolve = complete;
+      });
+      mockWaitForDownload.mockReturnValueOnce(promise);
+      const pending = useLogout().logout(true, { forgetSavedPassword: true });
+      const marker = sessionStorage.getItem('rotki.session-transition');
+      resolve();
+      await pending;
+      expect(JSON.parse(marker ?? 'null')).toEqual({
+        forgetPassword: true,
+        kind: 'logout',
+        username: 'testuser',
+      });
+      expect(sessionStorage.getItem('rotki.session-transition')).toBeNull();
+    });
+
     it('should defer logout until a forced database download finishes', async () => {
       let finishDownload: (() => void) | undefined;
       mockWaitForDownload.mockReturnValue(new Promise<void>((resolve) => {
