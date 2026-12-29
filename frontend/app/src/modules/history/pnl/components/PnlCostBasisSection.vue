@@ -12,6 +12,7 @@ import { dataIssuesRoute } from '@/modules/history/data-issues/transforms';
 import { pnlIssueQuery } from '@/modules/history/data-issues/use-data-issues-pnl-scope';
 import PnlAccountAssets from '@/modules/history/pnl/components/PnlAccountAssets.vue';
 import PnlActionLink from '@/modules/history/pnl/components/PnlActionLink.vue';
+import PnlHoldingPeriod from '@/modules/history/pnl/components/PnlHoldingPeriod.vue';
 import PnlTransfersNote from '@/modules/history/pnl/components/PnlTransfersNote.vue';
 import { useAccountMoneyColumns } from '@/modules/history/pnl/components/use-account-money-columns';
 import { SettingsHighlightIds } from '@/modules/settings/setting-highlight-ids';
@@ -55,6 +56,7 @@ watch(rows, (accounts) => {
 </script>
 
 <template>
+  <PnlHoldingPeriod :summary="summary" />
   <section
     v-if="rows.length > 0"
     class="flex flex-col gap-2"

@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, Unpack, cast,
 
 from sqlcipher3 import dbapi2 as sqlcipher
 
+from rotkehlchen.accounting.cost_basis.lots import BasisSource, CostBasisDirection
 from rotkehlchen.accounting.structures.balance import (
     Balance,
     BalanceSheet,
@@ -94,6 +95,7 @@ from rotkehlchen.db.constants import (
     SQL_VARIABLE_CHUNK_SIZE,
     USER_CREDENTIAL_MAPPING_KEYS,
     VALUATION_EXCLUDED_ASSET_SETTING,
+    HistoryEventLinkType,
     HistoryMappingState,
 )
 from rotkehlchen.db.drivers.sqlite import DBConnection, DBConnectionType, DBCursor
@@ -243,7 +245,6 @@ if TYPE_CHECKING:
 
     from rotkehlchen.accounting.types import EventAccountingRuleStatus
     from rotkehlchen.chain.substrate.types import SubstrateAddress
-    from rotkehlchen.db.constants import HistoryEventLinkType
     from rotkehlchen.db.filtering import UserNotesFilterQuery
     from rotkehlchen.history.price import Price
     from rotkehlchen.user_messages import MessagesAggregator
@@ -959,11 +960,12 @@ class DBHandler:
         """
 
         with self.conn.write_ctx() as write_cursor:
-            version, aave_checked = self.get_static_caches(
+            version, aave_checked, dates_checked = self.get_static_caches(
                 cursor=write_cursor,
                 names=(
                     DBCacheStatic.COST_BASIS_CALCULATION_VERSION,
                     DBCacheStatic.AAVE_V2_SUPPLY_MIGRATION_TS,
+                    DBCacheStatic.LOT_DATES_MIGRATION_TS,
                 ),
             )
             # Before the setting existed all results were per-wallet, even though the
@@ -975,10 +977,10 @@ class DBHandler:
             if write_cursor.rowcount == 0 and version == str(COST_BASIS_CALCULATION_VERSION):
                 # Pre-release version 1 also covered passes without Aave V2 reserve tracking.
                 # Unchanged history never reaches the checkpoint compatibility check.
-                if aave_checked is not None:
+                if aave_checked is not None and dates_checked is not None:
                     return
 
-                needs_rebuild = write_cursor.execute(
+                needs_rebuild = aave_checked is None and write_cursor.execute(
                     'SELECT 1 FROM chain_events_info c JOIN history_events h USING(identifier) '
                     'JOIN event_cost_basis b ON b.event_identifier=h.identifier '
                     'WHERE c.counterparty=? AND h.type=? AND h.subtype=? LIMIT 1',
@@ -1008,11 +1010,41 @@ class DBHandler:
 
             if needs_rebuild:
                 self.wipe_cost_basis(write_cursor)
-            self.set_static_cache(
-                write_cursor=write_cursor,
-                name=DBCacheStatic.AAVE_V2_SUPPLY_MIGRATION_TS,
-                value=ts_now(),
-            )
+            if aave_checked is None:
+                self.set_static_cache(
+                    write_cursor=write_cursor,
+                    name=DBCacheStatic.AAVE_V2_SUPPLY_MIGRATION_TS,
+                    value=ts_now(),
+                )
+            if dates_checked is None:
+                # Standalone exchange and bridge receipts used to assume a purchase at
+                # arrival. Include the source of a linked bridge, whose lots now carry over,
+                # and unpriced exit rewards previously treated as missing principal.
+                if not needs_rebuild and (earliest := write_cursor.execute(
+                    'SELECT MIN(h.timestamp) FROM history_events h '
+                    'JOIN event_cost_basis b ON b.event_identifier=h.identifier '
+                    'WHERE (b.direction=? AND ('
+                    '((h.type=? OR (h.type=? AND h.subtype=?)) AND b.basis_source!=?) OR '
+                    '(h.entry_type=? AND b.basis_source=?))) OR h.identifier IN ('
+                    'SELECT left_event_id FROM history_event_links WHERE link_type=?)',
+                    (
+                        CostBasisDirection.RECEIVE.value,
+                        HistoryEventType.EXCHANGE_TRANSFER.serialize(),
+                        HistoryEventType.WITHDRAWAL.serialize(),
+                        HistoryEventSubType.BRIDGE.serialize(),
+                        BasisSource.TRANSFER_IN.value,
+                        HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT.serialize_for_db(),
+                        BasisSource.ZERO_COST.value,
+                        HistoryEventLinkType.BRIDGE_MATCH.serialize_for_db(),
+                    ),
+                ).fetchone()[0]) is not None:
+                    mark_stale_from_ts(write_cursor, earliest, include_balances=False)
+
+                self.set_static_cache(
+                    write_cursor=write_cursor,
+                    name=DBCacheStatic.LOT_DATES_MIGRATION_TS,
+                    value=ts_now(),
+                )
 
     def set_settings(self, write_cursor: DBCursor, settings: ModifiableDBSettings) -> None:
         # Compared to the stored value, not CachedSettings, which may not describe this DB yet,
@@ -1029,6 +1061,7 @@ class DBHandler:
             )
         )
         previous_settings = self.get_settings(write_cursor)
+        settings.validate_holding_periods(previous_settings)
         settings_dict = settings.serialize()
         # Settings whose value is an empty string and which support being unset
         # are removed from the DB (instead of stored as ''), so the dataclass
@@ -1212,6 +1245,7 @@ class DBHandler:
                 DBCacheStatic.LAST_MONERIUM_QUERY_TS,
                 DBCacheStatic.LAST_AAVE_V3_ASSETS_UPDATE,
                 DBCacheStatic.AAVE_V2_SUPPLY_MIGRATION_TS,
+                DBCacheStatic.LOT_DATES_MIGRATION_TS,
                 DBCacheStatic.LAST_DELETE_PAST_CALENDAR_EVENTS,
                 DBCacheStatic.LAST_CREATE_REMINDER_CHECK_TS,
                 DBCacheStatic.LAST_GRAPH_DELEGATIONS_CHECK_TS,
@@ -2240,7 +2274,7 @@ class DBHandler:
             include_balances: bool = False,
     ) -> None:
         """Invalidate cost basis and optionally balances from the earliest event in these
-        groups or any connected ``ASSET_MOVEMENT_MATCH`` components.
+        groups or any connected exchange and bridge transfers.
         """
         if len(group_identifiers) == 0:
             return

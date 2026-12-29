@@ -810,6 +810,11 @@ def update_bridge_matched_event(
             ),
         )
 
+        # Two already decoded legs may only change metadata. The new link itself
+        # makes both their previously independent cost basis rows stale.
+        assert deposit.identifier is not None
+        events_db.mark_cost_basis_stale_for_matched_components(write_cursor, [deposit.identifier])
+
     if isinstance(deposit, EvmEvent):
         acknowledge_matched_l2_bridge_calendar_entry(
             database=events_db.db,

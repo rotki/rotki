@@ -100,6 +100,7 @@ from rotkehlchen.db.filtering import (
 from rotkehlchen.db.settings import (
     NFT_MEDIA_DOMAIN_RE,
     NFT_MEDIA_POLICIES,
+    DBSettings,
     ModifiableDBSettings,
 )
 from rotkehlchen.db.utils import DBAssetBalance, LocationData, get_query_chunks
@@ -1947,6 +1948,13 @@ class ModifiableSettingsSchema(Schema):
         load_default=None,
     )
     taxfree_after_period = TaxFreeAfterPeriodField(load_default=None)
+    holding_period_enabled = fields.Boolean(load_default=None)
+    holding_period_length = fields.Integer(
+        strict=True, load_default=None, validate=validate.Range(min=1, max=36500),
+    )
+    holding_period_unit = fields.String(
+        load_default=None, validate=validate.OneOf(('days', 'months', 'years')),
+    )
     balance_save_frequency = fields.Integer(
         strict=True,
         validate=webargs.validate.Range(
@@ -2161,6 +2169,9 @@ class ModifiableSettingsSchema(Schema):
             include_crypto2crypto=data['include_crypto2crypto'],
             ui_floating_precision=data['ui_floating_precision'],
             taxfree_after_period=data['taxfree_after_period'],
+            holding_period_enabled=data['holding_period_enabled'],
+            holding_period_length=data['holding_period_length'],
+            holding_period_unit=data['holding_period_unit'],
             balance_save_frequency=data['balance_save_frequency'],
             include_gas_costs=data['include_gas_costs'],
             ksm_rpc_endpoint=data['ksm_rpc_endpoint'],
@@ -2298,6 +2309,14 @@ class NewUserSchema(BaseUserSchema, AsyncQueryArgumentSchema):
     premium_api_secret = fields.String(load_default='')
     sync_database = fields.Boolean(load_default=True)
     initial_settings = fields.Nested(ModifiableSettingsSchema, load_default=None)
+
+    @validates_schema
+    def validate_holding_period(self, data: dict[str, Any], **_kwargs: Any) -> None:
+        if (settings := data.get('initial_settings')) is not None:
+            try:
+                settings.validate_holding_periods(DBSettings())
+            except InputError as e:
+                raise ValidationError(str(e)) from e
 
 
 class AllBalancesQuerySchema(AsyncQueryArgumentSchema):

@@ -38,6 +38,7 @@ from rotkehlchen.db.constants import (
     CHAIN_EVENT_FIELDS,
     CHAIN_EVENT_NULL_FIELDS,
     CHAIN_FIELD_LENGTH,
+    COST_BASIS_LINK_TYPES,
     ETH_STAKING_EVENT_FIELDS,
     ETH_STAKING_EVENT_NULL_FIELDS,
     ETH_STAKING_FIELD_LENGTH,
@@ -752,40 +753,40 @@ class DBHistoryEvents:
         Returns the number of rows deleted.
         """
         matched_min_ts: TimestampMS | None = None
-        # Resolve the earliest timestamp across connected ASSET_MOVEMENT_MATCH components
+        # Resolve the earliest timestamp across connected transfer components
         # before DELETE cascades away their history_event_links rows. Split seed and
         # recursive lookups by left/right endpoint with CROSS JOIN so SQLCipher uses
         # idx_history_event_links_composite and UNIQUE(right_event_id, link_type) instead
         # of scanning every link for each target.
-        link_type = HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db()
+        link_types = COST_BASIS_LINK_TYPES
         if write_cursor.execute(
-            'SELECT 1 FROM history_event_links WHERE link_type = ? LIMIT 1',
-            (link_type,),
+            'SELECT 1 FROM history_event_links WHERE link_type IN (?, ?) LIMIT 1',
+            link_types,
         ).fetchone() is not None and (row := write_cursor.execute(
             f'WITH RECURSIVE target_ids(identifier) AS MATERIALIZED ('
             f'SELECT identifier FROM history_events {where_clause}'
             '), seeds(event_id) AS ('
             'SELECT hel.left_event_id FROM target_ids t '
             'CROSS JOIN history_event_links hel '
-            'WHERE hel.link_type = ? AND hel.left_event_id = t.identifier '
+            'WHERE hel.link_type IN (?, ?) AND hel.left_event_id = t.identifier '
             'UNION '
             'SELECT hel.right_event_id FROM target_ids t '
             'CROSS JOIN history_event_links hel '
-            'WHERE hel.right_event_id = t.identifier AND hel.link_type = ?'
+            'WHERE hel.right_event_id = t.identifier AND hel.link_type IN (?, ?)'
             '), comp(event_id) AS ('
             'SELECT event_id FROM seeds '
             'UNION '
             'SELECT hel.right_event_id FROM comp '
             'CROSS JOIN history_event_links hel '
-            'WHERE hel.link_type = ? AND hel.left_event_id = comp.event_id '
+            'WHERE hel.link_type IN (?, ?) AND hel.left_event_id = comp.event_id '
             'UNION '
             'SELECT hel.left_event_id FROM comp '
             'CROSS JOIN history_event_links hel '
-            'WHERE hel.right_event_id = comp.event_id AND hel.link_type = ?'
+            'WHERE hel.right_event_id = comp.event_id AND hel.link_type IN (?, ?)'
             ') '
             'SELECT MIN(timestamp) FROM history_events '
             'WHERE identifier IN (SELECT event_id FROM comp)',
-            (*where_bindings, link_type, link_type, link_type, link_type),
+            (*where_bindings, *(link_types * 4)),
         ).fetchone()) is not None and row[0] is not None:
             matched_min_ts = TimestampMS(row[0])
 
@@ -1492,7 +1493,7 @@ class DBHistoryEvents:
                 if min_restored_ts is None or ts_row[0] < min_restored_ts:
                     min_restored_ts = TimestampMS(ts_row[0])
 
-                # Pre-invalidate connected ASSET_MOVEMENT_MATCH components and affected groups
+                # Pre-invalidate connected transfers and affected groups
                 # for events that actually have a backup before restoring their fields.
                 backed_up_ids: list[int] = []
                 for ev_id, group_id in write_cursor.execute(
@@ -1666,7 +1667,7 @@ class DBHistoryEvents:
             cursor: DBCursor,
             event_ids: Collection[int],
     ) -> TimestampMS | None:
-        """Return the earliest timestamp across the full connected ``ASSET_MOVEMENT_MATCH``
+        """Return the earliest timestamp across the full connected transfer
         component(s) containing any linked event in ``event_ids``, or ``None`` if none of
         ``event_ids`` participate in a match link.
 
@@ -1677,10 +1678,10 @@ class DBHistoryEvents:
         if len(event_ids) == 0:
             return None
 
-        link_type = HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db()
+        link_types = COST_BASIS_LINK_TYPES
         if cursor.execute(
-            'SELECT 1 FROM history_event_links WHERE link_type = ? LIMIT 1',
-            (link_type,),
+            'SELECT 1 FROM history_event_links WHERE link_type IN (?, ?) LIMIT 1',
+            link_types,
         ).fetchone() is None:
             return None
 
@@ -1688,30 +1689,30 @@ class DBHistoryEvents:
         unique_ids = list(set(event_ids))
         for chunk, placeholders in get_query_chunks(
             data=unique_ids,
-            # seeds binds chunk twice + 4 link_type bindings across seeds and recursive joins
-            chunk_size=(SQL_VARIABLE_CHUNK_SIZE - 4) // 2,
+            # seeds binds chunk twice + 8 link_type bindings across seeds and recursive joins
+            chunk_size=(SQL_VARIABLE_CHUNK_SIZE - 8) // 2,
         ):
             if (row := cursor.execute(
                 'WITH RECURSIVE seeds(event_id) AS ('
                 'SELECT hel.left_event_id FROM history_event_links hel '
-                f'WHERE hel.link_type = ? AND hel.left_event_id IN ({placeholders}) '
+                f'WHERE hel.link_type IN (?, ?) AND hel.left_event_id IN ({placeholders}) '
                 'UNION '
                 'SELECT hel.right_event_id FROM history_event_links hel '
-                f'WHERE hel.right_event_id IN ({placeholders}) AND hel.link_type = ?'
+                f'WHERE hel.right_event_id IN ({placeholders}) AND hel.link_type IN (?, ?)'
                 '), comp(event_id) AS ('
                 'SELECT event_id FROM seeds '
                 'UNION '
                 'SELECT hel.right_event_id FROM comp '
                 'CROSS JOIN history_event_links hel '
-                'WHERE hel.link_type = ? AND hel.left_event_id = comp.event_id '
+                'WHERE hel.link_type IN (?, ?) AND hel.left_event_id = comp.event_id '
                 'UNION '
                 'SELECT hel.left_event_id FROM comp '
                 'CROSS JOIN history_event_links hel '
-                'WHERE hel.right_event_id = comp.event_id AND hel.link_type = ?'
+                'WHERE hel.right_event_id = comp.event_id AND hel.link_type IN (?, ?)'
                 ') '
                 'SELECT MIN(timestamp) FROM history_events '
                 'WHERE identifier IN (SELECT event_id FROM comp)',
-                (link_type, *chunk, *chunk, link_type, link_type, link_type),
+                (*link_types, *chunk, *chunk, *(link_types * 3)),
             ).fetchone()) is not None and row[0] is not None and (
                 min_ts is None or row[0] < min_ts
             ):
@@ -1725,7 +1726,7 @@ class DBHistoryEvents:
             event_ids: Collection[int],
     ) -> None:
         """Mark materialized cost basis stale from the earliest timestamp across the full
-        connected ``ASSET_MOVEMENT_MATCH`` component(s) of ``event_ids``.
+        connected transfer component(s) of ``event_ids``.
 
         Callers that delete or unlink match edges must invoke this before removing rows from
         ``history_event_links`` so the traversal still reaches every event in the affected

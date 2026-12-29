@@ -23,6 +23,20 @@ for empty or malformed base64 secrets for Kraken or Kraken Futures. Omit
 credentials that should remain unchanged. A rejected edit leaves both the
 active connection and its saved settings unchanged.
 
+Optional capital gains by holding period
+----------------------------------------
+
+Added ``holding_period_enabled`` (off by default), ``holding_period_length`` and
+``holding_period_unit`` to user settings. With the tax-free period disabled, users
+can split gains by acquisition date. The PnL summary adds ``breakdowns.by_holding_period``
+and the cost basis endpoint labels disposal lots. The corresponding CSV exports include
+the split only when enabled. Changing the threshold leaves existing cost basis intact.
+
+Matched bridge transfers of equivalent assets now carry the original acquisition
+dates and cost basis even when the split is off. Existing profiles recalculate from
+the first affected event. A transfer receipt without a known acquisition date is
+reported as ``unclassified`` when the split is on.
+
 Realized PnL spending
 ---------------------
 

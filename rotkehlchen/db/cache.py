@@ -99,11 +99,11 @@ class DBCacheStatic(Enum):
     # one the pass started with, which is stored along with it.
     COST_BASIS_PASS_PROCESSED_TS: Final = 'cost_basis_pass_processed_ts'
     COST_BASIS_PASS_MODIFICATION_TS: Final = 'cost_basis_pass_modification_ts'
-    # JSON of the signature of each asset movement match the materialized cost basis was computed
+    # JSON of the signature of each transfer match the materialized cost basis was computed
     # with, mapped to the timestamp of its earliest leg. A pass compares it with the current
     # matches to replay from the first one that was added, removed, or changed in any way.
     COST_BASIS_MATCH_SNAPSHOT: Final = 'cost_basis_match_snapshot'
-    # Monotonic invalidation marker for cached validated asset-movement-match components.
+    # Monotonic invalidation marker for cached validated transfer components.
     # Bumped when match links or existing history events change so incremental passes that only
     # append new events can reuse validated historical matches without reloading every endpoint.
     COST_BASIS_MATCH_CACHE_VERSION: Final = 'cost_basis_match_cache_version'
@@ -115,6 +115,8 @@ class DBCacheStatic(Enum):
     COST_BASIS_CALCULATION_VERSION: Final = 'cost_basis_calculation_version'
     # Recheck profiles predating the stored Aave V2 withdrawal principal and interest split.
     AAVE_V2_SUPPLY_MIGRATION_TS: Final = 'aave_v2_supply_split_migration_ts'
+    # When existing receipts were checked for missing acquisition-date provenance.
+    LOT_DATES_MIGRATION_TS: Final = 'transfer_lot_dates_migration_ts'
     # Serialized `single_exchange_labels` map used during the last cost basis pass.
     # A change forces a full rebuild so previously merged or split NULL-labeled exchange rows
     # stay equivalent to a cold rebuild.

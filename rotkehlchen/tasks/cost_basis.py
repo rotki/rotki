@@ -998,6 +998,7 @@ class _CostBasisPass:
                 bucket, entry.lot.lot_id, quantity,
                 _pool_unit_basis(entry.amount * entry.basis_per_unit, quantity),
                 entry.lot.timestamp, entry.lot.index, entry.lot.basis_source,
+                acquisition_date_known=entry.lot.acquisition_date_known,
             )
 
     def _increase_position(self, transfer: _PoolTransfer, is_stale: bool) -> None:
@@ -1043,6 +1044,7 @@ class _CostBasisPass:
                 basis_per_unit=_pool_unit_basis(lot.amount * lot.basis_per_unit + fee, quantity),
                 timestamp=lot.lot.timestamp, order=lot.lot.index,
                 basis_source=lot.lot.basis_source,
+                acquisition_date_known=lot.lot.acquisition_date_known,
             )
 
     def _release_position_basis(
@@ -1079,6 +1081,7 @@ class _CostBasisPass:
                 bucket, lot.lot.lot_id, lot.amount,
                 _pool_unit_basis(original - released_basis, lot.amount),
                 lot.lot.timestamp, lot.lot.index, lot.lot.basis_source,
+                acquisition_date_known=lot.lot.acquisition_date_known,
             )
         return removed
 
@@ -1393,6 +1396,7 @@ class _CostBasisPass:
                     basis_per_unit=_pool_unit_basis(basis + lot_fees[i], quantities[i]),
                     timestamp=lot.timestamp,
                     order=lot.index, basis_source=lot.basis_source,
+                    acquisition_date_known=lot.acquisition_date_known,
                 )
             if missing > ZERO:
                 lot_ids[str(receipt.identifier)] = None
@@ -1401,6 +1405,7 @@ class _CostBasisPass:
                     basis_per_unit=_pool_unit_basis(lot_fees[-1], quantities[-1]),
                     timestamp=ts_ms_to_sec(receipt.timestamp),
                     order=self.next_lot_order(), basis_source=BasisSource.ZERO_COST,
+                    acquisition_date_known=False,
                 )
 
         if is_stale:
@@ -1956,6 +1961,7 @@ class _CostBasisPass:
                 timestamp=ts_ms_to_sec(received.timestamp),
                 order=self.next_lot_order(),
                 basis_source=BasisSource.ZERO_COST,
+                acquisition_date_known=False,
             )
         return lot_ids, basis
 
@@ -1995,6 +2001,7 @@ class _CostBasisPass:
                     timestamp=ts_ms_to_sec(received.timestamp),
                     order=self.next_lot_order(),
                     basis_source=BasisSource.ZERO_COST,
+                    acquisition_date_known=False,
                 )
             return moved, lot_ids, basis
 
@@ -2384,6 +2391,14 @@ class _CostBasisPass:
             basis_per_unit=basis,
             timestamp=timestamp,
             order=self.next_lot_order(),
+            # A standalone transfer may have a price at arrival but no purchase date.
+            # Resolving a bridge withdrawal as external income changes its type to RECEIVE.
+            acquisition_date_known=not (
+                event.event_type == HistoryEventType.EXCHANGE_TRANSFER or (
+                    event.event_type == HistoryEventType.WITHDRAWAL and
+                    event.event_subtype == HistoryEventSubType.BRIDGE
+                )
+            ),
         )
         interest = self._aave_withdrawal_interest(event, bucket)
         if is_stale:

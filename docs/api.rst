@@ -1745,6 +1745,9 @@ Getting or modifying settings
    :resjson bool include_crypto2crypto: A boolean denoting whether crypto to crypto trades should be counted.
    :resjson int last_data_upload_ts: The unix timestamp at which the last data upload to the server happened.
    :resjson int ui_floating_precision: The number of decimals points to be shown for floating point numbers in the UI. Can be between 0 and 8.
+   :resjson bool holding_period_enabled: Whether to split taxable capital gains by holding period. Defaults to false.
+   :resjson int holding_period_length: Length of the short-term period. Defaults to 1.
+   :resjson string holding_period_unit: ``days``, ``months`` or ``years``. Defaults to ``years``.
    :resjson int taxfree_after_period: The number of seconds after which holding a crypto in FIFO order is considered no longer taxable. Must be either a positive number, or -1. 0 is not a valid value. The default is 1 year, as per current german tax rules. Can also be set to ``-1`` which will then set the taxfree_after_period to ``null`` which means there is no taxfree period.
    :resjson int balance_save_frequency: The number of hours after which user balances should be saved in the DB again. This is useful for the statistics kept in the DB for each user. Default is 24 hours. Can't be less than 1 hour.
    :resjson bool include_gas_costs: A boolean denoting whether gas costs should be counted as loss in profit/loss calculation.
@@ -1825,6 +1828,9 @@ Getting or modifying settings
    :reqjson bool[optional] premium_should_sync: A boolean denoting whether premium users database should be synced from/to the server
    :reqjson bool[optional] include_crypto2crypto: A boolean denoting whether crypto to crypto trades should be counted.
    :reqjson int[optional] ui_floating_precision: The number of decimals points to be shown for floating point numbers in the UI. Can be between 0 and 8.
+   :reqjson bool[optional] holding_period_enabled: Enable the short-term and long-term breakdown. The tax-free period must be off. Send ``taxfree_after_period`` set to ``-1`` in the same request to turn it off.
+   :reqjson int[optional] holding_period_length: Whole number from 1 through 36500. Changing this value affects reports without recalculating cost basis.
+   :reqjson string[optional] holding_period_unit: Choose ``days``, ``months`` or ``years``.
    :reqjson int[optional] taxfree_after_period: The number of seconds after which holding a crypto in FIFO order is considered no longer taxable. Must be either a positive number, or -1. 0 is not a valid value. The default is 1 year, as per current german tax rules. Can also be set to ``-1`` which will then set the taxfree_after_period to ``null`` which means there is no taxfree period.
    :reqjson int[optional] balance_save_frequency: The number of hours after which user balances should be saved in the DB again. This is useful for the statistics kept in the DB for each user. Default is 24 hours. Can't be less than 1 hour.
    :reqjson bool[optional] include_gas_costs: A boolean denoting whether gas costs should be counted as loss in profit/loss calculation.
@@ -14362,6 +14368,20 @@ PnL report summary of history events
    :resjson object insights: ``top_gainer`` and ``largest_loss`` are the assets with the highest profit and the biggest loss, or null if no asset made a profit or a loss. ``net_fee_pnl`` is the total PnL of the fee category.
    :resjson object breakdowns: The totals split ``by_category``, ``by_asset``, ``by_location``, ``by_account`` and ``by_month``. ``key`` is one of ``"disposal"``, ``"staking_reward"``, ``"income"`` and ``"fee"``, an asset identifier, a location, or a UTC month such as ``"2023-05"``. ``realized_pnl`` is the taxable PnL. Assets and locations are ordered by the size of their total PnL, whether profit or loss, and months by date.
 
+      With ``holding_period_enabled``, ``by_holding_period`` groups priced disposals by lot.
+      Both ``short_term`` and ``long_term`` are taxable. A lot becomes long-term on the
+      first UTC date after the configured anniversary. For example, a February 29 purchase
+      becomes long-term on March 1 the following year with a one-year threshold.
+      Average cost uses the matched acquisition dates and pooled unit cost. Matched
+      transfers of equivalent assets between exchanges, wallets and chains carry the
+      original acquisition dates and cost basis. Uncovered amounts and transfer receipts
+      without a known acquisition date, including unmatched exchange deposits and bridge
+      withdrawals, appear under ``unclassified``. A missing acquisition price alone
+      does not invalidate a known date. Only groups with disposals appear. A single event can
+      contribute to several groups. These figures exclude income and expense deductions
+      but include gains on assets disposed of to pay fees. The report's ``settings``
+      includes all three holding period settings when enabled.
+
       The ``by_account`` section in both the response and summary CSV groups realized events by location and account. Its key is the JSON pair ``[location, location_label]``. Each account in the response includes ``assets`` ordered by descending cost basis. Each asset has an identifier, the quantity disposed of in asset units (excluding income and expense-only entries), proceeds, cost basis removed and total PnL in the report currency. The ``unpriced`` flag marks incomplete pricing. Use ``event_asset`` and ``event_location_label`` to filter history events. They contain the original values shared by the contributing events or null if no single value applies. The account is where the event occurred, including when a global lot originated elsewhere.
    :resjson object settings: The current value of each setting that the cost basis depends on. ``taxfree_after_period`` is in seconds, or null if disabled.
    :resjson list applied_rules: The accounting rules that the matching events resolved to, those with the most events first. ``scope`` is ``"default"``, ``"protocol"`` for a rule of a specific counterparty, or ``"event_override"`` for a rule set on specific events, in which case ``event_ids`` lists those that matched. ``matched_events`` is how many events the rule applied to and ``pnl_impact`` their total PnL.
@@ -14408,6 +14428,12 @@ Export the PnL report of history events
       - ``"acquisitions_and_transfers"``: One row per acquisition, transfer or other event that is not taxable.
 
    :reqjson string[optional] directory_path: An existing directory to write the files to. If missing the response is the file to download.
+
+   When the holding period split is enabled, ``lot_disposals.csv`` adds ``holding_period``.
+   ``pnl_events.csv`` adds ``short_term_gain_{ccy}``, ``long_term_gain_{ccy}`` and
+   ``unclassified_gain_{ccy}`` with signed gains before expense deductions. An empty
+   field means the event has no priced disposal for that term. ``summary.csv`` includes
+   the ``by_holding_period`` section and ``rules_and_settings.csv`` includes the threshold.
 
    The CSV files for PnL events and lot disposals include a ``basis_status`` column. A numeric
    gain can depend on an acquisition whose price is still missing, even before the selected period.
@@ -14461,7 +14487,7 @@ Cost basis of history events
 
 .. http:post:: /api/(version)/history/events/cost_basis
 
-   Doing a POST on this endpoint will return the cost basis that is materialized for each of the given history events: the lots that an acquisition created and where their basis comes from, and the lots that a disposal consumed along with what it realized. Nothing is computed by the query.
+   Doing a POST on this endpoint will return the cost basis that is materialized for each of the given history events: the lots that an acquisition created and where their basis comes from, and the lots that a disposal consumed along with what it realized. When enabled, the query adds ``holding_period`` to each matched lot of a priced taxable disposal using the current threshold. Possible values are ``short_term``, ``long_term`` and ``unclassified``.
 
    **Example Request**:
 

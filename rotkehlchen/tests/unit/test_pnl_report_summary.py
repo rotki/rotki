@@ -1,10 +1,12 @@
 import json
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any, Final, Literal
 from unittest.mock import patch
 
 import pytest
 
+from rotkehlchen.accounting.cost_basis import pnl as pnl_module
 from rotkehlchen.accounting.cost_basis.lots import CostBasisDirection
 from rotkehlchen.accounting.cost_basis.pnl import RealizedPnlGroupBy, query_realized_pnl
 from rotkehlchen.accounting.cost_basis.pools import pool_key_for
@@ -105,6 +107,7 @@ if TYPE_CHECKING:
 
     from rotkehlchen.assets.asset import Asset
     from rotkehlchen.db.dbhandler import DBHandler
+    from rotkehlchen.db.drivers.sqlite import DBCursor
     from rotkehlchen.history.events.structures.base import HistoryBaseEntry
     from rotkehlchen.types import ChecksumEvmAddress
 
@@ -3008,6 +3011,39 @@ def test_summary_default_spend_rule_stays_disposal_while_fee_subtypes_classify_a
     assert by_category['fee']['realized_pnl'] == '-200'
     assert summary['totals']['proceeds'] == '0'
     _assert_breakdowns_reconcile(summary)
+
+
+def test_event_cost_basis_holding_period_snapshot(database: DBHandler) -> None:
+    """A concurrent switch to the tax exemption cannot give a tax-free lot a holding term."""
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    prices = {(A_ETH, TS_2024_JUN): '100', (A_ETH, TS_2025_JAN): '200'}
+    _, sale = run_cost_basis(
+        database=database,
+        events=[
+            make_evm_event(TS_2024_JUN, HistoryEventType.RECEIVE),
+            make_evm_event(TS_2025_JAN, HistoryEventType.SPEND),
+        ],
+        price_map=prices, taxfree_after_period=-1, holding_period_enabled=True,
+    )
+    get_unprocessed = pnl_module.get_unprocessed_from_ts
+
+    def switch_to_exemption(cursor: DBCursor, database: DBHandler) -> TimestampMS | None:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(
+                run_cost_basis, database, price_map=prices,
+                taxfree_after_period=86400, holding_period_enabled=False,
+            ).result(timeout=10)
+        return get_unprocessed(cursor=cursor, database=database)
+
+    with patch.object(pnl_module, 'get_unprocessed_from_ts', side_effect=switch_to_exemption):
+        entry, = pnl_module.query_events_cost_basis(database, [sale])['entries'][str(sale)]
+    lot, = entry['lots']
+    assert lot['taxable'] is True
+    assert lot['holding_period'] == 'short_term'
+    updated, = pnl_module.query_events_cost_basis(database, [sale])['entries'][str(sale)]
+    taxfree, = updated['lots']
+    assert taxfree['taxable'] is False
+    assert 'holding_period' not in taxfree
 
 
 @pytest.mark.parametrize('query', ['summary', 'realized', 'cost_basis'])

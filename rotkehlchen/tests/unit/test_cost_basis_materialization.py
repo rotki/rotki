@@ -6999,7 +6999,7 @@ def test_asset_movement_match_skips_component_when_leg_action_is_ignored(
 ) -> None:
     """Ignoring either leg's action via `ignored_actions` disables the match component so lots
     are neither stranded in transit nor fabricated at zero basis."""
-    dbevents = _init_cost_basis_db(database)
+    dbevents = _init_cost_basis_db(database, holding_period_enabled=True, taxfree_after_period=-1)
     with database.user_write() as write_cursor:
         _add_exchange_event(write_cursor, dbevents, at=1, event_type=HistoryEventType.RECEIVE)
         withdrawal = _add_asset_movement(
@@ -7028,7 +7028,9 @@ def test_asset_movement_match_skips_component_when_leg_action_is_ignored(
     assert process_cost_basis(database, database.msg_aggregator) is True
 
     if ignored_leg == 'out':
-        assert wallet_receive.identifier is not None
+        assert wallet_receive.identifier is not None and wallet_spend.identifier is not None
+        detail = query_events_cost_basis(database, [wallet_spend.identifier])['entries']
+        assert detail[str(wallet_spend.identifier)][0]['lots'][0]['holding_period'] == 'unclassified'  # noqa: E501
         rows = _rows_by_id(database, 'basis_per_unit, basis_source')
         assert rows[wallet_receive.identifier] == ('2000', 'price_oracle')
         assert _spend_row(database, str(wallet_spend.identifier)) == (

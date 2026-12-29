@@ -1,7 +1,9 @@
 import dataclasses
 import json
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import fields
 from http import HTTPStatus
+from threading import Event
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
@@ -222,6 +224,10 @@ def test_set_settings(rotkehlchen_api_server: APIServer) -> None:
         value: str | list[str | dict] | dict[str, list[str]] | int | None = None
         if setting == 'date_display_format':
             value = '%d/%m/%Y-%H:%M:%S'
+        elif setting == 'holding_period_unit':
+            value = 'months'
+        elif setting == 'holding_period_enabled':
+            continue  # exercised separately, incompatible with the active tax-free period
         elif setting == 'main_currency':
             value = 'JPY'
         elif type(raw_value) is bool:  # pylint: disable=unidiomatic-typecheck
@@ -508,6 +514,99 @@ def test_invalid_ipfs_gateway(
         contained_in_msg=error,
         status_code=HTTPStatus.BAD_REQUEST,
     )
+
+
+@pytest.mark.parametrize('start_with_logged_in_user', [False])
+def test_new_user_conflicting_periods(rotkehlchen_api_server: APIServer) -> None:
+    assert_error_response(
+        requests.put(api_url_for(rotkehlchen_api_server, 'usersresource'), json={
+            'name': 'conflicting-periods',
+            'password': 'test',
+            'initial_settings': {'holding_period_enabled': True},
+        }),
+        contained_in_msg='Disable the tax-free period',
+    )
+
+
+def test_holding_period_settings(rotkehlchen_api_server: APIServer) -> None:
+    url = api_url_for(rotkehlchen_api_server, 'settingsresource')
+    defaults = assert_proper_response_with_result(requests.get(url), rotkehlchen_api_server)
+    assert defaults['holding_period_enabled'] is False
+    gap_limit = defaults['btc_derivation_gap_limit']
+    for settings, error in (
+        (
+            {'holding_period_enabled': True, 'btc_derivation_gap_limit': gap_limit + 1},
+            'Disable the tax-free period',
+        ),
+        ({'holding_period_unit': 'weeks'}, 'Must be one of'),
+        ({'holding_period_length': 0}, 'Must be greater than'),
+    ):
+        assert_error_response(
+            requests.put(url, json={'settings': settings}),
+            contained_in_msg=error, status_code=HTTPStatus.BAD_REQUEST,
+        )
+    assert rotkehlchen_api_server.rest_api.rotkehlchen.chains_aggregator.btc_derivation_gap_limit == gap_limit  # noqa: E501
+    result = assert_proper_response_with_result(requests.put(url, json={'settings': {
+        'holding_period_enabled': True,
+        'taxfree_after_period': -1,
+        'holding_period_length': 12,
+        'holding_period_unit': 'months',
+    }}), rotkehlchen_api_server)
+    assert result['btc_derivation_gap_limit'] == gap_limit
+    assert result['holding_period_enabled'] is True
+    assert result['holding_period_length'] == 12
+    assert result['holding_period_unit'] == 'months'
+    assert result['taxfree_after_period'] is None
+    assert_error_response(
+        requests.put(url, json={'settings': {'taxfree_after_period': 100}}),
+        contained_in_msg='Disable the tax-free period', status_code=HTTPStatus.BAD_REQUEST,
+    )
+
+
+def test_concurrent_holding_period_settings(rotkehlchen_api_server: APIServer) -> None:
+    """A competing update must validate against the first write before changing live settings."""
+    rotki = rotkehlchen_api_server.rest_api.rotkehlchen
+    url = api_url_for(rotkehlchen_api_server, 'settingsresource')
+    initial = assert_proper_response_with_result(
+        requests.put(url, json={'settings': {'taxfree_after_period': -1}}),
+        rotkehlchen_api_server,
+    )
+    gap = initial['btc_derivation_gap_limit']
+    started, competing = Event(), Event()
+    validate = rotki._validate_and_set_oracles
+    set_settings = rotki.set_settings
+
+    def track_request(settings: ModifiableDBSettings) -> tuple[bool, str]:
+        if settings.btc_derivation_gap_limit is not None:
+            competing.set()
+        return set_settings(settings)
+
+    def pause_first_request(**kwargs: Any) -> tuple[bool, str]:
+        if not started.is_set():
+            started.set()
+            assert competing.wait(timeout=10)
+        return validate(**kwargs)
+
+    with (
+        patch.object(rotki, 'set_settings', side_effect=track_request),
+        patch.object(rotki, '_validate_and_set_oracles', side_effect=pause_first_request),
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        first = pool.submit(requests.put, url, json={'settings': {'holding_period_enabled': True}})
+        assert started.wait(timeout=10)
+        second = requests.put(url, json={'settings': {
+            'taxfree_after_period': 86400, 'btc_derivation_gap_limit': gap + 1,
+        }})
+        assert_proper_response(first.result(timeout=10))
+        assert_error_response(
+            second, contained_in_msg='Disable the tax-free period',
+            status_code=HTTPStatus.BAD_REQUEST,
+        )
+
+    assert rotki.chains_aggregator.btc_derivation_gap_limit == gap
+    assert assert_proper_response_with_result(
+        requests.get(url), rotkehlchen_api_server,
+    )['btc_derivation_gap_limit'] == gap
 
 
 def test_disable_taxfree_after_period(rotkehlchen_api_server: APIServer) -> None:
