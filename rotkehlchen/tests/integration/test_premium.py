@@ -46,6 +46,7 @@ from rotkehlchen.premium.premium import (
     UNKNOWN_CONTAINER_FALLBACK_ID_PREFIX,
     Premium,
     PremiumCredentials,
+    RemoteMetadata,
     UserLimits,
     check_docker_container,
     extended_get_machine_id,
@@ -1593,6 +1594,68 @@ def test_deleted_remote_backup_puts_every_write_at_risk(rotkehlchen_instance: Ro
         assert sync_manager.maybe_upload_data_to_server() == (False, 'Fetching metadata error')
     assert _upload_failure_cache(db)[1] == 'server_error'
     assert sync_manager.get_upload_failure() is not None
+
+
+@pytest.mark.parametrize('start_with_valid_premium', [True])
+@pytest.mark.parametrize('db_settings', [{'premium_should_sync': True}])
+@pytest.mark.parametrize('has_backed_up_write_ts', [False, True])
+def test_backup_deleted_on_another_device(
+        rotkehlchen_instance: Rotkehlchen,
+        has_backed_up_write_ts: bool,
+) -> None:
+    """Seeing that the server holds no backup puts even previously backed up writes at risk."""
+    db, sync_manager = rotkehlchen_instance.data.db, rotkehlchen_instance.premium_sync_manager
+    assert (premium := rotkehlchen_instance.premium) is not None
+    _set_backup_state(db, last_write_ts=2000, last_upload_ts=3000)
+    if has_backed_up_write_ts:  # Older profiles have only the time of the last successful upload.
+        with db.conn.write_ctx() as cursor:
+            db.set_static_cache(cursor, DBCacheStatic.LAST_BACKED_UP_WRITE_TS, Timestamp(2000))
+
+    with patch.object(premium, 'query_last_data_metadata', return_value=RemoteMetadata(
+        upload_ts=Timestamp(0), last_modify_ts=Timestamp(0), data_size=0, data_hash='',
+    )):
+        assert sync_manager.query_remote_backup() is None
+
+    with patch.object(
+        premium,
+        'query_last_data_metadata',
+        side_effect=RemoteError('server down', cause=FailureCause.NETWORK),
+    ):
+        assert sync_manager.maybe_upload_data_to_server() == (False, 'Fetching metadata error')
+    assert _upload_failure_cache(db)[1] == 'server_error'
+    assert sync_manager.get_upload_failure() is not None
+    with db.conn.read_ctx() as cursor:
+        assert db.get_setting(cursor, name='last_write_ts') == 2000
+        assert db.get_static_cache(cursor, DBCacheStatic.LAST_DATA_UPLOAD_TS) == 3000
+
+
+@pytest.mark.parametrize('start_with_valid_premium', [True])
+@pytest.mark.parametrize('db_settings', [{'premium_should_sync': True}])
+def test_missing_backup_reply_after_upload(rotkehlchen_instance: Rotkehlchen) -> None:
+    """An older metadata read must not undo the upload completed while it was in flight."""
+    db, sync_manager = rotkehlchen_instance.data.db, rotkehlchen_instance.premium_sync_manager
+    assert (premium := rotkehlchen_instance.premium) is not None
+    _set_backup_state(db, last_write_ts=2000)
+    missing = RemoteMetadata(
+        upload_ts=Timestamp(0), last_modify_ts=Timestamp(0), data_size=0, data_hash='',
+    )
+
+    def finish_upload_before_reply() -> RemoteMetadata:
+        with (
+            patch.object(premium, 'query_last_data_metadata', return_value=missing),
+            patch.object(premium, 'get_capabilities', return_value={'max_backup_size_mb': 100}),
+            patch.object(premium, 'upload_data'),
+            patch('rotkehlchen.premium.sync.ts_now', return_value=Timestamp(3000)),
+        ):
+            assert sync_manager.maybe_upload_data_to_server() == (True, None)
+        return missing
+
+    with patch.object(premium, 'query_last_data_metadata', side_effect=finish_upload_before_reply):
+        assert sync_manager.query_remote_backup() is None
+
+    assert sync_manager.last_remote_data_upload_ts == 3000
+    with db.conn.read_ctx() as cursor:
+        assert db.get_static_cache(cursor, DBCacheStatic.LAST_BACKED_UP_WRITE_TS) == 2000
 
 
 @pytest.mark.parametrize('start_with_valid_premium', [True])

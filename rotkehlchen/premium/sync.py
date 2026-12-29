@@ -113,6 +113,8 @@ class PremiumSyncManager:
             )
         # This contains the last known successful DB upload timestamp in the remote.
         self.last_remote_data_upload_ts = 0  # gets populated only after the first API call
+        # A metadata request may finish after a local upload or restore, in the same second.
+        self._backup_revision = 0
         # Whether this session attempted an upload, which gates reporting the failure streak
         self.upload_attempted = False
         # Whether a DB restored during login waits for the unlock's data migrations
@@ -131,9 +133,28 @@ class PremiumSyncManager:
     def _query_last_data_metadata(self) -> RemoteMetadata:
         """Query remote metadata and keep up to date the last remote data upload ts"""
         assert self.premium is not None, 'caller should make sure premium exists'
+        revision = self._backup_revision
         metadata = self.premium.query_last_data_metadata()
-        self.last_remote_data_upload_ts = metadata.upload_ts
+        if metadata.upload_ts == 0 and metadata.last_modify_ts == 0:
+            self._forget_remote_backup(revision)
+        elif revision == self._backup_revision:
+            self.last_remote_data_upload_ts = metadata.upload_ts
+
         return metadata
+
+    def _forget_remote_backup(self, revision: int) -> None:
+        """A deletion on any device leaves every local write without a backup."""
+        with self.data.db.conn.write_ctx() as cursor:  # don't bump last_write_ts
+            if revision != self._backup_revision:
+                return
+
+            self.last_remote_data_upload_ts = 0
+            self.data.db.set_static_cache(
+                write_cursor=cursor,
+                name=DBCacheStatic.LAST_BACKED_UP_WRITE_TS,
+                value=Timestamp(0),
+            )
+            self._backup_revision += 1
 
     def refresh_remote_backup_info(self) -> None:
         """Asks the server which backup it stores, for premium that became active mid-session.
@@ -308,6 +329,7 @@ class PremiumSyncManager:
         the user that a backup lacks.
         """
         with self.data.db.conn.write_ctx() as write_cursor:  # don't bump last_write_ts
+            self._backup_revision += 1
             self.data.db.set_static_cache(
                 write_cursor=write_cursor,
                 name=DBCacheStatic.LAST_BACKED_UP_WRITE_TS,
@@ -536,10 +558,11 @@ class PremiumSyncManager:
 
         # update the last data upload value
         self.last_data_upload_ts = ts_now()
-        self.last_remote_data_upload_ts = self.last_data_upload_ts
         # Not user_write(), whose last_write_ts bump would make the local DB look newer than
         # the backup just uploaded and so due for another upload
         with self.data.db.conn.write_ctx() as cursor:
+            self._backup_revision += 1
+            self.last_remote_data_upload_ts = self.last_data_upload_ts
             self.data.db.set_static_cache(
                 write_cursor=cursor,
                 name=DBCacheStatic.LAST_DATA_UPLOAD_TS,
@@ -764,14 +787,7 @@ class PremiumSyncManager:
                 log.info('The premium backup to delete is already gone from the rotki server')
 
             # Under the lock, like an upload's own update, and before anything else can fail
-            self.last_remote_data_upload_ts = 0
-            # The server holds no backup now, so any write is at risk when an upload fails
-            with self.data.db.conn.write_ctx() as write_cursor:  # don't bump last_write_ts
-                self.data.db.set_static_cache(
-                    write_cursor=write_cursor,
-                    name=DBCacheStatic.LAST_BACKED_UP_WRITE_TS,
-                    value=Timestamp(0),
-                )
+            self._forget_remote_backup(self._backup_revision)
             with self.data.db.conn.read_ctx() as cursor:
                 should_sync = self.data.db.get_setting(cursor, name='premium_should_sync')
             if disable_sync and should_sync:
