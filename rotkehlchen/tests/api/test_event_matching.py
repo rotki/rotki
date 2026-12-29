@@ -1596,6 +1596,152 @@ def test_get_history_events_with_two_movements_matched_in_one_tx_pagination(
     assert external_only['entries_total'] == 2
 
 
+@pytest.mark.parametrize('start_with_valid_premium', [True])
+@pytest.mark.parametrize('eth_time', [1, 3, 5])
+def test_overlapping_matched_movements(
+        rotkehlchen_api_server: APIServer,
+        eth_time: int,
+) -> None:
+    """The first two transactions fund one ETH deposit. The first and third fund
+    a BAT deposit, and the second also funds a separate BAT deposit. Paginating
+    from either side must expose all eight events exactly once.
+    """
+    events_db = DBHistoryEvents(rotkehlchen_api_server.rest_api.rotkehlchen.data.db)
+    sender = make_evm_address()
+    events: list[HistoryBaseEntry] = []
+    for amount, assets in ((1, (A_ETH, A_BAT)), (2, (A_ETH, A_BAT)), (3, (A_BAT,))):
+        tx_ref = make_evm_tx_hash()
+        for index, asset in enumerate(assets):
+            events.append(EvmEvent(
+                identifier=len(events) + 1,
+                tx_ref=tx_ref,
+                sequence_index=index,
+                timestamp=TimestampMS(1500000000000 + amount * 1000),
+                location=LOCATION_ETHEREUM,
+                event_type=HistoryEventType.SPEND,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=asset,
+                amount=FVal(amount),
+                location_label=sender,
+            ))
+
+    for identifier, asset, amount, delay in (
+        (6, A_ETH, 3, eth_time), (7, A_BAT, 4, 4), (8, A_BAT, 2, 2),
+    ):
+        events.append(AssetMovement(
+            identifier=identifier,
+            location=LOCATION_KRAKEN,
+            event_subtype=HistoryEventSubType.RECEIVE,
+            timestamp=TimestampMS(1500000100000 + delay * 1000),
+            asset=asset,
+            amount=FVal(amount),
+            unique_id=str(identifier),
+        ))
+    with events_db.db.conn.write_ctx() as write_cursor:
+        events_db.add_history_events(write_cursor=write_cursor, history=events)
+
+    for movement, matches in ((6, [1, 3]), (7, [2, 5]), (8, [4])):
+        assert_simple_ok_response(requests.put(
+            url=api_url_for(rotkehlchen_api_server, 'matchassetmovementsresource'),
+            json={'asset_movement': movement, 'matched_events': matches},
+        ))
+
+    url = api_url_for(rotkehlchen_api_server, 'historyeventresource')
+    expected_header = events[5 if eth_time > 4 else 6]
+    for filters in ({}, {'location': LOCATION_ETHEREUM}, {'location': LOCATION_KRAKEN}):
+        for offset in (0, 1):
+            page = assert_proper_response_with_result(
+                response=requests.post(url, json={
+                    'aggregate_by_group_ids': True, 'limit': 1, 'offset': offset, **filters,
+                }),
+                rotkehlchen_api_server=rotkehlchen_api_server,
+            )
+            assert page['entries_found'] == page['entries_total'] == 1
+            if offset == 1:
+                assert page['entries'] == []
+                continue
+
+            header, = page['entries']
+            assert header['grouped_events_num'] == 8
+            assert header['entry']['group_identifier'] == expected_header.group_identifier
+            assert header['entry']['identifier'] == expected_header.identifier
+
+    details = assert_proper_response_with_result(
+        response=requests.post(url, json={
+            'aggregate_by_group_ids': False,
+            'group_identifiers': [expected_header.group_identifier],
+        }),
+        rotkehlchen_api_server=rotkehlchen_api_server,
+    )
+    assert sorted(
+        sorted(entry['entry']['identifier'] for entry in pair) for pair in details['entries']
+    ) == [[1, 3, 6], [2, 5, 7], [4, 8]]
+
+
+@pytest.mark.parametrize('start_with_valid_premium', [True])
+def test_mixed_deposit_pagination(rotkehlchen_api_server: APIServer) -> None:
+    """A withdrawal can be both a movement and one of the inputs to a deposit."""
+    events_db = DBHistoryEvents(rotkehlchen_api_server.rest_api.rotkehlchen.data.db)
+    with events_db.db.conn.write_ctx() as cursor:
+        events_db.add_history_events(write_cursor=cursor, history=[AssetMovement(
+            identifier=1,
+            location=LOCATION_COINBASE,
+            event_subtype=HistoryEventSubType.SPEND,
+            timestamp=TimestampMS(1500000001000),
+            asset=A_ETH,
+            amount=FVal(2),
+            unique_id='withdrawal',
+        ), EvmEvent(
+            identifier=2,
+            tx_ref=make_evm_tx_hash(),
+            sequence_index=0,
+            timestamp=TimestampMS(1500000000000),
+            location=LOCATION_ETHEREUM,
+            event_type=HistoryEventType.SPEND,
+            event_subtype=HistoryEventSubType.NONE,
+            asset=A_ETH,
+            amount=FVal(1),
+            location_label=make_evm_address(),
+        ), AssetMovement(
+            identifier=3,
+            location=LOCATION_KRAKEN,
+            event_subtype=HistoryEventSubType.RECEIVE,
+            timestamp=TimestampMS(1500000100000),
+            asset=A_ETH,
+            amount=FVal(3),
+            unique_id='deposit',
+        )])
+
+    assert_simple_ok_response(requests.put(
+        url=api_url_for(rotkehlchen_api_server, 'matchassetmovementsresource'),
+        json={'asset_movement': 3, 'matched_events': [1, 2]},
+    ))
+    url = api_url_for(rotkehlchen_api_server, 'historyeventresource')
+    for identifiers in ([1, 2, 3], [1, 2], [2, 3], [1]):
+        page = assert_proper_response_with_result(
+            response=requests.post(url, json={
+                'aggregate_by_group_ids': True, 'identifiers': identifiers, 'limit': 1,
+            }),
+            rotkehlchen_api_server=rotkehlchen_api_server,
+        )
+        assert page['entries_found'] == page['entries_total'] == 1
+        entry, = page['entries']
+        assert entry['grouped_events_num'] == 3
+        assert events_db.get_history_event_group_position(
+            group_identifier=(header := entry['entry']['group_identifier']),
+            filter_query=HistoryEventFilterQuery.make(),
+        ) == 0
+
+    details = assert_proper_response_with_result(
+        response=requests.post(url, json={
+            'aggregate_by_group_ids': False, 'group_identifiers': [header],
+        }),
+        rotkehlchen_api_server=rotkehlchen_api_server,
+    )
+    pair, = details['entries']
+    assert sorted(event['entry']['identifier'] for event in pair) == [1, 2, 3]
+
+
 def test_get_history_events_equal_timestamp_same_tx_movements_and_single_pair_counts(
         rotkehlchen_api_server: APIServer,
 ) -> None:

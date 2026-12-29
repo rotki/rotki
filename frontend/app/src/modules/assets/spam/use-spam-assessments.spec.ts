@@ -1,14 +1,22 @@
 import type { SpamPrediction, SpamPredictionResponse, SpamPredictionToken } from '@/modules/assets/api/use-asset-spam-prediction-api';
 import { flushPromises } from '@vue/test-utils';
 import { get, set } from '@vueuse/shared';
+import { createPinia, setActivePinia } from 'pinia';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { type EffectScope, effectScope, type Ref, ref } from 'vue';
+import { useAssetInfoCache } from '@/modules/assets/use-asset-info-cache';
 import { beginSession, endSession } from '@/modules/core/session/session-lifecycle';
+import { useAssetSpamEstimate } from './use-asset-spam-estimate';
 import { isErc20TokenIdentifier, isPotentialSpam, useSpamAssessments } from './use-spam-assessments';
 
 const { predictSpam } = vi.hoisted(() => ({
   predictSpam: vi.fn<(tokens: SpamPredictionToken[]) => Promise<SpamPredictionResponse>>(),
 }));
+
+vi.mock('./use-spam-token-trust', async () => {
+  const { createSpamTokenTrustMock } = await import('@test/utils/mocks/spam-token-trust');
+  return { useSpamTokenTrust: createSpamTokenTrustMock().useSpamTokenTrust };
+});
 
 vi.mock('@/modules/assets/api/use-asset-spam-prediction-api', () => ({
   SPAM_PREDICTION_BATCH_SIZE: 100,
@@ -47,6 +55,7 @@ describe('useSpamAssessments', () => {
   }
 
   beforeEach(() => {
+    setActivePinia(createPinia());
     beginSession();
     predictSpam.mockImplementation(async (tokens: { identifier: string }[]) => Object.fromEntries(
       tokens.map(({ identifier }) => [identifier, prediction()]),
@@ -57,7 +66,7 @@ describe('useSpamAssessments', () => {
     scopes.forEach(scope => scope.stop());
     scopes = [];
     endSession();
-    vi.clearAllMocks();
+    predictSpam.mockReset();
   });
 
   it('should assess only the supplied page in bounded batches', async () => {
@@ -165,6 +174,55 @@ describe('useSpamAssessments', () => {
     await flushPromises();
 
     expect(predictSpam).toHaveBeenCalledTimes(1);
+  });
+
+  it('should rescore only the edited token once with its transaction when the edit reorders the page', async () => {
+    const edited = token('eip155:1/erc20:0x1', '0xabc');
+    const other = token('eip155:1/erc20:0x2');
+    const page = ref([edited, other]);
+    const { assessments } = assess(page);
+    await flushPromises();
+    expect(get(assessments)[edited.identifier]).toStrictEqual({ prediction: prediction(), status: 'ready' });
+
+    predictSpam.mockResolvedValueOnce({ [edited.identifier]: prediction(0.05) });
+    useAssetInfoCache().deleteCacheKey(edited.identifier);
+    set(page, [other, edited]);
+    await flushPromises();
+
+    expect(predictSpam).toHaveBeenCalledTimes(2);
+    expect(predictSpam).toHaveBeenLastCalledWith([edited]);
+    expect(get(assessments)[edited.identifier]).toStrictEqual({ prediction: prediction(0.05), status: 'ready' });
+    expect(get(assessments)[other.identifier]).toStrictEqual({ prediction: prediction(), status: 'ready' });
+  });
+
+  it('should show a new spam warning when reopening the edited asset in the same session', async () => {
+    const id = 'eip155:1/erc20:0x1';
+    const first = effectScope();
+    const second = effectScope();
+    scopes.push(first, second);
+    predictSpam.mockResolvedValueOnce({ [id]: prediction(0.05) });
+    const before = first.run(() => useAssetSpamEstimate(id))!;
+    await flushPromises();
+    expect(get(before.assessment)).toStrictEqual({ prediction: prediction(0.05), status: 'ready' });
+    first.stop();
+
+    useAssetInfoCache().deleteCacheKey(id);
+    const after = second.run(() => useAssetSpamEstimate(id))!;
+    await flushPromises();
+    expect(get(after.assessment)).toStrictEqual({ prediction: prediction(), status: 'ready' });
+  });
+
+  it('should discard a pending score when an edit invalidates its token metadata', async () => {
+    const id = 'eip155:1/erc20:0x1';
+    const old = deferred<SpamPredictionResponse>();
+    predictSpam.mockReturnValueOnce(old.promise);
+    const { assessments } = assess(ref([token(id)]));
+
+    useAssetInfoCache().deleteCacheKey(id);
+    await flushPromises();
+    old.resolve({ [id]: prediction(0.05) });
+    await flushPromises();
+    expect(get(assessments)[id]).toStrictEqual({ prediction: prediction(), status: 'ready' });
   });
 
   it('should keep existing tokens ready and request only newly appended tokens on load more', async () => {

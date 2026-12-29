@@ -72,6 +72,7 @@ export const HistoricalAssetPricePayload = z.object({
   fromTimestamp: z.number(),
   interval: z.number(),
   onlyCachePeriod: z.number().optional(),
+  sameDay: z.boolean().optional(),
   toTimestamp: z.number(),
 });
 

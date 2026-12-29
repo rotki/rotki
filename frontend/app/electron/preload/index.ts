@@ -19,7 +19,16 @@ if (isDevelopment) {
   });
 }
 
+let recovering: boolean = ipcRenderer.sendSync(IpcCommands.SYNC_RENDERER_RECOVERY);
+
 contextBridge.exposeInMainWorld('interop', {
+  isRecovering: () => recovering,
+  rendererRecovered: () => {
+    if (recovering) {
+      recovering = false;
+      ipcRenderer.send(IpcCommands.RENDERER_RECOVERED);
+    }
+  },
   openUrl: async (url: string) => ipcRenderer.invoke(IpcCommands.INVOKE_OPEN_URL, url),
   closeApp: async () => ipcRenderer.invoke(IpcCommands.INVOKE_CLOSE_APP),
   openDirectory: async (title: string) => ipcRenderer.invoke(IpcCommands.INVOKE_OPEN_DIRECTORY, title),
@@ -71,7 +80,7 @@ contextBridge.exposeInMainWorld('interop', {
   apiUrl: (): string => ipcRenderer.sendSync(IpcCommands.SYNC_API_URL),
   metamaskImport: async () => ipcRenderer.invoke(IpcCommands.INVOKE_WALLET_IMPORT),
   openWalletConnectBridge: async () => ipcRenderer.invoke(IpcCommands.OPEN_WALLET_CONNECT_BRIDGE),
-  restartBackend: async (options, forceRestart = false) => ipcRenderer.invoke(IpcCommands.INVOKE_SUBPROCESS_START, options, forceRestart),
+  restartBackend: async (options, forceRestart = false) => ipcRenderer.invoke(IpcCommands.INVOKE_SUBPROCESS_START, options, forceRestart, recovering),
   checkForUpdates: async () => ipcRenderer.invoke(IpcCommands.INVOKE_UPDATE_CHECK),
   downloadUpdate: async (progress) => {
     ipcRenderer.on(IpcCommands.DOWNLOAD_PROGRESS, (event, args) => {

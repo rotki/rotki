@@ -23,6 +23,7 @@ from rotkehlchen.chain.bitcoin.bch.validation import is_valid_bitcoin_cash_addre
 from rotkehlchen.chain.bitcoin.validation import is_valid_btc_address
 from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V2
 from rotkehlchen.chain.evm.decoding.monerium.constants import CPT_MONERIUM
+from rotkehlchen.chain.evm.decoding.superfluid.constants import CPT_SUPERFLUID
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.constants import HOUR_IN_SECONDS, ZERO
 from rotkehlchen.constants.assets import A_BCH, A_BTC, A_ETH, A_ETH2
@@ -38,6 +39,7 @@ from rotkehlchen.db.constants import (
     CHAIN_EVENT_FIELDS,
     CHAIN_EVENT_NULL_FIELDS,
     CHAIN_FIELD_LENGTH,
+    COST_BASIS_LINK_TYPES,
     ETH_STAKING_EVENT_FIELDS,
     ETH_STAKING_EVENT_NULL_FIELDS,
     ETH_STAKING_FIELD_LENGTH,
@@ -100,6 +102,7 @@ from rotkehlchen.history.events.structures.solana_swap import SolanaSwapEvent
 from rotkehlchen.history.events.structures.swap import SwapEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.history.price import query_price_or_use_default
+from rotkehlchen.history.streams import STREAM_PREFIX
 from rotkehlchen.locations.chains import (
     BITCOIN_LOCATIONS,
     is_bitcoin_location,
@@ -238,91 +241,74 @@ def _build_matched_movement_exclusion(
         filter_query: HistoryBaseEntryFilterQuery,
         prepared_conditions: tuple[list[str], list[str], list[Any]],
 ) -> tuple[str, list[Any]]:
-    """Exclude duplicate groups of matched pairs from aggregated pagination.
+    """Keep one visible group per connected set of movements before pagination.
 
-    Matched pairs have distinct group_identifiers that would each take a pagination
-    slot, causing duplicates across pages. This hides:
-    - the non-movement side (or the larger-ID side for movement-to-movement matches)
-      only when the movement side exists in the filtered results, and
-    - secondary movements sharing a matched non-movement group when a later movement
-      (greater timestamp, breaking ties by smaller left_event_id) matched to the same
-      group exists in the filtered results.
-    If the primary movement isn't in the filtered results, the remaining side stays visible.
-
-    Returns a tuple of the SQL fragment and its bindings.
+    A multi-match links separate transactions, each of which can have its own
+    movements. Give such transactions one key even if a filter hides the linking
+    movement. The latest visible movement wins, with smaller ids breaking ties.
+    If no movement is visible, keep the latest visible transaction instead.
     """
-    link_type_value = HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db()
-    base_filters, base_bindings = filter_query.prepare(
+    base_filters, bindings = filter_query.prepare(
         with_pagination=False,
         with_order=False,
         with_group_by=False,
         without_ignored_asset_filter=True,
         prepared_conditions=prepared_conditions,
     )
-    matched_links_select = (
-        'SELECT hel.left_event_id, hel.right_event_id, '
-        'he_move.entry_type AS move_entry_type, '
-        'he_match.entry_type AS match_entry_type, '
-        'he_move.group_identifier AS move_group, '
-        'he_match.group_identifier AS match_group, '
-        'he_move.timestamp AS move_ts '
-        'FROM history_event_links hel '
-        'JOIN history_events he_match ON he_match.identifier = hel.right_event_id '
-        'JOIN history_events he_move ON he_move.identifier = hel.left_event_id '
-        'WHERE hel.link_type = ?'
-    )
-    exclusion_union = (
-        'SELECT match_group FROM matched_links '
-        'WHERE move_entry_type != match_entry_type OR left_event_id < right_event_id '
-        'UNION ALL '
-        'SELECT move_group FROM ('
-            'SELECT move_group, '
-            'FIRST_VALUE(move_group) OVER ('
-                'PARTITION BY match_group '
-                'ORDER BY move_ts DESC, left_event_id ASC'
-            ') AS primary_move_group '
-            'FROM matched_links '
-            'WHERE move_entry_type != match_entry_type'
-        ') '
-        'WHERE move_group != primary_move_group'
-    )
-    if not base_filters:
-        # Unfiltered: every movement is visible, so always exclude the non-movement side
-        # and any secondary movements sharing a matched group. No need for the expensive
-        # IN check against all group_identifiers.
-        return (
-            (
-                'group_identifier NOT IN ('
-                f'WITH matched_links AS ({matched_links_select}) '
-                f'{exclusion_union}'
-                ')'
-            ),
-            [link_type_value],
+    filtered_groups = visible = visible_movement = ''
+    if base_filters:
+        filtered_groups = (
+            'filtered_groups AS (SELECT group_identifier FROM ('
+                f'SELECT {filter_query.get_columns()} {filter_query.get_join_query()}) '
+                f'{base_filters}'
+            '), '
         )
+        visible = 'WHERE member IN filtered_groups'
+        visible_movement = 'AND movement IN filtered_groups'
 
-    # Filtered: only exclude when the primary movement side exists in the filtered results.
-    # Wrap in a subquery so that column aliases (e.g. history_events_identifier)
-    # defined in get_columns() are available for the filter predicates.
-    filtered_groups_cte = (
-        'filtered_groups AS ('
-        'SELECT DISTINCT group_identifier '
-        f'FROM (SELECT {filter_query.get_columns()} {filter_query.get_join_query()}) '
-        f'{base_filters})'
-    )
-    filtered_matched_links = (
-        f'{matched_links_select} '
-        'AND he_move.group_identifier IN (SELECT group_identifier FROM filtered_groups)'
-    )
-    return (
-        (
-            'group_identifier NOT IN ('
-            f'WITH {filtered_groups_cte}, '
-            f'matched_links AS ({filtered_matched_links}) '
-            f'{exclusion_union}'
+    # Only a movement with multiple links can join different transactions. Propagate
+    # the smallest such ID through their groups, including the movement itself since
+    # it can also appear on the other side of a symmetric exchange match.
+    link_type = HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db()
+    sql = (
+        'group_identifier NOT IN ('
+        f'WITH RECURSIVE {filtered_groups}multi AS MATERIALIZED ('
+            'SELECT DISTINCT l.left_event_id, h.group_identifier AS member '
+            'FROM history_event_links l JOIN history_events h '
+            'ON h.identifier IN (l.left_event_id, l.right_event_id) '
+            'WHERE l.link_type = ? AND l.left_event_id IN ('
+                'SELECT left_event_id FROM history_event_links WHERE link_type = ? '
+                'GROUP BY left_event_id HAVING COUNT(*) > 1'
             ')'
-        ),
-        base_bindings + [link_type_value],
+        '), connected(member, root) AS ('
+            'SELECT member, MIN(left_event_id) FROM multi GROUP BY member '
+            'UNION SELECT b.member, c.root FROM connected c '
+            'CROSS JOIN multi a ON a.member = c.member AND a.left_event_id > c.root '
+            'CROSS JOIN multi b ON b.left_event_id = a.left_event_id'
+        '), aliases AS ('
+            'SELECT member, MIN(root) AS root FROM connected GROUP BY member'
+        '), links AS MATERIALIZED ('
+            'SELECT root, '
+            'm.group_identifier AS movement, m.timestamp AS move_ts, l.left_event_id, '
+            't.group_identifier AS txn, t.timestamp AS txn_ts, l.right_event_id '
+            'FROM history_event_links l '
+            'JOIN history_events m ON m.identifier = l.left_event_id '
+            'JOIN history_events t ON t.identifier = l.right_event_id '
+            'LEFT JOIN aliases ON member = t.group_identifier '
+            'WHERE l.link_type = ? AND (m.entry_type != t.entry_type '
+            'OR l.left_event_id < l.right_event_id)'
+        '), candidates(member, component, side, ts, eid) AS ('
+            'SELECT movement, COALESCE(root, txn), 0, move_ts, left_event_id FROM links '
+            'UNION ALL SELECT txn, root, 1, txn_ts, right_event_id FROM links '
+            'WHERE root IS NOT NULL'
+        f') SELECT txn FROM links WHERE root IS NULL {visible_movement} '
+        'UNION ALL SELECT member FROM ('
+            'SELECT member, FIRST_VALUE(member) OVER ('
+                'PARTITION BY component ORDER BY side, ts DESC, eid'
+            f') AS winner FROM candidates {visible}'
+        ') WHERE member != winner)'
     )
+    return sql, [*bindings, link_type, link_type, link_type]
 
 
 type HistoryEventsReturnType = list[HistoryBaseEntry] | list[tuple[int, HistoryBaseEntry]]
@@ -359,6 +345,17 @@ class DBHistoryEvents:
 
     def __init__(self, database: DBHandler) -> None:
         self.db = database
+
+    @staticmethod
+    def rule_status_revision(cursor: DBCursor) -> tuple[int | None, str | None]:
+        """A new sibling can change a pair. The match version covers edits and deletions,
+        while the highest event ID covers appends without invalidating on unrelated writes.
+        """
+        return cursor.execute(
+            'SELECT MAX(identifier), (SELECT value FROM key_value_cache WHERE name=?) '
+            'FROM history_events',
+            (DBCacheStatic.COST_BASIS_MATCH_CACHE_VERSION.value,),
+        ).fetchone()
 
     def get_address_interactions(self) -> list[dict[str, str]]:
         """Return tracked-account interactions, including directed matched bridge legs
@@ -661,6 +658,14 @@ class DBHistoryEvents:
             ).fetchone()
         else:
             assets = [from_asset.identifier]
+            # A stream may use the cached one-to-one underlying quote. Limit dependency
+            # checks to assets with calculated accruals in this profile.
+            assets.extend(row[0] for row in write_cursor.execute(
+                'SELECT DISTINCT asset FROM history_events WHERE group_identifier GLOB ? '
+                'AND sequence_index<0 AND timestamp>=? AND json_valid(extra_data) '
+                "AND json_extract(extra_data,'$.stream_underlying')=?",
+                (STREAM_PREFIX + '*', window_start_ms, from_asset.identifier),
+            ))
             if to_asset != from_asset and not to_asset.is_fiat():
                 assets.append(to_asset.identifier)
             if A_ETH.identifier in assets:  # PriceHistorian also uses ETH prices for ETH2 events.
@@ -759,40 +764,40 @@ class DBHistoryEvents:
         Returns the number of rows deleted.
         """
         matched_min_ts: TimestampMS | None = None
-        # Resolve the earliest timestamp across connected ASSET_MOVEMENT_MATCH components
+        # Resolve the earliest timestamp across connected transfer components
         # before DELETE cascades away their history_event_links rows. Split seed and
         # recursive lookups by left/right endpoint with CROSS JOIN so SQLCipher uses
         # idx_history_event_links_composite and UNIQUE(right_event_id, link_type) instead
         # of scanning every link for each target.
-        link_type = HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db()
+        link_types = COST_BASIS_LINK_TYPES
         if write_cursor.execute(
-            'SELECT 1 FROM history_event_links WHERE link_type = ? LIMIT 1',
-            (link_type,),
+            'SELECT 1 FROM history_event_links WHERE link_type IN (?, ?) LIMIT 1',
+            link_types,
         ).fetchone() is not None and (row := write_cursor.execute(
             f'WITH RECURSIVE target_ids(identifier) AS MATERIALIZED ('
             f'SELECT identifier FROM history_events {where_clause}'
             '), seeds(event_id) AS ('
             'SELECT hel.left_event_id FROM target_ids t '
             'CROSS JOIN history_event_links hel '
-            'WHERE hel.link_type = ? AND hel.left_event_id = t.identifier '
+            'WHERE hel.link_type IN (?, ?) AND hel.left_event_id = t.identifier '
             'UNION '
             'SELECT hel.right_event_id FROM target_ids t '
             'CROSS JOIN history_event_links hel '
-            'WHERE hel.right_event_id = t.identifier AND hel.link_type = ?'
+            'WHERE hel.right_event_id = t.identifier AND hel.link_type IN (?, ?)'
             '), comp(event_id) AS ('
             'SELECT event_id FROM seeds '
             'UNION '
             'SELECT hel.right_event_id FROM comp '
             'CROSS JOIN history_event_links hel '
-            'WHERE hel.link_type = ? AND hel.left_event_id = comp.event_id '
+            'WHERE hel.link_type IN (?, ?) AND hel.left_event_id = comp.event_id '
             'UNION '
             'SELECT hel.left_event_id FROM comp '
             'CROSS JOIN history_event_links hel '
-            'WHERE hel.right_event_id = comp.event_id AND hel.link_type = ?'
+            'WHERE hel.right_event_id = comp.event_id AND hel.link_type IN (?, ?)'
             ') '
             'SELECT MIN(timestamp) FROM history_events '
             'WHERE identifier IN (SELECT event_id FROM comp)',
-            (*where_bindings, link_type, link_type, link_type, link_type),
+            (*where_bindings, *(link_types * 4)),
         ).fetchone()) is not None and row[0] is not None:
             matched_min_ts = TimestampMS(row[0])
 
@@ -999,6 +1004,11 @@ class DBHistoryEvents:
             )
 
         assert identifier is not None
+        if isinstance(event, EvmEvent) and event.interest_index is not None:
+            write_cursor.execute(
+                'INSERT INTO event_interest_indices(event_identifier, interest_index) VALUES(?,?)',
+                (identifier, str(event.interest_index)),
+            )
         self._store_bitcoin_event_counterparty_addresses(
             write_cursor=write_cursor,
             identifier=identifier,
@@ -1107,22 +1117,35 @@ class DBHistoryEvents:
             history: list[HistoryBaseEntry],
             fee_counts: dict[str, int],
     ) -> list[HistoryBaseEntry]:
-        """Remove obsolete fees and rebates and return the events safe to refresh.
+        """Match fees and rebates by asset and subtype before the positional upsert.
 
         Only include groups with complete breakdowns in fee_counts. A grouped edit marks
         both legs as customized even when the user removed the last fee, leaving no fee
         row to check. Preserve the entire fee breakdown in that case.
         """
+        # A new fee can shift all the rebates. Keep each surviving event's identifier
+        # so its accounting rule cannot move to another asset or to a fee.
+        incoming = {
+            (event.group_identifier, event.sequence_index): event for event in history
+            if 2 <= event.sequence_index < 2 + fee_counts.get(event.group_identifier, 0)
+        }
+        positions: defaultdict[tuple[str, str, str], list[int]] = defaultdict(list)
+        for (group, index), event in reversed(incoming.items()):
+            positions[group, event.event_subtype.serialize(), event.asset.identifier].append(index)
+
         customized_legs: dict[str, set[int]] = defaultdict(set)
         protected = set()
         obsolete = []
+        shifted = []
         for chunk, placeholders in get_query_chunks(list(fee_counts), SQL_VARIABLE_CHUNK_SIZE - 4):
-            for identifier, group_id, index, customized in write_cursor.execute(
-                'SELECT h.identifier, h.group_identifier, h.sequence_index, m.parent_identifier '
+            for identifier, group_id, index, subtype, asset, customized in write_cursor.execute(
+                'SELECT h.identifier, h.group_identifier, h.sequence_index, h.subtype, h.asset, '
+                'm.parent_identifier '
                 'FROM history_events h LEFT JOIN history_events_mappings m '
                 'ON h.identifier=m.parent_identifier AND m.name=? AND m.value=? '
                 f'WHERE h.group_identifier IN ({placeholders}) '
-                'AND (m.parent_identifier IS NOT NULL OR h.subtype IN (?, ?))',
+                'AND (m.parent_identifier IS NOT NULL OR h.subtype IN (?, ?)) '
+                'ORDER BY h.group_identifier, h.sequence_index',
                 (
                     HISTORY_MAPPING_KEY_STATE, HistoryMappingState.CUSTOMIZED.serialize_for_db(),
                     *chunk, HistoryEventSubType.FEE.serialize(),
@@ -1133,8 +1156,11 @@ class DBHistoryEvents:
                     customized_legs[group_id].add(index)
                     if index >= 2 or len(customized_legs[group_id]) == 2:
                         protected.add(group_id)
-                elif index >= 2 + fee_counts[group_id]:
-                    obsolete.append((group_id, identifier))
+                elif index >= 2:
+                    if not (indices := positions.get((group_id, subtype, asset))):
+                        obsolete.append((group_id, identifier))
+                    elif (new_index := indices.pop()) != index:
+                        shifted.append((group_id, new_index, identifier))
 
         for ids, placeholders in get_query_chunks([
             identifier for group_id, identifier in obsolete if group_id not in protected
@@ -1145,12 +1171,31 @@ class DBHistoryEvents:
                 where_bindings=tuple(ids),
             )
 
-        if len(protected) == 0:
-            return history
+        # Vacate all moving slots before assigning the new ones. Adjacent fees can
+        # move together in either direction under UNIQUE(group_identifier, sequence_index).
+        moves = [
+            (index, identifier) for group, index, identifier in shifted if group not in protected
+        ]
+        for ids, placeholders in get_query_chunks([identifier for _, identifier in moves]):
+            self.update_events_and_track(
+                write_cursor=write_cursor,
+                set_clause='SET sequence_index=-sequence_index',
+                where_clause=f'WHERE identifier IN ({placeholders})',
+                where_bindings=tuple(ids),
+            )
+        if moves:
+            write_cursor.executemany(
+                'UPDATE history_events SET sequence_index=? WHERE identifier=?', moves,
+            )
 
+        # If an order repeats across pages, upsert only the final breakdown used
+        # for matching. Older rows can otherwise reinsert a rebate at its old index.
         return [
             event for event in history
-            if event.sequence_index < 2 or event.group_identifier not in protected
+            if event.sequence_index < 2 or event.group_identifier not in fee_counts or (
+                event.group_identifier not in protected and
+                incoming.get((event.group_identifier, event.sequence_index)) is event
+            )
         ]
 
     def add_history_events(
@@ -1264,6 +1309,10 @@ class DBHistoryEvents:
                 affected_groups.add(event.group_identifier)
                 if min_timestamp is None or event.timestamp < min_timestamp:
                     min_timestamp = event.timestamp
+                if isinstance(event, EvmEvent) and event.interest_index is not None:
+                    secondary_inserts[
+                        'event_interest_indices(event_identifier, interest_index) VALUES(?, ?)'
+                    ].append((identifier, str(event.interest_index)))
                 for insert_query, _, sec_bindings in serialized[1:]:
                     secondary_inserts[insert_query].append((identifier, *sec_bindings))
                 if len(addresses := self._get_bitcoin_counterparty_addresses_for_event(
@@ -1455,7 +1504,7 @@ class DBHistoryEvents:
                 if min_restored_ts is None or ts_row[0] < min_restored_ts:
                     min_restored_ts = TimestampMS(ts_row[0])
 
-                # Pre-invalidate connected ASSET_MOVEMENT_MATCH components and affected groups
+                # Pre-invalidate connected transfers and affected groups
                 # for events that actually have a backup before restoring their fields.
                 backed_up_ids: list[int] = []
                 for ev_id, group_id in write_cursor.execute(
@@ -1629,7 +1678,7 @@ class DBHistoryEvents:
             cursor: DBCursor,
             event_ids: Collection[int],
     ) -> TimestampMS | None:
-        """Return the earliest timestamp across the full connected ``ASSET_MOVEMENT_MATCH``
+        """Return the earliest timestamp across the full connected transfer
         component(s) containing any linked event in ``event_ids``, or ``None`` if none of
         ``event_ids`` participate in a match link.
 
@@ -1640,10 +1689,10 @@ class DBHistoryEvents:
         if len(event_ids) == 0:
             return None
 
-        link_type = HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db()
+        link_types = COST_BASIS_LINK_TYPES
         if cursor.execute(
-            'SELECT 1 FROM history_event_links WHERE link_type = ? LIMIT 1',
-            (link_type,),
+            'SELECT 1 FROM history_event_links WHERE link_type IN (?, ?) LIMIT 1',
+            link_types,
         ).fetchone() is None:
             return None
 
@@ -1651,30 +1700,30 @@ class DBHistoryEvents:
         unique_ids = list(set(event_ids))
         for chunk, placeholders in get_query_chunks(
             data=unique_ids,
-            # seeds binds chunk twice + 4 link_type bindings across seeds and recursive joins
-            chunk_size=(SQL_VARIABLE_CHUNK_SIZE - 4) // 2,
+            # seeds binds chunk twice + 8 link_type bindings across seeds and recursive joins
+            chunk_size=(SQL_VARIABLE_CHUNK_SIZE - 8) // 2,
         ):
             if (row := cursor.execute(
                 'WITH RECURSIVE seeds(event_id) AS ('
                 'SELECT hel.left_event_id FROM history_event_links hel '
-                f'WHERE hel.link_type = ? AND hel.left_event_id IN ({placeholders}) '
+                f'WHERE hel.link_type IN (?, ?) AND hel.left_event_id IN ({placeholders}) '
                 'UNION '
                 'SELECT hel.right_event_id FROM history_event_links hel '
-                f'WHERE hel.right_event_id IN ({placeholders}) AND hel.link_type = ?'
+                f'WHERE hel.right_event_id IN ({placeholders}) AND hel.link_type IN (?, ?)'
                 '), comp(event_id) AS ('
                 'SELECT event_id FROM seeds '
                 'UNION '
                 'SELECT hel.right_event_id FROM comp '
                 'CROSS JOIN history_event_links hel '
-                'WHERE hel.link_type = ? AND hel.left_event_id = comp.event_id '
+                'WHERE hel.link_type IN (?, ?) AND hel.left_event_id = comp.event_id '
                 'UNION '
                 'SELECT hel.left_event_id FROM comp '
                 'CROSS JOIN history_event_links hel '
-                'WHERE hel.right_event_id = comp.event_id AND hel.link_type = ?'
+                'WHERE hel.right_event_id = comp.event_id AND hel.link_type IN (?, ?)'
                 ') '
                 'SELECT MIN(timestamp) FROM history_events '
                 'WHERE identifier IN (SELECT event_id FROM comp)',
-                (link_type, *chunk, *chunk, link_type, link_type, link_type),
+                (*link_types, *chunk, *chunk, *(link_types * 3)),
             ).fetchone()) is not None and row[0] is not None and (
                 min_ts is None or row[0] < min_ts
             ):
@@ -1688,7 +1737,7 @@ class DBHistoryEvents:
             event_ids: Collection[int],
     ) -> None:
         """Mark materialized cost basis stale from the earliest timestamp across the full
-        connected ``ASSET_MOVEMENT_MATCH`` component(s) of ``event_ids``.
+        connected transfer component(s) of ``event_ids``.
 
         Callers that delete or unlink match edges must invoke this before removing rows from
         ``history_event_links`` so the traversal still reaches every event in the affected
@@ -1920,13 +1969,16 @@ class DBHistoryEvents:
         old_data = write_cursor.execute(
             'SELECT he.timestamp, he.asset, he.amount, he.type, he.subtype, he.location_label, '
             'he.sequence_index, he.extra_data, he.location, he.group_identifier, he.notes, '
-            'he.entry_type, cei.counterparty, cei.address '
+            'he.entry_type, cei.counterparty, cei.address, cei.tx_ref '
             'FROM history_events AS he '
             'LEFT JOIN chain_events_info AS cei ON cei.identifier = he.identifier '
             'WHERE he.identifier=?',
             (event.identifier,),
         ).fetchone()
         assert event.identifier is not None
+
+        if old_data is not None and old_data[6] < 0 and old_data[9].startswith(STREAM_PREFIX):
+            raise InputError('Edit the source flow instead of its calculated stream accrual.')
 
         old_extra_data: dict[str, Any] | None = None
         if old_data is not None:
@@ -1970,6 +2022,17 @@ class DBHistoryEvents:
 
             else:  # all other data
                 write_cursor.execute(f'{updatestr} WHERE identifier=?', (*bindings, event.identifier))  # noqa: E501
+
+        # An index belongs to the original token, account and transaction.
+        if (
+            old_data[1] != event.asset.identifier or old_data[5] != event.location_label or
+            old_data[8] != event.location or old_data[9] != event.group_identifier or
+            (isinstance(event, EvmEvent) and old_data[14] != event.tx_ref)
+        ):
+            write_cursor.execute(
+                'DELETE FROM event_interest_indices WHERE event_identifier=?',
+                (event.identifier,),
+            )
 
         self._store_bitcoin_event_counterparty_addresses(
             write_cursor=write_cursor,
@@ -2017,13 +2080,17 @@ class DBHistoryEvents:
                 event.sequence_index,
             ) and
             old_data[8:10] == (event.location, event.group_identifier) and
-            old_data[11:] == (
+            old_data[11:14] == (
                 event.entry_type.value,
                 getattr(event, 'counterparty', None),
                 new_address,
             ) and
             old_btc_notes == new_btc_notes and
             (old_data[12] != CPT_AAVE_V2 or old_data[10] == event.notes) and
+            (old_data[12] != CPT_SUPERFLUID or (
+                mapping_state != HistoryMappingState.CUSTOMIZED and old_extra == new_extra and
+                isinstance(event, EvmEvent) and old_data[14] == event.tx_ref
+            )) and
             old_extra.get('cdp_id') == new_extra.get('cdp_id') and
             old_extra.get('is_liquidation') == new_extra.get('is_liquidation') and
             old_extra.get('liquidity_pool') == new_extra.get('liquidity_pool') and
@@ -4153,6 +4220,8 @@ class DBHistoryEvents:
             'UPDATE history_events SET extra_data=? WHERE identifier=?',
             (json.dumps(extra_data), event.identifier),
         )
+        if isinstance(event, EvmEvent) and event.counterparty == CPT_SUPERFLUID:
+            self._mark_events_modified(write_cursor, event.timestamp)
         event.extra_data = extra_data
 
     def query_wrap_stats(self, from_ts: Timestamp, to_ts: Timestamp) -> dict[str, Any]:
@@ -4425,66 +4494,52 @@ class DBHistoryEvents:
         result_group_ids = {event.group_identifier for event in events_list}
         group_ids_to_count: set[str] = set()
         # a set since the same link can be found from several chunks
-        matched_rows: set[tuple[int, int, str, str, int, int, int]] = set()
-        for chunk, placeholders in get_query_chunks(list(result_group_ids)):
-            # First, find the ids of all movements associated with the provided events in a cte,
-            # then load the info for these movements and all events that may be matched with them.
-            # This properly handles getting all associated events no matter which event from a
-            # matched pair or multi-match group is present in the events_list here. Also gets
-            # the other movements matched with events of the same groups (e.g. two exchange
-            # deposits sent in one transaction).
+        matched_rows: set[tuple[int, int, str, str, int]] = set()
+        link_value = link_type.serialize_for_db()
+        for chunk, placeholders in get_query_chunks(
+            list(result_group_ids),
+            chunk_size=SQL_VARIABLE_CHUNK_SIZE - 3,
+        ):
+            # Traverse each group once in either direction. A batch can have hundreds
+            # of linked movements, all sharing a single transaction.
             for row in cursor.execute(
-                'WITH direct_movement_ids AS ('
-                    'SELECT DISTINCT history_event_links.left_event_id '
-                    'FROM history_event_links JOIN history_events ON history_events.identifier IN '
-                    '(history_event_links.right_event_id, history_event_links.left_event_id) '
-                    'WHERE history_event_links.link_type = ? '
-                    f'AND history_events.group_identifier IN ({placeholders})'
-                '), movement_ids AS ('
-                    'SELECT history_event_links.left_event_id FROM history_event_links '
-                    'JOIN history_events ON history_events.identifier = '
-                    'history_event_links.right_event_id '
-                    'WHERE history_event_links.link_type = ? '
-                    'AND history_events.group_identifier IN ('
-                        'SELECT match_events.group_identifier '
-                        'FROM history_event_links match_links '
-                        'JOIN history_events match_events ON '
-                        'match_events.identifier = match_links.right_event_id '
-                        'WHERE match_links.link_type = ? '
-                        'AND match_links.left_event_id IN direct_movement_ids'
-                    ')'
-                ') SELECT history_event_links.left_event_id, history_event_links.right_event_id, '
-                'movement_events_join.group_identifier, match_events_join.group_identifier, '
-                'movement_events_join.entry_type, match_events_join.entry_type, '
-                'movement_events_join.timestamp '
-                'FROM history_event_links '
-                'JOIN history_events movement_events_join ON '
-                'movement_events_join.identifier = history_event_links.left_event_id '
-                'JOIN history_events match_events_join ON '
-                'match_events_join.identifier = history_event_links.right_event_id '
-                'WHERE history_event_links.link_type = ? AND '
-                'history_event_links.left_event_id IN movement_ids',
-                (
-                    link_type.serialize_for_db(),
-                    *chunk,
-                    link_type.serialize_for_db(),
-                    link_type.serialize_for_db(),
-                    link_type.serialize_for_db(),
-                ),
+                'WITH RECURSIVE linked(group_identifier) AS ('
+                    'SELECT group_identifier FROM history_events '
+                    f'WHERE group_identifier IN ({placeholders}) '
+                    'UNION '
+                    'SELECT t.group_identifier FROM linked '
+                    'CROSS JOIN history_events m USING (group_identifier) '
+                    'CROSS JOIN history_event_links l ON l.left_event_id = m.identifier '
+                    'JOIN history_events t ON t.identifier = l.right_event_id '
+                    'WHERE l.link_type = ? '
+                    'UNION '
+                    'SELECT m.group_identifier FROM linked '
+                    'CROSS JOIN history_events t USING (group_identifier) '
+                    'CROSS JOIN history_event_links l ON l.right_event_id = t.identifier '
+                    'JOIN history_events m ON m.identifier = l.left_event_id '
+                    'WHERE l.link_type = ?'
+                ') SELECT l.left_event_id, l.right_event_id, m.group_identifier, '
+                't.group_identifier, m.entry_type, t.entry_type, m.timestamp '
+                'FROM linked CROSS JOIN history_events m USING (group_identifier) '
+                'CROSS JOIN history_event_links l ON l.left_event_id = m.identifier '
+                'JOIN history_events t ON t.identifier = l.right_event_id '
+                'WHERE l.link_type = ?',
+                (*chunk, link_value, link_value, link_value),
             ):
-                matched_rows.add((
-                    (movement_id := int(row[0])),
-                    (match_id := int(row[1])),
-                    (movement_group_identifier := row[2]),
-                    (match_group_identifier := row[3]),
-                    int(row[4]),  # movement entry type
-                    int(row[5]),  # match entry type
-                    int(row[6]),  # movement timestamp
-                ))
-                event_to_pair[movement_id] = movement_id
-                event_to_pair[match_id] = movement_id
-                group_ids_to_count.add(movement_group_identifier)
-                group_ids_to_count.add(match_group_identifier)
+                movement_id, match_id, movement_group, match_group, move_type, match_type, ts = row
+                if (
+                    link_type == HistoryEventLinkType.ASSET_MOVEMENT_MATCH and
+                    move_type == match_type
+                ):
+                    # Exchange pairs are stored in both directions. Use the same side as
+                    # pagination and anchor any additional legs to that side too.
+                    if movement_id > match_id:
+                        continue
+                    event_to_pair[match_id] = movement_id
+
+                matched_rows.add((movement_id, match_id, movement_group, match_group, ts))
+                group_ids_to_count.add(movement_group)
+                group_ids_to_count.add(match_group)
 
         if len(matched_rows) == 0:
             return (
@@ -4505,40 +4560,29 @@ class DBHistoryEvents:
             ):
                 group_counts[row[0]] = row[1]
 
-        asset_movement_entry_type = HistoryBaseEntryType.ASSET_MOVEMENT_EVENT.serialize_for_db()
         joined_members: dict[str, list[str]] = {}  # joined group id -> its group ids
-        for (
-            movement_id,
-            match_id,
-            movement_group_identifier,
-            match_group_identifier,
-            movement_entry_type,
-            match_entry_type,
-            _,
-        ) in sorted(
+        header_order: dict[str, int] = {}
+        for movement_id, match_id, movement_group_identifier, match_group_identifier, _ in sorted(
             matched_rows,
-            # Sort by latest movement timestamp (breaking ties by smaller movement_id) so the
-            # canonical joined group_identifier matches _build_matched_movement_exclusion.
-            key=lambda row: (-row[6], row[0], row[1]),
+            # Match the latest movement and smaller ID tie-breaker used for pagination.
+            key=lambda row: (-row[4], row[0], row[1]),
         ):
-            if (
-                movement_entry_type == asset_movement_entry_type and
-                match_entry_type == asset_movement_entry_type
-            ):
-                canonical_group_identifier = (
-                    movement_group_identifier
-                    if movement_id < match_id else
-                    match_group_identifier
+            event_to_pair[match_id] = event_to_pair.setdefault(movement_id, movement_id)
+            # Merge the two sets under the highest priority movement from either
+            # set. A later row can link two sets whose headers were already chosen.
+            move_header = joined_group_ids.get(movement_group_identifier)
+            match_header = joined_group_ids.get(match_group_identifier)
+            if move_header is not None and match_header is not None:
+                canonical_group_identifier = min(
+                    move_header, match_header, key=header_order.__getitem__,
                 )
+            elif move_header is not None:
+                canonical_group_identifier = move_header
+            elif match_header is not None:
+                canonical_group_identifier = match_header
             else:
                 canonical_group_identifier = movement_group_identifier
-
-            # Several movements can be matched with events of the same group (e.g. two
-            # exchange deposits sent in one transaction). Keep all of them in one joined group.
-            canonical_group_identifier = joined_group_ids.get(
-                match_group_identifier,
-                joined_group_ids.get(movement_group_identifier, canonical_group_identifier),
-            )
+                header_order[canonical_group_identifier] = len(header_order)
             for group_identifier in (movement_group_identifier, match_group_identifier):
                 if (joined_id := joined_group_ids.get(group_identifier)) is None:
                     joined_group_ids[group_identifier] = canonical_group_identifier

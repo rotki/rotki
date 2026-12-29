@@ -18,7 +18,7 @@ verified history-free zero when the account's history is fully synced, nothing i
 decoding, no processing stop exists and the bucket has no history events at all.
 """
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 from rotkehlchen.assets.types import AssetFlag
 from rotkehlchen.constants import ZERO
@@ -28,7 +28,9 @@ from rotkehlchen.db.evmtx import evm_tx_query_range_prefixes, intersect_evm_tx_q
 from rotkehlchen.db.settings import CachedSettings
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import GlobalDBHandler
+from rotkehlchen.history.data_issues.accrued_interest import resolve_accrued_interest
 from rotkehlchen.history.data_issues.bucket_checks import (
+    BalanceAdjustment,
     BucketReason,
     DerivedSnapshot,
     get_balance_checks,
@@ -41,6 +43,7 @@ from rotkehlchen.history.data_issues.bucket_state import (
 from rotkehlchen.history.data_issues.observations import (
     ObservationSource,
     WalletObservation,
+    deserialize_observation_index,
     get_wallet_observations_from_cursor,
 )
 from rotkehlchen.locations.chains import EVM_LOCATIONS, is_evm_location, location_to_chain
@@ -50,6 +53,7 @@ from rotkehlchen.utils.misc import ts_sec_to_ms
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    from rotkehlchen.assets.types import AccruingAsset
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.drivers.sqlite import DBCursor
     from rotkehlchen.history.data_issues.bucket_checks import BucketBalanceCheck, CheckKey
@@ -84,6 +88,9 @@ class WalletEvidence:
     verified_history_free: bool
     history_synced_to: Timestamp | None
     derived_snapshot: DerivedSnapshot | None
+    observation_index: int | None = None
+    adjustment: BalanceAdjustment | None = None
+    accrues_interest: bool = False
 
 
 @dataclass(frozen=True)
@@ -95,11 +102,22 @@ class WalletEvidenceContext:
     sync: dict[tuple[str, str], AccountSync]
     accounts_with_pending_decoding: set[tuple[str, str]]
     stopped_buckets: set[tuple[str, str, str, str]]
-    rebasing_assets: frozenset[str]
+    non_comparable_assets: frozenset[str]
+    accruing_assets: Mapping[str, AccruingAsset]
     treat_eth2_as_eth: bool
     accounts_queried: set[tuple[str, str]]
     balance_checks: dict[CheckKey, BucketBalanceCheck]
     swapped_assets: frozenset[str]
+    tolerance: FVal
+
+
+NON_COMPARABLE_FLAGS: Final = (AssetFlag.REBASING, AssetFlag.UNSUPPORTED_INTEREST)
+
+
+def _non_comparable_assets() -> frozenset[str]:
+    """Unsupported lending positions must not trigger historical rebase processing."""
+    flags = GlobalDBHandler.get_asset_ids_with_flags(NON_COMPARABLE_FLAGS)
+    return frozenset().union(*flags.values())
 
 
 def get_swapped_asset_ids() -> frozenset[str]:
@@ -225,8 +243,13 @@ def _get_accounts_queried(
     return queried
 
 
-def load_wallet_evidence(database: DBHandler) -> WalletEvidenceContext:
+def load_wallet_evidence(
+        database: DBHandler,
+        tolerance: FVal | None = None,
+) -> WalletEvidenceContext:
     """Load, in one read pass, everything the per-bucket evidence needs."""
+    if tolerance is None:
+        tolerance = CachedSettings().get_settings().asset_movement_amount_tolerance
     with database.conn.read_ctx() as cursor:
         observations = get_wallet_observations_from_cursor(cursor)
         stopped_buckets = set(get_bucket_stops(cursor))
@@ -283,11 +306,13 @@ def load_wallet_evidence(database: DBHandler) -> WalletEvidenceContext:
         sync=sync,
         accounts_with_pending_decoding=pending_decoding,
         stopped_buckets=stopped_buckets,
-        rebasing_assets=frozenset(GlobalDBHandler.get_asset_ids_with_flag(AssetFlag.REBASING)),
+        non_comparable_assets=_non_comparable_assets(),
+        accruing_assets=GlobalDBHandler.get_accruing_assets(),
         treat_eth2_as_eth=CachedSettings().get_entry('treat_eth2_as_eth') is True,
         accounts_queried=accounts_queried,
         balance_checks=balance_checks,
         swapped_assets=get_swapped_asset_ids(),
+        tolerance=tolerance,
     )
 
 
@@ -352,9 +377,12 @@ def _assemble_evidence(
         is_queried: bool,
         has_stop: bool,
         has_history_events: bool,
-        rebasing_assets: frozenset[str],
+        is_non_comparable: bool,
         is_swapped_identity: bool,
         treat_eth2_as_eth: bool,
+        cursor: DBCursor | None = None,
+        accruing_asset: AccruingAsset | None = None,
+        tolerance: FVal = ZERO,
 ) -> WalletEvidence:
     if is_evm_location(location) is False:
         return WalletEvidence(
@@ -371,7 +399,7 @@ def _assemble_evidence(
     unsupported: list[BucketReason] = []
     if is_disabled:
         unsupported.append(BucketReason.QUERIES_DISABLED)
-    if asset in rebasing_assets:
+    if is_non_comparable:
         unsupported.append(BucketReason.REBASING)
 
     if is_swapped_identity:
@@ -422,6 +450,31 @@ def _assemble_evidence(
             is_history_free=True,
         )
 
+    adjustment: BalanceAdjustment | None = None
+    if (
+        len(unsupported) == 0 and
+        is_swapped_identity is False and
+        snapshot is not None and
+        accruing_asset is not None and
+        cursor is not None
+    ):
+        resolution = resolve_accrued_interest(
+            cursor=cursor,
+            location=location,
+            user_address=address,
+            asset=asset,
+            position=accruing_asset,
+            derived=snapshot,
+            observed_amount=None if observation is None else observation.amount,
+            observation_index=None if observation is None else observation.observation_index,
+            tolerance=tolerance,
+        )
+        if isinstance(resolution, BucketReason):
+            if resolution not in pending:
+                pending.append(resolution)
+        else:
+            adjustment = resolution
+
     return WalletEvidence(
         amount=None if observation is None else observation.amount,
         observed_at=None if observation is None else observation.observed_at,
@@ -431,6 +484,9 @@ def _assemble_evidence(
         verified_history_free=verified_history_free,
         history_synced_to=account_sync.synced_to,
         derived_snapshot=snapshot,
+        observation_index=None if observation is None else observation.observation_index,
+        adjustment=adjustment,
+        accrues_interest=accruing_asset is not None,
     )
 
 
@@ -455,7 +511,7 @@ def _get_bucket_evidence(
             is_queried=False,
             has_stop=False,
             has_history_events=False,
-            rebasing_assets=context.rebasing_assets,
+            is_non_comparable=asset in context.non_comparable_assets,
             is_swapped_identity=asset in context.swapped_assets,
             treat_eth2_as_eth=context.treat_eth2_as_eth,
         )
@@ -496,9 +552,12 @@ def _get_bucket_evidence(
             address=address,
             assets=bucket_assets,
         ) if derived is None else False,
-        rebasing_assets=context.rebasing_assets,
+        is_non_comparable=asset in context.non_comparable_assets,
         is_swapped_identity=asset in context.swapped_assets,
         treat_eth2_as_eth=context.treat_eth2_as_eth,
+        cursor=cursor,
+        accruing_asset=context.accruing_assets.get(asset),
+        tolerance=context.tolerance,
     )
 
 
@@ -528,6 +587,7 @@ def get_wallet_evidence(
         asset: str,
         derived: DerivedSnapshot | None,
         swapped_assets: frozenset[str] | None = None,
+        tolerance: FVal | None = None,
 ) -> WalletEvidence:
     """Fresh evidence for one bucket, read inside the caller's write transaction.
 
@@ -547,16 +607,22 @@ def get_wallet_evidence(
             is_queried=False,
             has_stop=False,
             has_history_events=False,
-            rebasing_assets=frozenset(),
+            is_non_comparable=False,
             is_swapped_identity=False,
             treat_eth2_as_eth=False,
         )
 
     chain = location_to_chain(location)
     treat_eth2_as_eth = CachedSettings().get_entry('treat_eth2_as_eth') is True
+    if tolerance is None:
+        tolerance = CachedSettings().get_settings().asset_movement_amount_tolerance
     asset_candidates = wallet_bucket_assets(
         asset=asset,
         treat_eth2_as_eth=treat_eth2_as_eth,
+    )
+    is_non_comparable = GlobalDBHandler.has_any_asset_flag(asset, NON_COMPARABLE_FLAGS)
+    is_swapped_identity = asset in (
+        get_swapped_asset_ids() if swapped_assets is None else swapped_assets
     )
     with database.conn.read_ctx() as cursor:
         observations = {
@@ -565,9 +631,14 @@ def get_wallet_evidence(
                 observed_at=Timestamp(observed_at),
                 observation_id=identifier,
                 source=ObservationSource(source),
+                observation_index=deserialize_observation_index(observation_index, row_asset),
             )
-            for identifier, address_key, row_asset, amount, observed_at, source in cursor.execute(
-                'SELECT observation_id, address, asset, amount, observed_at, source '
+            for (
+                identifier, address_key, row_asset, amount,
+                observed_at, source, observation_index,
+            ) in cursor.execute(
+                'SELECT observation_id, address, asset, amount, observed_at, source, '
+                'observation_index '
                 'FROM wallet_balance_observations WHERE blockchain = ? AND address = ? '
                 f'AND asset IN ({",".join("?" * len(asset_candidates))})',
                 (chain.serialize(), address, *asset_candidates),
@@ -591,30 +662,31 @@ def get_wallet_evidence(
         has_stop = _has_stop(cursor, location, address, asset_candidates)
         has_history_events = _has_history_events(cursor, location, address, asset_candidates)
 
-    return _assemble_evidence(
-        location=location,
-        address=address,
-        asset=asset,
-        derived=derived,
-        observation=_get_observation(
+        return _assemble_evidence(
             location=location,
             address=address,
             asset=asset,
-            observations=observations,
+            derived=derived,
+            observation=_get_observation(
+                location=location,
+                address=address,
+                asset=asset,
+                observations=observations,
+                treat_eth2_as_eth=treat_eth2_as_eth,
+            ),
+            account_sync=account_sync,
+            pending_decoding=pending_decoding,
+            is_disabled=are_queries_disabled(chain, address),
+            is_queried=is_queried,
+            has_stop=has_stop,
+            has_history_events=has_history_events,
+            is_non_comparable=is_non_comparable,
+            is_swapped_identity=is_swapped_identity,
             treat_eth2_as_eth=treat_eth2_as_eth,
-        ),
-        account_sync=account_sync,
-        pending_decoding=pending_decoding,
-        is_disabled=are_queries_disabled(chain, address),
-        is_queried=is_queried,
-        has_stop=has_stop,
-        has_history_events=has_history_events,
-        rebasing_assets=frozenset(GlobalDBHandler.get_asset_ids_with_flag(AssetFlag.REBASING)),
-        is_swapped_identity=asset in (
-            get_swapped_asset_ids() if swapped_assets is None else swapped_assets
-        ),
-        treat_eth2_as_eth=treat_eth2_as_eth,
-    )
+            cursor=cursor,
+            accruing_asset=GlobalDBHandler.get_accruing_assets(asset).get(asset),
+            tolerance=tolerance,
+        )
 
 
 def get_wallet_evidence_bulk(

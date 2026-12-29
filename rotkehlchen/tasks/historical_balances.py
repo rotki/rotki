@@ -12,13 +12,13 @@ from sqlcipher3 import dbapi2 as sqlcipher
 
 from rotkehlchen.accounting.constants import EVENT_CATEGORY_MAPPINGS, EXCHANGE
 from rotkehlchen.accounting.eigenlayer import EigenpodMove, get_accounting_events
+from rotkehlchen.accounting.streams import has_stream_history, reconcile_streams
 from rotkehlchen.api.websockets.typedefs import (
     HistoricalBalanceProcessingPhase,
     ProgressUpdateSubType,
     WSMessageType,
 )
 from rotkehlchen.assets.asset import Asset
-from rotkehlchen.assets.types import AssetFlag
 from rotkehlchen.balances.dust import clamp_dust_negative_balance, is_dust_shortfall
 from rotkehlchen.balances.ordering import (
     BlockOrder,
@@ -57,7 +57,11 @@ from rotkehlchen.chain.hyperliquid.modules.project_x.constants import CPT_PROJEC
 from rotkehlchen.concurrency import TaskCancelledError, checkpoint
 from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.assets import A_ETH, A_ETH2, A_GRT, A_GRT_ARB
-from rotkehlchen.db.cache import DBCacheStatic, invalidate_deleted_event_caches
+from rotkehlchen.db.cache import (
+    DBCacheStatic,
+    bump_cost_basis_match_cache_version,
+    invalidate_deleted_event_caches,
+)
 from rotkehlchen.db.constants import (
     HISTORY_MAPPING_KEY_STATE,
     LP_PROFIT_EXTRA_DATA_KEY,
@@ -73,7 +77,6 @@ from rotkehlchen.errors.asset import UnknownAsset, WrongAssetType
 from rotkehlchen.errors.misc import NotFoundError, StaleHistoryError
 from rotkehlchen.exchanges.constants import ALL_SUPPORTED_EXCHANGES
 from rotkehlchen.fval import FVal
-from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.data_issues.bucket_state import (
     BucketKey,
     BucketRunState,
@@ -87,6 +90,7 @@ from rotkehlchen.history.data_issues.bucket_state import (
 from rotkehlchen.history.data_issues.constants import IssueKind, IssueState
 from rotkehlchen.history.data_issues.manager import (
     DataIssuesManager,
+    EventIssueKey,
     make_auto_remediation_attempt,
 )
 from rotkehlchen.history.data_issues.types import (
@@ -113,6 +117,7 @@ from rotkehlchen.history.forks import (
     fork_replay_start,
     pending_forks,
 )
+from rotkehlchen.history.streams import is_stream
 from rotkehlchen.locations.chains import (
     BLOCKCHAIN_LOCATIONS,
     location_to_chain_id,
@@ -489,6 +494,8 @@ class Bucket(NamedTuple):
             ]
 
         address = getattr(event, 'address', None)
+        if event.event_type == HistoryEventType.TRANSFER and is_stream(event):
+            address = (event.extra_data or {}).get('receiver')
         if (  # Bitcoin/BCH events are plain HistoryEvents with no address column, so recover the
             # counterparty from the notes. Without it a transfer between two owned addresses
             # would only debit the sender bucket and never credit the receiver.
@@ -690,7 +697,6 @@ class Bucket(NamedTuple):
 
 type ModifiedBucketData = tuple[TimestampMS, int]
 type ModifiedBuckets = dict[Bucket, ModifiedBucketData]
-type EventIssueScope = tuple[str, str | None, str | None, str, int]
 type RebasingReconciliationPoints = dict[tuple[int, Bucket], int | None]
 
 
@@ -987,6 +993,7 @@ def _query_rebasing_balance(
 
 def _write_rebasing_issue(
         database: DBHandler,
+        active_rebasing_keys: set[EventIssueKey],
         event: HistoryBaseEntry,
         bucket: Bucket,
         block_number: int | None,
@@ -994,6 +1001,7 @@ def _write_rebasing_issue(
 ) -> None:
     """Persist why a rebasing balance could not be verified."""
     assert event.identifier is not None, 'Processed history events should have identifiers'
+    active_rebasing_keys.add((*_bucket_key(bucket), event.identifier))
     issues_manager = DataIssuesManager(database)
     issue_id, issue_state = issues_manager.write_issue_with_state(
         kind=IssueKind.REBASING_TOKEN,
@@ -1041,6 +1049,8 @@ def process_historical_balances(
     """
     log.debug(f'Starting historical balance processing from_ts={from_ts}')
     with database.user_write() as write_cursor:
+        if has_stream_history(write_cursor):
+            reconcile_streams(database, write_cursor)
         if database.get_static_cache(write_cursor, DBCacheStatic.INCOMPLETE_BALANCE_METRICS) is not None:  # noqa: E501
             # An interrupted pass may have removed checkpoints before this pass's cutoff.
             from_ts = None
@@ -1050,17 +1060,17 @@ def process_historical_balances(
             # identity. Rebuild all of it.
             from_ts = None
 
-    rebasing_assets = GlobalDBHandler.get_asset_ids_with_flag(AssetFlag.REBASING)
+        rebasing_assets = database.refresh_rebasing_assets(write_cursor)
+        modification_ts_at_start = database.get_static_cache(
+            cursor=write_cursor,
+            name=DBCacheStatic.STALE_BALANCES_MODIFICATION_TS,
+        )
+
     settings = CachedSettings().get_settings()
     treat_eth2_as_eth = settings.treat_eth2_as_eth is True
     negative_balance_dust_threshold = settings.negative_balance_dust_threshold
     bucket_balances: dict[Bucket, FVal] = {}
     with database.conn.read_ctx() as cursor:
-        # Read the marker first so changes after this point are detected even during startup.
-        modification_ts_at_start = database.get_static_cache(
-            cursor=cursor,
-            name=DBCacheStatic.STALE_BALANCES_MODIFICATION_TS,
-        )
         single_exchange_labels = get_single_exchange_labels(cursor=cursor, database=database)
         serialized_single_exchange_labels = json.dumps(sorted(single_exchange_labels.items()))
         if from_ts is not None:
@@ -1125,11 +1135,11 @@ def process_historical_balances(
         # Ignoring the last parent can leave derived metrics with no event to replay.
         with database.user_write() as write_cursor:
             _write_metrics_batch(write_cursor, [], from_ts, first_batch_written=False)
-        DataIssuesManager(database).resolve_event_issues_except(
-            kind=IssueKind.NEGATIVE_BALANCE,
-            still_active_keys=set(),
-            from_ts=from_ts,
-        )
+        issues_manager = DataIssuesManager(database)
+        for kind in (IssueKind.NEGATIVE_BALANCE, IssueKind.REBASING_TOKEN):
+            issues_manager.resolve_event_issues_except(
+                kind=kind, still_active_keys=set(), from_ts=from_ts,
+            )
         _finalize_processing(
             database=database,
             modification_ts_at_start=modification_ts_at_start,
@@ -1202,7 +1212,7 @@ def process_historical_balances(
                 ))
 
     run_state = BucketRunState[Bucket](make_key=_bucket_key)
-    resolved_rebasing_events: list[EventIssueScope] = []
+    active_rebasing_keys: set[EventIssueKey] = set()
     first_batch_written, send_ws_every = False, msg_aggregator.how_many_events_per_ws(total_events)
 
     def ordered_events() -> Iterator[tuple[HistoryBaseEntry, BucketEffects]]:
@@ -1228,7 +1238,7 @@ def process_historical_balances(
                 assert event.identifier is not None
                 lending_event = event if is_native_lending_event(event) else None
                 if lending_event is not None and extrafi is None:
-                    extrafi = ExtrafiPrincipal(database, from_ts)
+                    extrafi = ExtrafiPrincipal(database, from_ts, negative_balance_dust_threshold)
                 if directions and (adjustment := _maybe_add_profit_event(
                     database=database,
                     event=event,
@@ -1281,7 +1291,7 @@ def process_historical_balances(
                     metrics_batch=metrics_batch,
                     modified_buckets=modified_buckets,
                     run_state=run_state,
-                    resolved_rebasing_events=resolved_rebasing_events,
+                    active_rebasing_keys=active_rebasing_keys,
                     last_run_ts=last_run_ts,
                     rebasing_assets=rebasing_assets,
                     rebasing_reconciliation_points=rebasing_reconciliation_points,
@@ -1333,9 +1343,10 @@ def process_historical_balances(
 
         issues_manager = DataIssuesManager(database)
         issues_manager.resolve_superseded_negative_balance_issues(assets=rebasing_assets)
-        issues_manager.resolve_event_issues(
+        issues_manager.resolve_event_issues_except(
             kind=IssueKind.REBASING_TOKEN,
-            issues=resolved_rebasing_events,
+            still_active_keys=active_rebasing_keys,
+            from_ts=from_ts,
         )
         active_nb_stop_keys = {
             (location, location_label, protocol, asset, stop.event_identifier)
@@ -1577,10 +1588,11 @@ def _finalize_processing(
                 )
             return
 
+        # Keep the modification revision so investigations can distinguish histories
+        # processed in the same second. Only the range start schedules another replay.
         write_cursor.execute(
-            'DELETE FROM key_value_cache WHERE name IN (?, ?)',
-            (DBCacheStatic.STALE_BALANCES_FROM_TS.value,
-             DBCacheStatic.STALE_BALANCES_MODIFICATION_TS.value),
+            'DELETE FROM key_value_cache WHERE name=?',
+            (DBCacheStatic.STALE_BALANCES_FROM_TS.value,),
         )
 
 
@@ -1772,7 +1784,7 @@ def _apply_to_buckets(
         metrics_batch: list[MetricRow],
         modified_buckets: ModifiedBuckets,
         run_state: BucketRunState[Bucket],
-        resolved_rebasing_events: list[EventIssueScope],
+        active_rebasing_keys: set[EventIssueKey],
         last_run_ts: Timestamp | None,
         rebasing_assets: frozenset[str],
         rebasing_reconciliation_points: RebasingReconciliationPoints,
@@ -1895,18 +1907,6 @@ def _apply_to_buckets(
                 bucket,
                 negative_balance_dust_threshold,
             )
-            if (
-                event.identifier is not None and
-                bucket.asset in rebasing_assets and
-                event.asset.identifier in rebasing_assets
-            ):
-                resolved_rebasing_events.append((
-                    bucket.location,
-                    bucket.location_label,
-                    bucket.protocol,
-                    bucket.asset,
-                    event.identifier,
-                ))
         if (
             bucket.asset in rebasing_assets and
             event.asset.identifier in rebasing_assets
@@ -1915,12 +1915,16 @@ def _apply_to_buckets(
             if new_balance < ZERO and not isinstance(event, EvmEvent):
                 _write_rebasing_issue(
                     database=database,
+                    active_rebasing_keys=active_rebasing_keys,
                     event=event,
                     bucket=bucket,
                     block_number=None,
                     reason='unsupported_bucket',
                 )
-                run_state.record_stop(bucket, event, current_balance, new_balance)
+                run_state.record_stop(
+                    bucket, event, current_balance, new_balance,
+                    issue_kind=IssueKind.REBASING_TOKEN,
+                )
                 bucket_balances[bucket] = new_balance
                 continue
 
@@ -1947,6 +1951,7 @@ def _apply_to_buckets(
                     if run_state.report_failure_once(bucket):
                         _write_rebasing_issue(
                             database=database,
+                            active_rebasing_keys=active_rebasing_keys,
                             event=negative_event,
                             bucket=bucket,
                             block_number=block_number,
@@ -1958,13 +1963,7 @@ def _apply_to_buckets(
                 assert onchain_balance is not None
                 assert negative_event.identifier is not None
                 run_state.reconcile(bucket)
-                resolved_rebasing_events.append((
-                    bucket.location,
-                    bucket.location_label,
-                    bucket.protocol,
-                    bucket.asset,
-                    negative_event.identifier,
-                ))
+                active_rebasing_keys.discard((*_bucket_key(bucket), negative_event.identifier))
                 metrics_batch.append((
                     event.identifier,
                     bucket.location,
@@ -2176,6 +2175,7 @@ def _maybe_add_profit_event(
                 'VALUES(?, ?, ?)',
                 (event.identifier, HISTORY_MAPPING_KEY_STATE, HistoryMappingState.PROFIT_ADJUSTMENT.serialize_for_db()),  # noqa: E501
             )
+            bump_cost_basis_match_cache_version(write_cursor)
             return event, expected_modification_ts
 
         # First increment the sequence indexes to ensure an unused index for the

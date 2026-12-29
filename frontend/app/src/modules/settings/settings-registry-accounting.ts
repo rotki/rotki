@@ -31,6 +31,16 @@ export const accountingRegistry = {
       titleKey: msg.$t('accounting_settings.trade.titles.eth_staking_taxable_after_withdrawal_enabled'),
     },
   }),
+  holdingPeriodEnabled: accounting('holdingPeriodEnabled', {
+    anchor: SettingsHighlightIds.HOLDING_PERIOD,
+    search: {
+      category: SettingsCategoryIds.TAXES,
+      keywords: [msg.$t('accounting_settings.trade.holding_period.toggle')],
+      titleKey: msg.$t('accounting_settings.trade.holding_period.title'),
+    },
+  }),
+  holdingPeriodLength: accounting('holdingPeriodLength', { anchor: SettingsHighlightIds.HOLDING_PERIOD }),
+  holdingPeriodUnit: accounting('holdingPeriodUnit', { anchor: SettingsHighlightIds.HOLDING_PERIOD }),
   includeCrypto2crypto: accounting('includeCrypto2crypto', {
     anchor: SettingsHighlightIds.CRYPTO_TO_CRYPTO,
     search: {

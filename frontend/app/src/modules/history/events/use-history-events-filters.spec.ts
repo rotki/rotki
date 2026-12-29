@@ -7,6 +7,7 @@ import { get, set } from '@vueuse/shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { computed, type ComputedRef, nextTick, type Ref, ref } from 'vue';
 import { useRouter } from 'vue-router';
+import { RouterLocationLabelsSchema } from '@/modules/core/table/route';
 import { useHistoryEventsFilters } from './use-history-events-filters';
 
 let capturedRequestParams: ComputedRef<Partial<HistoryEventRequestPayload>> | undefined;
@@ -197,6 +198,16 @@ describe('useHistoryEventsFilters', () => {
 
       expect(capturedRequestParams).toBeDefined();
       expect(get(capturedRequestParams!).locationLabels).toEqual(['0xABC']);
+    });
+
+    it('should keep one label containing a comma in the URL and the request', async () => {
+      const { options, toggles } = createDefaultOptions();
+      const { onLocationLabelsChanged } = useHistoryEventsFilters(options, toggles);
+      onLocationLabelsChanged(['Day, two']);
+      await nextTick();
+
+      expect(get(capturedRequestParams!).locationLabels).toEqual(['Day, two']);
+      expect(RouterLocationLabelsSchema.parse(get(capturedQueryParamsOnly!))).toEqual({ locationLabels: ['Day, two'] });
     });
 
     it('should not include locationLabels in requestParams when empty', () => {

@@ -9,6 +9,7 @@ import { getDefaultLogLevel, logger, setLevel } from '@/modules/core/common/logg
 import { useMainStore } from '@/modules/core/common/use-main-store';
 import { useControl } from '@/modules/core/control/use-control';
 import { clearUserOptions, loadUserOptions, saveUserOptions } from '@/modules/shell/app/backend-options';
+import { isRendererRecovering } from '@/modules/shell/app/renderer-recovery';
 import { useBackendConnection } from '@/modules/shell/app/use-backend-connection';
 import { useInterop } from '@/modules/shell/app/use-electron-interop';
 import { useWebsocketConnection } from '@/modules/shell/app/use-websocket-connection';
@@ -135,7 +136,7 @@ export function useBackendManagement(loaded: () => void = () => {}): UseBackendM
    * readiness afterwards; `unavailable` means nothing was restarted at all, which is how the plain
    * web build has always behaved and is not a failure.
    */
-  const restartBackend = async (forceRestart = false): Promise<BackendRestartResult> => {
+  const restartBackend = async (forceRestart = true): Promise<BackendRestartResult> => {
     if (interop.isPackaged) {
       await load();
       try {
@@ -168,7 +169,7 @@ export function useBackendManagement(loaded: () => void = () => {}): UseBackendM
 
   const resetSessionBackend = async (): Promise<void> => {
     const { sessionOnly } = getBackendUrl();
-    if (sessionOnly) {
+    if (sessionOnly && !isRendererRecovering()) {
       deleteBackendUrl();
       await restartBackend(true);
     }
@@ -187,11 +188,11 @@ export function useBackendManagement(loaded: () => void = () => {}): UseBackendM
       return;
 
     const { sessionOnly, url } = getBackendUrl();
-    if (!!url && !sessionOnly) {
+    if (url && (!sessionOnly || isRendererRecovering())) {
       await backendChanged(url);
     }
     else if (interop.isPackaged) {
-      await restartBackend();
+      await restartBackend(false);
     }
 
     if (!interop.isPackaged)

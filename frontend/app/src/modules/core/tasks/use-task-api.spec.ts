@@ -1,8 +1,9 @@
 import { server } from '@test/setup-files/server';
 import { http, HttpResponse } from 'msw';
-import { assert, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, assert, beforeEach, describe, expect, it, vi } from 'vitest';
 import { IncompleteUpgradeError, SyncConflictError } from '@/modules/auth/login';
 import { getClientId } from '@/modules/core/api/client-id';
+import { TASKS_TIMEOUT } from '@/modules/core/api/constants';
 import { ApiKeyMissingError, ApiRequestError, ApiValidationError, IncompleteQueryError } from '@/modules/core/api/types/errors';
 import { TaskNotFoundError } from '@/modules/core/tasks/types';
 import { useTaskApi } from './use-task-api';
@@ -12,6 +13,32 @@ const backendUrl = process.env.VITE_BACKEND_URL;
 describe('composables/api/task', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  it('should discard unread outcomes without parsing their payloads', async () => {
+    server.use(http.get(`${backendUrl}/api/1/tasks/35`, ({ request }) => {
+      expect(request.headers.get('X-Rotki-Client-Id')).toBe(getClientId());
+      return HttpResponse.json({ result: { outcome: { message: 'down', result: null }, status_code: 502 } });
+    }));
+    await expect(useTaskApi().discardTaskResult(35)).resolves.toBeUndefined();
+  });
+
+  it('should time out a stalled discard even with a logout signal', async () => {
+    vi.useFakeTimers();
+    const controller = new AbortController();
+    vi.spyOn(globalThis, 'fetch').mockImplementationOnce(async (_url, init) => {
+      vi.advanceTimersByTime(TASKS_TIMEOUT);
+      init?.signal?.throwIfAborted();
+      return new Response();
+    });
+
+    await expect(useTaskApi().discardTaskResult(36, controller.signal)).rejects.toThrow('timed out');
+    expect(controller.signal.aborted).toBe(false);
   });
 
   describe('queryTasks', () => {
@@ -137,15 +164,8 @@ describe('composables/api/task', () => {
     });
 
     it('should throw TaskNotFoundError on 404', async () => {
-      server.use(
-        http.get(`${backendUrl}/api/1/tasks/999`, () =>
-          HttpResponse.json(
-            {
-              result: null,
-              message: 'Task not found',
-            },
-            { status: 404 },
-          )),
+      const request = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+        Response.json({ result: null, message: 'Task not found' }, { status: 404 }),
       );
 
       const { queryTaskResult } = useTaskApi();
@@ -153,6 +173,8 @@ describe('composables/api/task', () => {
       await expect(queryTaskResult(999))
         .rejects
         .toThrow(TaskNotFoundError);
+      expect(request).toHaveBeenCalledWith(`${backendUrl}/api/1/tasks/999`, expect.any(Object));
+      expect(request.mock.calls[0][1]?.method ?? 'GET').toBe('GET');
     });
 
     it('should throw IncompleteUpgradeError on statusCode 300 with empty result', async () => {
@@ -372,15 +394,8 @@ describe('composables/api/task', () => {
     });
 
     it('should throw TaskNotFoundError on 404', async () => {
-      server.use(
-        http.delete(`${backendUrl}/api/1/tasks/999`, () =>
-          HttpResponse.json(
-            {
-              result: null,
-              message: 'Task not found',
-            },
-            { status: 404 },
-          )),
+      const request = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+        Response.json({ result: null, message: 'Task not found' }, { status: 404 }),
       );
 
       const { cancelAsyncTask } = useTaskApi();
@@ -388,6 +403,8 @@ describe('composables/api/task', () => {
       await expect(cancelAsyncTask(999))
         .rejects
         .toThrow(TaskNotFoundError);
+      expect(request).toHaveBeenCalledWith(`${backendUrl}/api/1/tasks/999`, expect.any(Object));
+      expect(request.mock.calls[0][1]?.method ?? 'GET').toBe('DELETE');
     });
 
     it('should throw error on failure', async () => {

@@ -1,6 +1,7 @@
 from contextlib import ExitStack
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Literal
+from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
@@ -10,6 +11,7 @@ from rotkehlchen.accounting.structures.balance import Balance, BalanceType
 from rotkehlchen.assets.asset import Asset, CustomAsset, EvmToken, HyperliquidToken
 from rotkehlchen.assets.resolver import AssetResolver
 from rotkehlchen.assets.types import AssetFlag, AssetType
+from rotkehlchen.assets.utils import get_or_create_evm_token
 from rotkehlchen.balances.manual import ManuallyTrackedBalance
 from rotkehlchen.chain.evm.constants import (
     LAST_SPAM_ERC1155_TXS_CACHE,
@@ -23,8 +25,10 @@ from rotkehlchen.constants.resolver import (
     solana_address_to_identifier,
 )
 from rotkehlchen.db.cache import DBCacheDynamic, DBCacheStatic
+from rotkehlchen.db.constants import HISTORY_MAPPING_KEY_STATE, HistoryMappingState
 from rotkehlchen.db.custom_assets import DBCustomAssets
 from rotkehlchen.db.history_events import DBHistoryEvents
+from rotkehlchen.errors.misc import TokenQueryFailed
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.cache import (
     globaldb_get_general_cache_values,
@@ -35,6 +39,7 @@ from rotkehlchen.globaldb.utils import set_token_spam_protocol
 from rotkehlchen.history.data_issues.constants import IssueKind
 from rotkehlchen.history.data_issues.manager import DataIssuesManager
 from rotkehlchen.history.events.structures.base import HistoryEvent
+from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.locations.constants import (
     LOCATION_BANKS,
@@ -54,6 +59,8 @@ from rotkehlchen.tests.utils.factories import (
     UNIT_BTC_ADDRESS1,
     UNIT_BTC_ADDRESS2,
     make_evm_address,
+    make_evm_tx_hash,
+    make_solana_address,
 )
 from rotkehlchen.tests.utils.rotkehlchen import setup_balances
 from rotkehlchen.types import (
@@ -395,6 +402,35 @@ def test_get_assets_mappings(rotkehlchen_api_server: APIServer) -> None:
     assert all(identifier in {'BTC', 'TRY'} for identifier in assets)
 
 
+def test_unmark_spam_nft_when_node_is_unreachable(rotkehlchen_api_server: APIServer) -> None:
+    """An unavailable node must not prevent the user from restoring an ignored collectible."""
+    rotki = rotkehlchen_api_server.rest_api.rotkehlchen
+    nft = get_or_create_evm_token(
+        userdb=rotki.data.db,
+        evm_address=make_evm_address(),
+        chain_id=ChainID.ETHEREUM,
+        token_kind=TokenKind.ERC1155,
+        collectible_id='1',
+        protocol=SPAM_PROTOCOL,
+    )
+    with patch.object(
+        rotki.chains_aggregator.ethereum.node_inquirer,
+        'get_erc721_contract_info',
+        side_effect=TokenQueryFailed('no node'),
+    ) as query:
+        assert_proper_response(requests.delete(
+            api_url_for(rotkehlchen_api_server, 'spamtokenresource'),
+            json={'token': nft.identifier},
+        ))
+    query.assert_called_once_with(nft.evm_address)
+    restored = GlobalDBHandler.get_evm_token_by_identifier(nft.identifier)
+    assert restored is not None
+    assert restored.protocol is None
+    assert restored.name == nft.identifier
+    with rotki.data.db.conn.read_ctx() as cursor:
+        assert nft.identifier not in rotki.data.db.get_ignored_asset_ids(cursor)
+
+
 @pytest.mark.parametrize(('method', 'endpoint'), [
     ('post', 'falsepositivespamtokenresource'),
     ('delete', 'spamtokenresource'),
@@ -419,20 +455,40 @@ def test_unmarking_spam_nft_resets_ranges(
     other ranges, timestamps and chains are kept.
     """
     db = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
-    nft = EvmToken.initialize(
-        address=make_evm_address(),
+    nft = get_or_create_evm_token(
+        userdb=db,
+        evm_address=make_evm_address(),
         chain_id=ChainID.ETHEREUM,
         token_kind=token_kind,
         collectible_id='1',
-        name='NFT',
-        symbol='NFT',
         decimals=0,
         protocol=SPAM_PROTOCOL,
     )
-    globaldb.add_asset(nft)
+    assert nft.name == nft.identifier
     address = make_evm_address()
+    sender = make_evm_address()
+    amount = '1 ' if token_kind == TokenKind.ERC1155 else ''
+    notes = f'Receive {amount}{nft.identifier} with id 1 from {sender} to {address}'
     with db.user_write() as write_cursor:
-        db.add_asset_identifiers(write_cursor, [nft.identifier])
+        for index, note in enumerate((notes, f'{notes} (my edit)', f'Protocol: {notes}')):
+            DBHistoryEvents(db).add_history_event(
+                write_cursor=write_cursor,
+                event=EvmEvent(
+                    tx_ref=make_evm_tx_hash(),
+                    sequence_index=index,
+                    timestamp=TimestampMS(1000),
+                    location=LOCATION_ETHEREUM,
+                    location_label=address,
+                    address=sender,
+                    asset=nft,
+                    amount=ONE,
+                    event_type=HistoryEventType.RECEIVE,
+                    event_subtype=HistoryEventSubType.NONE,
+                    notes=note,
+                ),
+                mapping_values={HISTORY_MAPPING_KEY_STATE: HistoryMappingState.CUSTOMIZED}
+                if index == 1 else None,
+            )
         write_cursor.executemany(
             'INSERT INTO used_query_ranges(name, start_ts, end_ts) VALUES(?, 0, 1)',
             [(f'{name}_{address}',) for name in (
@@ -453,12 +509,28 @@ def test_unmarking_spam_nft_resets_ranges(
                 account_id=address,
             )
 
-    assert_proper_response(requests.request(
-        method=method,
-        url=api_url_for(rotkehlchen_api_server, endpoint),
-        json={'token': nft.identifier},
-    ))
+    with patch.object(
+        rotkehlchen_api_server.rest_api.rotkehlchen.chains_aggregator.ethereum.node_inquirer,
+        'get_erc721_contract_info',
+        return_value={'name': 'Game items', 'symbol': 'ITEM'},
+    ):
+        assert_proper_response(requests.request(
+            method=method,
+            url=api_url_for(rotkehlchen_api_server, endpoint),
+            json={'token': nft.identifier},
+        ))
+    restored = globaldb.get_evm_token_by_identifier(nft.identifier)
+    assert restored is not None
+    assert (restored.name, restored.symbol, restored.protocol) == ('Game items', 'ITEM', None)
     with db.conn.read_ctx() as cursor:
+        assert [row[0] for row in cursor.execute(
+            'SELECT notes FROM history_events WHERE asset=? ORDER BY sequence_index',
+            (nft.identifier,),
+        )] == [
+            notes.replace(nft.identifier, 'Game items'),
+            f'{notes} (my edit)',
+            f'Protocol: {notes}',
+        ]
         assert {row[0] for row in cursor.execute(
             'SELECT name FROM used_query_ranges WHERE name LIKE ?', (f'%{address}',),
         )} == {
@@ -824,6 +896,15 @@ def test_add_token_with_missing_metadata(
         'JOIN common_asset_details AS C ON A.identifier=C.identifier WHERE A.identifier=?',
         (result['identifier'],),
     ).fetchone() == (None, None, None)
+    details = assert_proper_sync_response_with_result(requests.post(
+        api_url_for(rotkehlchen_api_server, 'assetsdetailsresource'),
+        json={'identifiers': [result['identifier']]},
+    ))['entries'][0]
+    assert details['name'] is details['symbol'] is details['decimals'] is None
+
+    token, = globaldb.retrieve_assets_optimized([result['identifier']])
+    assert isinstance(token, EvmToken)
+    assert (token.name, token.symbol, token.decimals) == (result['identifier'], '', None)
 
 
 @pytest.mark.vcr(filter_query_parameters=['apikey'])
@@ -1030,12 +1111,15 @@ def test_get_assets_details(rotkehlchen_api_server: APIServer) -> None:
     """Test the minimal MCP-only POST /assets/details endpoint."""
     response = requests.post(
         api_url_for(rotkehlchen_api_server, 'assetsdetailsresource'),
-        json={'identifiers': [A_BTC.identifier, A_DAI.identifier, 'NON_EXISTENT_ASSET']},
+        json={'identifiers': [
+            A_BTC.identifier, A_DAI.identifier, A_EUR.identifier, 'NON_EXISTENT_ASSET',
+        ]},
     )
     result = assert_proper_sync_response_with_result(response)
-    assert result['entries_found'] == 2
+    assert result['entries_found'] == 3
     entries_by_id = {entry['identifier']: entry for entry in result['entries']}
-    assert set(entries_by_id) == {A_BTC.identifier, A_DAI.identifier}
+    assert set(entries_by_id) == {A_BTC.identifier, A_DAI.identifier, A_EUR.identifier}
+    assert entries_by_id[A_EUR.identifier]['started'] == 915148800
 
     assert entries_by_id[A_BTC.identifier]['asset_type'] == AssetType.OWN_CHAIN.serialize()
     assert entries_by_id[A_BTC.identifier]['symbol'] == 'BTC'
@@ -1058,6 +1142,43 @@ def test_get_assets_details(rotkehlchen_api_server: APIServer) -> None:
         contained_in_msg='Missing data for required field',
         status_code=HTTPStatus.BAD_REQUEST,
     )
+
+
+@pytest.mark.parametrize('solana', [False, True])
+def test_assets_details_token_fork(rotkehlchen_api_server: APIServer, solana: bool) -> None:
+    """Return the fork stored by the asset editor for either token type."""
+    identifier = assert_proper_sync_response_with_result(requests.put(
+        api_url_for(rotkehlchen_api_server, 'allassetsresource'),
+        json={
+            'name': 'Forked token',
+            'symbol': 'FORK',
+            'decimals': 8,
+            'forked': A_BTC.identifier,
+        } | ({
+            'asset_type': 'solana token',
+            'address': make_solana_address(),
+            'token_kind': 'spl token',
+        } if solana else {
+            'asset_type': 'evm token',
+            'address': make_evm_address(),
+            'evm_chain': 'ethereum',
+            'token_kind': 'erc20',
+        }),
+    ))['identifier']
+    result = assert_proper_sync_response_with_result(requests.post(
+        api_url_for(rotkehlchen_api_server, 'assetsdetailsresource'),
+        json={'identifiers': [identifier]},
+    ))
+    assert result['entries'][0]['forked'] == A_BTC.identifier
+
+
+def test_assets_details_duplicate_across_batches(rotkehlchen_api_server: APIServer) -> None:
+    result = assert_proper_sync_response_with_result(requests.post(
+        api_url_for(rotkehlchen_api_server, 'assetsdetailsresource'),
+        json={'identifiers': ['BTC', *(f'absent-{i}' for i in range(499)), 'btc']},
+    ))
+    assert result['entries_found'] == 1
+    assert [entry['identifier'] for entry in result['entries']] == ['BTC']
 
 
 def test_edit_rebasing_asset_flag(

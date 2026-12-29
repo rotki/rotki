@@ -156,6 +156,15 @@ describe('reconciliationTable', () => {
   it('should auto-expand matching accounts when filtered and bubble inspect-trace events', async () => {
     const account = makeAccount(1);
     const bucket = makeBucket('eip155:1/erc20:0x6df1');
+    bucket.status = 'reconciled';
+    bucket.check = {
+      accruedInterest: bigNumberify('5'),
+      comparedAt: 100,
+      delta: bigNumberify('0'),
+      derivedBalance: bigNumberify('10'),
+      observedAt: 100,
+      observedBalance: bigNumberify('15'),
+    };
     const detail: AccountDetailState = {
       buckets: [bucket],
       loaded: true,
@@ -187,6 +196,7 @@ describe('reconciliationTable', () => {
     // Forwarded even when `details[key].loaded` is true so `ensureAccount` validates `statusKey`
     expect(wrapper.emitted('expand')?.[0]).toStrictEqual([account]);
 
+    expect(wrapper.find('[data-testid="reconciliation-accrued-interest"]').exists()).toBe(true);
     const inspectButton = wrapper.get('[data-testid="reconciliation-inspect-trace"]');
     await inspectButton.trigger('click');
 

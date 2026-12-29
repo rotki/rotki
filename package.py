@@ -14,7 +14,9 @@ import subprocess  # noqa: S404
 import sys
 import sysconfig
 import urllib.request
+from contextlib import ExitStack
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
 
 from packaging import version
@@ -233,7 +235,7 @@ def run_security(step: str, *arguments: str) -> None:
     certificate import carries that password.
     """
     if subprocess.call(['security', *arguments]) != 0:  # noqa: S603
-        logger.error('keychain setup failed at: %s', step)
+        logger.error('keychain step failed: %s', step)
         sys.exit(1)
 
 
@@ -538,12 +540,9 @@ class WindowsPackaging:
 
 
 class MacPackaging:
-    def __init__(self, storage: Storage, environment: Environment) -> None:
-        self.__storage = storage
+    def __init__(self, environment: Environment, cleanup: ExitStack) -> None:
         self.__environment = environment
-        self.__default_keychain: str | None = None
-        self.__keychain = 'rotki-build.keychain'
-        self.__p12 = Path('/tmp/certificate.p12')  # noqa: S108
+        self.__cleanup = cleanup
 
     @log_group('certificates')
     def import_signing_certificates(self) -> bool:
@@ -568,34 +567,30 @@ class MacPackaging:
             sys.exit(1)
 
         logger.info('preparing to sign macOS binary')
-        p12 = self.__p12
-        keychain = self.__keychain
-        os.environ.setdefault('CSC_LINK', str(p12))
+        default_keychain = subprocess.check_output(
+            ['security', 'default-keychain'], encoding='utf8',
+        ).strip().strip('"')
+        directory = Path(self.__cleanup.enter_context(TemporaryDirectory()))
+        keychain = str(directory / 'rotki-build.keychain')
+        p12 = directory / 'certificate.p12'
+        p12.write_bytes(base64.b64decode(certificate))
+        os.environ['CSC_LINK'] = str(p12)
+        self.__cleanup.callback(os.environ.pop, 'CSC_LINK', None)
 
-        certificate_data = base64.b64decode(certificate)
-        p12.write_bytes(certificate_data)
-        self.__default_keychain = subprocess.check_output(
-            'security default-keychain',
-            shell=True,
-            encoding='utf8',
-        ).strip()
-
-        # A --build python run imports the certificate and exits without removing the keychain,
-        # so a later --build frontend on the same machine finds it there and create would fail.
-        subprocess.call(  # noqa: S603
-            ['security', 'delete-keychain', keychain],
-            stderr=subprocess.DEVNULL,
-        )
         run_security('create keychain', 'create-keychain', '-p', 'actions', keychain)
+        self.__cleanup.callback(run_security, 'delete build keychain', 'delete-keychain', keychain)
         # A new keychain auto-locks 300 s after it is unlocked, and unlocking it again does not
         # reset that. This runs before the cargo builds and PyInstaller signs rotki-core long
         # after, so on a slow runner its codesign waited forever on a password prompt.
         # Allow 6 hours.
         run_security('set keychain timeout', 'set-keychain-settings', '-lut', '21600', keychain)
         # Logs "timeout=21600s", so a build log shows the setting took
-        subprocess.call(f'security show-keychain-info {keychain}', shell=True)
+        subprocess.call(['security', 'show-keychain-info', keychain])  # noqa: S603
         # Make the keychain the default so identities are found
         run_security('make keychain default', 'default-keychain', '-s', keychain)
+        self.__cleanup.callback(
+            run_security, 'restore default keychain', 'default-keychain', '-s', default_keychain,
+        )
         run_security('unlock keychain', 'unlock-keychain', '-p', 'actions', keychain)
         run_security(
             'import certificate',
@@ -609,15 +604,6 @@ class MacPackaging:
         )
 
         return True
-
-    def cleanup_keychain(self) -> None:
-        default_keychain = self.__default_keychain
-        if default_keychain is not None:
-            subprocess.call(f'security default-keychain -s {default_keychain}', shell=True)
-
-        if self.__p12.exists():
-            self.__p12.unlink(missing_ok=True)
-        os.environ.pop('CSC_LINK', None)
 
 
 class BackendBuilder:
@@ -1078,9 +1064,6 @@ class FrontendBuilder:
                 self.__storage.move_to_dist(checksum_file)
             self.__storage.move_to_dist(path)
 
-        if self.__mac is not None:
-            self.__mac.cleanup_keychain()
-
     @staticmethod
     @log_group('pnpm install')
     def __restore_pnpm_dependencies() -> None:
@@ -1152,41 +1135,39 @@ def main() -> None:
 
     logger.info(f'starting build with {args.build}')
 
-    mac, win = None, None
-    if environment.is_mac():
-        mac = MacPackaging(storage, environment)
-    if environment.is_windows():
-        win = WindowsPackaging(storage)
-
-    builder = BackendBuilder(
-        storage=storage,
-        env=environment,
-        mac=mac,
-        win=win,
-        debug_symbols=debug_symbols,
-    )
-    if args.build in {'backend', 'full'}:
-        builder.clean()
-        builder.build()
-    elif args.build == 'python':
-        builder.build_python()
-    elif args.build == 'rust':
-        builder.build_rust()
-
-    if args.build == 'frontend':
-        # The backend and rust binaries may come from separate builds, so check them together
-        # here; backend and full builds already did.
-        builder.check_binaries()
-
-    if args.build in {'full', 'frontend'}:
-        frontend_builder = FrontendBuilder(
-            storage,
-            environment,
-            mac,
-            win,
-            prebuilt=args.prebuilt_frontend,
+    # A full build shares one signing identity across the backend and frontend.
+    with ExitStack() as cleanup:
+        mac = MacPackaging(environment, cleanup) if environment.is_mac() else None
+        win = WindowsPackaging(storage) if environment.is_windows() else None
+        builder = BackendBuilder(
+            storage=storage,
+            env=environment,
+            mac=mac,
+            win=win,
+            debug_symbols=debug_symbols,
         )
-        frontend_builder.build()
+        if args.build in {'backend', 'full'}:
+            builder.clean()
+            builder.build()
+        elif args.build == 'python':
+            builder.build_python()
+        elif args.build == 'rust':
+            builder.build_rust()
+
+        if args.build == 'frontend':
+            # The backend and rust binaries may come from separate builds, so check them together
+            # here; backend and full builds already did.
+            builder.check_binaries()
+
+        if args.build in {'full', 'frontend'}:
+            frontend_builder = FrontendBuilder(
+                storage,
+                environment,
+                mac,
+                win,
+                prebuilt=args.prebuilt_frontend,
+            )
+            frontend_builder.build()
 
 
 if __name__ == '__main__':

@@ -1,6 +1,6 @@
 import logging
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.assets.utils import asset_normalized_value, token_normalized_value_decimals
@@ -25,10 +25,7 @@ from rotkehlchen.utils.misc import bytes_to_address
 
 if TYPE_CHECKING:
     from rotkehlchen.chain.decoding.types import CounterpartyDetails
-    from rotkehlchen.chain.evm.decoding.base import BaseEvmDecoderTools
-    from rotkehlchen.chain.evm.node_inquirer import EvmNodeInquirer
     from rotkehlchen.types import ChecksumEvmAddress
-    from rotkehlchen.user_messages import MessagesAggregator
 
 
 logger = logging.getLogger(__name__)
@@ -45,19 +42,7 @@ class GivethDonationDecoderBase(EvmDecoderInterface):
     we split into one donation event per recipient.
     """
 
-    def __init__(
-            self,
-            evm_inquirer: EvmNodeInquirer,
-            base_tools: BaseEvmDecoderTools,
-            msg_aggregator: MessagesAggregator,
-            donation_contract_address: ChecksumEvmAddress,
-    ) -> None:
-        super().__init__(
-            evm_inquirer=evm_inquirer,
-            base_tools=base_tools,
-            msg_aggregator=msg_aggregator,
-        )
-        self.donation_contract_address = donation_contract_address
+    donation_contract_address: ClassVar[ChecksumEvmAddress]
 
     def _decode_donation_events(self, context: DecoderContext) -> EvmDecodingOutput:
         if context.tx_log.topics[0] != DONATION_MADE_TOPIC:
@@ -159,29 +144,10 @@ class GivethDonationDecoderBase(EvmDecoderInterface):
 
 
 class GivethDecoderBase(GivethDonationDecoderBase, ABC):
-
-    def __init__(
-            self,
-            evm_inquirer: EvmNodeInquirer,
-            base_tools: BaseEvmDecoderTools,
-            msg_aggregator: MessagesAggregator,
-            distro_address: ChecksumEvmAddress,
-            givpower_staking_address: ChecksumEvmAddress,
-            donation_contract_address: ChecksumEvmAddress,
-            giv_token_id: str,
-            pow_token_id: str,
-
-    ) -> None:
-        super().__init__(
-            evm_inquirer=evm_inquirer,
-            base_tools=base_tools,
-            msg_aggregator=msg_aggregator,
-            donation_contract_address=donation_contract_address,
-        )
-        self.giv_token_id = giv_token_id
-        self.pow_token_id = pow_token_id
-        self.distro_address = distro_address
-        self.givpower_staking_address = givpower_staking_address
+    distro_address: ClassVar[ChecksumEvmAddress]
+    givpower_staking_address: ClassVar[ChecksumEvmAddress]
+    giv_token_id: ClassVar[str]
+    pow_token_id: ClassVar[str]
 
     def _decode_token_locked(self, context: DecoderContext) -> EvmDecodingOutput:
         if not self.base.is_tracked(user := bytes_to_address(context.tx_log.topics[1])):

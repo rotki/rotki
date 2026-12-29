@@ -13,6 +13,7 @@ from rotkehlchen.locations.constants import (
     LOCATION_KRAKEN,
     LOCATION_POLONIEX,
 )
+from rotkehlchen.tests.utils.database import DEFAULT_TEST_DB_PASSWORD
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -39,7 +40,7 @@ def fixture_port_generator(request, worker_id):
 
 @pytest.fixture
 def db_password():
-    return '123'
+    return DEFAULT_TEST_DB_PASSWORD
 
 
 @pytest.fixture

@@ -34,6 +34,7 @@ from rotkehlchen.assets.asset import (
 from rotkehlchen.assets.converters import asset_from_connector
 from rotkehlchen.assets.resolver import AssetResolver
 from rotkehlchen.assets.types import ASSET_TYPES_EXCLUDED_FOR_USERS, AssetFlag, AssetType
+from rotkehlchen.assets.utils import edit_token_and_clean_cache
 from rotkehlchen.chain.decoding.types import CounterpartyDetails
 from rotkehlchen.chain.ethereum.airdrops import fetch_airdrops_metadata
 from rotkehlchen.chain.ethereum.defi.protocols import DEFI_PROTOCOLS
@@ -104,10 +105,12 @@ from rotkehlchen.icons import check_if_image_is_cached, maybe_create_image_respo
 from rotkehlchen.inquirer import CurrentPriceOracle, Inquirer
 from rotkehlchen.tasks.assets import (
     update_aave_v3_underlying_assets,
+    update_nft_transfer_notes,
     update_spark_underlying_assets,
 )
 from rotkehlchen.types import (
     CHAINID_TO_SUPPORTED_BLOCKCHAIN,
+    EVM_CHAIN_IDS_WITH_TRANSACTIONS,
     SPAM_PROTOCOL,
     CacheType,
     Price,
@@ -208,11 +211,7 @@ class AssetsService:
         This minimal endpoint is made only for the MCP server to retrieve asset details
         by exact identifier without needing to talk to Colibri.
         """
-        rebasing_ids = GlobalDBHandler.get_asset_ids_with_flag(AssetFlag.REBASING)
-        entries = [
-            asset.to_dict() | {'is_rebasing': asset.identifier in rebasing_ids}
-            for asset in GlobalDBHandler.retrieve_assets_optimized(identifiers)
-        ]
+        entries = GlobalDBHandler.get_assets_details(identifiers)
         return OkResult({
             'entries': entries,
             'entries_found': len(entries),
@@ -720,19 +719,28 @@ class AssetsService:
             assets_timestamp: list[tuple[Asset, Timestamp]],
             target_asset: Asset,
             only_cache_period: int | None = None,
+            same_day: bool = False,
     ) -> ApiResult:
         if only_cache_period is not None:
             result: dict[str, Any] = {
                 'assets': defaultdict(lambda: defaultdict(lambda: ZERO_PRICE)),
                 'target_asset': target_asset.identifier,
             }
-            for price_result in PriceHistorian.get_cached_prices(
-                assets_timestamp=assets_timestamp,
-                target_asset=target_asset,
-                max_seconds_distance=only_cache_period,
-            ):
-                if price_result is not None:
-                    result['assets'][price_result.from_asset.identifier][price_result.timestamp] = str(price_result.price)  # noqa: E501
+            if same_day:
+                for (asset, ts), price in PriceHistorian.get_cached_daily_prices(
+                    assets_timestamp=assets_timestamp,
+                    target_asset=target_asset,
+                    max_seconds_distance=only_cache_period,
+                ).items():
+                    result['assets'][asset.identifier][ts] = str(price)
+            else:
+                for price_result in PriceHistorian.get_cached_prices(
+                    assets_timestamp=assets_timestamp,
+                    target_asset=target_asset,
+                    max_seconds_distance=only_cache_period,
+                ):
+                    if price_result is not None:
+                        result['assets'][price_result.from_asset.identifier][price_result.timestamp] = str(price_result.price)  # noqa: E501
 
             return OkResult(result)
 
@@ -833,6 +841,8 @@ class AssetsService:
             return FailResult(str(e), HTTPStatus.BAD_GATEWAY, e.cause)
 
         if result is None:
+            if self.rotkehlchen.user_is_logged_in:
+                self.rotkehlchen.data.db.invalidate_outdated_historical_balances()
             return OkResult(True)
 
         return FailResult(
@@ -960,7 +970,14 @@ class AssetsService:
             method='get_all_info',
             query_specific_balances_before=None,
             addresses=self.rotkehlchen.chains_aggregator.queried_addresses_for_module('nfts'),
-            ignore_cache=ignore_cache,
+        )
+
+    def retry_nft_metadata(self, identifier: str) -> ApiResult:
+        return self._eth_module_query(
+            module_name='nfts',
+            method='update_metadata',
+            query_specific_balances_before=None,
+            retry_identifier=identifier,
         )
 
     def get_nfts_balances(
@@ -974,7 +991,6 @@ class AssetsService:
                 module_name='nfts',
                 method='update_metadata',
                 query_specific_balances_before=None,
-                retry_now=True,
             )
 
         return self._eth_module_query(
@@ -1107,6 +1123,28 @@ class AssetsService:
                 key_parts=(f'{token.chain_id.to_name()}_{spam_cache}_',),
             )
 
+    def _restore_nft_metadata(self, token: EvmToken | SolanaToken) -> None:
+        """Resolve metadata skipped during spam decoding outside DB locks."""
+        if (
+            isinstance(token, EvmToken) and
+            token.token_kind in NFT_TRANSFER_RANGES and
+            token.name == token.identifier and
+            token.chain_id in EVM_CHAIN_IDS_WITH_TRANSACTIONS
+        ):
+            edit_token_and_clean_cache(
+                token=token,
+                name=None,
+                symbol=None,
+                decimals=token.decimals,
+                started=None,
+                chain_inquirer=self.rotkehlchen.chains_aggregator.get_evm_manager(
+                    token.chain_id,
+                ).node_inquirer,
+            )
+
+            if token.name != token.identifier:
+                update_nft_transfer_notes(self.rotkehlchen.data.db, token.identifier, token.name)
+
     def add_to_spam_assets_false_positive(self, token: EvmToken | SolanaToken) -> ApiResult:
         globaldb = GlobalDBHandler()
         with globaldb.conn.write_ctx() as write_cursor:
@@ -1125,6 +1163,7 @@ class AssetsService:
                 asset=token,
             )
             self._requery_nft_transfers(write_cursor=write_cursor, token=token)
+        self._restore_nft_metadata(token)
 
         return OkResult(True)
 
@@ -1197,6 +1236,7 @@ class AssetsService:
         self.rotkehlchen.data.remove_ignored_assets(assets=[token])
         with self.rotkehlchen.data.db.user_write() as write_cursor:
             self._requery_nft_transfers(write_cursor=write_cursor, token=token)
+        self._restore_nft_metadata(token)
         AssetResolver().clean_memory_cache(token.identifier)
         return OkResult(True)
 

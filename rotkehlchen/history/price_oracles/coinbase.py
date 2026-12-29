@@ -1,7 +1,6 @@
 from typing import TYPE_CHECKING, Any, Final
 
 from rotkehlchen.assets.asset import AssetWithOracles
-from rotkehlchen.constants.assets import A_EUR, A_USD, A_USDC, A_USDT
 from rotkehlchen.constants.prices import ZERO_PRICE
 from rotkehlchen.errors.asset import UnknownAsset, WrongAssetType
 from rotkehlchen.errors.misc import RemoteError
@@ -10,6 +9,7 @@ from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.exchanges.coinbase import Coinbase
 from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.deserialization import deserialize_price
+from rotkehlchen.history.price_oracles.constants import COINBASE_FALLBACK_QUOTES
 from rotkehlchen.history.types import HistoricalPrice, HistoricalPriceOracle
 from rotkehlchen.interfaces import HistoricalPriceOracleInterface
 from rotkehlchen.locations.constants import (
@@ -95,10 +95,7 @@ class CoinbaseHistoricalPriceOracle(HistoricalPriceOracleInterface):
             )
             quote_assets = tuple(dict.fromkeys((
                 resolved_to_asset,
-                A_USD.resolve_to_asset_with_oracles(),
-                A_EUR.resolve_to_asset_with_oracles(),
-                A_USDC.resolve_to_asset_with_oracles(),
-                A_USDT.resolve_to_asset_with_oracles(),
+                *(asset.resolve_to_asset_with_oracles() for asset in COINBASE_FALLBACK_QUOTES),
             )))
         except (UnknownAsset, WrongAssetType) as e:
             raise PriceQueryUnsupportedAsset(from_asset.identifier) from e

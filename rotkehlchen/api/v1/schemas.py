@@ -1,3 +1,4 @@
+import json
 import logging
 import operator
 import re
@@ -8,6 +9,7 @@ from datetime import UTC, date, datetime
 from itertools import zip_longest
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, cast, get_args
+from urllib.parse import unquote
 
 import marshmallow
 import webargs
@@ -33,6 +35,7 @@ from rotkehlchen.assets.asset import (
     SolanaToken,
 )
 from rotkehlchen.assets.ignored_assets_handling import IgnoredAssetsHandling
+from rotkehlchen.assets.resolver import AssetResolver
 from rotkehlchen.balances.manual import ManuallyTrackedBalance
 from rotkehlchen.banks.manifest import BankConnectorType
 from rotkehlchen.chain.accounts import OptionalBlockchainAccount
@@ -68,6 +71,7 @@ from rotkehlchen.constants.assets import A_BCH, A_BTC, A_ETH, A_ETH2
 from rotkehlchen.constants.location_details import get_formatted_location_name
 from rotkehlchen.constants.misc import ONE, VALID_LOGLEVELS, ZERO
 from rotkehlchen.constants.resolver import EVM_CHAIN_DIRECTIVE
+from rotkehlchen.constants.timing import DAY_IN_SECONDS
 from rotkehlchen.data_import.manager import DataImportSource
 from rotkehlchen.db.cache import IGNORED_CUSTOMIZED_EVENT_DUPLICATE_PREFIX
 from rotkehlchen.db.calendar import CalendarEntry, CalendarFilterQuery, ReminderEntry
@@ -102,6 +106,7 @@ from rotkehlchen.db.filtering import (
 from rotkehlchen.db.settings import (
     NFT_MEDIA_DOMAIN_RE,
     NFT_MEDIA_POLICIES,
+    DBSettings,
     ModifiableDBSettings,
 )
 from rotkehlchen.db.utils import DBAssetBalance, LocationData, get_query_chunks
@@ -1277,23 +1282,44 @@ class AnnualCloseCalculateSchema(_AnnualCloseYearSchema):
             seen.add(key)
 
 
-class RealizedPnlSchema(HistoryEventFilterSchema):
-    """Schema for querying what the history events matching a filter realized."""
+class PnlFilterSchema(HistoryEventFilterSchema):
+    """The transaction query paths do not apply validator indices."""
     INCLUSIVE_END_SECOND: ClassVar[bool] = True
+
+    validator_indices = DelimitedOrNormalList(
+        fields.Integer(validate=validate.Range(min=0, max=2**63 - 1)),
+        load_default=None,
+    )
+
+    @validates_schema
+    def validate_validator_filters(self, data: dict[str, Any], **_kwargs: Any) -> None:
+        if data['validator_indices'] and (
+            data['addresses'] or data['tx_refs'] or
+            (data['counterparties'] and data['counterparties'] != [CPT_ETH2])
+        ):
+            raise ValidationError(
+                message=(
+                    'Validator indices cannot be combined with addresses, transaction hashes '
+                    'or protocols other than ETH2.'
+                ),
+                field_name='validator_indices',
+            )
+
+
+class RealizedPnlSchema(PnlFilterSchema):
+    """Schema for querying what the history events matching a filter realized."""
     group_by = StrEnumField(enum_class=RealizedPnlGroupBy, load_default=None)
 
     def generate_fields_post_validation(self, data: dict[str, Any]) -> dict[str, Any]:
         return {'group_by': data['group_by']}
 
 
-class PnlReportSummarySchema(HistoryEventFilterSchema):
+class PnlReportSummarySchema(PnlFilterSchema):
     """Schema for querying the history-based PnL report summary."""
-    INCLUSIVE_END_SECOND: ClassVar[bool] = True
 
 
-class PnlReportExportSchema(HistoryEventFilterSchema):
+class PnlReportExportSchema(PnlFilterSchema):
     """Schema for exporting normalized CSV/ZIP files for the history-based PnL report."""
-    INCLUSIVE_END_SECOND: ClassVar[bool] = True
     from_timestamp = TimestampField(load_default=None)
     to_timestamp = TimestampField(load_default=None)
     files = fields.List(
@@ -2246,6 +2272,13 @@ class ModifiableSettingsSchema(Schema):
         load_default=None,
     )
     taxfree_after_period = TaxFreeAfterPeriodField(load_default=None)
+    holding_period_enabled = fields.Boolean(load_default=None)
+    holding_period_length = fields.Integer(
+        strict=True, load_default=None, validate=validate.Range(min=1, max=36500),
+    )
+    holding_period_unit = fields.String(
+        load_default=None, validate=validate.OneOf(('days', 'months', 'years')),
+    )
     balance_save_frequency = fields.Integer(
         strict=True,
         validate=webargs.validate.Range(
@@ -2461,6 +2494,9 @@ class ModifiableSettingsSchema(Schema):
             include_crypto2crypto=data['include_crypto2crypto'],
             ui_floating_precision=data['ui_floating_precision'],
             taxfree_after_period=data['taxfree_after_period'],
+            holding_period_enabled=data['holding_period_enabled'],
+            holding_period_length=data['holding_period_length'],
+            holding_period_unit=data['holding_period_unit'],
             balance_save_frequency=data['balance_save_frequency'],
             include_gas_costs=data['include_gas_costs'],
             ksm_rpc_endpoint=data['ksm_rpc_endpoint'],
@@ -2599,6 +2635,14 @@ class NewUserSchema(BaseUserSchema, AsyncQueryArgumentSchema):
     premium_api_secret = fields.String(load_default='')
     sync_database = fields.Boolean(load_default=True)
     initial_settings = fields.Nested(ModifiableSettingsSchema, load_default=None)
+
+    @validates_schema
+    def validate_holding_period(self, data: dict[str, Any], **_kwargs: Any) -> None:
+        if (settings := data.get('initial_settings')) is not None:
+            try:
+                settings.validate_holding_periods(DBSettings())
+            except InputError as e:
+                raise ValidationError(str(e)) from e
 
 
 class AllBalancesQuerySchema(AsyncQueryArgumentSchema):
@@ -3881,7 +3925,7 @@ class HistoricalAssetsPriceSchema(AsyncQueryArgumentSchema):
     assets_timestamp = fields.List(
         fields.Tuple(
             tuple_fields=(
-                AssetField(expected_type=Asset, required=True),
+                fields.String(required=True),
                 TimestampUntilNowField(required=True),
             ),
             required=True,
@@ -3893,7 +3937,32 @@ class HistoricalAssetsPriceSchema(AsyncQueryArgumentSchema):
         load_default=None,
         validate=webargs.validate.Range(min=1, error='Cache period must be a positive integer'),
     )
+    same_day = fields.Boolean(load_default=False)
     target_asset = AssetField(expected_type=Asset, required=True)
+
+    @post_load
+    def resolve_assets(self, data: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
+        """Daily cache reads may include assets removed since the balances were recorded."""
+        pairs = data['assets_timestamp']
+        if data['only_cache_period'] is not None and data['same_day']:
+            identifiers = {identifier: unquote(identifier) for identifier, _ in pairs}
+            normalized, _ = AssetResolver.bulk_check_existence(set(identifiers.values()))
+            assets = {
+                identifier: Asset(asset_id)
+                for identifier, raw in identifiers.items()
+                if (asset_id := normalized.get(raw)) is not None
+            }
+        else:
+            field = AssetField(expected_type=Asset)
+            try:
+                assets = {identifier: field.deserialize(identifier) for identifier, _ in pairs}
+            except ValidationError as e:
+                raise ValidationError(e.messages, field_name='assets_timestamp') from e
+
+        data['assets_timestamp'] = [
+            (assets[identifier], ts) for identifier, ts in pairs if identifier in assets
+        ]
+        return data
 
 
 class AssetUpdatesRequestSchema(AsyncQueryArgumentSchema):
@@ -4616,6 +4685,10 @@ class CustomAssetsQuerySchema(DBPaginationSchema, DBOrderBySchema):
             custom_asset_type=data['custom_asset_type'],
         )
         return {'filter_query': filter_query}
+
+
+class NFTMetadataRetrySchema(AsyncQueryArgumentSchema, StringIdentifierSchema):
+    pass
 
 
 class NFTLpFilterSchema(Schema):
@@ -5380,6 +5453,7 @@ class DataIssuesFilterSchema(DBPaginationSchema):
     from_timestamp = TimestampField(load_default=None)
     to_timestamp = TimestampField(load_default=None)
     pnl_report_scope = fields.Boolean(load_default=False)
+    pnl_event_filters = fields.String(load_default=None)
     pnl_from_timestamp = TimestampField(load_default=None)
     pnl_to_timestamp = TimestampField(load_default=None)
     state = DelimitedOrNormalList(
@@ -5442,9 +5516,31 @@ class DataIssuesFilterSchema(DBPaginationSchema):
             **_kwargs: Any,
     ) -> dict[str, Any]:
         pnl_report_filter = None
+        report_filters: dict[str, Any] = {}
+        if (encoded := data['pnl_event_filters']) is not None:
+            if not data['pnl_report_scope']:
+                raise ValidationError(
+                    'pnl_event_filters requires pnl_report_scope=true',
+                    field_name='pnl_event_filters',
+                )
+            try:
+                report_filters = json.loads(encoded)
+            except (json.JSONDecodeError, RecursionError) as e:
+                raise ValidationError(
+                    'Expected a JSON object of PnL event filters',
+                    field_name='pnl_event_filters',
+                ) from e
+            if not isinstance(report_filters, dict) or (
+                'from_timestamp' in report_filters or 'to_timestamp' in report_filters
+            ):
+                raise ValidationError(
+                    'Expected a JSON object of PnL event filters without timestamp bounds',
+                    field_name='pnl_event_filters',
+                )
+
         if data['pnl_report_scope']:
-            # Omit absent bounds so review links inherit the summary's period and event defaults.
-            pnl_report_filter = PnlReportSummarySchema().load({
+            # Apply filters to contributing events, before tracing older lot dependencies.
+            pnl_report_filter = PnlReportSummarySchema().load(report_filters | {
                 key: value for key in ('from_timestamp', 'to_timestamp')
                 if (value := data[f'pnl_{key}']) is not None
             })['filter_query']
@@ -5751,6 +5847,14 @@ class HistoricalBalanceAssetsSchema(Schema):
         }
 
 
+class HistoricalNetValueSchema(TimestampRangeSchema):
+    changes_only = fields.Boolean(load_default=False)
+
+    @validates_schema
+    def validate_timestamp_bounds(self, data: dict[str, Any], **_kwargs: Any) -> None:
+        _validate_ms_timestamp_bounds(data, inclusive_end_second=True)
+
+
 class HistoricalPricesPerAssetSchema(AsyncQueryArgumentSchema, TimestampRangeSchema):
     interval = fields.Integer(
         strict=True,
@@ -5761,6 +5865,7 @@ class HistoricalPricesPerAssetSchema(AsyncQueryArgumentSchema, TimestampRangeSch
         load_default=None,
         validate=webargs.validate.Range(min=1, error='Cache period must be a positive integer'),
     )
+    same_day = fields.Boolean(load_default=False)
     exclude_timestamps = fields.List(TimestampField(), load_default=list)
     asset = AssetField(expected_type=Asset, required=True)
 
@@ -5785,13 +5890,15 @@ class HistoricalPricesPerAssetSchema(AsyncQueryArgumentSchema, TimestampRangeSch
         """Align timestamps to interval boundaries.
 
         - Rounds down `from_timestamp` to nearest multiple of interval
-        - Rounds up `to_timestamp` to nearest multiple of interval but also makes
-        sure it's not in the future
+        - Daily backfills need the exact closing cutoff for the last day. Other queries
+          round up to the next interval. Both are capped at the current time.
         """
         interval = data['interval']
         data['exclude_timestamps'] = set(data['exclude_timestamps'])
         data['from_timestamp'] = (data['from_timestamp'] // interval) * interval
-        data['to_timestamp'] = min(((data['to_timestamp'] + interval - 1) // interval) * interval, ts_now())  # noqa: E501
+        if not (data['same_day'] and interval == DAY_IN_SECONDS):
+            data['to_timestamp'] = ((data['to_timestamp'] + interval - 1) // interval) * interval
+        data['to_timestamp'] = min(data['to_timestamp'], ts_now())
         return data
 
 

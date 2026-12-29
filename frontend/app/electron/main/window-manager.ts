@@ -10,6 +10,7 @@ import { createProtocol } from '@electron/main/create-protocol';
 import { getDevServerUrl } from '@electron/main/dev-server-url';
 import { NavigationHandler } from '@electron/main/navigation-handler';
 import { parseToken } from '@electron/main/oauth-utils';
+import { RendererRecovery } from '@electron/main/renderer-recovery';
 import { StartupErrorChannel } from '@electron/main/startup-error';
 import { WindowConfig } from '@electron/main/window-config';
 import { assert } from '@rotki/common';
@@ -19,7 +20,6 @@ import windowStateKeeper from 'electron-window-state';
 
 interface WindowManagerListener {
   onWindowVisibilityChanged: (isVisible: boolean) => void;
-  quit: () => void;
 }
 
 export class WindowManager {
@@ -30,6 +30,7 @@ export class WindowManager {
   private readonly startupError: StartupErrorChannel;
 
   private readonly isMac = process.platform === 'darwin';
+  private recovery?: RendererRecovery;
   private forceQuit: boolean = false;
 
   private listener: WindowManagerListener | null = null;
@@ -46,7 +47,7 @@ export class WindowManager {
     return listener;
   }
 
-  constructor(private readonly logger: LogService) {
+  constructor(private readonly logger: LogService, private readonly quit: () => void) {
     this.navigation = new NavigationHandler();
     this.contextMenuHandler = new ContextMenuHandler();
     this.windowConfig = new WindowConfig();
@@ -59,12 +60,19 @@ export class WindowManager {
 
     windowState.manage(this.window);
 
-    await this.loadContent(this.window);
-
+    this.recovery = new RendererRecovery(this.window.webContents, this.logger, this.quit);
     this.setupEventListeners(this.window);
     this.navigation.setupNavigationEvents(this.window.webContents);
     this.contextMenuHandler.setupContextMenu(this.window);
     this.startupError.listen();
+
+    try {
+      await this.loadContent(this.window);
+    }
+    catch (error: unknown) {
+      if (!this.recovery.active)
+        throw error;
+    }
 
     return this.window;
   }
@@ -87,6 +95,7 @@ export class WindowManager {
   };
 
   readonly forceClose = (): void => {
+    this.recovery?.stop();
     this.forceQuit = true;
   };
 
@@ -195,7 +204,7 @@ export class WindowManager {
       return;
     }
 
-    this.requireListener.quit();
+    this.quit();
   }
 
   private handleClosed() {
@@ -221,6 +230,7 @@ export class WindowManager {
   }
 
   cleanup() {
+    this.recovery?.stop();
     this.startupError.reset();
     this.window?.removeAllListeners('show');
     this.window?.removeAllListeners('hide');
@@ -271,6 +281,7 @@ export class WindowManager {
    * stop talking to the backend. One-way: nothing in teardown waits on it.
    */
   notifyClosing(): void {
+    this.recovery?.stop();
     this.sendIpcMessage(IpcCommands.APP_CLOSING);
   }
 

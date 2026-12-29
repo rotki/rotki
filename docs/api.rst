@@ -1746,6 +1746,9 @@ Getting or modifying settings
    :resjson bool include_crypto2crypto: A boolean denoting whether crypto to crypto trades should be counted.
    :resjson int last_data_upload_ts: The unix timestamp at which the last data upload to the server happened.
    :resjson int ui_floating_precision: The number of decimals points to be shown for floating point numbers in the UI. Can be between 0 and 8.
+   :resjson bool holding_period_enabled: Whether to split taxable capital gains by holding period. Defaults to false.
+   :resjson int holding_period_length: Length of the short-term period. Defaults to 1.
+   :resjson string holding_period_unit: ``days``, ``months`` or ``years``. Defaults to ``years``.
    :resjson int taxfree_after_period: The number of seconds after which holding a crypto in FIFO order is considered no longer taxable. Must be either a positive number, or -1. 0 is not a valid value. The default is 1 year, as per current german tax rules. Can also be set to ``-1`` which will then set the taxfree_after_period to ``null`` which means there is no taxfree period.
    :resjson int balance_save_frequency: The number of hours after which user balances should be saved in the DB again. This is useful for the statistics kept in the DB for each user. Default is 24 hours. Can't be less than 1 hour.
    :resjson bool include_gas_costs: A boolean denoting whether gas costs should be counted as loss in profit/loss calculation.
@@ -1827,6 +1830,9 @@ Getting or modifying settings
    :reqjson bool[optional] premium_should_sync: A boolean denoting whether premium users database should be synced from/to the server
    :reqjson bool[optional] include_crypto2crypto: A boolean denoting whether crypto to crypto trades should be counted.
    :reqjson int[optional] ui_floating_precision: The number of decimals points to be shown for floating point numbers in the UI. Can be between 0 and 8.
+   :reqjson bool[optional] holding_period_enabled: Enable the short-term and long-term breakdown. The tax-free period must be off. Send ``taxfree_after_period`` set to ``-1`` in the same request to turn it off.
+   :reqjson int[optional] holding_period_length: Whole number from 1 through 36500. Changing this value affects reports without recalculating cost basis.
+   :reqjson string[optional] holding_period_unit: Choose ``days``, ``months`` or ``years``.
    :reqjson int[optional] taxfree_after_period: The number of seconds after which holding a crypto in FIFO order is considered no longer taxable. Must be either a positive number, or -1. 0 is not a valid value. The default is 1 year, as per current german tax rules. Can also be set to ``-1`` which will then set the taxfree_after_period to ``null`` which means there is no taxfree period.
    :reqjson int[optional] balance_save_frequency: The number of hours after which user balances should be saved in the DB again. This is useful for the statistics kept in the DB for each user. Default is 24 hours. Can't be less than 1 hour.
    :reqjson bool[optional] include_gas_costs: A boolean denoting whether gas costs should be counted as loss in profit/loss calculation.
@@ -2213,7 +2219,7 @@ Adding information for web3 nodes
    :resjson bool ready: True if the node can be queried now.
    :resjson int cooldown_until: The unix timestamp until which the node is skipped, or null.
    :resjson string last_error: The last error of the node, or null.
-   :resjson string last_error_kind: The kind of the last error, or null.
+   :resjson string last_error_kind: The last failure category (``"timeout"``, ``"rate_limited"`` or ``"failure"``), or null.
    :resjson int last_success_timestamp: The unix timestamp of the last successful query, or null.
    :resjson bool is_archive: [Optional] Only present for RPC nodes that are currently connected. Not applicable to indexers (e.g., etherscan). True if the node is an archive node, false otherwise.
 
@@ -2955,6 +2961,7 @@ Query the historical price of assets
 
    :reqjson list assets_timestamp: A list of lists of asset and timestamp
    :reqjson string target_asset: The target asset against which to return the price of each asset in the list
+   :reqjson boolean same_day: With ``only_cache_period``, restrict direct and intermediate prices to the UTC day of each requested timestamp. This mode also resolves special prices such as ETH2 from ETH, uses positive inverse rates for missing fiat components in crypto valuations and omits unknown source assets. Defaults to false.
    :reqjson integer only_cache_period: (Optional) Time period in seconds around each timestamp to search for cached prices. If omitted, falls back to querying historical prices
 
    **Example Response**:
@@ -3496,12 +3503,14 @@ Setup or remove an exchange
       Host: localhost:5042
       Content-Type: application/json;charset=UTF-8
 
-      {"name": "my kraken key", "connector": "kraken", "api_key": "ddddd", "api_secret": "ffffff", "passphrase": "secret", "binance_markets": ["ETHUSDC", "BTCUSDC"]}
+      {"name": "my kraken key", "connector": "kraken", "api_key": "ddddd", "api_secret": "ZHVtbXk="}
 
    :reqjson string name: A name to give to this exchange's key. Unique per connector.
    :reqjson string connector: The exchange connector to set up. One of the connectors returned by ``/exchanges/supported``.
    :reqjson string api_key: The api key with which to setup the exchange
-   :reqjson string api_secret: The API secret for the exchange. Required for all exchanges except Bitpanda, which only uses API key.
+   :reqjson string api_secret: The API secret for the exchange. Required for all exchanges except Bitpanda, which only uses API key. Kraken requires a nonempty base64-encoded secret.
+   :reqjson string kraken_futures_api_key: Optional. Supply both Kraken Futures credentials together.
+   :reqjson string kraken_futures_api_secret: Optional. A nonempty base64-encoded secret for Kraken Futures.
    :reqjson string passphrase: An optional passphrase, only for exchanges, like coinbase pro, which need a passphrase.
    :reqjson string kraken_account_type: An optional setting for kraken. The type of the user's kraken account. Valid values are "starter", "intermediate" and "pro".
    :reqjson string region: An optional setting. The regional entity of the user's account, which decides the API endpoint used. Only for Bybit (valid values "global" and "eea"), Gate (valid values "global", "europe" and "us") and OKX (valid values "global", "eea" and "us"). Defaults to "global" when the exchange is set up. Gate and OKX also accept their legacy ``gate_location`` and ``okx_location`` fields, respectively. The legacy field and ``region`` must agree when both are supplied.
@@ -3576,12 +3585,14 @@ Edit an exchange entry
       Host: localhost:5042
       Content-Type: application/json;charset=UTF-8
 
-      {"identifier": "0b6f5c1e-3f2a-4a4e-8d1c-5e7a9b2c4d6f", "new_name": "my_kraken", "api_key": "my_new_api_key", "api_secret": "my_new_api_secret", "passphrase": "my_new_passphrase", "kraken_account_type": "intermediate"}
+      {"identifier": "0b6f5c1e-3f2a-4a4e-8d1c-5e7a9b2c4d6f", "new_name": "my_kraken", "api_key": "my_new_api_key", "api_secret": "bmV3LWR1bW15", "kraken_account_type": "intermediate"}
 
    :reqjson string identifier: The identifier of the connection to edit
    :reqjson string new_name: Optional. If given this will be the new name for the exchange credentials.
    :reqjson string api_key: Optional. If given this will be the new api key for the exchange credentials.
-   :reqjson string api_secret: Optional. If given this will be the new api secret for the exchange credentials.
+   :reqjson string api_secret: Optional. If given this will be the new api secret for the exchange credentials. Kraken requires a nonempty base64-encoded secret.
+   :reqjson string kraken_futures_api_key: Optional. Supply both Kraken Futures credentials together.
+   :reqjson string kraken_futures_api_secret: Optional. A nonempty base64-encoded secret for Kraken Futures.
    :reqjson string passphrase: Optional. If given this will be the new passphrase. Only for exchanges, like coinbase pro, which need a passphrase.
    :reqjson string kraken_account_type: Optional. An optional setting for kraken. The type of the user's kraken account. Valid values are "starter", "intermediate" and "pro".
    :reqjson string region: Optional. The regional entity of the user's account, which decides the API endpoint used. Only for Bybit (valid values "global" and "eea"), Gate (valid values "global", "europe" and "us") and OKX (valid values "global", "eea" and "us"). Gate and OKX also accept their legacy ``gate_location`` and ``okx_location`` fields, respectively. The legacy field and ``region`` must agree when both are supplied.
@@ -5298,10 +5309,7 @@ Get asset details by identifiers (MCP)
       Content-Type: application/json;charset=UTF-8
 
       {
-        "identifiers": [
-            "BTC",
-            "eip155:1/erc20:0x6B175474E89094C44Da98b954EedeAC495271d0F"
-        ]
+        "identifiers": ["BTC"]
       }
 
    :reqjson list[string] identifiers: List of exact rotki asset identifiers to look up. Required.
@@ -5321,10 +5329,10 @@ Get asset details by identifiers (MCP)
               "name": "Bitcoin",
               "asset_type": "own chain",
               "symbol": "BTC",
-              "started": 1230940800,
+              "started": 1231006505,
               "swapped_for": null,
               "forked": null,
-              "cryptocompare": null,
+              "cryptocompare": "BTC",
               "coingecko": "bitcoin",
               "is_rebasing": false
             }
@@ -5334,7 +5342,7 @@ Get asset details by identifiers (MCP)
         "message": ""
       }
 
-   :resjson list result.entries: A list of matching assets with their GlobalDB details. Unknown identifiers are omitted.
+   :resjson list result.entries: One entry per matching asset, with its canonical identifier. Unknown identifiers are omitted. Fiat entries include the stored start time in ``started``. Tokens retain their ``forked`` identifier and report unknown names and symbols as ``null``.
    :resjson int result.entries_found: Number of matching assets returned.
    :statuscode 200: Assets successfully queried.
    :statuscode 400: Provided JSON is malformed or missing ``identifiers``.
@@ -5632,7 +5640,7 @@ Adding user assets
    :reqjson string address: The contract address for EVM tokens or mint address for Solana tokens. Required when asset_type is ``"evm token"`` or ``"solana token"``.
    :reqjson string evm_chain: The EVM chain name such as ``"ethereum"``, ``"optimism"``. Required when asset_type is ``"evm token"``.
    :reqjson string token_kind: The token standard. For EVM tokens: ``"erc20"``, ``"erc721"`` or ``"erc1155"``. For Solana tokens: ``"spl_token"`` or ``"spl_nft"``. Required when asset_type is ``"evm token"`` or ``"solana token"``.
-   :reqjson integer decimals: The number of decimal places the token uses. Required when asset_type is ``"evm token"`` or ``"solana token"``. Always saved as 0 for ``"erc721"`` and ``"erc1155"`` tokens.
+   :reqjson integer decimals: The number of decimal places the token uses. Required when asset_type is ``"evm token"`` or ``"solana token"``. For ``"erc721"`` and ``"erc1155"`` tokens rotki ignores the supplied value and saves 0, except for known fractional ERC1155 contracts such as Circles on Gnosis, which uses 18.
    :reqjson string collectible_id: The NFT token ID. Must be a positive integer. Required when token_kind is ``"erc721"`` or ``"erc1155"``, and not valid for other kinds. For a new token it can't have leading zeros or exceed 2^256-1.
    :reqjson integer started: The time the asset started existing. Optional.
    :reqjson string forked: The identifier of an asset from which this asset got forked. For example ETC would have ETH as forked. Optional.
@@ -8698,7 +8706,7 @@ Querying periodic data
    :resjson int last_data_upload_ts: The last time (unix timestamp) at which a new DB was pushed to the remote as backup.
    :resjson object connected_nodes: A dictionary containing the chain and a list of connected nodes.
    :resjson object failed_to_connect [Optional]: A dictionary containing the chain and the nodes that rotki couldn't connect with. If nothing failed for a chain we don't include it in the mapping.
-   :resjson object cooling_down_nodes [Optional]: A dictionary containing the chain and the nodes that are skipped for a while after failing.
+   :resjson object cooling_down_nodes [Optional]: Nodes temporarily skipped after a timeout or rate limit, grouped by chain. A connected node can also appear here.
    :resjson list running_tasks: The tasks currently running in the background task manager, each with its ``id``, ``kind``, ``name``, ``subject`` and the unix timestamp ``started_at`` at which it was spawned. Tasks started by an API request and upkeep tasks of kind ``other`` are not included. The fields and the same tasks are described in the ``background_task_status`` websocket message.
    :resjson object cost_basis_stalled [Optional]: Present when cost basis processing is paused waiting for an automatic retry after a transient price-oracle failure. Contains ``reason`` (``"rate_limited"`` or ``"network"``), ``since`` (the unix timestamp when the current stall began), and ``retry_at`` (the unix timestamp when the next automatic retry is scheduled).
    :resjson object premium_backup_failure [Optional]: Present when automatic premium backups keep failing while the local database has writes that no backup holds. It is only reported once this session attempted an upload, and only while automatic backup is on. A failure while it is off starts no streak, and turning it off ends one. Contains ``since`` (the unix timestamp when the streak of failures began) and ``reason``, why the latest attempt failed: ``"server_error"``, ``"authentication_failed"``, ``"local_db_corrupt"``, ``"export_failed"``, ``"backup_too_large"`` or ``"size_discrepancy"``.
@@ -11817,11 +11825,12 @@ Import EVM transactions from explorer CSV files
       could be fetched. Confirm the network and RPC availability, then retry the same files.
    :resjson list result.pending_hashes: Saved transactions still awaiting decoding, for example
       because a node could not return token details. A retry reuses their saved receipts.
-   :resjson list result.protected_hashes: Transactions with edited or matched events that
-      rotki preserved when new information arrived.
+   :resjson list result.protected_hashes: Transactions with edits, matches or event-specific
+      accounting rules. rotki saved the new data but kept the existing history events unchanged.
    :statuscode 200: Import report or task ID. Check the report for partial failures. No
       address history range is marked complete by an import.
    :statuscode 400: Missing or invalid fields, an unsupported chain, or an untracked account.
+      An untracked account error names the chain without including the address.
    :statuscode 409: No logged-in user.
 
 Check the locations of an import
@@ -12030,6 +12039,8 @@ Querying  NFTs
 
    Doing a GET on the NFTs endpoint returns the NFTs that the tracked addresses held on chain in the last balance query. Names and images come from the metadata that the contract of each NFT links to, which is fetched if it is not known yet. It is not fetched for spam and ignored NFTs, nor from the domains that the settings ``nft_media_policy`` and ``nft_media_whitelist`` don't allow. If there is an API key for OpenSea, prices come from there, as well as the names and images that are still missing.
 
+   The gallery omits ignored assets and assets excluded from current valuation before counting, valuing and ranking NFTs. Excluding an ERC1155 NFT by its owner-specific identifier only hides that owner's units. Excluding the underlying token hides it for all owners.
+
    **Example Request**:
 
    .. http:example:: curl wget httpie python-requests
@@ -12071,6 +12082,7 @@ Querying  NFTs
                   "address": "0x31385d3520bCED94f77AaE104b406994D8F2168C",
                   "name": "BASTARD GAN PUNKS V2"
                 },
+                "metadata_status": "fetched",
                 "blocked_domain": null
               }
             ]
@@ -12107,6 +12119,7 @@ Querying  NFTs
    :resjson string name: [ Optional] The name of the NFT. Can be Null.
    :resjson string external_link: Always null, since the creator of the NFT chooses it and it can lead to a scam.
    :resjson string permalink: A link to the NFT in etherscan.
+   :resjson string metadata_status: ``fetched``, ``failed``, ``missing``, ``blocked`` or null if unqueried. Failed requests retry after one hour and then two hours. After three consecutive failures or a missing result, only an explicit retry can fetch the metadata again. Setting ``ignore_cache`` does not bypass this policy.
    :resjson string blocked_domain: [Optional]. The domain that has the metadata of the NFT, if the settings don't allow to contact it. Null otherwise.
    :resjson string price_in_asset: The last known price of the NFT in `price_asset`. Can be zero.
    :resjson string price_asset: The identifier of the asset used for `price_in_asset`.
@@ -12119,6 +12132,23 @@ Querying  NFTs
    :statuscode 401: User is not logged in.
    :statuscode 409: nft module is not activated.
    :statuscode 500: Internal rotki error
+
+
+Retry NFT metadata
+==================
+
+.. http:post:: /api/(version)/nfts/metadata
+
+   Retry metadata for a single NFT held by a queried account. Domain permissions still apply.
+   A successful fetch resets the failure count. ERC1155 owners share the token's metadata.
+
+   :reqjson string identifier: The ``token_identifier`` from the NFT gallery.
+   :reqjson bool async_query: Optional. Set to true to return a task ID.
+   :resjson string result: The resulting metadata status. A retry can still return ``failed``, ``missing`` or ``blocked``.
+   :statuscode 200: Query completed or queued.
+   :statuscode 400: Missing or invalid identifier.
+   :statuscode 401: User is not logged in.
+   :statuscode 409: The module is inactive or the NFT is not eligible for retry.
 
 
 Get the image of an NFT that is stored on chain
@@ -12163,7 +12193,7 @@ Show NFT Balances
    .. note::
       This endpoint can also be queried asynchronously by using ``"async_query": true``
 
-   Doing a GET on the NFTs balances endpoint returns the NFTs that the tracked addresses held on chain in the last balance query. With ``ignore_cache`` the prices of OpenSea are updated if there is an API key for it, any NFTs it knows that are new are checked on chain, and missing names and images are fetched. The price of each NFT is the one that the balances use for its token.
+   Doing a GET on the NFTs balances endpoint returns the NFTs that the tracked addresses held on chain in the last balance query. With ``ignore_cache`` the prices of OpenSea are updated if there is an API key for it, any NFTs it knows that are new are checked on chain, and only metadata due for an automatic update is fetched. The price of each NFT is the one that the balances use for its token.
 
    **Example Request**:
 
@@ -12232,7 +12262,7 @@ Show NFT Balances
         }
 
 
-   :resjson object entries: A list of nfts balances. ``amount`` is the number of units held, which can only be more than one for an ERC1155 token, and the prices are for a single unit. ``name`` can also be null. ``collection_name`` can be null if nft does not have a collection. ``price_source`` is ``"opensea_last_sale"``, ``"opensea_floor"``, ``"opensea"`` or ``"floor"`` for a price that the user did not set, as for the NFTs of the gallery, and null otherwise.
+   :resjson object entries: A list of NFT balances. ``metadata_status`` has the same values as in the NFT gallery. ``amount`` is the number of units held, which can only be more than one for an ERC1155 token, and the prices are for a single unit. ``name`` can also be null. ``collection_name`` can be null if nft does not have a collection. ``price_source`` is ``"opensea_last_sale"``, ``"opensea_floor"``, ``"opensea"`` or ``"floor"`` for a price that the user did not set, as for the NFTs of the gallery, and null otherwise.
    :resjson int entries_found: The number of entries found for the current filter. Ignores pagination.
    :resjson int entries_total: The number of total entries ignoring all filters.
    :resjson int total_value: Total value (in user's preferred currency) of the nfts in the filter, counting all units of each.
@@ -13082,6 +13112,11 @@ Handling snapshot manipulation
 .. http:get:: /api/(version)/snapshots/(timestamp)
 
    Doing a GET on this endpoint without any action query parameter will return the database snapshot for the specified timestamp in JSON.
+
+   The optional ``ignored_nft_tokens`` lists the tokens that the net value graph excludes because
+   the corresponding NFTs are ignored. An ERC1155 token with another owner whose NFT remains
+   visible is omitted. These are current display settings. Keep the original balances and totals
+   when editing and omit this field from PATCH requests.
 
    **Example Request**:
 
@@ -14224,7 +14259,7 @@ Realized PnL of history events
    :resjson string total_realized_pnl: The sum of the taxable realized PnL of all matching priced events.
    :resjson string total_taxfree_pnl: The sum of the tax-free realized PnL of all matching priced events (e.g. gains on lots held past ``taxfree_after_period``).
    :resjson int num_unpriced_events: The number of matching taxable events (spends and taxable acquisitions) whose realized PnL is unknown because no historical price was available.
-   :resjson int num_unruled_events: The number of distinct matching lot-affecting events that have no accounting rule, excluding internal transfers, asset movements, ETH2 staking events, and swap or basis-transfer companion legs whose group already has a treatment rule.
+   :resjson int num_unruled_events: The number of distinct matching non-taxable events that affect lots and have no rule or built-in treatment. Paired swap receipts, fees and basis transfers are excluded. Unrelated events in the same transaction still count. As in the report summary, only events before the first unprocessed timestamp are counted.
    :resjson list breakdown: One entry per group, ordered by ``group_key``. Empty if no event matches. ``group_key`` is the value of the grouping, e.g. the asset identifier or ``"2023-05"`` for a month, and is null when no grouping was requested or when the bucket has no value for it, e.g. no protocol. ``realized_pnl`` is the taxable PnL, ``taxfree_pnl`` the tax-free PnL, ``basis_removed`` the cost basis of what was spent, ``num_events`` the number of events in the group, and ``num_unpriced_events`` how many of those had no price for their realized PnL.
    :resjson bool stale: True if the cost basis has not been processed yet or is waiting to be processed again, in which case the amounts may be incomplete.
    :resjson string method: The cost basis method of the amounts.
@@ -14240,6 +14275,18 @@ PnL report summary of history events
 ======================================
 
 .. http:post:: /api/(version)/history/events/pnl/summary
+
+   The ``spending`` object covers matching spend events and fees, excluding trade principal.
+   Its ``assets`` array contains an ``asset`` identifier and total ``amount`` for each asset.
+   The ``value`` field sums known historical values in the profit currency before expense
+   adjustments. Capitalized swap fees include fiat fees and use the gross fee value.
+   The ``priced`` and ``unpriced`` counts distinguish a known zero value from
+   a missing price. Quantities include unpriced spends. For debt repayments the report
+   counts the amount treated as an expense, excluding returned principal.
+
+   Realized PnL, summary and export queries accept validator indices from 0 through
+   9223372036854775807 and reject validator indices combined with
+   transaction references, addresses or counterparties other than ETH2.
 
    Doing a POST on this endpoint will return everything the PnL report page shows for the history events that match the given filter: the totals, their breakdown by category, asset, location and month, the settings and accounting rules that were applied, and whether the data behind them is complete. As with the realized PnL endpoint, the amounts are read from the materialized cost basis and are in the profit currency.
 
@@ -14353,6 +14400,20 @@ PnL report summary of history events
    :resjson object insights: ``top_gainer`` and ``largest_loss`` are the assets with the highest profit and the biggest loss, or null if no asset made a profit or a loss. ``net_fee_pnl`` is the total PnL of the fee category.
    :resjson object breakdowns: The totals split ``by_category``, ``by_asset``, ``by_location``, ``by_account`` and ``by_month``. ``key`` is one of ``"disposal"``, ``"staking_reward"``, ``"income"`` and ``"fee"``, an asset identifier, a location, or a UTC month such as ``"2023-05"``. ``realized_pnl`` is the taxable PnL. Assets and locations are ordered by the size of their total PnL, whether profit or loss, and months by date.
 
+      With ``holding_period_enabled``, ``by_holding_period`` groups priced disposals by lot.
+      Both ``short_term`` and ``long_term`` are taxable. A lot becomes long-term on the
+      first UTC date after the configured anniversary. For example, a February 29 purchase
+      becomes long-term on March 1 the following year with a one-year threshold.
+      Average cost uses the matched acquisition dates and pooled unit cost. Matched
+      transfers of equivalent assets between exchanges, wallets and chains carry the
+      original acquisition dates and cost basis. Uncovered amounts and transfer receipts
+      without a known acquisition date, including unmatched exchange deposits and bridge
+      withdrawals, appear under ``unclassified``. A missing acquisition price alone
+      does not invalidate a known date. Only groups with disposals appear. A single event can
+      contribute to several groups. These figures exclude income and expense deductions
+      but include gains on assets disposed of to pay fees. The report's ``settings``
+      includes all three holding period settings when enabled.
+
       The ``by_account`` section in both the response and summary CSV groups realized events by location and account. Its key is the JSON pair ``[location, location_label]``. Each account in the response includes ``assets`` ordered by descending cost basis. Each asset has an identifier, the quantity disposed of in asset units (excluding income and expense-only entries), proceeds, cost basis removed and total PnL in the report currency. The ``unpriced`` flag marks incomplete pricing. Use ``event_asset`` and ``event_location_label`` to filter history events. They contain the original values shared by the contributing events or null if no single value applies. The account is where the event occurred, including when a global lot originated elsewhere.
    :resjson object settings: The current value of each setting that the cost basis depends on. ``taxfree_after_period`` is in seconds, or null if disabled.
    :resjson list applied_rules: The accounting rules that the matching events resolved to, those with the most events first. ``scope`` is ``"default"``, ``"protocol"`` for a rule of a specific counterparty, or ``"event_override"`` for a rule set on specific events, in which case ``event_ids`` lists those that matched. ``matched_events`` is how many events the rule applied to and ``pnl_impact`` their total PnL.
@@ -14399,6 +14460,12 @@ Export the PnL report of history events
       - ``"acquisitions_and_transfers"``: One row per acquisition, transfer or other event that is not taxable.
 
    :reqjson string[optional] directory_path: An existing directory to write the files to. If missing the response is the file to download.
+
+   When the holding period split is enabled, ``lot_disposals.csv`` adds ``holding_period``.
+   ``pnl_events.csv`` adds ``short_term_gain_{ccy}``, ``long_term_gain_{ccy}`` and
+   ``unclassified_gain_{ccy}`` with signed gains before expense deductions. An empty
+   field means the event has no priced disposal for that term. ``summary.csv`` includes
+   the ``by_holding_period`` section and ``rules_and_settings.csv`` includes the threshold.
 
    The CSV files for PnL events and lot disposals include a ``basis_status`` column. A numeric
    gain can depend on an acquisition whose price is still missing, even before the selected period.
@@ -14777,7 +14844,7 @@ asynchronous tasks.
      not reconcile with the gain or the gain exceeds the remaining write-down.
 
    Local historical prices may be at most 12 hours from the requested time.
-   When a EUR quote uses a cached USD price and a USD-to-EUR exchange rate,
+   When a EUR quote uses a cached pair and a separate EUR exchange rate,
    each observation must independently fall within that window. The exchange
    rate must also be from the requested UTC day. The journal and pool
    ``price_source`` fields record both sources, timestamps and component prices.
@@ -14986,7 +15053,7 @@ Cost basis of history events
 
 .. http:post:: /api/(version)/history/events/cost_basis
 
-   Doing a POST on this endpoint will return the cost basis that is materialized for each of the given history events: the lots that an acquisition created and where their basis comes from, and the lots that a disposal consumed along with what it realized. Nothing is computed by the query.
+   Doing a POST on this endpoint will return the cost basis that is materialized for each of the given history events: the lots that an acquisition created and where their basis comes from, and the lots that a disposal consumed along with what it realized. When enabled, the query adds ``holding_period`` to each matched lot of a priced taxable disposal using the current threshold. Possible values are ``short_term``, ``long_term`` and ``unclassified``.
 
    **Example Request**:
 
@@ -16942,6 +17009,7 @@ Data Issues
     :query from_timestamp: Optional lower bound as a Unix timestamp in seconds for issue time range overlap (compared against ``ts_end``, which is stored and returned in milliseconds).
     :query to_timestamp: Optional upper bound as a Unix timestamp in seconds for issue time range overlap (compared against ``ts_start``, which is stored and returned in milliseconds).
     :query pnl_report_scope: Optional boolean (default ``false``). When ``true``, returns only the open issues that affect the PnL report of the period given by ``pnl_from_timestamp`` and ``pnl_to_timestamp``. Combined with the other filters.
+    :query pnl_event_filters: Optional JSON-encoded object of PnL summary event filters, for example ``{"counterparties":["gas"]}``. Requires ``pnl_report_scope=true``. Supply dates separately. Filters apply to report events before tracing contributing issues, including issues on earlier acquisitions.
     :query pnl_from_timestamp: Optional start of the PnL report period as a Unix timestamp in seconds. Requires ``pnl_report_scope``.
     :query pnl_to_timestamp: Optional end of the PnL report period as a Unix timestamp in seconds, included in full. Requires ``pnl_report_scope``.
     :query limit: Optional pagination limit.
@@ -17729,6 +17797,11 @@ eligible counterpart).
 Historical Balance Queries
 ==============================
 
+When a rebuild has committed only some of its results, snapshots, asset lists, event balances,
+series and daily net values all report ``processing_required: true``. Any returned balances
+are provisional. An empty result during a rebuild can mean that the balance has yet to be
+restored. Retry after processing finishes.
+
   .. http:post:: /api/(version)/balances/historical
 
     Gets historical balance data at a specific timestamp, calculated from processing of historical events.
@@ -17990,6 +18063,7 @@ Historical Balance Queries
 
       :resjson bool processing_required: Whether historical events exist but need processing.
       :resjson list entries: (Only present when data is available) Records with ``location``, ``location_label``, ``protocol``, ``asset``, ``amount`` and ``is_liability`` (``true`` for liability tokens such as Aave v3/Spark debt tokens; ``false`` for other assets and for unknown asset identifiers).
+      :resjson bool has_history: Present and true when processed history exists but the portfolio has closed. In this case ``entries`` is an empty list.
       :resjson bool stale: Whether edits may have invalidated the current balances. A stale result can omit entries until processing finishes.
       :statuscode 200: Current derived historical balances returned
       :statuscode 400: Malformed query
@@ -18064,7 +18138,7 @@ Historical Balance Queries
     guaranteed. Duplicate event identifiers produce only one entry. An unknown event
     identifier rejects the entire request with HTTP 404.
 
-    ``processing_required`` is evaluated separately at each event's cutoff. It can be
+    Outside a partial rebuild, ``processing_required`` is evaluated separately at each event's cutoff. It can be
     true even when some bucket balances are available; those balances may be incomplete.
     No balance time series or fiat prices are included.
 
@@ -18120,7 +18194,7 @@ Historical Balance Queries
           }
         }
 
-      :resjson object entries: Results keyed by the string form of each requested event identifier. Each result contains ``processing_required``, ``buckets`` and nullable ``stop``. Each bucket contains ``location``, nullable ``protocol``, and an exact decimal ``balance`` string. A stop contains ``event_identifier``, ``group_identifier`` (null when the stopping event was deleted) and ``issue_id`` (the negative balance data issue of the stop, null when there is none).
+      :resjson object entries: Results keyed by the string form of each requested event identifier. Each result contains ``processing_required``, ``buckets`` and nullable ``stop``. Each bucket contains ``location``, nullable ``protocol``, and an exact decimal ``balance`` string. A stop contains ``event_identifier``, ``group_identifier`` (null when the stopping event was deleted), ``issue_kind`` (``negative_balance``, ``rebasing_token`` or ``invalid_event_amount``) and ``issue_id`` (the matching data issue, null when there is none).
       :statuscode 200: Bucket snapshots returned, including empty results
       :statuscode 400: Malformed query or event count outside 1 to 500
       :statuscode 403: User does not have premium access
@@ -18218,7 +18292,9 @@ Historical Balance Queries
     :resjson int history_synced_to: Up to when the account's transactions have been queried, in seconds, or ``null``.
     :resjson list[object] buckets: The buckets of the account. Only present when both ``location`` and ``location_label`` are given.
     :resjson list[string] reasons: Why the bucket was not compared or its comparison is not current, e.g. ``protocol_bucket``, ``observation_missing`` or ``history_not_synced``.
-    :resjson object check: The last saved comparison, or ``null``. ``delta`` is the observed minus the derived balance.
+    :resjson boolean accrues_interest: Whether this wallet balance accrues interest between events, even when no current comparison is available.
+    :resjson object check: The last saved comparison, or ``null``. ``delta`` is the observed balance minus the sum of ``derived_balance`` and any ``accrued_interest``.
+    :resjson string check.accrued_interest: Interest accrued since the last recorded position change, when available. Missing indices can cause ``interest_anchor_unavailable`` (history) or ``interest_index_missing`` (observation).
     :resjson object stop: The event at which processing of the bucket stopped, or ``null``. Holds ``event_identifier``, ``event_timestamp`` (milliseconds), ``derived_balance_before_event``, ``negative_amount`` and ``group_identifier``.
     :resjson int issue_id: The data issue raised for the bucket, or ``null``.
     :resjson object pagination: The ``limit``, the ``offset`` and the ``total`` buckets matching the filters. Only present along with ``buckets``.
@@ -18354,8 +18430,29 @@ Historical Balance Queries
 
       Retrieves daily asset balances within a specified time range.
 
-      Balances are aggregated per day, with timestamps normalized to midnight UTC.
-      For queries within a single day, one entry is returned for that day.
+      Each timestamp represents a UTC day at midnight. The corresponding balances
+      include events through the end of that day or the end of the range, whichever
+      comes first. The first day includes balances carried into the range. Ignored
+      assets are excluded.
+
+      By default, each day with activity has a full balance map. With
+      ``changes_only: true``, the first map gives the opening day's closing balances.
+      Subsequent maps contain only assets whose total changed, with their new absolute
+      amounts. Carry other balances forward across omitted assets and days. A value
+      of ``"0"`` closes a holding. An empty opening map means all prior holdings
+      were closed. If the range ends before the first processed event, the response
+      omits ``times`` and ``values``.
+
+      Changes-only queries also exclude spam tokens and NFT collectibles. Liquidity
+      positions represented by NFTs remain included. The same filters apply to
+      ``processing_stops``.
+
+      Subtract holdings listed in ``liability_assets`` instead of adding them. For
+      loans without debt tokens, subtract the separate ``debts`` amounts from the
+      corresponding asset balances. A loan can remain outstanding after its proceeds
+      have been spent. A settlement from collateral can change debt without changing
+      the wallet balance. Debt reflects processed events and may omit interest
+      accrued between events.
 
       .. note::
           Returns raw asset balances. Price conversion and net value calculation
@@ -18371,11 +18468,13 @@ Historical Balance Queries
 
           {
             "from_timestamp": 1672531200,
-            "to_timestamp": 1675209600
+            "to_timestamp": 1675209600,
+            "changes_only": true
           }
 
-        :reqjsonarr integer from_timestamp: The start timestamp of the query range
-        :reqjsonarr integer to_timestamp: The end timestamp of the query range
+        :reqjson integer from_timestamp: Optional first second of the range. Defaults to 0.
+        :reqjson integer to_timestamp: Optional last second of the range, inclusive. Defaults to now.
+        :reqjson boolean changes_only: Return only changes after the first balance map. Defaults to false.
 
       **Example Response:**
 
@@ -18387,18 +18486,25 @@ Historical Balance Queries
           {
             "message": "",
             "result": {
+              "liability_assets": [],
               "processing_required": false,
+              "processing_stops": 0,
+              "stale": false,
               "times": [1672531200, 1673308800, 1674518400],
               "values": [
-                {"BTC": "2.0", "ETH": "10.0", "EUR": "20000"},
-                {"BTC": "2.2", "ETH": "10.0", "EUR": "16800"},
-                {"BTC": "1.7", "ETH": "9.8", "EUR": "17040"}
+                {"BTC": "2", "ETH": "10"},
+                {"BTC": "0", "ETH": "0"},
+                {"ETH": "3"}
               ]
             },
             "status_code": 200
           }
 
-        :resjson bool processing_required: True if events exist but haven't been processed yet. False otherwise.
+        :resjson list[object] debts: Optional outstanding loan amounts by asset, aligned with ``times``. In changes-only mode carry them forward independently of ``values`` until replaced or zeroed.
+        :resjson list[string] liability_assets: Debt token identifiers whose values should be subtracted from the total.
+        :resjson bool processing_required: True when processing is incomplete or relevant events are missing balance metrics.
+        :resjson integer processing_stops: Number of visible balance buckets where processing stopped on or before the end of the range. These balances may be incomplete.
+        :resjson bool stale: True when changes affecting the range have invalidated the processed balances.
         :resjson list[integer] times: Timestamps (day start) at which balances were calculated. Only present when data is available.
         :resjson list[object] values: Asset balances at each corresponding timestamp. Each object maps asset identifiers to their balance amounts. Only present when data is available.
         :statuscode 200: Historical balances returned
@@ -18410,6 +18516,8 @@ Historical Balance Queries
   .. http:post:: /api/(version)/balances/historical/asset/prices
     Gets historical price data for a specific asset within a given time range at specified intervals.
     Returns both the available prices and timestamps where price data is missing.
+
+    With ``same_day: true`` and ``interval: 86400``, each key is UTC midnight. The final day ends at the earlier of ``to_timestamp`` and the current time. To include a complete day, pass its final second (23:59:59 UTC). Uniswap V2, Uniswap V3 and Slipstream positions use the last block at or before each day’s end. The daily cache stores the underlying amounts so changes to their prices also update the position value. Current-day amounts expire after five minutes and never substitute for a completed day.
 
     With ``only_cache_period``, the endpoint uses cached prices within the specified number of seconds of each timestamp. If a direct price is missing, it can combine a cached USD quote with a cached exchange rate. Both prices must be within the requested window, and the exchange rate must be from the requested UTC day.
 
@@ -18438,6 +18546,7 @@ Historical Balance Queries
     :reqjsonarr integer to_timestamp: The end timestamp of the query range
     :reqjsonarr integer exclude_timestamps: (Optional) List of timestamps to exclude from price queries.
     :reqjson integer only_cache_period: (Optional) Time period in seconds around each timestamp to search for cached prices. If omitted, falls back to querying historical prices
+    :reqjson boolean same_day: Restrict all cached prices, including intermediate prices, to the requested UTC day. Applies to both cache-only reads and queries that can fetch missing prices. Defaults to false.
     :reqjsonarr boolean async_query: (Optional) Whether to process the request asynchronously
 
     **Example Response:**
@@ -18541,7 +18650,8 @@ Historical Balance Queries
     Compares the wallet balance change from the end of the preceding block to the end of the
     requested block with the sum of locally decoded wallet effects, including gas. As in
     historical balance processing, ignored assets are excluded and groups ignored for PnL
-    still affect balances. Wallet events without a transaction reference, including validator
+    still affect balances. An ERC20 comparison counts only the requested contract, even if
+    the token has been upgraded. Wallet events without a transaction reference, including validator
     withdrawals, count when their timestamp matches the block timestamp. Both archive balance
     reads bypass the balance cache.
     Requires premium and an archive node.
@@ -18755,7 +18865,8 @@ Refetch transactions for a specific time period
           "message": ""
       }
 
-   :resjson bool needs_decoding: Present and true when a refetch for one EVM chain and address inserted no new hashes but the requested interval still contains undecoded transactions for that address, including transactions without receipts.
+   :resjson bool needs_decoding: Present and true when a refetch for one chain and address inserted no new transactions but decoding is still needed. This includes undecoded transactions in the requested interval, EVM transactions without receipts in that interval, and cached Solana transactions discovered outside the interval when signature pagination extends beyond the requested dates.
+   :resjson dict incomplete_addresses: Present when a bulk Solana refetch could not finish one or more wallets. The ``solana`` key lists the affected addresses. The result still counts transactions saved before each failure.
    :resjson int new_transactions_count: The number of new transactions found and added to the database.
    :resjson dict new_transactions: Mapping of chain to list of new transaction hashes.
    :resjson list new_transactions[chain]: New transaction hashes for the chain (Solana uses the transaction signature).

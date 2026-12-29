@@ -6,12 +6,14 @@ import shutil
 import tempfile
 from collections import defaultdict
 from contextlib import contextmanager
+from decimal import Decimal
 from pathlib import Path
 from threading import Semaphore
-from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Unpack, cast, overload
+from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, Unpack, cast, overload
 
 from sqlcipher3 import dbapi2 as sqlcipher
 
+from rotkehlchen.accounting.cost_basis.lots import BasisSource, CostBasisDirection
 from rotkehlchen.accounting.structures.balance import (
     Balance,
     BalanceSheet,
@@ -21,7 +23,7 @@ from rotkehlchen.accounting.structures.balance import (
 from rotkehlchen.api.websockets.typedefs import UserMessageEntry
 from rotkehlchen.assets.asset import Asset, EvmToken, Nft
 from rotkehlchen.assets.resolver import AssetResolver
-from rotkehlchen.assets.types import AssetType
+from rotkehlchen.assets.types import AssetFlag, AssetType
 from rotkehlchen.balances.manual import ManuallyTrackedBalance
 from rotkehlchen.chain.accounts import (
     BlockchainAccountData,
@@ -42,7 +44,8 @@ from rotkehlchen.chain.ethereum.modules.eigenlayer.constants import (
     EIGENPOD_MANAGER,
 )
 from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V2
-from rotkehlchen.chain.evm.liquidity_positions import POSITION_PREFIXES
+from rotkehlchen.chain.evm.decoding.superfluid.constants import CPT_SUPERFLUID
+from rotkehlchen.chain.evm.liquidity_positions import POSITION_PREFIXES, is_liquidity_position
 from rotkehlchen.chain.evm.types import NodeName, WeightedNode
 from rotkehlchen.chain.gnosis.constants import BRIDGE_QUERIED_ADDRESS_PREFIX
 from rotkehlchen.connections.types import (
@@ -93,6 +96,7 @@ from rotkehlchen.db.constants import (
     SQL_VARIABLE_CHUNK_SIZE,
     USER_CREDENTIAL_MAPPING_KEYS,
     VALUATION_EXCLUDED_ASSET_SETTING,
+    HistoryEventLinkType,
     HistoryMappingState,
 )
 from rotkehlchen.db.drivers.sqlite import DBConnection, DBConnectionType, DBCursor
@@ -160,7 +164,9 @@ from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.data_issues.bucket_state import (
     delete_balance_checks,
     get_evm_location_code,
+    invalidate_swapped_asset_identities,
 )
+from rotkehlchen.history.data_issues.constants import IssueKind
 from rotkehlchen.history.data_issues.observations import (
     delete_wallet_observations,
     record_token_detection_observations,
@@ -210,6 +216,7 @@ from rotkehlchen.types import (
     BTCAddress,
     ChainID,
     ChecksumEvmAddress,
+    EventMetricKey,
     ExchangeAuthCredentials,
     ExchangePurgeType,
     ExternalService,
@@ -239,7 +246,6 @@ if TYPE_CHECKING:
 
     from rotkehlchen.accounting.types import EventAccountingRuleStatus
     from rotkehlchen.chain.substrate.types import SubstrateAddress
-    from rotkehlchen.db.constants import HistoryEventLinkType
     from rotkehlchen.db.filtering import UserNotesFilterQuery
     from rotkehlchen.history.price import Price
     from rotkehlchen.user_messages import MessagesAggregator
@@ -248,6 +254,10 @@ logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
 
 DBINFO_FILENAME = 'dbinfo.json'
+# Legacy price:currency entries have no owner suffix.
+_POSITION_PRICE_OWNER_FILTER: Final = (
+    " AND (instr(value, '|') = 0 OR substr(value, instr(value, '|') + 1) = ?)"
+)
 
 # Tuples that contain first the name of a table and then the columns that
 # reference assets ids. This is used to query all assets that a user has ever owned.
@@ -330,12 +340,15 @@ class DBHandler:
         self.conn: DBConnection = None  # type: ignore
         # Lock to make sure that 2 callers of get_or_create_evm_token do not go in at the same time
         self.get_or_create_token_lock = Semaphore()
+        # A global token can be cached before its profile transaction commits. Keep
+        # interrupted inserts pending so the next lookup retries them under the same lock.
+        self.pending_token_identifiers: set[str] = set()
         self.match_asset_movements_lock = Semaphore()
         self.match_bridge_transactions_lock = Semaphore()
-        # Five pages of 100 groups averaging three events each.
-        self.processable_events_cache: LRUCacheWithRemove[int, EventAccountingRuleStatus] = (
-            LRUCacheWithRemove(maxsize=1500)
-        )
+        self.processable_events_cache: LRUCacheWithRemove[
+            tuple[tuple[int | None, str | None], int], EventAccountingRuleStatus,
+        ]
+        self.invalidate_rule_status_cache()
         self._ignored_asset_ids_cache: dict[bool, set[str]] = {}
         # Bumped on every cache invalidation. get_ignored_asset_ids snapshots it
         # before querying and skips the write-back if it changed in the meantime,
@@ -360,12 +373,15 @@ class DBHandler:
         # Writers that can replace an already stored EVM transaction, its authorizations
         # or its fee invalidate outstanding decode batches before committing.
         self.evm_transaction_generation = 0
+        # Indexed sync imports transactions itself. Only a purge invalidates its coverage.
+        self.evm_transaction_purge_generation = 0
         self.password = password
         try:
             self._connect()
             self._check_unfinished_upgrades(resume_from_backup=resume_from_backup)
-            self._run_actions_after_first_connection()
-            with self.user_write() as cursor:
+            fresh_db = self._run_actions_after_first_connection()
+            # Mirroring assets on login must preserve a same-second edit after a backup.
+            with self.conn.write_ctx(commit_ts=fresh_db or initial_settings is not None) as cursor:
                 if initial_settings is not None:
                     self.set_settings(cursor, initial_settings)
                 self.update_owned_assets_in_globaldb(cursor)
@@ -463,8 +479,8 @@ class DBHandler:
             with self.user_write() as write_cursor:
                 self.set_non_syncing_exchanges(write_cursor, valid)
 
-    def _run_actions_after_first_connection(self) -> None:
-        """Perform the actions that are needed after the first DB connection
+    def _run_actions_after_first_connection(self) -> bool:
+        """Run startup checks and return whether the DB was created on this connection.
 
         Such as:
             - DB Upgrades
@@ -498,6 +514,7 @@ class DBHandler:
         # configure the lazy pool of read-only connections isolating read_ctx()
         # readers from write commits.
         self.conn.enable_read_pool(reader_setup=self._setup_read_pool_connection)
+        return fresh_db
 
     def _setup_read_pool_connection(self, reader: DBConnection) -> None:
         """Key and configure a read-only pool connection of the user DB"""
@@ -683,6 +700,7 @@ class DBHandler:
                         name='last_write_ts',
                         value=password_change_ts,
                     )
+                    self.conn.minimum_write_ts = password_change_ts
                     self.set_static_cache(
                         write_cursor=write_cursor,
                         name=DBCacheStatic.PREMIUM_BACKUP_PASSWORD_CHANGE_TS,
@@ -700,7 +718,7 @@ class DBHandler:
         if conn:
             conn.close()
             self.conn = None  # type: ignore[assignment]
-        self.processable_events_cache.clear()
+        self.invalidate_rule_status_cache()
         self._history_events_count_cache.clear()
         self._matched_group_reduction_cache = None
         self._history_event_links_exist_cache.clear()
@@ -721,7 +739,28 @@ class DBHandler:
             return False, str(e)
         return evaluate_integrity_check_rows(rows)
 
-    def export_unencrypted(self, tempdbfile: tempfile._TemporaryFileWrapper[bytes]) -> Path:
+    @overload
+    def export_unencrypted(
+            self,
+            tempdbfile: tempfile._TemporaryFileWrapper[bytes],
+            *,
+            for_backup: Literal[False] = False,
+    ) -> Path: ...
+
+    @overload
+    def export_unencrypted(
+            self,
+            tempdbfile: tempfile._TemporaryFileWrapper[bytes],
+            *,
+            for_backup: Literal[True],
+    ) -> tuple[Path, Timestamp]: ...
+
+    def export_unencrypted(
+            self,
+            tempdbfile: tempfile._TemporaryFileWrapper[bytes],
+            *,
+            for_backup: bool = False,
+    ) -> Path | tuple[Path, Timestamp]:
         """Export the unencrypted DB to the temppath as plaintext DB
 
         The critical section is absolutely needed as a context switch
@@ -731,7 +770,7 @@ class DBHandler:
         2. Having a DB transaction open between the attach and detach and not
         closed when we detach which will result in DB plaintext locked.
 
-        Returns the Path of the new temp DB file
+        Returns the path and, for premium backups, the write time of this exact snapshot.
 
         May raise:
         - sqlcipher.OperationalError if the export fails, for example on a full disk. The
@@ -748,6 +787,13 @@ class DBHandler:
                 write_cursor.executescript("SELECT sqlcipher_export('plaintext');")
             finally:  # left attached, the file stays open and every later export fails
                 write_cursor.executescript('DETACH DATABASE plaintext;')
+
+            if for_backup:
+                # Read and reserve the snapshot time before another writer can commit.
+                last_write_ts = self.get_setting(write_cursor, name='last_write_ts')
+                self.conn.minimum_write_ts = last_write_ts + 1
+                return tempdbpath, last_write_ts
+
         return tempdbpath
 
     def import_unencrypted(self, unencrypted_db_data: bytes) -> None:
@@ -843,16 +889,55 @@ class DBHandler:
         bump_cost_basis_match_cache_version(write_cursor)
         mark_stale_from_ts(write_cursor=write_cursor, from_ts=0, include_balances=False)
 
-    def invalidate_outdated_historical_balances(self) -> None:
-        """Mark historical balances computed by an older `HISTORICAL_BALANCES_CALCULATION_VERSION`
-        stale from the start.
+    def refresh_rebasing_assets(self, write_cursor: DBCursor) -> frozenset[str]:
+        """Invalidate balances and cost basis affected by flag edits in another profile.
 
-        Runs at login and after restoring a backup via `import_unencrypted`, since a pass only
-        runs once something is stale and would otherwise keep stored metrics and bucket stops an
-        older calculation got wrong. Uses `write_ctx` directly so restoring a backup does not
-        bump `last_write_ts`.
+        The global database is shared, but only the profile that made an edit could mark its
+        own events stale. Keep the snapshot and stale markers in the same user transaction.
+        """
+        assets = GlobalDBHandler.get_asset_ids_with_flag(AssetFlag.REBASING)
+        previous = self.get_static_cache(
+            write_cursor, DBCacheStatic.HISTORICAL_BALANCE_REBASING_ASSETS,
+        )
+        if previous == (snapshot := json.dumps(sorted(assets))):
+            return assets
+
+        self.set_static_cache(
+            write_cursor, DBCacheStatic.HISTORICAL_BALANCE_REBASING_ASSETS, snapshot,
+        )
+        if previous is not None:
+            changed = assets.symmetric_difference(json.loads(previous))
+        elif self.get_static_cache(
+            write_cursor, DBCacheStatic.LAST_HISTORICAL_BALANCE_PROCESSING_TS,
+        ) is None:
+            return assets
+        else:
+            # A pre-snapshot profile may also have reconciled an asset whose flag was removed.
+            changed = assets.union(row[0] for row in write_cursor.execute(
+                'SELECT asset FROM event_metrics WHERE metric_key=? '
+                'UNION SELECT asset FROM data_issues WHERE kind=?',
+                (EventMetricKey.REBASE_YIELD.serialize(), IssueKind.REBASING_TOKEN.value),
+            ))
+
+        if (first := write_cursor.execute(
+            'SELECT MIN(timestamp) FROM history_events '
+            'WHERE asset IN (SELECT value FROM json_each(?))',
+            (json.dumps(list(changed)),),
+        ).fetchone()[0]) is not None:
+            mark_stale_from_ts(write_cursor=write_cursor, from_ts=first)
+        return assets
+
+    def invalidate_outdated_historical_balances(self) -> None:
+        """Invalidate balances after a calculation change or an asset upgrade.
+
+        Check the global upgrade mapping on login, restore and asset updates. An upgrade
+        changes the lots of ordinary sales even when there are no matched transfers to
+        invalidate and the next balance pass isn't due yet. Use `write_ctx` directly so
+        restoring a backup does not bump `last_write_ts`.
         """
         with self.conn.write_ctx() as write_cursor:
+            self.refresh_rebasing_assets(write_cursor)
+            invalidate_swapped_asset_identities(write_cursor)
             if self.get_static_cache(
                 cursor=write_cursor,
                 name=DBCacheStatic.HISTORICAL_BALANCES_CALCULATION_VERSION,
@@ -886,11 +971,12 @@ class DBHandler:
         """
 
         with self.conn.write_ctx() as write_cursor:
-            version, aave_checked = self.get_static_caches(
+            version, aave_checked, dates_checked = self.get_static_caches(
                 cursor=write_cursor,
                 names=(
                     DBCacheStatic.COST_BASIS_CALCULATION_VERSION,
                     DBCacheStatic.AAVE_V2_SUPPLY_MIGRATION_TS,
+                    DBCacheStatic.LOT_DATES_MIGRATION_TS,
                 ),
             )
             # Before the setting existed all results were per-wallet, even though the
@@ -902,10 +988,10 @@ class DBHandler:
             if write_cursor.rowcount == 0 and version == str(COST_BASIS_CALCULATION_VERSION):
                 # Pre-release version 1 also covered passes without Aave V2 reserve tracking.
                 # Unchanged history never reaches the checkpoint compatibility check.
-                if aave_checked is not None:
+                if aave_checked is not None and dates_checked is not None:
                     return
 
-                needs_rebuild = write_cursor.execute(
+                needs_rebuild = aave_checked is None and write_cursor.execute(
                     'SELECT 1 FROM chain_events_info c JOIN history_events h USING(identifier) '
                     'JOIN event_cost_basis b ON b.event_identifier=h.identifier '
                     'WHERE c.counterparty=? AND h.type=? AND h.subtype=? LIMIT 1',
@@ -935,11 +1021,41 @@ class DBHandler:
 
             if needs_rebuild:
                 self.wipe_cost_basis(write_cursor)
-            self.set_static_cache(
-                write_cursor=write_cursor,
-                name=DBCacheStatic.AAVE_V2_SUPPLY_MIGRATION_TS,
-                value=ts_now(),
-            )
+            if aave_checked is None:
+                self.set_static_cache(
+                    write_cursor=write_cursor,
+                    name=DBCacheStatic.AAVE_V2_SUPPLY_MIGRATION_TS,
+                    value=ts_now(),
+                )
+            if dates_checked is None:
+                # Standalone exchange and bridge receipts used to assume a purchase at
+                # arrival. Include the source of a linked bridge, whose lots now carry over,
+                # and unpriced exit rewards previously treated as missing principal.
+                if not needs_rebuild and (earliest := write_cursor.execute(
+                    'SELECT MIN(h.timestamp) FROM history_events h '
+                    'JOIN event_cost_basis b ON b.event_identifier=h.identifier '
+                    'WHERE (b.direction=? AND ('
+                    '((h.type=? OR (h.type=? AND h.subtype=?)) AND b.basis_source!=?) OR '
+                    '(h.entry_type=? AND b.basis_source=?))) OR h.identifier IN ('
+                    'SELECT left_event_id FROM history_event_links WHERE link_type=?)',
+                    (
+                        CostBasisDirection.RECEIVE.value,
+                        HistoryEventType.EXCHANGE_TRANSFER.serialize(),
+                        HistoryEventType.WITHDRAWAL.serialize(),
+                        HistoryEventSubType.BRIDGE.serialize(),
+                        BasisSource.TRANSFER_IN.value,
+                        HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT.serialize_for_db(),
+                        BasisSource.ZERO_COST.value,
+                        HistoryEventLinkType.BRIDGE_MATCH.serialize_for_db(),
+                    ),
+                ).fetchone()[0]) is not None:
+                    mark_stale_from_ts(write_cursor, earliest, include_balances=False)
+
+                self.set_static_cache(
+                    write_cursor=write_cursor,
+                    name=DBCacheStatic.LOT_DATES_MIGRATION_TS,
+                    value=ts_now(),
+                )
 
     def set_settings(self, write_cursor: DBCursor, settings: ModifiableDBSettings) -> None:
         # Compared to the stored value, not CachedSettings, which may not describe this DB yet,
@@ -956,6 +1072,7 @@ class DBHandler:
             )
         )
         previous_settings = self.get_settings(write_cursor)
+        settings.validate_holding_periods(previous_settings)
         settings_dict = settings.serialize()
         # Settings whose value is an empty string and which support being unset
         # are removed from the DB (instead of stored as ''), so the dataclass
@@ -986,6 +1103,10 @@ class DBHandler:
         new_settings = self.get_settings(write_cursor)
         if previous_settings.annual_close_enabled != new_settings.annual_close_enabled:
             self.annual_close_access = object()
+        if previous_settings.asset_movement_time_range != new_settings.asset_movement_time_range:
+            self.set_static_cache(
+                write_cursor, DBCacheStatic.NEXT_UNMATCHED_TRANSFER_CHECK_TS, Timestamp(0),
+            )
         if (
             previous_settings.lp_profit_calculation_method !=
             new_settings.lp_profit_calculation_method
@@ -1063,6 +1184,7 @@ class DBHandler:
             DBCacheStatic.HISTORICAL_BALANCES_CALCULATION_VERSION,
             DBCacheStatic.HISTORICAL_BALANCE_SINGLE_EXCHANGE_LABELS,
             DBCacheStatic.HISTORICAL_BALANCE_ASSET_REPLACEMENTS,
+            DBCacheStatic.HISTORICAL_BALANCE_REBASING_ASSETS,
             DBCacheStatic.STALE_COST_BASIS_FROM_TS,
             DBCacheStatic.STALE_COST_BASIS_MODIFICATION_TS,
             DBCacheStatic.COST_BASIS_PASS_PROCESSED_TS,
@@ -1098,6 +1220,7 @@ class DBHandler:
                 DBCacheStatic.HISTORICAL_BALANCES_CALCULATION_VERSION,
                 DBCacheStatic.HISTORICAL_BALANCE_SINGLE_EXCHANGE_LABELS,
                 DBCacheStatic.HISTORICAL_BALANCE_ASSET_REPLACEMENTS,
+                DBCacheStatic.HISTORICAL_BALANCE_REBASING_ASSETS,
                 DBCacheStatic.STALE_COST_BASIS_FROM_TS,
                 DBCacheStatic.STALE_COST_BASIS_MODIFICATION_TS,
                 DBCacheStatic.COST_BASIS_PASS_PROCESSED_TS,
@@ -1135,6 +1258,7 @@ class DBHandler:
                 DBCacheStatic.LAST_MONERIUM_QUERY_TS,
                 DBCacheStatic.LAST_AAVE_V3_ASSETS_UPDATE,
                 DBCacheStatic.AAVE_V2_SUPPLY_MIGRATION_TS,
+                DBCacheStatic.LOT_DATES_MIGRATION_TS,
                 DBCacheStatic.LAST_DELETE_PAST_CALENDAR_EVENTS,
                 DBCacheStatic.LAST_CREATE_REMINDER_CHECK_TS,
                 DBCacheStatic.LAST_GRAPH_DELEGATIONS_CHECK_TS,
@@ -1144,6 +1268,7 @@ class DBHandler:
                 DBCacheStatic.LAST_HISTORICAL_BALANCE_PROCESSING_TS,
                 DBCacheStatic.LAST_COST_BASIS_PROCESSING_TS,
                 DBCacheStatic.LAST_COST_BASIS_FAILURE_TS,
+                DBCacheStatic.NEXT_UNMATCHED_TRANSFER_CHECK_TS,
                 DBCacheStatic.COST_BASIS_STALLED_SINCE,
                 DBCacheStatic.LAST_TOKEN_DETAILS_RETRY_TS,
                 DBCacheStatic.LAST_NFT_METADATA_UPDATE_TS,
@@ -1718,7 +1843,7 @@ class DBHandler:
             for name, value in cursor.execute(
                 'SELECT name, value FROM key_value_cache WHERE name GLOB ?',
                 (f'{POSITION_PRICE_PREFIX}*',),
-            ) if (parts := value.partition(':'))[2] == currency.identifier
+            ) if (parts := value.partition(':'))[2].partition('|')[0] == currency.identifier
         }
 
     def set_blockchain_balances_cache(
@@ -1729,6 +1854,9 @@ class DBHandler:
             position_prices: dict[str, Price] | None = None,
     ) -> None:
         rows: list[tuple[str, str, str, str, str, str, str, str]] = []
+        quotes: list[tuple[str, str]] = []
+        unpriced: list[tuple[str]] = []
+        currency = CachedSettings().main_currency.identifier if position_prices else ''
         for address, entry in balances.items():
             if isinstance(entry, Balance):
                 rows.append((
@@ -1748,6 +1876,13 @@ class DBHandler:
                 (BalanceType.LIABILITY, entry.liabilities),
             ):
                 for asset, labeled_balances in balance_mapping.items():
+                    if position_prices is not None and is_liquidity_position(asset.identifier):
+                        name = f'{POSITION_PRICE_PREFIX}{asset.identifier}'
+                        if (price := position_prices.get(asset.identifier)) is not None:
+                            quotes.append((name, f'{price}:{currency}|{address}'))
+                        else:  # Do not inherit a previous owner's quote after a transfer.
+                            unpriced.append((name,))
+
                     for label, balance in labeled_balances.items():
                         rows.append((
                             blockchain.serialize(),
@@ -1763,12 +1898,11 @@ class DBHandler:
         if len(rows) == 0:
             return
 
-        if position_prices:
-            currency = CachedSettings().main_currency.identifier
+        if unpriced:
+            write_cursor.executemany('DELETE FROM key_value_cache WHERE name=?', unpriced)
+        if quotes:
             write_cursor.executemany(
-                'INSERT OR REPLACE INTO key_value_cache(name, value) VALUES(?, ?)',
-                [(f'{POSITION_PRICE_PREFIX}{asset}', f'{price}:{currency}')
-                 for asset, price in position_prices.items()],
+                'INSERT OR REPLACE INTO key_value_cache(name, value) VALUES(?, ?)', quotes,
             )
 
         self.add_asset_identifiers(
@@ -1792,6 +1926,7 @@ class DBHandler:
             queried_nfts: Mapping[ChecksumEvmAddress, Collection[str]],
             unknown_nfts: Mapping[ChecksumEvmAddress, Collection[str]],
             observed_at: Timestamp,
+            observation_indices_per_address: Mapping[ChecksumEvmAddress, Mapping[str, int]] | None = None,  # noqa: E501
     ) -> None:
         """Replace the cached token balances of the addresses with the detected ones.
 
@@ -1849,6 +1984,19 @@ class DBHandler:
                     str(amount),
                 ))
 
+            # Detection also replaces position balances, but supplies no new prices.
+            if removed_quotes := [
+                (f'{POSITION_PRICE_PREFIX}{token.identifier}', address)
+                for token in previous_tokens if (
+                    is_liquidity_position(token.identifier) and
+                    token.identifier not in unknown and token.identifier not in observation_amounts
+                )
+            ]:
+                write_cursor.executemany(
+                    'DELETE FROM key_value_cache WHERE name=?' + _POSITION_PRICE_OWNER_FILTER,
+                    removed_quotes,
+                )
+
             # Token detection replaces the token rows without touching the address-wide balance
             # stamp. Publish token-specific provenance instead: the tokens it found, and an
             # explicit zero for the previously detected tokens it no longer finds. Only assets
@@ -1861,6 +2009,10 @@ class DBHandler:
                 previous_assets=tuple(token.identifier for token in previous_tokens),
                 queried_assets={*queried_assets, *queried_nfts.get(address, ())},
                 observed_at=observed_at,
+                observation_indices=(
+                    observation_indices_per_address.get(address)
+                    if observation_indices_per_address is not None else None
+                ),
             )
 
         if len(rows) == 0:
@@ -1945,12 +2097,19 @@ class DBHandler:
             query += f' WHERE {" AND ".join(conditions)}'
 
         if blockchain is None or blockchain.is_evm():
-            # Drop the quotes of the positions being removed or refreshed in the same transaction.
+            # A transfer can leave a stale balance at the sender after the recipient
+            # updated the quote.
+            price_bindings = [POSITION_PRICE_PREFIX, 'eip155:*/erc721:*', *bindings]
+            owner_filter = ''
+            if address is not None:
+                owner_filter = _POSITION_PRICE_OWNER_FILTER
+                price_bindings.append(address)
+
             write_cursor.execute(
                 'DELETE FROM key_value_cache WHERE name IN (SELECT ? || asset FROM '
                 'blockchain_balances_cache WHERE asset GLOB ?' +
-                (f' AND {" AND ".join(conditions)}' if conditions else '') + ')',
-                (POSITION_PRICE_PREFIX, 'eip155:*/erc721:*', *bindings),
+                (f' AND {" AND ".join(conditions)}' if conditions else '') + ')' + owner_filter,
+                price_bindings,
             )
 
         write_cursor.execute(query, bindings)
@@ -2128,7 +2287,7 @@ class DBHandler:
             include_balances: bool = False,
     ) -> None:
         """Invalidate cost basis and optionally balances from the earliest event in these
-        groups or any connected ``ASSET_MOVEMENT_MATCH`` components.
+        groups or any connected exchange and bridge transfers.
         """
         if len(group_identifiers) == 0:
             return
@@ -2136,15 +2295,17 @@ class DBHandler:
         min_ts: int | None = None
         event_ids: list[int] = []
         for chunk, placeholders in get_query_chunks(data=list(dict.fromkeys(group_identifiers))):
-            for event_id, event_ts, address in write_cursor.execute(
-                f'SELECT h.identifier, h.timestamp, c.address FROM history_events h '
+            for event_id, event_ts, address, counterparty in write_cursor.execute(
+                f'SELECT h.identifier,h.timestamp,c.address,c.counterparty FROM history_events h '
                 f'LEFT JOIN chain_events_info c ON c.identifier=h.identifier '
-                f'AND c.counterparty=? AND h.location=? '
+                f'AND ((c.counterparty=? AND h.location=?) OR c.counterparty=?) '
                 f'WHERE h.group_identifier IN ({placeholders})',
-                (CPT_EIGENLAYER, LOCATION_ETHEREUM, *chunk),
+                (CPT_EIGENLAYER, LOCATION_ETHEREUM, CPT_SUPERFLUID, *chunk),
             ):
                 # Ignoring deployment or queue evidence changes historical wallet effects.
-                if address in (EIGENPOD_MANAGER, EIGENPOD_DELAYED_WITHDRAWAL_ROUTER):
+                if counterparty == CPT_SUPERFLUID or address in (
+                    EIGENPOD_MANAGER, EIGENPOD_DELAYED_WITHDRAWAL_ROUTER,
+                ):
                     include_balances = True
                 event_ids.append(event_id)
                 if min_ts is None or event_ts < min_ts:
@@ -2303,11 +2464,15 @@ class DBHandler:
             )
         self.invalidate_ignored_assets_cache()
 
+    def invalidate_rule_status_cache(self) -> None:
+        """Replace the cache so in-flight lookups can only publish to the old one."""
+        self.processable_events_cache = LRUCacheWithRemove(maxsize=1500)  # five 100-group pages
+
     def invalidate_ignored_assets_cache(self) -> None:
         self._ignored_assets_flush_generation += 1  # before the clear, so in-flight queries always notice  # noqa: E501
         self._ignored_asset_ids_cache.clear()
         # Ignored events can change which legs are covered by a pairing rule.
-        self.processable_events_cache.clear()
+        self.invalidate_rule_status_cache()
 
     def _may_cache_ignored_assets(self, flush_generation: int) -> bool:
         """Whether a queried ignored assets result may be written to the cache.
@@ -2383,16 +2548,24 @@ class DBHandler:
             except ValueError:
                 return None
 
+        def collectible(nft_id: str) -> tuple[str, str]:
+            """Filter possible co-owners before checksumming each token's address."""
+            address, _, suffix = nft_id[len(NFT_DIRECTIVE):].partition('_')
+            return address.lower().removeprefix('0x'), suffix.partition('_')[0]
+
+        nft_ids = {nft_id for nft_id in nft_ids if nft_id.startswith(NFT_DIRECTIVE)}
         tokens = {
             token_id for nft_id in nft_ids
-            if nft_id.startswith(NFT_DIRECTIVE) and (token_id := get_token(nft_id)) is not None
+            if (token_id := get_token(nft_id)) is not None
         }
         if len(tokens) == 0:
             return tokens
 
+        requested = {collectible(nft_id) for nft_id in nft_ids}
         return tokens - {
-            token_id for (nft_id,) in cursor.execute('SELECT identifier FROM nfts').fetchall()
-            if nft_id not in nft_ids and (token_id := get_token(nft_id)) is not None
+            token_id for (nft_id,) in cursor.execute('SELECT identifier FROM nfts')
+            if nft_id not in nft_ids and collectible(nft_id) in requested and
+            (token_id := get_token(nft_id)) is not None
         }
 
     @staticmethod
@@ -2578,7 +2751,7 @@ class DBHandler:
             DBConnections.delete_progress(
                 write_cursor,
                 connection_ids,
-                kinds=['history_events', 'history_events_futures'],
+                kinds=['history_events', 'history_events_futures', 'margins'],
             )
         where_clause = 'WHERE location = ?'
         where_bindings: tuple[str, ...] = (location,)
@@ -2654,6 +2827,24 @@ class DBHandler:
                     f'{entry.location} at already existing timestamp {entry.time}.',
                 ) from e
 
+    @staticmethod
+    def _invalidate_stream_ownership(
+            cursor: DBCursor,
+            accounts: Iterable[tuple[SupportedBlockchain, str]],
+    ) -> None:
+        """A newly tracked endpoint turns an external flow into a transfer or vice versa."""
+        affected = {(get_evm_location_code(chain), address) for chain, address in accounts}
+        earliest = min((
+            timestamp for location, timestamp, sender, receiver in cursor.execute(
+                "SELECT h.location,h.timestamp,json_extract(h.extra_data,'$.sender'),"
+                "json_extract(h.extra_data,'$.receiver') FROM chain_events_info c "
+                'JOIN history_events h ON h.identifier=c.identifier '
+                'WHERE c.counterparty=? AND json_valid(h.extra_data)', (CPT_SUPERFLUID,),
+            ) if (location, sender) in affected or (location, receiver) in affected
+        ), default=None)
+        if earliest is not None:
+            mark_stale_from_ts(cursor, earliest)
+
     def add_blockchain_accounts(
             self,
             write_cursor: DBCursor,
@@ -2681,6 +2872,9 @@ class DBHandler:
             ) from e
 
         insert_tag_mappings(write_cursor=write_cursor, data=account_data, object_reference_keys=['address'])  # noqa: E501
+        self._invalidate_stream_ownership(
+            write_cursor, ((entry.chain, entry.address) for entry in account_data),
+        )
         if len(eth_addresses := [
             entry.address for entry in account_data
             if entry.chain == SupportedBlockchain.ETHEREUM
@@ -2770,6 +2964,7 @@ class DBHandler:
             )
 
         tuples = [(blockchain.value, x) for x in accounts]
+        self._invalidate_stream_ownership(write_cursor, ((blockchain, a) for a in accounts))
 
         # First remove all transaction related information for this address.
         # Needs to happen before the address is removed since removing the address
@@ -3658,6 +3853,32 @@ class DBHandler:
             )
 
     @staticmethod
+    def should_redecode_after_mapping(
+            cursor: DBCursor,
+            tx_id: int,
+            relevant_address: SolanaAddress | ChecksumEvmAddress,
+            tx_ref: bytes,
+            location: LocationIdentifier,
+    ) -> bool:
+        """Check a newly added mapping on an existing transaction. For the first mapping,
+        retain a by-hash decode that already attributed an event to this address.
+        """
+        mapping_table = (
+            'solanatx_address_mappings' if location == LOCATION_SOLANA else
+            'evmtx_address_mappings'
+        )
+        return cursor.execute(
+            f'SELECT CASE WHEN EXISTS('
+            f'SELECT 1 FROM {mapping_table} WHERE tx_id=? AND address!=?'
+            f') THEN 1 ELSE NOT EXISTS('
+            f'SELECT 1 FROM history_events h '
+            f'INNER JOIN chain_events_info c ON h.identifier=c.identifier '
+            f'WHERE c.tx_ref=? AND h.location=? AND h.location_label=? LIMIT 1'
+            f') END',
+            (tx_id, relevant_address, tx_ref, location, relevant_address),
+        ).fetchone()[0] == 1
+
+    @staticmethod
     def write_single_tuple(
             write_cursor: DBCursor,
             tuple_type: DBTupleType,
@@ -3717,26 +3938,13 @@ class DBHandler:
                                 f'Unsupported EVM transaction chain ID {chain_id}',
                             )
                         location, tx_ref = location_from_chain_id(chain_id), entry[0]
-                    # A transaction gaining another address mapping must be redecoded. For its
-                    # first mapping, redecoding is only needed when an earlier by-hash decode did
-                    # not already attribute an event to that address. CASE skips the event lookup
-                    # when another mapping exists.
-                    should_redecode = write_cursor.execute(
-                        f'SELECT CASE WHEN EXISTS('
-                        f'SELECT 1 FROM {mapping_table} WHERE tx_id=? AND address!=?'
-                        f') THEN 1 ELSE NOT EXISTS('
-                        f'SELECT 1 FROM history_events h '
-                        f'INNER JOIN chain_events_info c ON h.identifier=c.identifier '
-                        f'WHERE c.tx_ref=? AND h.location=? AND h.location_label=? LIMIT 1'
-                        f') END',
-                        (
-                            tx_id,
-                            relevant_address,
-                            tx_ref,
-                            location,
-                            relevant_address,
-                        ),
-                    ).fetchone()[0] == 1
+                    should_redecode = DBHandler.should_redecode_after_mapping(
+                        cursor=write_cursor,
+                        tx_id=tx_id,
+                        relevant_address=relevant_address,
+                        tx_ref=tx_ref,
+                        location=location,
+                    )
         except sqlcipher.IntegrityError as e:  # pylint: disable=no-member
             string_repr = db_tuple_to_str(entry, tuple_type)
             log.warning(
@@ -4034,6 +4242,42 @@ class DBHandler:
 
         return credentials
 
+    def get_netvalue_exclusions(
+            self,
+            cursor: DBCursor,
+            include_nfts: bool,
+            extra_ids: Collection[str] = (),
+    ) -> tuple[str, tuple[str, ...]]:
+        """Build the asset exclusion subquery shared by snapshot and event net value."""
+        # Balances can have the token of an NFT instead of the identifier that was ignored.
+        excluded_ids = self.get_tokens_of_nfts(
+            cursor=cursor,
+            nft_ids=self.get_ignored_asset_ids(cursor, only_nfts=True),
+        )
+        excluded_ids.update(extra_ids)
+        excluded_query = (
+            "SELECT value FROM multisettings WHERE name='ignored_asset' "
+            'UNION SELECT value FROM json_each(?)'
+        )
+        bindings: tuple[str, ...] = (json.dumps(list(excluded_ids)),)
+        if not include_nfts:
+            # Keep the potentially large set of collectibles in SQLite. Compare only the
+            # prefix through the separator after the 42-character contract address, either
+            # _nft_<address>_ or eip155:<chain>/erc721:<address>/.
+            excluded_query += (
+                ' UNION SELECT identifier FROM assets WHERE '
+                '(identifier GLOB ? OR identifier GLOB ? OR identifier GLOB ? '
+                'OR identifier GLOB ?) AND substr(identifier, 1, '
+                f'CASE WHEN identifier GLOB ? THEN {len(NFT_DIRECTIVE) + 43} '
+                f"ELSE instr(identifier, '/') + {len('erc721:') + 43} END) "
+                'COLLATE NOCASE NOT IN (SELECT value FROM json_each(?))'
+            )
+            bindings += (
+                f'{NFT_DIRECTIVE}*', 'eip155:*/erc721:*', 'eip155:*/erc1155:*',
+                'solana/nft:*', f'{NFT_DIRECTIVE}*', json.dumps(POSITION_PREFIXES),
+            )
+        return excluded_query, bindings
+
     def get_netvalue_data(
             self,
             from_ts: Timestamp,
@@ -4046,52 +4290,29 @@ class DBHandler:
         per-asset rows have to stay in timed_balances for the value to come back if the asset
         is unignored later.
 
-        Summing in sqlite goes through a float since usd_value is TEXT, which is the same
-        tradeoff the nft exclusion already made. The error is ~1e-16 relative and the stored
-        total it gets subtracted from stays exact, so it can't show up in a rendered graph.
+        Keep the grouped query but add the decimal strings exactly. SQLite SUM converts
+        them to floats, so even subtracting 0.1 and 0.2 from 200.3 can display as 199.99.
         """
         with self.conn.read_ctx() as cursor:
             excluded_values: defaultdict[Timestamp, FVal] = defaultdict(FVal)
-            # A snapshot can have the token of an NFT instead of the identifier that was ignored.
-            excluded_ids = self.get_tokens_of_nfts(
-                cursor=cursor,
-                nft_ids=self.get_ignored_asset_ids(cursor, only_nfts=True),
-            )
-            excluded_query = (
-                "SELECT value FROM multisettings WHERE name='ignored_asset' "
-                'UNION SELECT value FROM json_each(?)'
-            )
-            bindings: tuple[Timestamp | str, ...] = (from_ts, json.dumps(list(excluded_ids)))
-            if not include_nfts:
-                # Keep the potentially large set of collectibles in SQLite. Compare only the
-                # prefix through the separator after the 42-character contract address, either
-                # _nft_<address>_ or eip155:<chain>/erc721:<address>/.
-                excluded_query += (
-                    ' UNION SELECT identifier FROM assets WHERE '
-                    '(identifier GLOB ? OR identifier GLOB ? OR identifier GLOB ? '
-                    'OR identifier GLOB ?) AND substr(identifier, 1, '
-                    f'CASE WHEN identifier GLOB ? THEN {len(NFT_DIRECTIVE) + 43} '
-                    f"ELSE instr(identifier, '/') + {len('erc721:') + 43} END) "
-                    'COLLATE NOCASE NOT IN (SELECT value FROM json_each(?))'
-                )
-                bindings += (
-                    f'{NFT_DIRECTIVE}*', 'eip155:*/erc721:*', 'eip155:*/erc1155:*',
-                    'solana/nft:*', f'{NFT_DIRECTIVE}*', json.dumps(POSITION_PREFIXES),
-                )
-
+            excluded_query, bindings = self.get_netvalue_exclusions(cursor, include_nfts)
             query = (
-                'SELECT timestamp, category, SUM(usd_value) FROM timed_balances '
+                'SELECT timestamp, category, group_concat(usd_value) FROM timed_balances '
                 f'WHERE timestamp >= ? AND currency IN ({excluded_query}) '
-                'GROUP BY timestamp, category'
+                "AND usd_value != '0' GROUP BY timestamp, category"
             )
 
             asset_category = BalanceType.ASSET.serialize_for_db()  # pylint: disable=no-member
-            for timestamp, category, usd_value in cursor.execute(query, bindings):
+            for timestamp, category, usd_values in cursor.execute(query, (from_ts, *bindings)):
+                # FVal strings never contain commas. As with SUM, an imported NaN or
+                # Infinity must not turn a whole snapshot into a non-finite value.
+                values = map(Decimal, usd_values.split(','))
+                subtotal = FVal(sum(filter(Decimal.is_finite, values)))
                 # The total is assets minus liabilities, so an excluded liability adds back.
                 if category == asset_category:
-                    excluded_values[timestamp] += FVal(usd_value)
+                    excluded_values[timestamp] += subtotal
                 else:
-                    excluded_values[timestamp] -= FVal(usd_value)
+                    excluded_values[timestamp] -= subtotal
 
             data, times_int = [], []
             for entry in cursor.execute(  # the total entries in ascending time

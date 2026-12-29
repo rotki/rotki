@@ -1,5 +1,6 @@
 import type { LocationQueryValue } from 'vue-router';
 import type { ParamSource } from '@/modules/core/table/param-sources';
+import type { PnlSummaryFilter } from '@/modules/history/pnl/types';
 import { get, set } from '@vueuse/shared';
 import { computed, type ComputedRef, type MaybeRefOrGetter, readonly, type Ref, shallowRef, toValue } from 'vue';
 import { useI18n } from 'vue-i18n';
@@ -7,11 +8,24 @@ import { firstQueryValue, type LocationQuery } from '@/modules/core/table/route'
 import { IssueState } from '@/modules/history/data-issues/constants';
 import { DataIssuesPnlScopeKeys, type Filters } from '@/modules/history/data-issues/data-issue-filter-keys';
 import { isManualOnlyFilter } from '@/modules/history/data-issues/data-issues-panel-utils';
+import { PnlEventFilters } from '@/modules/history/pnl/pnl-filters';
 import { formatUtcRangeLabel } from '@/modules/history/pnl/pnl-period';
 
 export interface DataIssuesPnlScope {
+  readonly eventFilters?: string;
   readonly fromTimestamp?: number;
   readonly toTimestamp?: number;
+}
+
+/** Keep report event filters separate from filters on the issues themselves. */
+export function pnlIssueQuery(filter: PnlSummaryFilter = {}): Record<string, string> {
+  const events = PnlEventFilters.parse(filter);
+  return {
+    [DataIssuesPnlScopeKeys.SCOPE]: 'true',
+    ...(Object.keys(events).length > 0 ? { [DataIssuesPnlScopeKeys.EVENTS]: JSON.stringify(events) } : {}),
+    ...(filter.fromTimestamp !== undefined ? { [DataIssuesPnlScopeKeys.START]: String(filter.fromTimestamp) } : {}),
+    ...(filter.toTimestamp !== undefined ? { [DataIssuesPnlScopeKeys.END]: String(filter.toTimestamp) } : {}),
+  };
 }
 
 interface UseDataIssuesPnlScopeReturn {
@@ -43,9 +57,11 @@ function parseScopeFromQuery(query: LocationQuery): DataIssuesPnlScope | undefin
   if (firstQueryValue(query[DataIssuesPnlScopeKeys.SCOPE]) !== 'true' || hasTerminalIssueFilter(query))
     return undefined;
 
+  const eventFilters = firstQueryValue(query[DataIssuesPnlScopeKeys.EVENTS]);
   const fromTimestamp = parseTimestampSeconds(query[DataIssuesPnlScopeKeys.START]);
   const toTimestamp = parseTimestampSeconds(query[DataIssuesPnlScopeKeys.END]);
   return {
+    ...(eventFilters ? { eventFilters } : {}),
     ...(fromTimestamp !== undefined ? { fromTimestamp } : {}),
     ...(toTimestamp !== undefined ? { toTimestamp } : {}),
   };
@@ -69,6 +85,7 @@ export function useDataIssuesPnlScope(enabled: MaybeRefOrGetter<boolean>): UseDa
 
     return {
       [DataIssuesPnlScopeKeys.SCOPE]: true,
+      ...(scope.eventFilters ? { [DataIssuesPnlScopeKeys.EVENTS]: scope.eventFilters } : {}),
       ...(scope.fromTimestamp !== undefined ? { [DataIssuesPnlScopeKeys.START]: scope.fromTimestamp } : {}),
       ...(scope.toTimestamp !== undefined ? { [DataIssuesPnlScopeKeys.END]: scope.toTimestamp } : {}),
     };

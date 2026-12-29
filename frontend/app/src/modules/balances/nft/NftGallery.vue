@@ -295,6 +295,7 @@ onMounted(() => {
             :items="visibleNfts"
             :hide-collection="!!currentCollection"
             :locked="isLastPage ? locked : undefined"
+            @metadata-updated="fetchNfts()"
           />
           <div
             v-if="items.length > 0"

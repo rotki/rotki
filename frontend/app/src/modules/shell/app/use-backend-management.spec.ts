@@ -102,6 +102,7 @@ describe('useBackendManagement', () => {
   });
 
   afterEach(() => {
+    vi.unstubAllGlobals();
     wrapper?.unmount();
     wrapper = undefined;
     vi.clearAllMocks();
@@ -171,6 +172,20 @@ describe('useBackendManagement', () => {
     });
   });
 
+  it.each(['', 'http://custom:4242'])('should reconnect to the same backend after a crash (%s)', async (url) => {
+    vi.stubGlobal('interop', { isRecovering: () => true });
+    mockGetBackendUrl.mockReturnValue({ sessionOnly: !!url, url });
+    const { useBackendManagement } = await importModule();
+    const { resetSessionBackend, setupBackend } = create(useBackendManagement);
+
+    await setupBackend();
+    await resetSessionBackend();
+
+    expect(mockConnect).toHaveBeenCalledOnce();
+    expect(mockConnect.mock.calls[0][0]).toBe(url || undefined);
+    expect(mockRestartBackend).toHaveBeenCalledTimes(url ? 0 : 1);
+  });
+
   describe('forceRestart intent', () => {
     it('should attach (forceRestart=false) when setupBackend runs on a page refresh', async () => {
       const { useBackendManagement } = await importModule();
@@ -178,6 +193,17 @@ describe('useBackendManagement', () => {
       await setupBackend();
 
       expect(mockRestartBackend).toHaveBeenCalledWith(expect.anything(), false);
+    });
+
+    it('should reuse startup only for setup when a restart is requested before recovery finishes', async () => {
+      vi.stubGlobal('interop', { isRecovering: () => true });
+      const { useBackendManagement } = await importModule();
+      const { restartBackend, setupBackend } = create(useBackendManagement);
+
+      await setupBackend();
+      await restartBackend();
+
+      expect(mockRestartBackend.mock.calls).toEqual([[{}, false], [{}, true]]);
     });
 
     it('should force a restart when applying changed user options', async () => {

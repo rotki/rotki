@@ -16,19 +16,12 @@ interface CollectionInfo {
   collectionMainAsset: Record<string, string>;
 }
 
-interface InflightFetch {
-  bounded: boolean;
-  promise: Promise<void>;
-}
-
 interface UseCollectionInfoReturn {
   /**
-   * Ensures collection mappings are resolved for all given identifiers before returning.
+   * Waits up to three seconds for missing collection mappings before writing balances.
    *
-   * Resolves immediately when every identifier is already cached, shares any in-flight
-   * request for overlapping identifiers, and uses a short no-retry timeout so a hung
-   * colibri instance cannot stall balance writes. Any unresolved assets fall back to
-   * the debounced lazy path.
+   * The request timeout excludes time in the queue and restarts for each chunk.
+   * The shared lookup can still populate the cache after the caller stops waiting.
    */
   ensureCollectionInfo: (identifiers: Iterable<string>) => Promise<void>;
   getCollectionId: (assetId: string) => string | undefined;
@@ -62,7 +55,7 @@ async function raceWithTimeout(promise: Promise<unknown>, timeoutMs: number): Pr
 
 export const useCollectionInfo = createSharedComposable((): UseCollectionInfoReturn => {
   const queuedAssets: Set<string> = new Set();
-  const inflightByAsset = new Map<string, InflightFetch>();
+  const inflightByAsset = new Map<string, Promise<void>>();
 
   const { assetToCollection, collectionMainAsset } = storeToRefs(useCollectionMappingStore());
   const resolveAssetIdentifier = useResolveAssetIdentifier();
@@ -162,12 +155,8 @@ export const useCollectionInfo = createSharedComposable((): UseCollectionInfoRet
     options?: AssetMappingOptions,
   ): Promise<void> {
     const request = fetchAndStore(resolvedIds, options);
-    const entry: InflightFetch = {
-      bounded: options?.retry === false && options.timeout !== undefined,
-      promise: request,
-    };
     for (const id of resolvedIds) {
-      inflightByAsset.set(id, entry);
+      inflightByAsset.set(id, request);
     }
     await request;
   }
@@ -207,7 +196,6 @@ export const useCollectionInfo = createSharedComposable((): UseCollectionInfoRet
     const mapping = get(assetToCollection);
     const toFetch: string[] = [];
     const inflight = new Set<Promise<void>>();
-    let hasUnboundedInflight = false;
 
     for (const resolvedId of resolveUniqueIds(identifiers)) {
       if (mapping[resolvedId] !== undefined) {
@@ -216,8 +204,7 @@ export const useCollectionInfo = createSharedComposable((): UseCollectionInfoRet
 
       const running = inflightByAsset.get(resolvedId);
       if (running) {
-        inflight.add(running.promise);
-        hasUnboundedInflight ||= !running.bounded;
+        inflight.add(running);
         continue;
       }
 
@@ -233,13 +220,7 @@ export const useCollectionInfo = createSharedComposable((): UseCollectionInfoRet
       return;
     }
 
-    const allInflight = Promise.all(inflight);
-    if (hasUnboundedInflight) {
-      await raceWithTimeout(allInflight, ENSURE_MAPPING_TIMEOUT_MS);
-    }
-    else {
-      await allInflight;
-    }
+    await raceWithTimeout(Promise.all(inflight), ENSURE_MAPPING_TIMEOUT_MS);
   }
 
   function getCollectionInformation(resolvedId: string): void {

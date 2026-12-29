@@ -1,4 +1,5 @@
 import { get } from '@vueuse/shared';
+import { computed } from 'vue';
 import { useAssetInfoCache } from '@/modules/assets/use-asset-info-cache';
 import { useAssetsStore } from '@/modules/assets/use-assets-store';
 import { useResolveAssetIdentifier } from '@/modules/assets/use-resolve-asset-identifier';
@@ -21,20 +22,25 @@ interface UseSnapshotAssetFiltersReturn {
  * - spam is read straight from the asset-info cache RECORD (no queue, no fetch);
  *   assets not yet resolved read as non-spam, and any spam asset is also on the
  *   ignored list anyway (marking spam auto-ignores, see use-spam-asset.ts).
- * - ignored is a plain lookup in the preloaded `ignoredAssets` list.
+ * - the snapshot also identifies tokens whose NFTs are ignored by every owner.
  *
  * Both reads are reactive (they read the cache ref / ignored list), so a
  * consuming `computed` re-evaluates as assets resolve or the lists change.
  */
-export function useSnapshotAssetFilters(): UseSnapshotAssetFiltersReturn {
+export function useSnapshotAssetFilters(ignoredNftTokens?: () => string[] | undefined): UseSnapshotAssetFiltersReturn {
   const { cache } = useAssetInfoCache();
   const { isAssetIgnored } = useAssetsStore();
   const resolveAssetIdentifier = useResolveAssetIdentifier();
+  const ignoredTokens = computed<Set<string>>(() => new Set(ignoredNftTokens?.()));
+
+  function isIgnoredAsset(assetIdentifier: string): boolean {
+    return isAssetIgnored(assetIdentifier) || get(ignoredTokens).has(assetIdentifier);
+  }
 
   function isSpamAsset(assetIdentifier: string): boolean {
     const info = get(cache)[resolveAssetIdentifier(assetIdentifier)];
     return info?.isSpam === true || info?.protocol === 'spam';
   }
 
-  return { isIgnoredAsset: isAssetIgnored, isSpamAsset };
+  return { isIgnoredAsset, isSpamAsset };
 }

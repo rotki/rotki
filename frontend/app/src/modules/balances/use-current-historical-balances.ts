@@ -55,11 +55,7 @@ export const useCurrentHistoricalBalances = createSharedComposable((): UseCurren
       if (request !== latestRequest)
         return;
 
-      store.setSnapshot({
-        entries: response.entries,
-        processingRequired: response.processingRequired,
-        stale: response.stale,
-      });
+      store.setSnapshot(response);
     }
     catch (error: unknown) {
       if (request !== latestRequest)

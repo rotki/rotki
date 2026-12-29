@@ -1,8 +1,14 @@
 import type { Snapshot } from '@/modules/dashboard/snapshots';
+import { bigNumberify } from '@rotki/common';
 import { createMock } from '@test/utils/create-mock';
 import { createPinia, setActivePinia } from 'pinia';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { useAssetsStore } from '@/modules/assets/use-assets-store';
 import { useSnapshotStore } from '@/modules/dashboard/snapshots/use-snapshot-store';
+import { useStatisticsStore } from '@/modules/statistics/use-statistics-store';
+
+const nft = '_nft_0x524cAB2ec69124574082676e6F654a18df49A048_21';
+const token = 'eip155:1/erc721:0x524cAB2ec69124574082676e6F654a18df49A048/21';
 
 const mockDeleteSnapshot = vi.fn();
 const mockGetSnapshotData = vi.fn();
@@ -24,6 +30,7 @@ describe('useSnapshotStore', () => {
   beforeEach(() => {
     setActivePinia(createPinia());
     vi.clearAllMocks();
+    mockGetSnapshotData.mockReset();
   });
 
   describe('fetchSnapshot', () => {
@@ -46,6 +53,53 @@ describe('useSnapshotStore', () => {
       await store.fetchSnapshot(1000);
 
       expect(mockGetSnapshotData).toHaveBeenCalledOnce();
+    });
+
+    it('should drop cached token exclusions when an NFT is unignored', async () => {
+      const assets = useAssetsStore();
+      assets.addIgnoredAsset(nft);
+      const store = useSnapshotStore();
+      const visible: Snapshot = { balancesSnapshot: [], locationDataSnapshot: [] };
+      mockGetSnapshotData.mockResolvedValueOnce({ ...visible, ignoredNftTokens: [token] }).mockResolvedValueOnce(visible);
+      expect((await store.fetchSnapshot(1000)).ignoredNftTokens).toEqual([token]);
+
+      assets.ignoredAssets = [];
+      expect((await store.fetchSnapshot(1000)).ignoredNftTokens).toBeUndefined();
+    });
+
+    it('should discard a response that arrives after the NFT was unignored', async () => {
+      const assets = useAssetsStore();
+      assets.addIgnoredAsset(nft);
+      const store = useSnapshotStore();
+      const visible: Snapshot = { balancesSnapshot: [], locationDataSnapshot: [] };
+      mockGetSnapshotData.mockResolvedValueOnce({
+        ...visible,
+        ignoredNftTokens: [token],
+      }).mockResolvedValueOnce(visible);
+
+      const pending = store.fetchSnapshot(1000);
+      assets.ignoredAssets = [];
+
+      expect(await pending).toBe(visible);
+      expect(await store.fetchSnapshot(1000)).toBe(visible);
+      expect(mockGetSnapshotData).toHaveBeenCalledTimes(2);
+    });
+
+    it('should refresh a shared token after the graph picks up a new owner', async () => {
+      useAssetsStore().addIgnoredAsset(`${nft}_0x0000000000000000000000000000000000000001`);
+      const stats = useStatisticsStore();
+      stats.netValue = { data: [bigNumberify(200)], times: [1000] };
+      const store = useSnapshotStore();
+      const visible: Snapshot = { balancesSnapshot: [], locationDataSnapshot: [] };
+      mockGetSnapshotData.mockResolvedValueOnce({
+        ...visible,
+        ignoredNftTokens: ['eip155:1/erc1155:0x524cAB2ec69124574082676e6F654a18df49A048/21'],
+      }).mockResolvedValueOnce(visible);
+
+      expect((await store.fetchSnapshot(1000)).ignoredNftTokens).toHaveLength(1);
+      stats.netValue = { data: [bigNumberify(300)], times: [1000] };
+
+      expect(await store.fetchSnapshot(1000)).toBe(visible);
     });
 
     it('should bypass the cache when refresh is requested', async () => {
@@ -71,6 +125,25 @@ describe('useSnapshotStore', () => {
       expect(success).toBe(true);
       expect(fetched).toBe(data);
       expect(mockGetSnapshotData).not.toHaveBeenCalled();
+    });
+
+    it('should not re-cache old exclusions when a save finishes after unignoring', async () => {
+      const assets = useAssetsStore();
+      assets.addIgnoredAsset(nft);
+      const store = useSnapshotStore();
+      const visible: Snapshot = { balancesSnapshot: [], locationDataSnapshot: [] };
+      mockUpdateSnapshotData.mockResolvedValueOnce(true);
+      mockGetSnapshotData.mockResolvedValueOnce(visible);
+
+      const pending = store.persist(1000, {
+        ...visible,
+        ignoredNftTokens: [token],
+      });
+      assets.ignoredAssets = [];
+
+      expect(await pending).toBe(true);
+      expect(mockUpdateSnapshotData).toHaveBeenCalledWith(1000, visible);
+      expect(await store.fetchSnapshot(1000)).toBe(visible);
     });
 
     it('should not cache the snapshot when the update fails', async () => {

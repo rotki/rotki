@@ -68,10 +68,17 @@ class _ImportContext:
     parents: dict[EVMTxHash, Timestamp] = field(default_factory=dict)
 
 
+def _validate_db_integer(value: int, *, limit: int = 2**63) -> None:
+    """Unsigned RPC fields stored as SQLite INTEGER must fit in a signed 64-bit column."""
+    if type(value) is not int or not 0 <= value < limit:
+        raise DeserializationError('Invalid transaction or receipt integer.')
+
+
 def _validate_receipt_log_values(logs: list[dict[str, Any]]) -> None:
     """Validate receipt log fields that DBEvmTx.add_or_ignore_receipt_data deserializes."""
     for log_entry in logs:
-        _ = log_entry['logIndex']
+        # Reserve half the range for offsets added to log indices during event decoding.
+        _validate_db_integer(log_entry['logIndex'], limit=2**62)
         hexstring_to_bytes(log_entry['data'])
         deserialize_evm_address(log_entry['address'])
 
@@ -84,8 +91,7 @@ class EvmTransactionsImporter:
         self.dbtx = manager.transactions.dbevmtx
         self.address = address
 
-    def import_csv(self, files: Sequence[bytes]) -> EvmImportResult:
-        """Group all the files before fetching. Never record a query range for an export."""
+    def _ensure_account_tracked(self) -> None:
         with self.db.conn.read_ctx() as cursor:
             if not self.db.is_blockchain_account_tracked(
                 cursor=cursor,
@@ -93,9 +99,12 @@ class EvmTransactionsImporter:
                 account=self.address,
             ):
                 raise InputError(
-                    f'The address {self.address} is not tracked on {self.chain_id.to_name()}.',
+                    f'The selected address is not tracked on {self.chain_id.to_name()}.',
                 )
 
+    def import_csv(self, files: Sequence[bytes]) -> EvmImportResult:
+        """Group all the files before fetching. Never record a query range for an export."""
+        self._ensure_account_tracked()
         context = _ImportContext()
         grouped: defaultdict[EVMTxHash, list[ExplorerRow]] = defaultdict(list)
         for index, data in enumerate(files):
@@ -110,6 +119,8 @@ class EvmTransactionsImporter:
 
         context.result.unique_hashes = len(grouped)
         with self.manager.transactions.wait_until_no_query_for([self.address]):
+            # Account removal shares this lock and may have finished while we parsed or waited.
+            self._ensure_account_tracked()
             processed = 0
             for chunk in get_chunks(list(grouped), n=RECEIPTS_QUERY_BATCH_SIZE):
                 checkpoint()
@@ -326,7 +337,15 @@ class EvmTransactionsImporter:
         ):
             raise DeserializationError('Incomplete or mismatched transaction and receipt.')
 
-        deserialize_int_from_hex_or_int(raw.get('type', '0x0'), location='receipt data insertion')
+        _validate_db_integer(deserialize_int_from_hex_or_int(
+            raw.get('type', '0x0'), location='receipt data insertion',
+        ))
+        if existing is None:
+            _validate_db_integer(tx.block_number)
+            _validate_db_integer(tx.nonce)
+            if tx.authorization_list:
+                _validate_db_integer(tx.authorization_list[-1].nonce)
+
         contract_address = (
             deserialize_evm_address(raw['contractAddress']) if raw['contractAddress'] else None
         )

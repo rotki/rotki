@@ -1,7 +1,8 @@
 import logging
 from collections import defaultdict
+from dataclasses import dataclass, field
 from threading import Lock
-from typing import TYPE_CHECKING, Final, Literal, overload
+from typing import TYPE_CHECKING, Final
 
 from rotkehlchen.api.websockets.typedefs import (
     TransactionStatusStep,
@@ -23,8 +24,11 @@ from rotkehlchen.types import SolanaAddress, SupportedBlockchain, Timestamp
 from rotkehlchen.utils.misc import get_chunks, ts_now
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
+
     from rotkehlchen.chain.solana.node_inquirer import SolanaInquirer
     from rotkehlchen.db.dbhandler import DBHandler
+    from rotkehlchen.db.drivers.sqlite import DBCursor
     from rotkehlchen.externalapis.helius import Helius
 
 logger = logging.getLogger(__name__)
@@ -37,6 +41,17 @@ RPC_TX_BATCH_SIZE: Final = 10
 # transaction which can never be queried does not repeat the backfill on every sync.
 MAX_BACKFILL_FAILED_ATTEMPTS: Final = 5
 MAX_SIGNATURE_FAILED_ATTEMPTS: Final = 5
+
+
+type PendingSignatures = dict[SolanaAddress, tuple[dict[Signature, int], set[Signature]]]
+
+
+@dataclass
+class SolanaRangeQueryResult:
+    """Keep committed signatures available even if a later account query fails."""
+    new_signatures: list[Signature] = field(default_factory=list)
+    incomplete_addresses: list[SolanaAddress] = field(default_factory=list)
+    cached_signatures: set[Signature] | None = None
 
 
 class SolanaTransactions:
@@ -65,11 +80,14 @@ class SolanaTransactions:
         - DeserializationError if there is a problem deserializing the transaction data.
         """
         with self.database.conn.read_ctx() as cursor:
-            if len(txs := self.dbtx.get_transactions(
+            txs = self.dbtx.get_transactions(
                 cursor=cursor,
                 filter_=SolanaTransactionsFilterQuery.make(signature=signature),
-            )) == 1:
-                return txs[0]
+            )
+        if txs:
+            if relevant_address is not None:
+                self.dbtx.map_existing_transactions([signature], relevant_address)
+            return txs[0]
 
         tx, token_accounts_mapping = self.node_inquirer.get_transaction_for_signature(
             signature=signature,
@@ -104,13 +122,25 @@ class SolanaTransactions:
             },
         )
 
+    def address_tx_lock(self, address: SolanaAddress) -> Lock:
+        """Serialize sync and removal before either acquires a database write lock."""
+        return self.address_tx_locks.setdefault(address, Lock())
+
+    def _is_tracked(self, address: SolanaAddress) -> bool:
+        """A queued query may acquire the wallet lock after removal has completed."""
+        with self.database.conn.read_ctx() as cursor:
+            return self.database.is_blockchain_account_tracked(
+                cursor=cursor, blockchain=SupportedBlockchain.SOLANA, account=address,
+            )
+
     def query_transactions_for_address(self, address: SolanaAddress) -> None:
         """Query the transactions for the given address and save them to the DB.
         Retry outstanding signatures even when discovery returns no new transactions.
         May raise RemoteError if there is a problem with querying the external service.
         """
-        with self.address_tx_locks.setdefault(address, Lock()):
-            self._query_transactions_for_address(address)
+        with self.address_tx_lock(address):
+            if self._is_tracked(address):
+                self._query_transactions_for_address(address)
 
     def _query_transactions_for_address(self, address: SolanaAddress) -> None:
         ata_accounts = self.node_inquirer.query_token_accounts_by_owner(account=address)
@@ -163,7 +193,9 @@ class SolanaTransactions:
             f'Starting solana transaction query for {address}. '
             f'Will query signatures for {len(last_existing_sigs)} addresses/ATAs.',
         )
-        pending = {}
+        pending: PendingSignatures = {}
+        prior_pending: set[Signature] = set()
+        downloaded: set[Signature] = set()
         try:
             for ata_or_account, last_existing_sig in last_existing_sigs.items():
                 # Get the list of signatures from the RPCs and query the corresponding txs
@@ -183,14 +215,22 @@ class SolanaTransactions:
                     address,
                     len(signatures),
                 )
-                attempts = self._prepare_pending_signatures(ata_or_account, signatures)
+                attempts = self._prepare_pending_signatures(
+                    ata_or_account, signatures,
+                    prior_pending=prior_pending if backfill_from_slot is not None else None,
+                )
+                data_errors: set[Signature] = set()
                 if to_query := [
                     sig for sig, count in attempts.items() if count < MAX_SIGNATURE_FAILED_ATTEMPTS
                 ]:
-                    _, data_errors = self.query_transactions_for_signatures(
+                    fetched, data_errors = self.query_transactions_for_signatures(
                         signatures=to_query,
                         relevant_address=ata_or_account,
                     )
+                    if backfill_from_slot is not None:
+                        downloaded.update(fetched)
+
+                if attempts:
                     pending[ata_or_account] = attempts, data_errors
                 log.debug(
                     'Finished querying solana transactions for %s belonging to %s.',
@@ -203,14 +243,15 @@ class SolanaTransactions:
                     address=address,
                     addresses=list(last_existing_sigs),
                     from_slot=backfill_from_slot,
+                    pending=pending,
+                    recovered_pending=downloaded.intersection(prior_pending),
                 )
 
             # Another ATA or the backfill may have recovered a missing transaction.
             missing = set()
             for account, (attempts, data_errors) in pending.items():
-                with self.database.conn.read_ctx() as cursor:
-                    existing = self.dbtx.get_existing_signatures(cursor, list(attempts))
-                for sig in existing:
+                saved = self.dbtx.map_existing_transactions(list(attempts), account)
+                for sig in saved:
                     del attempts[sig]
 
                 for sig, count in attempts.items():
@@ -228,7 +269,7 @@ class SolanaTransactions:
                     else:
                         missing.add(sig)
 
-                self._save_pending_signatures(account, attempts)
+                self._save_pending_signatures(account, remove=saved, failed=data_errors)
 
             if missing:
                 raise IncompleteTransactionsQuery(
@@ -245,38 +286,72 @@ class SolanaTransactions:
             self,
             address: SolanaAddress,
             discovered: list[Signature],
+            *,
+            prior_pending: set[Signature] | None = None,
     ) -> dict[Signature, int]:
         """Save new signatures before a partial batch can advance the sync cursor.
-        Keep exhausted signatures only while discovery still returns them above the cursor.
+        Keep exhausted signatures while a backfill can still encounter them or discovery
+        returns them above the cursor.
         """
         attempts = dict.fromkeys(discovered, 0)
         with self.database.conn.read_ctx() as cursor:
-            saved = self.database.get_dynamic_cache(
-                cursor=cursor,
-                name=DBCacheDynamic.SOLANA_PENDING_SIGNATURES,
-                address=address,
-            )
-        dropped_exhausted = False
-        if saved is not None:
-            for entry in saved.split():
-                raw_sig, _, failures = entry.partition(':')
-                sig, count = Signature.from_string(raw_sig), int(failures or 0)
-                if count < MAX_SIGNATURE_FAILED_ATTEMPTS or sig in attempts:
-                    attempts[sig] = count
-                else:
-                    dropped_exhausted = True
+            saved = self._get_pending_signatures(cursor, address)
 
-        if dropped_exhausted or 0 in attempts.values():
-            self._save_pending_signatures(address, attempts)
+        dropped = set()
+        for sig, count in saved.items():
+            if (
+                count < MAX_SIGNATURE_FAILED_ATTEMPTS or sig in attempts or
+                prior_pending is not None
+            ):
+                attempts[sig] = count
+                if prior_pending is not None:
+                    prior_pending.add(sig)
+            else:
+                dropped.add(sig)
 
+        if (new := [sig for sig in attempts if sig not in saved]) or dropped:
+            self._save_pending_signatures(address, add=new, remove=dropped)
+
+        return attempts
+
+    def _get_pending_signatures(
+            self,
+            cursor: DBCursor,
+            address: SolanaAddress,
+    ) -> dict[Signature, int]:
+        saved = self.database.get_dynamic_cache(
+            cursor=cursor, name=DBCacheDynamic.SOLANA_PENDING_SIGNATURES, address=address,
+        )
+        attempts = {}
+        for entry in (saved or '').split():
+            raw_sig, _, failures = entry.partition(':')
+            attempts[Signature.from_string(raw_sig)] = int(failures or 0)
         return attempts
 
     def _save_pending_signatures(
             self,
             address: SolanaAddress,
-            attempts: dict[Signature, int],
+            *,
+            add: Collection[Signature] = (),
+            remove: Collection[Signature] = (),
+            failed: Collection[Signature] = (),
     ) -> None:
+        """Apply only this query's changes atomically. Historical owners of a token account
+        have separate wallet locks but share its retry queue.
+        """
+        if len(add) == len(remove) == len(failed) == 0:
+            return
+
         with self.database.conn.write_ctx() as write_cursor:
+            attempts = self._get_pending_signatures(write_cursor, address)
+            for sig in add:
+                attempts.setdefault(sig, 0)
+            for sig in remove:
+                attempts.pop(sig, None)
+            for sig in failed:
+                if sig in attempts and attempts[sig] < MAX_SIGNATURE_FAILED_ATTEMPTS:
+                    attempts[sig] += 1
+
             if attempts:
                 self.database.set_dynamic_cache(
                     write_cursor=write_cursor,
@@ -296,15 +371,29 @@ class SolanaTransactions:
             address: SolanaAddress,
             addresses: list[SolanaAddress],
             from_slot: int,
+            pending: PendingSignatures,
+            recovered_pending: set[Signature],
     ) -> None:
         """Query and persist any missing transactions at or after from_slot.
 
         The marker is removed once every returned signature for the account and its ATAs is present
-        in the DB. Failed queries leave it in place for the next sync, unless
-        MAX_BACKFILL_FAILED_ATTEMPTS consecutive runs recover nothing. May raise RemoteError if
-        querying signatures fails, which doesn't count as a failed attempt.
+        in the DB. Only persistent data errors count towards MAX_BACKFILL_FAILED_ATTEMPTS.
+        Keep missing signatures in the incremental retry queue even if the next provider
+        omits them from discovery. Signature discovery failures propagate as RemoteError.
         """
-        completed, recovered_any = True, False
+        # A provider may omit a recovered signature from its pages. Only previously queued
+        # transactions inside the backfill range count as progress during incremental sync.
+        with self.database.conn.read_ctx() as cursor:
+            recovered_any = any(
+                cursor.execute(
+                    'SELECT 1 FROM solana_transactions WHERE slot>=? '
+                    f'AND signature IN ({placeholders}) LIMIT 1',
+                    (from_slot, *(sig.to_bytes() for sig in chunk)),
+                ).fetchone() is not None
+                for chunk, placeholders in get_query_chunks(list(recovered_pending))
+            )
+
+        unresolved: defaultdict[SolanaAddress, set[Signature]] = defaultdict(set)
         for ata_or_account in addresses:
             with self.database.conn.read_ctx() as cursor:
                 result = cursor.execute(
@@ -323,41 +412,53 @@ class SolanaTransactions:
                 from_slot,
                 until,
             )
+            attempts, data_errors = pending.get(ata_or_account, ({}, set()))
             for signatures in self.node_inquirer.query_tx_signature_pages_for_address(
                 address=ata_or_account,
                 until=until,
                 min_slot=from_slot,
             ):
-                with self.database.conn.read_ctx() as cursor:
-                    existing_count = len(self.dbtx.get_existing_signatures(
-                        cursor=cursor,
-                        signatures=signatures,
-                    ))
-
-                self.query_transactions_for_signatures(
-                    signatures=signatures,
+                # Incremental sync has already tried this account's pending signatures.
+                fetched, invalid = self.query_transactions_for_signatures(
+                    signatures=[sig for sig in signatures if sig not in attempts],
                     relevant_address=ata_or_account,
                 )
-
-                with self.database.conn.read_ctx() as cursor:
-                    missing_signatures = set(signatures) - self.dbtx.get_existing_signatures(
-                        cursor=cursor,
-                        signatures=signatures,
-                    )
-                if len(signatures) - len(missing_signatures) > existing_count:
+                if len(fetched) != 0:
                     recovered_any = True
 
-                if len(missing_signatures) != 0:
-                    completed = False
-                    log.error(
-                        'Failed to complete solana transaction backfill for %s belonging to %s. '
-                        '%s transactions remain.',
-                        ata_or_account,
-                        address,
-                        len(missing_signatures),
+                with self.database.conn.read_ctx() as cursor:
+                    missing = set(signatures) - self.dbtx.get_existing_signatures(
+                        cursor, signatures,
                     )
+                if len(missing) == 0:
+                    continue
+
+                unresolved[ata_or_account].update(missing)
+                if unqueued := missing - attempts.keys():
+                    attempts.update(dict.fromkeys(unqueued, 0))
+                    data_errors.update(invalid)
+                    pending[ata_or_account] = attempts, data_errors
+                    self._save_pending_signatures(ata_or_account, add=unqueued)
+
+        completed, temporary_failure = True, False
+        for account, missing in unresolved.items():
+            missing.difference_update(self.dbtx.map_existing_transactions(list(missing), account))
+            if len(missing) == 0:
+                continue
+
+            completed = False
+            if account in pending:
+                attempts, data_errors = pending[account]
+                if any(
+                    sig in attempts and attempts[sig] < MAX_SIGNATURE_FAILED_ATTEMPTS and
+                    sig not in data_errors for sig in missing
+                ):
+                    temporary_failure = True
 
         if not completed:
+            if temporary_failure and not recovered_any:
+                return  # the incremental queue reports the gap without spending a backfill retry
+
             with self.database.conn.read_ctx() as cursor:
                 previous_attempts = self.database.get_dynamic_cache(
                     cursor=cursor,
@@ -413,18 +514,14 @@ class SolanaTransactions:
         those with invalid or missing RPC data. Temporary failures leave the retry count intact.
         """
         data_errors: set[Signature] = set()
-        solana_tx_db = DBSolanaTx(database=self.database)
-        existing_sigs: set[Signature] = set()
-        with self.database.conn.read_ctx() as cursor:
-            existing_sigs.update(solana_tx_db.get_existing_signatures(
-                cursor=cursor,
-                signatures=signatures,
-            ))
+        existing_sigs = self.dbtx.map_existing_transactions(signatures, relevant_address)
 
-        # Filter out any signatures that are already in the DB. For instance, some txs are returned
-        # both for the main user address and for one of its ATAs, and will have already been
-        # queried when it's present here for the second address.
-        filtered_signatures = [x for x in signatures if x not in existing_sigs]
+        filtered_signatures = [
+            sig for sig in dict.fromkeys(signatures) if sig not in existing_sigs
+        ]
+        if not filtered_signatures:
+            return [], data_errors
+
         try:
             queried_signatures = self.helius.get_transactions(
                 signatures=[str(x) for x in filtered_signatures],
@@ -432,15 +529,18 @@ class SolanaTransactions:
                 return_queried_hashes=True,
             )
         except (RemoteError, MissingAPIKey) as e:
-            queried_signatures = []
             log.debug(
-                f'Unable to query solana transactions from Helius due to {e!s} '
-                f'Falling back to querying from the RPCs for address {relevant_address}.',
+                'Falling back to RPCs for Solana transactions for %s after Helius failed (%s).',
+                relevant_address, type(e).__name__,
             )
-        else:
-            # A successful Helius response can omit transactions or contain invalid entries.
-            existing_sigs.update(queried_signatures)
-            filtered_signatures = [sig for sig in filtered_signatures if sig not in existing_sigs]
+            # Helius commits each batch separately. A later failure loses the return value
+            # even though some transactions (potentially with omissions) are already saved.
+            saved = self.dbtx.map_existing_transactions(filtered_signatures, relevant_address)
+            queried_signatures = [sig for sig in filtered_signatures if sig in saved]
+
+        if queried_signatures:
+            saved = set(queried_signatures)
+            filtered_signatures = [sig for sig in filtered_signatures if sig not in saved]
 
         for chunk in get_chunks(filtered_signatures, RPC_TX_BATCH_SIZE):
             txs, token_accounts_mappings = [], {}
@@ -461,44 +561,24 @@ class SolanaTransactions:
                     continue
 
             with self.database.conn.write_ctx() as write_cursor:
-                solana_tx_db.add_transactions(
+                self.dbtx.add_transactions(
                     write_cursor=write_cursor,
                     solana_transactions=txs,
                     relevant_address=relevant_address,
                 )
-                solana_tx_db.add_token_account_mappings(
+                self.dbtx.add_token_account_mappings(
                     write_cursor=write_cursor,
                     token_accounts_mappings=token_accounts_mappings,
                 )
         return queried_signatures, data_errors
 
-    @overload
     def query_transactions_in_range(
             self,
             address: SolanaAddress,
             start_ts: Timestamp,
             end_ts: Timestamp,
-            return_queried_hashes: Literal[True],
-    ) -> list[Signature]:
-        ...
-
-    @overload
-    def query_transactions_in_range(
-            self,
-            address: SolanaAddress,
-            start_ts: Timestamp,
-            end_ts: Timestamp,
-            return_queried_hashes: Literal[False] = False,
-    ) -> None:
-        ...
-
-    def query_transactions_in_range(
-            self,
-            address: SolanaAddress,
-            start_ts: Timestamp,
-            end_ts: Timestamp,
-            return_queried_hashes: bool = False,
-    ) -> list[Signature] | None:
+            result: SolanaRangeQueryResult | None = None,
+    ) -> SolanaRangeQueryResult:
         """Query any missing transactions for the given address and its ATAs in the given range
         and save them to the DB.
 
@@ -507,9 +587,23 @@ class SolanaTransactions:
         present in the DB for one or both sides of the range, then we query all txs on that side
         to ensure we get all missed transactions for the given range.
 
-        Returns the signatures queried in this run when requested.
-        May raise RemoteError if there is a problem querying an external service.
+        Supply a result to retain partial progress on RemoteError.
         """
+        if result is None:
+            result = SolanaRangeQueryResult()
+        with self.address_tx_lock(address):
+            if self._is_tracked(address):
+                self._query_transactions_in_range(address, start_ts, end_ts, result)
+
+        return result
+
+    def _query_transactions_in_range(
+            self,
+            address: SolanaAddress,
+            start_ts: Timestamp,
+            end_ts: Timestamp,
+            result: SolanaRangeQueryResult,
+    ) -> None:
         self._send_tx_status_message(
             address=address,
             period=(start_ts, end_ts),
@@ -545,7 +639,7 @@ class SolanaTransactions:
                 ):
                     txs_by_address[addr].append((sig, block_time))
 
-        new_signatures: list[Signature] = []
+        pending_range: dict[SolanaAddress, list[Signature]] = {}
         log.debug(
             f'Starting solana transaction range query for {address} from {start_ts} to {end_ts}. '
             f'Will query signatures for {len(txs_by_address)} addresses/ATAs.',
@@ -562,7 +656,7 @@ class SolanaTransactions:
                     if last_block_time >= end_ts:
                         before_sig = Signature(last_sig)
 
-                existing_signatures = [deserialize_tx_signature(x) for x, _ in existing_txs]
+                existing_signatures = {deserialize_tx_signature(x) for x, _ in existing_txs}
                 log.debug(
                     'Querying solana signatures for %s belonging to %s in range %s-%s with '
                     'before=%s, until=%s, and %s existing signatures.',
@@ -579,12 +673,13 @@ class SolanaTransactions:
                     until=until_sig,
                     before=before_sig,
                 ) if x not in existing_signatures]:
+                    self._save_pending_signatures(ata_or_account, add=sigs_to_query)
                     queried_signatures, _ = self.query_transactions_for_signatures(
                         signatures=sigs_to_query,
                         relevant_address=ata_or_account,
                     )
-                    if return_queried_hashes:
-                        new_signatures.extend(queried_signatures)
+                    pending_range[ata_or_account] = sigs_to_query
+                    result.new_signatures.extend(queried_signatures)
 
                     log.debug(
                         'Finished querying solana transactions for %s belonging to %s. Queried %s '
@@ -599,10 +694,24 @@ class SolanaTransactions:
                         ata_or_account,
                         address,
                     )
+
+            missing = set()
+            for account, requested in pending_range.items():
+                saved = self.dbtx.map_existing_transactions(requested, account)
+                self._save_pending_signatures(account, remove=saved)
+                if not result.new_signatures and result.cached_signatures is not None:
+                    # Missing pagination boundaries can put newly mapped transactions
+                    # outside the requested time window.
+                    result.cached_signatures.update(saved)
+                missing.update(set(requested) - saved)
+
+            if missing:
+                raise IncompleteTransactionsQuery(
+                    f'{len(missing)} Solana transactions are missing for {address}.',
+                )
         finally:
             self._send_tx_status_message(
                 address=address,
                 period=(start_ts, end_ts),
                 status=TransactionStatusStep.QUERYING_TRANSACTIONS_FINISHED,
             )
-        return new_signatures if return_queried_hashes else None

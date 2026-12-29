@@ -7,16 +7,17 @@ from http import HTTPStatus
 from unittest.mock import call, patch
 
 import pytest
-import requests
 
-from rotkehlchen.api.websockets.typedefs import WSMessageType
+from rotkehlchen.api.websockets.typedefs import UserMessageKey, UserMessageRecord, WSMessageType
 from rotkehlchen.assets.asset import Asset
+from rotkehlchen.connections.types import connection_range_name
 from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.assets import A_BCH, A_BTC, A_ETH, A_GUSD, A_LINK, A_USD, A_USDC
 from rotkehlchen.db.filtering import HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.errors.asset import UnknownAsset, UnprocessableTradePair
 from rotkehlchen.errors.cause import FailureCause
+from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.exchanges.gemini import gemini_symbol_to_base_quote
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.events.structures.asset_movement import AssetMovement
@@ -32,6 +33,7 @@ from rotkehlchen.tests.fixtures.exchanges.gemini import (
     SANDBOX_GEMINI_WP_API_SECRET,
 )
 from rotkehlchen.tests.utils.constants import A_LTC, A_PAXG, A_ZEC
+from rotkehlchen.tests.utils.cost_basis_report import run_cost_basis
 from rotkehlchen.tests.utils.mock import MockResponse
 from rotkehlchen.types import Timestamp, TimestampMS
 from rotkehlchen.utils.misc import ts_now
@@ -152,20 +154,28 @@ def test_gemini_query_balances(sandbox_gemini):
     assert balances[A_BCH].usd_value > ZERO
 
 
-@pytest.mark.skipif('CI' in os.environ, reason='temporarily skip gemini in CI')
-def test_gemini_query_trades(sandbox_gemini):
-    """Test that querying the trades endpoint works correctly
-
-    Uses the Gemini sandbox
-    """
-    with patch.object(sandbox_gemini, '_query_asset_movements'):
+def test_gemini_query_trades(sandbox_gemini) -> None:
+    """Preserve the execution time on all three trade legs, even across trading pairs."""
+    with (
+        patch.object(sandbox_gemini, '_query_asset_movements', return_value=[]),
+        patch.object(sandbox_gemini, '_public_api_query', return_value=['btcusd', 'ethusd']),
+        patch.object(sandbox_gemini, '_private_api_query', side_effect=[[{
+            'tid': 560627330, 'timestamp': 1584720549, 'timestampms': 1584720549210,
+            'type': 'Buy', 'amount': '0.5', 'price': '6622.63',
+            'fee_currency': 'USD', 'fee_amount': '33.11315',
+        }], [{
+            'tid': 560628883, 'timestamp': 1584721109, 'timestampms': 1584721109942,
+            'type': 'Sell', 'amount': '1', 'price': '20.00',
+            'fee_currency': 'USD', 'fee_amount': '0.20',
+        }]]),
+    ):
         events, _ = sandbox_gemini.query_online_history_events(
             start_ts=Timestamp(0),
             end_ts=Timestamp(1584881354),
         )
 
     assert events == [SwapEvent(
-        timestamp=TimestampMS(1584720549000),
+        timestamp=TimestampMS(1584720549210),
         location=LOCATION_GEMINI,
         event_subtype=HistoryEventSubType.SPEND,
         asset=A_USD,
@@ -176,7 +186,7 @@ def test_gemini_query_trades(sandbox_gemini):
             unique_id='560627330',
         ),
     ), SwapEvent(
-        timestamp=TimestampMS(1584720549000),
+        timestamp=TimestampMS(1584720549210),
         location=LOCATION_GEMINI,
         event_subtype=HistoryEventSubType.RECEIVE,
         asset=A_BTC,
@@ -187,7 +197,7 @@ def test_gemini_query_trades(sandbox_gemini):
             unique_id='560627330',
         ),
     ), SwapEvent(
-        timestamp=TimestampMS(1584720549000),
+        timestamp=TimestampMS(1584720549210),
         location=LOCATION_GEMINI,
         event_subtype=HistoryEventSubType.FEE,
         asset=A_USD,
@@ -198,7 +208,7 @@ def test_gemini_query_trades(sandbox_gemini):
             unique_id='560627330',
         ),
     ), SwapEvent(
-        timestamp=TimestampMS(1584721109000),
+        timestamp=TimestampMS(1584721109942),
         location=LOCATION_GEMINI,
         event_subtype=HistoryEventSubType.SPEND,
         asset=A_ETH,
@@ -209,7 +219,7 @@ def test_gemini_query_trades(sandbox_gemini):
             unique_id='560628883',
         ),
     ), SwapEvent(
-        timestamp=TimestampMS(1584721109000),
+        timestamp=TimestampMS(1584721109942),
         location=LOCATION_GEMINI,
         event_subtype=HistoryEventSubType.RECEIVE,
         asset=A_USD,
@@ -220,7 +230,7 @@ def test_gemini_query_trades(sandbox_gemini):
             unique_id='560628883',
         ),
     ), SwapEvent(
-        timestamp=TimestampMS(1584721109000),
+        timestamp=TimestampMS(1584721109942),
         location=LOCATION_GEMINI,
         event_subtype=HistoryEventSubType.FEE,
         asset=A_USD,
@@ -231,6 +241,38 @@ def test_gemini_query_trades(sandbox_gemini):
             unique_id='560628883',
         ),
     )]
+
+
+def test_gemini_sale_after_reward_in_same_second(sandbox_gemini) -> None:
+    """Truncating these times puts the sale before the reward in accounting group order."""
+    with (
+        patch.object(sandbox_gemini, '_public_api_query', return_value=['ethusd']),
+        patch.object(sandbox_gemini, '_private_api_query', side_effect=[[{
+            'timestampms': 1704067200120, 'type': 'Reward', 'amount': '1',
+            'currency': 'ETH', 'eid': 100, 'status': 'Complete',
+        }], [{
+            'timestampms': 1704067200960, 'timestamp': 1704067200, 'type': 'Sell',
+            'tid': 101, 'amount': '1', 'price': '1500', 'fee_currency': 'USD', 'fee_amount': '0',
+        }]]),
+    ):
+        events, _ = sandbox_gemini.query_online_history_events(
+            start_ts=Timestamp(0), end_ts=Timestamp(1704067201),
+        )
+
+    run_cost_basis(
+        database=sandbox_gemini.db,
+        events=events,
+        price_map={(A_ETH, Timestamp(1704067200)): 1200},
+        main_currency=A_USD,
+    )
+    with sandbox_gemini.db.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            "SELECT 1 FROM data_issues WHERE kind='missing_cost_basis'",
+        ).fetchone() is None
+        assert cursor.execute(
+            'SELECT basis_removed FROM event_cost_basis WHERE timestamp=? AND asset=?',
+            (1704067200960, A_ETH.identifier),
+        ).fetchone() == ('1200',)
 
 
 @pytest.mark.skipif('CI' in os.environ, reason='temporarily skip gemini in CI')
@@ -318,25 +360,12 @@ TRANSFERS_RESPONSE = """[
 ]"""
 
 
-def mock_gemini_transfers(gemini, original_requests_request):
-    def mock_requests_requests(method, url, *args, **kwargs):
-        if 'transfers' not in url:
-            return original_requests_request(method, url, *args, **kwargs)
-
-        return MockResponse(200, TRANSFERS_RESPONSE)
-
-    return patch.object(gemini.session, 'request', wraps=mock_requests_requests)
-
-
-@pytest.mark.skipif('CI' in os.environ, reason='temporarily skip gemini in CI')
-def test_gemini_query_deposits_withdrawals(sandbox_gemini):
-    """Test that querying the asset movements endpoint works correctly
-
-    Since Gemini sandbox does not support transfers, this uses a mocked call.
-    """
-    transfers_patch = mock_gemini_transfers(sandbox_gemini, requests.post)
-
-    with transfers_patch, patch.object(sandbox_gemini, '_query_trades'):
+def test_gemini_query_deposits_withdrawals(sandbox_gemini) -> None:
+    """Keep the original millisecond timestamps when saving deposits and withdrawals."""
+    with (
+        patch.object(sandbox_gemini.session, 'request', return_value=MockResponse(200, TRANSFERS_RESPONSE)),  # noqa: E501
+        patch.object(sandbox_gemini, '_query_trades', return_value=[]),
+    ):
         sandbox_gemini.query_history_events()
 
     with sandbox_gemini.db.conn.read_ctx() as cursor:
@@ -351,7 +380,7 @@ def test_gemini_query_deposits_withdrawals(sandbox_gemini):
         location=LOCATION_GEMINI,
         location_label=sandbox_gemini.name,
         event_subtype=HistoryEventSubType.SPEND,
-        timestamp=TimestampMS(1535451930000),
+        timestamp=TimestampMS(1535451930431),
         asset=A_USD,
         amount=FVal('1.00'),
         unique_id='341167014',
@@ -364,7 +393,7 @@ def test_gemini_query_deposits_withdrawals(sandbox_gemini):
         location=LOCATION_GEMINI,
         location_label=sandbox_gemini.name,
         event_subtype=HistoryEventSubType.RECEIVE,
-        timestamp=TimestampMS(1507913541000),
+        timestamp=TimestampMS(1507913541275),
         asset=A_USD,
         amount=FVal('36.00'),
         unique_id='320013281',
@@ -373,7 +402,7 @@ def test_gemini_query_deposits_withdrawals(sandbox_gemini):
         location=LOCATION_GEMINI,
         location_label=sandbox_gemini.name,
         event_subtype=HistoryEventSubType.RECEIVE,
-        timestamp=TimestampMS(1499990797000),
+        timestamp=TimestampMS(1499990797452),
         asset=A_ETH,
         amount=FVal('100'),
         unique_id='309356152',
@@ -383,7 +412,7 @@ def test_gemini_query_deposits_withdrawals(sandbox_gemini):
         location=LOCATION_GEMINI,
         location_label=sandbox_gemini.name,
         event_subtype=HistoryEventSubType.RECEIVE,
-        timestamp=TimestampMS(1495550176000),
+        timestamp=TimestampMS(1495550176562),
         asset=A_BTC,
         amount=FVal('1500'),
         unique_id='298112782',
@@ -393,7 +422,7 @@ def test_gemini_query_deposits_withdrawals(sandbox_gemini):
         location=LOCATION_GEMINI,
         location_label=sandbox_gemini.name,
         event_subtype=HistoryEventSubType.RECEIVE,
-        timestamp=TimestampMS(1458862076000),
+        timestamp=TimestampMS(1458862076082),
         asset=A_USD,
         amount=FVal('500.00'),
         unique_id='265799530',
@@ -402,7 +431,7 @@ def test_gemini_query_deposits_withdrawals(sandbox_gemini):
         location=LOCATION_GEMINI,
         location_label=sandbox_gemini.name,
         event_subtype=HistoryEventSubType.SPEND,
-        timestamp=TimestampMS(1450403787000),
+        timestamp=TimestampMS(1450403787001),
         asset=A_BTC,
         amount=FVal('5'),
         unique_id='82897811',
@@ -519,6 +548,20 @@ def test_gemini_v2_transfers(sandbox_gemini):
     assert fee.asset == withdrawal.asset
     assert fee.amount == FVal('0.118856')
     assert fee.group_identifier == withdrawal.group_identifier
+    assert withdrawal.timestamp == fee.timestamp == 1772818620354
+    assert admin_debit.timestamp == 1772034480391
+    assert admin_credit.timestamp == 1772034480500
+
+
+@pytest.mark.parametrize('endpoint', ['mytrades', 'transfers'])
+def test_gemini_inclusive_end(sandbox_gemini, endpoint: str) -> None:
+    """The next history sync starts at end_ts + 1 and cannot recover the last milliseconds."""
+    with patch.object(sandbox_gemini, '_private_api_query', return_value=[
+        {'timestampms': 8000}, {'timestampms': 7999}, {'timestampms': 7000},
+    ]):
+        assert sandbox_gemini._get_paginated_query(
+            endpoint=endpoint, start_ts=Timestamp(7), end_ts=Timestamp(7),
+        ) == [{'timestampms': 7000}, {'timestampms': 7999}]
 
 
 def test_gemini_v2_transfers_pagination(sandbox_gemini):
@@ -563,9 +606,9 @@ def test_gemini_v2_transfers_pagination(sandbox_gemini):
     assert [call[0] for call in api_calls] == ['transfers'] * 2
     assert api_calls[0][1]['timestamp'] == Timestamp(0)
     assert api_calls[1][1]['timestamp'] == 5901
-    # page 1 (1000-5900ms) plus the entries of page 2 up to end_ts (6000-7000ms);
+    # page 1 (1000-5900ms) plus all of seconds 6 and 7 from page 2 (6000-7900ms);
     # the loop stops after page 2 since its newest entry is past end_ts
-    assert [entry['timestampms'] for entry in result] == list(range(1000, 7001, 100))
+    assert [entry['timestampms'] for entry in result] == list(range(1000, 8000, 100))
 
     api_calls.clear()
     with patch.object(sandbox_gemini, '_private_api_query', side_effect=mock_private_api_query):
@@ -577,6 +620,66 @@ def test_gemini_v2_transfers_pagination(sandbox_gemini):
 
     assert len(api_calls) == 3
     assert [entry['timestampms'] for entry in result] == list(range(1000, 11901, 100))
+
+
+def test_gemini_history_timestamp(sandbox_gemini) -> None:
+    """String millisecond timestamps work for both the page cursor and the time filter."""
+    with patch.object(sandbox_gemini, '_private_api_query', side_effect=[
+        [{'timestampms': str(ts)} for ts in range(5000, 0, -100)],
+        [{'timestampms': '8000'}, {'timestampms': 6000}],
+    ]) as query:
+        entries = sandbox_gemini._get_paginated_query(
+            endpoint='transfers', start_ts=Timestamp(0), end_ts=Timestamp(6),
+        )
+
+    assert query.call_count == 2
+    assert query.call_args.kwargs['options']['timestamp'] == 5001
+    assert [entry['timestampms'] for entry in entries] == [*range(100, 5001, 100), 6000]
+
+
+@pytest.mark.parametrize('entry', [
+    None, {}, {'timestampms': 'invalid'}, {'timestampms': True}, {'timestampms': -1},
+    {'timestampms': 'Infinity'}, {'timestampms': 'sNaN'}, {'timestampms': '1.2'},
+    {'timestampms': str(2**63)},
+])
+def test_gemini_invalid_history_timestamp(sandbox_gemini, entry: object) -> None:
+    with (
+        patch.object(sandbox_gemini, '_private_api_query', return_value=[entry]),
+        pytest.raises(RemoteError, match=r'timestampms.*transfers') as error,
+    ):
+        sandbox_gemini._get_paginated_query(
+            endpoint='transfers', start_ts=Timestamp(0), end_ts=Timestamp(6),
+        )
+    assert error.value.cause == FailureCause.BAD_DATA
+
+
+def test_gemini_repeated_history_page(sandbox_gemini) -> None:
+    """A full page that ignores the cursor must not keep the sync running indefinitely."""
+    page = [{'timestampms': str(ts)} for ts in range(5000, 0, -100)]
+    with (
+        patch.object(sandbox_gemini, '_private_api_query', side_effect=[page, page, []]) as query,
+        pytest.raises(RemoteError, match=r'Gemini transfers.*advance') as error,
+    ):
+        sandbox_gemini._get_paginated_query(
+            endpoint='transfers', start_ts=Timestamp(0), end_ts=Timestamp(6),
+        )
+    assert query.call_count == 2
+    assert error.value.cause == FailureCause.BAD_DATA
+
+
+def test_gemini_invalid_trade_timestamp_message(sandbox_gemini) -> None:
+    """The trade error shown to the user should identify unreadable exchange data."""
+    with (
+        patch.object(sandbox_gemini, '_private_api_query', return_value=[{'timestampms': 'bad'}]),
+        pytest.raises(RemoteError, match=r'timestampms.*mytrades') as error,
+    ):
+        sandbox_gemini._get_trades_for_symbol('btcusd', Timestamp(0), Timestamp(6))
+
+    held, _ = sandbox_gemini.msg_aggregator.consume_held()
+    message, = [item['data'] for item in held if item['type'] == WSMessageType.USER_MESSAGE]
+    assert message['key'] == UserMessageKey.BAD_DATA
+    assert message['fields'] == {'record': UserMessageRecord.TRADE, 'error': str(error.value)}
+    assert str(error.value) in message['value']
 
 
 def test_gemini_credit_card_reward(sandbox_gemini):
@@ -619,7 +722,7 @@ def test_gemini_credit_card_reward(sandbox_gemini):
         location=LOCATION_GEMINI,
         location_label=sandbox_gemini.name,
         event_subtype=HistoryEventSubType.RECEIVE,
-        timestamp=TimestampMS(1507913541000),
+        timestamp=TimestampMS(1507913541275),
         asset=A_USD,
         amount=FVal('36.00'),
         unique_id='320013281',
@@ -630,7 +733,7 @@ def test_gemini_credit_card_reward(sandbox_gemini):
             unique_id='261710778017',
         ),
         sequence_index=0,
-        timestamp=TimestampMS(1733168176000),
+        timestamp=TimestampMS(1733168176629),
         location=LOCATION_GEMINI,
         location_label=sandbox_gemini.name,
         event_type=HistoryEventType.RECEIVE,
@@ -641,6 +744,36 @@ def test_gemini_credit_card_reward(sandbox_gemini):
     )]
     held, _ = sandbox_gemini.msg_aggregator.consume_held()
     assert not any(message['type'] == WSMessageType.USER_MESSAGE for message in held)
+
+
+@pytest.mark.parametrize(('endpoint', 'limit'), [('transfers', 50), ('mytrades', 500)])
+@pytest.mark.parametrize('repeat', ['full', 'short', 'overlap'])
+def test_gemini_repeated_page(sandbox_gemini, endpoint: str, limit: int, repeat: str) -> None:
+    """A repeated or overlapping page must leave the range available for a retry."""
+    page = [{'timestampms': 1000000 - i} for i in range(limit)]
+    if repeat == 'full':
+        responses = [page, page]
+    elif repeat == 'short':
+        responses = [page, page[:1]]
+    else:
+        responses = [page, [{'timestampms': 1000001}, {'timestampms': 1000000}]]
+    if endpoint == 'mytrades':
+        responses.insert(0, [])  # transfers are queried before trades
+
+    with (
+        patch.object(sandbox_gemini, '_public_api_query', return_value=['btcusd']),
+        patch.object(sandbox_gemini, '_private_api_query', side_effect=responses) as query,
+        pytest.raises(RemoteError, match=f'{endpoint}.*did not advance') as error,
+    ):
+        sandbox_gemini.query_history_events()
+
+    assert error.value.cause == FailureCause.BAD_DATA
+    assert query.call_count == len(responses)
+    with sandbox_gemini.db.conn.read_ctx() as cursor:
+        assert sandbox_gemini.db.get_used_query_range(
+            cursor=cursor,
+            name=connection_range_name(sandbox_gemini.connection_identifier, 'history_events'),
+        ) is None
 
 
 def test_gemini_symbol_to_base_quote():

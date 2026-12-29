@@ -57,7 +57,7 @@ const { t } = useI18n({ useScope: 'global' });
 
 const { getAssetField } = useAssetInfoRetrieval();
 
-const { isIgnoredAsset, isSpamAsset } = useSnapshotAssetFilters();
+const { isIgnoredAsset, isSpamAsset } = useSnapshotAssetFilters(() => snapshot.ignoredNftTokens);
 const nftsInNetValue = useSetting('nftsInNetValue');
 
 /** Headlines what the snapshot list and graph show, and says what that leaves out of the stored total. */

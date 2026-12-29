@@ -933,7 +933,7 @@ def test_pnl_unpriced_receipt_lookup_by_event(database: DBHandler) -> None:
     """Each missing price should look up its event even when many receipts share an asset."""
     with database.conn.read_ctx() as cursor:
         with patch.object(cursor, 'execute', wraps=cursor.execute) as execute:
-            history._unpriced_receipts(cursor, through=ts_ms(10))
+            history._unpriced_receipts(cursor)
 
         statement, bindings = execute.call_args.args
         plan = [row[3] for row in cursor.execute(f'EXPLAIN QUERY PLAN {statement}', bindings)]
@@ -1102,29 +1102,33 @@ def test_unpriced_withdrawal_reward(
 
 
 @pytest.mark.parametrize('method', [
-    CostBasisMethod.LIFO, CostBasisMethod.HIFO, CostBasisMethod.ACB,
+    CostBasisMethod.FIFO, CostBasisMethod.LIFO, CostBasisMethod.HIFO, CostBasisMethod.ACB,
 ])
+@pytest.mark.parametrize(('purchase_at', 'wallet_based'), [(10, False), (60, True)])
 def test_pnl_matched_unpriced_receipt_and_shortfall(
         database: DBHandler,
         tmp_path: Path,
         method: CostBasisMethod,
+        purchase_at: int,
+        wallet_based: bool,
 ) -> None:
-    """Only the covered part of a sale has an acquisition to trace through an exchange match."""
+    """Trace the covered part of a sale even if the matched withdrawal comes after the report."""
     add_nontaxable_receive_rule(database)
     add_accounting_rule(database, HistoryEventType.SPEND)
     withdrawal, = asset_movement(
-        at=20, location=LOCATION_KRAKEN, location_label='kraken',
+        at=purchase_at + 10, location=LOCATION_KRAKEN, location_label='kraken',
         subtype=HistoryEventSubType.SPEND, asset=A_ETH, amount='2',
     )
     deposit = evm_event(at=30, amount='2', event_type=HistoryEventType.RECEIVE)
     with database.user_write() as cursor:
         database.set_settings(cursor, ModifiableDBSettings(
             main_currency=A_USD.resolve_to_asset_with_oracles(), cost_basis_method=method,
+            wallet_based_cost_tracking=wallet_based,
             auto_create_profit_events=False,
         ))
         events = DBHistoryEvents(database)
         receipt = events.add_history_event(cursor, history_event(
-            at=10, location=LOCATION_KRAKEN, location_label='kraken',
+            at=purchase_at, location=LOCATION_KRAKEN, location_label='kraken',
             event_type=HistoryEventType.RECEIVE, amount='2',
         ))
         withdrawal.identifier = events.add_history_event(cursor, withdrawal)
@@ -1137,7 +1141,7 @@ def test_pnl_matched_unpriced_receipt_and_shortfall(
         matched_event=deposit, is_deposit=False,
     )
     prices = FrozenPrices(tmp_path / 'prices.json')
-    prices.quotes = {('ETH', 'USD', ts(10)): None, ('ETH', 'USD', ts(40)): '10'}
+    prices.quotes = {('ETH', 'USD', ts(purchase_at)): None, ('ETH', 'USD', ts(40)): '10'}
     with patch('rotkehlchen.tasks.cost_basis.PriceHistorian', return_value=prices):
         history.run_history(database, ts(35), ts(50), result := Result())
     assert not result.failures

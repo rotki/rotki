@@ -8,9 +8,11 @@ import pytest
 
 from rotkehlchen.accounting.constants import EVENT_CATEGORY_MAPPINGS
 from rotkehlchen.accounting.types import EventAccountingRuleStatus
+from rotkehlchen.api.services.accounting import AccountingService
 from rotkehlchen.api.services.history import HistoryService
 from rotkehlchen.assets.resolver import AssetResolver
 from rotkehlchen.chain.accounts import BlockchainAccountData
+from rotkehlchen.chain.ethereum.modules.liquity.constants import CPT_LIQUITY
 from rotkehlchen.chain.evm.accounting.structures import (
     BaseEventSettings,
     TxAccountingTreatment,
@@ -46,6 +48,8 @@ from rotkehlchen.locations.constants import (
     LOCATION_ETHEREUM,
     LOCATION_KRAKEN,
 )
+from rotkehlchen.tasks.historical_balances import process_historical_balances
+from rotkehlchen.tests.utils.cost_basis_report import add_accounting_rule
 from rotkehlchen.tests.utils.factories import (
     make_ethereum_event,
     make_evm_address,
@@ -871,7 +875,11 @@ def test_query_missing_accounting_rules_pairing(
     # A cached outgoing leg must still be considered if its counterpart was evicted.
     database.processable_events_cache.clear()
     assert events[0].identifier is not None
-    database.processable_events_cache.add(events[0].identifier, EventAccountingRuleStatus.HAS_RULE)
+    with database.conn.read_ctx() as cursor:
+        database.processable_events_cache.add(
+            (events_db.rule_status_revision(cursor), events[0].identifier),
+            EventAccountingRuleStatus.HAS_RULE,
+        )
     assert query_missing_accounting_rules(db=database, events=events[1:]) == expected[1:]
 
     if not approval:  # Ignoring the unrelated spend makes the receive leg reachable.
@@ -880,6 +888,119 @@ def test_query_missing_accounting_rules_pairing(
         assert query_missing_accounting_rules(db=database, events=events[2:]) == [
             processed, fee_status,
         ]
+
+
+@pytest.mark.parametrize('insert', [False, True])
+def test_history_rule_status_after_editing_swap_group(
+        rotkehlchen_instance: Rotkehlchen,
+        insert: bool,
+) -> None:
+    """Editing or inserting a spend outside the page breaks the cached swap pairing."""
+    db = rotkehlchen_instance.data.db
+    events_db = DBHistoryEvents(db)
+    service = HistoryService(rotkehlchen_instance)
+    tx_hash = make_evm_tx_hash()
+    legs = [
+        EvmEvent(
+            tx_ref=tx_hash,
+            sequence_index=idx,
+            timestamp=TimestampMS(1710000000000),
+            location=LOCATION_ETHEREUM,
+            event_type=event_type,
+            event_subtype=event_subtype,
+            asset=asset,
+            amount=ONE,
+        ) for idx, (event_type, event_subtype, asset) in enumerate((
+            (HistoryEventType.TRADE, HistoryEventSubType.SPEND, A_ETH),
+            (HistoryEventType.INFORMATIONAL, HistoryEventSubType.APPROVE, A_BAT),
+            (HistoryEventType.TRADE, HistoryEventSubType.RECEIVE, A_DAI),
+            (HistoryEventType.TRADE, HistoryEventSubType.FEE, A_ETH),
+        ))
+    ]
+    add_accounting_rule(
+        database=db,
+        event_type=HistoryEventType.TRADE,
+        event_subtype=HistoryEventSubType.SPEND,
+        accounting_treatment=TxAccountingTreatment.SWAP,
+    )
+    with db.user_write() as cursor:
+        for leg in legs:
+            if insert and leg.sequence_index == 1:
+                continue
+            leg.identifier = events_db.add_history_event(write_cursor=cursor, event=leg)
+
+    def statuses() -> list[str]:
+        response = service.get_history_events(
+            filter_query=HistoryEventFilterQuery.make(
+                group_identifiers=[legs[0].group_identifier],
+                event_subtypes=[HistoryEventSubType.RECEIVE, HistoryEventSubType.FEE],
+                order_by_rules=[('sequence_index', True)],
+            ),
+            aggregate_by_group_ids=False,
+        )
+        assert response.result is not None
+        return [row['event_accounting_rule_status'] for row in response.result['entries']]
+
+    assert statuses() == ['processed', 'processed']
+    with db.user_write() as cursor:
+        legs[1].event_type = HistoryEventType.SPEND
+        legs[1].event_subtype = HistoryEventSubType.NONE
+        if insert:
+            assert events_db.add_history_event(write_cursor=cursor, event=legs[1]) is not None
+        else:
+            events_db.edit_history_event(cursor, legs[1], mapping_state=HistoryMappingState.CUSTOMIZED)  # noqa: E501
+
+    assert statuses() == ['not processed', 'not processed']
+
+
+def test_rule_removed_during_status_lookup(rotkehlchen_instance: Rotkehlchen) -> None:
+    """A late result cannot restore a status after the underlying rule was removed."""
+    db = rotkehlchen_instance.data.db
+    event = make_ethereum_event(index=0, asset=A_ETH, event_type=HistoryEventType.SPEND)
+    with db.user_write() as cursor:
+        event.identifier = DBHistoryEvents(db).add_history_event(cursor, event)
+    rule_id = add_accounting_rule(db, event.event_type)
+    publish = db.processable_events_cache.add
+
+    def remove_before_publish(key: tuple, value: EventAccountingRuleStatus) -> None:
+        response = AccountingService(rotkehlchen_instance).delete_accounting_rule(rule_id)
+        assert response.result is True
+        publish(key, value)
+
+    with patch.object(db.processable_events_cache, 'add', side_effect=remove_before_publish):
+        assert query_missing_accounting_rules(db, [event]) == [EventAccountingRuleStatus.HAS_RULE]
+    assert query_missing_accounting_rules(db, [event]) == [EventAccountingRuleStatus.NOT_PROCESSED]
+
+
+@pytest.mark.parametrize('db_settings', [{'auto_create_profit_events': True}])
+def test_rule_status_after_profit_conversion(rotkehlchen_instance: Rotkehlchen) -> None:
+    """A withdrawal converted in place to a reward no longer has the withdrawal rule."""
+    db = rotkehlchen_instance.data.db
+    event = make_ethereum_event(
+        index=0,
+        asset=A_ETH,
+        timestamp=TimestampMS(1000),
+        location_label=make_evm_address(),
+        event_type=HistoryEventType.WITHDRAWAL,
+        event_subtype=HistoryEventSubType.WITHDRAW_FROM_PROTOCOL,
+        counterparty=CPT_LIQUITY,
+    )
+    with db.user_write() as cursor:
+        DBHistoryEvents(db).add_history_event(cursor, event)
+    add_accounting_rule(db, event.event_type, event.event_subtype, counterparty=CPT_LIQUITY)
+
+    def status() -> tuple[str, str]:
+        result = HistoryService(rotkehlchen_instance).get_history_events(
+            filter_query=HistoryEventFilterQuery.make(group_identifiers=[event.group_identifier]),
+            aggregate_by_group_ids=False,
+        ).result
+        assert result is not None
+        entry, = result['entries']
+        return entry['entry']['event_subtype'], entry['event_accounting_rule_status']
+
+    assert status() == ('withdraw from protocol', 'has rule')
+    process_historical_balances(db, db.msg_aggregator)
+    assert status() == ('reward', 'not processed')
 
 
 def test_query_missing_accounting_rules_skips_complete_and_cached_groups(
@@ -957,6 +1078,8 @@ def test_query_missing_accounting_rules_skips_complete_and_cached_groups(
     by_key = {(e.group_identifier, e.sequence_index): e for e in all_events}
 
     database.processable_events_cache = LRUCacheWithRemove(maxsize=100)
+    with database.conn.read_ctx() as cursor:
+        revision = events_db.rule_status_revision(cursor)
 
     read_ctx_calls = 0
     original_read_ctx = database.conn.read_ctx
@@ -972,6 +1095,7 @@ def test_query_missing_accounting_rules_skips_complete_and_cached_groups(
         statuses = query_missing_accounting_rules(
             db=database,
             events=[by_key['info_grp', 0]],
+            revision=revision,
         )
     assert statuses == [EventAccountingRuleStatus.PROCESSED]
     assert read_ctx_calls == 0
@@ -995,6 +1119,7 @@ def test_query_missing_accounting_rules_skips_complete_and_cached_groups(
         statuses = query_missing_accounting_rules(
             db=database,
             events=[by_key['single_grp', 0], by_key['swap_grp', 1]],
+            revision=revision,
         )
     assert read_ctx_calls == 1
     assert fetched_groups == [['swap_grp']]
@@ -1180,10 +1305,11 @@ def test_query_missing_accounting_rules_preserves_page_statuses_on_lru_eviction(
     database.processable_events_cache = LRUCacheWithRemove(maxsize=3)
     precached_event = by_key['precached_grp', 0]
     assert precached_event.identifier is not None
-    database.processable_events_cache.add(
-        precached_event.identifier,
-        EventAccountingRuleStatus.PROCESSED,
-    )
+    with database.conn.read_ctx() as cursor:
+        database.processable_events_cache.add(
+            (events_db.rule_status_revision(cursor), precached_event.identifier),
+            EventAccountingRuleStatus.PROCESSED,
+        )
 
     statuses = query_missing_accounting_rules(
         db=database,

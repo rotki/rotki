@@ -1,5 +1,5 @@
 import type { HistoricalPriceFormPayload, OraclePriceEntry } from '@/modules/assets/prices/price-types';
-import { useAssetPricesApi } from '@/modules/assets/api/use-asset-prices-api';
+import { useHistoricPriceActions } from '@/modules/assets/prices/use-historic-price-actions';
 import { useHistoricPriceCache } from '@/modules/assets/prices/use-historic-price-cache';
 import { millisecondsToSeconds } from '@/modules/core/common/data/date';
 import { PriceOracle } from '@/modules/settings/types/price-oracle';
@@ -21,7 +21,7 @@ interface UseEventPriceUpdateReturn {
 }
 
 export function useEventPriceUpdate(): UseEventPriceUpdateReturn {
-  const { addHistoricalPrice, editHistoricalPrice, fetchOraclePrices } = useAssetPricesApi();
+  const { addHistoricalPrice, editHistoricalPrice, fetchOraclePrices } = useHistoricPriceActions();
   const { resetHistoricalPricesData } = useHistoricPriceCache();
 
   async function fetchExistingEntry(

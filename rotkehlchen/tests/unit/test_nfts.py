@@ -1,5 +1,5 @@
-from typing import TYPE_CHECKING, cast
-from unittest.mock import patch
+from typing import TYPE_CHECKING, Any, cast
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -663,6 +663,29 @@ def test_hiding_the_token_hides_its_nft(
 
 
 @pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1, TEST_ACC2]])
+def test_tokens_of_nfts_skips_unrelated_collectibles(
+        blockchain: ChainsAggregator,
+        ethereum_accounts: list[ChecksumEvmAddress],
+) -> None:
+    """Checking a second ERC1155 owner should only resolve the requested collectibles."""
+    db, (owner, other) = blockchain.database, ethereum_accounts
+    with db.user_write() as cursor:
+        for token_id in range(25):
+            _add_nft_module_entry(cursor, f'_nft_{OPENSEA_STOREFRONT}_{token_id}_{owner}', owner, '1')  # noqa: E501
+        _add_nft_module_entry(cursor, f'_nft_{str(OPENSEA_STOREFRONT).lower()}_2_{other}', other, '1')  # noqa: E501
+
+    with (
+        db.conn.read_ctx() as cursor,
+        patch.object(Nft, 'to_token_identifier', autospec=True, side_effect=Nft.to_token_identifier) as resolve,  # noqa: E501
+    ):
+        assert db.get_tokens_of_nfts(cursor, {
+            f'_nft_{OPENSEA_STOREFRONT}_1_{owner}',
+            f'_nft_{OPENSEA_STOREFRONT}_2_{owner}',
+        }) == {f'eip155:1/erc1155:{OPENSEA_STOREFRONT}/1'}
+        assert resolve.call_count <= 3
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1, TEST_ACC2]])
 def test_tokens_of_nfts(
         blockchain: ChainsAggregator,
         ethereum_accounts: list[ChecksumEvmAddress],
@@ -913,6 +936,7 @@ def test_detection_checks_nfts_of_the_module(
 def test_new_nfts_of_the_module_are_saved(
         blockchain: ChainsAggregator,
         ethereum_accounts: list[ChecksumEvmAddress],
+        freezer: Any,
 ) -> None:
     """The NFTs of the module that are not in the cached balances are saved if they are held,
     keeping the tokens that the address already has. One that is only in the detected tokens was
@@ -948,6 +972,10 @@ def test_new_nfts_of_the_module_are_saved(
         )
 
     hold_nfts_on_chain(db, {f'_nft_{contract}_1': address})
+    with db.conn.read_ctx() as cursor:
+        last_write = db.get_setting(cursor, 'last_write_ts')
+
+    freezer.tick(60)
     with (
         patch(
             'rotkehlchen.chain.evm.tokens.query_owned_erc721_tokens',
@@ -969,6 +997,7 @@ def test_new_nfts_of_the_module_are_saved(
         (address, held), (address, sold), (address, bought_back),
     ]
     with db.conn.read_ctx() as cursor:
+        assert db.get_setting(cursor, 'last_write_ts') == last_write
         detected, _ = db.get_tokens_for_address(
             cursor=cursor,
             address=address,
@@ -1200,6 +1229,47 @@ def test_erc1155_manual_price_of_several_owners(
             _, token_prices = blockchain.ethereum.tokens.query_tokens_for_addresses(addresses)
 
         assert token_prices[token] == FVal(3)
+
+
+@pytest.mark.parametrize('number_of_eth_accounts', [2])
+@pytest.mark.parametrize('ethereum_modules', [['nfts']])
+@pytest.mark.parametrize('listed_with_own_price', [False, True])
+def test_transfer_to_old_erc1155_entry(
+        blockchain: ChainsAggregator,
+        ethereum_accounts: list[ChecksumEvmAddress],
+        listed_with_own_price: bool,
+) -> None:
+    """Moving a price must not add another holding for a legacy lowercase contract."""
+    db = blockchain.database
+    sender, recipient = ethereum_accounts
+    first = f'_nft_{OPENSEA_STOREFRONT}_1_{sender}'
+    second = f'_nft_{str(OPENSEA_STOREFRONT).lower()}_1_{recipient}'
+    hold_nfts_on_chain(db, {first: sender})
+    assert (nfts := blockchain.get_module('nfts')) is not None
+    nfts._save_held_nfts()
+    nfts.add_nft_with_price(Asset(first), A_USD, Price(ZERO))
+    fresh = {}
+    with db.user_write() as cursor:
+        _add_nft_module_entry(cursor, second, recipient, usd_price='3')
+        if listed_with_own_price:
+            cursor.execute('UPDATE nfts SET manual_price=1 WHERE identifier=?', (second,))
+            sale = Mock(
+                token_identifier=f'_nft_{OPENSEA_STOREFRONT}_1_{recipient}',
+                collection=None, price_in_asset=ONE, price_asset=A_USD,
+                image_url=None, is_floor_price=False,
+            )
+            sale.name = 'Pudgy Penguin'
+            fresh[recipient] = [sale]
+
+    hold_nfts_on_chain(db, {first: sender}, amount=ZERO)
+    hold_nfts_on_chain(db, {second: recipient})
+    with patch.object(nfts, '_get_all_nft_data', return_value=(fresh, len(fresh))):
+        nfts.query_balances(ethereum_accounts)
+
+    entry, = nfts.get_db_nft_balances(NFTFilterQuery.make())['entries']
+    assert entry['price_in_asset'] == (FVal(3) if listed_with_own_price else ZERO)
+    assert entry['manually_input'] is True
+    assert nfts.delete_price_for_nft(Asset(entry['id'])) is True
 
 
 def test_nft_to_token_identifier() -> None:

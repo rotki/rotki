@@ -4,7 +4,11 @@ use axum::{extract::Query, extract::State, response::IntoResponse};
 use log::error;
 use reqwest::StatusCode;
 use serde::Deserialize;
-use std::{sync::Arc, time::SystemTime};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::SystemTime,
+};
 use tokio::fs;
 
 const HOUR_IN_SECS: u64 = 60 * 60;
@@ -28,63 +32,76 @@ pub struct AssetIconCheck {
     force_refresh: Option<bool>,
 }
 
-/// The handler for the get icon endpoint
-///
-/// Gets the given icon from the user's system if it's already
-/// downloaded or asks for it from the icon sources. Returns it
-/// if found and a 404 if not
+struct IconTarget {
+    id: String,
+    path: PathBuf,
+}
+
+enum Resolution<T> {
+    Found(IconTarget, T),
+    Missing(Vec<IconTarget>),
+}
+
+/// Prefer cached icons in own, collection, underlying order. Only HEAD may
+/// schedule downloads, preferring a shared fallback before the original asset.
+async fn resolve<T>(
+    state: &AppState,
+    id: String,
+    force_refresh: bool,
+    lookup_path: impl AsyncFn(&Path) -> Option<T>,
+) -> Resolution<T> {
+    let lookup = async |id: String| {
+        let path = icons::get_asset_path(&id, &state.data_dir, false, &state.globaldb).await;
+        // Refresh can only replace downloaded icons, never user uploads.
+        if !force_refresh {
+            let custom = icons::custom_icon_path(&state.data_dir, &id);
+            if let Some(found) = lookup_path(&custom).await {
+                return (IconTarget { id, path }, Some(found));
+            }
+        }
+        let found = lookup_path(&path).await;
+        (IconTarget { id, path }, found)
+    };
+    let (own, found) = lookup(id).await;
+    if let Some(file) = found {
+        return Resolution::Found(own, file);
+    }
+    let mut missing = Vec::new();
+    let main = icons::get_collection_main_asset(&own.id, &state.globaldb).await;
+    if main != own.id {
+        let (target, found) = lookup(main).await;
+        if let Some(file) = found {
+            return Resolution::Found(target, file);
+        }
+        missing.push(target);
+    }
+    if let Some(id) = get_underlying_id(state, &own.id).await {
+        let (target, found) = lookup(id).await;
+        if let Some(file) = found {
+            return Resolution::Found(target, file);
+        }
+        missing.push(target);
+    }
+    missing.push(own);
+    Resolution::Missing(missing)
+}
+
 pub async fn get_icon(
     State(state): State<Arc<AppState>>,
     Query(payload): Query<AssetIconRequest>,
 ) -> impl IntoResponse {
-    // Always try the asset's own icon first
-    let own_path = icons::get_asset_path(
-        &payload.asset_id,
-        state.data_dir.as_path(),
-        false,
-        state.globaldb.as_ref(),
-    )
-    .await;
-
-    let result = icons::get_icon(
-        state.data_dir.clone(),
-        &payload.asset_id,
-        payload.match_header.clone(),
-        own_path.clone(),
-        state.globaldb.as_ref(),
-    )
-    .await;
-
-    // If the asset's own icon was not found, fall back to the collection icon
-    let result = if matches!(result.0, StatusCode::NOT_FOUND) {
-        let collection_path = icons::get_asset_path(
-            &payload.asset_id,
-            state.data_dir.as_path(),
-            true,
-            state.globaldb.as_ref(),
-        )
-        .await;
-        if collection_path != own_path {
-            icons::get_icon(
-                state.data_dir.clone(),
-                &payload.asset_id,
-                payload.match_header,
-                collection_path,
-                state.globaldb.as_ref(),
-            )
-            .await
-        } else {
-            result
-        }
-    } else {
-        result
+    let Resolution::Found(_, (headers, bytes)) =
+        resolve(&state, payload.asset_id, false, icons::get_icon).await
+    else {
+        return StatusCode::NOT_FOUND.into_response();
     };
-
-    match result {
-        (status, Some(headers), Some(bytes)) => (status, headers, bytes).into_response(),
-        (status, Some(headers), None) => (status, headers).into_response(),
-        (status, _, _) => status.into_response(),
+    if payload
+        .match_header
+        .is_some_and(|h| h == format!("{:x}", md5::compute(&bytes)))
+    {
+        return (StatusCode::NOT_MODIFIED, headers).into_response();
     }
+    (headers, bytes).into_response()
 }
 
 /// The handler for the HEAD icon endpoint
@@ -101,94 +118,43 @@ pub async fn check_icon(
     State(state): State<Arc<AppState>>,
     Query(payload): Query<AssetIconCheck>,
 ) -> impl IntoResponse {
-    // Always check the asset's own icon first
-    let own_path = icons::get_asset_path(
-        &payload.asset_id,
-        state.data_dir.as_path(),
-        false,
-        state.globaldb.as_ref(),
+    let force_refresh = payload.force_refresh.unwrap_or_default();
+    match resolve(
+        &state,
+        payload.asset_id,
+        force_refresh,
+        icons::search_icon_in_path,
     )
-    .await;
-
-    if let Some(found_path) =
-        icons::find_icon(state.data_dir.as_path(), &own_path, &payload.asset_id).await
+    .await
     {
-        return handle_found_icon(
-            state,
-            payload.asset_id,
-            own_path,
-            found_path,
-            payload.force_refresh,
-        )
-        .await
-        .into_response();
-    }
-
-    // Asset's own icon not usable, try the icon of its collection's main asset as fallback.
-    let collection_asset_id =
-        icons::get_collection_main_asset(&payload.asset_id, state.globaldb.as_ref()).await;
-    if collection_asset_id != payload.asset_id {
-        let collection_path = icons::get_asset_path(
-            &collection_asset_id,
-            state.data_dir.as_path(),
-            false,
-            state.globaldb.as_ref(),
-        )
-        .await;
-        let status = check_icon_for_asset_id(
-            state.clone(),
-            collection_asset_id,
-            collection_path,
-            payload.force_refresh,
-        )
-        .await;
-        if status != StatusCode::NOT_FOUND {
-            return status.into_response();
+        Resolution::Found(target, file) => {
+            handle_found_icon(state, target.id, target.path, file, force_refresh).await
+        }
+        Resolution::Missing(targets) => {
+            for target in targets {
+                if !force_refresh {
+                    if let Some((marker, metadata)) =
+                        icons::find_not_found_marker(&target.path).await
+                    {
+                        let status = handle_not_found_marker(
+                            state.clone(),
+                            target.id,
+                            target.path,
+                            marker,
+                            metadata,
+                        )
+                        .await;
+                        if status == StatusCode::NOT_FOUND {
+                            continue;
+                        }
+                        return status;
+                    }
+                }
+                return query_icon(state, target.id, target.path).await;
+            }
+            StatusCode::NOT_FOUND
         }
     }
-
-    if let Some(underlying_id) = get_underlying_id(&state, &payload.asset_id).await {
-        let underlying_path = icons::get_asset_path(
-            &underlying_id,
-            state.data_dir.as_path(),
-            false,
-            state.globaldb.as_ref(),
-        )
-        .await;
-        return check_icon_for_asset_id(
-            state,
-            underlying_id,
-            underlying_path,
-            payload.force_refresh,
-        )
-        .await
-        .into_response();
-    }
-
-    match icons::find_not_found_marker(&own_path).await {
-        // The icon was not found the last time it was queried. Respect the recheck period
-        // unless a refresh is forced.
-        Some((marker_path, metadata)) if payload.force_refresh != Some(true) => {
-            handle_not_found_marker(state, payload.asset_id, own_path, marker_path, metadata)
-                .await
-                .into_response()
-        }
-        // There is no local reference to the file, query it. Ensure that if it is
-        // requested again only one task handles it.
-        _ => query_icon_from_payload(state, payload, own_path)
-            .await
-            .into_response(),
-    }
-}
-
-/// Helper function to update the status of the query in the shared state
-/// and start the query of an icon remotely.
-async fn query_icon_from_payload(
-    state: Arc<AppState>,
-    payload: AssetIconCheck,
-    path: std::path::PathBuf,
-) -> StatusCode {
-    query_icon(state, payload.asset_id, path).await
 }
 
 async fn query_icon(
@@ -225,9 +191,9 @@ async fn handle_found_icon(
     asset_id: String,
     path: std::path::PathBuf,
     found_path: std::path::PathBuf,
-    force_refresh: Option<bool>,
+    force_refresh: bool,
 ) -> StatusCode {
-    if force_refresh != Some(true) {
+    if !force_refresh {
         return StatusCode::OK;
     }
 
@@ -271,24 +237,7 @@ async fn handle_not_found_marker(
     query_icon(state, asset_id, path).await
 }
 
-async fn check_icon_for_asset_id(
-    state: Arc<AppState>,
-    asset_id: String,
-    path: std::path::PathBuf,
-    force_refresh: Option<bool>,
-) -> StatusCode {
-    if let Some(found_path) = icons::find_icon(state.data_dir.as_path(), &path, &asset_id).await {
-        return handle_found_icon(state, asset_id, path, found_path, force_refresh).await;
-    }
-    match icons::find_not_found_marker(&path).await {
-        Some((marker_path, metadata)) => {
-            handle_not_found_marker(state, asset_id, path, marker_path, metadata).await
-        }
-        None => query_icon(state, asset_id, path).await,
-    }
-}
-
-async fn get_underlying_id(state: &Arc<AppState>, asset_id: &str) -> Option<String> {
+async fn get_underlying_id(state: &AppState, asset_id: &str) -> Option<String> {
     match state
         .globaldb
         .get_single_underlying_token_with_protocol(asset_id)
@@ -355,7 +304,7 @@ mod tests {
     }
 
     /// Computes the MD5 hex string for given bytes, matching the hash
-    /// that `icons::get_icon` uses for its ETag-like match_header check.
+    /// that `get_icon` uses for its ETag-like match_header check.
     fn md5_hash(data: &[u8]) -> String {
         format!("{:x}", md5::compute(data))
     }
@@ -566,5 +515,136 @@ mod tests {
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
         assert!(marker_path.exists());
         assert!(state.active_tasks.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn head_and_get_use_custom_collection_icon() {
+        let (state, dir, _temps) = create_test_state().await;
+        let custom = dir.join("images/assets/custom");
+        fs::create_dir_all(&custom).await.unwrap();
+        fs::write(
+            custom.join(COLLECTION_ICON_FILENAME.replace("_small", "")),
+            b"custom",
+        )
+        .await
+        .unwrap();
+        let head = check_icon(
+            State(state.clone()),
+            Query(AssetIconCheck {
+                asset_id: TEST_ASSET.into(),
+                force_refresh: None,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(head.status(), StatusCode::OK);
+        let get = get_icon(
+            State(state),
+            Query(AssetIconRequest {
+                asset_id: TEST_ASSET.into(),
+                match_header: Some(md5_hash(b"custom")),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(get.status(), StatusCode::NOT_MODIFIED);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unreadable_icon_falls_back_to_collection() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (state, dir, _temps) = create_test_state().await;
+        let own = icons_dir(&dir).join(OWN_ICON_FILENAME);
+        fs::write(&own, b"own").await.unwrap();
+        fs::set_permissions(&own, std::fs::Permissions::from_mode(0o000))
+            .await
+            .unwrap();
+        if fs::read(&own).await.is_ok() {
+            return; // A privileged process can bypass file permissions.
+        }
+        fs::write(
+            icons_dir(&dir).join(COLLECTION_ICON_FILENAME),
+            b"collection",
+        )
+        .await
+        .unwrap();
+        let response = get_icon(
+            State(state),
+            Query(AssetIconRequest {
+                asset_id: TEST_ASSET.into(),
+                match_header: None,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            axum::body::to_bytes(response.into_body(), 100)
+                .await
+                .unwrap(),
+            "collection"
+        );
+    }
+
+    #[tokio::test]
+    async fn forced_refresh_preserves_underlying_upload() {
+        let (state, dir, _temps) = create_test_state().await;
+        let asset = "eip155:1/erc20:0x101cc05f4A51C0319f570d5E146a8C625198e636";
+        let underlying = get_underlying_id(&state, asset).await.unwrap();
+        let cached = icons::get_asset_path(&underlying, &dir, false, &state.globaldb)
+            .await
+            .with_extension("svg");
+        fs::write(&cached, b"downloaded").await.unwrap();
+        let upload = icons::custom_icon_path(&dir, &underlying).with_extension("png");
+        fs::create_dir_all(upload.parent().unwrap()).await.unwrap();
+        fs::write(&upload, b"custom").await.unwrap();
+        state
+            .active_tasks
+            .lock()
+            .await
+            .insert(format!("{QUERY_ICONS_TASK_PREFIX}_{underlying}"));
+        let response = check_icon(
+            State(state.clone()),
+            Query(AssetIconCheck {
+                asset_id: asset.into(),
+                force_refresh: Some(true),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        assert_eq!(fs::read(upload).await.unwrap(), b"custom");
+        assert!(!cached.exists());
+        assert_eq!(state.active_tasks.lock().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn forced_refresh_skips_collection_marker() {
+        let (state, dir, _temps) = create_test_state().await;
+        fs::write(
+            icons_dir(&dir).join(COLLECTION_ICON_FILENAME.replace(".png", ".notfound")),
+            [],
+        )
+        .await
+        .unwrap();
+        let main = icons::get_collection_main_asset(TEST_ASSET, &state.globaldb).await;
+        state
+            .active_tasks
+            .lock()
+            .await
+            .insert(format!("{QUERY_ICONS_TASK_PREFIX}_{main}"));
+        let head = check_icon(
+            State(state.clone()),
+            Query(AssetIconCheck {
+                asset_id: TEST_ASSET.into(),
+                force_refresh: Some(true),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(head.status(), StatusCode::ACCEPTED);
+        assert_eq!(state.active_tasks.lock().await.len(), 1);
     }
 }

@@ -1,5 +1,6 @@
 from typing import TYPE_CHECKING, Final, NamedTuple, TypeGuard
 
+from rotkehlchen.balances.dust import clamp_dust_negative_balance
 from rotkehlchen.chain.evm.decoding.extrafi.constants import CPT_EXTRAFI, EXTRAFI_POOL_CONTRACT
 from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.assets import A_ETH, A_WETH_BASE, A_WETH_OPT
@@ -58,7 +59,13 @@ class ExtrafiReserve(NamedTuple):
 class ExtrafiPrincipal:
     """Track lending principal separately from the account's combined protocol balance."""
 
-    def __init__(self, database: DBHandler, from_ts: TimestampMS | None) -> None:
+    def __init__(
+            self,
+            database: DBHandler,
+            from_ts: TimestampMS | None,
+            dust_threshold: FVal,
+    ) -> None:
+        self.dust_threshold = dust_threshold
         self.balances: dict[ExtrafiReserve, FVal | None] = {}
         self.unknown: set[tuple[str, str | None]] = set()
         if from_ts is None or from_ts == 0:
@@ -103,6 +110,8 @@ class ExtrafiPrincipal:
         # deposit. The aggregate protocol balance may hide the gap between reserves.
         if event.event_type == HistoryEventType.WITHDRAWAL:
             principal -= event.amount
+            if reserve in self.balances:  # Dust cannot establish a missing opening deposit.
+                principal, _ = clamp_dust_negative_balance(principal, self.dust_threshold)
         else:
             principal += event.amount
         self.balances[reserve] = principal if principal >= ZERO and event.amount > ZERO else None

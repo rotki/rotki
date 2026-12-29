@@ -135,7 +135,7 @@ function parseUnixSecondsParam(raw: unknown): number | undefined {
   if (text === undefined || !/^\d+$/.test(text))
     return undefined;
   const parsed = Number.parseInt(text, 10);
-  return Number.isSafeInteger(parsed) ? parsed : undefined;
+  return Number.isFinite(new Date(parsed * 1000).getTime()) ? parsed : undefined;
 }
 
 function isQuarterValue(value: string): value is Quarter {
@@ -194,7 +194,7 @@ export function isStaleAfterPeriod(
     && Number.isFinite(unprocessedFromTs)
     && unprocessedFromTs > 0
     && toTimestamp !== undefined
-    && toTimestamp * 1000 < unprocessedFromTs;
+    && unprocessedFromTs >= (toTimestamp + 1) * 1000;
 }
 
 /**

@@ -1,4 +1,5 @@
 import { type ActionResult, assert } from '@rotki/common';
+import { startPromise } from '@shared/utils';
 import { createSharedComposable, tryOnScopeDispose } from '@vueuse/core';
 import { get, set } from '@vueuse/shared';
 import dayjs from 'dayjs';
@@ -12,8 +13,10 @@ import { type Task, TaskNotFoundError } from '@/modules/core/tasks/types';
 import { useTaskApi } from '@/modules/core/tasks/use-task-api';
 import { useTaskHandler } from '@/modules/core/tasks/use-task-handler';
 import { useTaskStore } from '@/modules/core/tasks/use-task-store';
+import { isRendererRecovering } from '@/modules/shell/app/renderer-recovery';
 
 const UNKNOWN_TASK_THRESHOLD_SECONDS = 30;
+const MAX_CONCURRENT_DISCARDS = 2;
 const INITIAL_BACKOFF_MS = 1000;
 const MAX_BACKOFF_MS = 8000;
 
@@ -44,11 +47,15 @@ function useError(): { error: ErrorHandler } {
 function useTaskMonitorInternal(): {
   monitor: () => Promise<void>;
 } {
+  let recovering = isRendererRecovering();
   const isRunning = shallowRef<boolean>(false);
   const store = useTaskStore();
   const { handleResult } = useTaskHandler();
   const api = useTaskApi();
   const { error } = useError();
+  const cleanup = new AbortController();
+  const discarding = new Set<number>();
+  let queue: number[] = [];
   const retryTimers = new Map<number, ReturnType<typeof setTimeout>>();
 
   onSessionEnd('task-monitor', cancelRetries);
@@ -75,6 +82,9 @@ function useTaskMonitorInternal(): {
   }
 
   function cancelRetries(): void {
+    recovering = false;
+    cleanup.abort();
+    queue = [];
     for (const timer of retryTimers.values())
       clearTimeout(timer);
     retryTimers.clear();
@@ -140,15 +150,29 @@ function useTaskMonitorInternal(): {
     return Promise.allSettled(ids.map(async id => processTask(taskMap[id])));
   }
 
-  async function consumeUnknownTasks(ids: number[]): Promise<void> {
-    if (ids.length === 0)
-      return;
+  /** Leave failed reads in the next listing, without holding up live task polling. */
+  async function discard(id: number): Promise<void> {
+    discarding.add(id);
+    try {
+      await api.discardTaskResult(id, cleanup.signal);
+      if (!cleanup.signal.aborted)
+        store.removeFromUnknownTasks(id);
+    }
+    catch (error: unknown) {
+      if (!cleanup.signal.aborted)
+        logger.error(`Could not collect abandoned task ${id}`, error);
+    }
+    finally {
+      discarding.delete(id);
+      drainQueue();
+    }
+  }
 
-    logger.warn(`the following task ids were not known to the frontend ${ids.join(', ')}`);
-
-    for (const id of ids) {
-      await api.queryTaskResult(id);
-      store.remove(id);
+  function drainQueue(): void {
+    while (discarding.size < MAX_CONCURRENT_DISCARDS && queue.length > 0) {
+      const id = queue.pop();
+      if (id !== undefined && !get(store.taskById)[id])
+        startPromise(discard(id));
     }
   }
 
@@ -156,30 +180,37 @@ function useTaskMonitorInternal(): {
    * To avoid certain race conditions where the backend manages to answer before the frontend
    * registers the task, we are keeping a map of unknown tasks along with the time first seen.
    *
-   * @param ids - the unknown task ids seen in this poll
-   * @returns those that have been unknown for longer than the threshold
+   * On renderer recovery the first poll also adopts pending ids. Their callbacks died with the
+   * renderer, so keep polling until they finish or disappear without ever resubmitting them.
+   *
+   * @param ids - the unknown completed task ids seen in this poll
+   * @param pending - tasks whose results are not ready to fetch
    */
-  function checkUnknownTasksPastThreshold(ids: number[]): number[] {
-    const tasks = { ...get(store.unknownTasks) };
+  function trackUnknownTasks(ids: number[], pending: number[]): void {
+    const previous = get(store.unknownTasks);
+    const tasks: Record<number, number> = {};
 
-    const pastThreshold: number[] = [];
+    const ready: number[] = [];
     const epoch = dayjs().unix();
+    const known = get(store.taskById);
+    for (const id of pending) {
+      if ((recovering || previous[id] !== undefined) && !known[id])
+        tasks[id] = previous[id] ?? epoch;
+    }
+    recovering = false;
     for (const id of ids) {
-      if (!tasks[id]) {
-        tasks[id] = epoch;
-      }
-      else if (tasks[id] < epoch - UNKNOWN_TASK_THRESHOLD_SECONDS) {
-        delete tasks[id];
-        pastThreshold.push(id);
-      }
+      tasks[id] = previous[id] ?? epoch;
+      if (tasks[id] < epoch - UNKNOWN_TASK_THRESHOLD_SECONDS && !discarding.has(id))
+        ready.push(id);
     }
 
     store.setUnknownTasks(tasks);
-    return pastThreshold;
+    queue = ready.reverse();
+    drainQueue();
   }
 
   async function monitor(): Promise<void> {
-    if ((!get(store.hasRunningTasks) && !get(store.hasUnknownTasks)) || get(isRunning))
+    if ((!recovering && !get(store.hasRunningTasks) && !get(store.hasUnknownTasks)) || get(isRunning))
       return;
 
     set(isRunning, true);
@@ -189,7 +220,9 @@ function useTaskMonitorInternal(): {
       settleDropped(known, new Set([...pending, ...completed]));
       const { ready, unknown } = store.filterTasks(completed);
       await handleTasks(ready);
-      await consumeUnknownTasks(checkUnknownTasksPastThreshold(unknown));
+      const trackPending = recovering || get(store.hasUnknownTasks);
+      if (!cleanup.signal.aborted)
+        trackUnknownTasks(unknown, trackPending ? pending : []);
     }
     catch (error_: any) {
       logger.error(error_);

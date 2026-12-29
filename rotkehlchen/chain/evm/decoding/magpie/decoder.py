@@ -1,5 +1,5 @@
 import logging
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from rotkehlchen.assets.utils import asset_normalized_value
 from rotkehlchen.chain.decoding.types import CounterpartyDetails
@@ -28,15 +28,7 @@ log = RotkehlchenLogsAdapter(logger)
 class MagpieCommonDecoder(EvmDecoderInterface):
     """Decoder for Magpie protocol swaps"""
 
-    def __init__(
-            self,
-            evm_inquirer: Any,
-            base_tools: Any,
-            msg_aggregator: Any,
-            router_addresses: list[ChecksumEvmAddress],
-    ) -> None:
-        super().__init__(evm_inquirer, base_tools, msg_aggregator)
-        self.router_addresses = router_addresses
+    router_addresses: ClassVar[tuple[ChecksumEvmAddress, ...]]
 
     def _decode_swap(self, context: DecoderContext) -> EvmDecodingOutput:
         """Decode a swap event from Magpie protocol"""

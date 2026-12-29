@@ -10,6 +10,7 @@ from rotkehlchen.accounting.cost_basis.base import (
     AssetAcquisitionEvent,
     AverageCostBasisMethod,
     BaseCostBasisMethod,
+    HIFOCostBasisMethod,
     LotTotals,
     create_cost_basis_method,
     remaining_after_consumption,
@@ -107,7 +108,11 @@ class Eth2TransferSlice(NamedTuple):
 
 
 class Eth2ReceiveBreakdown(NamedTuple):
-    """Persisted principal/reward split for a mixed ETH2 exit/withdrawal receive row."""
+    """Principal and reward on a single receipt.
+
+    Principal lot IDs identify carried lots. When empty, the entire receipt
+    entered one new lot at the withdrawal price, as on Aave V2.
+    """
     principal_amount: FVal
     principal_basis: FVal
     principal_lot_ids: tuple[str, ...]
@@ -134,6 +139,8 @@ class BasisSource(StrEnum):
     TRANSFER_IN = auto()
     # The asset was acquired at no cost. It is also what is used when no price can be found.
     ZERO_COST = auto()
+    # Lot-only provenance. A conversion carries this missing input to the eventual sale.
+    UNPRICED = auto()
     # The user marked the event as not counting as an acquisition. Nothing sets this yet.
     FREE_ACQUISITION = auto()
 
@@ -169,6 +176,8 @@ class Lot(AssetAcquisitionEvent):
     # Transfers can split an acquisition into lots with different unit costs.
     # Only use their arrival order when both heap priority and timestamp tie.
     arrival: int = 0
+    # A transfer may be priced at arrival without revealing the original acquisition date.
+    acquisition_date_known: bool = True
 
     def __lt__(self, other: Any) -> bool:
         if isinstance(other, Lot) and self.timestamp == other.timestamp:
@@ -191,15 +200,23 @@ class Lot(AssetAcquisitionEvent):
             state.append(self.receipt_id)
         if self.arrival or self.receipt_id is not None:
             state.append(self.arrival)
+        if not self.acquisition_date_known or self.basis_source == BasisSource.ZERO_COST:
+            state.append(self.acquisition_date_known)
         return state
 
     @classmethod
     def from_state(cls, state: list[str | int]) -> Lot:
         lot_id, timestamp, index, amount, remaining_amount, rate, *extra = state
+        # Read the optional date flag before the arrival since bool is a subclass of int.
+        date_known = (
+            bool(extra.pop()) if extra and isinstance(extra[-1], bool)
+            else not extra or extra[0] != BasisSource.ZERO_COST
+        )
         # A receipt id is always followed by an arrival, including zero for HIFO and ACB.
         arrival = int(extra.pop()) if extra and isinstance(extra[-1], int) else 0
         lot = cls(
             arrival=arrival,
+            acquisition_date_known=date_known,
             amount=FVal(amount),
             timestamp=Timestamp(int(timestamp)),
             rate=Price(FVal(rate)),
@@ -228,6 +245,8 @@ class ConsumedLot(NamedTuple):
         }
         if self.lot.basis_source is not None:
             result['basis_source'] = self.lot.basis_source.value
+        if not self.lot.acquisition_date_known or self.lot.basis_source == BasisSource.ZERO_COST:
+            result['acquisition_date_known'] = self.lot.acquisition_date_known
         return result
 
 
@@ -244,17 +263,25 @@ def sum_lot_amounts(lots: Sequence[ConsumedLot]) -> FVal:
     if len(lots) <= 1:
         return lots[0].amount if lots else ZERO
 
+    return sum_lot_quantities([entry.amount.num for entry in lots])
+
+
+def sum_lot_quantities(quantities: Sequence[Decimal]) -> FVal:
+    """Keep scaled slices exact in both inventory and serialized disposal reports."""
+    if len(quantities) <= 1:
+        return FVal._from_decimal(quantities[0]) if quantities else ZERO
+
     with localcontext() as ctx:
         ctx.prec *= 2
         ctx.traps[Inexact] = True
         try:
-            return FVal._from_decimal(sum((entry.amount.num for entry in lots), ZERO.num))
+            return FVal._from_decimal(sum(quantities, ZERO.num))
         except Inexact:
             # Allow for the widest exponent gap and a carry when many slices are summed.
-            ctx.prec = max(entry.amount.num.adjusted() for entry in lots) - min(
-                int(entry.amount.num.as_tuple().exponent) for entry in lots
-            ) + len(str(len(lots))) + 1
-            return FVal._from_decimal(sum((entry.amount.num for entry in lots), ZERO.num))
+            ctx.prec = max(q.adjusted() for q in quantities) - min(
+                int(q.as_tuple().exponent) for q in quantities
+            ) + len(str(len(quantities))) + 1
+            return FVal._from_decimal(sum(quantities, ZERO.num))
 
 
 def scale_transferred_lots(
@@ -346,6 +373,7 @@ class BucketLots[K: Hashable]:
         self._acb_sources: dict[K, set[int]] = {}
         self._shared: dict[BaseCostBasisMethod, int] = {}
         self._next_order = 0
+        self.has_unpriced_lots = False
 
     def _for_write(self, bucket: K) -> BaseCostBasisMethod:
         """Detach a shared heap before mutating it. Lot.remaining_amount is mutable."""
@@ -360,8 +388,23 @@ class BucketLots[K: Hashable]:
 
         return manager
 
-    @staticmethod
-    def _add_lot(manager: BaseCostBasisMethod, lot: Lot) -> None:
+    def _add_lot(self, manager: BaseCostBasisMethod, lot: Lot) -> None:
+        if lot.basis_source == BasisSource.UNPRICED:
+            self.has_unpriced_lots = True
+        if self.has_unpriced_lots and isinstance(
+            manager, AverageCostBasisMethod | HIFOCostBasisMethod,
+        ):
+            # A missing price changes the pool average or which HIFO lot is selected.
+            # Every withdrawal can inherit this uncertainty until the pool empties.
+            # Mark existing lots only once, when the first missing input joins the pool.
+            first = next(manager.processing_iterator(), None)
+            if isinstance(first, Lot) and first.basis_source == BasisSource.UNPRICED:
+                lot.basis_source = BasisSource.UNPRICED
+            elif lot.basis_source == BasisSource.UNPRICED:
+                for existing in manager.get_acquisitions():
+                    assert isinstance(existing, Lot)
+                    existing.basis_source = BasisSource.UNPRICED
+
         manager.add_in_event(lot, order=lot.index)
         if manager.lot_totals is not None:
             manager.lot_totals.adjust(lot.remaining_amount, lot.rate)
@@ -460,6 +503,7 @@ class BucketLots[K: Hashable]:
                 if sources := state.get('acb_sources'):
                     restored._acb_sources[bucket] = set(sources)
 
+        self.has_unpriced_lots = restored.has_unpriced_lots
         self._buckets = restored._buckets
         self._acb_sources = restored._acb_sources
         self._shared = restored._shared
@@ -497,6 +541,7 @@ class BucketLots[K: Hashable]:
             order: int | None = None,
             basis_source: BasisSource | None = None,
             receipt_id: int | None = None,
+            acquisition_date_known: bool = True,
     ) -> None:
         """Add a new lot to the bucket, at `order` if given or after every lot added before it."""
         bucket = self.pool_key(bucket)
@@ -518,6 +563,7 @@ class BucketLots[K: Hashable]:
             arrival=arrival,
             lot_id=lot_id,
             basis_source=basis_source,
+            acquisition_date_known=acquisition_date_known,
             receipt_id=receipt_id,
         )
         self._add_lot(self._for_write(bucket), lot)
@@ -769,6 +815,7 @@ class BucketLots[K: Hashable]:
                 lot_id=entry.lot.lot_id,
                 arrival=first + offset if first else 0,
                 basis_source=entry.lot.basis_source,
+                acquisition_date_known=entry.lot.acquisition_date_known,
                 receipt_id=receipt_id,
             ))
 

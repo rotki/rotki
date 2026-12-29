@@ -72,15 +72,14 @@ export function useTransactionSync(): UseTransactionSyncReturn {
    * Syncs one account's transactions on one chain, as its own native activity.
    *
    * @remarks
-   * One `TX_SYNC` activity per chain and address, on that chain's own lane, so the family cap gives
-   * two concurrent accounts *per chain*. Liveness, cancellation and re-run are the orchestrator's;
-   * the chain grouping and the decode hand-off belong to {@link syncAndReDecodeEvents}. The query's
-   * progress arrives separately, from the backend's frames; see `createTransactionStatusHandler`.
+   * One `TX_SYNC` activity per chain and address. The orchestrator owns liveness, cancellation
+   * and re-runs. The query's progress arrives separately from the backend's frames.
    */
   const syncTransactionTask = async (
     account: ChainAddress,
     parent?: ActivityId,
     toTimestamp?: number,
+    type = getTransactionTypeFromChain(account.chain),
   ): Promise<Result<void, TaskError>> => {
     const { address, chain } = account;
 
@@ -97,7 +96,7 @@ export function useTransactionSync(): UseTransactionSyncReturn {
     const outcome = await submitTask({
       id: accountSyncActivity.id(account),
       kind: accountSyncActivity.kind,
-      lane: accountSyncActivity.laneOf?.(account),
+      lane: accountSyncActivity.laneOf?.({ ...account, type }),
       parent,
       rerunnable: true,
       run: async ({ runTask }): Promise<Result<void, TaskError>> => mapResult(
@@ -121,10 +120,9 @@ export function useTransactionSync(): UseTransactionSyncReturn {
    * per-account syncs and the decode that follows them all exist before any of it runs, so the
    * task center shows the shape of a refresh rather than discovering it.
    *
-   * Concurrency stays the scheduler's and stays nested: the chain on {@link CHAIN_SYNC_LANE} (2 at a
-   * time), its accounts on the chain's own lane (2 each, 2 chains' lanes live at once), the decode on
-   * {@link DECODE_LANE} (1 across all chains). A child cannot start before its parent, so declaring
-   * the subtree early does not start it early.
+   * The scheduler allows two EVM chains with two accounts each. Bitcoin and Solana use
+   * independent account queues and their chain groups take no EVM slots. A child cannot
+   * start before its parent, so declaring the subtree early does not start it early.
    *
    * The chain activity is submitted *before* its children, so the parent gate applies to them,
    * but its `run` needs their promises, which exist only once they are submitted. Hence the deferred
@@ -155,7 +153,7 @@ export function useTransactionSync(): UseTransactionSyncReturn {
       container: true,
       id: chainId,
       kind: chainSyncActivity.kind,
-      lane: chainSyncActivity.laneOf?.({ chain }),
+      lane: chainSyncActivity.laneOf?.({ chain, type }),
       parent,
       rerunnable: false,
       run: async (): Promise<Result<void, TaskError>> => {
@@ -169,7 +167,7 @@ export function useTransactionSync(): UseTransactionSyncReturn {
       title: t('task_center.group.tx_sync'),
     });
 
-    const accountWork = accounts.map(async account => syncTransactionTask(account, chainId, toTimestamp));
+    const accountWork = accounts.map(async account => syncTransactionTask(account, chainId, toTimestamp, type));
 
     const decodeWork = TransactionChainTypeNeedDecoding.includes(type)
       ? [decodeTransactionsTask(chain, false, {
@@ -189,8 +187,7 @@ export function useTransactionSync(): UseTransactionSyncReturn {
    *
    * @remarks
    * The account set is known synchronously, so every chain and every account below it is declared
-   * in this one pass. There is no limiter of its own: {@link CHAIN_SYNC_LANE} caps how many chains
-   * run at a time. Every chain's decode also waits for `decodeAfter`. Every address request carries
+   * in this one pass. Every chain's decode also waits for `decodeAfter`. Every address request carries
    * one shared end, so the backend resolves its block once instead of once per request, each at a
    * slightly different time.
    */

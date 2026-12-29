@@ -4,11 +4,12 @@ from contextlib import suppress
 import pytest
 import rsqlite
 
-from rotkehlchen.concurrency import spawn, wait
+from rotkehlchen.concurrency import TaskCancelledError, spawn, wait
 from rotkehlchen.db.drivers.sqlite import (
     ContextError,
     DBConnection,
     DBConnectionType,
+    DBCursor,
 )
 from rotkehlchen.errors.asset import UnknownAsset
 
@@ -58,6 +59,51 @@ def test_savepoint_errors(conn: DBConnection):
 
     with pytest.raises(ContextError):
         conn.rollback_savepoint('abc')
+
+
+def test_write_interrupted_at_begin(conn: DBConnection, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An interruption after SQLite opens the transaction must release its owner and cursor."""
+    execute = DBCursor.execute
+
+    def interrupt_begin(cursor: DBCursor, statement: str) -> DBCursor:
+        result = execute(cursor, statement)
+        if statement == 'BEGIN TRANSACTION':
+            raise TaskCancelledError('interrupted after BEGIN')
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(DBCursor, 'execute', interrupt_begin)
+        with pytest.raises(TaskCancelledError, match='interrupted after BEGIN'), conn.write_ctx():
+            pytest.fail('A failed BEGIN must not enter the write body')
+
+    assert conn.write_task_ident is None
+    assert not conn._in_transaction()
+    with conn.write_ctx() as cursor:
+        cursor.execute('CREATE TABLE t(id INTEGER PRIMARY KEY)')
+
+
+@pytest.mark.parametrize('commit_ts', [False, True])
+def test_failed_write_finalization_rolls_back(conn: DBConnection, commit_ts: bool) -> None:
+    """A failed timestamp update or deferred constraint must not poison the next write."""
+    with conn.cursor() as cursor:
+        cursor.execute('PRAGMA foreign_keys=ON')
+    with conn.write_ctx() as cursor:
+        cursor.execute('CREATE TABLE parent(id INTEGER PRIMARY KEY)')
+        cursor.execute(
+            'CREATE TABLE child(id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED)',
+        )
+        cursor.execute("CREATE TABLE settings(name CHECK(name != 'last_write_ts'), value)")
+
+    error = 'CHECK constraint failed' if commit_ts else 'FOREIGN KEY constraint failed'
+    with pytest.raises(rsqlite.IntegrityError, match=error), conn.write_ctx(commit_ts=commit_ts) as cursor:  # noqa: E501
+        cursor.execute('INSERT INTO child VALUES (1)')
+
+    assert conn.write_task_ident is None
+    assert not conn._in_transaction()
+    with conn.write_ctx() as cursor:
+        assert cursor.execute('SELECT COUNT(*) FROM child').fetchone() == (0,)
+        cursor.execute('INSERT INTO parent VALUES (1)')
+        cursor.execute('INSERT INTO child VALUES (1)')
 
 
 def test_write_transaction_with_savepoint(conn: DBConnection):
@@ -224,3 +270,18 @@ def test_rollback_in_savepoints(conn: DBConnection):
     # again the savepoint should raise an error because we have already released it.
     with pytest.raises(rsqlite.OperationalError), conn.write_ctx() as write_cursor:
         write_cursor.execute("RELEASE SAVEPOINT 'mysave'")
+
+
+@pytest.mark.parametrize('enabled', [True, False])
+def test_suspend_foreign_keys(conn: DBConnection, enabled: bool) -> None:
+    """Only an outer write can change the pragma and it must restore the previous setting."""
+    with conn.cursor() as cursor:
+        cursor.execute(f'PRAGMA foreign_keys={int(enabled)}')
+
+    with conn.write_ctx(disable_foreign_keys=True) as cursor:
+        assert cursor.execute('PRAGMA foreign_keys').fetchone() == (0,)
+        with pytest.raises(ContextError, match='Cannot disable foreign keys'), conn.write_ctx(disable_foreign_keys=True):  # noqa: E501
+            pytest.fail('A nested transaction cannot change foreign key enforcement')
+
+    with conn.write_ctx() as cursor:
+        assert cursor.execute('PRAGMA foreign_keys').fetchone() == (int(enabled),)

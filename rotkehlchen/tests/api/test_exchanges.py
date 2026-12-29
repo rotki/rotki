@@ -21,10 +21,6 @@ from rotkehlchen.db.history_events import HISTORY_BASE_ENTRY_FIELDS, DBHistoryEv
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import InputError, RemoteError
 from rotkehlchen.exchanges.binance import Binance
-from rotkehlchen.exchanges.bitfinex import API_KEY_ERROR_MESSAGE as BITFINEX_API_KEY_ERROR_MESSAGE
-from rotkehlchen.exchanges.bitstamp import (
-    API_KEY_ERROR_CODE_ACTION as BITSTAMP_API_KEY_ERROR_CODE_ACTION,
-)
 from rotkehlchen.exchanges.bybit import Bybit
 from rotkehlchen.exchanges.coinbase import Coinbase
 from rotkehlchen.exchanges.constants import (
@@ -35,10 +31,8 @@ from rotkehlchen.exchanges.constants import (
 from rotkehlchen.exchanges.data_structures import BinancePair
 from rotkehlchen.exchanges.exchange import ApiKeyCheck, ExchangeInterface, ExchangeQueryBalances
 from rotkehlchen.exchanges.kraken import DEFAULT_KRAKEN_ACCOUNT_TYPE, Kraken, KrakenAccountType
-from rotkehlchen.exchanges.kucoin import (
-    API_KEY_ERROR_CODE_ACTION as KUCOIN_API_KEY_ERROR_CODE,
-    Kucoin,
-)
+from rotkehlchen.exchanges.kucoin import Kucoin
+from rotkehlchen.exchanges.manager import exchange_connector_class
 from rotkehlchen.exchanges.okx import Okx, OkxEndpoint
 from rotkehlchen.exchanges.poloniex import Poloniex
 from rotkehlchen.exchanges.regions import EXCHANGE_REGIONS, BybitRegion
@@ -148,17 +142,9 @@ def mock_validate_api_key_failure(location: LocationIdentifier) -> _patch:
     )
 
 
-@pytest.mark.skipif(
-    'CI' in os.environ,
-    reason='Dont query all production exchanges when CI runs',
-)
 @pytest.mark.parametrize('number_of_eth_accounts', [0])
 def test_setup_exchange(rotkehlchen_api_server: APIServer) -> None:
-    """Test that setting up an exchange via the api works
-
-    Hits all production exchange servers with a query to make sure that the api key
-    validation error of each exchange is handled properly.
-    """
+    """Check every connector's rejected setup and subsequent successful registrations."""
     # Check that no exchanges are registered
     response = requests.get(api_url_for(rotkehlchen_api_server, 'exchangesresource'))
     assert_proper_response(response)
@@ -168,9 +154,9 @@ def test_setup_exchange(rotkehlchen_api_server: APIServer) -> None:
 
     # First test that if api key validation fails we get an error, for every exchange
     api_key = make_random_uppercasenumeric_string(size=10)
-    api_secret = make_random_uppercasenumeric_string(size=10)
+    api_secret = make_random_uppercasenumeric_string(size=12)  # valid base64 for Kraken
     for location in SUPPORTED_EXCHANGES:
-        data = {
+        data: dict[str, Any] = {
             'connector': str(location),
             'name': f'my_{location!s}',
             'api_key': api_key,
@@ -179,29 +165,23 @@ def test_setup_exchange(rotkehlchen_api_server: APIServer) -> None:
             data['api_secret'] = api_secret
         if location in EXCHANGES_WITH_PASSPHRASE:
             data['passphrase'] = '123'
-        response = requests.put(
-            api_url_for(rotkehlchen_api_server, 'exchangesresource'), json=data,
-        )
+        if location in (LOCATION_BINANCE, LOCATION_BINANCEUS):
+            data['binance_markets'] = ['BTCUSDT']
+        with patch.object(
+            exchange_connector_class(str(location)),
+            'validate_api_key',
+            return_value=ApiKeyCheck(False, 'Exchange rejected the key', FailureCause.AUTH),
+        ) as validate:
+            response = requests.put(
+                api_url_for(rotkehlchen_api_server, 'exchangesresource'), json=data,
+            )
         assert_error_response(
             response=response,
-            contained_in_msg=[
-                'Provided API Key or secret is invalid',
-                'Provided API Key is invalid',
-                'Provided API Key is in invalid Format',
-                'Provided API Secret is invalid',
-                'Provided Gemini API key needs to have "Auditor" permission activated',
-                BITSTAMP_API_KEY_ERROR_CODE_ACTION['API0011'],
-                BITFINEX_API_KEY_ERROR_MESSAGE,
-                KUCOIN_API_KEY_ERROR_CODE[400003],
-                'Error validating API Keys',
-                'ApiKey has invalid value',
-                'Error validating Bitpanda API Key',
-                'CoinEx request at',
-                'Bitvavo request at',
-                '',  # poloniex fails with no error message now
-            ],
+            contained_in_msg='Exchange rejected the key',
             status_code=HTTPStatus.CONFLICT,
         )
+        validate.assert_called_once_with()
+        assert response.json()['cause'] == FailureCause.AUTH.value
     # Make sure that no exchange is registered after that
     rotki = rotkehlchen_api_server.rest_api.rotkehlchen
     assert len(rotki.exchange_manager.connected_exchanges) == 0
@@ -998,6 +978,70 @@ def test_exchange_balances_with_no_exchange_connected(
         status_code=HTTPStatus.CONFLICT,
     )
     assert response.json()['cause'] == FailureCause.NOT_FOUND
+
+
+@pytest.mark.parametrize('number_of_eth_accounts', [0])
+@pytest.mark.parametrize('edit', [False, True])
+@pytest.mark.parametrize('futures', [False, True])
+@pytest.mark.parametrize('secret', ['invalid', 'bad!input', ''])
+def test_kraken_malformed_secret(
+        rotkehlchen_api_server: APIServer,
+        edit: bool,
+        futures: bool,
+        secret: str,
+) -> None:
+    """Reject bad encoding before touching either the live or saved connection."""
+    url = api_url_for(rotkehlchen_api_server, 'exchangesresource')
+    manager = rotkehlchen_api_server.rest_api.rotkehlchen.exchange_manager
+    data = {
+        'connector': 'kraken',
+        'name': 'my_kraken',
+        'api_key': 'original',
+        'api_secret': 'dGVzdA==',
+    }
+    if edit:
+        data.update(kraken_futures_api_key='prior', kraken_futures_api_secret='ZnV0dXJlcw==')
+        with mock_validate_api_key_success(LOCATION_KRAKEN):
+            data = {'identifier': _assert_connection_created(requests.put(url, json=data))}
+
+    with manager.database.conn.read_ctx() as cursor:
+        saved = DBConnections.get_all(cursor)
+        settings = DBConnections.get_settings(cursor, data['identifier']) if edit else {}
+
+    if not futures or secret:
+        data['api_key'] = 'updated'
+    if futures:
+        data.update(kraken_futures_api_key='future', kraken_futures_api_secret=secret)
+    else:
+        data['api_secret'] = secret
+
+    with mock_validate_api_key_success(LOCATION_KRAKEN) as validate:
+        response = (requests.patch if edit else requests.put)(url, json=data)
+    name = 'Kraken Futures' if futures else 'Kraken'
+    assert_error_response(
+        response=response,
+        contained_in_msg=(
+            f'Invalid base64 encoding for the {name} API secret' if secret else
+            f'The {name} API secret cannot be empty'
+        ),
+        status_code=HTTPStatus.CONFLICT,
+    )
+    assert response.json()['cause'] == FailureCause.INVALID_INPUT
+    if secret:
+        assert secret not in response.json()['message']
+    validate.assert_not_called()
+    with manager.database.conn.read_ctx() as cursor:
+        assert DBConnections.get_all(cursor) == saved
+        if edit:
+            assert DBConnections.get_settings(cursor, data['identifier']) == settings
+    if edit:
+        assert isinstance(exchange := manager.get_exchange(data['identifier']), Kraken)
+        assert exchange.api_key == exchange.session.headers['API-Key'] == 'original'
+        assert exchange.secret == b'test'
+        assert exchange.futures_api_key == 'prior'
+        assert exchange.futures_api_secret == b'futures'
+    else:
+        assert len(manager.connected_exchanges) == 0
 
 
 @pytest.mark.parametrize('number_of_eth_accounts', [0])

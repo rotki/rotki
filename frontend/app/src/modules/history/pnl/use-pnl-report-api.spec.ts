@@ -194,13 +194,14 @@ describe('usePnlReportApi', () => {
     }));
 
     const result = await usePnlReportApi().fetchPnlSummary({
+      entryTypes: ['!evm event'],
       fromTimestamp: 1735689600,
       toTimestamp: 1767225599,
     });
     await usePnlReportApi().fetchPnlSummary();
 
     expect(capturedBodies).toEqual([
-      { from_timestamp: 1735689600, to_timestamp: 1767225599 },
+      { entry_types: { behaviour: 'exclude', values: ['evm event'] }, from_timestamp: 1735689600, to_timestamp: 1767225599 },
       {},
     ]);
     expect(result.profitCurrency).toBe('USD');
@@ -261,6 +262,16 @@ describe('usePnlReportApi', () => {
       fromTimestamp: 1767225599,
       toTimestamp: 1735689600,
     })).rejects.toThrow('from_timestamp must be less than or equal to to_timestamp');
+  });
+
+  it('should not send a summary request for an already cancelled period', async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const handler = vi.fn(() => HttpResponse.json({ message: '', result: summaryWireResponse }));
+    server.use(http.post(`${backendUrl}/api/1/history/events/pnl/summary`, handler));
+
+    await expect(usePnlReportApi().fetchPnlSummary({}, controller.signal)).rejects.toBe(controller.signal.reason);
+    expect(handler).not.toHaveBeenCalled();
   });
 
   it('should forward the AbortSignal to api.post', async () => {

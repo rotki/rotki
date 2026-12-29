@@ -10,7 +10,12 @@ from eth_abi import encode as encode_abi
 from web3 import HTTPProvider, Web3
 
 from rotkehlchen.assets.asset import EvmToken
-from rotkehlchen.chain.evm.constants import EVM_ADDRESS_REGEX, LAST_SPAM_TXS_CACHE, SYSTEM_ADDRESS
+from rotkehlchen.chain.evm.constants import (
+    EVM_ADDRESS_REGEX,
+    LAST_SPAM_TXS_CACHE,
+    SYSTEM_ADDRESS,
+    ZERO_ADDRESS,
+)
 from rotkehlchen.chain.evm.contracts import EvmContract
 from rotkehlchen.chain.evm.decoding.constants import (
     ERC20_OR_ERC721_TRANSFER,
@@ -65,7 +70,7 @@ from rotkehlchen.types import (
 from rotkehlchen.utils.misc import address_to_bytes32
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Iterable, Iterator, Sequence
 
     from rotkehlchen.chain.aggregator import ChainsAggregator
     from rotkehlchen.chain.ethereum.manager import EthereumManager
@@ -308,7 +313,7 @@ def test_spam_nft_transfers_are_not_returned(ethereum_inquirer: EthereumInquirer
         )
 
     spam_name = '10,000 USDT (Claim at https://t.ly/claiming)'
-    hashes = [make_evm_tx_hash() for _ in range(14)]
+    hashes = [make_evm_tx_hash() for _ in range(19)]
     entries = [{
         'hash': str(hashes[idx]),
         'timeStamp': str(1700000000 + idx),
@@ -333,6 +338,11 @@ def test_spam_nft_transfers_are_not_returned(ethereum_inquirer: EthereumInquirer
         (11, make_evm_address(), 'Claim reward\nscam.xyz', 'SCAM'),
         (12, make_evm_address(), 'You are invited!\nvisit scam.io\n', 'SCAM'),
         (13, make_evm_address(), 'Claiming now', 'scam.xyz'),
+        (14, make_evm_address(), 'Visit NFT website to claim USDT', ''),
+        (15, make_evm_address(), 'You are eligible for $20,000 USDC', ''),
+        (16, make_evm_address(), 'CLAIM 500M SHIB', ''),
+        (17, whitelisted, 'Visit website to claim USDT', ''),
+        (18, legit, 'Claim 500 points', 'GAME'),
     )]
     with patch.object(ethereum_inquirer.etherscan, '_query', return_value=entries):
         def query(action: TokenTransferAction) -> list[EVMTxHash]:
@@ -341,7 +351,7 @@ def test_spam_nft_transfers_are_not_returned(ethereum_inquirer: EthereumInquirer
                 action=action,
             ) for tx_hash in batch]
 
-        assert query('tokennfttx') == [hashes[0], *hashes[4:8], *hashes[9:11]]
+        assert query('tokennfttx') == [hashes[0], *hashes[4:8], *hashes[9:11], *hashes[17:]]
         assert query('tokentx') == hashes  # ERC20 transfers are not filtered
 
 
@@ -371,7 +381,7 @@ def test_spam_erc1155_transfers_are_not_returned(ethereum_inquirer: EthereumInqu
         )
 
     big, small = '2000000', '200000'
-    hashes = [make_evm_tx_hash() for _ in range(12)]
+    hashes = [make_evm_tx_hash() for _ in range(13)]
     own_hashes = {str(hashes[9])}
     entries = [{
         'hash': str(hashes[idx]),
@@ -396,6 +406,7 @@ def test_spam_erc1155_transfers_are_not_returned(ethereum_inquirer: EthereumInqu
         (9, make_evm_address(), 'airdrop.site', '1', big),  # the user made the transaction
         (10, make_evm_address(), 'My Savings', '1', '10700000'),  # no domain
         (11, make_evm_address(), 'Acclaimed Art by J.K. Reclaim', '1', big),  # initials
+        (12, make_evm_address(), 'Visit link to claim USDT', '1', small),
     )]
     with (
         patch.object(ethereum_inquirer.etherscan, '_query', return_value=entries),
@@ -496,6 +507,25 @@ def test_spam_receipt_batching(
     assert [call.args[0] for call in single.call_args_list] == [hashes[i] for i in single_indices]
 
 
+def _is_spammed_by_erc20(
+        manager: EthereumManager,
+        address: ChecksumEvmAddress,
+        logs: Iterable[dict[str, Any]],
+) -> bool:
+    inquirer = manager.node_inquirer
+    tx_hash = make_evm_tx_hash()
+    with (
+        patch.object(inquirer, 'get_blocknumber_by_time', return_value=1),
+        patch.object(inquirer, 'get_token_transaction_hashes', return_value=[[tx_hash]]),
+        patch.object(inquirer, 'get_transaction_receipt', return_value={'logs': logs}),
+    ):
+        return manager.transactions._has_only_spam_transfers(
+            address=address,
+            action='tokentx',
+            end_ts=Timestamp(1700000000),
+        )
+
+
 @pytest.mark.parametrize(('token_transfers', 'only_spam'), [
     (0, True),
     (MULTISEND_SPAM_THRESHOLD, False),
@@ -507,24 +537,60 @@ def test_spam_check_ignores_eip7708_logs(
         only_spam: bool,
 ) -> None:
     """ETH logs neither establish token activity nor count towards the multisend threshold."""
-    inquirer = ethereum_manager.node_inquirer
     transfer = _erc20_transfer_log(address := make_evm_address())
     system_log = dict(transfer, address=str(SYSTEM_ADDRESS).lower())
     logs = iter([transfer] * token_transfers + [system_log])
-    tx_hash = make_evm_tx_hash()
-    with (
-        patch.object(inquirer, 'get_blocknumber_by_time', return_value=1),
-        patch.object(inquirer, 'get_token_transaction_hashes', return_value=[[tx_hash]]),
-        patch.object(inquirer, 'get_transaction_receipt', return_value={'logs': logs}),
-    ):
-        assert ethereum_manager.transactions._has_only_spam_transfers(
-            address=address,
-            action='tokentx',
-            end_ts=Timestamp(1700000000),
-        ) is only_spam
+    assert _is_spammed_by_erc20(ethereum_manager, address, logs) is only_spam
 
     # Once the threshold is exceeded the rest of the receipt should stay unread.
     assert list(logs) == ([system_log] if token_transfers > MULTISEND_SPAM_THRESHOLD else [])
+
+
+@pytest.mark.parametrize('nft', [False, True])
+def test_spam_check_ignores_other_wallets(ethereum_manager: EthereumManager, nft: bool) -> None:
+    """An ignored ERC20 and another wallet's transfer do not establish activity."""
+    inquirer = ethereum_manager.node_inquirer
+    ignored = _erc20_transfer_log(account := make_evm_address())
+    other = _erc20_transfer_log(make_evm_address())
+    if nft:
+        other['topics'].append('0x' + address_to_bytes32(account).hex())
+
+    with inquirer.database.user_write() as cursor:
+        inquirer.database.ignore_multiple_assets(cursor, [f'eip155:1/erc20:{ignored["address"]}'])
+
+    assert _is_spammed_by_erc20(ethereum_manager, account, [ignored, other]) is True
+
+
+@pytest.mark.parametrize(('count', 'spam'), [
+    (MULTISEND_SPAM_THRESHOLD, False),
+    (MULTISEND_SPAM_THRESHOLD + 1, True),
+])
+def test_spam_check_mixed_transfers(
+        ethereum_manager: EthereumManager,
+        count: int,
+        spam: bool,
+) -> None:
+    """Only ERC20 transfers count towards the ERC20 threshold, even if ours is last."""
+    transfer = _erc20_transfer_log(account := make_evm_address())
+    other = _erc20_transfer_log(make_evm_address())
+    other['address'] = transfer['address']
+    nft = _erc20_transfer_log(make_evm_address())
+    nft['topics'].append('0x' + '00' * 32)
+    logs = [nft, *([other] * (count - 1)), transfer, nft]
+    assert _is_spammed_by_erc20(ethereum_manager, account, logs) is spam
+
+
+def test_spam_check_invalid_single_topic(ethereum_inquirer: EthereumInquirer) -> None:
+    """A malformed individual receipt must be retried before recording the scan."""
+    transfer = _erc20_transfer_log(make_evm_address())
+    transfer['topics'][2] = None
+    with (
+        patch.object(
+            ethereum_inquirer, '_get_transaction_receipt', return_value={'logs': [transfer]},
+        ),
+        pytest.raises(RemoteError, match='Invalid or removed log'),
+    ):
+        ethereum_inquirer._get_spam_check_receipt(None, make_evm_tx_hash(), True)
 
 
 def test_spam_receipt_batch_nft_topics() -> None:
@@ -905,18 +971,28 @@ def _is_spammed_by_nft(
         nft_address: ChecksumEvmAddress,
         collectible_id: int = 1,
         transfers_num: int = 1,
+        other_transfer: bool = False,
+        same_recipient: bool = False,
 ) -> bool:
     """Check an address whose only activity is a transaction with the given NFT transfers"""
+    account = make_evm_address()
     receipt = {'logs': [{
-        'topics': ['0x' + ERC20_OR_ERC721_TRANSFER.hex(), '0x0', '0x0', hex(collectible_id)],
+        'topics': [
+            '0x' + ERC20_OR_ERC721_TRANSFER.hex(),
+            '0x' + '00' * 32,
+            '0x' + address_to_bytes32(account if same_recipient or i == 0 else make_evm_address()).hex(),  # noqa: E501
+            f'0x{collectible_id + i:064x}',
+        ],
         'address': nft_address,
-    }] * transfers_num}
+    } for i in reversed(range(transfers_num))]}
+    if other_transfer:
+        receipt['logs'].append(_erc20_transfer_log(make_evm_address()))
     with (
         patch.object(manager.node_inquirer, 'get_blocknumber_by_time', return_value=1),
         patch.object(manager.node_inquirer, 'get_transaction_receipt', return_value=receipt),
         patch.object(manager.node_inquirer, 'get_token_transaction_hashes', side_effect=lambda action, **kwargs: iter([[make_evm_tx_hash()] if action == 'tokennfttx' else []])),  # noqa: E501
     ):
-        return manager.transactions.address_has_been_spammed(make_evm_address())
+        return manager.transactions.address_has_been_spammed(account)
 
 
 def _is_spammed_by_erc1155(
@@ -925,25 +1001,30 @@ def _is_spammed_by_erc1155(
         recipients: int | Sequence[int] = 1,
         other_contract_recipients: int = 0,
         token_id: int = 1,
+        burn: bool = False,
 ) -> bool:
     """Check an address whose only activity is transactions sending ERC1155 tokens of the
     contract to the given number of recipients, one transaction per number, and of another
     contract to others"""
-    def make_log(address: ChecksumEvmAddress) -> dict[str, Any]:
+    account = make_evm_address()
+
+    def make_log(address: ChecksumEvmAddress, recipient: ChecksumEvmAddress) -> dict[str, Any]:
         return {
             'data': '0x' + encode_abi(['uint256', 'uint256'], [token_id, 1]).hex(),
             'topics': [
                 '0x' + ERC1155_TRANSFER_SINGLE.hex(),
                 '0x' + '00' * 32,
                 '0x' + '00' * 32,
-                '0x' + address_to_bytes32(make_evm_address()).hex(),
+                '0x' + address_to_bytes32(recipient).hex(),
             ],
             'address': address.lower(),  # nodes return lowercase addresses
         }
 
     receipts = {make_evm_tx_hash(): {'logs': [
-        make_log(contract) for _ in range(count)
-    ] + [make_log(make_evm_address()) for _ in range(other_contract_recipients)]} for count in (
+        make_log(contract, account if i == 0 else make_evm_address()) for i in range(count)
+    ] + ([make_log(contract, ZERO_ADDRESS)] if burn else []) + [
+        make_log(make_evm_address(), make_evm_address()) for _ in range(other_contract_recipients)
+    ]} for count in (
         [recipients] if isinstance(recipients, int) else recipients
     )}
     with (
@@ -951,7 +1032,25 @@ def _is_spammed_by_erc1155(
         patch.object(manager.node_inquirer, 'get_transaction_receipt', side_effect=lambda tx_hash, **_: receipts[tx_hash]),  # noqa: E501
         patch.object(manager.node_inquirer, 'get_token_transaction_hashes', side_effect=lambda action, **kwargs: iter([list(receipts) if action == 'token1155tx' else []])),  # noqa: E501
     ):
-        return manager.transactions.address_has_been_spammed(make_evm_address())
+        return manager.transactions.address_has_been_spammed(account)
+
+
+def test_nft_activity_counts_distinct_recipients(ethereum_manager: EthereumManager) -> None:
+    """A repeated recipient, a transfer of another asset and a burn do not make a mass airdrop."""
+    assert _is_spammed_by_nft(
+        ethereum_manager, make_evm_address(), transfers_num=MULTISEND_SPAM_THRESHOLD + 1,
+        same_recipient=True,
+    ) is False
+    assert _is_spammed_by_nft(
+        ethereum_manager, make_evm_address(), transfers_num=MULTISEND_SPAM_THRESHOLD,
+        other_transfer=True,
+    ) is False
+
+
+def test_erc1155_activity_excludes_burns(ethereum_manager: EthereumManager) -> None:
+    assert _is_spammed_by_erc1155(
+        ethereum_manager, make_evm_address(), recipients=MULTISEND_SPAM_THRESHOLD, burn=True,
+    ) is False
 
 
 def test_erc1155_tokens_make_an_address_active(ethereum_manager: EthereumManager) -> None:
@@ -964,6 +1063,9 @@ def test_erc1155_tokens_make_an_address_active(ethereum_manager: EthereumManager
     with database.user_write() as write_cursor:
         database.ignore_multiple_assets(write_cursor, [f'eip155:1/erc1155:{contract}/7'])
     assert _is_spammed_by_erc1155(ethereum_manager, contract, token_id=7) is True
+    assert _is_spammed_by_erc1155(
+        ethereum_manager, contract, token_id=7, other_contract_recipients=1,
+    ) is True
     assert _is_spammed_by_erc1155(ethereum_manager, contract, recipients=MULTISEND_SPAM_THRESHOLD) is False  # noqa: E501
     assert _is_spammed_by_erc1155(ethereum_manager, contract, recipients=MULTISEND_SPAM_THRESHOLD + 1) is True  # noqa: E501
     assert _is_spammed_by_erc1155(  # recipients of other contracts don't count
@@ -1007,6 +1109,9 @@ def test_nfts_make_an_address_active(ethereum_manager: EthereumManager) -> None:
         database.ignore_multiple_assets(write_cursor, [f'eip155:1/erc721:{nft_address}/7'])
 
     assert _is_spammed_by_nft(ethereum_manager, nft_address, collectible_id=7) is True
+    assert _is_spammed_by_nft(
+        ethereum_manager, nft_address, collectible_id=7, other_transfer=True,
+    ) is True
     assert _is_spammed_by_nft(ethereum_manager, nft_address, collectible_id=8) is False
     assert _is_spammed_by_nft(ethereum_manager, nft_address, transfers_num=50) is False
     assert _is_spammed_by_nft(ethereum_manager, nft_address, transfers_num=51) is True

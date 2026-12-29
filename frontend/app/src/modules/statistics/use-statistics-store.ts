@@ -12,6 +12,7 @@ import { isCollectible } from '@/modules/assets/nft-utils';
 import { usePriceUtils } from '@/modules/assets/prices/use-price-utils';
 import { useAggregatedBalances } from '@/modules/balances/use-aggregated-balances';
 import { millisecondsToSeconds } from '@/modules/core/common/data/date';
+import { computeNetValueDelta, netValueChangePercent, type NetValueDeltaResult } from '@/modules/dashboard/graph/net-value-stats';
 import { useSetting } from '@/modules/settings/use-setting';
 import { isFallbackQuality } from '@/modules/statistics/pricing/price-series';
 
@@ -86,21 +87,12 @@ export const useStatisticsStore = defineStore('statistics', () => {
 
   const scrambleEnabled = logicOr(scrambleData, logicNot(shouldShowAmount));
 
-  const balanceDelta = computed<BigNumber>(() => {
+  const change = computed<NetValueDeltaResult>(() => {
     const selectedTimeframe = get(timeframe);
     const allTimeframes = timeframes((unit, amount) => dayjs().subtract(amount, unit).startOf(TimeUnit.DAY).unix());
     const startingDate = allTimeframes[selectedTimeframe].startingDate();
-    const data = getNetValue(startingDate).data;
-    let start = data[0];
-    if (start?.isZero()) {
-      for (let i = 1; i < data.length; i++) {
-        if (data[i].gt(0)) {
-          start = data[i];
-          break;
-        }
-      }
-    }
-    return get(totalNetWorth).minus(start ?? Zero);
+    const { data, times } = getNetValue(startingDate);
+    return computeNetValueDelta(data, times, get(totalNetWorth));
   });
 
   const scrambledNetWorth = useNumberScrambler({
@@ -112,19 +104,13 @@ export const useStatisticsStore = defineStore('statistics', () => {
   const scrambledBalanceDelta = useNumberScrambler({
     enabled: scrambleEnabled,
     multiplier: scrambleMultiplier,
-    value: balanceDelta,
+    value: computed<BigNumber>(() => get(change).balanceDelta),
   });
 
   const overall = computed<Overall>(() => {
     const currency = get(currencySymbol);
     const selectedTimeframe = get(timeframe);
-    const delta = get(balanceDelta);
-
-    const percentage = ((): string => {
-      const starting = get(totalNetWorth).minus(delta);
-      const pct = delta.div(starting).multipliedBy(100);
-      return pct.isFinite() ? pct.toFormat(2) : '-';
-    })();
+    const delta = get(change).balanceDelta;
 
     let up: boolean | undefined;
     if (delta.isGreaterThan(0))
@@ -139,7 +125,7 @@ export const useStatisticsStore = defineStore('statistics', () => {
       currency,
       delta: get(scrambledBalanceDelta).toFormat(floatPrecision, rounding),
       netWorth: get(scrambledNetWorth).toFormat(floatPrecision, rounding),
-      percentage,
+      percentage: netValueChangePercent(get(change)),
       period: selectedTimeframe,
       up,
     };

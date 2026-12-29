@@ -14,7 +14,7 @@ import { usePriceSeriesStore } from '@/modules/statistics/pricing/use-price-seri
 
 interface UseBackfillRequestsReturn {
   /** Runs one request and files its prices and its days without one. */
-  readonly runRequest: (request: BackfillRequest) => Promise<RequestResult>;
+  readonly runRequest: (request: BackfillRequest, current?: () => boolean) => Promise<RequestResult>;
   /** Cancels every backfill request in flight. */
   readonly cancelAll: () => void;
   /**
@@ -219,16 +219,21 @@ export function useBackfillRequests(): UseBackfillRequestsReturn {
     set(givenUp, new Map());
   }
 
-  async function runRequest(request: BackfillRequest): Promise<RequestResult> {
+  async function runRequest(request: BackfillRequest, current?: () => boolean): Promise<RequestResult> {
     const currency = get(currencySymbol);
+    const revision = store.dailyRevision;
     const outcome = await submitBackfill(request);
-    if (get(currencySymbol) !== currency)
+    if (get(currencySymbol) !== currency || (request.sameDay && revision !== store.dailyRevision) || current?.() === false)
       return 'stale';
     const result = classifyOutcome(outcome);
     pipe(
       outcome,
       tap((response) => {
-        store.addPrices(request.asset, Object.entries(response.prices).map(([time, price]) => ({ price, time: Number(time) })));
+        const points = Object.entries(response.prices).map(([time, price]) => ({ price, time: Number(time) }));
+        if (request.sameDay)
+          store.addBackfilledDailyPrices(request.asset, points);
+        else
+          store.addPrices(request.asset, points);
         recordFailures(request.asset, response);
       }),
       tapError((error) => {

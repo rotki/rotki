@@ -35,6 +35,7 @@ from rotkehlchen.chain.binance_sc.manager import BinanceSCManager
 from rotkehlchen.chain.binance_sc.node_inquirer import BinanceSCInquirer
 from rotkehlchen.chain.bitcoin.bch.manager import BitcoinCashManager
 from rotkehlchen.chain.bitcoin.btc.manager import BitcoinManager
+from rotkehlchen.chain.decoding.decoder import decoding_lock
 from rotkehlchen.chain.dogecoin.manager import DogecoinManager
 from rotkehlchen.chain.ethereum.manager import EthereumManager
 from rotkehlchen.chain.ethereum.node_inquirer import EthereumInquirer
@@ -173,6 +174,7 @@ if TYPE_CHECKING:
     from rotkehlchen.errors.cause import FailureCause
     from rotkehlchen.exchanges.kraken import KrakenAccountType
     from rotkehlchen.exchanges.regions import ExchangeRegion
+    from rotkehlchen.types import SolanaAddress
 
 logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
@@ -195,6 +197,7 @@ class Rotkehlchen:
         # authenticate or premium server temporarily offline
         self.premium: Premium | None = None
         self.user_is_logged_in: bool = False
+        self._settings_lock = threading.Lock()
 
         self.args = args
         if self.args.data_dir is None:
@@ -1209,6 +1212,14 @@ class Rotkehlchen:
                 stack.enter_context(evm_manager.transactions.missing_receipts_lock)
                 if hasattr(evm_manager.transactions_decoder, 'undecoded_tx_query_lock'):
                     stack.enter_context(evm_manager.transactions_decoder.undecoded_tx_query_lock)
+            elif blockchain == SupportedBlockchain.SOLANA:
+                solana = self.chains_aggregator.solana
+                for address in sorted(set(cast('list[SolanaAddress]', accounts))):
+                    stack.enter_context(solana.transactions.address_tx_lock(address))
+                stack.enter_context(decoding_lock(
+                    solana.transactions_decoder.undecoded_tx_query_lock,
+                ))
+
             write_cursor = stack.enter_context(self.data.db.user_write())
             self.chains_aggregator.remove_single_blockchain_accounts(
                 write_cursor=write_cursor,
@@ -1530,8 +1541,22 @@ class Rotkehlchen:
         """Tries to set new settings. Returns True in success or False with message if error
 
         May raise:
+        - InputError if the holding period settings conflict
         - RemoteError if a node or service the settings point at could not be connected to
         """
+        # Keep the effective settings stable from validation through runtime updates and
+        # commit. Holding a DB write transaction during RPC validation would block other work.
+        with self._settings_lock:
+            return self._apply_settings(settings)
+
+    def _apply_settings(self, settings: ModifiableDBSettings) -> tuple[bool, str]:
+        if (
+            settings.holding_period_enabled is not None or
+            settings.taxfree_after_period is not None
+        ):
+            with self.data.db.conn.read_ctx() as cursor:
+                settings.validate_holding_periods(self.data.db.get_settings(cursor))
+
         # TODO: https://github.com/orgs/rotki/projects/11?pane=issue&itemId=52425560
         # For those rpc endpoints improve the logic and make it similar to EVM rpc endpoints
         if settings.ksm_rpc_endpoint is not None:

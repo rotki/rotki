@@ -465,6 +465,19 @@
       "hints": {
         "negative_balance_dust_threshold": "Set to 0 to disable. Accepts decimals or scientific notation (e.g. 1e-18)."
       },
+      "holding_period": {
+        "days": "Days",
+        "description": "Classify each lot by how long you held it, using UTC dates. Both short-term and long-term gains remain taxable.",
+        "disable_exemption": "Turn off the tax-free period above to separate gains by holding period.",
+        "disable_split": "Turn off the short-term and long-term split below to use a tax-free period.",
+        "invalid": "Enter a whole number between 1 and 36,500.",
+        "length": "Long-term after",
+        "months": "Months",
+        "title": "Capital gains by holding period",
+        "toggle": "Separate short-term and long-term gains",
+        "unit": "Unit",
+        "years": "Years"
+      },
       "labels": {
         "cost_basis_method": "Cost basis method",
         "eth_staking_taxable_after_withdrawal_enabled": "Leave ETH staking events out of accounting until withdrawals were enabled",
@@ -1199,10 +1212,11 @@
     "paste": "Copy this prompt into your connected AI assistant. Your MCP privacy settings control what it can retrieve.",
     "pnl_drivers": "What drove my gains and losses?",
     "pnl_drivers_hint": "Ask your AI assistant which assets and months contributed most to your realized PnL.",
-    "pnl_drivers_prompt": "Call get_realized_pnl with these period arguments (inclusive Unix seconds, omitted bounds are open) {period}. Check readiness first and flag incomplete results. Compare the totals with breakdowns by asset and by month separately. Explain the largest gains and losses, separating taxable and tax-free amounts. Do not add the two breakdowns together.",
+    "pnl_drivers_prompt": "Call get_realized_pnl with these filters (inclusive Unix seconds, omitted bounds are open) {period}. Check readiness first and flag incomplete results. Compare the totals with breakdowns by asset and by month separately. Explain the largest gains and losses, separating taxable and tax-free amounts. Do not add the two breakdowns together.",
+    "pnl_filters_unsupported": "The AI assistant can only match dates, asset and location. Remove the other filters to create a prompt for this report.",
     "pnl_readiness": "Can I trust this report?",
     "pnl_readiness_hint": "Ask your AI assistant what could affect these figures and what to review first.",
-    "pnl_readiness_prompt": "Call get_realized_pnl with these period arguments (inclusive Unix seconds, omitted bounds are open) {period}. Check report readiness, stale data, unpriced events and missing rules. Use list_data_issues and explain_data_issue to identify problems affecting this period, including earlier acquisitions that affect cost basis. Separate confirmed blockers from possible effects and prioritize what to review in rotki. Include issue links.",
+    "pnl_readiness_prompt": "Call get_realized_pnl with these filters (inclusive Unix seconds, omitted bounds are open) {period}. Check report readiness, stale data, unpriced events and missing rules. Use list_data_issues and explain_data_issue to identify problems affecting this period, including earlier acquisitions that affect cost basis. Separate confirmed blockers from possible effects and prioritize what to review in rotki. Include issue links.",
     "premium": "Connecting an assistant requires a plan with MCP access. Here is what you could ask.",
     "price": "Identify the affected events and date, and explain how to check the price source in rotki.",
     "prompt_label": "Prompt for your AI assistant",
@@ -3217,6 +3231,7 @@
     "visible_columns": "Visible columns"
   },
   "data_issues": {
+    "accrued_interest": "({amount} interest)",
     "action": {
       "dismiss": {
         "confirm": {
@@ -3284,6 +3299,7 @@
     },
     "description": {
       "current_balance_mismatch": "rotki's calculated {asset} balance ({derived}) doesn't match the actual on-chain balance ({observed}), a difference of {delta}. Some {asset} transactions are probably missing or were recorded incorrectly.",
+      "current_balance_mismatch_with_interest": "rotki's calculated {asset} balance ({derived}, plus {accruedInterest} accrued interest) doesn't match the actual on-chain balance ({observed}), a difference of {delta}. Some {asset} transactions are probably missing or were recorded incorrectly.",
       "incomplete_swap_ignored_action": "Part of this swap group was ignored individually, leaving the remaining leg incomplete. Ignore the whole group, edit the event, or process the surviving leg standalone.",
       "incomplete_swap_ignored_asset": "This swap includes ignored asset {asset}, leaving the swap incomplete. Unignore the asset, ignore the whole swap group, or process the surviving leg standalone.",
       "incomplete_swap_missing_leg": "This swap is missing a counterpart spend or receive leg. Edit the event to add the missing leg, ignore the group, or process the surviving leg standalone.",
@@ -3487,6 +3503,7 @@
       "cost_basis_relationship": "Several issues in the same account and asset may share the same missing history.",
       "description_all_time": "Realized PnL · All time",
       "description_range": "Realized PnL · {range}",
+      "filtered": "Report filters applied",
       "issues": "{count} matching report issue | {count} matching report issues",
       "prices": "{count} matching price issue | {count} matching price issues",
       "profile_open": "{count} open issue across this profile | {count} open issues across this profile",
@@ -3604,10 +3621,15 @@
         "exchange": "Exchange balances are not compared with on-chain queries.",
         "history_not_synced": "Waiting for this account's transactions to finish syncing.",
         "history_pending_decoding": "Waiting for transaction decoding.",
+        "interest_anchor_unavailable": "The latest event has no on-chain interest index, so accrued interest cannot be calculated.",
+        "interest_index_missing": "Refresh balances to capture the latest interest index, then check again.",
         "matches": "The last observed balance matches the balance from your history.",
+        "matches_with_interest": "The last observed balance matches your history after accounting for accrued interest.",
         "mismatch_higher": "On-chain balance is higher than your history explains. An incoming event may be missing.",
+        "mismatch_higher_with_interest": "The on-chain balance is higher than expected after interest. An incoming transfer may be missing.",
         "mismatch_history_free": "Held on chain with no events explaining this balance. Sync or review the account history.",
         "mismatch_lower": "Less on chain than your history says. An outgoing transfer may be missing.",
+        "mismatch_lower_with_interest": "The on-chain balance is lower than expected after interest. An outgoing transfer may be missing.",
         "never_compared": "This balance has not been compared yet.",
         "non_evm_chain": "Balances on this chain are not compared yet.",
         "observation_missing": "No on-chain balance observation is available yet.",
@@ -3615,7 +3637,7 @@
         "observation_superseded": "A newer on-chain balance is available; this balance waits for a new comparison.",
         "protocol_bucket": "Protocol positions are not compared with wallet balances yet.",
         "queries_disabled": "On-chain balance queries are disabled in the settings.",
-        "rebasing": "Rebasing token: its balance changes without events, so it is not compared.",
+        "rebasing": "This balance can change without a recorded event, so rotki cannot compare it directly.",
         "result_expired": "The last comparison has expired. Refresh balances to compare again.",
         "unknown_not_compared": "This balance is not checked.",
         "unknown_pending": "This balance cannot be compared yet.",
@@ -5133,6 +5155,18 @@
       "title": "Total value on {date}"
     }
   },
+  "historical_net_worth": {
+    "failed": "Could not retrieve all prices. Try again or enter them manually.",
+    "fetch": "Fetch {count} price | Fetch {count} prices",
+    "graphs": "Overview",
+    "manual": "Enter manually",
+    "missing": "The chart excludes 1 asset on days without a price. | The chart excludes {count} assets on days without a price.",
+    "privacy": "Fetching prices shares the selected asset and dates with your price sources. You can also enter prices locally.",
+    "rate_limited": "A price source has limited requests. Try again later.",
+    "review": "Review missing prices",
+    "title": "Net worth from history",
+    "unavailable": "Some dates still have no price. You can enter those prices manually."
+  },
   "history": {
     "annual_close": {
       "add_mapping": "Map an asset",
@@ -5493,6 +5527,7 @@
       },
       "empty": {
         "description": "Under the current accounting rules, this report shows no taxable disposals, income, or deductible fees. Review your rules or choose another period.",
+        "filtered": "No realized PnL matches these filters",
         "inspect_events": "Inspect events",
         "processing_description": "Cost basis is being calculated from your oldest event forward. The figures for this period appear once the calculation finishes.",
         "processing_title": "This period is not calculated yet",
@@ -5567,6 +5602,17 @@
         "stale_title": "Cost basis needs reprocessing",
         "unpriced_events": "event without a price, its gain or loss is not counted | events without a price, their gains or losses are not counted",
         "unruled_events": "event without an accounting rule, counted as 0 | events without an accounting rule, counted as 0"
+      },
+      "holding_period": {
+        "days": "{count} day | {count} days",
+        "description": "Lots held for more than {threshold} are long-term, based on UTC dates. Figures cover priced disposals before expense deductions.",
+        "long_term": "Long-term",
+        "months": "{count} month | {count} months",
+        "short_term": "Short-term",
+        "term": "Holding period",
+        "title": "Capital gains by holding period",
+        "unclassified": "Unclassified",
+        "years": "{count} year | {count} years"
       },
       "insights": {
         "bar_aria_label": "{label}: {amount}",
@@ -5668,6 +5714,11 @@
           "taxable": "Taxable"
         },
         "unruled_note": "(1 event in period had no matching rule and realized 0) | ({count} events in period had no matching rule and realized 0)"
+      },
+      "spending": {
+        "no_prices": "No prices are available for these spends.",
+        "title": "Spending and fees",
+        "unpriced": "The total excludes 1 spend without a price. | The total excludes {count} spends without prices."
       },
       "transfers": {
         "description": "Receives and sends without a more specific type follow the default accounting rules and count as income, disposals, or expenses. If some are transfers to accounts you own but do not track, edit those events before sharing the report.",
@@ -6002,7 +6053,7 @@
       "open_account": "Open this account on {explorer}",
       "pending": "1 transaction is saved but still needs decoding. | {count} transactions are saved but still need decoding.",
       "pending_hashes": "Transactions awaiting decoding",
-      "protected": "1 transaction has edited or matched events. rotki kept them unchanged. | {count} transactions have edited or matched events. rotki kept them unchanged.",
+      "protected": "1 transaction has edits, matches or event-specific accounting rules. rotki saved the new data and kept the existing events unchanged. | {count} transactions have edits, matches or event-specific accounting rules. rotki saved the new data and kept the existing events unchanged.",
       "protected_hashes": "Preserved transaction hashes",
       "replace": "Replace files",
       "retry": "Retry import",
@@ -6749,7 +6800,12 @@
   "net_worth_chart": {
     "current_balance": "Current balance",
     "estimated_at": "Estimated with the {date} exchange rate",
-    "estimated_today": "Estimated with today's exchange rate"
+    "estimated_today": "Estimated with today's exchange rate",
+    "history_coverage": "Based on history events. Excludes collectibles and manual balances. Debt may exclude interest accrued between events.",
+    "history_empty": "No historical balances for this period.",
+    "history_incomplete": "Some events are missing or still being processed. Balances may change.",
+    "history_unpriced": "No prices available for this period.",
+    "partial_value": "Excludes unpriced assets"
   },
   "nft_balance_table": {
     "column": {
@@ -6757,6 +6813,7 @@
       "price_in_asset": "Price in asset"
     },
     "hidden_hint": "Image is hidden for safety reason, you can manage it in NFT setting.",
+    "metadata_blocked": "Details blocked. Review in gallery",
     "open_page": "Open the NFT balances page",
     "price_source": {
       "floor": "Collection floor",
@@ -6803,9 +6860,11 @@
     "media": {
       "blocked": "Waiting for you to allow {domain}"
     },
+    "metadata_unavailable": "NFT details are still unavailable.",
     "no_price": "No price",
     "per_page": "NFTs per page",
     "refresh_tooltip": "Reload NFTs",
+    "retry_metadata": "Retry NFT details",
     "select_account": "Select account",
     "sort": {
       "by": "Sort by",

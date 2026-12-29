@@ -106,8 +106,9 @@ def load_quotes(keys: set[tuple[str, int]], prices: list[dict[str, Any]]) -> Quo
                 if len(parts := observations[i]) == 2:
                     native, rate = parts
                     source = (
-                        f'{source} ({native.price} USD) converted with {rate.source.serialize()} '
-                        f'at {rate.timestamp} ({rate.price} EUR/USD)'
+                        f'{source} ({native.price} {native.to_asset.identifier}) converted '
+                        f'with {rate.source.serialize()} '
+                        f'at {rate.timestamp} ({rate.price} EUR/{native.to_asset.identifier})'
                     )
                 quotes[key] = Quote(price.price, source)
     return quotes

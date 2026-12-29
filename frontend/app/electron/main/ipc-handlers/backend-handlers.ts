@@ -10,6 +10,7 @@ interface BackendHandlersCallbacks {
 export class BackendHandlers {
   private callbacks: BackendHandlersCallbacks | null = null;
   private restarting = false;
+  private startup?: Promise<boolean>;
 
   private get requireCallbacks(): BackendHandlersCallbacks {
     const callbacks = this.callbacks;
@@ -23,26 +24,36 @@ export class BackendHandlers {
     this.callbacks = callbacks;
   }
 
-  restartBackend = async (options: Partial<BackendOptions>): Promise<boolean> => {
-    this.logger.info(`Restarting backend with options: ${JSON.stringify(options)}`);
+  /** A replacement renderer may arrive before, during or after the initial startup IPC. */
+  restartBackend = async (options: Partial<BackendOptions>, recovering = false): Promise<boolean> => {
+    if (recovering && this.startup)
+      return this.startup;
 
-    let success = false;
+    if (this.restarting)
+      return false;
 
-    if (!this.restarting) {
-      this.restarting = true;
-      try {
-        this.logger.info('Starting backend process');
-        await this.requireCallbacks.restartSubprocesses(options);
-        success = true;
-      }
-      catch (error: any) {
-        this.logger.error(error);
-      }
-      finally {
-        this.restarting = false;
-      }
-    }
-
+    this.startup = this.start(options);
+    const success = await this.startup;
+    if (!success)
+      this.startup = undefined;
     return success;
   };
+
+  private async start(options: Partial<BackendOptions>): Promise<boolean> {
+    this.logger.info(`Restarting backend with options: ${JSON.stringify(options)}`);
+
+    this.restarting = true;
+    try {
+      this.logger.info('Starting backend process');
+      await this.requireCallbacks.restartSubprocesses(options);
+      return true;
+    }
+    catch (error: unknown) {
+      this.logger.error(error);
+      return false;
+    }
+    finally {
+      this.restarting = false;
+    }
+  }
 }

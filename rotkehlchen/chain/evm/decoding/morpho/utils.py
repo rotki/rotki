@@ -1,137 +1,99 @@
 import logging
-from json import JSONDecodeError
-from typing import TYPE_CHECKING, Any, Final
+from http import HTTPStatus
+from typing import TYPE_CHECKING, Final
 
 import requests
 
-from rotkehlchen.chain.evm.decoding.morpho.constants import CPT_MORPHO, MORPHO_VAULT_ABI
+from rotkehlchen.chain.evm.constants import ZERO_ADDRESS
+from rotkehlchen.chain.evm.decoding.morpho.constants import (
+    MORPHO_VAULT_ABI,
+    VAULT_V1_FACTORIES,
+    VAULT_V2_FACTORIES,
+)
 from rotkehlchen.chain.evm.decoding.utils import get_vault_price
-from rotkehlchen.chain.evm.utils import maybe_notify_cache_query_status
 from rotkehlchen.constants import EXP18_INT
 from rotkehlchen.db.settings import CachedSettings
+from rotkehlchen.errors.cause import FailureCause
+from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.errors.serialization import DeserializationError
-from rotkehlchen.globaldb.cache import (
-    globaldb_set_general_cache_values,
-    globaldb_update_cache_last_ts,
-)
+from rotkehlchen.globaldb.cache import globaldb_set_general_cache_values
 from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.serialization.deserialize import deserialize_evm_address
-from rotkehlchen.types import (
-    CacheType,
-    ChainID,
-    Price,
-    Timestamp,
-)
+from rotkehlchen.types import CacheType, ChainID, ChecksumEvmAddress, Price
+from rotkehlchen.utils.misc import address_to_bytes32, bytes_to_address
 
 if TYPE_CHECKING:
     from rotkehlchen.assets.asset import EvmToken
     from rotkehlchen.chain.evm.node_inquirer import EvmNodeInquirer
     from rotkehlchen.inquirer import Inquirer
-    from rotkehlchen.user_messages import MessagesAggregator
 
 logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
 
-MORPHO_BLUE_API: Final = 'https://blue-api.morpho.org/graphql'
 MORPHO_REWARDS_API: Final = 'https://rewards.morpho.org/v1/programs'
-VAULT_QUERY_PAGE_SIZE: Final = 200
-VAULT_QUERY: Final = 'items {address symbol name asset {address symbol name decimals} chain {id}}'
-VAULT_QUERY_FIELDS: Final = ('vaults', 'vaultV2s')
 
 
-def _query_morpho_vaults_api(chain_id: ChainID) -> list[dict[str, Any]] | None:
-    """Query morpho vaults from the morpho blue api.
-    Returns vault list or None if there was an error."""
-    all_vaults: list[dict[str, Any]] = []
-    for query_field in VAULT_QUERY_FIELDS:
-        offset = 0
-        while True:
-            try:
-                response_data = requests.post(
-                    url=MORPHO_BLUE_API,
-                    json={'query': f'query {{ {query_field}(first:{VAULT_QUERY_PAGE_SIZE} skip:{offset} where:{{chainId_in:[{chain_id.value}]}}) {{ {VAULT_QUERY} }} }}'},  # noqa: E501
-                    headers={'Content-Type': 'application/json'},
-                    timeout=CachedSettings().get_timeout_tuple(),
-                )
-                vault_list = response_data.json()['data'][query_field]['items']
-                all_vaults.extend(vault_list)
-                offset += VAULT_QUERY_PAGE_SIZE
-                if len(vault_list) < VAULT_QUERY_PAGE_SIZE:
-                    break  # no more vaults to retrieve
+def query_morpho_vault_asset(
+        evm_inquirer: EvmNodeInquirer,
+        address: ChecksumEvmAddress,
+        is_v2: bool,
+) -> ChecksumEvmAddress | None:
+    """Return the underlying asset only for a vault deployed by an official factory.
+    Raise RemoteError on an inconclusive check so the caller can retry.
+    """
+    factories: tuple[ChecksumEvmAddress, ...]
+    if is_v2:
+        if (factory := VAULT_V2_FACTORIES.get(evm_inquirer.chain_id)) is None:
+            return None
 
-            except (requests.RequestException, JSONDecodeError, TypeError, KeyError) as e:
-                error = f'missing key {e!s}' if isinstance(e, KeyError) else f'{e!s}'
-                log.error(f'Failed to retrieve Morpho vaults from api field {query_field} due to {error}')  # noqa: E501
-                return None
+        factories = (factory,)
+        selector = '0x5edec50d'  # isVaultV2(address)
+    else:
+        factories = VAULT_V1_FACTORIES[evm_inquirer.chain_id]
+        selector = '0x29b5352c'  # isMetaMorpho(address)
 
-    return all_vaults
+    calldata = selector + address_to_bytes32(address).hex()
+    calls = [(factory, calldata) for factory in factories]
+    calls.append((address, '0x38d52e0f'))  # asset()
+    results = evm_inquirer.multicall_2(calls=calls, require_success=False)
+    if len(results) != len(factories) + 1:
+        raise RemoteError('Unexpected Morpho result count', cause=FailureCause.BAD_DATA)
 
+    *checks, (success, asset) = results
+    if all(ok and value == bytes(32) for ok, value in checks):
+        return None  # The candidate need not implement asset().
 
-def query_morpho_vaults(chain_id: ChainID, msg_aggregator: MessagesAggregator) -> None:
-    """Query list of Morpho vaults and add the vault tokens to the global database."""
-    if (vault_list := _query_morpho_vaults_api(chain_id=chain_id)) is None:
-        with GlobalDBHandler().conn.write_ctx() as write_cursor:
-            globaldb_update_cache_last_ts(
-                write_cursor=write_cursor,
-                cache_type=CacheType.MORPHO_VAULTS,
-                key_parts=(str(chain_id.serialize()),),
-            )  # Update cache timestamp to prevent repeated errors.
-        return
+    if not any(ok and value == (1).to_bytes(32) for ok, value in checks):
+        raise RemoteError('Invalid Morpho factory result', cause=FailureCause.BAD_DATA)
 
-    cache_entries, last_notified_ts, total_entries = [], Timestamp(0), len(vault_list)
-    for idx, vault in enumerate(vault_list):
-        try:
-            cache_entries.append(','.join((
-                deserialize_evm_address(vault['address']),
-                deserialize_evm_address(vault['asset']['address']),
-            )))
-        except (DeserializationError, KeyError) as e:
-            error = f'missing key {e!s}' if isinstance(e, KeyError) else f'{e!s}'
-            log.error(
-                f'Failed to cache Morpho vault address and underlying token address for vault '
-                f'{vault} due to {error}. Skipping.',
-            )
+    if (
+        not success or len(asset) != 32 or asset[:12] != bytes(12) or
+        (underlying := bytes_to_address(asset)) in (ZERO_ADDRESS, address)
+    ):
+        raise RemoteError('Invalid Morpho vault asset', cause=FailureCause.BAD_DATA)
 
-        if (processed := idx + 1) != total_entries:
-            last_notified_ts = maybe_notify_cache_query_status(
-                msg_aggregator=msg_aggregator,
-                last_notified_ts=last_notified_ts,
-                protocol=CPT_MORPHO,
-                chain=chain_id,
-                processed=processed,
-                total=total_entries,
-            )
-
-    if len(cache_entries) > 0:
-        with GlobalDBHandler().conn.write_ctx() as write_cursor:
-            globaldb_set_general_cache_values(
-                write_cursor=write_cursor,
-                key_parts=(CacheType.MORPHO_VAULTS, str(chain_id.serialize())),
-                values=cache_entries,
-            )
-
-    if total_entries > 0:
-        maybe_notify_cache_query_status(
-            msg_aggregator=msg_aggregator,
-            last_notified_ts=Timestamp(0),
-            protocol=CPT_MORPHO,
-            chain=chain_id,
-            processed=total_entries,
-            total=total_entries,
-        )
+    return underlying
 
 
-def query_morpho_reward_distributors(chain_id: ChainID) -> None:
-    """Query Morpho reward distributor addresses from the api and cache them."""
+def query_morpho_reward_distributors(chain_id: ChainID) -> bool:
+    """Cache reward distributors and report whether the request succeeded, even if empty."""
     try:
-        response_data = requests.get(
+        response = requests.get(
             url=f'{MORPHO_REWARDS_API}?chains={chain_id.value}',
             timeout=CachedSettings().get_timeout_tuple(),
-        ).json().get('data', [])
-    except (requests.RequestException, AttributeError) as e:  # AttributeError to handle if the json is not a dict  # noqa: E501
+        )
+        response_data = response.json()['data']
+    except (requests.RequestException, KeyError, TypeError) as e:
         log.error(f'Failed to retrieve morpho reward distributors from api due to {e!s}')
-        return
+        return False
+
+    if response.status_code != HTTPStatus.OK or not isinstance(response_data, list):
+        log.error('Invalid Morpho rewards response', chain=chain_id, status=response.status_code)
+        return False
+
+    if len(response_data) == 0:
+        return True
 
     distributors = set()
     for item in response_data:
@@ -141,12 +103,16 @@ def query_morpho_reward_distributors(chain_id: ChainID) -> None:
             error = f'missing key {e!s}' if isinstance(e, KeyError) else f'{e!s}'
             log.error(f'Failed to deserialize morpho reward distributor entry from api due to {error}')  # noqa: E501
 
+    if len(distributors) == 0:
+        return False
+
     with GlobalDBHandler().conn.write_ctx() as write_cursor:
         globaldb_set_general_cache_values(
             write_cursor=write_cursor,
             key_parts=(CacheType.MORPHO_REWARD_DISTRIBUTORS, str(chain_id)),
             values=distributors,
         )
+    return True
 
 
 def get_morpho_vault_token_price(

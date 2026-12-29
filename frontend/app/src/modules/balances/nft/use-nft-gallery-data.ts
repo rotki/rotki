@@ -1,6 +1,7 @@
 import type { GalleryNft, Nft, NftCollectionHolding, Nfts } from '@/modules/assets/nfts';
 import { get, set } from '@vueuse/shared';
 import { computed, type ComputedRef, readonly, type Ref, shallowReadonly, shallowRef, watch } from 'vue';
+import { useAssetInfoCache } from '@/modules/assets/use-asset-info-cache';
 import { useNfts } from '@/modules/assets/use-asset-nft';
 import { useSetting } from '@/modules/settings/use-setting';
 
@@ -27,6 +28,7 @@ export function useNftGalleryData(): UseNftGalleryDataReturn {
   /** Whether the user changed what may load during a fetch, which may have missed the change. */
   let changedWhileLoading = false;
 
+  const { invalidateNftMetadata } = useAssetInfoCache();
   const { fetchNfts: nftFetch } = useNfts();
 
   const nfts = computed<GalleryNft[]>(() => {
@@ -44,6 +46,10 @@ export function useNftGalleryData(): UseNftGalleryDataReturn {
     return allNfts;
   });
 
+  const blockedIds = computed<Set<string>>(() => new Set(
+    get(nfts).filter(nft => nft.blockedDomain).map(nft => nft.tokenIdentifier),
+  ));
+
   async function fetchNfts(ignoreCache = false): Promise<void> {
     set(loading, true);
     changedWhileLoading = false;
@@ -51,7 +57,15 @@ export function useNftGalleryData(): UseNftGalleryDataReturn {
     if (result) {
       set(total, result.entriesFound);
       set(limit, result.entriesLimit);
+      const blocked = get(blockedIds);
       set(perAccount, result.addresses);
+      if (blocked.size > 0) {
+        const recovered = get(nfts)
+          .filter(nft => nft.metadataStatus === 'fetched' && blocked.has(nft.tokenIdentifier))
+          .map(nft => nft.tokenIdentifier);
+        if (recovered.length > 0)
+          invalidateNftMetadata(recovered);
+      }
       set(collections, result.collections);
       set(error, '');
     }
@@ -59,20 +73,16 @@ export function useNftGalleryData(): UseNftGalleryDataReturn {
       set(error, message);
     }
 
-    if (changedWhileLoading && hasBlockedNfts())
+    if (changedWhileLoading && get(blockedIds).size > 0)
       return fetchNfts();
 
     set(loading, false);
   }
 
-  function hasBlockedNfts(): boolean {
-    return get(nfts).some(({ blockedDomain }) => !!blockedDomain);
-  }
-
   watch([useSetting('nftMediaPolicy'), useSetting('nftMediaWhitelist')], async () => {
     if (get(loading))
       changedWhileLoading = true;
-    else if (hasBlockedNfts())
+    else if (get(blockedIds).size > 0)
       await fetchNfts();
   });
 

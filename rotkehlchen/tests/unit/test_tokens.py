@@ -1,6 +1,8 @@
 import datetime
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import suppress
+from threading import Event
 from typing import TYPE_CHECKING, Any, get_args
 from unittest.mock import MagicMock, call, patch
 
@@ -25,10 +27,10 @@ from rotkehlchen.chain.evm.tokens import (
     query_erc1155_balances,
     query_owned_erc721_tokens,
 )
-from rotkehlchen.chain.evm.types import string_to_evm_address
+from rotkehlchen.chain.evm.types import NodeName, WeightedNode, string_to_evm_address
 from rotkehlchen.chain.structures import EvmTokenDetectionData
 from rotkehlchen.constants import DEFAULT_BALANCE_LABEL, ONE, ZERO
-from rotkehlchen.constants.assets import A_CRV, A_DAI, A_ETH, A_OMG, A_WETH
+from rotkehlchen.constants.assets import A_CRV, A_DAI, A_ETH, A_OMG, A_WETH, A_WETH_BASE
 from rotkehlchen.constants.resolver import evm_address_to_identifier
 from rotkehlchen.db.constants import EVM_ACCOUNTS_DETAILS_TOKENS
 from rotkehlchen.db.history_events import DBHistoryEvents
@@ -63,7 +65,9 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from rotkehlchen.chain.aggregator import ChainsAggregator
+    from rotkehlchen.chain.base.manager import BaseManager
     from rotkehlchen.chain.ethereum.node_inquirer import EthereumInquirer
+    from rotkehlchen.chain.evm.tokens import DetectedTokenBalancesType
     from rotkehlchen.chain.gnosis.manager import GnosisManager
     from rotkehlchen.db.dbhandler import DBHandler
 
@@ -228,6 +232,7 @@ def test_detect_tokens_for_addresses(rotkehlchen_api_server, ethereum_accounts):
             target='rotkehlchen.chain.ethereum.tokens.EthereumTokens.maybe_detect_proxies_tokens',
             wraps=tokens.maybe_detect_proxies_tokens,
         ) as maybe_detect_proxies_tokens_patch,
+        patch.object(tokens, '_query_accruing_token_indices_for_detected', return_value={}),
         patch(
             target='rotkehlchen.globaldb.handler.GlobalDBHandler.get_token_detection_data',
             side_effect=lambda *args, **kwargs: ([  # mock the returned list to avoid changing this test with every assets version  # noqa: E501
@@ -371,8 +376,8 @@ def test_get_token_balances_propagates_request_too_large(tokens: EthereumTokens)
         address=string_to_evm_address('0x0000000000000000000000000000000000000001'),
         decimals=18,
     )
-    with patch(
-        'rotkehlchen.chain.evm.contracts.EvmContract.call',
+    with patch.object(
+        tokens.evm_inquirer, 'call_contract',
         side_effect=RequestTooLargeError('out of gas'),
     ), pytest.raises(RequestTooLargeError):
         tokens.get_token_balances(
@@ -380,6 +385,31 @@ def test_get_token_balances_propagates_request_too_large(tokens: EthereumTokens)
             tokens=[detection_data],
             call_order=[],
         )
+
+
+@pytest.mark.parametrize(('count', 'maximum', 'sizes'), [
+    (0, 460, []), (1, 460, [1]), (459, 460, [459]), (460, 460, [460]),
+    (461, 460, [231, 230]), (920, 460, [460, 460]), (921, 460, [307] * 3),
+    (956, 920, [478, 478]), (5780, 920, [826] * 5 + [825] * 2),
+    (725, 25, [25] * 29),
+])
+def test_balanced_detection_chunks(
+        tokens: EthereumTokens,
+        count: int,
+        maximum: int,
+        sizes: list[int],
+) -> None:
+    candidates = [
+        EvmTokenDetectionData(identifier=str(i), address=ZERO_ADDRESS, decimals=18)
+        for i in range(count)
+    ]
+    with patch.object(tokens, 'get_token_balances', return_value={}) as get_balances:
+        result = tokens._query_chunks(make_evm_address(), candidates, maximum, [])
+
+    assert result.had_failures is False
+    chunks = [entry.kwargs['tokens'] for entry in get_balances.call_args_list]
+    assert [len(chunk) for chunk in chunks] == sizes
+    assert [token for chunk in chunks for token in chunk] == candidates
 
 
 def test_query_chunks_retries_with_smaller_chunks(tokens: EthereumTokens) -> None:
@@ -397,6 +427,7 @@ def test_query_chunks_retries_with_smaller_chunks(tokens: EthereumTokens) -> Non
             address: ChecksumEvmAddress,
             tokens: list[EvmTokenDetectionData],
             call_order: list[Any],
+            **kwargs: object,
     ) -> dict[Asset, FVal]:
         queried_chunk_sizes.append(len(tokens))
         if len(tokens) > 2:
@@ -414,47 +445,47 @@ def test_query_chunks_retries_with_smaller_chunks(tokens: EthereumTokens) -> Non
 
     assert result.balances == {}
     assert result.had_failures is False
-    assert queried_chunk_sizes == [4, 2, 2, 1]
+    assert queried_chunk_sizes == [3, 2, 2, 1]
 
 
-def test_query_chunks_marks_failure_on_remote_error(tokens: EthereumTokens) -> None:
-    """A RemoteError on a chunk must mark the address as failed (so its cached tokens are
-    not overwritten) while balances from the other chunks are still collected."""
-    token_data = [
-        EvmTokenDetectionData(
-            identifier=f'eip155:1/erc20:0x{i:040x}',
-            address=string_to_evm_address(f'0x{i:040x}'),
-            decimals=18,
-        ) for i in range(1, 5)
-    ]
-
-    def mocked_get_token_balances(
-            address: ChecksumEvmAddress,
-            tokens: list[EvmTokenDetectionData],
-            call_order: list[Any],
-    ) -> dict[Asset, FVal]:
-        if any(token.identifier == token_data[0].identifier for token in tokens):
-            raise RemoteError('all nodes failed', cause=FailureCause.NETWORK)
-
-        return {Asset(tokens[0].identifier): ONE}
-
-    with patch.object(tokens, 'get_token_balances', side_effect=mocked_get_token_balances):
+@pytest.mark.parametrize('successful_chunks', [0, 1])
+@pytest.mark.parametrize('indexer', [False, True])
+def test_query_chunks_stops_on_remote_error(
+        tokens: EthereumTokens,
+        successful_chunks: int,
+        indexer: bool,
+) -> None:
+    """The sole caller discards the whole address, including any earlier successes."""
+    candidates = [EvmTokenDetectionData(A_DAI.identifier, ZERO_ADDRESS, 18)] * 5780
+    with patch.object(tokens, 'get_token_balances', side_effect=[
+        *[{A_DAI: ONE}] * successful_chunks,
+        RemoteError('all nodes failed', cause=FailureCause.NETWORK),
+    ]) as query:
         result = tokens._query_chunks(
             address=make_evm_address(),
-            tokens=token_data,
-            chunk_size=2,
-            call_order=[],
+            tokens=candidates,
+            chunk_size=tokens.INDEXER_CHUNK_SIZE if indexer else 460,
+            call_order=[tokens.evm_inquirer.indexers_node] if indexer else [],
         )
 
     assert result.had_failures is True
-    assert result.balances == {Asset(token_data[2].identifier): ONE}
+    assert result.balances == {}
+    assert query.call_count == successful_chunks + 1
+
+
+def _scanner_node() -> WeightedNode:
+    return WeightedNode(
+        NodeName('rpc', 'https://rpc.invalid', False, SupportedBlockchain.ETHEREUM),
+        True,
+        ONE,
+    )
 
 
 def test_query_chunks_retries_with_reduced_rpc_chunks(tokens: EthereumTokens) -> None:
     """Ensure oversized RPC chunks are retried with smaller RPC-sized chunks first.
 
     This test does not assert indexer-only fallback. It verifies the split sequence keeps the
-    original RPC-first call order while reducing chunk size (150 -> 110 -> 40).
+    original RPC-first call order while reducing chunk size (150 -> 75 + 75).
     """
     token_data = [
         EvmTokenDetectionData(
@@ -463,13 +494,14 @@ def test_query_chunks_retries_with_reduced_rpc_chunks(tokens: EthereumTokens) ->
             decimals=18,
         ) for _ in range(150)
     ]
-    rpc_call_order = [MagicMock(name='rpc_node'), tokens.evm_inquirer.indexers_node]
+    rpc_call_order = [_scanner_node(), tokens.evm_inquirer.indexers_node]
     queried_calls: list[tuple[int, list[Any]]] = []
 
     def mocked_get_token_balances(
             address: ChecksumEvmAddress,
             tokens: list[EvmTokenDetectionData],
             call_order: list[Any],
+            **kwargs: object,
     ) -> dict[Asset, FVal]:
         queried_calls.append((len(tokens), call_order))
         if call_order == rpc_call_order and len(tokens) > ETHERSCAN_MAX_ARGUMENTS_TO_CONTRACT:
@@ -482,14 +514,14 @@ def test_query_chunks_retries_with_reduced_rpc_chunks(tokens: EthereumTokens) ->
             address=make_evm_address(),
             tokens=token_data,
             chunk_size=460,
-            call_order=rpc_call_order,  # type: ignore
+            call_order=rpc_call_order,
         )
 
     assert result.balances == {}
     assert result.had_failures is False
     assert queried_calls[0] == (150, rpc_call_order)
-    assert queried_calls[1] == (110, rpc_call_order)
-    assert queried_calls[2] == (40, rpc_call_order)
+    assert queried_calls[1] == (75, rpc_call_order)
+    assert queried_calls[2] == (75, rpc_call_order)
 
 
 def test_query_chunks_prefers_rpc_split(tokens: EthereumTokens) -> None:
@@ -505,7 +537,7 @@ def test_query_chunks_prefers_rpc_split(tokens: EthereumTokens) -> None:
             decimals=18,
         ) for _ in range(150)
     ]
-    rpc_node = MagicMock(name='rpc_node')
+    rpc_node = _scanner_node()
     call_order = [rpc_node, tokens.evm_inquirer.indexers_node]
     queried_call_orders: list[list[Any]] = []
 
@@ -513,6 +545,7 @@ def test_query_chunks_prefers_rpc_split(tokens: EthereumTokens) -> None:
             address: ChecksumEvmAddress,
             tokens: list[EvmTokenDetectionData],
             call_order: list[Any],
+            **kwargs: object,
     ) -> dict[Asset, FVal]:
         queried_call_orders.append(call_order)
         if len(tokens) > ETHERSCAN_MAX_ARGUMENTS_TO_CONTRACT:
@@ -525,7 +558,7 @@ def test_query_chunks_prefers_rpc_split(tokens: EthereumTokens) -> None:
             address=make_evm_address(),
             tokens=token_data,
             chunk_size=460,
-            call_order=call_order,  # type: ignore
+            call_order=call_order,
         )
 
     assert len(result.balances) >= 1
@@ -541,13 +574,14 @@ def test_query_chunks_uses_indexer_chunk_size_before_single_token_fallback(token
             decimals=18,
         ) for _ in range(120)
     ]
-    rpc_call_order = [MagicMock(name='rpc_node'), tokens.evm_inquirer.indexers_node]
+    rpc_call_order = [_scanner_node()]
     queried_calls: list[tuple[int, list[Any]]] = []
 
     def mocked_get_token_balances(
             address: ChecksumEvmAddress,
             tokens: list[EvmTokenDetectionData],
             call_order: list[Any],
+            **kwargs: object,
     ) -> dict[Asset, FVal]:
         queried_calls.append((len(tokens), call_order))
         if call_order == rpc_call_order:
@@ -560,7 +594,7 @@ def test_query_chunks_uses_indexer_chunk_size_before_single_token_fallback(token
             address=make_evm_address(),
             tokens=token_data,
             chunk_size=460,
-            call_order=rpc_call_order,  # type: ignore
+            call_order=rpc_call_order,
         )
 
     assert result.balances == {}
@@ -569,7 +603,7 @@ def test_query_chunks_uses_indexer_chunk_size_before_single_token_fallback(token
         size for size, used_call_order in queried_calls
         if used_call_order == [tokens.evm_inquirer.indexers_node]
     ]
-    assert indexer_calls == [tokens.INDEXER_CHUNK_SIZE, 120 - tokens.INDEXER_CHUNK_SIZE]
+    assert indexer_calls == [60, 60]
     assert all(size <= tokens.INDEXER_CHUNK_SIZE for size in indexer_calls)
     assert all(size > 1 for size in indexer_calls)
 
@@ -797,6 +831,7 @@ def test_query_new_tokens_caches_protocol_and_liability_balances(tokens: Ethereu
             '_detect_tokens',
             return_value=({tracked_address: [aave_token, debt_token]}, set(), detected_balances),
         ),
+        patch.object(tokens, '_query_accruing_token_indices_for_detected', return_value={}),
         patch.object(tokens, 'maybe_detect_proxies_tokens', return_value=None),
     ):
         tokens._query_new_tokens(addresses=[tracked_address])
@@ -1181,6 +1216,77 @@ def test_uniswap_v3_inconsistent_enumeration(
             with pytest.raises(RemoteError, match='Incomplete Uniswap V3'):
                 tokens.detect_uniswap_v3_positions(address)
             assert tokens.detect_tokens(True, [address])[address][0] == cached
+
+
+@pytest.mark.parametrize('base_accounts', [[make_evm_address(), make_evm_address()]])
+@pytest.mark.parametrize('number_of_eth_accounts', [3])
+@pytest.mark.parametrize('via_proxy', [False, True])
+def test_overlapping_position_detection(
+        tokens: EthereumTokens,
+        ethereum_accounts: list[ChecksumEvmAddress],
+        via_proxy: bool,
+        base_manager: BaseManager,
+        base_accounts: list[ChecksumEvmAddress],
+) -> None:
+    """Redetection with an older candidate list must not erase a successful position search."""
+    owner, proxy, unrelated = ethereum_accounts
+    proxies = {
+        proxy_type: {owner: {proxy}} if proxy_type == ProxyType.DS else {}
+        for proxy_type in ProxyType
+    }
+    detector = tokens if via_proxy else base_manager.tokens
+    address, other = (proxy, unrelated) if via_proxy else base_accounts
+    weth = A_WETH if via_proxy else A_WETH_BASE
+    scanning, resume, searching = Event(), Event(), Event()
+
+    def scan(addresses: list[ChecksumEvmAddress], **_kwargs: Any) -> tuple[
+            dict[ChecksumEvmAddress, list[Asset]],
+            set[ChecksumEvmAddress],
+            DetectedTokenBalancesType,
+    ]:
+        if address in addresses:
+            scanning.set()
+            assert resume.wait(timeout=10)
+        return {addresses[0]: [weth]}, set(), {addresses[0]: {weth: ONE}}
+
+    def search() -> int:
+        searching.set()
+        return detector.detect_uniswap_v3_positions(address)
+
+    with (
+        patch.object(
+            tokens.evm_inquirer.proxies_inquirer,
+            'get_accounts_having_proxy',
+            return_value=proxies,
+        ),
+        patch.object(GlobalDBHandler, 'get_token_detection_data', return_value=([], [])),
+        patch.object(detector, '_detect_tokens', side_effect=scan),
+        patch.object(
+            detector,
+            '_query_uniswap_v3_positions',
+            side_effect=lambda _, owner: [123, 456] if owner == address else [789],
+        ),
+        ThreadPoolExecutor(max_workers=3) as pool,
+    ):
+        detection = pool.submit(
+            detector.detect_tokens, False, [owner if via_proxy else address],
+        )
+        try:
+            assert scanning.wait(timeout=5)
+            discovery = pool.submit(search)
+            assert searching.wait(timeout=5)
+            assert pool.submit(detector.detect_uniswap_v3_positions, other).result(timeout=5) == 1
+            wait([discovery], timeout=0.5)  # let an unguarded scan finish before redetection
+        finally:
+            resume.set()
+        detection.result(timeout=5)
+        assert discovery.result(timeout=5) == 2
+
+    cached, _ = detector.detect_tokens(True, [address])[address]
+    assert cached is not None and weth in cached
+    assert {token.symbol for token in cached if token != weth} == {
+        'UNI-V3-POS-123', 'UNI-V3-POS-456',
+    }
 
 
 def test_erc721_detection_appends_only_missing_uniswap_positions(
@@ -1607,6 +1713,18 @@ def test_erc1155_detection(
     _add_receives(database, first, [held, held, sold, burned, ignored, other_chain])
     _add_receives(database, second, [sold])
     with database.user_write() as write_cursor:
+        DBHistoryEvents(database).add_history_events(write_cursor, history=[EvmEvent(
+            tx_ref=make_evm_tx_hash(),
+            sequence_index=0,
+            timestamp=TimestampMS(1700000001000),
+            location=LOCATION_ETHEREUM,
+            event_type=HistoryEventType.TRANSFER,
+            event_subtype=HistoryEventSubType.NONE,
+            asset=token,
+            amount=ONE,
+            location_label=first,
+            address=second,
+        ) for token in (held, sold, ignored)])
         database.add_to_ignored_assets(write_cursor=write_cursor, asset=ignored)
 
     tokens = EthereumTokens(database, ethereum_inquirer)
@@ -1624,15 +1742,17 @@ def test_erc1155_detection(
             (first, held): 2,
             (first, sold): 0,
             (first, burned): None,
+            (second, held): 1,
             (second, sold): 1,
-        })),
+        })) as multicall,
     ):
         result = tokens.detect_tokens(only_cache=False, addresses=ethereum_accounts)
 
     assert {address: set(found or []) for address, (found, _) in result.items()} == {
         first: {A_DAI, held},
-        second: {sold},
+        second: {sold, held},
     }
+    assert sum(len(call.kwargs['calls']) for call in multicall.call_args_list) == 5
     with database.conn.read_ctx() as cursor:  # it must not go through all events of an address
         assert any('idx_history_events_asset' in row[3] for row in cursor.execute(
             f'EXPLAIN QUERY PLAN {TOKENS_IN_EVENTS_QUERY}', ('eip155:1/erc1155:*',),

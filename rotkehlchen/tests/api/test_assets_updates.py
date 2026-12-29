@@ -10,14 +10,19 @@ import pytest
 import requests
 
 from rotkehlchen.assets.asset import Asset, CryptoAsset, EvmToken, UnderlyingToken
-from rotkehlchen.assets.types import AssetType
+from rotkehlchen.assets.types import AssetFlag, AssetType
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.constants import ONE
-from rotkehlchen.constants.assets import A_GLM
+from rotkehlchen.constants.assets import A_GLM, A_STETH
 from rotkehlchen.constants.resolver import strethaddress_to_identifier
+from rotkehlchen.db.cache import DBCacheStatic
+from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.errors.asset import UnknownAsset
 from rotkehlchen.globaldb.asset_updates.manager import ASSETS_VERSION_KEY
 from rotkehlchen.globaldb.handler import GLOBAL_DB_VERSION, GlobalDBHandler
+from rotkehlchen.history.events.structures.base import HistoryEvent
+from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
+from rotkehlchen.locations.constants import LOCATION_ETHEREUM
 from rotkehlchen.tests.utils.api import (
     ASYNC_TASK_WAIT_TIMEOUT,
     api_url_for,
@@ -27,7 +32,7 @@ from rotkehlchen.tests.utils.api import (
 )
 from rotkehlchen.tests.utils.messages import consume_errors, consume_warnings
 from rotkehlchen.tests.utils.mock import MockResponse
-from rotkehlchen.types import ChainID, Timestamp, TokenKind
+from rotkehlchen.types import ChainID, Timestamp, TimestampMS, TokenKind
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -951,8 +956,11 @@ def test_update_no_user_loggedin(rotkehlchen_api_server: APIServer) -> None:
 
 
 @pytest.mark.parametrize('use_in_memory_globaldb', [False])
-def test_async_db_reset(rotkehlchen_api_server: APIServer) -> None:
-    """Test the endpoint for resetting the globaldb using an async task"""
+@pytest.mark.parametrize('reset', ['hard', 'soft'])
+def test_async_db_reset(rotkehlchen_api_server: APIServer, reset: str) -> None:
+    """Both modes restore shipped rebasing flags. Only a soft reset preserves custom assets."""
+    shipped = GlobalDBHandler.get_asset_ids_with_flag(AssetFlag.REBASING)
+    assert GlobalDBHandler.set_asset_flag(A_STETH.identifier, AssetFlag.REBASING, enabled=False)
     asset_id = 'my_custom_id'
     GlobalDBHandler.add_asset(CryptoAsset.initialize(
         identifier=asset_id,
@@ -962,12 +970,33 @@ def test_async_db_reset(rotkehlchen_api_server: APIServer) -> None:
         started=Timestamp(0),
     ))
     Asset(asset_id).resolve()
+    GlobalDBHandler.set_asset_flag(asset_id, AssetFlag.REBASING, enabled=True)
+    database = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
+    with database.user_write() as cursor:
+        DBHistoryEvents(database).add_history_event(
+            write_cursor=cursor,
+            event=HistoryEvent(
+                group_identifier='steth-receipt',
+                sequence_index=0,
+                timestamp=TimestampMS(5000),
+                location=LOCATION_ETHEREUM,
+                event_type=HistoryEventType.RECEIVE,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_STETH,
+                amount=ONE,
+            ),
+        )
+        cursor.execute(
+            'DELETE FROM key_value_cache WHERE name IN (?, ?)',
+            (DBCacheStatic.STALE_BALANCES_FROM_TS.value, DBCacheStatic.STALE_COST_BASIS_FROM_TS.value),  # noqa: E501
+        )
+
     response = requests.delete(
         api_url_for(
             rotkehlchen_api_server,
             'assetupdatesresource',
         ),
-        json={'async_query': True, 'ignore_warnings': True, 'reset': 'hard'},
+        json={'async_query': True, 'ignore_warnings': True, 'reset': reset},
     )
     task_id = assert_ok_async_response(response)
     outcome = wait_for_async_task(
@@ -978,5 +1007,14 @@ def test_async_db_reset(rotkehlchen_api_server: APIServer) -> None:
     assert outcome['result'] is True
     assert outcome['message'] == ''
 
-    with pytest.raises(UnknownAsset):
-        Asset(asset_id).resolve()
+    if reset == 'hard':
+        with pytest.raises(UnknownAsset):
+            Asset(asset_id).resolve()
+    else:
+        assert Asset(asset_id).resolve().identifier == asset_id
+    assert GlobalDBHandler.get_asset_ids_with_flag(AssetFlag.REBASING) == (
+        shipped if reset == 'hard' else shipped | {asset_id}
+    )
+    with database.conn.read_ctx() as cursor:
+        for key in (DBCacheStatic.STALE_BALANCES_FROM_TS, DBCacheStatic.STALE_COST_BASIS_FROM_TS):
+            assert database.get_static_cache(cursor, key) == '5000'

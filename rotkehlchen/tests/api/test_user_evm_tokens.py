@@ -6,12 +6,7 @@ import pytest
 import requests
 
 from rotkehlchen.accounting.structures.balance import BalanceType
-from rotkehlchen.assets.asset import (
-    Asset,
-    EvmToken,
-    UnderlyingToken,
-    token_name_and_symbol_from_db_data,
-)
+from rotkehlchen.assets.asset import Asset, EvmToken, UnderlyingToken
 from rotkehlchen.balances.manual import ManuallyTrackedBalance
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.constants import ONE
@@ -50,18 +45,12 @@ if TYPE_CHECKING:
 
 def assert_token_entry_exists_in_result(
         result: list[dict[str, Any]],
-        expected_result: list[dict[str, Any]]) -> None:
-    """Make sure token entry exists in result.
-
-    We append the identifier to each entry since it's returned
-    """
+        expected_result: list[dict[str, Any]],
+) -> None:
+    """Compare all requested tokens with their stored metadata, including missing fields."""
+    assert len(result) == len(expected_result)
     for entry in expected_result:
-        name, symbol = token_name_and_symbol_from_db_data(
-            identifier=entry['identifier'],
-            name=entry['name'],
-            symbol=entry['symbol'],
-        )
-        assert entry | {'name': name, 'symbol': symbol, 'is_rebasing': False} in result
+        assert entry | {'is_rebasing': False} in result
 
 
 @pytest.mark.parametrize('use_clean_caching_directory', [True])

@@ -659,7 +659,7 @@ def test_erc721_batch_only_detects_tracked_transfers(
             transaction, receipt, reload=False,
         ) == events
         assert database.msg_aggregator.consume_held() == ([], 0)
-        query.assert_called_once_with(collection)
+        query.assert_not_called()
 
 
 def _erc721_log(

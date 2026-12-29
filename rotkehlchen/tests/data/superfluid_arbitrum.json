@@ -1,0 +1,1136 @@
+{
+  "both_endpoints": {
+    "asset": "eip155:42161/erc20:0xFc55F2854e74b4f42D01a6d3DAAC4c52D9dfdcFf",
+    "points": [
+      {
+        "block": 408603631,
+        "hash": "0x1900e6097377de45493bf0675bda73386c95ac0c8e7dd8b91a50eeb8314ed2c3",
+        "timestamp": 1765230391,
+        "logs": [],
+        "balances": {
+          "0x56a1A34F0d33788ebA53e2706854A37A5F275536": {
+            "available": "4000000000000000000",
+            "deposit": "0",
+            "owed": "0",
+            "net_rate": "0"
+          },
+          "0x706A70067BE19BdadBea3600Db0626859Ff25D74": {
+            "available": "0",
+            "deposit": "0",
+            "owed": "0",
+            "net_rate": "0"
+          }
+        },
+        "flows": [
+          {
+            "sender": "0x56a1A34F0d33788ebA53e2706854A37A5F275536",
+            "receiver": "0x706A70067BE19BdadBea3600Db0626859Ff25D74",
+            "rate": "0"
+          }
+        ]
+      },
+      {
+        "block": 408603632,
+        "hash": "0xb50066bb75b2853d7a5e3b4a931c94e34645325366a6b9d1094002864d27a9e0",
+        "timestamp": 1765230392,
+        "logs": [
+          {
+            "tx": "0xb0a06c89d0352da273d504270d045fb87892818ce40890d221bbdb042efc9419",
+            "index": 3,
+            "address": "0x731FdBB12944973B500518aea61942381d7e240D",
+            "topics": [
+              "0x57269d2ebcccecdcc0d9d2c0a0b80ead95f344e28ec20f50f709811f209d4e0e",
+              "0x000000000000000000000000fc55f2854e74b4f42d01a6d3daac4c52d9dfdcff",
+              "0x00000000000000000000000056a1a34f0d33788eba53e2706854a37a5f275536",
+              "0x000000000000000000000000706a70067be19bdadbea3600db0626859ff25d74"
+            ],
+            "data": "0x00000000000000000000000000000000000000000000000000000f2882bf0aaafffffffffffffffffffffffffffffffffffffffffffffffffffff0d77d40f55600000000000000000000000000000000000000000000000000000f2882bf0aaa00000000000000000000000000000000000000000000000000000000000000800000000000000000000000000000000000000000000000000000000000000000"
+          }
+        ],
+        "balances": {
+          "0x56a1A34F0d33788ebA53e2706854A37A5F275536": {
+            "available": "3759999997753425920",
+            "deposit": "240000002246574080",
+            "owed": "0",
+            "net_rate": "-16666666666666"
+          },
+          "0x706A70067BE19BdadBea3600Db0626859Ff25D74": {
+            "available": "0",
+            "deposit": "0",
+            "owed": "0",
+            "net_rate": "16666666666666"
+          }
+        },
+        "flows": [
+          {
+            "sender": "0x56a1A34F0d33788ebA53e2706854A37A5F275536",
+            "receiver": "0x706A70067BE19BdadBea3600Db0626859Ff25D74",
+            "rate": "16666666666666"
+          }
+        ]
+      },
+      {
+        "block": 408604632,
+        "hash": "0x6a53f483f3fce2b58a8ed32127503b2c22ddefadfa915e43213b11c5d79537d1",
+        "timestamp": 1765230640,
+        "logs": [],
+        "balances": {
+          "0x56a1A34F0d33788ebA53e2706854A37A5F275536": {
+            "available": "3755866664420092752",
+            "deposit": "240000002246574080",
+            "owed": "0",
+            "net_rate": "-16666666666666"
+          },
+          "0x706A70067BE19BdadBea3600Db0626859Ff25D74": {
+            "available": "4133333333333168",
+            "deposit": "0",
+            "owed": "0",
+            "net_rate": "16666666666666"
+          }
+        },
+        "flows": [
+          {
+            "sender": "0x56a1A34F0d33788ebA53e2706854A37A5F275536",
+            "receiver": "0x706A70067BE19BdadBea3600Db0626859Ff25D74",
+            "rate": "16666666666666"
+          }
+        ]
+      },
+      {
+        "block": 408605635,
+        "hash": "0xbb2afd077cd4c9d8bf55f901358a6c88c3da16d9a19172062c4910f71e003b31",
+        "timestamp": 1765230892,
+        "logs": [
+          {
+            "tx": "0x749e683d1761ddfcd2cce863650a9e8a1a9ca93cf4a3d4ba111318520a4c723b",
+            "index": 4,
+            "address": "0x731FdBB12944973B500518aea61942381d7e240D",
+            "topics": [
+              "0x57269d2ebcccecdcc0d9d2c0a0b80ead95f344e28ec20f50f709811f209d4e0e",
+              "0x000000000000000000000000fc55f2854e74b4f42d01a6d3daac4c52d9dfdcff",
+              "0x00000000000000000000000056a1a34f0d33788eba53e2706854a37a5f275536",
+              "0x000000000000000000000000706a70067be19bdadbea3600db0626859ff25d74"
+            ],
+            "data": "0x00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000800000000000000000000000000000000000000000000000000000000000000000"
+          }
+        ],
+        "balances": {
+          "0x56a1A34F0d33788ebA53e2706854A37A5F275536": {
+            "available": "3991666666666667000",
+            "deposit": "0",
+            "owed": "0",
+            "net_rate": "0"
+          },
+          "0x706A70067BE19BdadBea3600Db0626859Ff25D74": {
+            "available": "8333333333333000",
+            "deposit": "0",
+            "owed": "0",
+            "net_rate": "0"
+          }
+        },
+        "flows": [
+          {
+            "sender": "0x56a1A34F0d33788ebA53e2706854A37A5F275536",
+            "receiver": "0x706A70067BE19BdadBea3600Db0626859Ff25D74",
+            "rate": "0"
+          }
+        ]
+      },
+      {
+        "block": 408606545,
+        "hash": "0xcbe8f65792ad50529e15788d9bfdcc115dbd5d8dd5b6626fea9856e19d09b5ee",
+        "timestamp": 1765231118,
+        "logs": [
+          {
+            "tx": "0xe3fb317f2f17e532a154100e88fe32a5d3dbbe898b52822418690245c7ca8f1c",
+            "index": 5,
+            "address": "0xFc55F2854e74b4f42D01a6d3DAAC4c52D9dfdcFf",
+            "topics": [
+              "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+              "0x00000000000000000000000056a1a34f0d33788eba53e2706854a37a5f275536",
+              "0x0000000000000000000000000000000000000000000000000000000000000000"
+            ],
+            "data": "0x0000000000000000000000000000000000000000000000001bc16d674ec80000"
+          },
+          {
+            "tx": "0xe3fb317f2f17e532a154100e88fe32a5d3dbbe898b52822418690245c7ca8f1c",
+            "index": 6,
+            "address": "0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
+            "topics": [
+              "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+              "0x000000000000000000000000fc55f2854e74b4f42d01a6d3daac4c52d9dfdcff",
+              "0x00000000000000000000000056a1a34f0d33788eba53e2706854a37a5f275536"
+            ],
+            "data": "0x00000000000000000000000000000000000000000000000000000000001e8480"
+          },
+          {
+            "tx": "0xe3fb317f2f17e532a154100e88fe32a5d3dbbe898b52822418690245c7ca8f1c",
+            "index": 7,
+            "address": "0xFc55F2854e74b4f42D01a6d3DAAC4c52D9dfdcFf",
+            "topics": [
+              "0x3bc27981aebbb57f9247dc00fde9d6cd91e4b230083fec3238fedbcba1f9ab3d",
+              "0x00000000000000000000000056a1a34f0d33788eba53e2706854a37a5f275536"
+            ],
+            "data": "0x0000000000000000000000000000000000000000000000001bc16d674ec80000"
+          }
+        ],
+        "balances": {
+          "0x56a1A34F0d33788ebA53e2706854A37A5F275536": {
+            "available": "1991666666666667000",
+            "deposit": "0",
+            "owed": "0",
+            "net_rate": "0"
+          },
+          "0x706A70067BE19BdadBea3600Db0626859Ff25D74": {
+            "available": "8333333333333000",
+            "deposit": "0",
+            "owed": "0",
+            "net_rate": "0"
+          }
+        },
+        "flows": [
+          {
+            "sender": "0x56a1A34F0d33788ebA53e2706854A37A5F275536",
+            "receiver": "0x706A70067BE19BdadBea3600Db0626859Ff25D74",
+            "rate": "0"
+          }
+        ]
+      },
+      {
+        "block": 408631021,
+        "hash": "0x0b7c806b4aa0624a00c7b1eb1fc4a372d0dcd0c0061f1b61c3df51278bb323d8",
+        "timestamp": 1765237226,
+        "logs": [
+          {
+            "tx": "0xec4bab039359aee228766e855457b1a8d35d6cc7e79f7ca7f12d5b38d340b9f2",
+            "index": 2,
+            "address": "0xFc55F2854e74b4f42D01a6d3DAAC4c52D9dfdcFf",
+            "topics": [
+              "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+              "0x00000000000000000000000056a1a34f0d33788eba53e2706854a37a5f275536",
+              "0x000000000000000000000000706a70067be19bdadbea3600db0626859ff25d74"
+            ],
+            "data": "0x000000000000000000000000000000000000000000000000016345785d8a0000"
+          }
+        ],
+        "balances": {
+          "0x56a1A34F0d33788ebA53e2706854A37A5F275536": {
+            "available": "1891666666666667000",
+            "deposit": "0",
+            "owed": "0",
+            "net_rate": "0"
+          },
+          "0x706A70067BE19BdadBea3600Db0626859Ff25D74": {
+            "available": "108333333333333000",
+            "deposit": "0",
+            "owed": "0",
+            "net_rate": "0"
+          }
+        },
+        "flows": [
+          {
+            "sender": "0x56a1A34F0d33788ebA53e2706854A37A5F275536",
+            "receiver": "0x706A70067BE19BdadBea3600Db0626859Ff25D74",
+            "rate": "0"
+          }
+        ]
+      }
+    ]
+  },
+  "rate_changes_and_overlap": {
+    "asset": "eip155:42161/erc20:0xFc55F2854e74b4f42D01a6d3DAAC4c52D9dfdcFf",
+    "points": [
+      {
+        "block": 408617614,
+        "hash": "0x19e4023d8315b323f72f492560a0c1538401df936dcab9bfbab1f7a931f94dbc",
+        "timestamp": 1765233880,
+        "logs": [],
+        "balances": {
+          "0xF6e750553b0ccB6EFFF7abc020F31b82461E6aEF": {
+            "available": "22517466212328766820",
+            "deposit": "0",
+            "owed": "0",
+            "net_rate": "0"
+          }
+        },
+        "flows": [
+          {
+            "sender": "0x705b1126BC87e9f938153C5f7766D86d9EfE07b7",
+            "receiver": "0xF6e750553b0ccB6EFFF7abc020F31b82461E6aEF",
+            "rate": "0"
+          },
+          {
+            "sender": "0xF6e750553b0ccB6EFFF7abc020F31b82461E6aEF",
+            "receiver": "0xd400a571EcAc7FA44ed8f865be61A57F97290458",
+            "rate": "0"
+          }
+        ]
+      },
+      {
+        "block": 408617615,
+        "hash": "0xbd3f79dbb06d50031c5aee8a12f7ea7b98601fed37d7f1d3dcf7d24582df9c38",
+        "timestamp": 1765233880,
+        "logs": [
+          {
+            "tx": "0x43f1199492a22c4c788182703ce6f88987e9068e35f6aa5eaa790d8a9f8f4d4f",
+            "index": 4,
+            "address": "0x731FdBB12944973B500518aea61942381d7e240D",
+            "topics": [
+              "0x57269d2ebcccecdcc0d9d2c0a0b80ead95f344e28ec20f50f709811f209d4e0e",
+              "0x000000000000000000000000fc55f2854e74b4f42d01a6d3daac4c52d9dfdcff",
+              "0x000000000000000000000000f6e750553b0ccb6efff7abc020f31b82461e6aef",
+              "0x000000000000000000000000d400a571ecac7fa44ed8f865be61a57f97290458"
+            ],
+            "data": "0x00000000000000000000000000000000000000000000000000009bbc42ca5188ffffffffffffffffffffffffffffffffffffffffffffffffffff6443bd35ae78000000000000000000000000000000000000000000000000006aa452137b106400000000000000000000000000000000000000000000000000000000000000800000000000000000000000000000000000000000000000000000000000000040000000000000000000000000d25df24fbfa3995ecd22b3a8dffbc543265622710000000000000000000000000000000000000000000000000000000000000000"
+          },
+          {
+            "tx": "0x43f1199492a22c4c788182703ce6f88987e9068e35f6aa5eaa790d8a9f8f4d4f",
+            "index": 8,
+            "address": "0xFc55F2854e74b4f42D01a6d3DAAC4c52D9dfdcFf",
+            "topics": [
+              "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+              "0x000000000000000000000000f6e750553b0ccb6efff7abc020f31b82461e6aef",
+              "0x000000000000000000000000d400a571ecac7fa44ed8f865be61a57f97290458"
+            ],
+            "data": "0x00000000000000000000000000000000000000000000000001bdec4a3d6e7be8"
+          }
+        ],
+        "balances": {
+          "0xF6e750553b0ccB6EFFF7abc020F31b82461E6aEF": {
+            "available": "19926196619238244732",
+            "deposit": "2465753424851894272",
+            "owed": "0",
+            "net_rate": "-171232876712328"
+          }
+        },
+        "flows": [
+          {
+            "sender": "0x705b1126BC87e9f938153C5f7766D86d9EfE07b7",
+            "receiver": "0xF6e750553b0ccB6EFFF7abc020F31b82461E6aEF",
+            "rate": "0"
+          },
+          {
+            "sender": "0xF6e750553b0ccB6EFFF7abc020F31b82461E6aEF",
+            "receiver": "0xd400a571EcAc7FA44ed8f865be61A57F97290458",
+            "rate": "171232876712328"
+          }
+        ]
+      },
+      {
+        "block": 408618370,
+        "hash": "0x92109462247bae46a64b742388f892571d8d30d668777f331b1394baefb214f4",
+        "timestamp": 1765234067,
+        "logs": [
+          {
+            "tx": "0x61960d2ca8ba80cdd749c29187a30d637983b449dd4816efd2815419644f07b9",
+            "index": 5,
+            "address": "0x731FdBB12944973B500518aea61942381d7e240D",
+            "topics": [
+              "0x57269d2ebcccecdcc0d9d2c0a0b80ead95f344e28ec20f50f709811f209d4e0e",
+              "0x000000000000000000000000fc55f2854e74b4f42d01a6d3daac4c52d9dfdcff",
+              "0x000000000000000000000000f6e750553b0ccb6efff7abc020f31b82461e6aef",
+              "0x000000000000000000000000d400a571ecac7fa44ed8f865be61a57f97290458"
+            ],
+            "data": "0x0000000000000000000000000000000000000000000000000000ad0a1152937bffffffffffffffffffffffffffffffffffffffffffffffffffff52f5eead6c85000000000000000000000000000000000000000000000000006ab59fe203525700000000000000000000000000000000000000000000000000000000000000800000000000000000000000000000000000000000000000000000000000000040000000000000000000000000d25df24fbfa3995ecd22b3a8dffbc543265622710000000000000000000000000000000000000000000000000000000000000000"
+          },
+          {
+            "tx": "0x61960d2ca8ba80cdd749c29187a30d637983b449dd4816efd2815419644f07b9",
+            "index": 9,
+            "address": "0xFc55F2854e74b4f42D01a6d3DAAC4c52D9dfdcFf",
+            "topics": [
+              "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+              "0x000000000000000000000000f6e750553b0ccb6efff7abc020f31b82461e6aef",
+              "0x000000000000000000000000d400a571ecac7fa44ed8f865be61a57f97290458"
+            ],
+            "data": "0x000000000000000000000000000000000000000000000000003e2fde1f74cfc8"
+          }
+        ],
+        "balances": {
+          "0xF6e750553b0ccB6EFFF7abc020F31b82461E6aEF": {
+            "available": "19602699386532569948",
+            "deposit": "2739726029999308800",
+            "owed": "0",
+            "net_rate": "-190258751902587"
+          }
+        },
+        "flows": [
+          {
+            "sender": "0x705b1126BC87e9f938153C5f7766D86d9EfE07b7",
+            "receiver": "0xF6e750553b0ccB6EFFF7abc020F31b82461E6aEF",
+            "rate": "0"
+          },
+          {
+            "sender": "0xF6e750553b0ccB6EFFF7abc020F31b82461E6aEF",
+            "receiver": "0xd400a571EcAc7FA44ed8f865be61A57F97290458",
+            "rate": "190258751902587"
+          }
+        ]
+      },
+      {
+        "block": 408625000,
+        "hash": "0xb61f3c4ea968223f9eca55d5e3ea608d8667d2893d53e9fee92de4c647561452",
+        "timestamp": 1765235723,
+        "logs": [],
+        "balances": {
+          "0xF6e750553b0ccB6EFFF7abc020F31b82461E6aEF": {
+            "available": "19287630893381885876",
+            "deposit": "2739726029999308800",
+            "owed": "0",
+            "net_rate": "-190258751902587"
+          }
+        },
+        "flows": [
+          {
+            "sender": "0x705b1126BC87e9f938153C5f7766D86d9EfE07b7",
+            "receiver": "0xF6e750553b0ccB6EFFF7abc020F31b82461E6aEF",
+            "rate": "0"
+          },
+          {
+            "sender": "0xF6e750553b0ccB6EFFF7abc020F31b82461E6aEF",
+            "receiver": "0xd400a571EcAc7FA44ed8f865be61A57F97290458",
+            "rate": "190258751902587"
+          }
+        ]
+      },
+      {
+        "block": 408630818,
+        "hash": "0xedc31d313c6529c4ce0fefed5f0933a52780c5946c753e54bca9519a2f978c95",
+        "timestamp": 1765237175,
+        "logs": [
+          {
+            "tx": "0x54d1fcaa25ce2d40fecac03ae703ef5bb56d193aaeed7c7268959305addd638a",
+            "index": 22,
+            "address": "0xFc55F2854e74b4f42D01a6d3DAAC4c52D9dfdcFf",
+            "topics": [
+              "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+              "0x0000000000000000000000000000000000000000000000000000000000000000",
+              "0x000000000000000000000000f6e750553b0ccb6efff7abc020f31b82461e6aef"
+            ],
+            "data": "0x0000000000000000000000000000000000000000000000007c278afc10060000"
+          }
+        ],
+        "balances": {
+          "0xF6e750553b0ccB6EFFF7abc020F31b82461E6aEF": {
+            "available": "27957647185619329552",
+            "deposit": "2739726029999308800",
+            "owed": "0",
+            "net_rate": "-190258751902587"
+          }
+        },
+        "flows": [
+          {
+            "sender": "0x705b1126BC87e9f938153C5f7766D86d9EfE07b7",
+            "receiver": "0xF6e750553b0ccB6EFFF7abc020F31b82461E6aEF",
+            "rate": "0"
+          },
+          {
+            "sender": "0xF6e750553b0ccB6EFFF7abc020F31b82461E6aEF",
+            "receiver": "0xd400a571EcAc7FA44ed8f865be61A57F97290458",
+            "rate": "190258751902587"
+          }
+        ]
+      },
+      {
+        "block": 408632302,
+        "hash": "0x378a0eb3297a4add629d91c43e55261de62ae1290c41b3a94787b67526c1220e",
+        "timestamp": 1765237546,
+        "logs": [
+          {
+            "tx": "0x49fa0a6615b61860d6387d5c0816b45787cce120667e6b8dfdc491a2281cb8ce",
+            "index": 4,
+            "address": "0x731FdBB12944973B500518aea61942381d7e240D",
+            "topics": [
+              "0x57269d2ebcccecdcc0d9d2c0a0b80ead95f344e28ec20f50f709811f209d4e0e",
+              "0x000000000000000000000000fc55f2854e74b4f42d01a6d3daac4c52d9dfdcff",
+              "0x000000000000000000000000f6e750553b0ccb6efff7abc020f31b82461e6aef",
+              "0x000000000000000000000000d400a571ecac7fa44ed8f865be61a57f97290458"
+            ],
+            "data": "0x00000000000000000000000000000000000000000000000000009bbc42ca5188ffffffffffffffffffffffffffffffffffffffffffffffffffff6443bd35ae78000000000000000000000000000000000000000000000000006aa452137b106400000000000000000000000000000000000000000000000000000000000000800000000000000000000000000000000000000000000000000000000000000040000000000000000000000000d25df24fbfa3995ecd22b3a8dffbc543265622710000000000000000000000000000000000000000000000000000000000000000"
+          },
+          {
+            "tx": "0x49fa0a6615b61860d6387d5c0816b45787cce120667e6b8dfdc491a2281cb8ce",
+            "index": 18,
+            "address": "0xFc55F2854e74b4f42D01a6d3DAAC4c52D9dfdcFf",
+            "topics": [
+              "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+              "0x000000000000000000000000d400a571ecac7fa44ed8f865be61a57f97290458",
+              "0x000000000000000000000000f6e750553b0ccb6efff7abc020f31b82461e6aef"
+            ],
+            "data": "0x00000000000000000000000000000000000000000000000000733f2cfbf99720"
+          }
+        ],
+        "balances": {
+          "0xF6e750553b0ccB6EFFF7abc020F31b82461E6aEF": {
+            "available": "28193472878571159023",
+            "deposit": "2465753424851894272",
+            "owed": "0",
+            "net_rate": "-171232876712328"
+          }
+        },
+        "flows": [
+          {
+            "sender": "0x705b1126BC87e9f938153C5f7766D86d9EfE07b7",
+            "receiver": "0xF6e750553b0ccB6EFFF7abc020F31b82461E6aEF",
+            "rate": "0"
+          },
+          {
+            "sender": "0xF6e750553b0ccB6EFFF7abc020F31b82461E6aEF",
+            "receiver": "0xd400a571EcAc7FA44ed8f865be61A57F97290458",
+            "rate": "171232876712328"
+          }
+        ]
+      },
+      {
+        "block": 408632461,
+        "hash": "0xb8af161bd89b124e5e8c2ace938fb530b388d6a2762c697c7aaada1c88606c84",
+        "timestamp": 1765237586,
+        "logs": [
+          {
+            "tx": "0x5d8ee2bde4e1aa81f7d78b652463795be0356e9ed122f55377969c8ecacce77c",
+            "index": 3,
+            "address": "0xFc55F2854e74b4f42D01a6d3DAAC4c52D9dfdcFf",
+            "topics": [
+              "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+              "0x000000000000000000000000f6e750553b0ccb6efff7abc020f31b82461e6aef",
+              "0x000000000000000000000000705b1126bc87e9f938153c5f7766d86d9efe07b7"
+            ],
+            "data": "0x0000000000000000000000000000000000000000000000014d1120d7b1600000"
+          }
+        ],
+        "balances": {
+          "0xF6e750553b0ccB6EFFF7abc020F31b82461E6aEF": {
+            "available": "4186623563502665903",
+            "deposit": "2465753424851894272",
+            "owed": "0",
+            "net_rate": "-171232876712328"
+          }
+        },
+        "flows": [
+          {
+            "sender": "0x705b1126BC87e9f938153C5f7766D86d9EfE07b7",
+            "receiver": "0xF6e750553b0ccB6EFFF7abc020F31b82461E6aEF",
+            "rate": "0"
+          },
+          {
+            "sender": "0xF6e750553b0ccB6EFFF7abc020F31b82461E6aEF",
+            "receiver": "0xd400a571EcAc7FA44ed8f865be61A57F97290458",
+            "rate": "171232876712328"
+          }
+        ]
+      },
+      {
+        "block": 408632619,
+        "hash": "0x7f87a795a2caeeef24c6339940131ba0b5df333d639968ddca8c13aa0f88bc29",
+        "timestamp": 1765237626,
+        "logs": [
+          {
+            "tx": "0x3d3b070113da326b23e9edf582a1788dfca1fd46268ece6b9c248407d8c6f52e",
+            "index": 7,
+            "address": "0x731FdBB12944973B500518aea61942381d7e240D",
+            "topics": [
+              "0x57269d2ebcccecdcc0d9d2c0a0b80ead95f344e28ec20f50f709811f209d4e0e",
+              "0x000000000000000000000000fc55f2854e74b4f42d01a6d3daac4c52d9dfdcff",
+              "0x000000000000000000000000705b1126bc87e9f938153c5f7766d86d9efe07b7",
+              "0x000000000000000000000000f6e750553b0ccb6efff7abc020f31b82461e6aef"
+            ],
+            "data": "0x0000000000000000000000000000000000000000000000000000a4632a0e7282ffffffffffffffffffffffffffffffffffffffffffffffffffff5b9cd5f18d7e000000000000000000000000000000000000000000000000000008a6e74420fa00000000000000000000000000000000000000000000000000000000000000800000000000000000000000000000000000000000000000000000000000000000"
+          }
+        ],
+        "balances": {
+          "0xF6e750553b0ccB6EFFF7abc020F31b82461E6aEF": {
+            "available": "4179774248434172783",
+            "deposit": "2465753424851894272",
+            "owed": "0",
+            "net_rate": "9512937595130"
+          }
+        },
+        "flows": [
+          {
+            "sender": "0x705b1126BC87e9f938153C5f7766D86d9EfE07b7",
+            "receiver": "0xF6e750553b0ccB6EFFF7abc020F31b82461E6aEF",
+            "rate": "180745814307458"
+          },
+          {
+            "sender": "0xF6e750553b0ccB6EFFF7abc020F31b82461E6aEF",
+            "receiver": "0xd400a571EcAc7FA44ed8f865be61A57F97290458",
+            "rate": "171232876712328"
+          }
+        ]
+      },
+      {
+        "block": 408640000,
+        "hash": "0xd7cafcf1313b0a2e7931597c2ec499cb20148f6654bbf0ce00713f3d76c7bb7d",
+        "timestamp": 1765239467,
+        "logs": [],
+        "balances": {
+          "0xF6e750553b0ccB6EFFF7abc020F31b82461E6aEF": {
+            "available": "4197287566546807113",
+            "deposit": "2465753424851894272",
+            "owed": "0",
+            "net_rate": "9512937595130"
+          }
+        },
+        "flows": [
+          {
+            "sender": "0x705b1126BC87e9f938153C5f7766D86d9EfE07b7",
+            "receiver": "0xF6e750553b0ccB6EFFF7abc020F31b82461E6aEF",
+            "rate": "180745814307458"
+          },
+          {
+            "sender": "0xF6e750553b0ccB6EFFF7abc020F31b82461E6aEF",
+            "receiver": "0xd400a571EcAc7FA44ed8f865be61A57F97290458",
+            "rate": "171232876712328"
+          }
+        ]
+      }
+    ]
+  },
+  "stream_to_unwrap": {
+    "asset": "eip155:42161/erc20:0xFc55F2854e74b4f42D01a6d3DAAC4c52D9dfdcFf",
+    "points": [
+      {
+        "block": 345435275,
+        "hash": "0x525134d90b357a0a5580e6f922d814978c4449162a40369b71759009320ec707",
+        "timestamp": 1749445809,
+        "logs": [],
+        "balances": {
+          "0xc132fC52992eB435Ed672B191Ec4aEB62d608222": {
+            "available": "5736699771689496539978",
+            "deposit": "0",
+            "owed": "0",
+            "net_rate": "0"
+          }
+        },
+        "flows": [
+          {
+            "sender": "0xd7c6AeE9745196b2E3913D6B720305822301bA48",
+            "receiver": "0xc132fC52992eB435Ed672B191Ec4aEB62d608222",
+            "rate": "0"
+          }
+        ]
+      },
+      {
+        "block": 345435276,
+        "hash": "0x237dcea9c7f172b966c3bdbc8f7a16a3ee11950568b6fb983216df52eb42425a",
+        "timestamp": 1749445809,
+        "logs": [
+          {
+            "tx": "0x6c914093133842d095ee60c028af1eb4a049c0836dc07dcadfcfc6ea6ee3ae25",
+            "index": 4,
+            "address": "0x731FdBB12944973B500518aea61942381d7e240D",
+            "topics": [
+              "0x57269d2ebcccecdcc0d9d2c0a0b80ead95f344e28ec20f50f709811f209d4e0e",
+              "0x000000000000000000000000fc55f2854e74b4f42d01a6d3daac4c52d9dfdcff",
+              "0x000000000000000000000000d7c6aee9745196b2e3913d6b720305822301ba48",
+              "0x000000000000000000000000c132fc52992eb435ed672b191ec4aeb62d608222"
+            ],
+            "data": "0x0000000000000000000000000000000000000000000000000010e5fbb110670fffffffffffffffffffffffffffffffffffffffffffffffffffef1a044eef98f10000000000000000000000000000000000000000000000000010e5fbb110670f00000000000000000000000000000000000000000000000000000000000000800000000000000000000000000000000000000000000000000000000000000000"
+          }
+        ],
+        "balances": {
+          "0xc132fC52992eB435Ed672B191Ec4aEB62d608222": {
+            "available": "5736699771689496539978",
+            "deposit": "0",
+            "owed": "0",
+            "net_rate": "4756468797564687"
+          }
+        },
+        "flows": [
+          {
+            "sender": "0xd7c6AeE9745196b2E3913D6B720305822301bA48",
+            "receiver": "0xc132fC52992eB435Ed672B191Ec4aEB62d608222",
+            "rate": "4756468797564687"
+          }
+        ]
+      },
+      {
+        "block": 350103980,
+        "hash": "0x583678fc3c81cff8851c5bc4c0c2d6e4688fd325a1eab4a800b27bdc720b2013",
+        "timestamp": 1750616929,
+        "logs": [
+          {
+            "tx": "0x24666b56b3a89998249039618b392a5d7c774f2349338595d8ff70d084ed3fd6",
+            "index": 2,
+            "address": "0xFc55F2854e74b4f42D01a6d3DAAC4c52D9dfdcFf",
+            "topics": [
+              "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+              "0x000000000000000000000000c132fc52992eb435ed672b191ec4aeb62d608222",
+              "0x0000000000000000000000000000000000000000000000000000000000000000"
+            ],
+            "data": "0x00000000000000000000000000000000000000000000026493009208ba100000"
+          },
+          {
+            "tx": "0x24666b56b3a89998249039618b392a5d7c774f2349338595d8ff70d084ed3fd6",
+            "index": 3,
+            "address": "0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
+            "topics": [
+              "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+              "0x000000000000000000000000fc55f2854e74b4f42d01a6d3daac4c52d9dfdcff",
+              "0x000000000000000000000000c132fc52992eb435ed672b191ec4aeb62d608222"
+            ],
+            "data": "0x00000000000000000000000000000000000000000000000000000002a1885100"
+          },
+          {
+            "tx": "0x24666b56b3a89998249039618b392a5d7c774f2349338595d8ff70d084ed3fd6",
+            "index": 4,
+            "address": "0xFc55F2854e74b4f42D01a6d3DAAC4c52D9dfdcFf",
+            "topics": [
+              "0x3bc27981aebbb57f9247dc00fde9d6cd91e4b230083fec3238fedbcba1f9ab3d",
+              "0x000000000000000000000000c132fc52992eb435ed672b191ec4aeb62d608222"
+            ],
+            "data": "0x00000000000000000000000000000000000000000000026493009208ba100000"
+          }
+        ],
+        "balances": {
+          "0xc132fC52992eB435Ed672B191Ec4aEB62d608222": {
+            "available": "7095509893452779418",
+            "deposit": "0",
+            "owed": "0",
+            "net_rate": "4756468797564687"
+          }
+        },
+        "flows": [
+          {
+            "sender": "0xd7c6AeE9745196b2E3913D6B720305822301bA48",
+            "receiver": "0xc132fC52992eB435Ed672B191Ec4aEB62d608222",
+            "rate": "4756468797564687"
+          }
+        ]
+      },
+      {
+        "block": 353180487,
+        "hash": "0xfdcc8ae1df794debcc9f5886ea9a90addff7eb07a6d43fab48f649dea4d1869e",
+        "timestamp": 1751387118,
+        "logs": [
+          {
+            "tx": "0x68bca2b3e6b8eba5c432d9beb65e49bee73306b405747c2b7a3c0a1b15d89fb6",
+            "index": 9,
+            "address": "0xFc55F2854e74b4f42D01a6d3DAAC4c52D9dfdcFf",
+            "topics": [
+              "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+              "0x000000000000000000000000c132fc52992eb435ed672b191ec4aeb62d608222",
+              "0x0000000000000000000000000000000000000000000000000000000000000000"
+            ],
+            "data": "0x0000000000000000000000000000000000000000000000c328093e61ee400000"
+          },
+          {
+            "tx": "0x68bca2b3e6b8eba5c432d9beb65e49bee73306b405747c2b7a3c0a1b15d89fb6",
+            "index": 10,
+            "address": "0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
+            "topics": [
+              "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+              "0x000000000000000000000000fc55f2854e74b4f42d01a6d3daac4c52d9dfdcff",
+              "0x000000000000000000000000c132fc52992eb435ed672b191ec4aeb62d608222"
+            ],
+            "data": "0x00000000000000000000000000000000000000000000000000000000d693a400"
+          },
+          {
+            "tx": "0x68bca2b3e6b8eba5c432d9beb65e49bee73306b405747c2b7a3c0a1b15d89fb6",
+            "index": 11,
+            "address": "0xFc55F2854e74b4f42D01a6d3DAAC4c52D9dfdcFf",
+            "topics": [
+              "0x3bc27981aebbb57f9247dc00fde9d6cd91e4b230083fec3238fedbcba1f9ab3d",
+              "0x000000000000000000000000c132fc52992eb435ed672b191ec4aeb62d608222"
+            ],
+            "data": "0x0000000000000000000000000000000000000000000000c328093e61ee400000"
+          }
+        ],
+        "balances": {
+          "0xc132fC52992eB435Ed672B191Ec4aEB62d608222": {
+            "available": "70475456621001495261",
+            "deposit": "0",
+            "owed": "0",
+            "net_rate": "4756468797564687"
+          }
+        },
+        "flows": [
+          {
+            "sender": "0xd7c6AeE9745196b2E3913D6B720305822301bA48",
+            "receiver": "0xc132fC52992eB435Ed672B191Ec4aEB62d608222",
+            "rate": "4756468797564687"
+          }
+        ]
+      },
+      {
+        "block": 370000000,
+        "hash": "0x92f1c319c9b8cadaa41bda1f66c0657c5c7ecf9e72904f4f64c1dff67a4e4cb4",
+        "timestamp": 1755590377,
+        "logs": [],
+        "balances": {
+          "0xc132fC52992eB435Ed672B191Ec4aEB62d608222": {
+            "available": "20063145738203950210194",
+            "deposit": "0",
+            "owed": "0",
+            "net_rate": "4756468797564687"
+          }
+        },
+        "flows": [
+          {
+            "sender": "0xd7c6AeE9745196b2E3913D6B720305822301bA48",
+            "receiver": "0xc132fC52992eB435Ed672B191Ec4aEB62d608222",
+            "rate": "4756468797564687"
+          }
+        ]
+      },
+      {
+        "block": 378154403,
+        "hash": "0x37d21f4ba5f2533456bfa024cbb2dcc34552e9783da18fa5515c6cf6196c1e9e",
+        "timestamp": 1757626578,
+        "logs": [
+          {
+            "tx": "0x0e12ac9b6e8c3daacb90af55753b6b7fdc5ba2ff581deeafde59a8c7eb6a2c5b",
+            "index": 1,
+            "address": "0xFc55F2854e74b4f42D01a6d3DAAC4c52D9dfdcFf",
+            "topics": [
+              "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+              "0x000000000000000000000000c132fc52992eb435ed672b191ec4aeb62d608222",
+              "0x0000000000000000000000000000000000000000000000000000000000000000"
+            ],
+            "data": "0x00000000000000000000000000000000000000000000003635c9adc5dea00000"
+          },
+          {
+            "tx": "0x0e12ac9b6e8c3daacb90af55753b6b7fdc5ba2ff581deeafde59a8c7eb6a2c5b",
+            "index": 2,
+            "address": "0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
+            "topics": [
+              "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+              "0x000000000000000000000000fc55f2854e74b4f42d01a6d3daac4c52d9dfdcff",
+              "0x000000000000000000000000c132fc52992eb435ed672b191ec4aeb62d608222"
+            ],
+            "data": "0x000000000000000000000000000000000000000000000000000000003b9aca00"
+          },
+          {
+            "tx": "0x0e12ac9b6e8c3daacb90af55753b6b7fdc5ba2ff581deeafde59a8c7eb6a2c5b",
+            "index": 3,
+            "address": "0xFc55F2854e74b4f42D01a6d3DAAC4c52D9dfdcFf",
+            "topics": [
+              "0x3bc27981aebbb57f9247dc00fde9d6cd91e4b230083fec3238fedbcba1f9ab3d",
+              "0x000000000000000000000000c132fc52992eb435ed672b191ec4aeb62d608222"
+            ],
+            "data": "0x00000000000000000000000000000000000000000000003635c9adc5dea00000"
+          }
+        ],
+        "balances": {
+          "0xc132fC52992eB435Ed672B191Ec4aEB62d608222": {
+            "available": "28748272260273963444281",
+            "deposit": "0",
+            "owed": "0",
+            "net_rate": "4756468797564687"
+          }
+        },
+        "flows": [
+          {
+            "sender": "0xd7c6AeE9745196b2E3913D6B720305822301bA48",
+            "receiver": "0xc132fC52992eB435Ed672B191Ec4aEB62d608222",
+            "rate": "4756468797564687"
+          }
+        ]
+      },
+      {
+        "block": 378155248,
+        "hash": "0x794ec4be96fc028811d2a6453abb50783859ee36eb726f53e0881763f9cc1474",
+        "timestamp": 1757626793,
+        "logs": [
+          {
+            "tx": "0xb2679eb67a3b1ec6ab31e21806a7b41be82c6d8726b9bffb061e37c5f3a84c5e",
+            "index": 164,
+            "address": "0xFc55F2854e74b4f42D01a6d3DAAC4c52D9dfdcFf",
+            "topics": [
+              "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+              "0x000000000000000000000000c132fc52992eb435ed672b191ec4aeb62d608222",
+              "0x0000000000000000000000000000000000000000000000000000000000000000"
+            ],
+            "data": "0x00000000000000000000000000000000000000000000003635c9adc5dea00000"
+          },
+          {
+            "tx": "0xb2679eb67a3b1ec6ab31e21806a7b41be82c6d8726b9bffb061e37c5f3a84c5e",
+            "index": 165,
+            "address": "0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
+            "topics": [
+              "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+              "0x000000000000000000000000fc55f2854e74b4f42d01a6d3daac4c52d9dfdcff",
+              "0x000000000000000000000000c132fc52992eb435ed672b191ec4aeb62d608222"
+            ],
+            "data": "0x000000000000000000000000000000000000000000000000000000003b9aca00"
+          },
+          {
+            "tx": "0xb2679eb67a3b1ec6ab31e21806a7b41be82c6d8726b9bffb061e37c5f3a84c5e",
+            "index": 166,
+            "address": "0xFc55F2854e74b4f42D01a6d3DAAC4c52D9dfdcFf",
+            "topics": [
+              "0x3bc27981aebbb57f9247dc00fde9d6cd91e4b230083fec3238fedbcba1f9ab3d",
+              "0x000000000000000000000000c132fc52992eb435ed672b191ec4aeb62d608222"
+            ],
+            "data": "0x00000000000000000000000000000000000000000000003635c9adc5dea00000"
+          }
+        ],
+        "balances": {
+          "0xc132fC52992eB435Ed672B191Ec4aEB62d608222": {
+            "available": "27749294901065439851986",
+            "deposit": "0",
+            "owed": "0",
+            "net_rate": "4756468797564687"
+          }
+        },
+        "flows": [
+          {
+            "sender": "0xd7c6AeE9745196b2E3913D6B720305822301bA48",
+            "receiver": "0xc132fC52992eB435Ed672B191Ec4aEB62d608222",
+            "rate": "4756468797564687"
+          }
+        ]
+      },
+      {
+        "block": 378155627,
+        "hash": "0x01a3b8a0b1d764666c246256ab2ffdb5bfb00a31cf9a7b7718d7baabd25fc53f",
+        "timestamp": 1757626888,
+        "logs": [
+          {
+            "tx": "0x04378ce170d3a193200b2ab6a238a266f7c481130938e8ec8b258c2f67ba5d55",
+            "index": 2,
+            "address": "0xFc55F2854e74b4f42D01a6d3DAAC4c52D9dfdcFf",
+            "topics": [
+              "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+              "0x000000000000000000000000c132fc52992eb435ed672b191ec4aeb62d608222",
+              "0x0000000000000000000000000000000000000000000000000000000000000000"
+            ],
+            "data": "0x0000000000000000000000000000000000000000000005b7ac4553de7ae00000"
+          },
+          {
+            "tx": "0x04378ce170d3a193200b2ab6a238a266f7c481130938e8ec8b258c2f67ba5d55",
+            "index": 3,
+            "address": "0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
+            "topics": [
+              "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+              "0x000000000000000000000000fc55f2854e74b4f42d01a6d3daac4c52d9dfdcff",
+              "0x000000000000000000000000c132fc52992eb435ed672b191ec4aeb62d608222"
+            ],
+            "data": "0x0000000000000000000000000000000000000000000000000000000649534e00"
+          },
+          {
+            "tx": "0x04378ce170d3a193200b2ab6a238a266f7c481130938e8ec8b258c2f67ba5d55",
+            "index": 4,
+            "address": "0xFc55F2854e74b4f42D01a6d3DAAC4c52D9dfdcFf",
+            "topics": [
+              "0x3bc27981aebbb57f9247dc00fde9d6cd91e4b230083fec3238fedbcba1f9ab3d",
+              "0x000000000000000000000000c132fc52992eb435ed672b191ec4aeb62d608222"
+            ],
+            "data": "0x0000000000000000000000000000000000000000000005b7ac4553de7ae00000"
+          }
+        ],
+        "balances": {
+          "0xc132fC52992eB435Ed672B191Ec4aEB62d608222": {
+            "available": "749746765601208497251",
+            "deposit": "0",
+            "owed": "0",
+            "net_rate": "4756468797564687"
+          }
+        },
+        "flows": [
+          {
+            "sender": "0xd7c6AeE9745196b2E3913D6B720305822301bA48",
+            "receiver": "0xc132fC52992eB435Ed672B191Ec4aEB62d608222",
+            "rate": "4756468797564687"
+          }
+        ]
+      },
+      {
+        "block": 395371438,
+        "hash": "0x41f7fe77350b298235db0af77ea8082327dff3cf4fa6276d47c476ec635baa13",
+        "timestamp": 1761926019,
+        "logs": [
+          {
+            "tx": "0x4076344ef114a9e0f96ba1ba18eb5652af622de711ddf484fcd9060685409c6e",
+            "index": 4,
+            "address": "0xFc55F2854e74b4f42D01a6d3DAAC4c52D9dfdcFf",
+            "topics": [
+              "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+              "0x000000000000000000000000c132fc52992eb435ed672b191ec4aeb62d608222",
+              "0x0000000000000000000000000000000000000000000000000000000000000000"
+            ],
+            "data": "0x00000000000000000000000000000000000000000000047d2558902eba780000"
+          },
+          {
+            "tx": "0x4076344ef114a9e0f96ba1ba18eb5652af622de711ddf484fcd9060685409c6e",
+            "index": 5,
+            "address": "0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
+            "topics": [
+              "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+              "0x000000000000000000000000fc55f2854e74b4f42d01a6d3daac4c52d9dfdcff",
+              "0x000000000000000000000000c132fc52992eb435ed672b191ec4aeb62d608222"
+            ],
+            "data": "0x00000000000000000000000000000000000000000000000000000004ef7fcf80"
+          },
+          {
+            "tx": "0x4076344ef114a9e0f96ba1ba18eb5652af622de711ddf484fcd9060685409c6e",
+            "index": 6,
+            "address": "0xFc55F2854e74b4f42D01a6d3DAAC4c52D9dfdcFf",
+            "topics": [
+              "0x3bc27981aebbb57f9247dc00fde9d6cd91e4b230083fec3238fedbcba1f9ab3d",
+              "0x000000000000000000000000c132fc52992eb435ed672b191ec4aeb62d608222"
+            ],
+            "data": "0x00000000000000000000000000000000000000000000047d2558902eba780000"
+          }
+        ],
+        "balances": {
+          "0xc132fC52992eB435Ed672B191Ec4aEB62d608222": {
+            "available": "429223744278884248",
+            "deposit": "0",
+            "owed": "0",
+            "net_rate": "4756468797564687"
+          }
+        },
+        "flows": [
+          {
+            "sender": "0xd7c6AeE9745196b2E3913D6B720305822301bA48",
+            "receiver": "0xc132fC52992eB435Ed672B191Ec4aEB62d608222",
+            "rate": "4756468797564687"
+          }
+        ]
+      },
+      {
+        "block": 396415845,
+        "hash": "0xb42d0d7ee7f2261f9446e110dff7707ae82c2c36a399d013f31c93c6661323ca",
+        "timestamp": 1762186758,
+        "logs": [
+          {
+            "tx": "0x745df0ef82af0aeeb312e27567ce275129caa8d8708a1f8d9c24c8f9aa8c5ded",
+            "index": 5,
+            "address": "0x731FdBB12944973B500518aea61942381d7e240D",
+            "topics": [
+              "0x57269d2ebcccecdcc0d9d2c0a0b80ead95f344e28ec20f50f709811f209d4e0e",
+              "0x000000000000000000000000fc55f2854e74b4f42d01a6d3daac4c52d9dfdcff",
+              "0x000000000000000000000000d7c6aee9745196b2e3913d6b720305822301ba48",
+              "0x000000000000000000000000c132fc52992eb435ed672b191ec4aeb62d608222"
+            ],
+            "data": "0x0000000000000000000000000000000000000000000000000010e66a6fd3cf1cffffffffffffffffffffffffffffffffffffffffffffffffffef1995902c30e40000000000000000000000000000000000000000000000000010e66a6fd3cf1c00000000000000000000000000000000000000000000000000000000000000800000000000000000000000000000000000000000000000000000000000000000"
+          }
+        ],
+        "balances": {
+          "0xc132fC52992eB435Ed672B191Ec4aEB62d608222": {
+            "available": "1240626141552497807941",
+            "deposit": "0",
+            "owed": "0",
+            "net_rate": "4756944444444444"
+          }
+        },
+        "flows": [
+          {
+            "sender": "0xd7c6AeE9745196b2E3913D6B720305822301bA48",
+            "receiver": "0xc132fC52992eB435Ed672B191Ec4aEB62d608222",
+            "rate": "4756944444444444"
+          }
+        ]
+      },
+      {
+        "block": 398400000,
+        "hash": "0x9c9f394fc71bd46c12b3e386d50fdcce2501c63d70599518e75ddbaf9132eae2",
+        "timestamp": 1762682121,
+        "logs": [],
+        "balances": {
+          "0xc132fC52992eB435Ed672B191Ec4aEB62d608222": {
+            "available": "3597040412385830921113",
+            "deposit": "0",
+            "owed": "0",
+            "net_rate": "4756944444444444"
+          }
+        },
+        "flows": [
+          {
+            "sender": "0xd7c6AeE9745196b2E3913D6B720305822301bA48",
+            "receiver": "0xc132fC52992eB435Ed672B191Ec4aEB62d608222",
+            "rate": "4756944444444444"
+          }
+        ]
+      },
+      {
+        "block": 400418298,
+        "hash": "0xd7b56838708d3d31e3aaef1866f911ac7568d387fc3c4ecbc4761b93223a585e",
+        "timestamp": 1763186109,
+        "logs": [
+          {
+            "tx": "0x4f76fdc54b6678d20b717cb32c633ffe29b8a8086b43d4f3c0e5df492bad7e80",
+            "index": 17,
+            "address": "0x731FdBB12944973B500518aea61942381d7e240D",
+            "topics": [
+              "0x57269d2ebcccecdcc0d9d2c0a0b80ead95f344e28ec20f50f709811f209d4e0e",
+              "0x000000000000000000000000fc55f2854e74b4f42d01a6d3daac4c52d9dfdcff",
+              "0x000000000000000000000000d7c6aee9745196b2e3913d6b720305822301ba48",
+              "0x000000000000000000000000c132fc52992eb435ed672b191ec4aeb62d608222"
+            ],
+            "data": "0x00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000800000000000000000000000000000000000000000000000000000000000000000"
+          }
+        ],
+        "balances": {
+          "0xc132fC52992eB435Ed672B191Ec4aEB62d608222": {
+            "available": "5994483329052497363785",
+            "deposit": "0",
+            "owed": "0",
+            "net_rate": "0"
+          }
+        },
+        "flows": [
+          {
+            "sender": "0xd7c6AeE9745196b2E3913D6B720305822301bA48",
+            "receiver": "0xc132fC52992eB435Ed672B191Ec4aEB62d608222",
+            "rate": "0"
+          }
+        ]
+      },
+      {
+        "block": 401798477,
+        "hash": "0x0e2d5695fb37e4bf2ecf39b2bfc1c142f1844ca7d82f65fd05d40f0e9b08ec1c",
+        "timestamp": 1763531287,
+        "logs": [
+          {
+            "tx": "0x278bc21cacaeb8cfaec41ce4f870017f3b3065933e36719e775c028dbfbf97b2",
+            "index": 1,
+            "address": "0xFc55F2854e74b4f42D01a6d3DAAC4c52D9dfdcFf",
+            "topics": [
+              "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+              "0x000000000000000000000000c132fc52992eb435ed672b191ec4aeb62d608222",
+              "0x0000000000000000000000000000000000000000000000000000000000000000"
+            ],
+            "data": "0x000000000000000000000000000000000000000000000144ef75ca6d4b680000"
+          },
+          {
+            "tx": "0x278bc21cacaeb8cfaec41ce4f870017f3b3065933e36719e775c028dbfbf97b2",
+            "index": 2,
+            "address": "0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
+            "topics": [
+              "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+              "0x000000000000000000000000fc55f2854e74b4f42d01a6d3daac4c52d9dfdcff",
+              "0x000000000000000000000000c132fc52992eb435ed672b191ec4aeb62d608222"
+            ],
+            "data": "0x0000000000000000000000000000000000000000000000000000000165452e80"
+          },
+          {
+            "tx": "0x278bc21cacaeb8cfaec41ce4f870017f3b3065933e36719e775c028dbfbf97b2",
+            "index": 3,
+            "address": "0xFc55F2854e74b4f42D01a6d3DAAC4c52D9dfdcFf",
+            "topics": [
+              "0x3bc27981aebbb57f9247dc00fde9d6cd91e4b230083fec3238fedbcba1f9ab3d",
+              "0x000000000000000000000000c132fc52992eb435ed672b191ec4aeb62d608222"
+            ],
+            "data": "0x000000000000000000000000000000000000000000000144ef75ca6d4b680000"
+          }
+        ],
+        "balances": {
+          "0xc132fC52992eB435Ed672B191Ec4aEB62d608222": {
+            "available": "483329052497363785",
+            "deposit": "0",
+            "owed": "0",
+            "net_rate": "0"
+          }
+        },
+        "flows": [
+          {
+            "sender": "0xd7c6AeE9745196b2E3913D6B720305822301bA48",
+            "receiver": "0xc132fC52992eB435Ed672B191Ec4aEB62d608222",
+            "rate": "0"
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -10,8 +10,7 @@ import { PillFilterBar } from '../../pages/pill-filter-bar';
  *
  * Seeded rather than assumed: rotki's default rules come from the data repo, not from account
  * creation, so how many rules a fresh user has at any given moment is a race. That is also why
- * nothing below counts rows: the assertions are about *which* rules a filter leaves, which holds
- * whether the defaults have landed or not.
+ * the reset checks the reported total instead of assuming where a seeded rule appears.
  */
 const SEEDED_RULES: SeedAccountingRule[] = [
   { eventSubtype: 'deposit asset', eventType: 'deposit' },
@@ -58,11 +57,8 @@ test.describe.serial('settings::accounting-rules', () => {
   });
 
   test('restores the unfiltered rules when the filter is cleared', async () => {
-    await filter.clearAll();
-
+    await Promise.all([page.expectUnfilteredRules(), filter.clearAll()]);
     await filter.expectNoPill('eventTypes');
-    // The deposit rules are back, which the previous test's withdrawal-only table would not show.
-    await page.expectEventTypePresent('Deposit');
   });
 
   test('shows the missing event type on the type picker of a new rule, and clears it once an action is picked', async () => {

@@ -11,6 +11,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, cast, overload
 
 import rsqlite
+from sqlcipher3 import dbapi2 as sqlcipher
 
 from rotkehlchen.assets.asset import (
     Asset,
@@ -26,6 +27,8 @@ from rotkehlchen.assets.asset import (
 )
 from rotkehlchen.assets.resolver import AssetResolver
 from rotkehlchen.assets.types import (
+    ACCRUING_INTEREST_FLAGS,
+    AccruingAsset,
     AssetData,
     AssetFlag,
     AssetType,
@@ -89,7 +92,7 @@ from .upgrades.manager import configure_globaldb
 from .utils import GLOBAL_DB_VERSION, globaldb_get_setting_value, initialize_globaldb
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import Callable, Collection, Iterator, Sequence
 
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.filtering import (
@@ -1364,9 +1367,66 @@ class GlobalDBHandler:
             ))
 
     @staticmethod
+    def has_any_asset_flag(identifier: str, flags: Collection[AssetFlag]) -> bool:
+        """Check a single asset without loading every identifier with the requested flags."""
+        placeholders = ','.join('?' * len(flags))
+        with GlobalDBHandler().conn.read_ctx() as cursor:
+            return cursor.execute(
+                f'SELECT 1 FROM asset_flags WHERE identifier=? AND flag IN ({placeholders})',
+                (identifier, *(flag.value for flag in flags)),
+            ).fetchone() is not None
+
+    @staticmethod
+    def get_asset_ids_with_flags(flags: Collection[AssetFlag]) -> dict[AssetFlag, set[str]]:
+        """Return a mapping from each requested flag to the identifiers of assets carrying it."""
+        result: dict[AssetFlag, set[str]] = {flag: set() for flag in flags}
+        if len(result) == 0:
+            return result
+
+        flag_values = tuple(flag.value for flag in result)
+        placeholders = ','.join('?' * len(flag_values))
+        with GlobalDBHandler().conn.read_ctx() as cursor:
+            for identifier, flag_value in cursor.execute(
+                f'SELECT identifier, flag FROM asset_flags WHERE flag IN ({placeholders})',
+                flag_values,
+            ):
+                result[AssetFlag(flag_value)].add(identifier)
+
+        return result
+
+    @staticmethod
+    def get_accruing_assets(identifier: str | None = None) -> dict[str, AccruingAsset]:
+        """Load reserve metadata in bulk, or for just the asset being revalidated."""
+        placeholders = ','.join('?' * len(ACCRUING_INTEREST_FLAGS))
+        query = (
+            'SELECT F.identifier, E.protocol, E.decimals, F.flag FROM asset_flags AS F '
+            'LEFT JOIN evm_tokens AS E ON E.identifier = F.identifier '
+            f'WHERE F.flag IN ({placeholders})'
+        )
+        bindings = [flag.value for flag in ACCRUING_INTEREST_FLAGS]
+        if identifier is not None:
+            query += ' AND F.identifier = ?'
+            bindings.append(identifier)
+
+        with GlobalDBHandler().conn.read_ctx() as cursor:
+            return {
+                asset: AccruingAsset(protocol, decimals, AssetFlag(flag))
+                for asset, protocol, decimals, flag in cursor.execute(query, bindings)
+            }
+
+    @staticmethod
     def set_asset_flag(identifier: str, flag: AssetFlag, enabled: bool) -> bool:
         """Enable or disable an asset flag and return whether the database changed."""
-        with GlobalDBHandler().conn.write_ctx() as write_cursor:
+        conn = GlobalDBHandler().conn
+        with conn.read_ctx() as cursor:
+            exists = cursor.execute(
+                'SELECT 1 FROM asset_flags WHERE identifier=? AND flag=?',
+                (identifier, flag.value),
+            ).fetchone() is not None
+        if exists == enabled:
+            return False
+
+        with conn.write_ctx() as write_cursor:
             if enabled:
                 write_cursor.execute(
                     'INSERT OR IGNORE INTO asset_flags(identifier, flag) VALUES (?, ?)',
@@ -1536,10 +1596,29 @@ class GlobalDBHandler:
             ).fetchone() is not None
 
     @staticmethod
+    def get_historical_price_pairs(
+            assets: set[Asset],
+            quotes: tuple[Asset, ...],
+            source: HistoricalPriceOracle,
+    ) -> set[tuple[str, str]]:
+        """Probe the primary key once per candidate pair, regardless of the history length."""
+        with GlobalDBHandler().conn.read_ctx() as cursor:
+            return set(cursor.execute(
+                'SELECT a.value, q.value FROM json_each(?) a CROSS JOIN json_each(?) q '
+                'WHERE EXISTS (SELECT 1 FROM price_history WHERE from_asset=a.value '
+                'AND to_asset=q.value AND source_type=?)',
+                (
+                    json.dumps([asset.identifier for asset in assets]),
+                    json.dumps([quote.identifier for quote in quotes]),
+                    source.serialize_for_db(),
+                ),
+            ))
+
+    @staticmethod
     def get_historical_prices(
             query_data: list[tuple[Asset, Asset, Timestamp]],
             max_seconds_distance: int,
-            source: HistoricalPriceOracle | None = None,
+            source: HistoricalPriceOracle | set[HistoricalPriceOracle] | None = None,
             same_day: bool = False,
             *,
             include_current: bool = True,
@@ -1548,7 +1627,8 @@ class GlobalDBHandler:
         """Given a list of from/to/timestamp data to query returns all values
         that could be found in the DB and None for those that could not be found.
 
-        Without an explicit source, include_current controls manual current-only overrides.
+        Select the nearest quote among the requested sources. Without explicit sources,
+        include_current controls manual current-only overrides.
         Set preserve_timestamp to return the actual observation time for audit reports.
         Uses O(log N) nearest-timestamp index lookups on each side of every unique
         `(from_asset, to_asset, timestamp)` so dense historical caches never scan
@@ -1559,14 +1639,35 @@ class GlobalDBHandler:
         if max_seconds_distance < 0:
             return [None] * len(query_data)
 
-        serialized_source = source.serialize_for_db() if source is not None else None
-        if serialized_source is None:
+        serialized_source = (
+            source.serialize_for_db() if isinstance(source, HistoricalPriceOracle) else None
+        )
+        daily_sources = (
+            f"'{HistoricalPriceOracle.XRATESCOM.serialize_for_db()}',"
+            f"'{HistoricalPriceOracle.ECB.serialize_for_db()}'"
+        )
+        if isinstance(source, set):
+            if len(source) == 0:
+                return [None] * len(query_data)
+
+            # Seek one neighbor per eligible oracle. Filtering the whole window can scan
+            # thousands of quotes from unrelated sources when none of them are usable.
+            values = ','.join(f"('{x.serialize_for_db()}')" for x in source)
+            nearest = (
+                f'WITH eligible(oracle) AS (VALUES {values}) '
+                'SELECT from_asset, to_asset, source_type, timestamp, price '
+                'FROM eligible JOIN price_history ON price_history.rowid=('
+                '    SELECT rowid FROM price_history WHERE from_asset=? AND to_asset=? '
+                '    AND source_type=oracle AND timestamp BETWEEN ? AND ? '
+                '    AND (timestamp {boundary} ? OR source_type NOT IN (' + daily_sources + ')) '
+                '    ORDER BY timestamp {order} LIMIT 1'
+                ') ORDER BY timestamp {order}, ' + DEFAULT_PRICE_ORDER + ', source_type LIMIT 1'
+            )
+            right_query = nearest.format(order='ASC', boundary='<')
+            left_query = nearest.format(order='DESC', boundary='>=')
+        elif source is None:
             current_filter = '' if include_current else (
                 f"AND source_type != '{HistoricalPriceOracle.MANUAL_CURRENT.serialize_for_db()}' "
-            )
-            daily_sources = (
-                f"'{HistoricalPriceOracle.XRATESCOM.serialize_for_db()}',"
-                f"'{HistoricalPriceOracle.ECB.serialize_for_db()}'"
             )
             right_query = (
                 'SELECT from_asset, to_asset, source_type, timestamp, price '
@@ -1581,12 +1682,12 @@ class GlobalDBHandler:
                 'FROM price_history '
                 'WHERE from_asset=? AND to_asset=? AND timestamp = ('
                 '    SELECT timestamp FROM price_history '
-                '    WHERE from_asset=? AND to_asset=? AND timestamp BETWEEN ? AND ? '
+                '    WHERE from_asset=?1 AND to_asset=?2 AND timestamp BETWEEN ? AND ? '
                 f'    {current_filter}'
                 f'    AND (timestamp >= ? OR source_type NOT IN ({daily_sources})) '
                 '    ORDER BY timestamp DESC LIMIT 1'
                 f') {current_filter}'
-                f'AND (timestamp >= ? OR source_type NOT IN ({daily_sources})) '
+                f'AND (timestamp >= ?5 OR source_type NOT IN ({daily_sources})) '
                 f'ORDER BY {DEFAULT_PRICE_ORDER}, source_type ASC LIMIT 1'
             )
         else:
@@ -1646,8 +1747,7 @@ class GlobalDBHandler:
                         if serialized_source is None:
                             left_row = cursor.execute(
                                 left_query,
-                                (from_key, to_key, from_key, to_key, left_lo, left_hi,
-                                 daystart, daystart),
+                                (from_key, to_key, left_lo, left_hi, daystart),
                             ).fetchone()
                         else:
                             left_row = cursor.execute(
@@ -1686,10 +1786,13 @@ class GlobalDBHandler:
         return prices_results
 
     @staticmethod
-    def invalidate_ecb_prices(days: list[int] | None) -> None:
-        """Remove prices for the given UTC days, or all ECB prices if the archive was lost."""
-        query = 'DELETE FROM price_history WHERE source_type=?'
-        bindings = [HistoricalPriceOracle.ECB.serialize_for_db()]
+    def invalidate_ecb_prices(
+            days: list[int] | None,
+            new_rate: Callable[[str, str, int], Price | None],
+    ) -> None:
+        """Invalidate revised ECB prices and valuations using a superseded fallback."""
+        query = ' FROM price_history WHERE source_type=?'
+        bindings = []
         if days is not None:
             query += ' AND timestamp IN (SELECT value FROM json_each(?))'
             bindings.append(json.dumps([day * DAY_IN_SECONDS for day in days]))
@@ -1698,8 +1801,22 @@ class GlobalDBHandler:
             # One fiat change rewinds every potentially converted asset. Record
             # only the earliest day actually used, in the same transaction.
             earliest = min(cursor.execute(
-                query + ' RETURNING timestamp, from_asset, to_asset', bindings,
+                'DELETE' + query + ' RETURNING timestamp, from_asset, to_asset',
+                (HistoricalPriceOracle.ECB.serialize_for_db(), *bindings),
             ), default=None)
+            for timestamp, base, quote, price in cursor.execute(
+                'SELECT timestamp, from_asset, to_asset, price' + query + ' ORDER BY timestamp',
+                (HistoricalPriceOracle.XRATESCOM.serialize_for_db(), *bindings),
+            ):
+                if earliest is not None and timestamp >= earliest[0]:
+                    break
+                if (
+                    (rate := new_rate(base, quote, timestamp // DAY_IN_SECONDS)) is not None and
+                    rate != deserialize_price(price)
+                ):
+                    earliest = (timestamp, base, quote)
+                    break
+
             if earliest is not None:
                 GlobalDBHandler._record_price_change(
                     write_cursor=cursor,
@@ -2433,9 +2550,6 @@ class GlobalDBHandler:
         """
         root_dir = Path(__file__).resolve().parent.parent
         builtin_database = root_dir / 'data' / GLOBALDB_NAME
-        # Update owned assets
-        with user_db.conn.read_ctx() as cursor:
-            user_db.update_owned_assets_in_globaldb(cursor)
 
         # A cursor of the write connection and not read_ctx: the ATTACH below is
         # connection-level state that the nested write_ctx must see, so it cannot
@@ -2477,15 +2591,26 @@ class GlobalDBHandler:
                     # called inside a user_write at login) nests the global write inside
                     # the user one, so opening them global-first here could deadlock
                     # against such a thread (each waiting on the lock the other holds).
-                    with user_db.user_write() as user_db_cursor:
+                    with user_db.conn.write_ctx(
+                            commit_ts=True,
+                            disable_foreign_keys=True,
+                    ) as user_db_cursor:
+                        user_db_cursor.execute('DELETE FROM assets')
                         with self.conn.write_ctx() as write_cursor:
-                            # If versions match drop tables
-                            write_cursor.execute('DELETE FROM assets')
+                            # These rows all cascade away. Clear them in bulk to avoid scanning
+                            # the remaining child rows for each asset or underlying token.
+                            write_cursor.execute('DELETE FROM underlying_tokens_list')
+                            write_cursor.execute('DELETE FROM common_asset_details')
                             write_cursor.execute('DELETE FROM asset_collections')
+                            write_cursor.execute('DELETE FROM price_history')
+                            write_cursor.execute('DELETE FROM binance_pairs')
+                            write_cursor.execute('DELETE FROM assets')
                             GlobalDBHandler.bump_price_misses_generation()
                             # Copy assets
-                            write_cursor.switch_foreign_keys('OFF')
                             write_cursor.execute('INSERT INTO assets SELECT * FROM clean_db.assets;')  # noqa: E501
+                            write_cursor.execute(
+                                'INSERT INTO asset_flags SELECT * FROM clean_db.asset_flags',
+                            )
                             write_cursor.execute('INSERT INTO evm_tokens SELECT * FROM clean_db.evm_tokens;')  # noqa: E501
                             write_cursor.execute('INSERT INTO solana_tokens SELECT * FROM clean_db.solana_tokens;')  # noqa: E501
                             if clean_db_has_hyperliquid_tokens:
@@ -2495,24 +2620,20 @@ class GlobalDBHandler:
                             write_cursor.execute('INSERT INTO asset_collections SELECT * FROM clean_db.asset_collections')  # noqa: E501
                             write_cursor.execute('INSERT INTO multiasset_mappings SELECT * FROM clean_db.multiasset_mappings')  # noqa: E501
                             self._invalidate_pool_import_checkpoints(write_cursor)
-                            # Don't copy custom_assets as there are none in clean_db
-                            write_cursor.switch_foreign_keys('ON')
-                            # Get ids for assets to insert them in the user db
-                            write_cursor.execute('SELECT identifier from assets')
-                            ids = write_cursor.fetchall()
 
-                        user_db_cursor.switch_foreign_keys('OFF')
-                        user_db_cursor.execute('DELETE FROM assets;')
-                        ids_processed = ', '.join([f"('{identifier[0]}')" for identifier in ids])
-                        user_db_cursor.execute(f'INSERT INTO assets(identifier) VALUES {ids_processed};')  # noqa: E501
-                        user_db_cursor.switch_foreign_keys('ON')
+                            # A failed user copy must also roll back the global reset.
+                            write_cursor.execute('SELECT identifier FROM assets')
+                            user_db.add_asset_identifiers(
+                                write_cursor=user_db_cursor,
+                                asset_identifiers=[row[0] for row in write_cursor],
+                            )
 
                     with user_db.conn.read_ctx() as cursor:
                         # Update the owned assets table
                         user_db.update_owned_assets_in_globaldb(cursor)
 
-                except rsqlite.Error as e:
-                    log.error(f'Failed to restore assets in globaldb due to {e!s}')
+                except (rsqlite.Error, sqlcipher.Error) as e:  # pylint: disable=no-member
+                    log.error('Failed to restore assets due to %s', e)
                     return False, 'Failed to restore assets. Read logs to get more information.'
                 finally:  # on the way out always detach the DB. Make sure no transaction is active
                     # not cancellable: this cleanup must run even in a cancelled task,
@@ -2569,15 +2690,17 @@ class GlobalDBHandler:
                     shipped_collection_ids = set(query.fetchall())
                     collection_ids = ', '.join([f"'{identifier[0]}'" for identifier in shipped_collection_ids])  # noqa: E501
 
-                with self.conn.write_ctx() as write_cursor:
+                with self.conn.write_ctx(disable_foreign_keys=True) as write_cursor:
                     # If versions match drop tables
-                    write_cursor.switch_foreign_keys('OFF')
                     write_cursor.execute(f'DELETE FROM assets WHERE identifier IN ({asset_ids});')
                     write_cursor.execute(f'DELETE FROM evm_tokens WHERE identifier IN ({asset_ids});')  # noqa: E501
                     write_cursor.execute(f'DELETE FROM solana_tokens WHERE identifier IN ({asset_ids});')  # noqa: E501
                     write_cursor.execute(f'DELETE FROM hyperliquid_tokens WHERE identifier IN ({asset_ids});')  # noqa: E501
                     write_cursor.execute(f'DELETE FROM underlying_tokens_list WHERE parent_token_entry IN ({asset_ids});')  # noqa: E501
                     write_cursor.execute(f'DELETE FROM common_asset_details WHERE identifier IN ({asset_ids});')  # noqa: E501
+                    write_cursor.execute(
+                        'DELETE FROM asset_flags WHERE identifier IN (SELECT identifier FROM clean_db.assets)',  # noqa: E501
+                    )
                     write_cursor.execute(f'DELETE FROM historical_price_misses WHERE from_asset IN ({asset_ids});')  # noqa: E501
                     GlobalDBHandler.bump_price_misses_generation()
                     write_cursor.execute(f'DELETE FROM asset_collections WHERE id IN ({collection_ids})')  # noqa: E501
@@ -2590,11 +2713,10 @@ class GlobalDBHandler:
                         write_cursor.execute('INSERT INTO hyperliquid_tokens SELECT * FROM clean_db.hyperliquid_tokens;')  # noqa: E501
                     write_cursor.execute('INSERT INTO underlying_tokens_list SELECT * FROM clean_db.underlying_tokens_list;')  # noqa: E501
                     write_cursor.execute('INSERT INTO common_asset_details SELECT * FROM clean_db.common_asset_details;')  # noqa: E501
+                    write_cursor.execute('INSERT INTO asset_flags SELECT * FROM clean_db.asset_flags')  # noqa: E501
                     write_cursor.execute('INSERT INTO asset_collections SELECT * FROM clean_db.asset_collections')  # noqa: E501
                     write_cursor.execute('INSERT INTO multiasset_mappings SELECT * FROM clean_db.multiasset_mappings')  # noqa: E501
                     self._invalidate_pool_import_checkpoints(write_cursor)
-                    # TODO: think about how to implement multiassets insertion
-                    write_cursor.switch_foreign_keys('ON')
             except rsqlite.Error as e:
                 log.error(f'Failed to restore assets in globaldb due to {e!s}')
                 return False, 'Failed to restore assets. Read logs to get more information.'
@@ -2646,9 +2768,36 @@ class GlobalDBHandler:
             asset_ids: list[str],
             use_packaged_db: bool = False,
     ) -> Iterator[AssetWithNameAndType]:
-        """Retrieve assets in chunks and deserialize them.
+        """Retrieve assets in chunks without running one query per asset."""
+        for asset, _ in GlobalDBHandler._retrieve_assets_with_rows(asset_ids, use_packaged_db):
+            yield asset
 
-        This is optimized for bulk reads and avoids running one query per asset.
+    @staticmethod
+    def get_assets_details(identifiers: list[str]) -> list[dict[str, Any]]:
+        """Return each matching asset once, including case variants across query batches."""
+        rebasing_ids = GlobalDBHandler.get_asset_ids_with_flag(AssetFlag.REBASING)
+        entries = {}
+        for asset, row in GlobalDBHandler._retrieve_assets_with_rows(identifiers):
+            entry = asset.to_dict()
+            entry['is_rebasing'] = asset.identifier in rebasing_ids
+            if asset.asset_type == AssetType.FIAT:
+                entry['started'] = row[6]
+            elif asset.asset_type in (
+                AssetType.EVM_TOKEN, AssetType.SOLANA_TOKEN, AssetType.HYPERLIQUID_TOKEN,
+            ):
+                entry.update(name=row[4], symbol=row[5], forked=row[7])
+
+            entries[asset.identifier] = entry
+
+        return list(entries.values())
+
+    @staticmethod
+    def _retrieve_assets_with_rows(
+            asset_ids: list[str],
+            use_packaged_db: bool = False,
+    ) -> Iterator[tuple[AssetWithNameAndType, tuple[Any, ...]]]:
+        """Keep the original fields for API reads. The resolver substitutes missing token
+        names and symbols and does not model token forks or fiat start dates.
         """
         if len(asset_ids) == 0:
             return
@@ -2664,10 +2813,10 @@ class GlobalDBHandler:
             for chunk_index, (ids_chunk, placeholders) in enumerate(chunks, start=1):
                 chunk_start = perf_counter()
                 query = f"""
-                SELECT A.identifier, A.type, B.address, B.decimals, A.name, C.symbol, C.started, null, C.swapped_for, C.coingecko, C.cryptocompare, B.protocol, B.chain, B.token_kind, null, null FROM assets as A JOIN evm_tokens as B
+                SELECT A.identifier, A.type, B.address, B.decimals, A.name, C.symbol, C.started, C.forked, C.swapped_for, C.coingecko, C.cryptocompare, B.protocol, B.chain, B.token_kind, null, null FROM assets as A JOIN evm_tokens as B
                 ON B.identifier = A.identifier JOIN common_asset_details AS C ON C.identifier = B.identifier WHERE A.type = ? AND A.identifier IN ({placeholders})
                 UNION ALL
-                SELECT A.identifier, A.type, B.address, B.decimals, A.name, C.symbol, C.started, null, C.swapped_for, C.coingecko, C.cryptocompare, B.protocol, null, B.token_kind, null, null FROM assets as A JOIN solana_tokens as B
+                SELECT A.identifier, A.type, B.address, B.decimals, A.name, C.symbol, C.started, C.forked, C.swapped_for, C.coingecko, C.cryptocompare, B.protocol, null, B.token_kind, null, null FROM assets as A JOIN solana_tokens as B
                 ON B.identifier = A.identifier JOIN common_asset_details AS C ON C.identifier = B.identifier WHERE A.type = ? AND A.identifier IN ({placeholders})
                 UNION ALL
                 SELECT A.identifier, A.type, B.address, B.decimals, A.name, C.symbol, C.started, C.forked, C.swapped_for, C.coingecko, C.cryptocompare, null, null, null, null, null FROM assets as A JOIN hyperliquid_tokens as B
@@ -2733,7 +2882,7 @@ class GlobalDBHandler:
                         asset_type=asset_type,
                         asset_data=list(row),
                         underlying_tokens=underlying_tokens_map.get(row[0], ()),
-                    )
+                    ), row
 
                 log.debug('Chunk %s/%s resolved %s assets in %.3fs', chunk_index, total_chunks, len(rows), perf_counter() - chunk_start)  # noqa: E501
 

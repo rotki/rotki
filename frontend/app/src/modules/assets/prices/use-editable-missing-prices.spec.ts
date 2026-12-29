@@ -148,6 +148,30 @@ describe('modules/assets/prices/useEditableMissingPrices', () => {
       expect(deleteHistoricalPrice).not.toHaveBeenCalled();
     });
 
+    it('should report the submitted zero even when the row changes before the save completes', async () => {
+      const { api, row } = await firstRow();
+      row.price = '0';
+      const pending = api.updatePrice(row);
+      row.price = '999';
+      await pending;
+
+      expect(addHistoricalPrice).toHaveBeenCalledWith(expect.objectContaining({ price: '0' }));
+      expect(onPriceUpdated).toHaveBeenCalledWith({ ...row, price: '0' });
+    });
+
+    it('should leave a saved zero and dependent prices untouched when leaving an unchanged field', async () => {
+      fetchHistoricalPrices.mockResolvedValue([savedPrice('0')]);
+      const { api, row } = await firstRow();
+      expect(row).toMatchObject({ price: '0', saved: true });
+
+      await api.updatePrice(row);
+
+      expect(editHistoricalPrice).not.toHaveBeenCalled();
+      expect(resetHistoricalPricesData).not.toHaveBeenCalled();
+      expect(fetchHistoricalPrices).toHaveBeenCalledOnce();
+      expect(onPriceUpdated).not.toHaveBeenCalled();
+    });
+
     it('should edit a price that was already saved', async () => {
       fetchHistoricalPrices.mockResolvedValue([savedPrice('1500')]);
 

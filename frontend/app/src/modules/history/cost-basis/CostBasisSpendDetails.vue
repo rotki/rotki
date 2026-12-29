@@ -11,6 +11,7 @@ import BucketAccount from '@/modules/history/balances/BucketAccount.vue';
 import { OverlayMode } from '@/modules/history/balances/use-accounting-overlay';
 import { COST_BASIS_FIAT_FORMAT } from '@/modules/history/cost-basis/cost-basis-helpers';
 import CostBasisBucketLabel from '@/modules/history/cost-basis/CostBasisBucketLabel.vue';
+import { holdingTermLabels } from '@/modules/history/cost-basis/holding-term';
 import { AVERAGE_COST_BASIS_METHOD, type CostBasisLot, type CostBasisSpend } from '@/modules/history/cost-basis/types';
 import { useSetting } from '@/modules/settings/use-setting';
 import DateDisplay from '@/modules/shell/components/display/DateDisplay.vue';
@@ -193,7 +194,10 @@ const lots = computed<{ lot: CostBasisLot; route?: RouteLocationRaw }[]>(() => e
           :class="{ 'border-t border-default': index > 0 }"
           data-testid="cost-basis-lot"
         >
-          <div class="flex items-center gap-1.5 min-w-0">
+          <div
+            class="flex min-w-0"
+            :class="lot.holdingPeriod ? 'flex-col items-start gap-0.5' : 'items-center gap-1.5'"
+          >
             <RouterLink
               v-if="route"
               :to="route"
@@ -216,6 +220,13 @@ const lots = computed<{ lot: CostBasisLot; route?: RouteLocationRaw }[]>(() => e
               no-time
               class="text-rui-text-secondary"
             />
+            <span
+              v-if="lot.holdingPeriod"
+              class="text-xs text-rui-text-secondary"
+              data-testid="cost-basis-lot-term"
+            >
+              {{ t(holdingTermLabels[lot.holdingPeriod]) }}
+            </span>
             <RuiIcon
               v-if="!lot.taxable"
               name="lu-leaf"

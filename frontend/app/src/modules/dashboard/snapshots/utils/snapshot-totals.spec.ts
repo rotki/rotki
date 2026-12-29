@@ -98,6 +98,22 @@ describe('modules/dashboard/snapshots/utils/snapshot-totals', () => {
       expect(result.value.toNumber()).toBe(30);
     });
 
+    it('should count only finite prices in the exclusions of an imported snapshot', () => {
+      const result = listedNetWorth({
+        balancesSnapshot: [
+          balance({ assetIdentifier: 'ETH', usdValue: '200' }),
+          balance({ assetIdentifier: 'SPAM', usdValue: '0.1' }),
+          balance({ assetIdentifier: '_nft_0xabc_2', usdValue: 'NaN' }),
+          balance({ assetIdentifier: '_nft_0xabc_1', usdValue: 'Infinity' }),
+        ],
+        locationDataSnapshot: [location(TOTAL_LOCATION, '200.1')],
+      }, { includeNfts: false, isIgnored });
+
+      expect(result.ignored.toNumber()).toBe(0.1);
+      expect(result.nfts.toNumber()).toBe(0);
+      expect(result.value.toNumber()).toBe(200);
+    });
+
     it('should subtract ignored assets and add back ignored liabilities', () => {
       const listed = listedNetWorth(snapshot, { includeNfts: true, isIgnored });
       // 1125 - (1000 - 20 + 5)

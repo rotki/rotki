@@ -105,6 +105,7 @@ describe('composables/api/balances/nft', () => {
                   id: 'nft_1',
                   amount: '5',
                   name: 'Cool NFT',
+                  metadata_status: 'failed',
                   collection_name: 'Cool Collection',
                   image_url: 'https://example.com/nft.png',
                   price_source: null,
@@ -133,6 +134,7 @@ describe('composables/api/balances/nft', () => {
       expect(result.entries[0].id).toBe('nft_1');
       expect(result.entries[0].amount.toFixed()).toBe('5');
       expect(result.entries[0].name).toBe('Cool NFT');
+      expect(result.entries[0].metadataStatus).toBe('failed');
       expect(result.entries[0].collectionName).toBe('Cool Collection');
       expect(result.entriesFound).toBe(1);
     });

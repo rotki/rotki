@@ -239,6 +239,16 @@ def pytest_addoption(parser):
         action='store_true',
         help='If set then all tests that are aware of their mocking the network will not do that. Use this in order to easily skip mocks and test that using the network, the remote queries are still working fine and mocks dont need any changing.',  # noqa: E501
     )
+    parser.addoption(
+        '--no-globaldb-template',
+        action='store_true',
+        help='Load each in-memory global database directly from disk.',
+    )
+    parser.addoption(
+        '--no-userdb-template',
+        action='store_true',
+        help='Create each fresh user database from scratch instead of cloning the worker template.',  # noqa: E501
+    )
     parser.addoption('--profiler', default=None, choices=['flamegraph-trace'])
 
 

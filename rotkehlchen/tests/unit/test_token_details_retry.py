@@ -6,7 +6,7 @@ whose query answered, saves what came back and gives a name to the ones without 
 nobody else changed the token in the meantime. Their transactions are not redecoded.
 """
 from contextlib import nullcontext
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, Literal
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -26,13 +26,14 @@ from rotkehlchen.errors.misc import NotERC20Conformant, RemoteError, TokenQueryF
 from rotkehlchen.globaldb.cache import globaldb_get_general_cache_values
 from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.events.structures.base import HistoryEvent
+from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
-from rotkehlchen.locations.constants import LOCATION_EXTERNAL
+from rotkehlchen.locations.constants import LOCATION_ETHEREUM, LOCATION_EXTERNAL
 from rotkehlchen.tasks.assets import (
     TOKEN_DETAILS_RETRY_MAX_FAILED_QUERIES,
     retry_missing_token_details,
 )
-from rotkehlchen.tests.utils.factories import make_evm_address
+from rotkehlchen.tests.utils.factories import make_evm_address, make_evm_tx_hash
 from rotkehlchen.tests.utils.messages import consume_warnings
 from rotkehlchen.tests.utils.mock import SignalingLock
 from rotkehlchen.types import (
@@ -199,12 +200,65 @@ def test_failed_token_query_keeps_its_cause(
     assert raised.value.cause == FailureCause.RATE_LIMITED
 
 
+@pytest.mark.parametrize('kind', [TokenKind.ERC721, TokenKind.ERC1155])
+def test_retry_unmarked_nft(
+        database: DBHandler,
+        kind: Literal[TokenKind.ERC721, TokenKind.ERC1155],
+) -> None:
+    """Retry a restored collectible after an outage, leaving spam and its decimals alone."""
+    for idx, protocol in enumerate((SPAM_PROTOCOL, None), start=1):
+        get_or_create_evm_token(
+            userdb=database,
+            evm_address=_address(idx),
+            chain_id=ChainID.ETHEREUM,
+            token_kind=kind,
+            collectible_id='7',
+            decimals=0,
+            protocol=protocol,
+        )
+
+    token = EvmToken(evm_address_to_identifier(_address(2), ChainID.ETHEREUM, kind, '7'))
+    owner, recipient = make_evm_address(), make_evm_address()
+    amount = '1 ' if kind == TokenKind.ERC1155 else ''
+    notes = f'Send {amount}{token.identifier} with id 7 from {owner} to {recipient}'
+    with database.user_write() as cursor:
+        DBHistoryEvents(database).add_history_event(cursor, EvmEvent(
+            tx_ref=make_evm_tx_hash(),
+            sequence_index=0,
+            timestamp=TimestampMS(1000),
+            location=LOCATION_ETHEREUM,
+            location_label=owner,
+            address=recipient,
+            asset=token,
+            amount=ONE,
+            event_type=HistoryEventType.SPEND,
+            event_subtype=HistoryEventSubType.NONE,
+            notes=notes,
+        ))
+
+    chains, inquirer = _chains_aggregator(database)
+    query = inquirer.get_erc721_contract_info
+    query.side_effect = [TokenQueryFailed('offline'), {'name': 'Game items', 'symbol': 'ITEM'}]
+    retry_missing_token_details(chains)
+    assert EvmToken(token.identifier).name == token.identifier
+    retry_missing_token_details(chains)
+    retry_missing_token_details(chains)
+    restored = EvmToken(token.identifier)
+    assert (restored.name, restored.symbol, restored.decimals) == ('Game items', 'ITEM', 0)
+    assert [entry.args[0] for entry in query.call_args_list] == [token.evm_address] * 2
+    inquirer.get_multiple_erc20_contracts_info.assert_not_called()
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT notes FROM history_events WHERE asset=?', (token.identifier,),
+        ).fetchone() == (notes.replace(token.identifier, 'Game items'),)
+
+
 def test_which_tokens_are_retried(database: DBHandler) -> None:
     """Placeholders of normal erc20 tokens on chains with accounts are queried, also the ones
     with a NULL name that older versions saved. An answered query is final: the details found
     are saved, the missing ones keep their value, and a token without a name gets its symbol
-    or `<chain_id>:<address>` as name. Spam tokens, nfts and tokens of chains without accounts
-    are not queried."""
+    or `<chain_id>:<address>` as name. Spam tokens, collections without ids and tokens of chains
+    without accounts are not queried."""
     found, not_found, partial, null_name = (_create_placeholder(database, i) for i in (1, 2, 3, 4))
     with GlobalDBHandler().conn.write_ctx() as write_cursor:
         write_cursor.execute('UPDATE assets SET name=NULL WHERE identifier=?', (null_name.identifier,))  # noqa: E501

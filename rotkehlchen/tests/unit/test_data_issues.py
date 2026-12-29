@@ -401,8 +401,19 @@ def test_reset_orphaned_remediations(database: DBHandler) -> None:
     manager = DataIssuesManager(database)
     issue_id = _write_rebasing_issue(manager)
     manager.retry_auto_remediation(issue_id)
+    with database.conn.read_ctx() as cursor:
+        last_write = database.get_setting(cursor, 'last_write_ts')
 
-    manager.reset_orphaned_remediations()
+    with patch('rotkehlchen.db.drivers.sqlite.ts_now', return_value=Timestamp(last_write + 1)):
+        manager.reset_orphaned_remediations()
+    with database.conn.read_ctx() as cursor:
+        assert database.get_setting(cursor, 'last_write_ts') == last_write + 1
+
+    # A subsequent login has nothing to recover and must not trigger another backup.
+    with patch('rotkehlchen.db.drivers.sqlite.ts_now', return_value=Timestamp(last_write + 2)):
+        manager.reset_orphaned_remediations()
+    with database.conn.read_ctx() as cursor:
+        assert database.get_setting(cursor, 'last_write_ts') == last_write + 1
 
     issue, should_schedule = manager.retry_auto_remediation(issue_id)
     assert should_schedule is True

@@ -14,29 +14,13 @@ from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 
 if TYPE_CHECKING:
-    from rotkehlchen.chain.evm.decoding.base import BaseEvmDecoderTools
-    from rotkehlchen.chain.evm.node_inquirer import EvmNodeInquirer
     from rotkehlchen.types import ChecksumEvmAddress
-    from rotkehlchen.user_messages import MessagesAggregator
 
 logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
 
 
 class Odosv1DecoderBase(OdosCommonDecoderBase):
-    def __init__(
-            self,
-            evm_inquirer: EvmNodeInquirer,
-            base_tools: BaseEvmDecoderTools,
-            msg_aggregator: MessagesAggregator,
-            router_address: ChecksumEvmAddress,
-    ) -> None:
-        super().__init__(
-            evm_inquirer=evm_inquirer,
-            base_tools=base_tools,
-            msg_aggregator=msg_aggregator,
-            router_address=router_address,
-        )
 
     def _decode_v1_swap(self, context: DecoderContext) -> EvmDecodingOutput:
         """Decodes swaps done using an Odos v1 router"""

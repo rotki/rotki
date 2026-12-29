@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING, Literal
 from unittest.mock import patch
 from urllib.parse import urlencode
 
-import machineid
 import pytest
 import requests
 
@@ -56,18 +55,22 @@ if TYPE_CHECKING:
 
     from rotkehlchen.api.server import APIServer
 
-CURRENT_DEVICE_ID = machineid.hashed_id('yabirgb')
-
 
 @pytest.fixture
 def mock_upload_preparation(rotkehlchen_api_server: APIServer) -> Iterator[None]:
     """Keep upload-result tests independent of full database export and backup encryption."""
-    def export_small_db(tempdbfile: _TemporaryFileWrapper[bytes]) -> Path:
+    def export_small_db(
+            tempdbfile: _TemporaryFileWrapper[bytes],
+            *,
+            for_backup: bool,
+    ) -> tuple[Path, Timestamp]:
+        assert for_backup
         tempdbpath = Path(tempdbfile.name)
         tempdbfile.close()
         with closing(sqlite3.connect(tempdbpath)) as conn:
             conn.execute('CREATE TABLE backup(payload BLOB)')
-        return tempdbpath
+        with data.db.conn.read_ctx() as cursor:
+            return tempdbpath, data.db.get_setting(cursor, name='last_write_ts')
 
     def prepared_backup(tempdbpath: Path, **_kwargs: object) -> tuple[bytearray, str]:
         tempdbpath.unlink()
@@ -563,7 +566,10 @@ def test_pull_db_refuses_legacy_backup_after_v1_sync(rotkehlchen_api_server: API
 
 @pytest.mark.parametrize('start_with_valid_premium', [True])
 @pytest.mark.parametrize('username', ['yabirgb'])
-def test_get_premium_devices(rotkehlchen_api_server: APIServer) -> None:
+def test_get_premium_devices(
+        rotkehlchen_api_server: APIServer,
+        desktop_device_id: str,
+) -> None:
     """Test the GET /premium/devices endpoint with mocked external requests."""
     rotki = rotkehlchen_api_server.rest_api.rotkehlchen
     assert rotki.premium is not None
@@ -578,10 +584,9 @@ def test_get_premium_devices(rotkehlchen_api_server: APIServer) -> None:
             {
                 'device_name': 'desktop',
                 'user': 'yabirgb',
-                'device_identifier': CURRENT_DEVICE_ID,
+                'device_identifier': desktop_device_id,
             },
         ],
-        'current_device_id': CURRENT_DEVICE_ID,
         'limit': 3,
     }
 
@@ -595,7 +600,7 @@ def test_get_premium_devices(rotkehlchen_api_server: APIServer) -> None:
             'premiumdevicesresource',
         ))
         result = assert_proper_sync_response_with_result(response)
-        assert result == devices_data
+        assert result == devices_data | {'current_device_id': desktop_device_id}
 
         # verify the external request was made correctly
         mock_get.assert_called_once()
@@ -625,6 +630,7 @@ def test_get_premium_devices_error(rotkehlchen_api_server: APIServer) -> None:
 
 
 @pytest.mark.parametrize('start_with_valid_premium', [True])
+@pytest.mark.usefixtures('desktop_device_id')
 def test_delete_premium_device(rotkehlchen_api_server: APIServer) -> None:
     """Test the DELETE /premium/devices endpoint with mocked external requests."""
     rotki = rotkehlchen_api_server.rest_api.rotkehlchen
@@ -647,6 +653,7 @@ def test_delete_premium_device(rotkehlchen_api_server: APIServer) -> None:
 
 
 @pytest.mark.parametrize('start_with_valid_premium', [True])
+@pytest.mark.usefixtures('desktop_device_id')
 def test_delete_premium_device_error(rotkehlchen_api_server: APIServer) -> None:
     """Test the DELETE /premium/devices endpoint with external request error."""
     rotki = rotkehlchen_api_server.rest_api.rotkehlchen
@@ -669,6 +676,7 @@ def test_delete_premium_device_error(rotkehlchen_api_server: APIServer) -> None:
 
 
 @pytest.mark.parametrize('start_with_valid_premium', [True])
+@pytest.mark.usefixtures('desktop_device_id')
 def test_authenticate_device_race_condition(rotkehlchen_api_server: APIServer) -> None:
     """Test device authentication handles race condition when
      device is registered by another process."""
@@ -731,7 +739,10 @@ def test_edit_premium_device(rotkehlchen_api_server: APIServer, caplog: pytest.L
 
 @pytest.mark.parametrize('start_with_valid_premium', [True])
 @pytest.mark.parametrize('username', ['yabirgb'])
-def test_delete_current_device_fails(rotkehlchen_api_server: APIServer) -> None:
+def test_delete_current_device_fails(
+        rotkehlchen_api_server: APIServer,
+        desktop_device_id: str,
+) -> None:
     """Test that deleting the current device returns an error."""
     rotki = rotkehlchen_api_server.rest_api.rotkehlchen
     assert rotki.premium is not None
@@ -743,7 +754,7 @@ def test_delete_current_device_fails(rotkehlchen_api_server: APIServer) -> None:
     ) as mock_delete:
         response = requests.delete(
             api_url_for(rotkehlchen_api_server, 'premiumdevicesresource'),
-            json={'device_identifier': CURRENT_DEVICE_ID},
+            json={'device_identifier': desktop_device_id},
         )
         assert_error_response(
             response=response,
@@ -1269,6 +1280,7 @@ def test_key_rejected_error_without_reason(body: str) -> None:
 
 
 @pytest.mark.parametrize('start_with_valid_premium', [True])
+@pytest.mark.usefixtures('desktop_device_id')
 def test_register_device_rejected_key(rotkehlchen_api_server: APIServer) -> None:
     """A 401 at device registration also gives the server's reason"""
     premium = rotkehlchen_api_server.rest_api.rotkehlchen.premium

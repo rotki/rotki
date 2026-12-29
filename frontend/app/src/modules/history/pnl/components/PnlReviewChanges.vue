@@ -44,7 +44,7 @@ watch(review, (next) => {
 
 <template>
   <section
-    v-if="review && store.getReturnQuery(filter)"
+    v-if="review && store.reviewForPeriod(filter)"
     class="flex flex-wrap items-start justify-between gap-3 rounded-rui-card border border-default bg-rui-surface p-4 text-sm"
     data-testid="pnl-review-changes"
   >

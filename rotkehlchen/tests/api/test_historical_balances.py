@@ -1,5 +1,6 @@
 import threading
 import time
+from dataclasses import replace
 from http import HTTPStatus
 from typing import TYPE_CHECKING
 from unittest.mock import patch
@@ -13,9 +14,11 @@ from rotkehlchen.assets.asset import Asset
 from rotkehlchen.assets.utils import get_or_create_evm_token
 from rotkehlchen.balances.historical import HistoricalBalancesManager
 from rotkehlchen.chain.decoding.constants import CPT_GAS
+from rotkehlchen.chain.evm.decoding.compound.v3.constants import CPT_COMPOUND_V3
 from rotkehlchen.chain.evm.types import string_to_evm_address
+from rotkehlchen.concurrency import TaskCancelledError
 from rotkehlchen.constants import DAY_IN_SECONDS, HOUR_IN_SECONDS, ONE
-from rotkehlchen.constants.assets import A_BTC, A_ETH, A_EUR, A_USD, A_USDC
+from rotkehlchen.constants.assets import A_AAVE, A_BTC, A_ETH, A_EUR, A_LEND, A_USD, A_USDC
 from rotkehlchen.db.cache import DBCacheStatic
 from rotkehlchen.db.constants import HistoryMappingState
 from rotkehlchen.db.evmtx import DBEvmTx
@@ -60,9 +63,14 @@ from rotkehlchen.tests.utils.api import (
     wait_for_async_task,
 )
 from rotkehlchen.tests.utils.constants import A_DASH
-from rotkehlchen.tests.utils.factories import make_evm_address, make_evm_tx_hash
+from rotkehlchen.tests.utils.factories import (
+    make_ethereum_transaction,
+    make_evm_address,
+    make_evm_tx_hash,
+)
 from rotkehlchen.tests.utils.reconciliation import add_balance_bucket, track_blockchain_account
 from rotkehlchen.types import (
+    SPAM_PROTOCOL,
     AssetAmount,
     ChainID,
     EvmTransaction,
@@ -164,6 +172,65 @@ def fixture_setup_historical_data(rotkehlchen_api_server: APIServer) -> None:
         )
 
     process_historical_balances(database=db, msg_aggregator=db.msg_aggregator)
+
+
+@pytest.mark.parametrize('start_with_valid_premium', [True])
+@pytest.mark.parametrize('have_decoders', [True])
+@pytest.mark.parametrize('resource', [
+    'timestamphistoricalbalanceresource',
+    'currenthistoricalbalanceresource',
+    'historicalbalanceseriesresource',
+    'historicalbalanceassetsresource',
+    'historicalbalancesateventsresource',
+    'historicalnetvalueresource',
+])
+def test_interrupted_balance_reads(
+        rotkehlchen_api_server: APIServer,
+        setup_historical_data: None,
+        resource: str,
+) -> None:
+    """A cancelled full replay has written BTC but has yet to restore the ETH receipt."""
+    db = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
+    with db.conn.read_ctx() as cursor:
+        identifier, account = cursor.execute(
+            "SELECT identifier, location_label FROM history_events WHERE asset='ETH' "
+            'ORDER BY timestamp LIMIT 1',
+        ).fetchone()
+
+    def needs_processing() -> bool:
+        result = assert_proper_sync_response_with_result(requests.post(
+            api_url_for(rotkehlchen_api_server, resource),
+            json={
+                'timestamphistoricalbalanceresource': {
+                    'timestamp': DAY_AFTER_START_TS, 'group_by_account': True,
+                },
+                'currenthistoricalbalanceresource': {'location_label': account},
+                'historicalbalanceseriesresource': {
+                    'asset': 'ETH', 'location_label': account,
+                    'from_timestamp': START_TS, 'to_timestamp': DAY_AFTER_START_TS,
+                },
+                'historicalbalanceassetsresource': {'location_label': account},
+                'historicalbalancesateventsresource': {'event_identifiers': [identifier]},
+                'historicalnetvalueresource': {
+                    'from_timestamp': START_TS, 'to_timestamp': DAY_AFTER_START_TS,
+                },
+            }[resource],
+        ))
+        if resource == 'historicalbalancesateventsresource':
+            result = result['entries'][str(identifier)]
+        return result['processing_required']
+
+    assert needs_processing() is False
+    with (
+        patch('rotkehlchen.tasks.historical_balances.METRICS_BATCH_SIZE', 1),
+        patch('rotkehlchen.tasks.historical_balances.checkpoint', side_effect=TaskCancelledError),
+        pytest.raises(TaskCancelledError),
+    ):
+        process_historical_balances(db, db.msg_aggregator)
+
+    assert needs_processing() is True
+    assert process_historical_balances(db, db.msg_aggregator)
+    assert needs_processing() is False
 
 
 @pytest.mark.parametrize('start_with_valid_premium', [True])
@@ -1933,6 +2000,40 @@ def test_historical_balances_snapshot_consistent_during_concurrent_delete(
 
 @pytest.mark.parametrize('have_decoders', [True])
 @pytest.mark.parametrize('start_with_valid_premium', [True])
+def test_current_historical_balances_after_liquidation(rotkehlchen_api_server: APIServer) -> None:
+    """A closed portfolio has a chart even when there are no positive holdings left."""
+    db = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
+    url = api_url_for(rotkehlchen_api_server, 'currenthistoricalbalanceresource')
+    assert_error_response(
+        response=requests.post(url, json={}),
+        contained_in_msg='No historical data found',
+        status_code=HTTPStatus.NOT_FOUND,
+    )
+    for ts, amount in ((START_TS, '2'), (DAY_AFTER_START_TS, '0')):
+        add_balance_bucket(db, None, amount, ts)
+
+    assert assert_proper_sync_response_with_result(requests.post(url, json={})) == {
+        'entries': [], 'has_history': True, 'processing_required': False, 'stale': False,
+    }
+    assert_error_response(
+        response=requests.post(
+            api_url_for(rotkehlchen_api_server, 'timestamphistoricalbalanceresource'),
+            json={'timestamp': DAY_AFTER_START_TS, 'group_by_account': True},
+        ),
+        contained_in_msg='No historical data found',
+        status_code=HTTPStatus.NOT_FOUND,
+    )
+    with db.user_write() as cursor:
+        db.add_to_ignored_assets(cursor, A_ETH)
+    assert_error_response(
+        response=requests.post(url, json={}),
+        contained_in_msg='No historical data found',
+        status_code=HTTPStatus.NOT_FOUND,
+    )
+
+
+@pytest.mark.parametrize('have_decoders', [True])
+@pytest.mark.parametrize('start_with_valid_premium', [True])
 def test_current_historical_balances_stale_flag(
         rotkehlchen_api_server: APIServer,
 ) -> None:
@@ -1988,12 +2089,17 @@ def test_current_historical_balances_stale_flag(
 
 @pytest.mark.parametrize('start_with_valid_premium', [True])
 @pytest.mark.parametrize('have_decoders', [True])
+@pytest.mark.parametrize(('protocol', 'symbol'), [
+    ('aave-v2', 'variableDebtUSDC'),
+    ('aave-v3', 'variableDebtEthUSDC'),
+    ('spark', 'stableDebtUSDC.e'),
+])
 def test_current_historical_balances_marks_debt_tokens_as_liabilities(
         rotkehlchen_api_server: APIServer,
+        protocol: str,
+        symbol: str,
 ) -> None:
-    """Aave V3 debt tokens are flagged with is_liability=True while regular EVM tokens,
-    native assets, and unknown asset identifiers return is_liability=False.
-    """
+    """The debt token is the liability. The borrowed cash cannot create a second loan."""
     db = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
     user_address = make_evm_address()
     usdc_token = get_or_create_evm_token(
@@ -2006,12 +2112,12 @@ def test_current_historical_balances_marks_debt_tokens_as_liabilities(
     )
     debt_token = get_or_create_evm_token(
         userdb=db,
-        evm_address=string_to_evm_address('0x6df1C1E379bC5a00a7b4C6e67A203333772f45A8'),
+        evm_address=make_evm_address(),
         chain_id=ChainID.ETHEREUM,
-        name='Aave Ethereum Variable Debt USDT',
-        symbol='variableDebtEthUSDT',
+        name='USDC debt',
+        symbol=symbol,
         decimals=6,
-        protocol='aave-v3',
+        protocol=protocol,
     )
     unknown_asset = Asset('UNKNOWN_REMOVED_TOKEN')
     with db.user_write() as write_cursor:
@@ -2040,7 +2146,8 @@ def test_current_historical_balances_marks_debt_tokens_as_liabilities(
                     location=LOCATION_ETHEREUM,
                     location_label=user_address,
                     event_type=HistoryEventType.RECEIVE,
-                    event_subtype=HistoryEventSubType.NONE,
+                    event_subtype=HistoryEventSubType.GENERATE_DEBT,
+                    counterparty=protocol,
                     asset=usdc_token,
                     amount=FVal('500'),
                 ),
@@ -2051,7 +2158,8 @@ def test_current_historical_balances_marks_debt_tokens_as_liabilities(
                     location=LOCATION_ETHEREUM,
                     location_label=user_address,
                     event_type=HistoryEventType.RECEIVE,
-                    event_subtype=HistoryEventSubType.NONE,
+                    event_subtype=HistoryEventSubType.RECEIVE_WRAPPED,
+                    counterparty=protocol,
                     asset=debt_token,
                     amount=FVal('1000'),
                 ),
@@ -2078,6 +2186,14 @@ def test_current_historical_balances_marks_debt_tokens_as_liabilities(
     assert by_asset[debt_token.identifier]['amount'] == '1000'
     assert by_asset[unknown_asset.identifier]['is_liability'] is False
     assert by_asset[unknown_asset.identifier]['amount'] == '3'
+
+    netvalue = assert_proper_sync_response_with_result(requests.post(
+        api_url_for(rotkehlchen_api_server, 'historicalnetvalueresource'),
+        json={'changes_only': True},
+    ))
+    assert 'debts' not in netvalue
+    assert netvalue['liability_assets'] == [debt_token.identifier]
+    assert netvalue['values'] == [{key: entry['amount'] for key, entry in by_asset.items()}]
 
 
 @pytest.mark.parametrize('start_with_valid_premium', [True])
@@ -2158,6 +2274,21 @@ def test_get_historical_netvalue(
         assert timestamp == expected_ts
         assert balances == expected_bal
 
+    sparse = assert_proper_sync_response_with_result(requests.post(
+        api_url_for(rotkehlchen_api_server, 'historicalnetvalueresource'),
+        json={'from_timestamp': START_TS, 'changes_only': True},
+    ))
+    assert sparse == {
+        'liability_assets': [],
+        'processing_required': False,
+        'processing_stops': 1,  # The ETH swap spends from a different location than the receive.
+        'stale': False,
+        'times': expected_timestamps,
+        'values': [
+            expected_balances[0], {'BTC': '2.2', 'EUR': '16800'}, expected_balances[2],
+        ],
+    }
+
     # now, ignore an asset and see the result is expected.
     with db.user_write() as write_cursor:
         db.add_to_ignored_assets(write_cursor=write_cursor, asset=A_BTC)
@@ -2186,6 +2317,82 @@ def test_get_historical_netvalue(
     ):
         assert timestamp == expected_ts
         assert balances == expected_bal
+
+
+@pytest.mark.parametrize('start_with_valid_premium', [True])
+def test_netvalue_changes_visibility(
+        rotkehlchen_api_server: APIServer,
+        globaldb: GlobalDBHandler,
+) -> None:
+    """Keep liquidity positions while hiding spam, collectibles and their processing stops."""
+    db = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
+    address = make_evm_address()
+    position = 'eip155:1/erc721:0xbD216513d74C8cf14cf4747E6AaA6420FF64ee9e/7'
+    collectible = 'solana/nft:collectible'
+    with db.user_write() as cursor:
+        db.add_asset_identifiers(cursor, [position, collectible])
+    with globaldb.conn.write_ctx() as cursor:
+        cursor.execute(
+            'UPDATE evm_tokens SET protocol=? WHERE identifier=?',
+            (SPAM_PROTOCOL, A_USDC.identifier),
+        )
+    for asset in (A_USDC, Asset(collectible), Asset(position)):
+        event_id = add_balance_bucket(db, address, '1', START_TS, asset=asset)
+        if asset.identifier != position:
+            with db.user_write() as cursor:
+                cursor.execute(
+                    'INSERT INTO bucket_processing_stops(location, location_label, asset, '
+                    'event_identifier, event_timestamp, derived_balance_before_event, '
+                    'negative_amount) VALUES(?, ?, ?, ?, ?, 1, -1)',
+                    (
+                        LOCATION_ETHEREUM, address, asset.identifier, event_id,
+                        ts_sec_to_ms(START_TS),
+                    ),
+                )
+    url = api_url_for(rotkehlchen_api_server, 'historicalnetvalueresource')
+    full = assert_proper_sync_response_with_result(requests.post(url, json={}))
+    assert full['values'] == [{position: '1', collectible: '1', A_USDC.identifier: '1'}]
+    assert full['processing_stops'] == 2
+    changes = assert_proper_sync_response_with_result(requests.post(
+        url, json={'changes_only': True},
+    ))
+    assert changes['values'] == [{position: '1'}]
+    assert changes['processing_stops'] == 0
+
+
+@pytest.mark.parametrize('start_with_valid_premium', [True])
+def test_netvalue_processing_status(
+        rotkehlchen_api_server: APIServer,
+        setup_historical_data: None,
+) -> None:
+    db = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
+    url = api_url_for(rotkehlchen_api_server, 'historicalnetvalueresource')
+    with db.user_write() as cursor:
+        db.set_static_cache(
+            cursor, DBCacheStatic.STALE_BALANCES_FROM_TS, str(ts_sec_to_ms(START_TS) + 999),
+        )
+    before = assert_proper_sync_response_with_result(requests.post(
+        url, json={'changes_only': True, 'to_timestamp': START_TS - 1},
+    ))
+    assert before == {
+        'liability_assets': [],
+        'processing_required': False,
+        'processing_stops': 0,
+        'stale': False,
+    }
+    with db.user_write() as cursor:
+        db.set_static_cache(cursor, DBCacheStatic.INCOMPLETE_BALANCE_METRICS, '1')
+    partial = assert_proper_sync_response_with_result(requests.post(
+        url, json={'changes_only': True, 'to_timestamp': START_TS},
+    ))
+    assert partial == {
+        'liability_assets': [],
+        'processing_required': True,
+        'processing_stops': 0,
+        'stale': True,
+        'times': [START_TS],
+        'values': [{'BTC': '2'}],
+    }
 
 
 @pytest.mark.parametrize('start_with_valid_premium', [True])
@@ -2232,6 +2439,20 @@ def test_get_historical_netvalue_with_negative_balance_events(
 
     # All events evaluated (including negative balance skips) so processing_required is False
     assert result['processing_required'] is False
+    assert result['processing_stops'] == 1
+    assert result['stale'] is False
+    url = api_url_for(rotkehlchen_api_server, 'historicalnetvalueresource')
+    before_stop = assert_proper_sync_response_with_result(requests.post(
+        url, json={'changes_only': True, 'to_timestamp': START_TS + DAY_IN_SECONDS * 3 - 1},
+    ))
+    assert before_stop['processing_stops'] == 0
+    with db.user_write() as cursor:
+        db.add_to_ignored_assets(write_cursor=cursor, asset=A_BTC)
+    ignored = assert_proper_sync_response_with_result(requests.post(
+        url, json={'changes_only': True, 'from_timestamp': START_TS + DAY_IN_SECONDS * 4},
+    ))
+    assert ignored['processing_stops'] == 0
+    assert ignored['values'] == [{'ETH': '10.5'}]
     expected_timestamps = [
         timestamp_to_daystart_timestamp(START_TS),  # Day 1
         timestamp_to_daystart_timestamp(Timestamp(START_TS + DAY_IN_SECONDS * 2)),  # Day 3
@@ -2877,6 +3098,61 @@ def test_compare_onchain_balance_changes(rotkehlchen_api_server: APIServer) -> N
 @pytest.mark.parametrize('start_with_valid_premium', [True])
 @pytest.mark.parametrize('have_decoders', [True])
 @pytest.mark.parametrize('ethereum_manager_connect_at_start', [()])
+@pytest.mark.parametrize(('asset', 'before', 'after'), [(A_LEND, 100, 0), (A_AAVE, 0, 1)])
+def test_compare_onchain_token_upgrade(
+        rotkehlchen_api_server: APIServer,
+        asset: Asset,
+        before: int,
+        after: int,
+) -> None:
+    """Archive balanceOf reads only one contract, even when balances track its replacement."""
+    rotki = rotkehlchen_api_server.rest_api.rotkehlchen
+    db = rotki.data.db
+    node = rotki.chains_aggregator.ethereum.node_inquirer
+    transaction = replace(
+        make_ethereum_transaction(tx_hash=make_evm_tx_hash(), timestamp=START_TS),
+        block_number=42,
+    )
+    with db.user_write() as cursor:
+        DBEvmTx(db).add_transactions(cursor, [transaction], relevant_address=None)
+        DBHistoryEvents(db).add_history_events(write_cursor=cursor, history=[
+            EvmEvent(
+                tx_ref=transaction.tx_hash,
+                sequence_index=index,
+                timestamp=ts_sec_to_ms(START_TS),
+                location=LOCATION_ETHEREUM,
+                event_type=event_type,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=token,
+                amount=FVal(amount),
+                location_label=transaction.from_address,
+            ) for index, event_type, token, amount in (
+                (0, HistoryEventType.SPEND, A_LEND, 100),
+                (1, HistoryEventType.RECEIVE, A_AAVE, 1),
+            )
+        ])
+
+    with (
+        patch.object(node, 'has_archive_node', return_value=True),
+        patch.object(node, 'get_block_timestamp', return_value=START_TS),
+        patch.object(node, 'get_archive_call_order', return_value=[object()]),
+        patch.object(node, 'call_contract', side_effect=[before * 10**18, after * 10**18]),
+    ):
+        result = assert_proper_sync_response_with_result(requests.post(
+            api_url_for(rotkehlchen_api_server, 'onchainbalancechangesresource'),
+            json={
+                'evm_chain': 'ethereum', 'address': transaction.from_address,
+                'asset': asset.identifier, 'block_number': transaction.block_number,
+            },
+        ))
+    assert result['decoded_change'] == result['onchain_change'] == str(after - before)
+    assert result['status'] == 'match'
+    assert result['direction_mismatch'] is False
+
+
+@pytest.mark.parametrize('start_with_valid_premium', [True])
+@pytest.mark.parametrize('have_decoders', [True])
+@pytest.mark.parametrize('ethereum_manager_connect_at_start', [()])
 def test_compare_onchain_validator_withdrawal(rotkehlchen_api_server: APIServer) -> None:
     rotki = rotkehlchen_api_server.rest_api.rotkehlchen
     db = rotki.data.db
@@ -2913,3 +3189,53 @@ def test_compare_onchain_validator_withdrawal(rotkehlchen_api_server: APIServer)
     assert result['transactions'] == [
         {'group_identifier': withdrawal.group_identifier, 'net_amount': '0.017348384'},
     ]
+
+
+@pytest.mark.parametrize('start_with_valid_premium', [True])
+@pytest.mark.parametrize('legacy', [False, True])
+def test_netvalue_liquidation_without_wallet_transfer(
+        rotkehlchen_api_server: APIServer,
+        legacy: bool,
+) -> None:
+    """A Compound settlement changes only debt. It must still create a chart point."""
+    db = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
+    address = make_evm_address()
+    with db.user_write() as cursor:
+        DBHistoryEvents(db).add_history_events(write_cursor=cursor, history=[
+            EvmEvent(
+                tx_ref=make_evm_tx_hash(),
+                sequence_index=0,
+                timestamp=ts_sec_to_ms(START_TS),
+                location=LOCATION_ETHEREUM,
+                location_label=address,
+                event_type=HistoryEventType.RECEIVE,
+                event_subtype=HistoryEventSubType.GENERATE_DEBT,
+                asset=A_USDC,
+                amount=FVal(100),
+                counterparty=CPT_COMPOUND_V3,
+            ), EvmEvent(
+                tx_ref=make_evm_tx_hash(),
+                sequence_index=0,
+                timestamp=ts_sec_to_ms(Timestamp(START_TS + DAY_IN_SECONDS)),
+                location=LOCATION_ETHEREUM,
+                location_label=address,
+                event_type=HistoryEventType.SPEND,
+                event_subtype=HistoryEventSubType.PAYBACK_DEBT,
+                asset=A_USDC,
+                amount=FVal(102),
+                counterparty=CPT_COMPOUND_V3,
+                extra_data=None if legacy else {'is_liquidation': True},
+                notes='Repay 102 USDC in a Compound v3 liquidation' if legacy else None,
+            ),
+        ])
+    assert process_historical_balances(db, db.msg_aggregator)
+    for changes_only in (True, False):
+        result = assert_proper_sync_response_with_result(requests.post(
+            api_url_for(rotkehlchen_api_server, 'historicalnetvalueresource'),
+            json={'changes_only': changes_only},
+        ))
+        holding = {A_USDC.identifier: '100'}
+        assert result['values'] == [holding, {} if changes_only else holding]
+        assert result['debts'] == [holding, {A_USDC.identifier: '0'}]
+        assert result['times'][1] - result['times'][0] == DAY_IN_SECONDS
+        assert result['processing_stops'] == 0

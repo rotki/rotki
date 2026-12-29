@@ -4,6 +4,7 @@ import { DOWNLOAD_TIMEOUT } from '@/modules/core/api/constants';
 import { api } from '@/modules/core/api/rotki-api';
 import { downloadFileByBlob } from '@/modules/core/common/file/download';
 import { getErrorMessage } from '@/modules/core/common/logging/error-handling';
+import { transformFilters } from '@/modules/core/table/param-sources';
 import { buildPeriodSlug } from '@/modules/history/pnl/pnl-period';
 import {
   type PnlExportDirectoryRequest,
@@ -46,6 +47,10 @@ interface UsePnlReportApiReturn {
   fetchPnlSummary: (filter?: PnlSummaryFilter, signal?: AbortSignal) => Promise<PnlReportSummary>;
 }
 
+function requestBody(filter: PnlSummaryFilter): Record<string, unknown> {
+  return transformFilters({ ...filter }, ['entryTypes']);
+}
+
 export function usePnlReportApi(): UsePnlReportApiReturn {
   /**
    * Fetches the aggregated PnL report summary for the requested period.
@@ -55,7 +60,7 @@ export function usePnlReportApi(): UsePnlReportApiReturn {
    * so nested camelCase conversion is skipped for those keys.
    */
   async function fetchPnlSummary(filter: PnlSummaryFilter = {}, signal?: AbortSignal): Promise<PnlReportSummary> {
-    const response = await api.post('/history/events/pnl/summary', filter, {
+    const response = await api.post('/history/events/pnl/summary', requestBody(filter), {
       signal,
       skipCamelCaseKeys: ['by_kind', 'export_counts'],
     });
@@ -69,7 +74,7 @@ export function usePnlReportApi(): UsePnlReportApiReturn {
    * The backend answers only after the files are written, so this waits as long as a download does.
    */
   async function exportPnlReportToDirectory(payload: PnlExportDirectoryRequest): Promise<PnlExportDirectoryResponse> {
-    const response = await api.post('/history/events/pnl/export', payload, { timeout: DOWNLOAD_TIMEOUT });
+    const response = await api.post('/history/events/pnl/export', requestBody(payload), { timeout: DOWNLOAD_TIMEOUT });
     return PnlExportDirectoryResponseSchema.parse(response);
   }
 
@@ -79,7 +84,7 @@ export function usePnlReportApi(): UsePnlReportApiReturn {
   async function downloadPnlReport(payload: PnlExportDownloadRequest, filename: string): Promise<ActionStatus> {
     try {
       const blob = await api.fetchBlob('/history/events/pnl/export', {
-        body: payload,
+        body: requestBody(payload),
         method: 'POST',
       });
       downloadFileByBlob(blob, filename);

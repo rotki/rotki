@@ -1,5 +1,7 @@
 import logging
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
+
+from eth_abi import decode as decode_abi
 
 from rotkehlchen.assets.asset import Asset, EvmToken
 from rotkehlchen.assets.utils import asset_normalized_value, get_or_create_evm_token
@@ -23,9 +25,10 @@ from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.types import ChecksumEvmAddress, EvmTransaction, TokenKind
-from rotkehlchen.utils.misc import bytes_to_address
+from rotkehlchen.utils.misc import address_to_bytes32, bytes_to_address
 
 from .constants import (
+    BULKER_INVOKE,
     COMPOUND_V3_ABSORB_COLLATERAL,
     COMPOUND_V3_ABSORB_DEBT,
     COMPOUND_V3_SUPPLY,
@@ -33,17 +36,16 @@ from .constants import (
     COMPOUND_V3_WITHDRAW_COLLATERAL,
     CPT_COMPOUND_V3,
     REWARD_CLAIMED,
+    WITHDRAW_ASSET,
+    WITHDRAW_NATIVE_TOKEN,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from rotkehlchen.chain.evm.decoding.base import BaseEvmDecoderTools
-    from rotkehlchen.chain.evm.node_inquirer import EvmNodeInquirer
     from rotkehlchen.chain.evm.structures import EvmTxReceiptLog
     from rotkehlchen.fval import FVal
     from rotkehlchen.history.events.structures.evm_event import EvmEvent
-    from rotkehlchen.user_messages import MessagesAggregator
 
 logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
@@ -59,24 +61,9 @@ def _is_valid_base_log(tx_log: EvmTxReceiptLog) -> bool:
 
 
 class Compoundv3CommonDecoder(EvmDecoderInterface):
-
-    def __init__(
-            self,
-            evm_inquirer: EvmNodeInquirer,
-            base_tools: BaseEvmDecoderTools,
-            msg_aggregator: MessagesAggregator,
-            rewards_address: ChecksumEvmAddress,
-            bulker_address: ChecksumEvmAddress,
-            wrapped_native_counterparty: str = CPT_WETH,
-    ) -> None:
-        super().__init__(
-            evm_inquirer=evm_inquirer,
-            base_tools=base_tools,
-            msg_aggregator=msg_aggregator,
-        )
-        self.rewards_address = rewards_address
-        self.bulker_address = bulker_address
-        self.wrapped_native_counterparty = wrapped_native_counterparty
+    rewards_address: ClassVar[ChecksumEvmAddress]
+    bulker_address: ClassVar[ChecksumEvmAddress]
+    wrapped_native_counterparty: ClassVar[str] = CPT_WETH
 
     @staticmethod
     def _get_compound_underlying_token(compound_token: EvmToken) -> EvmToken | None:
@@ -140,6 +127,50 @@ class Compoundv3CommonDecoder(EvmDecoderInterface):
                 break
         return decoded_events
 
+    @staticmethod
+    def _bulker_withdrawal_recipient(
+            context: DecoderContext,
+            wrapped_native: ChecksumEvmAddress,
+    ) -> ChecksumEvmAddress | None:
+        """The bulker unwraps WETH and pays the action's recipient. Any refund goes to
+        the caller, which can be a different wallet receiving exactly the same amount.
+        """
+        actions, payloads = decode_abi(
+            ['bytes32[]', 'bytes[]'], context.transaction.input_data[4:],
+        )
+        if len(actions) != len(payloads):
+            return None
+
+        # Match in execution order. Two withdrawals can have identical amounts.
+        index = sum(
+            log_entry.address == context.tx_log.address and
+            log_entry.topics == context.tx_log.topics and
+            log_entry.log_index < context.tx_log.log_index
+            for log_entry in context.all_logs
+        )
+        market = address_to_bytes32(context.tx_log.address)
+        withdrawals: list[bytes | None] = []
+        for action, payload in zip(actions, payloads, strict=True):
+            if payload[:32] != market:
+                continue
+            if action == WITHDRAW_NATIVE_TOKEN:
+                withdrawals.append(payload)
+            elif (
+                action == WITHDRAW_ASSET and payload[32:64] == context.tx_log.topics[2] and
+                payload[64:96] == address_to_bytes32(wrapped_native)
+            ):
+                # A WETH withdrawal to the bulker emits the same log without paying ETH.
+                withdrawals.append(None)
+
+        # The maximum uint256 requests the entire balance.
+        if (
+            index >= len(withdrawals) or (data := withdrawals[index]) is None or
+            len(data) != 96 or data[64:] not in (context.tx_log.data, b'\xff' * 32)
+        ):
+            return None
+
+        return bytes_to_address(data[32:64])
+
     def _decode_base_movement(
             self,
             context: DecoderContext,
@@ -164,7 +195,19 @@ class Compoundv3CommonDecoder(EvmDecoderInterface):
             underlying == self.node_inquirer.wrapped_native_token
         )
         if via_bulker:
-            wallet = bytes_to_address(share_owner)
+            if (
+                context.transaction.to_address != self.bulker_address or
+                not context.transaction.input_data.startswith(BULKER_INVOKE)
+            ):
+                wallet = bytes_to_address(share_owner)
+            elif supply:
+                wallet = context.transaction.from_address
+            elif (recipient := self._bulker_withdrawal_recipient(
+                context=context, wrapped_native=underlying.evm_address,
+            )) is not None:
+                wallet = recipient
+            else:
+                return DEFAULT_EVM_DECODING_OUTPUT
 
         for event in context.decoded_events:
             if (
@@ -208,6 +251,9 @@ class Compoundv3CommonDecoder(EvmDecoderInterface):
         symbol = event.asset.symbol_or_name()
         event.counterparty = CPT_COMPOUND_V3
         if share_log_index is None:
+            # The wallet receives or spends the funds, but the debt belongs to the Comet owner.
+            if (borrower := bytes_to_address(share_owner)) != wallet:
+                event.extra_data = {**(event.extra_data or {}), 'borrower': borrower}
             if supply:
                 event.event_subtype = HistoryEventSubType.PAYBACK_DEBT
                 event.notes = f'Repay {amount} {symbol} on Compound v3'

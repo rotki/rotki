@@ -120,7 +120,7 @@ class IncludeExcludeListField(fields.Field[IncludeExcludeFilterData]):
             **kwargs: Any,
     ) -> IncludeExcludeFilterData:
 
-        if 'values' not in value:
+        if not isinstance(value, dict) or 'values' not in value:
             raise ValidationError(message="'values' key is missing.", field_name='values')
 
         if 'behaviour' not in value:
@@ -130,7 +130,7 @@ class IncludeExcludeListField(fields.Field[IncludeExcludeFilterData]):
         values = value['values']
         behaviour = value['behaviour']
 
-        if behaviour not in {'include', 'exclude'}:
+        if not isinstance(behaviour, str) or behaviour not in {'include', 'exclude'}:
             raise ValidationError(
                 message="Behaviour must be either 'include' or 'exclude'.",
                 field_name='behaviour',

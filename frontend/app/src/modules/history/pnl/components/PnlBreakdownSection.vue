@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { RouteLocationRaw } from 'vue-router';
-import type { PnlBreakdownRow, PnlBreakdowns, PnlTotals } from '@/modules/history/pnl/types';
+import type { PnlBreakdownRow, PnlBreakdowns, PnlSummaryFilter, PnlTotals } from '@/modules/history/pnl/types';
 import { toHumanReadable } from '@rotki/common';
 import {
   type DataTableColumn,
@@ -47,11 +47,12 @@ interface TabSelectOption {
   tab: PnlBreakdownTab;
 }
 
-const { breakdowns, disabled = false, fromTimestamp, profitCurrency, totals, toTimestamp } = defineProps<{
+const { breakdowns, disabled = false, filter, fromTimestamp, profitCurrency, totals, toTimestamp } = defineProps<{
   breakdowns: PnlBreakdowns;
   disabled?: boolean;
   profitCurrency: string;
   totals: PnlTotals;
+  filter?: PnlSummaryFilter;
   fromTimestamp?: number;
   toTimestamp?: number;
 }>();
@@ -111,7 +112,7 @@ const tablePagination = computed<TablePaginationData>({
 });
 
 const periodEventsRoute = computed<RouteLocationRaw>(() =>
-  buildCostBasisEventsRoute({ fromTimestamp, toTimestamp }));
+  buildCostBasisEventsRoute({ ...filter, fromTimestamp, toTimestamp }));
 
 const tabSelectOptions = computed<TabSelectOption[]>(() =>
   BREAKDOWN_TABS.map(entry => ({
@@ -175,6 +176,7 @@ function inspectLabel(row: DisplayBreakdownRow): string {
 
 function inspectRoute(rowKey: string): RouteLocationRaw {
   return buildBreakdownInspectRoute({
+    ...filter,
     fromTimestamp,
     rowKey,
     tab: get(activeTab),

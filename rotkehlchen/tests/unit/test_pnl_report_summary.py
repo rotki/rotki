@@ -1,10 +1,12 @@
 import json
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any, Final, Literal
 from unittest.mock import patch
 
 import pytest
 
+from rotkehlchen.accounting.cost_basis import pnl as pnl_module
 from rotkehlchen.accounting.cost_basis.lots import CostBasisDirection
 from rotkehlchen.accounting.cost_basis.pnl import RealizedPnlGroupBy, query_realized_pnl
 from rotkehlchen.accounting.cost_basis.pools import pool_key_for
@@ -105,6 +107,7 @@ if TYPE_CHECKING:
 
     from rotkehlchen.assets.asset import Asset
     from rotkehlchen.db.dbhandler import DBHandler
+    from rotkehlchen.db.drivers.sqlite import DBCursor
     from rotkehlchen.history.events.structures.base import HistoryBaseEntry
     from rotkehlchen.types import ChecksumEvmAddress
 
@@ -534,6 +537,7 @@ def test_summary_aggregation_parity_and_fval_exactness(database: DBHandler) -> N
         'unprocessed_from_ts': None,
         'open_data_issues': {'total': 0, 'by_kind': {}},
     }
+    assert summary['spending']['value'] == '5700.09'
     assert set(summary['settings'].keys()) == set(COST_BASIS_SETTINGS)
     assert summary['settings']['main_currency'] == 'EUR'
     assert summary['settings']['cost_basis_method'] == 'fifo'
@@ -927,6 +931,8 @@ def test_summary_data_health(database: DBHandler) -> None:
         database=database,
         filter_query=HistoryEventFilterQuery.make(from_ts=TS_2025_JAN),
     )
+    assert summary['spending']['priced'] == 1
+    assert summary['spending']['unpriced'] == 1
     assert summary['totals']['num_unpriced_events'] == 2
     assert summary['totals']['num_events'] == 3
     by_asset = {row['key']: row for row in summary['breakdowns']['by_asset']}
@@ -1123,6 +1129,26 @@ def test_summary_prior_period_blocked_bucket_and_protocol_issues(
     assert eth2_only['health']['open_data_issues'] == {
         'total': 2,
         'by_kind': {IssueKind.NEGATIVE_BALANCE.value: 2},
+    }
+
+
+def test_summary_spending_with_zero_price(database: DBHandler) -> None:
+    """A known zero price is not a missing quote."""
+    add_nontaxable_receive_rule(database)
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    run_cost_basis(
+        database=database,
+        events=[
+            make_evm_event(TS_2025_JAN, HistoryEventType.RECEIVE),
+            make_evm_event(TS_2025_FEB, HistoryEventType.SPEND),
+        ],
+        price_map={(A_ETH, TS_2025_JAN): 100, (A_ETH, TS_2025_FEB): 0},
+    )
+    assert query_pnl_report_summary(database, HistoryEventFilterQuery.make())['spending'] == {
+        'assets': [{'asset': 'ETH', 'amount': '1'}],
+        'value': '0',
+        'priced': 1,
+        'unpriced': 0,
     }
 
 
@@ -1668,6 +1694,9 @@ def test_summary_excludes_non_taxable_spends_and_builtin_unruled(database: DBHan
     # + KFEE + unruled spend + unruled airdrop + override spend
     assert summary['export_counts']['acquisitions_and_transfers'] == 11
     assert summary['unruled_events_count'] == 2
+    assert query_realized_pnl(
+        database, HistoryEventFilterQuery.make(from_ts=TS_2025_JAN), group_by=None,
+    )['num_unruled_events'] == 2
 
     rules_by_id = {rule['identifier']: rule for rule in summary['applied_rules']}
     assert set(rules_by_id.keys()) == {
@@ -2021,6 +2050,11 @@ def test_summary_unruled_events_group_companion_resolution(database: DBHandler) 
         filter_query=HistoryEventFilterQuery.make(from_ts=TS_2025_JAN),
     )
     assert full_summary['unruled_events_count'] == 2
+    realized = query_realized_pnl(
+        database, HistoryEventFilterQuery.make(from_ts=TS_2025_JAN), group_by=None,
+    )
+    assert realized['num_unruled_events'] == 2
+    assert realized['report_readiness']['num_unruled_events'] == 2
 
 
 def test_summary_builtin_rule_ignored_events_bypass_matching_user_rules(
@@ -2430,6 +2464,7 @@ def test_summary_basis_transfer_rule_attribution_and_non_masking(database: DBHan
     assert_preloaded_parity(database, matched_filter, matched_summary)
     assert matched_summary['applied_rules'] == []
     assert matched_summary['unruled_events_count'] == 0
+    assert query_realized_pnl(database, matched_filter, group_by=None)['num_unruled_events'] == 0
 
     dai_summary = query_pnl_report_summary(
         database=database,
@@ -2437,11 +2472,10 @@ def test_summary_basis_transfer_rule_attribution_and_non_masking(database: DBHan
     )
     assert dai_summary['unruled_events_count'] == 0
 
-    usdc_summary = query_pnl_report_summary(
-        database=database,
-        filter_query=HistoryEventFilterQuery.make(from_ts=TS_2025_JAN, assets=(A_USDC,)),
-    )
+    usdc_filter = HistoryEventFilterQuery.make(from_ts=TS_2025_JAN, assets=(A_USDC,))
+    usdc_summary = query_pnl_report_summary(database, usdc_filter)
     assert usdc_summary['unruled_events_count'] == 1
+    assert query_realized_pnl(database, usdc_filter, group_by=None)['num_unruled_events'] == 1
 
 
 def test_summary_swap_groups_ignore_ignored_zero_amount_and_receive_swap_rules(
@@ -2979,14 +3013,51 @@ def test_summary_default_spend_rule_stays_disposal_while_fee_subtypes_classify_a
     _assert_breakdowns_reconcile(summary)
 
 
-def test_summary_single_snapshot_isolates_concurrent_reset(database: DBHandler) -> None:
-    """`query_pnl_report_summary` reads stale marker, settings, rules, rows, and issues from a
-    single deferred read transaction snapshot, so a concurrent cost-basis reset cannot produce
-    zero PnL with `health.stale=False`."""
+def test_event_cost_basis_holding_period_snapshot(database: DBHandler) -> None:
+    """A concurrent switch to the tax exemption cannot give a tax-free lot a holding term."""
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    prices = {(A_ETH, TS_2024_JUN): '100', (A_ETH, TS_2025_JAN): '200'}
+    _, sale = run_cost_basis(
+        database=database,
+        events=[
+            make_evm_event(TS_2024_JUN, HistoryEventType.RECEIVE),
+            make_evm_event(TS_2025_JAN, HistoryEventType.SPEND),
+        ],
+        price_map=prices, taxfree_after_period=-1, holding_period_enabled=True,
+    )
+    get_unprocessed = pnl_module.get_unprocessed_from_ts
+
+    def switch_to_exemption(cursor: DBCursor, database: DBHandler) -> TimestampMS | None:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(
+                run_cost_basis, database, price_map=prices,
+                taxfree_after_period=86400, holding_period_enabled=False,
+            ).result(timeout=10)
+        return get_unprocessed(cursor=cursor, database=database)
+
+    with patch.object(pnl_module, 'get_unprocessed_from_ts', side_effect=switch_to_exemption):
+        entry, = pnl_module.query_events_cost_basis(database, [sale])['entries'][str(sale)]
+    lot, = entry['lots']
+    assert lot['taxable'] is True
+    assert lot['holding_period'] == 'short_term'
+    updated, = pnl_module.query_events_cost_basis(database, [sale])['entries'][str(sale)]
+    taxfree, = updated['lots']
+    assert taxfree['taxable'] is False
+    assert 'holding_period' not in taxfree
+
+
+@pytest.mark.parametrize('query', ['summary', 'realized', 'cost_basis'])
+def test_pnl_snapshot_isolates_concurrent_reset(
+        database: DBHandler,
+        query: Literal['summary', 'realized', 'cost_basis'],
+) -> None:
+    """A reset between the stale check and the row reads must not show empty, current data."""
+    from rotkehlchen.accounting.cost_basis import pnl, report
+
     add_nontaxable_receive_rule(database)
     add_accounting_rule(database, HistoryEventType.SPEND)
 
-    run_cost_basis(
+    purchase, sale = run_cost_basis(
         database=database,
         events=[
             make_evm_event(Timestamp(TS_2025_JAN - 600), HistoryEventType.RECEIVE, amount='1'),
@@ -2995,9 +3066,8 @@ def test_summary_single_snapshot_isolates_concurrent_reset(database: DBHandler) 
         price_map=lambda _asset, _to, ts: Price(FVal('100') if ts < TS_2025_JAN else FVal('200')),
     )
 
-    from rotkehlchen.accounting.cost_basis import report as report_module
-
-    original_get_unprocessed = report_module.get_unprocessed_from_ts
+    module = report if query == 'summary' else pnl
+    original_get_unprocessed = module.get_unprocessed_from_ts
     reset_done = False
     worker_errors: list[BaseException] = []
 
@@ -3010,12 +3080,7 @@ def test_summary_single_snapshot_isolates_concurrent_reset(database: DBHandler) 
             def _reset_in_other_thread() -> None:
                 try:
                     with database.user_write() as write_cursor:
-                        write_cursor.execute('DELETE FROM event_cost_basis')
-                        database.set_static_cache(
-                            write_cursor=write_cursor,
-                            name=DBCacheStatic.STALE_COST_BASIS_FROM_TS,
-                            value='0',
-                        )
+                        database.wipe_cost_basis(write_cursor)
                 except BaseException as exc:
                     worker_errors.append(exc)
 
@@ -3025,21 +3090,30 @@ def test_summary_single_snapshot_isolates_concurrent_reset(database: DBHandler) 
             assert not worker.is_alive()
         return result
 
+    filters = HistoryEventFilterQuery.make(from_ts=TS_2025_JAN)
     with patch.object(
-        report_module,
-        'get_unprocessed_from_ts',
-        side_effect=get_unprocessed_then_concurrent_reset,
+        module, 'get_unprocessed_from_ts', side_effect=get_unprocessed_then_concurrent_reset,
     ):
-        summary = query_pnl_report_summary(
-            database=database,
-            filter_query=HistoryEventFilterQuery.make(from_ts=TS_2025_JAN),
-        )
+        if query == 'summary':
+            summary = query_pnl_report_summary(database, filters)
+            assert summary['health']['stale'] is False
+            assert summary['totals']['taxable_pnl'] == '100'
+            assert summary['totals']['num_events'] == 1
+        elif query == 'realized':
+            realized = query_realized_pnl(database, filters, group_by=None)
+            assert realized['stale'] is False
+            assert realized['total_realized_pnl'] == '100'
+            assert realized['breakdown'][0]['num_events'] == 1
+        else:
+            basis = pnl.query_events_cost_basis(database, [sale])
+            assert basis['stale'] == []
+            disposal, = basis['entries'][str(sale)]
+            assert disposal['realized_pnl'] == '100'
+            assert disposal['lots'][0]['acquisition']['identifier'] == purchase
 
     assert worker_errors == []
     assert reset_done is True
-    assert summary['health']['stale'] is False
-    assert summary['totals']['taxable_pnl'] == '100'
-    assert summary['totals']['num_events'] == 1
+    assert pnl.query_events_cost_basis(database, [sale])['stale'] == [sale]
 
 
 def test_summary_open_data_issues_follows_fiat_swap_leg_and_matched_movement_links(
@@ -3330,11 +3404,28 @@ def test_summary_unpaired_receive_sharing_swap_group_remains_unruled(
     usdc_summary = query_pnl_report_summary(database=database, filter_query=usdc_filter)
     assert_preloaded_parity(database, usdc_filter, usdc_summary)
     assert usdc_summary['unruled_events_count'] == 1
+    assert query_realized_pnl(database, usdc_filter, group_by=None)['num_unruled_events'] == 1
 
     dai_filter = HistoryEventFilterQuery.make(from_ts=TS_2025_JAN, assets=(A_DAI,))
     dai_summary = query_pnl_report_summary(database=database, filter_query=dai_filter)
     assert_preloaded_parity(database, dai_filter, dai_summary)
     assert dai_summary['unruled_events_count'] == 0
+    assert query_realized_pnl(database, dai_filter, group_by=None)['num_unruled_events'] == 0
+
+    with database.user_write() as write_cursor:
+        DBHistoryEvents(database).add_history_event(
+            write_cursor=write_cursor,
+            event=make_evm_event(TS_2025_JAN, HistoryEventType.RECEIVE),
+        )
+    stale_summary = query_pnl_report_summary(database, usdc_filter)
+    assert stale_summary['health']['unprocessed_from_ts'] == TS_2025_JAN * 1000
+    assert stale_summary['unruled_events_count'] == 0
+    stale = query_realized_pnl(database, usdc_filter, group_by=None)
+    assert stale['num_unruled_events'] == stale['report_readiness']['num_unruled_events'] == 0
+    # The earlier ETH receipt is still processed and has no rule.
+    assert query_realized_pnl(
+        database, HistoryEventFilterQuery.make(), group_by=None,
+    )['num_unruled_events'] == 1
 
 
 @pytest.mark.parametrize(('method', 'funding'), [
@@ -4630,6 +4721,15 @@ def test_swap_fee_uses_trade_value_when_its_own_quote_is_missing(
             (A_ETH, TS_2025_FEB): 2500,
         },
     )
+    fee_filter = HistoryEventFilterQuery.make(event_subtypes=[_S.FEE])
+    fees = query_pnl_report_summary(database, fee_filter)
+    assert_preloaded_parity(database, fee_filter, fees)
+    assert fees['spending'] == {
+        'assets': [{'asset': 'ETH', 'amount': '0.02'}],
+        'value': str(FVal('0.02') * (2000 if fee_quote is None else fee_quote)),
+        'priced': 1,
+        'unpriced': 0,
+    }
     filters = HistoryEventFilterQuery.make(from_ts=TS_2025_JAN if selling else TS_2025_FEB)
     summary = query_pnl_report_summary(database, filters)
     assert_preloaded_parity(database, filters, summary)

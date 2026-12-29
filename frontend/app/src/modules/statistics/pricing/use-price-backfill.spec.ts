@@ -11,6 +11,7 @@ import { SECONDS_PER_DAY } from '@/modules/core/common/constraints';
 import { defaultGeneralSettings } from '@/modules/settings/factories';
 import { useSettingsRepo } from '@/modules/settings/settings-repo';
 import { BACKOFF_START_MS, REQUEST_DELAY_MS } from '@/modules/statistics/pricing/backfill-pacing';
+import { useBackfillRequests } from '@/modules/statistics/pricing/use-backfill-requests';
 import { type BackfillDemand, usePriceBackfill } from '@/modules/statistics/pricing/use-price-backfill';
 import { usePriceSeriesStore } from '@/modules/statistics/pricing/use-price-series-store';
 
@@ -23,7 +24,7 @@ type RawPriceResponse = {
   rateLimitedPricesTimestamps: number[];
 } | 'fail' | 'fail-network' | 'no-response' | 'malformed' | 'cancel';
 
-const { cancelByPrefix, failedDailyPrices, focused, queryHistoricalAssetPrices, responder, responses } = await vi.hoisted(async () => {
+const { cancelByPrefix, failedDailyPrices, focused, queryHistoricalAssetPrices, responder, responses, superseded } = await vi.hoisted(async () => {
   const { ref, shallowRef } = await import('vue');
   const pending: RawPriceResponse[] = [];
   /** Answers a request by what it asks for, ahead of the queued responses; unset by default. */
@@ -35,6 +36,7 @@ const { cancelByPrefix, failedDailyPrices, focused, queryHistoricalAssetPrices, 
     focused: ref<boolean>(true),
     queryHistoricalAssetPrices: vi.fn<(payload: HistoricalAssetPricePayload) => Promise<{ taskId: number }>>(async () => ({ taskId: 1 })),
     responses: pending,
+    superseded: vi.fn<() => void>(),
   };
 });
 
@@ -75,21 +77,26 @@ vi.mock('@/modules/task-center/use-native-task', async (): Promise<unknown> => {
     // the request never got an answer, so no backend named a cause
     'no-response': () => err(TaskFailed({ cause: new FetchError('[POST] "/api/1/balances/historical/asset/prices": <no response> fetch failed'), message: 'fetch failed' })),
   };
+  const submitTask = async (spec: { run: (ctx: unknown) => Promise<unknown> }): Promise<unknown> => spec.run({
+    cancelled: (): boolean => false,
+    report: vi.fn(),
+    rerun: false,
+    runTask: async (task: () => Promise<unknown>): Promise<unknown> => {
+      await task();
+      const payload = queryHistoricalAssetPrices.mock.lastCall?.[0];
+      const answered = payload ? responder.answer?.(payload) : undefined;
+      const next = answered ?? responses.shift() ?? { noPricesTimestamps: [], prices: {}, rateLimitedPricesTimestamps: [] };
+      return typeof next === 'string' ? outcomes[next]() : ok(next);
+    },
+  });
   return {
-    useNativeTask: (): { cancelByPrefix: typeof cancelByPrefix; submitTask: (spec: { run: (ctx: unknown) => Promise<unknown> }) => Promise<unknown> } => ({
+    useNativeTask: (): Record<string, unknown> => ({
       cancelByPrefix,
-      submitTask: async (spec: { run: (ctx: unknown) => Promise<unknown> }): Promise<unknown> => spec.run({
-        cancelled: (): boolean => false,
-        report: vi.fn(),
-        rerun: false,
-        runTask: async (task: () => Promise<unknown>): Promise<unknown> => {
-          await task();
-          const payload = queryHistoricalAssetPrices.mock.lastCall?.[0];
-          const answered = payload ? responder.answer?.(payload) : undefined;
-          const next = answered ?? responses.shift() ?? { noPricesTimestamps: [], prices: {}, rateLimitedPricesTimestamps: [] };
-          return typeof next === 'string' ? outcomes[next]() : ok(next);
-        },
-      }),
+      submitTask,
+      supersedeTask: async (spec: Parameters<typeof submitTask>[0]): Promise<unknown> => {
+        superseded();
+        return submitTask(spec);
+      },
     }),
   };
 });
@@ -114,10 +121,21 @@ describe('modules/statistics/pricing/use-price-backfill', () => {
     responder.answer = undefined;
     queryHistoricalAssetPrices.mockClear();
     cancelByPrefix.mockClear();
+    superseded.mockClear();
   });
 
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it('should request strict UTC quotes for daily valuations and keep zero out of snapshot rates', async () => {
+    responses.push({ noPricesTimestamps: [], prices: flatPrices([days[0]], '0'), rateLimitedPricesTimestamps: [] });
+    const { result } = withSetup(() => useBackfillRequests());
+    await result.runRequest({ asset: 'BTC', excludeTimestamps: [days[1]], fromTimestamp: days[0], sameDay: true, toTimestamp: days[1] });
+    expect(superseded).toHaveBeenCalledOnce();
+    expect(queryHistoricalAssetPrices).toHaveBeenCalledWith(expect.objectContaining({ sameDay: true }));
+    expect(usePriceSeriesStore().dailyPrices.BTC[0].price.isZero()).toBe(true);
+    expect(usePriceSeriesStore().prices.BTC).toBeUndefined();
   });
 
   it('should fetch nothing while nothing is registered', async () => {

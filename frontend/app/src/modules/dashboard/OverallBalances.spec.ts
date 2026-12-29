@@ -1,12 +1,17 @@
 import type { NetValueChartData } from '@/modules/dashboard/graph/types';
 import { bigNumberify } from '@rotki/common';
+import { server } from '@test/setup-files/server';
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
 import { set } from '@vueuse/shared';
+import { http, HttpResponse } from 'msw';
 import { createPinia, setActivePinia, storeToRefs } from 'pinia';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { nextTick } from 'vue';
+import { useRouter } from 'vue-router';
 import { useBalanceRefreshState } from '@/modules/balances/use-balance-refresh-state';
+import { setupDayjs } from '@/modules/core/common/data/date';
 import OverallBalances from '@/modules/dashboard/OverallBalances.vue';
+import { usePremiumStore } from '@/modules/premium/use-premium-store';
 import { useStatisticsStore } from '@/modules/statistics/use-statistics-store';
 
 const state = vi.hoisted((): { chart: NetValueChartData | undefined; loading: boolean; netWorthLoading: boolean } => ({ chart: undefined, loading: false, netWorthLoading: false }));
@@ -63,8 +68,11 @@ describe('overallBalances', () => {
             template: '<span data-testid="fiat-display">{{ value.toString() }}</span>',
           },
           AssetsBySource: true,
+          BalanceViewPicker: true,
           ChainsUpdatedCaption: true,
+          HistoricalNetWorthChart: true,
           DashboardRefresh: true,
+          NetValueRateStatus: true,
           NetWorthChart: true,
           SnapshotActionButton: true,
           TimeframeSelector: true,
@@ -82,8 +90,44 @@ describe('overallBalances', () => {
     vi.clearAllMocks();
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     wrapper?.unmount();
+    await useRouter().replace({ query: {} });
+  });
+
+  it('should switch from snapshots to the historical graph after the last holding is sold', async () => {
+    setupDayjs();
+    set(storeToRefs(usePremiumStore()).premium, true);
+    server.use(http.post(`${process.env.VITE_BACKEND_URL}/api/1/balances/historical/current`, () => HttpResponse.json({
+      message: '',
+      result: { entries: [], has_history: true, processing_required: false, stale: false },
+    })));
+    wrapper = createWrapper();
+    expect(wrapper.findComponent({ name: 'NetWorthChart' }).exists()).toBe(true);
+    expect(wrapper.findComponent({ name: 'NetValueRateStatus' }).exists()).toBe(true);
+    expect(wrapper.findComponent({ name: 'SnapshotActionButton' }).exists()).toBe(true);
+    expect(wrapper.text()).toContain('balance_view.chart_live');
+
+    set(storeToRefs(useStatisticsStore()).netValueError, 'snapshot error');
+    await useRouter().replace({ query: { view: 'history' } });
+    await vi.waitFor(() => {
+      expect(wrapper.getComponent({ name: 'HistoricalNetWorthChart' }).props('startingDate')).toEqual(expect.any(Number));
+    });
+    expect(wrapper.findComponent({ name: 'NetWorthChart' }).exists()).toBe(false);
+    expect(wrapper.findComponent({ name: 'NetValueRateStatus' }).exists()).toBe(false);
+    expect(wrapper.findComponent({ name: 'SnapshotActionButton' }).exists()).toBe(false);
+    expect(wrapper.text()).not.toContain('balance_view.chart_live');
+    expect(wrapper.text()).not.toContain('snapshot error');
+    expect(wrapper.findComponent({ name: 'TimeframeSelector' }).exists()).toBe(true);
+  });
+
+  it('should keep the exchange rate status available during loading without the live balance caption', () => {
+    state.loading = true;
+    wrapper = createWrapper();
+
+    expect(wrapper.text()).toContain('overall_balances.loading');
+    expect(wrapper.findComponent({ name: 'NetValueRateStatus' }).exists()).toBe(true);
+    expect(wrapper.text()).not.toContain('balance_view.chart_live');
   });
 
   it('should show a skeleton instead of a zero while the first balances load', () => {
@@ -171,6 +215,18 @@ describe('overallBalances', () => {
     await nextTick();
 
     expect(wrapper.find('[data-testid=overall-balances-delta-amount]').text()).toBe('500.5');
+  });
+
+  it('should show an increase from a negative first balance after leading zeros', () => {
+    state.chart = {
+      data: [0, -100, 2000, 1500.5].map(amount => bigNumberify(amount)),
+      snapshotCount: 3,
+      times: [1, 2, 3, 4],
+    };
+    wrapper = createWrapper();
+
+    expect(wrapper.get('[data-testid=overall-balances-delta-amount]').text()).toBe('1600.5');
+    expect(wrapper.get(`${deltaSelector} [data-testid=percentage-display]`).text()).toBe('1,600.50');
   });
 
   it('should mark the delta approximate only when a point uses an estimated rate', async () => {

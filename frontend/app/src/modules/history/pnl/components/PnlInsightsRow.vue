@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { PnlBreakdownRow, PnlInsights, PnlTotals } from '@/modules/history/pnl/types';
+import type { PnlBreakdownRow, PnlInsights, PnlSummaryFilter, PnlTotals } from '@/modules/history/pnl/types';
 import { type BigNumber, getAddressFromEvmIdentifier, isEvmIdentifier } from '@rotki/common';
 import { RuiChip } from '@rotki/ui-library';
 import { computed } from 'vue';
@@ -27,6 +27,7 @@ interface AssetHighlightRow {
 
 const {
   byMonth,
+  filter,
   fromTimestamp,
   insights,
   profitCurrency,
@@ -34,6 +35,7 @@ const {
   totals,
 } = defineProps<{
   byMonth: PnlBreakdownRow[];
+  filter?: PnlSummaryFilter;
   fromTimestamp?: number;
   insights: PnlInsights;
   profitCurrency: string;
@@ -167,6 +169,7 @@ const assetHighlights = computed<AssetHighlightRow[]>(() => {
   >
     <PnlMonthlyChart
       :by-month="byMonth"
+      :filter="filter"
       :from-timestamp="fromTimestamp"
       :profit-currency="profitCurrency"
       :should-show-amount="shouldShowAmount"

@@ -3,6 +3,8 @@ from unittest.mock import patch
 
 import pytest
 
+from rotkehlchen.chain.ethereum.modules.lockedgno.constants import CPT_LOCKEDGNO
+from rotkehlchen.chain.ethereum.modules.yearn.constants import CPT_YEARN_V1, CPT_YEARN_V2
 from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAccountingTreatment
 from rotkehlchen.chain.evm.decoding.curve.constants import CPT_CURVE
 from rotkehlchen.chain.evm.decoding.pendle.constants import CPT_PENDLE
@@ -31,16 +33,22 @@ if TYPE_CHECKING:
 
 
 def _default_rules(database: DBHandler, protocol: str) -> None:
-    """Curve v1 or generic v2 share rules with the v10 principal rules."""
+    """The published share and principal rules for each protocol."""
     for kind, subtype, treatment in (
         (HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED, True),
         (HistoryEventType.RECEIVE, HistoryEventSubType.RECEIVE_WRAPPED, False),
         (HistoryEventType.SPEND, HistoryEventSubType.RETURN_WRAPPED, False),
         (HistoryEventType.WITHDRAWAL, HistoryEventSubType.REDEEM_WRAPPED, True),
     ):
+        if treatment:
+            counterparty = protocol if protocol in (
+                CPT_LOCKEDGNO, CPT_YEARN_V1, CPT_YEARN_V2,
+            ) else None
+        else:
+            counterparty = CPT_CURVE if protocol == CPT_CURVE else None
         _add_rule(
             database, kind, subtype,
-            counterparty=CPT_CURVE if not treatment and protocol == CPT_CURVE else None,
+            counterparty=counterparty,
             taxable=False, count_cost_basis_pnl=False,
             accounting_treatment=TxAccountingTreatment.BASIS_TRANSFER if treatment else None,
         )
@@ -59,14 +67,18 @@ def _round_trip(protocol: str) -> list[EvmEvent]:
         ), _event(
             20, '20', HistoryEventType.SPEND, HistoryEventSubType.RETURN_WRAPPED,
             counterparty=protocol, asset=A_DAI, tx_ref=(exit_tx := make_evm_tx_hash()),
+            sequence_index=116 if protocol == CPT_LOCKEDGNO else 0,
         ), _event(
             20, '10', HistoryEventType.WITHDRAWAL, HistoryEventSubType.REDEEM_WRAPPED,
-            counterparty=protocol, tx_ref=exit_tx, sequence_index=2,
+            counterparty=protocol, tx_ref=exit_tx,
+            sequence_index=115 if protocol == CPT_LOCKEDGNO else 2,
         ), _event(21, '10', HistoryEventType.SPEND),
     ]
 
 
-@pytest.mark.parametrize('protocol', ['example-vault', CPT_CURVE])
+@pytest.mark.parametrize('protocol', [
+    'example-vault', CPT_CURVE, CPT_YEARN_V1, CPT_YEARN_V2, CPT_LOCKEDGNO,
+])
 @pytest.mark.parametrize('quote', [3, None])
 @pytest.mark.parametrize('wallet_based', [True, False])
 def test_principal_return(
@@ -85,10 +97,10 @@ def test_principal_return(
             wallet_based_cost_tracking=wallet_based,
         )
         rows = _rows_by_id(database, 'lot_created_id, basis_source, realized_pnl, taxfree_pnl')
+        assert _spend_row(database, str(ids[5])) == ([(str(ids[0]), FVal(10))], 0, 20, 0)
         assert rows[ids[2]][:2] == (str(ids[0]), 'transfer_in')
         assert rows[ids[4]][:2] == (str(ids[0]), 'transfer_in')
         assert _spend_row(database, str(ids[3]))[2:] == (20, 0)
-        assert _spend_row(database, str(ids[5])) == ([(str(ids[0]), FVal(10))], 0, 20, 0)
         assert rows[ids[5]][3] == '20'
         assert _ts_ms(2) in _checkpoint_timestamps(database)
         expected = _rows(database)
@@ -147,7 +159,7 @@ def test_partial_redemptions(
     assert _spend_row(database, str(ids[-1]))[1:] == (20, 20, 0)
 
 
-@pytest.mark.parametrize('protocol', ['example-vault', CPT_CURVE])
+@pytest.mark.parametrize('protocol', ['example-vault', CPT_CURVE, CPT_YEARN_V2, CPT_LOCKEDGNO])
 @pytest.mark.parametrize('change', [
     'outgoing override', 'incoming override', 'linked flag', 'changed flag', 'taxable swap',
 ])

@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import process from 'node:process';
+import { fileURLToPath } from 'node:url';
 import { cac } from 'cac';
 import consola from 'consola';
 
@@ -251,12 +252,7 @@ function buildFrontend(): void {
 /** Every shard process group started by this run, so they can all be cleaned up. */
 const shardGroups = new Set<number>();
 
-/**
- * Kills a shard and everything it started. Playwright's webServer children are in the
- * shard's process group, so killing the group takes starling, the rpc mock and the
- * preview server with it. Without this an interrupted run leaves a full stack per shard
- * resident indefinitely.
- */
+/** Playwright and its workers share a group. Playwright manages the separate server groups. */
 function killGroup(pgid: number, signal: NodeJS.Signals): void {
   try {
     process.kill(-pgid, signal);
@@ -276,12 +272,12 @@ function installCleanupHandlers(): void {
   for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) {
     process.on(signal, () => {
       consola.warn(`Received ${signal}, stopping ${shardGroups.size} shard(s)`);
-      killAllShards('SIGTERM');
-      // Give the stacks a moment to shut down cleanly, then insist.
+      // Playwright handles SIGINT by tearing down its servers. Starling alone gets up to 20s.
+      killAllShards('SIGINT');
       setTimeout(() => {
         killAllShards('SIGKILL');
         process.exit(130);
-      }, 5000).unref();
+      }, 30_000).unref();
     });
   }
 
@@ -349,15 +345,17 @@ async function runShard(
   passthrough: string[],
   verbose: boolean,
 ): Promise<ShardResult> {
-  const args = ['playwright', 'test', `--shard=${shard}/${shards}`, ...passthrough];
-  const child = spawn('npx', args, {
+  const cli = fileURLToPath(import.meta.resolve('@playwright/test/cli'));
+  const child = spawn(process.execPath, [cli, 'test', `--shard=${shard}/${shards}`, ...passthrough], {
     cwd: appDir,
-    // Its own process group, so cleanup and accounting reach the whole stack.
+    // Wait for Playwright itself. A wrapper can exit before the servers have stopped.
     detached: true,
     env: {
       ...process.env,
       E2E_SHARD: String(shard),
       E2E_PORT_OFFSET: String(portOffsetFor(shard)),
+      // Playwright clears a reporter's output directory before writing. Give each shard a file.
+      PLAYWRIGHT_BLOB_OUTPUT_FILE: path.join(blobDir, `shard-${shard}.zip`),
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -385,11 +383,10 @@ async function runShard(
     child.on('exit', (code) => {
       clearInterval(sampler);
       if (pgid !== undefined) {
-        // Playwright stops its own webServers, but a crashed or killed shard may not have.
         killGroup(pgid, 'SIGKILL');
         shardGroups.delete(pgid);
       }
-      consola.info(`Shard ${shard}/${shards} finished with code ${code ?? 0}, peak ${peakMemoryMb.toFixed(0)} MB`);
+      consola.info(`Shard ${shard}/${shards} finished with code ${code ?? 1}, peak ${peakMemoryMb.toFixed(0)} MB`);
       resolve({ code: code ?? 1, peakMemoryMb });
     });
   });
@@ -422,8 +419,8 @@ function hasBundle(): boolean {
 async function run(options: RunOptions): Promise<void> {
   const { shards, resetTemplate, skipBuild, verbose, passthrough } = options;
 
-  if (shards < 1 || shards > MAX_SHARDS) {
-    consola.error(`The number of shards must be between 1 and ${MAX_SHARDS}`);
+  if (!Number.isInteger(shards) || shards < 1 || shards > MAX_SHARDS) {
+    consola.error(`The number of shards must be an integer between 1 and ${MAX_SHARDS}`);
     process.exit(1);
   }
 
@@ -502,6 +499,12 @@ function splitArguments(): { own: string[]; forwarded: string[] } {
     : { own: argv.slice(0, separator), forwarded: argv.slice(separator + 1) };
 }
 
+/** cac matches boolean options by camelCase name before deciding whether to consume a spec path. */
+function normalizeBooleanFlag(arg: string): string {
+  return arg.replace(/^--skip-build(?==|$)/, '--skipBuild')
+    .replace(/^--reset-template(?==|$)/, '--resetTemplate');
+}
+
 const { own, forwarded } = splitArguments();
 const cli = cac();
 
@@ -521,4 +524,4 @@ cli.command('[...specs]', 'Run the e2e suite as parallel shards')
   });
 
 cli.help();
-cli.parse([process.argv[0], process.argv[1], ...own]);
+cli.parse([process.argv[0], process.argv[1], ...own.map(normalizeBooleanFlag)]);

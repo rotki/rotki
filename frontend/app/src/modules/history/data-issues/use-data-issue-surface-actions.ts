@@ -208,11 +208,14 @@ export function useDataIssueSurfaceActions(
     failureSlot,
     onIssueChanged: refreshSelectedIssue,
     onIssueResolved: (updated) => {
+      if (get(modelSelectedIssue)?.id !== updated.id)
+        return;
       set(modelSelectedIssue, withPreservedImpact(updated));
       set(modelDrawerOpen, false);
     },
     onIssueUpdated: (updated) => {
-      set(modelSelectedIssue, withPreservedImpact(updated));
+      if (get(modelSelectedIssue)?.id === updated.id)
+        set(modelSelectedIssue, withPreservedImpact(updated));
     },
     onNavigate: async (target) => {
       set(modelDrawerOpen, false);

@@ -1,17 +1,20 @@
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import pytest
 
 from rotkehlchen.assets.asset import Asset, EvmToken, UnderlyingToken
+from rotkehlchen.assets.types import AssetFlag
 from rotkehlchen.assets.utils import get_or_create_evm_token
 from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.chain.evm.constants import ZERO_ADDRESS
-from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V3
-from rotkehlchen.chain.evm.decoding.aave.v3.constants import OLD_POOL_ADDRESS
+from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V3, MINT
+from rotkehlchen.chain.evm.decoding.aave.v3.constants import OLD_POOL_ADDRESS, RESERVE_DATA_UPDATED
 from rotkehlchen.chain.evm.decoding.privacy_pools.constants import CPT_PRIVACY_POOLS
 from rotkehlchen.chain.evm.decoding.safe.constants import CPT_SAFE_MULTISIG
 from rotkehlchen.chain.evm.decoding.uniswap.constants import CPT_UNISWAP_V3
 from rotkehlchen.chain.evm.decoding.weth.constants import CPT_WETH
+from rotkehlchen.chain.evm.structures import EvmTxReceiptLog
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.assets import (
@@ -29,6 +32,7 @@ from rotkehlchen.constants.assets import (
 )
 from rotkehlchen.constants.misc import ONE
 from rotkehlchen.fval import FVal
+from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.locations.constants import (
@@ -48,12 +52,19 @@ from rotkehlchen.tests.unit.decoders.test_zerox import A_POLYGON_POS_USDT
 from rotkehlchen.tests.unit.test_types import LEGACY_TESTS_INDEXER_ORDER
 from rotkehlchen.tests.utils.constants import A_OPTIMISM_USDT
 from rotkehlchen.tests.utils.ethereum import get_decoded_events_of_transaction
+from rotkehlchen.tests.utils.factories import (
+    make_ethereum_transaction,
+    make_evm_address,
+    make_evm_tx_hash,
+)
 from rotkehlchen.types import (
+    ChainID,
     ChecksumEvmAddress,
     TimestampMS,
     TokenKind,
     deserialize_evm_tx_hash,
 )
+from rotkehlchen.utils.misc import address_to_bytes32
 
 if TYPE_CHECKING:
     from rotkehlchen.chain.binance_sc.node_inquirer import BinanceSCInquirer
@@ -1544,6 +1555,14 @@ def test_aave_v3_interest_on_transfer(ethereum_inquirer, ethereum_accounts) -> N
     tx_hash = deserialize_evm_tx_hash('0x84a70d14ef53987e1ee267435492100f07a4480b7d8022a8d3508e3a4ee70fbf')  # noqa: E501
     events, _ = get_decoded_events_of_transaction(evm_inquirer=ethereum_inquirer, tx_hash=tx_hash)
     transfer_amount, interest_amount, gas_fees = '50000', '2447.464003', '0.001366713726208557'
+    assert events[-1].interest_index == 1081931314745697376995830217
+    assert events[-2].interest_index is None
+    with ethereum_inquirer.database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT E.sequence_index, I.interest_index FROM event_interest_indices I '
+            'JOIN history_events E ON E.identifier=I.event_identifier WHERE E.group_identifier=?',
+            (events[-1].group_identifier,),
+        ).fetchall() == [(273, str(events[-1].interest_index))]
     assert events == [
         EvmEvent(
             tx_ref=tx_hash,
@@ -2506,7 +2525,11 @@ def test_aave_v3_debt_mint_in_withdraw_is_not_interest(ethereum_inquirer, ethere
     user, timestamp = ethereum_accounts[0], TimestampMS(1794844235000)
     variable_debt_weth = Asset('eip155:1/erc20:0xeA51d7853EEFb32b6ee06b1C12E6dcCA88Be0fFE')
     events, _ = get_decoded_events_of_transaction(evm_inquirer=ethereum_inquirer, tx_hash=tx_hash)
-    assert variable_debt_weth.resolve_to_evm_token().protocol is None
+    assert variable_debt_weth.resolve_to_evm_token().protocol == CPT_AAVE_V3
+    assert GlobalDBHandler.get_accruing_assets()[variable_debt_weth.identifier].protocol == CPT_AAVE_V3  # noqa: E501
+    debt_interest = next(event for event in events if event.sequence_index == 741)
+    assert debt_interest.interest_index is not None
+
     assert [
         (event.asset.identifier, event.amount)
         for event in events if event.event_subtype == HistoryEventSubType.INTEREST
@@ -2699,6 +2722,9 @@ def test_aave_v3_stable_borrow_with_accrued_debt_interest(arbitrum_one_inquirer,
     events, _ = get_decoded_events_of_transaction(evm_inquirer=arbitrum_one_inquirer, tx_hash=tx_hash)  # noqa: E501
     user, timestamp = arbitrum_one_accounts[0], TimestampMS(1648049199000)
     stable_debt_usdc = Asset('eip155:42161/erc20:0x307ffe186F84a3bc2613D1eA417A5737D69A7007')
+    assert stable_debt_usdc.identifier in GlobalDBHandler.get_asset_ids_with_flag(
+        AssetFlag.UNSUPPORTED_INTEREST,
+    )
     assert events == [EvmEvent(
         tx_ref=tx_hash,
         sequence_index=0,
@@ -2881,3 +2907,59 @@ def test_aave_v3_repay_usdt_with_accrued_interest(ethereum_inquirer, ethereum_ac
             address=string_to_evm_address('0x23878914EFE38d27C4D67Ab83ed1b93A74D4086a'),
         ),
     ]
+
+
+@pytest.mark.parametrize('own_pool', [True, False])
+def test_new_bsc_debt_classification(binance_sc_transaction_decoder, database, own_pool) -> None:
+    """A first borrow can precede reserve discovery. Only trust the matching lending pool."""
+    debt = get_or_create_evm_token(
+        userdb=database,
+        evm_address=make_evm_address(),
+        chain_id=ChainID.BINANCE_SC,
+        token_kind=TokenKind.ERC20,
+        decimals=18,
+        symbol='variableDebtBnbWBNB',
+        name='Variable Debt WBNB',
+    )
+    transaction = replace(
+        make_ethereum_transaction(tx_hash=make_evm_tx_hash()),
+        chain_id=ChainID.BINANCE_SC,
+    )
+    user = address_to_bytes32(transaction.from_address)
+    event = EvmEvent(
+        tx_ref=transaction.tx_hash,
+        sequence_index=1,
+        timestamp=TimestampMS(0),
+        location=LOCATION_BINANCE_SC,
+        event_type=HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=debt,
+        amount=ONE,
+        location_label=transaction.from_address,
+        address=ZERO_ADDRESS,
+    )
+    pool = string_to_evm_address('0x6807dc923806fE8Fd134338EABCA509979a7e0cB')
+    _, decode = binance_sc_transaction_decoder.rules.post_decoding_rules[CPT_AAVE_V3][0]
+    decode(decoded_events=[event], transaction=transaction, all_logs=[
+        EvmTxReceiptLog(
+            log_index=2,
+            address=debt.evm_address,
+            topics=[MINT, user, user],
+            data=(10**18).to_bytes(32) + bytes(32) + (10**27).to_bytes(32),
+        ),
+        EvmTxReceiptLog(
+            log_index=3,
+            address=pool if own_pool else make_evm_address(),
+            topics=[
+                RESERVE_DATA_UPDATED,
+                address_to_bytes32(A_WBNB.resolve_to_evm_token().evm_address),
+            ],
+            data=bytes(160),
+        ),
+    ])
+    if own_pool:
+        assert event.interest_index == 10**27
+        assert GlobalDBHandler.get_accruing_assets()[debt.identifier].protocol == CPT_AAVE_V3
+    else:
+        assert event.interest_index is None
+        assert debt.identifier not in GlobalDBHandler.get_accruing_assets()

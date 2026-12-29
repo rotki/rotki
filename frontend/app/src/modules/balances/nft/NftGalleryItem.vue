@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import type { GalleryNft } from '@/modules/assets/nfts';
 import { BigNumber } from '@rotki/common';
 import { RuiCard, RuiTooltip } from '@rotki/ui-library';
 import { get } from '@vueuse/shared';
@@ -7,7 +6,9 @@ import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useAmountDisplaySettings, useScrambledValue } from '@/modules/assets/amount-display';
 import { AssetAmountDisplay, FiatDisplay } from '@/modules/assets/amount-display/components';
+import { canRetryNftMetadata, type GalleryNft } from '@/modules/assets/nfts';
 import NftMedia from '@/modules/balances/nft/NftMedia.vue';
+import NftMetadataRetry from '@/modules/balances/nft/NftMetadataRetry.vue';
 import NftPriceSourceLabel from '@/modules/balances/nft/NftPriceSourceLabel.vue';
 import ExternalLink from '@/modules/shell/components/ExternalLink.vue';
 import IconLink from '@/modules/shell/components/IconLink.vue';
@@ -17,6 +18,8 @@ const { hideCollection = false, item } = defineProps<{
   /** Inside an open collection, which already names it above the cards. */
   hideCollection?: boolean;
 }>();
+
+const emit = defineEmits<{ 'metadata-updated': [] }>();
 
 const { t } = useI18n({ useScope: 'global' });
 
@@ -84,6 +87,11 @@ const hasPrice = computed<boolean>(() => !item.price.isZero() || !item.priceInAs
       >
         {{ item.collection.name }}
       </div>
+      <NftMetadataRetry
+        v-if="canRetryNftMetadata(item.metadataStatus)"
+        :identifier="item.tokenIdentifier"
+        @updated="emit('metadata-updated')"
+      />
       <div class="mt-auto pt-4 flex items-end justify-between gap-2">
         <div
           v-if="hasPrice"

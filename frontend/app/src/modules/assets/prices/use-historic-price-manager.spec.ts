@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { defineComponent, h, ref } from 'vue';
 import { useBackendProblemsStore } from '@/modules/core/notifications/problems/use-backend-problems-store';
 import { PriceOracle } from '@/modules/settings/types/price-oracle';
+import { usePriceSeriesStore } from '@/modules/statistics/pricing/use-price-series-store';
 import { useHistoricPrices } from './use-historic-price-manager';
 
 const addHistoricalPrice = vi.fn<() => Promise<boolean>>(async () => true);
@@ -109,6 +110,20 @@ describe('modules/assets/prices/useHistoricPrices', () => {
   afterEach(() => {
     while (wrappers.length > 0)
       wrappers.pop()?.unmount();
+  });
+
+  it('should invalidate daily valuations after successful manual edits and deletions', async () => {
+    const manager = mountManager(null);
+    const store = usePriceSeriesStore();
+    const day = 1699920000;
+    const point = { price: bigNumberify(5), time: day };
+    store.addDailyPrices('ETH', [point]);
+    await manager.save(formPayload({ price: '0' }), true);
+    expect(store.dailyPrices.ETH).toEqual([]);
+
+    store.addDailyPrices('ETH', [point]);
+    await manager.deletePrice(price());
+    expect(store.dailyPrices.ETH).toEqual([]);
   });
 
   describe('the initial load', () => {

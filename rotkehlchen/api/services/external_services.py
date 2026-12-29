@@ -89,9 +89,7 @@ class ExternalServicesService:
 
         Without this, a paid key swapped in for a free one (or vice versa) would
         keep using the previous tier's discovered rate-limit until rotki restarts.
-        Routescan in particular only ever shrinks via 429s (no widening probe),
-        so without a reset a key change after a shrink would inherit the lower
-        rate forever.
+        A new key should also be usable immediately during the old key's cooldown.
         """
         if service == ExternalService.ETHERSCAN:
             self.rotkehlchen.etherscan.on_api_key_changed()

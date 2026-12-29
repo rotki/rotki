@@ -20,6 +20,7 @@ from rotkehlchen.chain.evm.decoding.erc4337.constants import (
     USER_OPERATION_EVENT,
 )
 from rotkehlchen.chain.evm.decoding.safe.constants import SAFE_EXECUTION_SUCCESS
+from rotkehlchen.chain.evm.decoding.superfluid.constants import COVERAGE_PREFIX, CPT_SUPERFLUID
 from rotkehlchen.chain.evm.decoding_trace import get_decoding_trace
 from rotkehlchen.chain.evm.structures import EvmTransactionContext, EvmTxReceipt, EvmTxReceiptLog
 from rotkehlchen.chain.evm.types import EvmAccount, string_to_evm_address
@@ -31,6 +32,7 @@ from rotkehlchen.chain.polygon_pos.constants import POLYGON_POS_GENESIS
 from rotkehlchen.chain.robinhood.constants import ROBINHOOD_GENESIS
 from rotkehlchen.chain.scroll.constants import SCROLL_GENESIS
 from rotkehlchen.chain.sonic.constants import SONIC_GENESIS
+from rotkehlchen.db.cache import mark_stale_from_ts
 from rotkehlchen.db.constants import (
     EXTRAINTERNALTXPREFIX,
     TX_CSV_PENDING,
@@ -82,6 +84,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence, ValuesView
 
     from rotkehlchen.db.drivers.sqlite import DBCursor
+    from rotkehlchen.locations.types import LocationIdentifier
     from rotkehlchen.types import EvmTxRangeType
 
 
@@ -224,13 +227,33 @@ class DBEvmTx(DBCommonTx[ChecksumEvmAddress, EvmTransaction, EVMTxHash, EvmTrans
             ))
         return matched
 
+    @staticmethod
+    def get_tx_hashes_with_event_rules(
+            cursor: DBCursor,
+            tx_hashes: Sequence[EVMTxHash],
+            location: LocationIdentifier,
+    ) -> set[bytes]:
+        """Refreshing payments can reorder events. Deleting them cascades to the user's rule
+        bindings, which cannot be restored by sequence index.
+        """
+        protected: set[bytes] = set()
+        for chunk, placeholders in get_query_chunks(tx_hashes):
+            protected.update(row[0] for row in cursor.execute(
+                'SELECT C.tx_ref FROM chain_events_info C '
+                'CROSS JOIN history_events H ON H.identifier=C.identifier '
+                f'WHERE C.tx_ref IN ({placeholders}) AND H.location=? '
+                'AND C.identifier IN (SELECT event_id FROM accounting_rule_events)',
+                (*chunk, location),
+            ))
+        return protected
+
     def flag_transactions_for_redecoding(
             self,
             write_cursor: DBCursor,
             transactions: dict[int, EVMTxHash],
             chain_id: SUPPORTED_CHAIN_IDS,
     ) -> set[bytes]:
-        """Clear decoded state in bulk and return hashes protected by edits or matches."""
+        """Clear decoded state except for edits, matches and event-specific rules."""
         if len(transactions) == 0:
             return set()
 
@@ -242,9 +265,12 @@ class DBEvmTx(DBCommonTx[ChecksumEvmAddress, EvmTransaction, EVMTxHash, EvmTrans
         dbevents = DBHistoryEvents(self.db)
         protected = dbevents.get_protected_tx_refs(
             cursor=write_cursor,
-            tx_refs=[transactions[tx_id] for tx_id in decoded_tx_ids],
+            tx_refs=(decoded_hashes := [transactions[tx_id] for tx_id in decoded_tx_ids]),
             location=location,
         )
+        protected.update(self.get_tx_hashes_with_event_rules(
+            cursor=write_cursor, tx_hashes=decoded_hashes, location=location,
+        ))
         transactions_to_redecode = {
             tx_id: tx_hash for tx_id in decoded_tx_ids
             if (tx_hash := transactions[tx_id]) not in protected
@@ -671,6 +697,7 @@ class DBEvmTx(DBCommonTx[ChecksumEvmAddress, EvmTransaction, EVMTxHash, EvmTrans
         """Deletes evm transaction related data from the DB.
         Either all data, data related to a single chain or a single chain/tx_hash only"""
         self.db.evm_transaction_generation += 1
+        self.db.evm_transaction_purge_generation += 1
         delete_query = 'DELETE FROM evm_transactions'
         delete_bindings = ()
         if chain is not None:
@@ -685,6 +712,12 @@ class DBEvmTx(DBCommonTx[ChecksumEvmAddress, EvmTransaction, EVMTxHash, EvmTrans
 
         else:  # for entire chains, clear ranges
             self.delete_query_ranges(write_cursor=write_cursor, chains=chains)
+            prefix = COVERAGE_PREFIX if chain is None else (
+                f'{COVERAGE_PREFIX}{chain.to_chain_id().value}:'
+            )
+            write_cursor.execute('DELETE FROM key_value_cache WHERE name GLOB ?', (prefix + '*',))
+            if write_cursor.rowcount:
+                mark_stale_from_ts(write_cursor, 0)
 
         write_cursor.execute(delete_query, delete_bindings)  # finally delete transactions
 
@@ -909,6 +942,32 @@ class DBEvmTx(DBCommonTx[ChecksumEvmAddress, EvmTransaction, EVMTxHash, EvmTrans
         dbevents = DBHistoryEvents(self.db)
         chain_id = chain.to_chain_id()
         chain_id_serialized = chain_id.serialize_for_db()
+        self.db.evm_transaction_purge_generation += 1
+        write_cursor.execute(
+            'DELETE FROM key_value_cache WHERE name=?',
+            (f'{COVERAGE_PREFIX}{chain_id.value}:{address}',),
+        )
+        if write_cursor.rowcount:
+            mark_stale_from_ts(write_cursor, 0)
+
+        # A CFA transaction can be indexed solely under the sender even when both
+        # wallets are tracked. Preserve the other endpoint's evidence before deletion.
+        write_cursor.execute(
+            """INSERT OR IGNORE INTO evmtx_address_mappings(tx_id, address)
+            SELECT t.identifier, a.account FROM chain_events_info c
+            JOIN history_events h ON h.identifier=c.identifier
+            JOIN evm_transactions t ON t.tx_hash=c.tx_ref AND t.chain_id=?
+            JOIN blockchain_accounts a ON a.blockchain=? AND a.account!=?
+            WHERE c.counterparty=? AND h.location=? AND json_valid(h.extra_data)
+            AND a.account=CASE
+                WHEN json_extract(h.extra_data, '$.sender')=?
+                    THEN json_extract(h.extra_data, '$.receiver')
+                WHEN json_extract(h.extra_data, '$.receiver')=?
+                    THEN json_extract(h.extra_data, '$.sender')
+            END""",
+            (chain_id_serialized, chain.value, address, CPT_SUPERFLUID,
+             location_from_chain_id(chain_id), address, address),
+        )
         write_cursor.executemany(
             'DELETE FROM used_query_ranges WHERE name=?;',
             [

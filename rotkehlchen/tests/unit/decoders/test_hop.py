@@ -1,3 +1,4 @@
+from http import HTTPStatus
 from typing import TYPE_CHECKING
 
 import pytest
@@ -45,6 +46,8 @@ from rotkehlchen.types import (
 )
 
 if TYPE_CHECKING:
+    from vcr.cassette import Cassette
+
     from rotkehlchen.chain.arbitrum_one.manager import ArbitrumOneManager
     from rotkehlchen.chain.arbitrum_one.node_inquirer import ArbitrumOneInquirer
     from rotkehlchen.chain.base.manager import BaseManager
@@ -421,7 +424,7 @@ def test_hop_eth_bridge_polygon_pos(polygon_pos_inquirer: PolygonPOSInquirer, po
     ]
 
 
-@pytest.mark.vcr(filter_query_parameters=['apikey'])
+@pytest.mark.vcr(match_on=['etherscan_matcher', 'rpc_body_matcher'])
 @pytest.mark.parametrize('polygon_pos_manager_connect_at_start', [(
     WeightedNode(
         node_info=NodeName(
@@ -438,9 +441,13 @@ def test_hop_eth_bridge_polygon_pos(polygon_pos_inquirer: PolygonPOSInquirer, po
 def test_hop_usdc_bridge_polygon_pos_amm_wrapper_to_optimism(
         polygon_pos_inquirer: PolygonPOSInquirer,
         polygon_pos_accounts: list[ChecksumEvmAddress],
+        vcr_cassette: Cassette,
 ):
     """The bonder fee is in 6-decimal hUSDC units and the deposit is the wallet's USDC debit
     minus that fee, not the hUSDC amount the AMM wrapper swap returned."""
+    # PublicNode returned 403 before serving the transaction and receipt. Prefer the
+    # recorded successes without relying on Web3 retrying forbidden requests.
+    vcr_cassette.data.sort(key=lambda pair: pair[1]['status']['code'] == HTTPStatus.FORBIDDEN)
     events, _ = get_decoded_events_of_transaction(
         evm_inquirer=polygon_pos_inquirer,
         tx_hash=(tx_hash := deserialize_evm_tx_hash('0xb72fa596f722d159cf5b2566386464a7a439d5987634c04ea3a5dc1fd41ce0ea')),  # noqa: E501

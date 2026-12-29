@@ -4,7 +4,7 @@ import type { HistoricalPrice, HistoricalPriceDeletePayload, HistoricalPriceForm
 import { get, set } from '@vueuse/shared';
 import { computed, type ComputedRef, type MaybeRefOrGetter, readonly, type Ref, ref, shallowRef, toValue } from 'vue';
 import { useI18n } from 'vue-i18n';
-import { useAssetPricesApi } from '@/modules/assets/api/use-asset-prices-api';
+import { useHistoricPriceActions } from '@/modules/assets/prices/use-historic-price-actions';
 import { useHistoricPriceCache } from '@/modules/assets/prices/use-historic-price-cache';
 import { usePriceTaskManager } from '@/modules/assets/prices/use-price-task-manager';
 import { ApiValidationError } from '@/modules/core/api/types/errors';
@@ -64,16 +64,12 @@ export function useEditableMissingPrices(options: UseEditableMissingPricesOption
   const refreshing = shallowRef<boolean>(false);
 
   const { resetHistoricalPricesData } = useHistoricPriceCache();
-  const { addHistoricalPrice, deleteHistoricalPrice, editHistoricalPrice, fetchHistoricalPrices } = useAssetPricesApi();
+  const { addHistoricalPrice, deleteHistoricalPrice, editHistoricalPrice, fetchHistoricalPrices } = useHistoricPriceActions();
   const { getHistoricPrice } = usePriceTaskManager();
 
   const formattedItems = computed<EditableMissingPrice[]>(() =>
     toValue(items).map((item) => {
-      const savedHistoricalPrice = get(prices).find(
-        price => price.fromAsset === item.fromAsset && price.toAsset === item.toAsset && price.timestamp === item.time,
-      );
-
-      const savedPrice = savedHistoricalPrice?.price;
+      const savedPrice = findSavedPrice(item);
       const refreshedHistoricalPrice = get(refreshedHistoricalPrices)[item.time];
 
       const useRefreshedHistoricalPrice = !savedPrice && !!refreshedHistoricalPrice;
@@ -88,6 +84,12 @@ export function useEditableMissingPrices(options: UseEditableMissingPricesOption
       };
     }),
   );
+
+  function findSavedPrice(item: MissingPrice): BigNumber | undefined {
+    return get(prices).find(
+      price => price.fromAsset === item.fromAsset && price.toAsset === item.toAsset && price.timestamp === item.time,
+    )?.price;
+  }
 
   async function getHistoricalPrices(): Promise<void> {
     set(prices, await fetchHistoricalPrices());
@@ -114,21 +116,35 @@ export function useEditableMissingPrices(options: UseEditableMissingPricesOption
         price: item.price,
       };
 
-      if (item.saved)
-        await editHistoricalPrice(formPayload);
-      else await addHistoricalPrice(formPayload);
+      const saved = await (item.saved ? editHistoricalPrice(formPayload) : addHistoricalPrice(formPayload));
+      if (!saved) {
+        reportOn(item, item.saved ? t('price_management.edit.error.title') : t('price_management.add.error.title'));
+        return undefined;
+      }
       return 'saved';
     }
     if (!item.saved)
       return undefined;
-    await deleteHistoricalPrice(payload);
-    return 'deleted';
+    if (await deleteHistoricalPrice(payload))
+      return 'deleted';
+
+    reportOn(item, t('price_table.delete.failure.title'));
+    return undefined;
   }
 
-  async function updatePrice(item: EditableMissingPrice): Promise<void> {
+  function hasPriceChange(item: EditableMissingPrice): boolean {
     if (item.useRefreshedHistoricalPrice)
+      return false;
+    if (!item.price)
+      return item.saved;
+    return !findSavedPrice(item)?.eq(item.price);
+  }
+
+  async function updatePrice(row: EditableMissingPrice): Promise<void> {
+    if (!hasPriceChange(row))
       return;
 
+    const item = { ...row };
     const payload: HistoricalPriceDeletePayload = {
       fromAsset: item.fromAsset,
       sourceType: PriceOracle.MANUAL,

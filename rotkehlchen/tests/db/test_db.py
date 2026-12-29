@@ -33,7 +33,7 @@ from rotkehlchen.constants.assets import (
     A_USD,
     A_USDC,
 )
-from rotkehlchen.constants.misc import USERSDIR_NAME
+from rotkehlchen.constants.misc import USERDB_NAME, USERSDIR_NAME
 from rotkehlchen.data_handler import DataHandler
 from rotkehlchen.db.addressbook import DBAddressbook
 from rotkehlchen.db.cache import DBCacheDynamic, DBCacheStatic
@@ -200,6 +200,7 @@ TABLES_AT_INIT = [
     'eth_validators_data_cache',
     'event_metrics',
     'event_cost_basis',
+    'event_interest_indices',
     'cost_basis_checkpoints',
     'annual_close_revisions',
     'user_liquidity_pools',
@@ -290,6 +291,31 @@ def test_data_init_and_password(data_dir, username, sql_vm_instructions_cb):
     data.logout()
 
 
+@pytest.mark.parametrize('login_ts', [2000, 2010])
+def test_login_preserves_last_write_after_backup(
+        data_dir: Path,
+        username: str,
+        sql_vm_instructions_cb: int,
+        login_ts: int,
+) -> None:
+    """Neither an immediate nor a later login is a new edit to a backed up profile."""
+    data = DataHandler(data_dir, MessagesAggregator(), sql_vm_instructions_cb)
+    data.unlock(username, '123', create_new=True, resume_from_backup=False)
+    with data.db.conn.write_ctx() as cursor:
+        data.db.set_static_cache(cursor, DBCacheStatic.LAST_BACKED_UP_WRITE_TS, Timestamp(2000))
+        data.db.set_settings(cursor, ModifiableDBSettings(csv_export_delimiter='|'))
+        data.db.set_setting(cursor, name='last_write_ts', value=Timestamp(2001))
+    data.logout()
+
+    with patch('rotkehlchen.db.drivers.sqlite.ts_now', return_value=Timestamp(login_ts)):
+        data.unlock(username, '123', create_new=False, resume_from_backup=False)
+    with data.db.conn.read_ctx() as cursor:
+        assert data.db.get_settings(cursor).csv_export_delimiter == '|'
+        assert data.db.get_setting(cursor, name='last_write_ts') == 2001
+        assert data.db.get_static_cache(cursor, DBCacheStatic.LAST_BACKED_UP_WRITE_TS) == 2000
+    data.logout()
+
+
 def test_add_remove_exchange(database: DBHandler) -> None:
     """
     Tests that adding and removing an exchange connection in the DB works. It also tests
@@ -343,7 +369,7 @@ def test_add_remove_exchange(database: DBHandler) -> None:
 
 
 def test_export_import_db(data_dir: Path, username: str, sql_vm_instructions_cb: int) -> None:
-    """Create a DB, write some data and then after export/import confirm it's there"""
+    """Restore the exported balance and recover the last local edit from the safety copy."""
     msg_aggregator = MessagesAggregator()
     data = DataHandler(data_dir, msg_aggregator, sql_vm_instructions_cb)
     data.unlock(username, '123', create_new=True, resume_from_backup=False)
@@ -366,10 +392,48 @@ def test_export_import_db(data_dir: Path, username: str, sql_vm_instructions_cb:
     backup = data.decrypt_db(bytes(encoded_data))
     assert backup.legacy is False
     assert backup.last_modify_ts == 1700000000
-    data.restore_db(backup.user_db)
     with data.db.user_write() as cursor:
-        balances = data.db.get_manually_tracked_balances(cursor)
-    assert balances == [starting_balance]
+        data.db.edit_manually_tracked_balances(
+            cursor, [(local_balance := dataclasses.replace(starting_balance, amount=FVal(11)))],
+        )
+
+    data.restore_db(backup.user_db)
+    with data.db.conn.read_ctx() as cursor:
+        assert data.db.get_manually_tracked_balances(cursor) == [starting_balance]
+    recovery_copy, = data.db.user_data_dir.glob('rotkehlchen_db_*.backup')
+    data.logout()
+
+    (recovered_dir := data_dir / USERSDIR_NAME / 'recovered').mkdir()
+    recovery_copy.rename(recovered_dir / USERDB_NAME)
+    data.unlock('recovered', '123', create_new=False, resume_from_backup=False)
+    with data.db.conn.read_ctx() as cursor:
+        assert data.db.get_manually_tracked_balances(cursor) == [local_balance]
+    data.logout()
+
+
+def test_restore_aborts_on_local_backup_failure(
+        data_dir: Path,
+        username: str,
+        sql_vm_instructions_cb: int,
+) -> None:
+    data = DataHandler(data_dir, MessagesAggregator(), sql_vm_instructions_cb)
+    data.unlock(username, '123', create_new=True, resume_from_backup=False)
+    with tempfile.NamedTemporaryFile(suffix='.db', delete_on_close=False) as tempdbfile:
+        backup = data.db.export_unencrypted(tempdbfile).read_bytes()
+
+    with (
+        patch.object(data.db, 'import_unencrypted') as replace_db,
+        patch.object(
+            data.db.conn,
+            'vacuum_into',
+            side_effect=sqlcipher.OperationalError('disk full'),  # pylint: disable=no-member
+        ),
+        pytest.raises(OSError, match='Failed to back up the local database: disk full'),
+    ):
+        data.restore_db(backup)
+
+    replace_db.assert_not_called()
+    assert list(data.db.user_data_dir.glob('rotkehlchen_db_*.backup')) == []
     data.logout()
 
 
@@ -579,6 +643,9 @@ def test_writing_fetching_data(data_dir, username, sql_vm_instructions_cb):
         'include_crypto2crypto': DEFAULT_INCLUDE_CRYPTO2CRYPTO,
         'include_gas_costs': DEFAULT_INCLUDE_GAS_COSTS,
         'taxfree_after_period': YEAR_IN_SECONDS,
+        'holding_period_enabled': False,
+        'holding_period_length': 1,
+        'holding_period_unit': 'years',
         'balance_save_frequency': DEFAULT_BALANCE_SAVE_FREQUENCY,
         'main_currency': DEFAULT_MAIN_CURRENCY.identifier,
         'date_display_format': DEFAULT_DATE_DISPLAY_FORMAT,
@@ -1357,6 +1424,43 @@ def test_get_netvalue_without_nfts_uses_exact_prefix(
 
     assert data.db.get_netvalue_data(timestamp, include_nfts=False) == ([timestamp], ['250'])
     data.logout()
+
+
+@pytest.mark.parametrize(('category', 'first', 'second', 'total'), [
+    (BalanceType.ASSET, '0.1', '0.2', '200.3'),
+    (BalanceType.LIABILITY, '125.10', '49.80', '25.10'),
+    (BalanceType.ASSET, '10000000000000001', '0.25', '10000000000000201.25'),
+    (BalanceType.ASSET, '0.1', 'NaN', '200.1'),  # a non-finite price from an imported CSV
+])
+def test_netvalue_ignored_positions_keep_exact_remainder(
+        database: DBHandler,
+        category: BalanceType,
+        first: str,
+        second: str,
+        total: str,
+) -> None:
+    """Ignoring two positions leaves the third at exactly $200 under either NFT setting."""
+    manager = '0xC36442b4a4522E871399CD717aBDD847Ab11FE88'
+    tokens = [f'eip155:1/erc721:{manager}/{i}' for i in range(3)]
+    with database.user_write() as cursor:
+        database.add_asset_identifiers(cursor, tokens)
+        cursor.executemany(
+            'INSERT INTO timed_balances(category, timestamp, currency, amount, usd_value) '
+            'VALUES(?, 100, ?, 1, ?)',
+            [
+                (BalanceType.ASSET.serialize_for_db(), tokens[0], '200'),
+                (category.serialize_for_db(), tokens[1], first),
+                (category.serialize_for_db(), tokens[2], second),
+            ],
+        )
+        database.add_multiple_location_data(cursor, [LocationData(
+            time=Timestamp(100), location=LOCATION_TOTAL, usd_value=total,
+        )])
+        for i in (1, 2):
+            database.add_to_ignored_assets(cursor, Asset(f'_nft_{manager}_{i}'))
+
+    for include_nfts in (False, True):
+        assert database.get_netvalue_data(Timestamp(100), include_nfts) == ([100], ['200'])
 
 
 def test_get_netvalue_with_liquidity_positions(database: DBHandler) -> None:

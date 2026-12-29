@@ -1,22 +1,45 @@
+import json
 from copy import copy
 from dataclasses import replace
+from http import HTTPStatus
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 import pytest
+from eth_utils import keccak
 
-from rotkehlchen.assets.asset import Asset
-from rotkehlchen.assets.utils import get_evm_token
+from rotkehlchen.assets.asset import Asset, EvmToken, UnderlyingToken
+from rotkehlchen.assets.resolver import AssetResolver
+from rotkehlchen.assets.utils import get_evm_token, get_or_create_evm_token
 from rotkehlchen.chain.base.modules.morpho.decoder import MorphoDecoder
 from rotkehlchen.chain.decoding.constants import CPT_GAS
-from rotkehlchen.chain.evm.constants import ZERO_ADDRESS
-from rotkehlchen.chain.evm.decoding.morpho.constants import CPT_MORPHO
+from rotkehlchen.chain.evm.constants import DEPOSIT_TOPIC, WITHDRAW_TOPIC_V3, ZERO_ADDRESS
+from rotkehlchen.chain.evm.decoding.constants import ERC20_OR_ERC721_TRANSFER
+from rotkehlchen.chain.evm.decoding.kiln.constants import CPT_KILN
+from rotkehlchen.chain.evm.decoding.morpho.constants import (
+    ACCRUE_INTEREST_V1,
+    ACCRUE_INTEREST_V2,
+    CPT_MORPHO,
+    VAULT_V1_FACTORIES,
+    VAULT_V2_FACTORIES,
+)
 from rotkehlchen.chain.evm.decoding.weth.constants import CPT_WETH
 from rotkehlchen.chain.evm.decoding.weth.decoder import WETH_WITHDRAW_TOPIC
-from rotkehlchen.chain.evm.structures import EvmTxReceiptLog
+from rotkehlchen.chain.evm.structures import EvmTxReceipt, EvmTxReceiptLog
+from rotkehlchen.chain.evm.token_query_failures import track_token_query_failures
 from rotkehlchen.chain.evm.types import string_to_evm_address
+from rotkehlchen.constants import ONE
 from rotkehlchen.constants.assets import A_ETH, A_USDC, A_USDT, A_WETH_BASE
+from rotkehlchen.constants.timing import ETH_PROTOCOLS_CACHE_REFRESH, TOKEN_QUERY_FAILURE_COOLDOWN
+from rotkehlchen.db.evmtx import DBEvmTx
+from rotkehlchen.db.pending_transactions import TOKEN_QUERY_DEFERRAL_RETRY_AFTER
+from rotkehlchen.errors.cause import FailureCause
+from rotkehlchen.errors.misc import RemoteError, TokenQueryFailed
 from rotkehlchen.fval import FVal
-from rotkehlchen.globaldb.cache import globaldb_set_general_cache_values
+from rotkehlchen.globaldb.cache import (
+    globaldb_get_general_cache_values,
+    globaldb_set_general_cache_values,
+)
 from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
@@ -27,19 +50,28 @@ from rotkehlchen.locations.constants import (
     LOCATION_POLYGON_POS,
 )
 from rotkehlchen.tests.unit.decoders.test_zerox import A_BASE_USDC
+from rotkehlchen.tests.utils.cost_basis_report import make_evm_event
+from rotkehlchen.tests.utils.decoders import patch_decoder_reload_data
 from rotkehlchen.tests.utils.ethereum import get_decoded_events_of_transaction
-from rotkehlchen.tests.utils.factories import make_ethereum_transaction, make_evm_address
+from rotkehlchen.tests.utils.factories import (
+    make_ethereum_transaction,
+    make_evm_address,
+    make_evm_tx_hash,
+)
+from rotkehlchen.tests.utils.mock import MockResponse
 from rotkehlchen.types import (
     CacheType,
     ChainID,
     TimestampMS,
+    TokenKind,
     deserialize_evm_tx_hash,
 )
-from rotkehlchen.utils.misc import address_to_bytes32
+from rotkehlchen.utils.misc import address_to_bytes32, ts_now
 
 if TYPE_CHECKING:
     from rotkehlchen.chain.base.decoding.decoder import BaseTransactionDecoder
     from rotkehlchen.chain.base.node_inquirer import BaseInquirer
+    from rotkehlchen.chain.ethereum.decoding.decoder import EthereumTransactionDecoder
     from rotkehlchen.chain.ethereum.node_inquirer import EthereumInquirer
     from rotkehlchen.types import ChecksumEvmAddress
 
@@ -71,6 +103,440 @@ def _add_morpho_vault(
         )
 
 
+def test_morpho_empty_rewards_reload(base_transaction_decoder: BaseTransactionDecoder) -> None:
+    """Only a successful empty response can postpone the next rewards lookup."""
+    assert isinstance(decoder := base_transaction_decoder.decoders['Morpho'], MorphoDecoder)
+    path = 'rotkehlchen.chain.evm.decoding.morpho.decoder'
+    vault, distributor = make_evm_address(), make_evm_address()
+    with (
+        patch(f'{path}.should_update_protocol_cache', return_value=True),
+        patch(f'{path}.get_address_to_address_dict_from_cache', return_value={vault: make_evm_address()}) as vaults,  # noqa: E501
+        patch(f'{path}.globaldb_get_general_cache_values', wraps=globaldb_get_general_cache_values) as rewards,  # noqa: E501
+        patch('rotkehlchen.chain.evm.decoding.morpho.utils.requests.get', side_effect=[
+            MockResponse(HTTPStatus.SERVICE_UNAVAILABLE, '{"data":[]}'),
+            MockResponse(HTTPStatus.OK, '{"data":[]}'),
+            MockResponse(HTTPStatus.OK, json.dumps({'data': [{'distributor': {'address': distributor}}]})),  # noqa: E501
+        ]) as query,
+    ):
+        assert set(decoder.reload_data() or {}) == {vault}
+        assert set(decoder.reload_data() or {}) == {vault}
+        assert decoder.reload_data() is None
+        assert query.call_count == rewards.call_count == 2
+        with patch(f'{path}.ts_now', return_value=ts_now() + ETH_PROTOCOLS_CACHE_REFRESH + 1):
+            assert set(decoder.reload_data() or {}) == {vault, distributor}
+        assert query.call_count == rewards.call_count == 3
+        vaults.assert_called_once()
+
+
+@pytest.mark.parametrize('version', ['1.0', '1.1', '2', '2_after_v1_rejection', 'known'])
+def test_morpho_factory_discovery(
+        ethereum_transaction_decoder: EthereumTransactionDecoder,
+        ethereum_accounts: list[ChecksumEvmAddress],
+        version: str,
+) -> None:
+    """Discover a vault from its accrual, then decode the first deposit without a Kiln query."""
+    decoder = ethereum_transaction_decoder
+    with decoder.database.conn.read_ctx() as cursor:
+        decoder.base.refresh_tracked_accounts(cursor)
+
+    owner, vault = ethereum_accounts[0], make_evm_address()
+    underlying = A_USDC.resolve_to_evm_token().evm_address
+    shares = get_or_create_evm_token(
+        userdb=decoder.database, chain_id=ChainID.ETHEREUM, evm_address=vault,
+        name='Example vault', symbol='vUSDC', decimals=18,
+        protocol=CPT_MORPHO if version == 'known' else None,
+        underlying_tokens=[UnderlyingToken(
+            address=underlying, token_kind=TokenKind.ERC20, weight=ONE,
+        )] if version == 'known' else None,
+    )
+    tx = make_ethereum_transaction()
+    events = [
+        make_evm_event(
+            tx.timestamp, HistoryEventType.SPEND, asset=A_USDC, address=vault,
+            location_label=owner, tx_ref=tx.tx_hash, sequence_index=1,
+        ),
+        make_evm_event(
+            tx.timestamp, HistoryEventType.RECEIVE, asset=shares, address=ZERO_ADDRESS,
+            location_label=owner, tx_ref=tx.tx_hash, sequence_index=2,
+        ),
+    ]
+    factories: tuple[ChecksumEvmAddress, ...]
+    if (is_v2 := version in ('2', '2_after_v1_rejection')):
+        signature = 'AccrueInterest(uint256,uint256,uint256,uint256)'
+        factories = (VAULT_V2_FACTORIES[ChainID.ETHEREUM],)
+        selector = 'isVaultV2(address)'
+        results = [(True, (1).to_bytes(32))]
+    else:
+        signature = 'AccrueInterest(uint256,uint256)'
+        factories = VAULT_V1_FACTORIES[ChainID.ETHEREUM]
+        selector = 'isMetaMorpho(address)'
+        results = [(True, int(version == v).to_bytes(32)) for v in ('1.1', '1.0')]
+
+    logs = [EvmTxReceiptLog(
+        log_index=0, address=vault, topics=[keccak(text=signature)],
+        data=bytes(128 if is_v2 else 64),
+    ), EvmTxReceiptLog(
+        log_index=3, address=vault,
+        topics=[DEPOSIT_TOPIC, address_to_bytes32(owner), address_to_bytes32(owner)],
+        data=(10**6).to_bytes(32) + (10**18).to_bytes(32),
+    )]
+    replies = [[*results, (True, address_to_bytes32(underlying))]]
+    if version == '2_after_v1_rejection':
+        logs[0] = replace(logs[0], log_index=1)
+        logs.insert(0, EvmTxReceiptLog(
+            log_index=0, address=vault, topics=[ACCRUE_INTEREST_V1], data=bytes(64),
+        ))
+        replies.insert(0, [(True, bytes(32)), (True, bytes(32)), (False, b'')])
+
+    with (
+        patch.object(
+            decoder.evm_inquirer, 'multicall_2', side_effect=replies,
+        ) as query,
+        patch('rotkehlchen.chain.evm.decoding.kiln.decoder.has_beacon') as beacon,
+    ):
+        for entry in logs:
+            decoder.try_all_rules(
+                token=None, tx_log=entry, transaction=tx, decoded_events=events,
+                action_items=[], all_logs=logs, strict=True,
+            )
+
+    if version == 'known':
+        query.assert_not_called()
+    else:
+        calldata = '0x' + (keccak(text=selector)[:4] + address_to_bytes32(vault)).hex()
+        assert query.call_count == len(replies)
+        query.assert_called_with(
+            calls=[(factory, calldata) for factory in factories] + [(vault, '0x38d52e0f')],
+            require_success=False,
+        )
+    beacon.assert_not_called()
+    assert [(e.counterparty, e.event_subtype) for e in events] == [
+        (CPT_MORPHO, HistoryEventSubType.DEPOSIT_FOR_WRAPPED),
+        (CPT_MORPHO, HistoryEventSubType.RECEIVE_WRAPPED),
+    ]
+    assert (token := decoder.base.get_evm_token(vault)) is not None
+    assert token.protocol == CPT_MORPHO
+    assert [t.address for t in token.underlying_tokens] == [underlying]
+
+
+@pytest.mark.parametrize('number_of_eth_accounts', [2])
+@pytest.mark.parametrize('withdraw', [False, True])
+@pytest.mark.parametrize('untracked', [None, 'owner', 'account'])
+@pytest.mark.parametrize('route', ['direct', 'bundler', 'adapter'])
+def test_morpho_vault_payment_accounts(
+        ethereum_transaction_decoder: EthereumTransactionDecoder,
+        ethereum_accounts: list[ChecksumEvmAddress],
+        withdraw: bool,
+        untracked: str | None,
+        route: str,
+) -> None:
+    """Only the underlying payer or recipient moves USDC, even through a bundler."""
+    decoder = ethereum_transaction_decoder
+    owner = make_evm_address() if untracked == 'owner' else ethereum_accounts[0]
+    account = make_evm_address() if untracked == 'account' else ethereum_accounts[1]
+    token = get_or_create_evm_token(
+        userdb=decoder.database, chain_id=ChainID.ETHEREUM,
+        evm_address=(vault := make_evm_address()),
+        name='Example vault', symbol='vUSDC', decimals=18,
+    )
+    router = string_to_evm_address('0x4095F064B8d3c3548A3bebfd0Bbfd04750E30077')
+    if route == 'adapter':  # A relayed operation followed by another action in the batch.
+        payment_account = string_to_evm_address('0x4A6c312ec70E8747a587EE860a0353cd42Be0aE0')
+        sender = make_evm_address()
+    else:
+        payment_account = router if route == 'bundler' else account
+        sender = owner if withdraw else account
+    tx = replace(
+        make_ethereum_transaction(tx_hash=make_evm_tx_hash()), value=0,
+        from_address=sender, to_address=vault if route == 'direct' else router,
+    )
+    with decoder.database.user_write() as cursor:
+        DBEvmTx(decoder.database).add_transactions(
+            cursor, [tx], relevant_address=account if untracked == 'owner' else owner,
+        )
+
+    usdc = A_USDC.resolve_to_evm_token().evm_address
+    assets, shares = (900 * 10**6).to_bytes(32), (600 * 10**18).to_bytes(32)
+    logs: list[EvmTxReceiptLog] = []
+
+    def transfer(
+            asset: ChecksumEvmAddress,
+            sender: ChecksumEvmAddress,
+            receiver: ChecksumEvmAddress,
+            amount: bytes,
+    ) -> None:
+        logs.append(EvmTxReceiptLog(
+            log_index=len(logs), address=asset, data=amount, topics=[
+                ERC20_OR_ERC721_TRANSFER, address_to_bytes32(sender), address_to_bytes32(receiver),
+            ],
+        ))
+
+    if untracked is None:  # An earlier transfer of the same amount belongs to the share owner.
+        if withdraw:
+            transfer(usdc, make_evm_address(), owner, assets)
+        else:
+            transfer(usdc, owner, make_evm_address(), assets)
+            if route == 'direct':
+                transfer(usdc, account, vault, assets)  # A donation before the deposit.
+
+    def operation(wallet: ChecksumEvmAddress) -> None:
+        if route != 'direct' and not withdraw:
+            transfer(usdc, wallet, payment_account, assets)
+        logs.append(EvmTxReceiptLog(
+            log_index=len(logs), address=vault, topics=[ACCRUE_INTEREST_V1], data=bytes(64),
+        ))
+        if withdraw:
+            transfer(vault, owner, ZERO_ADDRESS, shares)
+            transfer(usdc, vault, payment_account, assets)
+            topics = [
+                WITHDRAW_TOPIC_V3,
+                address_to_bytes32(owner if route == 'direct' else payment_account),
+            ]
+        else:
+            transfer(usdc, payment_account, vault, assets)
+            transfer(vault, ZERO_ADDRESS, owner, shares)
+            topics = [DEPOSIT_TOPIC]
+
+        logs.append(EvmTxReceiptLog(
+            log_index=len(logs), address=vault, data=assets + shares,
+            topics=[*topics, address_to_bytes32(payment_account), address_to_bytes32(owner)],
+        ))
+        if route != 'direct' and withdraw:
+            transfer(usdc, payment_account, wallet, assets)
+
+    operation(account)
+    if route == 'adapter' and untracked is None:
+        operation(owner)  # A second operation for the same amount pays a different wallet.
+    if route == 'adapter':
+        transfer(usdc, make_evm_address(), make_evm_address(), assets)
+
+    with patch(
+        'rotkehlchen.chain.evm.decoding.morpho.decoder.query_morpho_vault_asset',
+        return_value=usdc,
+    ) as discover:
+        events = decoder.decode_transaction_without_persistence(
+            transaction=tx, tx_receipt=EvmTxReceipt(
+                tx_hash=tx.tx_hash, chain_id=tx.chain_id, contract_address=None,
+                status=True, tx_type=2, logs=logs,
+            ),
+        )
+
+    if untracked == 'owner':
+        discover.assert_not_called()
+    else:
+        discover.assert_called_once()
+    payments = [
+        (e.location_label, e.event_type, e.amount, e.counterparty)
+        for e in events if e.asset == A_USDC
+    ]
+    share_events = [
+        (e.location_label, e.amount, e.counterparty) for e in events if e.asset == token
+    ]
+    plain = HistoryEventType.RECEIVE if withdraw else HistoryEventType.SPEND
+    if untracked == 'owner':
+        assert share_events == []
+        assert payments == [(account, plain, FVal(900), None)]
+    elif untracked == 'account':
+        assert share_events == [(owner, FVal(600), None)]
+        assert payments == []
+    else:
+        assert share_events == [(owner, FVal(600), CPT_MORPHO)] * (2 if route == 'adapter' else 1)
+        movement = HistoryEventType.WITHDRAWAL if withdraw else HistoryEventType.DEPOSIT
+        expected: list[tuple[ChecksumEvmAddress, HistoryEventType, FVal, str | None]] = [
+            (owner, plain, FVal(900), None),
+        ]
+        if route == 'direct' and not withdraw:
+            expected.append((account, plain, FVal(900), None))
+        expected.append((account, movement, FVal(900), CPT_MORPHO))
+        if route == 'adapter':
+            expected.append((owner, movement, FVal(900), CPT_MORPHO))
+        assert payments == expected
+
+
+@pytest.mark.parametrize('case', [
+    'untracked', 'different_vault', 'before_accrual', 'short_data', 'other_protocol',
+    'not_vault', 'network_failure', 'failed_factory', 'failed_asset', 'malformed_asset',
+])
+def test_morpho_discovery_filters_and_retries(
+        ethereum_transaction_decoder: EthereumTransactionDecoder,
+        ethereum_accounts: list[ChecksumEvmAddress],
+        case: str,
+) -> None:
+    """Only matching activity warrants a lookup. Only conclusive failures are cached."""
+    decoder = ethereum_transaction_decoder
+    with decoder.database.conn.read_ctx() as cursor:
+        decoder.base.refresh_tracked_accounts(cursor)
+
+    owner = make_evm_address() if case == 'untracked' else ethereum_accounts[0]
+    vault = make_evm_address()
+    if case == 'other_protocol':
+        get_or_create_evm_token(
+            userdb=decoder.database, chain_id=ChainID.ETHEREUM, evm_address=vault,
+            name='Other vault', symbol='otherUSDC', decimals=18, protocol=CPT_KILN,
+        )
+
+    accrual = EvmTxReceiptLog(
+        log_index=1, address=vault, data=bytes(128),
+        topics=[keccak(text='AccrueInterest(uint256,uint256,uint256,uint256)')],
+    )
+    deposit = EvmTxReceiptLog(
+        log_index=0 if case == 'before_accrual' else 2,
+        address=make_evm_address() if case == 'different_vault' else vault,
+        topics=[DEPOSIT_TOPIC, address_to_bytes32(owner), address_to_bytes32(owner)],
+        data=bytes(63 if case == 'short_data' else 64),
+    )
+    negative = [(True, bytes(32)), (False, b'')]
+    responses = {
+        'network_failure': RemoteError('offline', cause=FailureCause.NETWORK),
+        'failed_factory': [(False, b''), (True, address_to_bytes32(make_evm_address()))],
+        'failed_asset': [(True, (1).to_bytes(32)), (False, b'')],
+        'malformed_asset': [(True, (1).to_bytes(32)), (True, b'')],
+    }
+    with patch.object(
+        decoder.evm_inquirer, 'multicall_2', side_effect=[responses.get(case, negative), negative],
+    ) as query:
+        for attempt in range(2):
+            if attempt == 1 and case == 'network_failure':
+                decoder.evm_inquirer.forget_token_query_failures(vault)
+
+            with track_token_query_failures() as failures:
+                decoder.try_all_rules(
+                    token=None, tx_log=accrual, transaction=make_ethereum_transaction(),
+                    decoded_events=[], action_items=[], all_logs=[accrual, deposit], strict=True,
+                )
+                assert failures.addresses == (
+                    {vault} if case in responses and attempt == 0 else set()
+                )
+
+    assert query.call_count == (2 if case in responses else int(case == 'not_vault'))
+    if case == 'other_protocol':
+        assert (token := decoder.base.get_evm_token(vault)) is not None
+        assert token.protocol == CPT_KILN
+    else:
+        assert decoder.base.get_evm_token(vault) is None
+
+
+@pytest.mark.parametrize('cause', [FailureCause.NETWORK, FailureCause.RATE_LIMITED])
+def test_morpho_discovery_deferrals(
+        ethereum_transaction_decoder: EthereumTransactionDecoder,
+        ethereum_accounts: list[ChecksumEvmAddress],
+        cause: FailureCause,
+) -> None:
+    """A network failure and a different vault's malformed reply cannot consume a retry."""
+    decoder = ethereum_transaction_decoder
+    with decoder.database.conn.read_ctx() as cursor:
+        decoder.base.refresh_tracked_accounts(cursor)
+
+    owner, first, second = ethereum_accounts[0], make_evm_address(), make_evm_address()
+    tx = replace(make_ethereum_transaction(), from_address=owner, value=0, db_id=1)
+    logs: list[EvmTxReceiptLog] = []
+    for vault in (first, first, second):
+        logs.extend((EvmTxReceiptLog(
+            log_index=len(logs), address=vault, topics=[ACCRUE_INTEREST_V2], data=bytes(128),
+        ), EvmTxReceiptLog(
+            log_index=len(logs) + 1, address=vault, data=bytes(64),
+            topics=[DEPOSIT_TOPIC, address_to_bytes32(owner), address_to_bytes32(owner)],
+        )))
+    receipt = EvmTxReceipt(
+        tx_hash=tx.tx_hash, chain_id=tx.chain_id, contract_address=None,
+        status=True, tx_type=0, logs=logs,
+    )
+    tracker = decoder.database.pending_txs_tracker
+    chain = decoder.evm_inquirer.blockchain
+    with patch.object(
+        decoder.evm_inquirer, 'multicall_2', side_effect=RemoteError('offline', cause=cause),
+    ) as query:
+        assert decoder._decode_transaction(tx, receipt, write_buffer=[])[0] == []
+        assert tracker.get_token_query_deferred_hashes(chain) == [tx.tx_hash]
+        other = replace(tx, tx_hash=make_ethereum_transaction().tx_hash)
+        assert decoder._decode_transaction(
+            other, replace(receipt, tx_hash=other.tx_hash), write_buffer=[],
+        )[0] == []
+        assert tracker.get_token_query_deferred_hashes(chain) == [tx.tx_hash, other.tx_hash]
+        query.assert_called_once()
+
+    with (
+        patch('rotkehlchen.chain.evm.node_inquirer.ts_now', return_value=ts_now() + TOKEN_QUERY_FAILURE_COOLDOWN + 1),  # noqa: E501
+        patch.object(decoder.evm_inquirer, 'multicall_2', return_value=[]) as query,
+    ):
+        assert decoder._decode_transaction(tx, receipt, write_buffer=[])[0] == []
+        assert tracker.was_deferred_for_malformed_query(chain, tx.tx_hash, first)
+        assert not tracker.was_deferred_for_malformed_query(chain, tx.tx_hash, second)
+        query.assert_called_once()
+        with pytest.raises(TokenQueryFailed, match=first):
+            decoder.decode_transaction_without_persistence(tx, receipt, reload=False)
+
+        assert decoder._decode_transaction(tx, receipt, write_buffer=[])[0] == []
+        assert tracker.was_deferred_for_malformed_query(chain, tx.tx_hash, second)
+        events = decoder._decode_transaction(tx, receipt, write_buffer=[])[0]
+        assert [event.counterparty for event in events] == [CPT_GAS]
+        assert tracker.get_token_query_deferred_hashes(chain) == [other.tx_hash]
+        assert not tracker.was_deferred_for_malformed_query(chain, tx.tx_hash, first)
+        assert [call.kwargs['calls'][-1][0] for call in query.call_args_list] == [
+            first, first, first, second, first, second,
+        ]
+
+
+@pytest.mark.vcr(filter_query_parameters=['apikey'])
+@pytest.mark.parametrize('base_accounts', [['0x706A70067BE19BdadBea3600Db0626859Ff25D74']])
+@pytest.mark.parametrize('use_clean_caching_directory', [True])
+@pytest.mark.parametrize('vcr_cassette_name', ['test_morpho_deposit_base[True-base_accounts0]'])
+@pytest.mark.parametrize('recovers', [True, False])
+def test_morpho_bundler_discovery_retry(
+        base_inquirer: BaseInquirer,
+        vcr_cassette_name: str,  # pylint: disable=unused-argument
+        recovers: bool,
+) -> None:
+    """Retry an incomplete discovery before saving events. A persistently malformed reply
+    must leave both transfers visible even if the deposit cannot be classified.
+    """
+    tx_hash = deserialize_evm_tx_hash('0xf1bfb66819293de78d82ccf1d076ef4987114d01716ddc1d846f4c806df200c0')  # noqa: E501
+    failure = RemoteError('Invalid Morpho vault asset', cause=FailureCause.BAD_DATA)
+    with (
+        patch(
+            'rotkehlchen.chain.evm.decoding.morpho.decoder.query_morpho_vault_asset',
+            side_effect=[
+                failure, A_BASE_USDC.resolve_to_evm_token().evm_address if recovers else failure,
+            ],
+        ) as discover,
+        patch('rotkehlchen.chain.evm.decoding.kiln.decoder.has_beacon') as beacon,
+        patch_decoder_reload_data(),
+    ):
+        events, decoder = get_decoded_events_of_transaction(
+            evm_inquirer=base_inquirer, tx_hash=tx_hash,
+        )
+        assert events == []
+        assert decoder.get_and_decode_undecoded_transactions() == []
+        with patch(
+            'rotkehlchen.chain.evm.decoding.decoder.ts_now',
+            return_value=ts_now() + TOKEN_QUERY_DEFERRAL_RETRY_AFTER + 1,
+        ):
+            assert decoder.get_and_decode_undecoded_transactions() == [tx_hash]
+
+        assert decoder.database.pending_txs_tracker.get_token_query_deferred_hashes(
+            base_inquirer.blockchain,
+        ) == []
+        events = decoder.decode_and_get_transaction_hashes(ignore_cache=False, tx_hashes=[tx_hash])
+
+    assert discover.call_count == 2
+    beacon.assert_not_called()
+    assert len(events) == 4
+    outgoing, incoming = events[-2:]
+    assert outgoing.asset == A_BASE_USDC
+    assert outgoing.amount == FVal('51.573591')
+    assert incoming.asset == Asset('eip155:8453/erc20:0xc1256Ae5FF1cf2719D4937adb3bbCCab2E00A2Ca')
+    assert incoming.amount == FVal('51.333358693113784641')
+    assert incoming.event_type == HistoryEventType.RECEIVE
+    if recovers:
+        assert outgoing.event_type == HistoryEventType.DEPOSIT
+        assert outgoing.event_subtype == HistoryEventSubType.DEPOSIT_FOR_WRAPPED
+        assert incoming.event_subtype == HistoryEventSubType.RECEIVE_WRAPPED
+        assert outgoing.counterparty == incoming.counterparty == CPT_MORPHO
+    else:
+        assert outgoing.event_type == HistoryEventType.SPEND
+        assert outgoing.event_subtype == incoming.event_subtype == HistoryEventSubType.NONE
+
+
 @pytest.mark.vcr(filter_query_parameters=['apikey'])
 @pytest.mark.parametrize('base_accounts', [['0x706A70067BE19BdadBea3600Db0626859Ff25D74']])
 @pytest.mark.parametrize('use_clean_caching_directory', [True])
@@ -79,13 +545,22 @@ def test_morpho_deposit_base(
         base_accounts: list[ChecksumEvmAddress],
 ) -> None:
     tx_hash = deserialize_evm_tx_hash('0xf1bfb66819293de78d82ccf1d076ef4987114d01716ddc1d846f4c806df200c0')  # noqa: E501
-    _add_morpho_vault(
-        chain_id=ChainID.BASE,
-        vault=(vault_addr := string_to_evm_address('0xc1256Ae5FF1cf2719D4937adb3bbCCab2E00A2Ca')),
-        underlying=(underlying_addr := string_to_evm_address('0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913')),  # noqa: E501
-    )
+    vault_addr = string_to_evm_address('0xc1256Ae5FF1cf2719D4937adb3bbCCab2E00A2Ca')
+    underlying_addr = string_to_evm_address('0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913')
     assert get_evm_token(evm_address=vault_addr, chain_id=ChainID.BASE) is None
-    events, _ = get_decoded_events_of_transaction(evm_inquirer=base_inquirer, tx_hash=tx_hash)
+    with (
+        patch(
+            'rotkehlchen.chain.evm.decoding.morpho.decoder.query_morpho_vault_asset',
+            return_value=underlying_addr,
+        ) as discover,
+        patch('rotkehlchen.chain.evm.decoding.kiln.decoder.has_beacon') as beacon,
+    ):
+        events, decoder = get_decoded_events_of_transaction(
+            evm_inquirer=base_inquirer, tx_hash=tx_hash,
+        )
+
+    discover.assert_called_once_with(base_inquirer, vault_addr, False)
+    beacon.assert_not_called()
     assert (vault_token := get_evm_token(evm_address=vault_addr, chain_id=ChainID.BASE)) is not None  # noqa: E501
     assert vault_token.symbol == 'mwUSDC'
     assert vault_token.name == 'Moonwell Flagship USDC'
@@ -145,6 +620,47 @@ def test_morpho_deposit_base(
             address=ZERO_ADDRESS,
         ),
     ]
+
+    # Editing the token can clear its underlying while the decoder is still running.
+    GlobalDBHandler.edit_user_asset(EvmToken.initialize(
+        address=vault_addr, chain_id=ChainID.BASE, token_kind=TokenKind.ERC20,
+        name=vault_token.name, symbol=vault_token.symbol, decimals=vault_token.decimals,
+        protocol=CPT_MORPHO,
+    ))
+    AssetResolver.clean_memory_cache(vault_token.identifier)
+    assert EvmToken(vault_token.identifier).underlying_tokens == ()
+    with (
+        patch_decoder_reload_data(),
+        patch.object(base_inquirer, 'multicall_2') as query,
+        patch('rotkehlchen.chain.evm.decoding.kiln.decoder.has_beacon') as beacon,
+    ):
+        assert decoder.decode_and_get_transaction_hashes(
+            ignore_cache=True, tx_hashes=[tx_hash],
+        ) == events
+    query.assert_not_called()
+    beacon.assert_not_called()
+    assert EvmToken(vault_token.identifier).underlying_tokens == vault_token.underlying_tokens
+
+    GlobalDBHandler.edit_user_asset(EvmToken.initialize(
+        address=vault_addr, chain_id=ChainID.BASE, token_kind=TokenKind.ERC20,
+        name=vault_token.name, symbol=vault_token.symbol, decimals=vault_token.decimals,
+        protocol=CPT_KILN,
+    ))
+    AssetResolver.clean_memory_cache(vault_token.identifier)
+    with (
+        patch_decoder_reload_data(),
+        patch.object(base_inquirer, 'multicall_2') as query,
+        patch('rotkehlchen.chain.evm.decoding.kiln.decoder.has_beacon', return_value=False),
+    ):
+        edited_events = decoder.decode_and_get_transaction_hashes(
+            ignore_cache=True, tx_hashes=[tx_hash],
+        )
+    query.assert_not_called()
+    assert isinstance(morpho := decoder.decoders['Morpho'], MorphoDecoder)
+    assert vault_addr not in morpho.vault_checks
+    assert EvmToken(vault_token.identifier).protocol == CPT_KILN
+    assert len(edited_events) == len(events)
+    assert all(event.counterparty != CPT_MORPHO for event in edited_events)
 
 
 @pytest.mark.vcr(filter_query_parameters=['apikey'])
@@ -677,17 +1193,15 @@ def test_vault_withdrawal_deposit_with_wallet_tokens(
     deposits into another vault, combining it with additional tokens from their wallet.
     """
     tx_hash = deserialize_evm_tx_hash('0x0dabb5eea94b244ff0b30bdfedb4b77580638b6177dd430b5699a1dd418ddd19')  # noqa: E501
-    _add_morpho_vault(
-        chain_id=ChainID.BASE,
-        vault=(sm_usdc_addr := string_to_evm_address('0x616a4E1db48e22028f6bbf20444Cd3b8e3273738')),  # noqa: E501
-        underlying=string_to_evm_address('0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913'),
-    )
-    _add_morpho_vault(
-        chain_id=ChainID.BASE,
-        vault=(mw_usdc_addr := string_to_evm_address('0xc1256Ae5FF1cf2719D4937adb3bbCCab2E00A2Ca')),  # noqa: E501
-        underlying=string_to_evm_address('0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913'),
-    )
-    events, _ = get_decoded_events_of_transaction(evm_inquirer=base_inquirer, tx_hash=tx_hash)
+    sm_usdc_addr = string_to_evm_address('0x616a4E1db48e22028f6bbf20444Cd3b8e3273738')
+    mw_usdc_addr = string_to_evm_address('0xc1256Ae5FF1cf2719D4937adb3bbCCab2E00A2Ca')
+    with patch(
+        'rotkehlchen.chain.evm.decoding.morpho.decoder.query_morpho_vault_asset',
+        return_value=string_to_evm_address('0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913'),
+    ) as discover:
+        events, _ = get_decoded_events_of_transaction(evm_inquirer=base_inquirer, tx_hash=tx_hash)
+
+    assert discover.call_count == 2
     assert events == [EvmEvent(
         tx_ref=tx_hash,
         sequence_index=0,
@@ -900,7 +1414,7 @@ def test_morpho_deposit_native_polygon(
 @pytest.mark.parametrize('case', [
     'unwrap', 'missing_log', 'wrong_wrapper', 'wrong_withdrawer', 'wrong_amount',
     'different_owner', 'partial_match', 'duplicate_receipt', 'duplicate_log', 'short_data',
-    'native_input', 'previous_unwrap', 'wrong_target',
+    'native_input', 'previous_unwrap', 'wrong_target', 'extra_accrual_topic', 'short_accrual',
 ])
 def test_morpho_bundler_unwrap(
         base_transaction_decoder: BaseTransactionDecoder,
@@ -985,9 +1499,22 @@ def test_morpho_bundler_unwrap(
         events[-1].sequence_index = 5
     elif case == 'duplicate_log':
         logs.append(replace(withdraw, log_index=11))
+    elif case in ('extra_accrual_topic', 'short_accrual'):
+        with base_transaction_decoder.database.conn.read_ctx() as cursor:
+            base_transaction_decoder.base.refresh_tracked_accounts(cursor)
+
+        vault = make_evm_address()
+        logs = [EvmTxReceiptLog(
+            log_index=0, address=vault,
+            topics=[ACCRUE_INTEREST_V1, bytes(32)] if case == 'extra_accrual_topic' else [ACCRUE_INTEREST_V2],  # noqa: E501
+            data=bytes(64),
+        ), EvmTxReceiptLog(
+            log_index=1, address=vault, data=bytes(64),
+            topics=[DEPOSIT_TOPIC, address_to_bytes32(bundler), address_to_bytes32(user)],
+        ), withdraw]
 
     result = decoder._remove_unneeded_bundler_events(transaction, events, logs)
-    if case != 'unwrap':
+    if case not in ('unwrap', 'extra_accrual_topic', 'short_accrual'):
         assert result == (events if case == 'wrong_target' else vault_events)
         assert receipt.event_type == HistoryEventType.RECEIVE
         return

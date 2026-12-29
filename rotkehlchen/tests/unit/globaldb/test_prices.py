@@ -6,7 +6,17 @@ import rsqlite
 
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.constants import DAY_IN_SECONDS, ONE
-from rotkehlchen.constants.assets import A_BAL, A_BTC, A_CDAI, A_DAI, A_ETH, A_USD
+from rotkehlchen.constants.assets import (
+    A_BAL,
+    A_BTC,
+    A_CDAI,
+    A_DAI,
+    A_ETH,
+    A_USD,
+    A_USDC,
+    A_USDT,
+    A_WETH_ARB,
+)
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.schema import DB_SCRIPT_CREATE_TABLES
 from rotkehlchen.history.price import PriceHistorian
@@ -190,6 +200,57 @@ def test_historical_lookups_exclude_current_overrides(
     assert globaldb.get_historical_price(A_CDAI, A_USD, now, 60) == current
     assert globaldb.get_historical_prices(queries, 0, current.source) == [current]
     assert globaldb.get_historical_price(A_CDAI, A_USD, now, 0, (current.source,)) == current
+
+
+@pytest.mark.parametrize('offset', [-60, 0, 60])
+@pytest.mark.parametrize('source', [
+    HistoricalPriceOracle.DEFILLAMA,
+    HistoricalPriceOracle.COINBASE,
+])
+def test_cached_conversion_uses_eligible_usd_price(
+        globaldb: GlobalDBHandler,
+        offset: int,
+        source: HistoricalPriceOracle,
+) -> None:
+    """Another oracle's USD quote must not hide a usable native quote in the cache window."""
+    ts = Timestamp(1704153600)
+    globaldb.add_historical_prices([
+        HistoricalPrice(A_ETH, A_USD, source, Timestamp(ts + offset), Price(FVal(120))),
+        HistoricalPrice(A_USD, A_EUR, HistoricalPriceOracle.ECB, ts, Price(FVal('0.75'))),
+        HistoricalPrice(A_ETH, A_USD, HistoricalPriceOracle.COINGECKO, ts, Price(FVal(150))),
+    ])
+    query = [(A_ETH, ts)]
+    assert PriceHistorian.get_cached_prices(query, A_EUR, 60) == [
+        HistoricalPrice(A_ETH, A_EUR, source, ts, Price(FVal(90))),
+    ]
+    assert PriceHistorian.get_cached_prices(query, A_EUR, 60, same_day=True) == [
+        HistoricalPrice(A_ETH, A_EUR, source, ts, Price(FVal(90))) if offset >= 0 else None,
+    ]
+    if offset != 0:
+        assert PriceHistorian.get_cached_prices(query, A_EUR, 59) == [None]
+
+
+@pytest.mark.usefixtures('inquirer')
+@pytest.mark.parametrize(('quote', 'target'), [(A_USDC, A_EUR), (A_USDT, A_USD), (A_EUR, A_USD)])
+def test_daily_coinbase_fallback(globaldb: GlobalDBHandler, quote: Asset, target: Asset) -> None:
+    """Rebuild the underlying price from the cached candle and that day's conversion."""
+    ts = Timestamp(1704153600)
+    pairs = [(A_ETH, ts), (A_WETH_ARB, ts)]
+    rate = HistoricalPrice(quote, target, HistoricalPriceOracle.MANUAL, ts, Price(FVal('0.92')))
+    globaldb.add_historical_prices([
+        HistoricalPrice(A_ETH, quote, HistoricalPriceOracle.COINBASE, ts, Price(FVal(2500))),
+        HistoricalPrice(
+            A_WETH_ARB, target, HistoricalPriceOracle.COINGECKO, ts, Price(FVal(2000)),
+        ),
+        rate._replace(timestamp=Timestamp(ts - 1)),
+    ])
+    assert PriceHistorian.get_cached_daily_prices(pairs, target, DAY_IN_SECONDS) == {
+        (A_WETH_ARB, ts): FVal(2000),
+    }
+    globaldb.add_historical_prices([rate])
+    assert PriceHistorian.get_cached_daily_prices(pairs, target, DAY_IN_SECONDS) == {
+        (A_ETH, ts): FVal(2300), (A_WETH_ARB, ts): FVal(2300),
+    }
 
 
 @pytest.mark.parametrize('bad_entry', [False, True])

@@ -37,6 +37,7 @@ from rotkehlchen.history.data_issues.manager import DataIssuesManager
 from rotkehlchen.history.data_issues.reconciliation import (
     ReconciliationBucket,
     ReconciliationReport,
+    get_reconciliation_report,
 )
 from rotkehlchen.history.data_issues.remediation.plans import (
     PlanState,
@@ -987,6 +988,13 @@ def test_trace_stops_a_negative_off_chain_rebasing_bucket(database: DBHandler) -
     assert trace['summary']['awaiting_rebase_reconciliation'] is False
 
     rebasing_issue_id, = _issues(database, IssueKind.REBASING_TOKEN)
+    bucket, = get_reconciliation_report(
+        database=database,
+        location=LOCATION_KRAKEN,
+        location_label='',
+    ).entries
+    assert bucket.issue_id == rebasing_issue_id
+    assert bucket.issue_kind == IssueKind.REBASING_TOKEN
     rebasing_explanation = explain_data_issue(database=database, issue_id=rebasing_issue_id)
     assert rebasing_explanation['facts']['bucket_stopped_at_this_event'] is True
     assert rebasing_explanation['confirmed_conflicts'] == []

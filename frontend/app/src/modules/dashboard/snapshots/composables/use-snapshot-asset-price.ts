@@ -4,8 +4,8 @@ import { watchImmediate } from '@vueuse/core';
 import { get, set } from '@vueuse/shared';
 import { computed, type ComputedRef, type MaybeRefOrGetter, type Ref, shallowRef, toValue, watch } from 'vue';
 import { CURRENCY_USD } from '@/modules/assets/amount-display/currencies';
-import { useAssetPricesApi } from '@/modules/assets/api/use-asset-prices-api';
 import { historicPriceActivity } from '@/modules/assets/prices/prices.activity';
+import { useHistoricPriceActions } from '@/modules/assets/prices/use-historic-price-actions';
 import { useHistoricPriceCache } from '@/modules/assets/prices/use-historic-price-cache';
 import { usePriceTaskManager } from '@/modules/assets/prices/use-price-task-manager';
 import { bigNumberifyFromRef } from '@/modules/core/common/data/bignumbers';
@@ -73,7 +73,7 @@ export function useSnapshotAssetPrice(
   const currencySymbol = useSetting('currencySymbol');
   const { useIsActivePrefix } = useTaskCenter();
   const { getHistoricPrice } = usePriceTaskManager();
-  const { addHistoricalPrice } = useAssetPricesApi();
+  const { addHistoricalPrice } = useHistoricPriceActions();
 
   const isCurrentCurrencyUsd = computed<boolean>(() => get(currencySymbol) === CURRENCY_USD);
   const fetching = useIsActivePrefix(historicPriceActivity.kind, ...historicPriceActivity.partsWithin([]));

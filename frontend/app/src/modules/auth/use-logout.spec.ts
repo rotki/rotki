@@ -118,9 +118,51 @@ describe('modules::account::use-logout', () => {
 
   afterEach(() => {
     vi.clearAllMocks();
+    vi.unstubAllGlobals();
+    sessionStorage.clear();
   });
 
   describe('logout', () => {
+    it('should record desktop logout intent before waiting for pending work and clear it after logout', async () => {
+      vi.stubGlobal('interop', {});
+      mockInterop.isPackaged = true;
+      set(mockSavedRememberPassword, 'true');
+      let resolve: () => void = () => {};
+      const promise = new Promise<void>((complete) => {
+        resolve = complete;
+      });
+      mockWaitForDownload.mockReturnValueOnce(promise);
+      const pending = useLogout().logout(true, { forgetSavedPassword: true });
+      const marker = sessionStorage.getItem('rotki.session-transition');
+      const clearedBeforeDownload = mockClearPassword.mock.calls.length;
+      resolve();
+      await pending;
+      expect(clearedBeforeDownload).toBe(1);
+      expect(JSON.parse(marker ?? 'null')).toEqual({
+        kind: 'lock',
+        username: 'testuser',
+      });
+      expect(sessionStorage.getItem('rotki.session-transition')).toBeNull();
+    });
+
+    it('should retain the desktop logout marker until MCP has reset', async () => {
+      vi.stubGlobal('interop', {});
+      let release = (): void => {};
+      const reset = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      mockResetMcpSession.mockReturnValueOnce(reset);
+      const pending = useLogout().logout();
+      await flushPromises();
+      const marker = sessionStorage.getItem('rotki.session-transition');
+      release();
+      await pending;
+
+      expect(mockResetMcpSession).toHaveBeenCalledOnce();
+      expect(JSON.parse(marker ?? 'null')).toEqual({ kind: 'logout', username: 'testuser' });
+      expect(sessionStorage.getItem('rotki.session-transition')).toBeNull();
+    });
+
     it('should defer logout until a forced database download finishes', async () => {
       let finishDownload: (() => void) | undefined;
       mockWaitForDownload.mockReturnValue(new Promise<void>((resolve) => {

@@ -1,5 +1,5 @@
 import logging
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from rotkehlchen.assets.utils import asset_normalized_value
 from rotkehlchen.chain.decoding.types import CounterpartyDetails
@@ -47,13 +47,7 @@ class SushiswapCommonDecoder(EvmDecoderInterface):
     Chain-specific decoders inherit from this and can add extra route processor addresses.
     """
 
-    def __init__(
-            self,
-            extra_route_processors: tuple[ChecksumEvmAddress, ...] = (),
-            **kwargs: Any,
-    ) -> None:
-        super().__init__(**kwargs)
-        self.route_processors: Final = (REDSNWAP_ADDRESS,) + extra_route_processors
+    route_processors: ClassVar[tuple[ChecksumEvmAddress, ...]] = (REDSNWAP_ADDRESS,)
 
     def _decode_swap_event(self, context: DecoderContext) -> EvmDecodingOutput:
         """Identify Sushiswap RedSnwap or Route Processor swap events for post-processing."""

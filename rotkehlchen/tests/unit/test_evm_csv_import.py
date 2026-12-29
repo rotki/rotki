@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import pytest
 
+from rotkehlchen.accounting.cost_basis.report import query_pnl_report_summary
 from rotkehlchen.api.websockets.typedefs import WSMessageType
 from rotkehlchen.chain.evm.constants import ZERO_ADDRESS
 from rotkehlchen.chain.evm.decoding.across.constants import CPT_ACROSS
@@ -25,7 +26,7 @@ from rotkehlchen.db.constants import (
     HistoryMappingState,
     InternalTxSource,
 )
-from rotkehlchen.db.filtering import EvmEventFilterQuery
+from rotkehlchen.db.filtering import EvmEventFilterQuery, HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import DataIntegrityError, InputError, RemoteError
@@ -34,6 +35,11 @@ from rotkehlchen.history.data_issues.transaction_diagnostics import inspect_tran
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.tests.fixtures.messages import MockRotkiNotifier
 from rotkehlchen.tests.utils.base import BASE_MAINNET_NODE
+from rotkehlchen.tests.utils.cost_basis_report import (
+    add_accounting_rule,
+    add_nontaxable_receive_rule,
+    run_cost_basis,
+)
 from rotkehlchen.tests.utils.decoders import patch_decoder_reload_data
 from rotkehlchen.tests.utils.ethereum import wait_until_all_nodes_connected
 from rotkehlchen.tests.utils.factories import make_evm_address, make_evm_tx_hash
@@ -41,12 +47,15 @@ from rotkehlchen.types import (
     ChainID,
     EvmInternalTransaction,
     EvmTransaction,
+    EvmTransactionAuthorization,
     Timestamp,
     deserialize_evm_tx_hash,
 )
 from rotkehlchen.utils.misc import address_to_bytes32
 
 if TYPE_CHECKING:
+    from contextlib import AbstractContextManager
+
     from rotkehlchen.chain.base.manager import BaseManager
     from rotkehlchen.chain.ethereum.manager import EthereumManager
     from rotkehlchen.chain.evm.manager import EvmManager
@@ -114,6 +123,16 @@ def _receipt(tx_hash: EVMTxHash = HASH) -> dict[str, Any]:
     return {
         'transactionHash': str(tx_hash), 'contractAddress': None, 'status': 1,
         'type': 2, 'logs': [], 'blockNumber': BLOCK,
+    }
+
+
+def _transfer_log(index: int, amount: int) -> dict[str, Any]:
+    return {
+        'logIndex': index, 'address': A_USDC.resolve_to_evm_token().evm_address,
+        'data': '0x' + amount.to_bytes(32).hex(),
+        'topics': ['0x' + topic.hex() for topic in (
+            ERC20_OR_ERC721_TRANSFER, address_to_bytes32(OTHER), address_to_bytes32(ACCOUNT),
+        )],
     }
 
 
@@ -360,13 +379,7 @@ def test_csv_discovery_and_retry(ethereum_manager: EthereumManager) -> None:
     second = make_evm_tx_hash()
     data = (TOKEN_HEADER + TOKEN_ROW * 2 + TOKEN_ROW.replace(str(HASH), str(second))).encode()
     receipt = _receipt()
-    receipt['logs'] = [{
-        'logIndex': index, 'address': A_USDC.resolve_to_evm_token().evm_address,
-        'data': '0x' + amount.to_bytes(32).hex(),
-        'topics': ['0x' + topic.hex() for topic in (
-            ERC20_OR_ERC721_TRANSFER, address_to_bytes32(OTHER), address_to_bytes32(ACCOUNT),
-        )],
-    } for index, amount in enumerate((1234567, 42))]
+    receipt['logs'] = [_transfer_log(0, 1234567), _transfer_log(1, 42)]
     manager = ethereum_manager
     db = manager.transactions.database
     importer = EvmTransactionsImporter(manager, ACCOUNT)
@@ -532,6 +545,55 @@ def test_csv_preserves_edited_history(ethereum_manager: EthereumManager) -> None
     assert _events(manager) == [original]
 
 
+@pytest.mark.parametrize('ethereum_accounts', [[ACCOUNT]])
+@pytest.mark.parametrize('source', ['csv', 'address', 'parent'])
+def test_csv_preserves_event_specific_rule(ethereum_manager: EthereumManager, source: str) -> None:
+    """New internal payments must not silently make an existing receipt non-taxable."""
+    db = ethereum_manager.transactions.database
+    importer = EvmTransactionsImporter(ethereum_manager, ACCOUNT)
+    with patch.object(ethereum_manager.node_inquirer, 'get_transactions_by_hash', return_value=[
+        (EvmTransaction(**_parent()), _receipt()),
+    ]):
+        row = BS_ROW.replace(str(WEI), str(10**18))
+        importer.import_csv([(BS_HEADER + row).encode()])
+    receipt, = _events(ethereum_manager)
+    assert receipt.identifier is not None
+    add_nontaxable_receive_rule(db)
+    rule_id = add_accounting_rule(
+        db, receipt.event_type, receipt.event_subtype, receipt.counterparty,
+        taxable=True, event_ids=[receipt.identifier],
+    )
+
+    def realized_pnl() -> str:
+        run_cost_basis(db, price_map={(A_ETH, TIME): 2400})
+        return query_pnl_report_summary(db, HistoryEventFilterQuery.make())['totals']['total_pnl']
+
+    assert realized_pnl() == '2400'
+    if source == 'csv':
+        result = importer.import_csv([(BS_HEADER + row + BS_ROW.replace(',6,', ',7,')).encode()])
+        assert result.files[0].imported == 1
+        assert result.protected_hashes == [str(HASH)]
+    else:
+        with db.user_write() as cursor:
+            ethereum_manager.transactions._replace_internal_transactions_for_parent_hash(
+                cursor, HASH, [EvmInternalTransaction(
+                    parent_tx_hash=HASH, chain_id=ChainID.ETHEREUM, trace_id=index,
+                    from_address=OTHER, to_address=ACCOUNT, value=amount, gas=3000, gas_used=100,
+                ) for index, amount in ((6, 10**18), (7, WEI))],
+                EvmIndexer.BLOCKSCOUT, address=ACCOUNT if source == 'address' else None,
+            )
+
+    with db.conn.read_ctx() as cursor:
+        assert {int(r[0]) for r in cursor.execute(
+            'SELECT value FROM evm_internal_transactions',
+        )} == {10**18, WEI}
+        assert cursor.execute(
+            'SELECT event_id FROM accounting_rule_events WHERE rule_id=?', (rule_id,),
+        ).fetchone() == (receipt.identifier,)
+    assert _events(ethereum_manager) == [receipt]
+    assert realized_pnl() == '2400'
+
+
 @pytest.mark.parametrize(('header', 'row', 'reason'), [
     (ETH_HEADER, ETH_ROW.replace(AMOUNT, '0.0000000000000000001'), '18 decimal'),
     (ETH_HEADER, ETH_ROW.replace(AMOUNT, '1e-10'), '18 decimal'),
@@ -623,6 +685,36 @@ def test_csv_header_and_parse_errors(ethereum_manager: EthereumManager) -> None:
         report = FileResult()
         assert parse_explorer_csv(data, ACCOUNT, 0, report, ChainID.ETHEREUM) == {}
         assert reason in report.errors[0]
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[ACCOUNT]])
+def test_csv_account_removed_while_waiting(ethereum_manager: EthereumManager) -> None:
+    """An import queued behind account removal must not bring back that account's data."""
+    transactions = ethereum_manager.transactions
+    db = transactions.database
+    acquire = transactions.wait_until_no_query_for
+
+    def remove_first(addresses: list[ChecksumEvmAddress]) -> AbstractContextManager[None]:
+        with acquire(addresses), db.user_write() as cursor:
+            db.remove_single_blockchain_accounts(
+                cursor, ethereum_manager.node_inquirer.blockchain, [ACCOUNT],
+            )
+        return acquire(addresses)
+
+    with (
+        patch.object(transactions, 'wait_until_no_query_for', side_effect=remove_first),
+        patch.object(ethereum_manager.node_inquirer, 'get_transactions_by_hash', return_value=[
+            (EvmTransaction(**_parent()), _receipt()),
+        ]) as fetch,
+        pytest.raises(InputError, match='not tracked'),
+    ):
+        EvmTransactionsImporter(ethereum_manager, ACCOUNT).import_csv([
+            (ETH_HEADER + ETH_ROW).encode(),
+        ])
+
+    fetch.assert_not_called()
+    with db.conn.read_ctx() as cursor:
+        assert cursor.execute('SELECT COUNT(*) FROM evm_transactions').fetchone()[0] == 0
 
 
 @pytest.mark.parametrize('ethereum_accounts', [[ACCOUNT]])
@@ -1029,6 +1121,46 @@ def test_csv_mid_file_error_accounting_redaction_and_page_limit() -> None:
             (TOKEN_HEADER + TOKEN_ROW).encode(), ACCOUNT, 0, redacted_report, ChainID.ETHEREUM,
         ) == {}
     assert redacted_report.errors == ['Row 2: Invalid row data.']
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[ACCOUNT]])
+@pytest.mark.parametrize('field', [
+    'type', 'logIndex', 'sequenceIndex', 'nonce', 'authorization', 'blockNumber', 'boolean',
+])
+def test_csv_invalid_rpc_integer(ethereum_manager: EthereumManager, field: str) -> None:
+    """One invalid RPC integer must not roll back the other parents in the batch."""
+    overflow = 2**63
+    tx = EvmTransaction(**_parent())
+    receipt = _receipt()
+    if field == 'type':
+        receipt['type'] = hex(overflow)
+    elif field == 'logIndex':
+        receipt['logs'] = [{'logIndex': overflow, 'address': ROUTER, 'data': '0x', 'topics': []}]
+    elif field == 'sequenceIndex':
+        receipt['logs'] = [_transfer_log(overflow - 1, 1234567)]
+    elif field == 'boolean':
+        receipt['type'] = True
+    elif field == 'nonce':
+        tx = replace(tx, nonce=overflow)
+    elif field == 'authorization':
+        tx = replace(tx, authorization_list=[EvmTransactionAuthorization(overflow, ROUTER)])
+    else:
+        tx = replace(tx, block_number=overflow)
+        receipt['blockNumber'] = overflow
+
+    valid = make_evm_tx_hash()
+    with patch.object(ethereum_manager.node_inquirer, 'get_transactions_by_hash', return_value=[
+        (EvmTransaction(**_parent(valid)), _receipt(valid)), (tx, receipt),
+    ]):
+        result = EvmTransactionsImporter(ethereum_manager, ACCOUNT).import_csv([(
+            ETH_HEADER + ETH_ROW.replace(str(HASH), str(valid)) +
+            ETH_ROW.replace(str(BLOCK), str(tx.block_number))
+        ).encode()])
+
+    assert result.failed_hashes == [str(HASH)]
+    assert result.fetched == result.files[0].failed == result.files[0].imported == 1
+    with ethereum_manager.transactions.database.conn.read_ctx() as cursor:
+        assert list(cursor.execute('SELECT tx_hash FROM evm_transactions')) == [(valid,)]
 
 
 @pytest.mark.parametrize('ethereum_accounts', [[ACCOUNT]])

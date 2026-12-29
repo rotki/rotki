@@ -12,6 +12,7 @@ from rotkehlchen.accounting.cost_basis.lots import BasisSource
 from rotkehlchen.accounting.cost_basis.pnl import query_events_cost_basis
 from rotkehlchen.api.websockets.typedefs import BackgroundTaskKind
 from rotkehlchen.assets.asset import Asset, EvmToken, UnderlyingToken
+from rotkehlchen.assets.types import AssetFlag
 from rotkehlchen.assets.utils import get_or_create_evm_token
 from rotkehlchen.chain.bitcoin.hdkey import HDKey
 from rotkehlchen.chain.bitcoin.xpub import XpubData
@@ -55,7 +56,9 @@ from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import GlobalDBHandler
-from rotkehlchen.history.data_issues.constants import IssueKind
+from rotkehlchen.history.data_issues.constants import IssueKind, IssueState
+from rotkehlchen.history.data_issues.manager import DataIssuesManager
+from rotkehlchen.history.data_issues.types import DataIssueFilters
 from rotkehlchen.history.events.structures.asset_movement import AssetMovement
 from rotkehlchen.history.events.structures.base import HistoryEvent
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
@@ -1843,14 +1846,17 @@ def test_detect_tokens_from_decoded_events(
     assert_cached_tokens()
 
 
-@pytest.mark.parametrize('number_of_arbitrum_one_accounts', [1])
+@pytest.mark.parametrize('number_of_arbitrum_one_accounts', [2])
+@pytest.mark.parametrize('event_type', [HistoryEventType.RECEIVE, HistoryEventType.TRANSFER])
 def test_detect_erc1155_from_decoded_events(
         database: DBHandler,
         arbitrum_one_inquirer: ArbitrumOneInquirer,
         arbitrum_one_accounts: list[ChecksumEvmAddress],
+        event_type: HistoryEventType,
 ) -> None:
-    """An erc1155 token of a decoded event is cached only if the account still has some of it.
+    """Cache an ERC1155 token only for the recipient and only if it still has some of it.
     A failed check does not cache it, and it can be checked again later."""
+    sender, recipient = arbitrum_one_accounts
     held, sold, reverting = tokens = [get_or_create_evm_token(
         userdb=database,
         evm_address=make_evm_address(),
@@ -1863,11 +1869,12 @@ def test_detect_erc1155_from_decoded_events(
         sequence_index=0,
         timestamp=TimestampMS(1700000000000),
         location=LOCATION_ARBITRUM_ONE,
-        event_type=HistoryEventType.RECEIVE,
+        event_type=event_type,
         event_subtype=HistoryEventSubType.NONE,
         asset=token,
         amount=ONE,
-        location_label=(address := arbitrum_one_accounts[0]),
+        location_label=sender if event_type == HistoryEventType.TRANSFER else recipient,
+        address=recipient if event_type == HistoryEventType.TRANSFER else make_evm_address(),
     ) for token in tokens]
     answers = {
         held.evm_address: (True, (4).to_bytes(32)),
@@ -1887,10 +1894,16 @@ def test_detect_erc1155_from_decoded_events(
         with database.conn.read_ctx() as cursor:
             assert (database.get_tokens_for_address(
                 cursor=cursor,
-                address=address,
+                address=recipient,
                 blockchain=SupportedBlockchain.ARBITRUM_ONE,
                 token_exceptions=set(),
             )[0] or []) == expected
+            assert not database.get_cached_token_ids(
+                cursor=cursor,
+                address=sender,
+                chain_id=ChainID.ARBITRUM_ONE,
+                token_ids=[token.identifier for token in tokens],
+            )
 
 
 @pytest.mark.vcr(filter_query_parameters=['apikey'])
@@ -2084,6 +2097,37 @@ def test_update_lending_protocol_underlying_assets_task(
                 token_kind=TokenKind.ERC20,
                 weight=ONE,
             ),) == db_token.underlying_tokens
+
+        flags_map = globaldb.get_asset_ids_with_flags((
+            AssetFlag.ACCRUING_INTEREST_SUPPLY,
+            AssetFlag.ACCRUING_INTEREST_DEBT,
+            AssetFlag.UNSUPPORTED_INTEREST,
+        ))
+        with globaldb.conn.read_ctx() as cursor:
+            protocol_tokens = cursor.execute(
+                'SELECT et.identifier, cad.symbol FROM evm_tokens AS et '
+                'JOIN common_asset_details AS cad ON cad.identifier = et.identifier '
+                'WHERE et.protocol = ?',
+                (counterparty,),
+            ).fetchall()
+
+        supply_count = variable_debt_count = stable_debt_count = 0
+        for identifier, symbol in protocol_tokens:
+            if symbol.startswith('variableDebtEth') and symbol.endswith('GHO'):
+                assert identifier in flags_map[AssetFlag.UNSUPPORTED_INTEREST]
+            elif symbol.startswith('variableDebt'):
+                assert identifier in flags_map[AssetFlag.ACCRUING_INTEREST_DEBT]
+                variable_debt_count += 1
+            elif symbol.startswith('stableDebt'):
+                assert identifier in flags_map[AssetFlag.UNSUPPORTED_INTEREST]
+                stable_debt_count += 1
+            else:
+                assert identifier in flags_map[AssetFlag.ACCRUING_INTEREST_SUPPLY]
+                supply_count += 1
+
+        assert supply_count > 0
+        assert variable_debt_count > 0
+        assert stable_debt_count > 0
 
         with task_manager.database.conn.read_ctx() as cursor:
             cache_key = (
@@ -2920,6 +2964,69 @@ def test_stale_cost_basis_alone_is_processed_without_the_balances(
         assert task_manager._maybe_process_historical_balances() == [spawn_task.return_value]
         processing_kwargs = spawn_task.call_args.kwargs
         assert (processing_kwargs['skip_balances'], processing_kwargs['from_ts']) == (False, 7)
+
+
+@pytest.mark.parametrize('shorten_window', [False, True])
+def test_unmatched_transfer_deadline(task_manager: TaskManager, shorten_window: bool) -> None:
+    """A fresh ledger still needs a check when a matching window expires or changes."""
+    database = task_manager.database
+    with database.user_write() as cursor:
+        database.set_settings(cursor, ModifiableDBSettings(asset_movement_time_range=60))
+        movement_id = DBHistoryEvents(database).add_history_event(
+            write_cursor=cursor,
+            event=AssetMovement(
+                location=LOCATION_KRAKEN,
+                event_subtype=HistoryEventSubType.RECEIVE,
+                timestamp=TimestampMS((now := ts_now()) * 1000 + 1),
+                asset=A_ETH,
+                amount=FVal(1),
+                unique_id='awaiting-deposit',
+            ),
+        )
+        cursor.execute('DELETE FROM key_value_cache WHERE name=?', (
+            DBCacheStatic.STALE_BALANCES_FROM_TS.value,
+        ))
+        database.set_static_cache(cursor, DBCacheStatic.LAST_HISTORICAL_BALANCE_PROCESSING_TS, now)
+
+    manager = DataIssuesManager(database)
+    filters = DataIssueFilters(kind=IssueKind.UNMATCHED_EXCHANGE_TRANSFER, state=IssueState.OPEN)
+    with (
+        patch('rotkehlchen.tasks.cost_basis.PriceHistorian') as historian,
+        patch('rotkehlchen.tasks.cost_basis.ts_now', return_value=now) as processing_time,
+        patch('rotkehlchen.tasks.manager.ts_now', return_value=now) as scheduler_time,
+        patch.object(task_manager.task_supervisor, 'spawn_and_track') as spawn,
+    ):
+        historian.return_value.query_historical_price.return_value = Price(FVal(1000))
+        assert process_cost_basis(database, database.msg_aggregator) is True
+        assert manager.list_issues(filters) == []
+        scheduler_time.return_value = processing_time.return_value = Timestamp(now + 60)
+        assert task_manager._maybe_process_historical_balances() is None
+        if shorten_window:
+            with database.user_write() as cursor:
+                database.set_settings(cursor, ModifiableDBSettings(asset_movement_time_range=30))
+        else:
+            scheduler_time.return_value = processing_time.return_value = Timestamp(now + 61)
+
+        assert task_manager._maybe_process_historical_balances() == [spawn.return_value]
+        assert spawn.call_args.kwargs['skip_balances'] is True
+        with patch('rotkehlchen.tasks.cost_basis._CostBasisPass') as replay:
+            assert process_cost_basis(database, database.msg_aggregator) is True
+            replay.assert_not_called()
+        assert [issue.event_identifier for issue in manager.list_issues(filters)] == [movement_id]
+        assert task_manager._maybe_process_historical_balances() is None
+
+        # Extending the window clears the premature warning and schedules its new deadline.
+        with database.user_write() as cursor:
+            database.set_settings(cursor, ModifiableDBSettings(asset_movement_time_range=120))
+        assert task_manager._maybe_process_historical_balances() == [spawn.return_value]
+        assert process_cost_basis(database, database.msg_aggregator) is True
+        assert manager.list_issues(filters) == []
+        assert task_manager._maybe_process_historical_balances() is None
+        scheduler_time.return_value = processing_time.return_value = Timestamp(now + 121)
+        assert task_manager._maybe_process_historical_balances() == [spawn.return_value]
+        assert process_cost_basis(database, database.msg_aggregator) is True
+        assert [issue.event_identifier for issue in manager.list_issues(filters)] == [movement_id]
+        assert task_manager._maybe_process_historical_balances() is None
 
 
 def test_cost_basis_modified_during_pass_is_reprocessed_immediately(

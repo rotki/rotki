@@ -18,6 +18,7 @@ from rotkehlchen.chain.evm.nft_metadata import (
     get_nft_metadata,
     update_nft_metadata,
 )
+from rotkehlchen.chain.evm.tokens import NftBalancesResult
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.concurrency import wait
 from rotkehlchen.constants import ONE
@@ -27,7 +28,7 @@ from rotkehlchen.db.filtering import NFTFilterQuery
 from rotkehlchen.db.queried_addresses import QueriedAddresses
 from rotkehlchen.db.settings import CachedSettings
 from rotkehlchen.errors.cause import FailureCause
-from rotkehlchen.errors.misc import APIKeyNotAvailable, ContractReverted, RemoteError
+from rotkehlchen.errors.misc import APIKeyNotAvailable, ContractReverted, InputError, RemoteError
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.inquirer import Inquirer
@@ -261,13 +262,27 @@ def test_when_metadata_is_updated(
     assert get_nft_metadata([token.identifier])[token.identifier].failures == 3
 
     files[f'{CID}/1'] = {'name': 'Ape', 'image': f'ipfs://{CID}/1.png'}
-    assert requests_at('2026-01-02 00:00:00') == 1
+    assert requests_at('2026-01-02 00:00:00') == 0
+    assert requests_at('2026-01-02 00:00:00', retry_now=True) == 1
     assert requests_at('2026-01-03 00:00:00', retry_now=True) == 0
     files[f'{CID}/1'] = RemoteError('timeout', cause=FailureCause.NETWORK)
     assert requests_at('2026-02-05 00:00:00') == 1
     metadata = get_nft_metadata([token.identifier])[token.identifier]
     assert metadata[:3] == (NftMetadataStatus.FAILED, 'Ape', f'ipfs://{CID}/1.png'), 'what was known is kept'  # noqa: E501
     assert metadata.failures == 1
+
+
+def test_missing_requires_retry(database: DBHandler, tmp_path: Path, freezer: Any) -> None:
+    token = _create_token(database)
+    chain = FakeChain({token: None})
+    for date, retry, calls in (
+        ('2026-01-01', False, 1),
+        ('2026-03-01', False, 1),
+        ('2026-03-01', True, 2),
+    ):
+        freezer.move_to(date)
+        update_nft_metadata(chain, [token], tmp_path, limit=1, retry_now=retry)  # type: ignore[arg-type]
+        assert chain.calls == calls
 
 
 def test_limits(database: DBHandler, files: dict[str, Any], tmp_path: Path) -> None:
@@ -378,7 +393,7 @@ def test_nfts_without_opensea(
         patch.object(nfts, '_get_all_nft_data', side_effect=APIKeyNotAvailable('no key')),
     ):
         nfts.query_balances([TEST_ACC1, TEST_ACC2])
-        result = nfts.get_all_info([TEST_ACC1, TEST_ACC2], ignore_cache=False)
+        result = nfts.get_all_info([TEST_ACC1, TEST_ACC2])
         assert chain.calls == 3, 'only for the ape, the unnamed and the shared one'
         assert [x.rsplit('/', maxsplit=1)[1] for x in files['requested']] == ['7']
         assert result.entries_found == 4
@@ -404,7 +419,7 @@ def test_nfts_without_opensea(
         assert set(shown) <= set(balances)
 
         # the gallery has the manual price too, and values the collections at their NFTs
-        result = nfts.get_all_info([TEST_ACC1, TEST_ACC2], ignore_cache=False)
+        result = nfts.get_all_info([TEST_ACC1, TEST_ACC2])
         gallery_ape = next(x for x in result.addresses[TEST_ACC1] if x.token_identifier == _nft_id(ape))  # noqa: E501
         assert (gallery_ape.price_in_asset, gallery_ape.price_asset) == (FVal(2), A_ETH)
         assert gallery_ape.price == FVal(2) * Inquirer.find_price(A_ETH, CachedSettings().main_currency)  # noqa: E501
@@ -416,7 +431,7 @@ def test_nfts_without_opensea(
 
         nfts.premium = None
         with patch('rotkehlchen.chain.ethereum.modules.nft.nfts.FREE_NFT_LIMIT', 2):
-            result = nfts.get_all_info([TEST_ACC1, TEST_ACC2], ignore_cache=False)
+            result = nfts.get_all_info([TEST_ACC1, TEST_ACC2])
         assert sum(len(x) for x in result.addresses.values()) == 2
         assert (result.entries_found, result.entries_limit) == (4, 2)
 
@@ -463,7 +478,7 @@ def test_gallery_collections_and_free_limit(
             )
 
         with patch('rotkehlchen.chain.ethereum.modules.nft.nfts.FREE_NFT_LIMIT', 3):
-            result = nfts.get_all_info([TEST_ACC1, TEST_ACC2], ignore_cache=False)
+            result = nfts.get_all_info([TEST_ACC1, TEST_ACC2])
         shown = {x.token_identifier: x for entries in result.addresses.values() for x in entries}
         assert shown[_nft_id(items, TEST_ACC1)].amount == FVal(3)
         assert shown[_nft_id(items, TEST_ACC1)].collection_address == items.evm_address
@@ -474,7 +489,7 @@ def test_gallery_collections_and_free_limit(
 
         nfts.premium = None
         with patch('rotkehlchen.chain.ethereum.modules.nft.nfts.FREE_NFT_LIMIT', 3):
-            result = nfts.get_all_info([TEST_ACC1, TEST_ACC2], ignore_cache=False)
+            result = nfts.get_all_info([TEST_ACC1, TEST_ACC2])
 
     assert (result.entries_found, result.entries_limit) == (5, 3)
     assert [x.token_identifier for x in result.addresses[TEST_ACC1]] == [
@@ -490,6 +505,43 @@ def test_gallery_collections_and_free_limit(
     ])
     # the plan changes only what is shown, never what the collections count and value
     assert sorted(premium_collections) == sorted(x._replace(shown=x.nfts) for x in result.collections)  # noqa: E501
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1, TEST_ACC2]])
+@pytest.mark.parametrize('ethereum_modules', [['nfts']])
+@pytest.mark.parametrize('start_with_valid_premium', [False])
+@pytest.mark.parametrize('mocked_current_prices', [{A_ETH: 2000}])
+def test_gallery_excludes_assets_before_ranking(
+        blockchain: ChainsAggregator,
+        inquirer: Any,  # pylint: disable=unused-argument
+) -> None:
+    """Excluding a token or one owner's NFT leaves the other owner's units in the gallery."""
+    database = blockchain.database
+    excluded = _create_token(database)
+    shared = _create_token(database, '2', TokenKind.ERC1155, name='Prints')
+    first, second = _nft_id(shared, TEST_ACC1), _nft_id(shared, TEST_ACC2)
+    hold_nfts_on_chain(database, {_nft_id(excluded): TEST_ACC1})
+    hold_nfts_on_chain(database, {first: TEST_ACC1}, amount=FVal(3))
+    hold_nfts_on_chain(database, {second: TEST_ACC2}, amount=FVal(2))
+    assert (nfts := blockchain.get_module('nfts')) is not None
+    nfts._save_held_nfts()
+    nfts.add_nft_with_price(Asset(_nft_id(excluded)), A_ETH, Price(FVal(4)))
+    nfts.add_nft_with_price(Asset(first), A_ETH, Price(ONE))
+    with database.user_write() as write_cursor:
+        database.add_valuation_excluded_assets(write_cursor, [excluded.identifier, first])
+
+    with (
+        patch.object(nfts, 'update_metadata'),
+        patch('rotkehlchen.chain.ethereum.modules.nft.nfts.FREE_NFT_LIMIT', 1),
+    ):
+        result = nfts.get_all_info([TEST_ACC1, TEST_ACC2])
+
+    assert result.entries_found == 1
+    assert [x.token_identifier for x in result.addresses[TEST_ACC2]] == [second]
+    assert result.collections == [NftCollectionHolding(
+        shared.evm_address, 'Prints', TEST_ACC2, nfts=1, shown=1,
+        value=2 * Inquirer.find_main_currency_price(A_ETH),
+    )]
 
 
 @pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1]])
@@ -517,7 +569,7 @@ def test_gallery_skips_a_row_deleted_while_it_loads(blockchain: ChainsAggregator
             patch.object(nfts, 'update_metadata', side_effect=delete_row),
             patch.object(nfts, '_save_held_nfts'),
         ):
-            result = nfts.get_all_info([TEST_ACC1], ignore_cache=False)
+            result = nfts.get_all_info([TEST_ACC1])
 
     assert [x.token_identifier for x in result.addresses[TEST_ACC1]] == [_nft_id(kept)]
 
@@ -639,8 +691,15 @@ def test_opensea_values_kept_apart(
         image_url='https://opensea.example/7.png',
     )
     of_opensea.name = 'Sea Ape'
+    with database.conn.read_ctx() as cursor:
+        last_write = database.get_setting(cursor, 'last_write_ts')
+
+    freezer.tick(60)
     with patch.object(nfts, '_get_all_nft_data', return_value=({TEST_ACC1: [of_opensea]}, 1)):
         nfts.query_balances([TEST_ACC1])
+    with database.conn.read_ctx() as cursor:
+        assert database.get_setting(cursor, 'last_write_ts') == last_write
+
     assert shown() == ('Sea Ape', 'https://opensea.example/7.png')  # no metadata yet
 
     with patch.object(nfts.ethereum, 'multicall_2', chain.multicall_2):
@@ -674,9 +733,93 @@ def test_gallery_rereads_the_nfts_only_after_new_metadata(
         patch('rotkehlchen.chain.ethereum.modules.nft.nfts.update_nft_metadata', return_value=updated),  # noqa: E501
         patch.object(nfts, '_save_held_nfts', wraps=nfts._save_held_nfts) as save,
     ):
-        nfts.get_all_info([TEST_ACC1], ignore_cache=False)
+        nfts.get_all_info([TEST_ACC1])
 
     assert save.call_count == 2 + updated
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1, TEST_ACC2]])
+@pytest.mark.parametrize('ethereum_modules', [['nfts']])
+@pytest.mark.parametrize('mocked_current_prices', [{A_ETH: 2000}])
+@pytest.mark.parametrize(('opensea_knows_recipient', 'cached_recipient'), [
+    (False, True), (True, True), (True, False),
+])
+def test_manual_price_follows_erc1155_transfer(
+        blockchain: ChainsAggregator,
+        inquirer: Any,  # pylint: disable=unused-argument
+        opensea_knows_recipient: bool,
+        cached_recipient: bool,
+) -> None:
+    """A transfer between tracked accounts keeps the user's price for the token."""
+    database = blockchain.database
+    token = _create_token(database, '3', TokenKind.ERC1155)
+    first, second = _nft_id(token, TEST_ACC1), _nft_id(token, TEST_ACC2)
+    hold_nfts_on_chain(database, {first: TEST_ACC1}, amount=FVal(2))
+    assert (nfts := blockchain.get_module('nfts')) is not None
+    nfts._save_held_nfts()
+    nfts.add_nft_with_price(Asset(first), A_ETH, Price(FVal(5)))
+
+    hold_nfts_on_chain(database, {first: TEST_ACC1}, amount=FVal(0))
+    if cached_recipient:
+        hold_nfts_on_chain(database, {second: TEST_ACC2}, amount=FVal(2))
+    sale = Mock(
+        token_identifier=second, collection=None, price_in_asset=ONE,
+        price_asset=A_ETH, image_url=None, is_floor_price=False,
+    )
+    sale.name = 'Ape'
+    fresh = {TEST_ACC2: [sale]} if opensea_knows_recipient else {}
+    with patch.object(nfts, '_get_all_nft_data', return_value=(fresh, len(fresh))):
+        nfts.query_balances([TEST_ACC1, TEST_ACC2])
+
+    if not cached_recipient:
+        # A forced refresh checks new OpenSea entries on chain after saving them.
+        with patch(
+            'rotkehlchen.chain.evm.tokens.query_erc1155_balances',
+            return_value=NftBalancesResult(balances={(TEST_ACC2, token): FVal(2)}, unknown=set()),
+        ):
+            blockchain.ethereum.tokens.save_held_nft_module_tokens([TEST_ACC1, TEST_ACC2])
+
+    balances = nfts.get_db_nft_balances(NFTFilterQuery.make())
+    assert [(x['id'], x['price_in_asset'], x['manually_input']) for x in balances['entries']] == [
+        (second, FVal(5), True),
+    ]
+    assert balances['total_value'] == 10 * Inquirer.find_main_currency_price(A_ETH)
+    assert [x['asset'] for x in nfts.get_nfts_with_price(only_with_manual_prices=True)] == [second]
+    assert nfts.delete_price_for_nft(Asset(second)) is True
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1, TEST_ACC2]])
+@pytest.mark.parametrize('ethereum_modules', [['nfts']])
+@pytest.mark.parametrize('mocked_current_prices', [{A_ETH: 2000}])
+@pytest.mark.parametrize('ignore_first', [False, True])
+def test_legacy_erc1155_prices_after_transfer(
+        blockchain: ChainsAggregator,
+        inquirer: Any,  # pylint: disable=unused-argument
+        ignore_first: bool,
+) -> None:
+    """Keep the lowest eligible quote from older profiles with different prices per owner."""
+    database = blockchain.database
+    token = _create_token(database, '3', TokenKind.ERC1155)
+    first, second = _nft_id(token, TEST_ACC1), _nft_id(token, TEST_ACC2)
+    hold_nfts_on_chain(database, {first: TEST_ACC1, second: TEST_ACC2})
+    assert (nfts := blockchain.get_module('nfts')) is not None
+    nfts._save_held_nfts()
+    nfts.add_nft_with_price(Asset(first), A_ETH, Price(FVal(5)))
+    with database.user_write() as cursor:
+        cursor.execute("UPDATE nfts SET last_price='2' WHERE identifier=?", (first,))
+        if ignore_first:
+            database.add_to_ignored_assets(cursor, Asset(first))
+
+    hold_nfts_on_chain(database, {first: TEST_ACC1}, amount=FVal(0))
+    hold_nfts_on_chain(database, {second: TEST_ACC2}, amount=FVal(2))
+    with patch.object(nfts, '_get_all_nft_data', return_value=({}, 0)):
+        nfts.query_balances([TEST_ACC1, TEST_ACC2])
+        balances = nfts.get_db_nft_balances(NFTFilterQuery.make())
+        assert balances['total_value'] == (10 if ignore_first else 4) * Inquirer.find_main_currency_price(A_ETH)  # noqa: E501
+
+        hold_nfts_on_chain(database, {second: TEST_ACC2}, amount=FVal(0))
+        nfts.query_balances([TEST_ACC1, TEST_ACC2])
+        assert nfts.get_nfts_with_price(only_with_manual_prices=True) == []
 
 
 @pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1, TEST_ACC2]])
@@ -736,6 +879,35 @@ def test_failure_of_opensea(blockchain: ChainsAggregator) -> None:
 
 
 @pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1]])
+@pytest.mark.parametrize('ethereum_modules', [['nfts']])
+def test_nft_metadata_preserves_last_write(
+        blockchain: ChainsAggregator,
+        freezer: Any,
+) -> None:
+    """Refreshing a cached name must not make an older profile win a premium sync."""
+    freezer.move_to('2026-01-01 00:00:00')
+    database = blockchain.database
+    token = _create_token(database)
+    hold_nfts_on_chain(database, {(nft_id := _nft_id(token)): TEST_ACC1})
+    assert (nfts := blockchain.get_module('nfts')) is not None
+    nfts._save_held_nfts()
+    with database.conn.read_ctx() as cursor:
+        last_write = database.get_setting(cursor, 'last_write_ts')
+
+    freezer.move_to('2026-01-01 02:00:00')
+    chain = FakeChain({token: 'data:application/json,{"name":"Cardinal"}'})
+    with patch.object(nfts.ethereum, 'multicall_2', chain.multicall_2):
+        nfts.update_metadata()
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute('SELECT name FROM nfts').fetchone() == ('Cardinal',)
+        assert database.get_setting(cursor, 'last_write_ts') == last_write
+
+    nfts.add_nft_with_price(Asset(nft_id), A_ETH, Price(ONE))
+    with database.conn.read_ctx() as cursor:
+        assert database.get_setting(cursor, 'last_write_ts') > last_write
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1]])
 @pytest.mark.parametrize('ethereum_modules', [['nfts'], []])
 @pytest.mark.parametrize('max_tasks_num', [5])
 def test_metadata_task(task_manager: TaskManager, ethereum_modules: list[str]) -> None:
@@ -754,3 +926,33 @@ def test_metadata_task(task_manager: TaskManager, ethereum_modules: list[str]) -
         wait(tasks)
     update.assert_called_once()
     assert get_task() is None, 'it just ran'
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1, TEST_ACC2]])
+@pytest.mark.parametrize('ethereum_modules', [['nfts']])
+@pytest.mark.parametrize('ignore', [True, False])
+def test_queued_metadata_retry_rechecks_eligibility(blockchain: ChainsAggregator, ignore: bool) -> None:  # noqa: E501
+    """While a retry waits for the previous batch, its owner can be excluded or the NFT ignored."""
+    db = blockchain.database
+    token = _create_token(db, '7', TokenKind.ERC1155)
+    identifier = _nft_id(token, TEST_ACC2)
+    hold_nfts_on_chain(db, {identifier: TEST_ACC2, _nft_id(token, TEST_ACC1): TEST_ACC1})
+    nfts = blockchain.get_module('nfts')
+    assert nfts is not None
+    nfts._save_held_nfts()
+
+    def change_preferences() -> None:
+        if ignore:
+            with db.user_write() as cursor:
+                db.add_to_ignored_assets(cursor, Asset(identifier))
+        else:
+            QueriedAddresses(db).add_queried_address_for_module('nfts', TEST_ACC1)
+
+    with (
+        patch.object(nfts, '_metadata_lock') as lock,
+        patch('rotkehlchen.chain.ethereum.modules.nft.nfts.update_nft_metadata') as fetch,
+    ):
+        lock.__enter__.side_effect = change_preferences
+        with pytest.raises(InputError, match='not held by a queried account or is ignored'):
+            nfts.update_metadata(retry_identifier=identifier)
+        fetch.assert_not_called()

@@ -6,6 +6,7 @@ import { get, set } from '@vueuse/shared';
 import { storeToRefs } from 'pinia';
 import { useI18n } from 'vue-i18n';
 import { useAssetInfoApi } from '@/modules/assets/api/use-asset-info-api';
+import { invalidateSpamAssessment } from '@/modules/assets/spam/use-spam-assessments';
 import { useAssetInfoCacheStore } from '@/modules/assets/use-asset-info-cache-store';
 import { getErrorMessage } from '@/modules/core/common/logging/error-handling';
 import { logger } from '@/modules/core/common/logging/logging';
@@ -18,6 +19,7 @@ const MAX_LISTED_IDENTIFIERS = 5;
 interface UseAssetInfoCacheReturn {
   cache: ReturnType<typeof createItemCache<AssetInfo>>['cache'];
   deleteCacheKey: (key: string) => void;
+  invalidateNftMetadata: (identifiers: string | string[]) => void;
   fetchedAssetCollections: ShallowRef<Record<string, AssetCollection>>;
   getAssetMappingHandler: (identifiers: string[]) => Promise<AssetMap | undefined>;
   getIsPending: ReturnType<typeof createItemCache<AssetInfo>>['getIsPending'];
@@ -25,6 +27,10 @@ interface UseAssetInfoCacheReturn {
   queueIdentifier: (key: string) => void;
   reset: () => void;
   resolve: (key: string) => AssetInfo | null;
+}
+
+function nftTokenKey(identifier: string): string {
+  return identifier.split('_', 4).join('_');
 }
 
 export const useAssetInfoCache = createSharedComposable((): UseAssetInfoCacheReturn => {
@@ -87,7 +93,7 @@ export const useAssetInfoCache = createSharedComposable((): UseAssetInfoCacheRet
     }
   };
 
-  const { cache, deleteCacheKey, getIsPending, isPending, queueIdentifier, reset, resolve } = createItemCache<AssetInfo>(
+  const { cache, deleteCacheKey, deleteCacheKeys, getIsPending, isPending, queueIdentifier, reset, resolve } = createItemCache<AssetInfo>(
     async (keys: string[]) => {
       const response = await fetchForCache(keys);
       return function* (): Generator<{ item: AssetInfo; key: string }, void> {
@@ -116,10 +122,26 @@ export const useAssetInfoCache = createSharedComposable((): UseAssetInfoCacheRet
 
   return {
     cache,
-    deleteCacheKey,
+    deleteCacheKey(key: string): void {
+      deleteCacheKey(key);
+      invalidateSpamAssessment(key);
+    },
     fetchedAssetCollections,
     getAssetMappingHandler,
     getIsPending,
+    /** ERC1155 owners have distinct asset keys but share the same name and image. */
+    invalidateNftMetadata(identifiers: string | string[]): void {
+      const ids = typeof identifiers === 'string' ? [identifiers] : identifiers;
+      const tokens = new Set(ids.map(nftTokenKey));
+      const keys = new Set([...ids, ...tokens]);
+      for (const index of [storage.recent, storage.unknown]) {
+        for (const key of index.keys()) {
+          if (key.startsWith('_nft_') && tokens.has(nftTokenKey(key)))
+            keys.add(key);
+        }
+      }
+      deleteCacheKeys([...keys]);
+    },
     isPending,
     queueIdentifier,
     reset,

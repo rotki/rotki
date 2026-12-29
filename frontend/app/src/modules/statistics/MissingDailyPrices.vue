@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import type { FailedHistoricalAssetPriceResponse } from '@rotki/common';
 import type { EditableMissingPrice, MissingPrice } from '@/modules/assets/prices/missing-price';
-import { type DataTableColumn, type DataTableSortData, RuiButton, RuiCard, RuiDataTable, RuiTab, RuiTabItem, RuiTabItems, RuiTabs } from '@rotki/ui-library';
+import { bigNumberify, type FailedHistoricalAssetPriceResponse } from '@rotki/common';
+import { type DataTableColumn, type DataTableSortData, RuiButton, RuiCard, RuiDataTable, RuiTab, RuiTabItem, RuiTabItems, RuiTabs, type TablePaginationData } from '@rotki/ui-library';
 import { get, set } from '@vueuse/shared';
 import { computed, onMounted, ref } from 'vue';
 import { useI18n } from 'vue-i18n';
@@ -15,7 +15,9 @@ import AmountInput from '@/modules/shell/components/inputs/AmountInput.vue';
 import { dayStart } from '@/modules/statistics/pricing/backfill-plan';
 import { usePriceSeriesStore } from '@/modules/statistics/pricing/use-price-series-store';
 
-const { asset } = defineProps<{
+const { asset, days } = defineProps<{
+  /** UTC days selected from the portfolio chart, including days never sent to an oracle. */
+  days?: readonly number[];
   asset: string;
 }>();
 
@@ -27,6 +29,7 @@ const { t } = useI18n({ useScope: 'global' });
 
 const sort = ref<DataTableSortData<EditableMissingPrice>>([]);
 const tab = ref<number>(0);
+const pagination = ref<TablePaginationData>({ limit: 10, page: 1, total: days?.length ?? 0 });
 
 const { useAssetField } = useAssetInfoRetrieval();
 const { failedDailyPrices, resolvedFailedDailyPrices } = useHistoricPriceCache();
@@ -35,7 +38,9 @@ const currencySymbol = useSetting('currencySymbol');
 
 const name = useAssetField(() => asset, 'name');
 
-const failedPrices = computed<FailedHistoricalAssetPriceResponse>(() => get(failedDailyPrices)[asset]);
+const failedPrices = computed<FailedHistoricalAssetPriceResponse>(() => days
+  ? { failedPricesTimestamps: [], noPricesTimestamps: [...days], rateLimitedPricesTimestamps: [] }
+  : get(failedDailyPrices)[asset]);
 
 /**
  * The first of the times filed for each UTC day, oldest first. The daily price fetcher and the
@@ -69,6 +74,8 @@ const missingPrices = computed<MissingPrice[]>(() => {
 
 /** A price entered for a day settles every time filed for that day. */
 function markResolved(item: EditableMissingPrice): void {
+  if (days && item.toAsset === get(currencySymbol))
+    priceSeries.addDailyPrices(asset, [{ price: bigNumberify(item.price), time: item.time }]);
   const { failedPricesTimestamps, noPricesTimestamps } = get(failedPrices);
   const day = dayStart(item.time);
   const times = [item.time, ...noPricesTimestamps, ...failedPricesTimestamps].filter(time => dayStart(time) === day);
@@ -154,7 +161,10 @@ onMounted(async () => {
         <RuiTabItem
           v-if="missingPrices.length > 0"
         >
-          <div class="text-rui-text-secondary whitespace-pre">
+          <div
+            v-if="!days"
+            class="text-rui-text-secondary"
+          >
             {{
               t(
                 'premium_components.statistics.failed_daily_prices.missing_prices.description', {
@@ -168,10 +178,17 @@ onMounted(async () => {
             class="mt-2"
             :cols="headers"
             :rows="formattedItems"
-            row-attr="fromAsset"
+            row-attr="time"
+            :pagination="days ? pagination : undefined"
+            @update:pagination="pagination = $event ?? pagination"
           >
             <template #item.time="{ row }">
-              <DateDisplay :timestamp="row.time" />
+              <DateDisplay
+                :timestamp="row.time"
+                :calendar-date="days ? new Date(row.time * 1000).toISOString().slice(0, 10) : undefined"
+                :no-time="!!days"
+                :hide-tooltip="!!days"
+              />
             </template>
             <template #item.price="{ row }">
               <AmountInput
@@ -179,11 +196,10 @@ onMounted(async () => {
                 dense
                 :disabled="row.useRefreshedHistoricalPrice"
                 :label="t('price_form.input_price')"
-                :success-messages="row.saved ? [t('price_form.price_is_saved')] : []"
+                :success-messages="row.saved && !errorMessages[row.time] ? [t('price_form.price_is_saved')] : []"
                 :error-messages="errorMessages[row.time]"
                 data-testid="missing-daily-price-input"
                 @focus="clearError(row)"
-                @update:model-value="clearError(row)"
                 @blur="updatePrice(row)"
               />
             </template>

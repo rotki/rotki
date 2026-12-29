@@ -659,6 +659,14 @@ class DataIssuesManager:
 
     def reset_orphaned_remediations(self) -> None:
         """Make remediation rows left by a previous process retryable after login."""
+        # At login no remediation tasks are running yet. Avoid marking a clean DB as edited.
+        with self.db.conn.read_ctx() as cursor:
+            if cursor.execute(
+                'SELECT 1 FROM data_issues WHERE state=? LIMIT 1',
+                (IssueState.AUTO_REMEDIATING,),
+            ).fetchone() is None:
+                return
+
         _validate_state_transition(IssueState.AUTO_REMEDIATING, IssueState.UNRESOLVED)
         with self.db.user_write() as write_cursor:
             write_cursor.execute(

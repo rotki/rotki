@@ -4,7 +4,7 @@ import type { OraclePriceEntry, OraclePricesQuery } from '@/modules/assets/price
 import type { Collection } from '@/modules/core/common/collection';
 import { get } from '@vueuse/shared';
 import { useI18n } from 'vue-i18n';
-import { useAssetPricesApi } from '@/modules/assets/api/use-asset-prices-api';
+import { useHistoricPriceActions } from '@/modules/assets/prices/use-historic-price-actions';
 import { useHistoricPriceCache } from '@/modules/assets/prices/use-historic-price-cache';
 import { isRequestCancellation } from '@/modules/core/api/request-queue/is-request-cancellation';
 import { fromRequest, type RequestError } from '@/modules/core/api/request-result';
@@ -19,7 +19,7 @@ interface UseOraclePricesReturn {
 export function useOraclePrices(): UseOraclePricesReturn {
   const { t } = useI18n({ useScope: 'global' });
 
-  const { deleteHistoricalPrice, fetchOraclePrices } = useAssetPricesApi();
+  const { deleteHistoricalPrice, fetchOraclePrices } = useHistoricPriceActions();
   const { resetHistoricalPricesData } = useHistoricPriceCache();
   const { notifyError } = useNotifications();
 

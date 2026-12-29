@@ -7,7 +7,7 @@ from copy import copy
 from enum import IntEnum
 from functools import wraps
 from threading import Lock, Semaphore
-from typing import TYPE_CHECKING, Any, Final, Literal, cast, overload
+from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, cast, overload
 
 from eth_abi import decode as decode_abi
 from eth_abi.exceptions import DecodingError
@@ -21,6 +21,7 @@ from rotkehlchen.assets.asset import EvmToken
 from rotkehlchen.assets.spam_assets import is_spam_contract
 from rotkehlchen.chain.decoding.decoder import decoding_lock
 from rotkehlchen.chain.evm.constants import (
+    ARBITRUM_NITRO_CHAIN_IDS,
     GENESIS_HASH,
     LAST_SPAM_ERC1155_TXS_CACHE,
     LAST_SPAM_NFT_TXS_CACHE,
@@ -32,10 +33,12 @@ from rotkehlchen.chain.evm.decoding.constants import (
     ERC1155_TRANSFER_BATCH,
     ERC1155_TRANSFER_SINGLE,
 )
+from rotkehlchen.chain.evm.decoding.superfluid.discovery import discover_flows
 from rotkehlchen.chain.evm.decoding_trace import get_decoding_trace
 from rotkehlchen.chain.evm.l2_with_l1_fees.types import L2WithL1FeesTransaction
 from rotkehlchen.chain.evm.node_inquirer import RPC_ONLY
 from rotkehlchen.chain.evm.types import EvmAccount, EvmIndexer, ReceiptScan
+from rotkehlchen.chain.optimism.constants import OP_BEDROCK_BLOCK
 from rotkehlchen.chain.structures import TimestampOrBlockRange
 from rotkehlchen.concurrency import checkpoint
 from rotkehlchen.constants.resolver import evm_address_to_identifier
@@ -60,7 +63,7 @@ from rotkehlchen.errors.misc import (
     RequestTooLargeError,
 )
 from rotkehlchen.errors.serialization import DeserializationError
-from rotkehlchen.externalapis.utils import maybe_read_integer
+from rotkehlchen.externalapis.utils import maybe_read_integer, read_integer
 from rotkehlchen.locations.chains import (
     location_from_chain_id,
 )
@@ -68,6 +71,7 @@ from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.serialization.deserialize import (
     deserialize_evm_address,
     deserialize_int_from_hex,
+    deserialize_int_from_hex_or_int,
 )
 from rotkehlchen.tasks.assets import MULTISEND_SPAM_THRESHOLD
 from rotkehlchen.types import (
@@ -121,6 +125,85 @@ TOKEN_TRANSFER_RANGES: Final[dict[TokenTransferAction, EvmTxRangeType]] = {
 }
 
 
+class _StoredParent(NamedTuple):
+    tx_id: int
+    block: int
+    sender: str
+    recipient: str | None
+    gas_used: str
+    gas_price: str
+
+    def check_receipt(
+            self,
+            tx_hash: EVMTxHash,
+            receipt: dict[str, Any],
+            chain_id: ChainID,
+    ) -> tuple[str, str, int] | None:
+        """Check the parent identity and return a gas correction for the same DB write.
+
+        Indexer listings can report different gas usage or a bid instead of the paid price.
+        A second INSERT OR IGNORE of the full transaction would leave those values unchanged.
+        """
+        try:
+            if (
+                maybe_read_integer(
+                    receipt, 'blockNumber', default_value=self.block,
+                ) != self.block or
+                ('from' in receipt and deserialize_evm_address(receipt['from']) != self.sender) or
+                ('to' in receipt and (
+                    deserialize_evm_address(receipt['to']) if receipt['to'] else None
+                ) != self.recipient)
+            ):
+                raise DeserializationError('Receipt does not match the stored transaction')
+
+            used = read_integer(receipt, 'gasUsed')
+            # Nitro listings contain the bid. Other chains can omit the paid price on
+            # legacy receipts where the transaction's gas price is already authoritative.
+            if chain_id in ARBITRUM_NITRO_CHAIN_IDS or 'effectiveGasPrice' in receipt:
+                price = read_integer(receipt, 'effectiveGasPrice')
+            else:
+                price = int(self.gas_price)
+            if isinstance(used, bool) or isinstance(price, bool) or used < 0 or price < 0:
+                raise DeserializationError('Invalid gas usage or price')
+        except (KeyError, ValueError, DeserializationError) as e:
+            raise RemoteError(
+                f'Invalid receipt for {tx_hash!s}: {e}', cause=FailureCause.BAD_DATA,
+            ) from e
+
+        # Older listings could leave non-numeric text in either field. A valid
+        # receipt can repair it without first parsing the malformed value.
+        gas_used, gas_price = str(used), str(price)
+        if gas_used == self.gas_used and gas_price == self.gas_price:
+            return None
+
+        return gas_used, gas_price, self.tx_id
+
+
+def _sync_receipt_type(tx_hash: EVMTxHash, receipt: dict[str, Any]) -> int:
+    """Check receipt identity and read the type as it will be stored for decoding."""
+    try:
+        if receipt.get('transactionHash') != tx_hash.hex():
+            raise DeserializationError('Receipt hash differs from the requested hash')
+        return deserialize_int_from_hex_or_int(receipt.get('type', 0), location='receipt sync')
+    except DeserializationError as e:
+        raise RemoteError(
+            f'Invalid receipt for {tx_hash!s}: {e}', cause=FailureCause.BAD_DATA,
+        ) from e
+
+
+def _is_transfer_participant(
+        topics: Sequence[str],
+        action: TokenTransferAction,
+        address_topic: str,
+) -> bool:
+    """Match only the indexed sender and recipient. ERC1155 indexes the operator first."""
+    if len(topics) != (3 if action == 'tokentx' else 4):
+        return False
+
+    sender = 2 if action == 'token1155tx' else 1
+    return topics[sender].lower() == address_topic or topics[sender + 1].lower() == address_topic
+
+
 def _has_indexed_transfer(
         logs: Iterable[dict[str, Any]],
         action: TokenTransferAction,
@@ -128,20 +211,13 @@ def _has_indexed_transfer(
 ) -> bool:
     """Check that the batch contains the kind of transfer the indexer found for this account."""
     for entry in logs:
-        topics = entry['topics']
+        if not _is_transfer_participant(topics := entry['topics'], action, address_topic):
+            continue
+
         if action == 'token1155tx':
-            # TransferSingle and TransferBatch index the operator before the sender and recipient.
-            if (
-                len(topics) == 4 and
-                address_topic in topics[2:4] and
-                hexstring_to_bytes(topics[0]) in ERC1155_TRANSFER_TOPICS
-            ):
+            if hexstring_to_bytes(topics[0]) in ERC1155_TRANSFER_TOPICS:
                 return True
-        elif (
-            len(topics) == (4 if action == 'tokennfttx' else 3) and
-            address_topic in topics[1:3] and
-            hexstring_to_bytes(topics[0]) == ERC20_OR_ERC721_TRANSFER
-        ):
+        elif hexstring_to_bytes(topics[0]) == ERC20_OR_ERC721_TRANSFER:
             return True
 
     return False
@@ -310,85 +386,183 @@ class EvmTransactions(ABC):  # noqa: B024
                 )
         return fetched
 
+    def _fetch_sync_receipts(
+            self,
+            tx_hashes: list[EVMTxHash],
+    ) -> tuple[dict[EVMTxHash, dict[str, Any]], set[EVMTxHash]]:
+        """Return standalone receipts and hashes requiring authorization lookups.
+
+        EIP-7702 needs the final authorization from the transaction, even if a partial
+        authorization list was previously saved by an indexer.
+        """
+        receipts: dict[EVMTxHash, dict[str, Any]] = {}
+        needs_authorization: set[EVMTxHash] = set()
+        for chunk in get_chunks(tx_hashes, n=RECEIPTS_QUERY_BATCH_SIZE):
+            checkpoint()
+            batch = self.fetch_receipt_batch(chunk, allow_partial=False)
+            for tx_hash in chunk:
+                if (receipt := batch.get(tx_hash)) is None:
+                    raise RemoteError(
+                        f'Missing {self.evm_inquirer.chain_name} receipt for {tx_hash!s}',
+                        cause=FailureCause.BAD_DATA,
+                    )
+                if _sync_receipt_type(tx_hash, receipt) == 4:
+                    needs_authorization.add(tx_hash)
+                else:
+                    receipts[tx_hash] = receipt
+
+        return receipts, needs_authorization
+
     def _batch_ensure_evm_txns_in_db(
             self,
             tx_hashes: list[EVMTxHash],
             relevant_address: ChecksumEvmAddress | None,
     ) -> tuple[dict[EVMTxHash, Timestamp], list[EVMTxHash]]:
-        """Ensure all tx hashes exist in DB with receipts.
+        """Fetch missing parents and receipts in batches, reusing stored transactions.
 
-        Bulk-reads pairs that already have both tx + receipt; fetches+persists missing
-        ones from the chain in batches, falling back to one query per tx. Handles
-        GENESIS_HASH via the dedicated helper.
-
-        Returns (hash→timestamp mapping for all hashes, list of newly-inserted tx hashes).
-
-        May raise:
-        - RemoteError if a missing transaction cannot be fetched from the data source.
+        Return timestamps for all hashes and the hashes of newly inserted transactions.
+        Raise RemoteError if a transaction or receipt cannot be fetched.
         """
-        if not tx_hashes:
-            return {}, []
-
-        unique_hashes: set[EVMTxHash] = set(tx_hashes)
+        # Preserve the input order for deterministic batches.
+        unique_hashes = dict.fromkeys(tx_hashes)
         timestamps: dict[EVMTxHash, Timestamp] = {}
-
-        has_genesis = GENESIS_HASH in unique_hashes
-        non_genesis = unique_hashes - {GENESIS_HASH} if has_genesis else unique_hashes
-
-        if has_genesis:
+        if GENESIS_HASH in unique_hashes:
+            del unique_hashes[GENESIS_HASH]
             genesis_tx, _ = self.ensure_genesis_tx_data_exists()
             timestamps[GENESIS_HASH] = genesis_tx.timestamp
 
-        if len(non_genesis) == 0:
+        if len(unique_hashes) == 0:
             return timestamps, []
 
+        purge_generation = self.database.evm_transaction_purge_generation
+        generation = self.database.evm_transaction_generation
         chain_id_db = self.evm_inquirer.chain_id.serialize_for_db()
         unmapped_tx_data: dict[EVMTxHash, tuple[int, bool]] = {}
+        pending: dict[EVMTxHash, _StoredParent] = {}
         with self.database.conn.read_ctx() as cursor:
-            for chunk, placeholders in get_query_chunks(list(non_genesis)):
-                for tx_id, tx_hash, timestamp, has_address_mapping, has_mapping in cursor.execute(
-                    f'SELECT et.identifier, et.tx_hash, et.timestamp, EXISTS('
+            for chunk, placeholders in get_query_chunks(list(unique_hashes)):
+                for (
+                    tx_id, tx_hash, timestamp, block, sender, recipient, gas_used, gas_price,
+                    receipt_id, has_address_mapping, has_mapping,
+                ) in cursor.execute(
+                    f'SELECT et.identifier, et.tx_hash, et.timestamp, et.block_number, '
+                    f'et.from_address, et.to_address, et.gas_used, et.gas_price, etr.tx_id, '
+                    f'EXISTS('
                     f'SELECT 1 FROM evmtx_address_mappings WHERE tx_id=et.identifier AND address=?'
                     f'), EXISTS('
                     f'SELECT 1 FROM evmtx_address_mappings WHERE tx_id=et.identifier'
                     f') FROM evm_transactions et '
-                    f'JOIN evmtx_receipts etr ON et.identifier = etr.tx_id '
+                    f'LEFT JOIN evmtx_receipts etr ON et.identifier=etr.tx_id '
                     f'WHERE et.chain_id=? AND et.tx_hash IN ({placeholders})',
                     (relevant_address, chain_id_db, *chunk),
                 ):
                     deserialized_hash = deserialize_evm_tx_hash(tx_hash)
                     timestamps[deserialized_hash] = Timestamp(timestamp)
-                    if has_address_mapping == 0:
+                    if receipt_id is None:
+                        pending[deserialized_hash] = _StoredParent(
+                            tx_id, block, sender, recipient, gas_used, gas_price,
+                        )
+                    if relevant_address is not None and has_address_mapping == 0:
                         unmapped_tx_data[deserialized_hash] = tx_id, has_mapping == 1
 
-        # Keep the order of the given hashes so that the batched requests are deterministic.
-        # Genesis, if given, is already in timestamps.
-        missing = [x for x in dict.fromkeys(tx_hashes) if x not in timestamps]
-        new_txs: list[Any] = []
-        receipt_data_list: list[dict[str, Any]] = []
+        # The full query prefers the official node for pre-Bedrock Optimism receipts.
+        receipt_only = []
+        missing = []
+        for tx_hash in unique_hashes:
+            if tx_hash not in timestamps:
+                missing.append(tx_hash)
+            elif (stored := pending.get(tx_hash)) is not None:
+                if (
+                    self.evm_inquirer.chain_id == ChainID.OPTIMISM and
+                    stored.block < OP_BEDROCK_BLOCK
+                ):
+                    missing.append(tx_hash)
+                else:
+                    receipt_only.append(tx_hash)
+
+        receipts, needs_authorization = self._fetch_sync_receipts(receipt_only)
+        missing.extend(h for h in receipt_only if h in needs_authorization)
+        standalone_receipts = list(receipts.values())
+        new_txs: list[EvmTransaction] = []
         for chunk in get_chunks(missing, n=RECEIPTS_QUERY_BATCH_SIZE):
-            for transaction, raw_receipt in self.fetch_transaction_batch(chunk).values():
+            for tx_hash, (transaction, raw_receipt) in self.fetch_transaction_batch(chunk).items():
+                if (
+                    transaction.tx_hash != tx_hash or
+                    transaction.chain_id != self.evm_inquirer.chain_id
+                ):
+                    raise RemoteError(
+                        f'Mismatched transaction for {tx_hash!s}',
+                        cause=FailureCause.BAD_DATA,
+                    )
+
+                receipt_type = _sync_receipt_type(tx_hash, raw_receipt)
+                if tx_hash in needs_authorization and (
+                    receipt_type != 4 or not transaction.authorization_list
+                ):
+                    raise RemoteError(
+                        f'Missing authorization or conflicting EIP-7702 receipt for {tx_hash!s}',
+                        cause=FailureCause.BAD_DATA,
+                    )
+
                 new_txs.append(transaction)
-                receipt_data_list.append(raw_receipt)
-                timestamps[transaction.tx_hash] = transaction.timestamp
+                receipts[tx_hash] = raw_receipt
+                timestamps[tx_hash] = transaction.timestamp
+
+        gas_updates = [
+            update for h, parent in pending.items()
+            if (update := parent.check_receipt(h, receipts[h], self.evm_inquirer.chain_id)) is not None  # noqa: E501
+        ]
+        for receipt_batch in get_chunks(standalone_receipts, n=RECEIPTS_QUERY_BATCH_SIZE):
+            self._enrich_receipts(receipt_batch, retry_zero_fee=True)
 
         newly_inserted: list[EVMTxHash] = []
-        if len(new_txs) == 0 and (relevant_address is None or len(unmapped_tx_data) == 0):
+        if len(receipts) == 0 and len(unmapped_tx_data) == 0:
             return timestamps, newly_inserted
 
         with self.database.user_write() as write_cursor:
-            if len(new_txs) != 0:
+            if purge_generation != self.database.evm_transaction_purge_generation:
+                raise RemoteError(
+                    f'Transactions purged during {self.evm_inquirer.chain_name} sync',
+                    cause=FailureCause.CONFLICT,
+                )
+
+            if generation != self.database.evm_transaction_generation:
+                # A manual re-pull deletes and reinserts a parent without purging the
+                # chain. Only retry if a row ID we are about to use actually changed.
+                expected = {h: parent.tx_id for h, parent in pending.items()}
+                expected.update((h, row[0]) for h, row in unmapped_tx_data.items())
+                for chunk, placeholders in get_query_chunks(list(expected)):
+                    current = dict(write_cursor.execute(
+                        f'SELECT tx_hash, identifier FROM evm_transactions '
+                        f'WHERE chain_id=? AND tx_hash IN ({placeholders})',
+                        (chain_id_db, *chunk),
+                    ))
+                    if any(current.get(h) != expected[h] for h in chunk):
+                        raise RemoteError(
+                            f'Transactions replaced during {self.evm_inquirer.chain_name} sync',
+                            cause=FailureCause.CONFLICT,
+                        )
+
+            if new_txs:
                 newly_inserted = self.dbevmtx.add_transactions(
                     write_cursor=write_cursor,
                     evm_transactions=new_txs,
                     relevant_address=relevant_address,
                 )
-                for receipt_data in receipt_data_list:
-                    self.dbevmtx.add_or_ignore_receipt_data(
-                        write_cursor=write_cursor,
-                        chain_id=self.evm_inquirer.chain_id,
-                        data=receipt_data,
-                    )
+            if gas_updates:
+                self.database.evm_transaction_generation += 1
+                write_cursor.executemany(
+                    'UPDATE evm_transactions SET gas_used=?, gas_price=? WHERE identifier=? '
+                    'AND NOT EXISTS (SELECT 1 FROM evmtx_receipts '
+                    'WHERE tx_id=evm_transactions.identifier)',
+                    gas_updates,
+                )
+            for receipt_data in receipts.values():
+                self.dbevmtx.add_or_ignore_receipt_data(
+                    write_cursor=write_cursor,
+                    chain_id=self.evm_inquirer.chain_id,
+                    data=receipt_data,
+                )
 
             if relevant_address is not None:
                 transactions_to_redecode: dict[int, EVMTxHash] = {}
@@ -514,7 +688,8 @@ class EvmTransactions(ABC):  # noqa: B024
                 query_end=query_end,
                 action=action,
             )
-        return RangeQueryOutcome.FAILED not in outcomes
+        flows_complete = discover_flows(self, address, query_end.block)
+        return flows_complete and RangeQueryOutcome.FAILED not in outcomes
 
     def _resolve_query_end(self, end_ts: Timestamp) -> QueryEnd:
         """Return where a sync asked to end at end_ts stops.
@@ -1207,7 +1382,7 @@ class EvmTransactions(ABC):  # noqa: B024
             parent_tx_timestamps: dict[EVMTxHash, Timestamp],
             queried_hashes: list[EVMTxHash] | None,
     ) -> list[tuple[EvmInternalTransaction, Timestamp]]:
-        """Normalize a fetched internal-tx batch and return txs with parent timestamps."""
+        """Use listing timestamps for progress even if the stored parent timestamp is stale."""
         if len(new_internal_txs) == 0:
             return []
 
@@ -1227,7 +1402,11 @@ class EvmTransactions(ABC):  # noqa: B024
                 queried_hashes.extend(new_hashes)
 
         return [
-            (tx, parent_tx_timestamps[tx.parent_tx_hash])
+            (
+                tx,
+                tx.listing_timestamp if tx.listing_timestamp is not None else
+                parent_tx_timestamps[tx.parent_tx_hash],
+            )
             for tx in new_internal_txs
             if tx.value != 0  # Only reason we need internals is for ether transfers
         ]
@@ -1374,9 +1553,15 @@ class EvmTransactions(ABC):  # noqa: B024
         if validate_only:
             return
 
+        location = location_from_chain_id(chain_id)
+        if self.dbevmtx.get_tx_hashes_with_event_rules(cursor, [parent_tx_hash], location):
+            raise DataIntegrityError(
+                f'Cannot refresh internal calls for {parent_tx_hash!s} with event-specific '
+                'accounting rules',
+            )
+
         if DBHistoryEvents(self.database).delete_events_by_tx_ref(
-            write_cursor=cursor, tx_refs=[parent_tx_hash],
-            location=location_from_chain_id(chain_id),
+            write_cursor=cursor, tx_refs=[parent_tx_hash], location=location,
             customized_handling='preserve_transactions',
         ):
             raise DataIntegrityError(
@@ -1726,18 +1911,18 @@ class EvmTransactions(ABC):  # noqa: B024
             queried_hashes: list[EVMTxHash] | None = [] if return_queried_hashes else None
             # Include a completed earlier split in the first saved batch of this one.
             queried_from_ts = progress_start_ts if progress_start_ts is not None else Timestamp(period.from_value)  # noqa: E501
-            for token_tx_hashes in self.evm_inquirer.get_token_transaction_hashes(
+            for batch in self.evm_inquirer.get_token_transaction_data(
                 account=address,
                 from_block=from_block,
                 to_block=to_block,
                 action=action,
             ):
                 checkpoint()  # cancellation checkpoint at each pagination boundary
-                if not token_tx_hashes:
+                if not batch:
                     continue
 
-                batch_timestamps, new_hashes = self._batch_ensure_evm_txns_in_db(
-                    tx_hashes=token_tx_hashes,
+                _, new_hashes = self._batch_ensure_evm_txns_in_db(
+                    tx_hashes=[tx_hash for tx_hash, _, _ in batch],
                     relevant_address=address,
                 )
                 if queried_hashes is not None:
@@ -1746,7 +1931,9 @@ class EvmTransactions(ABC):  # noqa: B024
                 if period.range_type != 'timestamps':
                     continue
 
-                queried_to_ts = Timestamp(max(queried_from_ts, *batch_timestamps.values()))
+                # Only the listing tells us how far this page progressed. A stored
+                # parent can have a later timestamp and skip the next page on retry.
+                queried_to_ts = Timestamp(max(queried_from_ts, *(ts for _, ts, _ in batch)))
                 log.debug('%s %s transfers for %s -> update range %s - %s', self.evm_inquirer.chain_name, action, address, queried_from_ts, queried_to_ts)  # noqa: E501
                 self.msg_aggregator.add_message(
                     message_type=WSMessageType.TRANSACTION_STATUS,
@@ -1891,12 +2078,12 @@ class EvmTransactions(ABC):  # noqa: B024
                     logs = self._token_logs(raw_receipt_data, action)
                     detected_transfers = 0
                     # per receipt, since a contract's verdict depends on its recipients here
-                    erc1155_verdicts: dict[ChecksumEvmAddress, bool] = {}
+                    spam_collections: set[ChecksumEvmAddress] = set()
                     for log_entry in logs:
-                        if len(log_entry['topics']) == 0:
+                        if len(topics := log_entry['topics']) == 0:
                             continue
 
-                        topic_raw = log_entry['topics'][0]
+                        topic_raw = topics[0]
                         try:
                             topic = hexstring_to_bytes(topic_raw)
                         except DeserializationError as e:
@@ -1904,7 +2091,10 @@ class EvmTransactions(ABC):  # noqa: B024
                             continue
 
                         if action == 'token1155tx':
-                            if topic not in ERC1155_TRANSFER_TOPICS:
+                            if (
+                                topic not in ERC1155_TRANSFER_TOPICS or
+                                not _is_transfer_participant(topics, action, address_topic)
+                            ):
                                 continue
 
                             log_address = deserialize_evm_address(log_entry['address'])
@@ -1919,12 +2109,12 @@ class EvmTransactions(ABC):  # noqa: B024
                             ):
                                 continue  # only tokens the user ignored
 
-                            if log_address not in erc1155_verdicts:
-                                erc1155_verdicts[log_address] = self._is_spam_erc1155_receipt(
-                                    address=log_address,
-                                    logs=raw_receipt_data['logs'],
-                                )
-                            if erc1155_verdicts[log_address] is False:
+                            if not self._is_spam_nft_receipt(
+                                address=log_address,
+                                token_kind=TokenKind.ERC1155,
+                                logs=raw_receipt_data['logs'],
+                                spam_collections=spam_collections,
+                            ):
                                 return False
 
                             continue
@@ -1932,14 +2122,18 @@ class EvmTransactions(ABC):  # noqa: B024
                         if topic != ERC20_OR_ERC721_TRANSFER:
                             continue
 
-                        detected_transfers += 1
+                        if len(topics) == 3:
+                            detected_transfers += 1  # include earlier ERC20 transfers to others
+                        if not _is_transfer_participant(topics, action, address_topic):
+                            continue
+
                         log_address = deserialize_evm_address(log_entry['address'])
-                        is_erc721 = len(log_entry['topics']) == 4  # only they index the amount/id
+                        is_erc721 = action == 'tokennfttx'
                         identifier = evm_address_to_identifier(
                             address=log_address,
                             chain_id=self.evm_inquirer.chain_id,
                             token_type=TokenKind.ERC721 if is_erc721 else TokenKind.ERC20,
-                            collectible_id=str(deserialize_int_from_hex(log_entry['topics'][3], location='ERC721 transfer')) if is_erc721 else None,  # noqa: E501
+                            collectible_id=str(deserialize_int_from_hex(topics[3], location='ERC721 transfer')) if is_erc721 else None,  # noqa: E501
                         )
                         if identifier in checked_tokens or identifier in ignored_assets:
                             continue
@@ -1947,11 +2141,25 @@ class EvmTransactions(ABC):  # noqa: B024
                         try:
                             token = EvmToken(identifier)
                         except UnknownAsset:
-                            # Count the remaining transfers only until the multisend threshold.
+                            if is_erc721:
+                                if not self._is_spam_nft_receipt(
+                                    address=log_address,
+                                    token_kind=TokenKind.ERC721,
+                                    logs=raw_receipt_data['logs'],
+                                    spam_collections=spam_collections,
+                                ):
+                                    return False
+
+                                continue
+
+                            if detected_transfers > MULTISEND_SPAM_THRESHOLD:
+                                break
+
+                            # Stop counting ERC20 transfers at the multisend threshold.
                             for following_log_entry in logs:
                                 if (
-                                    len(following_log_entry['topics']) == 0 or
-                                    hexstring_to_bytes(following_log_entry['topics'][0]) != ERC20_OR_ERC721_TRANSFER  # noqa: E501
+                                    len(following_topics := following_log_entry['topics']) != 3 or
+                                    hexstring_to_bytes(following_topics[0]) != ERC20_OR_ERC721_TRANSFER  # noqa: E501
                                 ):
                                     continue
 
@@ -1989,30 +2197,40 @@ class EvmTransactions(ABC):  # noqa: B024
 
         return True
 
-    def _is_spam_erc1155_receipt(
+    def _is_spam_nft_receipt(
             self,
             address: ChecksumEvmAddress,
+            token_kind: Literal[TokenKind.ERC721, TokenKind.ERC1155],
             logs: list[dict[str, Any]],
+            spam_collections: set[ChecksumEvmAddress],
     ) -> bool:
-        """Check if the ERC1155 transfers of a contract in a raw receipt are spam.
+        """Check the transfers of one NFT contract in a raw receipt.
 
-        They are if all tokens rotki knows of the contract are spam, or if the contract sent
-        tokens to many recipients in the transaction. They are not if the user marked any of its
-        tokens as not being spam.
+        As in decoding, only distinct wallets receiving this collection count towards a
+        multisend. Remember spam collections for the rest of this receipt. A non-spam
+        transfer establishes activity and ends the scan.
         """
+        if address in spam_collections:
+            return True
+
         if (is_spam := is_spam_contract(
             address=address,
             chain_id=self.evm_inquirer.chain_id,
-            token_kind=TokenKind.ERC1155,
-        )) is not None:
-            return is_spam
+            token_kind=token_kind,
+        )) is None:
+            recipient, signatures = (
+                (2, (ERC20_OR_ERC721_TRANSFER,)) if token_kind == TokenKind.ERC721 else
+                (3, ERC1155_TRANSFER_TOPICS)
+            )
+            is_spam = len({
+                entry['topics'][recipient].lower() for entry in logs
+                if len(entry['topics']) == 4 and entry['address'].lower() == address.lower() and
+                hexstring_to_bytes(entry['topics'][0]) in signatures
+            } - {'0x' + '00' * 32}) > MULTISEND_SPAM_THRESHOLD
 
-        return len({
-            log_entry['topics'][3].lower() for log_entry in logs
-            if len(log_entry['topics']) == 4 and
-            log_entry['address'].lower() == address.lower() and
-            hexstring_to_bytes(log_entry['topics'][0]) in ERC1155_TRANSFER_TOPICS
-        }) > MULTISEND_SPAM_THRESHOLD
+        if is_spam:
+            spam_collections.add(address)
+        return is_spam
 
     def ensure_tx_data_exists(
             self,
@@ -2275,12 +2493,26 @@ class EvmTransactions(ABC):  # noqa: B024
                 )
         return tx_receipt
 
-    def _enrich_receipts(self, receipts: list[dict[str, Any]]) -> None:
+    def _enrich_receipts(
+            self,
+            receipts: list[dict[str, Any]],
+            *,
+            retry_zero_fee: bool = False,
+    ) -> None:
         """Allow chain-specific data to be resolved before receipts are saved."""
         return None
 
-    def fetch_receipt_batch(self, tx_hashes: list[EVMTxHash]) -> dict[EVMTxHash, dict[str, Any]]:
-        """Fetch receipts for known parents. Keep independent successes on a partial failure."""
+    def fetch_receipt_batch(
+            self,
+            tx_hashes: list[EVMTxHash],
+            *,
+            allow_partial: bool = True,
+    ) -> dict[EVMTxHash, dict[str, Any]]:
+        """Fetch receipts for known parents, retrying failed batches individually.
+
+        Imports and background receipt queries can keep independent successes. Range syncs
+        need all receipts before advancing their coverage.
+        """
         try:
             batch = self.evm_inquirer.get_transaction_receipts(tx_hashes=tx_hashes)
         except (RemoteError, DeserializationError, KeyError) as e:
@@ -2295,6 +2527,13 @@ class EvmTransactions(ABC):  # noqa: B024
             try:
                 receipts[tx_hash] = self.evm_inquirer.get_transaction_receipt(tx_hash=tx_hash)
             except (RemoteError, InputError, DeserializationError, KeyError) as e:
+                if not allow_partial:
+                    if isinstance(e, RemoteError):
+                        raise
+                    raise RemoteError(
+                        f'Invalid {self.evm_inquirer.chain_name} receipt for {tx_hash!s}: {e}',
+                        cause=FailureCause.BAD_DATA,
+                    ) from e
                 log.warning(
                     'Failed to fetch %s receipt for %s: %s',
                     self.evm_inquirer.chain_name, tx_hash, e,

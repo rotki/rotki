@@ -18,13 +18,14 @@ from rotkehlchen.assets.asset import (
     UnderlyingToken,
 )
 from rotkehlchen.assets.resolver import AssetResolver
-from rotkehlchen.assets.types import AssetType
+from rotkehlchen.assets.types import AccruingAsset, AssetFlag, AssetType
 from rotkehlchen.assets.utils import (
     check_if_spam_token,
     get_or_create_evm_token,
     symbol_to_asset_or_token,
 )
 from rotkehlchen.chain.ethereum.modules.compound.constants import CPT_COMPOUND
+from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V3
 from rotkehlchen.chain.evm.decoding.curve.constants import CPT_CURVE
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.constants import ONE
@@ -459,6 +460,46 @@ def test_globaldb_pragma_foreign_keys(globaldb):
     assert cursor.fetchone()[0] == 1
 
 
+@pytest.mark.parametrize('failure', ['soft', 'hard', 'user'])
+def test_asset_reset_rollback(
+        globaldb: GlobalDBHandler,
+        database: DBHandler,
+        failure: str,
+) -> None:
+    """Fail the copy after deletion and check both write connections before any retry."""
+    globaldb.add_asset(CryptoAsset.initialize(
+        identifier=(asset_id := 'test-reset-asset'),
+        asset_type=AssetType.OWN_CHAIN,
+        name='Reset test',
+        symbol='RST',
+    ))
+    with database.user_write() as cursor:
+        database.add_asset_identifiers(cursor, [asset_id])
+
+    with (database if failure == 'user' else globaldb).conn.write_ctx() as cursor:
+        cursor.execute(
+            "CREATE TEMP TRIGGER fail_copy BEFORE INSERT ON assets "
+            "BEGIN SELECT RAISE(ABORT, 'asset copy failed'); END",
+        )
+
+    if failure == 'soft':
+        success, message = globaldb.soft_reset_assets_list()
+    else:
+        success, message = globaldb.hard_reset_assets_list(user_db=database, force=True)
+
+    assert success is False
+    assert message == 'Failed to restore assets. Read logs to get more information.'
+    for connection in (globaldb.conn, database.conn):
+        with connection.cursor() as cursor:
+            assert set(cursor.execute(
+                'SELECT identifier FROM assets WHERE identifier IN (?, ?)',
+                (asset_id, A_ETH.identifier),
+            )) == {(asset_id,), (A_ETH.identifier,)}
+            assert cursor.execute('PRAGMA foreign_keys').fetchone() == (1,)
+            assert 'clean_db' not in {row[1] for row in cursor.execute('PRAGMA database_list')}
+        assert not connection._in_transaction()
+
+
 def test_global_db_restore(globaldb, database):
     """
     Check that the user can recreate assets information from the packaged
@@ -466,6 +507,9 @@ def test_global_db_restore(globaldb, database):
     the database and checks that the added token is not in there and that
     the amount of assets is the expected
     """
+    packaged_flags = globaldb.get_asset_ids_with_flags(tuple(AssetFlag))
+    assert all(packaged_flags.values())
+
     # Add a custom eth token
     address_to_delete = make_evm_address()
     token_to_delete = EvmToken.initialize(
@@ -532,7 +576,9 @@ def test_global_db_restore(globaldb, database):
                 ),
             ),
         )
-    status, _ = GlobalDBHandler().hard_reset_assets_list(database)
+    with patch.object(database, 'query_owned_assets', wraps=database.query_owned_assets) as query:
+        status, _ = GlobalDBHandler().hard_reset_assets_list(database)
+        query.assert_called_once()
     assert status is False
     with database.user_write() as write_cursor:
         write_cursor.execute(
@@ -541,6 +587,7 @@ def test_global_db_restore(globaldb, database):
         )
     status, msg = GlobalDBHandler().hard_reset_assets_list(database, True)
     assert status, msg
+    assert globaldb.get_asset_ids_with_flags(tuple(AssetFlag)) == packaged_flags
     cursor = globaldb.conn.cursor()
     query = f"SELECT COUNT(*) FROM evm_tokens where address == '{address_to_delete}';"
     r = cursor.execute(query)
@@ -1402,3 +1449,92 @@ def test_globaldb_nocase_join_query_plans(globaldb: GlobalDBHandler) -> None:
                 'sqlite_autoindex_custom_assets_1' in line for line in custom_plan
             ), custom_plan
             assert not any('SCAN B' in line for line in custom_plan), custom_plan
+
+
+def test_get_asset_ids_with_flags(globaldb: GlobalDBHandler) -> None:
+    """Verify batch flag queries and packaged global.db lending/Spark Savings classifications."""
+    assert globaldb.get_asset_ids_with_flags(()) == {}
+
+    flags = globaldb.get_asset_ids_with_flags((
+        AssetFlag.REBASING,
+        AssetFlag.UNSUPPORTED_INTEREST,
+        AssetFlag.ACCRUING_INTEREST_SUPPLY,
+        AssetFlag.ACCRUING_INTEREST_DEBT,
+    ))
+    assert set(flags.keys()) == {
+        AssetFlag.REBASING,
+        AssetFlag.UNSUPPORTED_INTEREST,
+        AssetFlag.ACCRUING_INTEREST_SUPPLY,
+        AssetFlag.ACCRUING_INTEREST_DEBT,
+    }
+    # Excluding older lending positions must not change historical rebase processing.
+    for identifier in (
+        'eip155:1/erc20:0xfC1E690f61EFd961294b3e1Ce3313fBD8aa4f85d',
+        'eip155:1/erc20:0x028171bCA77440897B824Ca71D1c56caC55b68A3',
+    ):
+        assert identifier in flags[AssetFlag.UNSUPPORTED_INTEREST]
+        assert identifier not in flags[AssetFlag.REBASING]
+    # Aave v3 aTokens & variableDebt tokens are flagged for accrued-interest reconciliation.
+    assert 'eip155:1/erc20:0x98C23E9d8f34FEFb1B7BD6a91B7FF122F4e16F5c' in flags[AssetFlag.ACCRUING_INTEREST_SUPPLY]  # aEthUSDC  # noqa: E501
+    assert 'eip155:1/erc20:0x72E95b8931767C79bA4EeE721354d6E99a61D004' in flags[AssetFlag.ACCRUING_INTEREST_DEBT]  # variableDebtEthUSDC  # noqa: E501
+    # Spark Savings ERC-4626 vaults (V1 & V2) are not flagged.
+    all_flagged = set().union(*flags.values())
+    for spark_savings_id in (
+        'eip155:100/erc20:0xaf204776c7245bF4147c2612BF6e5972Ee483701',  # sDAI
+        'eip155:1/erc20:0xBc65ad17c5C0a2A4D159fa5a503f4992c7B545FE',  # sUSDC
+        'eip155:1/erc20:0xa3931d71877C0E7a3148CB7Eb4463524FEc27fbD',  # sUSDS
+        'eip155:1/erc20:0x28B3a8fb53B741A8Fd78c0fb9A6B2393d896a43d',  # spUSDC V2
+        'eip155:1/erc20:0xe2e7a17dFf93280dec073C995595155283e3C372',  # spUSDT V2
+    ):
+        assert spark_savings_id not in all_flagged
+
+
+def test_set_asset_flag_skips_write_ctx_on_noop(globaldb: GlobalDBHandler) -> None:
+    """set_asset_flag avoids acquiring write_ctx when the flag already has the desired state."""
+    identifier = A_DAI.identifier
+    flag = AssetFlag.ACCRUING_INTEREST_SUPPLY
+    assert identifier not in globaldb.get_asset_ids_with_flag(flag)
+
+    with patch.object(globaldb.conn, 'write_ctx', wraps=globaldb.conn.write_ctx) as write_ctx_spy:
+        assert globaldb.set_asset_flag(identifier, flag, enabled=False) is False
+        assert write_ctx_spy.call_count == 0
+
+        assert globaldb.set_asset_flag(identifier, flag, enabled=True) is True
+        assert write_ctx_spy.call_count == 1
+        assert identifier in globaldb.get_asset_ids_with_flag(flag)
+
+        assert globaldb.set_asset_flag(identifier, flag, enabled=True) is False
+        assert write_ctx_spy.call_count == 1
+
+        assert globaldb.set_asset_flag(identifier, flag, enabled=False) is True
+        assert write_ctx_spy.call_count == 2
+        assert identifier not in globaldb.get_asset_ids_with_flag(flag)
+
+        assert globaldb.set_asset_flag(identifier, flag, enabled=False) is False
+        assert write_ctx_spy.call_count == 2
+
+
+def test_get_accruing_assets(globaldb: GlobalDBHandler) -> None:
+    supply = 'eip155:1/erc20:0x98C23E9d8f34FEFb1B7BD6a91B7FF122F4e16F5c'
+    debt = 'eip155:1/erc20:0x72E95b8931767C79bA4EeE721354d6E99a61D004'
+    assets = globaldb.get_accruing_assets()
+    assert assets[supply] == AccruingAsset(CPT_AAVE_V3, 6, AssetFlag.ACCRUING_INTEREST_SUPPLY)
+    assert assets[debt] == AccruingAsset(CPT_AAVE_V3, 6, AssetFlag.ACCRUING_INTEREST_DEBT)
+    assert globaldb.get_accruing_assets(supply) == {supply: assets[supply]}
+    assert globaldb.get_accruing_assets(A_ETH.identifier) == {}
+    # Rebasing-only and unflagged assets are excluded.
+    assert 'eip155:1/erc20:0xfC1E690f61EFd961294b3e1Ce3313fBD8aa4f85d' not in assets
+    assert 'eip155:100/erc20:0xaf204776c7245bF4147c2612BF6e5972Ee483701' not in assets
+
+    # Keep the classification even when the token metadata is missing.
+    assert globaldb.set_asset_flag(
+        A_ETH.identifier, AssetFlag.ACCRUING_INTEREST_SUPPLY, enabled=True,
+    ) is True
+    try:
+        assert globaldb.get_accruing_assets(A_ETH.identifier) == {
+            A_ETH.identifier: AccruingAsset(None, None, AssetFlag.ACCRUING_INTEREST_SUPPLY),
+        }
+    finally:
+        globaldb.set_asset_flag(
+            A_ETH.identifier, AssetFlag.ACCRUING_INTEREST_SUPPLY, enabled=False,
+        )

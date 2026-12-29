@@ -4,13 +4,15 @@ from unittest.mock import patch
 
 import pytest
 
+from rotkehlchen.assets.types import AssetFlag
 from rotkehlchen.chain.structures import EvmTokenDetectionData
-from rotkehlchen.constants.assets import A_ETH
+from rotkehlchen.constants.assets import A_ETH, A_STETH
 from rotkehlchen.db.cache import DBCacheDynamic
 from rotkehlchen.db.evmtx import evm_tx_query_range_prefixes
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.fval import FVal
+from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.data_issues.bucket_checks import (
     BucketBalanceCheck,
     BucketReason,
@@ -294,19 +296,31 @@ def test_derived_asset_without_coverage_is_not_compared(database) -> None:
     assert BucketReason.OBSERVATION_MISSING in evidence.pending_reasons
 
 
-def test_rebasing_bucket_is_not_compared(database, monkeypatch) -> None:
-    address = TEST_ADDR1
+def test_rebasing_bucket_is_not_compared(database) -> None:
     now = ts_now()
-    _observe(database, address, TOKEN, '3', now)
-    _sync(database, address, end=now)
-    monkeypatch.setattr(
-        'rotkehlchen.history.data_issues.eligibility.GlobalDBHandler.get_asset_ids_with_flag',
-        staticmethod(lambda flag: frozenset({TOKEN})),
-    )
+    _observe(database, TEST_ADDR1, A_STETH.identifier, '3', now)
+    _sync(database, TEST_ADDR1, end=now)
 
     assert CurrentBalanceMismatchDetector(database=database).run() == 0
     with database.conn.read_ctx() as cursor:
         assert get_balance_checks(cursor) == {}
+
+
+@pytest.mark.parametrize('flag', [AssetFlag.REBASING, AssetFlag.UNSUPPORTED_INTEREST])
+def test_single_bucket_rechecks_only_its_own_flags(database, flag: AssetFlag) -> None:
+    def unsupported() -> tuple[BucketReason, ...]:
+        return get_wallet_evidence(
+            database, LOCATION_ETHEREUM, TEST_ADDR1, A_ETH.identifier, derived=None,
+        ).unsupported
+
+    with patch.object(GlobalDBHandler, 'get_asset_ids_with_flags') as bulk_lookup:
+        assert unsupported() == ()
+        GlobalDBHandler.set_asset_flag(A_ETH.identifier, flag, enabled=True)
+        try:
+            assert unsupported() == (BucketReason.REBASING,)
+        finally:
+            GlobalDBHandler.set_asset_flag(A_ETH.identifier, flag, enabled=False)
+        bulk_lookup.assert_not_called()
 
 
 def test_bulk_evidence_matches_single_lookup(database) -> None:
@@ -401,7 +415,7 @@ def test_truncated_token_response_is_a_failure_not_empty_coverage(tokens) -> Non
         ) for i in range(1, 3)
     ]
     with (
-        patch('rotkehlchen.chain.evm.contracts.EvmContract.call', return_value=[0]),
+        patch.object(tokens.evm_inquirer, 'call_contract', return_value=[0]),
         pytest.raises(RemoteError),
     ):
         tokens.get_token_balances(address=make_evm_address(), tokens=queried, call_order=[])
@@ -468,8 +482,6 @@ def test_pending_decoding_only_blocks_the_mapped_address(database) -> None:
 
 def test_swapped_identity_invalidates_saved_match_without_processing(database) -> None:
     """A changed asset identity stops trusting old evidence immediately, before reprocessing."""
-    from rotkehlchen.globaldb.handler import GlobalDBHandler
-
     address = TEST_ADDR1
     now = ts_now()
     _sync(database, address, end=now)
@@ -524,3 +536,61 @@ def test_swapped_identity_invalidates_saved_match_without_processing(database) -
     assert CurrentBalanceMismatchDetector(database=database).run() == 0
     with database.conn.read_ctx() as cursor:
         assert get_balance_checks(cursor)[LOCATION_ETHEREUM, address, A_ETH.identifier] == check
+
+
+def test_observation_index_round_trip_and_validation(database) -> None:
+    """observation_index persists exact 27-digit ray ints and ignores non-positive/malformed rows."""  # noqa: E501
+    address = TEST_ADDR1
+    now = ts_now()
+    ray_index = 1_045_678_901_234_567_890_123_456_789  # > 64-bit int max
+
+    with database.user_write() as write_cursor:
+        record_wallet_observations(
+            write_cursor=write_cursor,
+            blockchain=SupportedBlockchain.ETHEREUM,
+            address=address,
+            amounts={TOKEN: FVal('10.5'), A_ETH.identifier: FVal('2')},
+            observed_at=Timestamp(now),
+            source=ObservationSource.BALANCE_QUERY,
+            observation_indices={TOKEN: ray_index, A_ETH.identifier: 0},
+        )
+
+    observations = get_wallet_observations(database)
+    assert observations[LOCATION_ETHEREUM, address, TOKEN].observation_index == ray_index
+    # Non-positive index (e.g. uninitialized Aave reserve returning 0) is persisted as NULL.
+    assert observations[LOCATION_ETHEREUM, address, A_ETH.identifier].observation_index is None
+
+    # Malformed TEXT values already in DB degrade safely to None instead of raising.
+    with database.user_write() as write_cursor:
+        write_cursor.execute(
+            'UPDATE wallet_balance_observations SET observation_index=? '
+            'WHERE blockchain=? AND address=? AND asset=?',
+            ('not-an-int', SupportedBlockchain.ETHEREUM.serialize(), address, TOKEN),
+        )
+
+    observations = get_wallet_observations(database)
+    assert observations[LOCATION_ETHEREUM, address, TOKEN].observation_index is None
+
+
+def test_token_detection_observations_persist_observation_index(database) -> None:
+    address = TEST_ADDR1
+    now = ts_now()
+    ray_index = 1_020_000_000_000_000_000_000_000_000
+
+    with database.user_write() as write_cursor:
+        record_token_detection_observations(
+            write_cursor=write_cursor,
+            blockchain=SupportedBlockchain.ETHEREUM,
+            address=address,
+            amounts={TOKEN: FVal('123.45')},
+            previous_assets=(),
+            queried_assets=(TOKEN,),
+            observed_at=Timestamp(now),
+            observation_indices={TOKEN: ray_index},
+        )
+
+    observations = get_wallet_observations(database)
+    obs = observations[LOCATION_ETHEREUM, address, TOKEN]
+    assert obs.amount == FVal('123.45')
+    assert obs.source == ObservationSource.TOKEN_DETECTION
+    assert obs.observation_index == ray_index

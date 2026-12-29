@@ -7,10 +7,12 @@ import { useI18n } from 'vue-i18n';
 import { FiatDisplay } from '@/modules/assets/amount-display/components';
 import BucketAccount from '@/modules/history/balances/BucketAccount.vue';
 import { IssueKind } from '@/modules/history/data-issues/constants';
-import { DataIssuesFilterKeys, DataIssuesPnlScopeKeys } from '@/modules/history/data-issues/data-issue-filter-keys';
+import { DataIssuesFilterKeys } from '@/modules/history/data-issues/data-issue-filter-keys';
 import { dataIssuesRoute } from '@/modules/history/data-issues/transforms';
+import { pnlIssueQuery } from '@/modules/history/data-issues/use-data-issues-pnl-scope';
 import PnlAccountAssets from '@/modules/history/pnl/components/PnlAccountAssets.vue';
 import PnlActionLink from '@/modules/history/pnl/components/PnlActionLink.vue';
+import PnlHoldingPeriod from '@/modules/history/pnl/components/PnlHoldingPeriod.vue';
 import PnlTransfersNote from '@/modules/history/pnl/components/PnlTransfersNote.vue';
 import { useAccountMoneyColumns } from '@/modules/history/pnl/components/use-account-money-columns';
 import { SettingsHighlightIds } from '@/modules/settings/setting-highlight-ids';
@@ -34,9 +36,7 @@ const expanded = computed<PnlAccount[]>(() => disabled ? [] : get(rows).filter(r
 const missing = computed<number>(() => summary.health.openDataIssues.byKind[IssueKind.MISSING_COST_BASIS] ?? 0);
 const issuesRoute = computed(() => dataIssuesRoute({
   [DataIssuesFilterKeys.KIND]: IssueKind.MISSING_COST_BASIS,
-  [DataIssuesPnlScopeKeys.SCOPE]: 'true',
-  ...(filter?.fromTimestamp !== undefined ? { [DataIssuesPnlScopeKeys.START]: String(filter.fromTimestamp) } : {}),
-  ...(filter?.toTimestamp !== undefined ? { [DataIssuesPnlScopeKeys.END]: String(filter.toTimestamp) } : {}),
+  ...pnlIssueQuery(filter),
 }));
 
 const moneyColumns = useAccountMoneyColumns();
@@ -56,6 +56,7 @@ watch(rows, (accounts) => {
 </script>
 
 <template>
+  <PnlHoldingPeriod :summary="summary" />
   <section
     v-if="rows.length > 0"
     class="flex flex-col gap-2"

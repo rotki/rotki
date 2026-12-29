@@ -1,14 +1,20 @@
+import { startPromise } from '@shared/utils';
 import { createSharedComposable } from '@vueuse/core';
 import { get, set } from '@vueuse/shared';
 import { storeToRefs } from 'pinia';
-import { readonly, type Ref, shallowRef, watch } from 'vue';
+import { nextTick, readonly, type Ref, shallowRef, watch } from 'vue';
 import { lastLogin } from '@/modules/auth/account-management';
+import { idleExpired, reconcileSession, useRecoveryDeadline } from '@/modules/auth/renderer-session';
 import { UnlockPhase } from '@/modules/auth/unlock-flow/use-unlock-flow';
 import { useUnlockFlowController } from '@/modules/auth/unlock-flow/use-unlock-flow-controller';
+import { onLogoutCompleted } from '@/modules/auth/use-logout';
 import { usePasswordConfirmation } from '@/modules/auth/use-password-confirmation';
 import { useSessionAuthStore } from '@/modules/auth/use-session-auth-store';
+import { logger } from '@/modules/core/common/logging/logging';
 import { useMainStore } from '@/modules/core/common/use-main-store';
+import { isRendererRecovering } from '@/modules/shell/app/renderer-recovery';
 import { useBackendManagement } from '@/modules/shell/app/use-backend-management';
+import { useAppNavigation } from '@/modules/shell/layout/use-navigation';
 
 interface UseAutoLoginReturn {
   autolog: Readonly<Ref<boolean>>;
@@ -34,11 +40,52 @@ interface UseAutoLoginReturn {
 export function createAutoLogin(): UseAutoLoginReturn {
   const autolog = shallowRef<boolean>(false);
 
+  const { navigateToUserLogin } = useAppNavigation();
   const controller = useUnlockFlowController();
   const { connected } = storeToRefs(useMainStore());
   const { logged, username } = storeToRefs(useSessionAuthStore());
   const { resetSessionBackend } = useBackendManagement();
   const { checkIfPasswordConfirmationNeeded, confirmPassword, needsPasswordConfirmation } = usePasswordConfirmation();
+  useRecoveryDeadline();
+
+  async function showForm(): Promise<void> {
+    set(autolog, false);
+    if (isRendererRecovering()) {
+      await nextTick();
+      window.interop?.rendererRecovered();
+    }
+  }
+
+  /** Keep the loader and native timeout armed if the previous session could not be secured. */
+  async function recoverProfile(failedResume = false): Promise<boolean> {
+    try {
+      const expired = idleExpired();
+      if (!await reconcileSession(get(lastLogin) ?? '', failedResume))
+        return true;
+
+      if (expired)
+        controller.reset();
+      await navigateToUserLogin();
+      await showForm();
+      return false;
+    }
+    catch (error: unknown) {
+      logger.error('Could not restore the profile', error);
+      return false;
+    }
+  }
+
+  /** A failed resume ends the local flow before the idle watcher can take over from recovery. */
+  async function finishAutoLogin(): Promise<void> {
+    const { kind } = get(controller.state);
+    if (kind === UnlockPhase.ready)
+      return;
+
+    if (kind === UnlockPhase.error && isRendererRecovering() && !await recoverProfile(true))
+      return;
+
+    await showForm();
+  }
 
   /**
    * Attempts to unlock the last profile as soon as the backend is reachable.
@@ -53,26 +100,35 @@ export function createAutoLogin(): UseAutoLoginReturn {
    * disposed with the login layout and created again by the logged-in one, so this runs on every
    * login; an unlock started then would begin a second session and navigate a second time.
    *
+   * During recovery an automatic asset update can restart the backend mid-unlock. The
+   * reconnect must not reconcile the replacement renderer's own login as an interrupted one.
+   *
    * @param isConnected - whether the backend is reachable
    */
   async function unlockLastProfile(isConnected: boolean): Promise<void> {
-    if (!isConnected || get(logged))
+    if (!isConnected || get(logged) || (get(autolog) && isRendererRecovering()))
       return;
 
     set(autolog, true);
 
     await resetSessionBackend();
 
-    if (!get(lastLogin) || get(logged)) {
-      set(autolog, false);
+    if (isRendererRecovering() && !await recoverProfile())
       return;
-    }
 
-    await controller.startAuto();
+    if (get(lastLogin) && !get(logged))
+      await controller.startAuto();
 
-    if (get(controller.state).kind !== UnlockPhase.ready)
-      set(autolog, false);
+    await finishAutoLogin();
   }
+
+  // Idle expiry during resume can end the session before the authenticated layout mounts.
+  onLogoutCompleted(() => {
+    if (get(autolog) && isRendererRecovering()) {
+      controller.reset();
+      startPromise(showForm());
+    }
+  });
 
   watch(connected, unlockLastProfile, { immediate: true });
 

@@ -67,9 +67,10 @@ function matchesZeroValue(item: IndexedBalanceSnapshot, mode: ZeroValueFilter): 
 export function useSnapshotBalanceRows(
   data: MaybeRefOrGetter<IndexedBalanceSnapshot[]>,
   filters: MaybeRefOrGetter<Filters>,
+  ignoredNftTokens?: () => string[] | undefined,
 ): UseSnapshotBalanceRowsReturn {
   const { getAssetField } = useAssetInfoRetrieval();
-  const { isIgnoredAsset, isSpamAsset } = useSnapshotAssetFilters();
+  const { isIgnoredAsset, isSpamAsset } = useSnapshotAssetFilters(ignoredNftTokens);
 
   const active = computed(() => readSnapshotFilters(toValue(filters)));
 

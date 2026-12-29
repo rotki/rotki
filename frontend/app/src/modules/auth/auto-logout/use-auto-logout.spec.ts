@@ -63,6 +63,8 @@ describe('useAutoLogout', () => {
     scope = undefined;
     vi.useRealTimers();
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    sessionStorage.clear();
     logout.mockReset();
   });
 
@@ -90,6 +92,22 @@ describe('useAutoLogout', () => {
 
       expect(logout).not.toHaveBeenCalled();
     });
+  });
+
+  it('should count inactivity across a desktop renderer replacement', () => {
+    vi.stubGlobal('interop', { isRecovering: () => false });
+    startTracking();
+    vi.advanceTimersByTime(2 * MINUTE);
+    moveMouse();
+    vi.advanceTimersByTime(14 * MINUTE);
+    scope?.stop();
+
+    vi.stubGlobal('interop', { isRecovering: () => true });
+    startTracking();
+    vi.advanceTimersByTime(MINUTE - 1);
+    expect(logout).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(logout).toHaveBeenCalledExactlyOnceWith(true, { forgetSavedPassword: true });
   });
 
   it('should count the period again from the last input', () => {

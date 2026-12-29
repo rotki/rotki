@@ -29,23 +29,19 @@ const cols = computed<DataTableColumn<AccountAsset>[]>(() => [
   { align: 'end', key: 'actions', label: '' },
 ]);
 
-/** History treats commas as separators between account labels. */
-function historyLabel(row: AccountAsset): string | undefined {
-  return row.eventLocationLabel?.includes(',') ? undefined : row.eventLocationLabel ?? undefined;
-}
-
 function eventsLabel(row: AccountAsset): string {
-  if (!historyLabel(row))
+  if (!row.eventLocationLabel)
     return t('history.pnl.cost_basis.view_location_events');
   return row.eventAsset ? t('history.pnl.cost_basis.view_events') : t('history.pnl.cost_basis.view_account_events');
 }
 
 function eventsRoute(row: AccountAsset): RouteLocationRaw {
   return buildCostBasisEventsRoute({
-    asset: row.eventAsset ?? undefined,
+    ...filter,
+    asset: row.eventAsset ?? filter?.asset,
     fromTimestamp: filter?.fromTimestamp,
     location: account.location,
-    locationLabel: historyLabel(row),
+    locationLabel: row.eventLocationLabel ?? undefined,
     toTimestamp: filter?.toTimestamp,
   });
 }

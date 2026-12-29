@@ -1,13 +1,16 @@
 import struct
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from functools import partial
+from json import dumps
+from threading import Event
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Final
 from unittest.mock import MagicMock, call, patch
 
 import pytest
 import requests
-from base58 import b58decode
+from base58 import b58decode, b58encode
 
 from rotkehlchen.accounting.structures.balance import Balance
 from rotkehlchen.api.websockets.typedefs import TransactionStatusStep
@@ -16,6 +19,10 @@ from rotkehlchen.assets.utils import get_or_create_solana_token, get_solana_toke
 from rotkehlchen.chain.evm.types import NodeName, WeightedNode
 from rotkehlchen.chain.mixins.rpc_nodes import RPCNode, SolanaNodeCapabilities
 from rotkehlchen.chain.solana.constants import SOLANA_V1_ACTIVATION_SLOT
+from rotkehlchen.chain.solana.decoding.constants import (
+    SPL_TOKEN_CLOSE_ACCOUNT_DISCRIMINATOR,
+    SPL_TOKEN_PROGRAM,
+)
 from rotkehlchen.chain.solana.rpc import (
     Client,
     MemcmpOpts,
@@ -37,7 +44,7 @@ from rotkehlchen.chain.solana.utils import (
     is_solana_token_nft,
 )
 from rotkehlchen.constants import DEFAULT_BALANCE_LABEL
-from rotkehlchen.constants.assets import A_SOL
+from rotkehlchen.constants.assets import A_SOL, A_WSOL
 from rotkehlchen.constants.misc import ONE, ZERO
 from rotkehlchen.db.cache import DBCacheDynamic
 from rotkehlchen.db.solanatx import DBSolanaTx
@@ -47,6 +54,7 @@ from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.externalapis.helius import HELIUS_RPC_NODE_NAME
 from rotkehlchen.fval import FVal
 from rotkehlchen.serialization.deserialize import deserialize_tx_signature
+from rotkehlchen.tests.utils.mock import MockResponse
 from rotkehlchen.types import Price, SolanaAddress, SupportedBlockchain, Timestamp, TokenKind
 from rotkehlchen.utils.misc import ts_now
 
@@ -67,14 +75,16 @@ def identifier_to_address(identifier: str) -> SolanaAddress:
     RemoteError('empty transaction', cause=FailureCause.BAD_DATA),
     DeserializationError('invalid transaction'),
 ])
+@pytest.mark.parametrize('solana_accounts', [[SolanaAddress(str(Pubkey.new_unique()))]])
 def test_pending_signature_retry_limit(
+        solana_accounts: list[SolanaAddress],
         solana_manager: SolanaManager,
         error: RemoteError | DeserializationError,
         caplog: pytest.LogCaptureFixture,
 ) -> None:
     """A missing newest transaction keeps appearing in discovery until the cursor advances."""
     transactions = solana_manager.transactions
-    address = SolanaAddress('updtkJ8HAhh3rSkBCd3p9Z1Q74yJW4rMhSbScRskDPM')
+    address = solana_accounts[0]
     missing, newer = Signature.new_unique(), Signature.new_unique()
     with (
         patch.object(transactions.node_inquirer, 'query_token_accounts_by_owner', return_value=[]),
@@ -109,11 +119,214 @@ def test_pending_signature_retry_limit(
         assert caplog.text.count(give_up_message) == 1
 
 
-def test_solana_sync_address_lock(solana_manager: SolanaManager) -> None:
+@pytest.mark.parametrize('solana_accounts', [[SolanaAddress(str(Pubkey.new_unique()))]])
+def test_partial_solana_range_retries_behind_cursor(
+        solana_manager: SolanaManager,
+        solana_accounts: list[SolanaAddress],
+) -> None:
+    """A range refetch can advance the same cursor used by incremental sync."""
+    transactions = solana_manager.transactions
+    address = solana_accounts[0]
+    newest, missing = [SolanaTransaction(
+        fee=0,
+        slot=slot,
+        success=True,
+        signature=Signature.new_unique(),
+        block_time=Timestamp(slot),
+        account_keys=[],
+        instructions=[],
+    ) for slot in (2, 1)]
+    with (
+        patch.object(transactions.node_inquirer, 'query_token_accounts_by_owner', return_value=[]),
+        patch.object(
+            transactions.node_inquirer,
+            'query_tx_signatures_for_address',
+            side_effect=[[newest.signature, missing.signature], [], []],
+        ) as discover,
+        patch.object(
+            transactions.node_inquirer,
+            'get_transaction_for_signature',
+            side_effect=[
+                (newest, {}),
+                RemoteError('offline', cause=FailureCause.NETWORK),
+                (missing, {}),
+            ],
+        ) as fetch,
+    ):
+        with pytest.raises(IncompleteTransactionsQuery, match='1 Solana transaction'):
+            transactions.query_transactions_in_range(address, Timestamp(0), Timestamp(3))
+
+        transactions.query_transactions_for_address(address)
+        transactions.query_transactions_for_address(address)
+        discover.assert_called_with(address=address, until=newest.signature)
+        assert fetch.call_args_list == [
+            call(newest.signature), call(missing.signature), call(missing.signature),
+        ]
+
+    with transactions.database.conn.read_ctx() as cursor:
+        assert transactions.database.get_dynamic_cache(
+            cursor=cursor, name=DBCacheDynamic.SOLANA_PENDING_SIGNATURES, address=address,
+        ) is None
+        assert transactions.dbtx.get_existing_signatures(
+            cursor, [newest.signature, missing.signature],
+        ) == {newest.signature, missing.signature}
+
+
+@pytest.mark.parametrize('solana_accounts', [[
+    SolanaAddress(str(Pubkey.new_unique())) for _ in range(2)
+]])
+def test_shared_solana_pending_queue(
+        solana_manager: SolanaManager,
+        solana_accounts: list[SolanaAddress],
+) -> None:
+    """A range query finishing last must preserve another owner's pending signatures."""
+    transactions = solana_manager.transactions
+    first, second = solana_accounts
+    ata = SolanaAddress(str(Pubkey.new_unique()))
+    old, missing, newest = [SolanaTransaction(
+        fee=0, slot=slot, success=True, signature=Signature.new_unique(),
+        block_time=Timestamp(slot), account_keys=[], instructions=[],
+    ) for slot in (1, 2, 3)]
+    with transactions.database.conn.write_ctx() as cursor:
+        cursor.executemany(
+            'INSERT INTO solana_ata_address_mappings(account, ata_address) VALUES (?, ?)',
+            [(wallet, ata) for wallet in solana_accounts],
+        )
+
+    started, resume = Event(), Event()
+
+    def discover(
+            address: SolanaAddress,
+            until: Signature | None,
+            **kwargs: object,
+    ) -> list[Signature]:
+        if address != ata or until == newest.signature:
+            return []
+        if 'before' in kwargs:
+            return [old.signature]
+        return [newest.signature, missing.signature, old.signature]
+
+    def fetch(signature: Signature) -> tuple[SolanaTransaction, dict]:
+        if signature == old.signature and not started.is_set():
+            started.set()
+            assert resume.wait(timeout=10)
+        if signature == missing.signature:
+            if not resume.is_set():
+                raise RemoteError('offline', cause=FailureCause.NETWORK)
+            return missing, {}
+        return (old if signature == old.signature else newest), {}
+
+    with (
+        patch.object(transactions.node_inquirer, 'query_token_accounts_by_owner', return_value=[]),
+        patch.object(
+            transactions.node_inquirer, 'query_tx_signatures_for_address', side_effect=discover,
+        ),
+        patch.object(
+            transactions.node_inquirer, 'get_transaction_for_signature', side_effect=fetch,
+        ) as rpc,
+        ThreadPoolExecutor(max_workers=1) as executor,
+    ):
+        query = executor.submit(
+            transactions.query_transactions_in_range, first, Timestamp(0), Timestamp(2),
+        )
+        try:
+            assert started.wait(timeout=10)
+            with pytest.raises(IncompleteTransactionsQuery):
+                transactions.query_transactions_for_address(second)
+        finally:
+            resume.set()
+        query.result(timeout=10)
+        rpc.reset_mock()
+        transactions.query_transactions_for_address(second)
+        rpc.assert_called_once_with(missing.signature)
+
+    with transactions.database.conn.read_ctx() as cursor:
+        assert transactions.database.get_dynamic_cache(
+            cursor=cursor, name=DBCacheDynamic.SOLANA_PENDING_SIGNATURES, address=ata,
+        ) is None
+        assert transactions.dbtx.get_existing_signatures(cursor, [missing.signature]) == {
+            missing.signature,
+        }
+
+
+@pytest.mark.parametrize('source', ['exhausted', 'range', 'backfill'])
+@pytest.mark.parametrize('solana_accounts', [[SolanaAddress(str(Pubkey.new_unique()))]])
+def test_solana_recovery_through_another_account(
+        solana_manager: SolanaManager,
+        solana_accounts: list[SolanaAddress],
+        source: str,
+) -> None:
+    """A later account can supply a transaction the first account could not retrieve."""
+    transactions = solana_manager.transactions
+    address = solana_accounts[0]
+    ata = SolanaAddress(str(Pubkey.new_unique()))
+    tx = SolanaTransaction(
+        signature=Signature.new_unique(), slot=2, block_time=Timestamp(2), fee=0,
+        success=True, account_keys=[address, ata], instructions=[],
+    )
+    with transactions.database.conn.write_ctx() as cursor:
+        cursor.execute(
+            'INSERT INTO solana_ata_address_mappings(account, ata_address) VALUES (?, ?)',
+            (address, ata),
+        )
+        if source == 'exhausted':
+            transactions.dbtx.add_transactions(cursor, [tx], relevant_address=ata)
+            transactions.database.set_dynamic_cache(
+                write_cursor=cursor, name=DBCacheDynamic.SOLANA_PENDING_SIGNATURES,
+                address=address, value=f'{tx.signature}:{MAX_SIGNATURE_FAILED_ATTEMPTS}',
+            )
+        elif source == 'backfill':
+            transactions.database.set_dynamic_cache(
+                write_cursor=cursor, name=DBCacheDynamic.SOLANA_TX_BACKFILL_FROM_SLOT,
+                address=address, value=1,
+            )
+
+    with (
+        patch.object(transactions.node_inquirer, 'query_token_accounts_by_owner', return_value=[]),
+        patch.object(
+            transactions.node_inquirer, 'query_tx_signatures_for_address',
+            return_value=[] if source == 'backfill' else [tx.signature],
+        ),
+        patch.object(
+            transactions.node_inquirer, 'query_tx_signature_pages_for_address',
+            return_value=[[tx.signature]],
+        ),
+        patch.object(
+            transactions.node_inquirer, 'get_transaction_for_signature',
+            side_effect=[RemoteError('offline', cause=FailureCause.NETWORK), (tx, {})],
+        ) as fetch,
+    ):
+        if source == 'range':
+            assert transactions.query_transactions_in_range(
+                address, Timestamp(0), Timestamp(3),
+            ).new_signatures == [tx.signature]
+        else:
+            transactions.query_transactions_for_address(address)
+        assert fetch.call_count == (0 if source == 'exhausted' else 2)
+
+    with transactions.database.conn.read_ctx() as cursor:
+        assert set(cursor.execute('SELECT address FROM solanatx_address_mappings')) == {
+            (address,), (ata,),
+        }
+        for account in (address, ata):
+            assert transactions.database.get_dynamic_cache(
+                cursor=cursor, name=DBCacheDynamic.SOLANA_PENDING_SIGNATURES, address=account,
+            ) is None
+        assert transactions.database.get_dynamic_cache(
+            cursor=cursor, name=DBCacheDynamic.SOLANA_TX_BACKFILL_FROM_SLOT, address=address,
+        ) is None
+
+
+@pytest.mark.parametrize('solana_accounts', [[
+    SolanaAddress(str(Pubkey.new_unique())) for _ in range(2)
+]])
+def test_solana_sync_address_lock(
+        solana_manager: SolanaManager,
+        solana_accounts: list[SolanaAddress],
+) -> None:
     """Hold the wallet lock across discovery and queue updates, releasing it on failure."""
     transactions = solana_manager.transactions
-    address = SolanaAddress('updtkJ8HAhh3rSkBCd3p9Z1Q74yJW4rMhSbScRskDPM')
-    other = SolanaAddress(str(Pubkey.new_unique()))
+    address, other = solana_accounts
 
     def discover(address: SolanaAddress, until: Signature | None) -> list[Signature]:
         assert transactions.address_tx_locks[address].locked()
@@ -243,6 +456,129 @@ def mock_solana_rpc_response(payload: Any) -> MagicMock:
     response.raise_for_status.return_value = None
     response.json.return_value = payload
     return response
+
+
+@pytest.mark.parametrize(('status', 'omitted', 'retries'), [
+    (503, 0, 0),
+    (429, 1, 1),
+    (200, 1, 0),
+])
+def test_helius_partial_batch_fallback(
+        solana_manager: SolanaManager,
+        status: int,
+        omitted: int,
+        retries: int,
+) -> None:
+    """Only signatures missing after the last committed Helius batch need an RPC request."""
+    transactions = solana_manager.transactions
+    address = SolanaAddress(str(Pubkey.new_unique()))
+    signatures = [Signature.new_unique() for _ in range(200)]
+    client = Client(endpoint='https://rpc.invalid', timeout=1)
+    first_batch = [{
+        'signature': str(sig), 'slot': 2, 'timestamp': 2, 'fee': 5000,
+        'instructions': [], 'accountData': [{'account': address}],
+    } for sig in signatures[:100 - omitted]]
+
+    def rpc_response(json: dict[str, Any], **kwargs: Any) -> MagicMock:
+        assert json['method'] == 'getTransaction'
+        return mock_solana_rpc_response({'result': {
+            'slot': 1, 'blockTime': 1, 'meta': {'fee': 5000},
+            'transaction': {
+                'signatures': [json['params'][0]],
+                'message': {'accountKeys': [address], 'instructions': []},
+            },
+        }})
+
+    with (
+        patch.object(transactions.helius, '_get_api_key', return_value='unused'),
+        patch('rotkehlchen.externalapis.helius.cancellable_sleep') as sleep,
+        patch('rotkehlchen.externalapis.helius.requests.post', side_effect=[
+            MockResponse(status_code=200, text=dumps(first_batch)),
+            *[MockResponse(status_code=status, text='[]')] * (1 + retries),
+        ]) as enhanced,
+        patch.object(client.session, 'post', side_effect=rpc_response) as rpc,
+        patch.object(
+            transactions.node_inquirer, 'query', side_effect=lambda method, **_: method(client),
+        ),
+    ):
+        fetched, errors = transactions.query_transactions_for_signatures(signatures, address)
+        assert transactions.query_transactions_for_signatures(signatures, address) == ([], set())
+
+    assert enhanced.call_count == 2 + retries
+    assert sleep.call_count == retries
+    assert rpc.call_count == 100 + omitted
+    assert [c.kwargs['json']['params'][0] for c in rpc.call_args_list] == [
+        str(sig) for sig in signatures[100 - omitted:]
+    ]
+    assert fetched == signatures
+    assert errors == set()
+    with transactions.database.conn.read_ctx() as cursor:
+        assert transactions.dbtx.get_existing_signatures(cursor, signatures) == set(signatures)
+
+
+@pytest.mark.parametrize('solana_accounts', [[SolanaAddress(str(Pubkey.new_unique()))]])
+def test_shared_solana_transactions_use_each_accounts_cursor(
+        solana_manager: SolanaManager,
+        solana_accounts: list[SolanaAddress],
+) -> None:
+    """A wallet and its ATAs share transaction data, but each needs its own pagination cursor."""
+    transactions = solana_manager.transactions
+    address = solana_accounts[0]
+    atas = [SolanaAddress(str(Pubkey.new_unique())) for _ in range(12)]
+    signatures = [str(Signature.new_unique()) for _ in range(3)]
+    client = Client(endpoint='https://rpc.invalid', timeout=1)
+    with transactions.database.conn.write_ctx() as cursor:
+        cursor.executemany(
+            'INSERT INTO solana_ata_address_mappings(account, ata_address) VALUES (?, ?)',
+            [(address, ata) for ata in atas],
+        )
+
+    def rpc_response(json: dict[str, Any], **kwargs: Any) -> MagicMock:
+        key, config = json['params']
+        if json['method'] == 'getTransaction':
+            slot = 3 - signatures.index(key)
+            return mock_solana_rpc_response({'result': {
+                'slot': slot, 'blockTime': slot, 'meta': {'fee': 5000},
+                'transaction': {
+                    'signatures': [key],
+                    'message': {'accountKeys': [address, *atas], 'instructions': []},
+                },
+            }})
+
+        assert json['method'] == 'getSignaturesForAddress'
+        if 'until' in config:
+            assert config['until'] == signatures[0]
+            page = []
+        elif 'before' in config:
+            assert config['before'] == signatures[1]
+            page = signatures[2:]
+        else:
+            page = signatures[:2]
+        return mock_solana_rpc_response({'result': [
+            {'signature': sig, 'slot': 3 - signatures.index(sig)} for sig in page
+        ]})
+
+    with (
+        patch('rotkehlchen.chain.solana.node_inquirer.SIGNATURES_PAGE_SIZE', 2),
+        patch.object(transactions.node_inquirer, 'query_token_accounts_by_owner', return_value=[]),
+        patch.object(client.session, 'post', side_effect=rpc_response) as rpc,
+        patch('rotkehlchen.externalapis.helius.requests.post') as enhanced,
+        patch.object(
+            transactions.node_inquirer, 'query', side_effect=lambda method, **_: method(client),
+        ),
+    ):
+        transactions.query_transactions_for_address(address)
+        assert rpc.call_count == 2 * (1 + len(atas)) + len(signatures)
+        rpc.reset_mock()
+        transactions.query_transactions_for_address(address)
+        assert rpc.call_count == 1 + len(atas)
+        assert {c.kwargs['json']['params'][0] for c in rpc.call_args_list} == {address, *atas}
+        enhanced.assert_not_called()
+
+    with transactions.database.conn.read_ctx() as cursor:
+        assert cursor.execute('SELECT COUNT(*) FROM solanatx_address_mappings').fetchone()[0] == (
+            (1 + len(atas)) * len(signatures)
+        )
 
 
 def test_vendored_solana_types() -> None:
@@ -388,6 +724,91 @@ def test_query_tx_with_closed_lookup_table(solana_inquirer: SolanaInquirer) -> N
         'pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ',
     ]
     assert len(tx.instructions) == 25
+
+
+@pytest.mark.parametrize('solana_accounts', [['399WCXP1i2V2VM5DvCz1U5jN8jE4U8cuor9W7h8ri3Wu']])
+@pytest.mark.parametrize(('amount', 'other_amount'), [
+    ('0', None), ('1000000000', None), (None, None), (None, '0'), (None, '1000000000'),
+    (False, None), (0.25, None),
+])
+def test_decode_wsol_close_from_saved_balances(
+        solana_manager: SolanaManager,
+        solana_accounts: list[SolanaAddress],
+        amount: str | bool | float | None,
+        other_amount: str | None,
+) -> None:
+    """Only an unknown opening balance needs a second RPC call when decoding from the DB."""
+    owner = solana_accounts[0]
+    client = Client(endpoint='http://example.invalid', timeout=1)
+    balances = [{
+        'accountIndex': 1,
+        'mint': 'So11111111111111111111111111111111111111112',
+        'owner': owner,
+        'uiTokenAmount': {} if amount is None else {'amount': amount},
+    }]
+    if other_amount is not None:
+        balances.append(dict(balances[0], accountIndex=3, uiTokenAmount={'amount': other_amount}))
+
+    meta: dict[str, Any] = {'fee': 5000, 'preTokenBalances': balances, 'postTokenBalances': []}
+    response = mock_solana_rpc_response({'result': {
+        'slot': 300000001,
+        'blockTime': 1735931000,
+        'transaction': {
+            'signatures': [str(signature := Signature.new_unique())],
+            'message': {
+                'accountKeys': [
+                    owner, 'ESMaZb2wUiMw85eeXR2SaeLWsYvbdohZzsNkyZiHyW9a', SPL_TOKEN_PROGRAM,
+                    '9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin',
+                ],
+                'instructions': [{
+                    'programIdIndex': 2,
+                    'accounts': [1, 0, 0],
+                    'data': b58encode(SPL_TOKEN_CLOSE_ACCOUNT_DISCRIMINATOR).decode(),
+                }],
+            },
+        },
+        'meta': meta,
+    }})
+    with (
+        patch.object(client.session, 'post', return_value=response),
+        patch.object(
+            solana_manager.node_inquirer, 'query', side_effect=lambda method, **_: method(client),
+        ) as query,
+    ):
+        if isinstance(amount, (bool, float)):
+            with pytest.raises(SerdeJSONError, match='Invalid solana token amount'):
+                solana_manager.transactions.get_or_create_transaction(signature, owner)
+            return
+
+        solana_manager.transactions.get_or_create_transaction(signature, owner)
+        query.side_effect = RemoteError('offline', cause=FailureCause.NETWORK)
+        decode = partial(
+            solana_manager.transactions_decoder.decode_and_get_transaction_hashes,
+            ignore_cache=False,
+            tx_hashes=[signature],
+        )
+        if amount is None:
+            with pytest.raises(RemoteError, match='offline'):
+                decode()
+            assert query.call_count == 2
+            query.side_effect = lambda method, **_: method(client)
+            for partial_balances in (balances, None):
+                meta['preTokenBalances'] = partial_balances
+                with pytest.raises(DeserializationError, match='Incomplete WSOL'):
+                    decode()
+
+            meta['preTokenBalances'] = balances
+            balances[0]['uiTokenAmount'] = {'amount': '1000000000'}
+            assert [(event.asset, event.amount) for event in decode()] == [
+                (A_SOL, FVal('0.000005')), (A_WSOL, ONE), (A_SOL, ONE),
+            ]
+            return
+
+        expected = [(A_SOL, FVal('0.000005'))]
+        if amount != '0':
+            expected.extend([(A_WSOL, ONE), (A_SOL, ONE)])
+        assert [(event.asset, event.amount) for event in decode()] == expected
+        query.assert_called_once()
 
 
 def test_query_tx_without_loaded_addresses_uses_lookup_table(
@@ -1172,7 +1593,14 @@ def test_archive_queries_prefer_helius(
         public_client.get_transaction.side_effect = SolanaRpcException('offline')
         with pytest.raises(RemoteError) as exc:
             solana_inquirer.get_transaction_for_signature(signature)
-        assert exc.value.cause == FailureCause.BAD_DATA
+        assert exc.value.cause == FailureCause.NETWORK
+
+        del solana_inquirer.rpc_mapping[public_node]
+        with patch.object(solana_inquirer, 'attempt_connect', return_value=(False, 'offline')):
+            for _ in range(2):  # initial connection failure and cached failure
+                with pytest.raises(RemoteError) as exc:
+                    solana_inquirer.get_transaction_for_signature(signature)
+                assert exc.value.cause == FailureCause.NETWORK
 
         helius_client.get_transaction.side_effect = SolanaRpcException('offline')
         with pytest.raises(RemoteError) as exc:

@@ -7,13 +7,120 @@ This changelog documents API changes, schema modifications, and other developer-
 Unreleased
 ==========
 
+NFT metadata retries
+--------------------
+
+``GET /api/1/nfts`` and ``GET /api/1/nfts/balances`` now include ``metadata_status`` on each NFT.
+Neither endpoint bypasses metadata backoff with ``ignore_cache=true``.
+Missing metadata and metadata that failed three consecutive times require an explicit
+``POST /api/1/nfts/metadata`` with the gallery identifier in ``identifier``.
+
+Event-based net value
+---------------------
+
+After liquidation, ``POST /api/1/balances/historical/current`` now returns HTTP 200
+with ``entries: []`` and ``has_history: true``. An account without processed history
+still returns HTTP 404 when no processing is pending.
+
+``POST /api/1/balances/historical/netvalue`` now includes the entire final second
+and returns ``liability_assets``, ``processing_stops`` and ``stale``. Set
+``changes_only: true`` to receive daily changes in absolute balances, with
+explicit zeros when holdings close. This mode excludes spam and collectible
+NFTs and preserves liquidity positions. Full balance maps remain the default.
+When present, ``debts`` contains outstanding principal from loans without debt tokens.
+Subtract it independently of the debt tokens in ``liability_assets``. The two
+balance series share timestamps and use the same full or changes-only format.
+The debt token classifier now covers Aave V2 and bridged Spark assets such as USDC.e.
+
+Daily cached prices
+-------------------
+
+``POST /api/1/assets/prices/historical`` accepts ``same_day: true`` with
+``only_cache_period`` to keep prices within each requested UTC day. This mode
+resolves special prices from cached components, including inverse fiat rates
+for crypto valuations, and omits unknown source assets.
+``POST /api/1/balances/historical/asset/prices`` accepts the same flag for
+cache-only reads and backfills, including conversions and underlying assets.
+With a daily interval it preserves the requested end time. Uniswap V2, Uniswap
+V3 and Slipstream use the closing block up to that cutoff, with prices keyed by
+UTC midnight. Both endpoints reuse cached position amounts for daily prices.
+
+Solana transaction refetches
+----------------------------
+
+A refetch for one Solana wallet now returns ``needs_decoding: true`` when it adds
+no new signatures but transactions for the wallet or its token accounts still
+need decoding in the requested interval. This also covers cached transactions
+discovered outside that interval when Solana pagination has no boundary.
+
+Bulk refetches count Solana transactions saved before a failure and list
+affected wallets under ``incomplete_addresses.solana`` in the response.
+
+EVM RPC timeout recovery
+------------------------
+
+EVM RPC nodes that time out now appear in ``cooling_down_nodes`` in periodic data.
+The node list reports ``last_error_kind`` as ``timeout``. Rotki keeps existing connections
+and retries the node on subsequent queries after a 30-second cooldown. Consecutive
+timeouts increase the cooldown up to five minutes. A successful query resets it.
+
+Kraken credential validation
+----------------------------
+
+``PUT`` and ``PATCH /api/1/exchanges`` return HTTP 409 with cause ``invalid_input``
+for empty or malformed base64 secrets for Kraken or Kraken Futures. Omit
+credentials that should remain unchanged. A rejected edit leaves both the
+active connection and its saved settings unchanged.
+
+Optional capital gains by holding period
+----------------------------------------
+
+Added ``holding_period_enabled`` (off by default), ``holding_period_length`` and
+``holding_period_unit`` to user settings. With the tax-free period disabled, users
+can split gains by acquisition date. The PnL summary adds ``breakdowns.by_holding_period``
+and the cost basis endpoint labels disposal lots. The corresponding CSV exports include
+the split only when enabled. Changing the threshold leaves existing cost basis intact.
+
+Matched bridge transfers of equivalent assets now carry the original acquisition
+dates and cost basis even when the split is off. Existing profiles recalculate from
+the first affected event. A transfer receipt without a known acquisition date is
+reported as ``unclassified`` when the split is on.
+
+Realized PnL spending
+---------------------
+
+Added ``spending`` to ``POST /api/1/history/events/pnl/summary``. Reports can now show
+asset quantities and historical values for filtered spends and fees separately from
+realized PnL. The ``priced`` and ``unpriced`` counts describe price coverage. Repayment
+quantities reflect the expense portion of the payment. Spending includes capitalized
+fiat and crypto swap fees at their value before fee adjustments.
+
+Realized PnL queries, summaries and exports require nonnegative validator indices that
+fit a signed 64-bit integer. They reject validator filters combined with
+transaction references, addresses or protocols other than ETH2. Data Issues accepts
+``pnl_event_filters`` with ``pnl_report_scope=true`` to trace issues for a filtered report.
+
+Lending balance reconciliation
+------------------------------
+
+Wallet reconciliation checks and current balance mismatch payloads can include
+``accrued_interest`` for Aave v3 and Spark Lend. The difference excludes this interest.
+The bucket field ``accrues_interest`` identifies these positions even before a check is saved.
+The wallet observation stores the reserve index from the balance query. Checks store the
+adjustment separately from the historical balance.
+
 EVM explorer CSV imports
 ------------------------
 
 Added ``POST /api/1/import/evm`` for one tracked ``address``, an ``evm_chain`` and repeated
 multipart ``files``. The result separates per-file row counts from parent lookups and
 reports failed, pending and protected transaction hashes. The ``evm_csv_import`` progress
-update reports the fetching and decoding phases.
+update reports the fetching and decoding phases. If the selected account is no longer
+tracked, the error message omits its address so it can be shown in privacy mode.
+
+When new EVM payments arrive, rotki preserves events with event-specific accounting
+rules and lists their transactions in ``protected_hashes`` on CSV import. It rejects a
+trace correction that would delete those events as part of removing a delegate call.
 
 Imported internal transactions use the existing ``evm_internal_transactions`` table with
 ``InternalTxSource.CSV`` (4). Negative trace IDs distinguish individual imported rows
@@ -269,6 +376,10 @@ to the applicable ``receive/reward`` rule.
 Automatic balance investigations
 --------------------------------
 
+Historical balance queries now set ``processing_required`` while balances are partially
+rebuilt, including after an interruption. Empty grouped snapshots and series return HTTP 200
+with that flag during this interval. A completed rebuild restores the usual empty-result behavior.
+
 Data issues can now include a ``balance_divergence`` attempt with the saved on-chain comparison.
 The latest comparison for each strategy is retained independently. The on-chain divergence
 endpoint accepts an optional ``issue_id`` for an exact comparison through the issue cutoff,
@@ -290,12 +401,21 @@ do not trigger a balance refresh or token detection. The
 ``current_balance_detection`` task now returns an object with the integer ``compared``
 instead of a boolean. Balance mismatch issues include the linked event group when available.
 
+Snapshot net worth
+------------------
+
+``GET /api/(version)/snapshots/(timestamp)`` can also return ``ignored_nft_tokens`` so the
+editor can apply the same NFT exclusions as the net value graph. The stored balances,
+CSV files and PATCH payload are unchanged.
+
 NFT price sources
 -----------------
 
 The NFT gallery and balances return ``price_source`` in place of the unreleased ``is_floor_price`` flag.
 Values are ``opensea_last_sale``, ``opensea_floor``, ``opensea`` for older quotes, or ``floor`` for CoinGecko.
 Manual prices, cached oracle prices and missing prices have a null source.
+
+``GET /api/1/nfts`` now respects valuation exclusions in the gallery, collection totals and free plan selection, matching NFT balances.
 
 Failing premium backups
 -----------------------
@@ -320,6 +440,7 @@ MCP accounting guidance
 * MCP ``info`` reports the active ``privacy_mode``, or null when unavailable. Accounting responses are withheld when the session changes during a request.
 * In strict mode, use ``block_ref`` from transaction inspection or divergence search for block comparisons. Block references expire on user or mode changes. Diagnostics omit log, trace and sequence indexes. Strict analytics reports relative sequence order within each loaded group.
 * Block comparisons include wallet events without a transaction reference, such as validator withdrawals, at the block timestamp.
+* ERC20 block comparisons keep the old and new contracts of an upgraded token separate to match the archive node's balance reads.
 * MCP accounting requests that time out return ``backend_timeout`` with the verified privacy mode.
 * Running and completed remediation tasks can be retrieved by ID after a temporary privacy settings failure. Changing users or privacy modes discards pending and completed tasks from the previous session.
 
@@ -458,6 +579,7 @@ Frontend Settings Moved To Their Own Resource
 ERC1155 Tokens
 --------------
 
+* Adding, editing or importing a Circles ERC1155 token on Gnosis preserves the 18 decimals used to decode its transfers. Other ERC1155 tokens still use whole units.
 * **Changed Endpoints**: ``PUT/PATCH /api/(version)/assets/all`` accept ``"erc1155"`` as ``token_kind``, with the same required ``collectible_id`` as ``"erc721"``. ``collectible_id`` is also returned for these tokens. An underlying token can't be of this kind. New ``"erc721"`` and ``"erc1155"`` tokens are rejected if ``collectible_id`` has leading zeros or exceeds 2^256-1. Existing ``"erc721"`` tokens with such an id can still be edited and imported.
 * **Not supported yet**: ``POST /api/(version)/wallet/transfer/token`` rejects ERC1155 tokens with a 400 error.
 * **Identifier**: ``eip155:<chain id>/erc1155:<contract address>/<token id>``.
@@ -488,7 +610,7 @@ Asset Queries Moved To Colibri
 
 * **Moved Endpoints**: ``POST /api/(version)/assets/all`` and ``POST /api/(version)/assets/search/levenshtein`` are now served only by colibri, as ``POST /assets/all`` and ``POST /assets/search/levenshtein``. ``PUT``, ``PATCH`` and ``DELETE`` on ``/api/(version)/assets/all`` stay where they were.
 * **Removed Endpoint**: ``POST /api/(version)/assets/search``. Use colibri's ``POST /assets/search/levenshtein``.
-* **New Endpoint**: ``POST /api/(version)/assets/details`` returns the details of the given asset identifiers. It exists for the MCP server.
+* **New Endpoint**: ``POST /api/(version)/assets/details`` returns one entry per matching asset for the MCP server. It preserves fiat start dates, token forks and null token names and symbols.
 * **New Endpoint**: ``POST /assets/spam/predict`` on colibri returns an advisory spam estimate for tokens.
 
 Assets Excluded From Valuation
@@ -514,12 +636,14 @@ Realized PnL and Historical Balances
 ------------------------------------
 
 * **New Endpoint**: ``POST /api/(version)/history/events/pnl`` returns the realized PnL of the events matching a filter.
+* ``num_unruled_events`` and its copy in ``report_readiness`` now use the recorded swap and basis-transfer pairings. A treatment on one leg no longer hides unrelated events in the same transaction. Both counts exclude events awaiting reprocessing, matching the report summary.
 * **New Endpoint**: ``POST /api/(version)/history/events/pnl/summary`` returns the totals, breakdowns, settings, rules and readiness shown in the PnL report. The ``unruled_event_groups`` list groups the events behind ``unruled_events_count`` by type, subtype and counterparty (up to 100 largest groups with up to 20 newest events each) and includes ``default_rule_count`` for the full type and subtype across counterparties before truncation.
 * **New Endpoint**: ``POST /api/(version)/history/events/pnl/export`` exports the PnL report. The event and lot CSVs include ``basis_status`` for provisional gains. The event CSV also includes ``unpriced_basis_amount`` and ``unpriced_basis_event_ids``.
 * **New Endpoint**: ``POST /api/(version)/history/events/cost_basis`` returns the cost basis saved for the given events.
 * **New Endpoint**: ``POST /api/(version)/balances/historical/assets`` lists every asset an account ever had a positive balance in.
 * **New Endpoint**: ``POST /api/(version)/balances/historical/events`` returns the balances after each of the given events.
 * **New Endpoint**: ``GET /api/(version)/balances/historical/reconciliation`` reports which derived balances agree with the observed ones, and why the others don't.
+* Historical balances and reconciliation now report ``rebasing_token`` and link to the corresponding data issue when a rebasing balance cannot be verified. Missing cost basis details also link to this issue when the stop explains a shortfall.
 * **New Setting**: ``negative_balance_dust_threshold``, the largest shortfall that is treated as dust instead of a negative balance.
 * **Changed Endpoints**: History-event queries, exports, deletion and group positioning accept ``inclusive_end_second``, which includes all of the second given in ``to_timestamp``.
 

@@ -1,9 +1,10 @@
 import type { RouteLocationRaw } from 'vue-router';
 import { type MessageKey, msg } from '@/message-key';
+import { locationLabelQuery } from '@/modules/core/table/route';
 import { OverlayMode } from '@/modules/history/balances/use-accounting-overlay';
 import { HistoryEventFilterKeys } from '@/modules/history/events/history-event-filter-keys';
 import { formatUtcMonth } from '@/modules/history/pnl/pnl-period';
-import { type PnlBreakdownRow, type PnlBreakdowns, PnlEventCategory } from '@/modules/history/pnl/types';
+import { type PnlBreakdownRow, type PnlBreakdowns, PnlEventCategory, type PnlSummaryFilter } from '@/modules/history/pnl/types';
 
 export const PnlBreakdownTab = {
   ASSET: 'asset',
@@ -16,7 +17,7 @@ export type PnlBreakdownTab = typeof PnlBreakdownTab[keyof typeof PnlBreakdownTa
 
 export interface BreakdownTabConfig {
   columnLabelKey: MessageKey;
-  field: Exclude<keyof PnlBreakdowns, 'byAccount'>;
+  field: Exclude<keyof PnlBreakdowns, 'byAccount' | 'byHoldingPeriod'>;
   tab: PnlBreakdownTab;
   tabLabelKey: MessageKey;
   testId: string;
@@ -192,14 +193,9 @@ export function formatMonthKey(monthKey: string, locale?: string): string {
   });
 }
 
-export interface CostBasisEventsRouteOptions {
-  asset?: string;
+export interface CostBasisEventsRouteOptions extends PnlSummaryFilter {
   eventSubtype?: string;
-  eventTypes?: string[];
-  fromTimestamp?: number;
-  location?: string;
   locationLabel?: string;
-  toTimestamp?: number;
 }
 
 /**
@@ -212,9 +208,13 @@ export function buildCostBasisEventsRoute({
   fromTimestamp,
   location,
   locationLabel,
+  locationLabels,
   toTimestamp,
+  ...events
 }: CostBasisEventsRouteOptions): RouteLocationRaw {
   const query: Record<string, string | string[]> = {
+    ...events,
+    ...locationLabelQuery(locationLabel ?? locationLabels),
     overlay: OverlayMode.COST_BASIS,
   };
 
@@ -228,8 +228,6 @@ export function buildCostBasisEventsRoute({
     query[HistoryEventFilterKeys.ASSET] = asset;
   if (location !== undefined)
     query[HistoryEventFilterKeys.LOCATION] = location;
-  if (locationLabel)
-    query.locationLabels = locationLabel;
   if (eventTypes !== undefined)
     query[HistoryEventFilterKeys.EVENT_TYPE] = eventTypes;
   if (eventSubtype !== undefined)
@@ -241,11 +239,9 @@ export function buildCostBasisEventsRoute({
   };
 }
 
-export interface BreakdownInspectRouteOptions {
-  fromTimestamp?: number;
+export interface BreakdownInspectRouteOptions extends PnlSummaryFilter {
   rowKey: string;
   tab: PnlBreakdownTab;
-  toTimestamp?: number;
 }
 
 function resolveInspectTimestamps({
@@ -263,7 +259,7 @@ function resolveInspectTimestamps({
 
   const clampedStart = fromTimestamp !== undefined ? Math.max(monthRange.start, fromTimestamp) : monthRange.start;
   const clampedEnd = toTimestamp !== undefined ? Math.min(monthRange.end, toTimestamp) : monthRange.end;
-  return clampedStart < clampedEnd
+  return clampedStart <= clampedEnd
     ? { end: clampedEnd, start: clampedStart }
     : monthRange;
 }
@@ -272,13 +268,14 @@ function resolveInspectTimestamps({
  * Builds the `/history/events/` route location for a breakdown row with matching period and slice filters.
  */
 export function buildBreakdownInspectRoute(options: BreakdownInspectRouteOptions): RouteLocationRaw {
-  const { rowKey, tab } = options;
+  const { rowKey, tab, ...filter } = options;
   const { end, start } = resolveInspectTimestamps(options);
 
   return buildCostBasisEventsRoute({
-    asset: tab === PnlBreakdownTab.ASSET ? rowKey : undefined,
+    ...filter,
+    asset: tab === PnlBreakdownTab.ASSET ? rowKey : filter.asset,
     fromTimestamp: start,
-    location: tab === PnlBreakdownTab.LOCATION ? rowKey : undefined,
+    location: tab === PnlBreakdownTab.LOCATION ? rowKey : filter.location,
     toTimestamp: end,
   });
 }

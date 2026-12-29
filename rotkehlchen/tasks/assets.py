@@ -1,11 +1,13 @@
 import logging
 from collections import defaultdict
+from itertools import groupby
 from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple
 
 from rotkehlchen.api.websockets.typedefs import UserMessageEntry, WSMessageType
 from rotkehlchen.assets.asset import Asset, EvmToken, UnderlyingToken
 from rotkehlchen.assets.resolver import AssetResolver
 from rotkehlchen.assets.spam_assets import is_spam_contract
+from rotkehlchen.assets.types import AssetFlag
 from rotkehlchen.assets.utils import (
     TokenEncounterInfo,
     check_if_spam_token,
@@ -32,6 +34,7 @@ from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V3
 from rotkehlchen.chain.evm.decoding.aave.v3.constants import (
     AAVE_V3_DATA_PROVIDER as AAVE_V3_DATA_PROVIDER_EVM,
 )
+from rotkehlchen.chain.evm.decoding.aave.v3.interest import variable_debt_flag
 from rotkehlchen.chain.evm.decoding.spark.constants import CPT_SPARK
 from rotkehlchen.chain.evm.tokens import query_erc1155_balances, query_owned_erc721_tokens
 from rotkehlchen.chain.evm.types import string_to_evm_address
@@ -53,24 +56,35 @@ from rotkehlchen.chain.scroll.modules.aave.v3.constants import (
     AAVE_V3_DATA_PROVIDER as AAVE_V3_DATA_PROVIDER_SCRL,
 )
 from rotkehlchen.constants.misc import ONE, ZERO
+from rotkehlchen.constants.resolver import tokenid_to_collectible_id
 from rotkehlchen.db.cache import DBCacheDynamic, DBCacheStatic
 from rotkehlchen.db.constants import (
     CHAIN_EVENT_FIELDS,
     HISTORY_BASE_ENTRY_FIELDS,
+    HISTORY_MAPPING_KEY_STATE,
+    HistoryMappingState,
 )
 from rotkehlchen.db.evmtx import DBEvmTx
 from rotkehlchen.db.filtering import EVENTS_WITH_COUNTERPARTY_JOIN
 from rotkehlchen.db.settings import CachedSettings
 from rotkehlchen.errors.asset import UnknownAsset, WrongAssetType
-from rotkehlchen.errors.misc import NotERC20Conformant, RemoteError
+from rotkehlchen.errors.misc import (
+    NotERC20Conformant,
+    NotERC721Conformant,
+    RemoteError,
+    TokenQueryFailed,
+)
 from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.globaldb.cache import (
     globaldb_general_cache_exists,
 )
 from rotkehlchen.globaldb.handler import GlobalDBHandler
+from rotkehlchen.history.events.structures.auto_notes import TRANSFER_VERBS
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.history.events.structures.types import (
     EventDirection,
+    HistoryEventSubType,
+    HistoryEventType,
 )
 from rotkehlchen.locations.chains import (
     EVM_LOCATIONS,
@@ -92,7 +106,7 @@ from rotkehlchen.user_messages import LocalDbProblem
 from rotkehlchen.utils.misc import get_chunks, ts_now, ts_sec_to_ms
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterator, Sequence
     from threading import Semaphore
 
     from rotkehlchen.chain.aggregator import ChainsAggregator
@@ -101,6 +115,14 @@ if TYPE_CHECKING:
     from rotkehlchen.db.drivers.sqlite import DBCursor
     from rotkehlchen.externalapis.coingecko import Coingecko
     from rotkehlchen.types import ChecksumEvmAddress, EVMTxHash
+
+
+# Positional flags for PoolDataProvider.getReserveTokensAddresses: aToken, stableDebt, variableDebt
+LENDING_RESERVE_TOKEN_FLAGS: Final = (
+    AssetFlag.ACCRUING_INTEREST_SUPPLY,
+    AssetFlag.UNSUPPORTED_INTEREST,
+    AssetFlag.ACCRUING_INTEREST_DEBT,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -338,8 +360,30 @@ def _batch_query_properties(
     }
 
 
+def update_nft_transfer_notes(database: DBHandler, identifier: str, name: str) -> None:
+    """Replace only the original transfer text, preserving protocol notes and user edits."""
+    collectible_id = tokenid_to_collectible_id(identifier)
+    amount = "amount || ' ' || " if '/erc1155:' in identifier else ''
+    with database.user_write() as cursor:
+        cursor.executemany(
+            'UPDATE history_events AS h SET notes=REPLACE(notes, asset, ?) '
+            'WHERE asset=? AND type=? AND NOT EXISTS (SELECT 1 FROM history_events_mappings '
+            'WHERE parent_identifier=h.identifier AND name=? AND value=?) '
+            'AND notes=(SELECT ? || ' + amount + "asset || ' with id ' || ? || ' from ' || "
+            "CASE WHEN ? THEN location_label || ' to ' || COALESCE(counterparty, address) "
+            "ELSE COALESCE(counterparty, address) || ' to ' || location_label END "
+            'FROM chain_events_info WHERE identifier=h.identifier)',
+            [(
+                name or 'ERC721 token', identifier, event_type.serialize(),
+                HISTORY_MAPPING_KEY_STATE, HistoryMappingState.CUSTOMIZED.serialize_for_db(),
+                f'{verb} ', collectible_id,
+                event_type in (HistoryEventType.SPEND, HistoryEventType.TRANSFER),
+            ) for event_type, verb in TRANSFER_VERBS.items()],
+        )
+
+
 class TokenMissingDetails(NamedTuple):
-    """An erc20 token missing its details, with the (name, symbol, decimals) it has saved"""
+    """An EVM token missing its details, with the (name, symbol, decimals) it has saved"""
     identifier: str
     chain_id: ChainID
     address: ChecksumEvmAddress
@@ -350,7 +394,7 @@ def _get_tokens_missing_details(
         chain_id: ChainID,
         after_identifier: str,
 ) -> list[TokenMissingDetails]:
-    """Get up to TOKEN_DETAILS_RETRY_BATCH_SIZE erc20 tokens of the given chain whose name is
+    """Get up to TOKEN_DETAILS_RETRY_BATCH_SIZE EVM tokens of the given chain whose name is
     their identifier, which is what is saved when the details could not be queried, or NULL,
     which older versions saved when repairing them failed. Both show the identifier as name.
     Spam tokens are skipped. Tokens are returned ordered by identifier, starting after the
@@ -368,10 +412,13 @@ def _get_tokens_missing_details(
                 'assets AS A JOIN evm_tokens AS B ON A.identifier=B.identifier LEFT JOIN '
                 'common_asset_details AS C ON C.identifier=A.identifier '
                 'WHERE (A.name IS NULL OR A.name=A.identifier) '
-                'AND B.token_kind=? AND B.protocol IS NOT ? AND A.identifier>? '
+                "AND (B.token_kind=? OR (B.token_kind IN (?, ?) AND A.identifier LIKE '%/%/%' "
+                'AND A.name=A.identifier)) AND B.protocol IS NOT ? AND A.identifier>? '
                 'AND B.chain=? ORDER BY A.identifier LIMIT ?',
                 (
                     TokenKind.ERC20.serialize_for_db(),
+                    TokenKind.ERC721.serialize_for_db(),
+                    TokenKind.ERC1155.serialize_for_db(),
                     SPAM_PROTOCOL,
                     after_identifier,
                     chain_id.serialize_for_db(),
@@ -422,6 +469,7 @@ def _save_found_token_details(
     change and the warning counts them. Otherwise it could write events made with the old
     decimals after the check, and the user would not be warned about them.
     """
+    is_nft = tokenid_to_collectible_id(token.identifier) is not None
     if 'name' not in info:
         info = {**info, 'name': name_for_answered_token(
             symbol=info.get('symbol') or token.saved[1],
@@ -443,13 +491,15 @@ def _save_found_token_details(
                 if prop in info:
                     write_cursor.execute(query, (info[prop], token.identifier))
 
-            if 'decimals' not in info:
+            if 'decimals' not in info and not is_nft:
                 mark_token_without_decimals(write_cursor, token.identifier)
 
         AssetResolver.clean_memory_cache(token.identifier)  # so the token is loaded from the DB
         log.debug('Saved the queried details of token %s: %s', token.identifier, info)
         # TODO: confirm whether a warning or only a log line
-        if 'decimals' in info and info['decimals'] != token.saved[2]:
+        if is_nft:
+            update_nft_transfer_notes(database, token.identifier, info['name'])
+        elif 'decimals' in info and info['decimals'] != token.saved[2]:
             _warn_decimals_change(database=database, token=token, info=info)
 
 
@@ -488,6 +538,17 @@ def _query_tokens_one_by_one(
     return infos, answered, queried, failed_in_row
 
 
+def _token_detail_batches(
+        tokens: list[TokenMissingDetails],
+) -> Iterator[tuple[bool, list[TokenMissingDetails]]]:
+    """Keep cursor order, batching ERC20 calls and querying each NFT collection separately."""
+    for is_nft, group in groupby(
+        tokens, key=lambda x: tokenid_to_collectible_id(x.identifier) is not None,
+    ):
+        for chunk in get_chunks(list(group), 1 if is_nft else TOKEN_DETAILS_RETRY_CHUNK_SIZE):
+            yield is_nft, chunk
+
+
 def _retry_chain_token_details(
         database: DBHandler,
         chain_id: ChainID,
@@ -504,7 +565,30 @@ def _retry_chain_token_details(
     Returns the number of tokens that were queried, which are always the first ones.
     """
     failed_in_row, queried = 0, 0
-    for chunk in get_chunks(tokens, TOKEN_DETAILS_RETRY_CHUNK_SIZE):
+    for is_nft, chunk in _token_detail_batches(tokens):
+        if is_nft:
+            queried += 1
+            nft = chunk[0]
+            try:
+                metadata = node_inquirer.get_erc721_contract_info(nft.address)
+            except TokenQueryFailed as e:
+                log.warning('Failed to query NFT details for %s due to %s', nft.identifier, e)
+                failed_in_row += 1
+                if failed_in_row == TOKEN_DETAILS_RETRY_MAX_FAILED_QUERIES:
+                    break
+                continue
+            except NotERC721Conformant:
+                metadata = {}  # an answered contract without name or symbol is final
+
+            failed_in_row = 0
+            _save_found_token_details(
+                database=database,
+                decoding_lock=decoding_lock,
+                token=nft,
+                info={key: value for key, value in metadata.items() if value},
+            )
+            continue
+
         try:
             infos = node_inquirer.get_multiple_erc20_contracts_info([x.address for x in chunk])
         except RemoteError as e:
@@ -540,7 +624,7 @@ def _retry_chain_token_details(
 
 
 def retry_missing_token_details(chains_aggregator: ChainsAggregator) -> None:
-    """Query again the details of erc20 tokens saved with their identifier or NULL as name,
+    """Query again the details of EVM tokens saved with their identifier or NULL as name,
     which is what is saved when their details could not be queried, and fill them in. The
     transactions of the tokens are not redecoded.
 
@@ -684,18 +768,27 @@ def _update_lending_protocol_underlying_assets(
             log.error(f'Failed to query {protocol} reserve tokens addresses due to {e!s}')
             continue
 
-        # map debt tokens to underlying tokens. Underlying tokens have more than 1 debt token
-        reserve_to_underlying = {}
+        # map reserve tokens to underlying tokens and their positional asset flag
+        reserve_to_underlying: dict[ChecksumEvmAddress, ChecksumEvmAddress] = {}
+        reserve_to_flag: dict[ChecksumEvmAddress, AssetFlag] = {}
         for underlying_token_address, tokens_raw in zip(underlying_tokens, reserve_tokens_raw, strict=False):  # noqa: E501
-            for reserve in data_provider.decode(
-                method_name='getReserveTokensAddresses',
-                arguments=[underlying_token_address],
-                result=tokens_raw,
+            for reserve, flag in zip(
+                data_provider.decode(
+                    method_name='getReserveTokensAddresses',
+                    arguments=[underlying_token_address],
+                    result=tokens_raw,
+                ),
+                LENDING_RESERVE_TOKEN_FLAGS,
+                strict=True,
             ):
                 if (deserialized_reserve := deserialize_evm_address(reserve)) != ZERO_ADDRESS:
                     if deserialized_reserve in reserve_to_underlying:
                         continue  # the same token can appear multiple times
                     reserve_to_underlying[deserialized_reserve] = underlying_token_address
+                    reserve_to_flag[deserialized_reserve] = (
+                        variable_debt_flag(chain_id, underlying_token_address)
+                        if flag == AssetFlag.ACCRUING_INTEREST_DEBT else flag
+                    )
 
         # check the missing tokens and query their properties
         missing_tokens = _find_missing_tokens(reserve_to_underlying, node_inquirer.chain_id)
@@ -718,7 +811,7 @@ def _update_lending_protocol_underlying_assets(
                 # will first ensure that both underlying and reserve tokens info is added,
                 # then the mapping is saved. This order is necessary due to its FK relationship
                 # Here we provide name, symbol and decimals since we have queried them previously
-                get_or_create_evm_token(
+                token = get_or_create_evm_token(
                     userdb=node_inquirer.database,
                     evm_address=reserve_address,
                     chain_id=chain_id,
@@ -729,6 +822,11 @@ def _update_lending_protocol_underlying_assets(
                     name=name,
                     decimals=decimals,
                     encounter=encounter,
+                )
+                GlobalDBHandler.set_asset_flag(
+                    identifier=token.identifier,
+                    flag=reserve_to_flag[reserve_address],
+                    enabled=True,
                 )
             except DeserializationError as e:
                 log.error(
@@ -922,12 +1020,22 @@ def detect_tokens_from_decoded_events(
         candidates: defaultdict[ChecksumEvmAddress, set[str]] = defaultdict(set)
         needs_sender_check: list[tuple[ChecksumEvmAddress, str, EVMTxHash]] = []
         for event in events:
+            if event.maybe_get_direction() == EventDirection.IN:
+                recipient = event.location_label
+            elif (
+                event.event_type == HistoryEventType.TRANSFER and
+                event.event_subtype == HistoryEventSubType.NONE and
+                '/erc1155:' in event.asset.identifier
+            ):
+                recipient = event.address
+            else:
+                continue
+
             if (
-                event.location_label is None or
-                (address := string_to_evm_address(event.location_label)) not in tracked_accounts or
-                (disabled is not None and event.location_label in disabled) or
-                event.asset.identifier in ignored_asset_ids or
-                event.maybe_get_direction() != EventDirection.IN
+                recipient is None or
+                (address := string_to_evm_address(recipient)) not in tracked_accounts or
+                (disabled is not None and address in disabled) or
+                event.asset.identifier in ignored_asset_ids
             ):
                 continue
 

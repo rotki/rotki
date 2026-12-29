@@ -1,10 +1,8 @@
 import type { APIRequestContext } from '@playwright/test';
 import { createConsola } from 'consola';
-import { backendUrl } from '../../../playwright.config';
-import { MOCK_RPC_PORT } from './constants';
+import { backendUrl, mockRpcUrl } from '../../../playwright.config';
 
 const logger = createConsola({ defaults: { tag: 'rpc-mock' } });
-const mockRpcUrl = `http://127.0.0.1:${MOCK_RPC_PORT}`;
 
 interface RpcNode {
   identifier: number;
@@ -80,12 +78,10 @@ async function apiConfigureSubstrateRpcMock(
     data: { settings: { [settingKey]: mockRpcUrl } },
   });
 
-  if (response.ok()) {
-    logger.info(`Configured ${blockchain} to use mock RPC at ${mockRpcUrl}`);
-  }
-  else {
-    logger.error(`Failed to set ${settingKey} for ${blockchain}: ${response.status()}`);
-  }
+  if (!response.ok())
+    throw new Error(`Failed to set ${settingKey} for ${blockchain}: ${response.status()}`);
+
+  logger.info(`Configured ${blockchain} to use mock RPC at ${mockRpcUrl}`);
 }
 
 /**

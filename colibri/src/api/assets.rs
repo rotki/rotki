@@ -1,11 +1,13 @@
-use std::collections::{BinaryHeap, HashMap, HashSet};
+mod listing;
+mod search;
+use search::{is_hyperliquid_token_address, SearchResultEntry};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::{extract::Json, extract::State, http::StatusCode, response::IntoResponse};
-use rusqlite::types::Value;
+
 use serde::Serialize;
-use serde_json::{json, Map as JsonMap, Value as JsonValue};
-use strsim::levenshtein;
+use serde_json::Value as JsonValue;
 
 use crate::api::schemas::assets::{
     AssetsAllRequest, AssetsIdentifier, AssetsLevenshteinSearch, IgnoredAssetsHandling,
@@ -14,24 +16,13 @@ use crate::api::schemas::assets::{
 use crate::api::utils::ApiResponse;
 use crate::api::AppState;
 use crate::blockchain::utils::{is_valid_solana_address, to_checksum_address};
-use crate::blockchain::SupportedBlockchain;
-use crate::database::sql_utils::escape_like_pattern;
 use crate::database::user_db::{NftData, ReceiptContextRequest};
 use crate::globaldb::{AssetMappings, CollectionInfo};
 use crate::spam_detection::{predict_spam, SpamPrediction, SpamRecord};
-use crate::types::{AssetType, ChainID, TokenKind};
+use crate::types::{AssetType, ChainID};
 
 /// Maximum number of tokens accepted in one spam prediction request.
 const MAX_SPAM_PREDICTION_BATCH_SIZE: usize = 100;
-
-const SQLITE_SAFE_VARIABLE_LIMIT: usize = 900;
-const MAX_LEV_DISTANCE: usize = 100;
-/// Upper bound on the capacity reserved up front for the ranked results.
-///
-/// `limit` comes straight from the request, so reserving `limit + 1` slots let a caller ask for an
-/// allocation large enough to abort the process. The heap still holds up to `limit` entries; past
-/// this size it grows with the results actually found, which the database bounds.
-const MAX_PREALLOCATED_RESULTS: usize = 256;
 
 #[derive(Serialize)]
 #[serde(untagged)]
@@ -73,7 +64,7 @@ pub async fn get_assets_mappings(
     // Query NFTs from user database
     let nft_mappings = {
         let userdb = state.userdb.read().await;
-        match userdb.get_nft_mappings(payload.identifiers.clone()).await {
+        match userdb.get_nft_mappings(payload.identifiers).await {
             Ok(mappings) => mappings,
             Err(e) => {
                 log::error!("Failed to query NFT mappings: {}", e);
@@ -111,116 +102,6 @@ pub async fn get_assets_mappings(
     )
 }
 
-#[derive(Serialize)]
-struct SearchResultEntry {
-    identifier: String,
-    name: Option<String>,
-    symbol: Option<String>,
-    asset_type: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    evm_chain: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    custom_asset_type: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    collection_name: Option<String>,
-}
-
-struct RankedSearchResult {
-    lev_distance: usize,
-    is_fiat: bool,
-    is_native: bool,
-    entry: SearchResultEntry,
-}
-
-impl PartialEq for RankedSearchResult {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == std::cmp::Ordering::Equal
-    }
-}
-
-impl Eq for RankedSearchResult {}
-
-impl PartialOrd for RankedSearchResult {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-// Max-heap ordering: "greater" = worse result, so the heap's top is always the
-// worst item among the current top-K candidates. When a better item arrives we
-// evict the worst and insert the new one.
-impl Ord for RankedSearchResult {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        let self_key = (
-            u8::from(!self.is_fiat),
-            u8::from(!self.is_native),
-            self.lev_distance,
-        );
-        let other_key = (
-            u8::from(!other.is_fiat),
-            u8::from(!other.is_native),
-            other.lev_distance,
-        );
-        self_key.cmp(&other_key)
-    }
-}
-
-/// A heap for at most `limit` ranked results, with room for one extra entry while one is replaced.
-fn search_heap(limit: usize) -> BinaryHeap<RankedSearchResult> {
-    BinaryHeap::with_capacity(limit.saturating_add(1).min(MAX_PREALLOCATED_RESULTS))
-}
-
-fn push_to_bounded_heap(
-    heap: &mut BinaryHeap<RankedSearchResult>,
-    item: RankedSearchResult,
-    limit: usize,
-) {
-    if heap.len() < limit {
-        heap.push(item);
-    } else if let Some(worst) = heap.peek() {
-        if item < *worst {
-            heap.pop();
-            heap.push(item);
-        }
-    }
-}
-
-fn is_hex_address(address: &str) -> bool {
-    address.starts_with("0x") || address.starts_with("0X")
-}
-
-fn is_hyperliquid_token_address(address: &str) -> bool {
-    address
-        .strip_prefix("0x")
-        .or_else(|| address.strip_prefix("0X"))
-        .is_some_and(|value| {
-            value.len() == 32 && value.chars().all(|char| char.is_ascii_hexdigit())
-        })
-}
-
-fn is_native_token(identifier: &str) -> bool {
-    [
-        SupportedBlockchain::Bitcoin,
-        SupportedBlockchain::BitcoinCash,
-        SupportedBlockchain::EthereumBeaconchain,
-        SupportedBlockchain::Kusama,
-        SupportedBlockchain::Polkadot,
-        SupportedBlockchain::Solana,
-        SupportedBlockchain::ZksyncLite,
-        SupportedBlockchain::ArbitrumOne,
-        SupportedBlockchain::Avalanche,
-        SupportedBlockchain::Base,
-        SupportedBlockchain::BinanceSc,
-        SupportedBlockchain::Ethereum,
-        SupportedBlockchain::Gnosis,
-        SupportedBlockchain::Optimism,
-        SupportedBlockchain::PolygonPos,
-        SupportedBlockchain::Scroll,
-    ]
-    .iter()
-    .any(|blockchain| blockchain.native_token_id() == identifier)
-}
-
 pub async fn search_assets_levenshtein(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<AssetsLevenshteinSearch>,
@@ -242,39 +123,6 @@ pub async fn search_assets_levenshtein(
         );
     }
 
-    let (ignored_assets, treat_eth2_as_eth) = {
-        let userdb = state.userdb.read().await;
-        (
-            userdb.get_ignored_assets(false).await.unwrap_or_default(),
-            userdb
-                .get_setting_bool("treat_eth2_as_eth", true)
-                .await
-                .unwrap_or(true),
-        )
-    };
-
-    let filter_chain = payload.evm_chain.as_deref().and_then(|name| {
-        // Evmlike chains (zksync lite) have no tokens of their own since they
-        // use the L1 tokens, so search as if on ethereum
-        if name == "zksync_lite" {
-            Some(ChainID::Ethereum)
-        } else {
-            ChainID::from_name(name)
-        }
-    });
-    let asset_type_db = payload
-        .asset_type
-        .as_deref()
-        .and_then(AssetType::from_name)
-        .map(AssetType::serialize_for_db);
-    let mut native_token_id = filter_chain
-        .and_then(|c| SupportedBlockchain::from_chain_id(c as u64))
-        .map(|c| c.native_token_id().to_string());
-    if payload.asset_type.as_deref() == Some("solana token") {
-        native_token_id = Some(SupportedBlockchain::Solana.native_token_id().to_string());
-    }
-
-    let search_needle = substring_search.as_deref().unwrap_or_default();
     let limit = payload.limit;
     if limit == 0 {
         return (
@@ -286,323 +134,65 @@ pub async fn search_assets_levenshtein(
         );
     }
 
-    // Skipped entirely when only nfts are wanted: the two searches are independent, so there is no
-    // reason to scan the globaldb for results that would all be discarded.
-    let assets_result: Result<BinaryHeap<RankedSearchResult>, rusqlite::Error> = if payload
-        .nft_handling
-        == NftHandling::ShowOnly
-    {
-        Ok(search_heap(limit))
+    let (ignored_assets, treat_eth2_as_eth) = if payload.nft_handling == NftHandling::ShowOnly {
+        (HashSet::new(), false)
     } else {
-        async {
-            let conn_guard = state.globaldb.conn.lock().await;
-
-            // Step 1: find candidate identifiers with a minimal scan — no extra JOINs,
-            // no LOWER() (SQLite LIKE is already case-insensitive for ASCII).
-            let candidate_ids: Vec<String> = if has_substring {
-                let like_value = format!("%{}%", escape_like_pattern(search_needle));
-                let mut stmt = conn_guard.prepare(
-                    "SELECT identifier FROM assets WHERE name LIKE ? ESCAPE '\\'
-                 UNION
-                 SELECT identifier FROM common_asset_details WHERE symbol LIKE ? ESCAPE '\\'",
-                )?;
-                let mut rows = stmt.query(rusqlite::params![like_value, like_value])?;
-                let mut ids = Vec::new();
-                while let Some(row) = rows.next()? {
-                    ids.push(row.get::<_, String>(0)?);
-                }
-                ids
-            } else {
-                // Address-only: direct lookup in the appropriate token table.
-                let address = payload.address.as_ref().unwrap(); // safe: validated above
-                let query = if is_hyperliquid_token_address(address) {
-                    "SELECT identifier FROM hyperliquid_tokens WHERE address = ?"
-                } else if is_hex_address(address) {
-                    "SELECT identifier FROM evm_tokens WHERE address = ?"
-                } else {
-                    "SELECT identifier FROM solana_tokens WHERE address = ?"
-                };
-                let mut stmt = conn_guard.prepare(query)?;
-                let normalized_address =
-                    is_hyperliquid_token_address(address).then(|| address.to_ascii_lowercase());
-                let mut rows = stmt.query(rusqlite::params![normalized_address
-                    .as_deref()
-                    .unwrap_or(address)])?;
-                let mut ids = Vec::new();
-                while let Some(row) = rows.next()? {
-                    ids.push(row.get::<_, String>(0)?);
-                }
-                ids
-            };
-
-            if candidate_ids.is_empty() {
-                return Ok(BinaryHeap::new());
-            }
-
-            // Step 2: fetch full data for candidates in bounded batches via PK
-            // lookups, then apply any chain / type / address filters.
-            let mut static_conditions: Vec<String> = Vec::new();
-            let mut static_bindings: Vec<Value> = Vec::new();
-
-            // When both substring and address are provided, apply the address
-            // filter in step 2 (step 1 already narrowed by name/symbol).
-            let need_solana_join = has_substring
-                && payload
-                    .address
-                    .as_ref()
-                    .is_some_and(|address| !is_hex_address(address));
-            let need_hyperliquid_join = has_substring
-                && payload
-                    .address
-                    .as_ref()
-                    .is_some_and(|address| is_hyperliquid_token_address(address));
-            if has_substring {
-                if let Some(address) = payload.address.as_ref() {
-                    let col = if is_hyperliquid_token_address(address) {
-                        "ht.address"
-                    } else if is_hex_address(address) {
-                        "et.address"
-                    } else {
-                        "st.address"
-                    };
-                    static_conditions.push(format!("{col} = ?"));
-                    static_bindings.push(Value::Text(if is_hyperliquid_token_address(address) {
-                        address.to_ascii_lowercase()
-                    } else {
-                        address.clone()
-                    }));
-                }
-            }
-
-            let mut chain_type_conds: Vec<String> = Vec::new();
-            if let Some(c) = filter_chain {
-                chain_type_conds.push("et.chain = ?".to_string());
-                static_bindings.push(Value::Integer(c as u32 as i64));
-            }
-            if let Some(ref at) = asset_type_db {
-                chain_type_conds.push("a.type = ?".to_string());
-                static_bindings.push(Value::Text(at.clone()));
-            }
-            if !chain_type_conds.is_empty() {
-                if let Some(ref ntid) = native_token_id {
-                    static_conditions.push(format!(
-                        "(({}) OR a.identifier = ?)",
-                        chain_type_conds.join(" AND ")
-                    ));
-                    static_bindings.push(Value::Text(ntid.clone()));
-                } else {
-                    static_conditions.push(format!("({})", chain_type_conds.join(" AND ")));
-                }
-            }
-
-            let solana_join = if need_solana_join {
-                "LEFT JOIN solana_tokens st ON st.identifier = a.identifier"
-            } else {
-                ""
-            };
-            let hyperliquid_join = if need_hyperliquid_join {
-                "LEFT JOIN hyperliquid_tokens ht ON ht.identifier = a.identifier"
-            } else {
-                ""
-            };
-            let chunk_size = SQLITE_SAFE_VARIABLE_LIMIT
-                .saturating_sub(static_bindings.len())
-                .max(1);
-            let mut found_eth = false;
-            let mut heap = search_heap(limit);
-            for candidate_chunk in candidate_ids.chunks(chunk_size) {
-                let placeholders: String = std::iter::repeat_n("?", candidate_chunk.len())
-                    .collect::<Vec<_>>()
-                    .join(",");
-                let mut step2_conditions: Vec<String> =
-                    vec![format!("a.identifier IN ({placeholders})")];
-                step2_conditions.extend(static_conditions.iter().cloned());
-                let mut step2_bindings: Vec<Value> = candidate_chunk
-                    .iter()
-                    .map(|id| Value::Text(id.clone()))
-                    .collect();
-                step2_bindings.extend(static_bindings.iter().cloned());
-
-                let where_clause = step2_conditions.join(" AND ");
-                let step2_query = format!(
-                    "SELECT a.identifier, a.name, cad.symbol, et.chain, a.type, ca.type
-                 FROM assets a
-                 LEFT JOIN common_asset_details cad ON a.identifier = cad.identifier
-                 LEFT JOIN evm_tokens et ON et.identifier = a.identifier
-                 LEFT JOIN custom_assets ca ON ca.identifier = a.identifier
-                 {solana_join}
-                 {hyperliquid_join}
-                 WHERE {where_clause}"
-                );
-
-                let mut stmt = conn_guard.prepare(&step2_query)?;
-                let mut rows = stmt.query(rusqlite::params_from_iter(step2_bindings.iter()))?;
-                while let Some(row) = rows.next()? {
-                    let identifier: String = row.get(0)?;
-                    if ignored_assets.contains(&identifier) {
-                        continue;
-                    }
-
-                    let name: Option<String> = row.get(1)?;
-                    let symbol: Option<String> = row.get(2)?;
-                    let chain: Option<u32> = row.get(3)?;
-                    let db_asset_type: String = row.get(4)?;
-                    let custom_asset_type: Option<String> = row.get(5)?;
-
-                    let asset_type = AssetType::deserialize_from_db(&db_asset_type)
-                        .map(|at| at.serialize())
-                        .unwrap_or(db_asset_type);
-                    let is_fiat = asset_type == "fiat";
-                    let is_native = is_native_token(&identifier);
-
-                    // Skip rows that cannot improve the bounded heap even with a
-                    // perfect levenshtein distance of 0.
-                    if heap.len() >= limit {
-                        let worst = heap.peek().unwrap();
-                        let best_possible = (u8::from(!is_fiat), u8::from(!is_native), 0usize);
-                        let worst_key = (
-                            u8::from(!worst.is_fiat),
-                            u8::from(!worst.is_native),
-                            worst.lev_distance,
-                        );
-                        if best_possible >= worst_key {
-                            continue;
-                        }
-                    }
-
-                    let mut lev_distance = MAX_LEV_DISTANCE;
-                    if has_substring {
-                        if let Some(name) = name.as_ref() {
-                            lev_distance =
-                                lev_distance.min(levenshtein(search_needle, &name.to_lowercase()));
-                        }
-                        if let Some(symbol) = symbol.as_ref() {
-                            lev_distance = lev_distance
-                                .min(levenshtein(search_needle, &symbol.to_lowercase()));
-                        }
-
-                        if treat_eth2_as_eth && (identifier == "ETH" || identifier == "ETH2") {
-                            if !found_eth {
-                                push_to_bounded_heap(
-                                    &mut heap,
-                                    RankedSearchResult {
-                                        lev_distance,
-                                        is_fiat: false,
-                                        is_native: true,
-                                        entry: SearchResultEntry {
-                                            identifier: "ETH".to_string(),
-                                            name: Some("Ethereum".to_string()),
-                                            symbol: Some("ETH".to_string()),
-                                            asset_type: AssetType::OwnChain.serialize(),
-                                            evm_chain: None,
-                                            custom_asset_type: None,
-                                            collection_name: None,
-                                        },
-                                    },
-                                    limit,
-                                );
-                                found_eth = true;
-                            }
-                            continue;
-                        }
-                    }
-
-                    push_to_bounded_heap(
-                        &mut heap,
-                        RankedSearchResult {
-                            lev_distance,
-                            is_fiat,
-                            is_native,
-                            entry: SearchResultEntry {
-                                identifier,
-                                name,
-                                symbol,
-                                asset_type,
-                                evm_chain: chain
-                                    .and_then(|chain| ChainID::deserialize_from_db(chain).ok())
-                                    .map(|chain| chain.to_name()),
-                                custom_asset_type,
-                                collection_name: None,
-                            },
-                        },
-                        limit,
-                    );
-                }
-            }
-
-            Ok(heap)
-        }
-        .await
-    };
-
-    let mut heap = match assets_result {
-        Ok(heap) => heap,
-        Err(e) => {
-            log::error!("Failed to search assets in globaldb: {}", e);
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(ApiResponse::<Vec<SearchResultEntry>> {
-                    result: None,
-                    message: "Failed to search assets".to_string(),
-                }),
-            );
-        }
-    };
-
-    if payload.nft_handling != NftHandling::Exclude && has_substring {
-        let nfts = {
-            let userdb = state.userdb.read().await;
+        let userdb = state.userdb.read().await;
+        (
+            userdb.get_ignored_assets(false).await.unwrap_or_default(),
             userdb
-                .search_nfts_for_levenshtein(search_needle.to_string())
+                .get_setting_bool("treat_eth2_as_eth", true)
                 .await
-                .unwrap_or_default()
-        };
-        for nft in nfts {
-            let mut lev_distance = MAX_LEV_DISTANCE;
-            if let Some(name) = nft.name.as_ref() {
-                lev_distance = lev_distance.min(levenshtein(search_needle, &name.to_lowercase()));
-            }
-            if let Some(collection_name) = nft.collection_name.as_ref() {
-                lev_distance =
-                    lev_distance.min(levenshtein(search_needle, &collection_name.to_lowercase()));
-            }
+                .unwrap_or(true),
+        )
+    };
 
-            push_to_bounded_heap(
-                &mut heap,
-                RankedSearchResult {
-                    lev_distance,
-                    is_fiat: false,
-                    is_native: false,
-                    entry: SearchResultEntry {
-                        identifier: nft.identifier,
-                        name: nft.name,
-                        symbol: None,
-                        asset_type: "nft".to_string(),
-                        evm_chain: None,
-                        custom_asset_type: None,
-                        collection_name: nft.collection_name,
-                    },
-                },
-                limit,
-            );
+    let needle = substring_search.unwrap_or_default();
+    let nfts = if payload.nft_handling != NftHandling::Exclude && has_substring {
+        state
+            .userdb
+            .read()
+            .await
+            .search_nfts_for_levenshtein(needle.clone())
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let result = state
+        .globaldb
+        .run(move |db| {
+            search::search(
+                db,
+                payload,
+                &needle,
+                ignored_assets,
+                treat_eth2_as_eth,
+                nfts,
+            )
+        })
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r.map_err(|e| e.to_string()));
+    match result {
+        Ok(entries) => (
+            StatusCode::OK,
+            Json(ApiResponse {
+                result: Some(entries),
+                message: String::new(),
+            }),
+        ),
+        Err(error) => {
+            log::error!("Failed to search assets: {error}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ApiResponse {
+                    result: None,
+                    message: "Failed to search assets".into(),
+                }),
+            )
         }
     }
-
-    // into_sorted_vec() drains the max-heap and returns items in ascending
-    // (best-first) order — exactly the ordering callers expect.
-    let result: Vec<SearchResultEntry> = heap
-        .into_sorted_vec()
-        .into_iter()
-        .map(|item| item.entry)
-        .collect();
-
-    (
-        StatusCode::OK,
-        Json(ApiResponse::<Vec<SearchResultEntry>> {
-            result: Some(result),
-            message: "".to_string(),
-        }),
-    )
 }
 
 /// Filter out absent, blank, or placeholder name/symbol text (such as the asset identifier,
@@ -796,112 +386,6 @@ const ALLOWED_ORDER_BY_ATTRIBUTES: &[&str] = &[
     "custom_asset_type",
 ];
 
-fn parse_decimal_scaled(raw: &str) -> Result<(i128, u32), String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(format!("Invalid decimal weight: {raw}"));
-    }
-    let (negative, unsigned) = if let Some(rest) = trimmed.strip_prefix('-') {
-        (true, rest)
-    } else if let Some(rest) = trimmed.strip_prefix('+') {
-        (false, rest)
-    } else {
-        (false, trimmed)
-    };
-    let mut parts = unsigned.split('.');
-    let int_part = parts.next().unwrap_or("");
-    let frac_part = parts.next().unwrap_or("");
-    if parts.next().is_some()
-        || (int_part.is_empty() && frac_part.is_empty())
-        || !int_part.bytes().all(|b| b.is_ascii_digit())
-        || !frac_part.bytes().all(|b| b.is_ascii_digit())
-    {
-        return Err(format!("Invalid decimal weight: {raw}"));
-    }
-    let scale = u32::try_from(frac_part.len())
-        .map_err(|_| format!("Decimal weight precision overflow: {raw}"))?;
-    let mut combined = String::with_capacity(int_part.len() + frac_part.len());
-    combined.push_str(int_part);
-    combined.push_str(frac_part);
-    let magnitude: i128 = combined
-        .parse()
-        .map_err(|e| format!("Invalid decimal weight {raw}: {e}"))?;
-    Ok((if negative { -magnitude } else { magnitude }, scale))
-}
-
-fn format_scaled_percentage(scaled_weight: i128, scale: u32) -> Result<String, String> {
-    let pct_scaled = scaled_weight
-        .checked_mul(100)
-        .ok_or_else(|| "Underlying token weight percentage overflow".to_string())?;
-    if scale == 0 {
-        return Ok(pct_scaled.to_string());
-    }
-    let sign = if pct_scaled < 0 { "-" } else { "" };
-    let abs = pct_scaled.unsigned_abs();
-    let denom = 10_u128
-        .checked_pow(scale)
-        .ok_or_else(|| "Underlying token weight scale overflow".to_string())?;
-    let int_part = abs / denom;
-    let frac_part = abs % denom;
-    if frac_part == 0 {
-        return Ok(format!("{sign}{int_part}"));
-    }
-    let frac_str = format!("{frac_part:0width$}", width = scale as usize);
-    let trimmed_frac = frac_str.trim_end_matches('0');
-    Ok(format!("{sign}{int_part}.{trimmed_frac}"))
-}
-
-fn read_all_asset_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawAllAssetRow> {
-    Ok(RawAllAssetRow {
-        identifier: row.get(0)?,
-        asset_type_db: row.get(1)?,
-        address: row.get(2)?,
-        decimals: row.get(3)?,
-        name: row.get(4)?,
-        symbol: row.get(5)?,
-        started: row.get(6)?,
-        forked: row.get(7)?,
-        swapped_for: row.get(8)?,
-        coingecko: row.get(9)?,
-        cryptocompare: row.get(10)?,
-        protocol: row.get(11)?,
-        chain: row.get(12)?,
-        token_kind: row.get(13)?,
-        notes: row.get(14)?,
-        custom_asset_type: row.get(15)?,
-    })
-}
-
-fn tokenid_to_collectible_id(identifier: &str) -> Option<&str> {
-    if !identifier.contains("erc721") && !identifier.contains("erc1155") {
-        return None;
-    }
-    let parts: Vec<&str> = identifier.split('/').collect();
-    if parts.len() != 3 {
-        return None;
-    }
-    Some(parts[2])
-}
-
-struct RawAllAssetRow {
-    identifier: String,
-    asset_type_db: String,
-    address: Option<String>,
-    decimals: Option<i64>,
-    name: Option<String>,
-    symbol: Option<String>,
-    started: Option<i64>,
-    forked: Option<String>,
-    swapped_for: Option<String>,
-    coingecko: Option<String>,
-    cryptocompare: Option<String>,
-    protocol: Option<String>,
-    chain: Option<u32>,
-    token_kind: Option<String>,
-    notes: Option<String>,
-    custom_asset_type: Option<String>,
-}
-
 pub async fn query_all_assets(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<AssetsAllRequest>,
@@ -996,124 +480,20 @@ pub async fn query_all_assets(
             }
         };
 
-    let order_col = payload
-        .order_by_attributes
-        .as_ref()
-        .and_then(|v| v.first())
-        .map(String::as_str)
-        .unwrap_or("name");
-    let order_dir = if payload
-        .ascending
-        .as_ref()
-        .and_then(|v| v.first())
-        .copied()
-        .unwrap_or(true)
-    {
-        "ASC"
-    } else {
-        "DESC"
-    };
-
-    let mut conditions: Vec<String> = Vec::new();
-    let mut bindings: Vec<Value> = Vec::new();
-    let mut join_clause = String::new();
-
-    if let Some(ref flag) = payload.asset_flag {
-        join_clause = "INNER JOIN asset_flags AS AF USING(identifier) ".to_string();
-        conditions.push("AF.flag = ?".to_string());
-        bindings.push(Value::Text(flag.clone()));
-    }
-    if let Some(ref name) = payload.name {
-        conditions.push("name LIKE ? ESCAPE '\\'".to_string());
-        bindings.push(Value::Text(format!("%{}%", escape_like_pattern(name))));
-    }
-    if let Some(ref symbol) = payload.symbol {
-        conditions.push("symbol LIKE ? ESCAPE '\\'".to_string());
-        bindings.push(Value::Text(format!("%{}%", escape_like_pattern(symbol))));
-    }
-    if let Some(at) = asset_type {
-        conditions.push("type = ?".to_string());
-        bindings.push(Value::Text(at.serialize_for_db()));
-    }
-    if let Some(ref ids) = payload.identifiers {
-        if ids.is_empty() {
-            conditions.push("1 = 0".to_string());
-        } else {
-            let placeholders = std::iter::repeat_n("?", ids.len())
-                .collect::<Vec<_>>()
-                .join(",");
-            conditions.push(format!("identifier IN ({placeholders})"));
-            for id in ids {
-                bindings.push(Value::Text(id.clone()));
-            }
-        }
-    }
-    if payload.show_user_owned_assets_only {
-        conditions.push("identifier IN (SELECT asset_id FROM user_owned_assets)".to_string());
-    }
-    if let Some(cid) = chain_id {
-        conditions.push("chain = ?".to_string());
-        bindings.push(Value::Integer(cid as u32 as i64));
-    }
-    if let Some(ref addr) = normalized_address {
-        conditions.push("address = ?".to_string());
-        bindings.push(Value::Text(addr.clone()));
-    }
-    if payload.show_whitelisted_assets_only {
-        conditions.push(
-            "identifier IN (SELECT value FROM general_cache WHERE key='SPAM_ASSET_FALSE_POSITIVE')"
-                .to_string(),
-        );
-    }
-
-    let where_clause = if conditions.is_empty() {
-        String::new()
-    } else {
-        format!("WHERE {} ", conditions.join(" AND "))
-    };
-
-    let parent_query = "
-        SELECT A.identifier AS identifier, A.type,
-        COALESCE(B.address, S.address, H.address) AS address,
-        COALESCE(B.decimals, S.decimals, H.decimals) AS decimals,
-        A.name, C.symbol, C.started, C.forked, C.swapped_for, C.coingecko, C.cryptocompare,
-        COALESCE(B.protocol, S.protocol) AS protocol,
-        B.chain,
-        COALESCE(B.token_kind, S.token_kind) AS token_kind,
-        D.notes, D.type AS custom_asset_type
-        FROM assets as A
-        LEFT JOIN common_asset_details AS C ON C.identifier = A.identifier
-        LEFT JOIN evm_tokens as B ON B.identifier = A.identifier
-        LEFT JOIN custom_assets as D ON D.identifier = A.identifier
-        LEFT JOIN solana_tokens as S ON S.identifier = A.identifier
-        LEFT JOIN hyperliquid_tokens as H ON H.identifier = A.identifier
-    ";
-
-    let full_query = format!(
-        "SELECT * FROM ({parent_query}) {join_clause}{where_clause}ORDER BY {order_col} COLLATE NOCASE {order_dir}"
-    );
-    let levenshtein_term = payload
-        .name
-        .as_deref()
-        .or(payload.symbol.as_deref())
-        .map(str::to_lowercase);
-    let offset = payload.offset.unwrap_or(0);
-    let limit = payload.limit;
-
-    let db_result = query_all_assets_from_db(
-        &state.globaldb,
-        parent_query,
-        &full_query,
-        &join_clause,
-        &where_clause,
-        &bindings,
-        levenshtein_term.as_deref(),
-        payload.ignored_assets_handling,
-        &ignored_assets,
-        offset,
-        limit,
-    )
-    .await;
+    let db_result = state
+        .globaldb
+        .run(move |db| {
+            listing::list(
+                db,
+                payload,
+                asset_type,
+                chain_id,
+                normalized_address,
+                ignored_assets,
+            )
+        })
+        .await
+        .unwrap_or_else(|error| Err(error.to_string()));
 
     match db_result {
         Ok((entries, entries_found, entries_total)) => (
@@ -1141,303 +521,6 @@ pub async fn query_all_assets(
                 .into_response()
         }
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn query_all_assets_from_db(
-    globaldb: &crate::globaldb::GlobalDB,
-    parent_query: &str,
-    full_query: &str,
-    join_clause: &str,
-    where_clause: &str,
-    bindings: &[Value],
-    levenshtein_term: Option<&str>,
-    ignored_assets_handling: IgnoredAssetsHandling,
-    ignored_assets: &HashSet<String>,
-    offset: usize,
-    limit: Option<usize>,
-) -> Result<(Vec<JsonValue>, usize, usize), String> {
-    let (rebasing_ids, entries_total, page_rows, entries_found) = {
-        let conn = globaldb.conn.lock().await;
-
-        let rebasing_ids: HashSet<String> = {
-            let mut stmt = conn
-                .prepare("SELECT identifier FROM asset_flags WHERE flag='rebasing'")
-                .map_err(|e| e.to_string())?;
-            let ids = stmt
-                .query_map([], |row| row.get::<_, String>(0))
-                .map_err(|e| e.to_string())?
-                .collect::<rusqlite::Result<HashSet<_>>>()
-                .map_err(|e| e.to_string())?;
-            ids
-        };
-
-        let entries_total: usize = conn
-            .query_row("SELECT COUNT(*) FROM assets", [], |row| {
-                row.get::<_, i64>(0)
-            })
-            .map_err(|e| e.to_string())?
-            .max(0) as usize;
-
-        if let Some(term) = levenshtein_term {
-            let mut raw_rows: Vec<RawAllAssetRow> = {
-                let mut stmt = conn.prepare(full_query).map_err(|e| e.to_string())?;
-                let rows = stmt
-                    .query_map(
-                        rusqlite::params_from_iter(bindings.iter()),
-                        read_all_asset_row,
-                    )
-                    .map_err(|e| e.to_string())?
-                    .collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(|e| e.to_string())?;
-                rows
-            };
-            // Release the globaldb lock before Levenshtein ranking and ignored-asset filtering
-            // so concurrent readers are not blocked.
-            drop(conn);
-
-            raw_rows.sort_by_cached_key(|r| {
-                let name_l = r.name.as_deref().unwrap_or("").to_lowercase();
-                let symbol_l = r.symbol.as_deref().unwrap_or("").to_lowercase();
-                levenshtein(term, &name_l).min(levenshtein(term, &symbol_l))
-            });
-
-            let filtered_rows: Vec<RawAllAssetRow> = raw_rows
-                .into_iter()
-                .filter(|r| ignored_assets_handling.keeps(&r.identifier, ignored_assets))
-                .collect();
-
-            let entries_found = filtered_rows.len();
-            let page_rows: Vec<RawAllAssetRow> = filtered_rows
-                .into_iter()
-                .skip(offset)
-                .take(limit.unwrap_or(usize::MAX))
-                .collect();
-            (rebasing_ids, entries_total, page_rows, entries_found)
-        } else if ignored_assets_handling == IgnoredAssetsHandling::None {
-            let count_query =
-                format!("SELECT COUNT(*) FROM ({parent_query}) {join_clause}{where_clause}");
-            let entries_found: usize = conn
-                .query_row(
-                    &count_query,
-                    rusqlite::params_from_iter(bindings.iter()),
-                    |row| row.get::<_, i64>(0),
-                )
-                .map_err(|e| e.to_string())?
-                .max(0) as usize;
-
-            let paged_query = format!("{full_query} LIMIT ? OFFSET ?");
-            let mut paged_bindings = bindings.to_vec();
-            paged_bindings.push(Value::Integer(
-                limit.map_or(-1, |lim| i64::try_from(lim).unwrap_or(i64::MAX)),
-            ));
-            paged_bindings.push(Value::Integer(i64::try_from(offset).unwrap_or(i64::MAX)));
-
-            let page_rows: Vec<RawAllAssetRow> = {
-                let mut stmt = conn.prepare(&paged_query).map_err(|e| e.to_string())?;
-                let rows = stmt
-                    .query_map(
-                        rusqlite::params_from_iter(paged_bindings.iter()),
-                        read_all_asset_row,
-                    )
-                    .map_err(|e| e.to_string())?
-                    .collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(|e| e.to_string())?;
-                rows
-            };
-
-            (rebasing_ids, entries_total, page_rows, entries_found)
-        } else {
-            let mut page_rows: Vec<RawAllAssetRow> = Vec::new();
-            let mut entries_found: usize = 0;
-            {
-                let mut stmt = conn.prepare(full_query).map_err(|e| e.to_string())?;
-                let mut rows = stmt
-                    .query(rusqlite::params_from_iter(bindings.iter()))
-                    .map_err(|e| e.to_string())?;
-                while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-                    let id: String = row.get(0).map_err(|e| e.to_string())?;
-                    if !ignored_assets_handling.keeps(&id, ignored_assets) {
-                        continue;
-                    }
-                    if entries_found >= offset && limit.is_none_or(|lim| page_rows.len() < lim) {
-                        page_rows.push(read_all_asset_row(row).map_err(|e| e.to_string())?);
-                    }
-                    entries_found += 1;
-                }
-            }
-
-            (rebasing_ids, entries_total, page_rows, entries_found)
-        }
-    };
-
-    let mut entries: Vec<JsonValue> = Vec::new();
-    let mut evm_identifiers: Vec<String> = Vec::new();
-    let mut evm_indices: HashMap<String, usize> = HashMap::new();
-
-    for row in page_rows {
-        let asset_type = AssetType::deserialize_from_db(&row.asset_type_db)?;
-        let mut map = JsonMap::new();
-        map.insert("identifier".to_string(), json!(row.identifier));
-        map.insert(
-            "is_rebasing".to_string(),
-            json!(rebasing_ids.contains(&row.identifier)),
-        );
-        map.insert("asset_type".to_string(), json!(asset_type.serialize()));
-        map.insert("name".to_string(), json!(row.name));
-
-        let insert_common = |m: &mut JsonMap<String, JsonValue>| {
-            m.insert("symbol".to_string(), json!(row.symbol));
-            m.insert("started".to_string(), json!(row.started));
-            m.insert("swapped_for".to_string(), json!(row.swapped_for));
-            m.insert("forked".to_string(), json!(row.forked));
-            m.insert("cryptocompare".to_string(), json!(row.cryptocompare));
-            m.insert("coingecko".to_string(), json!(row.coingecko));
-        };
-
-        match asset_type {
-            AssetType::Fiat => {
-                map.insert("symbol".to_string(), json!(row.symbol));
-                map.insert("started".to_string(), json!(row.started));
-            }
-            AssetType::EvmToken => {
-                let chain_val = row
-                    .chain
-                    .ok_or_else(|| format!("Missing chain for EVM token {}", row.identifier))?;
-                let evm_chain = ChainID::deserialize_from_db(chain_val)?.to_name();
-                let kind_raw = row.token_kind.as_deref().ok_or_else(|| {
-                    format!("Missing token_kind for EVM token {}", row.identifier)
-                })?;
-                let token_kind = TokenKind::deserialize_evm_from_db(kind_raw)?;
-                map.insert("address".to_string(), json!(row.address));
-                map.insert("evm_chain".to_string(), json!(evm_chain));
-                map.insert("token_kind".to_string(), json!(token_kind.serialize()));
-                map.insert("decimals".to_string(), json!(row.decimals));
-                map.insert("underlying_tokens".to_string(), JsonValue::Null);
-                map.insert("protocol".to_string(), json!(row.protocol));
-                insert_common(&mut map);
-                if matches!(token_kind, TokenKind::Erc721 | TokenKind::Erc1155) {
-                    map.insert(
-                        "collectible_id".to_string(),
-                        json!(tokenid_to_collectible_id(&row.identifier)),
-                    );
-                }
-                evm_indices.insert(row.identifier.clone(), entries.len());
-                evm_identifiers.push(row.identifier);
-            }
-            AssetType::SolanaToken => {
-                let kind_raw = row.token_kind.as_deref().ok_or_else(|| {
-                    format!("Missing token_kind for Solana token {}", row.identifier)
-                })?;
-                let token_kind = TokenKind::deserialize_solana_from_db(kind_raw)?;
-                map.insert("protocol".to_string(), json!(row.protocol));
-                map.insert("token_kind".to_string(), json!(token_kind.serialize()));
-                map.insert("address".to_string(), json!(row.address));
-                map.insert("decimals".to_string(), json!(row.decimals));
-                insert_common(&mut map);
-            }
-            AssetType::HyperliquidToken => {
-                map.insert("address".to_string(), json!(row.address));
-                map.insert("decimals".to_string(), json!(row.decimals));
-                insert_common(&mut map);
-            }
-            AssetType::CustomAsset => {
-                map.insert("notes".to_string(), json!(row.notes));
-                map.insert(
-                    "custom_asset_type".to_string(),
-                    json!(row.custom_asset_type),
-                );
-            }
-            _ if asset_type.is_crypto_asset() => {
-                insert_common(&mut map);
-            }
-            _ => {
-                return Err(format!(
-                    "Unsupported AssetType {:?} found in the DB",
-                    asset_type
-                ));
-            }
-        }
-
-        entries.push(JsonValue::Object(map));
-    }
-
-    if !evm_identifiers.is_empty() {
-        type ScaledDecimal = (i128, u32);
-        type UnderlyingTokenEntry = (String, TokenKind, ScaledDecimal);
-        let conn = globaldb.conn.lock().await;
-        let mut underlying_map: HashMap<String, Vec<UnderlyingTokenEntry>> = HashMap::new();
-        for chunk in evm_identifiers.chunks(SQLITE_SAFE_VARIABLE_LIMIT) {
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(",");
-            let ut_query = format!(
-                "SELECT parent_token_entry, address, token_kind, weight FROM \
-                 underlying_tokens_list LEFT JOIN evm_tokens ON \
-                 underlying_tokens_list.identifier=evm_tokens.identifier \
-                 WHERE parent_token_entry IN ({placeholders})"
-            );
-            let mut stmt = conn.prepare(&ut_query).map_err(|e| e.to_string())?;
-            let mut rows = stmt
-                .query(rusqlite::params_from_iter(chunk.iter()))
-                .map_err(|e| e.to_string())?;
-            while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-                let parent: String = row.get(0).map_err(|e| e.to_string())?;
-                let addr: String = row.get(1).map_err(|e| e.to_string())?;
-                let kind_raw: String = row.get(2).map_err(|e| e.to_string())?;
-                let weight_str: String = row.get(3).map_err(|e| e.to_string())?;
-                let token_kind = TokenKind::deserialize_evm_from_db(&kind_raw)?;
-                let weight = parse_decimal_scaled(&weight_str)?;
-                underlying_map
-                    .entry(parent)
-                    .or_default()
-                    .push((addr, token_kind, weight));
-            }
-        }
-        drop(conn);
-
-        for (parent, tokens) in underlying_map {
-            let max_scale = tokens.iter().map(|(_, _, (_, s))| *s).max().unwrap_or(0);
-            let one_scaled = 10_i128
-                .checked_pow(max_scale)
-                .ok_or_else(|| "Underlying token weight scale overflow".to_string())?;
-            let last_idx = tokens.len().saturating_sub(1);
-            let mut weight_sum: i128 = 0;
-            let mut serialized_tokens = Vec::with_capacity(tokens.len());
-            for (idx, (addr, token_kind, (val, scale))) in tokens.into_iter().enumerate() {
-                let factor = 10_i128
-                    .checked_pow(max_scale - scale)
-                    .ok_or_else(|| "Underlying token weight scale overflow".to_string())?;
-                let scaled = val
-                    .checked_mul(factor)
-                    .ok_or_else(|| "Underlying token weight overflow".to_string())?;
-                let normalized = if idx == last_idx {
-                    one_scaled - weight_sum
-                } else {
-                    scaled
-                };
-                weight_sum = weight_sum
-                    .checked_add(scaled)
-                    .ok_or_else(|| "Underlying token weight sum overflow".to_string())?;
-                let weight_pct = format_scaled_percentage(normalized, max_scale)?;
-                serialized_tokens.push(json!({
-                    "address": addr,
-                    "token_kind": token_kind.serialize(),
-                    "weight": weight_pct,
-                }));
-            }
-            if let Some(&entry_idx) = evm_indices.get(&parent) {
-                if let Some(obj) = entries[entry_idx].as_object_mut() {
-                    obj.insert(
-                        "underlying_tokens".to_string(),
-                        JsonValue::Array(serialized_tokens),
-                    );
-                }
-            }
-        }
-    }
-
-    Ok((entries, entries_found, entries_total))
 }
 
 #[cfg(test)]
@@ -1596,12 +679,6 @@ mod tests {
     /// Far past any real result count, but small enough that `limit + 1` does not overflow, so
     /// reserving it fails in the allocator rather than in the addition.
     const HUGE_LIMIT: usize = usize::MAX / 2;
-
-    #[test]
-    fn test_search_heap_reserves_at_most_the_preallocation_cap() {
-        assert_eq!(search_heap(10).capacity(), 11);
-        assert!(search_heap(usize::MAX).capacity() <= MAX_PREALLOCATED_RESULTS);
-    }
 
     #[tokio::test]
     async fn test_search_assets_with_huge_limit_does_not_reserve_it() {
@@ -2398,6 +1475,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ranked_pages_break_ties_by_identifier_with_large_filters() {
+        let (state, _dirs) = create_test_state().await;
+        let mut ids = Vec::new();
+        {
+            let conn = state.globaldb.conn.lock().await;
+            for id in ["tie-c", "tie-b", "tie-a"] {
+                conn.execute(
+                    "INSERT INTO assets(identifier, type, name) VALUES(?, 'B', 'Equal rank')",
+                    [id],
+                )
+                .unwrap();
+                ids.push(id.to_string());
+            }
+        }
+        ids.extend((0..33000).map(|id| format!("missing-{id}")));
+        let (status, body) = call_query_all(
+            state,
+            AssetsAllRequest {
+                name: Some("Equal rank".into()),
+                identifiers: Some(ids),
+                limit: Some(1),
+                offset: Some(1),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["result"]["entries_found"], 3);
+        assert_eq!(body["result"]["entries"][0]["identifier"], "tie-b");
+    }
+
+    #[tokio::test]
     async fn test_query_all_assets_levenshtein_ranking_and_pagination() {
         let (state, _dirs) = create_test_state().await;
         {
@@ -2486,7 +1595,7 @@ mod tests {
                 .unwrap();
             }
             conn.execute(
-                "INSERT INTO asset_flags(identifier, flag) VALUES('ign-1', 'rebasing')",
+                "INSERT INTO asset_flags(identifier, flag) VALUES('IGN-1', 'rebasing')",
                 [],
             )
             .unwrap();
@@ -2520,6 +1629,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["result"]["entries_found"], 1);
         assert_eq!(body["result"]["entries"][0]["identifier"], "ign-2");
+        assert_eq!(body["result"]["entries"][0]["is_rebasing"], false);
 
         // Show only ignored + rebasing flag
         let (status, body) = call_query_all(
@@ -2589,7 +1699,7 @@ mod tests {
 
         let evm_addr = "0x1111111111111111111111111111111111111111";
         let evm_id = format!("eip155:1/erc20:{evm_addr}");
-        let u1_addr = "0x2222222222222222222222222222222222222222";
+        let u1_addr = "0x222222222222222222222222222222222222Aabb";
         let u1_id = format!("eip155:1/erc20:{u1_addr}");
         let u2_addr = "0x3333333333333333333333333333333333333333";
         let u2_id = format!("eip155:1/erc20:{u2_addr}");
@@ -2634,7 +1744,7 @@ mod tests {
                 conn.execute(
                     "INSERT INTO underlying_tokens_list(parent_token_entry, identifier, weight) \
                      VALUES(?, ?, ?)",
-                    rusqlite::params![&evm_id, uid, weight],
+                    rusqlite::params![&evm_id, uid.to_ascii_lowercase(), weight],
                 )
                 .unwrap();
             }
@@ -2756,6 +1866,7 @@ mod tests {
         assert_eq!(entry["protocol"], "balancer");
         let ut = entry["underlying_tokens"].as_array().unwrap();
         assert_eq!(ut.len(), 3);
+        assert_eq!(ut[0]["address"], u1_addr);
         let weights: Vec<&str> = ut.iter().map(|t| t["weight"].as_str().unwrap()).collect();
         assert_eq!(weights, vec!["29", "57", "14"]);
 
@@ -2815,6 +1926,24 @@ mod tests {
             "hyperliquid token"
         );
 
+        // Two 1/12 shares and the remainder exercise FVal rounding when the sum crosses 0.1.
+        state
+            .globaldb
+            .conn
+            .lock()
+            .await
+            .execute(
+                "UPDATE underlying_tokens_list SET weight=CASE WHEN identifier=? THEN ? ELSE ? END \
+                 WHERE parent_token_entry=?",
+                rusqlite::params![
+                    &u3_id,
+                    format!("0.8{}", "3".repeat(77)),
+                    format!("0.08{}", "3".repeat(77)),
+                    &evm_id
+                ],
+            )
+            .unwrap();
+
         // Custom asset + DESC ordering
         let (status, body) = call_query_all(
             state,
@@ -2829,6 +1958,10 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["result"]["entries_found"], 2);
         assert_eq!(body["result"]["entries"][0]["identifier"], evm_id); // "Pool Token" > "My House"
+        let tokens = &body["result"]["entries"][0]["underlying_tokens"];
+        assert_eq!(tokens[0]["weight"], format!("8.{}", "3".repeat(77)));
+        assert_eq!(tokens[1]["weight"], tokens[0]["weight"]);
+        assert_eq!(tokens[2]["weight"], format!("83.{}", "3".repeat(76)));
         assert_eq!(body["result"]["entries"][1]["identifier"], custom_id);
         assert_eq!(body["result"]["entries"][1]["notes"], "Primary");
         assert_eq!(

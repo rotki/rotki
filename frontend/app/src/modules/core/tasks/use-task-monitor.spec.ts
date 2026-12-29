@@ -4,12 +4,14 @@ import { FetchError } from 'ofetch';
 import { setActivePinia } from 'pinia';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+const mockDiscard = vi.fn<(id: number, signal: AbortSignal) => Promise<void>>();
 const mockQueryTasks = vi.fn();
 const mockQueryTaskResult = vi.fn();
 const mockHandleResult = vi.fn();
 
 vi.mock('@/modules/core/tasks/use-task-api', () => ({
   useTaskApi: vi.fn().mockReturnValue({
+    discardTaskResult: mockDiscard,
     queryTasks: (...args: unknown[]): unknown => mockQueryTasks(...args),
     queryTaskResult: (...args: unknown[]): unknown => mockQueryTaskResult(...args),
   }),
@@ -26,15 +28,98 @@ describe('useTaskMonitor', () => {
   let monitor: ReturnType<typeof import('@/modules/core/tasks/use-task-monitor').useTaskMonitor>;
   let store: ReturnType<typeof import('@/modules/core/tasks/use-task-store').useTaskStore>;
 
-  beforeEach(async () => {
+  async function setupMonitor(): Promise<void> {
     vi.resetModules();
     setActivePinia(createCustomPinia());
     vi.clearAllMocks();
+    mockDiscard.mockResolvedValue(undefined);
 
     const { useTaskStore } = await import('@/modules/core/tasks/use-task-store');
     const { useTaskMonitor } = await import('@/modules/core/tasks/use-task-monitor');
     store = useTaskStore();
     monitor = useTaskMonitor();
+  }
+
+  beforeEach(setupMonitor);
+
+  it('should poll tasks inherited from a crashed renderer until they finish or disappear', async () => {
+    vi.stubGlobal('interop', { isRecovering: () => true });
+    await setupMonitor();
+    vi.unstubAllGlobals();
+
+    mockQueryTasks.mockResolvedValue({ pending: [41, 42], completed: [43] });
+    await monitor.monitor();
+    expect(get(store.unknownTasks)).toEqual({ 41: expect.any(Number), 42: expect.any(Number), 43: expect.any(Number) });
+    expect(mockQueryTaskResult).not.toHaveBeenCalled();
+
+    store.setUnknownTasks({ 41: 1, 42: 1, 43: 1 });
+    mockQueryTasks.mockResolvedValue({ pending: [41], completed: [43] });
+    await monitor.monitor();
+    expect(get(store.unknownTasks)).toEqual({ 41: 1 });
+    expect(mockDiscard).toHaveBeenCalledExactlyOnceWith(43, expect.any(AbortSignal));
+
+    mockQueryTasks.mockResolvedValue({ pending: [], completed: [41] });
+    await monitor.monitor();
+    expect(mockDiscard).toHaveBeenLastCalledWith(41, expect.any(AbortSignal));
+    expect(mockHandleResult).not.toHaveBeenCalled();
+    expect(get(store.hasUnknownTasks)).toBe(false);
+  });
+
+  it('should poll live work while collecting at most two abandoned results at once', async () => {
+    let resolve: () => void = () => {};
+    const promise = new Promise<void>((complete) => {
+      resolve = complete;
+    });
+    mockDiscard.mockReturnValue(promise);
+    store.setUnknownTasks({ 21: 1, 22: 1, 23: 1 });
+    mockQueryTasks.mockResolvedValue({ pending: [], completed: [21, 22, 23] });
+    await monitor.monitor();
+    expect(mockDiscard).toHaveBeenCalledTimes(2);
+
+    store.addTask(24, 'Live task');
+    mockQueryTasks.mockResolvedValue({ pending: [], completed: [21, 22, 23, 24] });
+    mockQueryTaskResult.mockResolvedValue({ result: 'done' });
+    await monitor.monitor();
+    expect(mockHandleResult).toHaveBeenCalledWith({ result: 'done' }, 24);
+    expect(mockDiscard).toHaveBeenCalledTimes(2);
+
+    resolve();
+    await promise;
+    expect(mockDiscard).toHaveBeenLastCalledWith(23, expect.any(AbortSignal));
+  });
+
+  it('should abort abandoned reads and drop queued work at logout', async () => {
+    const { endSession } = await import('@/modules/core/session/session-lifecycle');
+    let resolve: () => void = () => {};
+    const promise = new Promise<void>((complete) => {
+      resolve = complete;
+    });
+    mockDiscard.mockReturnValue(promise);
+    store.setUnknownTasks({ 21: 1, 22: 1, 23: 1 });
+    mockQueryTasks.mockResolvedValue({ pending: [], completed: [21, 22, 23] });
+    await monitor.monitor();
+    endSession();
+    resolve();
+    await promise;
+    expect(mockDiscard).toHaveBeenCalledTimes(2);
+    expect(mockDiscard.mock.calls[0][1].aborted).toBe(true);
+  });
+
+  it('should keep a failed read for retry without losing later results', async () => {
+    const { logger } = await import('@/modules/core/common/logging/logging');
+    const log = vi.spyOn(logger, 'error').mockImplementation(() => {});
+    const failure = new Error('offline');
+    mockDiscard.mockRejectedValueOnce(failure);
+    store.setUnknownTasks({ 21: 1, 22: 1, 23: 1 });
+    mockQueryTasks.mockResolvedValue({ pending: [], completed: [21, 22, 23] });
+    await monitor.monitor();
+    expect(log).toHaveBeenCalledWith('Could not collect abandoned task 21', failure);
+    log.mockRestore();
+    expect(mockDiscard).toHaveBeenCalledTimes(3);
+    mockQueryTasks.mockResolvedValue({ pending: [], completed: [21] });
+    await monitor.monitor();
+    expect(mockDiscard).toHaveBeenNthCalledWith(4, 21, expect.any(AbortSignal));
+    expect(get(store.hasUnknownTasks)).toBe(false);
   });
 
   it('should do nothing when there are no running tasks', async () => {
@@ -230,7 +315,7 @@ describe('useTaskMonitor', () => {
 
     await monitor.monitor();
 
-    expect(mockQueryTaskResult).toHaveBeenCalledWith(999);
+    expect(mockDiscard).toHaveBeenCalledWith(999, expect.any(AbortSignal));
   });
 
   it('should process multiple completed tasks', async () => {

@@ -1,9 +1,9 @@
 import { startPromise } from '@shared/utils';
 import { get, set } from '@vueuse/shared';
-import { computed, type MaybeRefOrGetter, type Ref, ref, shallowReadonly, shallowRef, toValue, watch } from 'vue';
+import { computed, type MaybeRefOrGetter, type Ref, ref, shallowReactive, shallowReadonly, shallowRef, toValue, watch } from 'vue';
 import { SPAM_PREDICTION_BATCH_SIZE, type SpamPrediction, type SpamPredictionToken, useAssetSpamPredictionApi } from '@/modules/assets/api/use-asset-spam-prediction-api';
 import { fromRequest } from '@/modules/core/api/request-result';
-import { hasLiveSession, liveSessionKey } from '@/modules/core/session/session-lifecycle';
+import { hasLiveSession, liveSessionKey, onSessionCleared } from '@/modules/core/session/session-lifecycle';
 
 /** The estimate state for one row of the currently displayed page. */
 export type SpamAssessment =
@@ -49,8 +49,23 @@ export function isErc20TokenIdentifier(identifier?: string | null): identifier i
     && segmentIndex + ERC20_TOKEN_SEGMENT.length < identifier.length;
 }
 
+/** The model reads editable token metadata. Only an edited token needs a new score. */
+const revisions = shallowReactive(new Map<string, number>());
+
+export function spamAssessmentRevision(identifier: string): number {
+  return revisions.get(identifier) ?? 0;
+}
+
+export function invalidateSpamAssessment(identifier: string): void {
+  if (!isErc20TokenIdentifier(identifier))
+    return;
+
+  onSessionCleared('spam-assessment-revisions', () => revisions.clear());
+  revisions.set(identifier, spamAssessmentRevision(identifier) + 1);
+}
+
 function tokenCacheKey(token: SpamPredictionToken): string {
-  return `${token.identifier}\u{0}${token.txReference ?? ''}`;
+  return `${token.identifier}\u{0}${token.txReference ?? ''}\u{0}${spamAssessmentRevision(token.identifier)}`;
 }
 
 function splitBatches(tokens: SpamPredictionToken[]): SpamPredictionToken[][] {
@@ -123,8 +138,8 @@ function mergeBatchOutcomes(
  * @remarks
  * Nothing is inferred for stored tokens outside the page. Previously resolved `ready` and
  * `unsupported` entries are reused across page updates within the same session as long as their
- * `(identifier, txReference)` pair matches; `unavailable` entries are not cached so later changes
- * can retry them. When the session ends or changes, cached entries and scores are dropped so a row
+ * identifier, transaction reference and metadata revision match. Unavailable entries can be
+ * retried. When the session ends or changes, cached entries and scores are dropped so a row
  * never shows a score that belonged to another user. The backend rejects an empty transaction
  * reference, so a missing or empty one is left out of the request.
  *
@@ -146,6 +161,7 @@ export function useSpamAssessments(
 
   const pageSignature = computed<string>(() => toValue(tokens)
     .map(tokenCacheKey)
+    .sort()
     .join('\u{1}'));
 
   function clearScores(): void {

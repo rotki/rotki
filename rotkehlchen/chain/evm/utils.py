@@ -1,4 +1,5 @@
 import logging
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Final
 
 from rotkehlchen.api.websockets.typedefs import ProgressUpdateSubType, WSMessageType
@@ -31,6 +32,7 @@ if TYPE_CHECKING:
 
     from rotkehlchen.chain.evm.node_inquirer import EvmNodeInquirer
     from rotkehlchen.chain.evm.protocol_constants import LP_TOKEN_AS_POOL_CONTRACT_ABIS
+    from rotkehlchen.fval import FVal
     from rotkehlchen.types import ChecksumEvmAddress
     from rotkehlchen.user_messages import MessagesAggregator
 
@@ -48,6 +50,24 @@ LP_TOKEN_AS_POOL_PROTOCOL_TO_ABI_NAME: Final[dict[str, LP_TOKEN_AS_POOL_CONTRACT
 }
 FVAL_ERROR_NAME: Final = 'token supply'
 FVAL_ERROR_LOCATION: Final = 'uniswap-like pool price query'
+
+
+@dataclass
+class DailyPositionPrices:
+    """Collect the quantities used for a daily quote so the position can be repriced."""
+    price_func: Callable[[Asset], Price]
+    amounts: list[tuple[Asset, FVal]] = field(default_factory=list)
+
+    def __call__(self, asset: Asset) -> Price:
+        return self.price_func(asset)
+
+    def value(self, asset: Asset, amount: FVal) -> FVal:
+        """Daily price queries raise on a miss, so a returned zero is a valid quote."""
+        if amount == ZERO:
+            return ZERO
+
+        self.amounts.append((asset, amount))
+        return self.price_func(asset) * amount
 
 
 def lp_price_from_uniswaplike_pool_contract(
@@ -217,6 +237,14 @@ def query_lp_price_from_uniswaplike_pool_contract(
             f'{token.evm_address} with values {decoded!s}. f{e}',
         )
         return None
+    if isinstance(price_func, DailyPositionPrices):
+        if total_supply == ZERO:
+            return None
+        return Price(
+            price_func.value(token0, token0_supply / total_supply) +
+            price_func.value(token1, token1_supply / total_supply),
+        )
+
     token0_price = price_func(token0)
     token1_price = price_func(token1)
 

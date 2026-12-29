@@ -60,6 +60,7 @@ from rotkehlchen.serialization.deserialize import (
     deserialize_fval,
     deserialize_fval_force_positive,
     deserialize_fval_or_zero,
+    deserialize_int_from_str,
     deserialize_timestamp,
 )
 from rotkehlchen.types import (
@@ -68,9 +69,10 @@ from rotkehlchen.types import (
     AssetAmount,
     ExchangeAuthCredentials,
     Timestamp,
+    TimestampMS,
 )
 from rotkehlchen.user_messages import AuthFailure, BadData, NetworkFailure
-from rotkehlchen.utils.misc import ts_now_in_ms, ts_sec_to_ms
+from rotkehlchen.utils.misc import ts_now_in_ms
 from rotkehlchen.utils.mixins.cacheable import cache_response_timewise
 from rotkehlchen.utils.mixins.lockable import protect_with_lock
 from rotkehlchen.utils.serialization import jsonloads_dict, jsonloads_list
@@ -401,6 +403,7 @@ class Gemini(ExchangeInterface, SignatureGeneratorMixin):
     ) -> list[dict]:
         """Gets all possible results of a paginated gemini query"""
         options: dict[str, Any] = {'timestamp': start_ts, **kwargs}
+        end_ms = (end_ts + 1) * 1000 - 1
         # set maximum limits per endpoint as per API docs
         if endpoint == 'mytrades':
             # https://docs.gemini.com/rest-api/?python#get-past-trades
@@ -412,13 +415,33 @@ class Gemini(ExchangeInterface, SignatureGeneratorMixin):
             options['limit_transfers'] = limit
         else:
             raise AssertionError('_get_paginated_query() used with invalid endpoint')
-        result = []
+        result: list[dict] = []
 
         while True:
             single_result = self._private_api_query(
                 endpoint=endpoint,
                 options=options,
             )
+            previous_end = result[-1]['timestampms'] if result else -1
+            try:
+                for entry in single_result:
+                    timestamp = entry.get('timestampms') if isinstance(entry, dict) else None
+                    if isinstance(timestamp, str) and timestamp.isdecimal():
+                        timestamp = deserialize_int_from_str(timestamp, location='Gemini history')
+                    if type(timestamp) is not int or not 0 <= timestamp < 2**63:
+                        raise DeserializationError('Expected a non-negative millisecond timestamp')
+                    if timestamp <= previous_end:
+                        raise RemoteError(
+                            f'Gemini {endpoint} history page did not advance past {previous_end}',
+                            cause=FailureCause.BAD_DATA,
+                        )
+                    entry['timestampms'] = timestamp
+            except DeserializationError as e:
+                raise RemoteError(
+                    f'Invalid timestampms in Gemini {endpoint} response: {e!s}',
+                    cause=FailureCause.BAD_DATA,
+                ) from e
+
             # Gemini results have the most recent entry first, so reverse each
             # page to keep the accumulated result strictly oldest-first.
             result.extend(reversed(single_result))
@@ -428,15 +451,14 @@ class Gemini(ExchangeInterface, SignatureGeneratorMixin):
             # Most recent entry is first
             # https://github.com/PyCQA/pylint/issues/4739
             last_ts_ms = single_result[0]['timestampms']
-            # also if we are already over the end timestamp stop
-            if int(last_ts_ms / 1000) > end_ts:
+            if last_ts_ms >= end_ms:
                 break
             options['timestamp'] = last_ts_ms + 1
 
         # If any entry falls outside the end_ts skip it
         checked_result = []
         for entry in result:
-            if (entry['timestampms'] / 1000) > end_ts:
+            if entry['timestampms'] > end_ms:
                 break
             checked_result.append(entry)
 
@@ -462,9 +484,10 @@ class Gemini(ExchangeInterface, SignatureGeneratorMixin):
             )
             raise
         except RemoteError as e:
+            classification = BadData if e.cause == FailureCause.BAD_DATA else NetworkFailure
             self.add_classified_error(
                 f'Got remote error while querying Gemini for trades: {e!s}',
-                NetworkFailure(record=UserMessageRecord.TRADE, error=str(e)),
+                classification(record=UserMessageRecord.TRADE, error=str(e)),
             )
             raise
         return trades
@@ -488,10 +511,6 @@ class Gemini(ExchangeInterface, SignatureGeneratorMixin):
             symbol_events: list[SwapEvent] = []
             for entry in gemini_trades:
                 try:
-                    timestamp = deserialize_timestamp(entry['timestamp'])
-                    if timestamp > end_ts:
-                        break
-
                     if (unique_id := str(entry['tid'])) in processed_ids:
                         continue  # Skip already processed trade
 
@@ -504,7 +523,7 @@ class Gemini(ExchangeInterface, SignatureGeneratorMixin):
                         rate=deserialize_price(entry['price']),
                     )
                     symbol_events.extend(create_swap_events(
-                        timestamp=ts_sec_to_ms(timestamp),
+                        timestamp=TimestampMS(deserialize_timestamp(entry['timestampms'])),
                         location=self.location,
                         spend=spend,
                         receive=receive,
@@ -572,8 +591,7 @@ class Gemini(ExchangeInterface, SignatureGeneratorMixin):
         movements: list[AssetMovement | HistoryEvent] = []
         for entry in result:
             try:
-                timestamp = deserialize_timestamp(entry['timestampms'])
-                timestamp = Timestamp(int(timestamp / 1000))
+                timestamp = TimestampMS(deserialize_timestamp(entry['timestampms']))
                 asset = asset_from_gemini(entry['currency'])
                 if entry['type'] == 'Reward':
                     amount = deserialize_fval_force_positive(entry['amount'])
@@ -583,7 +601,7 @@ class Gemini(ExchangeInterface, SignatureGeneratorMixin):
                             unique_id=str(entry['eid']),
                         ),
                         sequence_index=0,
-                        timestamp=ts_sec_to_ms(timestamp),
+                        timestamp=timestamp,
                         location=LOCATION_GEMINI,
                         location_label=self.name,
                         event_type=HistoryEventType.RECEIVE,
@@ -606,7 +624,7 @@ class Gemini(ExchangeInterface, SignatureGeneratorMixin):
                     )
 
                 movements.extend(create_asset_movement_with_fee(
-                    timestamp=ts_sec_to_ms(timestamp),
+                    timestamp=timestamp,
                     location=LOCATION_GEMINI,
                     event_subtype=deserialize_asset_movement_event_type(transfer_type),
                     asset=asset,

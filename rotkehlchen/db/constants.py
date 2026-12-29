@@ -65,6 +65,13 @@ class HistoryEventLinkType(DBIntEnumMixIn):
     BRIDGE_MATCH = 2  # links the source chain bridge deposit (left) to the destination chain bridge withdrawal (right)  # noqa: E501
 
 
+# Link kinds that can carry lots between accounts. Use the same filter when loading
+# matches, checking the cache and invalidating earlier legs of a changed transfer.
+COST_BASIS_LINK_TYPES: Final = (
+    HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db(),
+    HistoryEventLinkType.BRIDGE_MATCH.serialize_for_db(),
+)
+
 EVM_ACCOUNTS_DETAILS_LAST_QUERIED_TS: Final = 'last_queried_timestamp'
 EVM_ACCOUNTS_DETAILS_TOKENS: Final = 'tokens'
 

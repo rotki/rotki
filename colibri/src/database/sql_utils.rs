@@ -1,3 +1,6 @@
+/// Leave room for other predicates under SQLite's traditional 999 variable limit.
+pub const SQLITE_SAFE_VARIABLE_LIMIT: usize = 900;
+
 pub fn escape_like_pattern(value: &str) -> String {
     value
         .replace('\\', "\\\\")

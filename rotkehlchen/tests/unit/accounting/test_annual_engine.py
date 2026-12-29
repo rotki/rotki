@@ -1,4 +1,4 @@
-from typing import Final
+from typing import TYPE_CHECKING, Final
 from unittest.mock import patch
 
 import pytest
@@ -8,13 +8,16 @@ from rotkehlchen.accounting.annual.opening import Opening, PriorCost, read_openi
 from rotkehlchen.accounting.annual.types import Movement
 from rotkehlchen.accounting.annual.valuation import load_quotes
 from rotkehlchen.constants import ONE, ZERO
-from rotkehlchen.constants.assets import A_ETH, A_EUR, A_USD
+from rotkehlchen.constants.assets import A_ETH, A_EUR, A_USD, A_USDC
 from rotkehlchen.errors.misc import InputError
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.price import PriceHistorian
 from rotkehlchen.history.types import HistoricalPrice, HistoricalPriceOracle
 from rotkehlchen.tasks.historical_balances import Bucket
 from rotkehlchen.types import Price, Timestamp
+
+if TYPE_CHECKING:
+    from rotkehlchen.assets.asset import Asset
 
 WALLET: Final = Bucket('ethereum', 'A', None, 'ETH')
 OTHER: Final = Bucket('ethereum', 'B', None, 'ETH')
@@ -325,28 +328,36 @@ def test_unexplained_receipts_ranked_and_roll_forward() -> None:
     )] == ['1', '20', '4', '25', '1', '9', '4', '36', '-9']
 
 
-def test_cached_price_evidence_uses_observation_times(globaldb) -> None:
+@pytest.mark.parametrize(('currency', 'oracle'), [
+    (A_USD, HistoricalPriceOracle.DEFILLAMA),
+    (A_USDC, HistoricalPriceOracle.COINBASE),
+])
+def test_cached_price_evidence_uses_observation_times(
+        globaldb,
+        currency: Asset,
+        oracle: HistoricalPriceOracle,
+) -> None:
     """Direct and cross rates retain the source timestamps within the event's price window."""
     ts = Timestamp(1704067200)
     key = ('ETH', ts)
     globaldb.add_historical_prices([
         HistoricalPrice(
-            A_ETH, A_USD, HistoricalPriceOracle.DEFILLAMA,
+            A_ETH, currency, oracle,
             Timestamp(ts + 11 * 3600), Price(FVal(20)),
         ),
         HistoricalPrice(
-            A_USD, A_EUR, HistoricalPriceOracle.MANUAL,
+            currency, A_EUR, HistoricalPriceOracle.MANUAL,
             Timestamp(ts + 22 * 3600), Price(FVal('0.8')),
         ),
     ])
     assert load_quotes({key}, [])[key].price is None
     globaldb.add_historical_prices([HistoricalPrice(
-        A_USD, A_EUR, HistoricalPriceOracle.MANUAL, Timestamp(ts + 60), Price(FVal('0.9')),
+        currency, A_EUR, HistoricalPriceOracle.MANUAL, Timestamp(ts + 60), Price(FVal('0.9')),
     )])
     quote = load_quotes({key}, [])[key]
     assert quote.price == FVal(18)
-    assert f'defillama at {ts + 11 * 3600}' in quote.source
-    assert f'manual at {ts + 60}' in quote.source
+    assert f'{oracle.serialize()} at {ts + 11 * 3600} (20 {currency.identifier})' in quote.source
+    assert f'manual at {ts + 60} (0.9 EUR/{currency.identifier})' in quote.source
     globaldb.add_historical_prices([HistoricalPrice(
         A_ETH, A_EUR, HistoricalPriceOracle.MANUAL, Timestamp(ts - 60), Price(FVal(19)),
     )])

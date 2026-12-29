@@ -56,6 +56,7 @@ if TYPE_CHECKING:
     from collections.abc import Collection, Sequence
 
     from rotkehlchen.chain.ethereum.node_inquirer import EthereumInquirer
+    from rotkehlchen.chain.evm.nft_metadata import NftMetadata
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.drivers.sqlite import DBCursor
     from rotkehlchen.externalapis.coingecko import Coingecko
@@ -132,12 +133,14 @@ def _deserialize_nft_from_db(
         entry: NFT_DB_READ_TUPLE,
         row_price: NftRowPrice,
         amount: FVal,
+        metadata: NftMetadata | None,
 ) -> dict[str, Any]:
     """From a db tuple extract the information required by the API for an NFT.
     The given prices are for a single unit, of which the owner has `amount`.
     """
     return {
         'id': entry[0],
+        'metadata_status': metadata.status.name.lower() if metadata else None,
         'name': entry[1],
         'price_in_asset': row_price.price_in_asset,
         'price_asset': row_price.price_asset,
@@ -311,13 +314,15 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
 
         return addresses
 
-    def _save_held_nfts(self) -> None:
+    def _save_held_nfts(self) -> dict[str, NftMetadata]:
         """Keeps the nfts table in line with the NFTs that are held on chain and their metadata.
 
         Adds the NFTs that are not in it yet. The shown name and image are those of the metadata,
         else those of OpenSea, which only knows part of the NFTs and only answers to users with a
         key, and they are worked out again each time, so that one the metadata no longer has
-        gives way to the one of OpenSea at once. Prices are not touched.
+        gives way to the one of OpenSea at once. Prices are not touched. These cached holdings
+        and names must not advance the last user edit that premium sync compares with the backup.
+        Returns the metadata used for those rows, keyed by token identifier.
         """
         with self.db.conn.read_ctx() as cursor:
             balances = self._get_held_balances(cursor)
@@ -370,9 +375,9 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
                 changed_rows.append(updated)
 
         if len(new_rows) == 0 and len(changed_rows) == 0:
-            return
+            return metadata
 
-        with self.db.user_write() as write_cursor:
+        with self.db.conn.write_ctx() as write_cursor:
             write_cursor.executemany(
                 'INSERT OR IGNORE INTO assets(identifier) VALUES(?)',
                 [(x.identifier,) for x in new_rows],
@@ -389,39 +394,57 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
                 [(*x[1:], x.identifier) for x in changed_rows],
             )
 
+        return metadata
+
     def update_metadata(
             self,
-            retry_now: bool = False,
+            retry_identifier: str | None = None,
             only_tokens: Collection[str] | None = None,
-    ) -> None:
+    ) -> str | None:
         """Fetch the metadata of the held NFTs that have none or whose metadata is old, a limited
         number of them each time. Nothing is ever fetched for the ones that are spam or that the
         user ignored, since the server would learn that somebody looks at them, nor for those of
         accounts that the user left out of the module, which can be saved from before that.
+
+        An explicit retry takes a gallery identifier, including the owner for ERC1155s,
+        and returns the resulting metadata status. Automatic updates return None.
         """
-        self._save_held_nfts()
-        with self.db.conn.read_ctx() as cursor:
-            held_nfts = self._get_held_nfts(cursor, holders=self._get_queried_addresses(cursor))
-            ignored_ids = self.db.get_ignored_asset_ids(cursor)
+        # A queued retry may have been ignored or its owner excluded during the previous batch.
+        with self._metadata_lock:
+            self._save_held_nfts()
+            with self.db.conn.read_ctx() as cursor:
+                held_nfts = self._get_held_nfts(
+                    cursor, holders=self._get_queried_addresses(cursor),
+                )
+                ignored_ids = self.db.get_ignored_asset_ids(cursor)
 
-        # a token that several accounts hold is only left out if it is ignored for all of them
-        token_ids = {
-            nft.token_id for identifier, nft in held_nfts.items()
-            if identifier not in ignored_ids and nft.token_id not in ignored_ids
-        }
-        if only_tokens is not None:
-            token_ids &= set(only_tokens)
+            # Filter by owner before deduplicating the tokens shared by several accounts.
+            token_ids = {
+                nft.token_id for identifier, nft in held_nfts.items()
+                if (retry_identifier is None or identifier == retry_identifier) and
+                identifier not in ignored_ids and nft.token_id not in ignored_ids
+            }
+            if retry_identifier is not None and not token_ids:
+                raise InputError('NFT is not held by a queried account or is ignored')
+            if only_tokens is not None:
+                token_ids &= set(only_tokens)
 
-        with self._metadata_lock:  # else two calls would fetch the same ones
             updated = update_nft_metadata(
                 evm_inquirer=self.ethereum,
                 tokens=[x for token_id in token_ids if (x := _get_shown_token(token_id)) is not None],  # noqa: E501
                 images_dir=GlobalDBHandler.get_nft_images_dir(),
                 limit=NFT_METADATA_BATCH_SIZE,
-                retry_now=retry_now,
+                retry_now=retry_identifier is not None,
             )
-        if updated != 0:  # a name or image that the metadata no longer has gives way
-            self._save_held_nfts()
+        if updated != 0:
+            metadata = self._save_held_nfts()
+            if retry_identifier is not None and (result := metadata.get(next(iter(token_ids)))):
+                return result.status.name.lower()
+
+        if retry_identifier is not None:
+            raise InputError('NFT metadata is not eligible for retry')
+
+        return None
 
     def update_floor_prices(self, coingecko: Coingecko) -> None:
         """Ask CoinGecko for the floor prices of the collections of the held ERC721 NFTs, a
@@ -549,7 +572,6 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
     def get_all_info(
             self,
             addresses: Sequence[ChecksumEvmAddress],
-            ignore_cache: bool,
     ) -> NFTResult:
         """Gets info for all NFTs that the given addresses hold on chain.
         Used by rest API get_nfts.
@@ -566,7 +588,10 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
         self._save_held_nfts()
         with self.db.conn.read_ctx() as cursor:
             held_nfts = self._get_held_nfts(cursor)
-            ignored_ids = self.db.get_ignored_asset_ids(cursor)
+            hidden_ids = (
+                self.db.get_ignored_asset_ids(cursor) |
+                self.db.get_valuation_excluded_asset_ids(cursor)
+            )
             held_rows: list[tuple[str, str, str, int, str | None]] = []
             held: dict[str, tuple[ChecksumEvmAddress, str | None]] = {}
             for identifier, owner, collection_name, *price_columns in cursor.execute(
@@ -576,8 +601,8 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
                 if (
                     (nft := held_nfts.get(identifier)) is not None and
                     owner in addresses and
-                    identifier not in ignored_ids and
-                    nft.token_id not in ignored_ids
+                    identifier not in hidden_ids and
+                    nft.token_id not in hidden_ids
                 ):
                     held_rows.append((identifier, *price_columns))
                     held[identifier] = (owner, collection_name)
@@ -600,7 +625,7 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
             shown_ids = shown_ids[:FREE_NFT_LIMIT]
 
         token_ids = {held_nfts[x].token_id for x in shown_ids}
-        self.update_metadata(retry_now=ignore_cache, only_tokens=token_ids)
+        self.update_metadata(only_tokens=token_ids)
         metadata = get_nft_metadata(token_ids)
         rows: dict[str, NftRow] = {}
         with self.db.conn.read_ctx() as cursor:  # again, for the metadata that was just updated
@@ -634,6 +659,7 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
                 price=price.price,
                 price_source=price.source,
                 amount=held_nft.amount,
+                metadata_status=token_metadata.status.name.lower() if token_metadata else None,
                 blocked_domain=token_metadata.blocked_host if token_metadata is not None else None,
             ))
 
@@ -750,7 +776,7 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
         The user can ignore an NFT or exclude it from the valuation both by its own identifier and
         by the one of its token. The table only has the former, so this is not left to the query.
         """
-        self._save_held_nfts()
+        metadata = self._save_held_nfts()
         with self.db.conn.read_ctx() as cursor:
             held_nfts = self._get_held_nfts(cursor, holders=self._get_queried_addresses(cursor))
             ignored_ids = self.db.get_ignored_asset_ids(cursor)
@@ -790,7 +816,7 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
             main_currency=(main_currency := CachedSettings().main_currency),
         )
         usd_rate = ONE if main_currency == A_USD else Inquirer.find_main_currency_price(A_USD)
-        with self.db.user_write() as write_ctx:
+        with self.db.conn.write_ctx() as write_ctx:
             write_ctx.executemany(
                 'UPDATE nfts SET usd_price=? WHERE identifier=?',
                 [(
@@ -810,7 +836,8 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
                 _deserialize_nft_from_db(
                     entry=x,
                     row_price=row_price,
-                    amount=held_nfts[x[0]].amount,
+                    amount=(held := held_nfts[x[0]]).amount,
+                    metadata=metadata.get(held.token_id),
                 ) for x in cursor if (row_price := prices.get(x[0])) is not None
             ]
 
@@ -820,6 +847,89 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
             'entries_total': len(held_nfts),
             'total_value': sum((prices[x[0]].price * held_nfts[x[0]].amount for x in rows), ZERO),
         }
+
+    def _remove_unowned_nfts(
+            self,
+            cursor: DBCursor,
+            addresses: set[ChecksumEvmAddress],
+            fresh: dict[str, ChecksumEvmAddress],
+    ) -> dict[str, str]:
+        """Keep holdings and manual ERC1155 prices while replacing stale OpenSea entries.
+
+        OpenSea may miss a current owner or report a new one before the balance query.
+        Return the saved identifiers to use for incoming ERC1155s whose contract
+        address was stored in lowercase in older profiles.
+        """
+        holders: dict[tuple[str, str | None], str | None] = {
+            (token_id, _owner_in_id(token_id, owner)): None
+            for owner, token_id in self._get_held_balances(cursor)
+        }
+        for identifier, fresh_owner in fresh.items():
+            if (token_id := Nft(identifier).to_token_identifier()) is not None:
+                holders[token_id, _owner_in_id(token_id, fresh_owner)] = identifier
+
+        aliases = {}
+        removed = set()
+        quotes: defaultdict[str, dict[str, tuple[str, str]]] = defaultdict(dict)
+        for identifier, owner, manual, price, price_asset in cursor.execute(
+            'SELECT identifier, owner_address, manual_price, last_price, last_price_asset '
+            'FROM nfts',
+        ):
+            if (token_id := Nft(identifier).to_token_identifier()) is not None:
+                if manual and token_id.startswith(NFT_TOKEN_PREFIXES[1]):
+                    quotes[token_id][identifier] = (price, price_asset)
+
+                key = (token_id, _owner_in_id(token_id, owner))
+                if key in holders:
+                    incoming = holders[key]
+                    if incoming is None:
+                        holders[key] = identifier
+                        continue
+                    if key[1] is not None and incoming != identifier and incoming in fresh:
+                        aliases[incoming] = identifier
+                        holders[key] = identifier
+                        continue
+
+            if (
+                owner in addresses and identifier not in fresh and
+                not (manual and is_uniswap_position(identifier))
+            ):
+                removed.add(identifier)
+
+        if any(not removed.isdisjoint(entries) for entries in quotes.values()):
+            module_accounts = self._get_queried_addresses(cursor)
+            hidden = self.db.get_ignored_asset_ids(cursor, only_nfts=True)
+            hidden.update(self.db.get_valuation_excluded_asset_ids(cursor))
+            moved = []
+            for (token_id, owner), existing in holders.items():
+                if (
+                    owner not in module_accounts or
+                    (entries := quotes.get(token_id)) is None or
+                    removed.isdisjoint(entries) or
+                    (existing is None and _get_shown_token(token_id) is None)
+                ):
+                    continue
+
+                # Keep the original rows when eligibility or the price differs by owner.
+                if not hidden.isdisjoint(entries) or len(prices := set(entries.values())) > 1:
+                    removed.difference_update(entries)
+                    continue
+
+                if (identifier := existing or _nft_identifier(token_id, owner)) not in entries:
+                    moved.append((identifier, owner, *prices.pop()))
+
+            self.db.add_asset_identifiers(cursor, [x[0] for x in moved])
+            cursor.executemany(
+                'INSERT INTO nfts(identifier, owner_address, last_price, last_price_asset, '
+                'manual_price, is_lp) VALUES(?, ?, ?, ?, 1, 0) ON CONFLICT(identifier) '
+                'DO UPDATE SET last_price=excluded.last_price, '
+                'last_price_asset=excluded.last_price_asset, manual_price=1, '
+                'price_source=NULL WHERE manual_price=0',
+                moved,
+            )
+
+        cursor.executemany('DELETE FROM nfts WHERE identifier=?', [(x,) for x in removed])
+        return aliases
 
     def query_balances(
             self,
@@ -859,45 +969,21 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
                 sources[nft.token_identifier] = 'C' if nft.is_floor_price else 'S'
 
         # Update DB cache
-        fresh_nfts_identifiers = [x[0] for x in db_data]
-        receipts = {x for x in fresh_nfts_identifiers if is_protocol_receipt(x)}
-        # An NFT that is held stays also if OpenSea doesn't know it, but only once. Old versions
-        # could save the address of its contract in lower case. OpenSea may know only some of the
-        # owners of an ERC1155 token, so each of them is another NFT.
-        fresh_nfts = {
-            (token_id, _owner_in_id(token_id, entry[5])) for entry in db_data
-            if (token_id := Nft(entry[0]).to_token_identifier()) is not None
-        }
-        with self.db.conn.read_ctx() as cursor:
-            held_nfts = self._get_held_nfts(cursor)
-            kept_identifiers = set(fresh_nfts_identifiers) | {
-                identifier for identifier, owner in cursor.execute(
-                    'SELECT identifier, owner_address FROM nfts',
-                ) if (
-                    (nft := held_nfts.get(identifier)) is not None and
-                    (nft.token_id, _owner_in_id(nft.token_id, owner)) not in fresh_nfts
-                )
-            }
-        with self.db.user_write() as write_cursor:
+        fresh = {x[0]: x[5] for x in db_data}
+        receipts = {x for x in fresh if is_protocol_receipt(x)}
+        with self.db.conn.write_ctx() as write_cursor:
             write_cursor.executemany(
                 'INSERT OR IGNORE INTO assets(identifier) VALUES(?)',
-                [(x,) for x in fresh_nfts_identifiers],
+                [(x,) for x in fresh],
             )
             # Keep the collection and any manual price when OpenSea checksums an old receipt id.
             write_cursor.executemany(
                 'UPDATE OR IGNORE nfts SET identifier=? WHERE identifier=?',
                 [(x, x.lower()) for x in receipts if x != x.lower()],
             )
-            # Remove NFTs that the user no longer owns from the DB cache
-            write_cursor.executemany(
-                'DELETE FROM nfts WHERE identifier=?',
-                [(identifier,) for identifier, owner, manual in write_cursor.execute(
-                    'SELECT identifier, owner_address, manual_price FROM nfts',
-                ).fetchall() if (
-                    owner in addresses and identifier not in kept_identifiers and
-                    not (manual and is_uniswap_position(identifier))
-                )],
-            )
+            if aliases := self._remove_unowned_nfts(write_cursor, set(queried_addresses), fresh):
+                db_data = [(aliases.get(x[0], x[0]), *x[1:]) for x in db_data]
+                sources = {aliases.get(k, k): v for k, v in sources.items()}
 
             # Add new NFTs to the DB cache
             write_cursor.executemany(
@@ -1019,15 +1105,15 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
         return result
 
     @staticmethod
-    def _rows_with_price_of(nft: Asset) -> tuple[str, str]:
-        """The SQL condition and its binding for the rows that share the price of the given NFT"""
+    def _rows_with_price_of(nft: Asset) -> tuple[str, tuple[str, ...]]:
+        """The SQL condition and its bindings for all the rows sharing this NFT price"""
         if (
             (token_id := Nft(nft.identifier).to_token_identifier()) is not None and
             (condition := nft_rows_of_token(token_id)) is not None
         ):
             return condition
 
-        return 'identifier=?', nft.identifier
+        return 'identifier=?', (nft.identifier,)
 
     def add_nft_with_price(
             self,
@@ -1045,13 +1131,13 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
         May raise:
          - InputError
         """
-        condition, binding = self._rows_with_price_of(from_asset)
+        condition, bindings = self._rows_with_price_of(from_asset)
         with self.db.user_write() as cursor:
             try:
                 cursor.execute(
                     'UPDATE nfts SET last_price=?, last_price_asset=?, manual_price=? '
                     f'WHERE {condition}',
-                    (str(price), to_asset.identifier, 1, binding),
+                    (str(price), to_asset.identifier, 1, *bindings),
                 )
             except sqlcipher.DatabaseError as e:  # pylint: disable=no-member
                 raise InputError(f'Failed to write price for {from_asset.identifier} due to {e!s}') from e  # noqa: E501
@@ -1084,13 +1170,13 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
         May raise:
         - InputError if there is no manual price
         """
-        condition, binding = self._rows_with_price_of(asset)
+        condition, bindings = self._rows_with_price_of(asset)
         with self.db.user_write() as cursor:
             try:
                 cursor.execute(
                     'UPDATE nfts SET last_price=?, last_price_asset=?, manual_price=?, '
                     f'price_source=NULL WHERE manual_price=1 AND {condition}',
-                    ('0', 'ETH', 0, binding),
+                    ('0', 'ETH', 0, *bindings),
                 )
             except sqlcipher.DatabaseError as e:  # pylint: disable=no-member
                 raise InputError(f'Failed to delete price for {asset.identifier} due to {e!s}') from e  # noqa: E501

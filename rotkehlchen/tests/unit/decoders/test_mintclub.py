@@ -26,7 +26,8 @@ from rotkehlchen.types import (
 )
 
 
-@pytest.mark.vcr(filter_query_parameters=['apikey'])
+@pytest.mark.vcr(match_on=['etherscan_matcher', 'rpc_body_matcher'])
+@pytest.mark.usefixtures('individual_receipt_queries')
 @pytest.mark.parametrize('base_manager_connect_at_start', [(
     WeightedNode(  # give some open RPC for Base to get the data from
         node_info=NodeName(

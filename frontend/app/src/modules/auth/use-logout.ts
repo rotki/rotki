@@ -1,7 +1,8 @@
 import type { ActionStatus } from '@/modules/core/common/action';
-import { promiseTimeout } from '@vueuse/core';
+import { createEventHook, promiseTimeout } from '@vueuse/core';
 import { get, set } from '@vueuse/shared';
 import { storeToRefs } from 'pinia';
+import { finishTransition, markLogout } from '@/modules/auth/renderer-session';
 import { useRememberSettings } from '@/modules/auth/use-remember-settings';
 import { useSessionAuthStore } from '@/modules/auth/use-session-auth-store';
 import { useUsersApi } from '@/modules/auth/use-users-api';
@@ -61,6 +62,10 @@ function cancelInFlightRequests(): void {
 /** The logout in progress, so a second call joins it instead of tearing the session down twice. */
 let activeLogout: Promise<void> | undefined;
 
+const logoutCompleted = createEventHook<void>();
+
+export const onLogoutCompleted = logoutCompleted.on;
+
 export function useLogout(): UseLogoutReturn {
   const { navigateToUserLogin } = useAppNavigation();
   const { logged, username } = storeToRefs(useSessionAuthStore());
@@ -92,12 +97,11 @@ export function useLogout(): UseLogoutReturn {
    * the session must already be refused by then.
    */
   const performLogout = async (navigate: boolean, options: LogoutOptions): Promise<void> => {
-    await waitForDownload();
+    const forgetPassword = !!options.forgetSavedPassword && isPackaged && !!get(savedRememberPassword);
+    markLogout(get(username), forgetPassword);
+    await Promise.all([waitForDownload(), forgetPassword ? clearPassword() : undefined]);
     await finishPendingWrites();
     endSession();
-
-    if (options.forgetSavedPassword && isPackaged && get(savedRememberPassword))
-      await clearPassword();
 
     await closeWalletBridge();
 
@@ -106,26 +110,33 @@ export function useLogout(): UseLogoutReturn {
     await promiseTimeout(DOM_TEARDOWN_MS);
     resetTray();
 
-    if (!options.skipBackendCall) {
-      try {
+    let completed = false;
+    try {
+      if (!options.skipBackendCall)
         await callLogout(user);
-      }
-      catch (error: unknown) {
-        logger.error(error);
-        showErrorMessage('Logout failed', getErrorMessage(error), SESSIONLESS);
-      }
+      completed = true;
+    }
+    catch (error: unknown) {
+      logger.error(error);
+      showErrorMessage('Logout failed', getErrorMessage(error), SESSIONLESS);
     }
 
     try {
       await resetMcpSession();
+      if (completed)
+        finishTransition();
     }
     catch (error: unknown) {
+      completed = false;
       logger.error(error);
       showErrorMessage('MCP logout failed', getErrorMessage(error), SESSIONLESS);
     }
 
-    if (navigate)
+    if (navigate) {
       await navigateToUserLogin();
+      if (completed)
+        await logoutCompleted.trigger();
+    }
   };
 
   const logout = async (navigate: boolean = true, options: LogoutOptions = {}): Promise<void> => {

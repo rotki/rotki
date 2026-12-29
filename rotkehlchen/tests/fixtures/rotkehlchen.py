@@ -4,17 +4,20 @@ from contextlib import ExitStack
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
+import machineid
 import pytest
 
 import rotkehlchen.tests.utils.exchanges as exchange_tests
 from rotkehlchen.chain.evm.node_inquirer import _connect_task_prefix
 from rotkehlchen.connections.types import ConnectorIdentifier
-from rotkehlchen.constants.misc import DEFAULT_MAX_LOG_SIZE_IN_MB
+from rotkehlchen.constants.misc import DEFAULT_MAX_LOG_SIZE_IN_MB, USERDB_NAME
 from rotkehlchen.data_migrations.constants import LAST_USERDB_DATA_MIGRATION
+from rotkehlchen.db.dbhandler import DBHandler
 from rotkehlchen.db.settings import CachedSettings, DBSettings, ModifiableDBSettings
 from rotkehlchen.db.updates import RotkiDataUpdater
 from rotkehlchen.exchanges.constants import EXCHANGES_WITH_PASSPHRASE, EXCHANGES_WITHOUT_API_SECRET
 from rotkehlchen.externalapis.etherscan import Etherscan
+from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.price import PriceHistorian
 from rotkehlchen.history.types import HistoricalPriceOracle
 from rotkehlchen.inquirer import Inquirer
@@ -28,6 +31,7 @@ from rotkehlchen.locations.constants import (
 )
 from rotkehlchen.premium.premium import Premium, PremiumCredentials, SubscriptionStatus
 from rotkehlchen.rotkehlchen import Rotkehlchen
+from rotkehlchen.tests.fixtures.db import resolve_userdb_template
 from rotkehlchen.tests.utils.api import create_api_server
 from rotkehlchen.tests.utils.args import default_args
 from rotkehlchen.tests.utils.blockchain import maybe_modify_rpc_nodes
@@ -40,17 +44,10 @@ from rotkehlchen.tests.utils.constants import (
 )
 from rotkehlchen.tests.utils.database import (
     _use_prepared_db,
-    add_blockchain_accounts_to_db,
-    add_manually_tracked_balances_to_test_db,
-    add_settings_to_test_db,
-    add_tags_to_test_db,
-    maybe_include_beaconchain_key,
-    maybe_include_blockscout_key,
-    maybe_include_cryptocompare_key,
-    maybe_include_etherscan_key,
-    maybe_include_opensea_key,
     mock_db_schema_sanity_check,
+    mock_dbhandler_sync_globaldb_assets,
     perform_new_db_unlock_actions,
+    populate_test_db,
     run_no_db_upgrades,
 )
 from rotkehlchen.tests.utils.decoders import patch_decoder_reload_data
@@ -115,6 +112,16 @@ def fixture_rotki_premium_credentials() -> PremiumCredentials:
 def fixture_premium_limits_override() -> dict[str, int]:
     """Override specific premium limits. Return empty dict for defaults."""
     return {}
+
+
+@pytest.fixture(name='desktop_device_id')
+def fixture_desktop_device_id(username: str) -> Generator[str]:
+    """Use a fixed machine identity and the desktop registration path on any test host."""
+    with (
+        patch.object(machineid, 'id', return_value='rotki-test-machine'),
+        patch('rotkehlchen.premium.premium.check_docker_container', return_value=None),
+    ):
+        yield machineid.hashed_id(username)
 
 
 @pytest.fixture(name='rotki_premium_object')
@@ -391,6 +398,7 @@ def initialize_mock_rotkehlchen_instance(
         initialize_accounting_rules,
         should_mock_settings=True,
         historical_price_oracles_order=None,
+        userdb_template: bytes | None = None,
 ) -> None:
     if not start_with_logged_in_user:
         return
@@ -414,16 +422,21 @@ def initialize_mock_rotkehlchen_instance(
             initial_settings=initial_settings,
             resume_from_backup=resume_from_backup,
         )
-        add_settings_to_test_db(rotki.data.db, db_settings, ignored_assets, data_migration_version)
-        maybe_include_etherscan_key(rotki.data.db, include_etherscan_key)
-        maybe_include_beaconchain_key(rotki.data.db, include_beaconchain_key)
-        maybe_include_cryptocompare_key(rotki.data.db, include_cryptocompare_key)
-        maybe_include_opensea_key(rotki.data.db, include_opensea_key)
-        maybe_include_blockscout_key(rotki.data.db, include_blockscout_key)
-        if add_accounts_to_db is True:
-            add_blockchain_accounts_to_db(rotki.data.db, blockchain_accounts)
-        add_tags_to_test_db(rotki.data.db, tags)
-        add_manually_tracked_balances_to_test_db(rotki.data.db, manually_tracked_balances)
+        populate_test_db(
+            db=rotki.data.db,
+            db_settings=db_settings,
+            ignored_assets=ignored_assets,
+            data_migration_version=data_migration_version,
+            blockchain_accounts=blockchain_accounts,
+            add_accounts_to_db=add_accounts_to_db,
+            include_etherscan_key=include_etherscan_key,
+            include_blockscout_key=include_blockscout_key,
+            include_beaconchain_key=include_beaconchain_key,
+            include_cryptocompare_key=include_cryptocompare_key,
+            include_opensea_key=include_opensea_key,
+            tags=tags,
+            manually_tracked_balances=manually_tracked_balances,
+        )
         return return_value
 
     data_unlock_patch = patch.object(rotki.data, 'unlock', side_effect=augmented_unlock)
@@ -435,6 +448,25 @@ def initialize_mock_rotkehlchen_instance(
 
     with ExitStack() as stack:
         stack.enter_context(data_unlock_patch)
+        if create_new and userdb_template is not None:
+            seeded = False
+
+            def create_seeded_dbhandler(*args: Any, **kwargs: Any) -> DBHandler:
+                nonlocal seeded
+                if not seeded:
+                    seeded = True
+                    target_dir = kwargs['user_data_dir'] if 'user_data_dir' in kwargs else args[0]
+                    db_path = target_dir / USERDB_NAME
+                    if not db_path.exists():
+                        db_path.write_bytes(userdb_template)
+                        with mock_dbhandler_sync_globaldb_assets():
+                            return DBHandler(*args, **kwargs)
+                return DBHandler(*args, **kwargs)
+
+            stack.enter_context(patch(
+                'rotkehlchen.data_handler.DBHandler',
+                side_effect=create_seeded_dbhandler,
+            ))
         stack.enter_context(patch.object(Etherscan, 'detect_api_key_tier', return_value=None))
         patch_and_enter_before_unlock(
             rotki=rotki,
@@ -593,7 +625,10 @@ def fixture_uninitialized_rotkehlchen(cli_args, inquirer, asset_resolver, global
     rotki = Rotkehlchen(cli_args)
     with patch.object(Etherscan, 'detect_api_key_tier', return_value=None):
         yield rotki
-    rotki.data.logout()
+    if rotki.user_is_logged_in:
+        rotki.logout()  # clear the price historian and its references to this test's oracles
+    else:
+        rotki.data.logout()  # some tests only unlock the data handler
 
 
 @pytest.fixture(name='mocked_proxies')
@@ -603,6 +638,7 @@ def fixture_mocked_proxies():
 
 @pytest.fixture(name='rotkehlchen_api_server')
 def fixture_rotkehlchen_api_server(
+        request,
         uninitialized_rotkehlchen,
         rest_api_port,
         start_with_logged_in_user,
@@ -668,6 +704,19 @@ def fixture_rotkehlchen_api_server(
         rotki=uninitialized_rotkehlchen,
         rest_port_number=rest_api_port,
     )
+    userdb_template = (
+        resolve_userdb_template(
+            request=request,
+            globaldb=GlobalDBHandler(),
+            user_data_dir=user_data_dir,
+            db_password=db_password,
+            use_custom_database=use_custom_database,
+            perform_upgrades_at_unlock=perform_upgrades_at_unlock,
+            skip_sync_globaldb_assets=False,
+        )
+        if start_with_logged_in_user
+        else None
+    )
     initialize_mock_rotkehlchen_instance(
         rotki=api_server.rest_api.rotkehlchen,
         start_with_logged_in_user=start_with_logged_in_user,
@@ -720,6 +769,7 @@ def fixture_rotkehlchen_api_server(
         latest_accounting_rules_data=latest_accounting_rules_data,
         initialize_accounting_rules=initialize_accounting_rules,
         should_mock_settings=should_mock_settings,
+        userdb_template=userdb_template,
     )
     if enable_priority_tasks is False:
         maybe_clear_priority_tasks(api_server.rest_api.rotkehlchen)
@@ -773,6 +823,7 @@ def fixture_rotkehlchen_api_server(
 
 @pytest.fixture
 def rotkehlchen_instance(
+        request: pytest.FixtureRequest,
         uninitialized_rotkehlchen,
         start_with_logged_in_user,
         start_with_valid_premium,
@@ -825,7 +876,19 @@ def rotkehlchen_instance(
         enable_priority_tasks,
 ) -> Rotkehlchen:
     """A partially mocked rotkehlchen instance"""
-
+    userdb_template = (
+        resolve_userdb_template(
+            request=request,
+            globaldb=GlobalDBHandler(),
+            user_data_dir=user_data_dir,
+            db_password=db_password,
+            use_custom_database=use_custom_database,
+            perform_upgrades_at_unlock=perform_upgrades_at_unlock,
+            skip_sync_globaldb_assets=False,
+        )
+        if start_with_logged_in_user
+        else None
+    )
     initialize_mock_rotkehlchen_instance(
         rotki=uninitialized_rotkehlchen,
         start_with_logged_in_user=start_with_logged_in_user,
@@ -876,6 +939,7 @@ def rotkehlchen_instance(
         latest_accounting_rules=latest_accounting_rules,
         latest_accounting_rules_data=latest_accounting_rules_data,
         initialize_accounting_rules=initialize_accounting_rules,
+        userdb_template=userdb_template,
     )
     if enable_priority_tasks is False:
         maybe_clear_priority_tasks(uninitialized_rotkehlchen)

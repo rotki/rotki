@@ -295,6 +295,9 @@ class HistoryService:
         )
 
         with self.rotkehlchen.data.db.conn.read_ctx() as cursor:
+            # An edit can commit after the page is read but before its statuses are resolved.
+            # Keep those statuses tied to the revision that supplied the events.
+            revision = dbevents.rule_status_revision(cursor)
             raw_entries_total = self.rotkehlchen.data.db.get_entries_count(
                 cursor=cursor,
                 entries_table='history_events',
@@ -369,6 +372,7 @@ class HistoryService:
                 event_accounting_rule_statuses=query_missing_accounting_rules(
                     db=self.rotkehlchen.data.db,
                     events=events,
+                    revision=revision,
                 ),
                 grouped_events_nums=grouped_events_nums,
                 mapping_states=event_mapping_states,
@@ -460,23 +464,21 @@ class HistoryService:
 
         serialized_history_events = []
         headers: dict[str, None] = {}
-        query_data, unique_data = [], set()
-        for event in processed_events_result:
-            if (entry := (event.asset, currency, ts_ms_to_sec(event.timestamp))) not in unique_data:  # noqa: E501
-                unique_data.add(entry)
-                query_data.append(entry)
-
+        query_data: list[tuple[Asset, Asset, Timestamp]] = list(dict.fromkeys(
+            (event.asset, currency, ts_ms_to_sec(event.timestamp))
+            for event in processed_events_result
+        ))
         prices_from_db = GlobalDBHandler.get_historical_prices(
-            query_data=query_data,  # type: ignore[arg-type]
+            query_data=query_data,
             max_seconds_distance=HOUR_IN_SECONDS,
             include_current=False,
         )
         missing_prices: list[tuple[Asset, Timestamp]] = []
         cached_db_prices: defaultdict[Asset, defaultdict[Timestamp, FVal]] = defaultdict(lambda: defaultdict(lambda: ZERO))  # noqa: E501
-        for idx, (asset, _, timestamp) in enumerate(query_data):
-            if (db_price := prices_from_db[idx]) is not None:
+        for (asset, _, timestamp), db_price in zip(query_data, prices_from_db, strict=True):
+            if db_price is not None:
                 cached_db_prices[db_price.from_asset][db_price.timestamp] = db_price.price
-            elif (asset, timestamp) not in missing_prices:
+            else:
                 missing_prices.append((asset, timestamp))
 
         for asset, timestamped_prices in PriceHistorian.query_multiple_prices(

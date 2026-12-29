@@ -13,6 +13,12 @@ export interface NetValueDeltaResult {
   balanceDelta: BigNumber;
 }
 
+/** Use the size of the starting balance so reducing a debt shows an increase. */
+export function netValueChangePercent({ balanceDelta, startingValue }: NetValueDeltaResult): string {
+  const percent = balanceDelta.dividedBy(startingValue.abs()).multipliedBy(100);
+  return percent.isFinite() ? percent.toFormat(2) : '-';
+}
+
 /**
  * The first snapshot in the range that is not zero, or undefined when there is none to measure
  * from.

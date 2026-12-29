@@ -68,9 +68,6 @@ def test_query_info_version_when_up_to_date(rotkehlchen_api_server: APIServer) -
     expected_version = '1.1.0'
     rotki = rotkehlchen_api_server.rest_api.rotkehlchen
 
-    def patched_get_system_spec() -> dict[str, Any]:
-        return {'rotkehlchen': f'v{expected_version}'}
-
     def patched_get_latest_release(_klass: Any) -> tuple[str, str]:
         return expected_version, f'https://github.com/rotki/rotki/releases/tag/{expected_version}'
     release_patch = patch(
@@ -78,8 +75,8 @@ def test_query_info_version_when_up_to_date(rotkehlchen_api_server: APIServer) -
         patched_get_latest_release,
     )
     version_patch = patch(
-        'rotkehlchen.utils.version_check.get_system_spec',
-        patched_get_system_spec,
+        'rotkehlchen.utils.version_check.get_rotki_version',
+        return_value=f'v{expected_version}',
     )
 
     with version_patch, release_patch:
@@ -520,7 +517,11 @@ def test_rpc_nodes_is_archive_field(rotkehlchen_api_server: APIServer) -> None:
             assert 'is_archive' not in node
 
 
-def test_rpc_nodes_runtime_status_fields(rotkehlchen_api_server: APIServer) -> None:
+@pytest.mark.parametrize('error_kind', ['rate_limited', 'timeout'])
+def test_rpc_nodes_runtime_status_fields(
+        rotkehlchen_api_server: APIServer,
+        error_kind: str,
+) -> None:
     rotki = rotkehlchen_api_server.rest_api.rotkehlchen
     node = WeightedNode(
         identifier=100,
@@ -536,7 +537,10 @@ def test_rpc_nodes_runtime_status_fields(rotkehlchen_api_server: APIServer) -> N
     rotki.data.db.add_rpc_node(node)
 
     inquirer = rotki.chains_aggregator.ethereum.node_inquirer
-    inquirer.mark_node_rate_limited(node.node_info, '429')
+    if error_kind == 'timeout':
+        inquirer.mark_node_timeout(node.node_info, 'timed out')
+    else:
+        inquirer.mark_node_rate_limited(node.node_info, '429')
 
     result = assert_proper_sync_response_with_result(requests.get(api_url_for(
         api_server=rotkehlchen_api_server,
@@ -548,7 +552,7 @@ def test_rpc_nodes_runtime_status_fields(rotkehlchen_api_server: APIServer) -> N
     assert serialized_node['ready'] is False
     assert serialized_node['cooldown_until'] is not None
     assert serialized_node['last_error'] is not None
-    assert serialized_node['last_error_kind'] == 'rate_limited'
+    assert serialized_node['last_error_kind'] == error_kind
     assert 'last_success_timestamp' in serialized_node
 
 

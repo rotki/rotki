@@ -116,23 +116,23 @@ export const HistoryPaginationSchema = z.object({
     .default(1),
 });
 
-export const RouterLocationLabelsSchema = z.object({
-  locationLabels: z
-    .array(z.string())
-    .or(z.string())
-    .transform((val) => {
-      const arr = arrayify(val);
-      const mapped: string[] = [];
-      arr.forEach((entry) => {
-        const parsed = entry.split(',');
-        if (parsed.length > 0) {
-          mapped.push(...parsed);
-        }
-      });
+/** Old links use commas as separators. An account name can itself contain a comma. */
+export function locationLabelQuery(labels?: string | string[]): Record<string, string | string[]> {
+  if (!labels)
+    return {};
+  return arrayify(labels).some(label => label.includes(','))
+    ? { exactLocationLabels: labels }
+    : { locationLabels: labels };
+}
 
-      return mapped;
-    })
-    .optional(),
+const labelList = z.array(z.string()).or(z.string()).transform(arrayify);
+
+export const RouterLocationLabelsSchema = z.object({
+  exactLocationLabels: labelList.optional(),
+  locationLabels: labelList.optional(),
+}).transform(({ exactLocationLabels, locationLabels }) => {
+  const labels = exactLocationLabels ?? locationLabels?.flatMap(label => label.split(','));
+  return labels ? { locationLabels: labels } : {};
 });
 
 export const RouterAccountsSchema = z.object({

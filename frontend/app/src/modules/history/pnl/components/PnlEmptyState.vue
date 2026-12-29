@@ -6,6 +6,7 @@ import { useI18n } from 'vue-i18n';
 import { useCountFormatter } from '@/modules/assets/amount-display/use-count-formatter';
 import { buildCostBasisEventsRoute } from '@/modules/history/pnl/components/pnl-breakdown-helpers';
 import PnlActionLink from '@/modules/history/pnl/components/PnlActionLink.vue';
+import { PnlEventFilters } from '@/modules/history/pnl/pnl-filters';
 
 const {
   disabled = false,
@@ -26,10 +27,7 @@ const { t } = useI18n({ useScope: 'global' });
 const { formatCount } = useCountFormatter();
 
 const eventsRoute = computed<ReturnType<typeof buildCostBasisEventsRoute>>(() =>
-  buildCostBasisEventsRoute({
-    fromTimestamp: filter?.fromTimestamp,
-    toTimestamp: filter?.toTimestamp,
-  }));
+  buildCostBasisEventsRoute(filter ?? {}));
 </script>
 
 <template>
@@ -80,7 +78,7 @@ const eventsRoute = computed<ReturnType<typeof buildCostBasisEventsRoute>>(() =>
       class="text-rui-text-secondary"
     />
     <h2 class="text-base font-semibold text-rui-text">
-      {{ t('history.pnl.empty.title') }}
+      {{ Object.keys(PnlEventFilters.parse(filter ?? {})).length > 0 ? t('history.pnl.empty.filtered') : t('history.pnl.empty.title') }}
     </h2>
     <p class="max-w-md text-sm text-rui-text-secondary">
       {{ t('history.pnl.empty.description') }}

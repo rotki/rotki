@@ -22,6 +22,7 @@ export interface BackfillAsset {
  * `fromTimestamp` up to `toTimestamp`, skipping `excludeTimestamps`.
  */
 export interface BackfillRequest {
+  readonly sameDay?: boolean;
   readonly asset: string;
   readonly fromTimestamp: number;
   readonly toTimestamp: number;
@@ -101,11 +102,10 @@ function nextDays(entry: BackfillAsset): number[] {
  * The next request for an asset, asked for on a daily grid that skips the days in between.
  *
  * @remarks
- * The backend rejects a range that does not end after it starts, so a single day is asked as a
- * two-day grid with the second day excluded.
+ * Daily closing balances need the last second of the final UTC day for on-chain positions.
+ * Snapshot requests use an aligned grid with the second day excluded for a single point.
  */
-function nextRequest(entry: BackfillAsset): BackfillRequest | undefined {
-  const days = nextDays(entry);
+export function requestForDays(asset: string, days: readonly number[], sameDay = false): BackfillRequest | undefined {
   const first = days[0];
   if (first === undefined)
     return undefined;
@@ -116,11 +116,14 @@ function nextRequest(entry: BackfillAsset): BackfillRequest | undefined {
     if (!wanted.has(day))
       excludeTimestamps.push(day);
   }
+  if (sameDay)
+    return { asset, excludeTimestamps, fromTimestamp: first, sameDay, toTimestamp: last + SECONDS_PER_DAY - 1 };
+
   const singleDay = last === first;
   const toTimestamp = singleDay ? first + SECONDS_PER_DAY : last;
   if (singleDay)
     excludeTimestamps.push(toTimestamp);
-  return { asset: entry.asset, excludeTimestamps, fromTimestamp: first, toTimestamp };
+  return { asset, excludeTimestamps, fromTimestamp: first, toTimestamp };
 }
 
 /**
@@ -135,5 +138,5 @@ function nextRequest(entry: BackfillAsset): BackfillRequest | undefined {
  * @returns an empty list once every requested time is settled
  */
 export function planBackfill(assets: readonly BackfillAsset[]): BackfillRequest[] {
-  return assets.flatMap(entry => nextRequest(entry) ?? []);
+  return assets.flatMap(entry => requestForDays(entry.asset, nextDays(entry)) ?? []);
 }

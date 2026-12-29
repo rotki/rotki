@@ -23,7 +23,7 @@ import random
 import threading
 import time
 from collections import deque
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from enum import Enum, auto
 from functools import partial
@@ -481,6 +481,8 @@ class DBConnection:
         self.savepoint_task_ident: int | None = None
         self.write_task_ident: int | None = None
         self._snapshot_task_ident: int | None = None
+        # A user edit must sort after the backup snapshot even within one clock second.
+        self.minimum_write_ts = 0
         # whether the current savepoint stack claimed transaction_lock itself
         # (False when the savepoints nest inside this task's own write transaction)
         self._savepoint_holds_transaction_lock = False
@@ -879,7 +881,29 @@ class DBConnection:
             checkpoint()  # cancelled tasks should not keep waiting for the DB
 
     @contextmanager
-    def write_ctx(self, commit_ts: bool = False) -> Generator[DBCursor]:
+    def _disable_foreign_keys(self) -> Generator[None]:
+        """Suspend cascades under the write lock, outside the transaction on both sides."""
+        with self.cursor() as cursor:
+            if cursor.execute('PRAGMA foreign_keys').fetchone() == (0,):
+                yield
+                return
+
+            try:
+                cursor.execute('PRAGMA foreign_keys=OFF')
+                yield
+            finally:
+                # SQLite silently ignores foreign_keys changes inside a transaction.
+                if self._in_transaction():
+                    self.rollback()
+                cursor.execute('PRAGMA foreign_keys=ON')
+
+    @contextmanager
+    def write_ctx(
+            self,
+            commit_ts: bool = False,
+            *,
+            disable_foreign_keys: bool = False,
+    ) -> Generator[DBCursor]:
         """Opens a transaction to the database. This should be used kept open for
         as little time as possible.
 
@@ -892,34 +916,39 @@ class DBConnection:
                 (self.write_task_ident == current_id and self._in_transaction()) or
                 self.savepoint_task_ident == current_id
         ):  # this task already owns the transaction slot: nest via a savepoint
+            if disable_foreign_keys:
+                raise ContextError('Cannot disable foreign keys inside a transaction')
             with self.savepoint_ctx() as cursor:
                 yield cursor
                 return
 
-        with self._transaction_slot(), self.critical_section():
+        with (
+            self._transaction_slot(),
+            self.critical_section(),
+            self._disable_foreign_keys() if disable_foreign_keys else nullcontext(),
+        ):
             cursor = self.cursor()
             self.write_task_ident = current_id
-            cursor.execute('BEGIN TRANSACTION')
             try:
+                cursor.execute('BEGIN TRANSACTION')
                 yield cursor
-            except BaseException:  # also TaskCancelledError must roll back
-                with self.statement_lock:
-                    self._conn.rollback()
-                raise
-            else:
                 if commit_ts is True:
                     cursor.execute(
                         'INSERT OR REPLACE INTO settings(name, value) VALUES(?, ?)',
-                        ('last_write_ts', str(ts_now())),
+                        ('last_write_ts', str(max(ts_now(), self.minimum_write_ts))),
                     )
                     # last_write_ts in not cached to cached settings. This is a critical section
                     # and adding even one more function call can have very ugly and
                     # detrimental effects in the entire codebase as everything calls this.
                 with self.statement_lock:
                     self._conn.commit()
+            except BaseException:  # cancellation and failed commits can leave a transaction open
+                with self.statement_lock:
+                    self._conn.rollback()
+                raise
             finally:
-                cursor.close()
                 self.write_task_ident = None
+                cursor.close()
 
     @contextmanager
     def savepoint_ctx(

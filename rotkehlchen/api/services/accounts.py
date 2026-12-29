@@ -367,6 +367,16 @@ class AccountsService:
             asset_ids=asset_ids,
             exclude=exclude,
         )
+        if succeeded:
+            # Balance caches include the holding's value. A cached zero can otherwise
+            # survive re-inclusion all the way into the next saved snapshot.
+            for exchanges in list(self.rotkehlchen.exchange_manager.connected_exchanges.values()):
+                for exchange in exchanges:
+                    exchange.flush_cache(exchange.query_balances.__name__)
+            for chain in SupportedBlockchain:
+                if chain != SupportedBlockchain.ETHEREUM_BEACONCHAIN:
+                    self.rotkehlchen.chains_aggregator.flush_chain_balance_query_cache(chain)
+
         return OkResult({'successful': list(succeeded), 'no_action': list(no_action)})
 
     def get_xpub_balances(self, xpub_data: XpubData, ignore_cache: bool) -> ApiResult:

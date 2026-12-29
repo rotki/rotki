@@ -1,4 +1,6 @@
+use super::errors::DBOutput;
 use crate::blockchain::{RpcNode, SupportedBlockchain};
+use crate::database::sql_utils::SQLITE_SAFE_VARIABLE_LIMIT;
 use crate::spam_detection::canonical_skeleton;
 use crate::types::{PriceOracle, SerializableDBEnum};
 use rusqlite::{types::Type, types::Value, Connection, Result};
@@ -7,9 +9,6 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Mutex;
-
-/// SQLite bind-parameter ceiling we stay under when chunking `IN (...)` lists.
-const SQLITE_SAFE_VARIABLE_LIMIT: usize = 900;
 
 /// In-memory index of curated asset collections for same-chain conflict lookups.
 #[derive(Debug, Default)]
@@ -67,12 +66,118 @@ impl SpamCollectionIndex {
     }
 }
 
-type CollectionIndexCache = Option<((i64, i64), Arc<SpamCollectionIndex>)>;
+#[derive(PartialEq)]
+struct CollectionInput {
+    cid: i64,
+    chain: Option<u32>,
+    address: Option<String>,
+    name: Option<String>,
+    symbol: Option<String>,
+}
+
+impl CollectionInput {
+    fn load(conn: &Connection) -> Result<Vec<Self>> {
+        // Read labels and members in one SQLite snapshot, in stable order for comparison.
+        let mut stmt = conn.prepare(
+            "WITH members(cid, asset) AS (
+                SELECT id, main_asset FROM asset_collections
+                UNION
+                SELECT collection_id, asset FROM multiasset_mappings
+            )
+            SELECT id AS cid, NULL AS chain, NULL AS address, name, symbol, NULL AS asset
+            FROM asset_collections
+            UNION ALL
+            SELECT m.cid, e.chain, e.address, a.name, d.symbol, m.asset
+            FROM members m
+            JOIN asset_collections c ON c.id = m.cid
+            LEFT JOIN evm_tokens e ON e.identifier = m.asset COLLATE NOCASE
+            LEFT JOIN assets a ON a.identifier = m.asset COLLATE NOCASE
+            LEFT JOIN common_asset_details d ON d.identifier = m.asset COLLATE NOCASE
+            ORDER BY cid, asset",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(Self {
+                cid: row.get(0)?,
+                chain: row.get(1)?,
+                address: row.get(2)?,
+                name: row.get(3)?,
+                symbol: row.get(4)?,
+            })
+        })?;
+        rows.collect()
+    }
+}
+
+impl SpamCollectionIndex {
+    fn build(inputs: &[CollectionInput]) -> Self {
+        let mut collection_members: HashMap<i64, HashSet<(u32, String)>> = HashMap::new();
+        let mut chains_by_cid: HashMap<i64, HashSet<u32>> = HashMap::new();
+        let mut symbols_by_cid: HashMap<i64, HashSet<String>> = HashMap::new();
+        let mut names_by_cid: HashMap<i64, HashSet<String>> = HashMap::new();
+
+        for input in inputs {
+            let cid = input.cid;
+            if let (Some(chain_id), Some(addr)) = (input.chain, &input.address) {
+                collection_members
+                    .entry(cid)
+                    .or_default()
+                    .insert((chain_id, addr.to_ascii_lowercase()));
+                chains_by_cid.entry(cid).or_default().insert(chain_id);
+            }
+            for (label, keys) in [
+                (&input.symbol, &mut symbols_by_cid),
+                (&input.name, &mut names_by_cid),
+            ] {
+                if let Some(label) = label {
+                    let key = canonical_skeleton(label);
+                    if !key.is_empty() {
+                        keys.entry(cid).or_default().insert(key);
+                    }
+                }
+            }
+        }
+
+        let mut by_chain_symbol: HashMap<(u32, String), HashSet<i64>> = HashMap::new();
+        let mut by_chain_name: HashMap<(u32, String), HashSet<i64>> = HashMap::new();
+        for (cid, chains) in chains_by_cid {
+            let empty_set = HashSet::new();
+            let symbols = symbols_by_cid.get(&cid).unwrap_or(&empty_set);
+            let names = names_by_cid.get(&cid).unwrap_or(&empty_set);
+            for chain_id in chains {
+                for symbol_key in symbols {
+                    by_chain_symbol
+                        .entry((chain_id, symbol_key.clone()))
+                        .or_default()
+                        .insert(cid);
+                }
+                for name_key in names {
+                    by_chain_name
+                        .entry((chain_id, name_key.clone()))
+                        .or_default()
+                        .insert(cid);
+                }
+            }
+        }
+
+        Self {
+            collection_members,
+            by_chain_symbol,
+            by_chain_name,
+        }
+    }
+}
+
+struct CollectionIndexCache {
+    version: (i64, u64),
+    inputs: Vec<CollectionInput>,
+    index: Arc<SpamCollectionIndex>,
+}
 
 #[derive(Clone)]
 pub struct GlobalDB {
     pub conn: Arc<Mutex<Connection>>,
-    collection_index_cache: Arc<Mutex<CollectionIndexCache>>,
+    workers: Arc<tokio::sync::Semaphore>,
+    collection_index_cache: Arc<Mutex<Option<CollectionIndexCache>>>,
 }
 
 #[derive(Clone, Serialize)]
@@ -117,151 +222,102 @@ pub struct OraclePricesQueryFilters {
 /// We assume its updated and up to date
 /// from the rotki python backend
 impl GlobalDB {
-    pub async fn new(path: PathBuf) -> Result<Self> {
-        let conn = Connection::open(path)?;
+    pub async fn new(path: PathBuf) -> DBOutput<Self> {
+        let conn = tokio::task::spawn_blocking(move || {
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+        })
+        .await??;
         let conn = Arc::new(Mutex::new(conn));
 
         Ok(GlobalDB {
             conn,
+            workers: Arc::new(tokio::sync::Semaphore::new(4)),
             collection_index_cache: Arc::new(Mutex::new(None)),
         })
     }
 
+    /// Bound blocking jobs per database. Searches release the connection between
+    /// batches, leaving room for short reads while other jobs rank candidates.
+    pub async fn run<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Self) -> T + Send + 'static,
+    ) -> Result<T, tokio::task::JoinError> {
+        let permit = self
+            .workers
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("private semaphore stays open");
+        let db = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            work(&db)
+        })
+        .await
+    }
+
+    pub(super) async fn read<T: Send + 'static>(
+        &self,
+        query: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
+    ) -> DBOutput<T> {
+        Ok(self
+            .run(move |db| query(&db.conn.blocking_lock()))
+            .await??)
+    }
+
     /// Build or return the cached same-chain asset collection conflict index.
-    pub async fn get_spam_collection_index(&self) -> Result<Arc<SpamCollectionIndex>> {
-        let conn = self.conn.lock().await;
-        let version: (i64, i64) = conn.query_row(
-            "SELECT (SELECT COUNT(*) FROM asset_collections), (SELECT COUNT(*) FROM multiasset_mappings)",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-
-        {
-            let cache = self.collection_index_cache.lock().await;
-            if let Some((cached_version, index)) = cache.as_ref() {
-                if *cached_version == version {
-                    return Ok(Arc::clone(index));
+    pub async fn get_spam_collection_index(&self) -> DBOutput<Arc<SpamCollectionIndex>> {
+        let mut cache = self.collection_index_cache.clone().lock_owned().await;
+        self.run(move |db| -> Result<_> {
+            let conn = db.conn.blocking_lock();
+            // data_version tracks commits from core, total_changes covers this connection.
+            let version = (
+                conn.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))?,
+                conn.total_changes(),
+            );
+            if let Some(cached) = cache.as_ref() {
+                if cached.version == version {
+                    return Ok(Arc::clone(&cached.index));
                 }
             }
-        }
 
-        let mut collection_members: HashMap<i64, HashSet<(u32, String)>> = HashMap::new();
-        let mut chains_by_cid: HashMap<i64, HashSet<u32>> = HashMap::new();
-        let mut symbols_by_cid: HashMap<i64, HashSet<String>> = HashMap::new();
-        let mut names_by_cid: HashMap<i64, HashSet<String>> = HashMap::new();
-
-        {
-            let mut stmt = conn.prepare("SELECT id, name, symbol FROM asset_collections")?;
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                let cid: i64 = row.get(0)?;
-                let col_name: Option<String> = row.get(1)?;
-                let col_symbol: Option<String> = row.get(2)?;
-                collection_members.entry(cid).or_default();
-                if let Some(symbol) = col_symbol {
-                    let key = canonical_skeleton(&symbol);
-                    if !key.is_empty() {
-                        symbols_by_cid.entry(cid).or_default().insert(key);
-                    }
-                }
-                if let Some(name) = col_name {
-                    let key = canonical_skeleton(&name);
-                    if !key.is_empty() {
-                        names_by_cid.entry(cid).or_default().insert(key);
-                    }
+            let inputs = CollectionInput::load(&conn)?;
+            drop(conn);
+            if let Some(cached) = cache.as_mut() {
+                if cached.inputs == inputs {
+                    cached.version = version;
+                    return Ok(Arc::clone(&cached.index));
                 }
             }
-        }
 
-        {
-            let mut stmt = conn.prepare(
-                "SELECT u.cid, e.chain, e.address, a.name, d.symbol
-                 FROM (
-                     SELECT id AS cid, main_asset AS asset FROM asset_collections
-                     UNION
-                     SELECT collection_id AS cid, asset FROM multiasset_mappings
-                 ) u
-                 LEFT JOIN evm_tokens e ON e.identifier = u.asset COLLATE NOCASE
-                 LEFT JOIN assets a ON a.identifier = u.asset COLLATE NOCASE
-                 LEFT JOIN common_asset_details d ON d.identifier = u.asset COLLATE NOCASE",
-            )?;
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                let cid: i64 = row.get(0)?;
-                if !collection_members.contains_key(&cid) {
-                    continue;
-                }
-                let chain: Option<u32> = row.get(1)?;
-                let address: Option<String> = row.get(2)?;
-                let asset_name: Option<String> = row.get(3)?;
-                let asset_symbol: Option<String> = row.get(4)?;
-                if let (Some(chain_id), Some(addr)) = (chain, address) {
-                    collection_members
-                        .entry(cid)
-                        .or_default()
-                        .insert((chain_id, addr.to_ascii_lowercase()));
-                    chains_by_cid.entry(cid).or_default().insert(chain_id);
-                }
-                if let Some(symbol) = asset_symbol {
-                    let key = canonical_skeleton(&symbol);
-                    if !key.is_empty() {
-                        symbols_by_cid.entry(cid).or_default().insert(key);
-                    }
-                }
-                if let Some(name) = asset_name {
-                    let key = canonical_skeleton(&name);
-                    if !key.is_empty() {
-                        names_by_cid.entry(cid).or_default().insert(key);
-                    }
-                }
-            }
-        }
-
-        let mut by_chain_symbol: HashMap<(u32, String), HashSet<i64>> = HashMap::new();
-        let mut by_chain_name: HashMap<(u32, String), HashSet<i64>> = HashMap::new();
-        for (cid, chains) in chains_by_cid {
-            let empty_set = HashSet::new();
-            let symbols = symbols_by_cid.get(&cid).unwrap_or(&empty_set);
-            let names = names_by_cid.get(&cid).unwrap_or(&empty_set);
-            for chain_id in chains {
-                for symbol_key in symbols {
-                    by_chain_symbol
-                        .entry((chain_id, symbol_key.clone()))
-                        .or_default()
-                        .insert(cid);
-                }
-                for name_key in names {
-                    by_chain_name
-                        .entry((chain_id, name_key.clone()))
-                        .or_default()
-                        .insert(cid);
-                }
-            }
-        }
-
-        let index = Arc::new(SpamCollectionIndex {
-            collection_members,
-            by_chain_symbol,
-            by_chain_name,
-        });
-        let mut cache = self.collection_index_cache.lock().await;
-        *cache = Some((version, Arc::clone(&index)));
-        Ok(index)
+            let index = Arc::new(SpamCollectionIndex::build(&inputs));
+            *cache = Some(CollectionIndexCache {
+                version,
+                inputs,
+                index: Arc::clone(&index),
+            });
+            Ok(index)
+        })
+        .await?
+        .map_err(Into::into)
     }
 
     /// Returns the coingecko id of the asset, if it has one. The globaldb stores an empty
     /// string for many assets without one, so that is treated as no id as well.
-    pub async fn get_coingecko_id(&self, asset_id: &str) -> Result<Option<String>> {
-        let conn = self.conn.lock().await;
-        let mut stmt =
-            conn.prepare("SELECT coingecko FROM common_asset_details WHERE identifier = ?")?;
-        let mut rows = stmt.query([asset_id])?;
+    pub async fn get_coingecko_id(&self, asset_id: &str) -> DBOutput<Option<String>> {
+        let asset_id = asset_id.to_owned();
+        self.read(move |conn| {
+            let mut stmt =
+                conn.prepare("SELECT coingecko FROM common_asset_details WHERE identifier = ?")?;
+            let mut rows = stmt.query([asset_id])?;
 
-        if let Some(row) = rows.next()? {
-            Ok(row.get::<_, Option<String>>(0)?.filter(|id| !id.is_empty()))
-        } else {
-            Ok(None)
-        }
+            if let Some(row) = rows.next()? {
+                Ok(row.get::<_, Option<String>>(0)?.filter(|id| !id.is_empty()))
+            } else {
+                Ok(None)
+            }
+        })
+        .await
     }
 
     /// Resolve the local metadata needed to score EVM tokens for spam.
@@ -271,257 +327,276 @@ impl GlobalDB {
     pub async fn get_spam_tokens_metadata(
         &self,
         identifiers: &[String],
-    ) -> Result<HashMap<String, SpamTokenMetadata>> {
-        let mut result = HashMap::with_capacity(identifiers.len());
-        let fixed_params = [
-            Value::Text(crate::types::AssetType::EvmToken.serialize_for_db()),
-            Value::Text("A".to_string()),
-        ];
-        let conn = self.conn.lock().await;
-        let chunk_size = SQLITE_SAFE_VARIABLE_LIMIT
-            .saturating_sub(fixed_params.len())
-            .max(1);
-        for chunk in identifiers.chunks(chunk_size) {
-            let placeholders: String = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(",");
-            let query = format!(
-                "SELECT a.identifier, a.name, c.symbol, b.decimals, b.chain, b.address
+    ) -> DBOutput<HashMap<String, SpamTokenMetadata>> {
+        let identifiers = identifiers.to_vec();
+        self.read(move |conn| {
+            let mut result = HashMap::with_capacity(identifiers.len());
+            let fixed_params = [
+                Value::Text(crate::types::AssetType::EvmToken.serialize_for_db()),
+                Value::Text("A".to_string()),
+            ];
+            let chunk_size = SQLITE_SAFE_VARIABLE_LIMIT
+                .saturating_sub(fixed_params.len())
+                .max(1);
+            for chunk in identifiers.chunks(chunk_size) {
+                let placeholders: String = std::iter::repeat_n("?", chunk.len())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let query = format!(
+                    "SELECT a.identifier, a.name, c.symbol, b.decimals, b.chain, b.address
                  FROM assets AS a
                  JOIN evm_tokens AS b ON b.identifier = a.identifier
                  JOIN common_asset_details AS c ON c.identifier = b.identifier
                  WHERE a.type = ? AND b.token_kind = ? AND a.identifier IN ({placeholders})"
-            );
-            let params = fixed_params
-                .iter()
-                .cloned()
-                .chain(chunk.iter().map(|id| Value::Text(id.clone())));
+                );
+                let params = fixed_params
+                    .iter()
+                    .cloned()
+                    .chain(chunk.iter().map(|id| Value::Text(id.clone())));
 
-            let mut stmt = conn.prepare(&query)?;
-            let mut rows = stmt.query(rusqlite::params_from_iter(params))?;
-            while let Some(row) = rows.next()? {
-                let identifier: String = row.get(0)?;
-                let metadata: Result<SpamTokenMetadata> = (|| {
-                    Ok(SpamTokenMetadata {
-                        identifier: identifier.clone(),
-                        name: row.get(1)?,
-                        symbol: row.get(2)?,
-                        decimals: row.get(3)?,
-                        chain: row.get(4)?,
-                        address: row.get(5)?,
-                    })
-                })();
-                match metadata {
-                    Ok(metadata) => {
-                        result.insert(identifier, metadata);
+                let mut stmt = conn.prepare(&query)?;
+                let mut rows = stmt.query(rusqlite::params_from_iter(params))?;
+                while let Some(row) = rows.next()? {
+                    let identifier: String = row.get(0)?;
+                    let metadata: Result<SpamTokenMetadata> = (|| {
+                        Ok(SpamTokenMetadata {
+                            identifier: identifier.clone(),
+                            name: row.get(1)?,
+                            symbol: row.get(2)?,
+                            decimals: row.get(3)?,
+                            chain: row.get(4)?,
+                            address: row.get(5)?,
+                        })
+                    })();
+                    match metadata {
+                        Ok(metadata) => {
+                            result.insert(identifier, metadata);
+                        }
+                        Err(e) => log::error!("Skipping spam metadata of {identifier}: {e}"),
                     }
-                    Err(e) => log::error!("Skipping spam metadata of {identifier}: {e}"),
                 }
             }
-        }
 
-        Ok(result)
+            Ok(result)
+        })
+        .await
     }
 
-    pub async fn get_collection_main_asset(&self, asset_id: &str) -> Result<Option<String>> {
-        const WETH_IDENTIFIERS: [&str; 7] = [
-            // Handle WETH differently since it's in the ETH collection and we want WETH icon
-            "eip155:1/erc20:0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2",
-            "eip155:10/erc20:0x4200000000000000000000000000000000000006",
-            "eip155:100/erc20:0x6A023CCd1ff6F2045C3309768eAd9E68F978f6e1",
-            "eip155:8453/erc20:0x4200000000000000000000000000000000000006",
-            "eip155:534352/erc20:0x5300000000000000000000000000000000000004",
-            "eip155:137/erc20:0x7ceB23fD6bC0adD59E62ac25578270cFf1b9f619",
-            "eip155:42161/erc20:0x82aF49447D8a07e3bd95BD0d56f35241523fBab1",
-        ];
-        if WETH_IDENTIFIERS.contains(&asset_id) {
-            return Ok(Some(WETH_IDENTIFIERS[0].to_string()));
-        }
-        let conn = self.conn.lock().await;
-        conn.prepare(
-            "SELECT ac.main_asset FROM asset_collections AS ac
+    pub async fn get_collection_main_asset(&self, asset_id: &str) -> DBOutput<Option<String>> {
+        let asset_id = asset_id.to_owned();
+        self.read(move |conn| {
+            const WETH_IDENTIFIERS: [&str; 7] = [
+                // Handle WETH differently since it's in the ETH collection and we want WETH icon
+                "eip155:1/erc20:0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2",
+                "eip155:10/erc20:0x4200000000000000000000000000000000000006",
+                "eip155:100/erc20:0x6A023CCd1ff6F2045C3309768eAd9E68F978f6e1",
+                "eip155:8453/erc20:0x4200000000000000000000000000000000000006",
+                "eip155:534352/erc20:0x5300000000000000000000000000000000000004",
+                "eip155:137/erc20:0x7ceB23fD6bC0adD59E62ac25578270cFf1b9f619",
+                "eip155:42161/erc20:0x82aF49447D8a07e3bd95BD0d56f35241523fBab1",
+            ];
+            if WETH_IDENTIFIERS.contains(&asset_id.as_str()) {
+                return Ok(Some(WETH_IDENTIFIERS[0].to_string()));
+            }
+            conn.prepare(
+                "SELECT ac.main_asset FROM asset_collections AS ac
              INNER JOIN multiasset_mappings AS mm ON mm.collection_id = ac.id
              WHERE mm.asset = ?",
-        )
-        .and_then(|mut stmt| {
-            // Execute the query with the identifier parameter
-            stmt.query_row([asset_id], |row| row.get(0))
-                .map(Some)
-                .or_else(|e| match e {
-                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                    _ => Err(e),
-                })
+            )
+            .and_then(|mut stmt| {
+                // Execute the query with the identifier parameter
+                stmt.query_row([asset_id], |row| row.get(0))
+                    .map(Some)
+                    .or_else(|e| match e {
+                        rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                        _ => Err(e),
+                    })
+            })
         })
+        .await
     }
 
     pub async fn get_single_underlying_token_with_protocol(
         &self,
         asset_id: &str,
-    ) -> Result<Option<String>> {
-        let conn = self.conn.lock().await;
-        let mut stmt = conn.prepare(
-            "SELECT ut.identifier
+    ) -> DBOutput<Option<String>> {
+        let asset_id = asset_id.to_owned();
+        self.read(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT ut.identifier
              FROM underlying_tokens_list ut
              JOIN evm_tokens et ON et.identifier = ut.parent_token_entry
              WHERE ut.parent_token_entry = ?
                AND et.protocol IS NOT NULL
                AND et.protocol != ''",
-        )?;
-        let mut rows = stmt.query([asset_id])?;
-        let mut underlying: Option<String> = None;
-        while let Some(row) = rows.next()? {
-            let identifier: String = row.get(0)?;
-            if underlying.is_some() {
-                return Ok(None);
+            )?;
+            let mut rows = stmt.query([asset_id])?;
+            let mut underlying: Option<String> = None;
+            while let Some(row) = rows.next()? {
+                let identifier: String = row.get(0)?;
+                if underlying.is_some() {
+                    return Ok(None);
+                }
+                underlying = Some(identifier);
             }
-            underlying = Some(identifier);
-        }
-        Ok(underlying)
+            Ok(underlying)
+        })
+        .await
     }
 
     /// Get all active RPC endpoints for a specific blockchain.
-    pub async fn get_rpc_nodes(&self, blockchain: SupportedBlockchain) -> Result<Vec<RpcNode>> {
-        let conn = self.conn.lock().await;
-        conn.prepare("SELECT name, endpoint FROM default_rpc_nodes WHERE blockchain=? AND name NOT LIKE '%etherscan%' AND active=1 AND (CAST(weight as decimal) != 0 OR owned == 1) ORDER BY name;")
-            .and_then(|mut stmt| {
-                let mut rows = stmt.query(rusqlite::params![blockchain.as_str()])?;
-                let mut nodes = Vec::new();
-                while let Some(row) = rows.next()? {
-                    let name: String = row.get(0)?;
-                    let endpoint: String = row.get(1)?;
-                    nodes.push(RpcNode {
-                        name,
-                        endpoint,
-                        blockchain,
-                    });
-                }
-                Ok(nodes)
-            })
+    pub async fn get_rpc_nodes(&self, blockchain: SupportedBlockchain) -> DBOutput<Vec<RpcNode>> {
+        self.read(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT name, endpoint FROM default_rpc_nodes
+                 WHERE blockchain=? AND name NOT LIKE '%etherscan%' AND active=1
+                 AND (CAST(weight as decimal) != 0 OR owned == 1) ORDER BY name",
+            )?;
+            let nodes = stmt.query_map([blockchain.as_str()], |row| {
+                Ok(RpcNode {
+                    name: row.get(0)?,
+                    endpoint: row.get(1)?,
+                    blockchain,
+                })
+            })?;
+            nodes.collect()
+        })
+        .await
     }
 
-    pub async fn get_assets_in_collection(&self, collection_id: u32) -> Result<Vec<String>> {
-        let conn = self.conn.lock().await;
-        conn.prepare("SELECT asset FROM multiasset_mappings WHERE collection_id=?")
-            .and_then(|mut stmt| {
-                let mut rows = stmt.query(rusqlite::params![collection_id])?;
-                let mut assets_in_collection = Vec::new();
-                while let Some(row) = rows.next()? {
-                    let asset_id: String = row.get(0)?;
-                    assets_in_collection.push(asset_id)
-                }
+    pub async fn get_assets_in_collection(&self, collection_id: u32) -> DBOutput<Vec<String>> {
+        self.read(move |conn| {
+            conn.prepare("SELECT asset FROM multiasset_mappings WHERE collection_id=?")
+                .and_then(|mut stmt| {
+                    let mut rows = stmt.query(rusqlite::params![collection_id])?;
+                    let mut assets_in_collection = Vec::new();
+                    while let Some(row) = rows.next()? {
+                        let asset_id: String = row.get(0)?;
+                        assets_in_collection.push(asset_id)
+                    }
 
-                Ok(assets_in_collection)
-            })
+                    Ok(assets_in_collection)
+                })
+        })
+        .await
     }
 
     /// Checks if the given asset is a Uniswap V3 or V4 position NFT
-    pub async fn is_uniswap_position(&self, asset_id: &str) -> Result<bool> {
-        let conn = self.conn.lock().await;
-        let mut stmt = conn.prepare(
-            "SELECT 1 FROM evm_tokens
+    pub async fn is_uniswap_position(&self, asset_id: &str) -> DBOutput<bool> {
+        let asset_id = asset_id.to_owned();
+        self.read(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT 1 FROM evm_tokens
              WHERE identifier = ?
              AND protocol IN ('UNI-V3', 'UNI-V4')
              LIMIT 1",
-        )?;
-        let result = stmt.exists(rusqlite::params![asset_id])?;
-        Ok(result)
+            )?;
+            let result = stmt.exists(rusqlite::params![asset_id])?;
+            Ok(result)
+        })
+        .await
     }
 
     pub async fn query_oracle_prices(
         &self,
         filters: OraclePricesQueryFilters,
-    ) -> Result<OraclePricesQueryResult> {
-        let conn = self.conn.lock().await;
-        let mut conditions: Vec<String> = Vec::new();
-        let mut params: Vec<Value> = Vec::new();
-        let OraclePricesQueryFilters {
-            from_asset,
-            to_asset,
-            source_type,
-            from_timestamp,
-            to_timestamp,
-            limit,
-            offset,
-        } = filters;
+    ) -> DBOutput<OraclePricesQueryResult> {
+        self.read(move |conn| {
+            let mut conditions: Vec<String> = Vec::new();
+            let mut params: Vec<Value> = Vec::new();
+            let OraclePricesQueryFilters {
+                from_asset,
+                to_asset,
+                source_type,
+                from_timestamp,
+                to_timestamp,
+                limit,
+                offset,
+            } = filters;
 
-        if let Some(from_asset) = from_asset {
-            conditions.push("from_asset = ?".to_string());
-            params.push(Value::Text(from_asset));
-        }
-        if let Some(to_asset) = to_asset {
-            conditions.push("to_asset = ?".to_string());
-            params.push(Value::Text(to_asset));
-        }
-        if let Some(source_type) = source_type {
-            conditions.push("source_type = ?".to_string());
-            params.push(Value::Text(source_type));
-        }
-        if let Some(from_timestamp) = from_timestamp {
-            conditions.push("timestamp >= ?".to_string());
-            params.push(Value::Integer(from_timestamp));
-        }
-        if let Some(to_timestamp) = to_timestamp {
-            conditions.push("timestamp <= ?".to_string());
-            params.push(Value::Integer(to_timestamp));
-        }
+            if let Some(from_asset) = from_asset {
+                conditions.push("from_asset = ?".to_string());
+                params.push(Value::Text(from_asset));
+            }
+            if let Some(to_asset) = to_asset {
+                conditions.push("to_asset = ?".to_string());
+                params.push(Value::Text(to_asset));
+            }
+            if let Some(source_type) = source_type {
+                conditions.push("source_type = ?".to_string());
+                params.push(Value::Text(source_type));
+            }
+            if let Some(from_timestamp) = from_timestamp {
+                conditions.push("timestamp >= ?".to_string());
+                params.push(Value::Integer(from_timestamp));
+            }
+            if let Some(to_timestamp) = to_timestamp {
+                conditions.push("timestamp <= ?".to_string());
+                params.push(Value::Integer(to_timestamp));
+            }
 
-        let where_clause = if conditions.is_empty() {
-            String::new()
-        } else {
-            format!("WHERE {}", conditions.join(" AND "))
-        };
+            let where_clause = if conditions.is_empty() {
+                String::new()
+            } else {
+                format!("WHERE {}", conditions.join(" AND "))
+            };
 
-        let total_found_query = format!("SELECT COUNT(*) FROM price_history {where_clause}");
-        let entries_found: i64 = conn.query_row(
-            &total_found_query,
-            rusqlite::params_from_iter(params.iter()),
-            |row| row.get(0),
-        )?;
-        let entries_total: i64 =
-            conn.query_row("SELECT COUNT(*) FROM price_history", [], |row| row.get(0))?;
+            let total_found_query = format!("SELECT COUNT(*) FROM price_history {where_clause}");
+            let entries_found: i64 = conn.query_row(
+                &total_found_query,
+                rusqlite::params_from_iter(params.iter()),
+                |row| row.get(0),
+            )?;
+            let entries_total = if conditions.is_empty() {
+                entries_found
+            } else {
+                conn.query_row("SELECT COUNT(*) FROM price_history", [], |row| row.get(0))?
+            };
 
-        let mut paginated_params = params.clone();
-        paginated_params.push(Value::Integer(i64::from(limit.unwrap_or(100))));
-        paginated_params.push(Value::Integer(i64::from(offset.unwrap_or(0))));
+            let mut paginated_params = params;
+            paginated_params.push(Value::Integer(i64::from(limit.unwrap_or(100))));
+            paginated_params.push(Value::Integer(i64::from(offset.unwrap_or(0))));
 
-        let query = format!(
-            "SELECT from_asset, to_asset, source_type, timestamp, price
+            let query = format!(
+                "SELECT from_asset, to_asset, source_type, timestamp, price
             FROM price_history
             {where_clause}
             ORDER BY timestamp DESC, from_asset, to_asset, source_type
             LIMIT ? OFFSET ?"
-        );
+            );
 
-        let mut stmt = conn.prepare(&query)?;
-        let mut rows = stmt.query(rusqlite::params_from_iter(paginated_params.iter()))?;
-        let mut prices: Vec<OraclePriceEntry> = Vec::new();
-        while let Some(row) = rows.next()? {
-            let db_source_type: String = row.get(2)?;
-            let source_type = PriceOracle::deserialize_from_db(&db_source_type)
-                .map_err(|error| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        2,
-                        Type::Text,
-                        Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, error)),
-                    )
-                })?
-                .serialize();
+            let mut stmt = conn.prepare(&query)?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(paginated_params.iter()))?;
+            let mut prices: Vec<OraclePriceEntry> = Vec::new();
+            while let Some(row) = rows.next()? {
+                let db_source_type: String = row.get(2)?;
+                let source_type = PriceOracle::deserialize_from_db(&db_source_type)
+                    .map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            2,
+                            Type::Text,
+                            Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, error)),
+                        )
+                    })?
+                    .serialize();
 
-            prices.push(OraclePriceEntry {
-                from_asset: row.get(0)?,
-                to_asset: row.get(1)?,
-                source_type,
-                timestamp: row.get(3)?,
-                price: row.get(4)?,
-            });
-        }
+                prices.push(OraclePriceEntry {
+                    from_asset: row.get(0)?,
+                    to_asset: row.get(1)?,
+                    source_type,
+                    timestamp: row.get(3)?,
+                    price: row.get(4)?,
+                });
+            }
 
-        Ok(OraclePricesQueryResult {
-            entries: prices,
-            entries_found,
-            entries_total,
-            entries_limit: -1,
+            Ok(OraclePricesQueryResult {
+                entries: prices,
+                entries_found,
+                entries_total,
+                entries_limit: -1,
+            })
         })
+        .await
     }
 
     /// For each identifier, reports whether an oracle ever recorded a price for it.
@@ -535,43 +610,47 @@ impl GlobalDB {
     pub async fn assets_have_oracle_price(
         &self,
         identifiers: &[String],
-    ) -> Result<HashMap<String, bool>> {
-        let mut result: HashMap<String, bool> =
-            identifiers.iter().map(|id| (id.clone(), false)).collect();
-        if identifiers.is_empty() {
-            return Ok(result);
-        }
+    ) -> DBOutput<HashMap<String, bool>> {
+        let identifiers = identifiers.to_vec();
+        self.read(move |conn| {
+            let mut result: HashMap<String, bool> =
+                identifiers.iter().map(|id| (id.clone(), false)).collect();
+            if identifiers.is_empty() {
+                return Ok(result);
+            }
 
-        let excluded = [
-            PriceOracle::Manual.serialize_for_db(),
-            PriceOracle::ManualCurrent.serialize_for_db(),
-        ];
+            let excluded = [
+                PriceOracle::Manual.serialize_for_db(),
+                PriceOracle::ManualCurrent.serialize_for_db(),
+            ];
 
-        let conn = self.conn.lock().await;
-        let chunk_size = SQLITE_SAFE_VARIABLE_LIMIT
-            .saturating_sub(excluded.len())
-            .max(1);
-        for chunk in identifiers.chunks(chunk_size) {
-            let placeholders: String = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(",");
-            let query = format!(
-                "SELECT DISTINCT from_asset FROM price_history
+            let chunk_size = SQLITE_SAFE_VARIABLE_LIMIT
+                .saturating_sub(excluded.len())
+                .max(1);
+            for chunk in identifiers.chunks(chunk_size) {
+                let placeholders: String = std::iter::repeat_n("?", chunk.len())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let query = format!(
+                    "SELECT DISTINCT from_asset FROM price_history
                 WHERE from_asset IN ({placeholders})
                 AND source_type NOT IN (?, ?)"
-            );
-            let mut params: Vec<Value> = chunk.iter().map(|id| Value::Text(id.clone())).collect();
-            params.extend(excluded.iter().map(|code| Value::Text(code.clone())));
+                );
+                let mut params: Vec<Value> =
+                    chunk.iter().map(|id| Value::Text(id.clone())).collect();
+                params.extend(excluded.iter().map(|code| Value::Text(code.clone())));
 
-            let mut stmt = conn.prepare(&query)?;
-            let mut rows = stmt.query(rusqlite::params_from_iter(params.iter()))?;
-            while let Some(row) = rows.next()? {
-                let identifier: String = row.get(0)?;
-                result.insert(identifier, true);
+                let mut stmt = conn.prepare(&query)?;
+                let mut rows = stmt.query(rusqlite::params_from_iter(params.iter()))?;
+                while let Some(row) = rows.next()? {
+                    let identifier: String = row.get(0)?;
+                    result.insert(identifier, true);
+                }
             }
-        }
 
-        Ok(result)
+            Ok(result)
+        })
+        .await
     }
 }
 
@@ -608,6 +687,92 @@ macro_rules! create_globaldb {
 
 #[cfg(test)]
 mod test {
+    #[tokio::test]
+    async fn collection_index_reuses_cache_after_external_price_updates() {
+        let (db, dir) = create_globaldb!().await.unwrap();
+        let before = db.get_spam_collection_index().await.unwrap();
+        assert!(std::sync::Arc::ptr_eq(
+            &before,
+            &db.get_spam_collection_index().await.unwrap()
+        ));
+        let writer = rusqlite::Connection::open(dir.path().join("global.db")).unwrap();
+        writer
+            .execute(
+                "INSERT INTO price_history(from_asset, to_asset, timestamp, price)
+                 VALUES('BTC', 'USD', 1, '1')",
+                [],
+            )
+            .unwrap();
+        assert!(std::sync::Arc::ptr_eq(
+            &before,
+            &db.get_spam_collection_index().await.unwrap()
+        ));
+    }
+
+    #[tokio::test]
+    async fn collection_index_tracks_external_renames_and_mapping_changes() {
+        let (db, dir) = create_globaldb!().await.unwrap();
+        let before = db.get_spam_collection_index().await.unwrap();
+        let writer = rusqlite::Connection::open(dir.path().join("global.db")).unwrap();
+        let symbol = "TestRenamedDai";
+        let dai = "eip155:1/erc20:0x6B175474E89094C44Da98b954EedeAC495271d0F";
+        let changed = writer
+            .execute(
+                "UPDATE asset_collections SET symbol=? WHERE main_asset=?",
+                [symbol, dai],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+        let after = db.get_spam_collection_index().await.unwrap();
+        assert_eq!(
+            before.conflicts(1, "other", None, Some(symbol)).0,
+            Some(false)
+        );
+        assert_eq!(
+            after.conflicts(1, "other", None, Some(symbol)).0,
+            Some(true)
+        );
+
+        let address = "0xDA10009cBd5D07dd0CeCc66161FC93D7c9000da1";
+        assert_eq!(
+            after.conflicts(10, address, None, Some(symbol)).0,
+            Some(false)
+        );
+        let weth = "eip155:10/erc20:0x4200000000000000000000000000000000000006";
+        let changed = writer
+            .execute(
+                "UPDATE multiasset_mappings SET asset=? WHERE collection_id=(
+                    SELECT id FROM asset_collections WHERE main_asset=?
+                ) AND asset=?",
+                rusqlite::params![weth, dai, format!("eip155:10/erc20:{address}")],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+        let remapped = db.get_spam_collection_index().await.unwrap();
+        assert_eq!(
+            remapped.conflicts(10, address, None, Some(symbol)).0,
+            Some(true)
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_global_database_is_not_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("global.db");
+        assert!(super::GlobalDB::new(path.clone()).await.is_err());
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn global_reads_run_off_the_runtime_thread() {
+        let (db, _dir) = create_globaldb!().await.unwrap();
+        let caller = std::thread::current().id();
+        assert_ne!(
+            caller,
+            db.read(|_| Ok(std::thread::current().id())).await.unwrap()
+        );
+    }
+
     /// Test that the collections and coingecko ids are queried correctly.
     #[tokio::test]
     async fn test_query_asset_data() {

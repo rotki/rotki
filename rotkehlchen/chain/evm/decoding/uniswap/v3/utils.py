@@ -626,6 +626,7 @@ def decode_uniswap_v3_like_deposit_or_withdrawal(
         position_id: int,
         evm_inquirer: EvmNodeInquirer,
         display_name: str | None = None,
+        native_payment: EvmEvent | None = None,
 ) -> EvmDecodingOutput:
     """This method decodes a Uniswap V3 like LP liquidity increase or decrease.
 
@@ -690,8 +691,12 @@ def decode_uniswap_v3_like_deposit_or_withdrawal(
                 # Unlike approved tokens where the contract requests an exact amount,
                 # the approximate amount of the native asset sent may require a refund.
                 refund_event = event
-            elif event.event_type == from_event_type:
-                if event.amount != resolved_asset_amount.amount:
+            elif event.event_type == from_event_type or event is native_payment:
+                if event is native_payment:
+                    if event.amount != resolved_asset_amount.amount:
+                        continue
+                    event.address = context.tx_log.address
+                elif event.amount != resolved_asset_amount.amount:
                     if (
                             refund_event is not None and
                             event.amount - refund_event.amount == resolved_asset_amount.amount

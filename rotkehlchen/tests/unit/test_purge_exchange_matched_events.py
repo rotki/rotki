@@ -17,6 +17,7 @@ from rotkehlchen.history.events.structures.asset_movement import AssetMovement
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.locations.constants import (
+    LOCATION_BITGET,
     LOCATION_ETHEREUM,
     LOCATION_KRAKEN,
 )
@@ -26,6 +27,7 @@ from rotkehlchen.types import ApiKey, ApiSecret, ExchangePurgeType, TimestampMS
 
 if TYPE_CHECKING:
     from rotkehlchen.db.dbhandler import DBHandler
+    from rotkehlchen.locations.types import LocationIdentifier
 
 
 @pytest.mark.parametrize('function_scope_initialize_mock_rotki_notifier', [True])
@@ -177,27 +179,33 @@ def test_purge_exchange_with_adjustment_event(database: DBHandler) -> None:
 
 
 @pytest.mark.parametrize('purge_type', [ExchangePurgeType.OTHER, ExchangePurgeType.ALL])
+@pytest.mark.parametrize(('location', 'range_suffix'), [
+    (LOCATION_KRAKEN, 'history_events_futures'),
+    (LOCATION_BITGET, 'margins'),
+])
 def test_purge_forgets_futures_query_range(
         database: DBHandler,
         purge_type: ExchangePurgeType,
+        location: LocationIdentifier,
+        range_suffix: str,
 ) -> None:
-    """Kraken Futures events are 'other' events, so their query range has to be forgotten too"""
+    """Purged Kraken futures and Bitget margin events must be eligible for import again."""
     with database.user_write() as write_cursor:
         identifier = DBConnections.add(
             write_cursor=write_cursor,
-            name='kraken1',
-            connector=ConnectorIdentifier(LOCATION_KRAKEN),
-            location=LOCATION_KRAKEN,
+            name='account',
+            connector=ConnectorIdentifier(location),
+            location=location,
             api_key=ApiKey('key'),
             api_secret=ApiSecret(b'secret'),
         ).identifier
         write_cursor.executemany(
             'INSERT INTO used_query_ranges(name, start_ts, end_ts) VALUES (?, 0, 100)',
-            [(f'{identifier}_history_events',), (f'{identifier}_history_events_futures',)],
+            [(f'{identifier}_history_events',), (f'{identifier}_{range_suffix}',)],
         )
         database.purge_exchange_data(
             write_cursor=write_cursor,
-            location=LOCATION_KRAKEN,
+            location=location,
             data_type=purge_type,
         )
 

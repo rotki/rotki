@@ -36,6 +36,7 @@ from rotkehlchen.accounting.cost_basis.swap_lookahead import (
     can_start_pair,
 )
 from rotkehlchen.api.rest import RestAPI
+from rotkehlchen.api.services.assets import AssetsService
 from rotkehlchen.api.websockets.typedefs import WSMessageType
 from rotkehlchen.assets.asset import Asset, CryptoAsset
 from rotkehlchen.assets.resolver import AssetResolver
@@ -79,6 +80,7 @@ from rotkehlchen.constants.assets import (
 from rotkehlchen.constants.timing import SAI_DAI_MIGRATION_TS
 from rotkehlchen.db.accounting_rules import DBAccountingRules
 from rotkehlchen.db.cache import DBCacheStatic, mark_stale_from_ts
+from rotkehlchen.db.connections import DBConnections
 from rotkehlchen.db.constants import (
     COST_BASIS_CALCULATION_VERSION,
     HISTORICAL_BALANCES_CALCULATION_VERSION,
@@ -127,6 +129,7 @@ from rotkehlchen.tasks.cost_basis import (
     COST_BASIS_PROCESSING_RETRY,
     COST_BASIS_RATE_LIMIT_RETRY,
     _CostBasisPass,
+    _partition_group_slices,
     _process_cost_basis,
     _Rules,
     get_cost_basis_stalled_info,
@@ -156,6 +159,7 @@ from rotkehlchen.types import (
     ChainID,
     CostBasisMethod,
     Eth2PubKey,
+    ExchangeAuthCredentials,
     LiquidityPoolProfitCalculationMethod,
     Price,
     SupportedBlockchain,
@@ -754,9 +758,14 @@ def test_reverse_transfer_fee_keeps_purchase_order(database: DBHandler, method: 
 
 @pytest.mark.usefixtures('queried_prices')
 @pytest.mark.parametrize('covered', [False, True])
-def test_reverse_split_fee_excludes_earlier_receipt(database: DBHandler, covered: bool) -> None:
+@pytest.mark.parametrize('method', [CostBasisMethod.FIFO, CostBasisMethod.ACB])
+def test_reverse_split_fee_excludes_earlier_receipt(
+        database: DBHandler,
+        covered: bool,
+        method: CostBasisMethod,
+) -> None:
     """The first net receipt cannot fund its sibling, including when it has zero basis."""
-    events = _init_cost_basis_db(database)
+    events = _init_cost_basis_db(database, method=method)
     with database.user_write() as cursor:
         if covered:
             _add_exchange_event(cursor, events, at=1, event_type=HistoryEventType.RECEIVE)
@@ -781,8 +790,12 @@ def test_reverse_split_fee_excludes_earlier_receipt(database: DBHandler, covered
     assert process_cost_basis(database, database.msg_aggregator)
     assert _rows_by_id(database, 'lot_created_id')[second.identifier] == (str(buy),)
     _, _, removed, remaining = _spend_row(database, str(sale.identifier))
-    assert removed.is_close(FVal(1000 if covered else 0))
-    assert remaining.is_close(FVal(2000))
+    if method == CostBasisMethod.ACB:
+        assert removed.is_close(FVal(1500 if covered else 1000))
+        assert remaining.is_close(removed)
+    else:
+        assert removed.is_close(FVal(1000 if covered else 0))
+        assert remaining.is_close(FVal(2000))
 
 
 @pytest.mark.usefixtures('queried_prices')
@@ -1958,7 +1971,9 @@ def test_method_switch_wipes_and_reprocesses_only_the_cost_basis(database: DBHan
     _process(database=database, method=CostBasisMethod.FIFO, events=_three_lots_and_a_spend())
     process_historical_balances(database, database.msg_aggregator)
     fifo_rows, balances = _rows(database), balance_state()
-    assert len(balances) == 4  # one balance per event, and no stale marker
+    assert sorted(key for key, _ in balances) == ['balance'] * 4 + [
+        DBCacheStatic.STALE_BALANCES_MODIFICATION_TS.value,
+    ]
 
     _set_method(database, CostBasisMethod.FIFO)  # setting the same method changes nothing
     assert _rows(database) == fifo_rows
@@ -2570,6 +2585,35 @@ def test_edit_history_event_invalidates_cost_basis_on_all_consumed_fields(
 
     consolidate_event.extra_data = {'source_validator_index': 11, 'target_validator_index': 21}
     edit_and_assert_stale(consolidate_event, str(_ts_ms(5)))
+
+
+def test_swap_fee_partition_reads_each_slice_once(database: DBHandler) -> None:
+    """A fee in an early swap should not require visiting every later swap again."""
+    _init_cost_basis_db(database, swap_rule=True)
+    tx_ref = make_evm_tx_hash()
+    events: list[EvmEvent] = []
+    for _ in range(25):
+        for subtype, asset in (
+            (HistoryEventSubType.SPEND, A_ETH),
+            (HistoryEventSubType.RECEIVE, A_DAI),
+            (HistoryEventSubType.FEE, A_ETH),
+        ):
+            event = _event(
+                1, '1', HistoryEventType.TRADE, subtype, asset=asset,
+                tx_ref=tx_ref, sequence_index=len(events),
+            )
+            event.identifier = len(events) + 1
+            events.append(event)
+
+    group = MagicMock(spec=list)
+    group.__iter__.side_effect = lambda: iter(events)
+    group.__len__.return_value = len(events)
+    group.__getitem__.side_effect = events.__getitem__
+    assert _partition_group_slices(
+        group_events=group, rules=_Rules(database), ignored_asset_ids=set(),
+        treat_eth2_as_eth=False, standalone_ids=set(),
+    ) == ([events[i:i + 3] for i in range(0, len(events), 3)], [], [], [])
+    assert group.__getitem__.call_count < 4 * len(events)
 
 
 @pytest.mark.usefixtures('queried_prices')
@@ -4475,6 +4519,9 @@ def test_borrowing_expense_replay(database: DBHandler, protocol: str) -> None:
         auto_create_profit_events=True,
     )
     assert _spend_row(database, ids[2])[1] == ZERO
+    assert query_pnl_report_summary(
+        database, HistoryEventFilterQuery.make(identifiers=[int(ids[2])]),
+    )['spending'] == {'assets': [], 'value': '0', 'priced': 0, 'unpriced': 0}
     with database.user_write() as cursor:
         payment_id = DBHistoryEvents(database).add_history_event(
             write_cursor=cursor, event=(payment := debt(7, '85', False)),
@@ -4549,6 +4596,13 @@ def test_split_borrowing_expense(
     assert last_id is not None
     assert process_cost_basis(database, database.msg_aggregator) is True
     assert _spend_row(database, ids[2])[1] + _spend_row(database, str(last_id))[1] == FVal(-5)
+
+    assert query_pnl_report_summary(database, HistoryEventFilterQuery.make())['spending'] == {
+        'assets': [{'asset': A_DAI.identifier, 'amount': '5'}],
+        'value': '5',
+        'priced': 1 if first_payment == '100' else 2,
+        'unpriced': 0,
+    }
 
     _add_rule(
         database, HistoryEventType.SPEND, HistoryEventSubType.PAYBACK_DEBT, protocol,
@@ -6207,12 +6261,10 @@ def test_unmatched_exchange_transfer_uses_movement_match_window(database: DBHand
     issues = manager.list_issues(DataIssueFilters(kind=IssueKind.UNMATCHED_EXCHANGE_TRANSFER))
     assert [issue.event_identifier for issue in issues] == [int(kraken_id)]
 
-    # Once now passes krak_ts + KRAK_TRANSFER_MATCH_WINDOW, the Krak transfer is flagged too.
-    with database.user_write() as write_cursor:
-        mark_stale_from_ts(write_cursor=write_cursor, from_ts=_ts_ms(1))
+    # No history change is needed when the Krak window expires.
     with patch(
         'rotkehlchen.tasks.cost_basis.ts_now',
-        return_value=Timestamp(krak_ts + KRAK_TRANSFER_MATCH_WINDOW + 1),
+        return_value=Timestamp(krak_ts + KRAK_TRANSFER_MATCH_WINDOW),
     ):
         assert process_cost_basis(database, database.msg_aggregator) is True
     issues_after = manager.list_issues(
@@ -6471,7 +6523,7 @@ def _add_exchange_event(
         amount: str = '1',
         asset: Asset = A_ETH,
         location: LocationIdentifier = LOCATION_KRAKEN,
-        location_label: str = 'kraken',
+        location_label: str | None = 'kraken',
         event_subtype: HistoryEventSubType = HistoryEventSubType.NONE,
         group_identifier: str | None = None,
         sequence_index: int = 0,
@@ -6965,7 +7017,7 @@ def test_asset_movement_match_skips_component_when_leg_action_is_ignored(
 ) -> None:
     """Ignoring either leg's action via `ignored_actions` disables the match component so lots
     are neither stranded in transit nor fabricated at zero basis."""
-    dbevents = _init_cost_basis_db(database)
+    dbevents = _init_cost_basis_db(database, holding_period_enabled=True, taxfree_after_period=-1)
     with database.user_write() as write_cursor:
         _add_exchange_event(write_cursor, dbevents, at=1, event_type=HistoryEventType.RECEIVE)
         withdrawal = _add_asset_movement(
@@ -6994,7 +7046,9 @@ def test_asset_movement_match_skips_component_when_leg_action_is_ignored(
     assert process_cost_basis(database, database.msg_aggregator) is True
 
     if ignored_leg == 'out':
-        assert wallet_receive.identifier is not None
+        assert wallet_receive.identifier is not None and wallet_spend.identifier is not None
+        detail = query_events_cost_basis(database, [wallet_spend.identifier])['entries']
+        assert detail[str(wallet_spend.identifier)][0]['lots'][0]['holding_period'] == 'unclassified'  # noqa: E501
         rows = _rows_by_id(database, 'basis_per_unit, basis_source')
         assert rows[wallet_receive.identifier] == ('2000', 'price_oracle')
         assert _spend_row(database, str(wallet_spend.identifier)) == (
@@ -7605,6 +7659,11 @@ def test_aave_v2_supply_upgrade_without_new_events(
             cursor.execute(
                 'DELETE FROM key_value_cache WHERE name=?',
                 (DBCacheStatic.AAVE_V2_SUPPLY_MIGRATION_TS.value,),
+            )
+            # Reserve tracking was already checked before the principal split was stored.
+            cursor.execute(
+                "INSERT OR REPLACE INTO key_value_cache(name, value) "
+                "VALUES('aave_v2_supply_migration_ts', '1')",
             )
             if via_backup:
                 cursor.execute('DELETE FROM cost_basis_checkpoints')
@@ -8757,6 +8816,84 @@ def test_matched_transfer_asset_compatibility_rules(
         expected_basis_per_unit, expected_source,
     )
     assert _spend_row(database, str(sale_ev.identifier))[1] == expected_sale_pnl
+
+
+@pytest.mark.parametrize('use_clean_caching_directory', [True])
+@pytest.mark.parametrize('add_upgrade', [True, False])
+@pytest.mark.parametrize('refresh', ['login', 'update', 'reset'])
+def test_asset_upgrade_without_matched_transfers(
+        database: DBHandler,
+        add_upgrade: bool,
+        refresh: Literal['login', 'update', 'reset'],
+) -> None:
+    """Correcting an intermediate upgrade also affects ordinary acquisitions and sales."""
+    events = _init_cost_basis_db(database)
+    for identifier, target in (
+        ('current', None), ('intermediate', None if add_upgrade else 'current'),
+        ('original', 'intermediate'),
+    ):
+        GlobalDBHandler.add_asset(CryptoAsset.initialize(
+            identifier=identifier,
+            name=identifier,
+            symbol=identifier,
+            asset_type=AssetType.OWN_CHAIN,
+            swapped_for=CryptoAsset(target) if target is not None else None,
+        ))
+
+    database.invalidate_outdated_historical_balances()
+    with database.user_write() as cursor:
+        database.add_asset_identifiers(cursor, ['original', 'intermediate', 'current'])
+        _add_exchange_event(
+            cursor, events, at=1, event_type=HistoryEventType.RECEIVE, asset=Asset('original'),
+        )
+        sale = _add_exchange_event(
+            cursor, events, at=2, event_type=HistoryEventType.SPEND, asset=Asset('current'),
+        )
+
+    with patch('rotkehlchen.tasks.cost_basis.PriceHistorian') as historian:
+        historian.return_value.query_historical_price.side_effect = (
+            lambda from_asset, to_asset, timestamp: Price(
+                FVal(1000 if timestamp == _ts(1) else 1500),
+            )
+        )
+        assert process_balances_and_cost_basis(database, database.msg_aggregator)
+        assert _spend_row(database, str(sale))[1] == (1500 if add_upgrade else 500)
+        with GlobalDBHandler().conn.write_ctx() as cursor:
+            cursor.execute(
+                "UPDATE common_asset_details SET swapped_for=? WHERE identifier='intermediate'",
+                ('current' if add_upgrade else None,),
+            )
+        AssetResolver.clean_memory_cache(identifier='intermediate')
+        if refresh == 'login':
+            database.invalidate_outdated_historical_balances()
+        else:
+            rest = MagicMock()
+            rest.rotkehlchen.data.db = database
+            rest.rotkehlchen.user_is_logged_in = True
+            if refresh == 'update':
+                rest.rotkehlchen.assets_updater.perform_update.return_value = None
+                AssetsService(rest.rotkehlchen).perform_assets_updates(
+                    up_to_version=None, conflicts=None,
+                )
+            else:
+                with (
+                    patch.object(
+                        GlobalDBHandler, 'soft_reset_assets_list', return_value=(True, ''),
+                    ),
+                    patch('rotkehlchen.api.rest.api_response') as response,
+                ):
+                    RestAPI.rebuild_assets_information(rest, reset='soft', ignore_warnings=False)
+                assert response.call_args.args[0].result is True
+
+        with database.conn.read_ctx() as cursor:
+            assert get_unprocessed_from_ts(cursor, database) == 0
+            assert database.get_static_cache(cursor, DBCacheStatic.STALE_BALANCES_FROM_TS) == '0'
+        assert process_balances_and_cost_basis(database, database.msg_aggregator)
+        assert _spend_row(database, str(sale))[1] == (500 if add_upgrade else 1500)
+        database.invalidate_outdated_historical_balances()
+        with database.conn.read_ctx() as cursor:
+            assert get_unprocessed_from_ts(cursor, database) is None
+            assert database.get_static_cache(cursor, DBCacheStatic.STALE_BALANCES_FROM_TS) is None
 
 
 @pytest.mark.parametrize('use_clean_caching_directory', [True])
@@ -12281,6 +12418,49 @@ def test_price_swap_evaluates_legs_lazily(database: DBHandler) -> None:
     ]
 
 
+@pytest.mark.usefixtures('queried_prices')
+def test_rename_exchange_reassigns_unlabeled_history(database: DBHandler) -> None:
+    """A rename can leave a single exchange label even if no event had the old name."""
+    events = _init_cost_basis_db(database, wallet_based_cost_tracking=True)
+    _add_rule(database, HistoryEventType.RECEIVE, taxable=False)
+    identifier = database.add_exchange(
+        name='other',
+        connector=LOCATION_KRAKEN,
+        api_key=ApiKey('key'),
+        api_secret=ApiSecret(b'secret'),
+    )
+    with database.user_write() as cursor:
+        _add_exchange_event(
+            cursor, events, at=1, event_type=HistoryEventType.RECEIVE,
+            amount='2', location_label=None,
+        )
+        sale = _add_exchange_event(
+            cursor, events, at=2, event_type=HistoryEventType.SPEND, location_label='imported',
+        )
+
+    process_historical_balances(database, database.msg_aggregator)
+    assert process_cost_basis(database, database.msg_aggregator)
+    assert _rows_by_id(database, 'realized_pnl, basis_removed')[sale] == ('3000', '0')
+    with database.user_write() as cursor:
+        DBConnections(database).edit(
+            write_cursor=cursor,
+            identifier=identifier,
+            new_name='imported',
+            credentials=ExchangeAuthCredentials(None, None, None),
+        )
+        stale = database.get_static_cache(cursor, DBCacheStatic.STALE_BALANCES_FROM_TS)
+
+    assert process_cost_basis(database, database.msg_aggregator)
+    assert _rows_by_id(database, 'realized_pnl, basis_removed')[sale] == ('2000', '1000')
+    assert stale == str(_ts_ms(1))
+    process_historical_balances(database, database.msg_aggregator, from_ts=TimestampMS(int(stale)))
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT location_label, metric_value FROM event_metrics WHERE event_identifier=?',
+            (sale,),
+        ).fetchone() == ('imported', '1')
+
+
 def test_collections_revision_memoized_and_match_cache_key_consistent(
         database: DBHandler,
 ) -> None:
@@ -14137,6 +14317,49 @@ def test_harvest_profit_sharing_exit(
     )
     assert trace['rows'][-1]['balance_after'] == '0'
     assert trace['summary']['stored_balance_mismatches'] == 0
+
+
+@pytest.mark.parametrize('counterparty', [None, CPT_HARVEST_FINANCE])
+@pytest.mark.parametrize('action', ['add', 'edit', 'remove'])
+def test_harvest_reward_rule_change(
+        database: DBHandler,
+        counterparty: str | None,
+        action: Literal['add', 'edit', 'remove'],
+) -> None:
+    """Without a separate reward event the exit itself depends on the reward rule."""
+    farm = Asset(FARM_TOKEN_ID)
+    prices = {(farm, _ts(1)): 2, (farm, _ts(3)): 5}
+    rules = DBAccountingRules(database)
+    if action != 'add':
+        rule_id = rules.add_accounting_rule(
+            event_type=HistoryEventType.RECEIVE, event_subtype=HistoryEventSubType.REWARD,
+            counterparty=counterparty, rule=BaseEventSettings(True, False, False), links={},
+        )
+    run_cost_basis(database, [
+        _event(1, '3', HistoryEventType.RECEIVE, asset=farm),
+        _harvest_stake(2, 3),
+        _event(3, '5', HistoryEventType.STAKING, HistoryEventSubType.REMOVE_ASSET,
+               asset=farm, counterparty=CPT_HARVEST_FINANCE, address=HARVEST_AUTO_STAKE),
+    ], prices, auto_create_profit_events=False)
+
+    def check_income(expected: str) -> None:
+        report = query_realized_pnl(database, HistoryEventFilterQuery.make(), group_by=None)
+        assert not report['stale']
+        assert report['total_realized_pnl'] == expected
+
+    check_income('0' if action == 'add' else '10')
+    if action == 'add':
+        _add_rule(database, HistoryEventType.RECEIVE, HistoryEventSubType.REWARD, counterparty)
+    elif action == 'edit':
+        rules.update_accounting_rule(
+            identifier=rule_id, event_type=HistoryEventType.RECEIVE,
+            event_subtype=HistoryEventSubType.REWARD, counterparty=counterparty,
+            rule=BaseEventSettings(False, False, False), links={},
+        )
+    else:
+        rules.remove_accounting_rule(rule_id)
+    run_cost_basis(database, price_map=prices)
+    check_income('10' if action == 'add' else '0')
 
 
 @pytest.mark.parametrize('method', list(CostBasisMethod))

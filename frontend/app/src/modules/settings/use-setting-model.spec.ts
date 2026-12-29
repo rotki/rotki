@@ -128,6 +128,30 @@ describe('useSettingModel', () => {
     }
   });
 
+  it.each([
+    { draft: 50, writes: [50] },
+    { draft: 75, writes: [50, 75] },
+  ])('should wait for an in-flight save and flush draft $draft exactly once', async ({ draft, writes }) => {
+    let finish!: (value: { success: boolean }) => void;
+    mockWrite.mockReturnValueOnce(new Promise((resolve) => {
+      finish = resolve;
+    }));
+    const { flush, model } = createModel({ debounce: 1500 });
+    set(model, 50);
+    await nextTick();
+    const saving = flush();
+    set(model, draft);
+    await nextTick();
+    const leaving = flush();
+    expect(mockWrite).toHaveBeenCalledOnce();
+    set(mockSource, 50);
+    await nextTick();
+    finish({ success: true });
+    expect(await saving).toBe(true);
+    expect(await leaving).toBe(true);
+    expect(mockWrite.mock.calls).toEqual(writes.map(value => ['itemsPerPage', value]));
+  });
+
   it('should write a debounced draft when a logout finishes the pending writes, before its delay ran out', async () => {
     vi.useFakeTimers();
     try {

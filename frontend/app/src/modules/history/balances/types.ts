@@ -49,6 +49,8 @@ export const HistoricalBalancesResponse = z.object({
 export type HistoricalBalancesResponse = z.infer<typeof HistoricalBalancesResponse>;
 
 export const CurrentHistoricalBalancesResponse = HistoricalBalancesResponse.extend({
+  /** Processed balances exist even when every holding has returned to zero. */
+  hasHistory: z.boolean().optional(),
   stale: z.boolean().default(false),
 });
 

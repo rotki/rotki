@@ -320,13 +320,18 @@ class UserDataService:
         return OkResult(address)
 
     def get_user_db_snapshot(self, timestamp: Timestamp) -> ApiResult:
+        db = self.rotkehlchen.data.db
         dbsnapshot = DBSnapshot(
-            db_handler=self.rotkehlchen.data.db,
+            db_handler=db,
             msg_aggregator=self.rotkehlchen.msg_aggregator,
         )
-        with self.rotkehlchen.data.db.conn.read_ctx() as cursor:
+        with db.conn.read_ctx() as cursor:
             balances = dbsnapshot.get_timed_balances(cursor, timestamp=timestamp)
             location_data = dbsnapshot.get_timed_location_data(cursor, timestamp=timestamp)
+            ignored_nft_tokens = db.get_tokens_of_nfts(
+                cursor=cursor,
+                nft_ids=db.get_ignored_asset_ids(cursor, only_nfts=True),
+            )
         if len(balances) == 0 or len(location_data) == 0:
             return FailResult(
                 'No snapshot data found for the given timestamp.',
@@ -336,10 +341,12 @@ class UserDataService:
 
         serialized_balances = [entry.serialize() for entry in balances]
         serialized_location_data = [entry.serialize() for entry in location_data]
-        result = {
+        result: dict[str, object] = {
             'balances_snapshot': serialized_balances,
             'location_data_snapshot': serialized_location_data,
         }
+        if ignored_nft_tokens:
+            result['ignored_nft_tokens'] = sorted(ignored_nft_tokens)
         return OkResult(result)
 
     def edit_user_db_snapshot(

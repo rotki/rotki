@@ -275,7 +275,7 @@ def test_rpc_request_timeout(
         ethereum_inquirer: EthereumInquirer,
         ethereum_manager_connect_at_start: list[WeightedNode],
 ) -> None:
-    """Test that rpc timeout errors result in the node being marked as `failed to connect`.
+    """RPC timeouts temporarily exclude the node while indexers can still serve the query.
     Regression test for https://github.com/orgs/rotki/projects/11/views/2?pane=issue&itemId=111711513
     """
     wait_until_all_nodes_connected(
@@ -296,7 +296,8 @@ def test_rpc_request_timeout(
         return mock_post
 
     for exception in (requests.ReadTimeout, requests.ConnectTimeout):  # test both read and connect timeouts  # noqa: E501
-        ethereum_inquirer.failed_to_connect_nodes = set()  # reset failed nodes
+        node = INFURA_ETH_NODE.node_info
+        ethereum_inquirer.clear_runtime_state(node)
         with patch('requests.sessions.Session.post', side_effect=make_mock_post(exception)):
             ethereum_inquirer.call_contract(
                 contract_address=yearn_ycrv_vault.address,
@@ -304,7 +305,10 @@ def test_rpc_request_timeout(
                 method_name='symbol',
             )
 
-        assert ethereum_inquirer.failed_to_connect_nodes == {INFURA_ETH_NODE.node_info.name}
+        assert node.name not in ethereum_inquirer.failed_to_connect_nodes
+        assert node in ethereum_inquirer.rpc_mapping
+        assert ethereum_inquirer.node_cooldown_cause(node) == FailureCause.NETWORK
+        assert INFURA_ETH_NODE not in ethereum_inquirer.default_call_order()
 
 
 @pytest.mark.vcr(filter_query_parameters=['apikey'])

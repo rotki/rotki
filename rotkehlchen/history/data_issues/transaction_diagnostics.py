@@ -293,15 +293,21 @@ def compare_onchain_balance_changes(
         )]
         events, eigenpods = get_accounting_events(
             cursor, DBHistoryEvents(database),
-            HistoryEventFilterQuery.make(identifiers=identifiers, exclude_ignored_assets=True),
+            HistoryEventFilterQuery.make(
+                identifiers=identifiers, exclude_ignored_assets=True,
+                assets=(asset,) if token is not None else None,
+            ),
             include_eigenpods=node.chain_id == ChainID.ETHEREUM and asset == A_ETH,
         ) if identifiers else ([], None)
 
     amounts: dict[str, FVal] = defaultdict(lambda: ZERO)
     treat_eth2_as_eth = CachedSettings().get_entry('treat_eth2_as_eth') is True
+    # balanceOf reads a single contract. Keep its events under the original token on upgrade.
+    swapped_asset_ids = {asset.identifier: asset.identifier} if token is not None else None
     for event in events:
         for bucket, direction in Bucket.from_event(
             event, treat_eth2_as_eth=treat_eth2_as_eth,
+            swapped_asset_ids=swapped_asset_ids,
             eigenpod_moves=eigenpods.moves if eigenpods else None,
         ):
             if (

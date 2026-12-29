@@ -139,9 +139,14 @@ export const BaseAccountingSettings = z.object({
 
 export type BaseAccountingSettings = z.infer<typeof BaseAccountingSettings>;
 
+export const HoldingPeriodUnit = z.enum(['days', 'months', 'years']);
+
 const AccountingSettings = z.object({
   ...BaseAccountingSettings.shape,
   annualCloseEnabled: z.boolean().default(false),
+  holdingPeriodEnabled: z.boolean().default(false),
+  holdingPeriodLength: z.number().default(1),
+  holdingPeriodUnit: HoldingPeriodUnit.default('years'),
   costBasisMethod: CostBasisMethodEnum.default(CostBasisMethod.FIFO),
   lpProfitCalculationMethod: LiquidityPoolProfitCalculationMethodEnum.default(LiquidityPoolProfitCalculationMethod.VALUE),
   negativeBalanceDustThreshold: z.string().default(Defaults.NEGATIVE_BALANCE_DUST_THRESHOLD),
@@ -179,6 +184,9 @@ function getAccountingSettings(settings: UserSettings): AccountingSettings {
     annualCloseEnabled: settings.annualCloseEnabled,
     costBasisMethod: settings.costBasisMethod,
     ethStakingTaxableAfterWithdrawalEnabled: settings.ethStakingTaxableAfterWithdrawalEnabled,
+    holdingPeriodEnabled: settings.holdingPeriodEnabled,
+    holdingPeriodLength: settings.holdingPeriodLength,
+    holdingPeriodUnit: settings.holdingPeriodUnit,
     includeCrypto2crypto: settings.includeCrypto2crypto,
     includeFeesInCostBasis: settings.includeFeesInCostBasis,
     includeGasCosts: settings.includeGasCosts,

@@ -30,6 +30,7 @@ CSV contract:
     differ by a few ULPs relative to magnitude (78 significant digits).
 - `summary.csv` sections (`by_category`, `by_asset`, `by_location`, `by_account`, `by_month`,
   `grand_total`) are alternative rollups and must NOT be summed across sections.
+  Optional `by_holding_period` rows cover the capital component before expense deductions.
 """
 import contextlib
 import csv
@@ -46,8 +47,19 @@ from tempfile import mkdtemp
 from typing import TYPE_CHECKING, Any, Final, NamedTuple, cast
 from zipfile import ZIP_DEFLATED, ZipFile
 
+from rotkehlchen.accounting.cost_basis.disposals import (
+    HoldingPeriod,
+    HoldingTerm,
+    allocate_lot_amounts,
+    disposal_entries,
+    holding_period_amounts,
+)
 from rotkehlchen.accounting.cost_basis.lots import BasisSource, CostBasisDirection
-from rotkehlchen.accounting.cost_basis.pnl import get_unprocessed_from_ts
+from rotkehlchen.accounting.cost_basis.pnl import (
+    get_unprocessed_from_ts,
+    is_internal_transfer_spend,
+    resolve_cost_basis_row_rule,
+)
 from rotkehlchen.accounting.cost_basis.report import (
     BUILTIN_RULE_LABEL,
     DEFAULT_PNL_EXPORT_FILES,
@@ -61,20 +73,18 @@ from rotkehlchen.accounting.cost_basis.report import (
     PnlRuleScope,
     UnpricedBasis,
     classify_pnl_event_category,
+    get_disposal_lot_coverage,
     get_disposal_lots_and_amount,
     get_eth2_nontaxable_slashing_loss,
-    get_missing_lot_remainder,
     has_eth2_slashing_principal_spend,
     ignores_accounting_rule,
     includes_lot_disposals,
     is_acquisition_or_transfer_row,
-    is_internal_transfer_spend,
     is_valid_csv_delimiter,
     load_cost_basis_event_rows,
     parse_incomplete_swap_leg_ids,
     query_pnl_report_summary,
     query_unpriced_basis,
-    resolve_cost_basis_row_rule,
     resolve_effective_rule_label,
 )
 from rotkehlchen.accounting.cost_basis.rules import CostBasisRules
@@ -88,7 +98,6 @@ from rotkehlchen.chain.ethereum.modules.eth2.constants import CPT_ETH2, UNKNOWN_
 from rotkehlchen.chain.solana.rpc import Signature
 from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.timing import DAY_IN_SECONDS
-from rotkehlchen.db.constants import COST_BASIS_SETTINGS
 from rotkehlchen.db.filtering import (
     DBAmountRangeFilter,
     DBAssetFilter,
@@ -127,7 +136,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
     from typing import TextIO
 
-    from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings
     from rotkehlchen.db.accounting_rules import RuleInformation
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.drivers.sqlite import DBCursor
@@ -420,14 +428,6 @@ class _LotAcquisitionInfo(NamedTuple):
     validator_index: int | None
 
 
-class _DisposalLotEntry(NamedTuple):
-    """Pre-parsed disposal lot entry to avoid repeated `FVal` conversions."""
-    lot: dict[str, Any] | None
-    amount: FVal
-    basis_per_unit: FVal
-    taxable: bool
-
-
 @dataclass
 class _ExportContext:
     ccy: str
@@ -442,6 +442,7 @@ class _ExportContext:
     lot_acquisitions: Mapping[str, _LotAcquisitionInfo]
     open_event_issues: Mapping[int, str]
     unpriced_basis: UnpricedBasis
+    holding_period: HoldingPeriod | None = None
     raw_symbol_cache: dict[str, str] = field(default_factory=dict)
     symbol_cache: dict[str, str] = field(default_factory=dict)
     fiat_cache: dict[str, bool] = field(default_factory=dict)
@@ -707,10 +708,8 @@ def _get_disposal_lots_and_amount(row: CostBasisEventRow) -> tuple[list[dict[str
 
 def _compute_spend_tax_status(
         row: CostBasisEventRow,
-        rule: BaseEventSettings | None,
-        fiat_cache: dict[str, bool],
         disposal_lots: Sequence[dict[str, Any]],
-        disposal_amount: FVal,
+        missing_amount: FVal,
         *,
         counts_cost_basis: bool,
         realized_val: FVal,
@@ -718,14 +717,6 @@ def _compute_spend_tax_status(
     if not counts_cost_basis:
         return 'taxable'
 
-    missing_amount = get_missing_lot_remainder(
-        asset_identifier=row.asset_id,
-        event_amount=disposal_amount,
-        consumed_lots=disposal_lots,
-        rule=rule,
-        fiat_cache=fiat_cache,
-        counts_cost_basis=True,
-    )
     missing_taxable = missing_amount > ZERO and row.uncovered_taxable is not False
     has_taxable = any(lot.get('taxable', True) for lot in disposal_lots) or missing_taxable
     has_taxfree = (
@@ -735,71 +726,6 @@ def _compute_spend_tax_status(
     if has_taxfree and (has_taxable or realized_val != ZERO):
         return 'mixed'
     return 'tax_free' if has_taxfree else 'taxable'
-
-
-def _allocate_lot_amounts(
-        entries: Sequence[_DisposalLotEntry],
-        *,
-        event_proceeds: FVal,
-        event_basis: FVal,
-        event_taxfree_pnl: FVal,
-        disposal_amount: FVal,
-        exact_coverage: bool,
-) -> list[tuple[FVal, FVal]]:
-    """Allocate `(lot_proceeds, lot_cost_basis)` per disposal entry so sums reconcile exactly."""
-    unit_price = event_proceeds / disposal_amount if disposal_amount > ZERO else ZERO
-
-    # 1. Allocate cost basis with remainder on the last non-missing lot so sum == event_basis.
-    cost_bases: list[FVal] = []
-    last_lot_idx = max((i for i, e in enumerate(entries) if e.lot is not None), default=-1)
-    allocated_basis = ZERO
-    for idx, entry in enumerate(entries):
-        if entry.lot is None:
-            basis = ZERO
-        elif idx == last_lot_idx and exact_coverage:
-            basis = event_basis - allocated_basis
-        else:
-            basis = entry.amount * entry.basis_per_unit
-            allocated_basis += basis
-        cost_bases.append(basis)
-
-    # 2. Partition proceeds across tax-free vs taxable classes so both PnL sums reconcile exactly.
-    taxfree_indices = [i for i, e in enumerate(entries) if not e.taxable]
-    taxable_indices = [i for i, e in enumerate(entries) if e.taxable]
-    proceeds_list: list[FVal] = [ZERO] * len(entries)
-    if not exact_coverage:
-        for idx, entry in enumerate(entries):
-            proceeds_list[idx] = entry.amount * unit_price
-        return list(zip(proceeds_list, cost_bases, strict=True))
-
-    if taxfree_indices and taxable_indices:
-        taxfree_basis_sum = sum((cost_bases[i] for i in taxfree_indices), start=ZERO)
-        target_taxfree_proceeds = event_taxfree_pnl + taxfree_basis_sum
-        target_taxable_proceeds = event_proceeds - target_taxfree_proceeds
-    elif taxfree_indices:
-        target_taxfree_proceeds = event_proceeds
-        target_taxable_proceeds = ZERO
-    else:
-        target_taxfree_proceeds = ZERO
-        target_taxable_proceeds = event_proceeds
-
-    for group_indices, target_proceeds in (
-        (taxfree_indices, target_taxfree_proceeds),
-        (taxable_indices, target_taxable_proceeds),
-    ):
-        if not group_indices:
-            continue
-        allocated_group = ZERO
-        last_group_idx = group_indices[-1]
-        for idx in group_indices:
-            if idx == last_group_idx:
-                proceeds_list[idx] = target_proceeds - allocated_group
-            else:
-                lot_proceeds = entries[idx].amount * unit_price
-                proceeds_list[idx] = lot_proceeds
-                allocated_group += lot_proceeds
-
-    return list(zip(proceeds_list, cost_bases, strict=True))
 
 
 def _iter_pnl_events_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
@@ -864,6 +790,8 @@ def _iter_pnl_events_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
             else:
                 proceeds_str = unit_price_str = expense_str = ''
 
+        missing_amount = ZERO
+        exact_coverage = False
         if is_receive:
             basis_consumed_str = cost_basis_str = '0'
             lots_count_str, basis_source_str = '0', row.basis_source or ''
@@ -883,18 +811,37 @@ def _iter_pnl_events_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
                 )
             cost_basis_str = basis_consumed_str if counts_basis else '0'
             lots_count_str, basis_source_str = str(len(disposal_lots)), ''
+            if counts_basis and realized_val is not None:
+                missing_amount, exact_coverage = get_disposal_lot_coverage(
+                    row.asset_id, disposal_amount, disposal_lots, ctx.fiat_cache,
+                )
             tax_status = (
                 'unpriced' if realized_val is None
                 else _compute_spend_tax_status(
                     row=row,
-                    rule=rule,
-                    fiat_cache=ctx.fiat_cache,
                     disposal_lots=disposal_lots,
-                    disposal_amount=disposal_amount,
+                    missing_amount=missing_amount,
                     counts_cost_basis=counts_basis,
                     realized_val=realized_val,
                 )
             )
+
+        term_gains: tuple[str, ...] = ()
+        if ctx.holding_period:
+            term_gains = ('',) * len(HoldingTerm)
+            if (
+                counts_basis and not is_receive and
+                row.proceeds is not None and realized_val is not None
+            ):
+                amounts = holding_period_amounts(
+                    ctx.holding_period, row.timestamp_ms, disposal_lots, missing_amount,
+                    disposal_amount, FVal(row.proceeds), FVal(basis_consumed_str),
+                    exact_coverage=exact_coverage,
+                )
+                term_gains = tuple(
+                    str(amounts[term][0] - amounts[term][1]) if term in amounts else ''
+                    for term in HoldingTerm
+                )
 
         yield (
             *leading,
@@ -920,6 +867,7 @@ def _iter_pnl_events_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
                 if counts_basis and not is_receive and realized_val is not None
                 else ('', '', '')
             ),
+            *term_gains,
         )
 
 
@@ -946,13 +894,11 @@ def _iter_lot_disposals_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
 
         disposal_lots, disposal_amount = _get_disposal_lots_and_amount(row)
         asset_symbol = ctx.resolve_asset_symbol(row.asset_id)
-        missing_amount = get_missing_lot_remainder(
+        missing_amount, exact_coverage = get_disposal_lot_coverage(
             asset_identifier=row.asset_id,
             event_amount=disposal_amount,
             consumed_lots=disposal_lots,
-            rule=rule,
             fiat_cache=ctx.fiat_cache,
-            counts_cost_basis=True,
         )
         if len(disposal_lots) == 0 and missing_amount == ZERO:
             continue
@@ -982,23 +928,9 @@ def _iter_lot_disposals_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
         event_realized_pnl = FVal(row.realized_pnl)
         event_taxfree_pnl = ZERO if row.taxfree_pnl is None else FVal(row.taxfree_pnl)
         is_acb = row.method == _ACB_METHOD
-
-        entries: list[_DisposalLotEntry] = [
-            _DisposalLotEntry(
-                lot=lot,
-                amount=FVal(lot['amount_consumed']),
-                basis_per_unit=FVal(lot['basis_per_unit']),
-                taxable=bool(lot.get('taxable', True)),
-            )
-            for lot in disposal_lots
-        ]
-        if missing_amount > ZERO:
-            entries.append(_DisposalLotEntry(
-                lot=None,
-                amount=missing_amount,
-                basis_per_unit=ZERO,
-                taxable=row.uncovered_taxable is not False,
-            ))
+        entries = disposal_entries(
+            disposal_lots, missing_amount, row.uncovered_taxable is not False,
+        )
 
         if row.entry_type == HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT:
             event_basis = sum(
@@ -1011,8 +943,7 @@ def _iter_lot_disposals_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
         else:
             event_basis = ZERO if row.basis_removed is None else FVal(row.basis_removed)
 
-        exact_coverage = sum((entry.amount for entry in entries), start=ZERO) == disposal_amount
-        allocated = _allocate_lot_amounts(
+        allocated = allocate_lot_amounts(
             entries,
             event_proceeds=event_proceeds,
             event_basis=event_basis,
@@ -1113,11 +1044,15 @@ def _iter_lot_disposals_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
                 lot_tax_status,
                 row.method,
                 '' if lot is None else ctx.lot_basis_status(row, str(lot['lot_id'])),
+                *((ctx.holding_period.classify(lot, row.timestamp_ms).value,)
+                  if ctx.holding_period else ()),
             )
 
 
 def _summary_row_label(ctx: _ExportContext, section: str, item: Mapping[str, Any]) -> str:
     key = str(item['key'])
+    if section == 'by_holding_period':
+        return key.replace('_', ' ').capitalize()
     if section == 'by_category':
         return _sanitize_csv_text(_CATEGORY_LABELS.get(key, key))
     if section == 'by_asset':
@@ -1136,8 +1071,8 @@ def _summary_row_label(ctx: _ExportContext, section: str, item: Mapping[str, Any
 def _iter_summary_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
     assert ctx.summary is not None
     breakdowns = ctx.summary['breakdowns']
-    for section in ('by_category', 'by_asset', 'by_location', 'by_account', 'by_month'):
-        for item in breakdowns[section]:
+    for section in ('by_category', 'by_asset', 'by_location', 'by_account', 'by_month', 'by_holding_period'):  # noqa: E501
+        for item in breakdowns.get(section, ()):
             key = str(item['key'])
             yield (
                 section,
@@ -1187,7 +1122,7 @@ def _iter_rules_and_settings_rows(ctx: _ExportContext) -> Iterator[tuple[str, ..
         yield ('metadata', key, value, '', '', '', '')
 
     settings_snapshot = summary['settings']
-    for setting_name in COST_BASIS_SETTINGS:
+    for setting_name in settings_snapshot:
         yield (
             'setting',
             setting_name,
@@ -1294,8 +1229,7 @@ def _make_eth2_principal_spend_row(
 def _iter_acquisitions_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
     for row in ctx.rows:
         if not is_acquisition_or_transfer_row(row.is_taxable):
-            # A mixed principal+reward ETH2 exit has `is_taxable=1` for its reward leg; emit the
-            # non-taxable principal transfer-in component here so quantities reconcile end-to-end.
+            # Mixed withdrawals report the reward in pnl_events and the principal here.
             if (
                 row.direction == CostBasisDirection.RECEIVE.value and
                 (bd := row.eth2_receive_breakdown) is not None
@@ -1303,11 +1237,17 @@ def _iter_acquisitions_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
                 yield _make_eth2_acquisition_row(
                     ctx,
                     row,
-                    movement_type=AcquisitionMovementType.TRANSFER,
+                    movement_type=(
+                        AcquisitionMovementType.TRANSFER if bd.principal_lot_ids
+                        else AcquisitionMovementType.ACQUISITION
+                    ),
                     amount=bd.principal_amount,
                     total_basis=bd.principal_basis,
-                    lot_ids=bd.principal_lot_ids,
-                    basis_source=BasisSource.TRANSFER_IN.value,
+                    lot_ids=bd.principal_lot_ids or (str(row.event_identifier),),
+                    basis_source=(
+                        BasisSource.TRANSFER_IN.value if bd.principal_lot_ids
+                        else row.basis_source or ''
+                    ),
                 )
             elif (
                 row.entry_type == HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT and
@@ -1675,13 +1615,18 @@ def _load_export_rows(
                 cursor=cursor,
                 filter_query=filter_query,
                 is_taxable=0,
-                include_eth2_mixed_rows=True,
+                include_mixed_rows=True,
             )
     return load_cost_basis_event_rows(cursor=cursor, filter_query=filter_query)
 
 
 def _write_csv_file(file_kind: PnlExportFile, ctx: _ExportContext, stream: TextIO) -> None:
     header_templates, rows_fn = _CSV_SPEC[file_kind]
+    if ctx.holding_period:
+        if file_kind == PnlExportFile.LOT_DISPOSALS:
+            header_templates = (*header_templates, 'holding_period')
+        elif file_kind == PnlExportFile.PNL_EVENTS:
+            header_templates += tuple(f'{term.value}_gain_{{ccy}}' for term in HoldingTerm)
     writer = csv.writer(
         stream,
         delimiter=ctx.delimiter,
@@ -1847,6 +1792,7 @@ def export_pnl_report(
         lot_acquisitions=lot_acquisitions,
         open_event_issues=open_event_issues,
         unpriced_basis=unpriced_basis,
+        holding_period=HoldingPeriod.from_settings(settings),
     )
     bundle_name = _make_export_bundle_name(filter_query=filter_query, ccy=ccy, method=method)
 

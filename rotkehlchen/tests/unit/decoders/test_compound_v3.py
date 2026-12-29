@@ -4,9 +4,12 @@ from typing import TYPE_CHECKING, Final
 from unittest.mock import Mock
 
 import pytest
+from eth_abi import encode as encode_abi
+from eth_utils import keccak
 
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.assets.resolver import AssetResolver
+from rotkehlchen.balances.historical import HistoricalBalancesManager
 from rotkehlchen.chain.arbitrum_one.modules.compound.v3.constants import (
     COMPOUND_BULKER_ADDRESS as ARBITRUM_BULKER_ADDRESS,
 )
@@ -63,11 +66,13 @@ from rotkehlchen.tasks.historical_balances import (
 from rotkehlchen.tests.unit.decoders.test_paraswap import A_BRIDGED_USDC
 from rotkehlchen.tests.unit.decoders.test_zerox import A_BASE_USDC
 from rotkehlchen.tests.unit.test_types import LEGACY_TESTS_INDEXER_ORDER
+from rotkehlchen.tests.utils.cost_basis_report import make_evm_event
 from rotkehlchen.tests.utils.ethereum import get_decoded_events_of_transaction
 from rotkehlchen.tests.utils.factories import make_evm_address, make_evm_tx_hash
 from rotkehlchen.types import (
     ChainID,
     EventMetricKey,
+    Timestamp,
     TimestampMS,
     deserialize_evm_tx_hash,
 )
@@ -96,12 +101,15 @@ def _optimism_decoder() -> Compoundv3Decoder:
 
 
 @pytest.mark.parametrize('supply', [True, False])
-@pytest.mark.parametrize('native', [True, False])
+@pytest.mark.parametrize(('native', 'separate_wallet'), [
+    (True, False), (False, False), (True, True),
+])
 @pytest.mark.parametrize('following', ['shares', 'another movement', 'independent transfer'])
 def test_compound_v3_underlying_update(
         globaldb: GlobalDBHandler,
         supply: bool,
         native: bool,
+        separate_wallet: bool,
         following: str,
 ) -> None:
     """A registered decoder must pick up a repaired market without restarting the app."""
@@ -114,6 +122,7 @@ def test_compound_v3_underlying_update(
     decoder = _optimism_decoder()
     decode, token = decoder.addresses_to_decoders()[OPTIMISM_CWETH]
     account = address_to_bytes32(user := make_evm_address())
+    wallet = make_evm_address() if separate_wallet else user
     participant = address_to_bytes32(OPTIMISM_BULKER_ADDRESS) if native else account
     zero = address_to_bytes32(ZERO_ADDRESS)
     movement = EvmTxReceiptLog(
@@ -131,7 +140,7 @@ def test_compound_v3_underlying_update(
     )
     event = EvmEvent(
         tx_ref=(tx_hash := make_evm_tx_hash()), sequence_index=4, timestamp=TimestampMS(1000),
-        location=LOCATION_OPTIMISM, location_label=user,
+        location=LOCATION_OPTIMISM, location_label=wallet,
         event_type=HistoryEventType.SPEND if supply else HistoryEventType.RECEIVE,
         event_subtype=HistoryEventSubType.NONE, asset=A_ETH if native else A_WETH_OPT,
         amount=FVal(2), address=OPTIMISM_BULKER_ADDRESS if native else OPTIMISM_CWETH,
@@ -141,7 +150,8 @@ def test_compound_v3_underlying_update(
     other_amount = copy(event)
     other_amount.sequence_index, other_amount.amount = 2, FVal(1)
     other_wallet = copy(event)
-    other_wallet.sequence_index, other_wallet.location_label = 3, make_evm_address()
+    other_wallet.sequence_index = 3
+    other_wallet.location_label = user if separate_wallet else make_evm_address()
     # A previous operation minted or burned shares for the same wallet. A repayment or
     # borrow can also be followed by a separate deposit or redemption in this transaction.
     previous = copy(shares)
@@ -155,8 +165,20 @@ def test_compound_v3_underlying_update(
         later.log_index, shares.log_index = 3, 4
         logs.append(later)
     logs.append(shares)
+    tx = Mock(tx_hash=tx_hash, to_address=OPTIMISM_CWETH)
+    if native:
+        tx.to_address = OPTIMISM_BULKER_ADDRESS
+        tx.from_address = wallet if supply else user
+        action = b'ACTION_SUPPLY_NATIVE_TOKEN' if supply else b'ACTION_WITHDRAW_NATIVE_TOKEN'
+        args = encode_abi(
+            ['address', 'address', 'uint256'],
+            [OPTIMISM_CWETH, user if supply else wallet, 2 * 10**18],
+        )
+        tx.input_data = keccak(text='invoke(bytes32[],bytes[])')[:4] + encode_abi(
+            ['bytes32[]', 'bytes[]'], [[action], [args]],
+        )
     context = DecoderContext(
-        tx_log=movement, transaction=Mock(tx_hash=tx_hash),
+        tx_log=movement, transaction=tx,
         decoded_events=[other_asset, other_amount, other_wallet, event], action_items=[],
         all_logs=logs,
     )
@@ -181,6 +203,7 @@ def test_compound_v3_underlying_update(
         assert event.event_subtype == (
             HistoryEventSubType.PAYBACK_DEBT if supply else HistoryEventSubType.GENERATE_DEBT
         )
+        assert event.extra_data == ({'borrower': user} if separate_wallet else None)
         return
 
     action, = result.action_items
@@ -195,6 +218,74 @@ def test_compound_v3_underlying_update(
     assert event.event_subtype == (
         HistoryEventSubType.DEPOSIT_FOR_WRAPPED if supply else HistoryEventSubType.REDEEM_WRAPPED
     )
+
+
+def test_compound_v3_bulker_payouts(database: DBHandler) -> None:
+    """A WETH withdrawal to the bulker between two ETH payouts must not claim either
+    payout or an equal refund to the caller.
+    """
+    decode, token = _optimism_decoder().addresses_to_decoders()[OPTIMISM_CWETH]
+    native_types = ['address', 'address', 'uint256']
+    caller, first, second = make_evm_address(), make_evm_address(), make_evm_address()
+    tx = Mock(
+        tx_hash=make_evm_tx_hash(), from_address=caller, to_address=OPTIMISM_BULKER_ADDRESS,
+        input_data=keccak(text='invoke(bytes32[],bytes[])')[:4] + encode_abi(
+            ['bytes32[]', 'bytes[]'], [
+                [
+                    b'ACTION_WITHDRAW_NATIVE_TOKEN',
+                    b'ACTION_WITHDRAW_ASSET',
+                    b'ACTION_WITHDRAW_NATIVE_TOKEN',
+                ],
+                [
+                    encode_abi(native_types, [OPTIMISM_CWETH, first, 10**18]),
+                    encode_abi(['address', 'address', 'address', 'uint256'], [
+                        OPTIMISM_CWETH, OPTIMISM_BULKER_ADDRESS,
+                        A_WETH_OPT.resolve_to_evm_token().evm_address, 10**18,
+                    ]),
+                    encode_abi(native_types, [OPTIMISM_CWETH, second, 10**18]),
+                ],
+            ],
+        ),
+    )
+    logs = [EvmTxReceiptLog(
+        log_index=index, address=OPTIMISM_CWETH, data=(10**18).to_bytes(32),
+        topics=[
+            WITHDRAW_TOPIC,
+            address_to_bytes32(caller),
+            address_to_bytes32(OPTIMISM_BULKER_ADDRESS),
+        ],
+    ) for index in (1, 4, 6)]
+    events = [make_evm_event(
+        timestamp=Timestamp(1), tx_ref=tx.tx_hash, sequence_index=index,
+        event_type=HistoryEventType.RECEIVE, location=LOCATION_OPTIMISM,
+        location_label=wallet, address=OPTIMISM_BULKER_ADDRESS,
+    ) for index, wallet in enumerate((first, second, caller))]
+    for index, entry in enumerate(logs):
+        decode(DecoderContext(
+            tx_log=entry, transaction=tx, decoded_events=events, action_items=[], all_logs=logs,
+        ), token)
+        assert events[0].event_subtype == HistoryEventSubType.GENERATE_DEBT
+        assert events[0].counterparty == CPT_COMPOUND_V3
+        assert events[1].event_subtype == (
+            HistoryEventSubType.GENERATE_DEBT if index == 2 else HistoryEventSubType.NONE
+        )
+        assert events[1].counterparty == (CPT_COMPOUND_V3 if index == 2 else None)
+        assert events[-1].event_subtype == HistoryEventSubType.NONE
+
+    settlement = make_evm_event(
+        timestamp=Timestamp(86400), event_type=HistoryEventType.SPEND,
+        event_subtype=HistoryEventSubType.PAYBACK_DEBT, location=LOCATION_OPTIMISM,
+        location_label=caller, asset=A_WETH_OPT, amount='2', counterparty=CPT_COMPOUND_V3,
+    )
+    settlement.extra_data = {'is_liquidation': True}
+    with database.user_write() as cursor:
+        DBHistoryEvents(database).add_history_events(cursor, [*events, settlement])
+    assert process_historical_balances(database, database.msg_aggregator)
+    history = HistoricalBalancesManager(database).get_historical_netvalue(
+        Timestamp(0), Timestamp(86400), changes_only=True,
+    )
+    assert history.processing_stops == 0
+    assert history.debts == {0: {'ETH': 2}, 86400: {'ETH': 0}}
 
 
 @pytest.mark.parametrize('case', [

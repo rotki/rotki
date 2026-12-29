@@ -106,6 +106,14 @@ class DBUpgradeManager:
             except sqlcipher.OperationalError:  # pylint: disable=no-member
                 return True  # fresh database. Nothing to upgrade.
 
+            # Early development builds had already upgraded to v54 before annual closes
+            # were added. The schema check requires the table even with accounting disabled.
+            if our_version == 54:
+                cursor.execute(DB_CREATE_ANNUAL_CLOSE_REVISIONS)
+
+            if our_version == ROTKEHLCHEN_DB_VERSION:
+                return False  # rewriting the version would replace last_write_ts on every login
+
             if our_version < MIN_SUPPORTED_USER_DB_VERSION:
                 raise DBUpgradeError(
                     f'Your account was last opened by a very old version of rotki and its '
@@ -121,11 +129,6 @@ class DBUpgradeManager:
                     'executable. Did you perhaps try to revert to an older rotki version? '
                     'Please only use the latest version of the software.',
                 )
-
-            # Early development builds had already upgraded to v54 before annual closes
-            # were added. The schema check requires the table even with accounting disabled.
-            if our_version == 54:
-                cursor.execute(DB_CREATE_ANNUAL_CLOSE_REVISIONS)
 
         progress_handler = DBUpgradeProgressHandler(
             messages_aggregator=self.db.msg_aggregator,

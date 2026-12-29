@@ -65,7 +65,7 @@ describe('pnl period helpers', () => {
 
   it('should detect when unprocessed history starts strictly after the selected period end', () => {
     const periodEndSeconds = 1735689599;
-    const periodEndMs = periodEndSeconds * 1000;
+    const periodEndMs = periodEndSeconds * 1000 + 999;
 
     for (const invalidTs of [null, undefined, 0, -1000, Number.NaN, Number.POSITIVE_INFINITY, periodEndMs - 1, periodEndMs])
       expect(isStaleAfterPeriod(invalidTs, periodEndSeconds)).toBe(false);
@@ -155,6 +155,14 @@ describe('pnl period helpers', () => {
 
     expect(formatUtcRangeLabel(bounds.fromTimestamp, bounds.toTimestamp, 'de'))
       .toBe(`${expectedDeDate} – ${expectedDeRangeEnd} · UTC`);
+  });
+
+  it('should ignore unrepresentable dates in custom links while keeping the valid bound', () => {
+    const from = parsePeriodQuery({ from: '0', to: '8640000000001', year: CUSTOM_YEAR }, '2025');
+    expect(serializePeriodQuery(from)).toEqual({ from: '0', year: CUSTOM_YEAR });
+
+    const to = parsePeriodQuery({ from: '9007199254740991', to: '1705000000', year: CUSTOM_YEAR }, '2025');
+    expect(serializePeriodQuery(to)).toEqual({ to: '1705000000', year: CUSTOM_YEAR });
   });
 
   it('should parse, serialize, and merge route query parameters while preserving unrelated keys', () => {

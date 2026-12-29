@@ -2,7 +2,9 @@ import logging
 import sys
 from abc import ABC
 from collections import Counter, defaultdict, deque
+from contextlib import ExitStack
 from dataclasses import dataclass
+from threading import Lock
 from typing import TYPE_CHECKING, Final, overload
 
 from rotkehlchen.accounting.structures.balance import BalanceType
@@ -16,9 +18,19 @@ from rotkehlchen.assets.utils import (
     token_raw_value_decimals,
 )
 from rotkehlchen.balances.historical import HistoricalBalancesManager
+from rotkehlchen.chain.ethereum.constants import EVM_INDEXERS_NODE_NAME
 from rotkehlchen.chain.evm.decoding.uniswap.constants import CPT_UNISWAP_V3
 from rotkehlchen.chain.evm.proxies_inquirer import ProxyType
+from rotkehlchen.chain.evm.token_scanner import (
+    MAX_LOCAL_SPLITS,
+    MAX_SCAN_SIZE,
+    MIN_SCAN_SIZE,
+    ScanSizeError,
+    TokenScan,
+    next_scan_size,
+)
 from rotkehlchen.chain.evm.types import WeightedNode, asset_id_is_evm_token
+from rotkehlchen.concurrency import checkpoint
 from rotkehlchen.constants import DEFAULT_BALANCE_LABEL, ONE, ZERO
 from rotkehlchen.constants.resolver import evm_address_to_identifier, tokenid_to_collectible_id
 from rotkehlchen.db.constants import EVM_ACCOUNTS_DETAILS_TOKENS
@@ -39,6 +51,7 @@ from rotkehlchen.history.data_issues.observations import (
     ObservationSource,
     record_wallet_observations,
 )
+from rotkehlchen.history.events.structures.types import HistoryEventType
 from rotkehlchen.inquirer import Inquirer
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.types import (
@@ -61,11 +74,17 @@ from .constants import (
 )
 from .contracts import EvmContract
 from .decoding.uniswap.v3.constants import UNISWAP_V3_NFT_MANAGER_ADDRESSES
+from .interest_index import (
+    IndexCallBatch,
+    build_interest_index_batch,
+    get_accruing_asset_flags,
+)
 from .nft_prices import find_nft_token_prices
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
+    from rotkehlchen.assets.types import AssetFlag
     from rotkehlchen.chain.evm.node_inquirer import EvmNodeInquirerWithProxies
     from rotkehlchen.chain.structures import EvmTokenDetectionData
     from rotkehlchen.db.dbhandler import DBHandler
@@ -93,7 +112,7 @@ class TokenChunkQueryResult:
     """Result of querying token balances for one address across chunked requests.
 
     Attributes:
-    - balances: accumulated detected balances across successful chunk queries.
+    - balances: complete detected balances, or an empty dict if any chunk failed.
     - had_failures: True when at least one chunk could not be queried even after
       retry/split/indexer fallback handling. In that case results are considered
       unreliable for cache persistence.
@@ -142,7 +161,10 @@ NFT_CALLS_CHUNK_SIZE: Final = 100
 # Not filtered by address, since sqlite would then use the index of the address and go through
 # all of its events instead of only the ones of the tokens that match the prefix.
 TOKENS_IN_EVENTS_QUERY: Final = (
-    'SELECT DISTINCT location_label, asset FROM history_events WHERE asset GLOB ? '
+    'SELECT DISTINCT location_label, asset, '
+    f"CASE WHEN type='{HistoryEventType.TRANSFER.serialize()}' THEN "
+    '(SELECT address FROM chain_events_info WHERE identifier=history_events.identifier) END '
+    'FROM history_events WHERE asset GLOB ? '
     "AND NOT EXISTS (SELECT 1 FROM multisettings WHERE name='ignored_asset' "
     'AND value=history_events.asset) ORDER BY asset'
 )
@@ -413,6 +435,7 @@ class EvmTokens(ABC):  # noqa: B024
         self.db = database
         self.evm_inquirer = evm_inquirer
         self.token_exceptions = token_exceptions if token_exceptions is not None else set()
+        self._detection_locks: dict[ChecksumEvmAddress, Lock] = {}
         self.INDEXER_CHUNK_SIZE = evm_inquirer.INDEXER_CHUNK_SIZE
 
     def get_token_balances(
@@ -420,6 +443,7 @@ class EvmTokens(ABC):  # noqa: B024
             address: ChecksumEvmAddress,
             tokens: list[EvmTokenDetectionData],
             call_order: Sequence[WeightedNode] | None,
+            scan: TokenScan | None = None,
     ) -> dict[DetectedTokenBalanceAsset, FVal]:
         """Query multiple token balances for a wallet address.
         Returns Asset objects instead of EvmTokens for performance optimization since
@@ -440,8 +464,10 @@ class EvmTokens(ABC):  # noqa: B024
         # RequestTooLargeError and RemoteError (its parent) are intentionally not caught here.
         # Callers reduce the chunk size and retry on the former, and mark the detection as failed
         # on the latter to avoid overwriting the cached tokens with a partial result.
-        result = self.evm_inquirer.contract_scan.call(
-            node_inquirer=self.evm_inquirer,
+        result = self.evm_inquirer.call_contract(
+            contract_address=self.evm_inquirer.contract_scan.address,
+            abi=self.evm_inquirer.contract_scan.abi,
+            scan=scan if scan is not None else TokenScan(size=len(tokens)),
             method_name='tokens_balance',
             arguments=[address, [x.address for x in tokens]],
             call_order=call_order,
@@ -479,6 +505,195 @@ class EvmTokens(ABC):  # noqa: B024
 
         return balances
 
+    def _decode_multicall_token_balances(
+            self,
+            chunk: list[tuple[ChecksumEvmAddress, Sequence[EvmToken]]],
+            raw_results: Sequence[bytes],
+            encode_arguments: list[list],
+    ) -> dict[ChecksumEvmAddress, dict[EvmToken, FVal]]:
+        balances: dict[ChecksumEvmAddress, dict[EvmToken, FVal]] = defaultdict(lambda: defaultdict(FVal))  # noqa: E501
+        for (address, tokens), result, args in zip(chunk, raw_results, encode_arguments, strict=True):  # noqa: E501
+            try:
+                decoded_result = self.evm_inquirer.contract_scan.decode(
+                    result=result,
+                    method_name='tokens_balance',
+                    arguments=args,
+                )[0]
+            except DeserializationError as e:
+                raise RemoteError(
+                    f'Invalid tokens_balance response for {address} on '
+                    f'{self.evm_inquirer.chain_name}: {e}',
+                    cause=FailureCause.BAD_DATA,
+                ) from e
+
+            if len(decoded_result) != len(tokens):
+                raise RemoteError(
+                    f'tokens_balance returned {len(decoded_result)} balances for '
+                    f'{len(tokens)} tokens at {address} on {self.evm_inquirer.chain_name}',
+                    cause=FailureCause.BAD_DATA,
+                )
+            for token, token_balance in zip(tokens, decoded_result, strict=True):
+                if token_balance == 0:
+                    continue
+
+                normalized_balance = token_normalized_value(token_balance, token)
+                log.debug(
+                    'Found %s %s(%s) token balance for %s and balance %s',
+                    self.evm_inquirer.chain_name,
+                    token.symbol,
+                    token.evm_address,
+                    address,
+                    normalized_balance,
+                )
+                balances[address][token] += normalized_balance
+        return balances
+
+    def _split_and_query_multicall_balances_and_indices(
+            self,
+            chunk: list[tuple[ChecksumEvmAddress, Sequence[EvmToken]]],
+            accruing_flags: Mapping[str, AssetFlag],
+            call_order: Sequence[WeightedNode] | None,
+            skip_if_no_indices: bool = False,
+    ) -> tuple[
+        dict[ChecksumEvmAddress, dict[EvmToken, FVal]],
+        dict[ChecksumEvmAddress, dict[str, int]],
+    ]:
+        if len(chunk) > 1:
+            mid = len(chunk) // 2
+            split_chunks = (chunk[:mid], chunk[mid:])
+        elif len(chunk) == 1 and len(chunk[0][1]) > 1:
+            address, tokens = chunk[0]
+            mid = len(tokens) // 2
+            split_chunks = ([(address, tokens[:mid])], [(address, tokens[mid:])])
+        else:
+            raise RequestTooLargeError(
+                f'{self.evm_inquirer.chain_name} accruing multicall_2 request too large '
+                'for a single token chunk',
+            )
+
+        merged_balances: dict[ChecksumEvmAddress, dict[EvmToken, FVal]] = defaultdict(lambda: defaultdict(FVal))  # noqa: E501
+        merged_indices: dict[ChecksumEvmAddress, dict[str, int]] = defaultdict(dict)
+        for sub_chunk in split_chunks:
+            sub_balances, sub_indices = self._get_multicall_token_balances_and_indices(
+                chunk=sub_chunk,
+                accruing_flags=accruing_flags,
+                call_order=call_order,
+                skip_if_no_indices=skip_if_no_indices,
+            )
+            for address, token_balances in sub_balances.items():
+                for token, balance in token_balances.items():
+                    merged_balances[address][token] += balance
+            for address, indices in sub_indices.items():
+                merged_indices[address].update(indices)
+        return merged_balances, dict(merged_indices)
+
+    def _get_multicall_token_balances_and_indices(
+            self,
+            chunk: list[tuple[ChecksumEvmAddress, Sequence[EvmToken]]],
+            accruing_flags: Mapping[str, AssetFlag],
+            call_order: Sequence[WeightedNode] | None = None,
+            skip_if_no_indices: bool = False,
+    ) -> tuple[
+        dict[ChecksumEvmAddress, dict[EvmToken, FVal]],
+        dict[ChecksumEvmAddress, dict[str, int]],
+    ]:
+        """Query token balances for a chunk and atomically capture reserve indices for accruing
+        tokens in the same multicall block.
+
+        When the chunk contains no accruing tokens with resolvable index calls, executes the
+        standard ``multicall`` path with zero extra sub-calls (or returns empty immediately when
+        ``skip_if_no_indices`` is True). Otherwise bundles balance calls and deduplicated reserve
+        index calls into one ``multicall_2(require_success=False)`` so a reverted index call
+        leaves ``observation_index`` unset without failing balance retrieval.
+
+        May raise:
+        - RemoteError if the multicall or any balance sub-call fails.
+        """
+        index_batch = (
+            build_interest_index_batch(
+                tokens=[token for _, tokens in chunk for token in tokens],
+                accruing_flags=accruing_flags,
+                evm_inquirer=self.evm_inquirer,
+                call_order=call_order,
+            )
+            if len(accruing_flags) != 0
+            else IndexCallBatch(raw_calls=[], token_to_call_idx={})
+        )
+        if len(index_batch.raw_calls) == 0:
+            if skip_if_no_indices:
+                return {}, {}
+            return self._get_multicall_token_balances(chunk=chunk, call_order=call_order), {}
+
+        balance_calls, encode_arguments = self._balance_calls(chunk)
+        all_calls = [*balance_calls, *index_batch.raw_calls]
+        # _query accepts the first successful outer response. Validate each provider's
+        # required balances before accepting its indices or moving to the next provider.
+        if call_order is None:
+            call_order = self.evm_inquirer.default_call_order(skip_indexers=True)
+        rpc_nodes = [node for node in call_order if node.node_info.name != EVM_INDEXERS_NODE_NAME]
+        balance_count = len(balance_calls)
+        split_required = False
+        for node in [*rpc_nodes, self.evm_inquirer.indexers_node]:
+            is_indexer = node.node_info.name == EVM_INDEXERS_NODE_NAME
+            if is_indexer and split_required and (len(chunk) > 1 or len(chunk[0][1]) > 1):
+                break  # retry smaller chunks on RPC nodes first
+            try:
+                outputs = self.evm_inquirer.multicall_2(
+                    calls=all_calls,
+                    require_success=False,
+                    call_order=[node],
+                )
+                if len(outputs) < balance_count:
+                    raise RemoteError(
+                        f'{self.evm_inquirer.chain_name} returned {len(outputs)} results '
+                        f'for {balance_count} balance calls',
+                        cause=FailureCause.BAD_DATA,
+                    )
+
+                raw_balance_results_list: list[bytes] = []
+                for status, raw_output in outputs[:balance_count]:
+                    if status is False or len(raw_output) == 0:
+                        raise RemoteError(
+                            f'{self.evm_inquirer.chain_name} tokensBalance sub-call '
+                            'failed in multicall_2',
+                            cause=FailureCause.NETWORK,
+                        )
+                    raw_balance_results_list.append(raw_output)
+
+                balances = self._decode_multicall_token_balances(
+                    chunk=chunk,
+                    raw_results=raw_balance_results_list,
+                    encode_arguments=encode_arguments,
+                )
+            except RequestTooLargeError:
+                split_required = True
+                continue
+            except RemoteError as e:
+                if is_indexer:
+                    raise
+                log.warning('Failed balance batch on %s: %s', node.node_info.name, e)
+                continue
+
+            token_indices = index_batch.decode(outputs[balance_count:])
+            observation_indices: dict[ChecksumEvmAddress, dict[str, int]] = {}
+            for address, tokens in chunk:
+                address_indices = {
+                    token.identifier: token_index
+                    for token in tokens
+                    if (token_index := token_indices.get(token)) is not None
+                }
+                if len(address_indices) != 0:
+                    observation_indices[address] = address_indices
+
+            return balances, observation_indices
+
+        return self._split_and_query_multicall_balances_and_indices(
+            chunk=chunk,
+            accruing_flags=accruing_flags,
+            call_order=call_order,
+            skip_if_no_indices=skip_if_no_indices,
+        )
+
     def _get_multicall_token_balances(
             self,
             chunk: list[tuple[ChecksumEvmAddress, Sequence[EvmToken]]],
@@ -489,13 +704,23 @@ class EvmTokens(ABC):  # noqa: B024
         May raise:
         - RemoteError if no result is queried in multicall
         """
-        calls: list[tuple[ChecksumEvmAddress, str]] = []
+        calls, arguments = self._balance_calls(chunk)
+        return self._decode_multicall_token_balances(
+            chunk=chunk,
+            raw_results=self.evm_inquirer.multicall(calls=calls, call_order=call_order),
+            encode_arguments=arguments,
+        )
+
+    def _balance_calls(
+            self,
+            chunk: list[tuple[ChecksumEvmAddress, Sequence[EvmToken]]],
+    ) -> tuple[list[tuple[ChecksumEvmAddress, str]], list[list]]:
+        balance_calls: list[tuple[ChecksumEvmAddress, str]] = []
         encode_arguments: list[list] = []
         for address, tokens in chunk:
-            tokens_addrs = [token.evm_address for token in tokens]
-            args = [address, tokens_addrs]
+            args = [address, [token.evm_address for token in tokens]]
             encode_arguments.append(args)
-            calls.append(
+            balance_calls.append(
                 (
                     self.evm_inquirer.contract_scan.address,
                     self.evm_inquirer.contract_scan.encode(
@@ -504,28 +729,8 @@ class EvmTokens(ABC):  # noqa: B024
                     ),
                 ),
             )
-        results = self.evm_inquirer.multicall(
-            calls=calls,
-            call_order=call_order,
-        )
-        balances: dict[ChecksumEvmAddress, dict[EvmToken, FVal]] = defaultdict(lambda: defaultdict(FVal))  # noqa: E501
-        for (address, tokens), result, args in zip(chunk, results, encode_arguments, strict=True):
-            decoded_result = self.evm_inquirer.contract_scan.decode(
-                result=result,
-                method_name='tokens_balance',
-                arguments=args,
-            )[0]
-            for token, token_balance in zip(tokens, decoded_result, strict=True):
-                if token_balance == 0:
-                    continue
 
-                normalized_balance = token_normalized_value(token_balance, token)
-                log.debug(
-                    f'Found {self.evm_inquirer.chain_name} {token.symbol}({token.evm_address}) '
-                    f'token balance for {address} and balance {normalized_balance}',
-                )
-                balances[address][token] += normalized_balance
-        return balances
+        return balance_calls, encode_arguments
 
     def _query_chunks(
             self,
@@ -534,70 +739,80 @@ class EvmTokens(ABC):  # noqa: B024
             chunk_size: int,
             call_order: list[WeightedNode],
     ) -> TokenChunkQueryResult:
-        """Processes token balance queries in batches of chunk_size to avoid hitting gas limits.
-        Uses Asset objects directly instead of EvmToken to minimize database queries.
+        """Scan in order, retrying the same offset with a smaller budget on size errors.
 
-        Starts with the given `call_order` and chunk size. If a chunk is too large, it retries
-        smaller chunks first using the same call order (preserving RPC-first behavior). Once a
-        chunk is at or below `INDEXER_CHUNK_SIZE`, request-size failures are retried with
-        indexer-only calls chunked by `INDEXER_CHUNK_SIZE`.
+        Only complete coverage is cacheable. Stop this address as soon as recovery
+        is exhausted so a failed scan cannot publish partial balances or false zeros.
         """
-        total_token_balances: dict[DetectedTokenBalanceAsset, FVal] = defaultdict(FVal)
-        had_failures = False
-        chunks_to_process: deque[tuple[list[EvmTokenDetectionData], bool]] = deque(
-            (chunk, False) for chunk in get_chunks(tokens, n=chunk_size)
-        )
-        while len(chunks_to_process) > 0:
-            chunk, use_indexer_only = chunks_to_process.popleft()
+        balances: dict[DetectedTokenBalanceAsset, FVal] = defaultdict(FVal)
+        scan = TokenScan()
+        initial_size = chunk_size
+        order = call_order
+        split_ends: list[int] = []
+        local_splits = 0
+        while scan.offset < len(tokens):
+            checkpoint()
+            maximum = chunk_size
+            if order:
+                maximum = min(maximum, self.evm_inquirer.token_scan_size(order, scan))
+            end = split_ends[-1] if split_ends else len(tokens)
+            scan.size = next_scan_size(end - scan.offset, maximum)
+            exhausted_before = len(scan.exhausted)
             try:
-                new_token_balances = self.get_token_balances(
+                new_balances = self.get_token_balances(
                     address=address,
-                    tokens=chunk,
-                    call_order=[self.evm_inquirer.indexers_node] if use_indexer_only else call_order,  # noqa: E501
+                    tokens=tokens[scan.offset:scan.offset + scan.size],
+                    call_order=order,
+                    scan=scan,
                 )
-            except RequestTooLargeError:
-                if use_indexer_only is False and len(chunk) <= self.INDEXER_CHUNK_SIZE:
-                    log.warning(
-                        f'{self.evm_inquirer.chain_name} tokensBalance chunk too large '
-                        f'for address {address}. Retrying with indexer-only calls in '
-                        f'chunks of {self.INDEXER_CHUNK_SIZE}.',
-                    )
-                    indexer_chunks = list(get_chunks(chunk, n=self.INDEXER_CHUNK_SIZE))
-                    for item in reversed(indexer_chunks):
-                        chunks_to_process.appendleft((item, True))
-                    continue
-
-                if use_indexer_only is True and len(chunk) <= self.INDEXER_CHUNK_SIZE:
-                    had_failures = True
-                    log.error(
-                        f'{self.evm_inquirer.chain_name} tokensBalance call failed '
-                        f'for address {address} even with indexer-only chunk size '
-                        f'{self.INDEXER_CHUNK_SIZE}.',
-                    )
-                    continue
-
-                smaller_chunk_size = max(self.INDEXER_CHUNK_SIZE, len(chunk) // 2)
-                log.warning(
-                    f'{self.evm_inquirer.chain_name} tokensBalance chunk too large '
-                    f'for address {address}. Retrying by splitting {len(chunk)} '
-                    f'tokens into chunks of {smaller_chunk_size}.',
-                )
-                smaller_chunks = list(get_chunks(chunk, n=smaller_chunk_size))
-                for item in reversed(smaller_chunks):
-                    chunks_to_process.appendleft((item, use_indexer_only))
+            except ScanSizeError as e:
+                if e.local_split and local_splits < MAX_LOCAL_SPLITS:
+                    local_splits += 1
+                    if end > scan.offset + scan.size:
+                        split_ends.append(scan.offset + scan.size)
+                    split_ends.append(scan.offset + e.retry_size)
+                else:
+                    split_ends.clear()
+                    chunk_size = max(MIN_SCAN_SIZE, e.retry_size)
                 continue
-            except RemoteError as e:
-                had_failures = True
+
+            except RequestTooLargeError:
+                if scan.size > self.INDEXER_CHUNK_SIZE:
+                    chunk_size = max(self.INDEXER_CHUNK_SIZE, scan.size // 2)
+                    continue
+
+                if self.evm_inquirer.indexers_node not in order:
+                    order = [self.evm_inquirer.indexers_node]
+                    if len(scan.exhausted) > exhausted_before:
+                        # The RPC failed even at the floor. Use normal indexer chunks
+                        # for the rest of this address instead of repeating that failure.
+                        call_order = order
+                        split_ends.clear()
+                        chunk_size = self.INDEXER_CHUNK_SIZE
+                    continue
+
                 log.error(
-                    '%s tokensBalance call failed for address %s. Marking detection as failed '
-                    'to avoid overwriting the cached tokens with a partial result. Error: %s',
+                    'Indexer token scan too large for %s on %s',
+                    address, self.evm_inquirer.chain_name,
+                )
+                return TokenChunkQueryResult(balances={}, had_failures=True)
+            except RemoteError as e:
+                log.error(
+                    '%s tokensBalance call failed for address %s. Skipping cache update: %s',
                     self.evm_inquirer.chain_name, address, e,
                 )
-                continue
+                return TokenChunkQueryResult(balances={}, had_failures=True)
 
-            total_token_balances = combine_dicts(total_token_balances, new_token_balances)
+            balances = combine_dicts(balances, new_balances)
+            scan.offset += scan.size
+            if len(scan.exhausted) > exhausted_before:
+                split_ends.clear()
+                chunk_size = initial_size
+            elif split_ends and scan.offset == split_ends[-1]:
+                split_ends.pop()
+            order = call_order
 
-        return TokenChunkQueryResult(balances=total_token_balances, had_failures=had_failures)
+        return TokenChunkQueryResult(balances=balances, had_failures=False)
 
     def _compute_detected_tokens_info(
             self,
@@ -623,7 +838,96 @@ class EvmTokens(ABC):  # noqa: B024
 
         return addresses_info
 
+    def _query_accruing_token_indices_for_detected(
+            self,
+            detected_erc20_tokens: dict[ChecksumEvmAddress, list[Asset]],
+            detected_erc20_balances: DetectedTokenBalancesType,
+            failed_detection_addresses: set[ChecksumEvmAddress],
+    ) -> dict[ChecksumEvmAddress, dict[str, int]]:
+        """Run an atomic balance + reserve index multicall for newly detected non-zero accruing
+        tokens so detection observations carry a same-block ``(amount, index)`` pair.
+
+        Failures are logged and degraded gracefully (keeping the original detected balance with
+        no ``observation_index``) so token detection itself never fails.
+        """
+        if len(accruing_flags := get_accruing_asset_flags()) == 0:
+            return {}
+
+        accruing_by_address: dict[ChecksumEvmAddress, list[EvmToken]] = {}
+        detected_assets: dict[tuple[ChecksumEvmAddress, str], DetectedTokenBalanceAsset] = {}
+        for address, balances in detected_erc20_balances.items():
+            if address in failed_detection_addresses:
+                continue
+            address_tokens: list[EvmToken] = []
+            for asset, amount in balances.items():
+                if amount <= ZERO or asset.identifier not in accruing_flags:
+                    continue
+                token = asset if isinstance(asset, EvmToken) else EvmToken(asset.identifier)
+                address_tokens.append(token)
+                detected_assets[address, token.identifier] = asset
+            if len(address_tokens) != 0:
+                accruing_by_address[address] = address_tokens
+
+        if len(accruing_by_address) == 0:
+            return {}
+
+        chunk_size, call_order = self._get_token_detection_chunk_size_call_order()
+        observation_indices: dict[ChecksumEvmAddress, dict[str, int]] = defaultdict(dict)
+        for chunk in generate_multicall_chunks(
+            chunk_length=chunk_size,
+            addresses_to_tokens=accruing_by_address,
+        ):
+            try:
+                refreshed_balances, chunk_indices = self._get_multicall_token_balances_and_indices(
+                    chunk=chunk,
+                    accruing_flags=accruing_flags,
+                    call_order=call_order,
+                    skip_if_no_indices=True,
+                )
+            except RemoteError as e:
+                log.warning(
+                    'Failed atomic balance and reserve index multicall during %s token detection: %s',  # noqa: E501
+                    self.evm_inquirer.chain_name,
+                    e,
+                )
+                continue
+
+            for address, chunk_tokens in chunk:
+                if not (address_indices := chunk_indices.get(address)):
+                    continue
+
+                address_refreshed = refreshed_balances.get(address, {})
+                for token in chunk_tokens:
+                    if (token_index := address_indices.get(token.identifier)) is None:
+                        continue
+
+                    asset = detected_assets[address, token.identifier]
+                    refreshed_balance = address_refreshed.get(token, ZERO)
+                    if refreshed_balance == ZERO:
+                        detected_erc20_balances[address].pop(asset, None)
+                        if address in detected_erc20_tokens:
+                            detected_erc20_tokens[address] = [
+                                detected for detected in detected_erc20_tokens[address]
+                                if detected.identifier != token.identifier
+                            ]
+                    else:
+                        detected_erc20_balances[address][asset] = refreshed_balance
+
+                    observation_indices[address][token.identifier] = token_index
+
+        return dict(observation_indices)
+
     def _query_new_tokens(self, addresses: Sequence[ChecksumEvmAddress]) -> None:
+        """Lock each batch before taking its candidate snapshot, including proxy batches.
+
+        Release the owner's locks before scanning proxies, which can be tracked themselves.
+        """
+        with ExitStack() as locks:
+            for address in sorted(set(addresses)):
+                locks.enter_context(self._detection_locks.setdefault(address, Lock()))
+            self._detect_and_save_tokens(addresses)
+
+    def _detect_and_save_tokens(self, addresses: Sequence[ChecksumEvmAddress]) -> None:
         """Run token detection and persist results for the given addresses.
 
         Cache-safety behavior:
@@ -643,6 +947,11 @@ class EvmTokens(ABC):  # noqa: B024
         detected_erc20_tokens, failed_detection_addresses, detected_balances = self._detect_tokens(
             addresses=addresses,
             tokens_to_check=erc20_tokens,
+        )
+        observation_indices_per_address = self._query_accruing_token_indices_for_detected(
+            detected_erc20_tokens=detected_erc20_tokens,
+            detected_erc20_balances=detected_balances,
+            failed_detection_addresses=failed_detection_addresses,
         )
         nft_addresses = [x for x in addresses if x not in failed_detection_addresses]
         nft_module_candidates = self._get_nft_module_candidates(nft_addresses)
@@ -678,6 +987,7 @@ class EvmTokens(ABC):  # noqa: B024
                 queried_nfts=queried_nfts,
                 unknown_nfts=unknown_nfts,
                 observed_at=observed_at,
+                observation_indices_per_address=observation_indices_per_address,
             )
             self.db.delete_balances_cache_if_chain_disabled(
                 write_cursor=write_cursor,
@@ -821,7 +1131,8 @@ class EvmTokens(ABC):  # noqa: B024
 
         All tokens that an address has events with are checked, and not only the ones with a
         positive balance in the events, since some transfers may be missing. Its
-        `extra_candidates` are checked too.
+        `extra_candidates` are checked too. A transfer between tracked addresses has one
+        event with the sender as its location label and the recipient as its address.
 
         Returns the detected tokens and the result of the balance queries of all addresses.
         """
@@ -831,23 +1142,24 @@ class EvmTokens(ABC):  # noqa: B024
             chain_id=self.evm_inquirer.chain_id,
             token_type=TokenKind.ERC1155,
         )
-        identifiers: defaultdict[str | None, list[str]] = defaultdict(list)
+        identifiers: defaultdict[str | None, dict[str, None]] = defaultdict(dict)
         with self.db.conn.read_ctx() as cursor:
-            for location_label, identifier in cursor.execute(
+            for location_label, identifier, recipient in cursor.execute(
                 TOKENS_IN_EVENTS_QUERY,
                 (f'{prefix}*',),
             ):
-                identifiers[location_label].append(identifier)
+                identifiers[location_label][identifier] = None
+                if recipient is not None:
+                    identifiers[recipient][identifier] = None
 
         for address in addresses:
             tokens = []
-            for identifier in identifiers[address]:
+            for identifier in (known_ids := identifiers[address]):
                 try:
                     tokens.append(EvmToken(identifier))
                 except (UnknownAsset, WrongAssetType) as e:
                     log.error('Skipping the detection of erc1155 token %s due to %s', identifier, e)  # noqa: E501
 
-            known_ids = {token.identifier for token in tokens}
             tokens.extend(
                 token for token in extra_candidates.get(address, ())
                 if token.token_kind == TokenKind.ERC1155 and token.identifier not in known_ids
@@ -970,7 +1282,7 @@ class EvmTokens(ABC):  # noqa: B024
             if balance != ZERO:
                 held[address][token] = balance
 
-        with self.db.user_write() as write_cursor:
+        with self.db.conn.write_ctx() as write_cursor:
             for address, balances in held.items():
                 self.db.add_tokens_for_address(
                     write_cursor=write_cursor,
@@ -1062,6 +1374,10 @@ class EvmTokens(ABC):  # noqa: B024
         Finish every batch before replacing this account's position candidates. An incomplete
         enumeration (including transfers between batches) must not clear known positions.
         """
+        with self._detection_locks.setdefault(address, Lock()):
+            return self._detect_uniswap_v3_positions(address)
+
+    def _detect_uniswap_v3_positions(self, address: ChecksumEvmAddress) -> int:
         chain_id = self.evm_inquirer.chain_id
         manager = EvmContract(
             address=UNISWAP_V3_NFT_MANAGER_ADDRESSES[chain_id],
@@ -1172,7 +1488,10 @@ class EvmTokens(ABC):  # noqa: B024
         - BadFunctionCallOutput if a local node is used and the contract for the
           token has no code. That means the chain is not synced
         """
-        chunk_size, call_order = self._get_token_detection_chunk_size_call_order()
+        chunk_size, call_order = get_rpc_first_chunk_size_call_order(
+            evm_inquirer=self.evm_inquirer,
+            web3_node_chunk_size=MAX_SCAN_SIZE,
+        )
         tokens_per_address: dict[ChecksumEvmAddress, list[Asset]] = defaultdict(list)
         balances_per_address: DetectedTokenBalancesType = {}
         failed_addresses: set[ChecksumEvmAddress] = set()
@@ -1330,11 +1649,17 @@ class EvmTokens(ABC):  # noqa: B024
             addresses_to_tokens=addresses_to_tokens,
             chunk_length=chunk_size,
         )
+        accruing_flags = get_accruing_asset_flags()
+        observation_indices_by_address: dict[ChecksumEvmAddress, dict[str, int]] = defaultdict(dict)  # noqa: E501
         for chunk in multicall_chunks:
-            new_balances = self._get_multicall_token_balances(
+            new_balances, chunk_indices = self._get_multicall_token_balances_and_indices(
                 chunk=chunk,
+                accruing_flags=accruing_flags,
                 call_order=call_order,
             )
+            for address, indices in chunk_indices.items():
+                observation_indices_by_address[address].update(indices)
+
             for address, balances in new_balances.items():
                 for token, balance in balances.items():
                     if balance == ZERO:
@@ -1377,6 +1702,7 @@ class EvmTokens(ABC):  # noqa: B024
                     amounts=amounts,
                     observed_at=observed_at,
                     source=ObservationSource.BALANCE_QUERY,
+                    observation_indices=observation_indices_by_address.get(address),
                 )
 
         assets_to_price: list[Asset] = list(tokens_with_balance)

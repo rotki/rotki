@@ -670,6 +670,35 @@ describe('history pnl report page', () => {
     });
   });
 
+  it('should keep the spending panel visible and busy while refreshing the report', async () => {
+    set(loadedFilterRef, { counterparties: ['gas'] });
+    set(summaryRef, makePnlSummary({
+      spending: {
+        assets: [{ amount: new BigNumber('0.01'), asset: 'ETH' }],
+        priced: 1,
+        unpriced: 0,
+        value: new BigNumber(29),
+      },
+    }));
+    const wrapper = mount(PnlReportPage, {
+      global: {
+        stubs: { ...PAGE_STUBS, AssetAmountDisplay: true, AssetDetails: true, PnlFilters: true, PnlPeriodBar: false, RuiButtonGroup: true },
+      },
+    });
+    const selector = '[data-testid="pnl-spending"]';
+    const panel = wrapper.get(selector);
+    expect(panel.get('[data-testid="fiat-display"]').text()).toBe('29');
+    set(loadingRef, true);
+    await nextTick();
+    expect(wrapper.get(selector).element).toBe(panel.element);
+    expect(panel.attributes('aria-busy')).toBe('true');
+    expect(panel.attributes('inert')).toBeDefined();
+    set(loadingRef, false);
+    await nextTick();
+    expect(panel.attributes('aria-busy')).toBe('false');
+    expect(panel.attributes('inert')).toBeUndefined();
+  });
+
   it('should handle initial loading, reloading aria-busy state, error masking, and retry', async () => {
     set(summaryRef, undefined);
     set(loadingRef, true);
@@ -752,7 +781,11 @@ describe('history pnl report page', () => {
       summary: get(summaryRef),
     });
 
-    set(summaryRef, makePnlSummary({ health: { ...health, unprocessedFromTs: Date.UTC(2026, 5, 1) } }));
+    set(summaryRef, makePnlSummary({ health: { ...health, unprocessedFromTs: Date.UTC(2025, 11, 31, 23, 59, 59, 999) } }));
+    await nextTick();
+    expect(wrapper.getComponent(PnlKpiCardsStub).props('partial')).toBe(true);
+
+    set(summaryRef, makePnlSummary({ health: { ...health, unprocessedFromTs: Date.UTC(2026, 0, 1) } }));
     await nextTick();
     expect(wrapper.getComponent(PnlKpiCardsStub).props('partial')).toBe(false);
 

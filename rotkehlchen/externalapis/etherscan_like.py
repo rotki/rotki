@@ -2,6 +2,7 @@ import abc
 import json
 import logging
 import operator
+import time
 from abc import ABC
 from contextlib import suppress
 from enum import Enum, auto
@@ -15,7 +16,6 @@ from requests import Response
 from rotkehlchen.api.websockets.typedefs import UserMessageRecord
 from rotkehlchen.chain.evm.constants import GENESIS_HASH, ZERO_ADDRESS
 from rotkehlchen.chain.structures import TimestampOrBlockRange
-from rotkehlchen.concurrency import cancellable_sleep
 from rotkehlchen.db.constants import TX_DECODED
 from rotkehlchen.db.evmtx import DBEvmTx
 from rotkehlchen.db.history_events import DBHistoryEvents
@@ -29,6 +29,7 @@ from rotkehlchen.errors.misc import (
     remote_error_for_status,
 )
 from rotkehlchen.errors.serialization import DeserializationError
+from rotkehlchen.externalapis.indexer_limits import IndexerRateLimiter, IndexerRetry
 from rotkehlchen.externalapis.utils import get_earliest_ts
 from rotkehlchen.locations.chains import (
     location_from_chain_id,
@@ -53,7 +54,7 @@ from rotkehlchen.types import (
     deserialize_evm_tx_hash,
 )
 from rotkehlchen.user_messages import BadData
-from rotkehlchen.utils.misc import convert_to_int, hexstr_to_int, set_user_agent, ts_now
+from rotkehlchen.utils.misc import convert_to_int, hexstr_to_int, set_user_agent
 from rotkehlchen.utils.network import create_session, redact_params, redact_secret
 from rotkehlchen.utils.serialization import jsonloads_dict
 
@@ -69,7 +70,6 @@ if TYPE_CHECKING:
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.indexer_stats import IndexerStats
     from rotkehlchen.user_messages import MessagesAggregator
-    from rotkehlchen.utils.rate_limiter import TokenBucket
 
 TRANSACTIONS_BATCH_NUM: Final = 10
 # After a query used up its retries on a transient overload response, fail later overloaded
@@ -116,7 +116,7 @@ class EtherscanLikeApi(ABC):
             name: Literal['Etherscan', 'Blockscout', 'Routescan'],
             pagination_limit: int,
             default_api_key: ApiKey,
-            rate_limiter: TokenBucket,
+            rate_limiter: IndexerRateLimiter,
             indexer_stats: IndexerStats | None = None,
     ) -> None:
         self.db = database
@@ -134,25 +134,16 @@ class EtherscanLikeApi(ABC):
         # Remember the default rate so on_api_key_changed() can roll back to it.
         self._default_rps = rate_limiter.rps
         self._default_capacity = int(rate_limiter.capacity)
-        self._default_minimum_rps = rate_limiter.minimum_rps
-        # Until when overloaded responses fail without retrying. See OVERLOADED_FAIL_FAST_SECONDS
-        self.overloaded_until = Timestamp(0)
 
     def _record_request(self, chain_id: ChainID, endpoint: str) -> None:
         if self.indexer_stats is not None:
             self.indexer_stats.record(self.name.lower(), chain_id, endpoint)
 
     def on_api_key_changed(self) -> None:
-        """Reset the rate limiter to free-tier defaults so a new key starts fresh.
-
-        Etherscan-like upstreams publish no tier endpoint or rate-limit headers,
-        so the bucket relies on the 429-driven shrink in _query() to converge
-        back down if the new key turns out to be on a more restrictive tier.
-        """
-        self._rate_limiter.reset(
+        """Start with fresh quota state, leaving in-flight requests on their old limiter."""
+        self._rate_limiter = IndexerRateLimiter(
             rps=self._default_rps,
             capacity=self._default_capacity,
-            minimum_rps=self._default_minimum_rps,
         )
 
     @staticmethod
@@ -202,27 +193,13 @@ class EtherscanLikeApi(ABC):
     def _handle_rate_limit(
             self,
             response: Response,
-            current_backoff: int,
-            backoff_limit: int,
+            retry: IndexerRetry,
             chain_id: ChainID,
-    ) -> int:
-        """Handles rate limiting errors from etherscan-like services. May be overridden in
-        subclasses to handle anything special from a given service. Returns the new backoff time.
-        May raise RemoteError if the rate limit is exceeded even after backing off.
-        """
-        if current_backoff >= backoff_limit:
-            raise RecoverableRemoteError(
-                f'Getting {self.name} too many requests error '
-                f'even after we incrementally backed off while querying {chain_id}',
-                cause=FailureCause.RATE_LIMITED,
-            )
-
-        log.debug(
-            f'Got too many requests error from {chain_id} {self.name}. Will '
-            f'backoff for {current_backoff} seconds.',
+    ) -> None:
+        retry.rate_limited(
+            message=f'{self.name} rate limit reached while querying {chain_id}.',
+            response=response,
         )
-        cancellable_sleep(current_backoff)
-        return current_backoff * 2
 
     def _additional_json_response_handling(
             self,
@@ -230,15 +207,15 @@ class EtherscanLikeApi(ABC):
             chain_id: ChainID,
             response: Response,
             json_ret: dict[str, Any],
-            result: str,
-            current_backoff: int,
-    ) -> int | bool | list | None:
+            result: Any,
+            retry: IndexerRetry,
+    ) -> bool | list | None:
         """Overridden in subclasses to handle any additional checks that need to be done on json
         responses.
 
         Possible return values and how they are handled:
         - False: No special handling needed. The result is valid and can be returned.
-        - int: Rate limited response. Will retry.
+        - True: Rate limited response. Retry after the requested delay.
         - list or None: This value will be returned directly.
 
         May raise RemoteError or ChainNotSupported if the result indicates an error.
@@ -377,7 +354,7 @@ class EtherscanLikeApi(ABC):
         - RemoteError if there are any problems with reaching the service or if
         an unexpected response is returned. Also in the case of exhausting the backoff time.
         """
-        result = None
+        retry = IndexerRetry(self._rate_limiter, CachedSettings().get_query_retry_limit())
         if (api_key := self._get_api_key_for_chain(chain_id)) is None:
             api_key = self.default_api_key
             log.debug(f'Using default {self.name} key')
@@ -391,14 +368,10 @@ class EtherscanLikeApi(ABC):
         if options:
             params.update(options)
 
-        backoff = 1
-        cached_settings = CachedSettings()
-        timeout = timeout or cached_settings.get_timeout_tuple()
-        backoff_limit = cached_settings.get_query_retry_limit()
+        timeout = timeout or CachedSettings().get_timeout_tuple()
         api_url = self._get_url(chain_id=chain_id)
-        response = None
-        while backoff < backoff_limit:
-            self._rate_limiter.acquire()
+        while True:
+            retry.limiter.acquire()
             log.debug(
                 'Querying indexer',
                 indexer=self.name,
@@ -418,13 +391,7 @@ class EtherscanLikeApi(ABC):
             request_url = redact_secret(response.url, api_key)
 
             if response.status_code == HTTPStatus.TOO_MANY_REQUESTS:
-                self._rate_limiter.shrink_after_429()
-                backoff = self._handle_rate_limit(
-                    response=response,
-                    current_backoff=backoff,
-                    backoff_limit=backoff_limit,
-                    chain_id=chain_id,
-                )
+                self._handle_rate_limit(response=response, retry=retry, chain_id=chain_id)
                 continue
             elif response.status_code == HTTPStatus.REQUEST_URI_TOO_LONG:
                 raise RequestTooLargeError(f'Failed to query {chain_id} due to: request URI too long')  # noqa: E501
@@ -450,36 +417,37 @@ class EtherscanLikeApi(ABC):
                         (result := json_ret.get('result')) is None and
                         self._handle_missing_result(chain_id=chain_id, json_ret=json_ret)
                 ):
-                    if (
-                            (still_overloaded := ts_now() < self.overloaded_until) or
-                            backoff * 2 >= backoff_limit
-                    ):
-                        self.overloaded_until = Timestamp(ts_now() + OVERLOADED_FAIL_FAST_SECONDS)
-                        if still_overloaded:
-                            # A previous query already used up its retries on this. Fail fast
-                            # so an outage does not add a backoff to every query.
-                            raise RecoverableRemoteError(
-                                f'{self.name} is still overloaded while querying {chain_id}. '
-                                f'Not retrying. Response was: {response.text}',
-                                cause=FailureCause.NETWORK,
-                            )
+                    still_overloaded = time.monotonic() < retry.limiter.overloaded_until
+                    if not still_overloaded and retry.wait(retry.backoff):
+                        continue
 
-                        break  # no retry would follow, so do not sleep before failing
-
-                    log.debug(
-                        'Got a transient missing-result response from %s while querying %s. '
-                        'Will backoff for %s seconds.',
-                        self.name,
-                        chain_id,
-                        backoff,
+                    retry.limiter.overloaded_until = (
+                        time.monotonic() + OVERLOADED_FAIL_FAST_SECONDS
                     )
-                    cancellable_sleep(backoff)
-                    backoff *= 2
+                    reason = (
+                        'is still overloaded' if still_overloaded else 'exhausted its retry budget'
+                    )
+                    raise RecoverableRemoteError(
+                        f'{self.name} {reason} while querying {chain_id}.',
+                        cause=FailureCause.NETWORK,
+                    )
+
+                retry.limiter.overloaded_until = 0.0
+                handling_response = self._additional_json_response_handling(
+                    action=action,
+                    chain_id=chain_id,
+                    response=response,
+                    json_ret=json_ret,
+                    result=result,
+                    retry=retry,
+                )
+                if handling_response is True:
                     continue
 
-                self.overloaded_until = Timestamp(0)  # any other response means it serves again
                 if result is None:
                     if action in {'eth_getTransactionByHash', 'eth_getTransactionReceipt', 'getcontractcreation'}:  # noqa: E501
+                        if 'result' in json_ret and 'error' not in json_ret:
+                            retry.limiter.note_success()
                         return None
 
                     raise RemoteError(
@@ -488,21 +456,6 @@ class EtherscanLikeApi(ABC):
                         cause=FailureCause.BAD_DATA,
                     )
 
-                handling_response = self._additional_json_response_handling(
-                    action=action,
-                    chain_id=chain_id,
-                    response=response,
-                    json_ret=json_ret,
-                    result=result,
-                    current_backoff=backoff,
-                )
-                if handling_response is not False:
-                    if isinstance(handling_response, int):  # rate limited response
-                        backoff = handling_response
-                        continue
-
-                    return handling_response
-
             except KeyError as e:
                 raise RemoteError(
                     f'Unexpected format of {chain_id} {self.name} response for request {request_url}. '  # noqa: E501
@@ -510,18 +463,8 @@ class EtherscanLikeApi(ABC):
                     cause=FailureCause.BAD_DATA,
                 ) from e
 
-            # success, break out of the loop and return result
-            return result
-
-        # will only run if we get out of the loop due to backoff limit
-        assert response is not None, 'This loop always runs at least once and response is not None'
-        msg = (
-            f'{chain_id.name.capitalize()} {self.name} API request to '
-            f'{redact_secret(response.url, api_key)} failed due to backing off longer than '
-            f'the max backoff of {backoff_limit} seconds.'
-        )
-        log.error(msg)
-        raise RecoverableRemoteError(msg, cause=FailureCause.RATE_LIMITED)
+            retry.limiter.note_success()
+            return result if handling_response is False else handling_response
 
     @overload
     def _query_rpc_method(

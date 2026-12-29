@@ -797,6 +797,7 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
             blockchain=self.evm_inquirer.blockchain,
             tx_hash=transaction.tx_hash,
             now=ts_now(),
+            malformed_addresses=token_query_failures.malformed_addresses,
         )
         log.warning(
             'Not decoding %s transaction %s since the details of tokens %s could not be '
@@ -1705,9 +1706,9 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
             chain_id=self.evm_inquirer.chain_id,
             token_kind=TokenKind.ERC721,
             collectible_id=collectible_id,
-            # the name check of the token creation still applies when this is not True
+            decimals=0 if is_spam else None,
             protocol=SPAM_PROTOCOL if is_spam is True else None,
-            evm_inquirer=self.evm_inquirer,
+            evm_inquirer=None if is_spam else self.evm_inquirer,
             encounter=TokenEncounterInfo(tx_ref=transaction.tx_hash),
         )
 
@@ -1774,7 +1775,7 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
                     collectible_id=str(token_id),
                     decimals=ERC1155_DECIMALS.get((self.evm_inquirer.chain_id, tx_log.address)),
                     protocol=SPAM_PROTOCOL if is_spam else None,
-                    evm_inquirer=self.evm_inquirer,
+                    evm_inquirer=None if is_spam else self.evm_inquirer,
                     encounter=TokenEncounterInfo(tx_ref=transaction.tx_hash),
                     skip_spam_check=is_spam is False,
                 )

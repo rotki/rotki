@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { nextTick, reactive } from 'vue';
 import { Currency } from '@/modules/assets/amount-display/currencies';
 import { RequestCancelledError } from '@/modules/core/api/request-queue/errors';
+import { ApiValidationError } from '@/modules/core/api/types/errors';
 import { HistoricalBalanceProcessingPhase } from '@/modules/core/messaging/types/status-types';
 import { useHistoricalBalanceProcessingStore } from '@/modules/history/balances/use-historical-balance-processing-store';
 import { useDataIssueRemediationStore } from '@/modules/history/data-issues/use-data-issue-remediation-store';
@@ -96,6 +97,21 @@ describe('usePnlReport', () => {
   afterEach(() => {
     unmount?.();
     vi.useRealTimers();
+  });
+
+  it('should refresh a fixed period when history filters change and clear', async () => {
+    mockRoute.query = { counterparties: 'gas', locationLabels: ['alice', 'bob'], year: '2025' };
+    const report = setup();
+    await flushPromises();
+    const bounds = getQuarterUtcBounds(2025, Quarter.ALL);
+    expect(get(report.loadedFilter)).toEqual({ ...bounds, counterparties: ['gas'], locationLabels: ['alice', 'bob'] });
+    mockRoute.query = { asset: 'ETH', year: '2025' };
+    await flushPromises();
+    expect(get(report.loadedFilter)).toEqual({ ...bounds, asset: 'ETH' });
+    mockRoute.query = { year: '2025' };
+    await flushPromises();
+    expect(get(report.loadedFilter)).toEqual(bounds);
+    expect(fetchPnlSummary).toHaveBeenCalledTimes(3);
   });
 
   it('should fetch immediately for the initial year and refetch when period changes', async () => {
@@ -302,6 +318,14 @@ describe('usePnlReport', () => {
       { fromTimestamp: 1740000000, toTimestamp: 1745000000 },
       expect.any(AbortSignal),
     );
+  });
+
+  it('should show the reason for conflicting filters without the API field names', async () => {
+    const message = 'Validator indices cannot be combined with addresses.';
+    fetchPnlSummary.mockRejectedValueOnce(new ApiValidationError(JSON.stringify({ validator_indices: [message] })));
+    const report = setup('2025');
+    await flushPromises();
+    expect(get(report.error)).toBe(message);
   });
 
   it('should surface error messages when fetching fails and ignore request cancellations', async () => {

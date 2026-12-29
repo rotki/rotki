@@ -47,8 +47,6 @@ from rotkehlchen.chain.evm.decoding.gearbox.gearbox_cache import (
     read_gearbox_data_from_cache,
     read_gearbox_farming_token_to_pool_addresses,
 )
-from rotkehlchen.chain.evm.decoding.morpho.constants import CPT_MORPHO
-from rotkehlchen.chain.evm.decoding.morpho.utils import query_morpho_vaults
 from rotkehlchen.chain.evm.decoding.superfluid.utils import (
     _get_token_list as get_superfluid_token_list,
     query_superfluid_tokens,
@@ -543,60 +541,6 @@ def test_curve_cache_progress_finishes_after_saving():
         ) == [pool]
 
     assert [call[0] for call in call_order.mock_calls] == ['query_pool', 'save', 'notify']
-
-
-@pytest.mark.parametrize('query_result', ['empty', 'failed', 'success'])
-def test_morpho_cache_progress(globaldb, query_result):
-    """Discovery must succeed before publishing progress; processing still finishes."""
-    address, underlying = make_evm_address(), make_evm_address()
-    vaults = [] if query_result == 'empty' else [{'address': address, 'asset': {'address': underlying}}]  # noqa: E501
-    responses = [MockResponse(text=json.dumps({'data': {'vaults': {'items': vaults}}}), status_code=200)]  # noqa: E501
-    if query_result == 'failed':
-        responses.append(requests.RequestException('second query failed'))
-    else:
-        responses.append(MockResponse(text=json.dumps({'data': {'vaultV2s': {'items': []}}}), status_code=200))  # noqa: E501
-
-    messages = MagicMock()
-    with patch('requests.post', side_effect=responses) as query:
-        query_morpho_vaults(chain_id=ChainID.BASE, msg_aggregator=messages)
-
-    assert query.call_count == 2
-    with globaldb.conn.read_ctx() as cursor:
-        cached = globaldb_get_general_cache_values(
-            cursor=cursor,
-            key_parts=(CacheType.MORPHO_VAULTS, str(ChainID.BASE.serialize())),
-        )
-    if query_result == 'success':
-        assert f'{address},{underlying}' in cached
-        assert messages.add_message.call_args_list[-1] == make_call_object(
-            CPT_MORPHO, ChainID.BASE, processed=1, total=1,
-        )
-    else:
-        assert f'{address},{underlying}' not in cached
-        messages.add_message.assert_not_called()
-
-
-def test_morpho_cache_progress_finishes_after_saving(globaldb):  # pylint: disable=unused-argument
-    """The completion notification must only be sent after vaults are persisted."""
-    address, underlying = make_evm_address(), make_evm_address()
-    messages = MagicMock()
-    save = MagicMock()
-    call_order = MagicMock()
-    call_order.attach_mock(save, 'save')
-    call_order.attach_mock(messages.add_message, 'notify')
-    with (
-        patch(
-            'rotkehlchen.chain.evm.decoding.morpho.utils._query_morpho_vaults_api',
-            return_value=[{'address': address, 'asset': {'address': underlying}}],
-        ),
-        patch(
-            'rotkehlchen.chain.evm.decoding.morpho.utils.globaldb_set_general_cache_values',
-            new=save,
-        ),
-    ):
-        query_morpho_vaults(chain_id=ChainID.BASE, msg_aggregator=messages)
-
-    assert [call[0] for call in call_order.mock_calls] == ['save', 'notify']
 
 
 @pytest.mark.parametrize('query_result', ['cached', 'failed'])

@@ -30,6 +30,7 @@ from rotkehlchen.assets.asset import (
     UnderlyingToken,
 )
 from rotkehlchen.assets.types import AssetType
+from rotkehlchen.chain.evm.decoding.constants import ERC1155_DECIMALS
 from rotkehlchen.constants import ONE
 from rotkehlchen.errors.misc import RemoteError, RequestFieldRemoteError
 from rotkehlchen.types import EVM_NFT_KINDS, EVM_TOKEN_KINDS, TokenKind
@@ -310,6 +311,13 @@ class EvmTokenSchema(TokenWithDecimalAndProtocolSchema):
             data: dict[str, Any],
             **_kwargs: Any,
     ) -> EvmToken:
+        if data['token_kind'] == TokenKind.ERC1155:
+            decimals = ERC1155_DECIMALS.get((data['evm_chain'], data['address']), 0)
+        elif data['token_kind'] == TokenKind.ERC721:
+            decimals = 0
+        else:
+            decimals = data['decimals']
+
         return EvmToken.initialize(
             address=data['address'],
             chain_id=data['evm_chain'],
@@ -321,7 +329,7 @@ class EvmTokenSchema(TokenWithDecimalAndProtocolSchema):
             swapped_for=data['swapped_for'],
             coingecko=data['coingecko'],
             cryptocompare=data['cryptocompare'],
-            decimals=0 if data['token_kind'] in EVM_NFT_KINDS else data['decimals'],
+            decimals=decimals,
             protocol=data['protocol'],
             underlying_tokens=tuple(UnderlyingToken(
                 address=entry['address'],
