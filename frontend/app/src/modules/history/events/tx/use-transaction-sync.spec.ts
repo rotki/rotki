@@ -8,6 +8,7 @@ import { IncompleteQueryError } from '@/modules/core/api/types/errors';
 import { BackendCancelled, Cancelled, isCancellation, Skipped, type TaskError, TaskFailed } from '@/modules/core/tasks/task-result';
 import { type ChainAddress, TransactionChainType } from '@/modules/history/events/event-payloads';
 import { ActivityKind, ActivityStatus, makeActivityId } from '@/modules/task-center/core/types';
+import { useTaskOrchestrator } from '@/modules/task-center/use-task-orchestrator';
 import { accountSyncActivityId } from './sync.activity';
 import { useTransactionSync } from './use-transaction-sync';
 
@@ -46,7 +47,13 @@ vi.mock('@/modules/history/events/tx/use-history-transaction-decoding', () => ({
 }));
 
 vi.mock('@/modules/history/events/tx/use-history-transaction-accounts', () => ({
-  useHistoryTransactionAccounts: vi.fn(() => ({ getTransactionTypeFromChain: vi.fn(() => TransactionChainType.EVM) })),
+  useHistoryTransactionAccounts: vi.fn(() => ({ getTransactionTypeFromChain: vi.fn((chain: string) => {
+    if (chain === 'btc')
+      return TransactionChainType.BITCOIN;
+    if (chain === 'solana')
+      return TransactionChainType.SOLANA;
+    return TransactionChainType.EVM;
+  }) })),
 }));
 
 describe('useTransactionSync', () => {
@@ -111,6 +118,42 @@ describe('useTransactionSync', () => {
   describe('syncTransactionsByChains', () => {
     afterEach(() => {
       vi.useRealTimers();
+    });
+
+    it('should start Bitcoin and Solana while two EVM chains and their account slots are busy', async () => {
+      const orchestrator = useTaskOrchestrator();
+      const started: string[] = [];
+      let release!: () => void;
+      const pending = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      mocks.submitTask.mockImplementation(async (spec: NativeActivitySpec) => {
+        orchestrator.submit({
+          ...spec,
+          run: async () => {
+            if (!spec.container)
+              started.push(spec.id);
+            await pending;
+            return ok(undefined);
+          },
+        });
+        return ok(undefined);
+      });
+
+      const accounts = ['eth', 'optimism', 'gnosis', 'btc', 'solana'].flatMap(chain =>
+        ['first', 'second', 'third'].map(address => ({ address, chain })),
+      );
+      try {
+        await useTransactionSync().syncTransactionsByChains(accounts);
+        const expected = accounts.filter(({ address, chain }) =>
+          chain === 'btc' || chain === 'solana' || (chain !== 'gnosis' && address !== 'third'),
+        );
+        expect(started.sort()).toEqual(expected.map(({ address, chain }) => accountSyncActivityId(chain, address)).sort());
+      }
+      finally {
+        release();
+        orchestrator.reset();
+      }
     });
 
     it('should send every address of a refresh the same end, lagging behind the refresh start even when the queue runs them later', async () => {

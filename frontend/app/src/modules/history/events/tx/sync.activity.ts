@@ -1,12 +1,16 @@
 import type { TransactionsQueryStatus } from '@/modules/core/messaging/types';
 import type { OnlineHistoryEventsQueryType } from '@/modules/history/events/schemas';
+import { TransactionChainType } from '@/modules/history/events/event-payloads';
 import { defineActivity } from '@/modules/task-center/core/activity-descriptor';
 import {
   ACCOUNT_SYNC_LANE_PREFIX,
   BANK_EVENTS_LANE_PREFIX,
+  BITCOIN_SYNC_LANE,
   CHAIN_SYNC_LANE,
   EXCHANGE_EVENTS_LANE_PREFIX,
   familyLane,
+  type Lane,
+  SOLANA_SYNC_LANE,
   UMBRELLA_LANE,
 } from '@/modules/task-center/core/orchestrator/spec';
 import { type ActivityId, ActivityKind, activityParts } from '@/modules/task-center/core/types';
@@ -23,9 +27,23 @@ import { type ActivityId, ActivityKind, activityParts } from '@/modules/task-cen
  * kind and share a key prefix, which is what lets a per-chain reader cover both.
  */
 
-/** One account's sync, within its chain. */
-export interface AccountSyncSubject {
+interface ChainSyncSubject {
   readonly chain: string;
+  /** Used only for scheduling and excluded from activity IDs. */
+  readonly type?: TransactionChainType;
+}
+
+/** Bitcoin and Solana do not share Etherscan's rate limit. */
+function independentAccountLane({ type }: ChainSyncSubject): Lane | undefined {
+  if (type === TransactionChainType.BITCOIN)
+    return BITCOIN_SYNC_LANE;
+  if (type === TransactionChainType.SOLANA)
+    return SOLANA_SYNC_LANE;
+  return undefined;
+}
+
+/** One account's sync, within its chain. */
+export interface AccountSyncSubject extends ChainSyncSubject {
   readonly address: string;
 }
 
@@ -85,22 +103,17 @@ export const historySyncActivity = defineActivity<void, readonly []>({
  * Its key is the leading slice of {@link accountSyncActivity}'s, so the chain row's id is also the
  * prefix its accounts sit under, and a reader asking about a chain covers the whole group.
  */
-export const chainSyncActivity = defineActivity<{ chain: string }, readonly [string]>({
+export const chainSyncActivity = defineActivity<ChainSyncSubject, readonly [string]>({
   key: subject => [subject.chain],
   kind: ActivityKind.TX_SYNC,
-  lane: () => CHAIN_SYNC_LANE,
+  lane: subject => independentAccountLane(subject) ? UMBRELLA_LANE : CHAIN_SYNC_LANE,
 });
 
-/**
- * One account's sync within its chain.
- *
- * The lane is the chain's own family, so the family cap gives two concurrent accounts *per chain*
- * rather than two across the run.
- */
+/** EVM accounts share a per-chain limit. Bitcoin and Solana each have their own queue. */
 export const accountSyncActivity = defineActivity<AccountSyncSubject, readonly [string, string], AccountSyncDetail>({
   key: subject => [subject.chain, subject.address],
   kind: ActivityKind.TX_SYNC,
-  lane: subject => familyLane(ACCOUNT_SYNC_LANE_PREFIX, subject.chain),
+  lane: subject => independentAccountLane(subject) ?? familyLane(ACCOUNT_SYNC_LANE_PREFIX, subject.chain),
 });
 
 /** One connected exchange's event query. */

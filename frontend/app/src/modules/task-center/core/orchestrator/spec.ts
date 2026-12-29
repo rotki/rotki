@@ -15,6 +15,8 @@ type StaticLane =
   | typeof EXCHANGE_LANE
   | typeof SESSION_LANE
   | typeof UMBRELLA_LANE
+  | typeof BITCOIN_SYNC_LANE
+  | typeof SOLANA_SYNC_LANE
   | typeof CHAIN_SYNC_LANE
   | typeof DECODE_LANE
   | typeof PRICE_REFRESH_LANE
@@ -86,7 +88,12 @@ export const SESSION_LANE = 'session';
  */
 export const UMBRELLA_LANE = 'umbrella';
 
-/** One per-chain sync group runs here; capped at 2, mirroring the old chain-level fan-out. */
+/** Independent account queues use the scheduler's default cap for each provider. */
+export const BITCOIN_SYNC_LANE = 'bitcoin-sync';
+
+export const SOLANA_SYNC_LANE = 'solana-sync';
+
+/** At most two EVM or EVM-like chain groups can sync at once. */
 export const CHAIN_SYNC_LANE = 'chain-sync';
 
 /**
@@ -106,7 +113,7 @@ export const DECODE_LANE = 'decode';
 export const BACKGROUND_LANE = 'background';
 
 /**
- * Family prefix for the per-chain account lanes (`tx-sync:<chain>`). Capped per chain, so two
+ * Family prefix for EVM and EVM-like account lanes (`tx-sync:<chain>`). Capped per chain, so two
  * accounts sync at once *on each chain* rather than two across all of them.
  */
 export const ACCOUNT_SYNC_LANE_PREFIX = 'tx-sync:';
