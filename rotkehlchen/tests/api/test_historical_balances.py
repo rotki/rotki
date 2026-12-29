@@ -1,5 +1,6 @@
 import threading
 import time
+from dataclasses import replace
 from http import HTTPStatus
 from typing import TYPE_CHECKING
 from unittest.mock import patch
@@ -16,7 +17,7 @@ from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.concurrency import TaskCancelledError
 from rotkehlchen.constants import DAY_IN_SECONDS, HOUR_IN_SECONDS, ONE
-from rotkehlchen.constants.assets import A_BTC, A_ETH, A_EUR, A_USD, A_USDC
+from rotkehlchen.constants.assets import A_AAVE, A_BTC, A_ETH, A_EUR, A_LEND, A_USD, A_USDC
 from rotkehlchen.db.cache import DBCacheStatic
 from rotkehlchen.db.constants import HistoryMappingState
 from rotkehlchen.db.evmtx import DBEvmTx
@@ -61,7 +62,11 @@ from rotkehlchen.tests.utils.api import (
     wait_for_async_task,
 )
 from rotkehlchen.tests.utils.constants import A_DASH
-from rotkehlchen.tests.utils.factories import make_evm_address, make_evm_tx_hash
+from rotkehlchen.tests.utils.factories import (
+    make_ethereum_transaction,
+    make_evm_address,
+    make_evm_tx_hash,
+)
 from rotkehlchen.tests.utils.reconciliation import add_balance_bucket, track_blockchain_account
 from rotkehlchen.types import (
     AssetAmount,
@@ -2932,6 +2937,61 @@ def test_compare_onchain_balance_changes(rotkehlchen_api_server: APIServer) -> N
         response = requests.post(url, json=payload)
         assert response.status_code == HTTPStatus.CONFLICT
         assert response.json()['result']['code'] == 'archive_data_unavailable'
+
+
+@pytest.mark.parametrize('start_with_valid_premium', [True])
+@pytest.mark.parametrize('have_decoders', [True])
+@pytest.mark.parametrize('ethereum_manager_connect_at_start', [()])
+@pytest.mark.parametrize(('asset', 'before', 'after'), [(A_LEND, 100, 0), (A_AAVE, 0, 1)])
+def test_compare_onchain_token_upgrade(
+        rotkehlchen_api_server: APIServer,
+        asset: Asset,
+        before: int,
+        after: int,
+) -> None:
+    """Archive balanceOf reads only one contract, even when balances track its replacement."""
+    rotki = rotkehlchen_api_server.rest_api.rotkehlchen
+    db = rotki.data.db
+    node = rotki.chains_aggregator.ethereum.node_inquirer
+    transaction = replace(
+        make_ethereum_transaction(tx_hash=make_evm_tx_hash(), timestamp=START_TS),
+        block_number=42,
+    )
+    with db.user_write() as cursor:
+        DBEvmTx(db).add_transactions(cursor, [transaction], relevant_address=None)
+        DBHistoryEvents(db).add_history_events(write_cursor=cursor, history=[
+            EvmEvent(
+                tx_ref=transaction.tx_hash,
+                sequence_index=index,
+                timestamp=ts_sec_to_ms(START_TS),
+                location=LOCATION_ETHEREUM,
+                event_type=event_type,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=token,
+                amount=FVal(amount),
+                location_label=transaction.from_address,
+            ) for index, event_type, token, amount in (
+                (0, HistoryEventType.SPEND, A_LEND, 100),
+                (1, HistoryEventType.RECEIVE, A_AAVE, 1),
+            )
+        ])
+
+    with (
+        patch.object(node, 'has_archive_node', return_value=True),
+        patch.object(node, 'get_block_timestamp', return_value=START_TS),
+        patch.object(node, 'get_archive_call_order', return_value=[object()]),
+        patch.object(node, 'call_contract', side_effect=[before * 10**18, after * 10**18]),
+    ):
+        result = assert_proper_sync_response_with_result(requests.post(
+            api_url_for(rotkehlchen_api_server, 'onchainbalancechangesresource'),
+            json={
+                'evm_chain': 'ethereum', 'address': transaction.from_address,
+                'asset': asset.identifier, 'block_number': transaction.block_number,
+            },
+        ))
+    assert result['decoded_change'] == result['onchain_change'] == str(after - before)
+    assert result['status'] == 'match'
+    assert result['direction_mismatch'] is False
 
 
 @pytest.mark.parametrize('start_with_valid_premium', [True])
