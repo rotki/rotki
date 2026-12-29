@@ -408,6 +408,31 @@ def test_historical_price_caches_earliest_timestamp_and_skips_earlier_queries(
     assert 'Defillama has no current price for asset' not in caplog.text
 
 
+@pytest.mark.parametrize('seconds_before', [1, 21600, 21601])
+def test_historical_price_near_first_quote(defillama: Defillama, seconds_before: int) -> None:
+    """A miss years earlier must not hide a nearby quote that the historical API returns."""
+    coin_id = 'coingecko:polygon-ecosystem-token'
+    first = {'symbol': 'POL', 'price': 0.663592, 'timestamp': 1698245978}
+    with patch.object(defillama, '_query', side_effect=[
+        {'coins': {}},
+        {'coins': {coin_id: first}},
+        {'coins': {coin_id: first | {'confidence': 0.99}}},
+    ]) as query:
+        with pytest.raises(NoPriceForGivenTimestamp):
+            defillama.query_historical_price(A_ETH_POL, A_USD, Timestamp(1619678475))
+
+        timestamp = Timestamp(1698245978 - seconds_before)
+        if seconds_before == 21601:
+            with pytest.raises(NoPriceForGivenTimestamp):
+                defillama.query_historical_price(A_ETH_POL, A_USD, timestamp)
+            assert query.call_count == 2
+        else:
+            assert defillama.query_historical_price(
+                A_ETH_POL, A_USD, timestamp,
+            ) == Price(FVal('0.663592'))
+            assert query.call_args.kwargs['subpath'] == f'historical/{timestamp}/{coin_id}'
+
+
 def test_historical_price_caches_untracked_coin_and_expires(defillama: Defillama) -> None:
     """When /prices/first confirms Defillama does not track a coin at all, subsequent
     historical queries are skipped until the untracked-history TTL expires."""
@@ -445,25 +470,29 @@ def test_historical_price_caches_untracked_coin_and_expires(defillama: Defillama
     ]
 
 
-def test_historical_price_first_timestamp_transient_error_is_not_cached(
+@pytest.mark.parametrize('first_response', [
+    RemoteError('Rate limited', cause=FailureCause.RATE_LIMITED),
+    {'coins': {'coingecko:polygon-ecosystem-token': None}},
+    {'coins': {'coingecko:polygon-ecosystem-token': {'timestamp': 1698245978000}}},
+])
+def test_historical_price_invalid_first_response_is_not_cached(
         defillama: Defillama,
+        first_response: RemoteError | dict[str, Any],
 ) -> None:
-    """A transient RemoteError on /prices/first must not cache a bound or mask the
-    already-answered historical miss."""
+    """A failed or malformed /prices/first response cannot establish a history bound."""
     coin_id = 'coingecko:polygon-ecosystem-token'
     ts1 = Timestamp(1619678475)
-    ts2 = Timestamp(1650000000)
+    ts2 = Timestamp(1700823618)
 
     with patch.object(defillama, '_query', side_effect=[
         {'coins': {}},
-        RemoteError('Rate limited', cause=FailureCause.RATE_LIMITED),
+        first_response,
         {'coins': {coin_id: {'price': 0.5, 'confidence': 0.99}}},
     ]) as query:
         with pytest.raises(NoPriceForGivenTimestamp) as first_miss:
             defillama.query_historical_price(A_ETH_POL, A_USD, ts1)
         assert first_miss.value.cacheable_miss is True
 
-        # Because /prices/first failed, no bound was cached and ts2 is still queried
         assert defillama.query_historical_price(A_ETH_POL, A_USD, ts2) == Price(FVal('0.5'))
 
     assert [call.kwargs['subpath'] for call in query.call_args_list] == [
