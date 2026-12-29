@@ -990,9 +990,8 @@ class SolanaTransactionDecoder(TransactionDecoder[SolanaTransaction, SolanaDecod
 
         rent_reserve = lamports_to_sol(SPL_TOKEN_ACCOUNT_RENT_RESERVE_LAMPORTS)
         events_to_drop: set[int] = set()
-        inserted_before: defaultdict[int, list[SolanaEvent]] = defaultdict(list)
+        synthetic_pairs: list[tuple[tuple[int, int], int, list[SolanaEvent]]] = []
         inserted_after: defaultdict[int, list[SolanaEvent]] = defaultdict(list)
-        trailing_events: list[SolanaEvent] = []
         modified = False
 
         for wsol_ata in wsol_atas:
@@ -1032,6 +1031,23 @@ class SolanaTransactionDecoder(TransactionDecoder[SolanaTransaction, SolanaDecod
                         decoded_as_native_sol = True
                         break
 
+                    if event.asset == A_WSOL and event.event_type == HistoryEventType.TRANSFER:
+                        # The event labels the sender even when both token accounts belong
+                        # to one wallet. The account being closed determines the direction.
+                        if (
+                            (accounts := self._identify_token_transfer(
+                                instruction=ix,
+                                transaction_signature=transaction.signature,
+                            )) is not None and
+                            accounts[0] != accounts[1] and wsol_ata in accounts
+                        ):
+                            seg_wsol_events.append((
+                                idx, event, ev_key,
+                                EventDirection.OUT if accounts[0] == wsol_ata
+                                else EventDirection.IN,
+                            ))
+                        continue
+
                     if event.location_label != owner:
                         continue
 
@@ -1061,7 +1077,6 @@ class SolanaTransactionDecoder(TransactionDecoder[SolanaTransaction, SolanaDecod
                 seg_sys_fundings = [item for item in sys_fundings if _in_segment(item[0])]
 
                 total_wsol_funded = ZERO
-                synthesized_wrap_target: list[SolanaEvent] | None = None
 
                 # 1. Pre-init funding wrapped immediately by InitializeAccount{,2,3}.
                 if seg_init_key is not None:
@@ -1139,27 +1154,7 @@ class SolanaTransactionDecoder(TransactionDecoder[SolanaTransaction, SolanaDecod
                                 wsol_ata=wsol_ata,
                                 amount=wrapped_from_create,
                             )
-                            first_wsol_idx = min(
-                                (idx for idx, _, _, _ in seg_wsol_events),
-                                default=None,
-                            )
-                            if first_wsol_idx is not None:
-                                synthesized_wrap_target = inserted_before[first_wsol_idx]
-                            else:
-                                first_post_init_idx = next(
-                                    (
-                                        idx for idx, ev in enumerate(events)
-                                        if (ix := self.base.event_instructions.get(ev)) is not None
-                                        and _instruction_order_key(ix) >= seg_init_key
-                                    ),
-                                    None,
-                                )
-                                synthesized_wrap_target = (
-                                    inserted_before[first_post_init_idx]
-                                    if first_post_init_idx is not None
-                                    else trailing_events
-                                )
-                            synthesized_wrap_target.extend(wrap_pair)
+                            synthetic_pairs.append((seg_init_key, 0, wrap_pair))
                             modified = True
 
                         for funding_idx, event, _ in pre_init_transfers:
@@ -1250,7 +1245,7 @@ class SolanaTransactionDecoder(TransactionDecoder[SolanaTransaction, SolanaDecod
                     start=ZERO,
                 )
                 if (
-                    closed_to_owner and
+                    closed_to_owner and seg_end is not None and
                     (unwrapped_amount := opening_wsol + total_wsol_funded + total_wsol_received - total_wsol_spent) > ZERO  # noqa: E501
                 ):
                     unwrap_pair = [
@@ -1280,25 +1275,27 @@ class SolanaTransactionDecoder(TransactionDecoder[SolanaTransaction, SolanaDecod
                     kept_seg_indices = [idx for idx, _, _, _ in seg_wsol_events] + [
                         idx for idx, _, _ in seg_sol_transfers if idx not in events_to_drop
                     ]
-                    if len(kept_seg_indices) > 0:
-                        inserted_after[max(kept_seg_indices)].extend(unwrap_pair)
-                    elif synthesized_wrap_target is not None:
-                        synthesized_wrap_target.extend(unwrap_pair)
-                    elif seg_end is not None and (first_after_close_idx := next(
-                        (
-                            idx for idx, ev in enumerate(events)
-                            if (ix := self.base.event_instructions.get(ev)) is not None
-                            and _instruction_order_key(ix) > seg_end
-                        ),
-                        None,
-                    )) is not None:
-                        inserted_before[first_after_close_idx].extend(unwrap_pair)
-                    else:
-                        trailing_events.extend(unwrap_pair)
+                    synthetic_pairs.append((
+                        seg_end,
+                        max(kept_seg_indices, default=-1) + 1,
+                        unwrap_pair,
+                    ))
                     modified = True
 
         if not modified:
             return events
+
+        # A close can fund the next account. Insert pairs in instruction order, keeping
+        # each refund after its transfers even if a decoder has reordered the events.
+        inserted_before: defaultdict[int, list[SolanaEvent]] = defaultdict(list)
+        position = 0
+        for key, earliest, pair in sorted(synthetic_pairs, key=itemgetter(0)):
+            position = next((
+                idx for idx in range(max(position, earliest), len(events))
+                if (ix := self.base.event_instructions.get(events[idx])) is not None
+                and _instruction_order_key(ix) >= key
+            ), len(events))
+            inserted_before[position].extend(pair)
 
         reconciled: list[SolanaEvent] = []
         for idx, event in enumerate(events):
@@ -1308,7 +1305,7 @@ class SolanaTransactionDecoder(TransactionDecoder[SolanaTransaction, SolanaDecod
                 reconciled.append(event)
             if (added := inserted_after.get(idx)) is not None:
                 reconciled.extend(added)
-        reconciled.extend(trailing_events)
+        reconciled.extend(inserted_before.get(len(events), ()))
 
         for seq_idx, event in enumerate(reconciled):
             event.sequence_index = seq_idx
