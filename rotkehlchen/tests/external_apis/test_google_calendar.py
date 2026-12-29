@@ -3121,6 +3121,41 @@ def test_sync_events_reserves_exact_match_before_fallback(
         assert writes[first]['method'] == 'POST'
 
 
+@pytest.mark.parametrize('other_candidate', [False, True])
+def test_sync_events_keeps_duplicate_reserved_on_retry(
+        google_calendar_api, database, legacy_calendar, other_candidate,
+):
+    """A successful link must still protect its other copies when a sibling write failed."""
+    entry, items, routes, request = legacy_calendar
+    owner, pending = _store_entries(database, [entry, entry._replace(description='New notes')])
+    items.append({**items[0], 'id': 'second'})
+    events_url = _events_url('rotki_cal')
+    routes['PATCH', f'{events_url}/second'] = _calendar_response(json_data={})
+    if other_candidate:
+        items.append({**items[0], 'id': 'other', 'description': 'Old notes'})
+        target = ('PATCH', f'{events_url}/other')
+    else:
+        target = ('POST', events_url)
+    routes[target] = [_calendar_response(status_code=500), _calendar_response(json_data={})]
+
+    failed = google_calendar_api.sync_events()
+    assert failed['errors'] == ['Failed to sync event "Renewal": HTTP 500']
+    assert failed['events_updated'] == 1
+    items[0]['extendedProperties'] = {'private': {ROTKI_EVENT_ID_PROPERTY: owner}}
+    request.reset_mock()
+
+    retried = google_calendar_api.sync_events()
+    assert 'errors' not in retried
+    listing, write = request.call_args_list
+    assert listing.kwargs['method'] == 'GET'
+    assert (write.kwargs['method'], write.kwargs['url']) == target
+    assert write.kwargs['json']['extendedProperties']['private'] == {
+        ROTKI_EVENT_ID_PROPERTY: pending,
+    }
+    assert write.kwargs['json']['description'] == 'New notes'
+    assert _stored_credentials(database)['tagged_events_only'] is True
+
+
 def test_sync_events_respects_live_tag_over_exact_match(
         google_calendar_api, database, legacy_calendar,
 ):

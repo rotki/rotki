@@ -315,18 +315,25 @@ def _match_legacy_events(
     local: dict[tuple[str, str], set[str]] = {}
     for sync_id, payload in payloads.items():
         key = (payload['summary'], payload['start']['dateTime'])
-        if sync_id not in existing_events and key in by_key:
+        if key in by_key:
             local.setdefault(key, set()).add(sync_id)
 
     matches = {}
-    for key, remaining in local.items():
+    for key, local_ids in local.items():
         group = by_key[key]
-        if len(remaining) == len(group) == 1:
-            matches[remaining.pop()] = next(iter(group.values()))
+        if len(local_ids) == len(group) == 1:
+            if (sync_id := local_ids.pop()) not in existing_events:
+                matches[sync_id] = next(iter(group.values()))
+            continue
+
+        # A previous attempt may have linked one copy before another wallet's write failed.
+        # Its exact copies must still be reserved, even though the link needs no retry.
+        remaining = {sync_id for sync_id in local_ids if sync_id not in existing_events}
+        if not remaining:
             continue
 
         by_description: dict[str, list[str]] = {}
-        for sync_id in remaining:
+        for sync_id in local_ids:
             by_description.setdefault(payloads[sync_id]['description'], []).append(sync_id)
 
         exact: dict[str, list[str]] = {}
@@ -336,8 +343,9 @@ def _match_legacy_events(
                 exact.setdefault(ids[0], []).append(event_id)
 
         for sync_id, event_ids in exact.items():
-            matches[sync_id] = group[min(event_ids)]
-            remaining.remove(sync_id)
+            if sync_id in remaining:
+                matches[sync_id] = group[min(event_ids)]
+                remaining.remove(sync_id)
             # Keep the other copies out of the fallback for a different wallet.
             for event_id in event_ids:
                 del group[event_id]
