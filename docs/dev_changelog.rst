@@ -331,7 +331,7 @@ Asset Queries Moved To Colibri
 
 * **Moved Endpoints**: ``POST /api/(version)/assets/all`` and ``POST /api/(version)/assets/search/levenshtein`` are now served only by colibri, as ``POST /assets/all`` and ``POST /assets/search/levenshtein``. ``PUT``, ``PATCH`` and ``DELETE`` on ``/api/(version)/assets/all`` stay where they were.
 * **Removed Endpoint**: ``POST /api/(version)/assets/search``. Use colibri's ``POST /assets/search/levenshtein``.
-* **New Endpoint**: ``POST /api/(version)/assets/details`` returns the details of the given asset identifiers. It exists for the MCP server.
+* **New Endpoint**: ``POST /api/(version)/assets/details`` returns one entry per matching asset for the MCP server. It preserves fiat start dates, token forks and null token names and symbols.
 * **New Endpoint**: ``POST /assets/spam/predict`` on colibri returns an advisory spam estimate for tokens.
 
 Assets Excluded From Valuation

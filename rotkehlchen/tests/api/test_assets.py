@@ -54,6 +54,7 @@ from rotkehlchen.tests.utils.factories import (
     UNIT_BTC_ADDRESS1,
     UNIT_BTC_ADDRESS2,
     make_evm_address,
+    make_solana_address,
 )
 from rotkehlchen.tests.utils.rotkehlchen import setup_balances
 from rotkehlchen.types import (
@@ -824,6 +825,15 @@ def test_add_token_with_missing_metadata(
         'JOIN common_asset_details AS C ON A.identifier=C.identifier WHERE A.identifier=?',
         (result['identifier'],),
     ).fetchone() == (None, None, None)
+    details = assert_proper_sync_response_with_result(requests.post(
+        api_url_for(rotkehlchen_api_server, 'assetsdetailsresource'),
+        json={'identifiers': [result['identifier']]},
+    ))['entries'][0]
+    assert details['name'] is details['symbol'] is details['decimals'] is None
+
+    token, = globaldb.retrieve_assets_optimized([result['identifier']])
+    assert isinstance(token, EvmToken)
+    assert (token.name, token.symbol, token.decimals) == (result['identifier'], '', None)
 
 
 @pytest.mark.vcr(filter_query_parameters=['apikey'])
@@ -1030,12 +1040,15 @@ def test_get_assets_details(rotkehlchen_api_server: APIServer) -> None:
     """Test the minimal MCP-only POST /assets/details endpoint."""
     response = requests.post(
         api_url_for(rotkehlchen_api_server, 'assetsdetailsresource'),
-        json={'identifiers': [A_BTC.identifier, A_DAI.identifier, 'NON_EXISTENT_ASSET']},
+        json={'identifiers': [
+            A_BTC.identifier, A_DAI.identifier, A_EUR.identifier, 'NON_EXISTENT_ASSET',
+        ]},
     )
     result = assert_proper_sync_response_with_result(response)
-    assert result['entries_found'] == 2
+    assert result['entries_found'] == 3
     entries_by_id = {entry['identifier']: entry for entry in result['entries']}
-    assert set(entries_by_id) == {A_BTC.identifier, A_DAI.identifier}
+    assert set(entries_by_id) == {A_BTC.identifier, A_DAI.identifier, A_EUR.identifier}
+    assert entries_by_id[A_EUR.identifier]['started'] == 915148800
 
     assert entries_by_id[A_BTC.identifier]['asset_type'] == AssetType.OWN_CHAIN.serialize()
     assert entries_by_id[A_BTC.identifier]['symbol'] == 'BTC'
@@ -1058,6 +1071,43 @@ def test_get_assets_details(rotkehlchen_api_server: APIServer) -> None:
         contained_in_msg='Missing data for required field',
         status_code=HTTPStatus.BAD_REQUEST,
     )
+
+
+@pytest.mark.parametrize('solana', [False, True])
+def test_assets_details_token_fork(rotkehlchen_api_server: APIServer, solana: bool) -> None:
+    """Return the fork stored by the asset editor for either token type."""
+    identifier = assert_proper_sync_response_with_result(requests.put(
+        api_url_for(rotkehlchen_api_server, 'allassetsresource'),
+        json={
+            'name': 'Forked token',
+            'symbol': 'FORK',
+            'decimals': 8,
+            'forked': A_BTC.identifier,
+        } | ({
+            'asset_type': 'solana token',
+            'address': make_solana_address(),
+            'token_kind': 'spl token',
+        } if solana else {
+            'asset_type': 'evm token',
+            'address': make_evm_address(),
+            'evm_chain': 'ethereum',
+            'token_kind': 'erc20',
+        }),
+    ))['identifier']
+    result = assert_proper_sync_response_with_result(requests.post(
+        api_url_for(rotkehlchen_api_server, 'assetsdetailsresource'),
+        json={'identifiers': [identifier]},
+    ))
+    assert result['entries'][0]['forked'] == A_BTC.identifier
+
+
+def test_assets_details_duplicate_across_batches(rotkehlchen_api_server: APIServer) -> None:
+    result = assert_proper_sync_response_with_result(requests.post(
+        api_url_for(rotkehlchen_api_server, 'assetsdetailsresource'),
+        json={'identifiers': ['BTC', *(f'absent-{i}' for i in range(499)), 'btc']},
+    ))
+    assert result['entries_found'] == 1
+    assert [entry['identifier'] for entry in result['entries']] == ['BTC']
 
 
 def test_edit_rebasing_asset_flag(
