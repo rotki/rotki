@@ -188,6 +188,8 @@ from rotkehlchen.locations.constants import (
 )
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.tasks.events import (
+    KRAK_TRANSFER_MATCH_WINDOW,
+    LEGACY_EXCHANGE_MATCH_WINDOW,
     _get_movement_match_window,
     _should_auto_ignore_movement,
     get_unmatched_asset_movements,
@@ -216,7 +218,7 @@ from rotkehlchen.types import (
     TimestampMS,
 )
 from rotkehlchen.user_messages import LocalDbProblem
-from rotkehlchen.utils.misc import ts_ms_to_sec, ts_now, ts_sec_to_ms
+from rotkehlchen.utils.misc import ts_ms_to_sec, ts_now
 from rotkehlchen.utils.mixins.lockable import skip_if_running
 
 if TYPE_CHECKING:
@@ -4036,11 +4038,23 @@ def _detect_unmatched_exchange_transfer_issues(
         ignored_asset_ids: set[str],
         ignored_action_ids: set[str],
         asset_movement_time_range: int,
+        due_from: int = 0,
 ) -> None:
-    """Surface exchange deposit/withdrawal movements lacking an `ASSET_MOVEMENT_MATCH` link."""
-    unmatched_movements, _fee_events = get_unmatched_asset_movements(database=database)
+    """Report unmatched transfers and remember when to check again.
+
+    With only the clock advancing, older warnings cannot have changed. Limit the scan
+    to movements whose window could expire in the due second or later.
+    """
+    longest_window = max(
+        asset_movement_time_range, KRAK_TRANSFER_MATCH_WINDOW, LEGACY_EXCHANGE_MATCH_WINDOW,
+    )
+    unmatched_movements, _fee_events = get_unmatched_asset_movements(
+        database=database,
+        from_ts=TimestampMS((due_from - longest_window) * 1000 - 999) if due_from else None,
+    )
     issues_manager = DataIssuesManager(database=database)
-    now_ms = ts_sec_to_ms(ts_now())
+    now = ts_now()
+    next_check: Timestamp | None = None
     unmatched_keys: set[EventIssueKey] = set()
     for movement in unmatched_movements:
         if (
@@ -4053,12 +4067,16 @@ def _detect_unmatched_exchange_transfer_issues(
             movement.event_subtype not in {HistoryEventSubType.SPEND, HistoryEventSubType.RECEIVE}
         ):
             continue
-        grace_window_ms = _get_movement_match_window(
+        expires = Timestamp((movement.timestamp + 999) // 1000 + _get_movement_match_window(
             asset_movement=movement,
             default_match_window=asset_movement_time_range,
-        ) * 1000
-        if now_ms < movement.timestamp + grace_window_ms:
-            continue  # grace window so we don't race the automatic matcher
+        ))
+        if expires < due_from:
+            continue
+        if expires > now:
+            if next_check is None or expires < next_check:
+                next_check = expires
+            continue
 
         unmatched_keys.add(event_issue_key(
             location=movement.location,
@@ -4095,10 +4113,51 @@ def _detect_unmatched_exchange_transfer_issues(
             ts_end=movement.timestamp,
         )
 
-    issues_manager.resolve_event_issues_except(
-        kind=IssueKind.UNMATCHED_EXCHANGE_TRANSFER,
-        still_active_keys=unmatched_keys,
-    )
+    if due_from == 0:
+        issues_manager.resolve_event_issues_except(
+            kind=IssueKind.UNMATCHED_EXCHANGE_TRANSFER,
+            still_active_keys=unmatched_keys,
+        )
+    with database.conn.write_ctx() as write_cursor:
+        if (
+            database.get_settings(write_cursor).asset_movement_time_range !=
+            asset_movement_time_range
+        ):
+            return  # preserve the full recheck requested during this pass
+        if next_check is None:
+            write_cursor.execute('DELETE FROM key_value_cache WHERE name=?', (
+                DBCacheStatic.NEXT_UNMATCHED_TRANSFER_CHECK_TS.value,
+            ))
+        else:
+            database.set_static_cache(
+                write_cursor, DBCacheStatic.NEXT_UNMATCHED_TRANSFER_CHECK_TS, next_check,
+            )
+
+
+def _check_due_transfers(database: DBHandler) -> bool:
+    """An otherwise current cost ledger may still have transfers awaiting a match."""
+    with database.conn.read_ctx() as cursor:
+        due_from = database.get_static_cache(
+            cursor, DBCacheStatic.NEXT_UNMATCHED_TRANSFER_CHECK_TS,
+        )
+        if due_from is None or due_from > ts_now():
+            return True
+
+        ignored_asset_ids = database.get_ignored_asset_ids(cursor=cursor)
+        ignored_action_ids = database.get_ignored_action_ids(cursor)
+        window = database.get_settings(cursor).asset_movement_time_range
+
+    try:
+        _detect_unmatched_exchange_transfer_issues(
+            database=database,
+            ignored_asset_ids=ignored_asset_ids,
+            ignored_action_ids=ignored_action_ids,
+            asset_movement_time_range=window,
+            due_from=due_from,
+        )
+    except StaleHistoryError:
+        return False  # a concurrent deletion already marked history stale
+    return True
 
 
 def _interruption_reason(error: NoPriceForGivenTimestamp | RemoteError) -> FailureCause:
@@ -4365,7 +4424,7 @@ def process_cost_basis(
             database, msg_aggregator, standalone, on_checkpoint_restored,
         )
         if isinstance(result, bool):
-            return result
+            return result and _check_due_transfers(database)
         standalone.update(result)
 
 

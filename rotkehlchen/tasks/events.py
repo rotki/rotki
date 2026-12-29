@@ -947,13 +947,15 @@ def match_asset_movements(
 
 def get_unmatched_asset_movements(
         database: DBHandler,
+        from_ts: TimestampMS | None = None,
 ) -> tuple[list[AssetMovement], dict[str, AssetMovement]]:
-    """Get all asset movements that have not been matched yet. Returns a tuple containing the list
+    """Get unmatched asset movements since from_ts. Returns a tuple containing the list
     of asset movements and a dict of the corresponding fee events keyed by their group_identifier.
     """
     asset_movements: list[AssetMovement] = []
     fee_events: dict[str, AssetMovement] = {}
     serialized_link_type = HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db()
+    time_filter = '' if from_ts is None else 'AND history_events.timestamp>=? '
     with database.conn.read_ctx() as cursor:
         for entry in cursor.execute(
                 f'SELECT {HISTORY_BASE_ENTRY_FIELDS}, {CHAIN_EVENT_FIELDS} FROM history_events '
@@ -971,12 +973,14 @@ def get_unmatched_asset_movements(
                 'left_links.left_event_id IS NULL AND '
                 'right_links.right_event_id IS NULL AND '
                 'history_event_link_ignores.event_id IS NULL '
+                f'{time_filter}'
                 'ORDER BY timestamp DESC, sequence_index',
                 (
                     serialized_link_type,
                     serialized_link_type,
                     serialized_link_type,
                     HistoryBaseEntryType.ASSET_MOVEMENT_EVENT.serialize_for_db(),
+                    *((from_ts,) if from_ts is not None else ()),
                 ),
         ):
             if (asset_movement := AssetMovement.deserialize_from_db(entry[1:])).event_subtype == HistoryEventSubType.FEE:  # noqa: E501
