@@ -38,6 +38,7 @@ from rotkehlchen.chain.evm.decoding.structures import (
 )
 from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.resolver import evm_address_to_identifier
+from rotkehlchen.history.events.structures.evm_event import LP_OPERATION_EXTRA_DATA_KEY
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.serialization.deserialize import deserialize_evm_address
@@ -130,23 +131,21 @@ class Balancerv3CommonDecoder(BalancerCommonDecoder):
         )
         return TransferEnrichmentOutput(matched_counterparty=self.counterparty)
 
-    def _buffered_transfer(
+    def _liquidity_transfer(
             self,
             context: DecoderContext,
             wrapper: ChecksumEvmAddress,
             shares: int,
             owner: str | None,
     ) -> tuple[ChecksumEvmAddress, int] | None:
-        """Match a vault buffer conversion to its LP leg and the provider's actual transfer.
-
-        A buffer can rebalance in the same transaction. The wrapper's own deposit or
-        withdrawal can therefore differ from what the liquidity provider paid or received.
+        """Return the direct pool payment or the provider's actual buffer transfer.
+        A matching conversion without a verifiable payment leaves the operation incomplete.
         """
         if (
             len(context.tx_log.topics) < 3 or len(context.tx_log.topics[2]) != 32 or
             bytes_to_address(context.tx_log.topics[2]) != owner
         ):
-            return None
+            return wrapper, shares
 
         joining = context.tx_log.topics[0] == LIQUIDITY_ADDED_TOPIC
         topic = BUFFER_WRAP_TOPIC if joining else BUFFER_UNWRAP_TOPIC
@@ -174,7 +173,9 @@ class Balancerv3CommonDecoder(BalancerCommonDecoder):
                 return None  # Two conversions can supply the same number of shares.
             conversion = (raw_in if joining else raw_out, entry)
 
-        if conversion is None or conversion[0] == 0:
+        if conversion is None:
+            return wrapper, shares
+        if conversion[0] == 0:
             return None
 
         amount, conversion_log = conversion
@@ -286,19 +287,24 @@ class Balancerv3CommonDecoder(BalancerCommonDecoder):
             address=lp_token_address,
             chain_id=self.node_inquirer.chain_id,
         )
-        if not (pool_events := [
-            event for event in context.decoded_events if
-            event.event_type == pool_token_event_type and
-            event.event_subtype == HistoryEventSubType.NONE and
-            event.address == ZERO_ADDRESS and
-            event.asset == lp_token_identifier
-        ]):
+        # The vault mints or burns immediately before the liquidity log. An earlier
+        # unclassified receipt may belong to a different operation in the same batch.
+        for pool_event in reversed(context.decoded_events):
+            if (
+                pool_event.event_type == pool_token_event_type and
+                pool_event.event_subtype == HistoryEventSubType.NONE and
+                pool_event.address == ZERO_ADDRESS and
+                pool_event.asset == lp_token_identifier
+            ):
+                break
+        else:
             log.error(f'Failed to find balancer v3 pool token event in transaction {context.transaction}')  # noqa: E501
             return DEFAULT_EVM_DECODING_OUTPUT
 
         # Resolve all payments before editing events. A failed asset query on a later
         # leg must not leave the receipt paired with only part of the deposit.
-        owner = pool_events[-1].location_label
+        owner = pool_event.location_label
+        incomplete = False
         payments = []
         amounts = decode_abi(  # totalSupply, amounts, swapFeeAmountsRaw
             types=['uint256', 'uint256[]', 'uint256[]'],
@@ -310,23 +316,26 @@ class Balancerv3CommonDecoder(BalancerCommonDecoder):
 
             # Discover the registered pool asset even if the wallet transfers its underlying.
             token = self.base.get_or_create_evm_asset(address := deserialize_evm_address(token_address))  # noqa: E501
-            if (buffered := self._buffered_transfer(
+            if (payment := self._liquidity_transfer(
                 context, address, pool_amount, owner,
-            )) is not None:
-                token = self.base.get_or_create_evm_asset(buffered[0])
-                amount = asset_normalized_value(amount=buffered[1], asset=token)
-            else:
-                amount = asset_normalized_value(amount=pool_amount, asset=token)
+            )) is None:
+                incomplete = True
+                continue
 
-            payments.append((token, amount, buffered is not None))
+            if (is_buffered := payment[0] != address):
+                token = self.base.get_or_create_evm_asset(payment[0])
+            payments.append((token, asset_normalized_value(payment[1], token), is_buffered))
 
-        for event in pool_events:
-            event.event_subtype = pool_token_event_subtype
-            event.counterparty = self.counterparty
-            event.notes = pool_token_notes_template.format(
-                amount=event.amount,
-                symbol=event.asset.resolve_to_asset_with_symbol().symbol,
-            )
+        pool_event.event_subtype = pool_token_event_subtype
+        pool_event.counterparty = self.counterparty
+        pool_event.notes = pool_token_notes_template.format(
+            amount=pool_event.amount,
+            symbol=pool_event.asset.resolve_to_asset_with_symbol().symbol,
+        )
+        if incomplete:
+            pool_event.extra_data = (pool_event.extra_data or {}) | {
+                LP_OPERATION_EXTRA_DATA_KEY: {'incomplete': True},
+            }
 
         action_items = []
         for token, amount, is_buffered in payments:

@@ -5,6 +5,7 @@ from unittest.mock import patch
 import pytest
 from eth_abi import encode as encode_abi
 
+from rotkehlchen.accounting.cost_basis.liquidity_pools import group_liquidity_pool_operations
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.assets.utils import get_or_create_evm_token
 from rotkehlchen.chain.decoding.constants import CPT_GAS
@@ -826,7 +827,7 @@ def test_buffered_liquidity(
 
 
 @pytest.mark.parametrize('join', [True, False])
-@pytest.mark.parametrize('mismatch', [None, 'asset', 'balance', 'unavailable'])
+@pytest.mark.parametrize('mismatch', [None, 'asset', 'balance', 'recipient', 'unavailable'])
 def test_liquidity_settled_from_buffer(
         database,
         ethereum_transaction_decoder,
@@ -838,7 +839,7 @@ def test_liquidity_settled_from_buffer(
     decoder = ethereum_transaction_decoder.decoders['Balancerv3']
     tx = make_ethereum_transaction(tx_hash=make_evm_tx_hash())
     owner = ethereum_accounts[0]
-    user, vault = address_to_bytes32(owner), address_to_bytes32(VAULT_ADDRESS)
+    user = address_to_bytes32(owner)
     pool, wrapper = [get_or_create_evm_token(
         userdb=database, evm_address=make_evm_address(), chain_id=ChainID.ETHEREUM,
         symbol=symbol, name=symbol, decimals=18,
@@ -869,20 +870,23 @@ def test_liquidity_settled_from_buffer(
             *amounts, b''.join(value.to_bytes(16) for value in balances),
         ]),
     )
+    counterparty = make_evm_address() if mismatch == 'recipient' else VAULT_ADDRESS
+    target = address_to_bytes32(counterparty)
     transfer = EvmTxReceiptLog(
         log_index=2 if join else 6, address=usdc.evm_address, data=underlying.to_bytes(32),
-        topics=[ERC20_OR_ERC721_TRANSFER, *((user, vault) if join else (vault, user))],
+        topics=[ERC20_OR_ERC721_TRANSFER, *((user, target) if join else (target, user))],
     )
     events = [make_ethereum_event(
-        index=2, tx_ref=tx.tx_hash, location_label=owner, asset=pool, address=ZERO_ADDRESS,
+        index=index, tx_ref=tx.tx_hash, location_label=wallet, asset=pool, address=ZERO_ADDRESS,
         event_type=HistoryEventType.RECEIVE if join else HistoryEventType.SPEND,
-    )]
+    ) for index, wallet in enumerate((make_evm_address(), owner), start=2)]
     if join:
         events[:0] = [make_ethereum_event(
             index=idx, tx_ref=tx.tx_hash, location_label=owner, asset=asset,
             address=VAULT_ADDRESS, event_type=HistoryEventType.SPEND,
         ) for idx, asset in enumerate((dai, usdc))]
         events[1].amount = FVal('5.25')
+        events[1].address = counterparty
     context = DecoderContext(
         tx_log=liquidity, decoded_events=events, transaction=tx, action_items=[],
         all_logs=[transfer, buffer, liquidity] if join else [liquidity, buffer, transfer],
@@ -905,12 +909,16 @@ def test_liquidity_settled_from_buffer(
         assert all(item.asset != usdc for item in result.action_items)
         if join:
             assert events[1].event_subtype == HistoryEventSubType.NONE
+            assert group_liquidity_pool_operations(events, set())[0].is_complete is False
         return
 
+    assert events[-2].event_subtype == HistoryEventSubType.NONE  # earlier unrelated receipt
     if join:
+        assert group_liquidity_pool_operations(events, set())[0].is_complete is True
         assert [event.event_subtype for event in events] == [
             HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
             HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+            HistoryEventSubType.NONE,
             HistoryEventSubType.RECEIVE_WRAPPED,
         ]
     else:
