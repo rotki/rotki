@@ -42,6 +42,7 @@ from rotkehlchen.history.data_issues.observations import (
     ObservationSource,
     record_wallet_observations,
 )
+from rotkehlchen.history.events.structures.types import HistoryEventType
 from rotkehlchen.inquirer import Inquirer
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.types import (
@@ -151,7 +152,10 @@ NFT_CALLS_CHUNK_SIZE: Final = 100
 # Not filtered by address, since sqlite would then use the index of the address and go through
 # all of its events instead of only the ones of the tokens that match the prefix.
 TOKENS_IN_EVENTS_QUERY: Final = (
-    'SELECT DISTINCT location_label, asset FROM history_events WHERE asset GLOB ? '
+    'SELECT DISTINCT location_label, asset, '
+    f"CASE WHEN type='{HistoryEventType.TRANSFER.serialize()}' THEN "
+    '(SELECT address FROM chain_events_info WHERE identifier=history_events.identifier) END '
+    'FROM history_events WHERE asset GLOB ? '
     "AND NOT EXISTS (SELECT 1 FROM multisettings WHERE name='ignored_asset' "
     'AND value=history_events.asset) ORDER BY asset'
 )
@@ -1105,7 +1109,8 @@ class EvmTokens(ABC):  # noqa: B024
 
         All tokens that an address has events with are checked, and not only the ones with a
         positive balance in the events, since some transfers may be missing. Its
-        `extra_candidates` are checked too.
+        `extra_candidates` are checked too. A transfer between tracked addresses has one
+        event with the sender as its location label and the recipient as its address.
 
         Returns the detected tokens and the result of the balance queries of all addresses.
         """
@@ -1115,23 +1120,24 @@ class EvmTokens(ABC):  # noqa: B024
             chain_id=self.evm_inquirer.chain_id,
             token_type=TokenKind.ERC1155,
         )
-        identifiers: defaultdict[str | None, list[str]] = defaultdict(list)
+        identifiers: defaultdict[str | None, dict[str, None]] = defaultdict(dict)
         with self.db.conn.read_ctx() as cursor:
-            for location_label, identifier in cursor.execute(
+            for location_label, identifier, recipient in cursor.execute(
                 TOKENS_IN_EVENTS_QUERY,
                 (f'{prefix}*',),
             ):
-                identifiers[location_label].append(identifier)
+                identifiers[location_label][identifier] = None
+                if recipient is not None:
+                    identifiers[recipient][identifier] = None
 
         for address in addresses:
             tokens = []
-            for identifier in identifiers[address]:
+            for identifier in (known_ids := identifiers[address]):
                 try:
                     tokens.append(EvmToken(identifier))
                 except (UnknownAsset, WrongAssetType) as e:
                     log.error('Skipping the detection of erc1155 token %s due to %s', identifier, e)  # noqa: E501
 
-            known_ids = {token.identifier for token in tokens}
             tokens.extend(
                 token for token in extra_candidates.get(address, ())
                 if token.token_kind == TokenKind.ERC1155 and token.identifier not in known_ids
