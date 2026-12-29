@@ -41,6 +41,7 @@ from rotkehlchen.assets.utils import (
     token_raw_value_decimals,
 )
 from rotkehlchen.chain.evm.types import string_to_evm_address
+from rotkehlchen.concurrency import TaskCancelledError
 from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.constants.assets import A_DAI, A_USDT
 from rotkehlchen.constants.misc import GLOBALDB_NAME
@@ -60,7 +61,7 @@ from rotkehlchen.history.data_issues.manager import DataIssuesManager
 from rotkehlchen.locations.constants import LOCATION_ETHEREUM
 from rotkehlchen.tasks.assets import autodetect_spam_assets_in_db
 from rotkehlchen.tasks.manager import should_run_periodic_task
-from rotkehlchen.tests.utils.factories import make_evm_address
+from rotkehlchen.tests.utils.factories import make_evm_address, make_solana_address
 from rotkehlchen.types import (
     SPAM_PROTOCOL,
     CacheType,
@@ -1265,6 +1266,47 @@ def test_cached_token_waits_for_profile_insert(database: DBHandler) -> None:
         finally:
             resume.set()
         assert creator.result() == token
+
+
+def test_concurrent_solana_token_discovery(database: DBHandler) -> None:
+    """Another task discovers the token kind while this lookup is waiting for the lock."""
+    address = make_solana_address()
+    lock = database.get_or_create_token_lock
+
+    @contextmanager
+    def finish_discovery() -> Generator[None]:
+        with patch.object(database, 'get_or_create_token_lock', lock):
+            get_or_create_solana_token(database, address, TokenKind.SPL_TOKEN, name='Palm')
+        yield
+
+    with patch.object(database, 'get_or_create_token_lock', finish_discovery()):
+        token = get_or_create_solana_token(database, address)
+    assert token.name == 'Palm'
+
+
+def test_interrupted_token_profile_write(database: DBHandler) -> None:
+    """A cancelled profile transaction must be retried even after another token is created."""
+    with (
+        patch.object(database, 'add_to_ignored_assets', side_effect=TaskCancelledError),
+        pytest.raises(TaskCancelledError),
+    ):
+        get_or_create_evm_token(
+            userdb=database,
+            evm_address=(address := make_evm_address()),
+            chain_id=ChainID.ETHEREUM,
+            name='Palm',
+            symbol='PALM',
+            decimals=18,
+            protocol=SPAM_PROTOCOL,
+        )
+
+    get_or_create_evm_token(database, make_evm_address(), ChainID.ETHEREUM, name='Pine')
+    token = get_or_create_evm_token(database, address, ChainID.ETHEREUM)
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT identifier FROM assets WHERE identifier=?', (token.identifier,),
+        ).fetchone() == (token.identifier,)
+        assert token.identifier in database.get_ignored_asset_ids(cursor)
 
 
 def test_get_or_create_token_concurrent_packaged_recovery(

@@ -41,6 +41,7 @@ from rotkehlchen.constants.assets import (
 from rotkehlchen.constants.resolver import evm_address_to_identifier, solana_address_to_identifier
 from rotkehlchen.errors.asset import UnknownAsset, UnsupportedAsset, WrongAssetType
 from rotkehlchen.errors.misc import (
+    InputError,
     NotERC20Conformant,
     NotERC721Conformant,
     NotSPLConformant,
@@ -523,6 +524,16 @@ def get_or_create_solana_token(
     )
 
 
+def _mirror_new_token(userdb: DBHandler, token: EvmToken | SolanaToken) -> None:
+    """Finish the profile insert under get_or_create_token_lock before allowing cache hits."""
+    with userdb.user_write() as write_cursor:
+        userdb.add_asset_identifiers(write_cursor, [token.identifier])
+        if token.protocol == SPAM_PROTOCOL:
+            userdb.add_to_ignored_assets(write_cursor=write_cursor, asset=token)
+
+    userdb.pending_token_identifiers.remove(token.identifier)
+
+
 @overload
 def _get_or_create_token(
         userdb: DBHandler,
@@ -647,11 +658,18 @@ def _get_or_create_token(
         protocol is None and
         isinstance(cached_token := AssetResolver.assets_cache.get(identifier), token_class) and
         cached_token.name != cached_token.identifier and
-        ((new_id := userdb.pending_token_identifier) is None or cached_token.identifier != new_id)
+        cached_token.identifier not in userdb.pending_token_identifiers
     ):
         return cached_token
 
     with userdb.get_or_create_token_lock:
+        # A concurrent lookup can discover a Solana mint's kind while we wait.
+        if (
+            identifier is None and
+            (discovered := get_solana_token(SolanaAddress(address))) is not None
+        ):
+            identifier = discovered.identifier
+
         if identifier is not None:
             try:  # Attempt to edit the (possibly) existing token using the provided arguments.
                 edit_token_and_clean_cache(
@@ -674,6 +692,8 @@ def _get_or_create_token(
                 else:
                     asset_exists = True
             else:
+                if token.identifier in userdb.pending_token_identifiers:
+                    _mirror_new_token(userdb, token)
                 return token
         else:
             asset_exists = False
@@ -776,16 +796,15 @@ def _get_or_create_token(
                     message_type=WSMessageType.NEW_TOKEN_DETECTED,
                     data=data,
                 )
-            userdb.pending_token_identifier = token.identifier
+            userdb.pending_token_identifiers.add(token.identifier)
             try:
                 GlobalDBHandler.add_asset(token)
-                token = token_class(token.identifier)
-                with userdb.user_write() as write_cursor:
-                    userdb.add_asset_identifiers(write_cursor, [token.identifier])
-                    if is_spam_token:
-                        userdb.add_to_ignored_assets(write_cursor=write_cursor, asset=token)
-            finally:
-                userdb.pending_token_identifier = None
+            except InputError:
+                userdb.pending_token_identifiers.remove(token.identifier)
+                raise
+
+            token = token_class(token.identifier)
+            _mirror_new_token(userdb, token)
 
         if without_decimals:
             with GlobalDBHandler().conn.write_ctx() as write_cursor:
