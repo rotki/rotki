@@ -98,6 +98,8 @@ async function reset(): Promise<void> {
   set(model, transform(String(defaultValue)));
   await flush();
 }
+
+defineExpose({ flush });
 </script>
 
 <template>

@@ -1,6 +1,6 @@
 import type { ActionStatus } from '@/modules/core/common/action';
 import { startPromise } from '@shared/utils';
-import { tryOnScopeDispose } from '@vueuse/core';
+import { tryOnScopeDispose, until } from '@vueuse/core';
 import { get, set } from '@vueuse/shared';
 import { isEqual } from 'es-toolkit';
 import { readonly, type Ref, shallowRef, watch } from 'vue';
@@ -23,12 +23,8 @@ interface UseSettingModelReturn<K extends WritableSettingKey> {
   readonly pending: Readonly<Ref<boolean>>;
   readonly error: Readonly<Ref<string>>;
   readonly success: Readonly<Ref<boolean>>;
-  /**
-   * Persist the current draft now, bypassing the debounce (e.g. a reset-to-default button: set the
-   * draft, then flush). Intended for debounced models: the debounced write the draft change also
-   * scheduled re-checks the source at fire time and no-ops once this immediate write has landed.
-   */
-  readonly flush: () => Promise<void>;
+  /** Wait for any active write, save the latest draft now and report whether it succeeded. */
+  readonly flush: () => Promise<boolean>;
 }
 
 /**
@@ -55,9 +51,10 @@ export function useSettingModel<K extends WritableSettingKey>(
   const error = shallowRef<string>('');
   const success = shallowRef<boolean>(false);
 
-  // Reflect persisted/external changes into the local draft (skip if already equal to avoid a write echo).
+  /** A save echoed through the store must not overwrite edits made while it was in flight. */
+  let submitted: SettingValue<K>;
   watch(source, (value) => {
-    if (!isEqual(value, get(model)))
+    if (!isEqual(value, get(model)) && !(get(pending) && isEqual(value, submitted)))
       set(model, value);
   });
 
@@ -76,6 +73,7 @@ export function useSettingModel<K extends WritableSettingKey>(
     const value = get(model);
     if (isEqual(value, get(source)))
       return;
+    submitted = value;
     set(pending, true);
     set(error, '');
     set(success, false);
@@ -91,7 +89,8 @@ export function useSettingModel<K extends WritableSettingKey>(
     }
   };
 
-  const schedule = debounce > 0 ? useDebounceFn(persist, debounce) : persist;
+  const debounced = debounce > 0 ? useDebounceFn(persist, debounce) : undefined;
+  const schedule = debounced ?? persist;
 
   if (debounce > 0)
     tryOnScopeDispose(onPendingWrite(`setting-model-${++modelSequence}`, persist));
@@ -102,8 +101,15 @@ export function useSettingModel<K extends WritableSettingKey>(
     startPromise(schedule());
   });
 
-  const flush = async (): Promise<void> => {
+  const flush = async (): Promise<boolean> => {
+    debounced?.cancel();
+    if (!get(pending) && isEqual(get(model), get(source)))
+      return true;
+
+    if (get(pending))
+      await until(pending).toBe(false);
     await persist();
+    return get(success);
   };
 
   return {

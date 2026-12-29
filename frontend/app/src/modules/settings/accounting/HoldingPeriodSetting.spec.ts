@@ -1,6 +1,8 @@
-import { shallowMount } from '@vue/test-utils';
+import type { useSettingsWriter } from '@/modules/settings/settings-writer';
+import { RuiTextField } from '@rotki/ui-library';
+import { flushPromises, shallowMount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { nextTick } from 'vue';
 import HoldingPeriodSetting from '@/modules/settings/accounting/HoldingPeriodSetting.vue';
 import TaxFreeSetting from '@/modules/settings/accounting/TaxFreeSetting.vue';
@@ -10,6 +12,14 @@ import SettingSelect from '@/modules/settings/controls/SettingSelect.vue';
 import SettingSwitch from '@/modules/settings/controls/SettingSwitch.vue';
 import { defaultAccountingSettings } from '@/modules/settings/factories';
 import { useSettingsRepo } from '@/modules/settings/settings-repo';
+
+const { beforeLeave, write } = vi.hoisted(() => ({
+  beforeLeave: vi.fn<(guard: () => Promise<boolean>) => void>(),
+  write: vi.fn<ReturnType<typeof useSettingsWriter>['write']>(),
+}));
+
+vi.mock('vue-router', () => ({ onBeforeRouteLeave: beforeLeave }));
+vi.mock('@/modules/settings/settings-writer', () => ({ useSettingsWriter: (): { write: typeof write } => ({ write }) }));
 
 describe('holding period settings', () => {
   it('should prevent conflicting treatments and only show the threshold when enabled', async () => {
@@ -37,5 +47,25 @@ describe('holding period settings', () => {
     expect(field.props('schema')?.safeParse({ value: '1.5' }).success).toBe(false);
     expect(field.props('schema')?.safeParse({ value: '12' }).success).toBe(true);
     expect(period.getComponent(SettingSelect).props()).toMatchObject({ setting: 'holdingPeriodUnit' });
+  });
+
+  it.each([true, false])('should save the length before leaving and allow navigation only on success (%s)', async (success) => {
+    setActivePinia(createPinia());
+    useSettingsRepo().updateAccounting({ ...defaultAccountingSettings(), holdingPeriodEnabled: true });
+    write.mockResolvedValueOnce(success ? { success } : { message: 'Save failed', success });
+    const wrapper = shallowMount(HoldingPeriodSetting, {
+      global: { stubs: { SettingNumber: false } },
+    });
+    const input = wrapper.getComponent(RuiTextField);
+    input.vm.$emit('update:model-value', '12');
+    await nextTick();
+    expect(write).not.toHaveBeenCalled();
+    expect(beforeLeave).toHaveBeenCalledOnce();
+    const [leave] = beforeLeave.mock.calls[0];
+    const navigation = leave();
+    await flushPromises();
+    expect(await navigation).toBe(success);
+    expect(write).toHaveBeenCalledExactlyOnceWith('holdingPeriodLength', 12);
+    expect(input.props('errorMessages')).toEqual(success ? [] : 'settings.not_saved: Save failed');
   });
 });

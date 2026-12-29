@@ -1,6 +1,8 @@
 <script setup lang="ts">
-import { computed } from 'vue';
+import { get } from '@vueuse/shared';
+import { computed, useTemplateRef } from 'vue';
 import { useI18n } from 'vue-i18n';
+import { onBeforeRouteLeave } from 'vue-router';
 import { z } from 'zod';
 import SettingNumber from '@/modules/settings/controls/SettingNumber.vue';
 import SettingSelect from '@/modules/settings/controls/SettingSelect.vue';
@@ -8,6 +10,7 @@ import SettingSwitch from '@/modules/settings/controls/SettingSwitch.vue';
 import { useSetting } from '@/modules/settings/use-setting';
 
 const { t } = useI18n({ useScope: 'global' });
+const lengthField = useTemplateRef('lengthField');
 const enabled = useSetting('holdingPeriodEnabled');
 const taxfree = useSetting('taxfreeAfterPeriod');
 
@@ -22,6 +25,8 @@ const schema = computed<z.ZodType>(() => z.object({
     message: t('accounting_settings.trade.holding_period.invalid'),
   }),
 }));
+
+onBeforeRouteLeave(async () => await get(lengthField)?.flush() ?? true);
 </script>
 
 <template>
@@ -43,6 +48,7 @@ const schema = computed<z.ZodType>(() => z.object({
       class="grid gap-3 sm:grid-cols-2"
     >
       <SettingNumber
+        ref="lengthField"
         setting="holdingPeriodLength"
         data-testid="holding-period-length"
         :label="t('accounting_settings.trade.holding_period.length')"
