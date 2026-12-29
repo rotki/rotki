@@ -2,7 +2,7 @@ import type { SpamPredictionToken } from '@/modules/assets/api/use-asset-spam-pr
 import { get } from '@vueuse/shared';
 import { computed, type ComputedRef, type MaybeRefOrGetter, toValue, watch } from 'vue';
 import { liveSessionKey, onSessionCleared } from '@/modules/core/session/session-lifecycle';
-import { isErc20TokenIdentifier, type SpamAssessment, useSpamAssessments } from './use-spam-assessments';
+import { isErc20TokenIdentifier, type SpamAssessment, spamAssessmentRevision, useSpamAssessments } from './use-spam-assessments';
 import { type SpamMarker, useSpamMarker } from './use-spam-marker';
 import { useSpamTokenTrust } from './use-spam-token-trust';
 
@@ -38,11 +38,11 @@ interface UseAssetSpamEstimatesReturn {
  * that lands after logout is never read by the next login. Unavailable outcomes are left out so a
  * later mount can retry them.
  */
-const settled = new Map<string, { session: number | undefined; assessment: SpamAssessment }>();
+const settled = new Map<string, { session: number | undefined; revision: number; assessment: SpamAssessment }>();
 
 function settledFor(identifier: string, session: number | undefined): SpamAssessment | undefined {
   const entry = settled.get(identifier);
-  return entry && entry.session === session ? entry.assessment : undefined;
+  return entry && entry.session === session && entry.revision === spamAssessmentRevision(identifier) ? entry.assessment : undefined;
 }
 
 /**
@@ -52,7 +52,7 @@ function settledFor(identifier: string, session: number | undefined): SpamAssess
  * Only ERC-20 tokens are sent, and they go through `useTokensToAssess`, so curated, whitelisted
  * and already-marked tokens are skipped and nothing is sent until their metadata has loaded. In a
  * balance list that leaves the uncurated tokens, which is where spam hides. Each token is asked
- * about once per session, across every caller.
+ * about once per session across every caller, unless the user edits its metadata.
  */
 export function useAssetSpamEstimates(identifiers: MaybeRefOrGetter<readonly string[]>): UseAssetSpamEstimatesReturn {
   const { isMarkedAsSpam, isTrustedForSpamDisplay, useTokensToAssess } = useSpamTokenTrust();
@@ -75,7 +75,7 @@ export function useAssetSpamEstimates(identifiers: MaybeRefOrGetter<readonly str
   watch(assessments, (current) => {
     for (const [id, assessment] of Object.entries(current)) {
       if (assessment.status === 'ready' || assessment.status === 'unsupported')
-        settled.set(id, { assessment, session: get(session) });
+        settled.set(id, { assessment, revision: spamAssessmentRevision(id), session: get(session) });
     }
   }, { immediate: true });
 

@@ -6,6 +6,7 @@ import { get, set } from '@vueuse/shared';
 import { storeToRefs } from 'pinia';
 import { useI18n } from 'vue-i18n';
 import { useAssetInfoApi } from '@/modules/assets/api/use-asset-info-api';
+import { invalidateSpamAssessment } from '@/modules/assets/spam/use-spam-assessments';
 import { useAssetInfoCacheStore } from '@/modules/assets/use-asset-info-cache-store';
 import { getErrorMessage } from '@/modules/core/common/logging/error-handling';
 import { logger } from '@/modules/core/common/logging/logging';
@@ -116,7 +117,10 @@ export const useAssetInfoCache = createSharedComposable((): UseAssetInfoCacheRet
 
   return {
     cache,
-    deleteCacheKey,
+    deleteCacheKey(key: string): void {
+      deleteCacheKey(key);
+      invalidateSpamAssessment(key);
+    },
     fetchedAssetCollections,
     getAssetMappingHandler,
     getIsPending,
