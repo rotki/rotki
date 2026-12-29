@@ -173,6 +173,8 @@ class Lot(AssetAcquisitionEvent):
     # Transfers can split an acquisition into lots with different unit costs.
     # Only use their arrival order when both heap priority and timestamp tie.
     arrival: int = 0
+    # A transfer may be priced at arrival without revealing the original acquisition date.
+    acquisition_date_known: bool = True
 
     def __lt__(self, other: Any) -> bool:
         if isinstance(other, Lot) and self.timestamp == other.timestamp:
@@ -195,15 +197,23 @@ class Lot(AssetAcquisitionEvent):
             state.append(self.receipt_id)
         if self.arrival or self.receipt_id is not None:
             state.append(self.arrival)
+        if not self.acquisition_date_known or self.basis_source == BasisSource.ZERO_COST:
+            state.append(self.acquisition_date_known)
         return state
 
     @classmethod
     def from_state(cls, state: list[str | int]) -> Lot:
         lot_id, timestamp, index, amount, remaining_amount, rate, *extra = state
+        # Read the optional date flag before the arrival since bool is a subclass of int.
+        date_known = (
+            bool(extra.pop()) if extra and isinstance(extra[-1], bool)
+            else not extra or extra[0] != BasisSource.ZERO_COST
+        )
         # A receipt id is always followed by an arrival, including zero for HIFO and ACB.
         arrival = int(extra.pop()) if extra and isinstance(extra[-1], int) else 0
         lot = cls(
             arrival=arrival,
+            acquisition_date_known=date_known,
             amount=FVal(amount),
             timestamp=Timestamp(int(timestamp)),
             rate=Price(FVal(rate)),
@@ -232,6 +242,8 @@ class ConsumedLot(NamedTuple):
         }
         if self.lot.basis_source is not None:
             result['basis_source'] = self.lot.basis_source.value
+        if not self.lot.acquisition_date_known or self.lot.basis_source == BasisSource.ZERO_COST:
+            result['acquisition_date_known'] = self.lot.acquisition_date_known
         return result
 
 
@@ -509,6 +521,7 @@ class BucketLots[K: Hashable]:
             order: int | None = None,
             basis_source: BasisSource | None = None,
             receipt_id: int | None = None,
+            acquisition_date_known: bool = True,
     ) -> None:
         """Add a new lot to the bucket, at `order` if given or after every lot added before it."""
         bucket = self.pool_key(bucket)
@@ -530,6 +543,7 @@ class BucketLots[K: Hashable]:
             arrival=arrival,
             lot_id=lot_id,
             basis_source=basis_source,
+            acquisition_date_known=acquisition_date_known,
             receipt_id=receipt_id,
         )
         self._add_lot(self._for_write(bucket), lot)
@@ -781,6 +795,7 @@ class BucketLots[K: Hashable]:
                 lot_id=entry.lot.lot_id,
                 arrival=first + offset if first else 0,
                 basis_source=entry.lot.basis_source,
+                acquisition_date_known=entry.lot.acquisition_date_known,
                 receipt_id=receipt_id,
             ))
 

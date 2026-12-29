@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, Unpack, cast,
 
 from sqlcipher3 import dbapi2 as sqlcipher
 
+from rotkehlchen.accounting.cost_basis.lots import BasisSource, CostBasisDirection
 from rotkehlchen.accounting.structures.balance import (
     Balance,
     BalanceSheet,
@@ -959,11 +960,12 @@ class DBHandler:
         """
 
         with self.conn.write_ctx() as write_cursor:
-            version, aave_checked = self.get_static_caches(
+            version, aave_checked, dates_checked = self.get_static_caches(
                 cursor=write_cursor,
                 names=(
                     DBCacheStatic.COST_BASIS_CALCULATION_VERSION,
                     DBCacheStatic.AAVE_V2_SUPPLY_MIGRATION_TS,
+                    DBCacheStatic.LOT_DATES_MIGRATION_TS,
                 ),
             )
             # Before the setting existed all results were per-wallet, even though the
@@ -975,10 +977,10 @@ class DBHandler:
             if write_cursor.rowcount == 0 and version == str(COST_BASIS_CALCULATION_VERSION):
                 # Pre-release version 1 also covered passes without Aave V2 reserve tracking.
                 # Unchanged history never reaches the checkpoint compatibility check.
-                if aave_checked is not None:
+                if aave_checked is not None and dates_checked is not None:
                     return
 
-                needs_rebuild = write_cursor.execute(
+                needs_rebuild = aave_checked is None and write_cursor.execute(
                     'SELECT 1 FROM chain_events_info c JOIN history_events h USING(identifier) '
                     'JOIN event_cost_basis b ON b.event_identifier=h.identifier '
                     'WHERE c.counterparty=? AND h.type=? AND h.subtype=? LIMIT 1',
@@ -1008,11 +1010,37 @@ class DBHandler:
 
             if needs_rebuild:
                 self.wipe_cost_basis(write_cursor)
-            self.set_static_cache(
-                write_cursor=write_cursor,
-                name=DBCacheStatic.AAVE_V2_SUPPLY_MIGRATION_TS,
-                value=ts_now(),
-            )
+            if aave_checked is None:
+                self.set_static_cache(
+                    write_cursor=write_cursor,
+                    name=DBCacheStatic.AAVE_V2_SUPPLY_MIGRATION_TS,
+                    value=ts_now(),
+                )
+            if dates_checked is None:
+                # Earlier passes priced standalone deposits at arrival and gave unpriced
+                # exit rewards the same provenance as missing principal. Replay only from
+                # the first affected receipt, including when restoring an older backup.
+                if not needs_rebuild and (earliest := write_cursor.execute(
+                    'SELECT MIN(h.timestamp) FROM history_events h '
+                    'JOIN event_cost_basis b ON b.event_identifier=h.identifier '
+                    'WHERE b.direction=? AND ('
+                    '(h.entry_type=? AND b.basis_source!=?) OR '
+                    '(h.entry_type=? AND b.basis_source=?))',
+                    (
+                        CostBasisDirection.RECEIVE.value,
+                        HistoryBaseEntryType.ASSET_MOVEMENT_EVENT.serialize_for_db(),
+                        BasisSource.TRANSFER_IN.value,
+                        HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT.serialize_for_db(),
+                        BasisSource.ZERO_COST.value,
+                    ),
+                ).fetchone()[0]) is not None:
+                    mark_stale_from_ts(write_cursor, earliest, include_balances=False)
+
+                self.set_static_cache(
+                    write_cursor=write_cursor,
+                    name=DBCacheStatic.LOT_DATES_MIGRATION_TS,
+                    value=ts_now(),
+                )
 
     def set_settings(self, write_cursor: DBCursor, settings: ModifiableDBSettings) -> None:
         # Compared to the stored value, not CachedSettings, which may not describe this DB yet,
@@ -1213,6 +1241,7 @@ class DBHandler:
                 DBCacheStatic.LAST_MONERIUM_QUERY_TS,
                 DBCacheStatic.LAST_AAVE_V3_ASSETS_UPDATE,
                 DBCacheStatic.AAVE_V2_SUPPLY_MIGRATION_TS,
+                DBCacheStatic.LOT_DATES_MIGRATION_TS,
                 DBCacheStatic.LAST_DELETE_PAST_CALENDAR_EVENTS,
                 DBCacheStatic.LAST_CREATE_REMINDER_CHECK_TS,
                 DBCacheStatic.LAST_GRAPH_DELEGATIONS_CHECK_TS,

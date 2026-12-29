@@ -115,6 +115,8 @@ class DBCacheStatic(Enum):
     COST_BASIS_CALCULATION_VERSION: Final = 'cost_basis_calculation_version'
     # Recheck profiles predating the stored Aave V2 withdrawal principal and interest split.
     AAVE_V2_SUPPLY_MIGRATION_TS: Final = 'aave_v2_supply_split_migration_ts'
+    # When existing receipts were checked for missing acquisition-date provenance.
+    LOT_DATES_MIGRATION_TS: Final = 'lot_dates_migration_ts'
     # Serialized `single_exchange_labels` map used during the last cost basis pass.
     # A change forces a full rebuild so previously merged or split NULL-labeled exchange rows
     # stay equivalent to a cold rebuild.

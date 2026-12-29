@@ -375,6 +375,69 @@ def test_holding_period_report(
         assert restored[kind] == original[kind]
 
 
+def test_holding_period_unmatched_deposit(database: DBHandler, tmp_path: Path) -> None:
+    """An exchange deposit with a market price has no acquisition date until matched."""
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    deposit, = asset_movement(
+        at=JAN_10_2024, location=LOCATION_KRAKEN, location_label='kraken',
+        subtype=HistoryEventSubType.RECEIVE, asset=A_ETH, amount='1',
+    )
+    _run_usd_cost_basis(
+        database, [deposit], {(A_ETH, JAN_10_2024): '1000'}, taxfree_after_period=-1,
+    )
+    sale, = run_cost_basis(
+        database, [history_event(
+            at=MAR_20_2024, location=LOCATION_KRAKEN, location_label='kraken',
+            event_type=HistoryEventType.SPEND, amount='1',
+        )], price_map={(A_ETH, MAR_20_2024): '3000'}, holding_period_enabled=True,
+    )
+    query = HistoryEventFilterQuery.make(identifiers=[sale])
+    term, = query_pnl_report_summary(database, query)['breakdowns']['by_holding_period']
+    assert (term['key'], term['realized_pnl']) == ('unclassified', '2000')
+    lots = query_events_cost_basis(database, [sale])['entries'][str(sale)][0]['lots']
+    assert lots[0]['holding_period'] == 'unclassified'
+    files = {PnlExportFile.LOT_DISPOSALS, PnlExportFile.PNL_EVENTS}
+    parsed = _export_and_parse(database, tmp_path, files, filter_query=query)
+    assert parsed[PnlExportFile.LOT_DISPOSALS][1][0]['holding_period'] == 'unclassified'
+    assert parsed[PnlExportFile.PNL_EVENTS][1][0]['unclassified_gain_usd'] == '2000'
+
+
+@pytest.mark.parametrize('deposit', [True, False])
+def test_holding_period_legacy_receipts(database: DBHandler, deposit: bool) -> None:
+    """Only legacy deposits and unpriced exit rewards need a one-time replay."""
+    database.invalidate_outdated_cost_basis()
+    if deposit:
+        _run_usd_cost_basis(database, [
+            make_evm_event(JAN_01_2024, HistoryEventType.RECEIVE),
+            *asset_movement(
+                at=JAN_10_2024, location=LOCATION_KRAKEN, location_label='kraken',
+                subtype=HistoryEventSubType.RECEIVE, asset=A_ETH, amount='1',
+            ),
+        ], {(A_ETH, JAN_01_2024): '900', (A_ETH, JAN_10_2024): '1000'})
+        expected = JAN_10_2024
+    else:
+        _run_eth2_exit(database, deposit_amount='32', exit_amount='33', exit_price=None)
+        expected = FEB_15_2024
+
+    with database.user_write() as cursor:
+        cursor.execute(
+            'DELETE FROM key_value_cache WHERE name=?',
+            (DBCacheStatic.LOT_DATES_MIGRATION_TS.value,),
+        )
+    database.invalidate_outdated_cost_basis()
+    with database.user_write() as cursor:
+        assert database.get_static_cache(
+            cursor, DBCacheStatic.STALE_COST_BASIS_FROM_TS,
+        ) == str(expected * 1000)
+        cursor.execute(
+            'DELETE FROM key_value_cache WHERE name=?',
+            (DBCacheStatic.STALE_COST_BASIS_FROM_TS.value,),
+        )
+    database.invalidate_outdated_cost_basis()
+    with database.conn.read_ctx() as cursor:
+        assert database.get_static_cache(cursor, DBCacheStatic.STALE_COST_BASIS_FROM_TS) is None
+
+
 def test_holding_period_capital_component(database: DBHandler, tmp_path: Path) -> None:
     """Only the disposal component of a fee contributes, even when the fee is expensed."""
     add_accounting_rule(database, HistoryEventType.RECEIVE)
@@ -491,6 +554,7 @@ def _run_eth2_exit(
         exit_price: str | None,
         taxable_after_withdrawal: bool = True,
         validator_index: int = 42,
+        **settings: Any,
 ) -> list[int]:
     _setup_eth2_validator(database, validator_index=validator_index)
     events: list[Any] = []
@@ -522,6 +586,7 @@ def _run_eth2_exit(
             (A_ETH, FEB_15_2024): exit_price,
         },
         eth_staking_taxable_after_withdrawal_enabled=taxable_after_withdrawal,
+        **settings,
     )
 
 
@@ -2138,8 +2203,9 @@ def test_provisional_exit_reward(database: DBHandler, tmp_path: Path, covered: b
     add_accounting_rule(database, HistoryEventType.SPEND)
     *_, exit_id = _run_eth2_exit(
         database, deposit_amount='32' if covered else '0', exit_amount='33', exit_price=None,
+        taxfree_after_period=-1, holding_period_enabled=True,
     )
-    run_cost_basis(
+    sale_id, = run_cost_basis(
         database, [make_evm_event(MAR_20_2024, HistoryEventType.SPEND, amount='33')],
         price_map={(A_ETH, MAR_20_2024): '3000'},
     )
@@ -2155,6 +2221,13 @@ def test_provisional_exit_reward(database: DBHandler, tmp_path: Path, covered: b
     assert [row['basis_status'] for row in lots] == (
         ['', 'provisional'] if covered else ['provisional_shared', 'provisional_shared']
     )
+    # The unpriced reward has a known acquisition date even when it shares its
+    # ID and zero basis with the missing principal.
+    expected = ['short_term' if covered else 'unclassified', 'short_term']
+    assert [row['holding_period'] for row in lots] == expected
+    detail = query_events_cost_basis(database, [sale_id])['entries'][str(sale_id)][0]['lots']
+    assert [row['holding_period'] for row in detail] == expected
+    assert sale['short_term_gain_usd'] == ('67000' if covered else '3000')
 
 
 def test_zero_cost_acquisition_surfaces_acquired_basis_source_and_data_issue(

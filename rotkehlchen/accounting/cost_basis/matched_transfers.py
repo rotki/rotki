@@ -1494,6 +1494,7 @@ class MatchedTransferState:
                     timestamp=ts_ms_to_sec(event.timestamp),
                     order=self._host.next_lot_order(),
                     basis_source=BasisSource.ZERO_COST,
+                    acquisition_date_known=False,
                 )
         else:
             moved, lot_ids, basis = self._host.move_lots(

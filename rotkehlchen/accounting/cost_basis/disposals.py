@@ -32,10 +32,12 @@ class HoldingPeriod(NamedTuple):
     def classify(self, lot: dict[str, Any] | None, timestamp_ms: int) -> HoldingTerm:
         """Compare UTC calendar dates, including the anniversary in the short term.
 
-        A zero-cost placeholder can be the arrival of a transfer with missing history.
-        Its timestamp cannot establish the acquisition date.
+        A transfer's arrival can be priced without establishing the acquisition date.
+        Older rows only marked uncovered transfers through their zero-cost source.
         """
-        if lot is None or lot.get('basis_source') == BasisSource.ZERO_COST:
+        if lot is None or not lot.get(
+            'acquisition_date_known', lot.get('basis_source') != BasisSource.ZERO_COST,
+        ):
             return HoldingTerm.UNKNOWN
         try:
             acquired = datetime.fromtimestamp(lot['acquired_at'], UTC).date()

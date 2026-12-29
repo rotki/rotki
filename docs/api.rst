@@ -14373,8 +14373,9 @@ PnL report summary of history events
       first UTC date after the configured anniversary. For example, a February 29 purchase
       becomes long-term on March 1 the following year with a one-year threshold.
       Average cost uses the matched acquisition dates and pooled unit cost. Uncovered
-      amounts and lots with unreliable dates, including zero-cost placeholders, appear
-      under ``unclassified``. Only groups with disposals appear. A single event can
+      amounts, unmatched exchange deposits and transfer lots without an original
+      acquisition date appear under ``unclassified``. A missing acquisition price alone
+      does not invalidate a known date. Only groups with disposals appear. A single event can
       contribute to several groups. These figures exclude income and expense deductions
       but include gains on assets disposed of to pay fees. The report's ``settings``
       includes all three holding period settings when enabled.
