@@ -51,6 +51,7 @@ def _add_pending_transaction(
         l1_fee: int | None = None,
         account: ChecksumEvmAddress | None = None,
         timestamp: Timestamp | None = None,
+        block_number: int = 106757395,
 ) -> tuple[EVMTxHash, ChecksumEvmAddress]:
     tx_hash = make_evm_tx_hash()
     account = account if account is not None else make_evm_address()
@@ -61,7 +62,7 @@ def _add_pending_transaction(
                 tx_hash=tx_hash,
                 chain_id=ChainID.OPTIMISM,
                 timestamp=Timestamp(1689113567) if timestamp is None else timestamp,
-                block_number=106757395,
+                block_number=block_number,
                 from_address=account,
                 to_address=make_evm_address(),
                 value=0,
@@ -77,7 +78,8 @@ def _add_pending_transaction(
     return tx_hash, account
 
 
-@pytest.mark.vcr(filter_query_parameters=['apikey'])
+@pytest.mark.vcr(match_on=['etherscan_matcher', 'rpc_body_matcher'])
+@pytest.mark.usefixtures('individual_receipt_queries')
 @pytest.mark.parametrize('optimism_accounts', [['0xd6Ade875eEC93a7aAb7EfB7DBF13d1457443f95B']])
 @pytest.mark.parametrize('optimism_manager_connect_at_start', [(OPTIMISM_MAINNET_NODE,)])
 def test_query_transactions_no_fee(optimism_transactions, optimism_accounts):
@@ -677,6 +679,31 @@ def test_l1_fee_transaction_upsert(
         ).fetchone() == (expected_fee,)
 
 
+def test_sync_pre_bedrock_uses_official_receipt_lookup(
+        optimism_transactions: OptimismTransactions,
+) -> None:
+    tx_hash, _ = _add_pending_transaction(
+        optimism_transactions, timestamp=Timestamp(OP_BEDROCK_UPGRADE - 1),
+        block_number=OP_BEDROCK_BLOCK - 1,
+    )
+    with optimism_transactions.database.conn.read_ctx() as cursor:
+        tx = optimism_transactions.dbevmtx.get_transactions(
+            cursor, EvmTransactionsFilterQuery.make(tx_hash=tx_hash, chain_id=ChainID.OPTIMISM),
+        )[0]
+    receipt: dict[str, Any] = {
+        'transactionHash': str(tx_hash), 'contractAddress': None, 'logs': [], 'l1Fee': 123,
+        'gasUsed': 21000,
+    }
+    inquirer = optimism_transactions.evm_inquirer
+    with (
+        patch.object(inquirer, 'get_transaction_receipts', side_effect=AssertionError),
+        patch.object(inquirer, 'get_transactions_by_hash', return_value=[(tx, receipt)]) as full,
+    ):
+        optimism_transactions._batch_ensure_evm_txns_in_db([tx_hash], relevant_address=None)
+
+    full.assert_called_once_with(tx_hashes=[tx_hash])
+
+
 @pytest.mark.parametrize(('saved_fee', 'receipt_fee', 'fallback_fee', 'expected_fee', 'fallback_calls'), [  # noqa: E501
     (None, 123, None, '123', 0),
     (None, 0, None, '0', 0),
@@ -685,9 +712,11 @@ def test_l1_fee_transaction_upsert(
     (789, None, None, '789', 0),
     (789, 0, None, '789', 0),
     (None, None, None, None, 1),
-    (0, None, None, '0', 0),
+    (0, None, 456, '0', 0),
 ])
+@pytest.mark.parametrize('during_sync', [False, True])
 def test_receipt_batch_resolves_l1_fee(
+        during_sync: bool,
         optimism_transactions: OptimismTransactions,
         saved_fee: int | None,
         receipt_fee: int | str | None,
@@ -698,6 +727,7 @@ def test_receipt_batch_resolves_l1_fee(
     tx_hash, account = _add_pending_transaction(optimism_transactions, saved_fee)
     receipt: dict[str, Any] = {
         'transactionHash': str(tx_hash),
+        'gasUsed': 21000,
         'contractAddress': None,
         'status': 1,
         'type': 0,
@@ -707,12 +737,18 @@ def test_receipt_batch_resolves_l1_fee(
         receipt['l1Fee'] = receipt_fee
 
     with (
+        patch.object(optimism_transactions.evm_inquirer, 'get_transactions_by_hash', side_effect=AssertionError),  # noqa: E501
         patch.object(optimism_transactions.evm_inquirer, 'get_transaction_receipts', return_value=[receipt]) as batch_query,  # noqa: E501
         patch.object(optimism_transactions.evm_inquirer, 'maybe_get_l1_fees', return_value=fallback_fee) as indexer_fee_query,  # noqa: E501
     ):
-        optimism_transactions.get_receipts_for_transactions_missing_them()
+        if during_sync:
+            optimism_transactions._batch_ensure_evm_txns_in_db([tx_hash], relevant_address=None)
+        else:
+            optimism_transactions.get_receipts_for_transactions_missing_them()
 
     batch_query.assert_called_once_with(tx_hashes=[tx_hash])
+    if during_sync and saved_fee == 0 and receipt_fee is None:
+        expected_fee, fallback_calls = '456', 1
     assert indexer_fee_query.call_count == fallback_calls
     if fallback_calls:
         indexer_fee_query.assert_called_once_with(

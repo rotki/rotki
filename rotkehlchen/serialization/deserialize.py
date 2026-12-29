@@ -703,6 +703,7 @@ def deserialize_evm_transaction(
 
             return EvmInternalTransaction(
                 parent_tx_hash=tx_hash,
+                listing_timestamp=timestamp,
                 chain_id=chain_id,
                 trace_id=trace_id,
                 from_address=from_address,
@@ -717,9 +718,12 @@ def deserialize_evm_transaction(
             gas_price = read_integer(data=data, key='gasPrice', api=source)
         except (DeserializationError, KeyError):
             gas_price = None
+        if isinstance(gas_price, bool):
+            gas_price = None
 
         input_data = read_hash(data, 'input', source)
-        if 'gasUsed' not in data or gas_price is None:  # some etherscan APIs may have this
+        needs_gas_used = 'gasUsed' not in data or isinstance(data['gasUsed'], bool)
+        if needs_gas_used or gas_price is None:
             if raw_receipt_data is None:
                 if evm_inquirer is not None:
                     raw_receipt_data = _get_transaction_receipt(
@@ -746,10 +750,12 @@ def deserialize_evm_transaction(
             if gas_price is None or chain_id in ARBITRUM_NITRO_CHAIN_IDS:
                 gas_price = read_integer(raw_receipt_data, 'effectiveGasPrice', source)  # type: ignore[arg-type]  # receipt will be present.
 
-        if 'gasUsed' not in data:
+        if needs_gas_used:
             gas_used = read_integer(raw_receipt_data, 'gasUsed', source)  # type: ignore[arg-type]  # receipt will be present.
         else:
             gas_used = read_integer(data, 'gasUsed', source)
+        if isinstance(gas_used, bool) or isinstance(gas_price, bool):
+            raise DeserializationError(f'Invalid boolean gas usage or price for {tx_hash!s}')
         nonce = read_integer(data, 'nonce', source)
 
         if chain_id in L2_CHAINIDS_WITH_L1_FEES:

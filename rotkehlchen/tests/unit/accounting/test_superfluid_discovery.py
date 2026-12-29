@@ -29,7 +29,54 @@ from rotkehlchen.tests.utils.factories import make_ethereum_transaction
 from rotkehlchen.types import ChainID, Price, SupportedBlockchain, Timestamp
 
 if TYPE_CHECKING:
+    from rotkehlchen.chain.arbitrum_one.transactions import ArbitrumOneTransactions
     from rotkehlchen.db.dbhandler import DBHandler
+
+
+@pytest.mark.parametrize('arbitrum_one_accounts', [[TEST_ADDR2]])
+@pytest.mark.parametrize('cached', [True, False])
+def test_stale_flow_parent_does_not_advance_coverage(
+        database: DBHandler,
+        arbitrum_one_transactions: ArbitrumOneTransactions,
+        cached: bool,
+) -> None:
+    token = _setup(database, synthetic=True)
+    start, opening = _flow(token, 1700000055, '1')
+    block, end = 100, 200
+    log = dict(
+        opening['logs'][0], blockNumber=block, logIndex=0, transactionHash=str(start.tx_ref),
+    )
+    parent = replace(
+        make_ethereum_transaction(start.tx_ref, Timestamp(1700000055)),
+        chain_id=ChainID.ARBITRUM_ONE, block_number=block,
+    )
+    with database.user_write() as cursor:
+        DBHistoryEvents(database).add_history_event(cursor, start)
+        arbitrum_one_transactions.dbevmtx.add_transactions(cursor, [parent], TEST_ADDR2)
+
+    inquirer = arbitrum_one_transactions.evm_inquirer
+    if cached:
+        inquirer.block_to_timestamp_cache.add(block, parent.timestamp)
+
+    receipt = {
+        'transactionHash': str(start.tx_ref), 'blockNumber': block, 'gasUsed': 1,
+        'effectiveGasPrice': 1, 'contractAddress': None, 'logs': [log],
+    }
+    with (
+        patch.object(inquirer, 'get_block_by_number', side_effect=lambda num, **kwargs: {
+            'timestamp': {block: 1700000000, end: 1700000100}[num],
+        }) as get_block,
+        patch.object(inquirer, 'get_logs', side_effect=[[], [log]]),
+        patch.object(inquirer, 'get_transaction_receipts', return_value=[receipt]),
+        patch.object(inquirer, 'get_transactions_by_hash', side_effect=AssertionError),
+    ):
+        assert not discover_flows(arbitrum_one_transactions, TEST_ADDR2, end)
+
+    assert {call.kwargs['num'] for call in get_block.call_args_list} == {block, end}
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT 1 FROM key_value_cache WHERE name GLOB ?', (COVERAGE_PREFIX + '*',),
+        ).fetchone() is None
 
 
 @pytest.mark.parametrize('arbitrum_one_accounts', [[TEST_ADDR2]])
@@ -60,11 +107,13 @@ def test_discovery_imports_missing_start(database: DBHandler) -> None:
         transactions.dbevmtx.add_or_ignore_receipt_data(cursor, ChainID.ARBITRUM_ONE, receipt)
         history.add_history_event(cursor, stop)
 
-    inquirer.get_block_timestamp.return_value = closing['timestamp']
+    block_times = {point['block']: point['timestamp'] for point in (opening, closing)}
+    inquirer.get_block_timestamp.side_effect = lambda block, **kwargs: block_times[block]
     inquirer.get_logs.side_effect = [[], logs]
     with patch.object(transactions, 'fetch_transaction_batch', return_value=fetched) as fetch:
         assert discover_flows(transactions, TEST_ADDR2, closing['block'])
         fetch.assert_called_once_with([start.tx_ref])
+    assert inquirer.get_block_timestamp.call_count == 2
 
     with database.user_write() as cursor:
         assert cursor.execute('SELECT COUNT(*) FROM evmtx_receipts').fetchone()[0] == 2

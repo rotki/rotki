@@ -114,7 +114,8 @@ def _index(
     transactions = Mock(database=database)
     inquirer = transactions.evm_inquirer
     inquirer.chain_id = ChainID.ARBITRUM_ONE
-    inquirer.get_block_timestamp.return_value = points[-1]['timestamp']
+    block_times = {point['block']: point['timestamp'] for point in points}
+    inquirer.get_block_timestamp.side_effect = lambda block, **kwargs: block_times[block]
     logs = [
         dict(raw, blockNumber=p['block'], logIndex=raw['index'], transactionHash=raw['tx'])
         for p in points for raw in p['logs'] if raw['topics'][0] == '0x' + FLOW_UPDATED_TOPIC.hex()
@@ -633,7 +634,7 @@ def test_stream_discovery_failure(database: DBHandler) -> None:
     transactions = _index(database, TEST_ADDR2, [opening, boundary])
     _replay(database)
     inquirer = transactions.evm_inquirer
-    inquirer.get_block_timestamp.return_value = 1700000020
+    inquirer.get_block_timestamp.side_effect = [1700000020]
     inquirer.get_logs.side_effect = [[], RemoteError('scan failed', cause=FailureCause.NETWORK)]
     assert not discover_flows(transactions, TEST_ADDR2, 1700000020)
     _replay(database)

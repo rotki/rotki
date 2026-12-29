@@ -248,7 +248,8 @@ def test_execution_failure(ethereum_inquirer, ethereum_accounts):
     ]
 
 
-@pytest.mark.vcr(filter_query_parameters=['apikey'])
+@pytest.mark.vcr(match_on=['etherscan_matcher', 'rpc_body_matcher'])
+@pytest.mark.usefixtures('individual_receipt_queries')
 @pytest.mark.parametrize('base_manager_connect_at_start', [(
     WeightedNode(
         node_info=NodeName(
