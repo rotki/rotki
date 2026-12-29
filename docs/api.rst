@@ -12070,6 +12070,7 @@ Querying  NFTs
                   "address": "0x31385d3520bCED94f77AaE104b406994D8F2168C",
                   "name": "BASTARD GAN PUNKS V2"
                 },
+                "metadata_status": "fetched",
                 "blocked_domain": null
               }
             ]
@@ -12106,6 +12107,7 @@ Querying  NFTs
    :resjson string name: [ Optional] The name of the NFT. Can be Null.
    :resjson string external_link: Always null, since the creator of the NFT chooses it and it can lead to a scam.
    :resjson string permalink: A link to the NFT in etherscan.
+   :resjson string metadata_status: ``fetched``, ``failed``, ``missing``, ``blocked`` or null if unqueried. Failed requests retry after one hour and then two hours. After three consecutive failures or a missing result, only an explicit retry can fetch the metadata again. Setting ``ignore_cache`` does not bypass this policy.
    :resjson string blocked_domain: [Optional]. The domain that has the metadata of the NFT, if the settings don't allow to contact it. Null otherwise.
    :resjson string price_in_asset: The last known price of the NFT in `price_asset`. Can be zero.
    :resjson string price_asset: The identifier of the asset used for `price_in_asset`.
@@ -12118,6 +12120,23 @@ Querying  NFTs
    :statuscode 401: User is not logged in.
    :statuscode 409: nft module is not activated.
    :statuscode 500: Internal rotki error
+
+
+Retry NFT metadata
+==================
+
+.. http:post:: /api/(version)/nfts/metadata
+
+   Retry metadata for a single NFT held by a queried account. Domain permissions still apply.
+   A successful fetch resets the failure count. ERC1155 owners share the token's metadata.
+
+   :reqjson string identifier: The ``token_identifier`` from the NFT gallery.
+   :reqjson bool async_query: Optional. Set to true to return a task ID.
+   :resjson string result: The resulting metadata status. A retry can still return ``failed``, ``missing`` or ``blocked``.
+   :statuscode 200: Query completed or queued.
+   :statuscode 400: Missing or invalid identifier.
+   :statuscode 401: User is not logged in.
+   :statuscode 409: The module is inactive or the NFT is not eligible for retry.
 
 
 Get the image of an NFT that is stored on chain
@@ -12162,7 +12181,7 @@ Show NFT Balances
    .. note::
       This endpoint can also be queried asynchronously by using ``"async_query": true``
 
-   Doing a GET on the NFTs balances endpoint returns the NFTs that the tracked addresses held on chain in the last balance query. With ``ignore_cache`` the prices of OpenSea are updated if there is an API key for it, any NFTs it knows that are new are checked on chain, and missing names and images are fetched. The price of each NFT is the one that the balances use for its token.
+   Doing a GET on the NFTs balances endpoint returns the NFTs that the tracked addresses held on chain in the last balance query. With ``ignore_cache`` the prices of OpenSea are updated if there is an API key for it, any NFTs it knows that are new are checked on chain, and only metadata due for an automatic update is fetched. The price of each NFT is the one that the balances use for its token.
 
    **Example Request**:
 
@@ -12231,7 +12250,7 @@ Show NFT Balances
         }
 
 
-   :resjson object entries: A list of nfts balances. ``amount`` is the number of units held, which can only be more than one for an ERC1155 token, and the prices are for a single unit. ``name`` can also be null. ``collection_name`` can be null if nft does not have a collection. ``price_source`` is ``"opensea_last_sale"``, ``"opensea_floor"``, ``"opensea"`` or ``"floor"`` for a price that the user did not set, as for the NFTs of the gallery, and null otherwise.
+   :resjson object entries: A list of NFT balances. ``metadata_status`` has the same values as in the NFT gallery. ``amount`` is the number of units held, which can only be more than one for an ERC1155 token, and the prices are for a single unit. ``name`` can also be null. ``collection_name`` can be null if nft does not have a collection. ``price_source`` is ``"opensea_last_sale"``, ``"opensea_floor"``, ``"opensea"`` or ``"floor"`` for a price that the user did not set, as for the NFTs of the gallery, and null otherwise.
    :resjson int entries_found: The number of entries found for the current filter. Ignores pagination.
    :resjson int entries_total: The number of total entries ignoring all filters.
    :resjson int total_value: Total value (in user's preferred currency) of the nfts in the filter, counting all units of each.

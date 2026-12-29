@@ -1,5 +1,5 @@
 import type { AssetMap } from '@/modules/assets/types';
-import { NotificationGroup } from '@rotki/common';
+import { NotificationGroup, transformCase } from '@rotki/common';
 import { get } from '@vueuse/shared';
 import flushPromises from 'flush-promises';
 import { createPinia, setActivePinia } from 'pinia';
@@ -47,6 +47,34 @@ describe('modules/assets/use-asset-info-cache', () => {
     const { useAssetInfoCache } = await import('./use-asset-info-cache');
     return useAssetInfoCache();
   }
+
+  it('should clear cached and unresolved owners of one NFT without touching other token IDs', async () => {
+    const cache = await getCache();
+    const first = '_nft_0x1234_7_0xaaa';
+    const second = '_nft_0x1234_7_0xbbb';
+    const unknown = '_nft_0x1234_7_0xccc';
+    const other = '_nft_0x1234_70_0xaaa';
+    const asset = { isCustomAsset: false, name: 'Old name' };
+    const mapping = useAssetInfoApi().assetMapping;
+    vi.mocked(mapping).mockResolvedValue({
+      assetCollections: {},
+      assets: Object.fromEntries([first, second, other].map(key => [transformCase(key, true), asset])),
+    });
+    for (const key of [first, second, unknown, other])
+      cache.resolve(key);
+    vi.advanceTimersByTime(200);
+    await flushPromises();
+    expect(cache.resolve(second)).toEqual(asset);
+
+    cache.invalidateNftMetadata(first);
+    expect(cache.resolve(first)).toBeNull();
+    expect(cache.resolve(second)).toBeNull();
+    expect(cache.resolve(other)).toEqual(asset);
+    cache.resolve(unknown);
+    vi.advanceTimersByTime(200);
+    await flushPromises();
+    expect(vi.mocked(mapping).mock.calls.at(-1)?.[0]).toEqual([first, second, unknown]);
+  });
 
   it('should cache assets', async () => {
     const cache = await getCache();

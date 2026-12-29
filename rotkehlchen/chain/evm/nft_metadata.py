@@ -72,7 +72,7 @@ MAX_NAME_LENGTH: Final = 200
 # some contracts return more than a MB for each NFT, so only a few of them fit in a call
 METADATA_CALLS_CHUNK_SIZE: Final = 10
 METADATA_REFRESH: Final = DAY_IN_SECONDS * 30
-FAILED_RETRY: Final = HOUR_IN_SECONDS  # doubles with each failure up to METADATA_REFRESH
+FAILED_RETRY_DELAYS: Final = (HOUR_IN_SECONDS, 2 * HOUR_IN_SECONDS)
 MAX_RUN_SECONDS: Final = 120  # the ones that are left are fetched in the next run
 MAX_FAILURES_OF_HOST: Final = 3  # in one run. Then its other NFTs are left for the next one
 
@@ -142,14 +142,15 @@ def _is_due(metadata: NftMetadata | None, now: int, retry_now: bool) -> bool:
         return metadata.blocked_host is None or is_domain_allowed(metadata.blocked_host)
 
     if metadata.status == NftMetadataStatus.FAILED:
-        # capped before the shift, since the number of failures has no limit
-        wait = min(FAILED_RETRY << min(metadata.failures - 1, 10), METADATA_REFRESH)
-        return retry_now or now - metadata.last_try >= wait
+        return retry_now or (
+            1 <= metadata.failures <= len(FAILED_RETRY_DELAYS) and
+            now - metadata.last_try >= FAILED_RETRY_DELAYS[metadata.failures - 1]
+        )
 
-    return (
-        now - metadata.last_try >= METADATA_REFRESH or
-        (retry_now and metadata.status == NftMetadataStatus.MISSING)
-    )
+    if metadata.status == NftMetadataStatus.MISSING:
+        return retry_now
+
+    return now - metadata.last_try >= METADATA_REFRESH
 
 
 def _query_link(

@@ -15,6 +15,7 @@ interface UseAssetsApiReturn {
   importCustom: (file: File | string) => Promise<PendingTask>;
   exportCustom: (directory?: string) => Promise<PendingTask>;
   downloadCustomAssets: (filePath: string) => Promise<ActionStatus>;
+  retryNftMetadata: (identifier: string) => Promise<PendingTask>;
   fetchNfts: (ignoreCache: boolean) => Promise<PendingTask>;
 }
 
@@ -103,6 +104,10 @@ export function useAssetsApi(): UseAssetsApiReturn {
     }
   };
 
+  async function retryNftMetadata(identifier: string): Promise<PendingTask> {
+    return PendingTaskSchema.parse(await api.post<PendingTask>('/nfts/metadata', { asyncQuery: true, identifier }));
+  }
+
   const fetchNfts = async (ignoreCache: boolean): Promise<PendingTask> => {
     const params = Object.assign(
       {
@@ -126,5 +131,6 @@ export function useAssetsApi(): UseAssetsApiReturn {
     mergeAssets,
     performUpdate,
     restoreAssetsDatabase,
+    retryNftMetadata,
   };
 }

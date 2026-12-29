@@ -32,6 +32,7 @@ class GalleryNft(NamedTuple):
     price: FVal  # of a single unit, in the main currency
     price_source: NftPriceSource | None
     amount: FVal  # more than one only for ERC1155 tokens
+    metadata_status: str | None
     blocked_domain: str | None  # has the metadata, but the user doesn't allow to contact it
 
     def serialize(self) -> dict[str, Any]:
@@ -48,6 +49,7 @@ class GalleryNft(NamedTuple):
             'price_source': self.price_source,
             'amount': str(self.amount),
             'collection': {'address': self.collection_address, 'name': self.collection_name},
+            'metadata_status': self.metadata_status,
             'blocked_domain': self.blocked_domain,
         }
 

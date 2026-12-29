@@ -127,6 +127,7 @@ const samples = new Map<string, readonly unknown[]>([
   ['manualPriceRemoveActivity', [{ fromAsset: 'ETH' }]],
   ['nftAssetsActivity', [{ ignoreCache: false }, { ignoreCache: true }]],
   ['nftBalancesActivity', [undefined]],
+  ['nftMetadataActivity', [`_nft_${address}_1`, `_nft_${address}_2`]],
   ['onlineEventsActivity', [{ queryType: 'eth_withdrawals' }]],
   ['oracleCacheActivity', [undefined]],
   ['overlaySeriesActivity', [{ asset: 'ETH', locationLabel: address }]],

@@ -970,7 +970,14 @@ class AssetsService:
             method='get_all_info',
             query_specific_balances_before=None,
             addresses=self.rotkehlchen.chains_aggregator.queried_addresses_for_module('nfts'),
-            ignore_cache=ignore_cache,
+        )
+
+    def retry_nft_metadata(self, identifier: str) -> ApiResult:
+        return self._eth_module_query(
+            module_name='nfts',
+            method='update_metadata',
+            query_specific_balances_before=None,
+            retry_identifier=identifier,
         )
 
     def get_nfts_balances(
@@ -984,7 +991,6 @@ class AssetsService:
                 module_name='nfts',
                 method='update_metadata',
                 query_specific_balances_before=None,
-                retry_now=True,
             )
 
         return self._eth_module_query(

@@ -8,6 +8,7 @@ import requests
 from rotkehlchen.assets.utils import get_or_create_evm_token
 from rotkehlchen.chain.accounts import BlockchainAccountData
 from rotkehlchen.chain.ethereum.modules.nft.constants import FREE_NFT_LIMIT
+from rotkehlchen.chain.evm.nft_metadata import update_nft_metadata
 from rotkehlchen.chain.evm.types import ChecksumEvmAddress, string_to_evm_address
 from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.assets import A_ETH, A_USD
@@ -138,6 +139,7 @@ def test_nft_query(rotkehlchen_api_server: APIServer, start_with_valid_premium: 
         'amount': '1',
         'collection': {'address': moon_cat_id.split('_')[2], 'name': 'MoonCats'},
         'blocked_domain': None,
+        'metadata_status': None,
     }
     assert {x['address']: x['nfts'] for x in result['collections']} == {
         '0xc3f733ca98E0daD0386979Eb96fb1722A1A05E69': 1,
@@ -679,6 +681,7 @@ def test_nft_no_price(rotkehlchen_api_server: APIServer) -> None:
             {
                 'id': '_nft_0x7522dC5A357891B4dAEC194E285551EA5ea66d09_336510496872176433120578',
                 'name': 'Devcon VI Souvenir',
+                'metadata_status': None,
                 'amount': '1',
                 'price_in_asset': '0',
                 'price_asset': 'ETH',
@@ -905,3 +908,51 @@ def test_nft_images(rotkehlchen_api_server: APIServer) -> None:
         ('..%2F..%2Fglobal%2Fglobal.db', HTTPStatus.NOT_FOUND),
     ):
         assert requests.get(url.replace(name, file_name)).status_code == status
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1]])
+@pytest.mark.parametrize('ethereum_modules', [['nfts']])
+def test_retry_nft_metadata(rotkehlchen_api_server: APIServer, metadata_updates: Mock) -> None:
+    """A forced balance or gallery refresh leaves unavailable metadata alone. An explicit
+    retry queries just the selected held NFT."""
+    rest = rotkehlchen_api_server.rest_api
+    metadata_updates.side_effect = update_nft_metadata
+    identifiers = [f'_nft_{make_evm_address()}_{idx}' for idx in (1, 2)]
+    hold_nfts_on_chain(rest.rotkehlchen.data.db, dict.fromkeys(identifiers, TEST_ACC1))
+    gallery = api_url_for(rotkehlchen_api_server, 'nftsresource')
+    retry = api_url_for(rotkehlchen_api_server, 'nftmetadataresource')
+    with (
+        patch.object(rest.assets_service, '_refresh_nfts'),
+        patch('rotkehlchen.chain.evm.nft_metadata._query_links') as links,
+    ):
+        links.side_effect = lambda evm_inquirer, tokens: dict.fromkeys(tokens)
+        result = assert_proper_sync_response_with_result(requests.get(gallery))
+        assert [x['metadata_status'] for x in result['addresses'][TEST_ACC1]] == ['missing'] * 2
+        links.reset_mock()
+        for url in (gallery, api_url_for(rotkehlchen_api_server, 'nftsbalanceresource')):
+            assert_proper_response(requests.get(url, json={'ignore_cache': True}))
+
+        assert_error_response(
+            requests.post(retry, json={'identifier': 'unknown'}),
+            status_code=HTTPStatus.CONFLICT,
+        )
+        links.assert_not_called()
+        links.side_effect = lambda evm_inquirer, tokens: dict.fromkeys(
+            tokens, 'data:application/json,{"name":"Recovered"}',
+        )
+        task_id = assert_ok_async_response(requests.post(retry, json={
+            'identifier': identifiers[0], 'async_query': True,
+        }))
+        assert wait_for_async_task(rotkehlchen_api_server, task_id)['result'] == 'fetched'
+        result = assert_proper_sync_response_with_result(requests.get(gallery))
+        assert {x['token_identifier']: x['metadata_status'] for x in result['addresses'][TEST_ACC1]} == {  # noqa: E501
+            identifiers[0]: 'fetched', identifiers[1]: 'missing',
+        }
+        balances = assert_proper_sync_response_with_result(requests.get(
+            api_url_for(rotkehlchen_api_server, 'nftsbalanceresource'),
+        ))
+        assert {x['id']: x['metadata_status'] for x in balances['entries']} == {
+            identifiers[0]: 'fetched', identifiers[1]: 'missing',
+        }
+        links.assert_called_once()
+        assert len(links.call_args.kwargs['tokens']) == 1

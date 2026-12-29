@@ -178,6 +178,7 @@ from rotkehlchen.api.v1.schemas import (
     NFTFilterQuerySchema,
     NftImagesSchema,
     NFTLpFilterSchema,
+    NFTMetadataRetrySchema,
     OnchainBalanceChangesSchema,
     OnchainHistoricalBalanceDivergenceSchema,
     OnchainHistoricalBalanceSchema,
@@ -3201,6 +3202,13 @@ class NFTSResource(BaseMethodView):
     @use_kwargs(get_schema, location='json_and_query')
     def get(self, async_query: bool, ignore_cache: bool) -> Response:
         return self.rest_api.get_nfts(async_query=async_query, ignore_cache=ignore_cache)
+
+
+class NFTMetadataResource(BaseMethodView):
+    @require_loggedin_user()
+    @use_kwargs(NFTMetadataRetrySchema(), location='json')
+    def post(self, async_query: bool, identifier: str) -> Response:
+        return self.rest_api.retry_nft_metadata(async_query=async_query, identifier=identifier)
 
 
 class NFTSBalanceResource(BaseMethodView):

@@ -28,7 +28,7 @@ from rotkehlchen.db.filtering import NFTFilterQuery
 from rotkehlchen.db.queried_addresses import QueriedAddresses
 from rotkehlchen.db.settings import CachedSettings
 from rotkehlchen.errors.cause import FailureCause
-from rotkehlchen.errors.misc import APIKeyNotAvailable, ContractReverted, RemoteError
+from rotkehlchen.errors.misc import APIKeyNotAvailable, ContractReverted, InputError, RemoteError
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.inquirer import Inquirer
@@ -262,13 +262,27 @@ def test_when_metadata_is_updated(
     assert get_nft_metadata([token.identifier])[token.identifier].failures == 3
 
     files[f'{CID}/1'] = {'name': 'Ape', 'image': f'ipfs://{CID}/1.png'}
-    assert requests_at('2026-01-02 00:00:00') == 1
+    assert requests_at('2026-01-02 00:00:00') == 0
+    assert requests_at('2026-01-02 00:00:00', retry_now=True) == 1
     assert requests_at('2026-01-03 00:00:00', retry_now=True) == 0
     files[f'{CID}/1'] = RemoteError('timeout', cause=FailureCause.NETWORK)
     assert requests_at('2026-02-05 00:00:00') == 1
     metadata = get_nft_metadata([token.identifier])[token.identifier]
     assert metadata[:3] == (NftMetadataStatus.FAILED, 'Ape', f'ipfs://{CID}/1.png'), 'what was known is kept'  # noqa: E501
     assert metadata.failures == 1
+
+
+def test_missing_requires_retry(database: DBHandler, tmp_path: Path, freezer: Any) -> None:
+    token = _create_token(database)
+    chain = FakeChain({token: None})
+    for date, retry, calls in (
+        ('2026-01-01', False, 1),
+        ('2026-03-01', False, 1),
+        ('2026-03-01', True, 2),
+    ):
+        freezer.move_to(date)
+        update_nft_metadata(chain, [token], tmp_path, limit=1, retry_now=retry)  # type: ignore[arg-type]
+        assert chain.calls == calls
 
 
 def test_limits(database: DBHandler, files: dict[str, Any], tmp_path: Path) -> None:
@@ -379,7 +393,7 @@ def test_nfts_without_opensea(
         patch.object(nfts, '_get_all_nft_data', side_effect=APIKeyNotAvailable('no key')),
     ):
         nfts.query_balances([TEST_ACC1, TEST_ACC2])
-        result = nfts.get_all_info([TEST_ACC1, TEST_ACC2], ignore_cache=False)
+        result = nfts.get_all_info([TEST_ACC1, TEST_ACC2])
         assert chain.calls == 3, 'only for the ape, the unnamed and the shared one'
         assert [x.rsplit('/', maxsplit=1)[1] for x in files['requested']] == ['7']
         assert result.entries_found == 4
@@ -405,7 +419,7 @@ def test_nfts_without_opensea(
         assert set(shown) <= set(balances)
 
         # the gallery has the manual price too, and values the collections at their NFTs
-        result = nfts.get_all_info([TEST_ACC1, TEST_ACC2], ignore_cache=False)
+        result = nfts.get_all_info([TEST_ACC1, TEST_ACC2])
         gallery_ape = next(x for x in result.addresses[TEST_ACC1] if x.token_identifier == _nft_id(ape))  # noqa: E501
         assert (gallery_ape.price_in_asset, gallery_ape.price_asset) == (FVal(2), A_ETH)
         assert gallery_ape.price == FVal(2) * Inquirer.find_price(A_ETH, CachedSettings().main_currency)  # noqa: E501
@@ -417,7 +431,7 @@ def test_nfts_without_opensea(
 
         nfts.premium = None
         with patch('rotkehlchen.chain.ethereum.modules.nft.nfts.FREE_NFT_LIMIT', 2):
-            result = nfts.get_all_info([TEST_ACC1, TEST_ACC2], ignore_cache=False)
+            result = nfts.get_all_info([TEST_ACC1, TEST_ACC2])
         assert sum(len(x) for x in result.addresses.values()) == 2
         assert (result.entries_found, result.entries_limit) == (4, 2)
 
@@ -464,7 +478,7 @@ def test_gallery_collections_and_free_limit(
             )
 
         with patch('rotkehlchen.chain.ethereum.modules.nft.nfts.FREE_NFT_LIMIT', 3):
-            result = nfts.get_all_info([TEST_ACC1, TEST_ACC2], ignore_cache=False)
+            result = nfts.get_all_info([TEST_ACC1, TEST_ACC2])
         shown = {x.token_identifier: x for entries in result.addresses.values() for x in entries}
         assert shown[_nft_id(items, TEST_ACC1)].amount == FVal(3)
         assert shown[_nft_id(items, TEST_ACC1)].collection_address == items.evm_address
@@ -475,7 +489,7 @@ def test_gallery_collections_and_free_limit(
 
         nfts.premium = None
         with patch('rotkehlchen.chain.ethereum.modules.nft.nfts.FREE_NFT_LIMIT', 3):
-            result = nfts.get_all_info([TEST_ACC1, TEST_ACC2], ignore_cache=False)
+            result = nfts.get_all_info([TEST_ACC1, TEST_ACC2])
 
     assert (result.entries_found, result.entries_limit) == (5, 3)
     assert [x.token_identifier for x in result.addresses[TEST_ACC1]] == [
@@ -520,7 +534,7 @@ def test_gallery_excludes_assets_before_ranking(
         patch.object(nfts, 'update_metadata'),
         patch('rotkehlchen.chain.ethereum.modules.nft.nfts.FREE_NFT_LIMIT', 1),
     ):
-        result = nfts.get_all_info([TEST_ACC1, TEST_ACC2], ignore_cache=False)
+        result = nfts.get_all_info([TEST_ACC1, TEST_ACC2])
 
     assert result.entries_found == 1
     assert [x.token_identifier for x in result.addresses[TEST_ACC2]] == [second]
@@ -555,7 +569,7 @@ def test_gallery_skips_a_row_deleted_while_it_loads(blockchain: ChainsAggregator
             patch.object(nfts, 'update_metadata', side_effect=delete_row),
             patch.object(nfts, '_save_held_nfts'),
         ):
-            result = nfts.get_all_info([TEST_ACC1], ignore_cache=False)
+            result = nfts.get_all_info([TEST_ACC1])
 
     assert [x.token_identifier for x in result.addresses[TEST_ACC1]] == [_nft_id(kept)]
 
@@ -719,7 +733,7 @@ def test_gallery_rereads_the_nfts_only_after_new_metadata(
         patch('rotkehlchen.chain.ethereum.modules.nft.nfts.update_nft_metadata', return_value=updated),  # noqa: E501
         patch.object(nfts, '_save_held_nfts', wraps=nfts._save_held_nfts) as save,
     ):
-        nfts.get_all_info([TEST_ACC1], ignore_cache=False)
+        nfts.get_all_info([TEST_ACC1])
 
     assert save.call_count == 2 + updated
 
@@ -912,3 +926,33 @@ def test_metadata_task(task_manager: TaskManager, ethereum_modules: list[str]) -
         wait(tasks)
     update.assert_called_once()
     assert get_task() is None, 'it just ran'
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1, TEST_ACC2]])
+@pytest.mark.parametrize('ethereum_modules', [['nfts']])
+@pytest.mark.parametrize('ignore', [True, False])
+def test_queued_metadata_retry_rechecks_eligibility(blockchain: ChainsAggregator, ignore: bool) -> None:  # noqa: E501
+    """While a retry waits for the previous batch, its owner can be excluded or the NFT ignored."""
+    db = blockchain.database
+    token = _create_token(db, '7', TokenKind.ERC1155)
+    identifier = _nft_id(token, TEST_ACC2)
+    hold_nfts_on_chain(db, {identifier: TEST_ACC2, _nft_id(token, TEST_ACC1): TEST_ACC1})
+    nfts = blockchain.get_module('nfts')
+    assert nfts is not None
+    nfts._save_held_nfts()
+
+    def change_preferences() -> None:
+        if ignore:
+            with db.user_write() as cursor:
+                db.add_to_ignored_assets(cursor, Asset(identifier))
+        else:
+            QueriedAddresses(db).add_queried_address_for_module('nfts', TEST_ACC1)
+
+    with (
+        patch.object(nfts, '_metadata_lock') as lock,
+        patch('rotkehlchen.chain.ethereum.modules.nft.nfts.update_nft_metadata') as fetch,
+    ):
+        lock.__enter__.side_effect = change_preferences
+        with pytest.raises(InputError, match='not held by a queried account or is ignored'):
+            nfts.update_metadata(retry_identifier=identifier)
+        fetch.assert_not_called()

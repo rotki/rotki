@@ -234,7 +234,7 @@ def test_floor_prices_of_held_nfts(
         _nft_id(shared, TEST_ACC1): (ZERO, None),
         _nft_id(ignored): (ZERO, None),
     }
-    gallery = nfts.get_all_info([TEST_ACC1], ignore_cache=True)
+    gallery = nfts.get_all_info([TEST_ACC1])
     assert {x.token_identifier for x in gallery.addresses[TEST_ACC1] if x.price_source == 'floor'} == {_nft_id(ape)}  # noqa: E501
 
     # OpenSea without a price keeps the floor price, and with one replaces it, saying which one

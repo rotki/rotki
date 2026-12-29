@@ -4364,6 +4364,10 @@ class CustomAssetsQuerySchema(DBPaginationSchema, DBOrderBySchema):
         return {'filter_query': filter_query}
 
 
+class NFTMetadataRetrySchema(AsyncQueryArgumentSchema, StringIdentifierSchema):
+    pass
+
+
 class NFTLpFilterSchema(Schema):
     lps_handling = SerializableEnumField(
         enum_class=NftLpHandling,

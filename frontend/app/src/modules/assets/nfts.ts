@@ -25,7 +25,14 @@ const NftCollectionInfo = z.object({
   name: z.string().nullable(),
 });
 
+export const NftMetadataStatus = z.enum(['fetched', 'missing', 'failed', 'blocked']);
+
+export function canRetryNftMetadata(status: z.infer<typeof NftMetadataStatus> | null | undefined): boolean {
+  return status === 'failed' || status === 'missing';
+}
+
 const Nft = z.object({
+  metadataStatus: NftMetadataStatus.nullish(),
   backgroundColor: z.string().nullable(),
   /** The server that has the name and the image, while the user does not allow to contact it. */
   blockedDomain: z.string().nullable(),
