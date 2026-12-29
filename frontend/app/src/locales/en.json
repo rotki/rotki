@@ -6508,6 +6508,7 @@
       "price_in_asset": "Price in asset"
     },
     "hidden_hint": "Image is hidden for safety reason, you can manage it in NFT setting.",
+    "metadata_blocked": "Details blocked. Review in gallery",
     "open_page": "Open the NFT balances page",
     "price_source": {
       "floor": "Collection floor",
@@ -6554,9 +6555,11 @@
     "media": {
       "blocked": "Waiting for you to allow {domain}"
     },
+    "metadata_unavailable": "NFT details are still unavailable.",
     "no_price": "No price",
     "per_page": "NFTs per page",
     "refresh_tooltip": "Reload NFTs",
+    "retry_metadata": "Retry NFT details",
     "select_account": "Select account",
     "sort": {
       "by": "Sort by",

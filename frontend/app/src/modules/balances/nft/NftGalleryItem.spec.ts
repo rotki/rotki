@@ -1,10 +1,34 @@
 import type { GalleryNft } from '@/modules/assets/nfts';
+import type { ActivityContext, NativeActivitySpec, RunBackendTask, TaskOutcome } from '@/modules/task-center/use-native-task';
 import { bigNumberify } from '@rotki/common';
-import { mount, type VueWrapper } from '@vue/test-utils';
+import { createMock } from '@test/utils/create-mock';
+import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
 import { set } from '@vueuse/shared';
+import { err, ok } from 'plainfp/result';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { defineComponent, nextTick, ref } from 'vue';
 import NftGalleryItem from '@/modules/balances/nft/NftGalleryItem.vue';
+import { TaskFailed } from '@/modules/core/tasks/task-result';
+
+const { invalidateNftMetadata, retryNftMetadata, runTask } = vi.hoisted(() => ({
+  invalidateNftMetadata: vi.fn<(identifier: string) => void>(),
+  retryNftMetadata: vi.fn<(identifier: string) => Promise<{ taskId: number }>>(),
+  runTask: vi.fn<RunBackendTask>(),
+}));
+
+vi.mock('@/modules/assets/use-asset-info-cache', () => ({
+  useAssetInfoCache: (): object => ({ invalidateNftMetadata }),
+}));
+
+vi.mock('@/modules/assets/api/use-assets-api', () => ({
+  useAssetsApi: (): object => ({ retryNftMetadata }),
+}));
+
+vi.mock('@/modules/task-center/use-native-task', () => ({
+  useNativeTask: (): object => ({
+    submitTask: async (spec: NativeActivitySpec<string>): Promise<TaskOutcome<string>> => spec.run(createMock<ActivityContext>({ runTask })),
+  }),
+}));
 
 const { write, whitelisted, scrambleData, shouldShowAmount } = await vi.hoisted(async () => {
   const { ref } = await import('vue');
@@ -95,6 +119,43 @@ describe('modules/balances/nft/NftGalleryItem', () => {
     set(whitelisted, []);
     set(scrambleData, false);
     set(shouldShowAmount, true);
+  });
+
+  it.each(['failed', 'missing'] as const)('should retry only the selected %s NFT and refresh after success', async (metadataStatus) => {
+    const wrapper = createWrapper(null, { metadataStatus, tokenIdentifier: '_nft_selected' });
+    const button = wrapper.get('[data-testid=nft-retry-metadata]');
+    let resolve!: (value: { taskId: number }) => void;
+    retryNftMetadata.mockReturnValueOnce(new Promise((done) => {
+      resolve = done;
+    }));
+    runTask.mockImplementationOnce(async (start) => {
+      await start();
+      return ok('fetched');
+    });
+    await button.trigger('click');
+    expect(button.attributes('disabled')).toBeDefined();
+    expect(retryNftMetadata).toHaveBeenCalledExactlyOnceWith('_nft_selected');
+    resolve({ taskId: 1 });
+    await flushPromises();
+    expect(invalidateNftMetadata).toHaveBeenCalledExactlyOnceWith('_nft_selected');
+    expect(wrapper.emitted('metadata-updated')).toEqual([[]]);
+  });
+
+  it.each(['fetched', 'blocked', null] as const)('should hide retry for status %s', (metadataStatus) => {
+    expect(createWrapper(null, { metadataStatus }).find('[data-testid=nft-retry-metadata]').exists()).toBe(false);
+  });
+
+  it('should show failed attempts inline and allow another retry', async () => {
+    const wrapper = createWrapper(null, { metadataStatus: 'failed' });
+    const button = wrapper.get('[data-testid=nft-retry-metadata]');
+    runTask.mockResolvedValueOnce(ok('missing')).mockResolvedValueOnce(err(TaskFailed({ message: 'NFT is no longer held' })));
+    await button.trigger('click');
+    await flushPromises();
+    expect(wrapper.get('[role=alert]').text()).toBe('nft_gallery.metadata_unavailable');
+    await button.trigger('click');
+    await flushPromises();
+    expect(wrapper.get('[role=alert]').text()).toBe('NFT is no longer held');
+    expect(wrapper.emitted('metadata-updated')).toBeUndefined();
   });
 
   it('should ask beside the unlock button before allowing the media domain', async () => {

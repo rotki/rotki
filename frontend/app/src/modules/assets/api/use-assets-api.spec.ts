@@ -379,6 +379,19 @@ describe('composables/api/assets/index', () => {
     });
   });
 
+  it('should submit the gallery identifier for a single metadata retry', async () => {
+    let payload: unknown;
+    server.use(
+      http.post(`${backendUrl}/api/1/nfts/metadata`, async ({ request }) => {
+        payload = await request.json();
+        return HttpResponse.json({ result: { task_id: 303 }, message: '' });
+      }),
+    );
+
+    expect(await useAssetsApi().retryNftMetadata('_nft_test')).toEqual({ taskId: 303 });
+    expect(payload).toEqual({ async_query: true, identifier: '_nft_test' });
+  });
+
   describe('fetchNfts', () => {
     it('should fetch NFTs without ignoring cache', async () => {
       let capturedParams: URLSearchParams | null = null;

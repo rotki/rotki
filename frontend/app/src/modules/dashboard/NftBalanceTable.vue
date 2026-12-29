@@ -5,7 +5,9 @@ import { get } from '@vueuse/shared';
 import { computed, type HTMLAttributes, onMounted, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { AssetAmountDisplay, FiatDisplay } from '@/modules/assets/amount-display/components';
+import { canRetryNftMetadata } from '@/modules/assets/nfts';
 import NftDetails from '@/modules/balances/nft/NftDetails.vue';
+import NftMetadataRetry from '@/modules/balances/nft/NftMetadataRetry.vue';
 import { useNftData } from '@/modules/balances/non-fungible/use-nft-data';
 import { useTableEmptyState } from '@/modules/core/table/use-table-empty-state';
 import DashboardExpandableTable from '@/modules/dashboard/DashboardExpandableTable.vue';
@@ -121,11 +123,29 @@ watch(sectionLoading, async (isLoading, wasLoading) => {
       :class="{ 'border-t border-default': !hidePagination }"
     >
       <template #item.name="{ row }">
-        <NftDetails
-          :identifier="row.id"
-          :amount="row.amount"
-          size="32px"
-        />
+        <div class="flex items-center gap-2">
+          <NftDetails
+            class="min-w-0"
+            :identifier="row.id"
+            :amount="row.amount"
+            size="32px"
+          />
+          <NftMetadataRetry
+            v-if="canRetryNftMetadata(row.metadataStatus)"
+            :key="row.id"
+            :identifier="row.id"
+            compact
+            @updated="fetchData()"
+          />
+          <RouterLink
+            v-else-if="row.metadataStatus === 'blocked'"
+            :to="{ name: '/nfts/', query: { collection: row.id.split('_')[2] } }"
+            class="text-caption text-rui-primary underline"
+            data-testid="nft-metadata-blocked"
+          >
+            {{ t('nft_balance_table.metadata_blocked') }}
+          </RouterLink>
+        </div>
       </template>
       <template #item.priceInAsset="{ row }">
         <AssetAmountDisplay

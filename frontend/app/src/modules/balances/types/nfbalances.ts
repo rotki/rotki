@@ -2,7 +2,7 @@ import type { IgnoredAssetsHandlingType } from '@/modules/assets/types';
 import type { PaginationRequestPayload } from '@/modules/core/common/common-types';
 import { NumericString } from '@rotki/common';
 import { z } from 'zod';
-import { NftPriceSource } from '@/modules/assets/nfts';
+import { NftMetadataStatus, NftPriceSource } from '@/modules/assets/nfts';
 import { PriceInformation } from '@/modules/assets/prices/price-types';
 import { CollectionCommonFields } from '@/modules/core/common/collection';
 
@@ -15,6 +15,7 @@ export const NonFungibleBalance = z.object({
   imageUrl: z.string().nullable(),
   priceSource: NftPriceSource.nullable(),
   isLp: z.boolean().nullish(),
+  metadataStatus: NftMetadataStatus.nullish(),
   name: z.string().nullable(),
 });
 

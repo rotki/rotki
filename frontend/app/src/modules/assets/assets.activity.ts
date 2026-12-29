@@ -55,3 +55,10 @@ export const nftAssetsActivity = defineActivity<{ ignoreCache: boolean }, readon
   kind: ActivityKind.ASSETS,
   part: ActivityPart.NFTS,
 });
+
+/** Retry only the selected NFT, independently of gallery and balance refreshes. */
+export const nftMetadataActivity = defineActivity<string, readonly [string]>({
+  key: identifier => [identifier],
+  kind: ActivityKind.ASSETS,
+  part: ActivityPart.NFTS,
+});

@@ -13,6 +13,8 @@ const { hideCollection = false } = defineProps<{
   locked?: { count: number; value: BigNumber };
 }>();
 
+const emit = defineEmits<{ 'metadata-updated': [] }>();
+
 const { t } = useI18n({ useScope: 'global' });
 </script>
 
@@ -40,6 +42,7 @@ const { t } = useI18n({ useScope: 'global' });
       <NftGalleryItem
         :item="item"
         :hide-collection="hideCollection"
+        @metadata-updated="emit('metadata-updated')"
       />
     </div>
     <div

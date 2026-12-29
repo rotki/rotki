@@ -1,5 +1,6 @@
 import type { Nft } from '@/modules/assets/nfts';
 import { bigNumberify } from '@rotki/common';
+import { withSetup } from '@test/utils/with-setup';
 import { flushPromises } from '@vue/test-utils';
 import { get, set } from '@vueuse/shared';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -8,12 +9,17 @@ import { useNftGalleryData } from './use-nft-gallery-data';
 const { spies, whitelist } = await vi.hoisted(async () => ({
   spies: {
     fetchNfts: vi.fn(),
+    invalidateNftMetadata: vi.fn<(identifiers: string[]) => void>(),
   },
   whitelist: (await import('vue')).ref<string[]>([]),
 }));
 
 vi.mock('@/modules/settings/use-setting', () => ({
   useSetting: (): object => whitelist,
+}));
+
+vi.mock('@/modules/assets/use-asset-info-cache', () => ({
+  useAssetInfoCache: (): object => ({ invalidateNftMetadata: spies.invalidateNftMetadata }),
 }));
 
 vi.mock('@/modules/assets/use-asset-nft', () => ({
@@ -35,6 +41,7 @@ function nft(tokenIdentifier: string, blockedDomain: string | null = null, amoun
     collection: { address: '0xc0', name: 'Collection' },
     externalLink: undefined,
     imageUrl: null,
+    metadataStatus: blockedDomain ? 'blocked' : 'fetched',
     priceSource: null,
     name: tokenIdentifier,
     permalink: null,
@@ -52,7 +59,7 @@ describe('useNftGalleryData', () => {
 
   it('should store the fetched nfts and stop loading', async () => {
     spies.fetchNfts.mockResolvedValue({ result: { addresses: { '0x1': [] }, collections: [], entriesFound: 3, entriesLimit: 10 } });
-    const data = useNftGalleryData();
+    const { result: data } = withSetup(useNftGalleryData);
     await data.fetchNfts();
     expect(get(data.total)).toBe(3);
     expect(get(data.limit)).toBe(10);
@@ -62,7 +69,7 @@ describe('useNftGalleryData', () => {
 
   it('should record the error message on a failed fetch', async () => {
     spies.fetchNfts.mockResolvedValue({ message: 'entries limit reached' });
-    const data = useNftGalleryData();
+    const { result: data } = withSetup(useNftGalleryData);
     await data.fetchNfts();
     expect(get(data.error)).toBe('entries limit reached');
 
@@ -75,7 +82,7 @@ describe('useNftGalleryData', () => {
     spies.fetchNfts.mockResolvedValue({
       result: { addresses: { '0xabc': [nft('t1'), nft('t2')] }, collections: [], entriesFound: 2, entriesLimit: 10 },
     });
-    const data = useNftGalleryData();
+    const { result: data } = withSetup(useNftGalleryData);
     await data.fetchNfts();
     const nfts = get(data.nfts);
     expect(nfts).toHaveLength(2);
@@ -86,7 +93,7 @@ describe('useNftGalleryData', () => {
     spies.fetchNfts.mockResolvedValue({
       result: { addresses: { '0xabc': [nft('t1'), nft('t2', null, 12)] }, collections: [], entriesFound: 2, entriesLimit: 10 },
     });
-    const data = useNftGalleryData();
+    const { result: data } = withSetup(useNftGalleryData);
     await data.fetchNfts();
     expect(get(data.nfts).map(({ value }) => value.toNumber())).toEqual([1, 12]);
   });
@@ -96,7 +103,7 @@ describe('useNftGalleryData', () => {
     spies.fetchNfts.mockResolvedValue({
       result: { addresses: { '0xabc': [nft('t1')] }, collections: [holding], entriesFound: 14, entriesLimit: 10 },
     });
-    const data = useNftGalleryData();
+    const { result: data } = withSetup(useNftGalleryData);
     await data.fetchNfts();
     expect(get(data.collections)).toEqual([holding]);
   });
@@ -105,7 +112,7 @@ describe('useNftGalleryData', () => {
     spies.fetchNfts.mockResolvedValue({
       result: { addresses: { '0xabc': [nft('t1', 'apes.example')] }, collections: [], entriesFound: 1, entriesLimit: 10 },
     });
-    const data = useNftGalleryData();
+    const { result: data } = withSetup(useNftGalleryData);
     await data.fetchNfts();
 
     spies.fetchNfts.mockResolvedValue({
@@ -129,7 +136,7 @@ describe('useNftGalleryData', () => {
     spies.fetchNfts.mockResolvedValue({
       result: { addresses: { '0xabc': [nft('t1')] }, collections: [], entriesFound: 1, entriesLimit: 10 },
     });
-    const data = useNftGalleryData();
+    const { result: data } = withSetup(useNftGalleryData);
     const fetching = data.fetchNfts();
     set(whitelist, ['late.example']);
     await flushPromises();
@@ -140,5 +147,32 @@ describe('useNftGalleryData', () => {
     expect(spies.fetchNfts).toHaveBeenCalledTimes(2);
     expect(get(data.nfts)[0].blockedDomain).toBeNull();
     expect(get(data.loading)).toBe(false);
+    expect(spies.invalidateNftMetadata).toHaveBeenCalledExactlyOnceWith(['t1']);
+  });
+
+  it('should invalidate only recovered dashboard details when a domain is allowed', async () => {
+    const { result: data } = withSetup(useNftGalleryData);
+    const blocked = nft('t2', 'other.example');
+    const unchanged = nft('t3');
+    const failed = nft('t4', 'apes.example');
+    spies.fetchNfts.mockResolvedValueOnce({
+      result: { addresses: { '0xabc': [nft('t1', 'apes.example'), blocked, unchanged, failed] }, collections: [], entriesFound: 4, entriesLimit: 10 },
+    });
+    await data.fetchNfts();
+    expect(spies.invalidateNftMetadata).not.toHaveBeenCalled();
+
+    const recovered = { ...nft('t1'), imageUrl: 'https://apes.example/1.png', name: 'Recovered' };
+    spies.fetchNfts.mockResolvedValueOnce({
+      result: {
+        addresses: { '0xabc': [unchanged, blocked, { ...nft('t4'), metadataStatus: 'failed' }, recovered] },
+        collections: [],
+        entriesFound: 4,
+        entriesLimit: 10,
+      },
+    });
+    set(whitelist, ['apes.example']);
+    await flushPromises();
+    expect(get(data.nfts).at(-1)).toMatchObject(recovered);
+    expect(spies.invalidateNftMetadata).toHaveBeenCalledExactlyOnceWith(['t1']);
   });
 });
