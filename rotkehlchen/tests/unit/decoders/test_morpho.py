@@ -13,7 +13,8 @@ from rotkehlchen.assets.resolver import AssetResolver
 from rotkehlchen.assets.utils import get_evm_token, get_or_create_evm_token
 from rotkehlchen.chain.base.modules.morpho.decoder import MorphoDecoder
 from rotkehlchen.chain.decoding.constants import CPT_GAS
-from rotkehlchen.chain.evm.constants import DEPOSIT_TOPIC, ZERO_ADDRESS
+from rotkehlchen.chain.evm.constants import DEPOSIT_TOPIC, WITHDRAW_TOPIC_V3, ZERO_ADDRESS
+from rotkehlchen.chain.evm.decoding.constants import ERC20_OR_ERC721_TRANSFER
 from rotkehlchen.chain.evm.decoding.kiln.constants import CPT_KILN
 from rotkehlchen.chain.evm.decoding.morpho.constants import (
     ACCRUE_INTEREST_V1,
@@ -30,6 +31,7 @@ from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.constants import ONE
 from rotkehlchen.constants.assets import A_ETH, A_USDC, A_USDT, A_WETH_BASE
 from rotkehlchen.constants.timing import ETH_PROTOCOLS_CACHE_REFRESH, TOKEN_QUERY_FAILURE_COOLDOWN
+from rotkehlchen.db.evmtx import DBEvmTx
 from rotkehlchen.db.pending_transactions import TOKEN_QUERY_DEFERRAL_RETRY_AFTER
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import RemoteError, TokenQueryFailed
@@ -51,7 +53,11 @@ from rotkehlchen.tests.unit.decoders.test_zerox import A_BASE_USDC
 from rotkehlchen.tests.utils.cost_basis_report import make_evm_event
 from rotkehlchen.tests.utils.decoders import patch_decoder_reload_data
 from rotkehlchen.tests.utils.ethereum import get_decoded_events_of_transaction
-from rotkehlchen.tests.utils.factories import make_ethereum_transaction, make_evm_address
+from rotkehlchen.tests.utils.factories import (
+    make_ethereum_transaction,
+    make_evm_address,
+    make_evm_tx_hash,
+)
 from rotkehlchen.tests.utils.mock import MockResponse
 from rotkehlchen.types import (
     CacheType,
@@ -211,6 +217,97 @@ def test_morpho_factory_discovery(
     assert (token := decoder.base.get_evm_token(vault)) is not None
     assert token.protocol == CPT_MORPHO
     assert [t.address for t in token.underlying_tokens] == [underlying]
+
+
+@pytest.mark.parametrize('number_of_eth_accounts', [2])
+@pytest.mark.parametrize('withdraw', [False, True])
+@pytest.mark.parametrize('tracked', [False, True])
+@pytest.mark.parametrize('bundled', [False, True])
+def test_morpho_vault_payment_accounts(
+        ethereum_transaction_decoder: EthereumTransactionDecoder,
+        ethereum_accounts: list[ChecksumEvmAddress],
+        withdraw: bool,
+        tracked: bool,
+        bundled: bool,
+) -> None:
+    """Only the underlying payer or recipient moves USDC, even through a bundler."""
+    decoder = ethereum_transaction_decoder
+    owner = ethereum_accounts[0]
+    account = ethereum_accounts[1] if tracked else make_evm_address()
+    token = get_or_create_evm_token(
+        userdb=decoder.database, chain_id=ChainID.ETHEREUM,
+        evm_address=(vault := make_evm_address()),
+        name='Example vault', symbol='vUSDC', decimals=18,
+    )
+    router = string_to_evm_address('0x4095F064B8d3c3548A3bebfd0Bbfd04750E30077')
+    tx = replace(
+        make_ethereum_transaction(tx_hash=make_evm_tx_hash()), value=0,
+        from_address=owner if withdraw else account, to_address=router if bundled else vault,
+    )
+    with decoder.database.user_write() as cursor:
+        DBEvmTx(decoder.database).add_transactions(cursor, [tx], relevant_address=owner)
+
+    usdc = A_USDC.resolve_to_evm_token().evm_address
+    assets, shares = (900 * 10**6).to_bytes(32), (600 * 10**18).to_bytes(32)
+    logs: list[EvmTxReceiptLog] = []
+
+    def transfer(
+            asset: ChecksumEvmAddress,
+            sender: ChecksumEvmAddress,
+            receiver: ChecksumEvmAddress,
+            amount: bytes,
+    ) -> None:
+        logs.append(EvmTxReceiptLog(
+            log_index=len(logs), address=asset, data=amount, topics=[
+                ERC20_OR_ERC721_TRANSFER, address_to_bytes32(sender), address_to_bytes32(receiver),
+            ],
+        ))
+
+    if tracked:  # An earlier transfer of the same amount belongs to the share owner.
+        if withdraw:
+            transfer(usdc, make_evm_address(), owner, assets)
+        else:
+            transfer(usdc, owner, make_evm_address(), assets)
+    if bundled and not withdraw:
+        transfer(usdc, account, router, assets)
+    logs.append(EvmTxReceiptLog(
+        log_index=len(logs), address=vault, topics=[ACCRUE_INTEREST_V1], data=bytes(64),
+    ))
+    payment_account = router if bundled else account
+    if withdraw:
+        transfer(vault, owner, ZERO_ADDRESS, shares)
+        transfer(usdc, vault, payment_account, assets)
+        topics = [WITHDRAW_TOPIC_V3, address_to_bytes32(router if bundled else owner)]
+    else:
+        transfer(usdc, payment_account, vault, assets)
+        transfer(vault, ZERO_ADDRESS, owner, shares)
+        topics = [DEPOSIT_TOPIC]
+
+    logs.append(EvmTxReceiptLog(
+        log_index=len(logs), address=vault, data=assets + shares,
+        topics=[*topics, address_to_bytes32(payment_account), address_to_bytes32(owner)],
+    ))
+    if bundled and withdraw:
+        transfer(usdc, router, account, assets)
+
+    with patch(
+        'rotkehlchen.chain.evm.decoding.morpho.decoder.query_morpho_vault_asset',
+        return_value=usdc,
+    ) as discover:
+        events = decoder.decode_transaction_without_persistence(
+            transaction=tx, tx_receipt=EvmTxReceipt(
+                tx_hash=tx.tx_hash, chain_id=tx.chain_id, contract_address=None,
+                status=True, tx_type=2, logs=logs,
+            ),
+        )
+
+    discover.assert_called_once()
+    assert [(e.location_label, e.amount) for e in events if e.asset == token] == [
+        (owner, FVal(600)),
+    ]
+    assert [
+        (e.location_label, e.amount, e.counterparty) for e in events if e.asset == A_USDC
+    ] == ([(owner, FVal(900), None), (account, FVal(900), CPT_MORPHO)] if tracked else [])
 
 
 @pytest.mark.parametrize('case', [
