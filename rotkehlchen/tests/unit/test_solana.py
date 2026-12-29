@@ -1,7 +1,9 @@
 import struct
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from functools import partial
 from json import dumps
+from threading import Event
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Final
 from unittest.mock import MagicMock, call, patch
@@ -168,6 +170,83 @@ def test_partial_solana_range_retries_behind_cursor(
         assert transactions.dbtx.get_existing_signatures(
             cursor, [newest.signature, missing.signature],
         ) == {newest.signature, missing.signature}
+
+
+@pytest.mark.parametrize('solana_accounts', [[
+    SolanaAddress(str(Pubkey.new_unique())) for _ in range(2)
+]])
+def test_shared_solana_pending_queue(
+        solana_manager: SolanaManager,
+        solana_accounts: list[SolanaAddress],
+) -> None:
+    """A range query finishing last must preserve another owner's pending signatures."""
+    transactions = solana_manager.transactions
+    first, second = solana_accounts
+    ata = SolanaAddress(str(Pubkey.new_unique()))
+    old, missing, newest = [SolanaTransaction(
+        fee=0, slot=slot, success=True, signature=Signature.new_unique(),
+        block_time=Timestamp(slot), account_keys=[], instructions=[],
+    ) for slot in (1, 2, 3)]
+    with transactions.database.conn.write_ctx() as cursor:
+        cursor.executemany(
+            'INSERT INTO solana_ata_address_mappings(account, ata_address) VALUES (?, ?)',
+            [(wallet, ata) for wallet in solana_accounts],
+        )
+
+    started, resume = Event(), Event()
+
+    def discover(
+            address: SolanaAddress,
+            until: Signature | None,
+            **kwargs: object,
+    ) -> list[Signature]:
+        if address != ata or until == newest.signature:
+            return []
+        if 'before' in kwargs:
+            return [old.signature]
+        return [newest.signature, missing.signature, old.signature]
+
+    def fetch(signature: Signature) -> tuple[SolanaTransaction, dict]:
+        if signature == old.signature and not started.is_set():
+            started.set()
+            assert resume.wait(timeout=10)
+        if signature == missing.signature:
+            if not resume.is_set():
+                raise RemoteError('offline', cause=FailureCause.NETWORK)
+            return missing, {}
+        return (old if signature == old.signature else newest), {}
+
+    with (
+        patch.object(transactions.node_inquirer, 'query_token_accounts_by_owner', return_value=[]),
+        patch.object(
+            transactions.node_inquirer, 'query_tx_signatures_for_address', side_effect=discover,
+        ),
+        patch.object(
+            transactions.node_inquirer, 'get_transaction_for_signature', side_effect=fetch,
+        ) as rpc,
+        ThreadPoolExecutor(max_workers=1) as executor,
+    ):
+        query = executor.submit(
+            transactions.query_transactions_in_range, first, Timestamp(0), Timestamp(2),
+        )
+        try:
+            assert started.wait(timeout=10)
+            with pytest.raises(IncompleteTransactionsQuery):
+                transactions.query_transactions_for_address(second)
+        finally:
+            resume.set()
+        query.result(timeout=10)
+        rpc.reset_mock()
+        transactions.query_transactions_for_address(second)
+        rpc.assert_called_once_with(missing.signature)
+
+    with transactions.database.conn.read_ctx() as cursor:
+        assert transactions.database.get_dynamic_cache(
+            cursor=cursor, name=DBCacheDynamic.SOLANA_PENDING_SIGNATURES, address=ata,
+        ) is None
+        assert transactions.dbtx.get_existing_signatures(cursor, [missing.signature]) == {
+            missing.signature,
+        }
 
 
 @pytest.mark.parametrize('source', ['exhausted', 'range', 'backfill'])

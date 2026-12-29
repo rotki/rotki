@@ -23,8 +23,11 @@ from rotkehlchen.types import SolanaAddress, SupportedBlockchain, Timestamp
 from rotkehlchen.utils.misc import get_chunks, ts_now
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
+
     from rotkehlchen.chain.solana.node_inquirer import SolanaInquirer
     from rotkehlchen.db.dbhandler import DBHandler
+    from rotkehlchen.db.drivers.sqlite import DBCursor
     from rotkehlchen.externalapis.helius import Helius
 
 logger = logging.getLogger(__name__)
@@ -238,7 +241,8 @@ class SolanaTransactions:
             # Another ATA or the backfill may have recovered a missing transaction.
             missing = set()
             for account, (attempts, data_errors) in pending.items():
-                for sig in self.dbtx.map_existing_transactions(list(attempts), account):
+                saved = self.dbtx.map_existing_transactions(list(attempts), account)
+                for sig in saved:
                     del attempts[sig]
 
                 for sig, count in attempts.items():
@@ -256,7 +260,7 @@ class SolanaTransactions:
                     else:
                         missing.add(sig)
 
-                self._save_pending_signatures(account, attempts)
+                self._save_pending_signatures(account, remove=saved, failed=data_errors)
 
             if missing:
                 raise IncompleteTransactionsQuery(
@@ -274,7 +278,6 @@ class SolanaTransactions:
             address: SolanaAddress,
             discovered: list[Signature],
             *,
-            partial_range: bool = False,
             prior_pending: set[Signature] | None = None,
     ) -> dict[Signature, int]:
         """Save new signatures before a partial batch can advance the sync cursor.
@@ -282,34 +285,60 @@ class SolanaTransactions:
         """
         attempts = dict.fromkeys(discovered, 0)
         with self.database.conn.read_ctx() as cursor:
-            saved = self.database.get_dynamic_cache(
-                cursor=cursor,
-                name=DBCacheDynamic.SOLANA_PENDING_SIGNATURES,
-                address=address,
-            )
-        dropped_exhausted = False
-        if saved is not None:
-            for entry in saved.split():
-                raw_sig, _, failures = entry.partition(':')
-                sig, count = Signature.from_string(raw_sig), int(failures or 0)
-                if partial_range or count < MAX_SIGNATURE_FAILED_ATTEMPTS or sig in attempts:
-                    attempts[sig] = count
-                    if prior_pending is not None:
-                        prior_pending.add(sig)
-                else:
-                    dropped_exhausted = True
+            saved = self._get_pending_signatures(cursor, address)
 
-        if dropped_exhausted or 0 in attempts.values():
-            self._save_pending_signatures(address, attempts)
+        dropped = set()
+        for sig, count in saved.items():
+            if count < MAX_SIGNATURE_FAILED_ATTEMPTS or sig in attempts:
+                attempts[sig] = count
+                if prior_pending is not None:
+                    prior_pending.add(sig)
+            else:
+                dropped.add(sig)
 
+        if (new := [sig for sig in attempts if sig not in saved]) or dropped:
+            self._save_pending_signatures(address, add=new, remove=dropped)
+
+        return attempts
+
+    def _get_pending_signatures(
+            self,
+            cursor: DBCursor,
+            address: SolanaAddress,
+    ) -> dict[Signature, int]:
+        saved = self.database.get_dynamic_cache(
+            cursor=cursor, name=DBCacheDynamic.SOLANA_PENDING_SIGNATURES, address=address,
+        )
+        attempts = {}
+        for entry in (saved or '').split():
+            raw_sig, _, failures = entry.partition(':')
+            attempts[Signature.from_string(raw_sig)] = int(failures or 0)
         return attempts
 
     def _save_pending_signatures(
             self,
             address: SolanaAddress,
-            attempts: dict[Signature, int],
+            *,
+            add: Collection[Signature] = (),
+            remove: Collection[Signature] = (),
+            failed: Collection[Signature] = (),
     ) -> None:
+        """Apply only this query's changes atomically. Historical owners of a token account
+        have separate wallet locks but share its retry queue.
+        """
+        if len(add) == len(remove) == len(failed) == 0:
+            return
+
         with self.database.conn.write_ctx() as write_cursor:
+            attempts = self._get_pending_signatures(write_cursor, address)
+            for sig in add:
+                attempts.setdefault(sig, 0)
+            for sig in remove:
+                attempts.pop(sig, None)
+            for sig in failed:
+                if sig in attempts and attempts[sig] < MAX_SIGNATURE_FAILED_ATTEMPTS:
+                    attempts[sig] += 1
+
             if attempts:
                 self.database.set_dynamic_cache(
                     write_cursor=write_cursor,
@@ -395,7 +424,7 @@ class SolanaTransactions:
                 if transient := missing - invalid - attempts.keys():
                     attempts.update(dict.fromkeys(transient, 0))
                     pending[ata_or_account] = attempts, data_errors
-                    self._save_pending_signatures(ata_or_account, attempts)
+                    self._save_pending_signatures(ata_or_account, add=transient)
 
         completed, temporary_failure = True, False
         for account, missing in unresolved.items():
@@ -618,7 +647,7 @@ class SolanaTransactions:
                     txs_by_address[addr].append((sig, block_time))
 
         new_signatures: list[Signature] = []
-        pending_range: dict[SolanaAddress, tuple[dict[Signature, int], list[Signature]]] = {}
+        pending_range: dict[SolanaAddress, list[Signature]] = {}
         log.debug(
             f'Starting solana transaction range query for {address} from {start_ts} to {end_ts}. '
             f'Will query signatures for {len(txs_by_address)} addresses/ATAs.',
@@ -652,14 +681,12 @@ class SolanaTransactions:
                     until=until_sig,
                     before=before_sig,
                 ) if x not in existing_signatures]:
-                    attempts = self._prepare_pending_signatures(
-                        ata_or_account, sigs_to_query, partial_range=True,
-                    )
+                    self._save_pending_signatures(ata_or_account, add=sigs_to_query)
                     queried_signatures, _ = self.query_transactions_for_signatures(
                         signatures=sigs_to_query,
                         relevant_address=ata_or_account,
                     )
-                    pending_range[ata_or_account] = attempts, sigs_to_query
+                    pending_range[ata_or_account] = sigs_to_query
                     if return_queried_hashes:
                         new_signatures.extend(queried_signatures)
 
@@ -678,12 +705,9 @@ class SolanaTransactions:
                     )
 
             missing = set()
-            for account, (attempts, requested) in pending_range.items():
+            for account, requested in pending_range.items():
                 saved = self.dbtx.map_existing_transactions(requested, account)
-                for sig in saved:
-                    del attempts[sig]
-
-                self._save_pending_signatures(account, attempts)
+                self._save_pending_signatures(account, remove=saved)
                 missing.update(set(requested) - saved)
 
             if missing:
