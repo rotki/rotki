@@ -359,6 +359,17 @@ class DBHistoryEvents:
     def __init__(self, database: DBHandler) -> None:
         self.db = database
 
+    @staticmethod
+    def rule_status_revision(cursor: DBCursor) -> tuple[int | None, str | None]:
+        """A new sibling can change a pair. The match version covers edits and deletions,
+        while the highest event ID covers appends without invalidating on unrelated writes.
+        """
+        return cursor.execute(
+            'SELECT MAX(identifier), (SELECT value FROM key_value_cache WHERE name=?) '
+            'FROM history_events',
+            (DBCacheStatic.COST_BASIS_MATCH_CACHE_VERSION.value,),
+        ).fetchone()
+
     def get_address_interactions(self) -> list[dict[str, str]]:
         """Return tracked-account interactions, including directed matched bridge legs
         and deposits to a shared exchange deposit address.

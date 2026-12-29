@@ -56,7 +56,11 @@ from rotkehlchen.chain.hyperliquid.modules.project_x.constants import CPT_PROJEC
 from rotkehlchen.concurrency import TaskCancelledError, checkpoint
 from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.assets import A_ETH, A_ETH2, A_GRT, A_GRT_ARB
-from rotkehlchen.db.cache import DBCacheStatic, invalidate_deleted_event_caches
+from rotkehlchen.db.cache import (
+    DBCacheStatic,
+    bump_cost_basis_match_cache_version,
+    invalidate_deleted_event_caches,
+)
 from rotkehlchen.db.constants import (
     HISTORY_MAPPING_KEY_STATE,
     LP_PROFIT_EXTRA_DATA_KEY,
@@ -2165,6 +2169,7 @@ def _maybe_add_profit_event(
                 'VALUES(?, ?, ?)',
                 (event.identifier, HISTORY_MAPPING_KEY_STATE, HistoryMappingState.PROFIT_ADJUSTMENT.serialize_for_db()),  # noqa: E501
             )
+            bump_cost_basis_match_cache_version(write_cursor)
             return event, expected_modification_ts
 
         # First increment the sequence indexes to ensure an unused index for the

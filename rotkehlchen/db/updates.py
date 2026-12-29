@@ -475,7 +475,7 @@ class RotkiDataUpdater:
                 value=json.dumps([rule.data for rule in defaults.values()]),
             )
 
-        self.user_db.processable_events_cache.clear()
+        self.user_db.invalidate_rule_status_cache()
         if conflicts:
             self.msg_aggregator.add_message(
                 message_type=WSMessageType.ACCOUNTING_RULE_CONFLICT,
@@ -584,7 +584,7 @@ class RotkiDataUpdater:
                 value=json.dumps([rule.data for rule in defaults.values()]),
             )
 
-        self.user_db.processable_events_cache.clear()
+        self.user_db.invalidate_rule_status_cache()
 
     def update_contracts(self, data: dict[str, Any], version: int) -> None:
         """
