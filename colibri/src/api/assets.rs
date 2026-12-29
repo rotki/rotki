@@ -1926,6 +1926,24 @@ mod tests {
             "hyperliquid token"
         );
 
+        // Two 1/12 shares and the remainder exercise FVal rounding when the sum crosses 0.1.
+        state
+            .globaldb
+            .conn
+            .lock()
+            .await
+            .execute(
+                "UPDATE underlying_tokens_list SET weight=CASE WHEN identifier=? THEN ? ELSE ? END \
+                 WHERE parent_token_entry=?",
+                rusqlite::params![
+                    &u3_id,
+                    format!("0.8{}", "3".repeat(77)),
+                    format!("0.08{}", "3".repeat(77)),
+                    &evm_id
+                ],
+            )
+            .unwrap();
+
         // Custom asset + DESC ordering
         let (status, body) = call_query_all(
             state,
@@ -1940,6 +1958,10 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["result"]["entries_found"], 2);
         assert_eq!(body["result"]["entries"][0]["identifier"], evm_id); // "Pool Token" > "My House"
+        let tokens = &body["result"]["entries"][0]["underlying_tokens"];
+        assert_eq!(tokens[0]["weight"], format!("8.{}", "3".repeat(77)));
+        assert_eq!(tokens[1]["weight"], tokens[0]["weight"]);
+        assert_eq!(tokens[2]["weight"], format!("83.{}", "3".repeat(76)));
         assert_eq!(body["result"]["entries"][1]["identifier"], custom_id);
         assert_eq!(body["result"]["entries"][1]["notes"], "Primary");
         assert_eq!(

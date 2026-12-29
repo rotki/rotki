@@ -50,6 +50,8 @@ base64 = "=0.23.1"
 thiserror.workspace = true
 # Used for Levenshtein distance in asset search to mirror Python's behavior.
 strsim = "=0.11.1"
+# Preserve FVal precision when normalizing underlying token weights.
+bigdecimal = "=0.4.11"
 # HMAC-SHA256 to validate the signed session cookie (Docker), minted by core
 hmac = "=0.13.0"
 sha2 = "=0.11.3"
