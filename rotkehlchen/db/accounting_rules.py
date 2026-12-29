@@ -766,9 +766,10 @@ def query_missing_accounting_rules(
     if revision is None:
         with db.conn.read_ctx() as cursor:
             revision = DBHistoryEvents.rule_status_revision(cursor)
+    cache = db.processable_events_cache
     cacheable = db.conn.write_task_ident is None and db.conn.savepoint_task_ident is None
     cached_statuses = [
-        db.processable_events_cache.get((revision, event.identifier))
+        cache.get((revision, event.identifier))
         if cacheable and event.identifier is not None else None
         for event in events
     ]
@@ -794,7 +795,7 @@ def query_missing_accounting_rules(
         if event_id is None:
             return
         if cacheable:
-            db.processable_events_cache.add((revision, event_id), status)
+            cache.add((revision, event_id), status)
         if event_id in page_event_ids:
             resolved_statuses[event_id] = status
 

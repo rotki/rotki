@@ -8,9 +8,11 @@ import pytest
 
 from rotkehlchen.accounting.constants import EVENT_CATEGORY_MAPPINGS
 from rotkehlchen.accounting.types import EventAccountingRuleStatus
+from rotkehlchen.api.services.accounting import AccountingService
 from rotkehlchen.api.services.history import HistoryService
 from rotkehlchen.assets.resolver import AssetResolver
 from rotkehlchen.chain.accounts import BlockchainAccountData
+from rotkehlchen.chain.ethereum.modules.liquity.constants import CPT_LIQUITY
 from rotkehlchen.chain.evm.accounting.structures import (
     BaseEventSettings,
     TxAccountingTreatment,
@@ -46,6 +48,8 @@ from rotkehlchen.locations.constants import (
     LOCATION_ETHEREUM,
     LOCATION_KRAKEN,
 )
+from rotkehlchen.tasks.historical_balances import process_historical_balances
+from rotkehlchen.tests.utils.cost_basis_report import add_accounting_rule
 from rotkehlchen.tests.utils.factories import (
     make_ethereum_event,
     make_evm_address,
@@ -913,20 +917,13 @@ def test_history_rule_status_after_editing_swap_group(
             (HistoryEventType.TRADE, HistoryEventSubType.FEE, A_ETH),
         ))
     ]
+    add_accounting_rule(
+        database=db,
+        event_type=HistoryEventType.TRADE,
+        event_subtype=HistoryEventSubType.SPEND,
+        accounting_treatment=TxAccountingTreatment.SWAP,
+    )
     with db.user_write() as cursor:
-        DBAccountingRules(db).add_accounting_rule(
-            event_type=HistoryEventType.TRADE,
-            event_subtype=HistoryEventSubType.SPEND,
-            counterparty=None,
-            rule=BaseEventSettings(
-                taxable=True,
-                count_entire_amount_spend=False,
-                count_cost_basis_pnl=True,
-                accounting_treatment=TxAccountingTreatment.SWAP,
-            ),
-            links={},
-            write_cursor=cursor,
-        )
         for leg in legs:
             if insert and leg.sequence_index == 1:
                 continue
@@ -954,6 +951,56 @@ def test_history_rule_status_after_editing_swap_group(
             events_db.edit_history_event(cursor, legs[1], mapping_state=HistoryMappingState.CUSTOMIZED)  # noqa: E501
 
     assert statuses() == ['not processed', 'not processed']
+
+
+def test_rule_removed_during_status_lookup(rotkehlchen_instance: Rotkehlchen) -> None:
+    """A late result cannot restore a status after the underlying rule was removed."""
+    db = rotkehlchen_instance.data.db
+    event = make_ethereum_event(index=0, asset=A_ETH, event_type=HistoryEventType.SPEND)
+    with db.user_write() as cursor:
+        event.identifier = DBHistoryEvents(db).add_history_event(cursor, event)
+    rule_id = add_accounting_rule(db, event.event_type)
+    publish = db.processable_events_cache.add
+
+    def remove_before_publish(key: tuple, value: EventAccountingRuleStatus) -> None:
+        response = AccountingService(rotkehlchen_instance).delete_accounting_rule(rule_id)
+        assert response.result is True
+        publish(key, value)
+
+    with patch.object(db.processable_events_cache, 'add', side_effect=remove_before_publish):
+        assert query_missing_accounting_rules(db, [event]) == [EventAccountingRuleStatus.HAS_RULE]
+    assert query_missing_accounting_rules(db, [event]) == [EventAccountingRuleStatus.NOT_PROCESSED]
+
+
+@pytest.mark.parametrize('db_settings', [{'auto_create_profit_events': True}])
+def test_rule_status_after_profit_conversion(rotkehlchen_instance: Rotkehlchen) -> None:
+    """A withdrawal converted in place to a reward no longer has the withdrawal rule."""
+    db = rotkehlchen_instance.data.db
+    event = make_ethereum_event(
+        index=0,
+        asset=A_ETH,
+        timestamp=TimestampMS(1000),
+        location_label=make_evm_address(),
+        event_type=HistoryEventType.WITHDRAWAL,
+        event_subtype=HistoryEventSubType.WITHDRAW_FROM_PROTOCOL,
+        counterparty=CPT_LIQUITY,
+    )
+    with db.user_write() as cursor:
+        DBHistoryEvents(db).add_history_event(cursor, event)
+    add_accounting_rule(db, event.event_type, event.event_subtype, counterparty=CPT_LIQUITY)
+
+    def status() -> tuple[str, str]:
+        result = HistoryService(rotkehlchen_instance).get_history_events(
+            filter_query=HistoryEventFilterQuery.make(group_identifiers=[event.group_identifier]),
+            aggregate_by_group_ids=False,
+        ).result
+        assert result is not None
+        entry, = result['entries']
+        return entry['entry']['event_subtype'], entry['event_accounting_rule_status']
+
+    assert status() == ('withdraw from protocol', 'has rule')
+    process_historical_balances(db, db.msg_aggregator)
+    assert status() == ('reward', 'not processed')
 
 
 def test_query_missing_accounting_rules_skips_complete_and_cached_groups(

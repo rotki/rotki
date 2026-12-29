@@ -329,10 +329,10 @@ class DBHandler:
         self.get_or_create_token_lock = Semaphore()
         self.match_asset_movements_lock = Semaphore()
         self.match_bridge_transactions_lock = Semaphore()
-        # Five pages of 100 groups averaging three events each.
         self.processable_events_cache: LRUCacheWithRemove[
             tuple[tuple[int | None, str | None], int], EventAccountingRuleStatus,
-        ] = LRUCacheWithRemove(maxsize=1500)
+        ]
+        self.invalidate_rule_status_cache()
         self._ignored_asset_ids_cache: dict[bool, set[str]] = {}
         # Bumped on every cache invalidation. get_ignored_asset_ids snapshots it
         # before querying and skips the write-back if it changed in the meantime,
@@ -692,7 +692,7 @@ class DBHandler:
         if conn:
             conn.close()
             self.conn = None  # type: ignore[assignment]
-        self.processable_events_cache.clear()
+        self.invalidate_rule_status_cache()
         self._history_events_count_cache.clear()
         self._matched_group_reduction_cache = None
         self._history_event_links_exist_cache.clear()
@@ -2293,11 +2293,15 @@ class DBHandler:
             )
         self.invalidate_ignored_assets_cache()
 
+    def invalidate_rule_status_cache(self) -> None:
+        """Replace the cache so in-flight lookups can only publish to the old one."""
+        self.processable_events_cache = LRUCacheWithRemove(maxsize=1500)  # five 100-group pages
+
     def invalidate_ignored_assets_cache(self) -> None:
         self._ignored_assets_flush_generation += 1  # before the clear, so in-flight queries always notice  # noqa: E501
         self._ignored_asset_ids_cache.clear()
         # Ignored events can change which legs are covered by a pairing rule.
-        self.processable_events_cache.clear()
+        self.invalidate_rule_status_cache()
 
     def _may_cache_ignored_assets(self, flush_generation: int) -> bool:
         """Whether a queried ignored assets result may be written to the cache.
