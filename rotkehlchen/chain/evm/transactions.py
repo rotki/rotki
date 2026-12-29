@@ -32,6 +32,7 @@ from rotkehlchen.chain.evm.decoding.constants import (
     ERC1155_TRANSFER_BATCH,
     ERC1155_TRANSFER_SINGLE,
 )
+from rotkehlchen.chain.evm.decoding.superfluid.discovery import discover_flows
 from rotkehlchen.chain.evm.decoding_trace import get_decoding_trace
 from rotkehlchen.chain.evm.l2_with_l1_fees.types import L2WithL1FeesTransaction
 from rotkehlchen.chain.evm.node_inquirer import RPC_ONLY
@@ -520,7 +521,8 @@ class EvmTransactions(ABC):  # noqa: B024
                 query_end=query_end,
                 action=action,
             )
-        return RangeQueryOutcome.FAILED not in outcomes
+        flows_complete = discover_flows(self, address, query_end.block)
+        return flows_complete and RangeQueryOutcome.FAILED not in outcomes
 
     def _resolve_query_end(self, end_ts: Timestamp) -> QueryEnd:
         """Return where a sync asked to end at end_ts stops.

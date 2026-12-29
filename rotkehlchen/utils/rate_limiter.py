@@ -65,9 +65,13 @@ class TokenBucket:
         self.last_refill = time.monotonic()
         self._lock = Semaphore()
 
+    def _burst_limit(self) -> float:
+        """Maximum tokens available at once, checked under the bucket lock."""
+        return self.capacity
+
     def _refill(self) -> None:
         now = time.monotonic()
-        self.tokens = min(self.capacity, self.tokens + (now - self.last_refill) * self.rps)
+        self.tokens = min(self._burst_limit(), self.tokens + (now - self.last_refill) * self.rps)
         self.last_refill = now
 
     def charge(self, weight: int) -> None:
@@ -88,7 +92,7 @@ class TokenBucket:
         while True:
             with self._lock:
                 self._refill()
-                if self.tokens >= (needed := min(weight, self.capacity)):
+                if self.tokens >= (needed := min(weight, self._burst_limit())):
                     self.tokens -= needed
                     return
                 wait_s = (needed - self.tokens) / self.rps
@@ -119,8 +123,12 @@ class TokenBucket:
     def shrink_after_429(self) -> None:
         """Halve rps (with a floor) after a 429, never raising it. Capacity untouched."""
         with self._lock:
-            self.rps = min(self.rps, max(self.minimum_rps, self.rps / 2))
-            self._last_429_at = time.monotonic()
+            self._shrink_after_429()
+
+    def _shrink_after_429(self) -> None:
+        """Apply the rate change while holding the bucket lock."""
+        self.rps = min(self.rps, max(self.minimum_rps, self.rps / 2))
+        self._last_429_at = time.monotonic()
 
     def note_success(self, recovery_interval_s: float = _RECOVERY_INTERVAL_S) -> None:
         """Step rps back toward the target rate after a quiet window without 429s."""

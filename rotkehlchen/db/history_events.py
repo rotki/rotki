@@ -23,6 +23,7 @@ from rotkehlchen.chain.bitcoin.bch.validation import is_valid_bitcoin_cash_addre
 from rotkehlchen.chain.bitcoin.validation import is_valid_btc_address
 from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V2
 from rotkehlchen.chain.evm.decoding.monerium.constants import CPT_MONERIUM
+from rotkehlchen.chain.evm.decoding.superfluid.constants import CPT_SUPERFLUID
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.constants import HOUR_IN_SECONDS, ZERO
 from rotkehlchen.constants.assets import A_BCH, A_BTC, A_ETH, A_ETH2
@@ -100,6 +101,7 @@ from rotkehlchen.history.events.structures.solana_swap import SolanaSwapEvent
 from rotkehlchen.history.events.structures.swap import SwapEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.history.price import query_price_or_use_default
+from rotkehlchen.history.streams import STREAM_PREFIX
 from rotkehlchen.locations.chains import (
     BITCOIN_LOCATIONS,
     is_bitcoin_location,
@@ -655,6 +657,14 @@ class DBHistoryEvents:
             ).fetchone()
         else:
             assets = [from_asset.identifier]
+            # A stream may use the cached one-to-one underlying quote. Limit dependency
+            # checks to assets with calculated accruals in this profile.
+            assets.extend(row[0] for row in write_cursor.execute(
+                'SELECT DISTINCT asset FROM history_events WHERE group_identifier GLOB ? '
+                'AND sequence_index<0 AND timestamp>=? AND json_valid(extra_data) '
+                "AND json_extract(extra_data,'$.stream_underlying')=?",
+                (STREAM_PREFIX + '*', window_start_ms, from_asset.identifier),
+            ))
             if to_asset != from_asset and not to_asset.is_fiat():
                 assets.append(to_asset.identifier)
             if A_ETH.identifier in assets:  # PriceHistorian also uses ETH prices for ETH2 events.
@@ -1966,6 +1976,9 @@ class DBHistoryEvents:
         ).fetchone()
         assert event.identifier is not None
 
+        if old_data is not None and old_data[6] < 0 and old_data[9].startswith(STREAM_PREFIX):
+            raise InputError('Edit the source flow instead of its calculated stream accrual.')
+
         old_extra_data: dict[str, Any] | None = None
         if old_data is not None:
             old_extra_data = HistoryBaseEntry.deserialize_extra_data(
@@ -2073,6 +2086,10 @@ class DBHistoryEvents:
             ) and
             old_btc_notes == new_btc_notes and
             (old_data[12] != CPT_AAVE_V2 or old_data[10] == event.notes) and
+            (old_data[12] != CPT_SUPERFLUID or (
+                mapping_state != HistoryMappingState.CUSTOMIZED and old_extra == new_extra and
+                isinstance(event, EvmEvent) and old_data[14] == event.tx_ref
+            )) and
             old_extra.get('cdp_id') == new_extra.get('cdp_id') and
             old_extra.get('is_liquidation') == new_extra.get('is_liquidation') and
             old_extra.get('liquidity_pool') == new_extra.get('liquidity_pool') and
@@ -4196,6 +4213,8 @@ class DBHistoryEvents:
             'UPDATE history_events SET extra_data=? WHERE identifier=?',
             (json.dumps(extra_data), event.identifier),
         )
+        if isinstance(event, EvmEvent) and event.counterparty == CPT_SUPERFLUID:
+            self._mark_events_modified(write_cursor, event.timestamp)
         event.extra_data = extra_data
 
     def query_wrap_stats(self, from_ts: Timestamp, to_ts: Timestamp) -> dict[str, Any]:

@@ -577,7 +577,7 @@ def test_indexer_http_attempts_include_retries_and_normalize_blockscout_paths(
     blockscout = Blockscout(database, messages_aggregator, indexer_stats=stats)
 
     monkeypatch.setattr(etherscan._rate_limiter, 'acquire', lambda: None)
-    monkeypatch.setattr(etherscan, '_handle_rate_limit', lambda **kwargs: 2)
+    monkeypatch.setattr(etherscan, '_handle_rate_limit', lambda **kwargs: None)
     monkeypatch.setattr(etherscan.session, 'get', MagicMock(side_effect=[
         MockResponse(429, ''),
         MockResponse(200, '{"status":"1","message":"OK","result":[]}'),

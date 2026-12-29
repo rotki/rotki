@@ -1,10 +1,10 @@
 import logging
+import threading
 from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple
 
 from sqlcipher3 import dbapi2 as sqlcipher
 
 from rotkehlchen.chain.structures import TimestampOrBlockRange
-from rotkehlchen.concurrency import cancellable_sleep
 from rotkehlchen.db.cache import DBCacheDynamic, DBCacheStatic
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.errors.cause import FailureCause
@@ -16,6 +16,7 @@ from rotkehlchen.errors.misc import (
 )
 from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.externalapis.etherscan_like import EtherscanLikeApi
+from rotkehlchen.externalapis.indexer_limits import IndexerRateLimiter, IndexerRetry
 from rotkehlchen.externalapis.interface import (
     ExternalServiceWithApiKey,
     ExternalServiceWithRecommendedApiKey,
@@ -34,7 +35,6 @@ from rotkehlchen.types import (
     Timestamp,
 )
 from rotkehlchen.utils.misc import from_gwei, ts_sec_to_ms
-from rotkehlchen.utils.rate_limiter import TokenBucket
 
 if TYPE_CHECKING:
     from requests import Response
@@ -97,13 +97,13 @@ class Etherscan(ExternalServiceWithRecommendedApiKey, EtherscanLikeApi):
             name='Etherscan',
             default_api_key=ROTKI_PACKAGED_KEY,
             pagination_limit=ETHERSCAN_PAGINATION_LIMIT,
-            rate_limiter=TokenBucket(
+            rate_limiter=IndexerRateLimiter(
                 rps=FREE_ETHERSCAN_RATE_LIMIT_RPS,
                 capacity=FREE_ETHERSCAN_RATE_LIMIT_BURST,
-                minimum_rps=FREE_ETHERSCAN_RATE_LIMIT_RPS,
             ),
             indexer_stats=indexer_stats,
         )
+        self._tier_lock = threading.Lock()
         self.api_key_tier: EtherscanTier | None = None
         self.detect_api_key_tier()
 
@@ -174,30 +174,44 @@ class Etherscan(ExternalServiceWithRecommendedApiKey, EtherscanLikeApi):
         """
         # Tier detection runs during user initialization, before Etherscan is actually needed.
         # Bypass the recommended-key warning so new users are notified only on real usage.
-        self.api_key_tier = None
-        if ExternalServiceWithApiKey._get_api_key(self) is None:
-            self._rate_limiter.reset(
-                rps=FREE_ETHERSCAN_RATE_LIMIT_RPS,
-                capacity=FREE_ETHERSCAN_RATE_LIMIT_BURST,
-                minimum_rps=FREE_ETHERSCAN_RATE_LIMIT_RPS,
-            )
+        with self._tier_lock:
+            limiter = self._rate_limiter
+            if ExternalServiceWithApiKey._get_api_key(self) is None:
+                self.api_key_tier = None
+                limiter.reset(
+                    rps=FREE_ETHERSCAN_RATE_LIMIT_RPS,
+                    capacity=FREE_ETHERSCAN_RATE_LIMIT_BURST,
+                )
+                return
+
+            cached_tier = self._get_cached_api_key_tier()
+
+        # A key change replaces the limiter. Let it proceed during the network request,
+        # then discard a late result before updating either the DB or the live tier.
+        if (tier := cached_tier or self._query_api_key_tier()) is None:
             return
 
-        if (tier := self._get_cached_api_key_tier()) is None:
-            if (tier := self._query_api_key_tier()) is None:
+        with self._tier_lock:
+            if limiter is not self._rate_limiter:
                 return
-            self._cache_api_key_tier(tier=tier)
 
-        self.api_key_tier = tier
-        self._rate_limiter.reset(rps=tier.rps, capacity=tier.burst, minimum_rps=tier.rps)
+            if cached_tier is None:
+                self._cache_api_key_tier(tier=tier)
+
+            self.api_key_tier = tier
+            limiter.reset(rps=tier.rps, capacity=tier.burst)
+
         log.debug(
             'Detected Etherscan API key tier %s. Set rate limit to %s rps', tier.name, tier.rps,
         )
 
     def on_api_key_changed(self) -> None:
-        self.reset_api_key_state()
-        self._delete_cached_api_key_tier()
-        super().on_api_key_changed()
+        with self._tier_lock:
+            self.reset_api_key_state()
+            self._delete_cached_api_key_tier()
+            self.api_key_tier = None
+            super().on_api_key_changed()
+
         self.detect_api_key_tier()
 
     @staticmethod
@@ -263,38 +277,40 @@ class Etherscan(ExternalServiceWithRecommendedApiKey, EtherscanLikeApi):
             chain_id: ChainID,
             response: Response,
             json_ret: dict[str, Any],
-            result: str,
-            current_backoff: int,
-    ) -> int | bool | list | None:
+            result: Any,
+            retry: IndexerRetry,
+    ) -> bool | list | None:
         """Handle etherscan specific error responses including rate limits, free tier limits, etc.
-        Returns False if no special handling is needed, the integer backoff time for rate limits,
+        Returns False if no special handling is needed, True to retry,
         or a list/None when that value is what needs to be returned from the query function.
         May raise RemoteError or ChainNotSupported if the result indicates an error.
         """
+        if result is None:
+            return False  # the shared query loop handles missing results
+
         if (status := int(json_ret.get('status', 1))) == 1:  # use .get since successful proxy calls do not include a status  # noqa: E501
             return False  # No special handling needed.
         elif status == 0:
             if result == 'Contract source code not verified':
                 return None
 
-            if json_ret.get('message', '') == 'NOTOK':
+            if json_ret.get('message', '') == 'NOTOK' and isinstance(result, str):
                 if result.startswith((
                         'Max calls per sec rate',  # short-term rate limit (5 seconds)
                         'Max rate limit reached',  # different variant of the message above
                         'Free API access is temporarily unavailable',  # free tier apikey blocked during high load periods  # noqa: E501
                 )):
-                    log.debug(
-                        f'Got response: {response.text} from {self.name} while '
-                        f'querying chain {chain_id}. Will backoff for {current_backoff} seconds.',
+                    retry.rate_limited(
+                        message=f'{self.name} rate limit reached while querying {chain_id}.',
+                        response=response,
                     )
-                    self._rate_limiter.shrink_after_429()
-                    cancellable_sleep(current_backoff)
-                    return current_backoff * 2
+                    return True
 
                 elif result.startswith('Max daily'):
-                    raise RemoteError(
-                        f'{self.name} max daily rate limit reached.',
-                        cause=FailureCause.RATE_LIMITED,
+                    retry.rate_limited(
+                        message=f'{self.name} max daily rate limit reached.',
+                        response=response,
+                        daily=True,
                     )
 
                 elif result.startswith('Free API access is not supported for this chain'):
