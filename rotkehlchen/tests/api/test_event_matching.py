@@ -1678,6 +1678,70 @@ def test_overlapping_matched_movements(
     ) == [[1, 3, 6], [2, 5, 7], [4, 8]]
 
 
+@pytest.mark.parametrize('start_with_valid_premium', [True])
+def test_mixed_deposit_pagination(rotkehlchen_api_server: APIServer) -> None:
+    """A withdrawal can be both a movement and one of the inputs to a deposit."""
+    events_db = DBHistoryEvents(rotkehlchen_api_server.rest_api.rotkehlchen.data.db)
+    with events_db.db.conn.write_ctx() as cursor:
+        events_db.add_history_events(write_cursor=cursor, history=[AssetMovement(
+            identifier=1,
+            location=LOCATION_COINBASE,
+            event_subtype=HistoryEventSubType.SPEND,
+            timestamp=TimestampMS(1500000001000),
+            asset=A_ETH,
+            amount=FVal(2),
+            unique_id='withdrawal',
+        ), EvmEvent(
+            identifier=2,
+            tx_ref=make_evm_tx_hash(),
+            sequence_index=0,
+            timestamp=TimestampMS(1500000000000),
+            location=LOCATION_ETHEREUM,
+            event_type=HistoryEventType.SPEND,
+            event_subtype=HistoryEventSubType.NONE,
+            asset=A_ETH,
+            amount=FVal(1),
+            location_label=make_evm_address(),
+        ), AssetMovement(
+            identifier=3,
+            location=LOCATION_KRAKEN,
+            event_subtype=HistoryEventSubType.RECEIVE,
+            timestamp=TimestampMS(1500000100000),
+            asset=A_ETH,
+            amount=FVal(3),
+            unique_id='deposit',
+        )])
+
+    assert_simple_ok_response(requests.put(
+        url=api_url_for(rotkehlchen_api_server, 'matchassetmovementsresource'),
+        json={'asset_movement': 3, 'matched_events': [1, 2]},
+    ))
+    url = api_url_for(rotkehlchen_api_server, 'historyeventresource')
+    for identifiers in ([1, 2, 3], [1, 2], [2, 3], [1]):
+        page = assert_proper_response_with_result(
+            response=requests.post(url, json={
+                'aggregate_by_group_ids': True, 'identifiers': identifiers, 'limit': 1,
+            }),
+            rotkehlchen_api_server=rotkehlchen_api_server,
+        )
+        assert page['entries_found'] == page['entries_total'] == 1
+        entry, = page['entries']
+        assert entry['grouped_events_num'] == 3
+        assert events_db.get_history_event_group_position(
+            group_identifier=(header := entry['entry']['group_identifier']),
+            filter_query=HistoryEventFilterQuery.make(),
+        ) == 0
+
+    details = assert_proper_response_with_result(
+        response=requests.post(url, json={
+            'aggregate_by_group_ids': False, 'group_identifiers': [header],
+        }),
+        rotkehlchen_api_server=rotkehlchen_api_server,
+    )
+    pair, = details['entries']
+    assert sorted(event['entry']['identifier'] for event in pair) == [1, 2, 3]
+
+
 def test_get_history_events_equal_timestamp_same_tx_movements_and_single_pair_counts(
         rotkehlchen_api_server: APIServer,
 ) -> None:
