@@ -1,6 +1,7 @@
 import struct
 from contextlib import suppress
 from functools import partial
+from json import dumps
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Final
 from unittest.mock import MagicMock, call, patch
@@ -51,6 +52,7 @@ from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.externalapis.helius import HELIUS_RPC_NODE_NAME
 from rotkehlchen.fval import FVal
 from rotkehlchen.serialization.deserialize import deserialize_tx_signature
+from rotkehlchen.tests.utils.mock import MockResponse
 from rotkehlchen.types import Price, SolanaAddress, SupportedBlockchain, Timestamp, TokenKind
 from rotkehlchen.utils.misc import ts_now
 
@@ -247,6 +249,64 @@ def mock_solana_rpc_response(payload: Any) -> MagicMock:
     response.raise_for_status.return_value = None
     response.json.return_value = payload
     return response
+
+
+@pytest.mark.parametrize(('status', 'omitted', 'retries'), [
+    (503, 0, 0),
+    (429, 1, 1),
+    (200, 1, 0),
+])
+def test_helius_partial_batch_fallback(
+        solana_manager: SolanaManager,
+        status: int,
+        omitted: int,
+        retries: int,
+) -> None:
+    """Only signatures missing after the last committed Helius batch need an RPC request."""
+    transactions = solana_manager.transactions
+    address = SolanaAddress(str(Pubkey.new_unique()))
+    signatures = [Signature.new_unique() for _ in range(200)]
+    client = Client(endpoint='https://rpc.invalid', timeout=1)
+    first_batch = [{
+        'signature': str(sig), 'slot': 2, 'timestamp': 2, 'fee': 5000,
+        'instructions': [], 'accountData': [{'account': address}],
+    } for sig in signatures[:100 - omitted]]
+
+    def rpc_response(json: dict[str, Any], **kwargs: Any) -> MagicMock:
+        assert json['method'] == 'getTransaction'
+        return mock_solana_rpc_response({'result': {
+            'slot': 1, 'blockTime': 1, 'meta': {'fee': 5000},
+            'transaction': {
+                'signatures': [json['params'][0]],
+                'message': {'accountKeys': [address], 'instructions': []},
+            },
+        }})
+
+    with (
+        patch.object(transactions.helius, '_get_api_key', return_value='unused'),
+        patch('rotkehlchen.externalapis.helius.cancellable_sleep') as sleep,
+        patch('rotkehlchen.externalapis.helius.requests.post', side_effect=[
+            MockResponse(status_code=200, text=dumps(first_batch)),
+            *[MockResponse(status_code=status, text='[]')] * (1 + retries),
+        ]) as enhanced,
+        patch.object(client.session, 'post', side_effect=rpc_response) as rpc,
+        patch.object(
+            transactions.node_inquirer, 'query', side_effect=lambda method, **_: method(client),
+        ),
+    ):
+        fetched, errors = transactions.query_transactions_for_signatures(signatures, address)
+        assert transactions.query_transactions_for_signatures(signatures, address) == ([], set())
+
+    assert enhanced.call_count == 2 + retries
+    assert sleep.call_count == retries
+    assert rpc.call_count == 100 + omitted
+    assert [c.kwargs['json']['params'][0] for c in rpc.call_args_list] == [
+        str(sig) for sig in signatures[100 - omitted:]
+    ]
+    assert fetched == signatures
+    assert errors == set()
+    with transactions.database.conn.read_ctx() as cursor:
+        assert transactions.dbtx.get_existing_signatures(cursor, signatures) == set(signatures)
 
 
 def test_vendored_solana_types() -> None:

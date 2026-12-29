@@ -413,18 +413,15 @@ class SolanaTransactions:
         those with invalid or missing RPC data. Temporary failures leave the retry count intact.
         """
         data_errors: set[Signature] = set()
-        solana_tx_db = DBSolanaTx(database=self.database)
-        existing_sigs: set[Signature] = set()
         with self.database.conn.read_ctx() as cursor:
-            existing_sigs.update(solana_tx_db.get_existing_signatures(
-                cursor=cursor,
-                signatures=signatures,
-            ))
+            existing_sigs = self.dbtx.get_existing_signatures(cursor, signatures)
 
-        # Filter out any signatures that are already in the DB. For instance, some txs are returned
-        # both for the main user address and for one of its ATAs, and will have already been
-        # queried when it's present here for the second address.
-        filtered_signatures = [x for x in signatures if x not in existing_sigs]
+        filtered_signatures = [
+            sig for sig in dict.fromkeys(signatures) if sig not in existing_sigs
+        ]
+        if not filtered_signatures:
+            return [], data_errors
+
         try:
             queried_signatures = self.helius.get_transactions(
                 signatures=[str(x) for x in filtered_signatures],
@@ -432,15 +429,19 @@ class SolanaTransactions:
                 return_queried_hashes=True,
             )
         except (RemoteError, MissingAPIKey) as e:
-            queried_signatures = []
             log.debug(
-                f'Unable to query solana transactions from Helius due to {e!s} '
-                f'Falling back to querying from the RPCs for address {relevant_address}.',
+                'Falling back to RPCs for Solana transactions for %s after Helius failed (%s).',
+                relevant_address, type(e).__name__,
             )
-        else:
-            # A successful Helius response can omit transactions or contain invalid entries.
-            existing_sigs.update(queried_signatures)
-            filtered_signatures = [sig for sig in filtered_signatures if sig not in existing_sigs]
+            # Helius commits each batch separately. A later failure loses the return value
+            # even though some transactions (potentially with omissions) are already saved.
+            with self.database.conn.read_ctx() as cursor:
+                saved = self.dbtx.get_existing_signatures(cursor, filtered_signatures)
+            queried_signatures = [sig for sig in filtered_signatures if sig in saved]
+
+        if queried_signatures:
+            saved = set(queried_signatures)
+            filtered_signatures = [sig for sig in filtered_signatures if sig not in saved]
 
         for chunk in get_chunks(filtered_signatures, RPC_TX_BATCH_SIZE):
             txs, token_accounts_mappings = [], {}
@@ -461,12 +462,12 @@ class SolanaTransactions:
                     continue
 
             with self.database.conn.write_ctx() as write_cursor:
-                solana_tx_db.add_transactions(
+                self.dbtx.add_transactions(
                     write_cursor=write_cursor,
                     solana_transactions=txs,
                     relevant_address=relevant_address,
                 )
-                solana_tx_db.add_token_account_mappings(
+                self.dbtx.add_token_account_mappings(
                     write_cursor=write_cursor,
                     token_accounts_mappings=token_accounts_mappings,
                 )
