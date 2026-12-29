@@ -298,6 +298,7 @@ Frontend Settings Moved To Their Own Resource
 ERC1155 Tokens
 --------------
 
+* Adding, editing or importing a Circles ERC1155 token on Gnosis preserves the 18 decimals used to decode its transfers. Other ERC1155 tokens still use whole units.
 * **Changed Endpoints**: ``PUT/PATCH /api/(version)/assets/all`` accept ``"erc1155"`` as ``token_kind``, with the same required ``collectible_id`` as ``"erc721"``. ``collectible_id`` is also returned for these tokens. An underlying token can't be of this kind. New ``"erc721"`` and ``"erc1155"`` tokens are rejected if ``collectible_id`` has leading zeros or exceeds 2^256-1. Existing ``"erc721"`` tokens with such an id can still be edited and imported.
 * **Not supported yet**: ``POST /api/(version)/wallet/transfer/token`` rejects ERC1155 tokens with a 400 error.
 * **Identifier**: ``eip155:<chain id>/erc1155:<contract address>/<token id>``.
