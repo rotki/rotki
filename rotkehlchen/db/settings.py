@@ -21,6 +21,7 @@ from rotkehlchen.constants.timing import YEAR_IN_SECONDS
 from rotkehlchen.data_migrations.constants import LAST_USERDB_DATA_MIGRATION
 from rotkehlchen.db.constants import UpdateType
 from rotkehlchen.db.utils import str_to_bool
+from rotkehlchen.errors.misc import InputError
 from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.types import DEFAULT_HISTORICAL_PRICE_ORACLES_ORDER, HistoricalPriceOracle
@@ -427,7 +428,7 @@ class ModifiableDBSettings(NamedTuple):
     nft_media_policy: str | None = None
     nft_media_whitelist: Sequence[str] | None = None
 
-    def has_conflicting_holding_periods(self, current: DBSettings) -> bool:
+    def validate_holding_periods(self, current: DBSettings) -> None:
         """Check both effective values, including the -1 sentinel for removing the exemption."""
         split = self.holding_period_enabled
         taxfree = self.taxfree_after_period
@@ -435,7 +436,8 @@ class ModifiableDBSettings(NamedTuple):
             split = current.holding_period_enabled
         if taxfree is None:
             taxfree = current.taxfree_after_period
-        return split and taxfree is not None and taxfree > 0
+        if split and taxfree is not None and taxfree > 0:
+            raise InputError('Disable the tax-free period before using short and long-term gains')
 
     def serialize(self) -> dict[str, Any]:
         settings_dict = {}

@@ -530,8 +530,12 @@ def test_holding_period_settings(rotkehlchen_api_server: APIServer) -> None:
     url = api_url_for(rotkehlchen_api_server, 'settingsresource')
     defaults = assert_proper_response_with_result(requests.get(url), rotkehlchen_api_server)
     assert defaults['holding_period_enabled'] is False
+    gap_limit = defaults['btc_derivation_gap_limit']
     for settings, error in (
-        ({'holding_period_enabled': True}, 'Disable the tax-free period'),
+        (
+            {'holding_period_enabled': True, 'btc_derivation_gap_limit': gap_limit + 1},
+            'Disable the tax-free period',
+        ),
         ({'holding_period_unit': 'weeks'}, 'Must be one of'),
         ({'holding_period_length': 0}, 'Must be greater than'),
     ):
@@ -539,12 +543,14 @@ def test_holding_period_settings(rotkehlchen_api_server: APIServer) -> None:
             requests.put(url, json={'settings': settings}),
             contained_in_msg=error, status_code=HTTPStatus.BAD_REQUEST,
         )
+    assert rotkehlchen_api_server.rest_api.rotkehlchen.chains_aggregator.btc_derivation_gap_limit == gap_limit  # noqa: E501
     result = assert_proper_response_with_result(requests.put(url, json={'settings': {
         'holding_period_enabled': True,
         'taxfree_after_period': -1,
         'holding_period_length': 12,
         'holding_period_unit': 'months',
     }}), rotkehlchen_api_server)
+    assert result['btc_derivation_gap_limit'] == gap_limit
     assert result['holding_period_enabled'] is True
     assert result['holding_period_length'] == 12
     assert result['holding_period_unit'] == 'months'

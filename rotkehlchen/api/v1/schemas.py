@@ -2312,11 +2312,11 @@ class NewUserSchema(BaseUserSchema, AsyncQueryArgumentSchema):
 
     @validates_schema
     def validate_holding_period(self, data: dict[str, Any], **_kwargs: Any) -> None:
-        if (
-            (settings := data.get('initial_settings')) is not None and
-            settings.has_conflicting_holding_periods(DBSettings())
-        ):
-            raise ValidationError('Disable the tax-free period before using short and long-term gains')  # noqa: E501
+        if (settings := data.get('initial_settings')) is not None:
+            try:
+                settings.validate_holding_periods(DBSettings())
+            except InputError as e:
+                raise ValidationError(str(e)) from e
 
 
 class AllBalancesQuerySchema(AsyncQueryArgumentSchema):

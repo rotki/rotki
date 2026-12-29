@@ -1530,8 +1530,17 @@ class Rotkehlchen:
         """Tries to set new settings. Returns True in success or False with message if error
 
         May raise:
+        - InputError if the holding period settings conflict
         - RemoteError if a node or service the settings point at could not be connected to
         """
+        # Runtime updates below cannot be rolled back by the database transaction.
+        if (
+            settings.holding_period_enabled is not None or
+            settings.taxfree_after_period is not None
+        ):
+            with self.data.db.conn.read_ctx() as cursor:
+                settings.validate_holding_periods(self.data.db.get_settings(cursor))
+
         # TODO: https://github.com/orgs/rotki/projects/11?pane=issue&itemId=52425560
         # For those rpc endpoints improve the logic and make it similar to EVM rpc endpoints
         if settings.ksm_rpc_endpoint is not None:
