@@ -41,6 +41,61 @@ if TYPE_CHECKING:
 
 @pytest.mark.parametrize('ethereum_accounts', [[]])
 @pytest.mark.parametrize('solana_accounts', [[make_solana_address(), make_solana_address()]])
+def test_remove_wallet_during_solana_decode(
+        rotkehlchen_api_server: APIServer,
+        solana_accounts: list[SolanaAddress],
+) -> None:
+    """A buffered fee event must not be written after its payer has been removed."""
+    rotki = rotkehlchen_api_server.rest_api.rotkehlchen
+    manager = rotki.chains_aggregator.solana
+    decoder = manager.transactions_decoder
+    payer, other = solana_accounts
+    tx = create_test_solana_transactions()[0][-1]
+    tx.account_keys.insert(0, payer)
+    with rotki.data.db.user_write() as cursor:
+        manager.transactions.dbtx.add_transactions(cursor, [tx], payer)
+        manager.transactions.dbtx.map_existing_transactions([tx.signature], other)
+
+    ready, resume = Event(), Event()
+    flush = decoder._flush_buffered_tx_event_writes
+    acquire = decoder.undecoded_tx_query_lock.acquire
+
+    def pause_flush(write_buffer: list) -> None:
+        assert write_buffer[0][0][0].location_label == payer
+        ready.set()
+        assert resume.wait(timeout=10)
+        flush(write_buffer)
+
+    def acquire_lock(timeout: float) -> bool:
+        if ready.is_set():
+            resume.set()
+        return acquire(timeout=timeout)
+
+    with (
+        patch.object(decoder, '_flush_buffered_tx_event_writes', side_effect=pause_flush),
+        patch.object(decoder.undecoded_tx_query_lock, 'acquire', side_effect=acquire_lock),
+        ThreadPoolExecutor(max_workers=1) as executor,
+    ):
+        decode = executor.submit(decoder.get_and_decode_undecoded_transactions)
+        try:
+            assert ready.wait(timeout=10)
+            rotki.remove_single_blockchain_accounts(SupportedBlockchain.SOLANA, [payer])
+        finally:
+            resume.set()
+        assert decode.result(timeout=10) == [tx.signature]
+
+    with rotki.data.db.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT 1 FROM history_events WHERE location_label=?', (payer,),
+        ).fetchone() is None
+        assert cursor.execute(
+            'SELECT 1 FROM solana_tx_mappings WHERE tx_id=? AND value=?',
+            (tx.get_or_query_db_id(cursor), TX_DECODED),
+        ).fetchone() is None
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[]])
+@pytest.mark.parametrize('solana_accounts', [[make_solana_address(), make_solana_address()]])
 def test_remove_wallet_during_solana_sync(
         rotkehlchen_api_server: APIServer,
         solana_accounts: list[SolanaAddress],
