@@ -195,6 +195,17 @@ describe('useBackendManagement', () => {
       expect(mockRestartBackend).toHaveBeenCalledWith(expect.anything(), false);
     });
 
+    it('should reuse startup only for setup when a restart is requested before recovery finishes', async () => {
+      vi.stubGlobal('interop', { isRecovering: () => true });
+      const { useBackendManagement } = await importModule();
+      const { restartBackend, setupBackend } = create(useBackendManagement);
+
+      await setupBackend();
+      await restartBackend();
+
+      expect(mockRestartBackend.mock.calls).toEqual([[{}, false], [{}, true]]);
+    });
+
     it('should force a restart when applying changed user options', async () => {
       const config = { dataDirectory: '/tmp/rotki-data' };
       const { useBackendManagement } = await importModule();

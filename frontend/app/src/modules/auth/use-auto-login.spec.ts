@@ -2,7 +2,7 @@ import { flushPromises } from '@vue/test-utils';
 import { get, set } from '@vueuse/shared';
 import { createPinia, setActivePinia, storeToRefs } from 'pinia';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { type EffectScope, effectScope } from 'vue';
+import { type EffectScope, effectScope, nextTick } from 'vue';
 import { useSessionAuthStore } from '@/modules/auth/use-session-auth-store';
 import { useMainStore } from '@/modules/core/common/use-main-store';
 import { createAutoLogin } from './use-auto-login';
@@ -198,6 +198,28 @@ describe('createAutoLogin', () => {
     set(controllerStateRef, { kind: 'ready' });
     resolveProbe();
     await flushPromises();
+    expect(rendererRecovered).not.toHaveBeenCalled();
+  });
+
+  it('should not reconcile the new unlock when an asset update restarts the backend during recovery', async () => {
+    const rendererRecovered = vi.fn<() => void>();
+    vi.stubGlobal('interop', { isRecovering: () => true, rendererRecovered });
+    set(lastLoginRef, 'alice');
+    startAuto.mockImplementationOnce(async () => {
+      connect(false);
+      await nextTick();
+      set(controllerStateRef, { kind: 'unlocking' });
+      connect(true);
+      await nextTick();
+      set(controllerStateRef, { kind: 'ready' });
+    });
+    scope.run(() => createAutoLogin());
+
+    connect(true);
+    await flushPromises();
+
+    expect(reconcileSession).toHaveBeenCalledExactlyOnceWith('alice');
+    expect(startAuto).toHaveBeenCalledOnce();
     expect(rendererRecovered).not.toHaveBeenCalled();
   });
 
