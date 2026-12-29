@@ -161,6 +161,7 @@ export function useSpamAssessments(
 
   const pageSignature = computed<string>(() => toValue(tokens)
     .map(tokenCacheKey)
+    .sort()
     .join('\u{1}'));
 
   function clearScores(): void {

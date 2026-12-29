@@ -176,17 +176,20 @@ describe('useSpamAssessments', () => {
     expect(predictSpam).toHaveBeenCalledTimes(1);
   });
 
-  it('should rescore only the edited token on the current page and retain the transaction context', async () => {
+  it('should rescore only the edited token once with its transaction when the edit reorders the page', async () => {
     const edited = token('eip155:1/erc20:0x1', '0xabc');
     const other = token('eip155:1/erc20:0x2');
-    const { assessments } = assess(ref([edited, other]));
+    const page = ref([edited, other]);
+    const { assessments } = assess(page);
     await flushPromises();
     expect(get(assessments)[edited.identifier]).toStrictEqual({ prediction: prediction(), status: 'ready' });
 
     predictSpam.mockResolvedValueOnce({ [edited.identifier]: prediction(0.05) });
     useAssetInfoCache().deleteCacheKey(edited.identifier);
+    set(page, [other, edited]);
     await flushPromises();
 
+    expect(predictSpam).toHaveBeenCalledTimes(2);
     expect(predictSpam).toHaveBeenLastCalledWith([edited]);
     expect(get(assessments)[edited.identifier]).toStrictEqual({ prediction: prediction(0.05), status: 'ready' });
     expect(get(assessments)[other.identifier]).toStrictEqual({ prediction: prediction(), status: 'ready' });
