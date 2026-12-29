@@ -676,8 +676,15 @@ def test_opensea_values_kept_apart(
         image_url='https://opensea.example/7.png',
     )
     of_opensea.name = 'Sea Ape'
+    with database.conn.read_ctx() as cursor:
+        last_write = database.get_setting(cursor, 'last_write_ts')
+
+    freezer.tick(60)
     with patch.object(nfts, '_get_all_nft_data', return_value=({TEST_ACC1: [of_opensea]}, 1)):
         nfts.query_balances([TEST_ACC1])
+    with database.conn.read_ctx() as cursor:
+        assert database.get_setting(cursor, 'last_write_ts') == last_write
+
     assert shown() == ('Sea Ape', 'https://opensea.example/7.png')  # no metadata yet
 
     with patch.object(nfts.ethereum, 'multicall_2', chain.multicall_2):
@@ -770,6 +777,35 @@ def test_failure_of_opensea(blockchain: ChainsAggregator) -> None:
         nfts.query_balances([TEST_ACC1])
     nfts.msg_aggregator.add_warning.assert_called_once()
     assert nfts.get_db_nft_balances(NFTFilterQuery.make())['entries_found'] == 1
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1]])
+@pytest.mark.parametrize('ethereum_modules', [['nfts']])
+def test_nft_metadata_preserves_last_write(
+        blockchain: ChainsAggregator,
+        freezer: Any,
+) -> None:
+    """Refreshing a cached name must not make an older profile win a premium sync."""
+    freezer.move_to('2026-01-01 00:00:00')
+    database = blockchain.database
+    token = _create_token(database)
+    hold_nfts_on_chain(database, {(nft_id := _nft_id(token)): TEST_ACC1})
+    assert (nfts := blockchain.get_module('nfts')) is not None
+    nfts._save_held_nfts()
+    with database.conn.read_ctx() as cursor:
+        last_write = database.get_setting(cursor, 'last_write_ts')
+
+    freezer.move_to('2026-01-01 02:00:00')
+    chain = FakeChain({token: 'data:application/json,{"name":"Cardinal"}'})
+    with patch.object(nfts.ethereum, 'multicall_2', chain.multicall_2):
+        nfts.update_metadata()
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute('SELECT name FROM nfts').fetchone() == ('Cardinal',)
+        assert database.get_setting(cursor, 'last_write_ts') == last_write
+
+    nfts.add_nft_with_price(Asset(nft_id), A_ETH, Price(ONE))
+    with database.conn.read_ctx() as cursor:
+        assert database.get_setting(cursor, 'last_write_ts') > last_write
 
 
 @pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1]])

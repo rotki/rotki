@@ -1260,7 +1260,7 @@ class EvmTokens(ABC):  # noqa: B024
             if balance != ZERO:
                 held[address][token] = balance
 
-        with self.db.user_write() as write_cursor:
+        with self.db.conn.write_ctx() as write_cursor:
             for address, balances in held.items():
                 self.db.add_tokens_for_address(
                     write_cursor=write_cursor,
