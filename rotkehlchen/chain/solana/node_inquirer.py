@@ -79,6 +79,10 @@ SIGNATURES_PAGE_SIZE: Final = 1000
 MAX_ACCOUNTS_PER_REQUEST: Final = 100
 
 
+class _EmptyTransaction(RPCException):
+    """The node answered getTransaction successfully but had no transaction."""
+
+
 class SolanaInquirer(SolanaRPCMixin):
 
     def __init__(
@@ -148,6 +152,8 @@ class SolanaInquirer(SolanaRPCMixin):
         if only_archive_nodes:
             call_order.sort(key=lambda weighted_node: weighted_node.node_info.name != HELIUS_RPC_NODE_NAME)  # noqa: E501
 
+        empty_transaction = None
+        node_failed = False
         is_retry = False
         while True:
             if is_retry:
@@ -188,16 +194,19 @@ class SolanaInquirer(SolanaRPCMixin):
 
                 if (rpc_node := self.rpc_mapping.get(node_info, None)) is None:
                     if node_info.name in self.failed_to_connect_nodes:
+                        node_failed = True
                         continue
 
                     success, _ = self.attempt_connect(node=node_info)
                     if success is False:
+                        node_failed = True
                         with self._nodes_lock:
                             if node_info not in self._removed_nodes:
                                 self.failed_to_connect_nodes.add(node_info.name)
                         continue
 
                     if (rpc_node := self.rpc_mapping.get(node_info, None)) is None:
+                        node_failed = True
                         log.error(f'Unexpected missing node {node_info} at Solana')
                         continue
 
@@ -223,7 +232,10 @@ class SolanaInquirer(SolanaRPCMixin):
 
                 try:
                     return method(rpc_node.rpc_client)
+                except _EmptyTransaction as e:
+                    empty_transaction = str(e)
                 except (SolanaRpcException, RPCException, SerdeJSONError) as e:
+                    node_failed = True
                     if attempts > MAX_RETRIES:
                         log.error(
                             f'Maximum retries reached for solana node {node_info.name}. '
@@ -255,6 +267,10 @@ class SolanaInquirer(SolanaRPCMixin):
                         continue
 
                     log.error(f'Failed to call solana node {node_info.name} due to {e}')
+
+        # A null from one node must not turn another node's outage into a permanent gap.
+        if empty_transaction is not None and not node_failed:
+            raise RemoteError(empty_transaction, cause=FailureCause.BAD_DATA)
 
         log.error(f'Tried all solana nodes in {call_order} for {method} but did not get any response')  # noqa: E501
         raise RemoteError(
@@ -548,32 +564,18 @@ class SolanaInquirer(SolanaRPCMixin):
         - RemoteError if there is a problem with querying the external service.
         - DeserializationError if there is a problem deserializing the transaction data.
         """
-        received_null = False
-
         def get_transaction(client: Client) -> EncodedConfirmedTransactionWithStatusMeta:
-            nonlocal received_null
-
             if (response := client.get_transaction(
                 tx_sig=signature,
                 max_supported_transaction_version=1,  # include v0 and v1 transactions
             ).value) is None:
-                received_null = True
-                raise RPCException(f'Empty response for solana tx {signature!s}')
+                raise _EmptyTransaction(f'Empty response from the RPC for solana tx {signature!s}')
 
             return response
 
-        try:
-            raw_tx = self.query(method=get_transaction, only_archive_nodes=True)
-        except RemoteError as e:
-            if not received_null:
-                raise
-
-            raise RemoteError(
-                f'Empty response from the RPC for solana tx {signature!s}',
-                cause=FailureCause.BAD_DATA,
-            ) from e
-
-        return self.deserialize_solana_tx_from_rpc(raw_tx=raw_tx)
+        return self.deserialize_solana_tx_from_rpc(
+            raw_tx=self.query(method=get_transaction, only_archive_nodes=True),
+        )
 
     def _query_address_lookup_table(
             self,

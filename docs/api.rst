@@ -18300,7 +18300,8 @@ Refetch transactions for a specific time period
           "message": ""
       }
 
-   :resjson bool needs_decoding: Present and true when a refetch for one EVM chain and address inserted no new hashes but the requested interval still contains undecoded transactions for that address, including transactions without receipts.
+   :resjson bool needs_decoding: Present and true when a refetch for one chain and address inserted no new transactions but decoding is still needed. This includes undecoded transactions in the requested interval, EVM transactions without receipts in that interval, and cached Solana transactions discovered outside the interval when signature pagination extends beyond the requested dates.
+   :resjson dict incomplete_addresses: Present when a bulk Solana refetch could not finish one or more wallets. The ``solana`` key lists the affected addresses. The result still counts transactions saved before each failure.
    :resjson int new_transactions_count: The number of new transactions found and added to the database.
    :resjson dict new_transactions: Mapping of chain to list of new transaction hashes.
    :resjson list new_transactions[chain]: New transaction hashes for the chain (Solana uses the transaction signature).

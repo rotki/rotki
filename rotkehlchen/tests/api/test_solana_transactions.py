@@ -1,5 +1,7 @@
 import random
+from concurrent.futures import ThreadPoolExecutor
 from http import HTTPStatus
+from threading import Event, Lock
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
@@ -13,12 +15,14 @@ from rotkehlchen.chain.solana.transactions import (
 )
 from rotkehlchen.chain.solana.types import SolanaTransaction
 from rotkehlchen.db.cache import DBCacheDynamic
+from rotkehlchen.db.constants import TX_DECODED
 from rotkehlchen.db.filtering import SolanaEventFilterQuery, SolanaTransactionsFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.solanatx import DBSolanaTx
 from rotkehlchen.errors.cause import FailureCause
-from rotkehlchen.errors.misc import MissingAPIKey, RemoteError
+from rotkehlchen.errors.misc import IncompleteTransactionsQuery, MissingAPIKey, RemoteError
 from rotkehlchen.serialization.deserialize import deserialize_tx_signature
+from rotkehlchen.tests.db.test_solana_tx import create_test_solana_transactions
 from rotkehlchen.tests.utils.api import (
     api_url_for,
     assert_proper_response,
@@ -33,6 +37,237 @@ if TYPE_CHECKING:
     from rotkehlchen.api.server import APIServer
     from rotkehlchen.chain.solana.rpc import Signature
     from rotkehlchen.tests.fixtures import WebsocketReader
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[]])
+@pytest.mark.parametrize('solana_accounts', [[make_solana_address(), make_solana_address()]])
+def test_remove_wallet_during_solana_decode(
+        rotkehlchen_api_server: APIServer,
+        solana_accounts: list[SolanaAddress],
+) -> None:
+    """A buffered fee event must not be written after its payer has been removed."""
+    rotki = rotkehlchen_api_server.rest_api.rotkehlchen
+    manager = rotki.chains_aggregator.solana
+    decoder = manager.transactions_decoder
+    payer, other = solana_accounts
+    tx = create_test_solana_transactions()[0][-1]
+    tx.account_keys.insert(0, payer)
+    with rotki.data.db.user_write() as cursor:
+        manager.transactions.dbtx.add_transactions(cursor, [tx], payer)
+        manager.transactions.dbtx.map_existing_transactions([tx.signature], other)
+
+    ready, resume = Event(), Event()
+    flush = decoder._flush_buffered_tx_event_writes
+    acquire = decoder.undecoded_tx_query_lock.acquire
+
+    def pause_flush(write_buffer: list) -> None:
+        assert write_buffer[0][0][0].location_label == payer
+        ready.set()
+        assert resume.wait(timeout=10)
+        flush(write_buffer)
+
+    def acquire_lock(timeout: float) -> bool:
+        if ready.is_set():
+            resume.set()
+        return acquire(timeout=timeout)
+
+    with (
+        patch.object(decoder, '_flush_buffered_tx_event_writes', side_effect=pause_flush),
+        patch.object(decoder.undecoded_tx_query_lock, 'acquire', side_effect=acquire_lock),
+        ThreadPoolExecutor(max_workers=1) as executor,
+    ):
+        decode = executor.submit(decoder.get_and_decode_undecoded_transactions)
+        try:
+            assert ready.wait(timeout=10)
+            rotki.remove_single_blockchain_accounts(SupportedBlockchain.SOLANA, [payer])
+        finally:
+            resume.set()
+        assert decode.result(timeout=10) == [tx.signature]
+
+    with rotki.data.db.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT 1 FROM history_events WHERE location_label=?', (payer,),
+        ).fetchone() is None
+        assert cursor.execute(
+            'SELECT 1 FROM solana_tx_mappings WHERE tx_id=? AND value=?',
+            (tx.get_or_query_db_id(cursor), TX_DECODED),
+        ).fetchone() is None
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[]])
+@pytest.mark.parametrize('solana_accounts', [[make_solana_address(), make_solana_address()]])
+def test_remove_wallet_during_solana_sync(
+        rotkehlchen_api_server: APIServer,
+        solana_accounts: list[SolanaAddress],
+) -> None:
+    """Removal waits for discovery and queued syncs cannot recreate a deleted cursor."""
+    rotki = rotkehlchen_api_server.rest_api.rotkehlchen
+    transactions = rotki.chains_aggregator.solana.transactions
+    address, other = solana_accounts
+    tx = create_test_solana_transactions()[0][0]
+    with rotki.data.db.user_write() as cursor:
+        transactions.dbtx.add_transactions(cursor, [tx], other)
+
+    started, resume = Event(), Event()
+    lock = transactions.address_tx_lock(address)
+
+    def get_lock(wallet: SolanaAddress) -> Lock:
+        assert wallet == address
+        if lock.locked():  # Removal reached the lock while discovery was in flight.
+            resume.set()
+        return lock
+
+    def discover(**_kwargs: object) -> list[Signature]:
+        started.set()
+        assert resume.wait(timeout=10)
+        return [tx.signature]
+
+    with (
+        patch.object(transactions, 'address_tx_lock', side_effect=get_lock),
+        patch.object(transactions.node_inquirer, 'query_token_accounts_by_owner', return_value=[]),
+        patch.object(
+            transactions.node_inquirer, 'query_tx_signatures_for_address', side_effect=discover,
+        ) as discovery,
+        ThreadPoolExecutor(max_workers=1) as executor,
+    ):
+        sync = executor.submit(transactions.query_transactions_for_address, address)
+        try:
+            assert started.wait(timeout=10)
+            rotki.remove_single_blockchain_accounts(SupportedBlockchain.SOLANA, [address])
+        finally:
+            resume.set()
+
+        sync.result(timeout=10)
+        with rotki.data.db.conn.read_ctx() as cursor:
+            assert list(cursor.execute(
+                'SELECT address FROM solanatx_address_mappings',
+            )) == [(other,)]
+        transactions.query_transactions_for_address(address)
+        assert transactions.query_transactions_in_range(
+            address, Timestamp(0), ts_now(),
+        ).new_signatures == []
+        discovery.assert_called_once()
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[]])
+@pytest.mark.parametrize('solana_accounts', [[make_solana_address()]])
+@pytest.mark.parametrize('failure', ['details', 'discovery'])
+def test_solana_partial_bulk_refetch(
+        rotkehlchen_api_server: APIServer,
+        solana_accounts: list[SolanaAddress],
+        failure: str,
+) -> None:
+    """A bulk request reports committed transactions even if the wallet later fails."""
+    rotki = rotkehlchen_api_server.rest_api.rotkehlchen
+    transactions = rotki.chains_aggregator.solana.transactions
+    address = solana_accounts[0]
+    tx, missing = create_test_solana_transactions()[0][:2]
+    error = RemoteError('offline', cause=FailureCause.NETWORK)
+    with rotki.data.db.user_write() as cursor:
+        cursor.execute(
+            'INSERT INTO solana_ata_address_mappings(account, ata_address) VALUES (?, ?)',
+            (address, make_solana_address()),
+        )
+
+    with (
+        patch.object(
+            transactions.node_inquirer, 'query_tx_signatures_for_address',
+            side_effect=[[tx.signature], error] if failure == 'discovery' else [
+                [tx.signature, missing.signature], [],
+            ],
+        ),
+        patch.object(
+            transactions.node_inquirer, 'get_transaction_for_signature',
+            side_effect=[(tx, {}), error],
+        ) as fetch,
+        patch.object(
+            transactions.helius, 'get_transactions', side_effect=MissingAPIKey('offline'),
+        ),
+    ):
+        result = assert_proper_sync_response_with_result(requests.post(
+            api_url_for(rotkehlchen_api_server, 'refetchtransactionsresource'),
+            json={
+                'async_query': False,
+                'from_timestamp': tx.block_time - 1,
+                'to_timestamp': missing.block_time + 1,
+                'chain': SupportedBlockchain.SOLANA.serialize(),
+            },
+        ))
+
+    assert result['new_transactions_count'] == 1
+    assert result['new_transactions'] == {'solana': [str(tx.signature)]}
+    assert result['incomplete_addresses'] == {'solana': [address]}
+    assert fetch.call_count == (1 if failure == 'discovery' else 2)
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[]])
+@pytest.mark.parametrize('solana_accounts', [[make_solana_address(), make_solana_address()]])
+@pytest.mark.parametrize('via_ata', [False, True])
+@pytest.mark.parametrize('offset', [-3, -1, 1])
+def test_refetch_cached_solana_transaction(
+        rotkehlchen_api_server: APIServer,
+        solana_accounts: list[SolanaAddress],
+        via_ata: bool,
+        offset: int,
+) -> None:
+    """New ownership of a cached transaction requires decoding without another download."""
+    rotki = rotkehlchen_api_server.rest_api.rotkehlchen
+    transactions = rotki.chains_aggregator.solana.transactions
+    address, other = solana_accounts
+    target = make_solana_address() if via_ata else address
+    decoder = rotki.chains_aggregator.solana.transactions_decoder
+    tx = create_test_solana_transactions()[0][-1]
+    tx.account_keys.insert(0, other)
+    with rotki.data.db.user_write() as cursor:
+        transactions.dbtx.add_transactions(cursor, [tx], other)
+        if via_ata:
+            cursor.execute(
+                'INSERT INTO solana_ata_address_mappings(account, ata_address) VALUES (?, ?)',
+                (address, target),
+            )
+
+    def fee_count() -> int:
+        with rotki.data.db.conn.read_ctx() as cursor:
+            return cursor.execute(
+                'SELECT COUNT(*) FROM history_events WHERE location_label=?', (other,),
+            ).fetchone()[0]
+
+    assert decoder.get_and_decode_undecoded_transactions() == [tx.signature]
+    assert fee_count() == 1
+
+    def refetch(start: int) -> dict:
+        return assert_proper_sync_response_with_result(requests.post(
+            api_url_for(rotkehlchen_api_server, 'refetchtransactionsresource'),
+            json={
+                'async_query': False,
+                'from_timestamp': start,
+                'to_timestamp': start + 2,
+                'chain': SupportedBlockchain.SOLANA.serialize(),
+                'address': address,
+            },
+        ))
+
+    with (
+        patch.object(
+            transactions.node_inquirer, 'query_tx_signatures_for_address',
+            side_effect=lambda address, **_: [tx.signature] if address == target else [],
+        ) as discover,
+        patch.object(transactions.helius, 'get_transactions') as enhanced,
+        patch.object(transactions.node_inquirer, 'get_transaction_for_signature') as rpc,
+    ):
+        result = refetch(tx.block_time + offset)
+        assert result['new_transactions_count'] == 0
+        assert result['new_transactions'] == {}
+        assert result['needs_decoding'] is True
+        assert fee_count() == 0
+        discover.side_effect, discover.return_value = None, []
+        assert refetch(tx.block_time - 1)['needs_decoding'] is True
+        assert 'needs_decoding' not in refetch(tx.block_time + 1)
+        assert decoder.get_and_decode_undecoded_transactions() == [tx.signature]
+        assert fee_count() == 1
+        assert 'needs_decoding' not in refetch(tx.block_time - 1)
+        enhanced.assert_not_called()
+        rpc.assert_not_called()
 
 
 @pytest.mark.vcr
@@ -179,7 +414,7 @@ def test_query_associated_token_account_transactions(
             return [jlusdc_ata_signature]
         else:  # address == user_address
             # the jlusdc sig is also returned here since the user_address paid the tx fee etc
-            return [main_account_signature, jlusdc_ata_signature]
+            return [jlusdc_ata_signature, main_account_signature]
 
     with (
         patch.object(
@@ -251,7 +486,7 @@ def test_query_associated_token_account_transactions(
     } == {
         (usdc_ata, usdc_ata_signature),
         (jl_usdc_ata, jlusdc_ata_signature),
-        (user_address, main_account_signature),
+        (user_address, jlusdc_ata_signature),  # the shared transaction is newer (slot 387409426)
     }
 
 
@@ -405,6 +640,9 @@ def test_backfill_missed_v1_transactions(
         assert before is None
         assert until == old_signature
         assert min_slot == SOLANA_V1_ACTIVATION_SLOT
+        if query_signature_pages_mock.call_count > MAX_BACKFILL_FAILED_ATTEMPTS + 1:
+            return []  # the final provider doesn't return the missing signature again
+
         return [[new_signature, missed_signature], [second_missed_signature]]
 
     with (
@@ -438,6 +676,7 @@ def test_backfill_missed_v1_transactions(
                     SOLANA_V1_ACTIVATION_SLOT,
                     Timestamp(2),
                 ), {}),
+                *[RemoteError('rate limited', cause=FailureCause.RATE_LIMITED)] * MAX_BACKFILL_FAILED_ATTEMPTS,  # noqa: E501
                 (make_transaction(
                     missed_signature,
                     SOLANA_V1_ACTIVATION_SLOT + 1,
@@ -446,7 +685,10 @@ def test_backfill_missed_v1_transactions(
             ],
         ) as get_transaction_mock,
     ):
-        transactions.query_transactions_for_address(user_address)
+        for _ in range(MAX_BACKFILL_FAILED_ATTEMPTS + 1):
+            with pytest.raises(IncompleteTransactionsQuery, match='Solana'):
+                transactions.query_transactions_for_address(user_address)
+
         with rotki.data.db.conn.read_ctx() as cursor:
             assert rotki.data.db.get_dynamic_cache(
                 cursor=cursor,
@@ -472,15 +714,70 @@ def test_backfill_missed_v1_transactions(
 
         transactions.query_transactions_for_address(user_address)
 
-    assert get_transaction_mock.call_count == 3
-    assert query_signatures_mock.call_count == 3  # regular incremental query on each sync
-    assert query_signature_pages_mock.call_count == 2  # recovery stays dormant after completion
+    assert get_transaction_mock.call_count == 3 + MAX_BACKFILL_FAILED_ATTEMPTS
+    assert query_signatures_mock.call_count == 3 + MAX_BACKFILL_FAILED_ATTEMPTS
+    assert query_signature_pages_mock.call_count == 2 + MAX_BACKFILL_FAILED_ATTEMPTS
 
 
 @pytest.mark.parametrize('ethereum_accounts', [[]])
 @pytest.mark.parametrize('solana_accounts', [[make_solana_address()]])
+def test_backfill_retries_omitted_null_transaction(
+        rotkehlchen_api_server: APIServer,
+        solana_accounts: list[SolanaAddress],
+) -> None:
+    """A null response during backfill must survive a provider omitting it on the next page."""
+    rotki = rotkehlchen_api_server.rest_api.rotkehlchen
+    transactions = rotki.chains_aggregator.solana.transactions
+    address = solana_accounts[0]
+    tx = create_test_solana_transactions()[0][0]
+    with rotki.data.db.user_write() as cursor:
+        rotki.data.db.set_dynamic_cache(
+            write_cursor=cursor, name=DBCacheDynamic.SOLANA_TX_BACKFILL_FROM_SLOT,
+            address=address, value=tx.slot,
+        )
+    with (
+        patch.object(transactions.node_inquirer, 'query_token_accounts_by_owner', return_value=[]),
+        patch.object(
+            transactions.node_inquirer, 'query_tx_signatures_for_address', return_value=[],
+        ),
+        patch.object(
+            transactions.node_inquirer, 'query_tx_signature_pages_for_address',
+            side_effect=[[[tx.signature]], []],
+        ) as pages,
+        patch.object(
+            transactions.helius, 'get_transactions', side_effect=MissingAPIKey('offline'),
+        ),
+        patch.object(
+            transactions.node_inquirer, 'get_transaction_for_signature',
+            side_effect=[RemoteError('null transaction', cause=FailureCause.BAD_DATA), (tx, {})],
+        ) as fetch,
+    ):
+        with pytest.raises(IncompleteTransactionsQuery):
+            transactions.query_transactions_for_address(address)
+        with rotki.data.db.conn.read_ctx() as cursor:
+            assert rotki.data.db.get_dynamic_cache(
+                cursor=cursor, name=DBCacheDynamic.SOLANA_PENDING_SIGNATURES, address=address,
+            ) == f'{tx.signature}:1'
+        transactions.query_transactions_for_address(address)
+        transactions.query_transactions_for_address(address)
+        assert pages.call_count == fetch.call_count == 2
+
+    with rotki.data.db.conn.read_ctx() as cursor:
+        assert transactions.dbtx.get_existing_signatures(cursor, [tx.signature]) == {tx.signature}
+        for key in (
+            DBCacheDynamic.SOLANA_TX_BACKFILL_FROM_SLOT, DBCacheDynamic.SOLANA_PENDING_SIGNATURES,
+        ):
+            assert rotki.data.db.get_dynamic_cache(
+                cursor=cursor, name=key, address=address,
+            ) is None
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[]])
+@pytest.mark.parametrize('solana_accounts', [[make_solana_address()]])
+@pytest.mark.parametrize('recovery', ['backfill', 'pending', 'omitted', 'rediscovered', 'older'])
 def test_backfill_gives_up_on_unrecoverable_transaction(
         rotkehlchen_api_server: APIServer,
+        recovery: str,
         solana_accounts: list[SolanaAddress],
 ) -> None:
     """Only consecutive runs recovering nothing count, and giving up removes the markers."""
@@ -505,6 +802,27 @@ def test_backfill_gives_up_on_unrecoverable_transaction(
             address=user_address,
         )
 
+    def sync(attempt: int) -> None:
+        if attempt < MAX_SIGNATURE_FAILED_ATTEMPTS:
+            with pytest.raises(IncompleteTransactionsQuery):
+                transactions.query_transactions_for_address(user_address)
+        else:
+            transactions.query_transactions_for_address(user_address)
+
+    def fetch(signature: Signature) -> tuple[SolanaTransaction, dict]:
+        if signature == bad_signature or get_failed_attempts() is None:
+            raise RemoteError('invalid transaction', cause=FailureCause.BAD_DATA)
+
+        return SolanaTransaction(
+            fee=0,
+            slot=SOLANA_V1_ACTIVATION_SLOT - int(recovery == 'older'),
+            success=True,
+            signature=late_signature,
+            block_time=Timestamp(1),
+            account_keys=[],
+            instructions=[],
+        ), {}
+
     with (
         patch.object(
             transactions.node_inquirer,
@@ -515,11 +833,11 @@ def test_backfill_gives_up_on_unrecoverable_transaction(
             transactions.node_inquirer,
             'query_tx_signatures_for_address',
             return_value=[],
-        ),
+        ) as discover,
         patch.object(
             transactions.node_inquirer,
             'query_tx_signature_pages_for_address',
-            side_effect=lambda **_: [[bad_signature, late_signature]],
+            return_value=[[bad_signature]],
         ) as query_signature_pages_mock,
         patch.object(
             transactions.helius,
@@ -529,35 +847,33 @@ def test_backfill_gives_up_on_unrecoverable_transaction(
         patch.object(
             transactions.node_inquirer,
             'get_transaction_for_signature',
-            side_effect=[
-                RemoteError('closed', cause=FailureCause.NETWORK),  # run 1: nothing recovered
-                RemoteError('closed', cause=FailureCause.NETWORK),
-                # run 2: late_signature recovered, so the count resets
-                RemoteError('closed', cause=FailureCause.NETWORK),
-                (SolanaTransaction(
-                    fee=0,
-                    slot=SOLANA_V1_ACTIVATION_SLOT,
-                    success=True,
-                    signature=late_signature,
-                    block_time=Timestamp(1),
-                    account_keys=[],
-                    instructions=[],
-                ), {}),
-                *[
-                    RemoteError('closed', cause=FailureCause.NETWORK),
-                ] * MAX_BACKFILL_FAILED_ATTEMPTS,
-            ],
-        ),
+            side_effect=fetch,
+        ) as fetch_mock,
     ):
-        transactions.query_transactions_for_address(user_address)
+        if recovery != 'backfill':
+            query_signature_pages_mock.return_value = [[bad_signature, late_signature]]
+        sync(1)
         assert get_failed_attempts() == 1
-        transactions.query_transactions_for_address(user_address)
-        assert get_failed_attempts() == 0
-        for failed_attempts in range(1, MAX_BACKFILL_FAILED_ATTEMPTS):
-            transactions.query_transactions_for_address(user_address)
-            assert get_failed_attempts() == failed_attempts
+        if recovery == 'backfill':
+            query_signature_pages_mock.return_value = [[bad_signature, late_signature]]
+        else:
+            if recovery != 'pending':
+                query_signature_pages_mock.return_value = [[bad_signature]]
+            if recovery == 'rediscovered':
+                discover.return_value = [late_signature]
+            with rotki.data.db.conn.write_ctx() as cursor:
+                rotki.data.db.set_dynamic_cache(
+                    write_cursor=cursor, name=DBCacheDynamic.SOLANA_TX_BACKFILL_FAILED_ATTEMPTS,
+                    address=user_address, value=MAX_BACKFILL_FAILED_ATTEMPTS - 1,
+                )
+        sync(2)
+        if recovery != 'older':
+            assert get_failed_attempts() == 0
+            for failed_attempts in range(1, MAX_BACKFILL_FAILED_ATTEMPTS):
+                sync(2 + failed_attempts)
+                assert get_failed_attempts() == failed_attempts
 
-        transactions.query_transactions_for_address(user_address)
+            transactions.query_transactions_for_address(user_address)
         assert get_failed_attempts() is None
         with rotki.data.db.conn.read_ctx() as cursor:
             assert rotki.data.db.get_dynamic_cache(
@@ -566,10 +882,18 @@ def test_backfill_gives_up_on_unrecoverable_transaction(
                 address=user_address,
             ) is None
 
+        if recovery == 'older':
+            for attempt in range(3, MAX_SIGNATURE_FAILED_ATTEMPTS + 1):
+                sync(attempt)
         transactions.query_transactions_for_address(user_address)
+        assert sum(
+            call.args[0] == bad_signature for call in fetch_mock.call_args_list
+        ) == MAX_SIGNATURE_FAILED_ATTEMPTS
 
-    # two runs before the count reset, the runs up to giving up, and none after it
-    assert query_signature_pages_mock.call_count == 2 + MAX_BACKFILL_FAILED_ATTEMPTS
+    # Only in-range recoveries reset the backfill budget.
+    assert query_signature_pages_mock.call_count == (
+        2 if recovery == 'older' else 2 + MAX_BACKFILL_FAILED_ATTEMPTS
+    )
 
 
 @pytest.mark.vcr

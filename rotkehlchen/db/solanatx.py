@@ -57,6 +57,50 @@ class DBSolanaTx(DBCommonTx[SolanaAddress, SolanaTransaction, Signature, SolanaT
 
         return existing_signatures
 
+    def map_existing_transactions(
+            self,
+            signatures: Sequence[Signature],
+            address: SolanaAddress,
+    ) -> set[Signature]:
+        """Associate stored transactions with the discovering address and return their signatures.
+        Only new mappings on decoded transactions can require redecoding.
+        """
+        existing = set()
+        for chunk, placeholders in get_query_chunks(signatures):
+            unmapped = []
+            with self.db.conn.read_ctx() as cursor:
+                for raw_sig, mapped_id in cursor.execute(
+                    'SELECT t.signature, m.tx_id FROM solana_transactions t '
+                    'LEFT JOIN solanatx_address_mappings m '
+                    'ON m.tx_id=t.identifier AND m.address=? '
+                    f'WHERE t.signature IN ({placeholders})',
+                    (address, *(sig.to_bytes() for sig in chunk)),
+                ):
+                    existing.add(signature := Signature.from_bytes(raw_sig))
+                    if mapped_id is None:
+                        unmapped.append(signature)
+
+            if len(unmapped) == 0:
+                continue
+
+            with self.db.conn.write_ctx() as cursor:
+                for signature in unmapped:
+                    if (row := cursor.execute(
+                        'INSERT OR IGNORE INTO solanatx_address_mappings(tx_id, address) '
+                        'SELECT identifier, ? FROM solana_transactions WHERE signature=? '
+                        'RETURNING tx_id',
+                        (address, signature.to_bytes()),
+                    ).fetchone()) is not None and self.db.should_redecode_after_mapping(
+                        cursor=cursor,
+                        tx_id=row[0],
+                        relevant_address=address,
+                        tx_ref=signature.to_bytes(),
+                        location=LOCATION_SOLANA,
+                    ):
+                        self.flag_transaction_for_redecoding(cursor, row[0], signature)
+
+        return existing
+
     def add_transactions(
             self,
             write_cursor: DBCursor,
@@ -273,6 +317,36 @@ class DBSolanaTx(DBCommonTx[SolanaAddress, SolanaTransaction, Signature, SolanaT
 
         write_cursor.execute(query, bindings)
 
+    def has_pending_transactions(
+            self,
+            address: SolanaAddress,
+            from_timestamp: Timestamp,
+            to_timestamp: Timestamp,
+            cached_signatures: set[Signature] | None = None,
+    ) -> bool:
+        """Check the wallet's interval and any extra signatures discovered by this refetch."""
+        with self.db.conn.read_ctx() as cursor:
+            for chunk, placeholders in get_query_chunks(list(cached_signatures or ())):
+                if cursor.execute(
+                    'SELECT 1 FROM solana_transactions t '
+                    f'WHERE t.signature IN ({placeholders}) AND NOT EXISTS ('
+                    'SELECT 1 FROM solana_tx_mappings d WHERE d.tx_id=t.identifier AND d.value=?'
+                    ') LIMIT 1',
+                    (*(sig.to_bytes() for sig in chunk), TX_DECODED),
+                ).fetchone() is not None:
+                    return True
+
+            return cursor.execute(
+                'SELECT 1 FROM solanatx_address_mappings m '
+                'JOIN solana_transactions t ON t.identifier=m.tx_id '
+                'WHERE m.address IN (SELECT ? UNION ALL SELECT ata_address '
+                'FROM solana_ata_address_mappings WHERE account=?) '
+                'AND t.block_time BETWEEN ? AND ? '
+                'AND NOT EXISTS (SELECT 1 FROM solana_tx_mappings d '
+                'WHERE d.tx_id=t.identifier AND d.value=?) LIMIT 1',
+                (address, address, from_timestamp, to_timestamp, TX_DECODED),
+            ).fetchone() is not None
+
     def count_transactions_in_range(
             self,
             from_ts: Timestamp,
@@ -303,36 +377,55 @@ class DBSolanaTx(DBCommonTx[SolanaAddress, SolanaTransaction, Signature, SolanaT
                 address=address,
             )
 
-        for (account,) in write_cursor.execute(
-            'SELECT ? UNION SELECT ata_address FROM solana_ata_address_mappings WHERE account=?',
-            (address, address),
-        ).fetchall():
-            self.db.delete_dynamic_cache(
-                write_cursor=write_cursor,
-                name=DBCacheDynamic.SOLANA_PENDING_SIGNATURES,
-                address=account,
-            )
+        # Token accounts can have multiple historical owners. Keep their pending signatures
+        # and cursors until the last owner is removed, also when removing wallets together.
+        accounts = {address, *(row[0] for row in write_cursor.execute(
+            'DELETE FROM solana_ata_address_mappings WHERE account=? RETURNING ata_address',
+            (address,),
+        ))}
+        affected_ids: set[int] = set()
+        for chunk, placeholders in get_query_chunks(list(accounts)):
+            retained = {row[0] for row in write_cursor.execute(
+                f'SELECT ata_address FROM solana_ata_address_mappings '
+                f'WHERE ata_address IN ({placeholders})',
+                chunk,
+            )}
+            for account in chunk:
+                if account in retained:
+                    # The cursor survives, but its events may still name the removed owner.
+                    affected_ids.update(row[0] for row in write_cursor.execute(
+                        'SELECT tx_id FROM solanatx_address_mappings WHERE address=?',
+                        (account,),
+                    ))
+                    continue
 
-        where_str = """
-        WHERE (M.address = ? OR
-        M.address IN (SELECT ata_address FROM solana_ata_address_mappings WHERE account = ?))
-        AND M.tx_id NOT IN (SELECT tx_id FROM solanatx_address_mappings WHERE address != ? AND
-        address NOT IN (SELECT ata_address FROM solana_ata_address_mappings WHERE account = ?))
-        """
-        if len(results := write_cursor.execute(
-            'SELECT DISTINCT S.signature FROM solanatx_address_mappings AS M '
-            f'INNER JOIN solana_transactions AS S ON S.identifier = M.tx_id {where_str}',
-            (address, address, address, address),
-        ).fetchall()) == 0:
-            return  # No transactions that are only for this address or its ATAs
+                self.db.delete_dynamic_cache(
+                    write_cursor=write_cursor,
+                    name=DBCacheDynamic.SOLANA_PENDING_SIGNATURES,
+                    address=account,
+                )
+                affected_ids.update(row[0] for row in write_cursor.execute(
+                    'DELETE FROM solanatx_address_mappings WHERE address=? RETURNING tx_id',
+                    (account,),
+                ))
 
-        DBHistoryEvents(self.db).delete_events_by_tx_ref(
-            write_cursor=write_cursor,
-            tx_refs=[Signature(row[0]) for row in results],
-            location=LOCATION_SOLANA,
-        )
-        write_cursor.execute(
-            'DELETE FROM solana_transactions WHERE identifier IN ('
-            f'SELECT DISTINCT tx_id FROM solanatx_address_mappings AS M {where_str})',
-            (address, address, address, address),
-        )
+        for chunk, placeholders in get_query_chunks(list(affected_ids)):
+            removed = [Signature(row[0]) for row in write_cursor.execute(
+                f'DELETE FROM solana_transactions WHERE identifier IN ({placeholders}) '
+                'AND NOT EXISTS (SELECT 1 FROM solanatx_address_mappings '
+                'WHERE tx_id=solana_transactions.identifier) RETURNING signature',
+                chunk,
+            )]
+            if removed:
+                DBHistoryEvents(self.db).delete_events_by_tx_ref(
+                    write_cursor=write_cursor,
+                    tx_refs=removed,
+                    location=LOCATION_SOLANA,
+                )
+
+            for tx_id, raw_sig in write_cursor.execute(
+                'SELECT identifier, signature FROM solana_transactions '
+                f'WHERE identifier IN ({placeholders})',
+                chunk,
+            ).fetchall():
+                self.flag_transaction_for_redecoding(write_cursor, tx_id, Signature(raw_sig))
