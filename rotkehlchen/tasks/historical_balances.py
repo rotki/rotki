@@ -12,6 +12,7 @@ from sqlcipher3 import dbapi2 as sqlcipher
 
 from rotkehlchen.accounting.constants import EVENT_CATEGORY_MAPPINGS, EXCHANGE
 from rotkehlchen.accounting.eigenlayer import EigenpodMove, get_accounting_events
+from rotkehlchen.accounting.streams import has_stream_history, reconcile_streams
 from rotkehlchen.api.websockets.typedefs import (
     HistoricalBalanceProcessingPhase,
     ProgressUpdateSubType,
@@ -116,6 +117,7 @@ from rotkehlchen.history.forks import (
     fork_replay_start,
     pending_forks,
 )
+from rotkehlchen.history.streams import is_stream
 from rotkehlchen.locations.chains import (
     BLOCKCHAIN_LOCATIONS,
     location_to_chain_id,
@@ -492,6 +494,8 @@ class Bucket(NamedTuple):
             ]
 
         address = getattr(event, 'address', None)
+        if event.event_type == HistoryEventType.TRANSFER and is_stream(event):
+            address = (event.extra_data or {}).get('receiver')
         if (  # Bitcoin/BCH events are plain HistoryEvents with no address column, so recover the
             # counterparty from the notes. Without it a transfer between two owned addresses
             # would only debit the sender bucket and never credit the receiver.
@@ -1045,6 +1049,8 @@ def process_historical_balances(
     """
     log.debug(f'Starting historical balance processing from_ts={from_ts}')
     with database.user_write() as write_cursor:
+        if has_stream_history(write_cursor):
+            reconcile_streams(database, write_cursor)
         if database.get_static_cache(write_cursor, DBCacheStatic.INCOMPLETE_BALANCE_METRICS) is not None:  # noqa: E501
             # An interrupted pass may have removed checkpoints before this pass's cutoff.
             from_ts = None

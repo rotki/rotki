@@ -138,6 +138,8 @@ class BasisSource(StrEnum):
     TRANSFER_IN = auto()
     # The asset was acquired at no cost. It is also what is used when no price can be found.
     ZERO_COST = auto()
+    # Lot-only provenance. A conversion carries this missing input to the eventual sale.
+    UNPRICED = auto()
     # The user marked the event as not counting as an acquisition. Nothing sets this yet.
     FREE_ACQUISITION = auto()
 
@@ -370,6 +372,7 @@ class BucketLots[K: Hashable]:
         self._acb_sources: dict[K, set[int]] = {}
         self._shared: dict[BaseCostBasisMethod, int] = {}
         self._next_order = 0
+        self.has_unpriced_lots = False
 
     def _for_write(self, bucket: K) -> BaseCostBasisMethod:
         """Detach a shared heap before mutating it. Lot.remaining_amount is mutable."""
@@ -384,8 +387,20 @@ class BucketLots[K: Hashable]:
 
         return manager
 
-    @staticmethod
-    def _add_lot(manager: BaseCostBasisMethod, lot: Lot) -> None:
+    def _add_lot(self, manager: BaseCostBasisMethod, lot: Lot) -> None:
+        if lot.basis_source == BasisSource.UNPRICED:
+            self.has_unpriced_lots = True
+        if self.has_unpriced_lots and isinstance(manager, AverageCostBasisMethod):
+            # One missing input affects every unit of the average until the pool empties.
+            # Mark the existing lots only once, when the first such input joins the pool.
+            first = next(manager.processing_iterator(), None)
+            if isinstance(first, Lot) and first.basis_source == BasisSource.UNPRICED:
+                lot.basis_source = BasisSource.UNPRICED
+            elif lot.basis_source == BasisSource.UNPRICED:
+                for existing in manager.get_acquisitions():
+                    assert isinstance(existing, Lot)
+                    existing.basis_source = BasisSource.UNPRICED
+
         manager.add_in_event(lot, order=lot.index)
         if manager.lot_totals is not None:
             manager.lot_totals.adjust(lot.remaining_amount, lot.rate)
@@ -484,6 +499,7 @@ class BucketLots[K: Hashable]:
                 if sources := state.get('acb_sources'):
                     restored._acb_sources[bucket] = set(sources)
 
+        self.has_unpriced_lots = restored.has_unpriced_lots
         self._buckets = restored._buckets
         self._acb_sources = restored._acb_sources
         self._shared = restored._shared

@@ -395,6 +395,17 @@ def query_realized_pnl(
             filter_query=filter_query,
             evaluated_through_ts=evaluated_through_ts,
         )
+        # An asset filter on a sale can exclude the missing price of an acquisition
+        # carried through a conversion. Preserve readiness for unrelated dismissed issues.
+        unresolved_basis = len(open_issues_by_kind) == 0 and any(
+            cursor.execute(
+                'SELECT 1 FROM event_cost_basis c, json_each(c.lots_consumed_json) lot '
+                f'WHERE c.event_identifier IN ({placeholders}) AND c.direction=? '
+                "AND json_extract(lot.value, '$.basis_source')=? LIMIT 1",
+                (*chunk, CostBasisDirection.SPEND.value, BasisSource.UNPRICED.value),
+            ).fetchone() is not None
+            for chunk, placeholders in get_query_chunks(data=list(all_unpriced_events))
+        )
         num_unruled_events = _count_unruled_events(
             cursor=cursor,
             database=database,
@@ -424,7 +435,7 @@ def query_realized_pnl(
         'stale': is_stale,
         'method': method,
         'report_readiness': {
-            'ready': (not is_stale) and open_issues_count == 0,
+            'ready': not is_stale and open_issues_count == 0 and not unresolved_basis,
             'stale': is_stale,
             'open_issues_count': open_issues_count,
             'open_issues_by_kind': open_issues_by_kind,

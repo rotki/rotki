@@ -44,6 +44,7 @@ from rotkehlchen.chain.ethereum.modules.eigenlayer.constants import (
     EIGENPOD_MANAGER,
 )
 from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V2
+from rotkehlchen.chain.evm.decoding.superfluid.constants import CPT_SUPERFLUID
 from rotkehlchen.chain.evm.liquidity_positions import POSITION_PREFIXES, is_liquidity_position
 from rotkehlchen.chain.evm.types import NodeName, WeightedNode
 from rotkehlchen.chain.gnosis.constants import BRIDGE_QUERIED_ADDRESS_PREFIX
@@ -2282,15 +2283,17 @@ class DBHandler:
         min_ts: int | None = None
         event_ids: list[int] = []
         for chunk, placeholders in get_query_chunks(data=list(dict.fromkeys(group_identifiers))):
-            for event_id, event_ts, address in write_cursor.execute(
-                f'SELECT h.identifier, h.timestamp, c.address FROM history_events h '
+            for event_id, event_ts, address, counterparty in write_cursor.execute(
+                f'SELECT h.identifier,h.timestamp,c.address,c.counterparty FROM history_events h '
                 f'LEFT JOIN chain_events_info c ON c.identifier=h.identifier '
-                f'AND c.counterparty=? AND h.location=? '
+                f'AND ((c.counterparty=? AND h.location=?) OR c.counterparty=?) '
                 f'WHERE h.group_identifier IN ({placeholders})',
-                (CPT_EIGENLAYER, LOCATION_ETHEREUM, *chunk),
+                (CPT_EIGENLAYER, LOCATION_ETHEREUM, CPT_SUPERFLUID, *chunk),
             ):
                 # Ignoring deployment or queue evidence changes historical wallet effects.
-                if address in (EIGENPOD_MANAGER, EIGENPOD_DELAYED_WITHDRAWAL_ROUTER):
+                if counterparty == CPT_SUPERFLUID or address in (
+                    EIGENPOD_MANAGER, EIGENPOD_DELAYED_WITHDRAWAL_ROUTER,
+                ):
                     include_balances = True
                 event_ids.append(event_id)
                 if min_ts is None or event_ts < min_ts:
@@ -2812,6 +2815,24 @@ class DBHandler:
                     f'{entry.location} at already existing timestamp {entry.time}.',
                 ) from e
 
+    @staticmethod
+    def _invalidate_stream_ownership(
+            cursor: DBCursor,
+            accounts: Iterable[tuple[SupportedBlockchain, str]],
+    ) -> None:
+        """A newly tracked endpoint turns an external flow into a transfer or vice versa."""
+        affected = {(get_evm_location_code(chain), address) for chain, address in accounts}
+        earliest = min((
+            timestamp for location, timestamp, sender, receiver in cursor.execute(
+                "SELECT h.location,h.timestamp,json_extract(h.extra_data,'$.sender'),"
+                "json_extract(h.extra_data,'$.receiver') FROM chain_events_info c "
+                'JOIN history_events h ON h.identifier=c.identifier '
+                'WHERE c.counterparty=? AND json_valid(h.extra_data)', (CPT_SUPERFLUID,),
+            ) if (location, sender) in affected or (location, receiver) in affected
+        ), default=None)
+        if earliest is not None:
+            mark_stale_from_ts(cursor, earliest)
+
     def add_blockchain_accounts(
             self,
             write_cursor: DBCursor,
@@ -2839,6 +2860,9 @@ class DBHandler:
             ) from e
 
         insert_tag_mappings(write_cursor=write_cursor, data=account_data, object_reference_keys=['address'])  # noqa: E501
+        self._invalidate_stream_ownership(
+            write_cursor, ((entry.chain, entry.address) for entry in account_data),
+        )
         if len(eth_addresses := [
             entry.address for entry in account_data
             if entry.chain == SupportedBlockchain.ETHEREUM
@@ -2928,6 +2952,7 @@ class DBHandler:
             )
 
         tuples = [(blockchain.value, x) for x in accounts]
+        self._invalidate_stream_ownership(write_cursor, ((blockchain, a) for a in accounts))
 
         # First remove all transaction related information for this address.
         # Needs to happen before the address is removed since removing the address
