@@ -17,7 +17,7 @@ from rotkehlchen.db.filtering import SolanaEventFilterQuery, SolanaTransactionsF
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.solanatx import DBSolanaTx
 from rotkehlchen.errors.cause import FailureCause
-from rotkehlchen.errors.misc import MissingAPIKey, RemoteError
+from rotkehlchen.errors.misc import IncompleteTransactionsQuery, MissingAPIKey, RemoteError
 from rotkehlchen.serialization.deserialize import deserialize_tx_signature
 from rotkehlchen.tests.utils.api import (
     api_url_for,
@@ -405,6 +405,9 @@ def test_backfill_missed_v1_transactions(
         assert before is None
         assert until == old_signature
         assert min_slot == SOLANA_V1_ACTIVATION_SLOT
+        if query_signature_pages_mock.call_count > MAX_BACKFILL_FAILED_ATTEMPTS + 1:
+            return []  # the final provider doesn't return the missing signature again
+
         return [[new_signature, missed_signature], [second_missed_signature]]
 
     with (
@@ -438,6 +441,7 @@ def test_backfill_missed_v1_transactions(
                     SOLANA_V1_ACTIVATION_SLOT,
                     Timestamp(2),
                 ), {}),
+                *[RemoteError('rate limited', cause=FailureCause.RATE_LIMITED)] * MAX_BACKFILL_FAILED_ATTEMPTS,  # noqa: E501
                 (make_transaction(
                     missed_signature,
                     SOLANA_V1_ACTIVATION_SLOT + 1,
@@ -446,7 +450,10 @@ def test_backfill_missed_v1_transactions(
             ],
         ) as get_transaction_mock,
     ):
-        transactions.query_transactions_for_address(user_address)
+        for _ in range(MAX_BACKFILL_FAILED_ATTEMPTS + 1):
+            with pytest.raises(IncompleteTransactionsQuery, match='Solana'):
+                transactions.query_transactions_for_address(user_address)
+
         with rotki.data.db.conn.read_ctx() as cursor:
             assert rotki.data.db.get_dynamic_cache(
                 cursor=cursor,
@@ -472,9 +479,9 @@ def test_backfill_missed_v1_transactions(
 
         transactions.query_transactions_for_address(user_address)
 
-    assert get_transaction_mock.call_count == 3
-    assert query_signatures_mock.call_count == 3  # regular incremental query on each sync
-    assert query_signature_pages_mock.call_count == 2  # recovery stays dormant after completion
+    assert get_transaction_mock.call_count == 3 + MAX_BACKFILL_FAILED_ATTEMPTS
+    assert query_signatures_mock.call_count == 3 + MAX_BACKFILL_FAILED_ATTEMPTS
+    assert query_signature_pages_mock.call_count == 2 + MAX_BACKFILL_FAILED_ATTEMPTS
 
 
 @pytest.mark.parametrize('ethereum_accounts', [[]])
@@ -530,10 +537,11 @@ def test_backfill_gives_up_on_unrecoverable_transaction(
             transactions.node_inquirer,
             'get_transaction_for_signature',
             side_effect=[
-                RemoteError('closed', cause=FailureCause.NETWORK),  # run 1: nothing recovered
-                RemoteError('closed', cause=FailureCause.NETWORK),
+                # run 1: nothing recovered
+                RemoteError('invalid transaction', cause=FailureCause.BAD_DATA),
+                RemoteError('invalid transaction', cause=FailureCause.BAD_DATA),
                 # run 2: late_signature recovered, so the count resets
-                RemoteError('closed', cause=FailureCause.NETWORK),
+                RemoteError('invalid transaction', cause=FailureCause.BAD_DATA),
                 (SolanaTransaction(
                     fee=0,
                     slot=SOLANA_V1_ACTIVATION_SLOT,
@@ -544,7 +552,7 @@ def test_backfill_gives_up_on_unrecoverable_transaction(
                     instructions=[],
                 ), {}),
                 *[
-                    RemoteError('closed', cause=FailureCause.NETWORK),
+                    RemoteError('invalid transaction', cause=FailureCause.BAD_DATA),
                 ] * MAX_BACKFILL_FAILED_ATTEMPTS,
             ],
         ),
