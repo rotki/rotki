@@ -1044,17 +1044,23 @@ class TransactionsService:
             'new_transactions_count': new_transactions_count,
             'new_history_events_count': new_history_events_count,
         }
-        if (
-            new_transactions_count == 0 and chain is not None and
-            chain != SupportedBlockchain.SOLANA and address is not None and
-            DBEvmTx(self.rotkehlchen.data.db).has_pending_transactions(
-                chain_id=chain.to_chain_id(),
-                address=cast('ChecksumEvmAddress', address),
-                from_timestamp=from_timestamp,
-                to_timestamp=to_timestamp,
-            )
-        ):
-            result['needs_decoding'] = True
+        if new_transactions_count == 0 and chain is not None and address is not None:
+            if chain == SupportedBlockchain.SOLANA:
+                needs_decoding = DBSolanaTx(self.rotkehlchen.data.db).has_pending_transactions(
+                    address=cast('SolanaAddress', address),
+                    from_timestamp=from_timestamp,
+                    to_timestamp=to_timestamp,
+                )
+            else:
+                needs_decoding = DBEvmTx(self.rotkehlchen.data.db).has_pending_transactions(
+                    chain_id=chain.to_chain_id(),
+                    address=cast('ChecksumEvmAddress', address),
+                    from_timestamp=from_timestamp,
+                    to_timestamp=to_timestamp,
+                )
+
+            if needs_decoding:
+                result['needs_decoding'] = True
 
         return OkResult(result)
 

@@ -18300,7 +18300,7 @@ Refetch transactions for a specific time period
           "message": ""
       }
 
-   :resjson bool needs_decoding: Present and true when a refetch for one EVM chain and address inserted no new hashes but the requested interval still contains undecoded transactions for that address, including transactions without receipts.
+   :resjson bool needs_decoding: Present and true when a refetch for one chain and address inserted no new transactions but the requested interval still contains undecoded transactions for that address. Includes EVM transactions without receipts and transactions for the wallet’s Solana token accounts.
    :resjson int new_transactions_count: The number of new transactions found and added to the database.
    :resjson dict new_transactions: Mapping of chain to list of new transaction hashes.
    :resjson list new_transactions[chain]: New transaction hashes for the chain (Solana uses the transaction signature).

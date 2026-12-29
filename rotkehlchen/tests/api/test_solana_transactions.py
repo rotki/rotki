@@ -15,6 +15,7 @@ from rotkehlchen.chain.solana.transactions import (
 )
 from rotkehlchen.chain.solana.types import SolanaTransaction
 from rotkehlchen.db.cache import DBCacheDynamic
+from rotkehlchen.db.constants import TX_DECODED
 from rotkehlchen.db.filtering import SolanaEventFilterQuery, SolanaTransactionsFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.solanatx import DBSolanaTx
@@ -91,6 +92,69 @@ def test_remove_wallet_during_solana_sync(
             address, Timestamp(0), ts_now(), return_queried_hashes=True,
         ) == []
         discovery.assert_called_once()
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[]])
+@pytest.mark.parametrize('solana_accounts', [[make_solana_address(), make_solana_address()]])
+@pytest.mark.parametrize('via_ata', [False, True])
+def test_refetch_cached_solana_transaction(
+        rotkehlchen_api_server: APIServer,
+        solana_accounts: list[SolanaAddress],
+        via_ata: bool,
+) -> None:
+    """New ownership of a cached transaction requires decoding without another download."""
+    rotki = rotkehlchen_api_server.rest_api.rotkehlchen
+    transactions = rotki.chains_aggregator.solana.transactions
+    address, other = solana_accounts
+    target = make_solana_address() if via_ata else address
+    tx = create_test_solana_transactions()[0][0]
+    with rotki.data.db.user_write() as cursor:
+        transactions.dbtx.add_transactions(cursor, [tx], other)
+        if via_ata:
+            cursor.execute(
+                'INSERT INTO solana_ata_address_mappings(account, ata_address) VALUES (?, ?)',
+                (address, target),
+            )
+        cursor.execute(
+            'INSERT INTO solana_tx_mappings(tx_id, value) VALUES(?, ?)',
+            (tx.get_or_query_db_id(cursor), TX_DECODED),
+        )
+
+    def refetch(start: int) -> dict:
+        return assert_proper_sync_response_with_result(requests.post(
+            api_url_for(rotkehlchen_api_server, 'refetchtransactionsresource'),
+            json={
+                'async_query': False,
+                'from_timestamp': start,
+                'to_timestamp': start + 2,
+                'chain': SupportedBlockchain.SOLANA.serialize(),
+                'address': address,
+            },
+        ))
+
+    with (
+        patch.object(
+            transactions.node_inquirer, 'query_tx_signatures_for_address',
+            side_effect=lambda address, **_: [tx.signature] if address == target else [],
+        ) as discover,
+        patch.object(transactions.helius, 'get_transactions') as enhanced,
+        patch.object(transactions.node_inquirer, 'get_transaction_for_signature') as rpc,
+    ):
+        result = refetch(tx.block_time - 1)
+        assert result['new_transactions_count'] == 0
+        assert result['new_transactions'] == {}
+        assert result['needs_decoding'] is True
+        discover.side_effect, discover.return_value = None, []
+        assert refetch(tx.block_time - 1)['needs_decoding'] is True
+        assert 'needs_decoding' not in refetch(tx.block_time + 1)
+        with rotki.data.db.user_write() as cursor:
+            cursor.execute(
+                'INSERT INTO solana_tx_mappings(tx_id, value) VALUES(?, ?)',
+                (tx.get_or_query_db_id(cursor), TX_DECODED),
+            )
+        assert 'needs_decoding' not in refetch(tx.block_time - 1)
+        enhanced.assert_not_called()
+        rpc.assert_not_called()
 
 
 @pytest.mark.vcr

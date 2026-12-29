@@ -317,6 +317,25 @@ class DBSolanaTx(DBCommonTx[SolanaAddress, SolanaTransaction, Signature, SolanaT
 
         write_cursor.execute(query, bindings)
 
+    def has_pending_transactions(
+            self,
+            address: SolanaAddress,
+            from_timestamp: Timestamp,
+            to_timestamp: Timestamp,
+    ) -> bool:
+        """Check the refetched wallet and its token accounts for transactions awaiting decoding."""
+        with self.db.conn.read_ctx() as cursor:
+            return cursor.execute(
+                'SELECT 1 FROM solanatx_address_mappings m '
+                'JOIN solana_transactions t ON t.identifier=m.tx_id '
+                'WHERE m.address IN (SELECT ? UNION ALL SELECT ata_address '
+                'FROM solana_ata_address_mappings WHERE account=?) '
+                'AND t.block_time BETWEEN ? AND ? '
+                'AND NOT EXISTS (SELECT 1 FROM solana_tx_mappings d '
+                'WHERE d.tx_id=t.identifier AND d.value=?) LIMIT 1',
+                (address, address, from_timestamp, to_timestamp, TX_DECODED),
+            ).fetchone() is not None
+
     def count_transactions_in_range(
             self,
             from_ts: Timestamp,

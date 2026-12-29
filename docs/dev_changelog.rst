@@ -37,6 +37,13 @@ With a daily interval it preserves the requested end time. Uniswap V2, Uniswap
 V3 and Slipstream use the closing block up to that cutoff, with prices keyed by
 UTC midnight. Both endpoints reuse cached position amounts for daily prices.
 
+Solana transaction refetches
+----------------------------
+
+A refetch for one Solana wallet now returns ``needs_decoding: true`` when it adds
+no new signatures but transactions for the wallet or its token accounts still
+need decoding in the requested interval.
+
 EVM RPC timeout recovery
 ------------------------
 
