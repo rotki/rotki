@@ -48,6 +48,7 @@ export interface LocationDataSnapshotPayload {
 
 export const SnapshotSchema = z.object({
   balancesSnapshot: z.array(BalanceSnapshotSchema),
+  ignoredNftTokens: z.array(z.string()).optional(),
   locationDataSnapshot: z.array(LocationDataSnapshotSchema),
 });
 

@@ -2,6 +2,7 @@ import type { Snapshot } from '@/modules/dashboard/snapshots';
 import { createMock } from '@test/utils/create-mock';
 import { createPinia, setActivePinia } from 'pinia';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { useAssetsStore } from '@/modules/assets/use-assets-store';
 import { useSnapshotStore } from '@/modules/dashboard/snapshots/use-snapshot-store';
 
 const mockDeleteSnapshot = vi.fn();
@@ -46,6 +47,19 @@ describe('useSnapshotStore', () => {
       await store.fetchSnapshot(1000);
 
       expect(mockGetSnapshotData).toHaveBeenCalledOnce();
+    });
+
+    it('should drop cached token exclusions when an NFT is unignored', async () => {
+      const assets = useAssetsStore();
+      assets.addIgnoredAsset('_nft_0x524cAB2ec69124574082676e6F654a18df49A048_21');
+      const store = useSnapshotStore();
+      const token = 'eip155:1/erc721:0x524cAB2ec69124574082676e6F654a18df49A048/21';
+      const visible: Snapshot = { balancesSnapshot: [], locationDataSnapshot: [] };
+      mockGetSnapshotData.mockResolvedValueOnce({ ...visible, ignoredNftTokens: [token] }).mockResolvedValueOnce(visible);
+      expect((await store.fetchSnapshot(1000)).ignoredNftTokens).toEqual([token]);
+
+      assets.ignoredAssets = [];
+      expect((await store.fetchSnapshot(1000)).ignoredNftTokens).toBeUndefined();
     });
 
     it('should bypass the cache when refresh is requested', async () => {

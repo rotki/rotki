@@ -1,5 +1,7 @@
 import type { Snapshot } from '@/modules/dashboard/snapshots';
-import { acceptHMRUpdate, defineStore } from 'pinia';
+import { acceptHMRUpdate, defineStore, storeToRefs } from 'pinia';
+import { watch } from 'vue';
+import { useAssetsStore } from '@/modules/assets/use-assets-store';
 import { toSnapshotPayload } from '@/modules/dashboard/snapshots/utils/snapshot-math';
 import { useSnapshotApi } from '@/modules/settings/api/use-snapshot-api';
 
@@ -11,6 +13,7 @@ import { useSnapshotApi } from '@/modules/settings/api/use-snapshot-api';
  */
 export const useSnapshotStore = defineStore('snapshots', () => {
   const { deleteSnapshot, getSnapshotData, updateSnapshotData } = useSnapshotApi();
+  const { ignoredAssets } = storeToRefs(useAssetsStore());
 
   /**
    * Deliberately a plain map rather than reactive state: a caller is handed either a fresh fetch or
@@ -48,6 +51,8 @@ export const useSnapshotStore = defineStore('snapshots', () => {
     else
       cache.delete(timestamp);
   }
+
+  watch(ignoredAssets, () => invalidate(), { flush: 'sync' });
 
   return {
     fetchSnapshot,

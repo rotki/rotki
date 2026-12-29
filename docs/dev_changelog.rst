@@ -104,6 +104,13 @@ do not trigger a balance refresh or token detection. The
 ``current_balance_detection`` task now returns an object with the integer ``compared``
 instead of a boolean. Balance mismatch issues include the linked event group when available.
 
+Snapshot net worth
+------------------
+
+``GET /api/(version)/snapshots/(timestamp)`` can also return ``ignored_nft_tokens`` so the
+editor can apply the same NFT exclusions as the net value graph. The stored balances,
+CSV files and PATCH payload are unchanged.
+
 NFT price sources
 -----------------
 
