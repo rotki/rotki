@@ -1106,22 +1106,35 @@ class DBHistoryEvents:
             history: list[HistoryBaseEntry],
             fee_counts: dict[str, int],
     ) -> list[HistoryBaseEntry]:
-        """Remove obsolete fees and rebates and return the events safe to refresh.
+        """Match fees and rebates by asset and subtype before the positional upsert.
 
         Only include groups with complete breakdowns in fee_counts. A grouped edit marks
         both legs as customized even when the user removed the last fee, leaving no fee
         row to check. Preserve the entire fee breakdown in that case.
         """
+        # A new fee can shift all the rebates. Keep each surviving event's identifier
+        # so its accounting rule cannot move to another asset or to a fee.
+        incoming = {
+            (event.group_identifier, event.sequence_index): event for event in history
+            if 2 <= event.sequence_index < 2 + fee_counts.get(event.group_identifier, 0)
+        }
+        positions: defaultdict[tuple[str, str, str], list[int]] = defaultdict(list)
+        for (group, index), event in reversed(incoming.items()):
+            positions[group, event.event_subtype.serialize(), event.asset.identifier].append(index)
+
         customized_legs: dict[str, set[int]] = defaultdict(set)
         protected = set()
         obsolete = []
+        shifted = []
         for chunk, placeholders in get_query_chunks(list(fee_counts), SQL_VARIABLE_CHUNK_SIZE - 4):
-            for identifier, group_id, index, customized in write_cursor.execute(
-                'SELECT h.identifier, h.group_identifier, h.sequence_index, m.parent_identifier '
+            for identifier, group_id, index, subtype, asset, customized in write_cursor.execute(
+                'SELECT h.identifier, h.group_identifier, h.sequence_index, h.subtype, h.asset, '
+                'm.parent_identifier '
                 'FROM history_events h LEFT JOIN history_events_mappings m '
                 'ON h.identifier=m.parent_identifier AND m.name=? AND m.value=? '
                 f'WHERE h.group_identifier IN ({placeholders}) '
-                'AND (m.parent_identifier IS NOT NULL OR h.subtype IN (?, ?))',
+                'AND (m.parent_identifier IS NOT NULL OR h.subtype IN (?, ?)) '
+                'ORDER BY h.group_identifier, h.sequence_index',
                 (
                     HISTORY_MAPPING_KEY_STATE, HistoryMappingState.CUSTOMIZED.serialize_for_db(),
                     *chunk, HistoryEventSubType.FEE.serialize(),
@@ -1132,8 +1145,11 @@ class DBHistoryEvents:
                     customized_legs[group_id].add(index)
                     if index >= 2 or len(customized_legs[group_id]) == 2:
                         protected.add(group_id)
-                elif index >= 2 + fee_counts[group_id]:
-                    obsolete.append((group_id, identifier))
+                elif index >= 2:
+                    if not (indices := positions.get((group_id, subtype, asset))):
+                        obsolete.append((group_id, identifier))
+                    elif (new_index := indices.pop()) != index:
+                        shifted.append((group_id, new_index, identifier))
 
         for ids, placeholders in get_query_chunks([
             identifier for group_id, identifier in obsolete if group_id not in protected
@@ -1142,6 +1158,23 @@ class DBHistoryEvents:
                 write_cursor=write_cursor,
                 where_clause=f'WHERE identifier IN ({placeholders})',
                 where_bindings=tuple(ids),
+            )
+
+        # Vacate all moving slots before assigning the new ones. Adjacent fees can
+        # move together in either direction under UNIQUE(group_identifier, sequence_index).
+        moves = [
+            (index, identifier) for group, index, identifier in shifted if group not in protected
+        ]
+        for ids, placeholders in get_query_chunks([identifier for _, identifier in moves]):
+            self.update_events_and_track(
+                write_cursor=write_cursor,
+                set_clause='SET sequence_index=-sequence_index',
+                where_clause=f'WHERE identifier IN ({placeholders})',
+                where_bindings=tuple(ids),
+            )
+        if moves:
+            write_cursor.executemany(
+                'UPDATE history_events SET sequence_index=? WHERE identifier=?', moves,
             )
 
         if len(protected) == 0:
