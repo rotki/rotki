@@ -712,10 +712,20 @@ class CurveCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoderMix
         else:
             token_count = ADD_LIQUIDITY_TOKEN_COUNTS.get(tx_log.topics[0], 0)
 
-        token_amounts = {
+        token_amounts = [
             int.from_bytes(tx_log.data[i:i + 32])
             for i in range(offset, min(len(tx_log.data), offset + token_count * 32), 32)
-        }
+        ]
+        # Native deposits have no Transfer logs. Only the pool's native coin slot
+        # can corroborate an internal transfer from the beneficiary to the zap.
+        relayed_native_amount = 0
+        if (
+            relayed_inputs is not None and
+            ETH_SPECIAL_ADDRESS in (coins := self.pools.get(tx_log.address, [])) and
+            len(coins) == len(token_amounts)
+        ):
+            relayed_native_amount = token_amounts[coins.index(ETH_SPECIAL_ADDRESS)]
+
         deposit_events: list[EvmEvent] = []
         deposited_assets: set[Asset] = set()
         receive_event: EvmEvent | None = None
@@ -790,7 +800,14 @@ class CurveCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoderMix
                     if relayed_inputs is not None:
                         if (
                             event.address != user_or_contract_address or
-                            event.location_label != depositor or
+                            event.location_label != depositor
+                        ):
+                            continue
+
+                        if event.asset == self.native_currency:
+                            if relayed_native_amount == 0 or raw_amount != relayed_native_amount:
+                                continue
+                        elif (
                             not event.asset.is_evm_token() or
                             (event.asset.resolve_to_evm_token().evm_address, raw_amount)
                             not in relayed_inputs
@@ -888,6 +905,11 @@ class CurveCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoderMix
                 operation = self._tag_liquidity_operation(
                     pool_log, received_asset, 'join', deposit_events,
                 )
+                if relayed_native_amount and len(deposit_events) < sum(
+                    amount > 0 for amount in token_amounts
+                ):
+                    operation['incomplete'] = True
+
                 return EvmDecodingOutput(action_items=[ActionItem(
                     action='transform',
                     from_event_type=HistoryEventType.RECEIVE,
