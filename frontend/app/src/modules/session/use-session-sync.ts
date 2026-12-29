@@ -5,7 +5,7 @@ import { err, isErr, type Result } from 'plainfp/result';
 import { hasTag } from 'plainfp/tagged';
 import { ref } from 'vue';
 import { useI18n } from 'vue-i18n';
-import { useUsersApi } from '@/modules/auth/use-users-api';
+import { lockColibriForRestore, recordRestoreTask } from '@/modules/auth/renderer-session';
 import { api } from '@/modules/core/api/rotki-api';
 import { displayDateFormatter } from '@/modules/core/common/date-formatter';
 import { getErrorMessage } from '@/modules/core/common/logging/error-handling';
@@ -46,7 +46,6 @@ function lockedColibri(outcome: Result<ForceSyncResult, TaskError>): boolean {
 export const useSync = createSharedComposable(() => {
   const { statusOf, submitTask } = useNativeTask();
   const { show: showRestoreOutcome } = useRestoreOutcomeNotice();
-  const { colibriLogout } = useUsersApi();
   const { t } = useI18n({ useScope: 'global' });
   const dateDisplayFormat = useSetting('dateDisplayFormat');
   const syncAction = ref<SyncAction>(SYNC_DOWNLOAD);
@@ -128,14 +127,19 @@ export const useSync = createSharedComposable(() => {
         if (action === SYNC_DOWNLOAD) {
           // Colibri's own connection to the user db would corrupt the file core restores under it
           try {
-            await colibriLogout();
+            await lockColibriForRestore();
           }
           catch (error: unknown) {
             const message = getErrorMessage(error);
             return err(TaskFailed({ cause: new ColibriLockError(message, { cause: error }), message }));
           }
         }
-        return runTask<ForceSyncResult>(async () => useSyncApi().forceSync(action));
+        return runTask<ForceSyncResult>(async () => {
+          const task = await useSyncApi().forceSync(action);
+          if (action === SYNC_DOWNLOAD && sameSessionLive())
+            recordRestoreTask(task.taskId);
+          return task;
+        });
       },
       subtitle: action === SYNC_UPLOAD ? t('sync_indicator.activity.upload') : t('sync_indicator.activity.download'),
       title: t('task_center.group.sync'),
