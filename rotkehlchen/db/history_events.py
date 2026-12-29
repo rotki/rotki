@@ -237,91 +237,74 @@ def _build_matched_movement_exclusion(
         filter_query: HistoryBaseEntryFilterQuery,
         prepared_conditions: tuple[list[str], list[str], list[Any]],
 ) -> tuple[str, list[Any]]:
-    """Exclude duplicate groups of matched pairs from aggregated pagination.
+    """Keep one visible group per connected set of movements before pagination.
 
-    Matched pairs have distinct group_identifiers that would each take a pagination
-    slot, causing duplicates across pages. This hides:
-    - the non-movement side (or the larger-ID side for movement-to-movement matches)
-      only when the movement side exists in the filtered results, and
-    - secondary movements sharing a matched non-movement group when a later movement
-      (greater timestamp, breaking ties by smaller left_event_id) matched to the same
-      group exists in the filtered results.
-    If the primary movement isn't in the filtered results, the remaining side stays visible.
-
-    Returns a tuple of the SQL fragment and its bindings.
+    A multi-match links separate transactions, each of which can have its own
+    movements. Give such transactions one key even if a filter hides the linking
+    movement. The latest visible movement wins, with smaller ids breaking ties.
+    If no movement is visible, keep the latest visible transaction instead.
     """
-    link_type_value = HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db()
-    base_filters, base_bindings = filter_query.prepare(
+    base_filters, bindings = filter_query.prepare(
         with_pagination=False,
         with_order=False,
         with_group_by=False,
         without_ignored_asset_filter=True,
         prepared_conditions=prepared_conditions,
     )
-    matched_links_select = (
-        'SELECT hel.left_event_id, hel.right_event_id, '
-        'he_move.entry_type AS move_entry_type, '
-        'he_match.entry_type AS match_entry_type, '
-        'he_move.group_identifier AS move_group, '
-        'he_match.group_identifier AS match_group, '
-        'he_move.timestamp AS move_ts '
-        'FROM history_event_links hel '
-        'JOIN history_events he_match ON he_match.identifier = hel.right_event_id '
-        'JOIN history_events he_move ON he_move.identifier = hel.left_event_id '
-        'WHERE hel.link_type = ?'
-    )
-    exclusion_union = (
-        'SELECT match_group FROM matched_links '
-        'WHERE move_entry_type != match_entry_type OR left_event_id < right_event_id '
-        'UNION ALL '
-        'SELECT move_group FROM ('
-            'SELECT move_group, '
-            'FIRST_VALUE(move_group) OVER ('
-                'PARTITION BY match_group '
-                'ORDER BY move_ts DESC, left_event_id ASC'
-            ') AS primary_move_group '
-            'FROM matched_links '
-            'WHERE move_entry_type != match_entry_type'
-        ') '
-        'WHERE move_group != primary_move_group'
-    )
-    if not base_filters:
-        # Unfiltered: every movement is visible, so always exclude the non-movement side
-        # and any secondary movements sharing a matched group. No need for the expensive
-        # IN check against all group_identifiers.
-        return (
-            (
-                'group_identifier NOT IN ('
-                f'WITH matched_links AS ({matched_links_select}) '
-                f'{exclusion_union}'
-                ')'
-            ),
-            [link_type_value],
+    filtered_groups = visible = visible_movement = ''
+    if base_filters:
+        filtered_groups = (
+            'filtered_groups AS (SELECT group_identifier FROM ('
+                f'SELECT {filter_query.get_columns()} {filter_query.get_join_query()}) '
+                f'{base_filters}'
+            '), '
         )
+        visible = 'WHERE member IN filtered_groups'
+        visible_movement = 'AND movement IN filtered_groups'
 
-    # Filtered: only exclude when the primary movement side exists in the filtered results.
-    # Wrap in a subquery so that column aliases (e.g. history_events_identifier)
-    # defined in get_columns() are available for the filter predicates.
-    filtered_groups_cte = (
-        'filtered_groups AS ('
-        'SELECT DISTINCT group_identifier '
-        f'FROM (SELECT {filter_query.get_columns()} {filter_query.get_join_query()}) '
-        f'{base_filters})'
-    )
-    filtered_matched_links = (
-        f'{matched_links_select} '
-        'AND he_move.group_identifier IN (SELECT group_identifier FROM filtered_groups)'
-    )
-    return (
-        (
-            'group_identifier NOT IN ('
-            f'WITH {filtered_groups_cte}, '
-            f'matched_links AS ({filtered_matched_links}) '
-            f'{exclusion_union}'
+    # Only a movement with multiple links can join different transactions. Propagate
+    # the smallest such ID through their groups, including the movement itself since
+    # it can also appear on the other side of a symmetric exchange match.
+    link_type = HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db()
+    sql = (
+        'group_identifier NOT IN ('
+        f'WITH RECURSIVE {filtered_groups}multi AS MATERIALIZED ('
+            'SELECT DISTINCT l.left_event_id, h.group_identifier AS member '
+            'FROM history_event_links l JOIN history_events h '
+            'ON h.identifier IN (l.left_event_id, l.right_event_id) '
+            'WHERE l.link_type = ? AND l.left_event_id IN ('
+                'SELECT left_event_id FROM history_event_links WHERE link_type = ? '
+                'GROUP BY left_event_id HAVING COUNT(*) > 1'
             ')'
-        ),
-        base_bindings + [link_type_value],
+        '), connected(member, root) AS ('
+            'SELECT member, MIN(left_event_id) FROM multi GROUP BY member '
+            'UNION SELECT b.member, c.root FROM connected c '
+            'CROSS JOIN multi a ON a.member = c.member AND a.left_event_id > c.root '
+            'CROSS JOIN multi b ON b.left_event_id = a.left_event_id'
+        '), aliases AS ('
+            'SELECT member, MIN(root) AS root FROM connected GROUP BY member'
+        '), links AS MATERIALIZED ('
+            'SELECT root, '
+            'm.group_identifier AS movement, m.timestamp AS move_ts, l.left_event_id, '
+            't.group_identifier AS txn, t.timestamp AS txn_ts, l.right_event_id '
+            'FROM history_event_links l '
+            'JOIN history_events m ON m.identifier = l.left_event_id '
+            'JOIN history_events t ON t.identifier = l.right_event_id '
+            'LEFT JOIN aliases ON member = t.group_identifier '
+            'WHERE l.link_type = ? AND (m.entry_type != t.entry_type '
+            'OR l.left_event_id < l.right_event_id)'
+        '), candidates(member, component, side, ts, eid) AS ('
+            'SELECT movement, COALESCE(root, txn), 0, move_ts, left_event_id FROM links '
+            'UNION ALL SELECT txn, root, 1, txn_ts, right_event_id FROM links '
+            'WHERE root IS NOT NULL'
+        f') SELECT txn FROM links WHERE root IS NULL {visible_movement} '
+        'UNION ALL SELECT member FROM ('
+            'SELECT member, FIRST_VALUE(member) OVER ('
+                'PARTITION BY component ORDER BY side, ts DESC, eid'
+            f') AS winner FROM candidates {visible}'
+        ') WHERE member != winner)'
     )
+    return sql, [*bindings, link_type, link_type, link_type]
 
 
 type HistoryEventsReturnType = list[HistoryBaseEntry] | list[tuple[int, HistoryBaseEntry]]
@@ -4484,66 +4467,52 @@ class DBHistoryEvents:
         result_group_ids = {event.group_identifier for event in events_list}
         group_ids_to_count: set[str] = set()
         # a set since the same link can be found from several chunks
-        matched_rows: set[tuple[int, int, str, str, int, int, int]] = set()
-        for chunk, placeholders in get_query_chunks(list(result_group_ids)):
-            # First, find the ids of all movements associated with the provided events in a cte,
-            # then load the info for these movements and all events that may be matched with them.
-            # This properly handles getting all associated events no matter which event from a
-            # matched pair or multi-match group is present in the events_list here. Also gets
-            # the other movements matched with events of the same groups (e.g. two exchange
-            # deposits sent in one transaction).
+        matched_rows: set[tuple[int, int, str, str, int]] = set()
+        link_value = link_type.serialize_for_db()
+        for chunk, placeholders in get_query_chunks(
+            list(result_group_ids),
+            chunk_size=SQL_VARIABLE_CHUNK_SIZE - 3,
+        ):
+            # Traverse each group once in either direction. A batch can have hundreds
+            # of linked movements, all sharing a single transaction.
             for row in cursor.execute(
-                'WITH direct_movement_ids AS ('
-                    'SELECT DISTINCT history_event_links.left_event_id '
-                    'FROM history_event_links JOIN history_events ON history_events.identifier IN '
-                    '(history_event_links.right_event_id, history_event_links.left_event_id) '
-                    'WHERE history_event_links.link_type = ? '
-                    f'AND history_events.group_identifier IN ({placeholders})'
-                '), movement_ids AS ('
-                    'SELECT history_event_links.left_event_id FROM history_event_links '
-                    'JOIN history_events ON history_events.identifier = '
-                    'history_event_links.right_event_id '
-                    'WHERE history_event_links.link_type = ? '
-                    'AND history_events.group_identifier IN ('
-                        'SELECT match_events.group_identifier '
-                        'FROM history_event_links match_links '
-                        'JOIN history_events match_events ON '
-                        'match_events.identifier = match_links.right_event_id '
-                        'WHERE match_links.link_type = ? '
-                        'AND match_links.left_event_id IN direct_movement_ids'
-                    ')'
-                ') SELECT history_event_links.left_event_id, history_event_links.right_event_id, '
-                'movement_events_join.group_identifier, match_events_join.group_identifier, '
-                'movement_events_join.entry_type, match_events_join.entry_type, '
-                'movement_events_join.timestamp '
-                'FROM history_event_links '
-                'JOIN history_events movement_events_join ON '
-                'movement_events_join.identifier = history_event_links.left_event_id '
-                'JOIN history_events match_events_join ON '
-                'match_events_join.identifier = history_event_links.right_event_id '
-                'WHERE history_event_links.link_type = ? AND '
-                'history_event_links.left_event_id IN movement_ids',
-                (
-                    link_type.serialize_for_db(),
-                    *chunk,
-                    link_type.serialize_for_db(),
-                    link_type.serialize_for_db(),
-                    link_type.serialize_for_db(),
-                ),
+                'WITH RECURSIVE linked(group_identifier) AS ('
+                    'SELECT group_identifier FROM history_events '
+                    f'WHERE group_identifier IN ({placeholders}) '
+                    'UNION '
+                    'SELECT t.group_identifier FROM linked '
+                    'CROSS JOIN history_events m USING (group_identifier) '
+                    'CROSS JOIN history_event_links l ON l.left_event_id = m.identifier '
+                    'JOIN history_events t ON t.identifier = l.right_event_id '
+                    'WHERE l.link_type = ? '
+                    'UNION '
+                    'SELECT m.group_identifier FROM linked '
+                    'CROSS JOIN history_events t USING (group_identifier) '
+                    'CROSS JOIN history_event_links l ON l.right_event_id = t.identifier '
+                    'JOIN history_events m ON m.identifier = l.left_event_id '
+                    'WHERE l.link_type = ?'
+                ') SELECT l.left_event_id, l.right_event_id, m.group_identifier, '
+                't.group_identifier, m.entry_type, t.entry_type, m.timestamp '
+                'FROM linked CROSS JOIN history_events m USING (group_identifier) '
+                'CROSS JOIN history_event_links l ON l.left_event_id = m.identifier '
+                'JOIN history_events t ON t.identifier = l.right_event_id '
+                'WHERE l.link_type = ?',
+                (*chunk, link_value, link_value, link_value),
             ):
-                matched_rows.add((
-                    (movement_id := int(row[0])),
-                    (match_id := int(row[1])),
-                    (movement_group_identifier := row[2]),
-                    (match_group_identifier := row[3]),
-                    int(row[4]),  # movement entry type
-                    int(row[5]),  # match entry type
-                    int(row[6]),  # movement timestamp
-                ))
-                event_to_pair[movement_id] = movement_id
-                event_to_pair[match_id] = movement_id
-                group_ids_to_count.add(movement_group_identifier)
-                group_ids_to_count.add(match_group_identifier)
+                movement_id, match_id, movement_group, match_group, move_type, match_type, ts = row
+                if (
+                    link_type == HistoryEventLinkType.ASSET_MOVEMENT_MATCH and
+                    move_type == match_type
+                ):
+                    # Exchange pairs are stored in both directions. Use the same side as
+                    # pagination and anchor any additional legs to that side too.
+                    if movement_id > match_id:
+                        continue
+                    event_to_pair[match_id] = movement_id
+
+                matched_rows.add((movement_id, match_id, movement_group, match_group, ts))
+                group_ids_to_count.add(movement_group)
+                group_ids_to_count.add(match_group)
 
         if len(matched_rows) == 0:
             return (
@@ -4564,40 +4533,29 @@ class DBHistoryEvents:
             ):
                 group_counts[row[0]] = row[1]
 
-        asset_movement_entry_type = HistoryBaseEntryType.ASSET_MOVEMENT_EVENT.serialize_for_db()
         joined_members: dict[str, list[str]] = {}  # joined group id -> its group ids
-        for (
-            movement_id,
-            match_id,
-            movement_group_identifier,
-            match_group_identifier,
-            movement_entry_type,
-            match_entry_type,
-            _,
-        ) in sorted(
+        header_order: dict[str, int] = {}
+        for movement_id, match_id, movement_group_identifier, match_group_identifier, _ in sorted(
             matched_rows,
-            # Sort by latest movement timestamp (breaking ties by smaller movement_id) so the
-            # canonical joined group_identifier matches _build_matched_movement_exclusion.
-            key=lambda row: (-row[6], row[0], row[1]),
+            # Match the latest movement and smaller ID tie-breaker used for pagination.
+            key=lambda row: (-row[4], row[0], row[1]),
         ):
-            if (
-                movement_entry_type == asset_movement_entry_type and
-                match_entry_type == asset_movement_entry_type
-            ):
-                canonical_group_identifier = (
-                    movement_group_identifier
-                    if movement_id < match_id else
-                    match_group_identifier
+            event_to_pair[match_id] = event_to_pair.setdefault(movement_id, movement_id)
+            # Merge the two sets under the highest priority movement from either
+            # set. A later row can link two sets whose headers were already chosen.
+            move_header = joined_group_ids.get(movement_group_identifier)
+            match_header = joined_group_ids.get(match_group_identifier)
+            if move_header is not None and match_header is not None:
+                canonical_group_identifier = min(
+                    move_header, match_header, key=header_order.__getitem__,
                 )
+            elif move_header is not None:
+                canonical_group_identifier = move_header
+            elif match_header is not None:
+                canonical_group_identifier = match_header
             else:
                 canonical_group_identifier = movement_group_identifier
-
-            # Several movements can be matched with events of the same group (e.g. two
-            # exchange deposits sent in one transaction). Keep all of them in one joined group.
-            canonical_group_identifier = joined_group_ids.get(
-                match_group_identifier,
-                joined_group_ids.get(movement_group_identifier, canonical_group_identifier),
-            )
+                header_order[canonical_group_identifier] = len(header_order)
             for group_identifier in (movement_group_identifier, match_group_identifier):
                 if (joined_id := joined_group_ids.get(group_identifier)) is None:
                     joined_group_ids[group_identifier] = canonical_group_identifier
