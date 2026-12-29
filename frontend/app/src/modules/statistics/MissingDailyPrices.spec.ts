@@ -21,7 +21,7 @@ vi.mock('@/modules/assets/api/use-asset-prices-api', () => ({
   useAssetPricesApi: (): Record<string, unknown> => ({
     addHistoricalPrice,
     deleteHistoricalPrice,
-    editHistoricalPrice: vi.fn(),
+    editHistoricalPrice: vi.fn(async () => true),
     fetchHistoricalPrices,
   }),
 }));
@@ -45,7 +45,13 @@ vi.mock('@/modules/assets/use-asset-info-retrieval', () => ({
 }));
 
 vi.mock('@/modules/settings/use-setting', () => ({
-  useSetting: (): Ref<string> => ref('USD'),
+  useSetting: (key: string): Ref<string> => {
+    if (key === 'decimalSeparator')
+      return ref<string>('.');
+    if (key === 'thousandSeparator')
+      return ref<string>(',');
+    return ref<string>('USD');
+  },
 }));
 
 function failures(overrides: Partial<FailedHistoricalAssetPriceResponse> = {}): FailedHistoricalAssetPriceResponse {
@@ -57,14 +63,14 @@ function failures(overrides: Partial<FailedHistoricalAssetPriceResponse> = {}): 
   };
 }
 
-async function createWrapper(failed: FailedHistoricalAssetPriceResponse): Promise<VueWrapper> {
+async function createWrapper(failed: FailedHistoricalAssetPriceResponse, days?: number[]): Promise<VueWrapper> {
   set(failedDailyPrices, { ETH: failed });
   const wrapper = mount(MissingDailyPrices, {
     global: {
       plugins: [createRuiPlugin({})],
       stubs: { DateDisplay: true },
     },
-    props: { asset: 'ETH' },
+    props: { asset: 'ETH', days },
   });
   await flushPromises();
   return wrapper;
@@ -77,6 +83,87 @@ describe('modules/statistics/MissingDailyPrices.vue', () => {
     failedDailyPrices = ref<Record<string, FailedHistoricalAssetPriceResponse>>({});
     resolvedFailedDailyPrices = ref<Record<string, number[]>>({});
     fetchHistoricalPrices.mockResolvedValue([]);
+  });
+
+  it('should publish a manual chart price only for the selected UTC day', async () => {
+    const wrapper = await createWrapper(failures({ noPricesTimestamps: [86400] }), [172800]);
+    expect(wrapper.getComponent({ name: 'DateDisplay' }).props('calendarDate')).toBe('1970-01-03');
+    const input = wrapper.get('[data-testid=missing-daily-price-input] input');
+    await input.setValue('2.5');
+    await input.trigger('blur');
+    await flushPromises();
+
+    expect(addHistoricalPrice).toHaveBeenCalledWith(expect.objectContaining({ price: '2.5', timestamp: 172800 }));
+    expect(usePriceSeriesStore().dailyPrices.ETH).toEqual([{ price: bigNumberify('2.5'), time: 172800 }]);
+  });
+
+  it('should replace a positive chart price with an explicit manual zero', async () => {
+    const series = usePriceSeriesStore();
+    const price = bigNumberify('5');
+    series.addDailyPrices('ETH', [{ price, time: 172800 }]);
+    series.addDailyPrices('WETH', [{ price, time: 172800 }]);
+    series.markDailyRequested([['ETH2', '172800']]);
+    fetchHistoricalPrices.mockResolvedValue([{ fromAsset: 'ETH', price, timestamp: 172800, toAsset: 'USD' }]);
+    const wrapper = await createWrapper(failures(), [172800]);
+    const input = wrapper.get('[data-testid=missing-daily-price-input] input');
+    await input.setValue('0');
+    await input.trigger('blur');
+    await flushPromises();
+
+    expect(series.dailyPrices.ETH).toEqual([{ price: bigNumberify('0'), time: 172800 }]);
+    expect(series.dailyPrices.WETH).toEqual([]);
+    expect(series.isDailyRequested('ETH2', 172800)).toBe(false);
+    expect(series.prices.ETH).toBeUndefined();
+  });
+
+  it('should keep confirmed prices on adjacent days when a manual chart price is deleted', async () => {
+    const series = usePriceSeriesStore();
+    const price = bigNumberify('2');
+    series.addDailyPrices('ETH', [{ price, time: 86400 }, { price, time: 172800 }]);
+    series.markDailyRequested([['ETH', '172800']]);
+    fetchHistoricalPrices.mockResolvedValue([{ fromAsset: 'ETH', price, timestamp: 172800, toAsset: 'USD' }]);
+    const wrapper = await createWrapper(failures(), [172800]);
+    const input = wrapper.get('[data-testid=missing-daily-price-input] input');
+    await input.setValue('');
+    await input.trigger('blur');
+    await flushPromises();
+
+    expect(deleteHistoricalPrice).toHaveBeenCalledOnce();
+    expect(series.dailyPrices.ETH).toEqual([{ price, time: 86400 }]);
+    expect(series.isDailyRequested('ETH', 172800)).toBe(false);
+  });
+
+  it('should keep quotes and remembered misses intact when the backend refuses a manual price', async () => {
+    const series = usePriceSeriesStore();
+    const point = { price: bigNumberify('5'), time: 172800 };
+    series.addDailyPrices('WETH', [point]);
+    series.markDailyRequested([['ETH', '172800']]);
+    addHistoricalPrice.mockResolvedValueOnce(false);
+    const wrapper = await createWrapper(failures(), [172800]);
+    const input = wrapper.get('[data-testid=missing-daily-price-input] input');
+    await input.setValue('0');
+    await input.trigger('blur');
+    await flushPromises();
+
+    expect(wrapper.text()).toContain('price_management.add.error.title');
+    expect(series.dailyPrices).toEqual({ WETH: [point] });
+    expect(series.isDailyRequested('ETH', 172800)).toBe(true);
+    expect(get(resolvedFailedDailyPrices)).toEqual({});
+  });
+
+  it('should keep the server error on the rejected day after reloading the saved prices', async () => {
+    fetchHistoricalPrices.mockImplementation(async () => []);
+    addHistoricalPrice.mockRejectedValueOnce(new Error('Price rejected'));
+    const wrapper = await createWrapper(failures(), [86400, 172800]);
+    const input = wrapper.findAll('[data-testid=missing-daily-price-input] input')[1];
+    await input.setValue('2.5');
+    await input.trigger('blur');
+    await flushPromises();
+
+    expect(fetchHistoricalPrices).toHaveBeenCalledTimes(2);
+    expect(wrapper.text()).toContain('Price rejected');
+    await input.trigger('focus');
+    expect(wrapper.text()).not.toContain('Price rejected');
   });
 
   it('should read the saved prices when it opens', async () => {

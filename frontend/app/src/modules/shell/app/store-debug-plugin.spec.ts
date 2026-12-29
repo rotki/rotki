@@ -74,6 +74,17 @@ describe('storeStatePersistsPlugin', () => {
     expect(restored.at.getTime()).toBe(at.getTime());
   });
 
+  it('should keep the historical price cache out of session storage', async () => {
+    const key = 'pinia.store.statistics/price-series';
+    sessionStorage.setItem(key, JSON.stringify({ prices: { BTC: [] } }));
+    activatePinia();
+    const cache = defineStore('statistics/price-series', () => ({ prices: ref<Record<string, number[]>>({}) }))();
+    expect(cache.prices).toEqual({});
+    cache.prices = { ETH: [42] };
+    await nextTick();
+    expect(sessionStorage.getItem(key)).toBeNull();
+  });
+
   it('should not restore a login, so a reload resumes it through the unlock as in production', () => {
     sessionStorage.setItem('pinia.store.session/auth', JSON.stringify({ logged: true, username: 'alice' }));
     createStore();

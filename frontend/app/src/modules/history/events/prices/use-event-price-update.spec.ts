@@ -1,6 +1,8 @@
 import type { OraclePriceEntry } from '@/modules/assets/prices/price-types';
 import { bigNumberify } from '@rotki/common';
+import { createPinia, setActivePinia } from 'pinia';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { usePriceSeriesStore } from '@/modules/statistics/pricing/use-price-series-store';
 import '@test/i18n';
 
 const mockAddHistoricalPrice = vi.fn().mockResolvedValue(true);
@@ -36,6 +38,7 @@ function makeEntry(sourceType: string): OraclePriceEntry {
 
 describe('useEventPriceUpdate', () => {
   beforeEach(() => {
+    setActivePinia(createPinia());
     mockAddHistoricalPrice.mockClear().mockResolvedValue(true);
     mockEditHistoricalPrice.mockClear().mockResolvedValue(true);
     mockFetchOraclePrices.mockReset();
@@ -80,6 +83,20 @@ describe('useEventPriceUpdate', () => {
   });
 
   describe('updatePrice', () => {
+    it('should invalidate dependent quotes and misses only on the edited UTC day', async () => {
+      const { updatePrice } = useEventPriceUpdate();
+      const store = usePriceSeriesStore();
+      const previous = { price: bigNumberify(5), time: 1_699_833_600 };
+      store.addDailyPrices('WETH', [previous, { price: bigNumberify(6), time: 1_699_920_000 }]);
+      store.markDailyRequested([['ETH', '1699833600'], ['ETH', '1699920000']]);
+
+      await updatePrice({ fromAsset: 'ETH', mode: 'manual', price: '0', timestampMs: 1_700_000_000_000, toAsset: 'USD' });
+
+      expect(store.dailyPrices.WETH).toEqual([previous]);
+      expect(store.isDailyRequested('ETH', 1_699_920_000)).toBe(false);
+      expect(store.isDailyRequested('ETH', 1_699_833_600)).toBe(true);
+    });
+
     it('should PATCH with existing source type for oracle mode with non-manual existing entry', async () => {
       const { updatePrice } = useEventPriceUpdate();
 

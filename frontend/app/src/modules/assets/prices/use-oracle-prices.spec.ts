@@ -1,6 +1,7 @@
 import { bigNumberify } from '@rotki/common';
 import { withSetup } from '@test/utils/with-setup';
 import flushPromises from 'flush-promises';
+import { createPinia, setActivePinia } from 'pinia';
 import { err, ok } from 'plainfp/result';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { RequestFailed } from '@/modules/core/api/request-result';
@@ -42,6 +43,7 @@ function emptyCollection(): {
 
 describe('useOraclePrices', () => {
   beforeEach(() => {
+    setActivePinia(createPinia());
     mockFetchOraclePrices.mockClear().mockResolvedValue(emptyCollection());
     mockDeleteHistoricalPrice.mockClear().mockResolvedValue(true);
     mockResetHistoricalPricesData.mockClear();

@@ -123,8 +123,8 @@ export const dailyPricesActivity = defineActivity<DailyPricesSubject, readonly [
 });
 
 /** One backfill request: an asset's prices at a few times over a range. */
-export const priceBackfillActivity = defineActivity<DailyPricesSubject, readonly [string, number, number, number]>({
-  key: subject => [subject.asset, subject.interval, subject.fromTimestamp, subject.toTimestamp],
+export const priceBackfillActivity = defineActivity<DailyPricesSubject & { sameDay?: boolean }, readonly [string, number, number, number, number]>({
+  key: subject => [subject.asset, subject.interval, subject.fromTimestamp, subject.toTimestamp, Number(subject.sameDay ?? false)],
   kind: ActivityKind.PRICES,
   part: ActivityPart.BACKFILL,
 });

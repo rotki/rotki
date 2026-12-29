@@ -4,7 +4,7 @@ import { get, set } from '@vueuse/shared';
 import { computed, type ComputedRef, type MaybeRefOrGetter, readonly, type Ref, shallowRef, toValue } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { CURRENCY_USD } from '@/modules/assets/amount-display/currencies';
-import { useAssetPricesApi } from '@/modules/assets/api/use-asset-prices-api';
+import { useHistoricPriceActions } from '@/modules/assets/prices/use-historic-price-actions';
 import { useHistoricPriceCache } from '@/modules/assets/prices/use-historic-price-cache';
 import { getErrorMessage } from '@/modules/core/common/logging/error-handling';
 import { useNotifications } from '@/modules/core/notifications/use-notifications';
@@ -53,7 +53,7 @@ export function useSnapshotFxOverride(timestamp: MaybeRefOrGetter<number>): UseS
   const { t } = useI18n({ useScope: 'global' });
   const currencySymbol = useSetting('currencySymbol');
   const { isUsd, loading, rate, rateReady } = useHistoricFiatConversion(timestamp);
-  const { addHistoricalPrice, deleteHistoricalPrice, editHistoricalPrice, fetchHistoricalPrices } = useAssetPricesApi();
+  const { addHistoricalPrice, deleteHistoricalPrice, editHistoricalPrice, fetchHistoricalPrices } = useHistoricPriceActions();
   const { resetHistoricalPricesData } = useHistoricPriceCache();
   const { notifyError } = useNotifications();
 

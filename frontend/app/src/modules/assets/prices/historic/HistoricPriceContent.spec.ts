@@ -1,5 +1,6 @@
 import type { HistoricalPrice } from '@/modules/assets/prices/price-types';
 import type { TableEmptyState } from '@/modules/core/table/use-table-empty-state';
+import type { useHistoryEventsApi } from '@/modules/history/api/events/use-history-events-api';
 import { bigNumberify } from '@rotki/common';
 import { createCustomPinia } from '@test/utils/create-pinia';
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
@@ -38,6 +39,12 @@ const { held, spies } = vi.hoisted(() => {
 vi.mock('vue-router', () => ({
   useRoute: (): Ref<{ query: Record<string, string> }> => ref({ query: held.query }),
   useRouter: (): object => ({ replace: spies.replace }),
+}));
+
+vi.mock('@/modules/history/api/events/use-history-events-api', () => ({
+  useHistoryEventsApi: (): Pick<ReturnType<typeof useHistoryEventsApi>, 'getHistoryEventCounterpartiesData'> => ({
+    getHistoryEventCounterpartiesData: async () => [],
+  }),
 }));
 
 const PRICE: HistoricalPrice = {
