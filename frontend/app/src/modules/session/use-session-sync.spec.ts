@@ -1,12 +1,14 @@
 import type { RotkiApi } from '@/modules/core/api/rotki-api';
+import type { PendingTask, TaskStatus } from '@/modules/core/tasks/types';
 import type { WorkStatus } from '@/modules/task-center/core/types';
 import { createMock } from '@test/utils/create-mock';
 import { runSpecWith } from '@test/utils/mocks/native-task';
 import { get, set } from '@vueuse/shared';
 import { createPinia, setActivePinia } from 'pinia';
 import { err, ok } from 'plainfp/result';
-import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { nextTick, ref } from 'vue';
+import { markLogout, reconcileSession } from '@/modules/auth/renderer-session';
 import { beginSession, endSession } from '@/modules/core/session/session-lifecycle';
 import { BackendCancelled, Cancelled, TaskFailed } from '@/modules/core/tasks/task-result';
 import { SYNC_DOWNLOAD, SYNC_UPLOAD } from '@/modules/session/sync';
@@ -14,7 +16,10 @@ import { RestoreOutcomeKind, useRestoreOutcomeNotice } from '@/modules/session/u
 import { useSync } from '@/modules/session/use-session-sync';
 
 const mockColibriLogout = vi.fn<() => Promise<boolean>>();
-const mockForceSync = vi.fn();
+const mockForceSync = vi.fn<() => Promise<PendingTask>>();
+const queryTasks = vi.fn<(sessionless?: boolean) => Promise<TaskStatus>>();
+const discardTaskResult = vi.fn<(id: number) => Promise<void>>();
+const logoutUser = vi.fn<(username: string) => Promise<boolean>>();
 const { mockCancelAllQueued, mockCancel } = vi.hoisted(() => ({ mockCancel: vi.fn(), mockCancelAllQueued: vi.fn() }));
 
 const IDLE: WorkStatus = { active: false, everCompleted: false, pending: false, running: false };
@@ -30,8 +35,14 @@ vi.mock('@/modules/task-center/use-native-task', () => ({
 
 vi.mock('@/modules/auth/use-users-api', () => ({
   useUsersApi: vi.fn(() => ({
+    checkIfLogged: async (): Promise<boolean> => true,
     colibriLogout: mockColibriLogout,
+    logout: logoutUser,
   })),
+}));
+
+vi.mock('@/modules/core/tasks/use-task-api', () => ({
+  useTaskApi: (): object => ({ discardTaskResult, queryTasks }),
 }));
 
 vi.mock('@/modules/session/api/use-sync-api', () => ({
@@ -195,6 +206,72 @@ describe('useSync', () => {
 
       expect(mockColibriLogout).not.toHaveBeenCalled();
       expect(submitTask.mock.calls[0][0]).toMatchObject({ interruptible: true });
+    });
+  });
+
+  describe('desktop restore recovery', () => {
+    const clearPassword = vi.fn<() => Promise<void>>();
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+      vi.stubGlobal('interop', { clearPassword, notifyUserLogout: vi.fn(), resetMcpSession: vi.fn(), updateTray: vi.fn() });
+      queryTasks.mockResolvedValue({ pending: [], completed: [] });
+      logoutUser.mockResolvedValue(true);
+    });
+
+    afterEach(() => {
+      sessionStorage.clear();
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    });
+
+    it('should require login even if the renderer dies while locking Colibri', async () => {
+      let resolve: (value: boolean) => void = () => {};
+      const promise = new Promise<boolean>((complete) => {
+        resolve = complete;
+      });
+      mockColibriLogout.mockReturnValueOnce(promise);
+      runTaskResult.mockResolvedValueOnce(ok(true));
+      const pending = sync.forceSync(vi.fn());
+
+      expect(mockColibriLogout).toHaveBeenCalledOnce();
+      expect(await reconcileSession('alice')).toBe(true);
+      expect(logoutUser).toHaveBeenCalledExactlyOnceWith('alice');
+      resolve(true);
+      await pending;
+    });
+
+    it.each([
+      { action: 'restore', clearCount: 0, interrupt: (): void => {} },
+      { action: 'idle lock during restore', clearCount: 1, interrupt: (): void => markLogout('alice', true) },
+    ])('should wait for the restore before logging out after $action', async ({ clearCount, interrupt }) => {
+      mockForceSync.mockResolvedValueOnce({ taskId: 0 });
+      runTaskResult.mockImplementationOnce(async (submit: () => Promise<PendingTask>) => {
+        await submit();
+        return ok(true);
+      });
+      await sync.forceSync(vi.fn());
+      interrupt();
+      queryTasks.mockResolvedValueOnce({ pending: [0], completed: [5] })
+        .mockResolvedValueOnce({ pending: [6], completed: [0, 5] });
+
+      const recovered = reconcileSession('alice');
+      await vi.advanceTimersByTimeAsync(100);
+      expect(logoutUser).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(500);
+
+      expect(await recovered).toBe(true);
+      expect(discardTaskResult).toHaveBeenCalledExactlyOnceWith(0);
+      expect(logoutUser).toHaveBeenCalledExactlyOnceWith('alice');
+      expect(clearPassword).toHaveBeenCalledTimes(clearCount);
+      expect(await reconcileSession('alice')).toBe(false);
+    });
+
+    it('should allow resuming if Colibri refused to lock', async () => {
+      mockColibriLogout.mockRejectedValueOnce(new Error('colibri down'));
+      await sync.forceSync(vi.fn());
+      expect(await reconcileSession('alice')).toBe(false);
+      expect(logoutUser).not.toHaveBeenCalled();
     });
   });
 

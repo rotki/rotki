@@ -7,6 +7,7 @@ import { isRendererRecovering } from '@/modules/shell/app/renderer-recovery';
 import { useInterop } from '@/modules/shell/app/use-electron-interop';
 
 const TRANSITION = 'rotki.session-transition';
+const RESTORE = 'rotki.restore-task';
 const EXPIRY = 'rotki.idle-expiry';
 
 const Transition = z.discriminatedUnion('kind', [
@@ -21,8 +22,34 @@ function record(transition: z.infer<typeof Transition>): void {
 }
 
 export function finishTransition(): void {
-  if (window.interop)
+  if (window.interop) {
     sessionStorage.removeItem(TRANSITION);
+    sessionStorage.removeItem(RESTORE);
+  }
+}
+
+/**
+ * Only a fresh login can reopen Colibri after a restore. Keep the restore separate
+ * from logout intent since an idle lock can arrive while the download is running.
+ * An empty value means the backend has yet to acknowledge the task.
+ */
+export async function lockColibriForRestore(): Promise<void> {
+  if (window.interop)
+    sessionStorage.setItem(RESTORE, '');
+
+  try {
+    await useUsersApi().colibriLogout();
+  }
+  catch (error: unknown) {
+    if (window.interop)
+      sessionStorage.removeItem(RESTORE);
+    throw error;
+  }
+}
+
+export function recordRestoreTask(taskId: number): void {
+  if (window.interop)
+    sessionStorage.setItem(RESTORE, String(taskId));
 }
 
 export function markLogout(username: string, forgetPassword: boolean): void {
@@ -58,7 +85,7 @@ export function setIdleExpiry(expiry: number): void {
 }
 
 /** Before the task acknowledgement, only the window's client ID identifies its outstanding work. */
-async function settleUnlock(taskId?: number): Promise<void> {
+async function settleSessionTask(taskId?: number): Promise<void> {
   const { discardTaskResult, queryTasks } = useTaskApi();
   const matches = (id: number): boolean => taskId === undefined || taskId === id;
   let tasks = await queryTasks(true);
@@ -70,23 +97,33 @@ async function settleUnlock(taskId?: number): Promise<void> {
     await discardTaskResult(id);
 }
 
+async function settleInterruptedWork(transition: z.infer<typeof Transition>, restore: string | null): Promise<void> {
+  if (transition.kind === 'unlock')
+    await settleSessionTask(transition.taskId);
+  if (restore !== null)
+    await settleSessionTask(restore === '' ? undefined : Number(restore));
+}
+
+function idleExpired(): boolean {
+  const expiry = idleExpiry();
+  return expiry > 0 && Date.now() >= expiry;
+}
+
 /** Returns true when the replacement must show the login form instead of resuming. */
 export async function reconcileSession(lastLogin: string): Promise<boolean> {
-  const expiry = idleExpiry();
-  const expired = expiry > 0 && Date.now() >= expiry;
   const raw = sessionStorage.getItem(TRANSITION);
-  if (!raw && !expired)
+  const restore = sessionStorage.getItem(RESTORE);
+  if (!raw && restore === null && !idleExpired())
     return false;
 
   // The idle timer can start before the new profile replaces lastLogin.
   const transition: z.infer<typeof Transition> = raw
     ? Transition.parse(JSON.parse(raw))
-    : { kind: 'lock', username: lastLogin };
+    : { kind: 'logout', username: lastLogin };
   const { checkIfLogged, logout } = useUsersApi();
   const { clearPassword, notifyUserLogout, resetMcpSession, resetTray } = useInterop();
-  if (transition.kind === 'unlock')
-    await settleUnlock(transition.taskId);
-  if (expired || transition.kind === 'lock')
+  await settleInterruptedWork(transition, restore);
+  if (idleExpired() || transition.kind === 'lock')
     await clearPassword();
 
   notifyUserLogout();
