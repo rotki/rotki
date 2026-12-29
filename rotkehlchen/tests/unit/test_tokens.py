@@ -1607,6 +1607,18 @@ def test_erc1155_detection(
     _add_receives(database, first, [held, held, sold, burned, ignored, other_chain])
     _add_receives(database, second, [sold])
     with database.user_write() as write_cursor:
+        DBHistoryEvents(database).add_history_events(write_cursor, history=[EvmEvent(
+            tx_ref=make_evm_tx_hash(),
+            sequence_index=0,
+            timestamp=TimestampMS(1700000001000),
+            location=LOCATION_ETHEREUM,
+            event_type=HistoryEventType.TRANSFER,
+            event_subtype=HistoryEventSubType.NONE,
+            asset=token,
+            amount=ONE,
+            location_label=first,
+            address=second,
+        ) for token in (held, sold, ignored)])
         database.add_to_ignored_assets(write_cursor=write_cursor, asset=ignored)
 
     tokens = EthereumTokens(database, ethereum_inquirer)
@@ -1624,15 +1636,17 @@ def test_erc1155_detection(
             (first, held): 2,
             (first, sold): 0,
             (first, burned): None,
+            (second, held): 1,
             (second, sold): 1,
-        })),
+        })) as multicall,
     ):
         result = tokens.detect_tokens(only_cache=False, addresses=ethereum_accounts)
 
     assert {address: set(found or []) for address, (found, _) in result.items()} == {
         first: {A_DAI, held},
-        second: {sold},
+        second: {sold, held},
     }
+    assert sum(len(call.kwargs['calls']) for call in multicall.call_args_list) == 5
     with database.conn.read_ctx() as cursor:  # it must not go through all events of an address
         assert any('idx_history_events_asset' in row[3] for row in cursor.execute(
             f'EXPLAIN QUERY PLAN {TOKENS_IN_EVENTS_QUERY}', ('eip155:1/erc1155:*',),
