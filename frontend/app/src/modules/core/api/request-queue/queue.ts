@@ -95,7 +95,7 @@ export class RequestQueue {
     const id = generateId();
     const abortController = new AbortController();
     const cancel = (): void => this.cancelById(id, signal?.reason);
-    signal?.addEventListener('abort', cancel, { once: true });
+    signal?.addEventListener('abort', cancel, { once: true, signal: abortController.signal });
 
     const result = new Promise<T>((resolve, reject) => {
       const request: QueuedRequest<T> = {
@@ -103,7 +103,7 @@ export class RequestQueue {
         dedupeKey,
         id,
         maxQueueTime,
-        options: { ...fetchOptions, signal: abortController.signal },
+        options: fetchOptions,
         priority,
         queuedAt: Date.now(),
         reject,
@@ -257,6 +257,12 @@ export class RequestQueue {
         const [request] = this.queue.splice(index, 1);
         if (!request)
           break;
+        // An earlier abort listener on the same signal can free a slot before this request's listener runs.
+        if (request.options.signal?.aborted) {
+          this.rejectWithSubscribers(request, request.options.signal.reason);
+          this.updateState();
+          continue;
+        }
         this.activeRequests.set(request.id, request);
         this.recordRequestTimestamp();
         this.updateState();
@@ -279,7 +285,7 @@ export class RequestQueue {
    */
   private async executeRequest<T>(request: QueuedRequest<T>): Promise<void> {
     try {
-      const response = await this.fetchFn<T>(request.url, request.options);
+      const response = await this.fetchFn<T>(request.url, { ...request.options, signal: request.abortController.signal });
       this.cleanupRequest(request);
       this.resolveWithSubscribers(request, response);
     }

@@ -327,6 +327,23 @@ describe('requestQueue', () => {
       expect(queue.state.active).toBe(0);
     });
 
+    it('should not start another request on the same aborted signal when a slot opens', async () => {
+      const controller = new AbortController();
+      const { signal } = controller;
+      const active = queue.enqueue('/active', { signal });
+      const other = queue.enqueue('/other');
+      const waiting = queue.enqueue('/waiting', { signal });
+      const latest = queue.enqueue('/latest');
+      expect(queue.state.queued).toBe(2);
+
+      controller.abort();
+      await expect(active).rejects.toBe(signal.reason);
+      await expect(waiting).rejects.toBe(signal.reason);
+      await Promise.all([other, latest]);
+      expect(mockFetch.mock.calls.map(([url]) => url)).toEqual(['/active', '/other', '/latest']);
+      expect(queue.state.requestsThisSecond).toBe(3);
+    });
+
     it('should keep a caller cancellation independent of a shared request', async () => {
       const controller = new AbortController();
       const individual = queue.enqueue('/test', { dedupe: true, signal: controller.signal });
