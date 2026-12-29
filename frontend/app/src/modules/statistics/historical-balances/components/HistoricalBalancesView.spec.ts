@@ -6,6 +6,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { type MaybeRefOrGetter, toValue } from 'vue';
 import { HistoricalBalanceProcessingPhase } from '@/modules/core/messaging/types/status-types';
 import { useHistoricalBalanceProcessingStore } from '@/modules/history/balances/use-historical-balance-processing-store';
+import HistoricalBalancesAsOf from '@/modules/statistics/historical-balances/components/HistoricalBalancesAsOf.vue';
 import HistoricalBalancesTable from '@/modules/statistics/historical-balances/components/HistoricalBalancesTable.vue';
 import HistoricalBalancesView from '@/modules/statistics/historical-balances/components/HistoricalBalancesView.vue';
 import HistoricalBalancesWaitingState from '@/modules/statistics/historical-balances/components/HistoricalBalancesWaitingState.vue';
@@ -142,14 +143,15 @@ vi.mock('@/modules/history/balances/use-historical-balances', () => ({
   }),
 }));
 
-function createWrapper(): VueWrapper<InstanceType<typeof HistoricalBalancesView>> {
+function createWrapper({ showPresets = false }: { showPresets?: boolean } = {}): VueWrapper<InstanceType<typeof HistoricalBalancesView>> {
   return mount(HistoricalBalancesView, {
     global: {
       plugins: [createPinia(), createRuiPlugin({})],
       stubs: {
         DateDisplay: true,
         FiatDisplay: true,
-        HistoricalBalancesAsOf: true,
+        HistoricalBalancesAsOf: !showPresets,
+        RuiDateTimePicker: true,
         HistoricalBalancesFilters: true,
         HistoricalBalancesTable: true,
         NoDataScreen: {
@@ -281,6 +283,47 @@ describe('historical balances view', () => {
     set(loadedAt, todayTs);
     set(timestamp, pastTs);
     expect(toValue(valuedIsToday.current)).toBe(true);
+  });
+
+  it('should stop using live prices at local midnight without moving the snapshot', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date(2026, 6, 1, 23, 59, 58));
+      const snapshot = Math.floor(Date.now() / 1000);
+      set(loadedAt, snapshot);
+      createWrapper();
+      expect(toValue(valuedIsToday.current)).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(2000);
+
+      expect(toValue(valuedIsToday.current)).toBe(false);
+      expect(toValue(valuedAt.current)).toBe(snapshot);
+      expect(refresh).not.toHaveBeenCalled();
+    }
+    finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('should advance Today and the year shortcuts at midnight even when viewing a past date', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date(2026, 11, 31, 23, 59, 59));
+      const wrapper = createWrapper({ showPresets: true });
+      const presets = wrapper.getComponent(HistoricalBalancesAsOf);
+
+      await vi.advanceTimersByTimeAsync(1000);
+      await wrapper.get('[data-testid=historical-balances-preset-end-of-last-year]').trigger('click');
+      await wrapper.get('[data-testid=historical-balances-preset-today]').trigger('click');
+      expect(presets.emitted('update:modelValue')).toEqual([['2026-12-31'], ['2027-01-01']]);
+
+      await vi.advanceTimersByTimeAsync(24 * 60 * 60 * 1000);
+      await wrapper.get('[data-testid=historical-balances-preset-today]').trigger('click');
+      expect(presets.emitted('update:modelValue')?.at(-1)).toEqual(['2027-01-02']);
+    }
+    finally {
+      vi.useRealTimers();
+    }
   });
 
   it('should price at the requested day before any balances have loaded', () => {

@@ -1,14 +1,14 @@
 <script setup lang="ts">
 import { RuiAlert, RuiButton, RuiChip, RuiIcon, RuiProgress, RuiTooltip } from '@rotki/ui-library';
-import { get } from '@vueuse/shared';
+import { get, set, useTimeoutFn } from '@vueuse/shared';
+import dayjs from 'dayjs';
 import { storeToRefs } from 'pinia';
-import { computed } from 'vue';
+import { computed, shallowRef } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { FiatDisplay } from '@/modules/assets/amount-display/components';
 import { useHistoricalBalanceProcessingStore } from '@/modules/history/balances/use-historical-balance-processing-store';
 import DateDisplay from '@/modules/shell/components/display/DateDisplay.vue';
 import TablePageLayout from '@/modules/shell/layout/TablePageLayout.vue';
-import { toDateKey } from '@/modules/statistics/historical-balances/as-of-date';
 import HistoricalBalancesAsOf from '@/modules/statistics/historical-balances/components/HistoricalBalancesAsOf.vue';
 import HistoricalBalancesFilters from '@/modules/statistics/historical-balances/components/HistoricalBalancesFilters.vue';
 import HistoricalBalancesTable from '@/modules/statistics/historical-balances/components/HistoricalBalancesTable.vue';
@@ -37,7 +37,12 @@ const {
   waitingForProcessing,
 } = useHistoricalBalancesAt(timestamp);
 const shownAt = computed<number>(() => get(loadedAt) ?? get(timestamp));
-const shownIsToday = computed<boolean>(() => toDateKey(get(shownAt)) === toDateKey(Math.floor(Date.now() / 1000)));
+const today = shallowRef<number>(dayjs().unix());
+const { start: scheduleMidnight } = useTimeoutFn(() => {
+  set(today, dayjs().unix());
+  scheduleMidnight();
+}, () => dayjs().endOf('day').valueOf() + 1 - Date.now());
+const shownIsToday = computed<boolean>(() => dayjs.unix(get(shownAt)).isSame(dayjs.unix(get(today)), 'day'));
 const { rows: pricedRows } = useHistoricalBalanceValues(groups, shownAt, shownIsToday);
 const {
   accounts,
@@ -135,7 +140,10 @@ async function reload(): Promise<void> {
     </template>
 
     <div class="flex flex-col gap-4">
-      <HistoricalBalancesAsOf v-model="modelDay" />
+      <HistoricalBalancesAsOf
+        v-model="modelDay"
+        :today="today"
+      />
 
       <RuiAlert
         v-if="provisional || empty"
