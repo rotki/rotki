@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import pytest
 
+from rotkehlchen.accounting.cost_basis.report import query_pnl_report_summary
 from rotkehlchen.accounting.structures.balance import Balance
 from rotkehlchen.api.rest_helpers.history_events import edit_grouped_swap_events
 from rotkehlchen.assets.asset import Asset
@@ -36,6 +37,7 @@ from rotkehlchen.locations.constants import (
 )
 from rotkehlchen.tasks.historical_balances import process_historical_balances
 from rotkehlchen.tests.utils.constants import A_SOL, A_XRP
+from rotkehlchen.tests.utils.cost_basis_report import add_accounting_rule, run_cost_basis
 from rotkehlchen.types import EventMetricKey, Timestamp, TimestampMS
 from rotkehlchen.utils.misc import ts_now
 
@@ -323,13 +325,13 @@ def _spot_order(timestamp: int, **kwargs: Any) -> dict[str, Any]:
     }
 
 
-def _repull_spot_order(bybit_exchange: Bybit, order: dict[str, Any]) -> list[HistoryBaseEntry]:
+def _repull_spot_order(bybit_exchange: Bybit, *orders: dict[str, Any]) -> list[HistoryBaseEntry]:
     with patch.object(bybit_exchange, '_api_query', side_effect=bybit_account_mock(
         is_unified=True,
         calls={
             'asset/deposit/query-record': [{'rows': []}],
             'asset/withdraw/query-record': [{'rows': []}],
-            'order/history': [{'list': [order]}],
+            'order/history': [{'list': list(orders)}],
         },
     )):
         bybit_exchange.requery_online_history_events_into_queue(
@@ -445,6 +447,58 @@ def test_repull_spot_fee_breakdown(bybit_exchange: Bybit) -> None:
     assert _repull_spot_order(
         bybit_exchange, dict(order, cumFeeDetail={'USDT': '0'}),
     ) == initial[:2]
+
+
+@pytest.mark.parametrize('add_fee', [True, False])
+def test_repull_spot_rebate_rule(bybit_exchange: Bybit, add_fee: bool) -> None:
+    """A fee before the same rebate must not take over its taxable override or delete it."""
+    db = bybit_exchange.db
+    order = _spot_order((timestamp := ts_now()) * 1000)
+    before, after = {'USDT': '-1'}, {'BTC': '0.000002', 'USDT': '-1'}
+    if not add_fee:
+        before, after = after, before
+
+    rebate = _repull_spot_order(bybit_exchange, dict(order, cumFeeDetail=before))[-1]
+    assert rebate.identifier is not None
+    add_accounting_rule(db, rebate.event_type, rebate.event_subtype, taxable=False)
+    add_accounting_rule(
+        db, rebate.event_type, rebate.event_subtype, taxable=True, event_ids=[rebate.identifier],
+    )
+
+    def realized_pnl() -> str:
+        run_cost_basis(db, price_map={(A_BTC, timestamp): 50000, (A_USDT, timestamp): 1})
+        return query_pnl_report_summary(db, HistoryEventFilterQuery.make())['totals']['total_pnl']
+
+    assert realized_pnl() == '1'
+    events = _repull_spot_order(bybit_exchange, dict(order, cumFeeDetail=after))
+    assert realized_pnl() == '1'
+    assert len(events) == 2 + len(after)
+    assert events[-1].identifier == rebate.identifier
+    assert events[-1].event_subtype == HistoryEventSubType.CASHBACK
+    assert events[-1].sequence_index == len(events) - 1
+
+
+def test_repeated_spot_fee_breakdown(bybit_exchange: Bybit) -> None:
+    """A shorter final breakdown must not leave the same rebate at both positions."""
+    order = _spot_order(ts_now() * 1000, cumFeeDetail={'BTC': '0.000002', 'USDT': '-1'})
+    *_, rebate = _repull_spot_order(bybit_exchange, order)
+    events = _repull_spot_order(bybit_exchange, order, dict(order, cumFeeDetail={'USDT': '-1'}))
+    assert len(events) == 3
+    assert (events[2].identifier, events[2].sequence_index) == (rebate.identifier, 2)
+
+
+def test_repull_spot_fee_positions(bybit_exchange: Bybit) -> None:
+    """Keep both fee identifiers when a third fee sorts ahead of them and amounts change."""
+    order = _spot_order(ts_now() * 1000, cumFeeDetail={'USDC': '1', 'USDT': '2'})
+    *_, usdc, usdt = _repull_spot_order(bybit_exchange, order)
+    changed = dict(order, cumFeeDetail={'BTC': '0.000002', 'USDC': '2', 'USDT': '3'})
+    expanded = _repull_spot_order(bybit_exchange, changed)
+    assert [(e.identifier, e.sequence_index, e.asset, e.amount) for e in expanded[3:]] == [
+        (usdc.identifier, 3, A_USDC, FVal(2)),
+        (usdt.identifier, 4, A_USDT, FVal(3)),
+    ]
+    assert _repull_spot_order(bybit_exchange, changed) == expanded
+    assert _repull_spot_order(bybit_exchange, order)[2:] == [usdc, usdt]
 
 
 def test_repull_spot_removed_fee(bybit_exchange: Bybit) -> None:
