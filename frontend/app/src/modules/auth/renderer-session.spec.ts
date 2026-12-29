@@ -55,6 +55,17 @@ describe('desktop session recovery', () => {
     expect(clearPassword).not.toHaveBeenCalled();
   });
 
+  it('should lock the profile being opened when its idle deadline passes before the handoff', async () => {
+    await trackUnlock('alice', async () => ({ taskId: 7 }));
+    queryTasks.mockResolvedValue({ pending: [], completed: [] });
+    setIdleExpiry(Date.now());
+
+    expect(await reconcileSession('bob')).toBe(true);
+    expect(logout).toHaveBeenCalledExactlyOnceWith('alice');
+    expect(clearPassword).toHaveBeenCalledOnce();
+    expect(await reconcileSession('bob')).toBe(false);
+  });
+
   it('should leave a completed unlock alone', async () => {
     await trackUnlock('alice', async () => ({ taskId: 4 }));
     finishTransition();

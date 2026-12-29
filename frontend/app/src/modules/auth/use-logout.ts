@@ -109,10 +109,11 @@ export function useLogout(): UseLogoutReturn {
     await promiseTimeout(DOM_TEARDOWN_MS);
     resetTray();
 
+    let backendLoggedOut = false;
     try {
       if (!options.skipBackendCall)
         await callLogout(user);
-      finishTransition();
+      backendLoggedOut = true;
     }
     catch (error: unknown) {
       logger.error(error);
@@ -121,6 +122,8 @@ export function useLogout(): UseLogoutReturn {
 
     try {
       await resetMcpSession();
+      if (backendLoggedOut)
+        finishTransition();
     }
     catch (error: unknown) {
       logger.error(error);
