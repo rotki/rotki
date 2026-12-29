@@ -89,6 +89,7 @@ from rotkehlchen.utils.misc import ts_now
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+    from rotkehlchen.chain.arbitrum_one.transactions import ArbitrumOneTransactions
     from rotkehlchen.chain.ethereum.manager import EthereumManager
     from rotkehlchen.chain.ethereum.node_inquirer import EthereumInquirer
     from rotkehlchen.chain.ethereum.transactions import EthereumTransactions
@@ -108,6 +109,7 @@ def _make_receipt_data(tx_hash: EVMTxHash) -> dict[str, Any]:
         'transactionHash': str(tx_hash),
         'contractAddress': None,
         'status': 1,
+        'gasUsed': 1,
         'type': '0x0',
         'logs': [],
     }
@@ -516,9 +518,34 @@ def test_sync_reconciles_indexer_gas_with_receipt(
     assert stored.gas_price == (price if actual_price is None else actual_price)
 
 
+def test_sync_nitro_requires_paid_gas_price(
+        database: DBHandler,
+        arbitrum_one_transactions: ArbitrumOneTransactions,
+) -> None:
+    transactions = arbitrum_one_transactions
+    tx = replace(make_ethereum_transaction(), chain_id=ChainID.ARBITRUM_ONE, gas_price=10)
+    with database.user_write() as cursor:
+        transactions.dbevmtx.add_transactions(cursor, [tx], relevant_address=None)
+
+    receipt = _make_receipt_data(tx.tx_hash)
+    with patch.object(
+            transactions.evm_inquirer, 'get_transaction_receipts', return_value=[receipt],
+    ):
+        with pytest.raises(RemoteError, match='effectiveGasPrice'):
+            transactions._batch_ensure_evm_txns_in_db([tx.tx_hash], relevant_address=None)
+
+        receipt['effectiveGasPrice'] = '0x8'
+        transactions._batch_ensure_evm_txns_in_db([tx.tx_hash], relevant_address=None)
+
+    with database.conn.read_ctx() as cursor:
+        assert transactions.dbevmtx.get_transactions_with_receipts(
+            cursor, tx.chain_id, [tx.tx_hash],
+        )[tx.tx_hash].transaction.gas_price == 8
+
+
 @pytest.mark.parametrize('failure', [
     'unavailable', 'wrong_hash', 'wrong_block', 'wrong_sender', 'wrong_recipient', 'invalid_gas',
-    'missing_authorization',
+    'missing_authorization', 'missing_gas', 'boolean_gas', 'boolean_price',
 ])
 def test_sync_incomplete_receipts_leave_range_open(
         database: DBHandler,
@@ -528,7 +555,7 @@ def test_sync_incomplete_receipts_leave_range_open(
     transactions = ethereum_manager.transactions
     inquirer = ethereum_manager.node_inquirer
     address = make_evm_address()
-    first, second = make_ethereum_transaction(), make_ethereum_transaction()
+    first, second = make_ethereum_transaction(), replace(make_ethereum_transaction(), gas_price=10)
     with database.user_write() as cursor:
         transactions.dbevmtx.add_transactions(cursor, [first, second], relevant_address=address)
 
@@ -539,6 +566,9 @@ def test_sync_incomplete_receipts_leave_range_open(
         'wrong_sender': _make_receipt_data(second.tx_hash) | {'from': make_evm_address()},
         'wrong_recipient': _make_receipt_data(second.tx_hash) | {'to': None},
         'invalid_gas': _make_receipt_data(second.tx_hash) | {'gasUsed': -1},
+        'missing_gas': {k: v for k, v in _make_receipt_data(second.tx_hash).items() if k != 'gasUsed'},  # noqa: E501
+        'boolean_gas': _make_receipt_data(second.tx_hash) | {'gasUsed': False},
+        'boolean_price': _make_receipt_data(second.tx_hash) | {'effectiveGasPrice': True},
         'missing_authorization': _make_receipt_data(second.tx_hash) | {'type': 4},
     }[failure]
     with (
@@ -567,6 +597,11 @@ def test_sync_incomplete_receipts_leave_range_open(
             cursor, name=f'{inquirer.blockchain.to_range_prefix("tokentxs")}_{address}',
         ) is None
         assert cursor.execute('SELECT COUNT(*) FROM evmtx_receipts').fetchone() == (0,)
+        stored, receipt = transactions.dbevmtx.get_transactions_with_receipt_headers(
+            cursor, second.chain_id, [second.tx_hash],
+        )[second.tx_hash]
+        assert receipt is None
+        assert (stored.gas_used, stored.gas_price) == (second.gas_used, second.gas_price)
 
 
 def test_sync_parent_purged_during_receipt_lookup(

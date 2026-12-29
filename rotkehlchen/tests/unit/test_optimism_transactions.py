@@ -692,6 +692,7 @@ def test_sync_pre_bedrock_uses_official_receipt_lookup(
         )[0]
     receipt: dict[str, Any] = {
         'transactionHash': str(tx_hash), 'contractAddress': None, 'logs': [], 'l1Fee': 123,
+        'gasUsed': 21000,
     }
     inquirer = optimism_transactions.evm_inquirer
     with (
@@ -726,6 +727,7 @@ def test_receipt_batch_resolves_l1_fee(
     tx_hash, account = _add_pending_transaction(optimism_transactions, saved_fee)
     receipt: dict[str, Any] = {
         'transactionHash': str(tx_hash),
+        'gasUsed': 21000,
         'contractAddress': None,
         'status': 1,
         'type': 0,

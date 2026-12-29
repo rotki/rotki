@@ -21,6 +21,7 @@ from rotkehlchen.assets.asset import EvmToken
 from rotkehlchen.assets.spam_assets import is_spam_contract
 from rotkehlchen.chain.decoding.decoder import decoding_lock
 from rotkehlchen.chain.evm.constants import (
+    ARBITRUM_NITRO_CHAIN_IDS,
     GENESIS_HASH,
     LAST_SPAM_ERC1155_TXS_CACHE,
     LAST_SPAM_NFT_TXS_CACHE,
@@ -62,7 +63,7 @@ from rotkehlchen.errors.misc import (
     RequestTooLargeError,
 )
 from rotkehlchen.errors.serialization import DeserializationError
-from rotkehlchen.externalapis.utils import maybe_read_integer
+from rotkehlchen.externalapis.utils import maybe_read_integer, read_integer
 from rotkehlchen.locations.chains import (
     location_from_chain_id,
 )
@@ -135,6 +136,7 @@ class _StoredParent(NamedTuple):
             self,
             tx_hash: EVMTxHash,
             receipt: dict[str, Any],
+            chain_id: ChainID,
     ) -> tuple[str, str, int] | None:
         """Check the parent identity and return a gas correction for the same DB write.
 
@@ -153,11 +155,16 @@ class _StoredParent(NamedTuple):
             ):
                 raise DeserializationError('Receipt does not match the stored transaction')
 
-            used = maybe_read_integer(receipt, 'gasUsed', default_value=self.gas_used)
-            price = maybe_read_integer(receipt, 'effectiveGasPrice', default_value=self.gas_price)
-            if used < 0 or price < 0:
-                raise DeserializationError('Negative gas usage or price')
-        except DeserializationError as e:
+            used = read_integer(receipt, 'gasUsed')
+            # Nitro listings contain the bid. Other chains can omit the paid price on
+            # legacy receipts where the transaction's gas price is already authoritative.
+            if chain_id in ARBITRUM_NITRO_CHAIN_IDS or 'effectiveGasPrice' in receipt:
+                price = read_integer(receipt, 'effectiveGasPrice')
+            else:
+                price = self.gas_price
+            if isinstance(used, bool) or isinstance(price, bool) or used < 0 or price < 0:
+                raise DeserializationError('Invalid gas usage or price')
+        except (KeyError, DeserializationError) as e:
             raise RemoteError(
                 f'Invalid receipt for {tx_hash!s}: {e}', cause=FailureCause.BAD_DATA,
             ) from e
@@ -492,7 +499,7 @@ class EvmTransactions(ABC):  # noqa: B024
 
         gas_updates = [
             update for h, parent in pending.items()
-            if (update := parent.check_receipt(h, receipts[h])) is not None
+            if (update := parent.check_receipt(h, receipts[h], self.evm_inquirer.chain_id)) is not None  # noqa: E501
         ]
         for receipt_batch in get_chunks(standalone_receipts, n=RECEIPTS_QUERY_BATCH_SIZE):
             self._enrich_receipts(receipt_batch, retry_zero_fee=True)
