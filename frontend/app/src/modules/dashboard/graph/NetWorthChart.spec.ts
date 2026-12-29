@@ -32,7 +32,7 @@ function createWrapper(historical: boolean): VueWrapper {
   };
 
   return mount(NetWorthChart, {
-    global: { stubs: { DateDisplay: true, FiatDisplay: true, NetValueRateStatus: true } },
+    global: { stubs: { DateDisplay: true, FiatDisplay: true } },
     props: { chartData },
   });
 }
@@ -42,16 +42,14 @@ describe('netWorthChart', () => {
     setActivePinia(createPinia());
   });
 
-  it('should label a partially priced day with its UTC date and omit snapshot exchange rates', () => {
+  it('should label a partially priced day with its UTC date', () => {
     const wrapper = createWrapper(true);
     expect(wrapper.getComponent({ name: 'DateDisplay' }).props()).toMatchObject({ calendarDate: '1970-01-02', noTime: true });
     expect(wrapper.get('[data-testid=net-worth-chart-tooltip-estimated]').text()).toBe('net_worth_chart.partial_value');
-    expect(wrapper.findComponent({ name: 'NetValueRateStatus' }).exists()).toBe(false);
   });
 
-  it('should retain the exchange rate explanation and status for a snapshot', () => {
+  it('should explain the estimated exchange rate for a snapshot', () => {
     const wrapper = createWrapper(false);
     expect(wrapper.get('[data-testid=net-worth-chart-tooltip-estimated]').text()).toBe('net_worth_chart.estimated_today');
-    expect(wrapper.findComponent({ name: 'NetValueRateStatus' }).exists()).toBe(true);
   });
 });

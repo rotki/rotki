@@ -12,7 +12,6 @@ import { useI18n } from 'vue-i18n';
 import { useRouter } from 'vue-router';
 import { FiatDisplay } from '@/modules/assets/amount-display/components';
 import { useDebounceFn } from '@/modules/core/common/async/scoped-timers';
-import NetValueRateStatus from '@/modules/dashboard/graph/NetValueRateStatus.vue';
 import { useNetValueChartConfig } from '@/modules/dashboard/graph/use-net-value-chart-config';
 import { useNetValueEventHandlers } from '@/modules/dashboard/graph/use-net-value-event-handlers';
 import DateDisplay from '@/modules/shell/components/display/DateDisplay.vue';
@@ -82,7 +81,7 @@ defineExpose({ resetZoom });
 <template>
   <div
     ref="chartContainer"
-    class="relative w-full h-full"
+    class="relative w-full"
     data-testid="net-worth-chart"
   >
     <VChart
@@ -145,5 +144,4 @@ defineExpose({ resetZoom });
       </div>
     </template>
   </NewGraphTooltipWrapper>
-  <NetValueRateStatus v-if="!chartData.historical" />
 </template>

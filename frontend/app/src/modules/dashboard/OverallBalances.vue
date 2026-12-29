@@ -3,13 +3,13 @@ import type { SourceKind } from '@/modules/dashboard/holdings/core/holdings-type
 import { Zero } from '@rotki/common';
 import { RuiButton, RuiCard, RuiIcon, RuiProgress } from '@rotki/ui-library';
 import { get, set } from '@vueuse/shared';
-import { storeToRefs } from 'pinia';
 import { computed, shallowRef, useTemplateRef } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useBalancesLoading } from '@/modules/balances/use-balance-loading';
 import { useBalanceRefreshState } from '@/modules/balances/use-balance-refresh-state';
 import { useBalanceView } from '@/modules/balances/view/use-balance-view';
 import HistoricalNetWorthChart from '@/modules/dashboard/graph/HistoricalNetWorthChart.vue';
+import NetValueRateStatus from '@/modules/dashboard/graph/NetValueRateStatus.vue';
 import NetWorthChart from '@/modules/dashboard/graph/NetWorthChart.vue';
 import { useNetValueTimeframe } from '@/modules/dashboard/graph/use-net-value-timeframe';
 import AssetsBySource from '@/modules/dashboard/holdings/components/AssetsBySource.vue';
@@ -27,16 +27,15 @@ const { t } = useI18n({ useScope: 'global' });
 const netWorthChart = useTemplateRef<InstanceType<typeof NetWorthChart | typeof HistoricalNetWorthChart>>('netWorthChart');
 
 const statisticsStore = useStatisticsStore();
-const { netValueError } = storeToRefs(statisticsStore);
+const refreshState = useBalanceRefreshState();
 
 const { available: viewAvailable, isHistory } = useBalanceView();
 const { loadingBlockchainBalances: isLoading } = useBalancesLoading();
 
 const loadingNetWorth = useNetWorthLoading();
-const { firstLoadSettled } = storeToRefs(useBalanceRefreshState());
 
 /** A cached total on screen before the first load settled: the last known value, still updating. */
-const provisional = computed<boolean>(() => !get(firstLoadSettled));
+const provisional = computed<boolean>(() => !refreshState.firstLoadSettled);
 
 /**
  * Whether the delta and the chart have a total worth drawing.
@@ -102,60 +101,63 @@ const hasEstimates = computed<boolean>(() => !get(isHistory) && get(timeframeDat
       />
       <div
         v-else
-        class="relative"
+        class="flex flex-col gap-1"
       >
-        <NetWorthChart
-          ref="netWorthChart"
-          v-model:zoom-range="modelZoomRange"
-          :chart-data="timeframeData"
-        />
-        <div
-          v-if="isBusy"
-          class="absolute top-0 h-full w-full flex flex-col gap-3 items-center justify-center text-caption text-rui-text-secondary bg-rui-surface/80 dark:bg-rui-surface/90 z-6"
-        >
-          <RuiProgress
-            circular
-            variant="indeterminate"
-            color="primary"
-            size="24"
-            thickness="2"
+        <div class="relative">
+          <NetWorthChart
+            ref="netWorthChart"
+            v-model:zoom-range="modelZoomRange"
+            :chart-data="timeframeData"
           />
-          {{ t('overall_balances.loading') }}
-        </div>
-        <div
-          v-else-if="netValueError"
-          class="absolute top-0 h-full w-full flex flex-col gap-3 items-center justify-center px-4 text-center bg-rui-surface/80 dark:bg-rui-surface/90 z-6"
-          data-testid="net-value-error"
-        >
-          <div class="text-rui-text-secondary text-caption">
-            {{ t('overall_balances.net_value_error') }}
-          </div>
-          <div class="text-rui-text-secondary text-caption break-all">
-            {{ netValueError }}
-          </div>
-          <RuiButton
-            size="sm"
-            color="primary"
-            variant="outlined"
-            data-testid="net-value-retry"
-            :loading="retrying"
-            @click="retryNetValue()"
+          <div
+            v-if="isBusy"
+            class="absolute top-0 h-full w-full flex flex-col gap-3 items-center justify-center text-caption text-rui-text-secondary bg-rui-surface/80 dark:bg-rui-surface/90 z-6"
           >
-            {{ t('common.actions.retry') }}
-          </RuiButton>
+            <RuiProgress
+              circular
+              variant="indeterminate"
+              color="primary"
+              size="24"
+              thickness="2"
+            />
+            {{ t('overall_balances.loading') }}
+          </div>
+          <div
+            v-else-if="statisticsStore.netValueError"
+            class="absolute top-0 h-full w-full flex flex-col gap-3 items-center justify-center px-4 text-center bg-rui-surface/80 dark:bg-rui-surface/90 z-6"
+            data-testid="net-value-error"
+          >
+            <div class="text-rui-text-secondary text-caption">
+              {{ t('overall_balances.net_value_error') }}
+            </div>
+            <div class="text-rui-text-secondary text-caption break-all">
+              {{ statisticsStore.netValueError }}
+            </div>
+            <RuiButton
+              size="sm"
+              color="primary"
+              variant="outlined"
+              data-testid="net-value-retry"
+              :loading="retrying"
+              @click="retryNetValue()"
+            >
+              {{ t('common.actions.retry') }}
+            </RuiButton>
+          </div>
         </div>
+        <NetValueRateStatus />
+        <p
+          v-if="viewAvailable"
+          class="flex items-center gap-1 px-2 text-xs text-rui-text-secondary"
+          data-testid="overall-balances-chart-queried"
+        >
+          <RuiIcon
+            name="lu-info"
+            size="14"
+          />
+          {{ t('balance_view.chart_live') }}
+        </p>
       </div>
-      <p
-        v-if="viewAvailable && !isHistory"
-        class="flex items-center gap-1 px-2 text-xs text-rui-text-secondary"
-        data-testid="overall-balances-chart-queried"
-      >
-        <RuiIcon
-          name="lu-info"
-          size="14"
-        />
-        {{ t('balance_view.chart_live') }}
-      </p>
     </div>
     <AssetsBySource
       v-model:selected-kind="selectedKind"
