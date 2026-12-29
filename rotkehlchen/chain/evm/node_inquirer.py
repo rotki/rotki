@@ -2614,9 +2614,12 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
             block_number: int,
             full_transactions: bool = True,
             call_order: Sequence[WeightedNode] | None = None,
+            *,
+            ignore_cache: bool = False,
     ) -> Timestamp:
         """Return block timestamp using cache first and falling back to block query.
 
+        Set ignore_cache to verify a timestamp independently of indexer listings.
         full_transactions and call_order are only passed through to the block query. Nothing
         but the timestamp is read here, so False asks for a payload that is an order of
         magnitude smaller. It defaults to True to leave the shape of the existing callers'
@@ -2626,7 +2629,9 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
         - RemoteError if the block cannot be queried
         - DeserializationError or KeyError if the response carries no readable timestamp
         """
-        if (cached_timestamp := self.block_to_timestamp_cache.get(block_number)) is not None:
+        if not ignore_cache and (
+            cached_timestamp := self.block_to_timestamp_cache.get(block_number)
+        ) is not None:
             return cached_timestamp
 
         block_data = self.get_block_by_number(

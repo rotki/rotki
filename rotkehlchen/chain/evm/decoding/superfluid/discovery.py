@@ -112,7 +112,9 @@ def discover_flows(
 
     try:
         nodes = inquirer.default_call_order(skip_indexers=True)
-        end = inquirer.get_block_timestamp(to_block, full_transactions=False, call_order=nodes)
+        end = inquirer.get_block_timestamp(
+            to_block, full_transactions=False, call_order=nodes, ignore_cache=True,
+        )
         updates: set[FlowLog] = set()
         for endpoint in ('sender', 'receiver'):
             for entry in inquirer.get_logs(
@@ -129,13 +131,25 @@ def discover_flows(
                     raise ValueError('Unexpected CFA log outside the requested range')
                 updates.add(change)
 
+        # A decoded event already uses the stored parent timestamp. Its independent
+        # evidence must come from the RPC block, even when the indexer warmed the cache.
+        ordered = sorted(updates)
+        block_times = {to_block: end}
+        for item in ordered:
+            if item.block not in block_times:
+                block_times[item.block] = inquirer.get_block_timestamp(
+                    item.block, full_transactions=False, call_order=nodes, ignore_cache=True,
+                )
+
         timestamps, _ = transactions._batch_ensure_evm_txns_in_db(  # pylint: disable=protected-access
-            tx_hashes=[deserialize_evm_tx_hash(item.tx) for item in sorted(updates)],
+            tx_hashes=[deserialize_evm_tx_hash(item.tx) for item in ordered],
             relevant_address=account,
         )
         last_timestamp = through
-        for item in sorted(updates):
-            timestamp = timestamps[deserialize_evm_tx_hash(item.tx)]
+        for item in ordered:
+            timestamp = block_times[item.block]
+            if timestamps[deserialize_evm_tx_hash(item.tx)] != timestamp:
+                raise ValueError(f'CFA parent timestamp disagrees with block {item.block}')
             if not last_timestamp <= timestamp <= end:
                 raise ValueError('Inconsistent CFA timestamp')
             records.append((item, timestamp))
