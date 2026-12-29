@@ -4,6 +4,7 @@ import tempfile
 import threading
 from enum import Enum, StrEnum
 from http import HTTPStatus
+from itertools import count
 from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple
 
 from sqlcipher3 import dbapi2 as sqlcipher
@@ -98,9 +99,10 @@ class PremiumSyncManager:
     def __init__(self, migration_manager: DataMigrationManager, data: DataHandler) -> None:
         # Initialize this with the value saved in the DB
         with data.db.conn.read_ctx() as cursor:
-            data.db.conn.minimum_write_ts = (data.db.get_static_cache(
-                cursor=cursor, name=DBCacheStatic.LAST_BACKED_UP_WRITE_TS,
-            ) or 0) + 1
+            data.db.conn.minimum_write_ts = max(
+                data.db.get_setting(cursor, name='last_write_ts'),
+                (data.db.get_static_cache(cursor, DBCacheStatic.LAST_BACKED_UP_WRITE_TS) or 0) + 1,
+            )
             # These 2 vars contain the timestamp of our side. When did this DB try to upload
             self.last_data_upload_ts = data.db.get_static_cache(
                 cursor=cursor, name=DBCacheStatic.LAST_DATA_UPLOAD_TS,
@@ -116,9 +118,14 @@ class PremiumSyncManager:
             )
         # This contains the last known successful DB upload timestamp in the remote.
         self.last_remote_data_upload_ts = 0  # gets populated only after the first API call
+        # Order metadata reads when they start and local changes when they complete.
+        # Replies can arrive out of order, even within a single timestamp.
+        self._backup_revisions = count(1)
+        self._backup_revision = 0
+        self._remote_write_ts: Timestamp | None = None
         # Whether this session attempted an upload, which gates reporting the failure streak
         self.upload_attempted = False
-        # Whether a DB restored during login waits for the unlock's data migrations
+        # Whether a restored DB still needs its baseline updated after migrations.
         self.restored_db_pending_migrations = False
         self.data = data
         self.migration_manager = migration_manager
@@ -132,11 +139,32 @@ class PremiumSyncManager:
         self.upload_lock = threading.Lock()
 
     def _query_last_data_metadata(self) -> RemoteMetadata:
-        """Query remote metadata and keep up to date the last remote data upload ts"""
+        """Query remote metadata and keep the last remote upload time up to date."""
         assert self.premium is not None, 'caller should make sure premium exists'
+        revision = next(self._backup_revisions)
         metadata = self.premium.query_last_data_metadata()
-        self.last_remote_data_upload_ts = metadata.upload_ts
+        self._record_remote_backup(revision, metadata)
         return metadata
+
+    def _record_remote_backup(self, revision: int, metadata: RemoteMetadata | None) -> None:
+        """Publish the latest observation under the same writer lock as uploads and restores."""
+        with self.data.db.conn.write_ctx() as cursor:  # don't bump last_write_ts
+            if revision < self._backup_revision:
+                return
+
+            if metadata is None or metadata.upload_ts == metadata.last_modify_ts == 0:
+                self.data.db.set_static_cache(
+                    write_cursor=cursor,
+                    name=DBCacheStatic.LAST_BACKED_UP_WRITE_TS,
+                    value=Timestamp(0),
+                )
+                self.restored_db_pending_migrations = False
+
+            self.last_remote_data_upload_ts = metadata.upload_ts if metadata is not None else 0
+            self._remote_write_ts = (
+                metadata.last_modify_ts if metadata is not None else Timestamp(0)
+            )
+            self._backup_revision = revision
 
     def refresh_remote_backup_info(self) -> None:
         """Asks the server which backup it stores, for premium that became active mid-session.
@@ -276,8 +304,6 @@ class PremiumSyncManager:
             # The restored DB is the server's backup, failure streak of the device that
             # uploaded it included, so every write it has is backed up and no streak runs
             self._mark_restored_db_backed_up()
-            if not perform_migrations:  # unlock migrates later, then marks it again
-                self.restored_db_pending_migrations = True
 
             if backup.legacy is False:  # after the restore, since it replaced the whole DB
                 with self.data.db.conn.write_ctx() as write_cursor:  # don't bump last_write_ts
@@ -299,33 +325,39 @@ class PremiumSyncManager:
             # migrations are run later down the line of the unlock process
             if perform_migrations:
                 self.migration_manager.maybe_migrate_data()
-                self._mark_restored_db_backed_up()
+                self.finish_restore_after_migrations()
 
         return True, '', backup.last_modify_ts
 
-    def _mark_restored_db_backed_up(self) -> None:
+    def _mark_restored_db_backed_up(self, after_migrations: bool = False) -> None:
         """Records that every write of the just restored DB is in the server backup.
 
-        Called again once the data migrations ran, since they write to the DB (at least
-        `last_data_migration`, which bumps `last_write_ts`) and their writes are no change of
-        the user that a backup lacks.
+        Called again after data migrations, since applying a pending migration bumps
+        `last_write_ts` without any user edits.
         """
         with self.data.db.conn.write_ctx() as write_cursor:  # don't bump last_write_ts
+            if after_migrations and not self.restored_db_pending_migrations:
+                return  # the backup disappeared during the migrations
+
+            if not after_migrations:
+                self._backup_revision = next(self._backup_revisions)
+
+            # A deletion after the download also invalidates the baseline in the restored DB.
+            missing = self._remote_write_ts == self.last_remote_data_upload_ts == 0
+            self.restored_db_pending_migrations = not (after_migrations or missing)
+            restored_ts = self.data.db.get_setting(write_cursor, name='last_write_ts')
             self.data.db.set_static_cache(
                 write_cursor=write_cursor,
                 name=DBCacheStatic.LAST_BACKED_UP_WRITE_TS,
-                value=(restored_ts := self.data.db.get_setting(write_cursor, 'last_write_ts')),
+                value=Timestamp(0) if missing else restored_ts,
             )
             self.data.db.conn.minimum_write_ts = restored_ts + 1
             self.delete_failure_streak(write_cursor=write_cursor)
 
     def finish_restore_after_migrations(self) -> None:
-        """Marks a DB restored during login as backed up, now that unlock ran the migrations"""
-        if self.restored_db_pending_migrations is False:
-            return
-
-        self.restored_db_pending_migrations = False
-        self._mark_restored_db_backed_up()
+        """Include data migrations in the restored baseline while the backup still exists."""
+        if self.restored_db_pending_migrations:
+            self._mark_restored_db_backed_up(after_migrations=True)
 
     def check_if_should_sync(self, force_upload: bool) -> tuple[bool, str | None]:
         """Returns whether the DB should be uploaded now and, if it can't be uploaded at all,
@@ -433,12 +465,12 @@ class PremiumSyncManager:
                 reason=_remote_failure_reason(e),
             )
 
-        # Reserve the writer just for the boundary, so no edit can commit between reading
-        # last_write_ts and making later writes sort after it, even in the same second.
+        # If the server already has these writes, keep later commits distinct from them.
         with self.data.db.conn.write_ctx() as cursor:
             our_last_write_ts = self.data.db.get_setting(cursor=cursor, name='last_write_ts')
-            self.data.db.conn.minimum_write_ts = our_last_write_ts + 1
-        if our_last_write_ts <= metadata.last_modify_ts and not force_upload:
+            if remote_current := our_last_write_ts <= metadata.last_modify_ts and not force_upload:
+                self.data.db.conn.minimum_write_ts = our_last_write_ts + 1
+        if remote_current:
             message = 'Remote database is more recent than local'
             log.debug(
                 f'upload to server stopped -- remote db({metadata.last_modify_ts}) '
@@ -465,7 +497,9 @@ class PremiumSyncManager:
         # exporting, compressing or encrypting.
         with tempfile.NamedTemporaryFile(suffix='.db', delete_on_close=False) as tempdbfile:
             try:
-                tempdbpath = self.data.db.export_unencrypted(tempdbfile)
+                tempdbpath, our_last_write_ts = self.data.db.export_unencrypted(
+                    tempdbfile, for_backup=True,
+                )
             except sqlcipher.OperationalError as e:  # pylint: disable=no-member
                 message = f'Could not export the database: {e!s}'
                 log.error('upload to server aborted -- %s', message)
@@ -543,10 +577,13 @@ class PremiumSyncManager:
 
         # update the last data upload value
         self.last_data_upload_ts = ts_now()
-        self.last_remote_data_upload_ts = self.last_data_upload_ts
         # Not user_write(), whose last_write_ts bump would make the local DB look newer than
         # the backup just uploaded and so due for another upload
         with self.data.db.conn.write_ctx() as cursor:
+            self._backup_revision = next(self._backup_revisions)
+            self.restored_db_pending_migrations = False
+            self.last_remote_data_upload_ts = self.last_data_upload_ts
+            self._remote_write_ts = our_last_write_ts
             self.data.db.set_static_cache(
                 write_cursor=cursor,
                 name=DBCacheStatic.LAST_DATA_UPLOAD_TS,
@@ -677,6 +714,9 @@ class PremiumSyncManager:
         every local write up to backed_up_write_ts, and records that as the new baseline"""
         self.upload_attempted = True
         with self.data.db.conn.write_ctx() as write_cursor:  # don't bump last_write_ts
+            if self._remote_write_ts is not None and self._remote_write_ts < backed_up_write_ts:
+                return  # the latest observation no longer covers these writes
+
             self.data.db.set_static_cache(
                 write_cursor=write_cursor,
                 name=DBCacheStatic.LAST_BACKED_UP_WRITE_TS,
@@ -771,14 +811,7 @@ class PremiumSyncManager:
                 log.info('The premium backup to delete is already gone from the rotki server')
 
             # Under the lock, like an upload's own update, and before anything else can fail
-            self.last_remote_data_upload_ts = 0
-            # The server holds no backup now, so any write is at risk when an upload fails
-            with self.data.db.conn.write_ctx() as write_cursor:  # don't bump last_write_ts
-                self.data.db.set_static_cache(
-                    write_cursor=write_cursor,
-                    name=DBCacheStatic.LAST_BACKED_UP_WRITE_TS,
-                    value=Timestamp(0),
-                )
+            self._record_remote_backup(next(self._backup_revisions), None)
             with self.data.db.conn.read_ctx() as cursor:
                 should_sync = self.data.db.get_setting(cursor, name='premium_should_sync')
             if disable_sync and should_sync:

@@ -62,12 +62,18 @@ CURRENT_DEVICE_ID = machineid.hashed_id('yabirgb')
 @pytest.fixture
 def mock_upload_preparation(rotkehlchen_api_server: APIServer) -> Iterator[None]:
     """Keep upload-result tests independent of full database export and backup encryption."""
-    def export_small_db(tempdbfile: _TemporaryFileWrapper[bytes]) -> Path:
+    def export_small_db(
+            tempdbfile: _TemporaryFileWrapper[bytes],
+            *,
+            for_backup: bool,
+    ) -> tuple[Path, Timestamp]:
+        assert for_backup
         tempdbpath = Path(tempdbfile.name)
         tempdbfile.close()
         with closing(sqlite3.connect(tempdbpath)) as conn:
             conn.execute('CREATE TABLE backup(payload BLOB)')
-        return tempdbpath
+        with data.db.conn.read_ctx() as cursor:
+            return tempdbpath, data.db.get_setting(cursor, name='last_write_ts')
 
     def prepared_backup(tempdbpath: Path, **_kwargs: object) -> tuple[bytearray, str]:
         tempdbpath.unlink()
