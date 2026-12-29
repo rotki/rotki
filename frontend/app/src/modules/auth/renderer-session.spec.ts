@@ -101,6 +101,16 @@ describe('desktop session recovery', () => {
     expect(logout).toHaveBeenCalledExactlyOnceWith('alice');
   });
 
+  it('should close Core on failed resume even if the idle deadline is still ahead', async () => {
+    setIdleExpiry(Date.now() + 1000);
+
+    expect(await reconcileSession('alice', true)).toBe(true);
+    expect(logout).toHaveBeenCalledExactlyOnceWith('alice');
+    expect(clearPassword).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1000);
+    expect(await reconcileSession('alice')).toBe(false);
+  });
+
   it('should leave a completed unlock alone', async () => {
     await trackUnlock('alice', async () => ({ taskId: 4 }));
     finishTransition();

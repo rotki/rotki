@@ -13,7 +13,7 @@ const { navigateToUserLogin, reconcileSession, resetFlow, resetMcpSession } = vi
   resetFlow: vi.fn<() => void>(),
   resetMcpSession: vi.fn<() => Promise<void>>(),
   navigateToUserLogin: vi.fn<() => Promise<void>>(),
-  reconcileSession: vi.fn<(lastLogin: string) => Promise<boolean>>(),
+  reconcileSession: vi.fn<(lastLogin: string, failedResume: boolean) => Promise<boolean>>(),
 }));
 
 vi.mock('@/modules/auth/renderer-session', async importOriginal => ({
@@ -78,7 +78,7 @@ describe('createAutoLogin', () => {
   beforeEach(() => {
     setActivePinia(createPinia());
     vi.clearAllMocks();
-    reconcileSession.mockResolvedValue(false);
+    reconcileSession.mockReset().mockResolvedValue(false);
     startAuto.mockReset().mockResolvedValue(undefined);
     resetSessionBackend.mockReset().mockResolvedValue(undefined);
     set(lastLoginRef, '');
@@ -194,7 +194,7 @@ describe('createAutoLogin', () => {
     connect(true);
     await flushPromises();
 
-    expect(reconcileSession).toHaveBeenCalledWith('alice');
+    expect(reconcileSession).toHaveBeenCalledWith('alice', false);
     expect(navigateToUserLogin).toHaveBeenCalledOnce();
     expect(startAuto).not.toHaveBeenCalled();
     expect(get(autoLogin!.autolog)).toBe(false);
@@ -213,6 +213,33 @@ describe('createAutoLogin', () => {
     await vi.advanceTimersByTimeAsync(1);
     expect(clearPassword).toHaveBeenCalledOnce();
     expect(startAuto).not.toHaveBeenCalled();
+  });
+
+  it('should finish locking a profile that expires during a failed resume before acknowledging recovery', async () => {
+    const rendererRecovered = vi.fn<() => void>();
+    vi.stubGlobal('interop', { isRecovering: () => true, rendererRecovered });
+    set(lastLoginRef, 'alice');
+    let completeLogout = (): void => {};
+    reconcileSession.mockResolvedValueOnce(false).mockReturnValueOnce(new Promise<boolean>((resolve) => {
+      completeLogout = (): void => resolve(true);
+    }));
+    startAuto.mockImplementationOnce(async () => {
+      setIdleExpiry(Date.now());
+      set(controllerStateRef, { kind: 'error' });
+    });
+    const autoLogin = scope.run(() => createAutoLogin());
+    connect(true);
+    await flushPromises();
+
+    expect(reconcileSession).toHaveBeenLastCalledWith('alice', true);
+    expect(get(autoLogin!.autolog)).toBe(true);
+    expect(rendererRecovered).not.toHaveBeenCalled();
+    completeLogout();
+    await flushPromises();
+    expect(resetFlow).toHaveBeenCalledOnce();
+    expect(navigateToUserLogin).toHaveBeenCalledOnce();
+    expect(get(autoLogin!.autolog)).toBe(false);
+    expect(rendererRecovered).toHaveBeenCalledOnce();
   });
 
   it('should leave recovery armed until the authenticated layout mounts', async () => {
@@ -253,7 +280,7 @@ describe('createAutoLogin', () => {
     connect(true);
     await flushPromises();
 
-    expect(reconcileSession).toHaveBeenCalledExactlyOnceWith('alice');
+    expect(reconcileSession).toHaveBeenCalledExactlyOnceWith('alice', false);
     expect(startAuto).toHaveBeenCalledOnce();
     expect(rendererRecovered).not.toHaveBeenCalled();
   });
