@@ -80,6 +80,7 @@ from rotkehlchen.constants.assets import (
 from rotkehlchen.constants.timing import SAI_DAI_MIGRATION_TS
 from rotkehlchen.db.accounting_rules import DBAccountingRules
 from rotkehlchen.db.cache import DBCacheStatic, mark_stale_from_ts
+from rotkehlchen.db.connections import DBConnections
 from rotkehlchen.db.constants import (
     COST_BASIS_CALCULATION_VERSION,
     HISTORICAL_BALANCES_CALCULATION_VERSION,
@@ -158,6 +159,7 @@ from rotkehlchen.types import (
     ChainID,
     CostBasisMethod,
     Eth2PubKey,
+    ExchangeAuthCredentials,
     LiquidityPoolProfitCalculationMethod,
     Price,
     SupportedBlockchain,
@@ -6505,7 +6507,7 @@ def _add_exchange_event(
         amount: str = '1',
         asset: Asset = A_ETH,
         location: LocationIdentifier = LOCATION_KRAKEN,
-        location_label: str = 'kraken',
+        location_label: str | None = 'kraken',
         event_subtype: HistoryEventSubType = HistoryEventSubType.NONE,
         group_identifier: str | None = None,
         sequence_index: int = 0,
@@ -12396,6 +12398,49 @@ def test_price_swap_evaluates_legs_lazily(database: DBHandler) -> None:
         (A_USD, _ts(3)),
         (A_USD, _ts(4)),
     ]
+
+
+@pytest.mark.usefixtures('queried_prices')
+def test_rename_exchange_reassigns_unlabeled_history(database: DBHandler) -> None:
+    """A rename can leave a single exchange label even if no event had the old name."""
+    events = _init_cost_basis_db(database, wallet_based_cost_tracking=True)
+    _add_rule(database, HistoryEventType.RECEIVE, taxable=False)
+    identifier = database.add_exchange(
+        name='other',
+        connector=LOCATION_KRAKEN,
+        api_key=ApiKey('key'),
+        api_secret=ApiSecret(b'secret'),
+    )
+    with database.user_write() as cursor:
+        _add_exchange_event(
+            cursor, events, at=1, event_type=HistoryEventType.RECEIVE,
+            amount='2', location_label=None,
+        )
+        sale = _add_exchange_event(
+            cursor, events, at=2, event_type=HistoryEventType.SPEND, location_label='imported',
+        )
+
+    process_historical_balances(database, database.msg_aggregator)
+    assert process_cost_basis(database, database.msg_aggregator)
+    assert _rows_by_id(database, 'realized_pnl, basis_removed')[sale] == ('3000', '0')
+    with database.user_write() as cursor:
+        DBConnections(database).edit(
+            write_cursor=cursor,
+            identifier=identifier,
+            new_name='imported',
+            credentials=ExchangeAuthCredentials(None, None, None),
+        )
+        stale = database.get_static_cache(cursor, DBCacheStatic.STALE_BALANCES_FROM_TS)
+
+    assert process_cost_basis(database, database.msg_aggregator)
+    assert _rows_by_id(database, 'realized_pnl, basis_removed')[sale] == ('2000', '1000')
+    assert stale == str(_ts_ms(1))
+    process_historical_balances(database, database.msg_aggregator, from_ts=TimestampMS(int(stale)))
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT location_label, metric_value FROM event_metrics WHERE event_identifier=?',
+            (sale,),
+        ).fetchone() == ('imported', '1')
 
 
 def test_collections_revision_memoized_and_match_cache_key_consistent(

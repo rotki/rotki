@@ -21,6 +21,7 @@ from rotkehlchen.connections.types import (
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.locations import DBLocations
 from rotkehlchen.errors.misc import InputError
+from rotkehlchen.exchanges.constants import ALL_SUPPORTED_EXCHANGES
 from rotkehlchen.locations.types import LocationIdentifier
 from rotkehlchen.types import ApiKey, ApiSecret
 
@@ -164,13 +165,23 @@ class DBConnections:
                 f'A {connection.connector} connection named {new_name} already exists',
             ) from e
         if new_name is not None and new_name != connection.name:
-            DBHistoryEvents(database=self.db).update_events_and_track(
+            history = DBHistoryEvents(database=self.db)
+            history.update_events_and_track(
                 write_cursor=write_cursor,
                 where_clause='WHERE location=? AND location_label=?',
                 where_bindings=(connection.location, connection.name),
                 set_clause='SET location_label=?',
                 set_bindings=(new_name,),
             )
+            if connection.location in ALL_SUPPORTED_EXCHANGES:
+                # Unlabeled events inherit the sole exchange label. A rename can change
+                # that label or make it unique even when no event used the old name.
+                history.mark_events_stale_by_query(
+                    write_cursor=write_cursor,
+                    query='SELECT timestamp FROM history_events WHERE location=? '
+                          'AND location_label IS NULL ORDER BY timestamp LIMIT 1',
+                    bindings=(connection.location,),
+                )
 
     @staticmethod
     def delete_progress(
