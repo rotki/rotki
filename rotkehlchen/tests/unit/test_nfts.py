@@ -663,6 +663,29 @@ def test_hiding_the_token_hides_its_nft(
 
 
 @pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1, TEST_ACC2]])
+def test_tokens_of_nfts_skips_unrelated_collectibles(
+        blockchain: ChainsAggregator,
+        ethereum_accounts: list[ChecksumEvmAddress],
+) -> None:
+    """Checking a second ERC1155 owner should only resolve the requested collectibles."""
+    db, (owner, other) = blockchain.database, ethereum_accounts
+    with db.user_write() as cursor:
+        for token_id in range(25):
+            _add_nft_module_entry(cursor, f'_nft_{OPENSEA_STOREFRONT}_{token_id}_{owner}', owner, '1')  # noqa: E501
+        _add_nft_module_entry(cursor, f'_nft_{str(OPENSEA_STOREFRONT).lower()}_2_{other}', other, '1')  # noqa: E501
+
+    with (
+        db.conn.read_ctx() as cursor,
+        patch.object(Nft, 'to_token_identifier', autospec=True, side_effect=Nft.to_token_identifier) as resolve,  # noqa: E501
+    ):
+        assert db.get_tokens_of_nfts(cursor, {
+            f'_nft_{OPENSEA_STOREFRONT}_1_{owner}',
+            f'_nft_{OPENSEA_STOREFRONT}_2_{owner}',
+        }) == {f'eip155:1/erc1155:{OPENSEA_STOREFRONT}/1'}
+        assert resolve.call_count <= 3
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1, TEST_ACC2]])
 def test_tokens_of_nfts(
         blockchain: ChainsAggregator,
         ethereum_accounts: list[ChecksumEvmAddress],

@@ -2373,16 +2373,24 @@ class DBHandler:
             except ValueError:
                 return None
 
+        def collectible(nft_id: str) -> tuple[str, str]:
+            """Filter possible co-owners before checksumming each token's address."""
+            address, _, suffix = nft_id[len(NFT_DIRECTIVE):].partition('_')
+            return address.lower().removeprefix('0x'), suffix.partition('_')[0]
+
+        nft_ids = {nft_id for nft_id in nft_ids if nft_id.startswith(NFT_DIRECTIVE)}
         tokens = {
             token_id for nft_id in nft_ids
-            if nft_id.startswith(NFT_DIRECTIVE) and (token_id := get_token(nft_id)) is not None
+            if (token_id := get_token(nft_id)) is not None
         }
         if len(tokens) == 0:
             return tokens
 
+        requested = {collectible(nft_id) for nft_id in nft_ids}
         return tokens - {
-            token_id for (nft_id,) in cursor.execute('SELECT identifier FROM nfts').fetchall()
-            if nft_id not in nft_ids and (token_id := get_token(nft_id)) is not None
+            token_id for (nft_id,) in cursor.execute('SELECT identifier FROM nfts')
+            if nft_id not in nft_ids and collectible(nft_id) in requested and
+            (token_id := get_token(nft_id)) is not None
         }
 
     @staticmethod
