@@ -38,11 +38,13 @@ log = RotkehlchenLogsAdapter(logger)
 DANGEROUS_TOKEN_SYMBOLS: Final = {'USDC': 36, 'USDT': 37}
 MISSING_NAME_SPAM_TOKEN = 'Autodetected spam token'
 MISSING_SYMBOL_SPAM_TOKEN = 'SPAM-TOKEN'
-# A link, or a call to action together with a domain, also if on different lines. Narrower than
+# Links, calls to action with a domain, or explicit token payout lures. Narrower than
 # SPAM_ASSET_PATTERN since users never see an NFT that matches, and real ones like Guild.xyz Pins
 # also have a domain.
 SPAM_NFT_LURE_PATTERN: Final = regex.compile(
-    r'https://|^(?=.*\b(?:claim(?:ing)?|visit|invited)\b).*[a-z]\.[a-z]{2,}',
+    r'https://|^(?=.*\b(?:claim(?:ing)?|visit|invited)\b).*[a-z]\.[a-z]{2,}|'
+    r'\b(?:visit\s+(?:nft\s+)?(?:website|link)\s+(?:to\s+)?claim|'
+    r'(?:you\s+are\s+eligible\s+for|claim)\s+\$?\d[\d,]*[km]?)\s+(?:usdt|usdc|shib)\b',
     regex.IGNORECASE | regex.DOTALL,
 )
 # Spammers write a domain as `site . com` or `site dot com` to get past link filters. A dot with
@@ -67,7 +69,7 @@ def make_spam_nft_transfer_filter(
     """Create a check telling whether an indexer's NFT transfer entry is spam.
 
     A contract is spam if all its NFTs known to rotki are marked as spam, or if its name and symbol
-    lure to a site. Contracts with an NFT that the user marked as not being spam never are.
+    advertise a scam. Contracts with an NFT that the user marked as not being spam never are.
     Both lists are read once here, since an account can have thousands of transfers.
 
     An ERC1155 transfer is also spam if its amount is zero, or if its name has a domain and its
