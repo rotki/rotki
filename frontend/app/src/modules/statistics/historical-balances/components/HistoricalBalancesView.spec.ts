@@ -283,6 +283,26 @@ describe('historical balances view', () => {
     expect(toValue(valuedIsToday.current)).toBe(true);
   });
 
+  it('should stop using live prices at local midnight without moving the snapshot', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date(2026, 6, 1, 23, 59, 58));
+      const snapshot = Math.floor(Date.now() / 1000);
+      set(loadedAt, snapshot);
+      createWrapper();
+      expect(toValue(valuedIsToday.current)).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(2000);
+
+      expect(toValue(valuedIsToday.current)).toBe(false);
+      expect(toValue(valuedAt.current)).toBe(snapshot);
+      expect(refresh).not.toHaveBeenCalled();
+    }
+    finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('should price at the requested day before any balances have loaded', () => {
     createWrapper();
 

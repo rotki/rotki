@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { RuiAlert, RuiButton, RuiChip, RuiIcon, RuiProgress, RuiTooltip } from '@rotki/ui-library';
-import { get } from '@vueuse/shared';
+import { get, useTimeout, watchImmediate } from '@vueuse/shared';
+import dayjs from 'dayjs';
 import { storeToRefs } from 'pinia';
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
@@ -8,7 +9,6 @@ import { FiatDisplay } from '@/modules/assets/amount-display/components';
 import { useHistoricalBalanceProcessingStore } from '@/modules/history/balances/use-historical-balance-processing-store';
 import DateDisplay from '@/modules/shell/components/display/DateDisplay.vue';
 import TablePageLayout from '@/modules/shell/layout/TablePageLayout.vue';
-import { toDateKey } from '@/modules/statistics/historical-balances/as-of-date';
 import HistoricalBalancesAsOf from '@/modules/statistics/historical-balances/components/HistoricalBalancesAsOf.vue';
 import HistoricalBalancesFilters from '@/modules/statistics/historical-balances/components/HistoricalBalancesFilters.vue';
 import HistoricalBalancesTable from '@/modules/statistics/historical-balances/components/HistoricalBalancesTable.vue';
@@ -37,7 +37,10 @@ const {
   waitingForProcessing,
 } = useHistoricalBalancesAt(timestamp);
 const shownAt = computed<number>(() => get(loadedAt) ?? get(timestamp));
-const shownIsToday = computed<boolean>(() => toDateKey(get(shownAt)) === toDateKey(Math.floor(Date.now() / 1000)));
+const { isPending: shownIsToday, start: startLivePricing, stop: stopLivePricing } = useTimeout(
+  () => dayjs.unix(get(shownAt)).endOf('day').valueOf() + 1 - Date.now(),
+  { controls: true, immediate: false },
+);
 const { rows: pricedRows } = useHistoricalBalanceValues(groups, shownAt, shownIsToday);
 const {
   accounts,
@@ -94,6 +97,13 @@ async function reload(): Promise<void> {
   if (!restamp())
     await refresh();
 }
+
+watchImmediate(shownAt, (at) => {
+  if (dayjs.unix(at).isSame(dayjs(), 'day'))
+    startLivePricing();
+  else
+    stopLivePricing();
+}, { flush: 'sync' });
 </script>
 
 <template>
