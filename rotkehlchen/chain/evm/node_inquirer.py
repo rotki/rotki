@@ -7,7 +7,9 @@ from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from itertools import zip_longest
+from time import monotonic
 from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, TypeVar, cast, overload
+from urllib.parse import urlsplit
 
 import requests
 from eth_abi.exceptions import DecodingError
@@ -59,7 +61,14 @@ from rotkehlchen.chain.evm.token_query_failures import (
     is_token_query_deferring,
     record_token_query_failure,
 )
-from rotkehlchen.chain.evm.token_scanner import decode_tokens_balance, encode_tokens_balance
+from rotkehlchen.chain.evm.token_scanner import (
+    ScanLimit,
+    ScanSizeError,
+    TokenScan,
+    decode_tokens_balance,
+    encode_tokens_balance,
+    scan_size_failure,
+)
 from rotkehlchen.chain.evm.types import (
     DEFAULT_EVM_INDEXER_ORDER,
     DEFAULT_INDEXERS_ORDER,
@@ -423,6 +432,7 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
         self.wrapped_native_token = CHAIN_TO_WRAPPED_TOKEN[self.blockchain].resolve_to_evm_token()
         # BalanceScanner from mycrypto: https://github.com/MyCryptoHQ/eth-scan
         self.contract_scan = contract_scan
+        self._scan_limits: dict[tuple[str, str, str], ScanLimit] = {}
         # Multicall from MakerDAO: https://github.com/makerdao/multicall/
         self.contract_multicall = contract_multicall
         # keep a cache per chain id of timestamp to block to avoid querying multiple times
@@ -831,11 +841,60 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
                 causes.add(cause)
         return causes
 
+    def _scan_key(self, node: NodeName) -> tuple[str, str, str]:
+        """Gateway routes or plans can differ by query string or credentials."""
+        url = urlsplit(node.endpoint if '://' in node.endpoint else f'//{node.endpoint}')
+        return self._endpoint_key(node), url.netloc.rpartition('@')[0], url.query
+
+    def clear_runtime_state(self, node: NodeName) -> None:
+        with self._nodes_lock:
+            super().clear_runtime_state(node)
+            self._scan_limits.pop(self._scan_key(node), None)
+
+    def _scan_limit(self, node: NodeName) -> ScanLimit:
+        """Caller holds _nodes_lock. In-flight calls keep their own reference across resets."""
+        key = self._scan_key(node)
+        if (limit := self._scan_limits.get(key)) is None or (
+            limit.expires is not None and monotonic() >= limit.expires
+        ):
+            self._scan_limits[key] = limit = ScanLimit()
+        return limit
+
+    def _scan_budget(self, node: NodeName, scan: TokenScan) -> int:
+        """Check before a lazy connection and when considering alternatives on timeout."""
+        with self._nodes_lock:
+            if node in self._removed_nodes or (limit := self._scan_limit(node)) in scan.exhausted:
+                return 0
+            return limit.size
+
+    def token_scan_size(
+            self,
+            call_order: Sequence[WeightedNode],
+            scan: TokenScan | None = None,
+    ) -> int:
+        """Plan for the preferred available node. _query also checks each actual fallback."""
+        with self._nodes_lock:
+            for entry in call_order:
+                node = entry.node_info
+                if node.name == EVM_INDEXERS_NODE_NAME:
+                    break
+                if (
+                    node not in self._removed_nodes and
+                    (node in self.rpc_mapping or node.name not in self.failed_to_connect_nodes) and
+                    not self.is_node_in_cooldown(node)
+                ):
+                    limit = self._scan_limit(node)
+                    if scan is None or limit not in scan.exhausted:
+                        return limit.size
+
+        return self.INDEXER_CHUNK_SIZE
+
     def _query(
             self,
             method: Callable,
             call_order: Sequence[WeightedNode] | None = None,
             local_failures: dict[str, FailureCause] | None = None,
+            scan: TokenScan | None = None,
             **kwargs: Any,
     ) -> Any:
         """Queries evm related data by performing a query of the provided method to all given nodes
@@ -843,6 +902,8 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
         The first node in the call order that gets a successful response returns.
         With local_failures, respect existing cooldowns but keep new timeouts, connection
         failures and rate limits within the caller's scan without changing shared node health.
+        For detection, scan tracks the current range and exhausted nodes. Attribute a size
+        failure or success to the endpoint actually tried, including fallback nodes.
         May raise:
         - RemoteError if none of the RPC nodes can get a result. Its cause is the one most
           worth acting on among the nodes that could have served the query, as picked by
@@ -882,7 +943,8 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
                 if (
                     other.name != EVM_INDEXERS_NODE_NAME and other not in self._removed_nodes and
                     self._endpoint_key(other) != endpoint and
-                    skip_cause(other, self.rpc_mapping.get(other)) is None
+                    skip_cause(other, self.rpc_mapping.get(other)) is None and
+                    (scan is None or scan.size <= self._scan_budget(other, scan))
                 ):
                     return False
             return True
@@ -895,6 +957,7 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
 
         tried_rpc = False
         gas_limit_error_seen = False
+        scan_retry: ScanSizeError | None = None
         transaction_not_found_seen = False
         revert_error: ContractReverted | None = None
         reverted_nodes: set[str] = set()
@@ -909,12 +972,21 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
                 causes.add(failure)
                 continue
             if rpc_node is None and node_info.name != EVM_INDEXERS_NODE_NAME:
+                if scan is not None and scan.size > (budget := self._scan_budget(node_info, scan)):
+                    if budget:
+                        scan_retry = scan_retry or ScanSizeError(budget)
+                        gas_limit_error_seen = True
+                    continue
+                if scan is not None:
+                    checkpoint()
                 with self._nodes_lock:
                     generation = self._connection_generations.get(node_info, 0)
                 if local_failures is None:
                     success, _ = self.attempt_connect(node=node_info)
                 else:
                     success, _ = self.attempt_connect(node=node_info, record_failure=False)
+                if scan is not None:
+                    checkpoint()
                 if success is False:
                     if (cooldown_cause := self.node_cooldown_cause(node_info)) is not None:
                         causes.add(cooldown_cause)
@@ -935,6 +1007,22 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
                 if self._node_cannot_serve(rpc_node, method.__name__, block_identifier):
                     causes.add(FailureCause.UNSUPPORTED)
                     continue
+
+            limit = None
+            if scan is not None:
+                with self._nodes_lock:
+                    if rpc_node is not None:
+                        if self.rpc_mapping.get(node_info) is not rpc_node:
+                            continue
+                        limit = self._scan_limit(node_info)
+                        if limit in scan.exhausted:
+                            continue
+                    budget = limit.size if limit is not None else self.INDEXER_CHUNK_SIZE
+                    if scan.size > budget:
+                        scan_retry = scan_retry or ScanSizeError(budget)
+                        gas_limit_error_seen = True
+                        continue
+                checkpoint()
 
             try:
                 web3 = rpc_node.rpc_client if rpc_node is not None else None
@@ -964,6 +1052,10 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
                     raise
                 continue
             except RequestTooLargeError:
+                if limit is not None and scan is not None:
+                    with self._nodes_lock:
+                        retry = scan.rejected(limit, self.INDEXER_CHUNK_SIZE)
+                        scan_retry = scan_retry or retry
                 gas_limit_error_seen = True
                 continue
             except requests.Timeout as e:
@@ -997,10 +1089,24 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
                     method.__name__,
                     redact_url(node_info.endpoint, str(e)),
                 )
-                error_str = str(e).lower()
-                if any(x in error_str for x in GAS_LIMIT_ERROR_PATTERNS):
+                if (
+                    limit is not None and scan is not None and
+                    (reason := scan_size_failure(e)) is not None
+                ):
+                    with self._nodes_lock:
+                        retry = scan.rejected(
+                            limit, self.INDEXER_CHUNK_SIZE, gas=reason == 'gas',
+                        )
+                        scan_retry = scan_retry or retry
                     gas_limit_error_seen = True
-                elif _is_rate_limit_error(e):
+                elif scan is None and any(
+                    x in str(e).lower() for x in GAS_LIMIT_ERROR_PATTERNS
+                ):
+                    gas_limit_error_seen = True
+                elif not (
+                    scan is not None and isinstance(e, RemoteError) and
+                    e.cause == FailureCause.BAD_DATA
+                ) and _is_rate_limit_error(e):
                     if local_failures is None:
                         update_health(self.mark_node_rate_limited, str(e))
                     else:
@@ -1014,10 +1120,24 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
                     causes.add(cause_of(e, FailureCause.NETWORK))
                 # Catch all possible errors here and just try next node call
                 continue
+            finally:
+                if scan is not None:
+                    checkpoint()
 
+            # A successful subdivision does not justify growing the failed parent.
+            if (
+                limit is not None and scan is not None and
+                scan.offset >= scan.gas_ends.get(limit, 0)
+            ):
+                with self._nodes_lock:
+                    limit.success(scan.size)
             if local_failures is None:
                 update_health(self.mark_node_success)
             return result
+
+        if scan_retry is not None:
+            log.debug('Retrying %s on %s: %s', method.__name__, self.blockchain, scan_retry)
+            raise scan_retry
 
         # no node in the call order list was successfully queried
         log.error(
@@ -1179,9 +1299,11 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
             arguments: list[Any] | None = None,
             call_order: Sequence[WeightedNode] | None = None,
             block_identifier: BlockIdentifier = 'latest',
+            scan: TokenScan | None = None,
     ) -> Any:
         return self._query(
             method=self._call_contract,
+            scan=scan,
             call_order=call_order,
             contract_address=contract_address,
             abi=abi,

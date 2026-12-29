@@ -21,7 +21,16 @@ from rotkehlchen.balances.historical import HistoricalBalancesManager
 from rotkehlchen.chain.ethereum.constants import EVM_INDEXERS_NODE_NAME
 from rotkehlchen.chain.evm.decoding.uniswap.constants import CPT_UNISWAP_V3
 from rotkehlchen.chain.evm.proxies_inquirer import ProxyType
+from rotkehlchen.chain.evm.token_scanner import (
+    MAX_LOCAL_SPLITS,
+    MAX_SCAN_SIZE,
+    MIN_SCAN_SIZE,
+    ScanSizeError,
+    TokenScan,
+    next_scan_size,
+)
 from rotkehlchen.chain.evm.types import WeightedNode, asset_id_is_evm_token
+from rotkehlchen.concurrency import checkpoint
 from rotkehlchen.constants import DEFAULT_BALANCE_LABEL, ONE, ZERO
 from rotkehlchen.constants.resolver import evm_address_to_identifier, tokenid_to_collectible_id
 from rotkehlchen.db.constants import EVM_ACCOUNTS_DETAILS_TOKENS
@@ -103,7 +112,7 @@ class TokenChunkQueryResult:
     """Result of querying token balances for one address across chunked requests.
 
     Attributes:
-    - balances: accumulated detected balances across successful chunk queries.
+    - balances: complete detected balances, or an empty dict if any chunk failed.
     - had_failures: True when at least one chunk could not be queried even after
       retry/split/indexer fallback handling. In that case results are considered
       unreliable for cache persistence.
@@ -434,6 +443,7 @@ class EvmTokens(ABC):  # noqa: B024
             address: ChecksumEvmAddress,
             tokens: list[EvmTokenDetectionData],
             call_order: Sequence[WeightedNode] | None,
+            scan: TokenScan | None = None,
     ) -> dict[DetectedTokenBalanceAsset, FVal]:
         """Query multiple token balances for a wallet address.
         Returns Asset objects instead of EvmTokens for performance optimization since
@@ -454,8 +464,10 @@ class EvmTokens(ABC):  # noqa: B024
         # RequestTooLargeError and RemoteError (its parent) are intentionally not caught here.
         # Callers reduce the chunk size and retry on the former, and mark the detection as failed
         # on the latter to avoid overwriting the cached tokens with a partial result.
-        result = self.evm_inquirer.contract_scan.call(
-            node_inquirer=self.evm_inquirer,
+        result = self.evm_inquirer.call_contract(
+            contract_address=self.evm_inquirer.contract_scan.address,
+            abi=self.evm_inquirer.contract_scan.abi,
+            scan=scan if scan is not None else TokenScan(size=len(tokens)),
             method_name='tokens_balance',
             arguments=[address, [x.address for x in tokens]],
             call_order=call_order,
@@ -727,70 +739,80 @@ class EvmTokens(ABC):  # noqa: B024
             chunk_size: int,
             call_order: list[WeightedNode],
     ) -> TokenChunkQueryResult:
-        """Processes token balance queries in batches of chunk_size to avoid hitting gas limits.
-        Uses Asset objects directly instead of EvmToken to minimize database queries.
+        """Scan in order, retrying the same offset with a smaller budget on size errors.
 
-        Starts with the given `call_order` and chunk size. If a chunk is too large, it retries
-        smaller chunks first using the same call order (preserving RPC-first behavior). Once a
-        chunk is at or below `INDEXER_CHUNK_SIZE`, request-size failures are retried with
-        indexer-only calls chunked by `INDEXER_CHUNK_SIZE`.
+        Only complete coverage is cacheable. Stop this address as soon as recovery
+        is exhausted so a failed scan cannot publish partial balances or false zeros.
         """
-        total_token_balances: dict[DetectedTokenBalanceAsset, FVal] = defaultdict(FVal)
-        had_failures = False
-        chunks_to_process: deque[tuple[list[EvmTokenDetectionData], bool]] = deque(
-            (chunk, False) for chunk in get_chunks(tokens, n=chunk_size)
-        )
-        while len(chunks_to_process) > 0:
-            chunk, use_indexer_only = chunks_to_process.popleft()
+        balances: dict[DetectedTokenBalanceAsset, FVal] = defaultdict(FVal)
+        scan = TokenScan()
+        initial_size = chunk_size
+        order = call_order
+        split_ends: list[int] = []
+        local_splits = 0
+        while scan.offset < len(tokens):
+            checkpoint()
+            maximum = chunk_size
+            if order:
+                maximum = min(maximum, self.evm_inquirer.token_scan_size(order, scan))
+            end = split_ends[-1] if split_ends else len(tokens)
+            scan.size = next_scan_size(end - scan.offset, maximum)
+            exhausted_before = len(scan.exhausted)
             try:
-                new_token_balances = self.get_token_balances(
+                new_balances = self.get_token_balances(
                     address=address,
-                    tokens=chunk,
-                    call_order=[self.evm_inquirer.indexers_node] if use_indexer_only else call_order,  # noqa: E501
+                    tokens=tokens[scan.offset:scan.offset + scan.size],
+                    call_order=order,
+                    scan=scan,
                 )
-            except RequestTooLargeError:
-                if use_indexer_only is False and len(chunk) <= self.INDEXER_CHUNK_SIZE:
-                    log.warning(
-                        f'{self.evm_inquirer.chain_name} tokensBalance chunk too large '
-                        f'for address {address}. Retrying with indexer-only calls in '
-                        f'chunks of {self.INDEXER_CHUNK_SIZE}.',
-                    )
-                    indexer_chunks = list(get_chunks(chunk, n=self.INDEXER_CHUNK_SIZE))
-                    for item in reversed(indexer_chunks):
-                        chunks_to_process.appendleft((item, True))
-                    continue
-
-                if use_indexer_only is True and len(chunk) <= self.INDEXER_CHUNK_SIZE:
-                    had_failures = True
-                    log.error(
-                        f'{self.evm_inquirer.chain_name} tokensBalance call failed '
-                        f'for address {address} even with indexer-only chunk size '
-                        f'{self.INDEXER_CHUNK_SIZE}.',
-                    )
-                    continue
-
-                smaller_chunk_size = max(self.INDEXER_CHUNK_SIZE, len(chunk) // 2)
-                log.warning(
-                    f'{self.evm_inquirer.chain_name} tokensBalance chunk too large '
-                    f'for address {address}. Retrying by splitting {len(chunk)} '
-                    f'tokens into chunks of {smaller_chunk_size}.',
-                )
-                smaller_chunks = list(get_chunks(chunk, n=smaller_chunk_size))
-                for item in reversed(smaller_chunks):
-                    chunks_to_process.appendleft((item, use_indexer_only))
+            except ScanSizeError as e:
+                if e.local_split and local_splits < MAX_LOCAL_SPLITS:
+                    local_splits += 1
+                    if end > scan.offset + scan.size:
+                        split_ends.append(scan.offset + scan.size)
+                    split_ends.append(scan.offset + e.retry_size)
+                else:
+                    split_ends.clear()
+                    chunk_size = max(MIN_SCAN_SIZE, e.retry_size)
                 continue
-            except RemoteError as e:
-                had_failures = True
+
+            except RequestTooLargeError:
+                if scan.size > self.INDEXER_CHUNK_SIZE:
+                    chunk_size = max(self.INDEXER_CHUNK_SIZE, scan.size // 2)
+                    continue
+
+                if self.evm_inquirer.indexers_node not in order:
+                    order = [self.evm_inquirer.indexers_node]
+                    if len(scan.exhausted) > exhausted_before:
+                        # The RPC failed even at the floor. Use normal indexer chunks
+                        # for the rest of this address instead of repeating that failure.
+                        call_order = order
+                        split_ends.clear()
+                        chunk_size = self.INDEXER_CHUNK_SIZE
+                    continue
+
                 log.error(
-                    '%s tokensBalance call failed for address %s. Marking detection as failed '
-                    'to avoid overwriting the cached tokens with a partial result. Error: %s',
+                    'Indexer token scan too large for %s on %s',
+                    address, self.evm_inquirer.chain_name,
+                )
+                return TokenChunkQueryResult(balances={}, had_failures=True)
+            except RemoteError as e:
+                log.error(
+                    '%s tokensBalance call failed for address %s. Skipping cache update: %s',
                     self.evm_inquirer.chain_name, address, e,
                 )
-                continue
+                return TokenChunkQueryResult(balances={}, had_failures=True)
 
-            total_token_balances = combine_dicts(total_token_balances, new_token_balances)
+            balances = combine_dicts(balances, new_balances)
+            scan.offset += scan.size
+            if len(scan.exhausted) > exhausted_before:
+                split_ends.clear()
+                chunk_size = initial_size
+            elif split_ends and scan.offset == split_ends[-1]:
+                split_ends.pop()
+            order = call_order
 
-        return TokenChunkQueryResult(balances=total_token_balances, had_failures=had_failures)
+        return TokenChunkQueryResult(balances=balances, had_failures=False)
 
     def _compute_detected_tokens_info(
             self,
@@ -1466,7 +1488,10 @@ class EvmTokens(ABC):  # noqa: B024
         - BadFunctionCallOutput if a local node is used and the contract for the
           token has no code. That means the chain is not synced
         """
-        chunk_size, call_order = self._get_token_detection_chunk_size_call_order()
+        chunk_size, call_order = get_rpc_first_chunk_size_call_order(
+            evm_inquirer=self.evm_inquirer,
+            web3_node_chunk_size=MAX_SCAN_SIZE,
+        )
         tokens_per_address: dict[ChecksumEvmAddress, list[Asset]] = defaultdict(list)
         balances_per_address: DetectedTokenBalancesType = {}
         failed_addresses: set[ChecksumEvmAddress] = set()
