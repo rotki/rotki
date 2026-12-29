@@ -1329,15 +1329,12 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
             tx_hash: EVMTxHash,
             must_exist: bool,
     ) -> dict[str, Any] | None:
-        """Reject removed logs before _query accepts the result, so it can try another node."""
+        """Validate individual spam receipts like batches so _query can try another node."""
         receipt = self._get_transaction_receipt(web3, tx_hash, must_exist)
         if receipt is None:
             return None
 
-        if not isinstance(logs := receipt.get('logs'), list) or any(
-            not isinstance(entry, dict) or entry.get('removed', False) is not False
-            for entry in logs
-        ):
+        if not valid_receipt_logs(receipt.get('logs'), tx_hash.hex()):
             raise RemoteError(
                 f'Invalid or removed log in {self.chain_name} transaction receipt',
                 cause=FailureCause.BAD_DATA,
