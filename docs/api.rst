@@ -18008,7 +18008,8 @@ Historical Balance Queries
     Compares the wallet balance change from the end of the preceding block to the end of the
     requested block with the sum of locally decoded wallet effects, including gas. As in
     historical balance processing, ignored assets are excluded and groups ignored for PnL
-    still affect balances. Wallet events without a transaction reference, including validator
+    still affect balances. An ERC20 comparison counts only the requested contract, even if
+    the token has been upgraded. Wallet events without a transaction reference, including validator
     withdrawals, count when their timestamp matches the block timestamp. Both archive balance
     reads bypass the balance cache.
     Requires premium and an archive node.
