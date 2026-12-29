@@ -33,6 +33,7 @@ from rotkehlchen.history.events.structures.types import (
     HistoryEventSubType,
     HistoryEventType,
 )
+from rotkehlchen.history.streams import is_stream
 from rotkehlchen.tasks.historical_balances import Bucket, get_single_exchange_labels
 from rotkehlchen.types import Timestamp
 
@@ -64,6 +65,8 @@ _INCOME: Final = {
 def _classify(event: HistoryBaseEntry, incoming: bool) -> tuple[str, str, str]:
     """Return category, treatment and blocking problem for a single bucket effect."""
     kind, subtype = event.event_type, event.event_subtype
+    if is_stream(event) and (event.extra_data or {}).get('provisional'):
+        return 'provisional stream', 'review', ''
     if subtype == HistoryEventSubType.FEE:
         return 'fee', 'expense', ''
     if kind in (HistoryEventType.TRADE, HistoryEventType.MULTI_TRADE):

@@ -31,7 +31,7 @@ class InvoiceAllocation:
     currency: str
     amount: FVal
     booked: FVal
-    allocated: FVal
+    allocated: FVal | None
 
 
 def _allocations(report: dict[str, Any]) -> Iterator[InvoiceAllocation]:
@@ -40,12 +40,12 @@ def _allocations(report: dict[str, Any]) -> Iterator[InvoiceAllocation]:
         return
     receipts = {row['ref'] for row in report['journal'] if row['source'] is None}
     for entry in report['settlements']:
-        if entry['ref'] in receipts:
-            yield InvoiceAllocation(
-                entry['ref'], entry['invoice'], entry['date'], entry['currency'].upper(),
-                FVal(entry['amount']), FVal(entry['booked_eur']),
-                FVal(entry.get('allocated_eur', entry['booked_eur'])),
-            )
+        yield InvoiceAllocation(
+            entry['ref'], entry['invoice'], entry['date'], entry['currency'].upper(),
+            FVal(entry['amount']), FVal(entry['booked_eur']),
+            FVal(entry.get('allocated_eur', entry['booked_eur']))
+            if entry['ref'] in receipts else None,
+        )
 
 
 def invoice_conflicts(report: dict[str, Any], checks: list[HistoryCheck]) -> Iterator[str]:
@@ -57,15 +57,21 @@ def invoice_conflicts(report: dict[str, Any], checks: list[HistoryCheck]) -> Ite
     for year in checks:
         for prior in year.allocations:
             invoices[prior.invoice] = prior
-            totals[prior.invoice] = adjust_units(totals.get(prior.invoice, ZERO), prior.allocated)
+            if prior.allocated is not None:
+                totals[prior.invoice] = adjust_units(
+                    totals.get(prior.invoice, ZERO), prior.allocated,
+                )
     for entry in _allocations(report):
         key = entry.invoice
         original = invoices.setdefault(key, entry)
-        totals[key] = adjust_units(totals.get(key, ZERO), entry.allocated)
+        if entry.allocated is not None:
+            totals[key] = adjust_units(totals.get(key, ZERO), entry.allocated)
         if (
             (entry.date, entry.currency, entry.amount, entry.booked) !=
             (original.date, original.currency, original.amount, original.booked) or
-            entry.allocated <= ZERO or totals[key] > entry.booked
+            (entry.allocated is not None and (
+                entry.allocated <= ZERO or totals[key] > entry.booked
+            ))
         ):
             yield entry.ref
 

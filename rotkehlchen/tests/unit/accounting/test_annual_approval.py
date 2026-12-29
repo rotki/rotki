@@ -30,6 +30,8 @@ from rotkehlchen.tests.unit.accounting.test_annual_continuity import (
 )
 from rotkehlchen.tests.unit.accounting.test_annual_history import TEST_ADDR1, _event, _store
 from rotkehlchen.tests.unit.accounting.test_annual_kusama import _HASH, _entry
+from rotkehlchen.tests.unit.accounting.test_superfluid import _flow, _index, _replay, _setup
+from rotkehlchen.tests.utils.ethereum import TEST_ADDR2
 from rotkehlchen.tests.utils.factories import make_evm_tx_hash
 from rotkehlchen.types import BTCTxId, TimestampMS
 
@@ -408,3 +410,80 @@ def test_invoice_allocation_across_years(database: DBHandler) -> None:
     _blocked(database, 'allocations', **args, settlements=[third | {'allocated_eur': '750.01'}])
     child = _approve(database, **args, settlements=[third | {'allocated_eur': '750'}])
     assert child['report']['settlements'][0]['difference'] == '1250'
+
+
+@pytest.mark.parametrize('arbitrum_one_accounts', [[TEST_ADDR2]])
+def test_provisional_stream_needs_review(database: DBHandler) -> None:
+    token = _setup(database, synthetic=True)
+    start, opening = _flow(token, 1700000000, '1')
+    _store(database, start)
+    _index(database, TEST_ADDR2, [
+        opening, {'block': 1700000100, 'timestamp': 1700000100, 'logs': []},
+    ])
+    _replay(database)
+    prices = [_quote(1700000100, '2', token.identifier)]
+    draft = _draft(database, year=2023, prices=prices)
+    row, = draft['report']['journal']
+    assert row['treatment'] == 'review' and draft['total_pnl'] == '0'
+    assert draft['report']['positions'][0]['amount'] == '100'
+    with pytest.raises(AnnualCloseConflict, match='blocking'):
+        approve_revision(database, draft['identifier'])
+    assert _approve(database, year=2023, prices=prices, overrides=[{
+        'ref': row['ref'], 'treatment': 'neutral', 'reason': 'Unsettled stream',
+    }])['total_pnl'] == '0'
+
+
+@pytest.mark.parametrize('transfer_first', [True, False])
+def test_replacement_transfer_duplicate_debit(database: DBHandler, transfer_first: bool) -> None:
+    identifier, = _store(database, _event('grant', subtype=HistoryEventSubType.GRANT))
+    transfer = f'1,ethereum,{TEST_ADDR2},,ETH,1,transfer,,move,transfer,fix,ethereum,{TEST_ADDR1},'
+    expense = f'1,ethereum,{TEST_ADDR2},,ETH,1,out,,fee,expense,fee,,,'
+    rows = (transfer, expense) if transfer_first else (expense, transfer)
+    inputs: dict[str, Any] = {
+        **_opening(2, address=TEST_ADDR2),
+        'overrides': [{
+            'ref': f'grant:0:{identifier}', 'reason': 'Replaced', 'treatment': 'exclude',
+        }],
+        'adjustments_csv': f'{_HEADER},to_location,to_address,additional\n{rows[0]}\n{rows[1]}',
+    }
+    _blocked(database, 'duplicates', **inputs)
+    if transfer_first:
+        inputs['adjustments_csv'] += 'true'
+        assert _approve(database, **inputs)['total_pnl'] == '-1000'
+
+
+def test_fee_checks_invoice_identity_without_consuming_allocation(database: DBHandler) -> None:
+    receipt, fee = _store(
+        database, _event('in', subtype=HistoryEventSubType.PAYMENT),
+        _event('out', HistoryEventType.SPEND, HistoryEventSubType.FEE, at=31536001000),
+    )
+    invoice = {
+        'invoice': 'X', 'date': '1970-01-01', 'currency': 'EUR', 'amount': '1000',
+        'booked_eur': '1000', 'fee_booked': False, 'ref': f'in:0:{receipt}',
+    }
+    parent = _approve(database, prices=[_quote(1, '1000')], settlements=[invoice])
+    outgoing = invoice | {'ref': f'out:0:{fee}', 'fee_booked': True}
+    inputs = {'year': 1971, 'parent_id': parent['identifier'], 'prices': [_quote(31536001)]}
+    _blocked(database, 'invoice', **inputs, settlements=[outgoing | {'currency': 'USD'}])
+    _approve(database, **inputs, settlements=[outgoing])
+
+
+def test_unused_ignored_mapping(database: DBHandler) -> None:
+    with database.user_write() as cursor:
+        database.add_to_ignored_assets(write_cursor=cursor, asset=A_WETH)
+    parent = _approve(
+        database, **_opening(1), mappings=[{'asset': A_WETH.identifier, 'pool': 'ETH'}],
+    )
+    assert parent['report']['opening_assets'] == ['ETH']
+    _approve(database, year=1971, parent_id=parent['identifier'])
+
+
+def test_duplicate_transfer_has_one_issue(database: DBHandler) -> None:
+    row = f'1,ethereum,{TEST_ADDR1},,ETH,1,transfer,,move,transfer,fix,ethereum,{TEST_ADDR2}'
+    draft = _draft(
+        database, **_opening(2), adjustments_csv=(
+            f'{_HEADER},to_location,to_address\n{row}\n{row.replace("fix", "duplicate")}'
+        ),
+    )
+    issue, = draft['report']['issues']
+    assert issue['blocking'] and 'Correction duplicates' in issue['message']

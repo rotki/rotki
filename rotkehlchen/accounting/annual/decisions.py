@@ -48,8 +48,8 @@ class Decisions:
     def resolve(self, leg: Movement) -> dict[str, str] | None:
         if (override := self.overrides.pop(leg.ref, None)) is not None:
             return override
-        if leg.generated_profit:
-            return None  # Only an event-specific decision can verify the opening principal.
+        if leg.generated_profit or leg.category == 'provisional stream':
+            return None  # Synthetic balances need an event-specific decision.
         matches = [
             rule for rule in self.rules if (
                 rule['category'].casefold() == leg.category.casefold() and

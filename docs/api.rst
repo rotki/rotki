@@ -14794,6 +14794,7 @@ asynchronous tasks.
    years. Opening CSVs alone cannot establish a future arrival. Validator
    consolidations transfer the booked principal to the destination validator.
    An excluded consolidation needs a reason and transfers no principal.
+   Provisional stream accruals at the sync cutoff require an individual decision.
    Generated profit adjustments require an explicit decision for each entry.
    Check these against opening principal before recognizing income. Review
    refunds explicitly, including whether they reverse a booked expense.
@@ -14976,7 +14977,7 @@ asynchronous tasks.
    Bank rows include a fingerprint of the bank transaction metadata in that
    evidence. A changed payer requires a new invoice review. Approval also checks
    the linked history again.
-   Recalculate drafts that predate ``history_version`` 8 or whose same-year
+   Recalculate drafts that predate ``history_version`` 9 or whose same-year
    approval has changed. Each linked opening must
    still reference the highest approved ID for its year. If a prior year changes,
    recalculate the affected years in order, starting with the first one that used

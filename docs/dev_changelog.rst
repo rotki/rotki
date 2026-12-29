@@ -310,7 +310,12 @@ and extrinsic outcomes fail preview. Payment CSV clients should place links
 with query strings or fragments last in the cell. The remainder of the cell
 after ``?`` or ``#`` is private URL metadata.
 
-Recalculate drafts created before ``history_version`` 8 or before an intervening
+Provisional streams require individual review. Both endpoints of manual transfers
+are checked for duplicate postings. Outgoing settlements must match the invoice
+details but do not consume its receivable balance. Unused mappings no longer
+block an unpooled close when the mapped asset is ignored.
+
+Recalculate drafts created before ``history_version`` 9 or before an intervening
 same-year approval. Approval retries concurrent writes outside the writer
 and returns HTTP 409 after three unstable attempts. Disabling annual close
 revokes pending downloads and task outcomes even after re-enabling it.

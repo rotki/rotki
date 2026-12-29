@@ -158,7 +158,22 @@ def correction_conflicts(
         if leg.ref in excluded:
             continue
         anchor = leg.matched_ref
-        groups = [matches[key] for key in effects(leg) if matches[key]]
+        groups: list[dict[str, None]] = []
+        matched = False
+        for key in effects(leg):
+            if group := matches[key]:
+                groups.append(group)
+                continue
+            prior = posted.setdefault(key, leg.ref)
+            if prior != leg.ref:
+                if not matched and not leg.additional:
+                    yield leg.ref, (
+                        f'Correction duplicates {prior}. Remove it or confirm a separate '
+                        'posting with additional=true.'
+                    )
+                matched = True
+            elif leg.source is None and matches_split(leg, key[1], split_credits):
+                matched = True
         if leg.ref in imported:
             groups.append({imported[leg.ref]: None})
         if groups:
@@ -180,19 +195,6 @@ def correction_conflicts(
                 )
             continue
 
-        matched = False
-        for key in effects(leg):
-            prior = posted.setdefault(key, leg.ref)
-            if prior != leg.ref or (
-                leg.source is None and matches_split(leg, key[1], split_credits)
-            ):
-                matched = True
-            if prior != leg.ref and not leg.additional:
-                yield leg.ref, (
-                    f'Correction duplicates {prior}. Remove it or confirm a separate '
-                    'posting with additional=true.'
-                )
-                break
         if leg.additional and not matched:
             raise InputError('An additional posting needs a matching entry.')
 

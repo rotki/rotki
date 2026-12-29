@@ -37,7 +37,7 @@ if TYPE_CHECKING:
     from rotkehlchen.tasks.historical_balances import Bucket
 
 
-HISTORY_VERSION: Final = 8
+HISTORY_VERSION: Final = 9
 
 
 class _PendingSwap(NamedTuple):
@@ -936,7 +936,12 @@ def calculate(
         principal_protocols=frozenset(inputs.get('principal_protocols', [])),
     ))
     pools = {opening.pool(bucket.asset) for bucket in opening.positions}
-    assets = pools | {asset for asset, pool in opening.pools.items() if pool in pools}
+    assets = pools | {bucket.asset for bucket in opening.positions}
+    # A pooled rollover no longer identifies which native assets contributed to each balance.
+    if opening.pooled_export is not False or (
+        previous and previous.get('pool_custody') and 'opening_change_reason' not in inputs
+    ):
+        assets.update(asset for asset, pool in opening.pools.items() if pool in pools)
     assets.update(asset for asset, _ in opening.receipts.values())
     for asset in sorted(assets & ignored):
         opening.discrepancies.append(
@@ -952,9 +957,9 @@ def calculate(
         ignored_assets=ignored,
     )
     closing_pools = {row['pool'] for row in report['positions']}
-    closing = closing_pools | {
-        asset for asset, pool in opening.pools.items() if pool in closing_pools
-    }
+    closing = closing_pools | {row['asset'] for row in report['positions']}
+    if report['pool_custody']:
+        closing.update(asset for asset, pool in opening.pools.items() if pool in closing_pools)
     closing.update(row['receipt_asset'] for row in report['positions'] if 'receipt_asset' in row)
     for asset in sorted((closing - assets) & ignored):
         report['issues'].append({
