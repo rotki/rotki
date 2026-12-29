@@ -17498,6 +17498,7 @@ restored. Retry after processing finishes.
 
       :resjson bool processing_required: Whether historical events exist but need processing.
       :resjson list entries: (Only present when data is available) Records with ``location``, ``location_label``, ``protocol``, ``asset``, ``amount`` and ``is_liability`` (``true`` for liability tokens such as Aave v3/Spark debt tokens; ``false`` for other assets and for unknown asset identifiers).
+      :resjson bool has_history: Present and true when processed history exists but the portfolio has closed. In this case ``entries`` is an empty list.
       :resjson bool stale: Whether edits may have invalidated the current balances. A stale result can omit entries until processing finishes.
       :statuscode 200: Current derived historical balances returned
       :statuscode 400: Malformed query
@@ -17864,8 +17865,29 @@ restored. Retry after processing finishes.
 
       Retrieves daily asset balances within a specified time range.
 
-      Balances are aggregated per day, with timestamps normalized to midnight UTC.
-      For queries within a single day, one entry is returned for that day.
+      Each timestamp represents a UTC day at midnight. The corresponding balances
+      include events through the end of that day or the end of the range, whichever
+      comes first. The first day includes balances carried into the range. Ignored
+      assets are excluded.
+
+      By default, each day with activity has a full balance map. With
+      ``changes_only: true``, the first map gives the opening day's closing balances.
+      Subsequent maps contain only assets whose total changed, with their new absolute
+      amounts. Carry other balances forward across omitted assets and days. A value
+      of ``"0"`` closes a holding. An empty opening map means all prior holdings
+      were closed. If the range ends before the first processed event, the response
+      omits ``times`` and ``values``.
+
+      Changes-only queries also exclude spam tokens and NFT collectibles. Liquidity
+      positions represented by NFTs remain included. The same filters apply to
+      ``processing_stops``.
+
+      Subtract holdings listed in ``liability_assets`` instead of adding them. For
+      loans without debt tokens, subtract the separate ``debts`` amounts from the
+      corresponding asset balances. A loan can remain outstanding after its proceeds
+      have been spent. A settlement from collateral can change debt without changing
+      the wallet balance. Debt reflects processed events and may omit interest
+      accrued between events.
 
       .. note::
           Returns raw asset balances. Price conversion and net value calculation
@@ -17881,11 +17903,13 @@ restored. Retry after processing finishes.
 
           {
             "from_timestamp": 1672531200,
-            "to_timestamp": 1675209600
+            "to_timestamp": 1675209600,
+            "changes_only": true
           }
 
-        :reqjsonarr integer from_timestamp: The start timestamp of the query range
-        :reqjsonarr integer to_timestamp: The end timestamp of the query range
+        :reqjson integer from_timestamp: Optional first second of the range. Defaults to 0.
+        :reqjson integer to_timestamp: Optional last second of the range, inclusive. Defaults to now.
+        :reqjson boolean changes_only: Return only changes after the first balance map. Defaults to false.
 
       **Example Response:**
 
@@ -17897,18 +17921,25 @@ restored. Retry after processing finishes.
           {
             "message": "",
             "result": {
+              "liability_assets": [],
               "processing_required": false,
+              "processing_stops": 0,
+              "stale": false,
               "times": [1672531200, 1673308800, 1674518400],
               "values": [
-                {"BTC": "2.0", "ETH": "10.0", "EUR": "20000"},
-                {"BTC": "2.2", "ETH": "10.0", "EUR": "16800"},
-                {"BTC": "1.7", "ETH": "9.8", "EUR": "17040"}
+                {"BTC": "2", "ETH": "10"},
+                {"BTC": "0", "ETH": "0"},
+                {"ETH": "3"}
               ]
             },
             "status_code": 200
           }
 
-        :resjson bool processing_required: True if events exist but haven't been processed yet. False otherwise.
+        :resjson list[object] debts: Optional outstanding loan amounts by asset, aligned with ``times``. In changes-only mode carry them forward independently of ``values`` until replaced or zeroed.
+        :resjson list[string] liability_assets: Debt token identifiers whose values should be subtracted from the total.
+        :resjson bool processing_required: True when processing is incomplete or relevant events are missing balance metrics.
+        :resjson integer processing_stops: Number of visible balance buckets where processing stopped on or before the end of the range. These balances may be incomplete.
+        :resjson bool stale: True when changes affecting the range have invalidated the processed balances.
         :resjson list[integer] times: Timestamps (day start) at which balances were calculated. Only present when data is available.
         :resjson list[object] values: Asset balances at each corresponding timestamp. Each object maps asset identifiers to their balance amounts. Only present when data is available.
         :statuscode 200: Historical balances returned

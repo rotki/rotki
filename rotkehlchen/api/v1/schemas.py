@@ -5520,6 +5520,14 @@ class HistoricalBalanceAssetsSchema(Schema):
         }
 
 
+class HistoricalNetValueSchema(TimestampRangeSchema):
+    changes_only = fields.Boolean(load_default=False)
+
+    @validates_schema
+    def validate_timestamp_bounds(self, data: dict[str, Any], **_kwargs: Any) -> None:
+        _validate_ms_timestamp_bounds(data, inclusive_end_second=True)
+
+
 class HistoricalPricesPerAssetSchema(AsyncQueryArgumentSchema, TimestampRangeSchema):
     interval = fields.Integer(
         strict=True,

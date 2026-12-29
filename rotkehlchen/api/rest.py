@@ -4703,6 +4703,7 @@ class RestAPI:
             self,
             filter_query: HistoricalBalancesFilterQuery,
             group_by_account: bool = False,
+            include_closed: bool = False,
     ) -> ApiResult:
         """Query historical balances for all assets at a given timestamp
         by processing historical events
@@ -4722,7 +4723,7 @@ class RestAPI:
             'processing_required': processing_required,
             'stale': stale,
         })
-        if balances is None:
+        if balances is None or (include_closed is False and len(balances) == 0):
             if group_by_account is True and processing_required is False and stale is False:
                 return FailResult(
                     'No historical data found',
@@ -4730,6 +4731,8 @@ class RestAPI:
                     FailureCause.NOT_FOUND,
                 )
         elif group_by_account is True:
+            if len(balances) == 0:
+                result['has_history'] = True
             result['entries'] = [
                 {
                     'location': entry.location,
@@ -5001,26 +5004,33 @@ class RestAPI:
             self,
             from_timestamp: Timestamp,
             to_timestamp: Timestamp,
+            changes_only: bool,
     ) -> Response:
-        """Gets daily asset balances within a given time range.
-
-        The processing_required flag indicates whether unprocessed events exist.
-        Balance data is None when no processed data is available in the range.
-        """
-        processing_required, data = HistoricalBalancesManager(
+        """Get daily balances and processing status within a given time range."""
+        data = HistoricalBalancesManager(
             db=self.rotkehlchen.data.db,
         ).get_historical_netvalue(
             from_ts=from_timestamp,
             to_ts=to_timestamp,
+            changes_only=changes_only,
         )
 
-        result: dict[str, Any] = PreSerializedDict({'processing_required': processing_required})
-        if data is not None:
-            times, balances = data
-            result['times'] = times
+        result: dict[str, Any] = PreSerializedDict({
+            'liability_assets': data.liability_assets,
+            'processing_required': data.processing_required,
+            'processing_stops': data.processing_stops,
+            'stale': data.stale,
+        })
+        if data.balances:
+            result['times'] = list(data.balances)
+            if data.debts:
+                result['debts'] = [
+                    {asset: str(amount) for asset, amount in data.debts.get(day, {}).items()}
+                    for day in data.balances
+                ]
             result['values'] = [
                 {asset_id: str(amount) for asset_id, amount in day_balances.items()}
-                for day_balances in balances
+                for day_balances in data.balances.values()
             ]
 
         return api_response(OkResult(result))

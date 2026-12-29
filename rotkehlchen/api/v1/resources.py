@@ -135,6 +135,7 @@ from rotkehlchen.api.v1.schemas import (
     HistoricalBalanceReconciliationSchema,
     HistoricalBalancesAtEventsSchema,
     HistoricalBalanceSeriesSchema,
+    HistoricalNetValueSchema,
     HistoricalPerAssetBalanceSchema,
     HistoricalPriceDeleteSchema,
     HistoricalPricesPerAssetSchema,
@@ -4395,6 +4396,7 @@ class CurrentHistoricalBalanceResource(BaseMethodView):
         return self.rest_api.get_historical_balance(
             filter_query=filter_query,
             group_by_account=group_by_account,
+            include_closed=True,
             async_query=async_query,
         )
 
@@ -4469,14 +4471,20 @@ class HistoricalAssetAmountsResource(BaseMethodView):
 
 class HistoricalNetValueResource(BaseMethodView):
 
-    post_schema = TimestampRangeSchema()
+    post_schema = HistoricalNetValueSchema()
 
     @require_premium_user(active_check=False)
     @use_kwargs(post_schema, location='json')
-    def post(self, from_timestamp: Timestamp, to_timestamp: Timestamp) -> Response:
+    def post(
+            self,
+            from_timestamp: Timestamp,
+            to_timestamp: Timestamp,
+            changes_only: bool,
+    ) -> Response:
         return self.rest_api.get_historical_netvalue(
             from_timestamp=from_timestamp,
             to_timestamp=to_timestamp,
+            changes_only=changes_only,
         )
 
 

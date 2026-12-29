@@ -4192,6 +4192,42 @@ class DBHandler:
 
         return credentials
 
+    def get_netvalue_exclusions(
+            self,
+            cursor: DBCursor,
+            include_nfts: bool,
+            extra_ids: Collection[str] = (),
+    ) -> tuple[str, tuple[str, ...]]:
+        """Build the asset exclusion subquery shared by snapshot and event net value."""
+        # Balances can have the token of an NFT instead of the identifier that was ignored.
+        excluded_ids = self.get_tokens_of_nfts(
+            cursor=cursor,
+            nft_ids=self.get_ignored_asset_ids(cursor, only_nfts=True),
+        )
+        excluded_ids.update(extra_ids)
+        excluded_query = (
+            "SELECT value FROM multisettings WHERE name='ignored_asset' "
+            'UNION SELECT value FROM json_each(?)'
+        )
+        bindings: tuple[str, ...] = (json.dumps(list(excluded_ids)),)
+        if not include_nfts:
+            # Keep the potentially large set of collectibles in SQLite. Compare only the
+            # prefix through the separator after the 42-character contract address, either
+            # _nft_<address>_ or eip155:<chain>/erc721:<address>/.
+            excluded_query += (
+                ' UNION SELECT identifier FROM assets WHERE '
+                '(identifier GLOB ? OR identifier GLOB ? OR identifier GLOB ? '
+                'OR identifier GLOB ?) AND substr(identifier, 1, '
+                f'CASE WHEN identifier GLOB ? THEN {len(NFT_DIRECTIVE) + 43} '
+                f"ELSE instr(identifier, '/') + {len('erc721:') + 43} END) "
+                'COLLATE NOCASE NOT IN (SELECT value FROM json_each(?))'
+            )
+            bindings += (
+                f'{NFT_DIRECTIVE}*', 'eip155:*/erc721:*', 'eip155:*/erc1155:*',
+                'solana/nft:*', f'{NFT_DIRECTIVE}*', json.dumps(POSITION_PREFIXES),
+            )
+        return excluded_query, bindings
+
     def get_netvalue_data(
             self,
             from_ts: Timestamp,
@@ -4209,33 +4245,7 @@ class DBHandler:
         """
         with self.conn.read_ctx() as cursor:
             excluded_values: defaultdict[Timestamp, FVal] = defaultdict(FVal)
-            # A snapshot can have the token of an NFT instead of the identifier that was ignored.
-            excluded_ids = self.get_tokens_of_nfts(
-                cursor=cursor,
-                nft_ids=self.get_ignored_asset_ids(cursor, only_nfts=True),
-            )
-            excluded_query = (
-                "SELECT value FROM multisettings WHERE name='ignored_asset' "
-                'UNION SELECT value FROM json_each(?)'
-            )
-            bindings: tuple[Timestamp | str, ...] = (from_ts, json.dumps(list(excluded_ids)))
-            if not include_nfts:
-                # Keep the potentially large set of collectibles in SQLite. Compare only the
-                # prefix through the separator after the 42-character contract address, either
-                # _nft_<address>_ or eip155:<chain>/erc721:<address>/.
-                excluded_query += (
-                    ' UNION SELECT identifier FROM assets WHERE '
-                    '(identifier GLOB ? OR identifier GLOB ? OR identifier GLOB ? '
-                    'OR identifier GLOB ?) AND substr(identifier, 1, '
-                    f'CASE WHEN identifier GLOB ? THEN {len(NFT_DIRECTIVE) + 43} '
-                    f"ELSE instr(identifier, '/') + {len('erc721:') + 43} END) "
-                    'COLLATE NOCASE NOT IN (SELECT value FROM json_each(?))'
-                )
-                bindings += (
-                    f'{NFT_DIRECTIVE}*', 'eip155:*/erc721:*', 'eip155:*/erc1155:*',
-                    'solana/nft:*', f'{NFT_DIRECTIVE}*', json.dumps(POSITION_PREFIXES),
-                )
-
+            excluded_query, bindings = self.get_netvalue_exclusions(cursor, include_nfts)
             query = (
                 'SELECT timestamp, category, group_concat(usd_value) FROM timed_balances '
                 f'WHERE timestamp >= ? AND currency IN ({excluded_query}) '
@@ -4243,7 +4253,7 @@ class DBHandler:
             )
 
             asset_category = BalanceType.ASSET.serialize_for_db()  # pylint: disable=no-member
-            for timestamp, category, usd_values in cursor.execute(query, bindings):
+            for timestamp, category, usd_values in cursor.execute(query, (from_ts, *bindings)):
                 # FVal strings never contain commas. As with SUM, an imported NaN or
                 # Infinity must not turn a whole snapshot into a non-finite value.
                 values = map(Decimal, usd_values.split(','))

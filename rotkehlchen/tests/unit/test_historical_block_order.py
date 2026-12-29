@@ -97,9 +97,10 @@ def test_balance_block_order(database: DBHandler, stop: bool, sequence: int) -> 
             processing, series = manager.get_balance_series(query)
             assert processing is False and series is not None and len(series) == 1
             assert series[0].values == ([FVal(2)] if stop else [FVal(2), FVal(1)])
-            processing, values = manager.get_historical_netvalue(_TIME, _TIME)
-            assert processing is False and values is not None
-            assert values[1] == [{A_ETH.identifier: closing}]
+            result = manager.get_historical_netvalue(_TIME, _TIME)
+            assert result.processing_required is False
+            assert result.processing_stops == int(stop)
+            assert list(result.balances.values()) == [{A_ETH.identifier: closing}]
             trace = trace_bucket(
                 database, Bucket(LOCATION_ARBITRUM_ONE, TEST_ADDR1, None, A_ETH.identifier),
             )
