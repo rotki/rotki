@@ -181,8 +181,9 @@ describe('useBackendManagement', () => {
     await setupBackend();
     await resetSessionBackend();
 
-    expect(mockConnect).toHaveBeenCalledExactlyOnceWith(url || undefined);
-    expect(mockRestartBackend).not.toHaveBeenCalled();
+    expect(mockConnect).toHaveBeenCalledOnce();
+    expect(mockConnect.mock.calls[0][0]).toBe(url || undefined);
+    expect(mockRestartBackend).toHaveBeenCalledTimes(url ? 0 : 1);
   });
 
   describe('forceRestart intent', () => {

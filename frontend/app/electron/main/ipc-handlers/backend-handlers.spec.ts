@@ -19,6 +19,27 @@ describe('backendHandlers', () => {
     expect(restartSubprocesses).toHaveBeenCalledWith({ logFromOtherModules: true });
   });
 
+  it('should start a missing backend on recovery and join a pending or completed startup', async () => {
+    let resolve: () => void = () => {};
+    const promise = new Promise<void>((complete) => {
+      resolve = complete;
+    });
+    const restartSubprocesses = vi.fn(async (): Promise<void> => promise);
+    const handlers = new BackendHandlers(makeLogger());
+    handlers.initialize({ restartSubprocesses, sendIpcMessage: vi.fn() });
+
+    const first = handlers.restartBackend({}, true);
+    const replacement = handlers.restartBackend({}, true);
+    resolve();
+    expect(await first).toBe(true);
+    expect(await replacement).toBe(true);
+    expect(await handlers.restartBackend({}, true)).toBe(true);
+    expect(restartSubprocesses).toHaveBeenCalledOnce();
+
+    await handlers.restartBackend({});
+    expect(restartSubprocesses).toHaveBeenCalledTimes(2);
+  });
+
   it('should report failure when restartSubprocesses throws', async () => {
     const restartSubprocesses = vi.fn(async (): Promise<void> => {
       throw new Error('boom');
