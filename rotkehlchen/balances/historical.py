@@ -1,5 +1,6 @@
 import logging
 from collections import defaultdict
+from contextlib import nullcontext
 from itertools import groupby
 from operator import itemgetter
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
@@ -186,7 +187,7 @@ class HistoricalBalancesManager:
         filter_str, filter_bindings = filter_query.prepare()
         entries: list[HistoricalBalanceEntry] = []
         totals: dict[Asset, FVal] = {}
-        with self.db.conn.read_ctx() as cursor:
+        with self.db.conn.read_snapshot_ctx() as cursor:
             for location, label, protocol, asset_id, value, _, _ in latest_balance_metrics(
                 cursor,
                 f"{filter_str} AND asset NOT IN ("
@@ -207,13 +208,16 @@ class HistoricalBalancesManager:
                 else:
                     totals[asset] = totals.get(asset, ZERO) + amount
 
+            processing_required = self._has_unprocessed_events(
+                cursor=cursor,
+                where_clause=filter_query.unprocessed_where_clause,
+                bindings=filter_query.unprocessed_bindings,
+            )
+
         data = entries if group_by_account else {
             asset: amount for asset, amount in totals.items() if amount > ZERO
         }
-        return self._has_unprocessed_events(
-            where_clause=filter_query.unprocessed_where_clause,
-            bindings=filter_query.unprocessed_bindings,
-        ), data or None
+        return processing_required, data or None
 
     def get_balance_series(
             self,
@@ -232,7 +236,7 @@ class HistoricalBalancesManager:
         current_key: tuple[LocationIdentifier, str, str | None, Asset] | None = None
         times: list[Timestamp] = []
         values: list[FVal] = []
-        with self.db.conn.read_ctx() as cursor:
+        with self.db.conn.read_snapshot_ctx() as cursor:
             cursor.execute(
                 f"""SELECT location, location_label, protocol, asset, timestamp, metric_value
                 FROM event_metrics em
@@ -276,10 +280,11 @@ class HistoricalBalancesManager:
                     values=values,
                 ))
 
-        return self._has_unprocessed_events(
-            where_clause=filter_query.unprocessed_where_clause,
-            bindings=filter_query.unprocessed_bindings,
-        ), entries or None
+            return self._has_unprocessed_events(
+                cursor=cursor,
+                where_clause=filter_query.unprocessed_where_clause,
+                bindings=filter_query.unprocessed_bindings,
+            ), entries or None
 
     def get_held_assets(
             self,
@@ -297,7 +302,7 @@ class HistoricalBalancesManager:
         ignored_filter = '' if include_ignored else (
             "AND asset NOT IN (SELECT value FROM multisettings WHERE name='ignored_asset')"
         )
-        with self.db.conn.read_ctx() as cursor:
+        with self.db.conn.read_snapshot_ctx() as cursor:
             assets = [row[0] for row in cursor.execute(
                 f"""SELECT DISTINCT asset FROM event_metrics em
                 WHERE metric_key = ? {filter_str} {ignored_filter}
@@ -307,10 +312,11 @@ class HistoricalBalancesManager:
                 [EventMetricKey.BALANCE.serialize(), *filter_bindings],
             )]
 
-        return self._has_unprocessed_events(
-            where_clause=filter_query.unprocessed_where_clause,
-            bindings=filter_query.unprocessed_bindings,
-        ), assets
+            return self._has_unprocessed_events(
+                cursor=cursor,
+                where_clause=filter_query.unprocessed_where_clause,
+                bindings=filter_query.unprocessed_bindings,
+            ), assets
 
     def get_balances_at_events(
             self,
@@ -331,7 +337,7 @@ class HistoricalBalancesManager:
         balances: dict[int, list[HistoricalBalanceEntry]] = {
             identifier: [] for identifier in event_identifiers
         }
-        with self.db.conn.read_ctx() as cursor:
+        with self.db.conn.read_snapshot_ctx() as cursor:
             events = cursor.execute(
                 f'SELECT he.identifier, he.location_label, he.asset, he.timestamp, '
                 f'{BALANCE_REPLAY_SEQUENCE} FROM history_events he '
@@ -403,13 +409,16 @@ class HistoricalBalancesManager:
                 requested=requested,
                 bindings=bindings,
             )
-            stale, last_processing_ts = self.db.get_static_caches(
+            stale, last_processing_ts, incomplete = self.db.get_static_caches(
                 cursor=cursor,
                 names=(
                     DBCacheStatic.STALE_BALANCES_FROM_TS,
                     DBCacheStatic.LAST_HISTORICAL_BALANCE_PROCESSING_TS,
+                    DBCacheStatic.INCOMPLETE_BALANCE_METRICS,
                 ),
             )
+            if incomplete is not None:
+                return set(balances), balances, stops
             if last_processing_ts is None:
                 unprocessed_from_ts = 0
             elif stale is None:
@@ -1052,34 +1061,43 @@ class HistoricalBalancesManager:
                     buckets[key] = balance
                 snapshots[ts_ms_to_sec(TimestampMS(day))] = running.copy()
 
+            processing_required = self._has_unprocessed_events(
+                cursor=cursor,
+                where_clause='timestamp <= ?',
+                bindings=[to_ts_ms],
+            )
         data = (list(snapshots), list(snapshots.values())) if snapshots else None
-        return self._has_unprocessed_events(
-            where_clause='timestamp <= ?',
-            bindings=[to_ts_ms],
-        ), data
+        return processing_required, data
 
     def _has_unprocessed_events(
             self,
             where_clause: str,
             bindings: Sequence[str | TimestampMS],
+            cursor: DBCursor | None = None,
     ) -> bool:
         """Return True if events that should have metrics are missing them.
 
-        Uses the stale marker to determine which events need checking:
+        A rebuild replaces the old metrics in batches. Until it also finalizes the stops,
+        even a previously processed history without edits can have missing balances.
+
+        Otherwise use the stale marker to determine which events need checking:
         - If processing never ran: check all events matching where_clause, whether or not a
           stale marker exists
         - If processing ran and stale marker is None: all events were evaluated (including
           negative balance skips)
         - If processing ran and stale marker exists: only check events >= stale_event_ts
         """
-        with self.db.conn.read_ctx() as cursor:
-            stale_value, last_processing_ts = self.db.get_static_caches(
-                cursor=cursor,
+        with self.db.conn.read_ctx() if cursor is None else nullcontext(cursor) as read_cursor:
+            stale_value, last_processing_ts, incomplete = self.db.get_static_caches(
+                cursor=read_cursor,
                 names=(
                     DBCacheStatic.STALE_BALANCES_FROM_TS,
                     DBCacheStatic.LAST_HISTORICAL_BALANCE_PROCESSING_TS,
+                    DBCacheStatic.INCOMPLETE_BALANCE_METRICS,
                 ),
             )
+            if incomplete is not None:
+                return True
             if last_processing_ts is not None:  # events before stale_event_ts were already evaluated  # noqa: E501
                 if stale_value is None:
                     return False
@@ -1087,7 +1105,7 @@ class HistoricalBalancesManager:
                 where_clause = f'({where_clause}) AND he.timestamp >= {stale_value}'
 
             exclusions = ' OR '.join(['(he.type = ? AND he.subtype = ?)'] * len(self._neutral_balance_tracking_pairs))  # noqa: E501
-            return cursor.execute(
+            return read_cursor.execute(
                 f"""SELECT 1 FROM history_events he
                 WHERE {where_clause} AND he.ignored = 0 AND NOT ({exclusions})
                 AND NOT EXISTS (
