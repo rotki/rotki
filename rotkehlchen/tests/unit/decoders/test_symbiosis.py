@@ -125,7 +125,7 @@ def test_symbiosis_constants_and_deployments() -> None:
     assert icon_path.is_file()
 
 
-@pytest.mark.vcr(filter_query_parameters=['apikey'])
+@pytest.mark.vcr(match_on=['etherscan_matcher', 'rpc_body_matcher'])
 @pytest.mark.parametrize('ethereum_manager_connect_at_start', [ETH_PUBLIC_NODE])
 @pytest.mark.parametrize('ethereum_accounts', [[ETH_BTC_USER]])
 @pytest.mark.parametrize('use_clean_caching_directory', [True])
@@ -177,7 +177,7 @@ def test_symbiosis_eth_to_btc_bridge(
     ]
 
 
-@pytest.mark.vcr(filter_query_parameters=['apikey'])
+@pytest.mark.vcr(match_on=['etherscan_matcher', 'rpc_body_matcher'])
 @pytest.mark.parametrize('arbitrum_one_manager_connect_at_start', [ARB_PUBLIC_NODE])
 @pytest.mark.parametrize('ethereum_manager_connect_at_start', [ETH_PUBLIC_NODE])
 @pytest.mark.parametrize('arbitrum_one_accounts', [[ARB_ETH_NATIVE_SENDER]])
@@ -282,7 +282,7 @@ def test_symbiosis_arbitrum_to_ethereum_native_eth_and_bridge_match(
     )
 
 
-@pytest.mark.vcr(filter_query_parameters=['apikey'])
+@pytest.mark.vcr(match_on=['etherscan_matcher', 'rpc_body_matcher'])
 @pytest.mark.parametrize('arbitrum_one_manager_connect_at_start', [ARB_PUBLIC_NODE])
 @pytest.mark.parametrize('ethereum_manager_connect_at_start', [ETH_PUBLIC_NODE])
 @pytest.mark.parametrize('arbitrum_one_accounts', [[ARB_ETH_USDC_USER]])
@@ -386,7 +386,7 @@ def test_symbiosis_arbitrum_to_ethereum_usdc_swap_and_bridge_match(
     )
 
 
-@pytest.mark.vcr(filter_query_parameters=['apikey'])
+@pytest.mark.vcr(match_on=['etherscan_matcher', 'rpc_body_matcher'])
 @pytest.mark.parametrize('ethereum_manager_connect_at_start', [ETH_PUBLIC_NODE])
 @pytest.mark.parametrize('ethereum_accounts', [[LEGACY_SCHAIN_USER]])
 @pytest.mark.parametrize('use_clean_caching_directory', [True])
@@ -439,7 +439,7 @@ def test_symbiosis_legacy_schain_destination_resolution(
     ]
 
 
-@pytest.mark.vcr(filter_query_parameters=['apikey'])
+@pytest.mark.vcr(match_on=['etherscan_matcher', 'rpc_body_matcher'])
 @pytest.mark.parametrize('ethereum_manager_connect_at_start', [ETH_PUBLIC_NODE])
 @pytest.mark.parametrize('ethereum_accounts', [[LEGACY_PORTAL_USER]])
 @pytest.mark.parametrize('use_clean_caching_directory', [True])
@@ -478,7 +478,7 @@ def test_symbiosis_legacy_portal_burn_completed(
     ]
 
 
-@pytest.mark.vcr(filter_query_parameters=['apikey'])
+@pytest.mark.vcr(match_on=['etherscan_matcher', 'rpc_body_matcher'])
 @pytest.mark.parametrize('ethereum_manager_connect_at_start', [ETH_PUBLIC_NODE])
 @pytest.mark.parametrize('ethereum_accounts', [[REFUND_USER]])
 @pytest.mark.parametrize('use_clean_caching_directory', [True])
@@ -513,7 +513,7 @@ def test_symbiosis_ethereum_revert_refund(
     ]
 
 
-@pytest.mark.vcr(filter_query_parameters=['apikey'])
+@pytest.mark.vcr(match_on=['etherscan_matcher', 'rpc_body_matcher'])
 @pytest.mark.parametrize('ethereum_manager_connect_at_start', [ETH_PUBLIC_NODE])
 @pytest.mark.parametrize('ethereum_accounts', [[BTC_SYNTH_USER]])
 @pytest.mark.parametrize('use_clean_caching_directory', [True])
@@ -553,7 +553,7 @@ def test_symbiosis_ethereum_btc_synthesize(
     ]
 
 
-@pytest.mark.vcr(filter_query_parameters=['apikey'])
+@pytest.mark.vcr(match_on=['etherscan_matcher', 'rpc_body_matcher'])
 @pytest.mark.parametrize('ethereum_manager_connect_at_start', [ETH_PUBLIC_NODE])
 @pytest.mark.parametrize('ethereum_accounts', [[BTC_SYNTH_USER]])
 @pytest.mark.parametrize('use_clean_caching_directory', [True])

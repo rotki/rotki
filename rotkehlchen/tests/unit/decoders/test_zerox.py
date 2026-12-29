@@ -1879,7 +1879,7 @@ def test_generate_settler_addresses(chain_id: ChainID, settler_address: str) -> 
     assert string_to_evm_address(settler_address) in generate_settler_addresses(chain_id)
 
 
-@pytest.mark.vcr(filter_query_parameters=['apikey'])
+@pytest.mark.vcr(match_on=['etherscan_matcher', 'rpc_body_matcher'])
 @pytest.mark.parametrize('ethereum_manager_connect_at_start', [(PRUNED_AND_NOT_ARCHIVED_NODE,)])
 @pytest.mark.parametrize('ethereum_accounts', [['0x5275817b74021E97c980E95EdE6bbAc0D0d6f3a2']])
 def test_swap_via_new_settler_ethereum(ethereum_inquirer, ethereum_accounts) -> None:
