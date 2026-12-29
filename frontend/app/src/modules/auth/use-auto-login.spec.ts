@@ -3,16 +3,34 @@ import { get, set } from '@vueuse/shared';
 import { createPinia, setActivePinia, storeToRefs } from 'pinia';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { type EffectScope, effectScope, nextTick } from 'vue';
+import { useLogout } from '@/modules/auth/use-logout';
 import { useSessionAuthStore } from '@/modules/auth/use-session-auth-store';
 import { useMainStore } from '@/modules/core/common/use-main-store';
 import { createAutoLogin } from './use-auto-login';
 
-const { navigateToUserLogin, reconcileSession } = vi.hoisted(() => ({
+const { navigateToUserLogin, reconcileSession, resetFlow, resetMcpSession } = vi.hoisted(() => ({
+  resetFlow: vi.fn<() => void>(),
+  resetMcpSession: vi.fn<() => Promise<void>>(),
   navigateToUserLogin: vi.fn<() => Promise<void>>(),
   reconcileSession: vi.fn<(lastLogin: string) => Promise<boolean>>(),
 }));
 
-vi.mock('@/modules/auth/renderer-session', () => ({ reconcileSession }));
+vi.mock('@/modules/auth/renderer-session', async importOriginal => ({
+  ...await importOriginal<typeof import('@/modules/auth/renderer-session')>(),
+  reconcileSession,
+}));
+
+vi.mock('@/modules/auth/use-users-api', () => ({
+  useUsersApi: (): object => ({ logout: vi.fn().mockResolvedValue(true) }),
+}));
+
+vi.mock('@/modules/session/use-session-sync', () => ({
+  useSync: (): object => ({ waitForDownload: vi.fn() }),
+}));
+
+vi.mock('@/modules/wallet/use-wallet-store', () => ({
+  disconnectWalletIfActive: vi.fn(),
+}));
 
 vi.mock('@/modules/shell/layout/use-navigation', () => ({
   useAppNavigation: (): object => ({ navigateToUserLogin }),
@@ -34,7 +52,7 @@ const { checkIfPasswordConfirmationNeeded, confirmPassword, controllerStateRef, 
 vi.mock('@/modules/auth/account-management', () => ({ lastLogin: lastLoginRef }));
 
 vi.mock('@/modules/auth/unlock-flow/use-unlock-flow-controller', () => ({
-  useUnlockFlowController: vi.fn(() => ({ startAuto, state: controllerStateRef })),
+  useUnlockFlowController: vi.fn(() => ({ reset: resetFlow, startAuto, state: controllerStateRef })),
 }));
 
 vi.mock('@/modules/auth/use-password-confirmation', () => ({
@@ -68,6 +86,8 @@ describe('createAutoLogin', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
+    sessionStorage.clear();
     vi.unstubAllGlobals();
     scope.stop();
   });
@@ -221,6 +241,37 @@ describe('createAutoLogin', () => {
     expect(reconcileSession).toHaveBeenCalledExactlyOnceWith('alice');
     expect(startAuto).toHaveBeenCalledOnce();
     expect(rendererRecovered).not.toHaveBeenCalled();
+  });
+
+  it('should return to a usable login form when the idle deadline passes while resuming', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const rendererRecovered = vi.fn<() => void>();
+    vi.stubGlobal('interop', { isRecovering: () => true, notifyUserLogout: vi.fn(), rendererRecovered, resetMcpSession, updateTray: vi.fn() });
+    set(lastLoginRef, 'alice');
+    const { logout } = useLogout();
+    let finishReset = (): void => {};
+    resetMcpSession.mockReturnValueOnce(new Promise<void>((resolve) => {
+      finishReset = resolve;
+    }));
+    startAuto.mockImplementationOnce(async () => {
+      useSessionAuthStore().logged = true;
+      set(controllerStateRef, { kind: 'ready' });
+    });
+    const autoLogin = scope.run(() => createAutoLogin());
+    connect(true);
+    await flushPromises();
+
+    const pending = logout(true, { forgetSavedPassword: true });
+    await vi.runAllTimersAsync();
+    expect(resetMcpSession).toHaveBeenCalledOnce();
+    expect(get(autoLogin!.autolog)).toBe(true);
+    expect(rendererRecovered).not.toHaveBeenCalled();
+
+    finishReset();
+    await pending;
+    expect(resetFlow).toHaveBeenCalledOnce();
+    expect(get(autoLogin!.autolog)).toBe(false);
+    expect(rendererRecovered).toHaveBeenCalledOnce();
   });
 
   it('should ignore the disconnect transition', async () => {

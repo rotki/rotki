@@ -1,3 +1,4 @@
+import { startPromise } from '@shared/utils';
 import { createSharedComposable } from '@vueuse/core';
 import { get, set } from '@vueuse/shared';
 import { storeToRefs } from 'pinia';
@@ -6,6 +7,7 @@ import { lastLogin } from '@/modules/auth/account-management';
 import { reconcileSession } from '@/modules/auth/renderer-session';
 import { UnlockPhase } from '@/modules/auth/unlock-flow/use-unlock-flow';
 import { useUnlockFlowController } from '@/modules/auth/unlock-flow/use-unlock-flow-controller';
+import { onLogoutCompleted } from '@/modules/auth/use-logout';
 import { usePasswordConfirmation } from '@/modules/auth/use-password-confirmation';
 import { useSessionAuthStore } from '@/modules/auth/use-session-auth-store';
 import { logger } from '@/modules/core/common/logging/logging';
@@ -104,6 +106,14 @@ export function createAutoLogin(): UseAutoLoginReturn {
     if (get(controller.state).kind !== UnlockPhase.ready)
       await showForm();
   }
+
+  // Idle expiry during resume can end the session before the authenticated layout mounts.
+  onLogoutCompleted(() => {
+    if (get(autolog) && isRendererRecovering()) {
+      controller.reset();
+      startPromise(showForm());
+    }
+  });
 
   watch(connected, unlockLastProfile, { immediate: true });
 
