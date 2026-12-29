@@ -79,10 +79,8 @@ const dockPadding = computed<string | undefined>(() => {
 });
 
 watch(overall, (overall) => {
-  if (overall.percentage === '-')
-    return;
-
-  updateTray(overall);
+  if (get(logged))
+    updateTray(overall);
 });
 
 onBeforeMount(() => {

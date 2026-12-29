@@ -154,6 +154,28 @@ describe('useStatisticsStore', () => {
     });
   });
 
+  describe('desktop tray change', () => {
+    it.each([
+      { balances: [0, -100, 100], delta: '180.00', live: 80, percentage: '180.00', up: true },
+      { balances: [0, -100], delta: '-50.00', live: -150, percentage: '-50.00', up: false },
+      { balances: [0, 0], delta: '0.00', live: 80, percentage: '-', up: undefined },
+      { balances: [0, 100], delta: '-20.00', live: 80, percentage: '-20.00', up: false },
+    ])('should compare $live with the first nonzero snapshot in $balances', ({ balances, delta, live, percentage, up }) => {
+      vi.mocked(useAggregatedBalances).mockReturnValueOnce(createMock<ReturnType<typeof useAggregatedBalances>>({
+        getBalances: () => [createBalanceWithPrice(String(Math.max(live, 0)), 'USD', '1')],
+        getLiabilities: () => [createBalanceWithPrice(String(Math.max(-live, 0)), 'USD', '1')],
+      }));
+      const store = useStatisticsStore();
+      const now = Math.floor(Date.now() / 1000);
+      store.netValue = {
+        data: balances.map(amount => new BigNumber(amount)),
+        times: balances.map((_, index) => now - balances.length + index),
+      };
+
+      expect(store.overall).toMatchObject({ delta, percentage, up });
+    });
+  });
+
   describe('totalNetWorth', () => {
     it('should not double-apply exchange rate', () => {
       setMainCurrency('JPY');
