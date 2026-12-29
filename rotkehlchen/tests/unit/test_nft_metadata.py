@@ -492,6 +492,43 @@ def test_gallery_collections_and_free_limit(
     assert sorted(premium_collections) == sorted(x._replace(shown=x.nfts) for x in result.collections)  # noqa: E501
 
 
+@pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1, TEST_ACC2]])
+@pytest.mark.parametrize('ethereum_modules', [['nfts']])
+@pytest.mark.parametrize('start_with_valid_premium', [False])
+@pytest.mark.parametrize('mocked_current_prices', [{A_ETH: 2000}])
+def test_gallery_excludes_assets_before_ranking(
+        blockchain: ChainsAggregator,
+        inquirer: Any,  # pylint: disable=unused-argument
+) -> None:
+    """Excluding a token or one owner's NFT leaves the other owner's units in the gallery."""
+    database = blockchain.database
+    excluded = _create_token(database)
+    shared = _create_token(database, '2', TokenKind.ERC1155, name='Prints')
+    first, second = _nft_id(shared, TEST_ACC1), _nft_id(shared, TEST_ACC2)
+    hold_nfts_on_chain(database, {_nft_id(excluded): TEST_ACC1})
+    hold_nfts_on_chain(database, {first: TEST_ACC1}, amount=FVal(3))
+    hold_nfts_on_chain(database, {second: TEST_ACC2}, amount=FVal(2))
+    assert (nfts := blockchain.get_module('nfts')) is not None
+    nfts._save_held_nfts()
+    nfts.add_nft_with_price(Asset(_nft_id(excluded)), A_ETH, Price(FVal(4)))
+    nfts.add_nft_with_price(Asset(first), A_ETH, Price(ONE))
+    with database.user_write() as write_cursor:
+        database.add_valuation_excluded_assets(write_cursor, [excluded.identifier, first])
+
+    with (
+        patch.object(nfts, 'update_metadata'),
+        patch('rotkehlchen.chain.ethereum.modules.nft.nfts.FREE_NFT_LIMIT', 1),
+    ):
+        result = nfts.get_all_info([TEST_ACC1, TEST_ACC2], ignore_cache=False)
+
+    assert result.entries_found == 1
+    assert [x.token_identifier for x in result.addresses[TEST_ACC2]] == [second]
+    assert result.collections == [NftCollectionHolding(
+        shared.evm_address, 'Prints', TEST_ACC2, nfts=1, shown=1,
+        value=2 * Inquirer.find_main_currency_price(A_ETH),
+    )]
+
+
 @pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1]])
 @pytest.mark.parametrize('ethereum_modules', [['nfts']])
 def test_gallery_skips_a_row_deleted_while_it_loads(blockchain: ChainsAggregator) -> None:

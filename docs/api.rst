@@ -12023,6 +12023,8 @@ Querying  NFTs
 
    Doing a GET on the NFTs endpoint returns the NFTs that the tracked addresses held on chain in the last balance query. Names and images come from the metadata that the contract of each NFT links to, which is fetched if it is not known yet. It is not fetched for spam and ignored NFTs, nor from the domains that the settings ``nft_media_policy`` and ``nft_media_whitelist`` don't allow. If there is an API key for OpenSea, prices come from there, as well as the names and images that are still missing.
 
+   The gallery omits ignored assets and assets excluded from current valuation before counting, valuing and ranking NFTs. Excluding an ERC1155 NFT by its owner-specific identifier only hides that owner's units. Excluding the underlying token hides it for all owners.
+
    **Example Request**:
 
    .. http:example:: curl wget httpie python-requests

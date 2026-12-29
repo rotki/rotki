@@ -137,6 +137,8 @@ The NFT gallery and balances return ``price_source`` in place of the unreleased 
 Values are ``opensea_last_sale``, ``opensea_floor``, ``opensea`` for older quotes, or ``floor`` for CoinGecko.
 Manual prices, cached oracle prices and missing prices have a null source.
 
+``GET /api/1/nfts`` now respects valuation exclusions in the gallery, collection totals and free plan selection, matching NFT balances.
+
 Failing premium backups
 -----------------------
 
