@@ -6,6 +6,7 @@ import re
 import zlib
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from http import HTTPStatus
 from json.decoder import JSONDecodeError
@@ -56,7 +57,7 @@ from rotkehlchen.utils.misc import get_chunks, is_production
 from rotkehlchen.utils.serialization import jsonloads_dict, rlk_jsondumps
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import Callable, Generator, Iterator, Sequence
 
     from eth_typing import ABI
 
@@ -368,22 +369,30 @@ def _maybe_get_updated_file(
     return filename
 
 
-def _invalid_airdrop_csv(filename: Path, error: BaseException) -> RemoteError:
-    filename.unlink(missing_ok=True)
-    log.error('Deleted invalid CSV file %s due to %s', filename, error)
-    return RemoteError(f'Invalid CSV file {filename}. Removing it.', cause=FailureCause.BAD_DATA)
+@contextmanager
+def _open_airdrop_csv(filename: Path) -> Generator[gzip.GzipFile]:
+    """Validate the header and discard corrupt archives, even if a later read fails."""
+    try:
+        with gzip.open(filename, 'rb') as fh:
+            header = next(csv.reader(line.decode('utf-8') for line in fh), None)
+            if header is None or len(header) < 2:
+                raise csv.Error('Expected an address and an amount column')
+
+            yield fh
+    except (gzip.BadGzipFile, EOFError, zlib.error, UnicodeDecodeError, csv.Error) as e:
+        filename.unlink(missing_ok=True)
+        log.error('Deleted invalid CSV file %s due to %s', filename, e)
+        raise RemoteError(
+            f'Invalid CSV file {filename}. Removing it.',
+            cause=FailureCause.BAD_DATA,
+        ) from e
 
 
 def _process_airdrop_csv(response: Response, filename: Path) -> None:
     """Write and validate a downloaded compressed airdrop CSV."""
     filename.write_bytes(response.content)
-    try:
-        with gzip.open(filename, 'rt', encoding='utf-8', newline='') as fh:
-            header = next(csv.reader(fh), None)
-        if header is None or len(header) < 2:
-            raise csv.Error('Expected an address and an amount column')
-    except (gzip.BadGzipFile, EOFError, zlib.error, UnicodeDecodeError, csv.Error) as e:
-        raise _invalid_airdrop_csv(filename, e) from e
+    with _open_airdrop_csv(filename):
+        pass  # Validate the header before caching the hash, even if there are no addresses.
 
 
 def _compile_address_matcher(
@@ -420,24 +429,18 @@ def _scan_airdrop_csv(
             if row is not None and len(row) >= 2 and row[0] in addresses:
                 matches.append((row[0], row[1]))
 
-    try:
-        with gzip.open(filename, 'rb') as fh:
-            if not fh.readline():  # skip header
-                return matches
-            tail = b''
-            while chunk := fh.read(AIRDROP_CSV_CHUNK_SIZE):
-                buf = tail + chunk
-                last_nl = buf.rfind(b'\n')
-                if last_nl == -1:
-                    tail = buf
-                    continue
-                _collect_matches(buf[:last_nl + 1])
-                tail = buf[last_nl + 1:]
-            if tail:
-                _collect_matches(tail)
-    except (gzip.BadGzipFile, EOFError, zlib.error, UnicodeDecodeError, csv.Error) as e:
-        # A valid header can still be followed by a truncated stream or a bad checksum.
-        raise _invalid_airdrop_csv(filename, e) from e
+    with _open_airdrop_csv(filename) as fh:
+        tail = b''
+        while chunk := fh.read(AIRDROP_CSV_CHUNK_SIZE):
+            buf = tail + chunk
+            last_nl = buf.rfind(b'\n')
+            if last_nl == -1:
+                tail = buf
+                continue
+            _collect_matches(buf[:last_nl + 1])
+            tail = buf[last_nl + 1:]
+        if tail:
+            _collect_matches(tail)
 
     return matches
 

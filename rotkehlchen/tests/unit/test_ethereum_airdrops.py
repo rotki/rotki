@@ -576,7 +576,9 @@ def test_airdrop_fail(database):
         check_airdrops(addresses=[TEST_ADDR1], database=database)
 
 
-@pytest.mark.parametrize('damage', ['header', 'truncated', 'checksum'])
+@pytest.mark.parametrize('damage', [
+    'header', 'truncated', 'checksum', 'empty_cache', 'invalid_cache',
+])
 def test_retry_corrupt_airdrop_file(database: DBHandler, data_dir: Path, damage: str) -> None:
     """A bad download must not prevent a later check of the same index from succeeding."""
     protocols = ['uniswap', '1inch'] if damage == 'checksum' else ['uniswap']
@@ -590,23 +592,35 @@ def test_retry_corrupt_airdrop_file(database: DBHandler, data_dir: Path, damage:
         damaged = archive[:5]
     elif damage == 'truncated':
         damaged = archive[:-4]
-    else:
+    elif damage == 'checksum':
         damaged = archive[:-8] + bytes([archive[-8] ^ 1]) + archive[-7:]
+    else:
+        damaged = b'' if damage == 'empty_cache' else gzip.compress(b'invalid header\n')
+
+    cached = damage in ('empty_cache', 'invalid_cache')
+    filename = data_dir / APPDIR_NAME / AIRDROPSDIR_NAME / 'uniswap.csv.gz'
 
     with (
         patch('rotkehlchen.chain.ethereum.airdrops.fetch_airdrops_metadata', return_value=(airdrops, {})),  # noqa: E501
         patch('rotkehlchen.chain.ethereum.airdrops.check_linea_airdrop', side_effect=lambda **kwargs: kwargs['found_data']),  # noqa: E501
         patch('rotkehlchen.chain.ethereum.airdrops.requests.get', side_effect=[
-            Mock(content=damaged), *[Mock(content=archive) for _ in protocols],
+            Mock(content=archive if cached else damaged),
+            *[Mock(content=archive) for _ in protocols],
         ]) as download,
     ):
+        if cached:
+            results = check_airdrops(addresses=[TEST_ADDR1], database=database)
+            assert results[TEST_ADDR1]['uniswap']['amount'] == '123.45'
+            filename.write_bytes(damaged)
+
         with pytest.raises(RemoteError, match='Invalid CSV file') as exc_info:
             check_airdrops(addresses=[TEST_ADDR1], database=database)
         assert exc_info.value.cause == FailureCause.BAD_DATA
-        assert not (data_dir / APPDIR_NAME / AIRDROPSDIR_NAME / 'uniswap.csv.gz').exists()
+        assert not filename.exists()
 
         results = check_airdrops(addresses=[TEST_ADDR1], database=database)
         assert download.call_count == len(protocols) + 1
+        assert download.call_args_list[-1] == download.call_args_list[0]
         assert results[TEST_ADDR1]['uniswap']['amount'] == '123.45'
 
 
