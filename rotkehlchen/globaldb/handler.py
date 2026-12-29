@@ -2646,9 +2646,36 @@ class GlobalDBHandler:
             asset_ids: list[str],
             use_packaged_db: bool = False,
     ) -> Iterator[AssetWithNameAndType]:
-        """Retrieve assets in chunks and deserialize them.
+        """Retrieve assets in chunks without running one query per asset."""
+        for asset, _ in GlobalDBHandler._retrieve_assets_with_rows(asset_ids, use_packaged_db):
+            yield asset
 
-        This is optimized for bulk reads and avoids running one query per asset.
+    @staticmethod
+    def get_assets_details(identifiers: list[str]) -> list[dict[str, Any]]:
+        """Return each matching asset once, including case variants across query batches."""
+        rebasing_ids = GlobalDBHandler.get_asset_ids_with_flag(AssetFlag.REBASING)
+        entries = {}
+        for asset, row in GlobalDBHandler._retrieve_assets_with_rows(identifiers):
+            entry = asset.to_dict()
+            entry['is_rebasing'] = asset.identifier in rebasing_ids
+            if asset.asset_type == AssetType.FIAT:
+                entry['started'] = row[6]
+            elif asset.asset_type in (
+                AssetType.EVM_TOKEN, AssetType.SOLANA_TOKEN, AssetType.HYPERLIQUID_TOKEN,
+            ):
+                entry.update(name=row[4], symbol=row[5], forked=row[7])
+
+            entries[asset.identifier] = entry
+
+        return list(entries.values())
+
+    @staticmethod
+    def _retrieve_assets_with_rows(
+            asset_ids: list[str],
+            use_packaged_db: bool = False,
+    ) -> Iterator[tuple[AssetWithNameAndType, tuple[Any, ...]]]:
+        """Keep the original fields for API reads. The resolver substitutes missing token
+        names and symbols and does not model token forks or fiat start dates.
         """
         if len(asset_ids) == 0:
             return
@@ -2664,10 +2691,10 @@ class GlobalDBHandler:
             for chunk_index, (ids_chunk, placeholders) in enumerate(chunks, start=1):
                 chunk_start = perf_counter()
                 query = f"""
-                SELECT A.identifier, A.type, B.address, B.decimals, A.name, C.symbol, C.started, null, C.swapped_for, C.coingecko, C.cryptocompare, B.protocol, B.chain, B.token_kind, null, null FROM assets as A JOIN evm_tokens as B
+                SELECT A.identifier, A.type, B.address, B.decimals, A.name, C.symbol, C.started, C.forked, C.swapped_for, C.coingecko, C.cryptocompare, B.protocol, B.chain, B.token_kind, null, null FROM assets as A JOIN evm_tokens as B
                 ON B.identifier = A.identifier JOIN common_asset_details AS C ON C.identifier = B.identifier WHERE A.type = ? AND A.identifier IN ({placeholders})
                 UNION ALL
-                SELECT A.identifier, A.type, B.address, B.decimals, A.name, C.symbol, C.started, null, C.swapped_for, C.coingecko, C.cryptocompare, B.protocol, null, B.token_kind, null, null FROM assets as A JOIN solana_tokens as B
+                SELECT A.identifier, A.type, B.address, B.decimals, A.name, C.symbol, C.started, C.forked, C.swapped_for, C.coingecko, C.cryptocompare, B.protocol, null, B.token_kind, null, null FROM assets as A JOIN solana_tokens as B
                 ON B.identifier = A.identifier JOIN common_asset_details AS C ON C.identifier = B.identifier WHERE A.type = ? AND A.identifier IN ({placeholders})
                 UNION ALL
                 SELECT A.identifier, A.type, B.address, B.decimals, A.name, C.symbol, C.started, C.forked, C.swapped_for, C.coingecko, C.cryptocompare, null, null, null, null, null FROM assets as A JOIN hyperliquid_tokens as B
@@ -2733,7 +2760,7 @@ class GlobalDBHandler:
                         asset_type=asset_type,
                         asset_data=list(row),
                         underlying_tokens=underlying_tokens_map.get(row[0], ()),
-                    )
+                    ), row
 
                 log.debug('Chunk %s/%s resolved %s assets in %.3fs', chunk_index, total_chunks, len(rows), perf_counter() - chunk_start)  # noqa: E501
 

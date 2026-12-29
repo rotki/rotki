@@ -5286,10 +5286,7 @@ Get asset details by identifiers (MCP)
       Content-Type: application/json;charset=UTF-8
 
       {
-        "identifiers": [
-            "BTC",
-            "eip155:1/erc20:0x6B175474E89094C44Da98b954EedeAC495271d0F"
-        ]
+        "identifiers": ["BTC"]
       }
 
    :reqjson list[string] identifiers: List of exact rotki asset identifiers to look up. Required.
@@ -5309,10 +5306,10 @@ Get asset details by identifiers (MCP)
               "name": "Bitcoin",
               "asset_type": "own chain",
               "symbol": "BTC",
-              "started": 1230940800,
+              "started": 1231006505,
               "swapped_for": null,
               "forked": null,
-              "cryptocompare": null,
+              "cryptocompare": "BTC",
               "coingecko": "bitcoin",
               "is_rebasing": false
             }
@@ -5322,7 +5319,7 @@ Get asset details by identifiers (MCP)
         "message": ""
       }
 
-   :resjson list result.entries: A list of matching assets with their GlobalDB details. Unknown identifiers are omitted.
+   :resjson list result.entries: One entry per matching asset, with its canonical identifier. Unknown identifiers are omitted. Fiat entries include the stored start time in ``started``. Tokens retain their ``forked`` identifier and report unknown names and symbols as ``null``.
    :resjson int result.entries_found: Number of matching assets returned.
    :statuscode 200: Assets successfully queried.
    :statuscode 400: Provided JSON is malformed or missing ``identifiers``.
