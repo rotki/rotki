@@ -588,6 +588,13 @@ def _convert_margin_positions(db: DBHandler, write_cursor: DBCursor) -> None:
 def upgrade_v53_to_v54(db: DBHandler, progress_handler: DBUpgradeProgressHandler) -> None:
     """Upgrades the DB from v53 to v54. This happened in 1.45."""
     history_events_hwm = 0
+    # Deleting an event cascades to its rule link. Changing its type in place leaves
+    # a rule that no longer matches the event when the user edits it.
+    with db.conn.read_ctx() as cursor:
+        groups_with_rules = {row[0] for row in cursor.execute(
+            'SELECT H.group_identifier FROM accounting_rule_events R '
+            'JOIN history_events H ON H.identifier=R.event_id',
+        )}
 
     @progress_step(description='Store claimable withdrawal balances.')
     def _add_awaiting_claim_balance(write_cursor: DBCursor) -> None:
@@ -846,7 +853,9 @@ CREATE TABLE IF NOT EXISTS wallet_balance_observations (
         ) if row[3] in addresses}
         tx_groups = []
         for tx_id, chain_id, tx_hash in transactions:
-            group_identifier = f'{chain_id}0x{tx_hash.hex()}'
+            if (group_identifier := f'{chain_id}0x{tx_hash.hex()}') in groups_with_rules:
+                continue
+
             if write_cursor.execute(
                 'SELECT EXISTS(SELECT 1 FROM history_events H '
                 'INNER JOIN history_events_mappings M ON M.parent_identifier=H.identifier '
@@ -1182,6 +1191,9 @@ CREATE TABLE IF NOT EXISTS cost_basis_checkpoints (
         ]
 
         for group_identifier in perp_groups:
+            if group_identifier in groups_with_rules:
+                continue
+
             rows = write_cursor.execute(
                 'SELECT identifier, entry_type, sequence_index, timestamp, location_label, '
                 'asset, amount, notes, type, subtype, extra_data, ignored '
