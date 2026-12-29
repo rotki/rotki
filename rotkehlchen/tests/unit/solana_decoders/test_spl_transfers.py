@@ -8,6 +8,7 @@ from rotkehlchen.balances.historical import HistoricalBalancesManager
 from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.chain.solana.decoding.constants import (
     NATIVE_TRANSFER_DISCRIMINATOR,
+    SPL_TOKEN_ACCOUNT_RENT_RESERVE_LAMPORTS,
     SPL_TOKEN_CLOSE_ACCOUNT_DISCRIMINATOR,
     SPL_TOKEN_INITIALIZE_ACCOUNT2_DISCRIMINATOR,
     SPL_TOKEN_INITIALIZE_ACCOUNT3_DISCRIMINATOR,
@@ -16,6 +17,7 @@ from rotkehlchen.chain.solana.decoding.constants import (
     SPL_TOKEN_SYNC_NATIVE_DISCRIMINATOR,
     SPL_TOKEN_TRANSFER_CHECKED_DISCRIMINATOR,
     SPL_TOKEN_TRANSFER_DISCRIMINATOR,
+    SYSTEM_CREATE_ACCOUNT_DISCRIMINATOR,
     SYSTEM_PROGRAM,
     TOKEN_2022_PROGRAM,
 )
@@ -728,6 +730,59 @@ def test_wsol_close_pre_balance_rpc_failure_leaves_tx_pending_and_retries(
             name=DBCacheDynamic.SOLANA_TX_PRE_WSOL_BALANCES,
             signature=str(sig),
         ) == {wsol_ata: 10_000_000_000}
+
+
+@pytest.mark.parametrize('solana_accounts', [['399WCXP1i2V2VM5DvCz1U5jN8jE4U8cuor9W7h8ri3Wu']])
+@pytest.mark.parametrize('close_first', [True, False])
+def test_wsol_wrap_and_close_order(
+        solana_inquirer: SolanaInquirer,
+        solana_accounts: list[SolanaAddress],
+        close_first: bool,
+) -> None:
+    """The SOL returned on close may fund a new token account in the same transaction."""
+    user = solana_accounts[0]
+    source = SolanaAddress('ESMaZb2wUiMw85eeXR2SaeLWsYvbdohZzsNkyZiHyW9a')
+    target = SolanaAddress('3fe6jZ7rXiNcu5qicSg4kcrQLrtgQ23DDjZTBpHDKTar')
+    mint = SolanaAddress('So11111111111111111111111111111111111111112')
+    close = SolanaInstruction(
+        0 if close_first else 2, None, SPL_TOKEN_PROGRAM,
+        SPL_TOKEN_CLOSE_ACCOUNT_DISCRIMINATOR, [source, user, user],
+    )
+    wrap = [
+        SolanaInstruction(
+            int(close_first), None, SYSTEM_PROGRAM,
+            SYSTEM_CREATE_ACCOUNT_DISCRIMINATOR +
+            (3_000_000_000 + SPL_TOKEN_ACCOUNT_RENT_RESERVE_LAMPORTS).to_bytes(8, 'little') +
+            (165).to_bytes(8, 'little') + bytes(deserialize_solana_pubkey(SPL_TOKEN_PROGRAM)),
+            [user, target],
+        ),
+        SolanaInstruction(
+            int(close_first) + 1, None, SPL_TOKEN_PROGRAM,
+            SPL_TOKEN_INITIALIZE_ACCOUNT3_DISCRIMINATOR + bytes(deserialize_solana_pubkey(user)),
+            [target, mint],
+        ),
+    ]
+    tx = SolanaTransaction(
+        signature=deserialize_tx_signature(bytes([52] * 64)),
+        slot=300_000_000,
+        fee=0,
+        success=True,
+        block_time=Timestamp(1735931000),
+        account_keys=[user, source, target, mint, SPL_TOKEN_PROGRAM, SYSTEM_PROGRAM],
+        instructions=[close, *wrap] if close_first else [*wrap, close],
+        pre_wsol_balances={source: 5_000_000_000},
+    )
+    db = solana_inquirer.database
+    with db.user_write() as cursor:
+        dbtx = DBSolanaTx(db)
+        dbtx.add_token_account_mappings(cursor, {source: (user, mint)})
+        dbtx.add_transactions(cursor, [tx], user)
+    events = get_decoded_events_of_solana_tx(solana_inquirer, tx.signature)
+    unwrap = [HistoryEventSubType.RETURN_WRAPPED, HistoryEventSubType.REDEEM_WRAPPED]
+    deposit = [HistoryEventSubType.DEPOSIT_FOR_WRAPPED, HistoryEventSubType.RECEIVE_WRAPPED]
+    assert [event.event_subtype for event in events] == (
+        unwrap + deposit if close_first else deposit + unwrap
+    )
 
 
 @pytest.mark.vcr
