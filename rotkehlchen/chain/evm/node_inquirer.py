@@ -14,7 +14,7 @@ from eth_abi.exceptions import DecodingError
 from eth_utils import is_hexstr
 from eth_utils.abi import get_abi_output_types
 from web3 import Web3
-from web3._utils.contracts import find_matching_event_abi
+from web3._utils.contracts import find_matching_event_abi, parse_block_identifier
 from web3._utils.filters import construct_event_filter_params
 from web3.datastructures import MutableAttributeDict
 from web3.exceptions import (
@@ -59,6 +59,7 @@ from rotkehlchen.chain.evm.token_query_failures import (
     is_token_query_deferring,
     record_token_query_failure,
 )
+from rotkehlchen.chain.evm.token_scanner import decode_tokens_balance, encode_tokens_balance
 from rotkehlchen.chain.evm.types import (
     DEFAULT_EVM_INDEXER_ORDER,
     DEFAULT_INDEXERS_ORDER,
@@ -1198,7 +1199,33 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
         - ContractReverted if web3 is used and the call reverted
         - BlockchainQueryError if web3 is used and there is another VM execution error
         """
+        scanner_data = None
+        count = 0
+        if (
+            method_name == 'tokens_balance' and contract_address == self.contract_scan.address and
+            arguments is not None and len(arguments) == 2 and isinstance(arguments[1], list)
+        ):
+            scanner_data = encode_tokens_balance(arguments[0], arguments[1])
+            count = len(arguments[1])
+
         if web3 is None:
+            if scanner_data is not None:
+                input_data = '0x' + scanner_data.hex()
+
+                def scan(indexer: EtherscanLikeApi) -> tuple[int, ...]:
+                    checkpoint()
+                    return decode_tokens_balance(
+                        data=indexer.eth_call(
+                            chain_id=self.chain_id,
+                            to_address=contract_address,
+                            input_data=input_data,
+                            block_identifier=block_identifier,
+                        ),
+                        count=count,
+                    )
+
+                return self._try_indexers(func=scan)
+
             return self._call_contract_indexers(
                 contract_address=contract_address,
                 abi=abi,
@@ -1207,8 +1234,17 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
                 block_identifier=block_identifier,
             )
 
-        contract = web3.eth.contract(address=contract_address, abi=abi)
         try:
+            if scanner_data is not None:
+                output = web3.eth.call(
+                    {'to': contract_address, 'data': scanner_data},
+                    block_identifier=parse_block_identifier(web3, block_identifier),
+                )
+                if not output and block_identifier != 'latest':
+                    raise BadFunctionCallOutput('Empty tokens_balance response')
+                return list(decode_tokens_balance(output, count))
+
+            contract = web3.eth.contract(address=contract_address, abi=abi)
             method = getattr(contract.caller(block_identifier=block_identifier), method_name)
             result = method(*arguments or [])
         except InvalidAddress:
