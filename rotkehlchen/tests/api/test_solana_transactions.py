@@ -663,6 +663,59 @@ def test_backfill_missed_v1_transactions(
 
 @pytest.mark.parametrize('ethereum_accounts', [[]])
 @pytest.mark.parametrize('solana_accounts', [[make_solana_address()]])
+def test_backfill_retries_omitted_null_transaction(
+        rotkehlchen_api_server: APIServer,
+        solana_accounts: list[SolanaAddress],
+) -> None:
+    """A null response during backfill must survive a provider omitting it on the next page."""
+    rotki = rotkehlchen_api_server.rest_api.rotkehlchen
+    transactions = rotki.chains_aggregator.solana.transactions
+    address = solana_accounts[0]
+    tx = create_test_solana_transactions()[0][0]
+    with rotki.data.db.user_write() as cursor:
+        rotki.data.db.set_dynamic_cache(
+            write_cursor=cursor, name=DBCacheDynamic.SOLANA_TX_BACKFILL_FROM_SLOT,
+            address=address, value=tx.slot,
+        )
+    with (
+        patch.object(transactions.node_inquirer, 'query_token_accounts_by_owner', return_value=[]),
+        patch.object(
+            transactions.node_inquirer, 'query_tx_signatures_for_address', return_value=[],
+        ),
+        patch.object(
+            transactions.node_inquirer, 'query_tx_signature_pages_for_address',
+            side_effect=[[[tx.signature]], []],
+        ) as pages,
+        patch.object(
+            transactions.helius, 'get_transactions', side_effect=MissingAPIKey('offline'),
+        ),
+        patch.object(
+            transactions.node_inquirer, 'get_transaction_for_signature',
+            side_effect=[RemoteError('null transaction', cause=FailureCause.BAD_DATA), (tx, {})],
+        ) as fetch,
+    ):
+        with pytest.raises(IncompleteTransactionsQuery):
+            transactions.query_transactions_for_address(address)
+        with rotki.data.db.conn.read_ctx() as cursor:
+            assert rotki.data.db.get_dynamic_cache(
+                cursor=cursor, name=DBCacheDynamic.SOLANA_PENDING_SIGNATURES, address=address,
+            ) == f'{tx.signature}:1'
+        transactions.query_transactions_for_address(address)
+        transactions.query_transactions_for_address(address)
+        assert pages.call_count == fetch.call_count == 2
+
+    with rotki.data.db.conn.read_ctx() as cursor:
+        assert transactions.dbtx.get_existing_signatures(cursor, [tx.signature]) == {tx.signature}
+        for key in (
+            DBCacheDynamic.SOLANA_TX_BACKFILL_FROM_SLOT, DBCacheDynamic.SOLANA_PENDING_SIGNATURES,
+        ):
+            assert rotki.data.db.get_dynamic_cache(
+                cursor=cursor, name=key, address=address,
+            ) is None
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[]])
+@pytest.mark.parametrize('solana_accounts', [[make_solana_address()]])
 @pytest.mark.parametrize('recovery', ['backfill', 'pending', 'omitted', 'rediscovered', 'older'])
 def test_backfill_gives_up_on_unrecoverable_transaction(
         rotkehlchen_api_server: APIServer,
@@ -690,6 +743,13 @@ def test_backfill_gives_up_on_unrecoverable_transaction(
             value=SOLANA_V1_ACTIVATION_SLOT,
             address=user_address,
         )
+
+    def sync(attempt: int) -> None:
+        if attempt < MAX_SIGNATURE_FAILED_ATTEMPTS:
+            with pytest.raises(IncompleteTransactionsQuery):
+                transactions.query_transactions_for_address(user_address)
+        else:
+            transactions.query_transactions_for_address(user_address)
 
     def fetch(signature: Signature) -> tuple[SolanaTransaction, dict]:
         if signature == bad_signature or get_failed_attempts() is None:
@@ -719,7 +779,7 @@ def test_backfill_gives_up_on_unrecoverable_transaction(
         patch.object(
             transactions.node_inquirer,
             'query_tx_signature_pages_for_address',
-            side_effect=lambda **_: [[bad_signature, late_signature]],
+            return_value=[[bad_signature]],
         ) as query_signature_pages_mock,
         patch.object(
             transactions.helius,
@@ -730,13 +790,17 @@ def test_backfill_gives_up_on_unrecoverable_transaction(
             transactions.node_inquirer,
             'get_transaction_for_signature',
             side_effect=fetch,
-        ),
+        ) as fetch_mock,
     ):
-        transactions.query_transactions_for_address(user_address)
-        assert get_failed_attempts() == 1
         if recovery != 'backfill':
+            query_signature_pages_mock.return_value = [[bad_signature, late_signature]]
+        sync(1)
+        assert get_failed_attempts() == 1
+        if recovery == 'backfill':
+            query_signature_pages_mock.return_value = [[bad_signature, late_signature]]
+        else:
             if recovery != 'pending':
-                query_signature_pages_mock.side_effect = lambda **_: [[bad_signature]]
+                query_signature_pages_mock.return_value = [[bad_signature]]
             if recovery == 'rediscovered':
                 discover.return_value = [late_signature]
             with rotki.data.db.conn.write_ctx() as cursor:
@@ -744,15 +808,11 @@ def test_backfill_gives_up_on_unrecoverable_transaction(
                     write_cursor=cursor, name=DBCacheDynamic.SOLANA_TX_BACKFILL_FAILED_ATTEMPTS,
                     address=user_address, value=MAX_BACKFILL_FAILED_ATTEMPTS - 1,
                 )
-                rotki.data.db.set_dynamic_cache(
-                    write_cursor=cursor, name=DBCacheDynamic.SOLANA_PENDING_SIGNATURES,
-                    address=user_address, value=f'{late_signature}:0',
-                )
-        transactions.query_transactions_for_address(user_address)
+        sync(2)
         if recovery != 'older':
             assert get_failed_attempts() == 0
             for failed_attempts in range(1, MAX_BACKFILL_FAILED_ATTEMPTS):
-                transactions.query_transactions_for_address(user_address)
+                sync(2 + failed_attempts)
                 assert get_failed_attempts() == failed_attempts
 
             transactions.query_transactions_for_address(user_address)
@@ -764,9 +824,15 @@ def test_backfill_gives_up_on_unrecoverable_transaction(
                 address=user_address,
             ) is None
 
+        if recovery == 'older':
+            for attempt in range(3, MAX_SIGNATURE_FAILED_ATTEMPTS + 1):
+                sync(attempt)
         transactions.query_transactions_for_address(user_address)
+        assert sum(
+            call.args[0] == bad_signature for call in fetch_mock.call_args_list
+        ) == MAX_SIGNATURE_FAILED_ATTEMPTS
 
-    # two runs before the count reset, the runs up to giving up, and none after it
+    # Only in-range recoveries reset the backfill budget.
     assert query_signature_pages_mock.call_count == (
         2 if recovery == 'older' else 2 + MAX_BACKFILL_FAILED_ATTEMPTS
     )

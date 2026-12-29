@@ -281,7 +281,8 @@ class SolanaTransactions:
             prior_pending: set[Signature] | None = None,
     ) -> dict[Signature, int]:
         """Save new signatures before a partial batch can advance the sync cursor.
-        Keep exhausted signatures only while discovery still returns them above the cursor.
+        Keep exhausted signatures while a backfill can still encounter them or discovery
+        returns them above the cursor.
         """
         attempts = dict.fromkeys(discovered, 0)
         with self.database.conn.read_ctx() as cursor:
@@ -289,7 +290,10 @@ class SolanaTransactions:
 
         dropped = set()
         for sig, count in saved.items():
-            if count < MAX_SIGNATURE_FAILED_ATTEMPTS or sig in attempts:
+            if (
+                count < MAX_SIGNATURE_FAILED_ATTEMPTS or sig in attempts or
+                prior_pending is not None
+            ):
                 attempts[sig] = count
                 if prior_pending is not None:
                     prior_pending.add(sig)
@@ -365,7 +369,7 @@ class SolanaTransactions:
 
         The marker is removed once every returned signature for the account and its ATAs is present
         in the DB. Only persistent data errors count towards MAX_BACKFILL_FAILED_ATTEMPTS.
-        Keep transient failures in the incremental retry queue even if the next provider
+        Keep missing signatures in the incremental retry queue even if the next provider
         omits them from discovery. Signature discovery failures propagate as RemoteError.
         """
         # A provider may omit a recovered signature from its pages. Only previously queued
@@ -421,10 +425,11 @@ class SolanaTransactions:
                     continue
 
                 unresolved[ata_or_account].update(missing)
-                if transient := missing - invalid - attempts.keys():
-                    attempts.update(dict.fromkeys(transient, 0))
+                if unqueued := missing - attempts.keys():
+                    attempts.update(dict.fromkeys(unqueued, 0))
+                    data_errors.update(invalid)
                     pending[ata_or_account] = attempts, data_errors
-                    self._save_pending_signatures(ata_or_account, add=transient)
+                    self._save_pending_signatures(ata_or_account, add=unqueued)
 
         completed, temporary_failure = True, False
         for account, missing in unresolved.items():
