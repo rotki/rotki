@@ -2,7 +2,9 @@ import logging
 import sys
 from abc import ABC
 from collections import Counter, defaultdict, deque
+from contextlib import ExitStack
 from dataclasses import dataclass
+from threading import Lock
 from typing import TYPE_CHECKING, Final, overload
 
 from rotkehlchen.accounting.structures.balance import BalanceType
@@ -420,6 +422,7 @@ class EvmTokens(ABC):  # noqa: B024
         self.db = database
         self.evm_inquirer = evm_inquirer
         self.token_exceptions = token_exceptions if token_exceptions is not None else set()
+        self._detection_locks: dict[ChecksumEvmAddress, Lock] = {}
         self.INDEXER_CHUNK_SIZE = evm_inquirer.INDEXER_CHUNK_SIZE
 
     def get_token_balances(
@@ -889,6 +892,16 @@ class EvmTokens(ABC):  # noqa: B024
         return dict(observation_indices)
 
     def _query_new_tokens(self, addresses: Sequence[ChecksumEvmAddress]) -> None:
+        """Lock each batch before taking its candidate snapshot, including proxy batches.
+
+        Release the owner's locks before scanning proxies, which can be tracked themselves.
+        """
+        with ExitStack() as locks:
+            for address in sorted(set(addresses)):
+                locks.enter_context(self._detection_locks.setdefault(address, Lock()))
+            self._detect_and_save_tokens(addresses)
+
+    def _detect_and_save_tokens(self, addresses: Sequence[ChecksumEvmAddress]) -> None:
         """Run token detection and persist results for the given addresses.
 
         Cache-safety behavior:
@@ -1333,6 +1346,10 @@ class EvmTokens(ABC):  # noqa: B024
         Finish every batch before replacing this account's position candidates. An incomplete
         enumeration (including transfers between batches) must not clear known positions.
         """
+        with self._detection_locks.setdefault(address, Lock()):
+            return self._detect_uniswap_v3_positions(address)
+
+    def _detect_uniswap_v3_positions(self, address: ChecksumEvmAddress) -> int:
         chain_id = self.evm_inquirer.chain_id
         manager = EvmContract(
             address=UNISWAP_V3_NFT_MANAGER_ADDRESSES[chain_id],
