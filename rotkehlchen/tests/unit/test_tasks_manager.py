@@ -1843,14 +1843,17 @@ def test_detect_tokens_from_decoded_events(
     assert_cached_tokens()
 
 
-@pytest.mark.parametrize('number_of_arbitrum_one_accounts', [1])
+@pytest.mark.parametrize('number_of_arbitrum_one_accounts', [2])
+@pytest.mark.parametrize('event_type', [HistoryEventType.RECEIVE, HistoryEventType.TRANSFER])
 def test_detect_erc1155_from_decoded_events(
         database: DBHandler,
         arbitrum_one_inquirer: ArbitrumOneInquirer,
         arbitrum_one_accounts: list[ChecksumEvmAddress],
+        event_type: HistoryEventType,
 ) -> None:
-    """An erc1155 token of a decoded event is cached only if the account still has some of it.
+    """Cache an ERC1155 token only for the recipient and only if it still has some of it.
     A failed check does not cache it, and it can be checked again later."""
+    sender, recipient = arbitrum_one_accounts
     held, sold, reverting = tokens = [get_or_create_evm_token(
         userdb=database,
         evm_address=make_evm_address(),
@@ -1863,11 +1866,12 @@ def test_detect_erc1155_from_decoded_events(
         sequence_index=0,
         timestamp=TimestampMS(1700000000000),
         location=LOCATION_ARBITRUM_ONE,
-        event_type=HistoryEventType.RECEIVE,
+        event_type=event_type,
         event_subtype=HistoryEventSubType.NONE,
         asset=token,
         amount=ONE,
-        location_label=(address := arbitrum_one_accounts[0]),
+        location_label=sender if event_type == HistoryEventType.TRANSFER else recipient,
+        address=recipient if event_type == HistoryEventType.TRANSFER else make_evm_address(),
     ) for token in tokens]
     answers = {
         held.evm_address: (True, (4).to_bytes(32)),
@@ -1887,10 +1891,16 @@ def test_detect_erc1155_from_decoded_events(
         with database.conn.read_ctx() as cursor:
             assert (database.get_tokens_for_address(
                 cursor=cursor,
-                address=address,
+                address=recipient,
                 blockchain=SupportedBlockchain.ARBITRUM_ONE,
                 token_exceptions=set(),
             )[0] or []) == expected
+            assert not database.get_cached_token_ids(
+                cursor=cursor,
+                address=sender,
+                chain_id=ChainID.ARBITRUM_ONE,
+                token_ids=[token.identifier for token in tokens],
+            )
 
 
 @pytest.mark.vcr(filter_query_parameters=['apikey'])

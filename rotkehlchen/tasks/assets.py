@@ -71,6 +71,8 @@ from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.history.events.structures.types import (
     EventDirection,
+    HistoryEventSubType,
+    HistoryEventType,
 )
 from rotkehlchen.locations.chains import (
     EVM_LOCATIONS,
@@ -922,12 +924,22 @@ def detect_tokens_from_decoded_events(
         candidates: defaultdict[ChecksumEvmAddress, set[str]] = defaultdict(set)
         needs_sender_check: list[tuple[ChecksumEvmAddress, str, EVMTxHash]] = []
         for event in events:
+            if event.maybe_get_direction() == EventDirection.IN:
+                recipient = event.location_label
+            elif (
+                event.event_type == HistoryEventType.TRANSFER and
+                event.event_subtype == HistoryEventSubType.NONE and
+                '/erc1155:' in event.asset.identifier
+            ):
+                recipient = event.address
+            else:
+                continue
+
             if (
-                event.location_label is None or
-                (address := string_to_evm_address(event.location_label)) not in tracked_accounts or
-                (disabled is not None and event.location_label in disabled) or
-                event.asset.identifier in ignored_asset_ids or
-                event.maybe_get_direction() != EventDirection.IN
+                recipient is None or
+                (address := string_to_evm_address(recipient)) not in tracked_accounts or
+                (disabled is not None and address in disabled) or
+                event.asset.identifier in ignored_asset_ids
             ):
                 continue
 
