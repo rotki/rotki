@@ -723,14 +723,11 @@ class PriceHistorian:
         usd_prices = GlobalDBHandler.get_historical_prices(
             query_data=[(asset, A_USD, ts) for _, asset, ts in missing],
             max_seconds_distance=max_seconds_distance,
-            include_current=False,
+            source=USD_PRICE_ORACLES | {HistoricalPriceOracle.COINBASE},
         )
         conversions = [
             (idx, native) for (idx, _, _), native in zip(missing, usd_prices, strict=True)
-            if native is not None and (
-                native.source in USD_PRICE_ORACLES or
-                native.source == HistoricalPriceOracle.COINBASE
-            )
+            if native is not None
         ]
         rates = GlobalDBHandler.get_historical_prices(
             query_data=[(A_USD, target_asset, native.timestamp) for _, native in conversions],
