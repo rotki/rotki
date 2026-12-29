@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 import pytest
 import requests
 
-from rotkehlchen.accounting.structures.balance import Balance
+from rotkehlchen.accounting.structures.balance import Balance, BalanceSheet
 from rotkehlchen.assets.asset import Asset, EvmToken
 from rotkehlchen.assets.utils import get_or_create_evm_token
 from rotkehlchen.chain.evm.nft_floor_prices import (
@@ -22,6 +22,7 @@ from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.constants.assets import A_ETH, A_USD
 from rotkehlchen.constants.resolver import tokenid_to_collectible_id
 from rotkehlchen.constants.timing import DAY_IN_SECONDS, HOUR_IN_SECONDS, WEEK_IN_SECONDS
+from rotkehlchen.db.cache import POSITION_PRICE_PREFIX
 from rotkehlchen.db.filtering import NFTFilterQuery
 from rotkehlchen.db.settings import CachedSettings, ModifiableDBSettings
 from rotkehlchen.errors.cause import FailureCause
@@ -510,6 +511,74 @@ def test_cached_position_price(
     assert cached_balance() == Balance(amount=ONE)
     GlobalDBHandler.add_manual_latest_price(token, CachedSettings().main_currency, Price(FVal(42)))
     assert cached_balance() == Balance(amount=ONE, value=FVal(42))
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1, TEST_ACC2]])
+@pytest.mark.parametrize('recipient_first', [True, False])
+@pytest.mark.parametrize('new_price', [FVal(780), ZERO])
+def test_transferred_position_price(
+        blockchain: ChainsAggregator,
+        recipient_first: bool,
+        new_price: FVal,
+) -> None:
+    """The recipient's last quote must survive a separate refresh of the previous owner."""
+    token = get_or_create_evm_token(
+        userdb=blockchain.database,
+        evm_address=string_to_evm_address('0xC36442b4a4522E871399CD717aBDD847Ab11FE88'),
+        chain_id=ChainID.ETHEREUM,
+        token_kind=TokenKind.ERC721,
+        collectible_id='7',
+        symbol='LP',
+        name='Position',
+        decimals=0,
+        protocol=(protocol := 'uniswap-v3'),
+    )
+    chain = SupportedBlockchain.ETHEREUM
+
+    def refresh(address: ChecksumEvmAddress, price: FVal | None) -> None:
+        sheet = BalanceSheet()
+        sheet.assets[A_ETH]['blockchain'] = Balance(amount=ONE)
+        if price is not None:
+            sheet.assets[token][protocol] = Balance(amount=ONE, value=price)
+            Inquirer.set_cached_price(
+                cache_key=(token, CachedSettings().main_currency),
+                cached_price=CachedPriceEntry(
+                    price=Price(price),
+                    time=ts_now(),
+                    oracle=CurrentPriceOracle.BLOCKCHAIN,
+                ),
+            )
+        with patch.object(blockchain, 'query_eth_balances', return_value={address: sheet}):
+            blockchain.query_balances(blockchain=chain, addresses=[address])
+        Inquirer.remove_cache_prices_for_asset({token})
+
+    def cached_balance(address: ChecksumEvmAddress) -> Balance:
+        update = blockchain.get_balances_update(chain=chain, from_cache=True, only_cache=True)
+        return update.per_account.eth[address].assets[token][protocol]
+
+    refresh(TEST_ACC1, FVal(500))
+    with blockchain.database.user_write() as cursor:  # Existing profiles have ownerless quotes.
+        cursor.execute(
+            'UPDATE key_value_cache SET value=? WHERE name=?',
+            (f'500:{CachedSettings().main_currency.identifier}',
+             f'{POSITION_PRICE_PREFIX}{token.identifier}'),
+        )
+        assert cursor.rowcount == 1
+    assert cached_balance(TEST_ACC1) == Balance(amount=ONE, value=FVal(500))
+    if recipient_first is False:
+        refresh(TEST_ACC1, None)
+    refresh(TEST_ACC2, new_price)
+    assert cached_balance(TEST_ACC2) == (expected := Balance(amount=ONE, value=new_price))
+    if recipient_first:
+        refresh(TEST_ACC1, None)
+        assert cached_balance(TEST_ACC2) == expected
+
+    refresh(TEST_ACC2, None)
+    with blockchain.database.conn.read_ctx() as cursor:
+        assert token.identifier not in blockchain.database.get_cached_position_prices(
+            cursor=cursor,
+            currency=CachedSettings().main_currency,
+        )
 
 
 def test_position_contracts_match_frontend() -> None:
