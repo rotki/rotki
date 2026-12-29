@@ -73,21 +73,17 @@ export const usePriceSeriesStore = defineStore('statistics/price-series', () => 
     }
   }
 
-  /** An underlying price can fill other gaps on the same day. Cache reads must not trigger more reads. */
+  /**
+   * A new underlying quote can replace a direct fallback as well as fill a gap. The backend
+   * resolves those dependencies, so refresh the other holdings on the affected UTC days.
+   */
   function addBackfilledDailyPrices(asset: string, points: readonly KnownPrice[]): void {
+    if (points.length === 0)
+      return;
+
+    dropDaily(new Set(points.map(point => point.time)), asset);
     addDailyPrices(asset, points);
-    let retry = false;
-    for (const { time } of points) {
-      const requested = dailyRequested.get(time);
-      if (!requested)
-        continue;
-      requested.delete(asset);
-      if (requested.size > 0)
-        retry = true;
-      dailyRequested.delete(time);
-    }
-    if (retry)
-      set(dailyRecheck, get(dailyRecheck) + 1);
+    set(dailyRecheck, get(dailyRecheck) + 1);
   }
 
   function isDailyRequested(asset: string, day: number): boolean {
@@ -99,13 +95,15 @@ export const usePriceSeriesStore = defineStore('statistics/price-series', () => 
     dailyRequested.clear();
   }
 
-  function dropDaily(day: number): void {
-    dailyRequested.delete(day);
+  function dropDaily(days: ReadonlySet<number>, exceptAsset?: string): void {
+    for (const day of days)
+      dailyRequested.delete(day);
+    const first = Math.min(...days);
     const updated = { ...get(dailyPrices) };
     for (const [asset, points] of Object.entries(updated)) {
-      if ((points.at(-1)?.time ?? -1) < day)
+      if (asset === exceptAsset || (points.at(-1)?.time ?? -1) < first)
         continue;
-      const kept = points.filter(point => point.time !== day);
+      const kept = points.filter(point => !days.has(point.time));
       if (kept.length !== points.length)
         updated[asset] = kept;
     }
@@ -114,7 +112,7 @@ export const usePriceSeriesStore = defineStore('statistics/price-series', () => 
 
   /** A changed quote can also price other assets through an underlying token or an FX conversion. */
   function invalidateDaily(timestamp: number): void {
-    dropDaily(dayStart(timestamp));
+    dropDaily(new Set([dayStart(timestamp)]));
     set(dailyRevision, get(dailyRevision) + 1);
   }
 
@@ -123,7 +121,7 @@ export const usePriceSeriesStore = defineStore('statistics/price-series', () => 
     if (now >= expiresAt) {
       const today = dayStart(now);
       if (partialDay === today) {
-        dropDaily(today);
+        dropDaily(new Set([today]));
         set(dailyRecheck, get(dailyRecheck) + 1);
       }
       else if (partialDay !== undefined) {

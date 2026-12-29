@@ -167,19 +167,21 @@ describe('useHistoricalNetWorth', () => {
     expect(requested[1]).toEqual([['ETH', String(TODAY)], ['ETH2', String(TODAY)]]);
   });
 
-  it('should recheck only same-day misses in the local cache after fetching an underlying price', async () => {
+  it('should recheck same-day gaps and replace fallback quotes after fetching an underlying price', async () => {
     const requested: string[][][] = [];
+    const wrapped = 'eip155:42161/erc20:0x82aF49447D8a07e3bd95BD0d56f35241523fBab1';
     const history = vi.fn(() => HttpResponse.json({
       message: '',
-      result: { ...status, times: [TODAY - DAY], values: [{ ETH: '2', ETH2: '1', LP: '1', BTC: '1' }] },
+      result: { ...status, times: [TODAY - DAY], values: [{ ETH: '2', ETH2: '1', LP: '1', [wrapped]: '1' }] },
     }));
     server.use(
       http.post(historyUrl, history),
       http.post<never, { assets_timestamp: string[][] }>(priceUrl, async ({ request }) => {
-        requested.push((await request.json()).assets_timestamp);
+        const pairs = (await request.json()).assets_timestamp;
+        requested.push(pairs);
         const assets = requested.length === 1
-          ? { BTC: { [TODAY]: '5' } }
-          : { ETH2: { [TODAY]: '3' } };
+          ? { [wrapped]: { [TODAY - DAY]: '4', [TODAY]: '5' } }
+          : Object.fromEntries(pairs.filter(([asset]) => asset !== 'LP').map(([asset, day]) => [asset, { [day]: '3' }]));
         return HttpResponse.json({ message: '', result: { assets, target_asset: 'USD' } });
       }),
     );
@@ -194,10 +196,10 @@ describe('useHistoricalNetWorth', () => {
     }));
 
     await result.runRequest({ asset: 'ETH', excludeTimestamps: [], fromTimestamp: TODAY - DAY, sameDay: true, toTimestamp: TODAY + DAY - 1 });
-    await vi.waitFor(() => expect(get(result.chartData).data[1].toFixed()).toBe('14'));
+    await vi.waitFor(() => expect(get(result.chartData).data.map(point => point.toFixed())).toEqual(['4', '12']));
     await flushPromises();
 
-    expect(requested.slice(1)).toEqual([[['ETH2', String(TODAY)], ['LP', String(TODAY)]]]);
+    expect(requested.slice(1)).toEqual([[['ETH2', String(TODAY)], ['LP', String(TODAY)], [wrapped, String(TODAY)]]]);
     expect(history).toHaveBeenCalledOnce();
     expect(get(result.missing).get('LP')).toEqual([TODAY - DAY, TODAY]);
     expect(usePriceSeriesStore().isDailyRequested('LP', TODAY)).toBe(true);
