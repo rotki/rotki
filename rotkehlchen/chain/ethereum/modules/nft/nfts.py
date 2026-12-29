@@ -566,7 +566,10 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
         self._save_held_nfts()
         with self.db.conn.read_ctx() as cursor:
             held_nfts = self._get_held_nfts(cursor)
-            ignored_ids = self.db.get_ignored_asset_ids(cursor)
+            hidden_ids = (
+                self.db.get_ignored_asset_ids(cursor) |
+                self.db.get_valuation_excluded_asset_ids(cursor)
+            )
             held_rows: list[tuple[str, str, str, int, str | None]] = []
             held: dict[str, tuple[ChecksumEvmAddress, str | None]] = {}
             for identifier, owner, collection_name, *price_columns in cursor.execute(
@@ -576,8 +579,8 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
                 if (
                     (nft := held_nfts.get(identifier)) is not None and
                     owner in addresses and
-                    identifier not in ignored_ids and
-                    nft.token_id not in ignored_ids
+                    identifier not in hidden_ids and
+                    nft.token_id not in hidden_ids
                 ):
                     held_rows.append((identifier, *price_columns))
                     held[identifier] = (owner, collection_name)
