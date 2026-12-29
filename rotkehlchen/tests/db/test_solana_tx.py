@@ -96,14 +96,25 @@ def test_add_get_solana_transactions(database: DBHandler) -> None:
         assert len(returned_transactions) == 3
 
 
+@pytest.mark.parametrize('cached', [True, False])
 @pytest.mark.parametrize('has_existing_mapping', [False, True])
 def test_existing_solana_transaction_is_redecoded_for_new_address(
         database: DBHandler,
         has_existing_mapping: bool,
+        cached: bool,
 ) -> None:
     txs, first_address, new_address, _ = create_test_solana_transactions()
     transaction = txs[0]
     dbsolanatx = DBSolanaTx(database)
+
+    def map_transaction() -> None:
+        if cached:
+            assert dbsolanatx.map_existing_transactions([transaction.signature], new_address) == {
+                transaction.signature,
+            }
+        else:
+            dbsolanatx.add_transactions(write_cursor, [transaction], relevant_address=new_address)
+
     with database.user_write() as write_cursor:
         dbsolanatx.add_transactions(
             write_cursor=write_cursor,
@@ -115,11 +126,7 @@ def test_existing_solana_transaction_is_redecoded_for_new_address(
             'INSERT INTO solana_tx_mappings(tx_id, value) VALUES(?, ?)',
             (tx_id, TX_DECODED),
         )
-        dbsolanatx.add_transactions(
-            write_cursor=write_cursor,
-            solana_transactions=[transaction],
-            relevant_address=new_address,
-        )
+        map_transaction()
         assert write_cursor.execute(
             'SELECT COUNT(*) FROM solana_tx_mappings WHERE tx_id=? AND value=?',
             (tx_id, TX_DECODED),
@@ -134,19 +141,20 @@ def test_existing_solana_transaction_is_redecoded_for_new_address(
             'INSERT INTO solana_tx_mappings(tx_id, value) VALUES(?, ?)',
             (tx_id, TX_DECODED),
         )
-        dbsolanatx.add_transactions(
-            write_cursor=write_cursor,
-            solana_transactions=[transaction],
-            relevant_address=new_address,
-        )
+        map_transaction()
         assert write_cursor.execute(
             'SELECT COUNT(*) FROM solana_tx_mappings WHERE tx_id=? AND value=?',
             (tx_id, TX_DECODED),
         ).fetchone()[0] == 1
 
 
+@pytest.mark.parametrize('cached', [True, False])
 @pytest.mark.parametrize('state', [HistoryMappingState.CUSTOMIZED, HistoryMappingState.MATCHED])
-def test_new_solana_mapping_preserves_payment(database: DBHandler, state: HistoryMappingState) -> None:  # noqa: E501
+def test_new_solana_mapping_preserves_payment(
+        database: DBHandler,
+        state: HistoryMappingState,
+        cached: bool,
+) -> None:
     """A second address mapping must not remove an existing match or edit."""
     transactions, first, second, _ = create_test_solana_transactions()
     tx = transactions[0]
@@ -170,7 +178,10 @@ def test_new_solana_mapping_preserves_payment(database: DBHandler, state: Histor
             ),
             mapping_values={HISTORY_MAPPING_KEY_STATE: state},
         )
-        dbtx.add_transactions(cursor, [tx], relevant_address=second)
+        if cached:
+            dbtx.map_existing_transactions([tx.signature], second)
+        else:
+            dbtx.add_transactions(cursor, [tx], relevant_address=second)
         assert set(cursor.execute(
             'SELECT address FROM solanatx_address_mappings WHERE tx_id=?', (tx_id,),
         )) == {(first,), (second,)}
@@ -182,8 +193,10 @@ def test_new_solana_mapping_preserves_payment(database: DBHandler, state: Histor
         )) == [(TX_DECODED,)]
 
 
+@pytest.mark.parametrize('cached', [True, False])
 def test_first_solana_mapping_keeps_events_already_referencing_address(
         database: DBHandler,
+        cached: bool,
 ) -> None:
     """A by-signature decode for an already tracked address should not be invalidated."""
     transaction = create_test_solana_transactions()[0][0]
@@ -214,11 +227,10 @@ def test_first_solana_mapping_keeps_events_already_referencing_address(
             'INSERT INTO solana_tx_mappings(tx_id, value) VALUES(?, ?)',
             (tx_id, TX_DECODED),
         )
-        dbsolanatx.add_transactions(
-            write_cursor=write_cursor,
-            solana_transactions=[transaction],
-            relevant_address=relevant_address,
-        )
+        if cached:
+            dbsolanatx.map_existing_transactions([transaction.signature], relevant_address)
+        else:
+            dbsolanatx.add_transactions(write_cursor, [transaction], relevant_address)
         assert write_cursor.execute(
             'SELECT COUNT(*) FROM solana_tx_mappings WHERE tx_id=? AND value=?',
             (tx_id, TX_DECODED),

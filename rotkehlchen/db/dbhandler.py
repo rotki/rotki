@@ -3843,6 +3843,32 @@ class DBHandler:
             )
 
     @staticmethod
+    def should_redecode_after_mapping(
+            cursor: DBCursor,
+            tx_id: int,
+            relevant_address: SolanaAddress | ChecksumEvmAddress,
+            tx_ref: bytes,
+            location: LocationIdentifier,
+    ) -> bool:
+        """Check a newly added mapping on an existing transaction. For the first mapping,
+        retain a by-hash decode that already attributed an event to this address.
+        """
+        mapping_table = (
+            'solanatx_address_mappings' if location == LOCATION_SOLANA else
+            'evmtx_address_mappings'
+        )
+        return cursor.execute(
+            f'SELECT CASE WHEN EXISTS('
+            f'SELECT 1 FROM {mapping_table} WHERE tx_id=? AND address!=?'
+            f') THEN 1 ELSE NOT EXISTS('
+            f'SELECT 1 FROM history_events h '
+            f'INNER JOIN chain_events_info c ON h.identifier=c.identifier '
+            f'WHERE c.tx_ref=? AND h.location=? AND h.location_label=? LIMIT 1'
+            f') END',
+            (tx_id, relevant_address, tx_ref, location, relevant_address),
+        ).fetchone()[0] == 1
+
+    @staticmethod
     def write_single_tuple(
             write_cursor: DBCursor,
             tuple_type: DBTupleType,
@@ -3902,26 +3928,13 @@ class DBHandler:
                                 f'Unsupported EVM transaction chain ID {chain_id}',
                             )
                         location, tx_ref = location_from_chain_id(chain_id), entry[0]
-                    # A transaction gaining another address mapping must be redecoded. For its
-                    # first mapping, redecoding is only needed when an earlier by-hash decode did
-                    # not already attribute an event to that address. CASE skips the event lookup
-                    # when another mapping exists.
-                    should_redecode = write_cursor.execute(
-                        f'SELECT CASE WHEN EXISTS('
-                        f'SELECT 1 FROM {mapping_table} WHERE tx_id=? AND address!=?'
-                        f') THEN 1 ELSE NOT EXISTS('
-                        f'SELECT 1 FROM history_events h '
-                        f'INNER JOIN chain_events_info c ON h.identifier=c.identifier '
-                        f'WHERE c.tx_ref=? AND h.location=? AND h.location_label=? LIMIT 1'
-                        f') END',
-                        (
-                            tx_id,
-                            relevant_address,
-                            tx_ref,
-                            location,
-                            relevant_address,
-                        ),
-                    ).fetchone()[0] == 1
+                    should_redecode = DBHandler.should_redecode_after_mapping(
+                        cursor=write_cursor,
+                        tx_id=tx_id,
+                        relevant_address=relevant_address,
+                        tx_ref=tx_ref,
+                        location=location,
+                    )
         except sqlcipher.IntegrityError as e:  # pylint: disable=no-member
             string_repr = db_tuple_to_str(entry, tuple_type)
             log.warning(

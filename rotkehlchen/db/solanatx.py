@@ -57,6 +57,50 @@ class DBSolanaTx(DBCommonTx[SolanaAddress, SolanaTransaction, Signature, SolanaT
 
         return existing_signatures
 
+    def map_existing_transactions(
+            self,
+            signatures: Sequence[Signature],
+            address: SolanaAddress,
+    ) -> set[Signature]:
+        """Associate stored transactions with the discovering address and return their signatures.
+        Only new mappings on decoded transactions can require redecoding.
+        """
+        existing = set()
+        for chunk, placeholders in get_query_chunks(signatures):
+            unmapped = []
+            with self.db.conn.read_ctx() as cursor:
+                for raw_sig, mapped_id in cursor.execute(
+                    'SELECT t.signature, m.tx_id FROM solana_transactions t '
+                    'LEFT JOIN solanatx_address_mappings m '
+                    'ON m.tx_id=t.identifier AND m.address=? '
+                    f'WHERE t.signature IN ({placeholders})',
+                    (address, *(sig.to_bytes() for sig in chunk)),
+                ):
+                    existing.add(signature := Signature.from_bytes(raw_sig))
+                    if mapped_id is None:
+                        unmapped.append(signature)
+
+            if len(unmapped) == 0:
+                continue
+
+            with self.db.conn.write_ctx() as cursor:
+                for signature in unmapped:
+                    if (row := cursor.execute(
+                        'INSERT OR IGNORE INTO solanatx_address_mappings(tx_id, address) '
+                        'SELECT identifier, ? FROM solana_transactions WHERE signature=? '
+                        'RETURNING tx_id',
+                        (address, signature.to_bytes()),
+                    ).fetchone()) is not None and self.db.should_redecode_after_mapping(
+                        cursor=cursor,
+                        tx_id=row[0],
+                        relevant_address=address,
+                        tx_ref=signature.to_bytes(),
+                        location=LOCATION_SOLANA,
+                    ):
+                        self.flag_transaction_for_redecoding(cursor, row[0], signature)
+
+        return existing
+
     def add_transactions(
             self,
             write_cursor: DBCursor,

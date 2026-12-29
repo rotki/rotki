@@ -65,11 +65,14 @@ class SolanaTransactions:
         - DeserializationError if there is a problem deserializing the transaction data.
         """
         with self.database.conn.read_ctx() as cursor:
-            if len(txs := self.dbtx.get_transactions(
+            txs = self.dbtx.get_transactions(
                 cursor=cursor,
                 filter_=SolanaTransactionsFilterQuery.make(signature=signature),
-            )) == 1:
-                return txs[0]
+            )
+        if txs:
+            if relevant_address is not None:
+                self.dbtx.map_existing_transactions([signature], relevant_address)
+            return txs[0]
 
         tx, token_accounts_mapping = self.node_inquirer.get_transaction_for_signature(
             signature=signature,
@@ -208,9 +211,7 @@ class SolanaTransactions:
             # Another ATA or the backfill may have recovered a missing transaction.
             missing = set()
             for account, (attempts, data_errors) in pending.items():
-                with self.database.conn.read_ctx() as cursor:
-                    existing = self.dbtx.get_existing_signatures(cursor, list(attempts))
-                for sig in existing:
+                for sig in self.dbtx.map_existing_transactions(list(attempts), account):
                     del attempts[sig]
 
                 for sig, count in attempts.items():
@@ -413,8 +414,7 @@ class SolanaTransactions:
         those with invalid or missing RPC data. Temporary failures leave the retry count intact.
         """
         data_errors: set[Signature] = set()
-        with self.database.conn.read_ctx() as cursor:
-            existing_sigs = self.dbtx.get_existing_signatures(cursor, signatures)
+        existing_sigs = self.dbtx.map_existing_transactions(signatures, relevant_address)
 
         filtered_signatures = [
             sig for sig in dict.fromkeys(signatures) if sig not in existing_sigs
@@ -435,8 +435,7 @@ class SolanaTransactions:
             )
             # Helius commits each batch separately. A later failure loses the return value
             # even though some transactions (potentially with omissions) are already saved.
-            with self.database.conn.read_ctx() as cursor:
-                saved = self.dbtx.get_existing_signatures(cursor, filtered_signatures)
+            saved = self.dbtx.map_existing_transactions(filtered_signatures, relevant_address)
             queried_signatures = [sig for sig in filtered_signatures if sig in saved]
 
         if queried_signatures:

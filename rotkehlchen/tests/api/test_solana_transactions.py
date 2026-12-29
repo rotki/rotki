@@ -179,7 +179,7 @@ def test_query_associated_token_account_transactions(
             return [jlusdc_ata_signature]
         else:  # address == user_address
             # the jlusdc sig is also returned here since the user_address paid the tx fee etc
-            return [main_account_signature, jlusdc_ata_signature]
+            return [jlusdc_ata_signature, main_account_signature]
 
     with (
         patch.object(
@@ -251,7 +251,7 @@ def test_query_associated_token_account_transactions(
     } == {
         (usdc_ata, usdc_ata_signature),
         (jl_usdc_ata, jlusdc_ata_signature),
-        (user_address, main_account_signature),
+        (user_address, jlusdc_ata_signature),  # the shared transaction is newer (slot 387409426)
     }
 
 

@@ -309,6 +309,71 @@ def test_helius_partial_batch_fallback(
         assert transactions.dbtx.get_existing_signatures(cursor, signatures) == set(signatures)
 
 
+@pytest.mark.parametrize('solana_accounts', [[SolanaAddress(str(Pubkey.new_unique()))]])
+def test_shared_solana_transactions_use_each_accounts_cursor(
+        solana_manager: SolanaManager,
+        solana_accounts: list[SolanaAddress],
+) -> None:
+    """A wallet and its ATAs share transaction data, but each needs its own pagination cursor."""
+    transactions = solana_manager.transactions
+    address = solana_accounts[0]
+    atas = [SolanaAddress(str(Pubkey.new_unique())) for _ in range(12)]
+    signatures = [str(Signature.new_unique()) for _ in range(3)]
+    client = Client(endpoint='https://rpc.invalid', timeout=1)
+    with transactions.database.conn.write_ctx() as cursor:
+        cursor.executemany(
+            'INSERT INTO solana_ata_address_mappings(account, ata_address) VALUES (?, ?)',
+            [(address, ata) for ata in atas],
+        )
+
+    def rpc_response(json: dict[str, Any], **kwargs: Any) -> MagicMock:
+        key, config = json['params']
+        if json['method'] == 'getTransaction':
+            slot = 3 - signatures.index(key)
+            return mock_solana_rpc_response({'result': {
+                'slot': slot, 'blockTime': slot, 'meta': {'fee': 5000},
+                'transaction': {
+                    'signatures': [key],
+                    'message': {'accountKeys': [address, *atas], 'instructions': []},
+                },
+            }})
+
+        assert json['method'] == 'getSignaturesForAddress'
+        if 'until' in config:
+            assert config['until'] == signatures[0]
+            page = []
+        elif 'before' in config:
+            assert config['before'] == signatures[1]
+            page = signatures[2:]
+        else:
+            page = signatures[:2]
+        return mock_solana_rpc_response({'result': [
+            {'signature': sig, 'slot': 3 - signatures.index(sig)} for sig in page
+        ]})
+
+    with (
+        patch('rotkehlchen.chain.solana.node_inquirer.SIGNATURES_PAGE_SIZE', 2),
+        patch.object(transactions.node_inquirer, 'query_token_accounts_by_owner', return_value=[]),
+        patch.object(client.session, 'post', side_effect=rpc_response) as rpc,
+        patch('rotkehlchen.externalapis.helius.requests.post') as enhanced,
+        patch.object(
+            transactions.node_inquirer, 'query', side_effect=lambda method, **_: method(client),
+        ),
+    ):
+        transactions.query_transactions_for_address(address)
+        assert rpc.call_count == 2 * (1 + len(atas)) + len(signatures)
+        rpc.reset_mock()
+        transactions.query_transactions_for_address(address)
+        assert rpc.call_count == 1 + len(atas)
+        assert {c.kwargs['json']['params'][0] for c in rpc.call_args_list} == {address, *atas}
+        enhanced.assert_not_called()
+
+    with transactions.database.conn.read_ctx() as cursor:
+        assert cursor.execute('SELECT COUNT(*) FROM solanatx_address_mappings').fetchone()[0] == (
+            (1 + len(atas)) * len(signatures)
+        )
+
+
 def test_vendored_solana_types() -> None:
     """Test the local Solana types match the behavior rotki relies on."""
     address = 'So11111111111111111111111111111111111111112'
