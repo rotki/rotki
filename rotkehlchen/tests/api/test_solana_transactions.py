@@ -486,10 +486,10 @@ def test_backfill_missed_v1_transactions(
 
 @pytest.mark.parametrize('ethereum_accounts', [[]])
 @pytest.mark.parametrize('solana_accounts', [[make_solana_address()]])
-@pytest.mark.parametrize('recover_pending', [True, False])
+@pytest.mark.parametrize('recovery', ['backfill', 'pending', 'omitted', 'rediscovered', 'older'])
 def test_backfill_gives_up_on_unrecoverable_transaction(
         rotkehlchen_api_server: APIServer,
-        recover_pending: bool,
+        recovery: str,
         solana_accounts: list[SolanaAddress],
 ) -> None:
     """Only consecutive runs recovering nothing count, and giving up removes the markers."""
@@ -520,7 +520,7 @@ def test_backfill_gives_up_on_unrecoverable_transaction(
 
         return SolanaTransaction(
             fee=0,
-            slot=SOLANA_V1_ACTIVATION_SLOT,
+            slot=SOLANA_V1_ACTIVATION_SLOT - int(recovery == 'older'),
             success=True,
             signature=late_signature,
             block_time=Timestamp(1),
@@ -538,7 +538,7 @@ def test_backfill_gives_up_on_unrecoverable_transaction(
             transactions.node_inquirer,
             'query_tx_signatures_for_address',
             return_value=[],
-        ),
+        ) as discover,
         patch.object(
             transactions.node_inquirer,
             'query_tx_signature_pages_for_address',
@@ -557,19 +557,28 @@ def test_backfill_gives_up_on_unrecoverable_transaction(
     ):
         transactions.query_transactions_for_address(user_address)
         assert get_failed_attempts() == 1
-        if recover_pending:
+        if recovery != 'backfill':
+            if recovery != 'pending':
+                query_signature_pages_mock.side_effect = lambda **_: [[bad_signature]]
+            if recovery == 'rediscovered':
+                discover.return_value = [late_signature]
             with rotki.data.db.conn.write_ctx() as cursor:
+                rotki.data.db.set_dynamic_cache(
+                    write_cursor=cursor, name=DBCacheDynamic.SOLANA_TX_BACKFILL_FAILED_ATTEMPTS,
+                    address=user_address, value=MAX_BACKFILL_FAILED_ATTEMPTS - 1,
+                )
                 rotki.data.db.set_dynamic_cache(
                     write_cursor=cursor, name=DBCacheDynamic.SOLANA_PENDING_SIGNATURES,
                     address=user_address, value=f'{late_signature}:0',
                 )
         transactions.query_transactions_for_address(user_address)
-        assert get_failed_attempts() == 0
-        for failed_attempts in range(1, MAX_BACKFILL_FAILED_ATTEMPTS):
-            transactions.query_transactions_for_address(user_address)
-            assert get_failed_attempts() == failed_attempts
+        if recovery != 'older':
+            assert get_failed_attempts() == 0
+            for failed_attempts in range(1, MAX_BACKFILL_FAILED_ATTEMPTS):
+                transactions.query_transactions_for_address(user_address)
+                assert get_failed_attempts() == failed_attempts
 
-        transactions.query_transactions_for_address(user_address)
+            transactions.query_transactions_for_address(user_address)
         assert get_failed_attempts() is None
         with rotki.data.db.conn.read_ctx() as cursor:
             assert rotki.data.db.get_dynamic_cache(
@@ -581,7 +590,9 @@ def test_backfill_gives_up_on_unrecoverable_transaction(
         transactions.query_transactions_for_address(user_address)
 
     # two runs before the count reset, the runs up to giving up, and none after it
-    assert query_signature_pages_mock.call_count == 2 + MAX_BACKFILL_FAILED_ATTEMPTS
+    assert query_signature_pages_mock.call_count == (
+        2 if recovery == 'older' else 2 + MAX_BACKFILL_FAILED_ATTEMPTS
+    )
 
 
 @pytest.mark.vcr

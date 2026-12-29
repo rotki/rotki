@@ -170,7 +170,8 @@ class SolanaTransactions:
             f'Will query signatures for {len(last_existing_sigs)} addresses/ATAs.',
         )
         pending: PendingSignatures = {}
-        recovered_pending: set[Signature] = set()
+        prior_pending: set[Signature] = set()
+        downloaded: set[Signature] = set()
         try:
             for ata_or_account, last_existing_sig in last_existing_sigs.items():
                 # Get the list of signatures from the RPCs and query the corresponding txs
@@ -190,7 +191,10 @@ class SolanaTransactions:
                     address,
                     len(signatures),
                 )
-                attempts = self._prepare_pending_signatures(ata_or_account, signatures)
+                attempts = self._prepare_pending_signatures(
+                    ata_or_account, signatures,
+                    prior_pending=prior_pending if backfill_from_slot is not None else None,
+                )
                 data_errors: set[Signature] = set()
                 if to_query := [
                     sig for sig, count in attempts.items() if count < MAX_SIGNATURE_FAILED_ATTEMPTS
@@ -200,8 +204,7 @@ class SolanaTransactions:
                         relevant_address=ata_or_account,
                     )
                     if backfill_from_slot is not None:
-                        # New activity must not reset the retry budget for an old gap.
-                        recovered_pending.update(set(fetched).difference(signatures))
+                        downloaded.update(fetched)
 
                 if attempts:
                     pending[ata_or_account] = attempts, data_errors
@@ -217,7 +220,7 @@ class SolanaTransactions:
                     addresses=list(last_existing_sigs),
                     from_slot=backfill_from_slot,
                     pending=pending,
-                    recovered_pending=recovered_pending,
+                    recovered_pending=downloaded.intersection(prior_pending),
                 )
 
             # Another ATA or the backfill may have recovered a missing transaction.
@@ -260,6 +263,7 @@ class SolanaTransactions:
             discovered: list[Signature],
             *,
             partial_range: bool = False,
+            prior_pending: set[Signature] | None = None,
     ) -> dict[Signature, int]:
         """Save new signatures before a partial batch can advance the sync cursor.
         Keep exhausted signatures only while discovery still returns them above the cursor.
@@ -278,6 +282,8 @@ class SolanaTransactions:
                 sig, count = Signature.from_string(raw_sig), int(failures or 0)
                 if partial_range or count < MAX_SIGNATURE_FAILED_ATTEMPTS or sig in attempts:
                     attempts[sig] = count
+                    if prior_pending is not None:
+                        prior_pending.add(sig)
                 else:
                     dropped_exhausted = True
 
@@ -321,7 +327,18 @@ class SolanaTransactions:
         Keep transient failures in the incremental retry queue even if the next provider
         omits them from discovery. Signature discovery failures propagate as RemoteError.
         """
-        recovered_any = False
+        # A provider may omit a recovered signature from its pages. Only previously queued
+        # transactions inside the backfill range count as progress during incremental sync.
+        with self.database.conn.read_ctx() as cursor:
+            recovered_any = any(
+                cursor.execute(
+                    'SELECT 1 FROM solana_transactions WHERE slot>=? '
+                    f'AND signature IN ({placeholders}) LIMIT 1',
+                    (from_slot, *(sig.to_bytes() for sig in chunk)),
+                ).fetchone() is not None
+                for chunk, placeholders in get_query_chunks(list(recovered_pending))
+            )
+
         unresolved: defaultdict[SolanaAddress, set[Signature]] = defaultdict(set)
         for ata_or_account in addresses:
             with self.database.conn.read_ctx() as cursor:
@@ -352,7 +369,7 @@ class SolanaTransactions:
                     signatures=[sig for sig in signatures if sig not in attempts],
                     relevant_address=ata_or_account,
                 )
-                if len(fetched) != 0 or not recovered_pending.isdisjoint(signatures):
+                if len(fetched) != 0:
                     recovered_any = True
 
                 with self.database.conn.read_ctx() as cursor:
