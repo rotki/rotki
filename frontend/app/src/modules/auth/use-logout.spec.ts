@@ -137,10 +137,27 @@ describe('modules::account::use-logout', () => {
       resolve();
       await pending;
       expect(JSON.parse(marker ?? 'null')).toEqual({
-        forgetPassword: true,
-        kind: 'logout',
+        kind: 'lock',
         username: 'testuser',
       });
+      expect(sessionStorage.getItem('rotki.session-transition')).toBeNull();
+    });
+
+    it('should retain the desktop logout marker until MCP has reset', async () => {
+      vi.stubGlobal('interop', {});
+      let release = (): void => {};
+      const reset = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      mockResetMcpSession.mockReturnValueOnce(reset);
+      const pending = useLogout().logout();
+      await flushPromises();
+      const marker = sessionStorage.getItem('rotki.session-transition');
+      release();
+      await pending;
+
+      expect(mockResetMcpSession).toHaveBeenCalledOnce();
+      expect(JSON.parse(marker ?? 'null')).toEqual({ kind: 'logout', username: 'testuser' });
       expect(sessionStorage.getItem('rotki.session-transition')).toBeNull();
     });
 

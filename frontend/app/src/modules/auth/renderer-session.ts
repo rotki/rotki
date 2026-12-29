@@ -11,7 +11,7 @@ const EXPIRY = 'rotki.idle-expiry';
 
 const Transition = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('unlock'), taskId: z.number().optional(), username: z.string() }),
-  z.object({ forgetPassword: z.boolean(), kind: z.literal('logout'), username: z.string() }),
+  z.object({ kind: z.enum(['logout', 'lock']), username: z.string() }),
 ]);
 
 /** Same window only. Never persist credentials or replay the interrupted request. */
@@ -26,7 +26,7 @@ export function finishTransition(): void {
 }
 
 export function markLogout(username: string, forgetPassword: boolean): void {
-  record({ forgetPassword, kind: 'logout', username });
+  record({ kind: forgetPassword ? 'lock' : 'logout', username });
   setIdleExpiry(0);
 }
 
@@ -73,19 +73,20 @@ async function settleUnlock(taskId?: number): Promise<void> {
 /** Returns true when the replacement must show the login form instead of resuming. */
 export async function reconcileSession(lastLogin: string): Promise<boolean> {
   const expiry = idleExpiry();
-  if (expiry && Date.now() >= expiry)
-    markLogout(lastLogin, true);
-
+  const expired = expiry > 0 && Date.now() >= expiry;
   const raw = sessionStorage.getItem(TRANSITION);
-  if (!raw)
+  if (!raw && !expired)
     return false;
 
-  const transition = Transition.parse(JSON.parse(raw));
+  // The idle timer can start before the new profile replaces lastLogin.
+  const transition: z.infer<typeof Transition> = raw
+    ? Transition.parse(JSON.parse(raw))
+    : { kind: 'lock', username: lastLogin };
   const { checkIfLogged, logout } = useUsersApi();
   const { clearPassword, notifyUserLogout, resetMcpSession, resetTray } = useInterop();
   if (transition.kind === 'unlock')
     await settleUnlock(transition.taskId);
-  else if (transition.forgetPassword)
+  if (expired || transition.kind === 'lock')
     await clearPassword();
 
   notifyUserLogout();
@@ -93,6 +94,7 @@ export async function reconcileSession(lastLogin: string): Promise<boolean> {
   if (await checkIfLogged(transition.username))
     await logout(transition.username);
   await resetMcpSession();
+  setIdleExpiry(0);
   finishTransition();
   return true;
 }
