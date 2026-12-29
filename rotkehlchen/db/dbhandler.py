@@ -330,9 +330,9 @@ class DBHandler:
         self.match_asset_movements_lock = Semaphore()
         self.match_bridge_transactions_lock = Semaphore()
         # Five pages of 100 groups averaging three events each.
-        self.processable_events_cache: LRUCacheWithRemove[int, EventAccountingRuleStatus] = (
-            LRUCacheWithRemove(maxsize=1500)
-        )
+        self.processable_events_cache: LRUCacheWithRemove[
+            tuple[tuple[int | None, str | None], int], EventAccountingRuleStatus,
+        ] = LRUCacheWithRemove(maxsize=1500)
         self._ignored_asset_ids_cache: dict[bool, set[str]] = {}
         # Bumped on every cache invalidation. get_ignored_asset_ids snapshots it
         # before querying and skips the write-back if it changed in the meantime,

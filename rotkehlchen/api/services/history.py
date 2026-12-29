@@ -295,6 +295,9 @@ class HistoryService:
         )
 
         with self.rotkehlchen.data.db.conn.read_ctx() as cursor:
+            # An edit can commit after the page is read but before its statuses are resolved.
+            # Keep those statuses tied to the revision that supplied the events.
+            revision = dbevents.rule_status_revision(cursor)
             raw_entries_total = self.rotkehlchen.data.db.get_entries_count(
                 cursor=cursor,
                 entries_table='history_events',
@@ -369,6 +372,7 @@ class HistoryService:
                 event_accounting_rule_statuses=query_missing_accounting_rules(
                     db=self.rotkehlchen.data.db,
                     events=events,
+                    revision=revision,
                 ),
                 grouped_events_nums=grouped_events_nums,
                 mapping_states=event_mapping_states,
