@@ -831,6 +831,10 @@ def test_add_token_with_missing_metadata(
     ))['entries'][0]
     assert details['name'] is details['symbol'] is details['decimals'] is None
 
+    token, = globaldb.retrieve_assets_optimized([result['identifier']])
+    assert isinstance(token, EvmToken)
+    assert (token.name, token.symbol, token.decimals) == (result['identifier'], '', None)
+
 
 @pytest.mark.vcr(filter_query_parameters=['apikey'])
 @pytest.mark.parametrize('use_clean_caching_directory', [True])
