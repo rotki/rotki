@@ -136,7 +136,7 @@ export function useBackendManagement(loaded: () => void = () => {}): UseBackendM
    * readiness afterwards; `unavailable` means nothing was restarted at all, which is how the plain
    * web build has always behaved and is not a failure.
    */
-  const restartBackend = async (forceRestart = false): Promise<BackendRestartResult> => {
+  const restartBackend = async (forceRestart = true): Promise<BackendRestartResult> => {
     if (interop.isPackaged) {
       await load();
       try {
@@ -192,7 +192,7 @@ export function useBackendManagement(loaded: () => void = () => {}): UseBackendM
       await backendChanged(url);
     }
     else if (interop.isPackaged) {
-      await restartBackend();
+      await restartBackend(false);
     }
 
     if (!interop.isPackaged)

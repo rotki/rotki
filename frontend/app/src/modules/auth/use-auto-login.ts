@@ -82,10 +82,13 @@ export function createAutoLogin(): UseAutoLoginReturn {
    * disposed with the login layout and created again by the logged-in one, so this runs on every
    * login; an unlock started then would begin a second session and navigate a second time.
    *
+   * During recovery an automatic asset update can restart the backend mid-unlock. The
+   * reconnect must not reconcile the replacement renderer's own login as an interrupted one.
+   *
    * @param isConnected - whether the backend is reachable
    */
   async function unlockLastProfile(isConnected: boolean): Promise<void> {
-    if (!isConnected || get(logged))
+    if (!isConnected || get(logged) || (get(autolog) && isRendererRecovering()))
       return;
 
     set(autolog, true);
