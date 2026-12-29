@@ -5143,6 +5143,18 @@
       "title": "Total value on {date}"
     }
   },
+  "historical_net_worth": {
+    "failed": "Could not retrieve all prices. Try again or enter them manually.",
+    "fetch": "Fetch {count} price | Fetch {count} prices",
+    "graphs": "Overview",
+    "manual": "Enter manually",
+    "missing": "The chart excludes 1 asset on days without a price. | The chart excludes {count} assets on days without a price.",
+    "privacy": "Fetching prices shares the selected asset and dates with your price sources. You can also enter prices locally.",
+    "rate_limited": "A price source has limited requests. Try again later.",
+    "review": "Review missing prices",
+    "title": "Net worth from history",
+    "unavailable": "Some dates still have no price. You can enter those prices manually."
+  },
   "history": {
     "pnl": {
       "actions": {
@@ -6483,7 +6495,12 @@
   "net_worth_chart": {
     "current_balance": "Current balance",
     "estimated_at": "Estimated with the {date} exchange rate",
-    "estimated_today": "Estimated with today's exchange rate"
+    "estimated_today": "Estimated with today's exchange rate",
+    "history_coverage": "Based on history events. Excludes collectibles and manual balances. Debt may exclude interest accrued between events.",
+    "history_empty": "No historical balances for this period.",
+    "history_incomplete": "Some events are missing or still being processed. Balances may change.",
+    "history_unpriced": "No prices available for this period.",
+    "partial_value": "Excludes unpriced assets"
   },
   "nft_balance_table": {
     "column": {

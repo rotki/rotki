@@ -75,6 +75,18 @@ describe('useNetValueChartConfig', () => {
     expect(seriesData(option)).toEqual([[1000, 10], [2000, 20]]);
   });
 
+  it('should break the line only for unpriced balances and draw real zeros through a restart', () => {
+    const option = useNetValueChartConfig(() => chartData({
+      data: [50, 0, 0, 20].map(value => bigNumberify(value)),
+      historical: true,
+      missingValues: [false, true, false, false],
+      snapshotCount: 0,
+      times: [1, 2, 3, 4],
+    }));
+    expect(get(option.chartOption)).toMatchObject({ series: [{ showSymbol: true }], useUTC: true });
+    expect(seriesData(option)).toEqual([[1000, 50], [2000, Number.NaN], [3000, 0], [4000, 20]]);
+  });
+
   it('should shade the stretches whose values are estimated, and nothing otherwise', () => {
     expect(markArea(useNetValueChartConfig(() => chartData()))).toBeUndefined();
 
@@ -199,6 +211,10 @@ describe('useNetValueChartConfig', () => {
 
     it('should clamp to zero when graphZeroBased is enabled', () => {
       expect(yAxisMin(true)({ max: 100, min: 40 })).toBe(0);
+    });
+
+    it('should include net debt on a zero-based graph', () => {
+      expect(yAxisMin(true)({ max: 100, min: -40 })).toBe(-40);
     });
 
     it('should return zero when the minimum is already zero', () => {

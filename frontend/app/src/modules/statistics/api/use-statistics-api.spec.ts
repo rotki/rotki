@@ -11,6 +11,25 @@ describe('composables/api/statistics/statistics-api', () => {
     vi.clearAllMocks();
   });
 
+  it('should preserve asset identifiers when reading both debt and wallet balances', async () => {
+    const asset = 'token_with_underscores';
+    server.use(http.post(`${backendUrl}/api/1/balances/historical/netvalue`, () => HttpResponse.json({
+      message: '',
+      result: {
+        debts: [{ [asset]: '10' }],
+        liability_assets: [],
+        processing_required: false,
+        processing_stops: 0,
+        stale: false,
+        times: [0],
+        values: [{ [asset]: '8' }],
+      },
+    })));
+    const result = await useStatisticsApi().queryHistoricalNetValue(0, 100);
+    expect(result.values[0][asset].toFixed()).toBe('8');
+    expect(result.debts?.[0][asset].toFixed()).toBe('10');
+  });
+
   describe('queryNetValueData', () => {
     it('should fetch net value data with include_nfts param', async () => {
       let capturedParams: URLSearchParams | null = null;
@@ -313,6 +332,7 @@ describe('composables/api/statistics/statistics-api', () => {
         fromTimestamp: 1700000000,
         toTimestamp: 1700100000,
         interval: 3600,
+        sameDay: true,
       };
 
       const result = await queryHistoricalAssetPrices(payload);
@@ -322,6 +342,7 @@ describe('composables/api/statistics/statistics-api', () => {
         from_timestamp: 1700000000,
         to_timestamp: 1700100000,
         interval: 3600,
+        same_day: true,
         async_query: true,
       });
       expect(result.taskId).toBe(123);

@@ -2,7 +2,7 @@ import type { KnownPrice } from '@/modules/statistics/pricing/price-series';
 import { bigNumberify } from '@rotki/common';
 import { describe, expect, it } from 'vitest';
 import { SECONDS_PER_DAY } from '@/modules/core/common/constraints';
-import { type BackfillAsset, type BackfillRequest, DAYS_PER_REQUEST, dayStart, planBackfill } from '@/modules/statistics/pricing/backfill-plan';
+import { type BackfillAsset, type BackfillRequest, DAYS_PER_REQUEST, dayStart, planBackfill, requestForDays } from '@/modules/statistics/pricing/backfill-plan';
 
 const NOON = SECONDS_PER_DAY / 2;
 
@@ -36,6 +36,15 @@ function range(from: number, to: number): number[] {
 }
 
 describe('modules/statistics/pricing/backfill-plan', () => {
+  it('should include the close of the last UTC day when pricing historical balances', () => {
+    for (const days of [[10], [10, 12]]) {
+      const request = requestForDays('ETH', days.map(day => day * SECONDS_PER_DAY), true);
+      expect(requestedDays(request)).toEqual(days);
+      expect(request?.sameDay).toBe(true);
+      expect(request?.toTimestamp).toBe((Math.max(...days) + 1) * SECONDS_PER_DAY - 1);
+    }
+  });
+
   it('should ask for one day a month first across the whole history', () => {
     const [request] = planBackfill([usd(range(0, 364).map(at))]);
     expect(requestedDays(request)).toEqual([0, 30, 60, 90, 120, 150, 180, 210]);

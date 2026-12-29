@@ -4,6 +4,8 @@ from typing import TYPE_CHECKING
 import pytest
 
 from rotkehlchen.balances.historical import HistoricalBalancesManager
+from rotkehlchen.constants import DAY_IN_SECONDS
+from rotkehlchen.constants.assets import A_ETH
 from rotkehlchen.db.constants import HistoryMappingState
 from rotkehlchen.db.filtering import HistoricalBalancesFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
@@ -133,3 +135,37 @@ def test_outgoing_stream_chart(database: DBHandler) -> None:
     assert manager.get_assets_amounts_event_metrics((token,), lower, upper) == (
         False, {upper: -75},
     )
+
+
+@pytest.mark.parametrize('arbitrum_one_accounts', [[TEST_ADDR2]])
+def test_daily_stream_balances(database: DBHandler) -> None:
+    """Project from settled balances across quiet days and unrelated wallet changes."""
+    token = _setup(database, synthetic=True)
+    day = 1700006400
+    start, opening = _flow(token, day, '1')
+    end = Timestamp(day + 3 * DAY_IN_SECONDS)
+    stop, closing = _flow(token, end, '0')
+    with database.user_write() as cursor:
+        DBHistoryEvents(database).add_history_events(cursor, [start, stop, *(
+            make_evm_event(
+                timestamp=Timestamp(day + offset), event_type=HistoryEventType.RECEIVE,
+                location=LOCATION_ARBITRUM_ONE, location_label=TEST_ADDR2, asset=asset, amount='5',
+            ) for offset, asset in [(-1, token), (DAY_IN_SECONDS + 1, A_ETH)]
+        )])
+    _index(database, TEST_ADDR2, [opening, closing])
+    _replay(database)
+    manager = HistoricalBalancesManager(database)
+    expected = {
+        Timestamp(day + i * DAY_IN_SECONDS): {token.identifier: 5 + (i + 1) * DAY_IN_SECONDS - 1}
+        for i in range(3)
+    }
+    expected[Timestamp(day + DAY_IN_SECONDS)]['ETH'] = 5
+    expected[end] = {token.identifier: 5 + 3 * DAY_IN_SECONDS}
+    assert manager.get_historical_netvalue(Timestamp(day), end, changes_only=True).balances == expected  # noqa: E501
+    expected[Timestamp(day + 2 * DAY_IN_SECONDS)]['ETH'] = expected[end]['ETH'] = 5
+    assert manager.get_historical_netvalue(Timestamp(day), end).balances == expected
+    with database.user_write() as cursor:
+        database.add_to_ignored_assets(cursor, token)
+    assert manager.get_historical_netvalue(Timestamp(day), end, changes_only=True).balances == {
+        Timestamp(day + DAY_IN_SECONDS): {'ETH': 5},
+    }

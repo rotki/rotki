@@ -6,8 +6,9 @@ from operator import itemgetter
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 from rotkehlchen.accounting.constants import EVENT_CATEGORY_MAPPINGS
-from rotkehlchen.assets.asset import Asset
+from rotkehlchen.assets.asset import LIABILITY_PROTOCOLS, Asset, is_liability_token
 from rotkehlchen.balances.dust import clamp_dust_negative_balance
+from rotkehlchen.balances.historical_debt import daily_loan_balances
 from rotkehlchen.balances.streams import (
     apply_daily_streams,
     stale_stream_events,
@@ -17,7 +18,7 @@ from rotkehlchen.balances.streams import (
     stream_event_deltas,
 )
 from rotkehlchen.concurrency import checkpoint
-from rotkehlchen.constants import DAY_IN_MILLISECONDS, ZERO
+from rotkehlchen.constants import DAY_IN_MILLISECONDS, DAY_IN_SECONDS, ZERO
 from rotkehlchen.db.cache import DBCacheStatic
 from rotkehlchen.db.event_metrics import BALANCE_REPLAY_SEQUENCE, latest_balance_metrics
 from rotkehlchen.db.filtering import (
@@ -29,6 +30,7 @@ from rotkehlchen.db.utils import get_query_chunks
 from rotkehlchen.errors.misc import InputError, NotFoundError, RemoteError
 from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.fval import FVal
+from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.data_issues.constants import IssueKind, IssueState
 from rotkehlchen.history.events.structures.base import (
     HistoryBaseEntry,
@@ -44,6 +46,7 @@ from rotkehlchen.locations.chains import (
 from rotkehlchen.locations.types import LocationIdentifier
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.types import (
+    SPAM_PROTOCOL,
     EventMetricKey,
     EVMTxHash,
     Timestamp,
@@ -51,7 +54,7 @@ from rotkehlchen.types import (
     TokenKind,
     deserialize_evm_tx_hash,
 )
-from rotkehlchen.utils.misc import timestamp_to_daystart_timestamp, ts_ms_to_sec, ts_sec_to_ms
+from rotkehlchen.utils.misc import ts_ms_to_sec, ts_sec_to_ms
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -93,6 +96,36 @@ class HistoricalBalanceSeriesEntry(NamedTuple):
     asset: Asset
     times: list[Timestamp]
     values: list[FVal]
+
+
+class HistoricalNetValue(NamedTuple):
+    balances: dict[Timestamp, dict[str, FVal]]
+    debts: dict[Timestamp, dict[str, FVal]]
+    liability_assets: list[str]
+    processing_required: bool
+    processing_stops: int
+    stale: bool
+
+
+def _netvalue_token_ids(exclude_spam: bool) -> tuple[set[str], set[str]]:
+    """Read debt and spam identifiers in bulk, without resolving every historical asset."""
+    with GlobalDBHandler().conn.read_snapshot_ctx() as cursor:
+        liabilities = {
+            identifier for identifier, protocol, symbol in cursor.execute(
+                'SELECT identifier, protocol, symbol FROM evm_tokens '
+                'JOIN common_asset_details USING(identifier) '
+                f'WHERE protocol IN ({",".join("?" * len(LIABILITY_PROTOCOLS))})',
+                LIABILITY_PROTOCOLS,
+            ) if is_liability_token(protocol, symbol)
+        }
+        spam = {
+            row[0] for row in cursor.execute(
+                'SELECT identifier FROM evm_tokens WHERE protocol=? '
+                'UNION ALL SELECT identifier FROM solana_tokens WHERE protocol=?',
+                (SPAM_PROTOCOL, SPAM_PROTOCOL),
+            )
+        } if exclude_spam else set()
+    return liabilities, spam
 
 
 class HistoricalBalanceDivergenceEvent(NamedTuple):
@@ -191,21 +224,24 @@ class HistoricalBalancesManager:
         - processing_required: True if events exist but haven't been processed yet
         - balances: When group_by_account is False, a dict of asset to total amount.
           When group_by_account is True, a list of per location/account/protocol/asset entries.
-          None is returned when no balance data is available.
+          A grouped result is empty after liquidation and None before the first metric.
         """
         filter_str, filter_bindings = filter_query.prepare()
         entries: list[HistoricalBalanceEntry] = []
         totals: dict[Asset, FVal] = {}
         with self.db.conn.read_snapshot_ctx() as cursor:
-            deltas = stream_deltas(
-                cursor, filter_query.timestamp_filter.to_ts, filter_str, filter_bindings,
-            )
-            for location, label, protocol, asset_id, value, _, _ in latest_balance_metrics(
-                cursor,
+            visible = (
                 f"{filter_str} AND asset NOT IN ("
-                "SELECT value FROM multisettings WHERE name='ignored_asset')",
-                filter_bindings,
+                "SELECT value FROM multisettings WHERE name='ignored_asset')"
+            )
+            deltas = stream_deltas(
+                cursor, filter_query.timestamp_filter.to_ts, visible, filter_bindings,
+            )
+            has_history = bool(deltas)
+            for location, label, protocol, asset_id, value, _, _ in latest_balance_metrics(
+                cursor, visible, filter_bindings,
             ):
+                has_history = True
                 amount = FVal(value)
                 if deltas:
                     amount += deltas.pop((location, label, protocol, asset_id), ZERO)
@@ -240,7 +276,10 @@ class HistoricalBalancesManager:
                 bindings=filter_query.unprocessed_bindings,
             )
 
-        data = entries if group_by_account else {
+        if group_by_account:
+            return processing_required, entries if has_history else None
+
+        data = {
             asset: amount for asset, amount in totals.items() if amount > ZERO
         }
         return processing_required, data or None
@@ -1126,59 +1165,109 @@ class HistoricalBalancesManager:
             self,
             from_ts: Timestamp,
             to_ts: Timestamp,
-    ) -> tuple[bool, tuple[list[Timestamp], list[dict[str, FVal]]] | None]:
-        """Returns daily snapshots of asset balances between the given timestamps.
+            changes_only: bool = False,
+    ) -> HistoricalNetValue:
+        """Return closing asset balances by UTC day, including the entire final second.
 
-        Seed each bucket from its last balance before the range. Each in-range metric
-        then replaces that bucket's contribution to its asset total.
-
-        Returns a tuple of a boolean representing whether processing is still needed,
-        and either None or a pair of day timestamps and their corresponding balances.
+        Seed each bucket from its last balance before the range. In changes-only mode
+        report absolute balances only for assets whose total changed. An empty opening
+        snapshot distinguishes a liquidated portfolio from a range before any history.
         """
-        from_ts_ms, to_ts_ms = ts_sec_to_ms(from_ts), ts_sec_to_ms(to_ts)
+        from_ts_ms = ts_sec_to_ms(from_ts)
+        end_ms = ts_sec_to_ms(Timestamp(to_ts + 1))
+        opening_day = Timestamp(from_ts - from_ts % DAY_IN_SECONDS)
         running: dict[str, FVal] = {}
         buckets: dict[tuple[str, str | None, str | None, str], FVal] = {}
         snapshots: dict[Timestamp, dict[str, FVal]] = {}
-        visible = "AND asset NOT IN (SELECT value FROM multisettings WHERE name='ignored_asset')"
+        liabilities, spam = _netvalue_token_ids(exclude_spam=changes_only)
         with self.db.conn.read_snapshot_ctx() as cursor:
-            for location, label, protocol, asset, value, _, _ in latest_balance_metrics(
-                cursor, f'AND timestamp < ? {visible}', (from_ts_ms,),
-            ):
-                if (balance := FVal(value)) != ZERO:
-                    buckets[location, label, protocol, asset] = balance
-                    running[asset] = running.get(asset, ZERO) + balance
+            excluded, bindings = self.db.get_netvalue_exclusions(
+                cursor, include_nfts=not changes_only, extra_ids=spam,
+            )
+            debts = daily_loan_balances(cursor, opening_day, end_ms, excluded, bindings)
+            visible = f'AND asset NOT IN ({excluded})'
+            if from_ts_ms > 0:
+                for location, label, protocol, asset, value, _, _ in latest_balance_metrics(
+                    cursor, f'AND timestamp < ? {visible}', (from_ts_ms, *bindings),
+                ):
+                    if (balance := FVal(value)) != ZERO:
+                        buckets[location, label, protocol, asset] = balance
+                        running[asset] = running.get(asset, ZERO) + balance
+                    elif changes_only:
+                        snapshots[opening_day] = {}
 
-            if len(running) != 0:
-                snapshots[timestamp_to_daystart_timestamp(from_ts)] = running.copy()
+                if running:
+                    snapshots[opening_day] = running.copy()
 
             rows = cursor.execute(
                 f"""SELECT (timestamp / ?) * ? AS day, location, location_label, protocol,
                            asset, metric_value
                     FROM event_metrics
-                    WHERE metric_key = ? AND timestamp BETWEEN ? AND ? {visible}
+                    WHERE metric_key = ? AND timestamp >= ? AND timestamp < ? {visible}
                     ORDER BY timestamp, sequence_index, event_identifier, id""",
                 (
-                    DAY_IN_MILLISECONDS, DAY_IN_MILLISECONDS, EventMetricKey.BALANCE.serialize(),
-                    from_ts_ms, to_ts_ms,
+                    DAY_IN_MILLISECONDS, DAY_IN_SECONDS, EventMetricKey.BALANCE.serialize(),
+                    from_ts_ms, end_ms, *bindings,
                 ),
             )
             for day, day_rows in groupby(rows, key=itemgetter(0)):
+                previous: dict[str, FVal] = {}
                 for _, location, label, protocol, asset, value in day_rows:
                     key = (location, label, protocol, asset)
                     balance = FVal(value)
-                    running[asset] = running.get(asset, ZERO) + (balance - buckets.get(key, ZERO))
+                    total = running.get(asset, ZERO)
+                    if changes_only:
+                        previous.setdefault(asset, total)
+                    running[asset] = total + (balance - buckets.get(key, ZERO))
                     buckets[key] = balance
-                snapshots[ts_ms_to_sec(TimestampMS(day))] = running.copy()
 
-            apply_daily_streams(cursor, from_ts_ms, to_ts_ms, snapshots)
+                if not changes_only or len(snapshots) == 0 or day == opening_day:
+                    snapshots[day] = running.copy()
+                elif changes := {
+                    asset: running[asset] for asset, old in previous.items()
+                    if running[asset] != old
+                }:
+                    snapshots[day] = changes
+
+            apply_daily_streams(
+                cursor=cursor, lower=from_ts_ms, upper=ts_sec_to_ms(to_ts), snapshots=snapshots,
+                changes_only=changes_only, excluded=excluded, bindings=bindings,
+            )
             processing_required = self._has_unprocessed_events(
                 cursor=cursor,
-                where_clause='timestamp <= ?',
-                bindings=[to_ts_ms],
+                where_clause=f'timestamp < ? {visible}',
+                bindings=[end_ms, *bindings],
                 through=to_ts,
             )
-        data = (list(snapshots), list(snapshots.values())) if snapshots else None
-        return processing_required, data
+            stale_from = self.db.get_static_cache(cursor, DBCacheStatic.STALE_BALANCES_FROM_TS)
+            processing_stops = cursor.execute(
+                'SELECT COUNT(*) FROM bucket_processing_stops '
+                f'WHERE event_timestamp < ? {visible}',
+                (end_ms, *bindings),
+            ).fetchone()[0]
+
+        if debts:
+            # A liquidation can settle a loan without any wallet movement on that day.
+            balances: dict[str, FVal] = {}
+            outstanding: dict[str, FVal] = {}
+            for day in sorted(snapshots.keys() | debts.keys()):
+                if day in snapshots:
+                    balances = snapshots[day]
+                else:
+                    snapshots[day] = {} if changes_only else balances
+                if not changes_only:
+                    outstanding.update(debts.get(day, {}))
+                    debts[day] = outstanding.copy()
+            snapshots = dict(sorted(snapshots.items()))
+
+        return HistoricalNetValue(
+            balances=snapshots,
+            debts=debts,
+            liability_assets=sorted(liabilities.intersection(running)),
+            processing_required=processing_required,
+            processing_stops=processing_stops,
+            stale=stale_from is not None and int(stale_from) < end_ms,
+        )
 
     def _has_unprocessed_events(
             self,

@@ -99,12 +99,12 @@ export function useNetValueEventHandlers(params: UseNetValueEventHandlersParams)
       const { axesInfo, dataIndex } = event;
       const xAxisInfo = axesInfo?.[0];
 
-      const { data: netValues, snapshotCount } = toValue(chartData);
+      const { data: netValues, historical, missingValues, snapshotCount } = toValue(chartData);
       const netValue = netValues[dataIndex];
-      const currentBalance = dataIndex === netValues.length - 1;
+      const currentBalance = !historical && dataIndex === netValues.length - 1;
       const isSnapshot = dataIndex < snapshotCount;
 
-      if (!xAxisInfo || !netValue) {
+      if (!xAxisInfo || !netValue || missingValues?.[dataIndex]) {
         resetTooltip();
         return;
       }
@@ -326,7 +326,8 @@ export function useNetValueEventHandlers(params: UseNetValueEventHandlersParams)
     chartEventHandlers = [];
 
     const instance = currentChart.chart;
-    setupContainerClickHandler(container);
+    if (!toValue(chartData).historical)
+      setupContainerClickHandler(container);
     setupZoomToolHandler();
 
     chartEventHandlers = [

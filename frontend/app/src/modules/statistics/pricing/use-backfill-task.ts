@@ -31,7 +31,7 @@ interface UseBackfillTaskReturn {
 export function useBackfillTask(): UseBackfillTaskReturn {
   const { t } = useI18n({ useScope: 'global' });
   const { queryHistoricalAssetPrices } = useStatisticsApi();
-  const { cancelByPrefix, submitTask } = useNativeTask();
+  const { cancelByPrefix, submitTask, supersedeTask } = useNativeTask();
   const { getAssetField } = useAssetInfoRetrieval();
 
   async function submitBackfill(request: BackfillRequest): Promise<Result<HistoricalAssetPriceResponse, TaskError>> {
@@ -39,9 +39,11 @@ export function useBackfillTask(): UseBackfillTaskReturn {
       asset: request.asset,
       fromTimestamp: request.fromTimestamp,
       interval: SECONDS_PER_DAY,
+      sameDay: request.sameDay,
       toTimestamp: request.toTimestamp,
     };
-    return submitTask<HistoricalAssetPriceResponse>({
+    const submit = request.sameDay ? supersedeTask : submitTask;
+    return submit<HistoricalAssetPriceResponse>({
       id: priceBackfillActivity.id(subject),
       kind: priceBackfillActivity.kind,
       run: async ({ runTask }) => flatMap(

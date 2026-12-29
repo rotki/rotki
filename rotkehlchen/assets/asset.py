@@ -8,7 +8,7 @@ from eth_utils import to_checksum_address
 
 from rotkehlchen.assets.case_diagnostics import is_case_diagnostics_enabled, report_case_mismatch
 from rotkehlchen.assets.resolver import AssetResolver
-from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V3
+from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V2, CPT_AAVE_V3
 from rotkehlchen.chain.evm.decoding.aave.v3.constants import DEBT_TOKEN_SYMBOL_REGEX
 from rotkehlchen.chain.evm.decoding.spark.constants import CPT_SPARK
 from rotkehlchen.constants.misc import NFT_DIRECTIVE, ONE, ZERO
@@ -47,6 +47,14 @@ log = RotkehlchenLogsAdapter(logger)
 ASSET_CASE_DIAGNOSTICS: Final = is_case_diagnostics_enabled()
 
 UnderlyingTokenDBTuple = tuple[str, str, str]
+LIABILITY_PROTOCOLS: Final = (CPT_AAVE_V2, CPT_AAVE_V3, CPT_SPARK)
+
+
+def is_liability_token(protocol: str | None, symbol: str | None) -> bool:
+    return (
+        protocol in LIABILITY_PROTOCOLS and
+        symbol is not None and DEBT_TOKEN_SYMBOL_REGEX.match(symbol) is not None
+    )
 
 
 class UnderlyingToken(NamedTuple):
@@ -755,10 +763,7 @@ class EvmToken(CryptoAsset):
 
     def is_liability(self) -> bool:
         """Returns True if the token is a liability token, False if it's an asset token"""
-        return (
-            self.protocol in (CPT_AAVE_V3, CPT_SPARK) and
-            DEBT_TOKEN_SYMBOL_REGEX.match(self.symbol) is not None
-        )
+        return is_liability_token(self.protocol, self.symbol)
 
 
 class Nft(EvmToken):

@@ -48,6 +48,7 @@ from rotkehlchen.constants.assets import (
     A_WSTETH,
 )
 from rotkehlchen.constants.misc import ONE, ZERO
+from rotkehlchen.constants.timing import DAY_IN_MILLISECONDS, DAY_IN_SECONDS
 from rotkehlchen.db.cache import DBCacheStatic
 from rotkehlchen.db.constants import HISTORY_MAPPING_KEY_STATE, HistoryMappingState
 from rotkehlchen.db.evmtx import DBEvmTx
@@ -6968,18 +6969,56 @@ def test_netvalue_opening_holdings(database: DBHandler) -> None:
         ])
     process_historical_balances(database=database, msg_aggregator=database.msg_aggregator)
     manager = HistoricalBalancesManager(database)
-    assert manager.get_historical_netvalue(Timestamp(2), Timestamp(3)) == (
-        False, ([Timestamp(0)], [{A_ETH.identifier: FVal(10), A_BTC.identifier: FVal(2)}]),
-    )
-    assert manager.get_historical_netvalue(Timestamp(2), Timestamp(86400)) == (
-        False, ([Timestamp(0), Timestamp(86400)], [
-            {A_ETH.identifier: FVal(10), A_BTC.identifier: FVal(2)},
-            {A_ETH.identifier: FVal(4), A_BTC.identifier: FVal(2)},
-        ]),
-    )
-    assert manager.get_historical_netvalue(Timestamp(86400), Timestamp(86400)) == (
-        False, ([Timestamp(86400)], [{A_ETH.identifier: FVal(4), A_BTC.identifier: FVal(2)}]),
-    )
+    opening = {A_ETH.identifier: FVal(10), A_BTC.identifier: FVal(2)}
+    closing = {A_ETH.identifier: FVal(4), A_BTC.identifier: FVal(2)}
+    result = manager.get_historical_netvalue(Timestamp(2), Timestamp(3))
+    assert result.processing_required is False
+    assert result.balances == {Timestamp(0): opening}
+    assert manager.get_historical_netvalue(Timestamp(2), Timestamp(86400)).balances == {
+        Timestamp(0): opening, Timestamp(86400): closing,
+    }
+    assert manager.get_historical_netvalue(Timestamp(86400), Timestamp(86400)).balances == {
+        Timestamp(86400): closing,
+    }
+    assert manager.get_historical_netvalue(
+        Timestamp(2), Timestamp(86400), changes_only=True,
+    ).balances == {Timestamp(0): opening, Timestamp(86400): {A_ETH.identifier: FVal(4)}}
+    assert manager.get_historical_netvalue(
+        Timestamp(86400), Timestamp(86400), changes_only=True,
+    ).balances == {Timestamp(86400): closing}
+
+
+def test_netvalue_liquidation_and_restart(database: DBHandler) -> None:
+    """A closed portfolio is still known to be empty until the next receive."""
+    spend = _make_balance_event(2 * DAY_IN_MILLISECONDS, '10')
+    spend.event_type = HistoryEventType.SPEND
+    round_trip = _make_balance_event(DAY_IN_MILLISECONDS + 1, '1')
+    round_trip.event_type = HistoryEventType.SPEND
+    with database.user_write() as cursor:
+        DBHistoryEvents(database).add_history_events(write_cursor=cursor, history=[
+            _make_balance_event(1000), _make_balance_event(DAY_IN_MILLISECONDS, '1'),
+            round_trip, spend, _make_balance_event(5 * DAY_IN_MILLISECONDS - 1, '3'),
+            _make_balance_event(5 * DAY_IN_MILLISECONDS, '4'),
+        ])
+    process_historical_balances(database, database.msg_aggregator)
+    manager = HistoricalBalancesManager(database)
+    end = Timestamp(5 * DAY_IN_SECONDS - 1)
+    assert manager.get_historical_netvalue(
+        Timestamp(0), Timestamp(0), changes_only=True,
+    ).balances == {}
+    assert manager.get_historical_netvalue(
+        Timestamp(0), end, changes_only=True,
+    ).balances == {
+        Timestamp(0): {'ETH': FVal(10)},
+        Timestamp(2 * DAY_IN_SECONDS): {'ETH': ZERO},
+        Timestamp(4 * DAY_IN_SECONDS): {'ETH': FVal(3)},
+    }
+    assert manager.get_historical_netvalue(
+        Timestamp(3 * DAY_IN_SECONDS), end, changes_only=True,
+    ).balances == {
+        Timestamp(3 * DAY_IN_SECONDS): {},
+        Timestamp(4 * DAY_IN_SECONDS): {'ETH': FVal(3)},
+    }
 
 
 def test_unignore_rebuild(database: DBHandler) -> None:
@@ -7166,9 +7205,9 @@ def test_legacy_self_transfer_metrics(database: DBHandler) -> None:
             (DBCacheStatic.INCOMPLETE_BALANCE_METRICS.value,),
         )
     assert manager.get_balances(query) == (False, {A_ETH: FVal(9)})
-    assert manager.get_historical_netvalue(Timestamp(0), Timestamp(2)) == (
-        False, ([Timestamp(0)], [{'ETH': FVal(9)}]),
-    )
+    result = manager.get_historical_netvalue(Timestamp(0), Timestamp(2))
+    assert result.processing_required is False
+    assert result.balances == {Timestamp(0): {'ETH': FVal(9)}}
     assert manager.get_assets_amounts_event_metrics((A_ETH,), Timestamp(0), Timestamp(2)) == (
         False, {Timestamp(1): FVal(9), Timestamp(2): FVal(9)},
     )
@@ -7247,3 +7286,72 @@ def test_profit_split_equal_rewards(database: DBHandler) -> None:
                 'AND protocol=? ORDER BY sequence_index',
                 (CPT_LIQUITY,),
             ).fetchall() == [('2',), ('0',)]
+
+
+@pytest.mark.parametrize(('protocol', 'borrow_type'), [
+    (CPT_COMPOUND_V3, HistoryEventType.RECEIVE),
+    (CPT_LIQUITY, HistoryEventType.WITHDRAWAL),
+])
+def test_netvalue_loan_lifecycle(
+        database: DBHandler,
+        messages_aggregator: MessagesAggregator,
+        protocol: str,
+        borrow_type: HistoryEventType,
+) -> None:
+    """Loan principal survives spending, settles at zero, and stays separate across wallets."""
+    def event(
+            day: int,
+            amount: int,
+            address: str = TEST_ADDR1,
+            subtype: HistoryEventSubType = HistoryEventSubType.GENERATE_DEBT,
+    ) -> EvmEvent:
+        return EvmEvent(
+            tx_ref=make_evm_tx_hash(),
+            sequence_index=0,
+            timestamp=TimestampMS(day * DAY_IN_MILLISECONDS),
+            location=LOCATION_ETHEREUM,
+            location_label=address,
+            event_type=(
+                HistoryEventType.SPEND if amount < 0 else
+                borrow_type if subtype == HistoryEventSubType.GENERATE_DEBT else
+                HistoryEventType.RECEIVE
+            ),
+            event_subtype=subtype,
+            asset=A_USDC,
+            amount=FVal(abs(amount)),
+            counterparty=protocol if subtype != HistoryEventSubType.NONE else None,
+        )
+
+    repay = HistoryEventSubType.PAYBACK_DEBT
+    with database.user_write() as cursor:
+        DBHistoryEvents(database).add_history_events(write_cursor=cursor, history=[
+            event(1, 100),
+            event(2, -40, subtype=repay),
+            event(3, -60, subtype=repay),
+            event(5, 25),
+            event(6, -25, subtype=HistoryEventSubType.NONE),
+            event(7, 27, subtype=HistoryEventSubType.NONE),
+            event(8, 10, TEST_ADDR2),
+            event(9, -27, subtype=repay),  # Two units of interest cannot reduce the other loan.
+        ])
+    assert process_historical_balances(database, messages_aggregator)
+    manager = HistoricalBalancesManager(database)
+    asset = A_USDC.identifier
+    end = Timestamp(10 * DAY_IN_SECONDS)
+    result = manager.get_historical_netvalue(Timestamp(0), end, changes_only=True)
+    assert result.processing_stops == 0
+    assert result.liability_assets == []
+    assert result.debts == {
+        day * DAY_IN_SECONDS: {asset: FVal(balance)}
+        for day, balance in [(1, 100), (2, 60), (3, 0), (5, 25), (8, 35), (9, 10)]
+    }
+    assert result.balances[Timestamp(6 * DAY_IN_SECONDS)] == {asset: ZERO}
+    assert result.balances[Timestamp(9 * DAY_IN_SECONDS)] == {asset: FVal(10)}
+    start = Timestamp(6 * DAY_IN_SECONDS + 1)
+    assert manager.get_historical_netvalue(start, end).debts == {
+        day * DAY_IN_SECONDS: {asset: FVal(balance)}
+        for day, balance in [(6, 25), (7, 25), (8, 35), (9, 10)]
+    }
+    with database.user_write() as cursor:
+        database.add_to_ignored_assets(write_cursor=cursor, asset=A_USDC)
+    assert manager.get_historical_netvalue(Timestamp(0), end, changes_only=True).debts == {}

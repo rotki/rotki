@@ -135,6 +135,7 @@ from rotkehlchen.api.v1.schemas import (
     HistoricalBalanceReconciliationSchema,
     HistoricalBalancesAtEventsSchema,
     HistoricalBalanceSeriesSchema,
+    HistoricalNetValueSchema,
     HistoricalPerAssetBalanceSchema,
     HistoricalPriceDeleteSchema,
     HistoricalPricesPerAssetSchema,
@@ -3018,9 +3019,11 @@ class HistoricalAssetsPriceResource(BaseMethodView):
             target_asset: Asset,
             async_query: bool,
             only_cache_period: int | None = None,
+            same_day: bool = False,
     ) -> Response:
         return self.rest_api.get_historical_assets_price(
             only_cache_period=only_cache_period,
+            same_day=same_day,
             assets_timestamp=assets_timestamp,
             target_asset=target_asset,
             async_query=async_query,
@@ -4393,6 +4396,7 @@ class CurrentHistoricalBalanceResource(BaseMethodView):
         return self.rest_api.get_historical_balance(
             filter_query=filter_query,
             group_by_account=group_by_account,
+            include_closed=True,
             async_query=async_query,
         )
 
@@ -4467,14 +4471,20 @@ class HistoricalAssetAmountsResource(BaseMethodView):
 
 class HistoricalNetValueResource(BaseMethodView):
 
-    post_schema = TimestampRangeSchema()
+    post_schema = HistoricalNetValueSchema()
 
     @require_premium_user(active_check=False)
     @use_kwargs(post_schema, location='json')
-    def post(self, from_timestamp: Timestamp, to_timestamp: Timestamp) -> Response:
+    def post(
+            self,
+            from_timestamp: Timestamp,
+            to_timestamp: Timestamp,
+            changes_only: bool,
+    ) -> Response:
         return self.rest_api.get_historical_netvalue(
             from_timestamp=from_timestamp,
             to_timestamp=to_timestamp,
+            changes_only=changes_only,
         )
 
 
@@ -4601,6 +4611,7 @@ class HistoricalPricesPerAssetResource(BaseMethodView):
             to_timestamp: Timestamp,
             exclude_timestamps: set[Timestamp],
             only_cache_period: int | None = None,
+            same_day: bool = False,
     ) -> Response:
         return self.rest_api.get_historical_prices_per_asset(
             asset=asset,
@@ -4609,6 +4620,7 @@ class HistoricalPricesPerAssetResource(BaseMethodView):
             to_timestamp=to_timestamp,
             from_timestamp=from_timestamp,
             only_cache_period=only_cache_period,
+            same_day=same_day,
             exclude_timestamps=exclude_timestamps,
         )
 

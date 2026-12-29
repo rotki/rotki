@@ -519,9 +519,9 @@ def test_stream_sync_boundaries(database: DBHandler, taxable: bool) -> None:
     assert line.times == [lower, upper]
     assert line.values == [100, 300]
     assert manager.get_held_assets(query) == (False, [token.identifier])
-    stale, daily = manager.get_historical_netvalue(lower, upper)
-    assert not stale and daily is not None
-    assert daily[1] == [{token.identifier: 300}]
+    daily = manager.get_historical_netvalue(lower, upper)
+    assert not daily.processing_required and not daily.stale
+    assert list(daily.balances.values()) == [{token.identifier: 300}]
     assert manager.get_assets_amounts((token,), lower, upper) == ({upper: 200}, None)
     assert manager.get_assets_amounts_event_metrics((token,), lower, upper) == (
         False, {upper: 200},

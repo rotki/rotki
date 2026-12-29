@@ -18,4 +18,4 @@ REWARDS_CLAIMED: Final = b'\xc0R\x13\x0b\xc4\xef\x84X\r\xb5\x05x4\x84\xb0g\xea\x
 STABLE_DEBT_MINT: Final = b'\xc1oNL\xa3My\r\xe4\xc6V\xc7/\xd0\x15\xc6g\xd6\x88\xf2\x0b\xe6N\xea6\x06\x18T\\LS\x0f'  # noqa: E501
 SWAPPED: Final = b'\xa0x\xc4\x19\n\xbe\x07\x94\x01\x90\xef\xfc\x18F\xbe\x0c\xcf\x03\xad`\x07\xbc\x9e\x93\xf9i}\x0bF\x0b\xef\xbb'  # noqa: E501
 
-DEBT_TOKEN_SYMBOL_REGEX: Final = re.compile(r'^(stableDebt|variableDebt)\w+$')
+DEBT_TOKEN_SYMBOL_REGEX: Final = re.compile(r'^(stableDebt|variableDebt)\w+(?:[.-]\w+)*$')

@@ -9,6 +9,7 @@ from eth_utils import keccak
 
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.assets.resolver import AssetResolver
+from rotkehlchen.balances.historical import HistoricalBalancesManager
 from rotkehlchen.chain.arbitrum_one.modules.compound.v3.constants import (
     COMPOUND_BULKER_ADDRESS as ARBITRUM_BULKER_ADDRESS,
 )
@@ -202,6 +203,7 @@ def test_compound_v3_underlying_update(
         assert event.event_subtype == (
             HistoryEventSubType.PAYBACK_DEBT if supply else HistoryEventSubType.GENERATE_DEBT
         )
+        assert event.extra_data == ({'borrower': user} if separate_wallet else None)
         return
 
     action, = result.action_items
@@ -218,8 +220,7 @@ def test_compound_v3_underlying_update(
     )
 
 
-@pytest.mark.usefixtures('globaldb')
-def test_compound_v3_bulker_payouts() -> None:
+def test_compound_v3_bulker_payouts(database: DBHandler) -> None:
     """A WETH withdrawal to the bulker between two ETH payouts must not claim either
     payout or an equal refund to the caller.
     """
@@ -270,6 +271,21 @@ def test_compound_v3_bulker_payouts() -> None:
         )
         assert events[1].counterparty == (CPT_COMPOUND_V3 if index == 2 else None)
         assert events[-1].event_subtype == HistoryEventSubType.NONE
+
+    settlement = make_evm_event(
+        timestamp=Timestamp(86400), event_type=HistoryEventType.SPEND,
+        event_subtype=HistoryEventSubType.PAYBACK_DEBT, location=LOCATION_OPTIMISM,
+        location_label=caller, asset=A_WETH_OPT, amount='2', counterparty=CPT_COMPOUND_V3,
+    )
+    settlement.extra_data = {'is_liquidation': True}
+    with database.user_write() as cursor:
+        DBHistoryEvents(database).add_history_events(cursor, [*events, settlement])
+    assert process_historical_balances(database, database.msg_aggregator)
+    history = HistoricalBalancesManager(database).get_historical_netvalue(
+        Timestamp(0), Timestamp(86400), changes_only=True,
+    )
+    assert history.processing_stops == 0
+    assert history.debts == {0: {'ETH': 2}, 86400: {'ETH': 0}}
 
 
 @pytest.mark.parametrize('case', [

@@ -2,6 +2,7 @@
 Changelog
 =========
 
+* :feature:`1379` Premium users can view daily net worth from tracked history on the dashboard and under Statistics → Graphs, including dates before the first saved snapshot. The chart flags incomplete estimates and lets you fetch or enter missing prices.
 * :feature:`13351` You can import EVM transactions from Etherscan, BaseScan and Blockscout CSV exports without an explorer API key. Under Import Data, choose EVM transactions and upload the files for one account together. Include the internal transactions file for native transfers made by contracts.
 * :feature:`-` You can search for Uniswap V3 positions on a single blockchain account even if its transaction history is incomplete.
 * :bug:`14006` Bybit spot trades now use the amounts actually bought and sold, including partially filled orders that were later canceled. Fees appear separately. Re-pull Bybit events for the affected dates to correct previously imported trades. Manually edited events are preserved.

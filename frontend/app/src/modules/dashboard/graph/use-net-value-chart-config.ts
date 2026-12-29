@@ -73,14 +73,14 @@ export function useNetValueChartConfig(
   zoomRange: MaybeRefOrGetter<NetValueZoomRange | undefined> = () => undefined,
 ): UseNetValueChartConfigReturn {
   const data = computed<number[][]>(() => {
-    const { data, times } = toValue(chartData);
+    const { data, missingValues, times } = toValue(chartData);
     if (!(times?.length && data?.length)) {
       return [];
     }
     const MILLISECONDS = 1000;
     return times.map((epoch, index) => [
       epoch * MILLISECONDS,
-      Number(data[index]),
+      missingValues?.[index] ? Number.NaN : Number(data[index]),
     ]);
   });
 
@@ -193,16 +193,29 @@ export function useNetValueChartConfig(
     };
   };
 
+  /** A point without a priced neighbour has no line segment, so draw a dot there. */
+  const isolated = computed<Set<number>>(() => {
+    const { historical, missingValues = [], times } = toValue(chartData);
+    const indices = new Set<number>();
+    if (historical) {
+      for (let i = 0; i < times.length; i++) {
+        if (!missingValues[i] && (i === 0 || missingValues[i - 1]) && (i === times.length - 1 || missingValues[i + 1]))
+          indices.add(i);
+      }
+    }
+    return indices;
+  });
+
   const createSeriesConfig = (): LineSeriesOption[] => [{
     areaStyle: get(gradient),
     data: get(data),
     itemStyle: { color: get(baseColor) },
     lineStyle: { color: get(baseColor) },
     markArea: createEstimatedMarkArea(),
-    showSymbol: false,
+    showSymbol: get(isolated).size > 0,
     smooth: false,
     symbol: 'circle',
-    symbolSize: 8,
+    symbolSize: get(isolated).size === 0 ? 8 : (_, { dataIndex }): number => get(isolated).has(dataIndex) ? 8 : 0,
     type: 'line',
   }];
 
@@ -219,7 +232,7 @@ export function useNetValueChartConfig(
         value.max,
       min: (value: { min: number; max: number }): number => {
         if (get(graphZeroBased) || value.min === 0) {
-          return 0;
+          return Math.min(0, value.min);
         }
 
         return value.min - (value.max - value.min) * 0.1;
@@ -261,6 +274,7 @@ export function useNetValueChartConfig(
       showContent: false,
       trigger: 'axis',
     },
+    useUTC: toValue(chartData).historical,
     ...createAxisConfig(),
   }));
 

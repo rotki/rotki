@@ -1,15 +1,15 @@
 <script setup lang="ts">
-import type { BigNumber } from '@rotki/common';
 import type { SourceKind } from '@/modules/dashboard/holdings/core/holdings-types';
+import { Zero } from '@rotki/common';
 import { RuiButton, RuiCard, RuiIcon, RuiProgress } from '@rotki/ui-library';
 import { get, set } from '@vueuse/shared';
 import { storeToRefs } from 'pinia';
-import { computed, ref, shallowRef, useTemplateRef } from 'vue';
+import { computed, shallowRef, useTemplateRef } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useBalancesLoading } from '@/modules/balances/use-balance-loading';
 import { useBalanceRefreshState } from '@/modules/balances/use-balance-refresh-state';
 import { useBalanceView } from '@/modules/balances/view/use-balance-view';
-import { computeNetValueDelta, netValueChangePercent, type NetValueZoomRange } from '@/modules/dashboard/graph/net-value-stats';
+import HistoricalNetWorthChart from '@/modules/dashboard/graph/HistoricalNetWorthChart.vue';
 import NetWorthChart from '@/modules/dashboard/graph/NetWorthChart.vue';
 import { useNetValueTimeframe } from '@/modules/dashboard/graph/use-net-value-timeframe';
 import AssetsBySource from '@/modules/dashboard/holdings/components/AssetsBySource.vue';
@@ -24,10 +24,10 @@ const selectedKind = defineModel<SourceKind | undefined>('selectedKind');
 
 const { t } = useI18n({ useScope: 'global' });
 
-const netWorthChart = useTemplateRef<InstanceType<typeof NetWorthChart>>('netWorthChart');
+const netWorthChart = useTemplateRef<InstanceType<typeof NetWorthChart | typeof HistoricalNetWorthChart>>('netWorthChart');
 
 const statisticsStore = useStatisticsStore();
-const { netValueError, totalNetWorth } = storeToRefs(statisticsStore);
+const { netValueError } = storeToRefs(statisticsStore);
 
 const { available: viewAvailable, isHistory } = useBalanceView();
 const { loadingBlockchainBalances: isLoading } = useBalancesLoading();
@@ -62,23 +62,12 @@ async function retryNetValue(): Promise<void> {
   }
 }
 
-const zoomRange = ref<NetValueZoomRange>();
-
-const { setTimeframe, timeframe, timeframeData, visibleTimeframes } = useNetValueTimeframe({
+const { balanceDelta, modelZoomRange, percentage, setTimeframe, startingDate, timeframe, timeframeData, visibleTimeframes } = useNetValueTimeframe({
   onTimeframeChange: () => get(netWorthChart)?.resetZoom(),
-  zoomRange,
 });
 
 /** Some snapshots are converted at a stand-in rate while their own day's rate is not known yet. */
-const hasEstimates = computed<boolean>(() => get(timeframeData).estimated?.some(Boolean) === true);
-
-const stats = computed(() => {
-  const { data, times } = get(timeframeData);
-  return computeNetValueDelta(data, times, get(totalNetWorth), get(zoomRange));
-});
-
-const balanceDelta = computed<BigNumber>(() => get(stats).balanceDelta);
-const percentage = computed<string>(() => netValueChangePercent(get(stats)));
+const hasEstimates = computed<boolean>(() => !get(isHistory) && get(timeframeData).estimated?.some(Boolean) === true);
 </script>
 
 <template>
@@ -89,8 +78,8 @@ const percentage = computed<string>(() => netValueChangePercent(get(stats)));
   >
     <NetWorthHeadline
       class="lg:col-span-4 lg:px-4 lg:pt-4"
-      :balance-delta="balanceDelta"
-      :percentage="percentage"
+      :balance-delta="isHistory ? Zero : balanceDelta"
+      :percentage="isHistory ? '-' : percentage"
       :loading-net-worth="loadingNetWorth"
       :busy="isBusy"
       :provisional="provisional"
@@ -104,12 +93,20 @@ const percentage = computed<string>(() => netValueChangePercent(get(stats)));
           @update:model-value="setTimeframe($event)"
         />
 
-        <SnapshotActionButton />
+        <SnapshotActionButton v-if="!isHistory" />
       </div>
-      <div class="relative">
+      <HistoricalNetWorthChart
+        v-if="isHistory"
+        ref="netWorthChart"
+        :starting-date="startingDate"
+      />
+      <div
+        v-else
+        class="relative"
+      >
         <NetWorthChart
           ref="netWorthChart"
-          v-model:zoom-range="zoomRange"
+          v-model:zoom-range="modelZoomRange"
           :chart-data="timeframeData"
         />
         <div
@@ -149,7 +146,7 @@ const percentage = computed<string>(() => netValueChangePercent(get(stats)));
         </div>
       </div>
       <p
-        v-if="viewAvailable"
+        v-if="viewAvailable && !isHistory"
         class="flex items-center gap-1 px-2 text-xs text-rui-text-secondary"
         data-testid="overall-balances-chart-queried"
       >

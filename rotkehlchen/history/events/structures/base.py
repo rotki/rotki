@@ -142,19 +142,20 @@ def is_protocol_liquidation_debt_settlement(event: HistoryBaseEntry) -> bool:
     ):
         return False
 
-    is_legacy_compound_v3_note = (
-        event.notes is not None and
-        event.notes.endswith('in a Compound v3 liquidation')
-    )
-    if hasattr(event, 'counterparty'):
-        return (
-            event.counterparty == CPT_COMPOUND_V3 and (
-                (event.extra_data or {}).get('is_liquidation') is True or
-                is_legacy_compound_v3_note
-            )
-        )
+    if not hasattr(event, 'counterparty'):
+        return is_compound_v3_settlement(event.notes, None)
 
-    return is_legacy_compound_v3_note
+    return event.counterparty == CPT_COMPOUND_V3 and is_compound_v3_settlement(
+        event.notes, event.extra_data,
+    )
+
+
+def is_compound_v3_settlement(notes: str | None, extra_data: dict[str, Any] | None) -> bool:
+    """Identify a Compound v3 repayment from collateral, including pre-flag events."""
+    return (
+        (extra_data or {}).get('is_liquidation') is True or
+        (notes is not None and notes.endswith('in a Compound v3 liquidation'))
+    )
 
 
 HISTORY_EVENT_DB_TUPLE_WRITE = tuple[

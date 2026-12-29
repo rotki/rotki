@@ -164,17 +164,25 @@ def apply_daily_streams(
         lower: TimestampMS,
         upper: TimestampMS,
         snapshots: dict[Timestamp, dict[str, FVal]],
+        changes_only: bool,
+        excluded: str,
+        bindings: tuple[str, ...],
 ) -> None:
     """Only expand days requested by the net value chart. Never persist daily events."""
     additions: defaultdict[Timestamp, dict[str, FVal]] = defaultdict(dict)
     for asset, label, sender, rate, start, end in cursor.execute(
-        f'SELECT asset,location_label,sender,rate,start,end_ms FROM ({_INTERVALS}) WHERE start<?',
-        (*_bindings(lower), upper),
+        f'SELECT asset,location_label,sender,rate,start,end_ms FROM ({_INTERVALS}) '
+        f'WHERE start<? AND asset NOT IN ({excluded})',
+        (*_bindings(lower), upper, *bindings),
     ):
         day = max(start, lower) // DAY_IN_MILLISECONDS * DAY_IN_MILLISECONDS
         while day <= upper:
             at = min(upper, day + DAY_IN_MILLISECONDS - 1000)
             if at >= end:
+                # A settlement can leave the settled total unchanged (e.g. an immediate
+                # spend). End the previous projection even when no sparse row was emitted.
+                if changes_only and day > max(start, lower):
+                    additions[ts_ms_to_sec(TimestampMS(day))].setdefault(asset, ZERO)
                 break
             values = additions[ts_ms_to_sec(TimestampMS(day))]
             delta = FVal(rate) * (at - start) / 1000
@@ -186,10 +194,20 @@ def apply_daily_streams(
 
     # Only settled metrics carry forward. Each day's projection is relative to that base.
     settled: dict[str, FVal] = {}
+    previous: dict[str, FVal] = {}
     original = snapshots.copy()
     snapshots.clear()
     for timestamp in sorted(original.keys() | additions.keys()):
-        settled = original.get(timestamp, settled)
-        snapshot = snapshots[timestamp] = settled.copy()
+        row = original.get(timestamp, {})
+        settled.update(row)
+        snapshot = row if changes_only else settled.copy()
         for asset, delta in additions.get(timestamp, {}).items():
-            snapshot[asset] = snapshot.get(asset, ZERO) + delta
+            snapshot[asset] = settled.get(asset, ZERO) + delta
+
+        if changes_only:
+            if snapshots:
+                snapshot = {k: v for k, v in snapshot.items() if previous.get(k, ZERO) != v}
+                if not snapshot:
+                    continue
+            previous.update(snapshot)
+        snapshots[timestamp] = snapshot

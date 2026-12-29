@@ -7,6 +7,36 @@ This changelog documents API changes, schema modifications, and other developer-
 Unreleased
 ==========
 
+Event-based net value
+---------------------
+
+After liquidation, ``POST /api/1/balances/historical/current`` now returns HTTP 200
+with ``entries: []`` and ``has_history: true``. An account without processed history
+still returns HTTP 404 when no processing is pending.
+
+``POST /api/1/balances/historical/netvalue`` now includes the entire final second
+and returns ``liability_assets``, ``processing_stops`` and ``stale``. Set
+``changes_only: true`` to receive daily changes in absolute balances, with
+explicit zeros when holdings close. This mode excludes spam and collectible
+NFTs and preserves liquidity positions. Full balance maps remain the default.
+When present, ``debts`` contains outstanding principal from loans without debt tokens.
+Subtract it independently of the debt tokens in ``liability_assets``. The two
+balance series share timestamps and use the same full or changes-only format.
+The debt token classifier now covers Aave V2 and bridged Spark assets such as USDC.e.
+
+Daily cached prices
+-------------------
+
+``POST /api/1/assets/prices/historical`` accepts ``same_day: true`` with
+``only_cache_period`` to keep prices within each requested UTC day. This mode
+resolves special prices from cached components, including inverse fiat rates
+for crypto valuations, and omits unknown source assets.
+``POST /api/1/balances/historical/asset/prices`` accepts the same flag for
+cache-only reads and backfills, including conversions and underlying assets.
+With a daily interval it preserves the requested end time. Uniswap V2, Uniswap
+V3 and Slipstream use the closing block up to that cutoff, with prices keyed by
+UTC midnight. Both endpoints reuse cached position amounts for daily prices.
+
 EVM RPC timeout recovery
 ------------------------
 

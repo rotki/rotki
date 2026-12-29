@@ -9,13 +9,15 @@ import {
 } from '@/modules/core/api/utils';
 import { type PendingTask, PendingTaskSchema } from '@/modules/core/tasks/types';
 
+type CachedPricesPayload = Required<HistoricPricesPayload> & { sameDay?: boolean };
+
 interface UsePriceApiReturn {
   queryPrices: (assets: string[], targetAsset: string, ignoreCache: boolean) => Promise<PendingTask>;
   queryCachedPrices: (assets: string[], targetAsset: string) => Promise<AssetPriceResponse>;
   queryFiatExchangeRates: (currencies: SupportedCurrency[]) => Promise<PendingTask>;
   queryHistoricalRate: (fromAsset: string, toAsset: string, timestamp: number) => Promise<PendingTask>;
   queryHistoricalRates: (payload: HistoricPricesPayload) => Promise<PendingTask>;
-  queryOnlyCacheHistoricalRates: (payload: Required<HistoricPricesPayload>) => Promise<HistoricPrices>;
+  queryOnlyCacheHistoricalRates: (payload: CachedPricesPayload) => Promise<HistoricPrices>;
   getPriceCache: (source: PriceOracle) => Promise<OracleCacheMeta[]>;
   createPriceCache: (source: PriceOracle, fromAsset: string, toAsset: string, purgeOld?: boolean) => Promise<PendingTask>;
   deletePriceCache: (source: PriceOracle, fromAsset: string, toAsset: string) => Promise<boolean>;
@@ -90,12 +92,13 @@ export function usePriceApi(): UsePriceApiReturn {
    * Queued at low priority: this runs at session load, when the rest of the app is competing for the
    * same slots, and it is prefetching by definition: nothing on screen is waiting for it.
    */
-  const queryOnlyCacheHistoricalRates = async (payload: Required<HistoricPricesPayload>): Promise<HistoricPrices> => {
+  const queryOnlyCacheHistoricalRates = async (payload: CachedPricesPayload): Promise<HistoricPrices> => {
     const response = await api.post<HistoricPrices>(
       '/assets/prices/historical',
       payload,
       {
         priority: RequestPriority.LOW,
+        skipCamelCaseKeys: ['assets'],
         validStatuses: VALID_WITH_SESSION_AND_EXTERNAL_SERVICE,
       },
     );

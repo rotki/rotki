@@ -251,6 +251,9 @@ class Compoundv3CommonDecoder(EvmDecoderInterface):
         symbol = event.asset.symbol_or_name()
         event.counterparty = CPT_COMPOUND_V3
         if share_log_index is None:
+            # The wallet receives or spends the funds, but the debt belongs to the Comet owner.
+            if (borrower := bytes_to_address(share_owner)) != wallet:
+                event.extra_data = {**(event.extra_data or {}), 'borrower': borrower}
             if supply:
                 event.event_subtype = HistoryEventSubType.PAYBACK_DEBT
                 event.notes = f'Repay {amount} {symbol} on Compound v3'

@@ -4,7 +4,7 @@ import { get, set } from '@vueuse/shared';
 import { err, ok, type Result } from 'plainfp/result';
 import { type ComputedRef, type MaybeRefOrGetter, onBeforeMount, readonly, type Ref, ref, shallowReadonly, shallowRef, toValue, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
-import { useAssetPricesApi } from '@/modules/assets/api/use-asset-prices-api';
+import { useHistoricPriceActions } from '@/modules/assets/prices/use-historic-price-actions';
 import { useHistoricPriceCache } from '@/modules/assets/prices/use-historic-price-cache';
 import { isRequestCancellation } from '@/modules/core/api/request-queue/is-request-cancellation';
 import { getErrorMessage } from '@/modules/core/common/logging/error-handling';
@@ -41,7 +41,7 @@ export function useHistoricPrices(
   const items = ref<HistoricalPrice[]>([]);
   const fetchError = shallowRef<unknown>();
 
-  const { addHistoricalPrice, deleteHistoricalPrice, editHistoricalPrice, fetchHistoricalPrices } = useAssetPricesApi();
+  const { addHistoricalPrice, deleteHistoricalPrice, editHistoricalPrice, fetchHistoricalPrices } = useHistoricPriceActions();
   const { resetHistoricalPricesData } = useHistoricPriceCache();
   const { notifyError } = useNotifications();
   const { resolveMissingPrice } = useBackendProblemsStore();

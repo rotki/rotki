@@ -1246,6 +1246,7 @@ class CacheType(Enum):
     MANUAL_PRICE_CHANGES = auto()
     # the greatest id of the MANUAL_PRICE_CHANGES entries removed for being too old
     MANUAL_PRICE_CHANGES_PRUNED_THROUGH = auto()
+    DAILY_POSITION = auto()  # underlying token amounts at the close of a UTC day
     NFT_FLOOR_PRICE = auto()  # floor price of an NFT collection by contract. See nft_floor_prices
 
     def serialize(self) -> str:
@@ -1317,6 +1318,7 @@ UniqueCacheType = Literal[
     CacheType.SUPERFLUID_TOKEN_LIST_VERSION,
     CacheType.CURRENT_FIAT_RATE,
     CacheType.MANUAL_PRICE_CHANGES_PRUNED_THROUGH,
+    CacheType.DAILY_POSITION,
     CacheType.NFT_FLOOR_PRICE,
 ]
 

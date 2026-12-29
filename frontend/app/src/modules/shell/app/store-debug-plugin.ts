@@ -92,8 +92,9 @@ function restoreState(store: PiniaPluginContext['store'], persisted: Record<stri
  * @remarks
  * The login is one of them: a reload gets it back the way a production build does, through the
  * resume every load runs once the backend is reachable, and only that unlock begins a session.
+ * The daily price cache for a long portfolio history can exceed session storage on its own.
  */
-const UNPERSISTED_STORES: ReadonlySet<string> = new Set(['session/auth']);
+const UNPERSISTED_STORES: ReadonlySet<string> = new Set(['session/auth', 'statistics/price-series']);
 
 function shouldPersistStore(): any {
   const debugSettings = window.interop?.debugSettings?.();
