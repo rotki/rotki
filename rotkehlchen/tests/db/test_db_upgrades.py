@@ -5961,7 +5961,25 @@ def test_upgrade_db_53_to_54_margin_positions(
     database.logout()
 
 
-def test_upgrade_db_53_to_54_converts_hyperliquid_perp_trades(user_data_dir, messages_aggregator):
+def _add_v53_event_rule(cursor: DBCursor, event_id: int) -> None:
+    cursor.execute(
+        'INSERT INTO accounting_rules(type, subtype, counterparty, taxable, '
+        'count_entire_amount_spend, count_cost_basis_pnl, is_event_specific) '
+        'SELECT type, subtype, ?, 0, 0, 0, 1 FROM history_events WHERE identifier=?',
+        (NO_ACCOUNTING_COUNTERPARTY, event_id),
+    )
+    cursor.execute(
+        'INSERT INTO accounting_rule_events(rule_id, event_id) VALUES(?, ?)',
+        (cursor.lastrowid, event_id),
+    )
+
+
+@pytest.mark.parametrize('event_rule', [False, True])
+def test_upgrade_db_53_to_54_converts_hyperliquid_perp_trades(
+        user_data_dir: Path,
+        messages_aggregator: MessagesAggregator,
+        event_rule: bool,
+) -> None:
     """v53 -> v54 converts uncustomized Hyperliquid perp TRADE legs into collateral-settled
     MARGIN events, preserves customized perp groups and spot swaps, and resets Hyperliquid Core
     history query ranges.
@@ -6030,10 +6048,6 @@ def test_upgrade_db_53_to_54_converts_hyperliquid_perp_trades(user_data_dir, mes
             insert_event,
             ('hl_custom', 1, 1700000004000, 'y', addr, arb_usdc, '15.29', 'Hyperliquid perp trade - Open Short', 'trade', 'receive', open_fee_extra),  # noqa: E501
         )
-        write_cursor.execute(
-            'INSERT INTO history_events_mappings(parent_identifier, name, value) VALUES (?, ?, ?)',
-            (custom_id, HISTORY_MAPPING_KEY_STATE, HistoryMappingState.CUSTOMIZED.serialize_for_db()),  # noqa: E501
-        )
         # 5b. Perp group with only the fee event customized -> entire group untouched.
         write_cursor.executemany(insert_event, [
             ('hl_custom_fee', 0, 1700000004500, 'y', addr, nvda, '0.092', 'Hyperliquid perp trade - Open Short', 'trade', 'spend', open_fee_extra),  # noqa: E501
@@ -6044,10 +6058,15 @@ def test_upgrade_db_53_to_54_converts_hyperliquid_perp_trades(user_data_dir, mes
             ('hl_custom_fee', 2, 1700000004500, 'y', addr, arb_usdc, '0.005', 'Hyperliquid trade fee', 'trade', 'fee', open_fee_extra),  # noqa: E501
         )
         custom_fee_id = write_cursor.lastrowid
-        write_cursor.execute(
-            'INSERT INTO history_events_mappings(parent_identifier, name, value) VALUES (?, ?, ?)',
-            (custom_fee_id, HISTORY_MAPPING_KEY_STATE, HistoryMappingState.CUSTOMIZED.serialize_for_db()),  # noqa: E501
-        )
+        for event_id in (custom_id, custom_fee_id):
+            if event_rule:
+                _add_v53_event_rule(write_cursor, event_id)
+            else:
+                write_cursor.execute(
+                    'INSERT INTO history_events_mappings(parent_identifier, name, value) '
+                    'VALUES (?, ?, ?)',
+                    (event_id, HISTORY_MAPPING_KEY_STATE, HistoryMappingState.CUSTOMIZED.serialize_for_db()),  # noqa: E501
+                )
         # 5c. HIP-3 perp with non-USDC collateral fee -> margin PnL uses the collateral asset.
         hip3_extra = json.dumps({
             'market': 'flx:BTC', 'side': 'A', 'direction': 'Close Long', 'closed_pnl': '12.5',
@@ -6123,6 +6142,11 @@ def test_upgrade_db_53_to_54_converts_hyperliquid_perp_trades(user_data_dir, mes
             (f'hyperliquid_core_history_{addr}',),
         ).fetchall()
         assert ranges == [('kraken_trades',)]
+        if event_rule:
+            assert {row[0] for row in cursor.execute(
+                'SELECT event_id FROM accounting_rule_events WHERE event_id IN (?, ?)',
+                (custom_id, custom_fee_id),
+            )} == {custom_id, custom_fee_id}
     db.logout()
 
 
@@ -6151,6 +6175,7 @@ def test_upgrade_db_53_to_54_redecodes_erc1155(
         (ERC20_OR_ERC721_TRANSFER, other, user, None, True),
         (single, other, user, 1, True),  # customized
         (batch, other, user, 3, True),  # matched
+        (batch, other, user, 'rule', True),  # event-specific accounting rule only
         (single, other, user, 4, False),  # imported from csv
         (single, other, user, no_event, False),
         (single, other, other, no_event, True),
@@ -6203,7 +6228,9 @@ def test_upgrade_db_53_to_54_redecodes_erc1155(
                 (f'10{tx_hash!s}',),
             )
             event_ids.append(event_id := write_cursor.lastrowid)
-            if state is not None:
+            if state == 'rule':
+                _add_v53_event_rule(write_cursor, rule_event_id := event_id)
+            elif state is not None:
                 write_cursor.execute(
                     'INSERT INTO history_events_mappings(parent_identifier, name, value) '
                     "VALUES(?, 'state', ?)",
@@ -6231,6 +6258,9 @@ def test_upgrade_db_53_to_54_redecodes_erc1155(
         decoded_ids = {row[0] for row in cursor.execute('SELECT tx_id FROM evm_tx_mappings WHERE value=0')}  # noqa: E501
         still_ignored = db.get_ignored_action_ids(cursor)
         saved_event_ids = {row[0] for row in cursor.execute('SELECT identifier FROM history_events')}  # noqa: E501
+        assert cursor.execute(
+            'SELECT COUNT(*) FROM accounting_rule_events WHERE event_id=?', (rule_event_id,),
+        ).fetchone() == (1,)
 
     assert [tx_id in decoded_ids for tx_id in tx_ids] == kept
     assert [event_id in saved_event_ids for event_id in event_ids if event_id is not None] == [
