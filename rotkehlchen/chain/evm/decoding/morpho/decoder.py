@@ -172,36 +172,25 @@ class MorphoCommonDecoder(EvmDecoderInterface, ReloadableDecoderMixin):
             return [], None
 
         vault_token, underlying_token, shares_amount, assets_amount = tokens_and_amounts
-        spend_events, spent_amount, receive_event = [], ZERO, None
+        spend_events: list[EvmEvent] = []
+        spent_amount, receive_event = ZERO, None
         target = bytes_to_address(context.tx_log.topics[1])
         if target == sender:
             target = context.tx_log.address
-        is_wrapped_native_vault = underlying_token == self.node_inquirer.wrapped_native_token
-        for event in context.decoded_events:
-            is_direct_native_bundler_spend = (
-                is_wrapped_native_vault and
-                event.asset == self.node_inquirer.native_token and
-                event.address in self.bundlers
-            )
-            is_wrapped_native_spend = (
-                is_wrapped_native_vault and
-                event.asset == underlying_token and
-                event.address in self.bundlers
-            )
+        mixed = sender is None and underlying_token == self.node_inquirer.wrapped_native_token
+        # The transfer closest to the mint funds it. A native bundle may combine ETH and WETH.
+        for event in (context.decoded_events if mixed else reversed(context.decoded_events)):
             if (
                 event.event_type == HistoryEventType.SPEND and
                 event.event_subtype == HistoryEventSubType.NONE and
-                (sender is None or (
-                    event.location_label == sender and event.address == target
-                )) and
+                event.location_label == (sender or owner) and
+                (event.address == target or (mixed and event.address in self.bundlers)) and
                 (
-                    event.asset == underlying_token or
-                    is_direct_native_bundler_spend  # wrapped native vaults can have a native token send event  # noqa: E501
-                ) and
-                (
-                    event.amount == assets_amount or
-                    is_direct_native_bundler_spend or
-                    is_wrapped_native_spend
+                    (mixed and event.asset in (underlying_token, self.node_inquirer.native_token))
+                    or (
+                        len(spend_events) == 0 and event.asset == underlying_token and
+                        event.amount == assets_amount
+                    )
                 )
             ):
                 event.event_type = HistoryEventType.DEPOSIT
@@ -212,6 +201,7 @@ class MorphoCommonDecoder(EvmDecoderInterface, ReloadableDecoderMixin):
                 spend_events.append(event)
                 spent_amount += event.amount
             elif (
+                receive_event is None and
                 event.event_type == HistoryEventType.RECEIVE and
                 event.event_subtype == HistoryEventSubType.NONE and
                 event.address == ZERO_ADDRESS and
@@ -224,16 +214,16 @@ class MorphoCommonDecoder(EvmDecoderInterface, ReloadableDecoderMixin):
                 event.counterparty = CPT_MORPHO
                 receive_event = event
 
-            if (is_wrapped_native_vault is False and len(spend_events) == 1) and receive_event is not None:  # noqa: E501
+            if not mixed and len(spend_events) != 0 and receive_event is not None:
                 return spend_events, receive_event
 
         if (
             sender is None and receive_event is not None and
-            (len(spend_events) == 0 or (is_wrapped_native_vault and spent_amount < assets_amount))
+            (len(spend_events) == 0 or (mixed and spent_amount < assets_amount))
         ):  # Create a deposit event for funds moved from another vault if the spend events don't cover the deposited amount.  # noqa: E501
             if (
                 len(spend_events) == 0 and
-                is_wrapped_native_vault and
+                mixed and
                 any(
                     event.event_type == HistoryEventType.DEPOSIT and
                     event.event_subtype == HistoryEventSubType.DEPOSIT_FOR_WRAPPED and
@@ -276,8 +266,10 @@ class MorphoCommonDecoder(EvmDecoderInterface, ReloadableDecoderMixin):
 
         vault_token, underlying_token, shares_amount, assets_amount = tokens_and_amounts
         spend_event, receive_event = None, None
-        for event in context.decoded_events:
+        target = bytes_to_address(context.tx_log.topics[2])
+        for event in reversed(context.decoded_events):
             if (
+                spend_event is None and
                 event.event_type == HistoryEventType.SPEND and
                 event.event_subtype == HistoryEventSubType.NONE and
                 event.address == ZERO_ADDRESS and
@@ -292,9 +284,11 @@ class MorphoCommonDecoder(EvmDecoderInterface, ReloadableDecoderMixin):
             elif (
                 event.event_type == HistoryEventType.RECEIVE and
                 event.event_subtype == HistoryEventSubType.NONE and
-                (receiver is None or (
-                    event.location_label == receiver and event.address == context.tx_log.address
-                )) and
+                receive_event is None and
+                event.location_label == (receiver or owner) and (
+                    (receiver is None and event.address == target) or
+                    (receiver == target and event.address == context.tx_log.address)
+                ) and
                 (
                     event.asset == underlying_token or (
                         event.asset == self.node_inquirer.native_token and
@@ -461,60 +455,72 @@ class MorphoCommonDecoder(EvmDecoderInterface, ReloadableDecoderMixin):
 
         return self._decode_vault_operation(context)
 
-    def _bundler_payment(
+    def _vault_payment(
             self,
             context: DecoderContext,
             deposit: bool,
-    ) -> EvmTxReceiptLog | None:
-        """Identify a single payment through the bundler without mistaking vault migrations
-        for wallet transfers. Internal deposits and withdrawals can share the same amount.
+    ) -> tuple[ChecksumEvmAddress | None, int | None]:
+        """Return the wallet and any later payout log. Internal migrations and mixed
+        funding have no single wallet transfer.
         """
-        log_entry = context.tx_log
+        operation = context.tx_log
+        # Deposit(sender, owner) and Withdraw(sender, receiver, owner).
+        account = bytes_to_address(router := operation.topics[-2])
+        if account not in self.bundlers and account not in self.adapters:
+            return account, None
+
         underlying = (
-            self.cached_vaults.get(log_entry.address) or self.vault_checks[log_entry.address]
+            self.cached_vaults.get(operation.address) or self.vault_checks[operation.address]
         )
-        router = log_entry.topics[-2]
-        payments = [
-            entry for entry in context.all_logs
-            if entry.address == underlying and len(entry.topics) == 3 and
-            entry.topics[0] == ERC20_OR_ERC721_TRANSFER and router in entry.topics[1:] and
-            entry.data == log_entry.data[:32]
-        ]
-        if len(payments) != 2:
-            return None
+        # Deposits use the last two transfers through the router before the mint.
+        # Withdrawals pay the router before the event and the recipient afterwards.
+        incoming = outgoing = None
+        for entry in context.all_logs:
+            if deposit and entry.log_index >= operation.log_index:
+                break
 
-        incoming, outgoing = payments
-        if incoming.topics[2] != router or outgoing.topics[1] != router:
-            return None
-
-        vault = address_to_bytes32(log_entry.address)
-        if deposit:
             if (
-                incoming.topics[1] == address_to_bytes32(context.transaction.from_address) and
-                outgoing.topics[2] == vault and outgoing.log_index < log_entry.log_index
+                entry.address == underlying and len(entry.topics) == 3 and
+                entry.topics[0] == ERC20_OR_ERC721_TRANSFER and router in entry.topics[1:]
             ):
-                return incoming
-        elif (
-            incoming.topics[1] == vault and
-            incoming.log_index < log_entry.log_index < outgoing.log_index and
-            outgoing is context.all_logs[-1]
-        ):
-            return outgoing
+                incoming, outgoing = outgoing, entry
+                if entry.log_index > operation.log_index:
+                    break
 
-        return None
+        if (
+            incoming is None or outgoing is None or
+            incoming.topics[2] != router or outgoing.topics[1] != router or
+            incoming.data != outgoing.data or incoming.data != operation.data[:32]
+        ):
+            return None, None
+
+        vault = address_to_bytes32(operation.address)
+        if deposit:
+            if outgoing.topics[2] != vault:
+                return None, None
+
+            wallet = bytes_to_address(incoming.topics[1])
+        else:
+            if incoming.topics[1] != vault or outgoing.log_index <= operation.log_index:
+                return None, None
+
+            wallet = bytes_to_address(outgoing.topics[2])
+
+        # An equal amount can go straight from a withdrawal into a second vault.
+        if any(
+            entry.address == wallet and len(entry.topics) >= 3 and
+            entry.topics[0] == (WITHDRAW_TOPIC_V3 if deposit else DEPOSIT_TOPIC) and
+            entry.topics[-2] == router and entry.data[:32] == incoming.data
+            for entry in context.all_logs
+        ):
+            return None, None
+
+        return wallet, None if deposit else outgoing.log_index
 
     def _decode_vault_operation(self, context: DecoderContext) -> EvmDecodingOutput:
-        # Deposit(sender, owner) and Withdraw(sender, receiver, owner) both put the
-        # underlying payment account immediately before the share owner. Only a
-        # bundler or adapter can move funds between vaults without a wallet leg.
-        topics = context.tx_log.topics
-        account, owner = bytes_to_address(topics[-2]), bytes_to_address(topics[-1])
-        deposit = topics[0] == DEPOSIT_TOPIC
-        wallet: ChecksumEvmAddress | None = account
-        payment = None
-        if account in self.bundlers or account in self.adapters:
-            payment = self._bundler_payment(context, deposit)
-            wallet = bytes_to_address(payment.topics[1 if deposit else 2]) if payment else None
+        owner = bytes_to_address(context.tx_log.topics[-1])
+        deposit = context.tx_log.topics[0] == DEPOSIT_TOPIC
+        wallet, payout_index = self._vault_payment(context, deposit)
         if wallet is not None and not self.base.is_tracked(wallet):
             return DEFAULT_EVM_DECODING_OUTPUT
 
@@ -526,10 +532,10 @@ class MorphoCommonDecoder(EvmDecoderInterface, ReloadableDecoderMixin):
             out_event, in_event = self._decode_withdraw(
                 context=context, receiver=wallet, owner=owner,
             )
-            if payment is not None and out_event is not None:
+            if payout_index is not None and out_event is not None:
                 return EvmDecodingOutput(action_items=[ActionItem(
                     action='transform',
-                    match_log_index=payment.log_index,
+                    match_log_index=payout_index,
                     from_event_type=HistoryEventType.RECEIVE,
                     from_event_subtype=HistoryEventSubType.NONE,
                     location_label=wallet,
@@ -675,11 +681,22 @@ class MorphoCommonDecoder(EvmDecoderInterface, ReloadableDecoderMixin):
                 return decoded_events  # This operation may still need the bundler transfers.
 
         self._decode_bundler_unwrap(transaction, decoded_events, all_logs)
+        covered = {
+            (event.location_label, event.asset) for event in decoded_events
+            if event.counterparty == CPT_MORPHO and event.event_subtype in (
+                HistoryEventSubType.DEPOSIT_FOR_WRAPPED, HistoryEventSubType.REDEEM_WRAPPED,
+            )
+        }
+        if len(covered) == 0:
+            return decoded_events
+
         return [
             event for event in decoded_events if not (
                 event.event_type in {HistoryEventType.SPEND, HistoryEventType.RECEIVE} and
-                event.event_subtype == HistoryEventSubType.NONE and
-                (
+                event.event_subtype == HistoryEventSubType.NONE and (
+                    event.asset == self.node_inquirer.native_token or
+                    (event.location_label, event.asset) in covered
+                ) and (
                     (event.address in self.bundlers and event.address == transaction.to_address) or
                     event.address in self.adapters
                 )

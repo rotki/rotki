@@ -221,31 +221,39 @@ def test_morpho_factory_discovery(
 
 @pytest.mark.parametrize('number_of_eth_accounts', [2])
 @pytest.mark.parametrize('withdraw', [False, True])
-@pytest.mark.parametrize('tracked', [False, True])
-@pytest.mark.parametrize('bundled', [False, True])
+@pytest.mark.parametrize('untracked', [None, 'owner', 'account'])
+@pytest.mark.parametrize('route', ['direct', 'bundler', 'adapter'])
 def test_morpho_vault_payment_accounts(
         ethereum_transaction_decoder: EthereumTransactionDecoder,
         ethereum_accounts: list[ChecksumEvmAddress],
         withdraw: bool,
-        tracked: bool,
-        bundled: bool,
+        untracked: str | None,
+        route: str,
 ) -> None:
     """Only the underlying payer or recipient moves USDC, even through a bundler."""
     decoder = ethereum_transaction_decoder
-    owner = ethereum_accounts[0]
-    account = ethereum_accounts[1] if tracked else make_evm_address()
+    owner = make_evm_address() if untracked == 'owner' else ethereum_accounts[0]
+    account = make_evm_address() if untracked == 'account' else ethereum_accounts[1]
     token = get_or_create_evm_token(
         userdb=decoder.database, chain_id=ChainID.ETHEREUM,
         evm_address=(vault := make_evm_address()),
         name='Example vault', symbol='vUSDC', decimals=18,
     )
     router = string_to_evm_address('0x4095F064B8d3c3548A3bebfd0Bbfd04750E30077')
+    if route == 'adapter':  # A relayed operation followed by another action in the batch.
+        payment_account = string_to_evm_address('0x4A6c312ec70E8747a587EE860a0353cd42Be0aE0')
+        sender = make_evm_address()
+    else:
+        payment_account = router if route == 'bundler' else account
+        sender = owner if withdraw else account
     tx = replace(
         make_ethereum_transaction(tx_hash=make_evm_tx_hash()), value=0,
-        from_address=owner if withdraw else account, to_address=router if bundled else vault,
+        from_address=sender, to_address=vault if route == 'direct' else router,
     )
     with decoder.database.user_write() as cursor:
-        DBEvmTx(decoder.database).add_transactions(cursor, [tx], relevant_address=owner)
+        DBEvmTx(decoder.database).add_transactions(
+            cursor, [tx], relevant_address=account if untracked == 'owner' else owner,
+        )
 
     usdc = A_USDC.resolve_to_evm_token().evm_address
     assets, shares = (900 * 10**6).to_bytes(32), (600 * 10**18).to_bytes(32)
@@ -263,32 +271,44 @@ def test_morpho_vault_payment_accounts(
             ],
         ))
 
-    if tracked:  # An earlier transfer of the same amount belongs to the share owner.
+    if untracked is None:  # An earlier transfer of the same amount belongs to the share owner.
         if withdraw:
             transfer(usdc, make_evm_address(), owner, assets)
         else:
             transfer(usdc, owner, make_evm_address(), assets)
-    if bundled and not withdraw:
-        transfer(usdc, account, router, assets)
-    logs.append(EvmTxReceiptLog(
-        log_index=len(logs), address=vault, topics=[ACCRUE_INTEREST_V1], data=bytes(64),
-    ))
-    payment_account = router if bundled else account
-    if withdraw:
-        transfer(vault, owner, ZERO_ADDRESS, shares)
-        transfer(usdc, vault, payment_account, assets)
-        topics = [WITHDRAW_TOPIC_V3, address_to_bytes32(router if bundled else owner)]
-    else:
-        transfer(usdc, payment_account, vault, assets)
-        transfer(vault, ZERO_ADDRESS, owner, shares)
-        topics = [DEPOSIT_TOPIC]
+            if route == 'direct':
+                transfer(usdc, account, vault, assets)  # A donation before the deposit.
 
-    logs.append(EvmTxReceiptLog(
-        log_index=len(logs), address=vault, data=assets + shares,
-        topics=[*topics, address_to_bytes32(payment_account), address_to_bytes32(owner)],
-    ))
-    if bundled and withdraw:
-        transfer(usdc, router, account, assets)
+    def operation(wallet: ChecksumEvmAddress) -> None:
+        if route != 'direct' and not withdraw:
+            transfer(usdc, wallet, payment_account, assets)
+        logs.append(EvmTxReceiptLog(
+            log_index=len(logs), address=vault, topics=[ACCRUE_INTEREST_V1], data=bytes(64),
+        ))
+        if withdraw:
+            transfer(vault, owner, ZERO_ADDRESS, shares)
+            transfer(usdc, vault, payment_account, assets)
+            topics = [
+                WITHDRAW_TOPIC_V3,
+                address_to_bytes32(owner if route == 'direct' else payment_account),
+            ]
+        else:
+            transfer(usdc, payment_account, vault, assets)
+            transfer(vault, ZERO_ADDRESS, owner, shares)
+            topics = [DEPOSIT_TOPIC]
+
+        logs.append(EvmTxReceiptLog(
+            log_index=len(logs), address=vault, data=assets + shares,
+            topics=[*topics, address_to_bytes32(payment_account), address_to_bytes32(owner)],
+        ))
+        if route != 'direct' and withdraw:
+            transfer(usdc, payment_account, wallet, assets)
+
+    operation(account)
+    if route == 'adapter' and untracked is None:
+        operation(owner)  # A second operation for the same amount pays a different wallet.
+    if route == 'adapter':
+        transfer(usdc, make_evm_address(), make_evm_address(), assets)
 
     with patch(
         'rotkehlchen.chain.evm.decoding.morpho.decoder.query_morpho_vault_asset',
@@ -301,13 +321,36 @@ def test_morpho_vault_payment_accounts(
             ),
         )
 
-    discover.assert_called_once()
-    assert [(e.location_label, e.amount) for e in events if e.asset == token] == [
-        (owner, FVal(600)),
+    if untracked == 'owner':
+        discover.assert_not_called()
+    else:
+        discover.assert_called_once()
+    payments = [
+        (e.location_label, e.event_type, e.amount, e.counterparty)
+        for e in events if e.asset == A_USDC
     ]
-    assert [
-        (e.location_label, e.amount, e.counterparty) for e in events if e.asset == A_USDC
-    ] == ([(owner, FVal(900), None), (account, FVal(900), CPT_MORPHO)] if tracked else [])
+    share_events = [
+        (e.location_label, e.amount, e.counterparty) for e in events if e.asset == token
+    ]
+    plain = HistoryEventType.RECEIVE if withdraw else HistoryEventType.SPEND
+    if untracked == 'owner':
+        assert share_events == []
+        assert payments == [(account, plain, FVal(900), None)]
+    elif untracked == 'account':
+        assert share_events == [(owner, FVal(600), None)]
+        assert payments == []
+    else:
+        assert share_events == [(owner, FVal(600), CPT_MORPHO)] * (2 if route == 'adapter' else 1)
+        movement = HistoryEventType.WITHDRAWAL if withdraw else HistoryEventType.DEPOSIT
+        expected: list[tuple[ChecksumEvmAddress, HistoryEventType, FVal, str | None]] = [
+            (owner, plain, FVal(900), None),
+        ]
+        if route == 'direct' and not withdraw:
+            expected.append((account, plain, FVal(900), None))
+        expected.append((account, movement, FVal(900), CPT_MORPHO))
+        if route == 'adapter':
+            expected.append((owner, movement, FVal(900), CPT_MORPHO))
+        assert payments == expected
 
 
 @pytest.mark.parametrize('case', [
