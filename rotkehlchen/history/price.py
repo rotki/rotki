@@ -45,6 +45,7 @@ from rotkehlchen.history.positions import (
     get_position_amounts,
     save_position_amounts,
 )
+from rotkehlchen.history.price_oracles.constants import COINBASE_FALLBACK_QUOTES
 from rotkehlchen.inquirer import Inquirer
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.types import Price, Timestamp, TokenKind
@@ -741,42 +742,72 @@ class PriceHistorian:
             *,
             same_day: bool = False,
     ) -> list[HistoricalPrice | None]:
-        """Read direct prices first, then reconstruct USD conversions entirely from cache."""
+        """Prefer direct prices, then convert cached native quotes without network lookups."""
         prices = GlobalDBHandler.get_historical_prices(
             query_data=[(asset, target_asset, ts) for asset, ts in assets_timestamp],
             max_seconds_distance=max_seconds_distance,
             include_current=False,
             same_day=same_day,
         )
-        if target_asset == A_USD or not target_asset.is_fiat():
-            return prices
-
         missing = [
             (idx, asset, ts) for idx, (asset, ts) in enumerate(assets_timestamp)
             if prices[idx] is None and not asset.is_fiat()
         ]
-        usd_prices = GlobalDBHandler.get_historical_prices(
-            query_data=[(asset, A_USD, ts) for _, asset, ts in missing],
-            max_seconds_distance=max_seconds_distance,
-            same_day=same_day,
-            source=USD_PRICE_ORACLES | {HistoricalPriceOracle.COINBASE},
+        if not missing:
+            return prices
+
+        # Avoid rechecking every missing day for markets that were never cached.
+        coinbase_pairs = GlobalDBHandler.get_historical_price_pairs(
+            assets={asset for _, asset, _ in missing},
+            quotes=COINBASE_FALLBACK_QUOTES,
+            source=HistoricalPriceOracle.COINBASE,
         )
-        conversions = [
-            (idx, native) for (idx, _, _), native in zip(missing, usd_prices, strict=True)
-            if native is not None
-        ]
-        rates = GlobalDBHandler.get_historical_prices(
-            query_data=[(A_USD, target_asset, native.timestamp) for _, native in conversions],
-            max_seconds_distance=max_seconds_distance,
-            include_current=False,
-            same_day=True,
-        )
-        for (idx, native), rate in zip(conversions, rates, strict=True):
-            if rate is not None:
-                prices[idx] = native._replace(
-                    to_asset=target_asset,
-                    price=Price(native.price * rate.price),
-                )
+        for quote in COINBASE_FALLBACK_QUOTES:
+            if not missing:
+                break
+            if quote == target_asset:
+                continue
+
+            # Only Coinbase persists a non-USD fallback candle. Other providers'
+            # unrelated trading pairs must not be used to synthesize a quote.
+            use_usd = quote == A_USD and target_asset.is_fiat()
+            candidates = [
+                (idx, asset, ts) for idx, asset, ts in missing
+                if use_usd or (asset.identifier, quote.identifier) in coinbase_pairs
+            ]
+            if not candidates:
+                continue
+
+            native_prices = GlobalDBHandler.get_historical_prices(
+                query_data=[(asset, quote, ts) for _, asset, ts in candidates],
+                max_seconds_distance=max_seconds_distance,
+                same_day=same_day,
+                source=(
+                    USD_PRICE_ORACLES | {HistoricalPriceOracle.COINBASE}
+                    if use_usd else HistoricalPriceOracle.COINBASE
+                ),
+            )
+            conversions = [
+                (idx, native)
+                for (idx, _, _), native in zip(candidates, native_prices, strict=True)
+                if native is not None
+            ]
+            if not conversions:
+                continue
+
+            rates = GlobalDBHandler.get_historical_prices(
+                query_data=[(quote, target_asset, native.timestamp) for _, native in conversions],
+                max_seconds_distance=max_seconds_distance,
+                include_current=False,
+                same_day=True,
+            )
+            for (idx, native), rate in zip(conversions, rates, strict=True):
+                if rate is not None:
+                    prices[idx] = native._replace(
+                        to_asset=target_asset,
+                        price=Price(native.price * rate.price),
+                    )
+            missing = [item for item in missing if prices[item[0]] is None]
         return prices
 
     @staticmethod

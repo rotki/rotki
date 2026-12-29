@@ -1596,6 +1596,25 @@ class GlobalDBHandler:
             ).fetchone() is not None
 
     @staticmethod
+    def get_historical_price_pairs(
+            assets: set[Asset],
+            quotes: tuple[Asset, ...],
+            source: HistoricalPriceOracle,
+    ) -> set[tuple[str, str]]:
+        """Probe the primary key once per candidate pair, regardless of the history length."""
+        with GlobalDBHandler().conn.read_ctx() as cursor:
+            return set(cursor.execute(
+                'SELECT a.value, q.value FROM json_each(?) a CROSS JOIN json_each(?) q '
+                'WHERE EXISTS (SELECT 1 FROM price_history WHERE from_asset=a.value '
+                'AND to_asset=q.value AND source_type=?)',
+                (
+                    json.dumps([asset.identifier for asset in assets]),
+                    json.dumps([quote.identifier for quote in quotes]),
+                    source.serialize_for_db(),
+                ),
+            ))
+
+    @staticmethod
     def get_historical_prices(
             query_data: list[tuple[Asset, Asset, Timestamp]],
             max_seconds_distance: int,
