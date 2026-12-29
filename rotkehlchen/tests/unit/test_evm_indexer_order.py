@@ -61,6 +61,7 @@ class DummyEvmNodeInquirer(EvmNodeInquirer):
         # Skip chain/API setup but retain real RPC health bookkeeping.
         EVMRPCMixin.__init__(self)
         self._multicall_failed_length = {}
+        self._scan_limits = {}
         self.chain_id = ChainID.ETHEREUM
         self.blockchain = SupportedBlockchain.ETHEREUM
         self.chain_name = self.chain_id.to_name()

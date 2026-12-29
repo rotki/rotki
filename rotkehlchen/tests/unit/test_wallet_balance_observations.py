@@ -415,7 +415,7 @@ def test_truncated_token_response_is_a_failure_not_empty_coverage(tokens) -> Non
         ) for i in range(1, 3)
     ]
     with (
-        patch('rotkehlchen.chain.evm.contracts.EvmContract.call', return_value=[0]),
+        patch.object(tokens.evm_inquirer, 'call_contract', return_value=[0]),
         pytest.raises(RemoteError),
     ):
         tokens.get_token_balances(address=make_evm_address(), tokens=queried, call_order=[])

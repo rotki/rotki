@@ -166,6 +166,9 @@ class RPCManagerMixin[WEB3_NODE_TYPE: (Web3, Client)](ABC):
         self._nodes_lock = RLock()
         # Reject removed identities in saved call orders and in-flight connection attempts.
         self._removed_nodes: set[NodeName] = set()
+        # A remove followed by re-adding the same NodeName must also invalidate
+        # attempts that started before the refresh.
+        self._connection_generations: dict[NodeName, int] = {}
 
     def connected_to_any_node(self) -> bool:
         """Check if there are any currently connected nodes.
@@ -208,6 +211,7 @@ class RPCManagerMixin[WEB3_NODE_TYPE: (Web3, Client)](ABC):
             for node in removed:
                 self.rpc_mapping.pop(node, None)
             for node in added | removed:
+                self._connection_generations[node] = self._connection_generations.get(node, 0) + 1
                 self.failed_to_connect_nodes.discard(node.name)
                 self._archive_retry_after.pop(node, None)
                 self.clear_runtime_state(node)
@@ -450,11 +454,26 @@ class EVMRPCMixin(RPCManagerMixin['Web3']):
     def _get_pruned_check_tx_hash(self) -> EVMTxHash:
         """Returns a transaction hash that can used for checking whether a node is pruned."""
 
-    def _record_connection_error(self, node: NodeName, error: BaseException | None) -> None:
-        if isinstance(error, requests.Timeout):
-            self.mark_node_timeout(node, str(error))
-        elif isinstance(error, requests.HTTPError) and _is_rate_limit_error(error):
-            self.mark_node_rate_limited(node, str(error))
+    def _connection_pending(self, node: NodeName, generation: int) -> bool:
+        """Caller holds _nodes_lock while checking and publishing connection results."""
+        return (
+            node not in self.rpc_mapping and node not in self._removed_nodes and
+            self._connection_generations.get(node, 0) == generation
+        )
+
+    def _record_connection_error(
+            self,
+            node: NodeName,
+            generation: int,
+            error: BaseException | None,
+    ) -> None:
+        with self._nodes_lock:
+            if not self._connection_pending(node, generation):
+                return
+            if isinstance(error, requests.Timeout):
+                self.mark_node_timeout(node, str(error))
+            elif isinstance(error, requests.HTTPError) and _is_rate_limit_error(error):
+                self.mark_node_rate_limited(node, str(error))
 
     def _init_web3(self, node: NodeName) -> tuple[Web3, str]:
         """Initialize a new Web3 object based on a given endpoint"""
@@ -490,10 +509,12 @@ class EVMRPCMixin(RPCManagerMixin['Web3']):
         For our own node if the given rpc endpoint is not the same as the saved one
         the connection is re-attempted to the new one
         """
-        if node in self._removed_nodes:
-            return False, f'RPC node {node.name} was removed'
-        if node in self.rpc_mapping:
-            return True, f'Already connected to {node} {self.chain_name} node'
+        with self._nodes_lock:
+            if node in self._removed_nodes:
+                return False, f'RPC node {node.name} was removed'
+            if node in self.rpc_mapping:
+                return True, f'Already connected to {node} {self.chain_name} node'
+            generation = self._connection_generations.get(node, 0)
 
         web3, rpc_endpoint = self._init_web3(node)
         shown_endpoint = redact_url(rpc_endpoint)
@@ -504,7 +525,8 @@ class EVMRPCMixin(RPCManagerMixin['Web3']):
             # Web3 wraps requests errors from is_connected in ProviderConnectionError.
             if record_failure:
                 self._record_connection_error(
-                    node, e.__context__ if isinstance(e, ProviderConnectionError) else e,
+                    node, generation,
+                    e.__context__ if isinstance(e, ProviderConnectionError) else e,
                 )
             message = f'Failed to connect to {self.chain_name} node {node} at endpoint {shown_endpoint} due to {redact_url(rpc_endpoint, str(e))}'  # noqa: E501
             log.warning(message)
@@ -524,7 +546,7 @@ class EVMRPCMixin(RPCManagerMixin['Web3']):
                         version = web3.net.version
                     except requests.RequestException as e:
                         if record_failure:
-                            self._record_connection_error(node, e)
+                            self._record_connection_error(node, generation, e)
                         msg = (
                             f'Connected to node {node} at endpoint {shown_endpoint} but '
                             f'failed to request node version due to {redact_url(rpc_endpoint, str(e))}'  # noqa: E501
@@ -595,14 +617,16 @@ class EVMRPCMixin(RPCManagerMixin['Web3']):
                     self._is_pruned(web3)
                     if stored_pruned_status is not False else stored_pruned_status
                 )
-            if (
-                not node.endpoint.endswith(('llamarpc.com', 'blastapi.io')) and
-                (stored_archive_status, stored_pruned_status) != (is_archive, is_pruned)
-            ):
-                self.database.set_rpc_node_capabilities(node, is_archive, is_pruned)
             with self._nodes_lock:
-                if node in self._removed_nodes:
-                    return False, f'RPC node {node.name} was removed'
+                if not self._connection_pending(node, generation):
+                    if node in self.rpc_mapping:
+                        return True, ''
+                    return False, f'RPC node {node.name} was removed or refreshed'
+                if (
+                    not node.endpoint.endswith(('llamarpc.com', 'blastapi.io')) and
+                    (stored_archive_status, stored_pruned_status) != (is_archive, is_pruned)
+                ):
+                    self.database.set_rpc_node_capabilities(node, is_archive, is_pruned)
                 log.info('Connected %s node %s at %s', self.chain_name, node, shown_endpoint)
                 self.rpc_mapping[node] = RPCNode(
                     rpc_client=web3,
