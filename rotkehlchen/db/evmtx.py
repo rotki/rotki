@@ -20,7 +20,7 @@ from rotkehlchen.chain.evm.decoding.erc4337.constants import (
     USER_OPERATION_EVENT,
 )
 from rotkehlchen.chain.evm.decoding.safe.constants import SAFE_EXECUTION_SUCCESS
-from rotkehlchen.chain.evm.decoding.superfluid.constants import COVERAGE_PREFIX
+from rotkehlchen.chain.evm.decoding.superfluid.constants import COVERAGE_PREFIX, CPT_SUPERFLUID
 from rotkehlchen.chain.evm.decoding_trace import get_decoding_trace
 from rotkehlchen.chain.evm.structures import EvmTransactionContext, EvmTxReceipt, EvmTxReceiptLog
 from rotkehlchen.chain.evm.types import EvmAccount, string_to_evm_address
@@ -697,6 +697,7 @@ class DBEvmTx(DBCommonTx[ChecksumEvmAddress, EvmTransaction, EVMTxHash, EvmTrans
         """Deletes evm transaction related data from the DB.
         Either all data, data related to a single chain or a single chain/tx_hash only"""
         self.db.evm_transaction_generation += 1
+        self.db.evm_transaction_purge_generation += 1
         delete_query = 'DELETE FROM evm_transactions'
         delete_bindings = ()
         if chain is not None:
@@ -941,9 +942,31 @@ class DBEvmTx(DBCommonTx[ChecksumEvmAddress, EvmTransaction, EVMTxHash, EvmTrans
         dbevents = DBHistoryEvents(self.db)
         chain_id = chain.to_chain_id()
         chain_id_serialized = chain_id.serialize_for_db()
+        self.db.evm_transaction_purge_generation += 1
         write_cursor.execute(
             'DELETE FROM key_value_cache WHERE name=?',
             (f'{COVERAGE_PREFIX}{chain_id.value}:{address}',),
+        )
+        if write_cursor.rowcount:
+            mark_stale_from_ts(write_cursor, 0)
+
+        # A CFA transaction can be indexed solely under the sender even when both
+        # wallets are tracked. Preserve the other endpoint's evidence before deletion.
+        write_cursor.execute(
+            """INSERT OR IGNORE INTO evmtx_address_mappings(tx_id, address)
+            SELECT t.identifier, a.account FROM chain_events_info c
+            JOIN history_events h ON h.identifier=c.identifier
+            JOIN evm_transactions t ON t.tx_hash=c.tx_ref AND t.chain_id=?
+            JOIN blockchain_accounts a ON a.blockchain=? AND a.account!=?
+            WHERE c.counterparty=? AND h.location=? AND json_valid(h.extra_data)
+            AND a.account=CASE
+                WHEN json_extract(h.extra_data, '$.sender')=?
+                    THEN json_extract(h.extra_data, '$.receiver')
+                WHEN json_extract(h.extra_data, '$.receiver')=?
+                    THEN json_extract(h.extra_data, '$.sender')
+            END""",
+            (chain_id_serialized, chain.value, address, CPT_SUPERFLUID,
+             location_from_chain_id(chain_id), address, address),
         )
         write_cursor.executemany(
             'DELETE FROM used_query_ranges WHERE name=?;',

@@ -45,26 +45,31 @@ def verified_streams(
     incomplete = False
     decoded = defaultdict(list)
     observed = defaultdict(set)
-    for location, asset, tx, timestamp, label, extra in cursor.execute(
-        'SELECT h.location,h.asset,c.tx_ref,h.timestamp,h.location_label,h.extra_data '
+    for location, asset, tx, timestamp, label, extra, eligible in cursor.execute(
+        'SELECT h.location,h.asset,c.tx_ref,h.timestamp,h.location_label,h.extra_data,'
+        'NOT EXISTS (SELECT 1 FROM ignored_actions WHERE identifier=h.group_identifier) '
+        'AND NOT EXISTS (SELECT 1 FROM history_events_mappings '
+        'WHERE parent_identifier=h.identifier AND name=? AND value=?) '
         'FROM chain_events_info c JOIN history_events h ON h.identifier=c.identifier '
         'WHERE c.counterparty=? AND h.type=? AND h.subtype=? AND h.amount=? AND h.ignored=0 '
-        'AND NOT EXISTS (SELECT 1 FROM ignored_actions WHERE identifier=h.group_identifier) '
-        'AND NOT EXISTS (SELECT 1 FROM history_events_mappings '
-        'WHERE parent_identifier=h.identifier AND name=? AND value=?) ORDER BY h.sequence_index',
-        (CPT_SUPERFLUID, HistoryEventType.INFORMATIONAL.serialize(),
-         HistoryEventSubType.NONE.serialize(), '0', HISTORY_MAPPING_KEY_STATE,
-         HistoryMappingState.CUSTOMIZED.serialize_for_db()),
+        'ORDER BY h.sequence_index',
+        (HISTORY_MAPPING_KEY_STATE, HistoryMappingState.CUSTOMIZED.serialize_for_db(),
+         CPT_SUPERFLUID, HistoryEventType.INFORMATIONAL.serialize(),
+         HistoryEventSubType.NONE.serialize(), '0'),
     ):
         try:
             data = json.loads(extra)
+            sender, receiver = data['sender'], data['receiver']
+            # An ineligible rate can still disprove continuity of the indexed history.
+            observed[location, asset, sender, receiver].add((timestamp, bytes(tx).hex()))
+            if not eligible:
+                continue
             if (
-                label not in (sender := data['sender'], receiver := data['receiver']) or
+                label not in (sender, receiver) or
                 not isinstance(rate := data['flow_rate_per_second'], str)
             ):
                 incomplete = True
                 continue
-            observed[location, asset, sender, receiver].add((timestamp, bytes(tx).hex()))
             decoded[location, asset, bytes(tx).hex(), timestamp, sender, receiver].append(rate)
         except (ValueError, KeyError, TypeError) as e:
             incomplete = True

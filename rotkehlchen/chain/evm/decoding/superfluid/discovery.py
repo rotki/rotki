@@ -88,7 +88,7 @@ def discover_flows(
     if (chain := inquirer.chain_id) not in CFA_V1_ADDRESSES:
         return True
 
-    generation = database.evm_transaction_generation
+    generation = database.evm_transaction_purge_generation
     key = f'{COVERAGE_PREFIX}{chain.value}:{account}'
     with database.conn.read_ctx() as cursor:
         if (row := cursor.execute(
@@ -98,8 +98,10 @@ def discover_flows(
             first = previous + 1
         elif cursor.execute(
             'SELECT 1 FROM chain_events_info c JOIN history_events h ON h.identifier=c.identifier '
-            'WHERE c.counterparty=? AND h.location=? AND h.location_label=? LIMIT 1',
-            (CPT_SUPERFLUID, location_from_chain_id(chain), account),
+            'WHERE c.counterparty=? AND h.location=? AND (h.location_label=? OR '
+            "(json_valid(h.extra_data) AND ? IN (json_extract(h.extra_data,'$.sender'), "
+            "json_extract(h.extra_data,'$.receiver')))) LIMIT 1",
+            (CPT_SUPERFLUID, location_from_chain_id(chain), account, account),
         ).fetchone() is not None:
             first, through, records = 0, 0, []
         else:
@@ -144,7 +146,7 @@ def discover_flows(
         return False
 
     with database.user_write() as cursor:
-        if generation != database.evm_transaction_generation or cursor.execute(
+        if generation != database.evm_transaction_purge_generation or cursor.execute(
             'SELECT 1 FROM blockchain_accounts WHERE blockchain=? AND account=?',
             (chain.to_blockchain().value, account),
         ).fetchone() is None:

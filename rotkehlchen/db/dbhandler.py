@@ -370,6 +370,8 @@ class DBHandler:
         # Writers that can replace an already stored EVM transaction, its authorizations
         # or its fee invalidate outstanding decode batches before committing.
         self.evm_transaction_generation = 0
+        # Indexed sync imports transactions itself. Only a purge invalidates its coverage.
+        self.evm_transaction_purge_generation = 0
         self.password = password
         try:
             self._connect()
