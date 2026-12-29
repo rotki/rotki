@@ -24,6 +24,8 @@ from rotkehlchen.chain.evm.structures import EvmTxReceiptLog
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.assets import A_DAI, A_ETH, A_USDC, A_XDAI
+from rotkehlchen.errors.cause import FailureCause
+from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.cache import globaldb_set_general_cache_values
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
@@ -821,3 +823,100 @@ def test_buffered_liquidity(
         assert action.to_counterparty == CPT_BALANCER_V3
         assert action.to_notes == 'Withdraw 5.25 USDC from a Balancer v3 pool'
     query.assert_called_once()
+
+
+@pytest.mark.parametrize('join', [True, False])
+@pytest.mark.parametrize('mismatch', [None, 'asset', 'balance', 'unavailable'])
+def test_liquidity_settled_from_buffer(
+        database,
+        ethereum_transaction_decoder,
+        ethereum_accounts,
+        join: bool,
+        mismatch: str | None,
+) -> None:
+    """A funded buffer can exchange USDC for pool shares without calling deposit or redeem."""
+    decoder = ethereum_transaction_decoder.decoders['Balancerv3']
+    tx = make_ethereum_transaction(tx_hash=make_evm_tx_hash())
+    owner = ethereum_accounts[0]
+    user, vault = address_to_bytes32(owner), address_to_bytes32(VAULT_ADDRESS)
+    pool, wrapper = [get_or_create_evm_token(
+        userdb=database, evm_address=make_evm_address(), chain_id=ChainID.ETHEREUM,
+        symbol=symbol, name=symbol, decimals=18,
+    ) for symbol in ('TestPool', 'TestVault')]
+    usdc, dai = A_USDC.resolve_to_evm_token(), A_DAI.resolve_to_evm_token()
+    liquidity = EvmTxReceiptLog(
+        log_index=4, address=VAULT_ADDRESS,
+        topics=[
+            LIQUIDITY_ADDED_TOPIC if join else LIQUIDITY_REMOVED_TOPIC,
+            address_to_bytes32(pool.evm_address), user, bytes(32),
+        ],
+        data=encode_abi(
+            ['uint256', 'uint256[]', 'uint256[]'],
+            [10**20, [10**18, shares := 4 * 10**18], [0, 0]],
+        ),
+    )
+    underlying = 5_250_000
+    amounts = (underlying, shares) if join else (shares, underlying)
+    remaining = amounts[0] - int(mismatch == 'balance')
+    balances = (10**20, remaining) if join else (remaining, 10**7)
+    buffer = EvmTxReceiptLog(
+        log_index=3 if join else 5, address=VAULT_ADDRESS,
+        topics=[
+            BUFFER_WRAP_TOPIC if join else BUFFER_UNWRAP_TOPIC,
+            address_to_bytes32(wrapper.evm_address),
+        ],
+        data=encode_abi(['uint256', 'uint256', 'bytes32'], [
+            *amounts, b''.join(value.to_bytes(16) for value in balances),
+        ]),
+    )
+    transfer = EvmTxReceiptLog(
+        log_index=2 if join else 6, address=usdc.evm_address, data=underlying.to_bytes(32),
+        topics=[ERC20_OR_ERC721_TRANSFER, *((user, vault) if join else (vault, user))],
+    )
+    events = [make_ethereum_event(
+        index=2, tx_ref=tx.tx_hash, location_label=owner, asset=pool, address=ZERO_ADDRESS,
+        event_type=HistoryEventType.RECEIVE if join else HistoryEventType.SPEND,
+    )]
+    if join:
+        events[:0] = [make_ethereum_event(
+            index=idx, tx_ref=tx.tx_hash, location_label=owner, asset=asset,
+            address=VAULT_ADDRESS, event_type=HistoryEventType.SPEND,
+        ) for idx, asset in enumerate((dai, usdc))]
+        events[1].amount = FVal('5.25')
+    context = DecoderContext(
+        tx_log=liquidity, decoded_events=events, transaction=tx, action_items=[],
+        all_logs=[transfer, buffer, liquidity] if join else [liquidity, buffer, transfer],
+    )
+    with patch.object(decoder.node_inquirer, 'call_contract', side_effect=[
+        [dai.evm_address, wrapper.evm_address],
+        RemoteError('offline', cause=FailureCause.NETWORK) if mismatch == 'unavailable' else (
+            dai.evm_address if mismatch == 'asset' else usdc.evm_address
+        ),
+    ]) as query:
+        if mismatch == 'unavailable':
+            with pytest.raises(RemoteError, match='offline'):
+                decoder._decode_liquidity_event(context)
+            assert all(event.event_subtype == HistoryEventSubType.NONE for event in events)
+            return
+
+        result = decoder._decode_liquidity_event(context)
+
+    if mismatch is not None:
+        assert all(item.asset != usdc for item in result.action_items)
+        if join:
+            assert events[1].event_subtype == HistoryEventSubType.NONE
+        return
+
+    if join:
+        assert [event.event_subtype for event in events] == [
+            HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+            HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+            HistoryEventSubType.RECEIVE_WRAPPED,
+        ]
+    else:
+        payment, = [item for item in result.action_items if item.asset == usdc]
+        assert payment.amount == FVal('5.25')
+        assert payment.location_label == owner
+    assert query.call_count == 2
+    assert query.call_args.kwargs['contract_address'] == wrapper.evm_address
+    assert query.call_args.kwargs['method_name'] == 'asset'
