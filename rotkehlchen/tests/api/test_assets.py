@@ -25,6 +25,7 @@ from rotkehlchen.constants.resolver import (
     solana_address_to_identifier,
 )
 from rotkehlchen.db.cache import DBCacheDynamic, DBCacheStatic
+from rotkehlchen.db.constants import HISTORY_MAPPING_KEY_STATE, HistoryMappingState
 from rotkehlchen.db.custom_assets import DBCustomAssets
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.errors.misc import TokenQueryFailed
@@ -38,6 +39,7 @@ from rotkehlchen.globaldb.utils import set_token_spam_protocol
 from rotkehlchen.history.data_issues.constants import IssueKind
 from rotkehlchen.history.data_issues.manager import DataIssuesManager
 from rotkehlchen.history.events.structures.base import HistoryEvent
+from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.locations.constants import (
     LOCATION_BANKS,
@@ -57,6 +59,7 @@ from rotkehlchen.tests.utils.factories import (
     UNIT_BTC_ADDRESS1,
     UNIT_BTC_ADDRESS2,
     make_evm_address,
+    make_evm_tx_hash,
     make_solana_address,
 )
 from rotkehlchen.tests.utils.rotkehlchen import setup_balances
@@ -463,7 +466,29 @@ def test_unmarking_spam_nft_resets_ranges(
     )
     assert nft.name == nft.identifier
     address = make_evm_address()
+    sender = make_evm_address()
+    amount = '1 ' if token_kind == TokenKind.ERC1155 else ''
+    notes = f'Receive {amount}{nft.identifier} with id 1 from {sender} to {address}'
     with db.user_write() as write_cursor:
+        for index, note in enumerate((notes, f'{notes} (my edit)', f'Protocol: {notes}')):
+            DBHistoryEvents(db).add_history_event(
+                write_cursor=write_cursor,
+                event=EvmEvent(
+                    tx_ref=make_evm_tx_hash(),
+                    sequence_index=index,
+                    timestamp=TimestampMS(1000),
+                    location=LOCATION_ETHEREUM,
+                    location_label=address,
+                    address=sender,
+                    asset=nft,
+                    amount=ONE,
+                    event_type=HistoryEventType.RECEIVE,
+                    event_subtype=HistoryEventSubType.NONE,
+                    notes=note,
+                ),
+                mapping_values={HISTORY_MAPPING_KEY_STATE: HistoryMappingState.CUSTOMIZED}
+                if index == 1 else None,
+            )
         write_cursor.executemany(
             'INSERT INTO used_query_ranges(name, start_ts, end_ts) VALUES(?, 0, 1)',
             [(f'{name}_{address}',) for name in (
@@ -498,6 +523,14 @@ def test_unmarking_spam_nft_resets_ranges(
     assert restored is not None
     assert (restored.name, restored.symbol, restored.protocol) == ('Game items', 'ITEM', None)
     with db.conn.read_ctx() as cursor:
+        assert [row[0] for row in cursor.execute(
+            'SELECT notes FROM history_events WHERE asset=? ORDER BY sequence_index',
+            (nft.identifier,),
+        )] == [
+            notes.replace(nft.identifier, 'Game items'),
+            f'{notes} (my edit)',
+            f'Protocol: {notes}',
+        ]
         assert {row[0] for row in cursor.execute(
             'SELECT name FROM used_query_ranges WHERE name LIKE ?', (f'%{address}',),
         )} == {

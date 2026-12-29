@@ -105,6 +105,7 @@ from rotkehlchen.icons import check_if_image_is_cached, maybe_create_image_respo
 from rotkehlchen.inquirer import CurrentPriceOracle, Inquirer
 from rotkehlchen.tasks.assets import (
     update_aave_v3_underlying_assets,
+    update_nft_transfer_notes,
     update_spark_underlying_assets,
 )
 from rotkehlchen.types import (
@@ -1134,6 +1135,9 @@ class AssetsService:
                     token.chain_id,
                 ).node_inquirer,
             )
+
+            if token.name != token.identifier:
+                update_nft_transfer_notes(self.rotkehlchen.data.db, token.identifier, token.name)
 
     def add_to_spam_assets_false_positive(self, token: EvmToken | SolanaToken) -> ApiResult:
         globaldb = GlobalDBHandler()
