@@ -11809,8 +11809,8 @@ Import EVM transactions from explorer CSV files
       could be fetched. Confirm the network and RPC availability, then retry the same files.
    :resjson list result.pending_hashes: Saved transactions still awaiting decoding, for example
       because a node could not return token details. A retry reuses their saved receipts.
-   :resjson list result.protected_hashes: Transactions with edited or matched events that
-      rotki preserved when new information arrived.
+   :resjson list result.protected_hashes: Transactions with edits, matches or event-specific
+      accounting rules. rotki saved the new data but kept the existing history events unchanged.
    :statuscode 200: Import report or task ID. Check the report for partial failures. No
       address history range is marked complete by an import.
    :statuscode 400: Missing or invalid fields, an unsupported chain, or an untracked account.

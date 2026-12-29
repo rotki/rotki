@@ -47,6 +47,10 @@ reports failed, pending and protected transaction hashes. The ``evm_csv_import``
 update reports the fetching and decoding phases. If the selected account is no longer
 tracked, the error message omits its address so it can be shown in privacy mode.
 
+When new EVM payments arrive, rotki preserves events with event-specific accounting
+rules and lists their transactions in ``protected_hashes`` on CSV import. It rejects a
+trace correction that would delete those events as part of removing a delegate call.
+
 Imported internal transactions use the existing ``evm_internal_transactions`` table with
 ``InternalTxSource.CSV`` (4). Negative trace IDs distinguish individual imported rows
 within a parent. Transaction diagnostics expose the source and report a null ``trace_id``

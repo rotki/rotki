@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import pytest
 
+from rotkehlchen.accounting.cost_basis.report import query_pnl_report_summary
 from rotkehlchen.api.websockets.typedefs import WSMessageType
 from rotkehlchen.chain.evm.constants import ZERO_ADDRESS
 from rotkehlchen.chain.evm.decoding.across.constants import CPT_ACROSS
@@ -25,7 +26,7 @@ from rotkehlchen.db.constants import (
     HistoryMappingState,
     InternalTxSource,
 )
-from rotkehlchen.db.filtering import EvmEventFilterQuery
+from rotkehlchen.db.filtering import EvmEventFilterQuery, HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import DataIntegrityError, InputError, RemoteError
@@ -34,6 +35,11 @@ from rotkehlchen.history.data_issues.transaction_diagnostics import inspect_tran
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.tests.fixtures.messages import MockRotkiNotifier
 from rotkehlchen.tests.utils.base import BASE_MAINNET_NODE
+from rotkehlchen.tests.utils.cost_basis_report import (
+    add_accounting_rule,
+    add_nontaxable_receive_rule,
+    run_cost_basis,
+)
 from rotkehlchen.tests.utils.decoders import patch_decoder_reload_data
 from rotkehlchen.tests.utils.ethereum import wait_until_all_nodes_connected
 from rotkehlchen.tests.utils.factories import make_evm_address, make_evm_tx_hash
@@ -537,6 +543,55 @@ def test_csv_preserves_edited_history(ethereum_manager: EthereumManager) -> None
     ])
     assert result.protected_hashes == [str(HASH)]
     assert _events(manager) == [original]
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[ACCOUNT]])
+@pytest.mark.parametrize('source', ['csv', 'address', 'parent'])
+def test_csv_preserves_event_specific_rule(ethereum_manager: EthereumManager, source: str) -> None:
+    """New internal payments must not silently make an existing receipt non-taxable."""
+    db = ethereum_manager.transactions.database
+    importer = EvmTransactionsImporter(ethereum_manager, ACCOUNT)
+    with patch.object(ethereum_manager.node_inquirer, 'get_transactions_by_hash', return_value=[
+        (EvmTransaction(**_parent()), _receipt()),
+    ]):
+        row = BS_ROW.replace(str(WEI), str(10**18))
+        importer.import_csv([(BS_HEADER + row).encode()])
+    receipt, = _events(ethereum_manager)
+    assert receipt.identifier is not None
+    add_nontaxable_receive_rule(db)
+    rule_id = add_accounting_rule(
+        db, receipt.event_type, receipt.event_subtype, receipt.counterparty,
+        taxable=True, event_ids=[receipt.identifier],
+    )
+
+    def realized_pnl() -> str:
+        run_cost_basis(db, price_map={(A_ETH, TIME): 2400})
+        return query_pnl_report_summary(db, HistoryEventFilterQuery.make())['totals']['total_pnl']
+
+    assert realized_pnl() == '2400'
+    if source == 'csv':
+        result = importer.import_csv([(BS_HEADER + row + BS_ROW.replace(',6,', ',7,')).encode()])
+        assert result.files[0].imported == 1
+        assert result.protected_hashes == [str(HASH)]
+    else:
+        with db.user_write() as cursor:
+            ethereum_manager.transactions._replace_internal_transactions_for_parent_hash(
+                cursor, HASH, [EvmInternalTransaction(
+                    parent_tx_hash=HASH, chain_id=ChainID.ETHEREUM, trace_id=index,
+                    from_address=OTHER, to_address=ACCOUNT, value=amount, gas=3000, gas_used=100,
+                ) for index, amount in ((6, 10**18), (7, WEI))],
+                EvmIndexer.BLOCKSCOUT, address=ACCOUNT if source == 'address' else None,
+            )
+
+    with db.conn.read_ctx() as cursor:
+        assert {int(r[0]) for r in cursor.execute(
+            'SELECT value FROM evm_internal_transactions',
+        )} == {10**18, WEI}
+        assert cursor.execute(
+            'SELECT event_id FROM accounting_rule_events WHERE rule_id=?', (rule_id,),
+        ).fetchone() == (receipt.identifier,)
+    assert _events(ethereum_manager) == [receipt]
+    assert realized_pnl() == '2400'
 
 
 @pytest.mark.parametrize(('header', 'row', 'reason'), [
