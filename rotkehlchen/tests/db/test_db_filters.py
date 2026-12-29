@@ -28,9 +28,9 @@ from rotkehlchen.types import Timestamp, TimestampMS
 
 
 def test_unknown_history_filter_option() -> None:
-    """A typo in dynamically assembled filters must not silently broaden a query."""
-    options: dict[str, Any] = {'location_lables': ['account']}
-    with pytest.raises(TypeError, match='location_lables'):
+    """An unknown option in dynamically assembled filters must not silently broaden a query."""
+    options: dict[str, Any] = {'unknown_option': ['account']}
+    with pytest.raises(TypeError, match='unknown_option'):
         EvmEventFilterQuery.make(**options)
 
 
