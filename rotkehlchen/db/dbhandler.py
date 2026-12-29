@@ -976,6 +976,10 @@ class DBHandler:
         if dust_threshold_changed:
             mark_stale_from_ts(write_cursor=write_cursor, from_ts=0, include_cost_basis=False)
         new_settings = self.get_settings(write_cursor)
+        if previous_settings.asset_movement_time_range != new_settings.asset_movement_time_range:
+            self.set_static_cache(
+                write_cursor, DBCacheStatic.NEXT_UNMATCHED_TRANSFER_CHECK_TS, Timestamp(0),
+            )
         if (
             previous_settings.lp_profit_calculation_method !=
             new_settings.lp_profit_calculation_method
@@ -1134,6 +1138,7 @@ class DBHandler:
                 DBCacheStatic.LAST_HISTORICAL_BALANCE_PROCESSING_TS,
                 DBCacheStatic.LAST_COST_BASIS_PROCESSING_TS,
                 DBCacheStatic.LAST_COST_BASIS_FAILURE_TS,
+                DBCacheStatic.NEXT_UNMATCHED_TRANSFER_CHECK_TS,
                 DBCacheStatic.COST_BASIS_STALLED_SINCE,
                 DBCacheStatic.LAST_TOKEN_DETAILS_RETRY_TS,
                 DBCacheStatic.LAST_NFT_METADATA_UPDATE_TS,

@@ -84,6 +84,8 @@ class DBCacheStatic(Enum):
     STALE_COST_BASIS_MODIFICATION_TS: Final = 'stale_cost_basis_modification_ts'
     LAST_COST_BASIS_PROCESSING_TS: Final = 'last_cost_basis_processing_ts'
     LAST_COST_BASIS_FAILURE_TS: Final = 'last_cost_basis_failure_ts'
+    # Earliest matching window expiry in seconds, or zero to recheck all after a setting change.
+    NEXT_UNMATCHED_TRANSFER_CHECK_TS: Final = 'next_unmatched_transfer_check_ts'
     # Transient FailureCause ('rate_limited' or 'network') recorded when cost basis processing
     # stops early due to price oracle failures and waits for the next retry. Cleared on completion.
     COST_BASIS_STALLED_REASON: Final = 'cost_basis_stalled_reason'

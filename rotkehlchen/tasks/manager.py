@@ -978,6 +978,7 @@ class TaskManager:
                 last_cost_basis_processing_ts,
                 last_cost_basis_failure_ts,
                 cost_basis_stalled_reason,
+                next_transfer_check,
             ) = self.database.get_static_caches(
                 cursor=cursor,
                 names=(
@@ -989,6 +990,7 @@ class TaskManager:
                     DBCacheStatic.LAST_COST_BASIS_PROCESSING_TS,
                     DBCacheStatic.LAST_COST_BASIS_FAILURE_TS,
                     DBCacheStatic.COST_BASIS_STALLED_REASON,
+                    DBCacheStatic.NEXT_UNMATCHED_TRANSFER_CHECK_TS,
                 ),
             )
             collections_stale_from_ts = (
@@ -1015,10 +1017,16 @@ class TaskManager:
             (collections_stale_from_ts is not None and last_cost_basis_failure_ts is None) or
             ts_now() - Timestamp(last_cost_basis_attempt_ts) >= retry_delay
         )
+        transfer_check_due = (
+            next_transfer_check is not None and
+            stale_cost_basis_from_ts is None and
+            collections_stale_from_ts is None and
+            ts_now() >= int(next_transfer_check)
+        )
         if (skip_balances := self._are_historical_balances_fresh(
             stale_from_ts=stale_from_ts,
             last_processing_ts=last_processing_ts,
-        )) and not is_cost_basis_due:
+        )) and not is_cost_basis_due and not transfer_check_due:
             return None
 
         return self._spawn_historical_balance_processing(

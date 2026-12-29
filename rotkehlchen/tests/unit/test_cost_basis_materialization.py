@@ -6199,12 +6199,10 @@ def test_unmatched_exchange_transfer_uses_movement_match_window(database: DBHand
     issues = manager.list_issues(DataIssueFilters(kind=IssueKind.UNMATCHED_EXCHANGE_TRANSFER))
     assert [issue.event_identifier for issue in issues] == [int(kraken_id)]
 
-    # Once now passes krak_ts + KRAK_TRANSFER_MATCH_WINDOW, the Krak transfer is flagged too.
-    with database.user_write() as write_cursor:
-        mark_stale_from_ts(write_cursor=write_cursor, from_ts=_ts_ms(1))
+    # No history change is needed when the Krak window expires.
     with patch(
         'rotkehlchen.tasks.cost_basis.ts_now',
-        return_value=Timestamp(krak_ts + KRAK_TRANSFER_MATCH_WINDOW + 1),
+        return_value=Timestamp(krak_ts + KRAK_TRANSFER_MATCH_WINDOW),
     ):
         assert process_cost_basis(database, database.msg_aggregator) is True
     issues_after = manager.list_issues(

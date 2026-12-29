@@ -55,7 +55,9 @@ from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import GlobalDBHandler
-from rotkehlchen.history.data_issues.constants import IssueKind
+from rotkehlchen.history.data_issues.constants import IssueKind, IssueState
+from rotkehlchen.history.data_issues.manager import DataIssuesManager
+from rotkehlchen.history.data_issues.types import DataIssueFilters
 from rotkehlchen.history.events.structures.asset_movement import AssetMovement
 from rotkehlchen.history.events.structures.base import HistoryEvent
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
@@ -2920,6 +2922,69 @@ def test_stale_cost_basis_alone_is_processed_without_the_balances(
         assert task_manager._maybe_process_historical_balances() == [spawn_task.return_value]
         processing_kwargs = spawn_task.call_args.kwargs
         assert (processing_kwargs['skip_balances'], processing_kwargs['from_ts']) == (False, 7)
+
+
+@pytest.mark.parametrize('shorten_window', [False, True])
+def test_unmatched_transfer_deadline(task_manager: TaskManager, shorten_window: bool) -> None:
+    """A fresh ledger still needs a check when a matching window expires or changes."""
+    database = task_manager.database
+    with database.user_write() as cursor:
+        database.set_settings(cursor, ModifiableDBSettings(asset_movement_time_range=60))
+        movement_id = DBHistoryEvents(database).add_history_event(
+            write_cursor=cursor,
+            event=AssetMovement(
+                location=LOCATION_KRAKEN,
+                event_subtype=HistoryEventSubType.RECEIVE,
+                timestamp=TimestampMS((now := ts_now()) * 1000 + 1),
+                asset=A_ETH,
+                amount=FVal(1),
+                unique_id='awaiting-deposit',
+            ),
+        )
+        cursor.execute('DELETE FROM key_value_cache WHERE name=?', (
+            DBCacheStatic.STALE_BALANCES_FROM_TS.value,
+        ))
+        database.set_static_cache(cursor, DBCacheStatic.LAST_HISTORICAL_BALANCE_PROCESSING_TS, now)
+
+    manager = DataIssuesManager(database)
+    filters = DataIssueFilters(kind=IssueKind.UNMATCHED_EXCHANGE_TRANSFER, state=IssueState.OPEN)
+    with (
+        patch('rotkehlchen.tasks.cost_basis.PriceHistorian') as historian,
+        patch('rotkehlchen.tasks.cost_basis.ts_now', return_value=now) as processing_time,
+        patch('rotkehlchen.tasks.manager.ts_now', return_value=now) as scheduler_time,
+        patch.object(task_manager.task_supervisor, 'spawn_and_track') as spawn,
+    ):
+        historian.return_value.query_historical_price.return_value = Price(FVal(1000))
+        assert process_cost_basis(database, database.msg_aggregator) is True
+        assert manager.list_issues(filters) == []
+        scheduler_time.return_value = processing_time.return_value = Timestamp(now + 60)
+        assert task_manager._maybe_process_historical_balances() is None
+        if shorten_window:
+            with database.user_write() as cursor:
+                database.set_settings(cursor, ModifiableDBSettings(asset_movement_time_range=30))
+        else:
+            scheduler_time.return_value = processing_time.return_value = Timestamp(now + 61)
+
+        assert task_manager._maybe_process_historical_balances() == [spawn.return_value]
+        assert spawn.call_args.kwargs['skip_balances'] is True
+        with patch('rotkehlchen.tasks.cost_basis._CostBasisPass') as replay:
+            assert process_cost_basis(database, database.msg_aggregator) is True
+            replay.assert_not_called()
+        assert [issue.event_identifier for issue in manager.list_issues(filters)] == [movement_id]
+        assert task_manager._maybe_process_historical_balances() is None
+
+        # Extending the window clears the premature warning and schedules its new deadline.
+        with database.user_write() as cursor:
+            database.set_settings(cursor, ModifiableDBSettings(asset_movement_time_range=120))
+        assert task_manager._maybe_process_historical_balances() == [spawn.return_value]
+        assert process_cost_basis(database, database.msg_aggregator) is True
+        assert manager.list_issues(filters) == []
+        assert task_manager._maybe_process_historical_balances() is None
+        scheduler_time.return_value = processing_time.return_value = Timestamp(now + 121)
+        assert task_manager._maybe_process_historical_balances() == [spawn.return_value]
+        assert process_cost_basis(database, database.msg_aggregator) is True
+        assert [issue.event_identifier for issue in manager.list_issues(filters)] == [movement_id]
+        assert task_manager._maybe_process_historical_balances() is None
 
 
 def test_cost_basis_modified_during_pass_is_reprocessed_immediately(
