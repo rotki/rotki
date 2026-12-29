@@ -105,6 +105,9 @@ class DBUpgradeManager:
             except sqlcipher.OperationalError:  # pylint: disable=no-member
                 return True  # fresh database. Nothing to upgrade.
 
+            if our_version == ROTKEHLCHEN_DB_VERSION:
+                return False  # rewriting the version would replace last_write_ts on every login
+
             if our_version < MIN_SUPPORTED_USER_DB_VERSION:
                 raise DBUpgradeError(
                     f'Your account was last opened by a very old version of rotki and its '

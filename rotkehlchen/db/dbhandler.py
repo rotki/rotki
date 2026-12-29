@@ -371,8 +371,9 @@ class DBHandler:
         try:
             self._connect()
             self._check_unfinished_upgrades(resume_from_backup=resume_from_backup)
-            self._run_actions_after_first_connection()
-            with self.user_write() as cursor:
+            fresh_db = self._run_actions_after_first_connection()
+            # Mirroring assets on login must preserve a same-second edit after a backup.
+            with self.conn.write_ctx(commit_ts=fresh_db or initial_settings is not None) as cursor:
                 if initial_settings is not None:
                     self.set_settings(cursor, initial_settings)
                 self.update_owned_assets_in_globaldb(cursor)
@@ -470,8 +471,8 @@ class DBHandler:
             with self.user_write() as write_cursor:
                 self.set_non_syncing_exchanges(write_cursor, valid)
 
-    def _run_actions_after_first_connection(self) -> None:
-        """Perform the actions that are needed after the first DB connection
+    def _run_actions_after_first_connection(self) -> bool:
+        """Run startup checks and return whether the DB was created on this connection.
 
         Such as:
             - DB Upgrades
@@ -505,6 +506,7 @@ class DBHandler:
         # configure the lazy pool of read-only connections isolating read_ctx()
         # readers from write commits.
         self.conn.enable_read_pool(reader_setup=self._setup_read_pool_connection)
+        return fresh_db
 
     def _setup_read_pool_connection(self, reader: DBConnection) -> None:
         """Key and configure a read-only pool connection of the user DB"""
@@ -685,6 +687,7 @@ class DBHandler:
                         name='last_write_ts',
                         value=password_change_ts,
                     )
+                    self.conn.minimum_write_ts = password_change_ts
                     self.set_static_cache(
                         write_cursor=write_cursor,
                         name=DBCacheStatic.PREMIUM_BACKUP_PASSWORD_CHANGE_TS,
@@ -723,7 +726,28 @@ class DBHandler:
             return False, str(e)
         return evaluate_integrity_check_rows(rows)
 
-    def export_unencrypted(self, tempdbfile: tempfile._TemporaryFileWrapper[bytes]) -> Path:
+    @overload
+    def export_unencrypted(
+            self,
+            tempdbfile: tempfile._TemporaryFileWrapper[bytes],
+            *,
+            for_backup: Literal[False] = False,
+    ) -> Path: ...
+
+    @overload
+    def export_unencrypted(
+            self,
+            tempdbfile: tempfile._TemporaryFileWrapper[bytes],
+            *,
+            for_backup: Literal[True],
+    ) -> tuple[Path, Timestamp]: ...
+
+    def export_unencrypted(
+            self,
+            tempdbfile: tempfile._TemporaryFileWrapper[bytes],
+            *,
+            for_backup: bool = False,
+    ) -> Path | tuple[Path, Timestamp]:
         """Export the unencrypted DB to the temppath as plaintext DB
 
         The critical section is absolutely needed as a context switch
@@ -733,7 +757,7 @@ class DBHandler:
         2. Having a DB transaction open between the attach and detach and not
         closed when we detach which will result in DB plaintext locked.
 
-        Returns the Path of the new temp DB file
+        Returns the path and, for premium backups, the write time of this exact snapshot.
 
         May raise:
         - sqlcipher.OperationalError if the export fails, for example on a full disk. The
@@ -750,6 +774,13 @@ class DBHandler:
                 write_cursor.executescript("SELECT sqlcipher_export('plaintext');")
             finally:  # left attached, the file stays open and every later export fails
                 write_cursor.executescript('DETACH DATABASE plaintext;')
+
+            if for_backup:
+                # Read and reserve the snapshot time before another writer can commit.
+                last_write_ts = self.get_setting(write_cursor, name='last_write_ts')
+                self.conn.minimum_write_ts = last_write_ts + 1
+                return tempdbpath, last_write_ts
+
         return tempdbpath
 
     def import_unencrypted(self, unencrypted_db_data: bytes) -> None:

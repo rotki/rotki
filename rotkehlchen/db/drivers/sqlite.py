@@ -451,6 +451,8 @@ class DBConnection:
         self.savepoint_task_ident: int | None = None
         self.write_task_ident: int | None = None
         self._snapshot_task_ident: int | None = None
+        # A user edit must sort after the backup snapshot even within one clock second.
+        self.minimum_write_ts = 0
         # whether the current savepoint stack claimed transaction_lock itself
         # (False when the savepoints nest inside this task's own write transaction)
         self._savepoint_holds_transaction_lock = False
@@ -903,7 +905,7 @@ class DBConnection:
                 if commit_ts is True:
                     cursor.execute(
                         'INSERT OR REPLACE INTO settings(name, value) VALUES(?, ?)',
-                        ('last_write_ts', str(ts_now())),
+                        ('last_write_ts', str(max(ts_now(), self.minimum_write_ts))),
                     )
                     # last_write_ts in not cached to cached settings. This is a critical section
                     # and adding even one more function call can have very ugly and

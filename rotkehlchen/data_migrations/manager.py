@@ -97,9 +97,9 @@ class DataMigrationManager:
                         'INSERT OR REPLACE INTO settings(name, value) VALUES(?, ?)',
                         ('last_data_migration', last_migration_version),
                     )
-        else:  # no break -- all migrations completed okay, so remember last one
-            with self.rotki.data.db.user_write() as write_cursor:
-                write_cursor.execute(  # even if no migration happens we need to remember last one
+        else:  # A fresh DB needs the marker, but recording it on login is not a user edit.
+            with self.rotki.data.db.conn.write_ctx() as write_cursor:
+                write_cursor.execute(
                     'INSERT OR REPLACE INTO settings(name, value) VALUES(?, ?)',
                     ('last_data_migration', LAST_USERDB_DATA_MIGRATION),
                 )

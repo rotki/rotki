@@ -21,6 +21,7 @@ from rotkehlchen.concurrency import spawn, wait
 from rotkehlchen.constants.assets import A_EUR
 from rotkehlchen.constants.misc import USERSDIR_NAME
 from rotkehlchen.data_handler import RemoteBackup
+from rotkehlchen.data_migrations.constants import LAST_USERDB_DATA_MIGRATION
 from rotkehlchen.db.cache import DBCacheStatic
 from rotkehlchen.db.settings import ModifiableDBSettings
 from rotkehlchen.errors.api import (
@@ -1539,6 +1540,107 @@ def test_successful_upload_ends_the_failure_streak(rotkehlchen_instance: Rotkehl
 
 @pytest.mark.parametrize('start_with_valid_premium', [True])
 @pytest.mark.parametrize('db_settings', [{'premium_should_sync': True}])
+def test_backup_includes_edit_before_export(rotkehlchen_instance: Rotkehlchen) -> None:
+    """An edit during the plan lookup is already in the file that goes to the server."""
+    db, sync_manager = rotkehlchen_instance.data.db, rotkehlchen_instance.premium_sync_manager
+    assert (premium := rotkehlchen_instance.premium) is not None
+    _set_backup_state(db, last_write_ts=(written_ts := ts_now()))
+
+    def edit_before_export() -> dict[str, int]:
+        with db.user_write() as cursor:
+            db.set_settings(cursor, ModifiableDBSettings(csv_export_delimiter='|'))
+        return {'max_backup_size_mb': 100}
+
+    with (
+        patch('rotkehlchen.db.drivers.sqlite.ts_now', return_value=Timestamp(written_ts + 1)),
+        patch.object(premium, 'query_last_data_metadata', return_value=MISSING_BACKUP),
+        patch.object(premium, 'get_capabilities', side_effect=edit_before_export),
+        patch.object(premium, 'upload_data') as upload,
+    ):
+        assert sync_manager.maybe_upload_data_to_server() == (True, None)
+
+    assert upload.call_args.kwargs['last_modify_ts'] == written_ts + 1
+    with db.conn.read_ctx() as cursor:
+        assert db.get_setting(cursor, name='last_write_ts') == written_ts + 1
+        assert db.get_static_cache(cursor, DBCacheStatic.LAST_BACKED_UP_WRITE_TS) == written_ts + 1
+
+
+@pytest.mark.parametrize('start_with_valid_premium', [True])
+@pytest.mark.parametrize('db_settings', [{'premium_should_sync': True}])
+@pytest.mark.parametrize('edit', ['during', 'after', 'restore', 'restart', 'remote'])
+def test_same_second_edit_remains_unbacked(
+        rotkehlchen_instance: Rotkehlchen,
+        edit: str,
+) -> None:
+    """Writes after the snapshot must be visible to failed and successful backup attempts."""
+    db, sync_manager = rotkehlchen_instance.data.db, rotkehlchen_instance.premium_sync_manager
+    assert (premium := rotkehlchen_instance.premium) is not None
+    _set_backup_state(db, last_write_ts=(written_ts := ts_now()))
+
+    def edit_settings(**_kwargs: object) -> None:
+        for delimiter in (';', '|'):
+            with db.user_write() as cursor:
+                db.set_settings(cursor, ModifiableDBSettings(csv_export_delimiter=delimiter))
+
+    with patch('rotkehlchen.db.drivers.sqlite.ts_now', return_value=written_ts):
+        if edit == 'restart':
+            with db.conn.write_ctx() as cursor:
+                db.set_static_cache(cursor, DBCacheStatic.LAST_BACKED_UP_WRITE_TS, written_ts)
+            sync_manager = PremiumSyncManager(
+                migration_manager=sync_manager.migration_manager,
+                data=rotkehlchen_instance.data,
+            )
+            sync_manager.premium = premium
+        elif edit == 'restore':
+            sync_manager._mark_restored_db_backed_up()
+            rotkehlchen_instance.migration_manager.maybe_migrate_data()
+            sync_manager.finish_restore_after_migrations()
+            with db.conn.read_ctx() as cursor:
+                assert db.get_setting(cursor, name='last_write_ts') == written_ts
+        else:
+            with (
+                create_patched_requests_get_for_premium(
+                    session=premium.session,
+                    metadata_last_modify_ts=written_ts if edit == 'remote' else 0,
+                    metadata_data_hash='remote_hash',
+                    metadata_data_size=2,
+                ),
+                patch.object(premium, 'upload_data', side_effect=(
+                    edit_settings if edit == 'during' else None
+                )),
+            ):
+                assert sync_manager.maybe_upload_data_to_server() == (
+                    (False, 'Remote database is more recent than local')
+                    if edit == 'remote' else (True, None)
+                )
+
+        if edit != 'during':
+            edit_settings()
+
+    with patch.object(
+        premium,
+        'query_last_data_metadata',
+        side_effect=RemoteError('server down', cause=FailureCause.NETWORK),
+    ):
+        assert sync_manager.maybe_upload_data_to_server() == (False, 'Fetching metadata error')
+    assert _upload_failure_cache(db)[1] == 'server_error'
+
+    with (
+        create_patched_requests_get_for_premium(
+            session=premium.session,
+            metadata_last_modify_ts=written_ts,
+            metadata_data_hash='remote_hash',
+            metadata_data_size=2,
+        ),
+        patch.object(premium, 'upload_data') as upload,
+    ):
+        assert sync_manager.maybe_upload_data_to_server() == (True, None)
+    assert upload.call_args.kwargs['last_modify_ts'] == written_ts + 1
+    assert sync_manager.get_upload_failure() is None
+
+
+@pytest.mark.parametrize('start_with_valid_premium', [True])
+@pytest.mark.parametrize('db_settings', [{'premium_should_sync': True}])
 @pytest.mark.parametrize('perform_migrations', [True, False])
 @pytest.mark.parametrize('deleted_at', [None, 'download', 'migration'])
 def test_restored_db_migrations_are_not_at_risk(
@@ -1546,12 +1648,17 @@ def test_restored_db_migrations_are_not_at_risk(
         perform_migrations: bool,
         deleted_at: str | None,
 ) -> None:
-    """The data migrations after a restore write to the DB, at least `last_data_migration`.
+    """A pending data migration after a restore writes to the DB.
     Those writes are no change a backup lacks, so a failed upload after them starts no streak,
     unless the backup disappeared during the restore."""
     db, sync_manager = rotkehlchen_instance.data.db, rotkehlchen_instance.premium_sync_manager
     assert (premium := rotkehlchen_instance.premium) is not None
     _set_backup_state(db, last_write_ts=1000, last_upload_ts=0, failure=(500, 'server_error'))
+    with db.conn.write_ctx() as cursor:
+        cursor.execute(
+            'INSERT OR REPLACE INTO settings(name, value) VALUES(?, ?)',
+            ('last_data_migration', LAST_USERDB_DATA_MIGRATION - 1),
+        )
     migrate = rotkehlchen_instance.migration_manager.maybe_migrate_data
 
     def download() -> bytes:
@@ -1569,6 +1676,9 @@ def test_restored_db_migrations_are_not_at_risk(
         patch.object(
             rotkehlchen_instance.migration_manager, 'maybe_migrate_data', migrate_restored_db,
         ),
+        patch.object(
+            rotkehlchen_instance.migration_manager, '_perform_migration', return_value=True,
+        ) as perform_migration,
         patch.object(premium, 'pull_data', side_effect=download),
         patch.object(
             sync_manager.data,
@@ -1586,7 +1696,9 @@ def test_restored_db_migrations_are_not_at_risk(
             migrate_restored_db()
             sync_manager.finish_restore_after_migrations()
 
+    perform_migration.assert_called_once()
     with db.conn.read_ctx() as cursor:
+        assert db.get_setting(cursor, name='last_data_migration') == LAST_USERDB_DATA_MIGRATION
         assert db.get_setting(cursor, name='last_write_ts') > 1000, 'the migrations wrote'
     with patch.object(
         sync_manager,

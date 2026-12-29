@@ -290,6 +290,31 @@ def test_data_init_and_password(data_dir, username, sql_vm_instructions_cb):
     data.logout()
 
 
+@pytest.mark.parametrize('login_ts', [2000, 2010])
+def test_login_preserves_last_write_after_backup(
+        data_dir: Path,
+        username: str,
+        sql_vm_instructions_cb: int,
+        login_ts: int,
+) -> None:
+    """Neither an immediate nor a later login is a new edit to a backed up profile."""
+    data = DataHandler(data_dir, MessagesAggregator(), sql_vm_instructions_cb)
+    data.unlock(username, '123', create_new=True, resume_from_backup=False)
+    with data.db.conn.write_ctx() as cursor:
+        data.db.set_static_cache(cursor, DBCacheStatic.LAST_BACKED_UP_WRITE_TS, Timestamp(2000))
+        data.db.set_settings(cursor, ModifiableDBSettings(csv_export_delimiter='|'))
+        data.db.set_setting(cursor, name='last_write_ts', value=Timestamp(2001))
+    data.logout()
+
+    with patch('rotkehlchen.db.drivers.sqlite.ts_now', return_value=Timestamp(login_ts)):
+        data.unlock(username, '123', create_new=False, resume_from_backup=False)
+    with data.db.conn.read_ctx() as cursor:
+        assert data.db.get_settings(cursor).csv_export_delimiter == '|'
+        assert data.db.get_setting(cursor, name='last_write_ts') == 2001
+        assert data.db.get_static_cache(cursor, DBCacheStatic.LAST_BACKED_UP_WRITE_TS) == 2000
+    data.logout()
+
+
 def test_add_remove_exchange(database: DBHandler) -> None:
     """
     Tests that adding and removing an exchange connection in the DB works. It also tests

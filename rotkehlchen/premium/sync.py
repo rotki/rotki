@@ -99,6 +99,10 @@ class PremiumSyncManager:
     def __init__(self, migration_manager: DataMigrationManager, data: DataHandler) -> None:
         # Initialize this with the value saved in the DB
         with data.db.conn.read_ctx() as cursor:
+            data.db.conn.minimum_write_ts = max(
+                data.db.get_setting(cursor, name='last_write_ts'),
+                (data.db.get_static_cache(cursor, DBCacheStatic.LAST_BACKED_UP_WRITE_TS) or 0) + 1,
+            )
             # These 2 vars contain the timestamp of our side. When did this DB try to upload
             self.last_data_upload_ts = data.db.get_static_cache(
                 cursor=cursor, name=DBCacheStatic.LAST_DATA_UPLOAD_TS,
@@ -328,9 +332,8 @@ class PremiumSyncManager:
     def _mark_restored_db_backed_up(self, after_migrations: bool = False) -> None:
         """Records that every write of the just restored DB is in the server backup.
 
-        Called again once the data migrations ran, since they write to the DB (at least
-        `last_data_migration`, which bumps `last_write_ts`) and their writes are no change of
-        the user that a backup lacks.
+        Called again after data migrations, since applying a pending migration bumps
+        `last_write_ts` without any user edits.
         """
         with self.data.db.conn.write_ctx() as write_cursor:  # don't bump last_write_ts
             if after_migrations and not self.restored_db_pending_migrations:
@@ -342,13 +345,13 @@ class PremiumSyncManager:
             # A deletion after the download also invalidates the baseline in the restored DB.
             missing = self._remote_write_ts == self.last_remote_data_upload_ts == 0
             self.restored_db_pending_migrations = not (after_migrations or missing)
+            restored_ts = self.data.db.get_setting(write_cursor, name='last_write_ts')
             self.data.db.set_static_cache(
                 write_cursor=write_cursor,
                 name=DBCacheStatic.LAST_BACKED_UP_WRITE_TS,
-                value=Timestamp(0) if missing else self.data.db.get_setting(
-                    write_cursor, name='last_write_ts',
-                ),
+                value=Timestamp(0) if missing else restored_ts,
             )
+            self.data.db.conn.minimum_write_ts = restored_ts + 1
             self.delete_failure_streak(write_cursor=write_cursor)
 
     def finish_restore_after_migrations(self) -> None:
@@ -462,9 +465,12 @@ class PremiumSyncManager:
                 reason=_remote_failure_reason(e),
             )
 
-        with self.data.db.conn.read_ctx() as cursor:
+        # If the server already has these writes, keep later commits distinct from them.
+        with self.data.db.conn.write_ctx() as cursor:
             our_last_write_ts = self.data.db.get_setting(cursor=cursor, name='last_write_ts')
-        if our_last_write_ts <= metadata.last_modify_ts and not force_upload:
+            if remote_current := our_last_write_ts <= metadata.last_modify_ts and not force_upload:
+                self.data.db.conn.minimum_write_ts = our_last_write_ts + 1
+        if remote_current:
             message = 'Remote database is more recent than local'
             log.debug(
                 f'upload to server stopped -- remote db({metadata.last_modify_ts}) '
@@ -491,7 +497,9 @@ class PremiumSyncManager:
         # exporting, compressing or encrypting.
         with tempfile.NamedTemporaryFile(suffix='.db', delete_on_close=False) as tempdbfile:
             try:
-                tempdbpath = self.data.db.export_unencrypted(tempdbfile)
+                tempdbpath, our_last_write_ts = self.data.db.export_unencrypted(
+                    tempdbfile, for_backup=True,
+                )
             except sqlcipher.OperationalError as e:  # pylint: disable=no-member
                 message = f'Could not export the database: {e!s}'
                 log.error('upload to server aborted -- %s', message)
