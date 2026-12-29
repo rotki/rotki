@@ -1249,7 +1249,7 @@ def test_balancer_gauge_withdrawal_via_relayer(
 
 
 @pytest.mark.parametrize('version', [2, 3])
-@pytest.mark.parametrize('route', ['deposit', 'withdraw', 'relayed'])
+@pytest.mark.parametrize('route', ['deposit', 'withdraw', 'relayed', 'deferred'])
 def test_batched_gauge_operations(
         database,
         ethereum_transaction_decoder,
@@ -1260,6 +1260,7 @@ def test_batched_gauge_operations(
     """Equal payments in a multicall must form two independent gauge operations."""
     decoder = ethereum_transaction_decoder.decoders[f'Balancerv{version}']
     owner = ethereum_accounts[0]
+    unrelated = make_evm_address()
     tx = make_ethereum_transaction(tx_hash=make_evm_tx_hash())
     with database.user_write() as cursor:
         DBEvmTx(database).add_transactions(cursor, [tx], relevant_address=owner)
@@ -1272,27 +1273,39 @@ def test_batched_gauge_operations(
         ))
 
     pairs = []
-    for i in range(2):
+    for i in range(1 if route == 'deferred' else 2):
         pool, gauge = [get_or_create_evm_token(
             userdb=database, evm_address=make_evm_address(), chain_id=ChainID.ETHEREUM,
             symbol=symbol, name=symbol, decimals=18,
         ) for symbol in (f'BPT{i}', f'Gauge{i}')]
         pairs.append((pool, gauge))
+
+    if route == 'deferred':
+        pairs *= 2  # Two withdrawals from the same gauge before either payout.
+    for pool, gauge in pairs:
+        if route in ('deposit', 'withdraw'):
+            emit(pool.evm_address, ERC20_OR_ERC721_TRANSFER, unrelated, owner)
         if route == 'deposit':
             emit(pool.evm_address, ERC20_OR_ERC721_TRANSFER, owner, gauge.evm_address)
             emit(gauge.evm_address, DEPOSIT_TOPIC_V2, owner)
             emit(gauge.evm_address, ERC20_OR_ERC721_TRANSFER, ZERO_ADDRESS, owner)
         else:
             provider = owner
-            if route == 'relayed':
+            if route in ('relayed', 'deferred'):
                 assert (provider := tx.to_address) is not None
                 emit(gauge.evm_address, ERC20_OR_ERC721_TRANSFER, owner, provider)
             emit(pool.evm_address, ERC20_OR_ERC721_TRANSFER, gauge.evm_address, provider)
             emit(gauge.evm_address, WITHDRAW_TOPIC_V2, provider)
             emit(gauge.evm_address, ERC20_OR_ERC721_TRANSFER, provider, ZERO_ADDRESS)
             if route == 'relayed':
+                emit(pool.evm_address, ERC20_OR_ERC721_TRANSFER, unrelated, owner)
                 emit(pool.evm_address, ERC20_OR_ERC721_TRANSFER, provider, owner)
 
+    if route == 'deferred':
+        assert tx.to_address is not None
+        for pool, _ in pairs:
+            emit(pool.evm_address, ERC20_OR_ERC721_TRANSFER, unrelated, owner)
+            emit(pool.evm_address, ERC20_OR_ERC721_TRANSFER, tx.to_address, owner)
     with (
         patch.object(type(decoder), 'pools', {pool.evm_address for pool, _ in pairs}),
         patch.dict(ethereum_transaction_decoder.rules.address_mappings, {
@@ -1307,11 +1320,22 @@ def test_batched_gauge_operations(
         )
 
     grouped = group_liquidity_pool_operations(events, set())
-    assert len(grouped) == len(events) == 4
+    assert len(events) == 6
+    assert len(grouped) == 4
+    assert [event.sequence_index for event in events if event.address == unrelated] == [
+        log.log_index for log in logs if log.topics[1] == address_to_bytes32(unrelated)
+    ]
+    assert [
+        (event.asset, event.event_type, event.event_subtype, event.counterparty)
+        for event in events if event.address == unrelated
+    ] == [
+        (pool, HistoryEventType.RECEIVE, HistoryEventSubType.NONE, None) for pool, _ in pairs
+    ]
+    operations = [grouped[i] for i in range(len(events)) if i in grouped]
     for i, (pool, gauge) in enumerate(pairs):
-        operation = grouped[2 * i]
+        operation = operations[2 * i]
         assert operation.is_complete
-        assert operation is grouped[2 * i + 1]
+        assert operation is operations[2 * i + 1]
         assert [leg.asset for leg in operation.out_events] == [
             pool if route == 'deposit' else gauge,
         ]
@@ -1458,6 +1482,7 @@ def test_balancer_relayed_gauge_withdrawal_provider_checks(
         from_event_subtype=HistoryEventSubType.NONE,
         asset=gauge_token,
         amount=amount,
+        location_label=user_b,
         to_counterparty=CPT_BALANCER_V2,
         to_notes=f'Return {amount} {gauge_token.symbol} to withdraw from {CPT_BALANCER_V2} gauge',
         extra_data={'lp_operation': {

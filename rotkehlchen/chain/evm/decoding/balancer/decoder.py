@@ -30,7 +30,7 @@ from rotkehlchen.history.events.structures.evm_event import (
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.types import ChainID
-from rotkehlchen.utils.misc import bytes_to_address
+from rotkehlchen.utils.misc import address_to_bytes32, bytes_to_address
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -90,140 +90,140 @@ class BalancerCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoder
         return pools
 
     def _decode_gauge_events(self, context: DecoderContext) -> EvmDecodingOutput:
-        if context.tx_log.topics[0] not in (DEPOSIT_TOPIC_V2, WITHDRAW_TOPIC_V2):
+        if (
+            len(context.tx_log.topics) != 2 or
+            context.tx_log.topics[0] not in (DEPOSIT_TOPIC_V2, WITHDRAW_TOPIC_V2) or
+            len(context.tx_log.data) != 32 or context.tx_log.data == bytes(32)
+        ):
+            return DEFAULT_EVM_DECODING_OUTPUT
+
+        deposit = context.tx_log.topics[0] == DEPOSIT_TOPIC_V2
+        provider = bytes_to_address(context.tx_log.topics[1])
+        gauge = address_to_bytes32(context.tx_log.address)
+        # Match the BPT transfer into or out of this gauge before its Deposit or Withdraw.
+        for transfer in reversed(context.all_logs):
+            if transfer.log_index >= context.tx_log.log_index or not transfer.topics:
+                continue
+            if transfer.address == context.tx_log.address and transfer.topics[0] in (
+                DEPOSIT_TOPIC_V2, WITHDRAW_TOPIC_V2,
+            ):
+                return DEFAULT_EVM_DECODING_OUTPUT
+
+            if (
+                len(transfer.topics) == 3 and transfer.topics[0] == ERC20_OR_ERC721_TRANSFER and
+                transfer.data == context.tx_log.data and transfer.address in self.pools and
+                (transfer.topics[2] == gauge if deposit else
+                 transfer.topics[1:] == [gauge, context.tx_log.topics[1]])
+            ):
+                break
+        else:
             return DEFAULT_EVM_DECODING_OUTPUT
 
         gauge_asset = self.base.get_or_create_evm_token(context.tx_log.address)
-        amount = asset_normalized_value(
-            amount=(raw_amount := int.from_bytes(context.tx_log.data[:32])),
-            asset=gauge_asset,
-        )
-        # A relayer or wallet can combine multiple gauge calls in one transaction.
+        amount = asset_normalized_value(int.from_bytes(context.tx_log.data), gauge_asset)
         gauge_data = {LP_OPERATION_EXTRA_DATA_KEY: LiquidityPoolOperationExtraData(
             operation_id=f'log:{context.tx_log.log_index}',
-            operation_type='join' if context.tx_log.topics[0] == DEPOSIT_TOPIC_V2 else 'exit',
+            operation_type='join' if deposit else 'exit',
             lp_token=gauge_asset.identifier,
         )}
-        if (
-            context.tx_log.topics[0] == WITHDRAW_TOPIC_V2 and
-            (output := self._decode_relayed_gauge_withdrawal(
-                context=context,
-                gauge_asset=gauge_asset,
-                amount=amount,
-                raw_amount=raw_amount,
-                gauge_data=gauge_data,
-            )) is not None
-        ):
-            return output
+        if not deposit and not self.base.is_tracked(provider):
+            return self._decode_relayed_gauge_withdrawal(
+                context=context, gauge_asset=gauge_asset, amount=amount,
+                pool_address=transfer.address, gauge_data=gauge_data,
+            )
 
-        paired_events_data, from_event_type, from_event_subtype, to_event_type, to_event_subtype, to_notes = None, None, None, None, None, ''  # noqa: E501
-        for event in context.decoded_events:
+        wallet, counterparty = provider, context.tx_log.address
+        if deposit and (payer := bytes_to_address(transfer.topics[1])) != provider:
+            if self.base.is_tracked(payer):
+                wallet = payer
+            else:  # The provider sent BPT to a relayer that deposited on their behalf.
+                counterparty = payer
+
+        direction = HistoryEventType.SPEND if deposit else HistoryEventType.RECEIVE
+        for event in reversed(context.decoded_events):
             if (
-                 event.amount != amount or
-                 event.event_subtype != HistoryEventSubType.NONE or
-                 (evm_asset := event.asset.resolve_to_evm_token()).evm_address not in self.pools
+                event.event_type == direction and event.amount == amount and
+                event.event_subtype == HistoryEventSubType.NONE and
+                event.address == counterparty and event.location_label == wallet and
+                event.asset.is_evm_token() and
+                (pool := event.asset.resolve_to_evm_token()).evm_address == transfer.address
             ):
-                continue
+                break
+        else:
+            return DEFAULT_EVM_DECODING_OUTPUT
 
-            if event.event_type == HistoryEventType.SPEND:
-                paired_events_data = ([event], True)
-                from_event_type = HistoryEventType.RECEIVE
-                from_event_subtype = HistoryEventSubType.NONE
-                to_event_type = HistoryEventType.RECEIVE
-                to_event_subtype = HistoryEventSubType.RECEIVE_WRAPPED
-                to_notes = f'Receive {amount} {gauge_asset.symbol} after depositing in {self.counterparty} gauge'  # noqa: E501
+        event.counterparty = self.counterparty
+        event.extra_data = (event.extra_data or {}) | gauge_data
+        if deposit:
+            event.event_type = HistoryEventType.DEPOSIT
+            event.event_subtype = HistoryEventSubType.DEPOSIT_FOR_WRAPPED
+            event.notes = f'Deposit {amount} {pool.symbol} into {self.counterparty} gauge'
+            gauge_type = HistoryEventType.RECEIVE
+            gauge_subtype = HistoryEventSubType.RECEIVE_WRAPPED
+            notes = f'Receive {amount} {gauge_asset.symbol} after depositing in {self.counterparty} gauge'  # noqa: E501
+        else:
+            event.event_type = HistoryEventType.WITHDRAWAL
+            event.event_subtype = HistoryEventSubType.REDEEM_WRAPPED
+            event.notes = f'Withdraw {amount} {pool.symbol} from {self.counterparty} gauge'
+            gauge_type = HistoryEventType.SPEND
+            gauge_subtype = HistoryEventSubType.RETURN_WRAPPED
+            notes = f'Return {amount} {gauge_asset.symbol} to withdraw from {self.counterparty} gauge'  # noqa: E501
 
-                event.counterparty = self.counterparty
-                event.event_type = HistoryEventType.DEPOSIT
-                event.event_subtype = HistoryEventSubType.DEPOSIT_FOR_WRAPPED
-                event.notes = f'Deposit {amount} {evm_asset.symbol} into {self.counterparty} gauge'
-            elif event.event_type == HistoryEventType.RECEIVE:
-                paired_events_data = ([event], False)
-                from_event_type = HistoryEventType.SPEND
-                from_event_subtype = HistoryEventSubType.NONE
-                to_event_type = HistoryEventType.SPEND
-                to_event_subtype = HistoryEventSubType.RETURN_WRAPPED
-                to_notes = f'Return {amount} {gauge_asset.symbol} to withdraw from {self.counterparty} gauge'  # noqa: E501
-
-                event.counterparty = self.counterparty
-                event.event_type = HistoryEventType.WITHDRAWAL
-                event.event_subtype = HistoryEventSubType.REDEEM_WRAPPED
-                event.notes = f'Withdraw {amount} {evm_asset.symbol} from {self.counterparty} gauge'  # noqa: E501
-            else:
-                continue
-
-            event.extra_data = (event.extra_data or {}) | gauge_data
-
-        return EvmDecodingOutput(action_items=[] if paired_events_data is None else [
-            ActionItem(
-                action='transform',
-                from_event_type=from_event_type,  # type: ignore[arg-type]  # it cannot be none if paired_events_data is present
-                from_event_subtype=from_event_subtype,  # type: ignore[arg-type] # it cannot be none if paired_events_data is present
-                asset=gauge_asset,
-                amount=amount,
-                to_counterparty=self.counterparty,
-                to_notes=to_notes,
-                extra_data=gauge_data,
-                paired_events_data=paired_events_data,
-                to_event_type=to_event_type,
-                to_event_subtype=to_event_subtype,
-            ),
-        ])
+        return EvmDecodingOutput(action_items=[ActionItem(
+            action='transform',
+            from_event_type=gauge_type,
+            from_event_subtype=HistoryEventSubType.NONE,
+            asset=gauge_asset,
+            amount=amount,
+            location_label=provider,
+            to_counterparty=self.counterparty,
+            to_notes=notes,
+            extra_data=gauge_data,
+            paired_events_data=([event], deposit),
+            to_event_type=gauge_type,
+            to_event_subtype=gauge_subtype,
+        )])
 
     def _decode_relayed_gauge_withdrawal(
             self,
             context: DecoderContext,
             gauge_asset: EvmToken,
             amount: FVal,
-            raw_amount: int,
+            pool_address: ChecksumEvmAddress,
             gauge_data: dict[str, LiquidityPoolOperationExtraData],
-    ) -> EvmDecodingOutput | None:
-        """Decode a gauge withdrawal made through a contract, such as the Balancer relayer.
-
-        The user first sends the gauge token to the contract. It withdraws from the gauge and only
-        then sends the pool token to the user, so unlike in a direct withdrawal the pool token
-        transfer comes after the gauge's log.
-
-        Returns None if the user did not send the gauge token before the withdrawal.
-        """
-        if len(context.tx_log.topics) < 2:
-            return None
-
+    ) -> EvmDecodingOutput:
+        """Match a user's gauge payment to the relayer's subsequent BPT payout."""
         provider = bytes_to_address(context.tx_log.topics[1])
-        if self.base.is_tracked(provider):
-            return None
-
-        for event in context.decoded_events:
+        for event in reversed(context.decoded_events):
             if (
                 event.event_type == HistoryEventType.SPEND and
                 event.event_subtype == HistoryEventSubType.NONE and
-                event.asset == gauge_asset and
-                event.amount == amount and
+                event.asset == gauge_asset and event.amount == amount and
                 event.address == provider
             ):
                 break
         else:
-            return None
+            return DEFAULT_EVM_DECODING_OUTPUT
 
-        for tx_log in context.all_logs:
+        for payout in context.all_logs:
             if (
-                len(tx_log.topics) == 3 and
-                tx_log.topics[0] == ERC20_OR_ERC721_TRANSFER and
-                tx_log.address in self.pools and
-                bytes_to_address(tx_log.topics[1]) == context.tx_log.address and
-                bytes_to_address(tx_log.topics[2]) == provider and
-                int.from_bytes(tx_log.data[:32]) == raw_amount
+                payout.log_index > context.tx_log.log_index and payout.address == pool_address and
+                len(payout.topics) == 3 and payout.topics[0] == ERC20_OR_ERC721_TRANSFER and
+                payout.topics[1] == context.tx_log.topics[1] and
+                bytes_to_address(payout.topics[2]) == event.location_label and
+                payout.data == context.tx_log.data and
+                all(item.match_log_index != payout.log_index for item in context.action_items)
             ):
-                pool_token = self.base.get_or_create_evm_token(tx_log.address)
                 break
         else:
-            log.error(
-                'Failed to find the pool token of a %s gauge withdrawal in %s',
+            log.debug(
+                'No matching %s relayer payout in %s',
                 self.counterparty,
-                context.transaction,
+                context.transaction.tx_hash,
             )
-            return None
+            return DEFAULT_EVM_DECODING_OUTPUT
 
+        pool_token = self.base.get_or_create_evm_token(pool_address)
         event.counterparty = self.counterparty
         event.event_subtype = HistoryEventSubType.RETURN_WRAPPED
         event.notes = f'Return {amount} {gauge_asset.symbol} to withdraw from {self.counterparty} gauge'  # noqa: E501
@@ -234,12 +234,16 @@ class BalancerCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoder
             from_event_subtype=HistoryEventSubType.NONE,
             asset=pool_token,
             amount=amount,
+            location_label=event.location_label,
+            match_log_index=payout.log_index,
             to_event_type=HistoryEventType.WITHDRAWAL,
             to_event_subtype=HistoryEventSubType.REDEEM_WRAPPED,
             to_counterparty=self.counterparty,
             to_notes=f'Withdraw {amount} {pool_token.symbol} from {self.counterparty} gauge',
             extra_data=gauge_data,
-            paired_events_data=([event], True),
+            # The spend already precedes the payout. Compacting the pair earlier can
+            # take the next transfer's sequence index.
+            paired_events_data=([event], True) if payout is context.all_logs[-1] else None,
         )])
 
     def _check_deposits_withdrawals(
