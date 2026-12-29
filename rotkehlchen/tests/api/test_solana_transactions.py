@@ -486,8 +486,10 @@ def test_backfill_missed_v1_transactions(
 
 @pytest.mark.parametrize('ethereum_accounts', [[]])
 @pytest.mark.parametrize('solana_accounts', [[make_solana_address()]])
+@pytest.mark.parametrize('recover_pending', [True, False])
 def test_backfill_gives_up_on_unrecoverable_transaction(
         rotkehlchen_api_server: APIServer,
+        recover_pending: bool,
         solana_accounts: list[SolanaAddress],
 ) -> None:
     """Only consecutive runs recovering nothing count, and giving up removes the markers."""
@@ -511,6 +513,20 @@ def test_backfill_gives_up_on_unrecoverable_transaction(
             value=SOLANA_V1_ACTIVATION_SLOT,
             address=user_address,
         )
+
+    def fetch(signature: Signature) -> tuple[SolanaTransaction, dict]:
+        if signature == bad_signature or get_failed_attempts() is None:
+            raise RemoteError('invalid transaction', cause=FailureCause.BAD_DATA)
+
+        return SolanaTransaction(
+            fee=0,
+            slot=SOLANA_V1_ACTIVATION_SLOT,
+            success=True,
+            signature=late_signature,
+            block_time=Timestamp(1),
+            account_keys=[],
+            instructions=[],
+        ), {}
 
     with (
         patch.object(
@@ -536,29 +552,17 @@ def test_backfill_gives_up_on_unrecoverable_transaction(
         patch.object(
             transactions.node_inquirer,
             'get_transaction_for_signature',
-            side_effect=[
-                # run 1: nothing recovered
-                RemoteError('invalid transaction', cause=FailureCause.BAD_DATA),
-                RemoteError('invalid transaction', cause=FailureCause.BAD_DATA),
-                # run 2: late_signature recovered, so the count resets
-                RemoteError('invalid transaction', cause=FailureCause.BAD_DATA),
-                (SolanaTransaction(
-                    fee=0,
-                    slot=SOLANA_V1_ACTIVATION_SLOT,
-                    success=True,
-                    signature=late_signature,
-                    block_time=Timestamp(1),
-                    account_keys=[],
-                    instructions=[],
-                ), {}),
-                *[
-                    RemoteError('invalid transaction', cause=FailureCause.BAD_DATA),
-                ] * MAX_BACKFILL_FAILED_ATTEMPTS,
-            ],
+            side_effect=fetch,
         ),
     ):
         transactions.query_transactions_for_address(user_address)
         assert get_failed_attempts() == 1
+        if recover_pending:
+            with rotki.data.db.conn.write_ctx() as cursor:
+                rotki.data.db.set_dynamic_cache(
+                    write_cursor=cursor, name=DBCacheDynamic.SOLANA_PENDING_SIGNATURES,
+                    address=user_address, value=f'{late_signature}:0',
+                )
         transactions.query_transactions_for_address(user_address)
         assert get_failed_attempts() == 0
         for failed_attempts in range(1, MAX_BACKFILL_FAILED_ATTEMPTS):
