@@ -700,3 +700,18 @@ def test_get_l1_fee_missing_key_raises(
                 tx_hash=tx_hash,
                 block_number=1,
             ) == expected_fee
+
+
+def test_stale_tier_probe_after_key_change(temp_etherscan: Etherscan) -> None:
+    """The new free key finishes probing before the old paid key gets its response."""
+    def finish_old_probe() -> dict[str, int]:
+        with patch.object(temp_etherscan, '_query', return_value={'creditLimit': 100000}):
+            temp_etherscan.on_api_key_changed()
+        return {'creditLimit': 500000}
+
+    with patch.object(temp_etherscan, '_query', side_effect=lambda **_: finish_old_probe()):
+        temp_etherscan.detect_api_key_tier()
+
+    assert temp_etherscan._get_cached_api_key_tier() == ETHERSCAN_TIER_BY_DAILY_LIMIT[100000]
+    assert temp_etherscan.has_paid_api_key is False
+    assert temp_etherscan._rate_limiter.rps == 3

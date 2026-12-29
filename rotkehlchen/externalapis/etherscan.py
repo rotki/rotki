@@ -1,4 +1,5 @@
 import logging
+import threading
 from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple
 
 from sqlcipher3 import dbapi2 as sqlcipher
@@ -102,6 +103,7 @@ class Etherscan(ExternalServiceWithRecommendedApiKey, EtherscanLikeApi):
             ),
             indexer_stats=indexer_stats,
         )
+        self._tier_lock = threading.Lock()
         self.api_key_tier: EtherscanTier | None = None
         self.detect_api_key_tier()
 
@@ -172,29 +174,44 @@ class Etherscan(ExternalServiceWithRecommendedApiKey, EtherscanLikeApi):
         """
         # Tier detection runs during user initialization, before Etherscan is actually needed.
         # Bypass the recommended-key warning so new users are notified only on real usage.
-        self.api_key_tier = None
-        if ExternalServiceWithApiKey._get_api_key(self) is None:
-            self._rate_limiter.reset(
-                rps=FREE_ETHERSCAN_RATE_LIMIT_RPS,
-                capacity=FREE_ETHERSCAN_RATE_LIMIT_BURST,
-            )
+        with self._tier_lock:
+            limiter = self._rate_limiter
+            if ExternalServiceWithApiKey._get_api_key(self) is None:
+                self.api_key_tier = None
+                limiter.reset(
+                    rps=FREE_ETHERSCAN_RATE_LIMIT_RPS,
+                    capacity=FREE_ETHERSCAN_RATE_LIMIT_BURST,
+                )
+                return
+
+            cached_tier = self._get_cached_api_key_tier()
+
+        # A key change replaces the limiter. Let it proceed during the network request,
+        # then discard a late result before updating either the DB or the live tier.
+        if (tier := cached_tier or self._query_api_key_tier()) is None:
             return
 
-        if (tier := self._get_cached_api_key_tier()) is None:
-            if (tier := self._query_api_key_tier()) is None:
+        with self._tier_lock:
+            if limiter is not self._rate_limiter:
                 return
-            self._cache_api_key_tier(tier=tier)
 
-        self.api_key_tier = tier
-        self._rate_limiter.reset(rps=tier.rps, capacity=tier.burst)
+            if cached_tier is None:
+                self._cache_api_key_tier(tier=tier)
+
+            self.api_key_tier = tier
+            limiter.reset(rps=tier.rps, capacity=tier.burst)
+
         log.debug(
             'Detected Etherscan API key tier %s. Set rate limit to %s rps', tier.name, tier.rps,
         )
 
     def on_api_key_changed(self) -> None:
-        self.reset_api_key_state()
-        self._delete_cached_api_key_tier()
-        super().on_api_key_changed()
+        with self._tier_lock:
+            self.reset_api_key_state()
+            self._delete_cached_api_key_tier()
+            self.api_key_tier = None
+            super().on_api_key_changed()
+
         self.detect_api_key_tier()
 
     @staticmethod
