@@ -1032,6 +1032,23 @@ class SolanaTransactionDecoder(TransactionDecoder[SolanaTransaction, SolanaDecod
                         decoded_as_native_sol = True
                         break
 
+                    if event.asset == A_WSOL and event.event_type == HistoryEventType.TRANSFER:
+                        # The event labels the sender even when both token accounts belong
+                        # to one wallet. The account being closed determines the direction.
+                        if (
+                            (accounts := self._identify_token_transfer(
+                                instruction=ix,
+                                transaction_signature=transaction.signature,
+                            )) is not None and
+                            accounts[0] != accounts[1] and wsol_ata in accounts
+                        ):
+                            seg_wsol_events.append((
+                                idx, event, ev_key,
+                                EventDirection.OUT if accounts[0] == wsol_ata
+                                else EventDirection.IN,
+                            ))
+                        continue
+
                     if event.location_label != owner:
                         continue
 
