@@ -173,6 +173,18 @@ describe('overallBalances', () => {
     expect(wrapper.find('[data-testid=overall-balances-delta-amount]').text()).toBe('500.5');
   });
 
+  it('should show an increase from a negative first balance after leading zeros', () => {
+    state.chart = {
+      data: [0, -100, 2000, 1500.5].map(amount => bigNumberify(amount)),
+      snapshotCount: 3,
+      times: [1, 2, 3, 4],
+    };
+    wrapper = createWrapper();
+
+    expect(wrapper.get('[data-testid=overall-balances-delta-amount]').text()).toBe('1600.5');
+    expect(wrapper.get(`${deltaSelector} [data-testid=percentage-display]`).text()).toBe('1,600.50');
+  });
+
   it('should mark the delta approximate only when a point uses an estimated rate', async () => {
     wrapper = createWrapper();
     expect(wrapper.find('[data-testid=overall-balances-delta-approximate]').exists()).toBe(false);

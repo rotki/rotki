@@ -9,7 +9,7 @@ import { useI18n } from 'vue-i18n';
 import { useBalancesLoading } from '@/modules/balances/use-balance-loading';
 import { useBalanceRefreshState } from '@/modules/balances/use-balance-refresh-state';
 import { useBalanceView } from '@/modules/balances/view/use-balance-view';
-import { computeNetValueDelta, type NetValueZoomRange } from '@/modules/dashboard/graph/net-value-stats';
+import { computeNetValueDelta, netValueChangePercent, type NetValueZoomRange } from '@/modules/dashboard/graph/net-value-stats';
 import NetWorthChart from '@/modules/dashboard/graph/NetWorthChart.vue';
 import { useNetValueTimeframe } from '@/modules/dashboard/graph/use-net-value-timeframe';
 import AssetsBySource from '@/modules/dashboard/holdings/components/AssetsBySource.vue';
@@ -77,13 +77,8 @@ const stats = computed(() => {
   return computeNetValueDelta(data, times, get(totalNetWorth), get(zoomRange));
 });
 
-const startingValue = computed<BigNumber>(() => get(stats).startingValue);
 const balanceDelta = computed<BigNumber>(() => get(stats).balanceDelta);
-
-const percentage = computed<string>(() => {
-  const bigNumber = get(balanceDelta).div(get(startingValue)).multipliedBy(100);
-  return bigNumber.isFinite() ? bigNumber.toFormat(2) : '-';
-});
+const percentage = computed<string>(() => netValueChangePercent(get(stats)));
 </script>
 
 <template>
