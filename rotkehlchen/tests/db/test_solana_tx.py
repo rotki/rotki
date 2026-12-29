@@ -2,9 +2,11 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from rotkehlchen.chain.accounts import BlockchainAccountData
 from rotkehlchen.chain.solana.types import SolanaInstruction, SolanaTransaction
 from rotkehlchen.constants.assets import A_SOL
 from rotkehlchen.constants.misc import ONE
+from rotkehlchen.db.cache import DBCacheDynamic
 from rotkehlchen.db.constants import HISTORY_MAPPING_KEY_STATE, TX_DECODED, HistoryMappingState
 from rotkehlchen.db.filtering import (
     SolanaTransactionsFilterQuery,
@@ -18,7 +20,7 @@ from rotkehlchen.locations.constants import (
     LOCATION_SOLANA,
 )
 from rotkehlchen.tests.utils.factories import make_solana_address, make_solana_signature
-from rotkehlchen.types import SolanaAddress, Timestamp, TimestampMS
+from rotkehlchen.types import SolanaAddress, SupportedBlockchain, Timestamp, TimestampMS
 
 if TYPE_CHECKING:
     from rotkehlchen.db.dbhandler import DBHandler
@@ -239,6 +241,58 @@ def test_first_solana_mapping_keeps_events_already_referencing_address(
             'SELECT COUNT(*) FROM chain_events_info WHERE tx_ref=?',
             (transaction.signature.to_bytes(),),
         ).fetchone()[0] == 1
+
+
+@pytest.mark.parametrize('shared_token_account', [False, True])
+def test_remove_wallet_with_shared_solana_transaction(
+        database: DBHandler,
+        shared_token_account: bool,
+) -> None:
+    """Removing a wallet must clear its cursors even when another wallet keeps the transaction."""
+    txs, first, second, ata = create_test_solana_transactions()
+    tx = txs[0]
+    dbtx = DBSolanaTx(database)
+    chain = SupportedBlockchain.SOLANA
+    with database.user_write() as cursor:
+        database.add_blockchain_accounts(
+            write_cursor=cursor,
+            account_data=[BlockchainAccountData(chain=chain, address=a) for a in (first, second)],
+        )
+        cursor.execute(
+            'INSERT INTO solana_ata_address_mappings(account, ata_address) VALUES (?, ?)',
+            (first, ata),
+        )
+        if shared_token_account:
+            cursor.execute(
+                'INSERT INTO solana_ata_address_mappings(account, ata_address) VALUES (?, ?)',
+                (second, ata),
+            )
+        database.set_dynamic_cache(
+            write_cursor=cursor, name=DBCacheDynamic.SOLANA_PENDING_SIGNATURES,
+            address=ata, value=(pending := f'{txs[1].signature}:0'),
+        )
+        dbtx.add_transactions(cursor, [tx], first)
+        dbtx.map_existing_transactions([tx.signature], ata)
+        dbtx.map_existing_transactions([tx.signature], second)
+        cursor.execute(
+            'INSERT INTO solana_tx_mappings(tx_id, value) VALUES(?, ?)',
+            (tx.get_or_query_db_id(cursor), TX_DECODED),
+        )
+        database.remove_single_blockchain_accounts(cursor, chain, [first])
+        assert set(cursor.execute('SELECT address FROM solanatx_address_mappings')) == (
+            {(second,), (ata,)} if shared_token_account else {(second,)}
+        )
+        assert database.get_dynamic_cache(
+            cursor=cursor, name=DBCacheDynamic.SOLANA_PENDING_SIGNATURES, address=ata,
+        ) == (pending if shared_token_account else None)
+        assert dbtx.get_existing_signatures(cursor, [tx.signature]) == {tx.signature}
+        assert cursor.execute('SELECT COUNT(*) FROM solana_tx_mappings').fetchone()[0] == 0
+
+        database.remove_single_blockchain_accounts(cursor, chain, [second])
+        assert database.get_dynamic_cache(
+            cursor=cursor, name=DBCacheDynamic.SOLANA_PENDING_SIGNATURES, address=ata,
+        ) is None
+        assert dbtx.get_existing_signatures(cursor, [tx.signature]) == set()
 
 
 def test_solana_transactions_filtering(database: DBHandler) -> None:
