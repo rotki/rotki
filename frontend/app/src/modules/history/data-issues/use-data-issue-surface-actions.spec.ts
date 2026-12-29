@@ -210,6 +210,110 @@ describe('useDataIssueSurfaceActions', () => {
     expect(get(surface.modelSelectedIssue)?.id).toBe(10);
   });
 
+  it('should leave a newly opened issue alone when a previous confirmation finishes', async () => {
+    const issue = createIssue({ kind: IssueKind.MISSING_COST_BASIS });
+    const next = createIssue({ id: 20 });
+    const reload = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+    spies.resolveManually.mockResolvedValueOnce(ok({ ...issue, state: IssueState.RESOLVED }));
+    const surface = useDataIssueSurfaceActions(reload, [issue, next], vi.fn());
+    surface.openDetail(issue);
+
+    const pending = surface.runRemediation({ action: 'confirm_zero_basis', issue });
+    set(surface.modelDrawerOpen, false);
+    surface.openDetail(next);
+    await pending;
+
+    expect(spies.resolveManually).toHaveBeenCalledExactlyOnceWith(issue.id, undefined, 'confirm_zero_basis');
+    expect(reload).toHaveBeenCalledOnce();
+    expect(get(surface.modelDrawerOpen)).toBe(true);
+    expect(get(surface.modelSelectedIssue)).toEqual(next);
+  });
+
+  it.each(['dismiss_as_standalone', 'auto_match_exchange_transfer'] as const)(
+    'should resolve the selected row even if %s finishes during manual resolution',
+    async (action) => {
+      const match = action === 'auto_match_exchange_transfer';
+      const issue = createIssue({ kind: match ? IssueKind.UNMATCHED_EXCHANGE_TRANSFER : IssueKind.INCOMPLETE_SWAP });
+      const next = createIssue({ id: 20 });
+      const updated = { ...issue, state: match ? IssueState.AUTO_REMEDIATING : IssueState.RESOLVED };
+      const firstAction = match ? spies.retry : spies.resolveManually;
+      firstAction.mockResolvedValueOnce(ok(updated));
+      spies.resolveManually.mockResolvedValueOnce(ok({ ...next, state: IssueState.RESOLVED }));
+      const surface = useDataIssueSurfaceActions(vi.fn().mockResolvedValue(undefined), [issue, next], vi.fn());
+      surface.openDetail(issue);
+
+      const pending = surface.runRemediation({ action, issue });
+      set(surface.modelDrawerOpen, false);
+      set(surface.modelSelectedIssue, next);
+      surface.onResolveRequest();
+      await pending;
+      await surface.onResolveConfirm('second issue');
+
+      expect(firstAction.mock.calls[0]?.[0]).toBe(issue.id);
+      expect(spies.resolveManually).toHaveBeenLastCalledWith(next.id, 'second issue');
+      expect(get(surface.modelResolveOpen)).toBe(false);
+    },
+  );
+
+  it.each(['onReopen', 'onRetry'] as const)('should keep manual resolution on the new row after %s completes', async (action) => {
+    const issue = createIssue({ kind: IssueKind.REBASING_TOKEN, state: action === 'onReopen' ? IssueState.DISMISSED : IssueState.UNRESOLVED });
+    const next = createIssue({ id: 20 });
+    const firstAction = action === 'onReopen' ? spies.reopen : spies.retry;
+    firstAction.mockResolvedValueOnce(ok({ ...issue, state: IssueState.OPEN }));
+    spies.resolveManually.mockResolvedValueOnce(ok({ ...next, state: IssueState.RESOLVED }));
+    const surface = useDataIssueSurfaceActions(vi.fn().mockResolvedValue(undefined), [issue, next], vi.fn());
+
+    const pending = surface[action](issue.id);
+    set(surface.modelSelectedIssue, next);
+    surface.onResolveRequest();
+    await pending;
+    await surface.onResolveConfirm('second issue');
+
+    expect(firstAction).toHaveBeenCalledExactlyOnceWith(issue.id);
+    expect(spies.resolveManually).toHaveBeenCalledExactlyOnceWith(next.id, 'second issue');
+  });
+
+  it('should leave a newly opened drawer alone when a row dismissal finishes', async () => {
+    const issue = createIssue();
+    const next = createIssue({ id: 20 });
+    const reload = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+    spies.dismiss.mockResolvedValueOnce(ok({ ...issue, state: IssueState.DISMISSED }));
+    const surface = useDataIssueSurfaceActions(reload, [issue, next], vi.fn());
+
+    const pending = surface.onDismiss(issue.id);
+    surface.openDetail(next);
+    await pending;
+
+    expect(reload).toHaveBeenCalledOnce();
+    expect(get(surface.modelDrawerOpen)).toBe(true);
+    expect(get(surface.modelSelectedIssue)).toEqual(next);
+  });
+
+  it.each([true, false])('should keep the next dialog intact when a cancelled submission finishes (success %s)', async (success) => {
+    const issue = createIssue();
+    const next = createIssue({ id: 20 });
+    const reload = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+    spies.resolveManually.mockResolvedValueOnce(success
+      ? ok({ ...issue, state: IssueState.RESOLVED })
+      : err({ cause: new Error('conflict'), message: 'conflict', type: 'conflict' }));
+    const surface = useDataIssueSurfaceActions(reload, [issue, next], vi.fn());
+    set(surface.modelSelectedIssue, issue);
+    surface.onResolveRequest();
+
+    const pending = surface.onResolveConfirm('first issue');
+    set(surface.modelResolveOpen, false);
+    set(surface.modelSelectedIssue, next);
+    surface.onResolveRequest();
+    await pending;
+
+    expect(spies.resolveManually).toHaveBeenCalledExactlyOnceWith(issue.id, 'first issue');
+    expect(get(surface.modelResolveOpen)).toBe(true);
+    expect(get(surface.resolveFailure)).toBeUndefined();
+    expect(get(surface.detailFailure)).toBeUndefined();
+    expect(get(surface.combinedActionFailure)?.title).toBe(success ? undefined : 'data_issues.action.resolve.error');
+    expect(reload).toHaveBeenCalledTimes(success ? 1 : 0);
+  });
+
   it('should refresh modelSelectedIssue and close the drawer when unignore_asset resolves the issue', async () => {
     const issue = createIssue({ id: 10 });
     const resolved = createIssue({ id: 10, state: IssueState.RESOLVED });

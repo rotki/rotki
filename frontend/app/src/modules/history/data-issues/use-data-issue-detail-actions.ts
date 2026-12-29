@@ -104,20 +104,23 @@ export function useDataIssueDetailActions(
    * Runs one action on an issue, keeping its failure under `title`.
    *
    * @remarks
-   * Stays busy through `onUpdated`, so the buttons stay disabled until the reload has landed.
+   * Stays busy through the reload, even when the user has selected another issue.
    */
   async function runAction(
     id: number,
     title: string,
     action: ResultAsync<DataIssue, DataIssueError>,
-    onUpdated: (updated: DataIssue) => Promise<void>,
+    onUpdated: (updated: DataIssue) => void,
   ): Promise<void> {
     set(modelActionBusy, true);
     failureSlot.clear();
     try {
       const result = await action;
       if (result.ok) {
-        await onUpdated(result.value);
+        const selected = get(modelSelectedIssue);
+        if (!selected || selected.id === id)
+          onUpdated(result.value);
+        await reload();
       }
       else {
         failureSlot.report(id, title, result.error);
@@ -135,23 +138,20 @@ export function useDataIssueDetailActions(
    * Runs at once: each Dismiss button asks beside itself before emitting.
    */
   async function onDismiss(id: number): Promise<void> {
-    await runAction(id, t('data_issues.action.dismiss.error'), dismiss(id), async () => {
+    await runAction(id, t('data_issues.action.dismiss.error'), dismiss(id), () => {
       set(modelDrawerOpen, false);
-      await reload();
     });
   }
 
   async function onReopen(id: number): Promise<void> {
-    await runAction(id, t('data_issues.action.reopen.error'), reopen(id), async (updated) => {
+    await runAction(id, t('data_issues.action.reopen.error'), reopen(id), (updated) => {
       set(modelSelectedIssue, updated);
-      await reload();
     });
   }
 
   async function onRetry(id: number): Promise<void> {
-    await runAction(id, t('data_issues.action.retry.error'), retry(id), async (updated) => {
+    await runAction(id, t('data_issues.action.retry.error'), retry(id), (updated) => {
       set(modelSelectedIssue, updated);
-      await reload();
     });
   }
 
@@ -169,12 +169,18 @@ export function useDataIssueDetailActions(
     failureSlot.clear();
     try {
       const result = await resolveManually(issue.id, note);
+      const stillSelected = get(modelSelectedIssue)?.id === issue.id;
       if (!result.ok) {
-        set(resolveFailure, result.error);
+        if (stillSelected)
+          set(resolveFailure, result.error);
+        else
+          failureSlot.report(issue.id, t('data_issues.action.resolve.error'), result.error);
         return;
       }
-      set(modelResolveOpen, false);
-      set(modelDrawerOpen, false);
+      if (stillSelected) {
+        set(modelResolveOpen, false);
+        set(modelDrawerOpen, false);
+      }
       await reload();
     }
     finally {
