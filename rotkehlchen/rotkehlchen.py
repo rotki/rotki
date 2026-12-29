@@ -173,6 +173,7 @@ if TYPE_CHECKING:
     from rotkehlchen.errors.cause import FailureCause
     from rotkehlchen.exchanges.kraken import KrakenAccountType
     from rotkehlchen.exchanges.regions import ExchangeRegion
+    from rotkehlchen.types import SolanaAddress
 
 logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
@@ -1210,6 +1211,11 @@ class Rotkehlchen:
                 stack.enter_context(evm_manager.transactions.missing_receipts_lock)
                 if hasattr(evm_manager.transactions_decoder, 'undecoded_tx_query_lock'):
                     stack.enter_context(evm_manager.transactions_decoder.undecoded_tx_query_lock)
+            elif blockchain == SupportedBlockchain.SOLANA:
+                transactions = self.chains_aggregator.solana.transactions
+                for address in sorted(set(cast('list[SolanaAddress]', accounts))):
+                    stack.enter_context(transactions.address_tx_lock(address))
+
             write_cursor = stack.enter_context(self.data.db.user_write())
             self.chains_aggregator.remove_single_blockchain_accounts(
                 write_cursor=write_cursor,

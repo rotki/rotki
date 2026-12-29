@@ -1,5 +1,7 @@
 import random
+from concurrent.futures import ThreadPoolExecutor
 from http import HTTPStatus
+from threading import Event, Lock
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
@@ -19,6 +21,7 @@ from rotkehlchen.db.solanatx import DBSolanaTx
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import IncompleteTransactionsQuery, MissingAPIKey, RemoteError
 from rotkehlchen.serialization.deserialize import deserialize_tx_signature
+from rotkehlchen.tests.db.test_solana_tx import create_test_solana_transactions
 from rotkehlchen.tests.utils.api import (
     api_url_for,
     assert_proper_response,
@@ -33,6 +36,61 @@ if TYPE_CHECKING:
     from rotkehlchen.api.server import APIServer
     from rotkehlchen.chain.solana.rpc import Signature
     from rotkehlchen.tests.fixtures import WebsocketReader
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[]])
+@pytest.mark.parametrize('solana_accounts', [[make_solana_address(), make_solana_address()]])
+def test_remove_wallet_during_solana_sync(
+        rotkehlchen_api_server: APIServer,
+        solana_accounts: list[SolanaAddress],
+) -> None:
+    """Removal waits for discovery and queued syncs cannot recreate a deleted cursor."""
+    rotki = rotkehlchen_api_server.rest_api.rotkehlchen
+    transactions = rotki.chains_aggregator.solana.transactions
+    address, other = solana_accounts
+    tx = create_test_solana_transactions()[0][0]
+    with rotki.data.db.user_write() as cursor:
+        transactions.dbtx.add_transactions(cursor, [tx], other)
+
+    started, resume = Event(), Event()
+    lock = transactions.address_tx_lock(address)
+
+    def get_lock(wallet: SolanaAddress) -> Lock:
+        assert wallet == address
+        if lock.locked():  # Removal reached the lock while discovery was in flight.
+            resume.set()
+        return lock
+
+    def discover(**_kwargs: object) -> list[Signature]:
+        started.set()
+        assert resume.wait(timeout=10)
+        return [tx.signature]
+
+    with (
+        patch.object(transactions, 'address_tx_lock', side_effect=get_lock),
+        patch.object(transactions.node_inquirer, 'query_token_accounts_by_owner', return_value=[]),
+        patch.object(
+            transactions.node_inquirer, 'query_tx_signatures_for_address', side_effect=discover,
+        ) as discovery,
+        ThreadPoolExecutor(max_workers=1) as executor,
+    ):
+        sync = executor.submit(transactions.query_transactions_for_address, address)
+        try:
+            assert started.wait(timeout=10)
+            rotki.remove_single_blockchain_accounts(SupportedBlockchain.SOLANA, [address])
+        finally:
+            resume.set()
+
+        sync.result(timeout=10)
+        with rotki.data.db.conn.read_ctx() as cursor:
+            assert list(cursor.execute(
+                'SELECT address FROM solanatx_address_mappings',
+            )) == [(other,)]
+        transactions.query_transactions_for_address(address)
+        assert transactions.query_transactions_in_range(
+            address, Timestamp(0), ts_now(), return_queried_hashes=True,
+        ) == []
+        discovery.assert_called_once()
 
 
 @pytest.mark.vcr

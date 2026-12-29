@@ -110,13 +110,25 @@ class SolanaTransactions:
             },
         )
 
+    def address_tx_lock(self, address: SolanaAddress) -> Lock:
+        """Serialize sync and removal before either acquires a database write lock."""
+        return self.address_tx_locks.setdefault(address, Lock())
+
+    def _is_tracked(self, address: SolanaAddress) -> bool:
+        """A queued query may acquire the wallet lock after removal has completed."""
+        with self.database.conn.read_ctx() as cursor:
+            return self.database.is_blockchain_account_tracked(
+                cursor=cursor, blockchain=SupportedBlockchain.SOLANA, account=address,
+            )
+
     def query_transactions_for_address(self, address: SolanaAddress) -> None:
         """Query the transactions for the given address and save them to the DB.
         Retry outstanding signatures even when discovery returns no new transactions.
         May raise RemoteError if there is a problem with querying the external service.
         """
-        with self.address_tx_locks.setdefault(address, Lock()):
-            self._query_transactions_for_address(address)
+        with self.address_tx_lock(address):
+            if self._is_tracked(address):
+                self._query_transactions_for_address(address)
 
     def _query_transactions_for_address(self, address: SolanaAddress) -> None:
         ata_accounts = self.node_inquirer.query_token_accounts_by_owner(account=address)
@@ -555,7 +567,10 @@ class SolanaTransactions:
         Returns the signatures queried in this run when requested.
         May raise RemoteError if there is a problem querying an external service.
         """
-        with self.address_tx_locks.setdefault(address, Lock()):
+        with self.address_tx_lock(address):
+            if not self._is_tracked(address):
+                return [] if return_queried_hashes else None
+
             return self._query_transactions_in_range(
                 address, start_ts, end_ts, return_queried_hashes,
             )

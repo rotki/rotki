@@ -73,14 +73,16 @@ def identifier_to_address(identifier: str) -> SolanaAddress:
     RemoteError('empty transaction', cause=FailureCause.BAD_DATA),
     DeserializationError('invalid transaction'),
 ])
+@pytest.mark.parametrize('solana_accounts', [[SolanaAddress(str(Pubkey.new_unique()))]])
 def test_pending_signature_retry_limit(
+        solana_accounts: list[SolanaAddress],
         solana_manager: SolanaManager,
         error: RemoteError | DeserializationError,
         caplog: pytest.LogCaptureFixture,
 ) -> None:
     """A missing newest transaction keeps appearing in discovery until the cursor advances."""
     transactions = solana_manager.transactions
-    address = SolanaAddress('updtkJ8HAhh3rSkBCd3p9Z1Q74yJW4rMhSbScRskDPM')
+    address = solana_accounts[0]
     missing, newer = Signature.new_unique(), Signature.new_unique()
     with (
         patch.object(transactions.node_inquirer, 'query_token_accounts_by_owner', return_value=[]),
@@ -115,10 +117,14 @@ def test_pending_signature_retry_limit(
         assert caplog.text.count(give_up_message) == 1
 
 
-def test_partial_solana_range_retries_behind_cursor(solana_manager: SolanaManager) -> None:
+@pytest.mark.parametrize('solana_accounts', [[SolanaAddress(str(Pubkey.new_unique()))]])
+def test_partial_solana_range_retries_behind_cursor(
+        solana_manager: SolanaManager,
+        solana_accounts: list[SolanaAddress],
+) -> None:
     """A range refetch can advance the same cursor used by incremental sync."""
     transactions = solana_manager.transactions
-    address = SolanaAddress(str(Pubkey.new_unique()))
+    address = solana_accounts[0]
     newest, missing = [SolanaTransaction(
         fee=0,
         slot=slot,
@@ -232,11 +238,16 @@ def test_solana_recovery_through_another_account(
         ) is None
 
 
-def test_solana_sync_address_lock(solana_manager: SolanaManager) -> None:
+@pytest.mark.parametrize('solana_accounts', [[
+    SolanaAddress(str(Pubkey.new_unique())) for _ in range(2)
+]])
+def test_solana_sync_address_lock(
+        solana_manager: SolanaManager,
+        solana_accounts: list[SolanaAddress],
+) -> None:
     """Hold the wallet lock across discovery and queue updates, releasing it on failure."""
     transactions = solana_manager.transactions
-    address = SolanaAddress('updtkJ8HAhh3rSkBCd3p9Z1Q74yJW4rMhSbScRskDPM')
-    other = SolanaAddress(str(Pubkey.new_unique()))
+    address, other = solana_accounts
 
     def discover(address: SolanaAddress, until: Signature | None) -> list[Signature]:
         assert transactions.address_tx_locks[address].locked()
