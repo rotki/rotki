@@ -11,11 +11,12 @@ from urllib.parse import urlparse
 
 import requests
 from ens import ENS
-from web3 import HTTPProvider, Web3
+from web3 import Web3
 from web3.exceptions import ProviderConnectionError, Web3Exception
 from web3.middleware import ExtraDataToPOAMiddleware
 
 from rotkehlchen.chain.ethereum.constants import EVM_INDEXERS_NODE
+from rotkehlchen.chain.evm.rpc_provider import EvmHTTPProvider
 from rotkehlchen.chain.evm.types import NodeName, WeightedNode
 from rotkehlchen.chain.solana.constants import (
     SOLANA_GENESIS_BLOCK_HASH,
@@ -57,7 +58,8 @@ WEB3_NODE_TYPE = TypeVar('WEB3_NODE_TYPE', Web3, Client)
 logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
 
-RATE_LIMIT_COOLDOWN_SECS: Final = 300  # 5 minutes before retrying a rate-limited node
+RATE_LIMIT_COOLDOWN_SECS: Final = 300
+TIMEOUT_COOLDOWNS: Final = (30, 60, 120, 240, 300)
 # Patterns indicating a rate-limit response in a provider's error message
 RATE_LIMIT_PATTERNS: Final = (
     'rate limit', 'too many requests', 'rate_limit', '429', 'request rate exceeded',
@@ -234,34 +236,59 @@ class RPCManagerMixin[WEB3_NODE_TYPE: (Web3, Client)](ABC):
                 )
 
     def mark_node_rate_limited(self, node: NodeName, error: str) -> None:
-        """Put a node into cooldown after a rate-limit response (HTTP 429 / 403 / message)."""
+        self._mark_node_cooling_down(node, 'rate_limited', error)
+
+    def mark_node_timeout(self, node: NodeName, error: str) -> None:
+        self._mark_node_cooling_down(node, 'timeout', error)
+
+    def _mark_node_cooling_down(
+            self,
+            node: NodeName,
+            kind: Literal['rate_limited', 'timeout'],
+            error: str,
+    ) -> None:
+        """Back off repeated timeouts up to the rate-limit window. Concurrent failures
+        during a cooldown should neither extend the streak nor shorten the window.
+        """
         with self._nodes_lock:
             if node in self._removed_nodes:
                 return
             key = self._endpoint_key(node)
             now = ts_now()
             existing = self._node_runtime_state.get(key)
-            consecutive_failures = (existing.consecutive_failures if existing else 0) + 1
+            if self.is_node_in_cooldown(node) and (
+                kind == 'timeout' or (existing is not None and existing.last_error_kind == kind)
+            ):
+                return
+
+            consecutive_failures = (
+                existing.consecutive_failures + 1
+                if existing is not None and existing.last_error_kind == kind else 1
+            )
+            cooldown = RATE_LIMIT_COOLDOWN_SECS
+            if kind == 'timeout':
+                cooldown = TIMEOUT_COOLDOWNS[min(consecutive_failures, len(TIMEOUT_COOLDOWNS)) - 1]
             self._node_runtime_state[key] = NodeRuntimeState(
                 status=NodeStatus.COOLING_DOWN,
-                cooldown_until=Timestamp(now + RATE_LIMIT_COOLDOWN_SECS),
+                cooldown_until=Timestamp(now + cooldown),
                 last_success_ts=existing.last_success_ts if existing else None,
                 last_error_ts=now,
-                last_error_kind='rate_limited',
+                last_error_kind=kind,
                 consecutive_failures=consecutive_failures,
             )
             log.warning(
-                'Node %s (%s) is rate-limited. Cooling down for %ss. Error: %s',
+                'Node %s (%s) cooling down for %ss after %s. Error: %s',
                 node.name,
                 redact_url(node.endpoint),
-                RATE_LIMIT_COOLDOWN_SECS,
+                cooldown,
+                kind,
                 redact_url(node.endpoint, error),
             )
 
     def mark_node_failure(self, node: NodeName, error: str) -> None:
-        """Record a non-rate-limit failure for a node."""
+        """An ordinary failure should not cancel a concurrent cooldown."""
         with self._nodes_lock:
-            if node in self._removed_nodes:
+            if node in self._removed_nodes or self.is_node_in_cooldown(node):
                 return
             key = self._endpoint_key(node)
             now = ts_now()
@@ -278,17 +305,20 @@ class RPCManagerMixin[WEB3_NODE_TYPE: (Web3, Client)](ABC):
             )
 
     def is_node_in_cooldown(self, node: NodeName) -> bool:
-        """Return True if the node is currently in the rate-limit cooldown window."""
-        key = self._endpoint_key(node)
-        state = self._node_runtime_state.get(key)
+        return self.node_cooldown_cause(node) is not None
+
+    def node_cooldown_cause(self, node: NodeName) -> FailureCause | None:
+        """Expire elapsed cooldowns and distinguish network timeouts from rate limits."""
+        state = self.get_runtime_state(node)
         if state is None or state.status != NodeStatus.COOLING_DOWN:
-            return False
+            return None
         if state.cooldown_until is not None and ts_now() >= state.cooldown_until:
-            # Cooldown window has expired — transition back to ready
             state.status = NodeStatus.READY
             state.cooldown_until = None
-            return False
-        return True
+            return None
+        if state.last_error_kind == 'timeout':
+            return FailureCause.NETWORK
+        return FailureCause.RATE_LIMITED
 
     def get_runtime_state(self, node: NodeName) -> NodeRuntimeState | None:
         """Return the current runtime state for a node, or None if not yet tracked."""
@@ -420,12 +450,16 @@ class EVMRPCMixin(RPCManagerMixin['Web3']):
     def _get_pruned_check_tx_hash(self) -> EVMTxHash:
         """Returns a transaction hash that can used for checking whether a node is pruned."""
 
+    def _record_connection_error(self, node: NodeName, error: BaseException | None) -> None:
+        if isinstance(error, requests.Timeout):
+            self.mark_node_timeout(node, str(error))
+        elif isinstance(error, requests.HTTPError) and _is_rate_limit_error(error):
+            self.mark_node_rate_limited(node, str(error))
+
     def _init_web3(self, node: NodeName) -> tuple[Web3, str]:
         """Initialize a new Web3 object based on a given endpoint"""
-        provider = HTTPProvider(
-            endpoint_uri=(rpc_endpoint := f'http://{node.endpoint}' if not urlparse(node.endpoint).scheme else node.endpoint),  # noqa: E501
-            request_kwargs={'timeout': self.rpc_timeout},
-        )
+        rpc_endpoint = node.endpoint if urlparse(node.endpoint).scheme else f'http://{node.endpoint}'
+        provider = EvmHTTPProvider(endpoint_uri=rpc_endpoint, timeout=self.rpc_timeout)
         ens = ENS(provider) if self.chain_id == ChainID.ETHEREUM else None
         web3 = Web3(provider, ens=ens)
         for middleware in (
@@ -449,6 +483,7 @@ class EVMRPCMixin(RPCManagerMixin['Web3']):
             self,
             node: NodeName,
             connectivity_check: bool = True,
+            record_failure: bool = True,
     ) -> tuple[bool, str]:
         """Attempt to connect to a particular web3 node
 
@@ -466,6 +501,11 @@ class EVMRPCMixin(RPCManagerMixin['Web3']):
             # without show_traceback web3 swallows the error (HTTP status, DNS failure, etc.)
             is_connected = web3.is_connected(show_traceback=True)
         except (requests.RequestException, ProviderConnectionError) as e:
+            # Web3 wraps requests errors from is_connected in ProviderConnectionError.
+            if record_failure:
+                self._record_connection_error(
+                    node, e.__context__ if isinstance(e, ProviderConnectionError) else e,
+                )
             message = f'Failed to connect to {self.chain_name} node {node} at endpoint {shown_endpoint} due to {redact_url(rpc_endpoint, str(e))}'  # noqa: E501
             log.warning(message)
             return False, message
@@ -483,6 +523,8 @@ class EVMRPCMixin(RPCManagerMixin['Web3']):
                     try:
                         version = web3.net.version
                     except requests.RequestException as e:
+                        if record_failure:
+                            self._record_connection_error(node, e)
                         msg = (
                             f'Connected to node {node} at endpoint {shown_endpoint} but '
                             f'failed to request node version due to {redact_url(rpc_endpoint, str(e))}'  # noqa: E501

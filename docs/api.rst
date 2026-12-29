@@ -2210,7 +2210,7 @@ Adding information for web3 nodes
    :resjson bool ready: True if the node can be queried now.
    :resjson int cooldown_until: The unix timestamp until which the node is skipped, or null.
    :resjson string last_error: The last error of the node, or null.
-   :resjson string last_error_kind: The kind of the last error, or null.
+   :resjson string last_error_kind: The last failure category (``"timeout"``, ``"rate_limited"`` or ``"failure"``), or null.
    :resjson int last_success_timestamp: The unix timestamp of the last successful query, or null.
    :resjson bool is_archive: [Optional] Only present for RPC nodes that are currently connected. Not applicable to indexers (e.g., etherscan). True if the node is an archive node, false otherwise.
 
@@ -8687,7 +8687,7 @@ Querying periodic data
    :resjson int last_data_upload_ts: The last time (unix timestamp) at which a new DB was pushed to the remote as backup.
    :resjson object connected_nodes: A dictionary containing the chain and a list of connected nodes.
    :resjson object failed_to_connect [Optional]: A dictionary containing the chain and the nodes that rotki couldn't connect with. If nothing failed for a chain we don't include it in the mapping.
-   :resjson object cooling_down_nodes [Optional]: A dictionary containing the chain and the nodes that are skipped for a while after failing.
+   :resjson object cooling_down_nodes [Optional]: Nodes temporarily skipped after a timeout or rate limit, grouped by chain. A connected node can also appear here.
    :resjson list running_tasks: The tasks currently running in the background task manager, each with its ``id``, ``kind``, ``name``, ``subject`` and the unix timestamp ``started_at`` at which it was spawned. Tasks started by an API request and upkeep tasks of kind ``other`` are not included. The fields and the same tasks are described in the ``background_task_status`` websocket message.
    :resjson object cost_basis_stalled [Optional]: Present when cost basis processing is paused waiting for an automatic retry after a transient price-oracle failure. Contains ``reason`` (``"rate_limited"`` or ``"network"``), ``since`` (the unix timestamp when the current stall began), and ``retry_at`` (the unix timestamp when the next automatic retry is scheduled).
    :resjson object premium_backup_failure [Optional]: Present when automatic premium backups keep failing while the local database has writes that no backup holds. It is only reported once this session attempted an upload, and only while automatic backup is on. A failure while it is off starts no streak, and turning it off ends one. Contains ``since`` (the unix timestamp when the streak of failures began) and ``reason``, why the latest attempt failed: ``"server_error"``, ``"authentication_failed"``, ``"local_db_corrupt"``, ``"export_failed"``, ``"backup_too_large"`` or ``"size_discrepancy"``.

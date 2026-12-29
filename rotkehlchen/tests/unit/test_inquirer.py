@@ -2058,11 +2058,11 @@ def test_failed_archive_query_preserves_capabilities(
 
     assert request.call_count >= 1
     assert database.get_rpc_node_capabilities(node.node_info) == (True, False)
+    assert ethereum_inquirer.rpc_mapping[node.node_info].is_archive is True
     if isinstance(response, requests.Timeout):
-        assert node.node_info not in ethereum_inquirer.rpc_mapping
-        assert node.node_info.name in ethereum_inquirer.failed_to_connect_nodes
-    else:
-        assert ethereum_inquirer.rpc_mapping[node.node_info].is_archive is True
+        assert node.node_info.name not in ethereum_inquirer.failed_to_connect_nodes
+        assert ethereum_inquirer.is_node_in_cooldown(node.node_info)
+        assert node not in ethereum_inquirer.get_archive_call_order()
 
 
 @pytest.mark.vcr(filter_query_parameters=['apikey'])
