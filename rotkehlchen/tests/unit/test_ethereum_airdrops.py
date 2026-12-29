@@ -28,6 +28,7 @@ from rotkehlchen.constants.assets import A_1INCH, A_SHU, A_UNI
 from rotkehlchen.constants.misc import AIRDROPSDIR_NAME, AIRDROPSPOAPDIR_NAME, APPDIR_NAME
 from rotkehlchen.constants.timing import HOUR_IN_SECONDS
 from rotkehlchen.db.history_events import DBHistoryEvents
+from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.cache import (
@@ -573,6 +574,40 @@ def test_airdrop_fail(database):
         pytest.raises(RemoteError),
     ):
         check_airdrops(addresses=[TEST_ADDR1], database=database)
+
+
+@pytest.mark.parametrize('damage', ['header', 'truncated', 'checksum'])
+def test_retry_corrupt_airdrop_file(database: DBHandler, data_dir: Path, damage: str) -> None:
+    """A bad download must not prevent a later check of the same index from succeeding."""
+    protocols = ['uniswap', '1inch'] if damage == 'checksum' else ['uniswap']
+    assert isinstance(index := MOCK_AIRDROP_INDEX['airdrops'], dict)
+    airdrops = _parse_airdrops(database, {name: index[name] for name in protocols})
+    # Keep the damaged trailer beyond the initial header read.
+    archive = gzip.compress((
+        'address,amount\n' + f'{TEST_ADDR2},1\n' * 300 + f'{TEST_ADDR1},123.45\n'
+    ).encode())
+    if damage == 'header':
+        damaged = archive[:5]
+    elif damage == 'truncated':
+        damaged = archive[:-4]
+    else:
+        damaged = archive[:-8] + bytes([archive[-8] ^ 1]) + archive[-7:]
+
+    with (
+        patch('rotkehlchen.chain.ethereum.airdrops.fetch_airdrops_metadata', return_value=(airdrops, {})),  # noqa: E501
+        patch('rotkehlchen.chain.ethereum.airdrops.check_linea_airdrop', side_effect=lambda **kwargs: kwargs['found_data']),  # noqa: E501
+        patch('rotkehlchen.chain.ethereum.airdrops.requests.get', side_effect=[
+            Mock(content=damaged), *[Mock(content=archive) for _ in protocols],
+        ]) as download,
+    ):
+        with pytest.raises(RemoteError, match='Invalid CSV file') as exc_info:
+            check_airdrops(addresses=[TEST_ADDR1], database=database)
+        assert exc_info.value.cause == FailureCause.BAD_DATA
+        assert not (data_dir / APPDIR_NAME / AIRDROPSDIR_NAME / 'uniswap.csv.gz').exists()
+
+        results = check_airdrops(addresses=[TEST_ADDR1], database=database)
+        assert download.call_count == len(protocols) + 1
+        assert results[TEST_ADDR1]['uniswap']['amount'] == '123.45'
 
 
 @pytest.mark.parametrize('remote_etag', ['etag', 'updated_etag'])
