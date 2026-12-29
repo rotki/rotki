@@ -921,11 +921,13 @@ def _scaled_lot_events(
 
 
 @pytest.mark.parametrize(('amount', 'missing'), [('11', []), ('11.000001', ['0.000001'])])
+@pytest.mark.parametrize('holding_period_enabled', [False, True])
 def test_export_scaled_lot_remainder(
         database: DBHandler,
         tmp_path: Path,
         amount: str,
         missing: list[str],
+        holding_period_enabled: bool,
 ) -> None:
     """Adding three one-third lots to ten units must preserve their exact coverage."""
     add_accounting_rule(database, HistoryEventType.SPEND)
@@ -940,7 +942,8 @@ def test_export_scaled_lot_remainder(
             (A_ETH, JAN_10_2024): '1',
             (A_USDC, MAR_20_2024): '2',
         },
-        taxfree_after_period=DAY,
+        taxfree_after_period=-1 if holding_period_enabled else DAY,
+        holding_period_enabled=holding_period_enabled,
     )
     query = HistoryEventFilterQuery.make(identifiers=[ids[-1]])
     parsed = _export_and_parse(
@@ -956,8 +959,19 @@ def test_export_scaled_lot_remainder(
     pnl = parsed[PnlExportFile.PNL_EVENTS][1][0]
     for field in ('proceeds_usd', 'cost_basis_usd', 'taxable_pnl_usd', 'taxfree_pnl_usd'):
         assert sum(FVal(lot[field]) for lot in lots) == FVal(pnl[field])
-    if not missing:
-        assert pnl['tax_status'] == 'tax_free'
+    if not holding_period_enabled:
+        if not missing:
+            assert pnl['tax_status'] == 'tax_free'
+        return
+
+    terms = query_pnl_report_summary(database, query)['breakdowns']['by_holding_period']
+    assert [term['key'] for term in terms] == (
+        ['short_term', 'unclassified'] if missing else ['short_term']
+    )
+    assert [lot['holding_period'] for lot in lots] == ['short_term'] * 4 + [
+        'unclassified' for _ in missing
+    ]
+    assert pnl['unclassified_gain_usd'] == ('0.000002' if missing else '')
 
 
 def test_missing_lot_remainder_reconciles_with_pnl_events(
