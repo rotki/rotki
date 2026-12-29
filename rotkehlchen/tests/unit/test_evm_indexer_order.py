@@ -1027,10 +1027,11 @@ def test_multicall_failure_counts_cooling_node(
 
 
 @pytest.mark.parametrize(('left_out', 'expected_cause'), [
-    # a timeout puts a node there until the node config changes, but the node may be back
+    # a failed connection may recover after a node configuration change
     ('failed_to_connect', FailureCause.NETWORK),
     # the default call order leaves out a node until its rate limit cooldown ends
     ('cooling_down', FailureCause.RATE_LIMITED),
+    ('timeout', FailureCause.NETWORK),
 ])
 def test_query_failure_cause_counts_nodes_left_out(
         left_out: str,
@@ -1058,7 +1059,10 @@ def test_query_failure_cause_counts_nodes_left_out(
         ]
     else:
         inquirer.rpc_mapping[archive_node] = RPCNode(MagicMock(), is_pruned=False, is_archive=True)
-        inquirer.mark_node_rate_limited(archive_node, 'rate limit exceeded')
+        if left_out == 'timeout':
+            inquirer.mark_node_timeout(archive_node, 'timed out')
+        else:
+            inquirer.mark_node_rate_limited(archive_node, 'rate limit exceeded')
         call_order = None  # the default call order
 
     def method(web3: Any, block_identifier: int) -> Any:

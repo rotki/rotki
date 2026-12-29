@@ -7,6 +7,14 @@ This changelog documents API changes, schema modifications, and other developer-
 Unreleased
 ==========
 
+EVM RPC timeout recovery
+------------------------
+
+EVM RPC nodes that time out now appear in ``cooling_down_nodes`` in periodic data.
+The node list reports ``last_error_kind`` as ``timeout``. Rotki keeps existing connections
+and retries the node on subsequent queries after a 30-second cooldown. Consecutive
+timeouts increase the cooldown up to five minutes. A successful query resets it.
+
 Kraken credential validation
 ----------------------------
 

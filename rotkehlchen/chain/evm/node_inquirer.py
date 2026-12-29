@@ -63,6 +63,7 @@ from rotkehlchen.chain.evm.types import (
     DEFAULT_INDEXERS_ORDER,
     ETHERSCAN_PAID_TIER_ONLY_CHAINS,
     EvmIndexer,
+    NodeName,
     ReceiptScan,
     RemoteDataQueryStatus,
     WeightedNode,
@@ -748,7 +749,7 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
         return bool(self.get_archive_call_order())
 
     def get_archive_call_order(self) -> list[WeightedNode]:
-        """Only connected archive nodes outside their rate-limit cooldown can serve probes."""
+        """Only connected archive nodes outside their cooldown can serve probes."""
         with self._nodes_lock:
             available = [
                 entry for entry in self._get_configured_nodes()
@@ -809,20 +810,24 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
             method_name in self.methods_that_query_past_data and rpc_node.is_pruned is True
         ) or (block_identifier != 'latest' and rpc_node.is_archive is False)
 
-    def _cooling_node_may_serve(self, method_name: str, block_identifier: BlockIdentifier) -> bool:
-        """Whether the default call order leaves out, for its rate-limit cooldown, a node
-        that may serve the query once the cooldown ends. A node never connected may, since
-        what it can serve is not known yet."""
-        for wnode in self._get_configured_nodes():
-            if not self.is_node_in_cooldown(wnode.node_info):
+    def _cooling_node_causes(
+            self,
+            method_name: str,
+            block_identifier: BlockIdentifier,
+    ) -> set[FailureCause]:
+        """Only count excluded nodes that could serve the query after cooldown."""
+        causes = set()
+        for entry in self._get_configured_nodes():
+            node = entry.node_info
+            if (cause := self.node_cooldown_cause(node)) is None:
                 continue
-            if (rpc_node := self.rpc_mapping.get(wnode.node_info)) is None or not self._node_cannot_serve(  # noqa: E501
-                rpc_node=rpc_node,
+            if (rpc := self.rpc_mapping.get(node)) is None or not self._node_cannot_serve(
+                rpc_node=rpc,
                 method_name=method_name,
                 block_identifier=block_identifier,
             ):
-                return True
-        return False
+                causes.add(cause)
+        return causes
 
     def _query(
             self,
@@ -847,16 +852,26 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
           indexers or gas limit errors from RPC nodes.
         """
         # Why each node failed or was passed over. A node left out for now, because it
-        # failed to connect or cools down after a rate limit, may serve a later retry.
+        # failed to connect or is cooling down, may serve a later retry.
         causes: set[FailureCause] = set()
         block_identifier = kwargs.get('block_identifier', 'latest')
         if call_order is None:
             call_order = self.default_call_order()
-            if self._cooling_node_may_serve(
-                method_name=method.__name__,
-                block_identifier=block_identifier,
-            ):
-                causes.add(FailureCause.RATE_LIMITED)
+            causes.update(self._cooling_node_causes(method.__name__, block_identifier))
+
+        def skip_cause(node: NodeName, rpc: RPCNode[Web3] | None) -> FailureCause | None:
+            if rpc is not None and self._node_cannot_serve(rpc, method.__name__, block_identifier):
+                return FailureCause.UNSUPPORTED
+            if rpc is None and node.name in self.failed_to_connect_nodes:
+                return FailureCause.NETWORK
+            if local_failures is not None and (
+                failure := local_failures.get(self._endpoint_key(node))
+            ) is not None:
+                return failure
+            if node.name == EVM_INDEXERS_NODE_NAME:
+                return None  # indexers manage their own availability
+            return self.node_cooldown_cause(node)
+
         gas_limit_error_seen = False
         transaction_not_found_seen = False
         revert_error: ContractReverted | None = None
@@ -867,42 +882,35 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
                 continue
             if node_info in self._removed_nodes:
                 continue
-            if local_failures is not None and (
-                failure := local_failures.get(self._endpoint_key(node_info))
-            ) is not None:
+            rpc_node = self.rpc_mapping.get(node_info)
+            if (failure := skip_cause(node_info, rpc_node)) is not None:
                 causes.add(failure)
                 continue
-            if (rpc_node := self.rpc_mapping.get(node_info, None)) is None:
-                if node_info.name in self.failed_to_connect_nodes:
+            if rpc_node is None and node_info.name != EVM_INDEXERS_NODE_NAME:
+                if local_failures is None:
+                    success, _ = self.attempt_connect(node=node_info)
+                else:
+                    success, _ = self.attempt_connect(node=node_info, record_failure=False)
+                if success is False:
+                    if (cooldown_cause := self.node_cooldown_cause(node_info)) is not None:
+                        causes.add(cooldown_cause)
+                        continue
                     causes.add(FailureCause.NETWORK)
+                    if local_failures is not None:
+                        local_failures[self._endpoint_key(node_info)] = FailureCause.NETWORK
+                        continue
+                    with self._nodes_lock:
+                        if node_info not in self._removed_nodes:
+                            self.failed_to_connect_nodes.add(node_info.name)
                     continue
 
-                if node_info.name != EVM_INDEXERS_NODE_NAME:
-                    success, _ = self.attempt_connect(node=node_info)
-                    if success is False:
-                        causes.add(FailureCause.NETWORK)
-                        if local_failures is not None:
-                            local_failures[self._endpoint_key(node_info)] = FailureCause.NETWORK
-                            continue
-                        with self._nodes_lock:
-                            if node_info not in self._removed_nodes:
-                                self.failed_to_connect_nodes.add(node_info.name)
-                        continue
-
-                    if (rpc_node := self.rpc_mapping.get(node_info, None)) is None:
-                        log.error(f'Unexpected missing node {node_info} at {self.chain_id}')
-                        causes.add(FailureCause.NETWORK)
-                        continue
-
-            if rpc_node is not None and self._node_cannot_serve(
-                rpc_node=rpc_node,
-                method_name=method.__name__,
-                block_identifier=block_identifier,
-            ):
-                # If the block_identifier is different from 'latest'
-                # this query should be routed to an archive node
-                causes.add(FailureCause.UNSUPPORTED)
-                continue
+                if (rpc_node := self.rpc_mapping.get(node_info)) is None:
+                    log.error('Unexpected missing node %s at %s', node_info, self.chain_id)
+                    causes.add(FailureCause.NETWORK)
+                    continue
+                if self._node_cannot_serve(rpc_node, method.__name__, block_identifier):
+                    causes.add(FailureCause.UNSUPPORTED)
+                    continue
 
             try:
                 web3 = rpc_node.rpc_client if rpc_node is not None else None
@@ -942,11 +950,8 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
                 if local_failures is not None:
                     local_failures[self._endpoint_key(node_info)] = FailureCause.NETWORK
                     continue
-                self.mark_node_failure(node_info, str(e))
-                with self._nodes_lock:
-                    if node_info not in self._removed_nodes:
-                        self.failed_to_connect_nodes.add(node_info.name)
-                        self.rpc_mapping.pop(node_info, None)
+                if rpc_node is not None:
+                    self.mark_node_timeout(node_info, str(e))
                 continue
             except (
                     RemoteError,
@@ -1935,10 +1940,10 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
         - RemoteError
         """
         # _query only knows about the nodes that cool down when it builds the call order
-        cooling_node_may_serve = False
+        cooling_causes: set[FailureCause] = set()
         if call_order is None:
             call_order = self.default_call_order()
-            cooling_node_may_serve = self._cooling_node_may_serve(
+            cooling_causes = self._cooling_node_causes(
                 method_name=self._call_contract.__name__,
                 block_identifier=block_identifier,
             )
@@ -1988,8 +1993,7 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
             causes = {e.cause}
             if nodes_error is not None:
                 causes.add(nodes_error.cause)
-            if cooling_node_may_serve:
-                causes.add(FailureCause.RATE_LIMITED)
+            causes.update(cooling_causes)
             if (cause := alternatives_cause(causes)) == e.cause:
                 raise
 
