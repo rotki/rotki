@@ -72,6 +72,7 @@ describe('overallBalances', () => {
           ChainsUpdatedCaption: true,
           HistoricalNetWorthChart: true,
           DashboardRefresh: true,
+          NetValueRateStatus: true,
           NetWorthChart: true,
           SnapshotActionButton: true,
           TimeframeSelector: true,
@@ -103,6 +104,7 @@ describe('overallBalances', () => {
     })));
     wrapper = createWrapper();
     expect(wrapper.findComponent({ name: 'NetWorthChart' }).exists()).toBe(true);
+    expect(wrapper.findComponent({ name: 'NetValueRateStatus' }).exists()).toBe(true);
     expect(wrapper.findComponent({ name: 'SnapshotActionButton' }).exists()).toBe(true);
     expect(wrapper.text()).toContain('balance_view.chart_live');
 
@@ -112,10 +114,20 @@ describe('overallBalances', () => {
       expect(wrapper.getComponent({ name: 'HistoricalNetWorthChart' }).props('startingDate')).toEqual(expect.any(Number));
     });
     expect(wrapper.findComponent({ name: 'NetWorthChart' }).exists()).toBe(false);
+    expect(wrapper.findComponent({ name: 'NetValueRateStatus' }).exists()).toBe(false);
     expect(wrapper.findComponent({ name: 'SnapshotActionButton' }).exists()).toBe(false);
     expect(wrapper.text()).not.toContain('balance_view.chart_live');
     expect(wrapper.text()).not.toContain('snapshot error');
     expect(wrapper.findComponent({ name: 'TimeframeSelector' }).exists()).toBe(true);
+  });
+
+  it('should keep the exchange rate status available during loading without the live balance caption', () => {
+    state.loading = true;
+    wrapper = createWrapper();
+
+    expect(wrapper.text()).toContain('overall_balances.loading');
+    expect(wrapper.findComponent({ name: 'NetValueRateStatus' }).exists()).toBe(true);
+    expect(wrapper.text()).not.toContain('balance_view.chart_live');
   });
 
   it('should show a skeleton instead of a zero while the first balances load', () => {
