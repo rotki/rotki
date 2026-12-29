@@ -30,6 +30,7 @@ from rotkehlchen.chain.evm.decoding.curve.constants import (
     ADD_LIQUIDITY_2_ASSETS_OPTIMIZED,
     ADD_LIQUIDITY_3_ASSETS,
     ADD_LIQUIDITY_EVENTS,
+    ADD_LIQUIDITY_IN_DEPOSIT_AND_STAKE,
     CHILD_LIQUIDITY_GAUGE_FACTORY,
     CPT_CURVE,
     DEPOSIT_AND_STAKE_ZAP,
@@ -46,6 +47,7 @@ from rotkehlchen.constants.assets import (
     A_BSC_BNB,
     A_CRV,
     A_CRV_3CRV,
+    A_CVX,
     A_DAI,
     A_ETH,
     A_LINK,
@@ -53,6 +55,7 @@ from rotkehlchen.constants.assets import (
     A_STETH,
     A_USDC,
     A_USDT,
+    A_WETH,
     A_XDAI,
 )
 from rotkehlchen.constants.resolver import evm_address_to_identifier
@@ -4374,26 +4377,37 @@ def test_relayed_curve_gauge_deposit(
 
 
 @pytest.mark.parametrize('load_global_caches', [[CPT_CURVE]])
-@pytest.mark.parametrize(('case', 'complete', 'deposits'), [
-    ('mixed', True, {A_ETH: FVal(2), A_STETH: ONE}),
-    ('eth_only', True, {A_ETH: FVal(2)}),
-    ('no_trace', False, {A_STETH: ONE}),
-    ('wrong_amount', False, {A_STETH: ONE}),
-    ('other_payer', False, {A_ETH: FVal(2)}),
+@pytest.mark.parametrize(('token', 'case', 'complete', 'deposits'), [
+    (A_STETH, 'mixed', True, {A_ETH: FVal(2), A_STETH: ONE}),
+    (A_STETH, 'eth_only', True, {A_ETH: FVal(2)}),
+    (A_STETH, 'no_trace', False, {A_STETH: ONE}),
+    (A_STETH, 'wrong_amount', False, {A_STETH: ONE}),
+    (A_STETH, 'other_payer', False, {A_ETH: FVal(2)}),
+    (A_CVX, 'mixed', True, {A_ETH: FVal(2), A_CVX: ONE}),
+    (A_CVX, 'no_trace', False, {A_CVX: ONE}),
+    (A_CVX, 'weth', True, {A_WETH: FVal(2), A_CVX: ONE}),
 ])
 def test_relayed_curve_native_deposit(
         database,
         ethereum_transaction_decoder,
         ethereum_accounts,
+        token,
         case,
         complete,
         deposits,
 ) -> None:
-    """ETH reaches the zap via an internal transfer, never an ERC20 Transfer log."""
+    """The CVX pool accepts ETH or WETH for the same slot. A real WETH transfer
+    must win over an unrelated ETH spend of the same size.
+    """
     zap = ETHEREUM_DEPOSIT_AND_STAKE_ZAP
-    pool = string_to_evm_address('0xDC24316b9AE028F1497c275EB9192a3Ea0f67022')
-    gauge = string_to_evm_address('0x182B723a58739a9c974cFDB385ceaDb237453c28')
-    lp = string_to_evm_address('0x06325440D014e39736583c165C2963BA99fAf14E')
+    if token == A_CVX:
+        pool = string_to_evm_address('0xB576491F1E6e5E62f1d8F26062Ee822B40B0E0d4')
+        gauge = string_to_evm_address('0x7E1444BA99dcdFfE8fBdb42C02F0005D14f13BE1')
+        lp = string_to_evm_address('0x3A283D9c08E8b55966afb64C515f5143cf907611')
+    else:
+        pool = string_to_evm_address('0xDC24316b9AE028F1497c275EB9192a3Ea0f67022')
+        gauge = string_to_evm_address('0x182B723a58739a9c974cFDB385ceaDb237453c28')
+        lp = string_to_evm_address('0x06325440D014e39736583c165C2963BA99fAf14E')
     tx = replace(
         make_ethereum_transaction(tx_hash=make_evm_tx_hash()),
         to_address=(owner := ethereum_accounts[0]), value=0,
@@ -4421,13 +4435,20 @@ def test_relayed_curve_native_deposit(
             data=b''.join((amount * 10**18).to_bytes(32) for amount in amounts),
         ))
 
-    if (steth := int(case != 'eth_only')):
-        token = A_STETH.resolve_to_evm_token().evm_address
+    if case == 'weth':
+        weth = A_WETH.resolve_to_evm_token().evm_address
+        emit(weth, ERC20_OR_ERC721_TRANSFER, (owner, zap), 2)
+        emit(weth, ERC20_OR_ERC721_TRANSFER, (zap, pool), 2)
+    if (amount := int(case != 'eth_only')):
+        address = token.resolve_to_evm_token().evm_address
         payer = make_evm_address() if case == 'other_payer' else owner
-        emit(token, ERC20_OR_ERC721_TRANSFER, (payer, zap), steth)
-        emit(token, ERC20_OR_ERC721_TRANSFER, (zap, pool), steth)
-    emit(lp, ERC20_OR_ERC721_TRANSFER, (ZERO_ADDRESS, zap), shares := 2 + steth)
-    emit(pool, ADD_LIQUIDITY_2_ASSETS, (zap,), 2, steth, 0, 0, shares + 100, shares + 100)
+        emit(address, ERC20_OR_ERC721_TRANSFER, (payer, zap), amount)
+        emit(address, ERC20_OR_ERC721_TRANSFER, (zap, pool), amount)
+    emit(lp, ERC20_OR_ERC721_TRANSFER, (ZERO_ADDRESS, zap), shares := 2 + amount)
+    if token == A_CVX:
+        emit(pool, ADD_LIQUIDITY_IN_DEPOSIT_AND_STAKE, (zap,), 2, amount, 0, shares + 100)
+    else:
+        emit(pool, ADD_LIQUIDITY_2_ASSETS, (zap,), 2, amount, 0, 0, shares + 100, shares + 100)
     emit(lp, ERC20_OR_ERC721_TRANSFER, (zap, gauge), shares)
     emit(gauge, DEPOSIT_TOPIC_V2, (owner,), shares)
     emit(gauge, ERC20_OR_ERC721_TRANSFER, (ZERO_ADDRESS, owner), shares)
@@ -4441,4 +4462,9 @@ def test_relayed_curve_native_deposit(
     assert operation.is_complete is complete
     assert operation.in_events == (events[-1],)
     assert events[-1].amount == shares
+    assert len(operation.out_events) == len(deposits)
     assert {event.asset: event.amount for event in operation.out_events} == deposits
+    if case == 'weth':
+        assert events[0].asset == A_ETH
+        assert events[0].event_type == HistoryEventType.SPEND
+        assert events[0].event_subtype == HistoryEventSubType.NONE
