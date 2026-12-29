@@ -195,6 +195,7 @@ class Rotkehlchen:
         # authenticate or premium server temporarily offline
         self.premium: Premium | None = None
         self.user_is_logged_in: bool = False
+        self._settings_lock = threading.Lock()
 
         self.args = args
         if self.args.data_dir is None:
@@ -1533,7 +1534,12 @@ class Rotkehlchen:
         - InputError if the holding period settings conflict
         - RemoteError if a node or service the settings point at could not be connected to
         """
-        # Runtime updates below cannot be rolled back by the database transaction.
+        # Keep the effective settings stable from validation through runtime updates and
+        # commit. Holding a DB write transaction during RPC validation would block other work.
+        with self._settings_lock:
+            return self._apply_settings(settings)
+
+    def _apply_settings(self, settings: ModifiableDBSettings) -> tuple[bool, str]:
         if (
             settings.holding_period_enabled is not None or
             settings.taxfree_after_period is not None
