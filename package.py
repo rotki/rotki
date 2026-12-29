@@ -570,15 +570,14 @@ class MacPackaging:
         logger.info('preparing to sign macOS binary')
         p12 = self.__p12
         keychain = self.__keychain
-        os.environ.setdefault('CSC_LINK', str(p12))
-
         certificate_data = base64.b64decode(certificate)
-        p12.write_bytes(certificate_data)
         self.__default_keychain = subprocess.check_output(
             'security default-keychain',
             shell=True,
             encoding='utf8',
         ).strip()
+        p12.write_bytes(certificate_data)
+        os.environ.setdefault('CSC_LINK', str(p12))
 
         # A --build python run imports the certificate and exits without removing the keychain,
         # so a later --build frontend on the same machine finds it there and create would fail.
@@ -611,12 +610,11 @@ class MacPackaging:
         return True
 
     def cleanup_keychain(self) -> None:
-        default_keychain = self.__default_keychain
-        if default_keychain is not None:
-            subprocess.call(f'security default-keychain -s {default_keychain}', shell=True)
+        if (default_keychain := self.__default_keychain) is None:
+            return  # Signing was skipped or the caller supplied CSC_LINK.
 
-        if self.__p12.exists():
-            self.__p12.unlink(missing_ok=True)
+        subprocess.call(f'security default-keychain -s {default_keychain}', shell=True)
+        self.__p12.unlink(missing_ok=True)
         os.environ.pop('CSC_LINK', None)
 
 
@@ -1169,7 +1167,11 @@ def main() -> None:
         builder.clean()
         builder.build()
     elif args.build == 'python':
-        builder.build_python()
+        try:
+            builder.build_python()
+        finally:
+            if mac is not None:
+                mac.cleanup_keychain()
     elif args.build == 'rust':
         builder.build_rust()
 
