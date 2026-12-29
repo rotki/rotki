@@ -1,13 +1,15 @@
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 import pytest
 from eth_abi import encode
 
+from rotkehlchen.accounting.cost_basis.liquidity_pools import group_liquidity_pool_operations
 from rotkehlchen.assets.asset import Asset, UnderlyingToken
 from rotkehlchen.assets.utils import get_or_create_evm_token
 from rotkehlchen.chain.accounts import BlockchainAccountData
 from rotkehlchen.chain.decoding.constants import CPT_GAS
-from rotkehlchen.chain.evm.constants import WITHDRAW_TOPIC_V2, ZERO_ADDRESS
+from rotkehlchen.chain.evm.constants import DEPOSIT_TOPIC_V2, WITHDRAW_TOPIC_V2, ZERO_ADDRESS
 from rotkehlchen.chain.evm.decoding.balancer.constants import CPT_BALANCER_V1, CPT_BALANCER_V2
 from rotkehlchen.chain.evm.decoding.balancer.v2.constants import VAULT_ADDRESS
 from rotkehlchen.chain.evm.decoding.balancer.v2.decoder import (
@@ -17,10 +19,11 @@ from rotkehlchen.chain.evm.decoding.balancer.v2.decoder import (
 from rotkehlchen.chain.evm.decoding.base import BaseEvmDecoderTools
 from rotkehlchen.chain.evm.decoding.constants import ERC20_OR_ERC721_TRANSFER
 from rotkehlchen.chain.evm.decoding.structures import ActionItem, DecoderContext
-from rotkehlchen.chain.evm.structures import EvmTxReceiptLog
+from rotkehlchen.chain.evm.structures import EvmTxReceipt, EvmTxReceiptLog
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.constants.assets import A_BAL, A_DAI, A_ETH, A_USDC, A_WETH, A_XDAI
 from rotkehlchen.constants.misc import ZERO
+from rotkehlchen.db.evmtx import DBEvmTx
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.cache import globaldb_set_general_cache_values
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
@@ -37,6 +40,7 @@ from rotkehlchen.tests.utils.ethereum import get_decoded_events_of_transaction
 from rotkehlchen.tests.utils.factories import (
     make_ethereum_event,
     make_ethereum_transaction,
+    make_evm_address,
     make_evm_tx_hash,
 )
 from rotkehlchen.types import (
@@ -50,7 +54,7 @@ from rotkehlchen.types import (
     deserialize_evm_tx_hash,
 )
 from rotkehlchen.user_messages import MessagesAggregator
-from rotkehlchen.utils.misc import from_wei
+from rotkehlchen.utils.misc import address_to_bytes32, from_wei
 
 if TYPE_CHECKING:
     from rotkehlchen.chain.arbitrum_one.node_inquirer import ArbitrumOneInquirer
@@ -1062,6 +1066,11 @@ def test_balancer_v2_join_with_gauge_deposit(
             location=LOCATION_OPTIMISM,
             event_type=HistoryEventType.DEPOSIT,
             event_subtype=HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+            extra_data=(gauge_data := {'lp_operation': {
+                'operation_id': 'log:65',
+                'operation_type': 'join',
+                'lp_token': 'eip155:10/erc20:0xCc2E1CB5d8DeA77F08D19f875F381f34f997d96c',
+            }}),
             asset=Asset('eip155:10/erc20:0x9Da11Ff60bfc5aF527f58fd61679c3AC98d040d9'),
             amount=FVal(receive_amount),
             location_label=user_address,
@@ -1075,6 +1084,7 @@ def test_balancer_v2_join_with_gauge_deposit(
             location=LOCATION_OPTIMISM,
             event_type=HistoryEventType.RECEIVE,
             event_subtype=HistoryEventSubType.RECEIVE_WRAPPED,
+            extra_data=gauge_data,
             asset=Asset('eip155:10/erc20:0xCc2E1CB5d8DeA77F08D19f875F381f34f997d96c'),
             amount=FVal(receive_amount),
             location_label=user_address,
@@ -1130,6 +1140,11 @@ def test_balancer_gauge_withdrawal(
             location=LOCATION_ETHEREUM,
             event_type=HistoryEventType.SPEND,
             event_subtype=HistoryEventSubType.RETURN_WRAPPED,
+            extra_data=(gauge_data := {'lp_operation': {
+                'operation_id': 'log:235',
+                'operation_type': 'exit',
+                'lp_token': 'eip155:1/erc20:0xdf54d2Dd06F8Be3B0c4FfC157bE54EC9cca91F3C',
+            }}),
             asset=Asset('eip155:1/erc20:0xdf54d2Dd06F8Be3B0c4FfC157bE54EC9cca91F3C'),
             amount=FVal(withdrawn_amount),
             location_label=user_address,
@@ -1143,6 +1158,7 @@ def test_balancer_gauge_withdrawal(
             location=LOCATION_ETHEREUM,
             event_type=HistoryEventType.WITHDRAWAL,
             event_subtype=HistoryEventSubType.REDEEM_WRAPPED,
+            extra_data=gauge_data,
             asset=Asset('eip155:1/erc20:0xf01b0684C98CD7aDA480BFDF6e43876422fa1Fc1'),
             amount=FVal(withdrawn_amount),
             location_label=user_address,
@@ -1203,6 +1219,11 @@ def test_balancer_gauge_withdrawal_via_relayer(
             location=LOCATION_ARBITRUM_ONE,
             event_type=HistoryEventType.SPEND,
             event_subtype=HistoryEventSubType.RETURN_WRAPPED,
+            extra_data=(gauge_data := {'lp_operation': {
+                'operation_id': 'log:3',
+                'operation_type': 'exit',
+                'lp_token': f'eip155:42161/erc20:{gauge_address}',
+            }}),
             asset=Asset(f'eip155:42161/erc20:{gauge_address}'),
             amount=FVal(withdrawn_amount),
             location_label=user_address,
@@ -1216,6 +1237,7 @@ def test_balancer_gauge_withdrawal_via_relayer(
             location=LOCATION_ARBITRUM_ONE,
             event_type=HistoryEventType.WITHDRAWAL,
             event_subtype=HistoryEventSubType.REDEEM_WRAPPED,
+            extra_data=gauge_data,
             asset=Asset(f'eip155:42161/erc20:{pool_address}'),
             amount=FVal(withdrawn_amount),
             location_label=user_address,
@@ -1224,6 +1246,102 @@ def test_balancer_gauge_withdrawal_via_relayer(
             address=relayer_address,
         ),
     ]
+
+
+@pytest.mark.parametrize('version', [2, 3])
+@pytest.mark.parametrize('route', ['deposit', 'withdraw', 'relayed', 'deferred'])
+def test_batched_gauge_operations(
+        database,
+        ethereum_transaction_decoder,
+        ethereum_accounts,
+        version: int,
+        route: str,
+) -> None:
+    """Equal payments in a multicall must form two independent gauge operations."""
+    decoder = ethereum_transaction_decoder.decoders[f'Balancerv{version}']
+    owner = ethereum_accounts[0]
+    unrelated = make_evm_address()
+    tx = make_ethereum_transaction(tx_hash=make_evm_tx_hash())
+    with database.user_write() as cursor:
+        DBEvmTx(database).add_transactions(cursor, [tx], relevant_address=owner)
+    logs: list[EvmTxReceiptLog] = []
+
+    def emit(address: ChecksumEvmAddress, topic: bytes, *accounts: ChecksumEvmAddress) -> None:
+        logs.append(EvmTxReceiptLog(
+            log_index=len(logs), address=address, data=(10**18).to_bytes(32),
+            topics=[topic, *(address_to_bytes32(account) for account in accounts)],
+        ))
+
+    pairs = []
+    for i in range(1 if route == 'deferred' else 2):
+        pool, gauge = [get_or_create_evm_token(
+            userdb=database, evm_address=make_evm_address(), chain_id=ChainID.ETHEREUM,
+            symbol=symbol, name=symbol, decimals=18,
+        ) for symbol in (f'BPT{i}', f'Gauge{i}')]
+        pairs.append((pool, gauge))
+
+    if route == 'deferred':
+        pairs *= 2  # Two withdrawals from the same gauge before either payout.
+    for pool, gauge in pairs:
+        if route in ('deposit', 'withdraw'):
+            emit(pool.evm_address, ERC20_OR_ERC721_TRANSFER, unrelated, owner)
+        if route == 'deposit':
+            emit(pool.evm_address, ERC20_OR_ERC721_TRANSFER, owner, gauge.evm_address)
+            emit(gauge.evm_address, DEPOSIT_TOPIC_V2, owner)
+            emit(gauge.evm_address, ERC20_OR_ERC721_TRANSFER, ZERO_ADDRESS, owner)
+        else:
+            provider = owner
+            if route in ('relayed', 'deferred'):
+                assert (provider := tx.to_address) is not None
+                emit(gauge.evm_address, ERC20_OR_ERC721_TRANSFER, owner, provider)
+            emit(pool.evm_address, ERC20_OR_ERC721_TRANSFER, gauge.evm_address, provider)
+            emit(gauge.evm_address, WITHDRAW_TOPIC_V2, provider)
+            emit(gauge.evm_address, ERC20_OR_ERC721_TRANSFER, provider, ZERO_ADDRESS)
+            if route == 'relayed':
+                emit(pool.evm_address, ERC20_OR_ERC721_TRANSFER, unrelated, owner)
+                emit(pool.evm_address, ERC20_OR_ERC721_TRANSFER, provider, owner)
+
+    if route == 'deferred':
+        assert tx.to_address is not None
+        for pool, _ in pairs:
+            emit(pool.evm_address, ERC20_OR_ERC721_TRANSFER, unrelated, owner)
+            emit(pool.evm_address, ERC20_OR_ERC721_TRANSFER, tx.to_address, owner)
+    with (
+        patch.object(type(decoder), 'pools', {pool.evm_address for pool, _ in pairs}),
+        patch.dict(ethereum_transaction_decoder.rules.address_mappings, {
+            gauge.evm_address: (decoder._decode_gauge_events,) for _, gauge in pairs
+        }),
+    ):
+        events = ethereum_transaction_decoder.decode_transaction_without_persistence(
+            transaction=tx, tx_receipt=EvmTxReceipt(
+                tx_hash=tx.tx_hash, chain_id=tx.chain_id, contract_address=None,
+                status=True, tx_type=2, logs=logs,
+            ),
+        )
+
+    grouped = group_liquidity_pool_operations(events, set())
+    assert len(events) == 6
+    assert len(grouped) == 4
+    assert [event.sequence_index for event in events if event.address == unrelated] == [
+        log.log_index for log in logs if log.topics[1] == address_to_bytes32(unrelated)
+    ]
+    assert [
+        (event.asset, event.event_type, event.event_subtype, event.counterparty)
+        for event in events if event.address == unrelated
+    ] == [
+        (pool, HistoryEventType.RECEIVE, HistoryEventSubType.NONE, None) for pool, _ in pairs
+    ]
+    operations = [grouped[i] for i in range(len(events)) if i in grouped]
+    for i, (pool, gauge) in enumerate(pairs):
+        operation = operations[2 * i]
+        assert operation.is_complete
+        assert operation is operations[2 * i + 1]
+        assert [leg.asset for leg in operation.out_events] == [
+            pool if route == 'deposit' else gauge,
+        ]
+        assert [leg.asset for leg in operation.in_events] == [
+            gauge if route == 'deposit' else pool,
+        ]
 
 
 @pytest.mark.parametrize('arbitrum_one_accounts', [[
@@ -1364,8 +1482,14 @@ def test_balancer_relayed_gauge_withdrawal_provider_checks(
         from_event_subtype=HistoryEventSubType.NONE,
         asset=gauge_token,
         amount=amount,
+        location_label=user_b,
         to_counterparty=CPT_BALANCER_V2,
         to_notes=f'Return {amount} {gauge_token.symbol} to withdraw from {CPT_BALANCER_V2} gauge',
+        extra_data={'lp_operation': {
+            'operation_id': 'log:3',
+            'operation_type': 'exit',
+            'lp_token': gauge_token.identifier,
+        }},
         paired_events_data=([direct_pool_receive], False),
         to_event_type=HistoryEventType.SPEND,
         to_event_subtype=HistoryEventSubType.RETURN_WRAPPED,
