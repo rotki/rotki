@@ -152,6 +152,8 @@ export interface Listeners {
 }
 
 export interface Interop {
+  isRecovering: () => boolean;
+  rendererRecovered: () => void;
   openUrl: (url: string) => Promise<void>;
   openPath: (path: string) => Promise<void>;
   closeApp: () => Promise<void>;

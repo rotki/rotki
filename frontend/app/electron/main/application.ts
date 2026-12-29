@@ -75,7 +75,7 @@ export class Application {
     this.logger.setLogLevel(resolveLogLevel(undefined, this.appConfig.isDev));
     this.settings = new SettingsManager(app);
     this.processHandler = new StarlingHandler(this.logger, this.appConfig);
-    this.window = new WindowManager(this.logger);
+    this.window = new WindowManager(this.logger, () => startPromise(this.quit()));
     this.menu = new MenuManager(this.logger, this.settings, this.appConfig);
     this.tray = new TrayManager(this.settings, this.appConfig);
     this.ipc = new IpcManager(this.logger, this.settings, this.appConfig);
@@ -220,7 +220,6 @@ export class Application {
     });
     await this.window.create();
     this.window.setListener({
-      quit: () => startPromise(this.quit()),
       onWindowVisibilityChanged: visible => this.tray.updateContextMenu(visible),
     });
     this.tray.initialize({

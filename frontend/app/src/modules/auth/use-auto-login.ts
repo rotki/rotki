@@ -1,13 +1,14 @@
 import { createSharedComposable } from '@vueuse/core';
 import { get, set } from '@vueuse/shared';
 import { storeToRefs } from 'pinia';
-import { readonly, type Ref, shallowRef, watch } from 'vue';
+import { nextTick, readonly, type Ref, shallowRef, watch } from 'vue';
 import { lastLogin } from '@/modules/auth/account-management';
 import { UnlockPhase } from '@/modules/auth/unlock-flow/use-unlock-flow';
 import { useUnlockFlowController } from '@/modules/auth/unlock-flow/use-unlock-flow-controller';
 import { usePasswordConfirmation } from '@/modules/auth/use-password-confirmation';
 import { useSessionAuthStore } from '@/modules/auth/use-session-auth-store';
 import { useMainStore } from '@/modules/core/common/use-main-store';
+import { isRendererRecovering } from '@/modules/shell/app/renderer-recovery';
 import { useBackendManagement } from '@/modules/shell/app/use-backend-management';
 
 interface UseAutoLoginReturn {
@@ -63,15 +64,16 @@ export function createAutoLogin(): UseAutoLoginReturn {
 
     await resetSessionBackend();
 
-    if (!get(lastLogin) || get(logged)) {
-      set(autolog, false);
-      return;
-    }
-
-    await controller.startAuto();
+    if (get(lastLogin) && !get(logged))
+      await controller.startAuto();
 
     if (get(controller.state).kind !== UnlockPhase.ready)
       set(autolog, false);
+
+    if (isRendererRecovering()) {
+      await nextTick();
+      window.interop?.rendererRecovered();
+    }
   }
 
   watch(connected, unlockLastProfile, { immediate: true });

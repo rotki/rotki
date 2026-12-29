@@ -12,6 +12,7 @@ import { type Task, TaskNotFoundError } from '@/modules/core/tasks/types';
 import { useTaskApi } from '@/modules/core/tasks/use-task-api';
 import { useTaskHandler } from '@/modules/core/tasks/use-task-handler';
 import { useTaskStore } from '@/modules/core/tasks/use-task-store';
+import { isRendererRecovering } from '@/modules/shell/app/renderer-recovery';
 
 const UNKNOWN_TASK_THRESHOLD_SECONDS = 30;
 const INITIAL_BACKOFF_MS = 1000;
@@ -44,6 +45,7 @@ function useError(): { error: ErrorHandler } {
 function useTaskMonitorInternal(): {
   monitor: () => Promise<void>;
 } {
+  let recovering = isRendererRecovering();
   const isRunning = shallowRef<boolean>(false);
   const store = useTaskStore();
   const { handleResult } = useTaskHandler();
@@ -75,6 +77,7 @@ function useTaskMonitorInternal(): {
   }
 
   function cancelRetries(): void {
+    recovering = false;
     for (const timer of retryTimers.values())
       clearTimeout(timer);
     retryTimers.clear();
@@ -156,22 +159,30 @@ function useTaskMonitorInternal(): {
    * To avoid certain race conditions where the backend manages to answer before the frontend
    * registers the task, we are keeping a map of unknown tasks along with the time first seen.
    *
-   * @param ids - the unknown task ids seen in this poll
+   * On renderer recovery the first poll also adopts pending ids. Their callbacks died with the
+   * renderer, so keep polling until they finish or disappear without ever resubmitting them.
+   *
+   * @param ids - the unknown completed task ids seen in this poll
+   * @param pending - tasks whose results are not ready to fetch
    * @returns those that have been unknown for longer than the threshold
    */
-  function checkUnknownTasksPastThreshold(ids: number[]): number[] {
-    const tasks = { ...get(store.unknownTasks) };
+  function checkUnknownTasksPastThreshold(ids: number[], pending: number[]): number[] {
+    const previous = get(store.unknownTasks);
+    const tasks: Record<number, number> = {};
 
     const pastThreshold: number[] = [];
     const epoch = dayjs().unix();
+    const known = get(store.taskById);
+    for (const id of pending) {
+      if ((recovering || previous[id] !== undefined) && !known[id])
+        tasks[id] = previous[id] ?? epoch;
+    }
+    recovering = false;
     for (const id of ids) {
-      if (!tasks[id]) {
-        tasks[id] = epoch;
-      }
-      else if (tasks[id] < epoch - UNKNOWN_TASK_THRESHOLD_SECONDS) {
-        delete tasks[id];
+      if (previous[id] < epoch - UNKNOWN_TASK_THRESHOLD_SECONDS)
         pastThreshold.push(id);
-      }
+      else
+        tasks[id] = previous[id] ?? epoch;
     }
 
     store.setUnknownTasks(tasks);
@@ -179,7 +190,7 @@ function useTaskMonitorInternal(): {
   }
 
   async function monitor(): Promise<void> {
-    if ((!get(store.hasRunningTasks) && !get(store.hasUnknownTasks)) || get(isRunning))
+    if ((!recovering && !get(store.hasRunningTasks) && !get(store.hasUnknownTasks)) || get(isRunning))
       return;
 
     set(isRunning, true);
@@ -189,7 +200,8 @@ function useTaskMonitorInternal(): {
       settleDropped(known, new Set([...pending, ...completed]));
       const { ready, unknown } = store.filterTasks(completed);
       await handleTasks(ready);
-      await consumeUnknownTasks(checkUnknownTasksPastThreshold(unknown));
+      const trackPending = recovering || get(store.hasUnknownTasks);
+      await consumeUnknownTasks(checkUnknownTasksPastThreshold(unknown, trackPending ? pending : []));
     }
     catch (error_: any) {
       logger.error(error_);

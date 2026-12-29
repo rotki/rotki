@@ -102,6 +102,7 @@ describe('useBackendManagement', () => {
   });
 
   afterEach(() => {
+    vi.unstubAllGlobals();
     wrapper?.unmount();
     wrapper = undefined;
     vi.clearAllMocks();
@@ -169,6 +170,19 @@ describe('useBackendManagement', () => {
 
       expect(get(store.connected)).toBe(false);
     });
+  });
+
+  it.each(['', 'http://custom:4242'])('should reconnect to the same backend after a crash (%s)', async (url) => {
+    vi.stubGlobal('interop', { isRecovering: () => true });
+    mockGetBackendUrl.mockReturnValue({ sessionOnly: !!url, url });
+    const { useBackendManagement } = await importModule();
+    const { resetSessionBackend, setupBackend } = create(useBackendManagement);
+
+    await setupBackend();
+    await resetSessionBackend();
+
+    expect(mockConnect).toHaveBeenCalledExactlyOnceWith(url || undefined);
+    expect(mockRestartBackend).not.toHaveBeenCalled();
   });
 
   describe('forceRestart intent', () => {
