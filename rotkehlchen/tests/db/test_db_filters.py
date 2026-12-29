@@ -1,3 +1,5 @@
+from typing import Any
+
 import pytest
 
 from rotkehlchen.chain.evm.types import EvmAccount
@@ -11,6 +13,7 @@ from rotkehlchen.db.filtering import (
     DBLocationFilter,
     DBNestedFilter,
     DBTimestampFilter,
+    EvmEventFilterQuery,
     EvmTransactionsFilterQuery,
     InvalidFilter,
     TimestampProximityOrder,
@@ -24,10 +27,17 @@ from rotkehlchen.tests.utils.factories import make_evm_address
 from rotkehlchen.types import Timestamp, TimestampMS
 
 
+def test_unknown_history_filter_option() -> None:
+    """A typo in dynamically assembled filters must not silently broaden a query."""
+    options: dict[str, Any] = {'location_lables': ['account']}
+    with pytest.raises(TypeError, match='location_lables'):
+        EvmEventFilterQuery.make(**options)
+
+
 @pytest.mark.parametrize(('and_op', 'expected'), [(True, 1), (False, 0)])
 def test_empty_nested_filter(database, and_op: bool, expected: int) -> None:
     """A group can be empty after its optional predicates are omitted."""
-    group = DBNestedFilter(and_op=and_op, filters=[DBTimestampFilter(and_op=True)])
+    group = DBNestedFilter(and_op=and_op, filters=[DBTimestampFilter()])
     sql, bindings = DBFilterQuery(and_op=True, filters=[group]).prepare()
     with database.conn.read_ctx() as cursor:
         assert cursor.execute(f'SELECT COUNT(*) {sql}', bindings).fetchone()[0] == expected

@@ -5,7 +5,18 @@ import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from enum import Enum, auto
-from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, Self, TypeVar
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    ClassVar,
+    Final,
+    Literal,
+    NamedTuple,
+    Self,
+    TypedDict,
+    TypeVar,
+    Unpack,
+)
 
 from eth_utils import is_checksum_address
 
@@ -160,15 +171,15 @@ class DBFilterGroupBy(NamedTuple):
         return f'GROUP BY {self.field_name}'
 
 
-@dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
+@dataclass
 class DBFilter:
-    and_op: bool
+    and_op: bool = field(default=True, kw_only=True)
 
     def prepare(self) -> tuple[list[str], Collection[Any]]:
         raise NotImplementedError('prepare should be implemented by subclasses')
 
 
-@dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
+@dataclass
 class DBNestedFilter(DBFilter):
     """Filter that allows combination of multiple subfilters with different operands."""
     filters: list[DBFilter]
@@ -192,7 +203,7 @@ class DBNestedFilter(DBFilter):
         return [f'({operator.join(filterstrings)})'], bindings
 
 
-@dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
+@dataclass
 class DBTimestampFilter(DBFilter):
     from_ts: Timestamp | None = None
     to_ts: Timestamp | None = None
@@ -229,7 +240,7 @@ class DBTimestampFilter(DBFilter):
         return filters, bindings
 
 
-@dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
+@dataclass
 class DBAmountRangeFilter(DBFilter):
     """Filter a TEXT amount column by a numeric range, casting it to REAL.
 
@@ -251,7 +262,7 @@ class DBAmountRangeFilter(DBFilter):
         return filters, bindings
 
 
-@dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
+@dataclass
 class DBEvmTransactionJoinsFilter(DBFilter):
     """This join finds transactions involving any of the address/chain combos.
     Including internal ones. This uses the mappings we create in the DB at transaction
@@ -281,7 +292,7 @@ class DBEvmTransactionJoinsFilter(DBFilter):
         return [query], bindings
 
 
-@dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
+@dataclass
 class DBTransactionsPendingDecodingFilter(DBFilter):
     """Find EVM or Solana transactions without a decoded mapping, optionally by EVM chain."""
     mappings_table_name: str
@@ -303,7 +314,7 @@ class DBTransactionsPendingDecodingFilter(DBFilter):
         return [query], bindings
 
 
-@dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
+@dataclass
 class DBTransactionsExcludedHashesFilter(DBFilter):
     """Leaves out the given transactions of an evm undecoded transactions query, which
     joins the transactions as `C`"""
@@ -316,7 +327,7 @@ class DBTransactionsExcludedHashesFilter(DBFilter):
         return [f"C.tx_hash NOT IN ({','.join('?' * len(self.tx_hashes))})"], list(self.tx_hashes)
 
 
-@dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
+@dataclass
 class DBEvmTransactionHashFilter(DBFilter):
     tx_hash: EVMTxHash | None = None
 
@@ -327,7 +338,7 @@ class DBEvmTransactionHashFilter(DBFilter):
         return ['evm_transactions.tx_hash=?'], [self.tx_hash]
 
 
-@dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
+@dataclass
 class DBEvmChainIDFilter(DBFilter):
     chain_id: SUPPORTED_CHAIN_IDS | None = None
     table_name: str | None = None
@@ -340,7 +351,7 @@ class DBEvmChainIDFilter(DBFilter):
         return [f'{prefix}chain_id=?'], [self.chain_id.serialize_for_db()]
 
 
-@dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
+@dataclass
 class DBLocationFilter(DBFilter):
     """Match rows by location. The subtree scope also covers every descendant of the location."""
     location: LocationIdentifier
@@ -355,7 +366,7 @@ class DBLocationFilter(DBFilter):
         return [f'location IN ({subtree_query("?")})'], [self.location]
 
 
-@dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
+@dataclass
 class DBExcludedLocationsFilter(DBFilter):
     """Reject rows at any of the locations. The subtree scope also rejects their descendants."""
     locations: list[LocationIdentifier]
@@ -371,7 +382,7 @@ class DBExcludedLocationsFilter(DBFilter):
         return [f'location NOT IN ({placeholders})'], list(self.locations)
 
 
-@dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
+@dataclass
 class DBNullableConnectorFilter(DBFilter):
     connector: LocationIdentifier | None
 
@@ -379,7 +390,7 @@ class DBNullableConnectorFilter(DBFilter):
         return ['connector IS ?'], [self.connector]
 
 
-@dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
+@dataclass
 class DBSubStringFilter(DBFilter):
     field: str
     search_string: str
@@ -388,7 +399,7 @@ class DBSubStringFilter(DBFilter):
         return [f'{self.field} LIKE ?'], [f'%{self.search_string}%']
 
 
-@dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
+@dataclass
 class DBFilterQuery(ABC):
     and_op: bool
     filters: list[DBFilter]
@@ -551,7 +562,7 @@ class FilterWithLocation:
         return self.location_filter.location
 
 
-@dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
+@dataclass
 class EvmTransactionsFilterQuery(DBFilterQuery, FilterWithTimestamp):
 
     @property
@@ -593,16 +604,12 @@ class EvmTransactionsFilterQuery(DBFilterQuery, FilterWithTimestamp):
             order_by_rules=order_by_rules,
         )
         # Create the timestamp filter so that from/to ts works. But add it only if needed
-        filter_query.timestamp_filter = DBTimestampFilter(
-            and_op=True,
-            from_ts=from_ts,
-            to_ts=to_ts,
-        )
+        filter_query.timestamp_filter = DBTimestampFilter(from_ts=from_ts, to_ts=to_ts)
         filters: list[DBFilter] = []
         if tx_hash is not None:  # tx_hash means single result so make it as single filter
-            filters.append(DBEvmTransactionHashFilter(and_op=True, tx_hash=tx_hash))
+            filters.append(DBEvmTransactionHashFilter(tx_hash=tx_hash))
             if chain_id is not None:  # keep it as last (see chain_id property of this filter)
-                filters.append(DBEvmChainIDFilter(and_op=True, chain_id=chain_id, table_name='evm_transactions'))  # noqa: E501
+                filters.append(DBEvmChainIDFilter(chain_id=chain_id, table_name='evm_transactions'))  # noqa: E501
 
         else:
             if accounts is not None:
@@ -617,7 +624,6 @@ class EvmTransactionsFilterQuery(DBFilterQuery, FilterWithTimestamp):
             filters.append(filter_query.timestamp_filter)
             if chain_id is not None:  # keep it as last (see chain_id property of this filter)
                 filters.append(DBEvmChainIDFilter(
-                    and_op=True,
                     table_name='evm_transactions',
                     chain_id=chain_id,
                 ))
@@ -626,7 +632,7 @@ class EvmTransactionsFilterQuery(DBFilterQuery, FilterWithTimestamp):
         return filter_query
 
 
-@dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
+@dataclass
 class DBAssetFilter(DBFilter):
     asset: Asset
     asset_key: str
@@ -635,7 +641,7 @@ class DBAssetFilter(DBFilter):
         return [f'{self.asset_key}=?'], [self.asset.identifier]
 
 
-@dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
+@dataclass
 class DBIgnoreValuesFilter(DBFilter):
     column: str
     values: Collection[Any]
@@ -646,7 +652,7 @@ class DBIgnoreValuesFilter(DBFilter):
         return [f'{self.column} NOT IN ({", ".join(["?"] * len(self.values))})'], self.values
 
 
-@dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
+@dataclass
 class DBNotEqualFilter(DBFilter):
     """Filter a column by comparing its column to its value for inequality"""
     column: str
@@ -664,7 +670,7 @@ class DBNotEqualFilter(DBFilter):
         return [f'{self.key_name()}!=?'], [self.value]
 
 
-@dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
+@dataclass
 class DBEqualsFilter(DBNotEqualFilter):
     """Filter a column by comparing its column to its value for equality.
     For nullable columns that's where we want to include the null rows set
@@ -683,7 +689,7 @@ class DBEqualsFilter(DBNotEqualFilter):
         return [f'{lhs}=? OR ({key_name} IS NULL)'], [self.value]
 
 
-@dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
+@dataclass
 class DBMultiValueFilter[T](DBFilter):
     """Filter a column having a value out of a selection of values"""
     column: str
@@ -711,7 +717,7 @@ class DBMultiIntegerFilter(DBMultiValueFilter[int]):
     """Filter a column having an integer value out of a selection of values"""
 
 
-@dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
+@dataclass
 class DBAssetMovementsMatchFilter(DBFilter):
     """Batch matching filter for multiple (assets, from_ts_ms, to_ts_ms) tuples."""
     asset_timestamp_ranges: list[tuple[tuple[Asset, ...], TimestampMS, TimestampMS]]
@@ -737,7 +743,7 @@ class DBAssetMovementsMatchFilter(DBFilter):
         return [' OR '.join(or_conditions)], bindings
 
 
-@dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
+@dataclass
 class DBOptionalChainAddressesFilter(DBFilter):
     """Filter the address column by a selection of optional chain addresses"""
     optional_chain_addresses: (
@@ -760,7 +766,7 @@ class DBOptionalChainAddressesFilter(DBFilter):
         return query_filters, bindings
 
 
-@dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
+@dataclass
 class DBBitcoinEventAddressFilter(DBFilter):
     """Filter history events by bitcoin/bch counterparty addresses."""
     addresses: list[ChecksumEvmAddress | SolanaAddress | BTCAddress]
@@ -777,7 +783,7 @@ class DBBitcoinEventAddressFilter(DBFilter):
         )], self.addresses
 
 
-@dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
+@dataclass
 class DBNullFilter(DBFilter):
     columns: list[str]
     verb: Literal['IS', 'IS NOT'] = 'IS'
@@ -800,7 +806,7 @@ class DBAccountingRuleEventIdFilter(DBFilter):
         )], self.values
 
 
-@dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
+@dataclass
 class HistoryEventStateMarkersJoinsFilter(DBFilter):
     """This join finds history events with any of the specified state markers."""
     state_markers: list[HistoryMappingState]
@@ -840,7 +846,7 @@ class HistoryEventStateMarkersJoinsFilter(DBFilter):
         return [query], bindings
 
 
-@dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
+@dataclass
 class DBChainEventAddressExistsFilter(DBFilter):
     """Matches history events whose ``chain_events_info.address`` is in ``addresses``."""
     addresses: list[str]
@@ -856,7 +862,7 @@ class DBChainEventAddressExistsFilter(DBFilter):
         )], list(self.addresses)
 
 
-@dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
+@dataclass
 class DBUntrackedWithdrawalsFilter(DBFilter):
     """Excludes eth withdrawal events whose withdrawal address is not a tracked ETH account.
 
@@ -876,7 +882,7 @@ class DBUntrackedWithdrawalsFilter(DBFilter):
         ]
 
 
-@dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
+@dataclass
 class DBIgnoredActionsFilter(DBFilter):
     """Excludes history events whose group_identifier is in ignored_actions."""
 
@@ -886,7 +892,7 @@ class DBIgnoredActionsFilter(DBFilter):
         ], []
 
 
-@dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
+@dataclass
 class DBFullyIgnoredGroupsFilter(DBFilter):
     """Excludes history events whose group consists exclusively of ignored-asset events.
 
@@ -923,44 +929,48 @@ class DBFullyIgnoredGroupsFilter(DBFilter):
         ], []
 
 
+class HistoryOptions(TypedDict, total=False):
+    """Filter options shared by all history event queries."""
+    and_op: bool
+    order_by_rules: Sequence[OrderByRule] | None
+    limit: int | None
+    offset: int | None
+    from_ts: Timestamp | None
+    to_ts: Timestamp | None
+    assets: tuple[Asset, ...] | None
+    event_types: list[HistoryEventType] | None
+    event_subtypes: list[HistoryEventSubType] | None
+    type_and_subtype_combinations: Iterable[tuple[HistoryEventType, HistoryEventSubType]] | None
+    exclude_subtypes: list[HistoryEventSubType] | None
+    location: LocationIdentifier | None
+    location_scope: LocationScope
+    location_labels: list[str] | None
+    excluded_locations: list[LocationIdentifier] | None
+    ignored_ids: list[int] | None
+    null_columns: list[str] | None
+    identifiers: list[int] | None
+    group_identifiers: list[str] | None
+    entry_types: IncludeExcludeFilterData | None
+    exclude_ignored_assets: bool
+    exclude_fully_ignored_groups: bool
+    exclude_ignored_actions: bool
+    exclude_untracked_withdrawals: bool
+    state_markers: list[HistoryMappingState] | None
+    notes_substring: str | None
+    min_amount: FVal | None
+    max_amount: FVal | None
+
+
 class HistoryBaseEntryFilterQuery(DBFilterQuery, FilterWithTimestamp, FilterWithLocation, ABC):
 
+    _default_entry_types: ClassVar[tuple[HistoryBaseEntryType, ...]] = ()
+
     @classmethod
-    def make(
-            cls,
-            and_op: bool = True,
-            order_by_rules: Sequence[OrderByRule] | None = None,
-            limit: int | None = None,
-            offset: int | None = None,
-            from_ts: Timestamp | None = None,
-            to_ts: Timestamp | None = None,
-            assets: tuple[Asset, ...] | None = None,
-            event_types: list[HistoryEventType] | None = None,
-            event_subtypes: list[HistoryEventSubType] | None = None,
-            type_and_subtype_combinations: Iterable[tuple[HistoryEventType, HistoryEventSubType]] | None = None,  # noqa: E501
-            exclude_subtypes: list[HistoryEventSubType] | None = None,
-            location: LocationIdentifier | None = None,
-            location_scope: LocationScope = LocationScope.EXACT,
-            location_labels: list[str] | None = None,
-            excluded_locations: list[LocationIdentifier] | None = None,
-            ignored_ids: list[int] | None = None,
-            null_columns: list[str] | None = None,
-            identifiers: list[int] | None = None,
-            group_identifiers: list[str] | None = None,
-            entry_types: IncludeExcludeFilterData | None = None,
-            exclude_ignored_assets: bool = False,
-            exclude_fully_ignored_groups: bool = False,
-            exclude_ignored_actions: bool = False,
-            exclude_untracked_withdrawals: bool = False,
-            state_markers: list[HistoryMappingState] | None = None,
-            notes_substring: str | None = None,
-            min_amount: FVal | None = None,
-            max_amount: FVal | None = None,
-    ) -> Self:
-        """May raise:
-        - InvalidFilter for invalid combination of filters
-        """
-        if order_by_rules is None:
+    def make(cls, **options: Unpack[HistoryOptions]) -> Self:
+        if unknown := options.keys() - HistoryOptions.__optional_keys__:
+            raise TypeError(f'Unexpected history filter options: {sorted(unknown)}')
+
+        if (order_by_rules := options.get('order_by_rules')) is None:
             order_by_rules = [
                 ('timestamp', True),
                 ('group_identifier', True),
@@ -968,166 +978,124 @@ class HistoryBaseEntryFilterQuery(DBFilterQuery, FilterWithTimestamp, FilterWith
             ]
 
         filter_query = cls.create(
-            and_op=and_op,
-            limit=limit,
-            offset=offset,
+            and_op=options.get('and_op', True),
+            limit=options.get('limit'),
+            offset=options.get('offset'),
             order_by_rules=order_by_rules,
             group_by_field='group_identifier',
         )
-        if state_markers is not None and len(state_markers) > 0:
+        if state_markers := options.get('state_markers'):
             if filter_query.join_clause is not None:  # atm "should not happen"
                 raise InvalidFilter('Unable to filter by state markers due to conflicting filter')
 
             filter_query.join_clause = HistoryEventStateMarkersJoinsFilter(
-                and_op=True,
                 state_markers=state_markers,
             )
 
-        filters: list[DBFilter] = []
-        if assets is not None:
+        filters = filter_query.filters
+        if (assets := options.get('assets')) is not None:
             if len(assets) == 1:
-                filters.append(DBAssetFilter(and_op=True, asset=assets[0], asset_key='asset'))
+                filters.append(DBAssetFilter(asset=assets[0], asset_key='asset'))
             else:
-                filters.append(
-                    DBMultiStringFilter(
-                        and_op=True,
-                        column='asset',
-                        values=[asset.identifier for asset in assets],
-                    ),
-                )
+                filters.append(DBMultiStringFilter(
+                    column='asset',
+                    values=[asset.identifier for asset in assets],
+                ))
+        entry_types = options.get('entry_types')
+        if entry_types is None and cls._default_entry_types:
+            entry_types = IncludeExcludeFilterData(values=list(cls._default_entry_types))
         if entry_types is not None:
             filters.append(DBMultiIntegerFilter(
-                and_op=True,
                 column='entry_type',
                 values=[x.value for x in entry_types.values],
                 operator=entry_types.operator,
             ))
-        if event_types is not None:
+        if (event_types := options.get('event_types')) is not None:
             filters.append(DBMultiStringFilter(
-                and_op=True,
                 column='type',
                 values=[x.serialize() for x in event_types],
-                operator='IN',
             ))
-        if event_subtypes is not None:
+        if (event_subtypes := options.get('event_subtypes')) is not None:
             filters.append(DBMultiStringFilter(
-                and_op=True,
                 column='subtype',
                 values=[x.serialize() for x in event_subtypes],
-                operator='IN',
             ))
-        if type_and_subtype_combinations is not None:
+        if (combinations := options.get('type_and_subtype_combinations')) is not None:
             filters.append(DBNestedFilter(and_op=False, filters=[
-                DBNestedFilter(
-                    and_op=True,
-                    filters=[DBEqualsFilter(
-                        and_op=True,
-                        column='type',
-                        value=type_combination[0].serialize(),
-                    ), DBEqualsFilter(
-                        and_op=True,
-                        column='subtype',
-                        value=type_combination[1].serialize(),
-                    )],
-                )
-                for type_combination in type_and_subtype_combinations
+                DBNestedFilter(filters=[
+                    DBEqualsFilter(column='type', value=event_type.serialize()),
+                    DBEqualsFilter(column='subtype', value=subtype.serialize()),
+                ])
+                for event_type, subtype in combinations
             ]))
 
-        if exclude_subtypes is not None:
+        if (exclude_subtypes := options.get('exclude_subtypes')) is not None:
             filters.append(DBMultiStringFilter(
-                and_op=True,
                 column='subtype',
                 values=[x.serialize() for x in exclude_subtypes],
                 operator='NOT IN',
             ))
-        if location is not None:
+        location_scope = options.get('location_scope', LocationScope.EXACT)
+        if (location := options.get('location')) is not None:
             filter_query.location_filter = DBLocationFilter(
-                and_op=True,
                 location=location,
                 scope=location_scope,
             )
             filters.append(filter_query.location_filter)
-        if excluded_locations is not None:  # exclusions expand the same way as the inclusion
+        if (excluded_locations := options.get('excluded_locations')) is not None:
             filters.append(DBExcludedLocationsFilter(
-                and_op=True,
                 locations=excluded_locations,
                 scope=location_scope,
             ))
-        if location_labels is not None:
+        if (location_labels := options.get('location_labels')) is not None:
             cls.match_location_label(filters=filters, labels=location_labels)
 
-        if ignored_ids is not None:
-            filters.append(
-                DBIgnoreValuesFilter(
-                    and_op=True,
-                    column='history_events_identifier',
-                    values=ignored_ids,
-                ),
-            )
-        if null_columns is not None:
-            filters.append(
-                DBNullFilter(
-                    and_op=True,
-                    columns=null_columns,
-                ),
-            )
-        if group_identifiers is not None:
-            filters.append(
-                DBMultiStringFilter(
-                    and_op=True,
-                    column='group_identifier',
-                    values=group_identifiers,
-                ),
-            )
-        if exclude_ignored_assets is True:
+        if (ignored_ids := options.get('ignored_ids')) is not None:
+            filters.append(DBIgnoreValuesFilter(
+                column='history_events_identifier',
+                values=ignored_ids,
+            ))
+        if (null_columns := options.get('null_columns')) is not None:
+            filters.append(DBNullFilter(columns=null_columns))
+        if (group_identifiers := options.get('group_identifiers')) is not None:
+            filters.append(DBMultiStringFilter(
+                column='group_identifier',
+                values=group_identifiers,
+            ))
+        if options.get('exclude_ignored_assets') is True:
             # Nearly all rows have ignored=0, so prevent SQLite from choosing
             # idx_history_events_ignored over more selective indexes or timestamp order.
-            filters.append(DBEqualsFilter(
-                and_op=True,
-                column='ignored',
-                value=0,
-                disable_index=True,
+            filters.append(DBEqualsFilter(column='ignored', value=0, disable_index=True))
+        if options.get('exclude_ignored_actions') is True:
+            filters.append(DBIgnoredActionsFilter())
+        if options.get('exclude_untracked_withdrawals') is True:
+            filters.append(DBUntrackedWithdrawalsFilter())
+        if (identifiers := options.get('identifiers')) is not None:
+            filters.append(DBMultiIntegerFilter(
+                column='history_events_identifier',
+                values=identifiers,
             ))
-        if exclude_ignored_actions is True:
-            filters.append(DBIgnoredActionsFilter(and_op=True))
-        if exclude_untracked_withdrawals is True:
-            filters.append(DBUntrackedWithdrawalsFilter(and_op=True))
-        if identifiers is not None:
-            filters.append(
-                DBMultiIntegerFilter(
-                    and_op=True,
-                    column='history_events_identifier',
-                    values=identifiers,
-                ),
-            )
-        if notes_substring is not None:
-            filters.append(
-                DBSubStringFilter(  # a NULL notes column means the notes are auto generated, so search what they would be  # noqa: E501
-                    and_op=True,
-                    field=f'COALESCE(notes, {AUTO_NOTES_SQL})',
-                    search_string=notes_substring,
-                ),
-            )
+        if (notes_substring := options.get('notes_substring')) is not None:
+            # A NULL notes column means the notes are auto generated, so search those instead.
+            filters.append(DBSubStringFilter(
+                field=f'COALESCE(notes, {AUTO_NOTES_SQL})',
+                search_string=notes_substring,
+            ))
+        min_amount = options.get('min_amount')
+        max_amount = options.get('max_amount')
         if min_amount is not None or max_amount is not None:
-            filters.append(DBAmountRangeFilter(
-                and_op=True,
-                min_amount=min_amount,
-                max_amount=max_amount,
-            ))
+            filters.append(DBAmountRangeFilter(min_amount=min_amount, max_amount=max_amount))
 
         filter_query.timestamp_filter = DBTimestampFilter(
-            and_op=True,
-            from_ts=from_ts,
-            to_ts=to_ts,
+            from_ts=options.get('from_ts'),
+            to_ts=options.get('to_ts'),
             scaling_factor=FVal(1000),  # these timestamps are in MS
         )
-        if exclude_fully_ignored_groups is True:
+        if options.get('exclude_fully_ignored_groups') is True:
             filters.append(DBFullyIgnoredGroupsFilter(
-                and_op=True,
                 timestamp_filter=filter_query.timestamp_filter,
             ))
         filters.append(filter_query.timestamp_filter)
-        filter_query.filters = filters
         return filter_query
 
     def requires_counterparty(self) -> bool:
@@ -1155,16 +1123,8 @@ class HistoryBaseEntryFilterQuery(DBFilterQuery, FilterWithTimestamp, FilterWith
 
     @staticmethod
     def match_location_label(filters: list[DBFilter], labels: list[str]) -> None:
-        """Add filters to match the given location labels.
-
-       Subclasses can override this method to provide additional filtering logic.
-       """
-        filters.append(DBMultiStringFilter(
-            and_op=True,
-            column='location_label',
-            values=labels,
-            operator='IN',
-        ))
+        """Add filters to match the given location labels."""
+        filters.append(DBMultiStringFilter(column='location_label', values=labels))
 
 
 class HistoryEventFilterQuery(HistoryBaseEntryFilterQuery):
@@ -1193,28 +1153,13 @@ def make_location_label_with_chain_address_filter(labels: list[str]) -> DBFilter
             is_checksum_address(label) or is_valid_solana_address(label)
         )
     ]
+    label_filter = DBMultiStringFilter(column='location_label', values=labels)
     if len(chain_addresses) == 0:
-        return DBMultiStringFilter(
-            and_op=True,
-            column='location_label',
-            values=labels,
-            operator='IN',
-        )
+        return label_filter
 
     return DBNestedFilter(
         and_op=False,
-        filters=[
-            DBMultiStringFilter(
-                and_op=True,
-                column='location_label',
-                values=labels,
-                operator='IN',
-            ),
-            DBChainEventAddressExistsFilter(
-                and_op=True,
-                addresses=chain_addresses,
-            ),
-        ],
+        filters=[label_filter, DBChainEventAddressExistsFilter(addresses=chain_addresses)],
     )
 
 
@@ -1224,78 +1169,19 @@ class AssetMovementMatchFilterQuery(HistoryEventFilterQuery):
     @classmethod
     def make(
             cls,
-            and_op: bool = True,
-            order_by_rules: Sequence[OrderByRule] | None = None,
-            limit: int | None = None,
-            offset: int | None = None,
-            from_ts: Timestamp | None = None,
-            to_ts: Timestamp | None = None,
-            assets: tuple[Asset, ...] | None = None,
-            event_types: list[HistoryEventType] | None = None,
-            event_subtypes: list[HistoryEventSubType] | None = None,
-            type_and_subtype_combinations: Iterable[tuple[HistoryEventType, HistoryEventSubType]] | None = None,  # noqa: E501
-            exclude_subtypes: list[HistoryEventSubType] | None = None,
-            location: LocationIdentifier | None = None,
-            location_scope: LocationScope = LocationScope.EXACT,
-            location_labels: list[str] | None = None,
-            excluded_locations: list[LocationIdentifier] | None = None,
-            ignored_ids: list[int] | None = None,
-            null_columns: list[str] | None = None,
-            identifiers: list[int] | None = None,
-            group_identifiers: list[str] | None = None,
-            entry_types: IncludeExcludeFilterData | None = None,
-            exclude_ignored_assets: bool = False,
-            exclude_fully_ignored_groups: bool = False,
-            exclude_ignored_actions: bool = False,
-            exclude_untracked_withdrawals: bool = False,
-            state_markers: list[HistoryMappingState] | None = None,
-            notes_substring: str | None = None,
-            min_amount: FVal | None = None,
-            max_amount: FVal | None = None,
             asset_timestamp_ranges: list[tuple[tuple[Asset, ...], TimestampMS, TimestampMS]] | None = None,  # noqa: E501
             entry_types_to_exclude: list[HistoryBaseEntryType] | None = None,
+            **common: Unpack[HistoryOptions],
     ) -> Self:
-        if asset_timestamp_ranges is None:
-            asset_timestamp_ranges = []
-        if entry_types_to_exclude is None:
-            entry_types_to_exclude = []
-
-        filter_query = super().make(
-            and_op=and_op,
-            order_by_rules=order_by_rules,
-            limit=limit,
-            offset=offset,
-            from_ts=from_ts,
-            to_ts=to_ts,
-            assets=assets,
-            event_types=event_types,
-            event_subtypes=event_subtypes,
-            type_and_subtype_combinations=type_and_subtype_combinations,
-            exclude_subtypes=exclude_subtypes,
-            location=location,
-            location_scope=location_scope,
-            location_labels=location_labels,
-            excluded_locations=excluded_locations,
-            ignored_ids=ignored_ids,
-            null_columns=null_columns,
-            identifiers=identifiers,
-            group_identifiers=group_identifiers,
-            entry_types=entry_types if entry_types is not None else IncludeExcludeFilterData(
-                values=entry_types_to_exclude,
+        if common.get('entry_types') is None:
+            common['entry_types'] = IncludeExcludeFilterData(
+                values=entry_types_to_exclude or [],
                 operator='NOT IN',
-            ),
-            exclude_ignored_assets=exclude_ignored_assets,
-            exclude_fully_ignored_groups=exclude_fully_ignored_groups,
-            exclude_ignored_actions=exclude_ignored_actions,
-            exclude_untracked_withdrawals=exclude_untracked_withdrawals,
-            state_markers=state_markers,
-            notes_substring=notes_substring,
-            min_amount=min_amount,
-            max_amount=max_amount,
-        )
-        if len(asset_timestamp_ranges) != 0:
+            )
+
+        filter_query = super().make(**common)
+        if asset_timestamp_ranges:
             filter_query.filters.append(DBAssetMovementsMatchFilter(
-                and_op=True,
                 asset_timestamp_ranges=asset_timestamp_ranges,
             ))
         return filter_query
@@ -1303,83 +1189,26 @@ class AssetMovementMatchFilterQuery(HistoryEventFilterQuery):
 
 class HistoryEventWithTxRefFilterQuery(HistoryBaseEntryFilterQuery):
     """Filter for events with a transaction reference."""
+
+    _default_entry_types: ClassVar[tuple[HistoryBaseEntryType, ...]] = (
+        HistoryBaseEntryType.SOLANA_EVENT,
+        HistoryBaseEntryType.EVM_EVENT,
+        HistoryBaseEntryType.EVM_SWAP_EVENT,
+        HistoryBaseEntryType.SOLANA_SWAP_EVENT,
+        HistoryBaseEntryType.BITCOIN_EVENT,
+        HistoryBaseEntryType.HISTORY_EVENT,
+        HistoryBaseEntryType.BANK_TRANSACTION_EVENT,
+    )
+
     @classmethod
     def make(
             cls,
-            and_op: bool = True,
-            order_by_rules: Sequence[OrderByRule] | None = None,
-            limit: int | None = None,
-            offset: int | None = None,
-            from_ts: Timestamp | None = None,
-            to_ts: Timestamp | None = None,
-            assets: tuple[Asset, ...] | None = None,
-            event_types: list[HistoryEventType] | None = None,
-            event_subtypes: list[HistoryEventSubType] | None = None,
-            type_and_subtype_combinations: Iterable[tuple[HistoryEventType, HistoryEventSubType]] | None = None,  # noqa: E501
-            exclude_subtypes: list[HistoryEventSubType] | None = None,
-            location: LocationIdentifier | None = None,
-            location_scope: LocationScope = LocationScope.EXACT,
-            location_labels: list[str] | None = None,
-            excluded_locations: list[LocationIdentifier] | None = None,
-            ignored_ids: list[int] | None = None,
-            null_columns: list[str] | None = None,
-            identifiers: list[int] | None = None,
-            group_identifiers: list[str] | None = None,
-            entry_types: IncludeExcludeFilterData | None = None,
-            exclude_ignored_assets: bool = False,
-            exclude_fully_ignored_groups: bool = False,
-            exclude_ignored_actions: bool = False,
-            exclude_untracked_withdrawals: bool = False,
-            state_markers: list[HistoryMappingState] | None = None,
-            notes_substring: str | None = None,
-            min_amount: FVal | None = None,
-            max_amount: FVal | None = None,
             tx_refs: list[EVMTxHash | BTCTxId | Signature] | None = None,
+            **common: Unpack[HistoryOptions],
     ) -> Self:
-        if entry_types is None:
-            entry_types = IncludeExcludeFilterData(values=[
-                HistoryBaseEntryType.SOLANA_EVENT,
-                HistoryBaseEntryType.EVM_EVENT,
-                HistoryBaseEntryType.EVM_SWAP_EVENT,
-                HistoryBaseEntryType.SOLANA_SWAP_EVENT,
-                HistoryBaseEntryType.BITCOIN_EVENT,
-                HistoryBaseEntryType.HISTORY_EVENT,
-                HistoryBaseEntryType.BANK_TRANSACTION_EVENT,
-            ])
-
-        filter_query = super().make(
-            and_op=and_op,
-            order_by_rules=order_by_rules,
-            limit=limit,
-            offset=offset,
-            from_ts=from_ts,
-            to_ts=to_ts,
-            assets=assets,
-            event_types=event_types,
-            event_subtypes=event_subtypes,
-            type_and_subtype_combinations=type_and_subtype_combinations,
-            exclude_subtypes=exclude_subtypes,
-            location=location,
-            location_scope=location_scope,
-            location_labels=location_labels,
-            excluded_locations=excluded_locations,
-            ignored_ids=ignored_ids,
-            null_columns=null_columns,
-            identifiers=identifiers,
-            group_identifiers=group_identifiers,
-            entry_types=entry_types,
-            exclude_ignored_assets=exclude_ignored_assets,
-            exclude_fully_ignored_groups=exclude_fully_ignored_groups,
-            exclude_ignored_actions=exclude_ignored_actions,
-            exclude_untracked_withdrawals=exclude_untracked_withdrawals,
-            state_markers=state_markers,
-            notes_substring=notes_substring,
-            min_amount=min_amount,
-            max_amount=max_amount,
-        )
-        if tx_refs is not None and len(tx_refs) > 0:
+        filter_query = super().make(**common)
+        if tx_refs:
             filter_query.filters.append(DBMultiBytesFilter(
-                and_op=True,
                 column='tx_ref',
                 values=[
                     # BTCTxId is simply a NewType (can't be used with isinstance) wrapping str
@@ -1407,332 +1236,108 @@ class HistoryEventWithTxRefFilterQuery(HistoryBaseEntryFilterQuery):
         """Check if labels match either location_label or address fields."""
         filters.append(DBNestedFilter(
             and_op=False,
-            filters=[DBMultiStringFilter(
-                and_op=True,
-                column='location_label',
-                values=labels,
-                operator='IN',
-            ), DBMultiStringFilter(
-                and_op=True,
-                column='address',
-                values=labels,
-                operator='IN',
-            )],
+            filters=[
+                DBMultiStringFilter(column='location_label', values=labels),
+                DBMultiStringFilter(column='address', values=labels),
+            ],
         ))
 
 
 class HistoryEventWithCounterpartyFilterQuery(HistoryEventWithTxRefFilterQuery):
     """Filter for querying events by counterparties without selecting a chain-specific query."""
+
+    _default_entry_types: ClassVar[tuple[HistoryBaseEntryType, ...]] = (
+        HistoryBaseEntryType.HISTORY_EVENT,
+        HistoryBaseEntryType.SOLANA_EVENT,
+        HistoryBaseEntryType.EVM_EVENT,
+        HistoryBaseEntryType.EVM_SWAP_EVENT,
+        HistoryBaseEntryType.SOLANA_SWAP_EVENT,
+        HistoryBaseEntryType.BITCOIN_EVENT,
+        HistoryBaseEntryType.BANK_TRANSACTION_EVENT,
+    )
+
     @classmethod
     def make(
             cls,
-            and_op: bool = True,
-            order_by_rules: Sequence[OrderByRule] | None = None,
-            limit: int | None = None,
-            offset: int | None = None,
-            from_ts: Timestamp | None = None,
-            to_ts: Timestamp | None = None,
-            assets: tuple[Asset, ...] | None = None,
-            event_types: list[HistoryEventType] | None = None,
-            event_subtypes: list[HistoryEventSubType] | None = None,
-            type_and_subtype_combinations: Iterable[tuple[HistoryEventType, HistoryEventSubType]] | None = None,  # noqa: E501
-            exclude_subtypes: list[HistoryEventSubType] | None = None,
-            location: LocationIdentifier | None = None,
-            location_scope: LocationScope = LocationScope.EXACT,
-            location_labels: list[str] | None = None,
-            excluded_locations: list[LocationIdentifier] | None = None,
-            ignored_ids: list[int] | None = None,
-            null_columns: list[str] | None = None,
-            identifiers: list[int] | None = None,
-            group_identifiers: list[str] | None = None,
-            entry_types: IncludeExcludeFilterData | None = None,
-            exclude_ignored_assets: bool = False,
-            exclude_fully_ignored_groups: bool = False,
-            exclude_ignored_actions: bool = False,
-            exclude_untracked_withdrawals: bool = False,
-            state_markers: list[HistoryMappingState] | None = None,
-            notes_substring: str | None = None,
-            min_amount: FVal | None = None,
-            max_amount: FVal | None = None,
             tx_refs: list[EVMTxHash | BTCTxId | Signature] | None = None,
             counterparties: list[str] | None = None,
             addresses: list[ChecksumEvmAddress | SolanaAddress | BTCAddress] | None = None,
+            **common: Unpack[HistoryOptions],
     ) -> Self:
-        if entry_types is None:
-            entry_types = IncludeExcludeFilterData(values=[
-                HistoryBaseEntryType.HISTORY_EVENT,
-                HistoryBaseEntryType.SOLANA_EVENT,
-                HistoryBaseEntryType.EVM_EVENT,
-                HistoryBaseEntryType.EVM_SWAP_EVENT,
-                HistoryBaseEntryType.SOLANA_SWAP_EVENT,
-                HistoryBaseEntryType.BITCOIN_EVENT,
-                HistoryBaseEntryType.BANK_TRANSACTION_EVENT,
-            ])
-
-        filter_query = super().make(
-            and_op=and_op,
-            order_by_rules=order_by_rules,
-            limit=limit,
-            offset=offset,
-            from_ts=from_ts,
-            to_ts=to_ts,
-            assets=assets,
-            event_types=event_types,
-            event_subtypes=event_subtypes,
-            type_and_subtype_combinations=type_and_subtype_combinations,
-            exclude_subtypes=exclude_subtypes,
-            location=location,
-            location_scope=location_scope,
-            location_labels=location_labels,
-            excluded_locations=excluded_locations,
-            ignored_ids=ignored_ids,
-            null_columns=null_columns,
-            identifiers=identifiers,
-            group_identifiers=group_identifiers,
-            entry_types=entry_types,
-            exclude_ignored_assets=exclude_ignored_assets,
-            exclude_fully_ignored_groups=exclude_fully_ignored_groups,
-            exclude_ignored_actions=exclude_ignored_actions,
-            exclude_untracked_withdrawals=exclude_untracked_withdrawals,
-            state_markers=state_markers,
-            notes_substring=notes_substring,
-            min_amount=min_amount,
-            max_amount=max_amount,
-            tx_refs=tx_refs,
-        )
-        if counterparties is not None and len(counterparties) > 0:
+        filter_query = super().make(tx_refs=tx_refs, **common)
+        if counterparties:
             filter_query.filters.append(DBMultiStringFilter(
-                and_op=True,
                 column='counterparty',
                 values=counterparties,
-                operator='IN',
             ))
 
-        if addresses is not None and len(addresses) > 0:
+        if addresses:
             filter_query.filters.append(DBNestedFilter(
                 and_op=False,
-                filters=[DBMultiStringFilter(
-                    and_op=True,
-                    column='address',
-                    values=addresses,
-                    operator='IN',
-                ), DBBitcoinEventAddressFilter(
-                    and_op=True,
-                    addresses=addresses,
-                )],
+                filters=[
+                    DBMultiStringFilter(column='address', values=addresses),
+                    DBBitcoinEventAddressFilter(addresses=addresses),
+                ],
             ))
 
         return filter_query
 
 
 class SolanaEventFilterQuery(HistoryEventWithCounterpartyFilterQuery):
+
+    _default_entry_types: ClassVar[tuple[HistoryBaseEntryType, ...]] = (
+        HistoryBaseEntryType.SOLANA_EVENT,
+        HistoryBaseEntryType.SOLANA_SWAP_EVENT,
+    )
+
     @classmethod
     def make(  # type: ignore[override]
             cls,
-            and_op: bool = True,
-            order_by_rules: Sequence[OrderByRule] | None = None,
-            limit: int | None = None,
-            offset: int | None = None,
-            from_ts: Timestamp | None = None,
-            to_ts: Timestamp | None = None,
-            assets: tuple[Asset, ...] | None = None,
-            event_types: list[HistoryEventType] | None = None,
-            event_subtypes: list[HistoryEventSubType] | None = None,
-            type_and_subtype_combinations: Iterable[tuple[HistoryEventType, HistoryEventSubType]] | None = None,  # noqa: E501
-            exclude_subtypes: list[HistoryEventSubType] | None = None,
-            location: LocationIdentifier | None = None,
-            location_scope: LocationScope = LocationScope.EXACT,
-            location_labels: list[str] | None = None,
-            excluded_locations: list[LocationIdentifier] | None = None,
-            ignored_ids: list[int] | None = None,
-            null_columns: list[str] | None = None,
-            identifiers: list[int] | None = None,
-            group_identifiers: list[str] | None = None,
-            entry_types: IncludeExcludeFilterData | None = None,
-            exclude_ignored_assets: bool = False,
-            exclude_fully_ignored_groups: bool = False,
-            exclude_ignored_actions: bool = False,
-            exclude_untracked_withdrawals: bool = False,
-            state_markers: list[HistoryMappingState] | None = None,
-            notes_substring: str | None = None,
-            min_amount: FVal | None = None,
-            max_amount: FVal | None = None,
             signatures: list[Signature] | None = None,
             counterparties: list[str] | None = None,
             addresses: list[SolanaAddress] | None = None,
+            **common: Unpack[HistoryOptions],
     ) -> Self:
-        if entry_types is None:
-            entry_types = IncludeExcludeFilterData(values=[
-                HistoryBaseEntryType.SOLANA_EVENT,
-                HistoryBaseEntryType.SOLANA_SWAP_EVENT,
-            ])
-
-        filter_query = super().make(
-            and_op=and_op,
-            order_by_rules=order_by_rules,
-            limit=limit,
-            offset=offset,
-            from_ts=from_ts,
-            to_ts=to_ts,
-            assets=assets,
-            event_types=event_types,
-            event_subtypes=event_subtypes,
-            type_and_subtype_combinations=type_and_subtype_combinations,
-            exclude_subtypes=exclude_subtypes,
-            location=location,
-            location_scope=location_scope,
-            location_labels=location_labels,
-            excluded_locations=excluded_locations,
-            ignored_ids=ignored_ids,
-            null_columns=null_columns,
-            identifiers=identifiers,
-            group_identifiers=group_identifiers,
-            entry_types=entry_types,
-            exclude_ignored_assets=exclude_ignored_assets,
-            exclude_fully_ignored_groups=exclude_fully_ignored_groups,
-            exclude_ignored_actions=exclude_ignored_actions,
-            exclude_untracked_withdrawals=exclude_untracked_withdrawals,
-            state_markers=state_markers,
-            notes_substring=notes_substring,
-            min_amount=min_amount,
-            max_amount=max_amount,
-            counterparties=counterparties,
-        )
+        filter_query = super().make(counterparties=counterparties, **common)
 
         if signatures is not None:
             filter_query.filters.append(DBMultiBytesFilter(
-                and_op=True,
                 column='tx_ref',
                 values=[sig.to_bytes() for sig in signatures],
-                operator='IN',
             ))
 
         if addresses is not None:
-            filter_query.filters.append(DBMultiStringFilter(
-                and_op=True,
-                column='address',
-                values=addresses,
-                operator='IN',
-            ))
+            filter_query.filters.append(DBMultiStringFilter(column='address', values=addresses))
 
         return filter_query
 
-    @staticmethod
-    def get_columns() -> str:
-        return f'{HISTORY_BASE_ENTRY_FIELDS}, {CHAIN_EVENT_FIELDS}'
-
-    @staticmethod
-    def match_location_label(filters: list[DBFilter], labels: list[str]) -> None:
-        """Check if labels match either location_label or address fields.
-        In solana events, addresses can appear in both fields, so we need to check both.
-        """
-        filters.append(DBNestedFilter(
-            and_op=False,
-            filters=[DBMultiStringFilter(
-                and_op=True,
-                column='location_label',
-                values=labels,
-                operator='IN',
-            ), DBMultiStringFilter(
-                and_op=True,
-                column='address',
-                values=labels,
-                operator='IN',
-            )],
-        ))
-
 
 class EvmEventFilterQuery(HistoryEventWithCounterpartyFilterQuery):
+
+    _default_entry_types: ClassVar[tuple[HistoryBaseEntryType, ...]] = (
+        HistoryBaseEntryType.EVM_EVENT,
+        HistoryBaseEntryType.EVM_SWAP_EVENT,
+    )
+
     @classmethod
     def make(  # type: ignore[override]
             cls,
-            and_op: bool = True,
-            order_by_rules: Sequence[OrderByRule] | None = None,
-            limit: int | None = None,
-            offset: int | None = None,
-            from_ts: Timestamp | None = None,
-            to_ts: Timestamp | None = None,
-            assets: tuple[Asset, ...] | None = None,
-            event_types: list[HistoryEventType] | None = None,
-            event_subtypes: list[HistoryEventSubType] | None = None,
-            type_and_subtype_combinations: Iterable[tuple[HistoryEventType, HistoryEventSubType]] | None = None,  # noqa: E501
-            exclude_subtypes: list[HistoryEventSubType] | None = None,
-            location: LocationIdentifier | None = None,
-            location_scope: LocationScope = LocationScope.EXACT,
-            location_labels: list[str] | None = None,
-            excluded_locations: list[LocationIdentifier] | None = None,
-            ignored_ids: list[int] | None = None,
-            null_columns: list[str] | None = None,
-            identifiers: list[int] | None = None,
-            group_identifiers: list[str] | None = None,
-            entry_types: IncludeExcludeFilterData | None = None,
-            exclude_ignored_assets: bool = False,
-            exclude_fully_ignored_groups: bool = False,
-            exclude_ignored_actions: bool = False,
-            exclude_untracked_withdrawals: bool = False,
-            state_markers: list[HistoryMappingState] | None = None,
-            notes_substring: str | None = None,
-            min_amount: FVal | None = None,
-            max_amount: FVal | None = None,
             tx_hashes: list[EVMTxHash] | None = None,
             counterparties: list[str] | None = None,
             addresses: list[ChecksumEvmAddress] | None = None,
             excluded_addresses: list[ChecksumEvmAddress] | None = None,
+            **common: Unpack[HistoryOptions],
     ) -> Self:
-        if entry_types is None:
-            entry_types = IncludeExcludeFilterData(values=[HistoryBaseEntryType.EVM_EVENT, HistoryBaseEntryType.EVM_SWAP_EVENT])  # noqa: E501
-
-        filter_query = super().make(
-            and_op=and_op,
-            order_by_rules=order_by_rules,
-            limit=limit,
-            offset=offset,
-            from_ts=from_ts,
-            to_ts=to_ts,
-            assets=assets,
-            event_types=event_types,
-            event_subtypes=event_subtypes,
-            type_and_subtype_combinations=type_and_subtype_combinations,
-            exclude_subtypes=exclude_subtypes,
-            location=location,
-            location_scope=location_scope,
-            location_labels=location_labels,
-            excluded_locations=excluded_locations,
-            ignored_ids=ignored_ids,
-            null_columns=null_columns,
-            identifiers=identifiers,
-            group_identifiers=group_identifiers,
-            entry_types=entry_types,
-            exclude_ignored_assets=exclude_ignored_assets,
-            exclude_fully_ignored_groups=exclude_fully_ignored_groups,
-            exclude_ignored_actions=exclude_ignored_actions,
-            exclude_untracked_withdrawals=exclude_untracked_withdrawals,
-            state_markers=state_markers,
-            notes_substring=notes_substring,
-            min_amount=min_amount,
-            max_amount=max_amount,
-            counterparties=counterparties,
-        )
+        filter_query = super().make(counterparties=counterparties, **common)
 
         if tx_hashes is not None:
-            filter_query.filters.append(DBMultiBytesFilter(
-                and_op=True,
-                column='tx_ref',
-                values=tx_hashes,
-                operator='IN',
-            ))
+            filter_query.filters.append(DBMultiBytesFilter(column='tx_ref', values=tx_hashes))
 
         if addresses is not None:
-            filter_query.filters.append(DBMultiStringFilter(
-                and_op=True,
-                column='address',
-                values=addresses,
-                operator='IN',
-            ))
+            filter_query.filters.append(DBMultiStringFilter(column='address', values=addresses))
 
         if excluded_addresses is not None:
             filter_query.filters.append(DBMultiStringFilter(
-                and_op=True,
                 column='address',
                 values=excluded_addresses,
                 operator='NOT IN',
@@ -1740,107 +1345,26 @@ class EvmEventFilterQuery(HistoryEventWithCounterpartyFilterQuery):
 
         return filter_query
 
-    @staticmethod
-    def get_columns() -> str:
-        return f'{HISTORY_BASE_ENTRY_FIELDS}, {CHAIN_EVENT_FIELDS}'
-
-    @staticmethod
-    def match_location_label(filters: list[DBFilter], labels: list[str]) -> None:
-        """Check if labels match either location_label or address fields.
-
-        In EVM events, addresses can appear in both fields, so we need to check both.
-        """
-        filters.append(DBNestedFilter(
-            and_op=False,
-            filters=[DBMultiStringFilter(
-                and_op=True,
-                column='location_label',
-                values=labels,
-                operator='IN',
-            ), DBMultiStringFilter(
-                and_op=True,
-                column='address',
-                values=labels,
-                operator='IN',
-            )],
-        ))
-
 
 class EthStakingEventFilterQuery(HistoryBaseEntryFilterQuery, ABC):
+
+    _default_entry_types: ClassVar[tuple[HistoryBaseEntryType, ...]] = (
+        HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT,
+        HistoryBaseEntryType.ETH_BLOCK_EVENT,
+        HistoryBaseEntryType.ETH_DEPOSIT_EVENT,
+    )
 
     @classmethod
     def make(
             cls,
-            and_op: bool = True,
-            order_by_rules: Sequence[OrderByRule] | None = None,
-            limit: int | None = None,
-            offset: int | None = None,
-            from_ts: Timestamp | None = None,
-            to_ts: Timestamp | None = None,
-            assets: tuple[Asset, ...] | None = None,
-            event_types: list[HistoryEventType] | None = None,
-            event_subtypes: list[HistoryEventSubType] | None = None,
-            type_and_subtype_combinations: Iterable[tuple[HistoryEventType, HistoryEventSubType]] | None = None,  # noqa: E501
-            exclude_subtypes: list[HistoryEventSubType] | None = None,
-            location: LocationIdentifier | None = None,
-            location_scope: LocationScope = LocationScope.EXACT,
-            location_labels: list[str] | None = None,
-            excluded_locations: list[LocationIdentifier] | None = None,
-            ignored_ids: list[int] | None = None,
-            null_columns: list[str] | None = None,
-            identifiers: list[int] | None = None,
-            group_identifiers: list[str] | None = None,
-            entry_types: IncludeExcludeFilterData | None = None,
-            exclude_ignored_assets: bool = False,
-            exclude_fully_ignored_groups: bool = False,
-            exclude_ignored_actions: bool = False,
-            exclude_untracked_withdrawals: bool = False,
-            state_markers: list[HistoryMappingState] | None = None,
-            notes_substring: str | None = None,
-            min_amount: FVal | None = None,
-            max_amount: FVal | None = None,
             validator_indices: list[int] | None = None,
+            **common: Unpack[HistoryOptions],
     ) -> Self:
-        if entry_types is None:
-            entry_type_values = [HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT, HistoryBaseEntryType.ETH_BLOCK_EVENT, HistoryBaseEntryType.ETH_DEPOSIT_EVENT]  # noqa: E501
-            entry_types = IncludeExcludeFilterData(values=entry_type_values)
-
-        filter_query = super().make(
-            and_op=and_op,
-            order_by_rules=order_by_rules,
-            limit=limit,
-            offset=offset,
-            from_ts=from_ts,
-            to_ts=to_ts,
-            assets=assets,
-            event_types=event_types,
-            event_subtypes=event_subtypes,
-            type_and_subtype_combinations=type_and_subtype_combinations,
-            exclude_subtypes=exclude_subtypes,
-            location=location,
-            location_scope=location_scope,
-            location_labels=location_labels,
-            excluded_locations=excluded_locations,
-            ignored_ids=ignored_ids,
-            null_columns=null_columns,
-            identifiers=identifiers,
-            group_identifiers=group_identifiers,
-            entry_types=entry_types,
-            exclude_ignored_assets=exclude_ignored_assets,
-            exclude_fully_ignored_groups=exclude_fully_ignored_groups,
-            exclude_ignored_actions=exclude_ignored_actions,
-            exclude_untracked_withdrawals=exclude_untracked_withdrawals,
-            state_markers=state_markers,
-            notes_substring=notes_substring,
-            min_amount=min_amount,
-            max_amount=max_amount,
-        )
+        filter_query = super().make(**common)
         if validator_indices is not None:
             filter_query.filters.append(DBMultiIntegerFilter(
-                and_op=True,
                 column='validator_index',
                 values=validator_indices,
-                operator='IN',
             ))
 
         return filter_query
@@ -1861,158 +1385,45 @@ class WithdrawalTypesFilter(Enum):
 
 class EthWithdrawalFilterQuery(EthStakingEventFilterQuery):
 
+    _default_entry_types: ClassVar[tuple[HistoryBaseEntryType, ...]] = (
+        HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT,
+    )
+
     @classmethod
     def make(
-            cls: type[EthWithdrawalFilterQuery],
-            and_op: bool = True,
-            order_by_rules: Sequence[OrderByRule] | None = None,
-            limit: int | None = None,
-            offset: int | None = None,
-            from_ts: Timestamp | None = None,
-            to_ts: Timestamp | None = None,
-            assets: tuple[Asset, ...] | None = None,
-            event_types: list[HistoryEventType] | None = None,
-            event_subtypes: list[HistoryEventSubType] | None = None,
-            type_and_subtype_combinations: Iterable[tuple[HistoryEventType, HistoryEventSubType]] | None = None,  # noqa: E501
-            exclude_subtypes: list[HistoryEventSubType] | None = None,
-            location: LocationIdentifier | None = None,
-            location_scope: LocationScope = LocationScope.EXACT,
-            location_labels: list[str] | None = None,
-            excluded_locations: list[LocationIdentifier] | None = None,
-            ignored_ids: list[int] | None = None,
-            null_columns: list[str] | None = None,
-            identifiers: list[int] | None = None,
-            group_identifiers: list[str] | None = None,
-            entry_types: IncludeExcludeFilterData | None = None,
-            exclude_ignored_assets: bool = False,
-            exclude_fully_ignored_groups: bool = False,
-            exclude_ignored_actions: bool = False,
-            exclude_untracked_withdrawals: bool = False,
-            state_markers: list[HistoryMappingState] | None = None,
-            notes_substring: str | None = None,
-            min_amount: FVal | None = None,
-            max_amount: FVal | None = None,
+            cls,
             validator_indices: list[int] | None = None,
             withdrawal_types_filter: WithdrawalTypesFilter = WithdrawalTypesFilter.ALL,
-    ) -> EthWithdrawalFilterQuery:
-        if entry_types is None:
-            entry_type_values = [HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT]
-            entry_types = IncludeExcludeFilterData(values=entry_type_values)
-
-        filter_query = super().make(
-            and_op=and_op,
-            order_by_rules=order_by_rules,
-            limit=limit,
-            offset=offset,
-            from_ts=from_ts,
-            to_ts=to_ts,
-            assets=assets,
-            event_types=event_types,
-            event_subtypes=event_subtypes,
-            type_and_subtype_combinations=type_and_subtype_combinations,
-            exclude_subtypes=exclude_subtypes,
-            location=location,
-            location_scope=location_scope,
-            location_labels=location_labels,
-            excluded_locations=excluded_locations,
-            ignored_ids=ignored_ids,
-            null_columns=null_columns,
-            identifiers=identifiers,
-            group_identifiers=group_identifiers,
-            entry_types=entry_types,
-            exclude_ignored_assets=exclude_ignored_assets,
-            exclude_fully_ignored_groups=exclude_fully_ignored_groups,
-            exclude_ignored_actions=exclude_ignored_actions,
-            exclude_untracked_withdrawals=exclude_untracked_withdrawals,
-            state_markers=state_markers,
-            notes_substring=notes_substring,
-            min_amount=min_amount,
-            max_amount=max_amount,
-            validator_indices=validator_indices,
-        )
+            **common: Unpack[HistoryOptions],
+    ) -> Self:
+        filter_query = super().make(validator_indices=validator_indices, **common)
         if withdrawal_types_filter != WithdrawalTypesFilter.ALL:
             filter_query.filters.append(DBEqualsFilter(
-                and_op=True,
                 column='is_exit_or_blocknumber',
                 value=0 if withdrawal_types_filter == WithdrawalTypesFilter.ONLY_PARTIAL else 1,
             ))
 
         return filter_query
 
-    def get_join_query(self) -> str:
-        return ETH_STAKING_EVENT_JOIN
-
 
 class EthDepositEventFilterQuery(EvmEventFilterQuery, EthStakingEventFilterQuery):
+
+    _default_entry_types: ClassVar[tuple[HistoryBaseEntryType, ...]] = (
+        HistoryBaseEntryType.ETH_DEPOSIT_EVENT,
+    )
+
     @classmethod
-    def make(  # type: ignore  # it is expected to be incompatible with supertype
-            cls: type[EthDepositEventFilterQuery],
-            and_op: bool = True,
-            order_by_rules: Sequence[OrderByRule] | None = None,
-            limit: int | None = None,
-            offset: int | None = None,
-            from_ts: Timestamp | None = None,
-            to_ts: Timestamp | None = None,
-            assets: tuple[Asset, ...] | None = None,
-            event_types: list[HistoryEventType] | None = None,
-            event_subtypes: list[HistoryEventSubType] | None = None,
-            type_and_subtype_combinations: Iterable[tuple[HistoryEventType, HistoryEventSubType]] | None = None,  # noqa: E501
-            exclude_subtypes: list[HistoryEventSubType] | None = None,
-            location: LocationIdentifier | None = None,
-            location_scope: LocationScope = LocationScope.EXACT,
-            location_labels: list[str] | None = None,
-            excluded_locations: list[LocationIdentifier] | None = None,
-            ignored_ids: list[int] | None = None,
-            null_columns: list[str] | None = None,
-            identifiers: list[int] | None = None,
-            group_identifiers: list[str] | None = None,
-            entry_types: IncludeExcludeFilterData | None = None,
-            exclude_ignored_assets: bool = False,
-            exclude_fully_ignored_groups: bool = False,
-            exclude_ignored_actions: bool = False,
-            exclude_untracked_withdrawals: bool = False,
-            state_markers: list[HistoryMappingState] | None = None,
+    def make(  # type: ignore[override]
+            cls,
             tx_hashes: list[EVMTxHash] | None = None,
             validator_indices: list[int] | None = None,
-    ) -> EthDepositEventFilterQuery:
-        if entry_types is None:
-            entry_type_values = [HistoryBaseEntryType.ETH_DEPOSIT_EVENT]
-            entry_types = IncludeExcludeFilterData(values=entry_type_values)
-
-        filter_query = super().make(
-            and_op=and_op,
-            order_by_rules=order_by_rules,
-            limit=limit,
-            offset=offset,
-            from_ts=from_ts,
-            to_ts=to_ts,
-            assets=assets,
-            event_types=event_types,
-            event_subtypes=event_subtypes,
-            type_and_subtype_combinations=type_and_subtype_combinations,
-            exclude_subtypes=exclude_subtypes,
-            location=location,
-            location_scope=location_scope,
-            location_labels=location_labels,
-            excluded_locations=excluded_locations,
-            ignored_ids=ignored_ids,
-            null_columns=null_columns,
-            identifiers=identifiers,
-            group_identifiers=group_identifiers,
-            entry_types=entry_types,
-            exclude_ignored_assets=exclude_ignored_assets,
-            exclude_fully_ignored_groups=exclude_fully_ignored_groups,
-            exclude_ignored_actions=exclude_ignored_actions,
-            exclude_untracked_withdrawals=exclude_untracked_withdrawals,
-            tx_hashes=tx_hashes,
-            state_markers=state_markers,
-        )
+            **common: Unpack[HistoryOptions],
+    ) -> Self:
+        filter_query = super().make(tx_hashes=tx_hashes, **common)
         if validator_indices is not None:
             filter_query.filters.append(DBMultiIntegerFilter(
-                and_op=True,
                 column='validator_index',
                 values=validator_indices,
-                operator='IN',
             ))
 
         return filter_query
@@ -2025,7 +1436,7 @@ class EthDepositEventFilterQuery(EvmEventFilterQuery, EthStakingEventFilterQuery
         return f'{HISTORY_BASE_ENTRY_FIELDS}, {CHAIN_EVENT_FIELDS}, {ETH_STAKING_EVENT_FIELDS}'
 
 
-@dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
+@dataclass
 class DBSubtableSelectFilter(DBFilter):
     """Filter that filters rows from a select of another table"""
     asset_key: str
@@ -2045,7 +1456,7 @@ class DBSubtableSelectFilter(DBFilter):
         return [querystr], []
 
 
-@dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
+@dataclass
 class DBIgnoredAssetsFilter(DBSubtableSelectFilter):
     """Filter that filters ignored assets"""
     select_value: str = field(default='value', init=False)
@@ -2077,19 +1488,14 @@ class UserNotesFilterQuery(DBFilterQuery, FilterWithTimestamp):
         )
         filters: list[DBFilter] = []
         filter_query.timestamp_filter = DBTimestampFilter(
-            and_op=True,
             from_ts=from_ts,
             to_ts=to_ts,
             timestamp_field='last_update_timestamp',
         )
         if substring_search is not None:
-            filters.append(DBSubStringFilter(
-                and_op=True,
-                field='title',
-                search_string=substring_search,
-            ))
+            filters.append(DBSubStringFilter(field='title', search_string=substring_search))
         if location is not None:
-            filters.append(DBEqualsFilter(and_op=True, column='location', value=location))
+            filters.append(DBEqualsFilter(column='location', value=location))
         filters.append(filter_query.timestamp_filter)
         filter_query.filters = filters
         return filter_query
@@ -2126,21 +1532,12 @@ class AddressbookFilterQuery(DBFilterQuery):
         )
         filters: list[DBFilter] = []
         if substring_search is not None:
-            filters.append(DBSubStringFilter(
-                and_op=True,
-                field='name',
-                search_string=substring_search,
-            ))
+            filters.append(DBSubStringFilter(field='name', search_string=substring_search))
         if blockchain is not None:
             if strict_blockchain is True:
-                filters.append(DBEqualsFilter(
-                    and_op=True,
-                    column='blockchain',
-                    value=blockchain.value,
-                ))
+                filters.append(DBEqualsFilter(column='blockchain', value=blockchain.value))
             else:
                 filters.append(DBMultiStringFilter(
-                    and_op=True,
                     column='blockchain',
                     values=[f'{ADDRESSBOOK_BLOCKCHAIN_GROUP_PREFIX}{blockchain.get_address_chain_group().name}', blockchain.value],  # noqa: E501
                 ))
@@ -2180,13 +1577,11 @@ class ConnectorAssetMappingsFilterQuery(DBFilterQuery):
         )
         if connector_symbol is not None:
             filter_query.filters.append(DBSubStringFilter(
-                and_op=True,
                 field='exchange_symbol',
                 search_string=connector_symbol,
             ))
         if connector is not None:
             filter_query.connector_filter = DBNullableConnectorFilter(
-                and_op=True,
                 connector=None if connector == 'common' else connector,
             )
             filter_query.filters.append(filter_query.connector_filter)
@@ -2215,16 +1610,11 @@ class CounterpartyAssetMappingsFilterQuery(DBFilterQuery):
         )
         if counterparty_symbol is not None:
             filter_query.filters.append(DBSubStringFilter(
-                and_op=True,
                 field='symbol',
                 search_string=counterparty_symbol,
             ))
         if counterparty is not None:
-            filter_query.filters.append(DBEqualsFilter(
-                and_op=True,
-                column='counterparty',
-                value=counterparty,
-            ))
+            filter_query.filters.append(DBEqualsFilter(column='counterparty', value=counterparty))
 
         return filter_query
 
@@ -2252,20 +1642,14 @@ class CustomAssetsFilterQuery(DBFilterQuery):
         filters: list[DBFilter] = []
         if identifier is not None:
             filters.append(DBEqualsFilter(
-                and_op=True,
                 column='identifier',
                 alias='B',  # assets table.
                 value=identifier,
             ))
         if name is not None:
-            filters.append(DBSubStringFilter(
-                and_op=True,
-                field='name',
-                search_string=name,
-            ))
+            filters.append(DBSubStringFilter(field='name', search_string=name))
         if custom_asset_type is not None:
             filters.append(DBEqualsFilter(
-                and_op=True,
                 column='type',
                 alias='A',  # custom_assets table
                 value=custom_asset_type,
@@ -2299,65 +1683,38 @@ class NFTFilterQuery(DBFilterQuery):
         )
         filters: list[DBFilter] = []
         if owner_addresses is not None:
-            filters.append(DBMultiStringFilter(
-                and_op=True,
-                column='owner_address',
-                values=owner_addresses,
-            ))
+            filters.append(DBMultiStringFilter(column='owner_address', values=owner_addresses))
         if name is not None:
-            filters.append(DBSubStringFilter(
-                and_op=True,
-                field='name',
-                search_string=name,
-            ))
+            filters.append(DBSubStringFilter(field='name', search_string=name))
         if collection_name is not None:
             filters.append(DBSubStringFilter(
-                and_op=True,
                 field='collection_name',
                 search_string=collection_name,
             ))
         if ignored_assets_handling is not IgnoredAssetsHandling.NONE:
             filters.append(DBIgnoredAssetsFilter(
-                and_op=True,
                 asset_key='identifier',
                 operator=ignored_assets_handling.operator(),
             ))
         if lps_handling != NftLpHandling.ALL_NFTS:
             filters.append(DBEqualsFilter(
-                and_op=True,
                 column='is_lp',
                 value=lps_handling == NftLpHandling.ONLY_LPS,
             ))
         if nft_id is not None:
-            filters.append(DBSubStringFilter(
-                and_op=True,
-                field='identifier',
-                search_string=nft_id,
-            ))
+            filters.append(DBSubStringFilter(field='identifier', search_string=nft_id))
         if last_price_asset is not None:
-            filters.append(DBAssetFilter(
-                and_op=True,
-                asset=last_price_asset,
-                asset_key='last_price_asset',
-            ))
+            filters.append(DBAssetFilter(asset=last_price_asset, asset_key='last_price_asset'))
         if only_with_manual_prices is True:
-            filters.append(DBEqualsFilter(
-                and_op=True,
-                column='manual_price',
-                value=1,
-            ))
+            filters.append(DBEqualsFilter(column='manual_price', value=1))
         if with_price is True:
-            filters.append(DBNullFilter(
-                and_op=True,
-                verb='IS NOT',
-                columns=['last_price'],
-            ))
+            filters.append(DBNullFilter(verb='IS NOT', columns=['last_price']))
 
         filter_query.filters = filters
         return filter_query
 
 
-@dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
+@dataclass
 class MultiTableFilterQuery:
     """
     Filter query that allows to reuse filters for different tables structures
@@ -2412,7 +1769,6 @@ class EvmTransactionsNotDecodedFilterQuery(DBFilterQuery):
             order_by_rules=[('C.timestamp', True)],  # order by ascending timestamp
         )
         filter_query.filters = [DBTransactionsPendingDecodingFilter(
-            and_op=True,
             mappings_table_name='evm_tx_mappings',
             chain_id=chain_id,
         )]
@@ -2433,7 +1789,6 @@ class SolanaTransactionsNotDecodedFilterQuery(DBFilterQuery):
             order_by_rules=[('C.block_time', True)],  # order by ascending timestamp
         )
         filter_query.filters = [DBTransactionsPendingDecodingFilter(
-            and_op=True,
             mappings_table_name='solana_tx_mappings',
         )]
         return filter_query
@@ -2473,17 +1828,13 @@ class AccountingRulesFilterQuery(DBFilterQuery):
         filters: list[DBFilter] = []
         if event_types is not None:
             filters.append(DBMultiStringFilter(
-                and_op=True,
                 column='type',
                 values=[x.serialize() for x in event_types],
-                operator='IN',
             ))
         if event_subtypes is not None:
             filters.append(DBMultiStringFilter(
-                and_op=True,
                 column='subtype',
                 values=[x.serialize() for x in event_subtypes],
-                operator='IN',
             ))
         if counterparties is not None:
             non_null_counterparties = []
@@ -2498,34 +1849,27 @@ class AccountingRulesFilterQuery(DBFilterQuery):
                 non_null_counterparties.append('NONE')
             if len(non_null_counterparties) != 0:
                 filters.append(DBMultiStringFilter(
-                    and_op=True,
                     column='counterparty',
                     values=non_null_counterparties,
-                    operator='IN',
                 ))
         if identifiers is not None:
             filters.append(DBMultiIntegerFilter(
-                and_op=True,
                 column='accounting_rules.identifier',
                 values=identifiers,
             ))
         if custom_rule_handling != 'all':
             filters.append(DBEqualsFilter(
-                and_op=True,
                 column='is_event_specific',
                 value=0 if custom_rule_handling == 'exclude' else 1,
             ))
         if event_ids is not None:
-            filters.append(DBAccountingRuleEventIdFilter(
-                and_op=True,
-                values=event_ids,
-            ))
+            filters.append(DBAccountingRuleEventIdFilter(values=event_ids))
 
         filter_query.filters = filters
         return filter_query
 
 
-@dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
+@dataclass
 class DBDataIssueManualResolutionFilter(DBFilter):
     """Matches data issues whose payload records a manual confirmation (`resolution.manual`)."""
 
@@ -2533,7 +1877,7 @@ class DBDataIssueManualResolutionFilter(DBFilter):
         return ["json_extract(payload_json, '$.resolution.manual') = 1"], []
 
 
-@dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
+@dataclass
 class DBJsonIntSetFilter(DBFilter):
     """Filter an integer column against an arbitrarily large ID set via `json_each`."""
     column: str
@@ -2545,7 +1889,7 @@ class DBJsonIntSetFilter(DBFilter):
         return [f'{self.column} IN (SELECT value FROM json_each(?))'], [json.dumps(self.values)]
 
 
-@dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
+@dataclass
 class DataIssuesFilterQuery(DBFilterQuery):
     """Filter query for data issues inbox rows."""
 
@@ -2599,51 +1943,39 @@ class DataIssuesFilterQuery(DBFilterQuery):
         filters: list[DBFilter] = []
         if manual_only is True:
             filters.extend((
-                DBEqualsFilter(and_op=True, column='state', value='resolved'),
-                DBDataIssueManualResolutionFilter(and_op=True),
+                DBEqualsFilter(column='state', value='resolved'),
+                DBDataIssueManualResolutionFilter(),
             ))
         elif states is not None and len(states) != 0:
-            filters.append(DBMultiStringFilter(and_op=True, column='state', values=states))
+            filters.append(DBMultiStringFilter(column='state', values=states))
         if kinds is not None and len(kinds) != 0:
-            filters.append(DBMultiStringFilter(and_op=True, column='kind', values=kinds))
+            filters.append(DBMultiStringFilter(column='kind', values=kinds))
         if location is not None:
-            filters.append(DBLocationFilter(and_op=True, location=location, scope=location_scope))
+            filters.append(DBLocationFilter(location=location, scope=location_scope))
         if location_label is not None:
-            filters.append(DBEqualsFilter(
-                and_op=True,
-                column='location_label',
-                value=location_label,
-            ))
+            filters.append(DBEqualsFilter(column='location_label', value=location_label))
         if asset is not None:
             filters.append(DBEqualsFilter(
-                and_op=True,
                 column='asset',
                 value=asset.resolve_swapped_for().identifier,
             ))
         if from_ts is not None:
             filters.append(DBTimestampFilter(
-                and_op=True,
                 from_ts=from_ts,
                 scaling_factor=FVal(1000),  # ts_end is stored in MS
                 timestamp_field='ts_end',
             ))
         if to_ts is not None:
             filters.append(DBTimestampFilter(
-                and_op=True,
                 to_ts=to_ts,
                 scaling_factor=FVal(1000),  # ts_start is stored in MS
                 timestamp_field='ts_start',
                 inclusive_end_second=True,
             ))
         if issue_ids is not None:
-            filters.append(DBJsonIntSetFilter(
-                and_op=True,
-                column='id',
-                values=tuple(sorted(set(issue_ids))),
-            ))
+            filters.append(DBJsonIntSetFilter(column='id', values=tuple(sorted(set(issue_ids)))))
         if event_identifiers is not None:
             filters.append(DBJsonIntSetFilter(
-                and_op=True,
                 column='event_identifier',
                 values=tuple(sorted(set(event_identifiers))),
             ))
@@ -2656,7 +1988,7 @@ class DataIssuesFilterQuery(DBFilterQuery):
         scoped = copy.copy(self)
         scoped.filters = [
             *self.filters,
-            DBJsonIntSetFilter(and_op=True, column='id', values=tuple(sorted(set(issue_ids)))),
+            DBJsonIntSetFilter(column='id', values=tuple(sorted(set(issue_ids)))),
         ]
         return scoped
 
@@ -2685,7 +2017,7 @@ class PaginatedFilterQuery(DBFilterQuery):
         return filter_query
 
 
-@dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
+@dataclass
 class SolanaTransactionsFilterQuery(DBFilterQuery, FilterWithTimestamp):
     """Filter query for Solana transactions.
     If `signature` is provided, other filter parameters (timestamp, success) are ignored.
@@ -2717,24 +2049,23 @@ class SolanaTransactionsFilterQuery(DBFilterQuery, FilterWithTimestamp):
         )
         # Create the timestamp filter so that from/to ts works. But add it only if needed
         filter_query.timestamp_filter = DBTimestampFilter(
-            and_op=True,
             from_ts=from_ts,
             to_ts=to_ts,
             timestamp_field='block_time',
         )
         filters: list[DBFilter] = []
         if signature is not None:  # signature means single result so make it as single filter
-            filters.append(DBEqualsFilter(and_op=True, column='signature', value=signature.to_bytes()))  # noqa: E501
+            filters.append(DBEqualsFilter(column='signature', value=signature.to_bytes()))
         else:
             filters.append(filter_query.timestamp_filter)
             if success is not None:
-                filters.append(DBEqualsFilter(and_op=True, column='success', value=int(success)))
+                filters.append(DBEqualsFilter(column='success', value=int(success)))
 
         filter_query.filters = filters
         return filter_query
 
 
-@dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
+@dataclass
 class HistoricalBalancesFilterQuery(DBFilterQuery, FilterWithTimestamp):
     """Filter query for historical balances over event_metrics."""
 
@@ -2763,7 +2094,6 @@ class HistoricalBalancesFilterQuery(DBFilterQuery, FilterWithTimestamp):
         unprocessed_bindings: list[Any] = []
 
         filter_query.timestamp_filter = DBTimestampFilter(
-            and_op=True,
             from_ts=from_timestamp,
             to_ts=timestamp,
             scaling_factor=(scaling_factor := FVal(1000)),  # timestamps are in MS
@@ -2779,7 +2109,6 @@ class HistoricalBalancesFilterQuery(DBFilterQuery, FilterWithTimestamp):
 
         if asset is not None:
             asset_filter = DBEqualsFilter(
-                and_op=True,
                 column='asset',
                 value=asset.resolve_swapped_for().identifier,
                 alias='em',
@@ -2790,7 +2119,6 @@ class HistoricalBalancesFilterQuery(DBFilterQuery, FilterWithTimestamp):
 
         if location is not None:
             filters.append(location_filter := DBLocationFilter(
-                and_op=True,
                 location=location,
                 scope=location_scope,
             ))
@@ -2800,7 +2128,6 @@ class HistoricalBalancesFilterQuery(DBFilterQuery, FilterWithTimestamp):
 
         if location_label is not None:
             label_filter = DBEqualsFilter(
-                and_op=True,
                 column='location_label',
                 value=location_label,
                 alias='em',
@@ -2811,12 +2138,7 @@ class HistoricalBalancesFilterQuery(DBFilterQuery, FilterWithTimestamp):
 
         # protocol filter only goes in main query, not in unprocessed check
         if protocol is not None:
-            filters.append(DBEqualsFilter(
-                and_op=True,
-                column='protocol',
-                value=protocol,
-                alias='em',
-            ))
+            filters.append(DBEqualsFilter(column='protocol', value=protocol, alias='em'))
 
         filter_query.filters = filters
         filter_query.unprocessed_where_clause = ' AND '.join(unprocessed_clauses)
@@ -2851,7 +2173,7 @@ class HistoricalBalancesFilterQuery(DBFilterQuery, FilterWithTimestamp):
         return filter_str, bindings
 
 
-@dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
+@dataclass
 class DBInternalTxConflictsFailedFilter(DBFilter):
     """Filter for rows that have a recorded failed retry."""
     failed: bool = False
@@ -2871,7 +2193,7 @@ INTERNAL_TX_CONFLICTS_JOIN: Final = (
 )
 
 
-@dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
+@dataclass
 class DBNullSafeTimestampFilter(DBTimestampFilter):
     """Timestamp filter that also includes rows where the timestamp is NULL.
 
@@ -2900,7 +2222,7 @@ INTERNAL_TX_CONFLICTS_COLUMN_MAP: Final = {
 }
 
 
-@dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
+@dataclass
 class InternalTxConflictsFilterQuery(DBFilterQuery, FilterWithTimestamp):
 
     @classmethod
@@ -2935,37 +2257,25 @@ class InternalTxConflictsFilterQuery(DBFilterQuery, FilterWithTimestamp):
             order_by_rules=resolved_rules,
         )
         filter_query.timestamp_filter = DBNullSafeTimestampFilter(
-            and_op=True,
             from_ts=from_ts,
             to_ts=to_ts,
             timestamp_field='et.timestamp',
         )
         filters: list[DBFilter] = [
-            DBEqualsFilter(
-                and_op=True,
-                column='fixed',
-                value=int(fixed),
-                alias='c',
-            ),
+            DBEqualsFilter(column='fixed', value=int(fixed), alias='c'),
             filter_query.timestamp_filter,
         ]
         if tx_hash is not None:
-            filters.append(DBEqualsFilter(
-                and_op=True,
-                column='transaction_hash',
-                value=tx_hash,
-                alias='c',
-            ))
+            filters.append(DBEqualsFilter(column='transaction_hash', value=tx_hash, alias='c'))
         if chain_id is not None:
             filters.append(DBEqualsFilter(
-                and_op=True,
                 column='chain',
                 value=chain_id.serialize_for_db(),
                 alias='c',
             ))
         if failed:
             filters.append(
-                DBInternalTxConflictsFailedFilter(and_op=True, failed=True),
+                DBInternalTxConflictsFailedFilter(failed=True),
             )
         filter_query.filters = filters
         return filter_query
