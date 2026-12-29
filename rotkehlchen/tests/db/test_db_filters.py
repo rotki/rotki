@@ -9,6 +9,7 @@ from rotkehlchen.db.filtering import (
     DBFilterQuery,
     DBIgnoredAssetsFilter,
     DBLocationFilter,
+    DBNestedFilter,
     DBTimestampFilter,
     EvmTransactionsFilterQuery,
     InvalidFilter,
@@ -21,6 +22,15 @@ from rotkehlchen.locations.constants import (
 from rotkehlchen.tests.utils.database import clean_ignored_assets
 from rotkehlchen.tests.utils.factories import make_evm_address
 from rotkehlchen.types import Timestamp, TimestampMS
+
+
+@pytest.mark.parametrize(('and_op', 'expected'), [(True, 1), (False, 0)])
+def test_empty_nested_filter(database, and_op: bool, expected: int) -> None:
+    """A group can be empty after its optional predicates are omitted."""
+    group = DBNestedFilter(and_op=and_op, filters=[DBTimestampFilter(and_op=True)])
+    sql, bindings = DBFilterQuery(and_op=True, filters=[group]).prepare()
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(f'SELECT COUNT(*) {sql}', bindings).fetchone()[0] == expected
 
 
 def test_ethereum_transaction_filter():

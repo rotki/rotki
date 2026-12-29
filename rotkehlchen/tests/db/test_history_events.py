@@ -481,8 +481,22 @@ def test_history_events_count_with_chain_filters(database: DBHandler) -> None:
         assert events[0].address == string_to_evm_address(evm_data[1][4])
 
 
-def test_history_events_count_with_eth_deposit_filters(database: DBHandler) -> None:
-    """Ensure count queries work with eth deposit tx_ref filters."""
+def test_empty_type_and_subtype_combinations(database: DBHandler) -> None:
+    """An empty selection of event pairs matches no events, even for an empty iterator."""
+    db = DBHistoryEvents(database)
+    add_history_events_to_db(db, {1: ('TEST', TimestampMS(1), ONE, None)})
+    query = HistoryEventFilterQuery.make(type_and_subtype_combinations=iter(()))
+    with database.conn.read_ctx() as cursor:
+        assert db.get_history_events_count(cursor=cursor, query_filter=query) == (0, 0)
+        assert db.get_history_events(cursor=cursor, filter_query=query, entries_limit=None) == []
+
+
+@pytest.mark.parametrize('by_validator', [False, True])
+def test_history_events_count_with_eth_deposit_filters(
+        database: DBHandler,
+        by_validator: bool,
+) -> None:
+    """Deposit counts and rows can be filtered by transaction hash or validator index."""
     db = DBHistoryEvents(database)
     tx_hash_1 = make_evm_tx_hash()
     tx_hash_2 = make_evm_tx_hash()
@@ -492,9 +506,10 @@ def test_history_events_count_with_eth_deposit_filters(database: DBHandler) -> N
     }
     add_eth_deposit_events_to_db(db, deposit_data)
 
-    query = EthDepositEventFilterQuery.make(
-        tx_hashes=[tx_hash_1],
-    )
+    if by_validator:
+        query = EthDepositEventFilterQuery.make(validator_indices=[42])
+    else:
+        query = EthDepositEventFilterQuery.make(tx_hashes=[tx_hash_1])
     with db.db.conn.read_ctx() as cursor:
         count_without_limit, count_with_limit = db.get_history_events_count(
             cursor=cursor,

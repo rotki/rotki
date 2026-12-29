@@ -185,6 +185,9 @@ class DBNestedFilter(DBFilter):
             filterstrings.append(f'{operator.join(filters)}')
             bindings.extend(single_bindings)
 
+        if len(filterstrings) == 0:
+            return ['1 = 1' if self.and_op else '1 = 0'], []
+
         operator = ' AND ' if self.and_op else ' OR '
         return [f'({operator.join(filterstrings)})'], bindings
 
@@ -1976,7 +1979,7 @@ class EthDepositEventFilterQuery(EvmEventFilterQuery, EthStakingEventFilterQuery
             entry_type_values = [HistoryBaseEntryType.ETH_DEPOSIT_EVENT]
             entry_types = IncludeExcludeFilterData(values=entry_type_values)
 
-        filter_query = EvmEventFilterQuery.make(
+        filter_query = super().make(
             and_op=and_op,
             order_by_rules=order_by_rules,
             limit=limit,
@@ -2012,7 +2015,7 @@ class EthDepositEventFilterQuery(EvmEventFilterQuery, EthStakingEventFilterQuery
                 operator='IN',
             ))
 
-        return filter_query  # type: ignore  # we are creating an EthDepositEventFilterQuery
+        return filter_query
 
     def get_join_query(self) -> str:
         return ETH_DEPOSIT_EVENT_JOIN
