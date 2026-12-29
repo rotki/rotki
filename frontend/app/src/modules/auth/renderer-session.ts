@@ -125,7 +125,7 @@ async function settleInterruptedWork(transition: z.infer<typeof Transition>, res
     await clearPassword();
 }
 
-function idleExpired(): boolean {
+export function idleExpired(): boolean {
   const expiry = idleExpiry();
   return expiry > 0 && Date.now() >= expiry;
 }
@@ -146,10 +146,10 @@ export function useRecoveryDeadline(): void {
 }
 
 /** Returns true when the replacement must show the login form instead of resuming. */
-export async function reconcileSession(lastLogin: string): Promise<boolean> {
+export async function reconcileSession(lastLogin: string, failedResume = false): Promise<boolean> {
   const raw = sessionStorage.getItem(TRANSITION);
   const restore = sessionStorage.getItem(RESTORE);
-  if (!raw && restore === null && !idleExpired())
+  if (!raw && restore === null && !idleExpired() && !failedResume)
     return false;
 
   // The idle timer can start before the new profile replaces lastLogin.

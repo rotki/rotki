@@ -4,7 +4,7 @@ import { get, set } from '@vueuse/shared';
 import { storeToRefs } from 'pinia';
 import { nextTick, readonly, type Ref, shallowRef, watch } from 'vue';
 import { lastLogin } from '@/modules/auth/account-management';
-import { reconcileSession, useRecoveryDeadline } from '@/modules/auth/renderer-session';
+import { idleExpired, reconcileSession, useRecoveryDeadline } from '@/modules/auth/renderer-session';
 import { UnlockPhase } from '@/modules/auth/unlock-flow/use-unlock-flow';
 import { useUnlockFlowController } from '@/modules/auth/unlock-flow/use-unlock-flow-controller';
 import { onLogoutCompleted } from '@/modules/auth/use-logout';
@@ -57,11 +57,14 @@ export function createAutoLogin(): UseAutoLoginReturn {
   }
 
   /** Keep the loader and native timeout armed if the previous session could not be secured. */
-  async function recoverProfile(): Promise<boolean> {
+  async function recoverProfile(failedResume = false): Promise<boolean> {
     try {
-      if (!await reconcileSession(get(lastLogin) ?? ''))
+      const expired = idleExpired();
+      if (!await reconcileSession(get(lastLogin) ?? '', failedResume))
         return true;
 
+      if (expired)
+        controller.reset();
       await navigateToUserLogin();
       await showForm();
       return false;
@@ -70,6 +73,18 @@ export function createAutoLogin(): UseAutoLoginReturn {
       logger.error('Could not restore the profile', error);
       return false;
     }
+  }
+
+  /** A failed resume ends the local flow before the idle watcher can take over from recovery. */
+  async function finishAutoLogin(): Promise<void> {
+    const { kind } = get(controller.state);
+    if (kind === UnlockPhase.ready)
+      return;
+
+    if (kind === UnlockPhase.error && isRendererRecovering() && !await recoverProfile(true))
+      return;
+
+    await showForm();
   }
 
   /**
@@ -104,8 +119,7 @@ export function createAutoLogin(): UseAutoLoginReturn {
     if (get(lastLogin) && !get(logged))
       await controller.startAuto();
 
-    if (get(controller.state).kind !== UnlockPhase.ready)
-      await showForm();
+    await finishAutoLogin();
   }
 
   // Idle expiry during resume can end the session before the authenticated layout mounts.
