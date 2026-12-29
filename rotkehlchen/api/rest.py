@@ -3271,6 +3271,10 @@ class RestAPI:
         return self.assets_service.get_nfts(ignore_cache=ignore_cache)
 
     @async_api_call()
+    def retry_nft_metadata(self, identifier: str) -> ApiResult:
+        return self.assets_service.retry_nft_metadata(identifier=identifier)
+
+    @async_api_call()
     def get_nfts_balances(
             self,
             filter_query: NFTFilterQuery,

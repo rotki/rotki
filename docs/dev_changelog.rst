@@ -7,6 +7,14 @@ This changelog documents API changes, schema modifications, and other developer-
 Unreleased
 ==========
 
+NFT metadata retries
+--------------------
+
+``GET /api/1/nfts`` and ``GET /api/1/nfts/balances`` now include ``metadata_status`` on each NFT.
+Neither endpoint bypasses metadata backoff with ``ignore_cache=true``.
+Missing metadata and metadata that failed three consecutive times require an explicit
+``POST /api/1/nfts/metadata`` with the gallery identifier in ``identifier``.
+
 Event-based net value
 ---------------------
 
