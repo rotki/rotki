@@ -887,6 +887,12 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
                     return False
             return True
 
+        def update_health(mark: Callable[..., None], *args: str) -> None:
+            """A replacement connection may have the same NodeName as the old one."""
+            with self._nodes_lock:
+                if self.rpc_mapping.get(node_info) is rpc_node:
+                    mark(node_info, *args)
+
         tried_rpc = False
         gas_limit_error_seen = False
         transaction_not_found_seen = False
@@ -903,6 +909,8 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
                 causes.add(failure)
                 continue
             if rpc_node is None and node_info.name != EVM_INDEXERS_NODE_NAME:
+                with self._nodes_lock:
+                    generation = self._connection_generations.get(node_info, 0)
                 if local_failures is None:
                     success, _ = self.attempt_connect(node=node_info)
                 else:
@@ -916,7 +924,7 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
                         local_failures[self._endpoint_key(node_info)] = FailureCause.NETWORK
                         continue
                     with self._nodes_lock:
-                        if node_info not in self._removed_nodes:
+                        if self._connection_pending(node_info, generation):
                             self.failed_to_connect_nodes.add(node_info.name)
                     continue
 
@@ -970,7 +978,7 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
                     local_failures[self._endpoint_key(node_info)] = FailureCause.NETWORK
                     continue
                 if rpc_node is not None:
-                    self.mark_node_timeout(node_info, str(e))
+                    update_health(self.mark_node_timeout, str(e))
                 continue
             except (
                     RemoteError,
@@ -994,13 +1002,13 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
                     gas_limit_error_seen = True
                 elif _is_rate_limit_error(e):
                     if local_failures is None:
-                        self.mark_node_rate_limited(node_info, str(e))
+                        update_health(self.mark_node_rate_limited, str(e))
                     else:
                         local_failures[self._endpoint_key(node_info)] = FailureCause.RATE_LIMITED
                     causes.add(FailureCause.RATE_LIMITED)
                 else:
                     if local_failures is None:
-                        self.mark_node_failure(node_info, str(e))
+                        update_health(self.mark_node_failure, str(e))
                     elif isinstance(e, requests.ConnectionError):
                         local_failures[self._endpoint_key(node_info)] = FailureCause.NETWORK
                     causes.add(cause_of(e, FailureCause.NETWORK))
@@ -1008,7 +1016,7 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
                 continue
 
             if local_failures is None:
-                self.mark_node_success(node_info)
+                update_health(self.mark_node_success)
             return result
 
         # no node in the call order list was successfully queried
