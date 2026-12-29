@@ -14,6 +14,11 @@ from rotkehlchen.api.services.assets import AssetsService
 from rotkehlchen.assets.asset import Asset, EvmToken, UnderlyingToken
 from rotkehlchen.assets.resolver import AssetResolver
 from rotkehlchen.chain.ethereum.modules.compound.constants import CPT_COMPOUND
+from rotkehlchen.chain.ethereum.modules.yearn.constants import (
+    CPT_YEARN_V1,
+    CPT_YEARN_V2,
+    CPT_YEARN_V3,
+)
 from rotkehlchen.chain.ethereum.oracles.uniswap import UniswapV2Oracle, UniswapV3Oracle
 from rotkehlchen.chain.evm.decoding.balancer.constants import BALANCER_CACHE_TYPE_MAPPING
 from rotkehlchen.chain.evm.decoding.uniswap.constants import CPT_UNISWAP_V2, CPT_UNISWAP_V3
@@ -1100,7 +1105,9 @@ def test_compound_latest_then_historical_price(
     ) == expected
 
 
-@pytest.mark.parametrize('protocol', [*BALANCER_CACHE_TYPE_MAPPING, CPT_COMPOUND])
+@pytest.mark.parametrize('protocol', [
+    *BALANCER_CACHE_TYPE_MAPPING, CPT_COMPOUND, CPT_YEARN_V1, CPT_YEARN_V2, CPT_YEARN_V3,
+])
 def test_historical_share_price_ignores_underlying_weights(
         globaldb: GlobalDBHandler,
         fake_price_historian: PriceHistorian,
@@ -1127,7 +1134,7 @@ def test_historical_share_price_ignores_underlying_weights(
             to_asset=A_USD,
             price=price,
             timestamp=(timestamp := Timestamp(1710719119)),
-            source=HistoricalPriceOracle.MANUAL,
+            source=HistoricalPriceOracle.DEFILLAMA,
         ))
     assert fake_price_historian.query_historical_price(token, A_USD, timestamp) == FVal(10)
 
@@ -1137,6 +1144,11 @@ def test_historical_share_price_ignores_underlying_weights(
         timestamp=(later := Timestamp(timestamp + DAY_IN_SECONDS)),
         source=HistoricalPriceOracle.MANUAL,
     ))
+    assert PriceHistorian.get_cached_daily_prices(
+        assets_timestamp=[(token, timestamp), (token, later)],
+        target_asset=A_USD,
+        max_seconds_distance=DAY_IN_SECONDS,
+    ) == {(token, timestamp): Price(FVal(10))}
     with pytest.raises(NoPriceForGivenTimestamp):
         fake_price_historian.query_historical_price(token, A_USD, later)
 

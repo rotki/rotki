@@ -9,6 +9,11 @@ from rotkehlchen.api.websockets.typedefs import ProgressUpdateSubType, WSMessage
 from rotkehlchen.assets.asset import Asset, EvmToken
 from rotkehlchen.assets.resolver import AssetResolver
 from rotkehlchen.chain.ethereum.modules.compound.utils import is_compound_v2_share
+from rotkehlchen.chain.ethereum.modules.yearn.constants import (
+    CPT_YEARN_V1,
+    CPT_YEARN_V2,
+    CPT_YEARN_V3,
+)
 from rotkehlchen.chain.evm.decoding.balancer.constants import BALANCER_CACHE_TYPE_MAPPING
 from rotkehlchen.chain.evm.decoding.uniswap.constants import CPT_UNISWAP_V2, CPT_UNISWAP_V3
 from rotkehlchen.chain.evm.decoding.uniswap.v3.utils import query_uniswap_v3_position_price
@@ -107,7 +112,11 @@ def _is_slipstream_position(token: EvmToken) -> bool:
 
 def _requires_share_price(token: EvmToken) -> bool:
     """Composition weights don't give the historical exchange rate of these shares."""
-    return is_compound_v2_share(token) or token.protocol in BALANCER_CACHE_TYPE_MAPPING
+    return (
+        is_compound_v2_share(token) or
+        token.protocol in BALANCER_CACHE_TYPE_MAPPING or
+        token.protocol in (CPT_YEARN_V1, CPT_YEARN_V2, CPT_YEARN_V3)
+    )
 
 
 def _daily_price_components(
