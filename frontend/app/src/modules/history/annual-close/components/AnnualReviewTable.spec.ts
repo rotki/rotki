@@ -57,6 +57,21 @@ describe('annual close review schedules', () => {
     ]);
   });
 
+  it('should request the effective BTC quote for a pre-fork BCH issue and journal entry', async () => {
+    const report = makeAnnualReport();
+    const [entry] = report.journal;
+    report.journal = [{ ...entry, asset: 'BCH', canPrice: true, price: null, priceAsset: 'BTC', timestamp: 1501593373 }];
+    report.issues = [{ blocking: true, message: 'Missing BTC quote', ref: entry.ref }];
+    const wrapper = mountTable(report);
+    await wrapper.get('[data-testid="annual-set-price"]').trigger('click');
+    await wrapper.get('[data-testid="annual-tab-journal"]').trigger('click');
+    await wrapper.get('[data-testid="annual-set-price"]').trigger('click');
+    expect(wrapper.emitted('adjust')).toEqual([
+      [{ asset: 'BTC', timestamp: 1501593373 }],
+      [{ asset: 'BTC', timestamp: 1501593373 }],
+    ]);
+  });
+
   it('should show a movement value in EUR only for issues that include it', () => {
     const report = makeAnnualReport();
     report.issues = [

@@ -13,7 +13,7 @@ ROLL_FORWARD_FIELDS: Final = (
     'disposed_amount', 'disposed_cost', 'event_pnl',
 )
 POOL_CHANGE_FIELDS: Final = (
-    'amount', 'cost', 'loss', 'reversal', 'carry', 'outstanding', 'event_pnl',
+    'amount', 'cost', 'loss', 'reversal', 'carry', 'outstanding', *ROLL_FORWARD_FIELDS,
 )
 OPENING_CHANGE_FIELDS: Final = ('amount', 'carry', 'outstanding')
 POSITION_FIELDS: Final = ('pool', 'location', 'address', 'protocol', 'asset')

@@ -93,6 +93,16 @@ def test_shared_bitcoin_payment(database: DBHandler, mirrored: bool) -> None:
         (LOCATION_BITCOIN, '1BpEi6DfDAUFd7GtittLSdBeYJvcoaVggu', A_BTC),
         (LOCATION_BITCOIN_CASH, cash, A_BCH),
     ) if mirrored or asset == A_BCH))
+    if not mirrored:
+        report = _draft(database, year=2017)['report']
+        assert report['missing_prices'] == [{'asset': 'BTC', 'timestamp': timestamp}]
+        row, = report['journal']
+        assert row['can_price'] and row['price_asset'] == 'BTC' and row['asset'] == 'BCH'
+        csv = _draft(
+            database, year=2017,
+            prices_csv=f'asset,timestamp,price,reason\nBTC,{timestamp},200,Settlement',
+        )
+        assert csv['report']['journal'][0]['can_price'] is False
     result = _approve(database, year=2017, prices=[_quote(timestamp, '200', 'BTC')])
     assert result['total_pnl'] == '600'
     assert {row['asset']: row['carry'] for row in result['report']['pools']} == (

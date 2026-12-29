@@ -5169,6 +5169,7 @@
   },
   "history": {
     "annual_close": {
+      "acquired": "Acquired",
       "add_mapping": "Map an asset",
       "add_override": "Override an event",
       "add_price": "Add a price",
@@ -5222,6 +5223,7 @@
       "depreciated": "Written down",
       "difference": "Difference (EUR)",
       "discard": "Discard your unsaved changes and return to the saved revision?",
+      "disposed": "Disposed",
       "download": "Download ZIP",
       "download_failed": "Could not download the annual close",
       "draft": "Unapproved",

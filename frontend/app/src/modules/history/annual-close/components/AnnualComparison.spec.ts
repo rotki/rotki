@@ -71,6 +71,32 @@ describe('annual close comparison', () => {
       expect(text).toContain(value);
   });
 
+  it('should show gross changes in units and cost even when the closing balance is unchanged', async () => {
+    const wrapper = mountComparison({
+      changedPools: 1,
+      changes: [{
+        acquiredAmount: '2.5',
+        acquiredCost: '1250',
+        amount: '0',
+        carry: '0',
+        change: 'updated',
+        cost: '0',
+        disposedAmount: '3.5',
+        disposedCost: '1750',
+        kind: 'asset',
+        loss: '0',
+        name: 'ETH',
+        openingAmount: '1',
+        openingCost: '500',
+        outstanding: '0',
+        reversal: '0',
+      }],
+    });
+    await wrapper.get('[data-testid="annual-changes-pools"]').trigger('click');
+    const amounts = wrapper.findAll('[data-testid="fiat-display"]').map(cell => cell.text());
+    expect(amounts).toEqual(expect.arrayContaining(['1', '500', '2.5', '1250', '3.5', '1750']));
+  });
+
   it('should distinguish changed transfer arrival times in UTC', async () => {
     const wrapper = mountComparison({
       changedPositions: 1,

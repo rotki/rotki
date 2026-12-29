@@ -293,8 +293,10 @@ class AnnualJournal:
                 return
             movement = replace(movement, amount=amount)
         pnl = basis = proceeds = ZERO
+        price_asset = _price_asset(movement, self.opening)
+        price_key = price_asset, movement.timestamp
         if quote is None:
-            quote = self.prices.get((pool, movement.timestamp), Quote(None, ''))
+            quote = self.prices.get(price_key, Quote(None, ''))
 
         if movement.generated_profit and override is None:
             self.issue(movement.ref, movement.problem)
@@ -429,9 +431,11 @@ class AnnualJournal:
                     pnl = FVal(basis.num.copy_negate())
                 elif treatment == 'payment':
                     if quote.price is None:
-                        asset = _price_asset(movement, self.opening)
-                        self.missing_prices.add((asset, movement.timestamp))
-                        self.issue(movement.ref, f'Missing EUR quote {asset} at {movement.timestamp}')  # noqa: E501
+                        self.missing_prices.add(price_key)
+                        self.issue(
+                            movement.ref,
+                            f'Missing EUR quote {price_asset} at {movement.timestamp}',
+                        )
                     else:
                         proceeds = value_at(amount, quote.price)
                         pnl = proceeds - basis
@@ -464,9 +468,10 @@ class AnnualJournal:
                 elif treatment in ('income', 'grant', 'donation') and rate is not None:
                     pnl = proceeds = value_at(amount, rate)
                 if rate is None:
-                    asset = _price_asset(movement, self.opening)
-                    self.missing_prices.add((asset, movement.timestamp))
-                    self.issue(movement.ref, f'Missing EUR quote {asset} at {movement.timestamp}')
+                    self.missing_prices.add(price_key)
+                    self.issue(
+                        movement.ref, f'Missing EUR quote {price_asset} at {movement.timestamp}',
+                    )
                 else:
                     self.lots.acquire(
                         bucket=pool,
@@ -502,9 +507,9 @@ class AnnualJournal:
             'amount': serialize_quantity(amount),
             'price': serialize_quantity(quote.price) if quote.price is not None else None,
             'price_source': quote.source,
+            **({'price_asset': price_asset} if price_asset != pool else {}),
             'can_price': (
-                pool != A_EUR.identifier and
-                (price_key := (pool, movement.timestamp)) not in self.csv_prices and
+                price_asset != A_EUR.identifier and price_key not in self.csv_prices and
                 self.prices.get(price_key) is quote
             ),
             'can_override': (

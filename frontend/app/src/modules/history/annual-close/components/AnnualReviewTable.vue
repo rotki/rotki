@@ -260,7 +260,7 @@ function reviseInputs(row: Row): boolean {
           size="sm"
           :disabled="disabled"
           data-testid="annual-set-price"
-          @click="emit('adjust', { asset: row.asset, timestamp: row.timestamp ?? closing })"
+          @click="emit('adjust', { asset: row.priceAsset ?? row.asset, timestamp: row.timestamp ?? closing })"
         >
           {{ t('history.annual_close.set_price') }}
         </RuiButton>

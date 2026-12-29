@@ -14,13 +14,21 @@ const { comparison, section } = defineProps<{
   section: ComparisonSection;
 }>();
 
+const flows = [
+  { amount: 'openingAmount', cost: 'openingCost' },
+  { amount: 'acquiredAmount', cost: 'acquiredCost' },
+  { amount: 'disposedAmount', cost: 'disposedCost' },
+] as const;
+
+type FlowField = typeof flows[number]['amount' | 'cost'];
+
 const moneyFields = ['cost', 'eventPnl', 'loss', 'reversal', 'outstanding', 'carry', 'pnl'] as const;
 
 type Position = NonNullable<AnnualChanges['positions']>[number];
 
 type Change = NonNullable<AnnualChanges['changes']>[number];
 
-interface Row extends Partial<Position>, Partial<Record<typeof moneyFields[number], string>> {
+interface Row extends Partial<Position>, Partial<Record<typeof moneyFields[number] | FlowField, string>> {
   afterPrice?: string;
   afterPriceSource?: string;
   beforePrice?: string;
@@ -75,6 +83,14 @@ const columns = computed<DataTableColumn<Row>[]>(() => {
       { align: 'end', key: 'pnl', label: t('history.annual_close.pnl') },
     ];
   }
+  const flowLabels = {
+    acquiredAmount: t('history.annual_close.acquired'),
+    disposedAmount: t('history.annual_close.disposed'),
+    openingAmount: t('history.annual_close.opening'),
+  };
+  const activity: DataTableColumn<Row>[] = flows
+    .filter(({ amount, cost }) => get(rows).some(row => (row[amount] ?? '0') !== '0' || (row[cost] ?? '0') !== '0'))
+    .map(({ amount }) => ({ align: 'end', key: amount, label: flowLabels[amount] }));
   const valuation: DataTableColumn<Row>[] = 'carry' in comparison
     ? []
     : [
@@ -87,6 +103,7 @@ const columns = computed<DataTableColumn<Row>[]>(() => {
     { key: 'name', label: t('history.annual_close.pool') },
     status,
     { align: 'end', key: 'amount', label: t('common.amount') },
+    ...activity,
     ...valuation,
     { align: 'end', key: 'outstanding', label: t('history.annual_close.outstanding') },
     { align: 'end', key: 'carry', label: t('history.annual_close.carry') },
@@ -169,6 +186,23 @@ watch(search, () => set(pagination, { ...get(pagination), page: 1 }));
         v-if="row.amount"
         :value="bigNumberify(row.amount)"
       />
+    </template>
+    <template
+      v-for="{ amount, cost } in flows"
+      :key="amount"
+      #[`item.${amount}`]="{ row }"
+    >
+      <div class="flex flex-col items-end">
+        <ValueDisplay
+          v-if="row[amount]"
+          :value="bigNumberify(row[amount])"
+        />
+        <FiatDisplay
+          v-if="row[cost]"
+          :value="bigNumberify(row[cost])"
+          currency="EUR"
+        />
+      </div>
     </template>
     <template
       v-for="field in moneyFields"

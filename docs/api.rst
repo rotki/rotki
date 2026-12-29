@@ -14591,6 +14591,8 @@ asynchronous tasks.
      Once the principal and all its units have been fully released, a later deposit
      establishes a new receipt position. The previous token cannot claim that principal.
      Use the returned references as opaque strings. Respect ``can_override`` and ``can_price``.
+     When present, use ``price_asset`` instead of ``asset`` for the quote (for example
+     BTC for a pre-fork BCH posting). Keep ``asset`` for the inventory pool.
      To revise a decision or price supplied by CSV, edit the original CSV in the next request.
    * ``issues`` gives ``ref``, ``message`` and boolean ``blocking``. Unclassified
      movements with a known price also give ``value_eur``, largest first.
@@ -14598,6 +14600,9 @@ asynchronous tasks.
      ``first_change`` journal reference, PnL deltas, counts ``changed_pools``,
      ``changed_positions`` and ``changed_categories``, a ``changes`` list for pools
      and categories and a ``positions`` list with before and after balances.
+     Pool changes include signed differences in ``opening_amount``, ``opening_cost``,
+     ``acquired_amount``, ``acquired_cost``, ``disposed_amount`` and ``disposed_cost``
+     even if the closing balance and PnL are unchanged.
      Changed pool quotes include ``before_price``, ``after_price``,
      ``before_price_source`` and ``after_price_source``, even with zero PnL delta.
      Transit positions include ``before_arrival_timestamp`` and

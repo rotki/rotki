@@ -733,6 +733,8 @@ def test_compare_annual_revisions(rotkehlchen_api_server: APIServer) -> None:
     assert comparison['changes'] == [{
         'kind': 'asset', 'name': 'ETH', 'change': 'updated', 'amount': '0', 'cost': '0',
         'loss': '4', 'reversal': '0', 'carry': '-4', 'outstanding': '4', 'event_pnl': '0',
+        'opening_amount': '0', 'opening_cost': '0', 'acquired_amount': '0', 'acquired_cost': '0',
+        'disposed_amount': '0', 'disposed_cost': '0',
         'before_price': '', 'before_price_source': '',
         'after_price': '8', 'after_price_source': 'Manual: Closing price',
     }]
@@ -753,6 +755,7 @@ def test_compare_annual_revisions(rotkehlchen_api_server: APIServer) -> None:
     ))
     with ZipFile(BytesIO(response.content)) as archive:
         rows = list(csv.DictReader(StringIO(archive.read('changes.csv').decode())))
+        assert rows[0]['acquired_amount'] == '1' and rows[0]['acquired_cost'] == '9'
         assert [(row['name'], row['change'], row['pnl']) for row in rows] == [
             ('ETH', 'updated', ''), ('gift', 'added', '9'),
         ]

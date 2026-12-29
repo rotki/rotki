@@ -323,7 +323,10 @@ revokes pending downloads and task outcomes even after re-enabling it.
 The cost schedule can include mapping rows populated only in ``asset`` and
 ``mapped to``. Retain them for CSV rollover. Adjusted openings inherit parent
 mappings. Comparisons report mapping changes and per-pool ``event_pnl`` changes
-even for closed positions. The journal skips redundant market queries for
+even for closed positions. Pool comparisons and ``changes.csv`` include changes
+to opening, acquired and disposed amounts and costs. Journal entries with a
+different quote asset expose ``price_asset`` for price edits.
+The journal skips redundant market queries for
 basis-only postings while retaining manual quotes and invoice valuations.
 
 User DB v54 adds ``annual_close_revisions``. It stores snapshots independently

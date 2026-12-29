@@ -1052,3 +1052,24 @@ def test_large_journal_roundtrip(database: DBHandler) -> None:
     assert approve_revision(database, draft['identifier'])['total_pnl'] == '500'
     child = _approve(database, year=1971, parent_id=draft['identifier'])
     assert child['report']['positions'][0]['amount'] == '500'
+
+
+def test_comparison_includes_offsetting_movements(database: DBHandler) -> None:
+    first = _approve(database, **_opening(1))
+    revised = _approve(
+        database, **_opening(1), compare_to=first['identifier'], adjustments_csv=(
+            'timestamp,location,address,protocol,asset,amount,direction,price,category,'
+            'treatment,reason\n'
+            f'1,ethereum,{TEST_ADDR1},,ETH,1,in,1000,transfer,neutral,correct in\n'
+            f'2,ethereum,{TEST_ADDR1},,ETH,1,out,,transfer,neutral,correct out'
+        ),
+    )
+    comparison = revised['report']['comparison']
+    assert comparison['changed_pools'] == 1
+    assert comparison['total_pnl'] == '0' and comparison['changed_positions'] == 0
+    with ZipFile(BytesIO(export_report(revised))) as archive:
+        exported = next(csv.DictReader(StringIO(archive.read('changes.csv').decode())))
+    for row in (comparison['changes'][0], exported):
+        assert row['name'] == 'ETH' and row['opening_cost'] == '0'
+        assert row['acquired_cost'] == row['disposed_cost'] == '1000'
+        assert row['acquired_amount'] == row['disposed_amount'] == '1'
