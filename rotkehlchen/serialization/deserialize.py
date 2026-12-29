@@ -703,6 +703,7 @@ def deserialize_evm_transaction(
 
             return EvmInternalTransaction(
                 parent_tx_hash=tx_hash,
+                listing_timestamp=timestamp,
                 chain_id=chain_id,
                 trace_id=trace_id,
                 from_address=from_address,

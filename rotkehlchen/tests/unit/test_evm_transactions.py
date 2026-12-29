@@ -518,6 +518,54 @@ def test_sync_reconciles_indexer_gas_with_receipt(
     assert stored.gas_price == (price if actual_price is None else actual_price)
 
 
+@pytest.mark.parametrize('prefix', ['tokentxs', 'internaltxs'])
+def test_sync_retry_starts_after_last_listed_timestamp(
+        database: DBHandler,
+        ethereum_manager: EthereumManager,
+        prefix: EvmTxRangeType,
+) -> None:
+    """A stale parent timestamp must not move progress past the next unprocessed page."""
+    transactions = ethereum_manager.transactions
+    inquirer = ethereum_manager.node_inquirer
+    address = make_evm_address()
+    parent = replace(make_ethereum_transaction(make_evm_tx_hash(), Timestamp(555)), block_number=1)
+    with database.user_write() as cursor:
+        transactions.dbevmtx.add_transactions(cursor, [parent], relevant_address=address)
+
+    entry = {
+        'hash': str(parent.tx_hash), 'timeStamp': '500', 'blockNumber': '1',
+        'from': parent.from_address, 'to': address, 'value': '1', 'traceId': '1',
+        'gas': '1', 'gasUsed': '1',
+    }
+    next_entry = entry | {'hash': str(make_evm_tx_hash()), 'timeStamp': '501', 'blockNumber': '2'}
+    query = (
+        transactions._get_token_transfers_for_ranges if prefix == 'tokentxs' else
+        transactions._get_internal_transactions_for_ranges
+    )
+    with (
+        patch('rotkehlchen.externalapis.etherscan_like.TRANSACTIONS_BATCH_NUM', 1),
+        patch.object(inquirer, '_resolve_timestamp_range', return_value=(1, 2, frozenset())),
+        patch.object(inquirer, '_get_indexers_in_order', return_value=[(EvmIndexer.ETHERSCAN, inquirer.etherscan)]),  # noqa: E501
+        patch.object(inquirer.etherscan, '_maybe_paginate', return_value={'page': 2}),
+        patch.object(inquirer.etherscan, '_query', side_effect=[
+            [entry, next_entry], RemoteError('Second page failed', cause=FailureCause.NETWORK),
+        ]) as pages,
+        patch.object(inquirer, 'get_transactions_by_hash', side_effect=AssertionError),
+        patch.object(inquirer, 'get_transaction_receipts', return_value=[_make_receipt_data(parent.tx_hash)]) as receipts,  # noqa: E501
+    ):
+        assert query(address, Timestamp(400), Timestamp(600)) == RangeQueryOutcome.FAILED
+
+    assert pages.call_count == 2
+    receipts.assert_called_once_with(tx_hashes=[parent.tx_hash])
+    with database.conn.read_ctx() as cursor:
+        assert transactions.dbranges.get_location_query_ranges(
+            cursor=cursor,
+            location_string=f'{inquirer.blockchain.to_range_prefix(prefix)}_{address}',
+            start_ts=Timestamp(400),
+            end_ts=Timestamp(600),
+        ) == [(501, 600)]
+
+
 def test_sync_nitro_requires_paid_gas_price(
         database: DBHandler,
         arbitrum_one_transactions: ArbitrumOneTransactions,
@@ -573,8 +621,8 @@ def test_sync_incomplete_receipts_leave_range_open(
     }[failure]
     with (
         patch.object(inquirer, '_resolve_timestamp_range', return_value=(1, 2, frozenset())),
-        patch.object(inquirer, 'get_token_transaction_hashes', return_value=[
-            [first.tx_hash, second.tx_hash],
+        patch.object(inquirer, 'get_token_transaction_data', return_value=[
+            [(first.tx_hash, Timestamp(1), 1), (second.tx_hash, Timestamp(2), 2)],
         ]),
         patch.object(inquirer, 'get_transactions_by_hash', return_value=[
             (second, failed_receipt),
@@ -889,8 +937,8 @@ def test_cached_transaction_is_mapped_to_discovering_address(
             ),
             patch.object(
                 ethereum_manager.node_inquirer,
-                'get_token_transaction_hashes',
-                side_effect=[iter([[transaction.tx_hash]]), iter([[transaction.tx_hash]])],
+                'get_token_transaction_data',
+                return_value=[[(transaction.tx_hash, transaction.timestamp, transaction.block_number)]],  # noqa: E501
             ),
         ):
             for _ in range(2):
@@ -1622,8 +1670,8 @@ def test_query_and_save_erc20_transfers_returns_only_new_hashes(
             side_effect=[0, 1],
     ), patch.object(
             ethereum_manager.node_inquirer,
-            'get_token_transaction_hashes',
-            return_value=iter([[existing_tx.tx_hash, new_tx.tx_hash]]),
+            'get_token_transaction_data',
+            return_value=[[(tx.tx_hash, tx.timestamp, tx.block_number) for tx in (existing_tx, new_tx)]],  # noqa: E501
     ), patch.object(
             ethereum_manager.node_inquirer,
             'get_transaction_by_hash',
@@ -1661,18 +1709,18 @@ def test_nft_transfers_have_their_own_range(
     address, tx_hash = make_evm_address(), make_evm_tx_hash()
     actions: list[str] = []
 
-    def get_token_transaction_hashes(
+    def get_token_transaction_data(
             account: ChecksumEvmAddress,
             from_block: int,
             to_block: int,
             action: str,
-    ) -> Iterator[list[EVMTxHash]]:
+    ) -> Iterator[list[tuple[EVMTxHash, Timestamp, int]]]:
         actions.append(action)
-        yield [tx_hash]
+        yield [(tx_hash, Timestamp(1500), 1)]
 
     with (
         patch.object(inquirer, '_resolve_timestamp_range', side_effect=lambda from_ts, to_ts, query_end: (from_ts, to_ts, frozenset())),  # noqa: E501
-        patch.object(inquirer, 'get_token_transaction_hashes', side_effect=get_token_transaction_hashes),  # noqa: E501
+        patch.object(inquirer, 'get_token_transaction_data', side_effect=get_token_transaction_data),  # noqa: E501
         patch.object(transactions, '_batch_ensure_evm_txns_in_db', return_value=({tx_hash: Timestamp(1500)}, [tx_hash])) as ensure_in_db,  # noqa: E501
     ):
         assert transactions._get_token_transfers_for_ranges(
@@ -2061,7 +2109,6 @@ def test_split_range_keeps_progress_of_later_chunks(
     then lost if the query stopped before the whole range completed.
     """
     inquirer = (transactions := ethereum_manager.transactions).evm_inquirer
-    token_tx_timestamps: dict[EVMTxHash, Timestamp] = {}
 
     def serve(from_value: int, to_value: int) -> Timestamp:
         """Split the outer range and its newer half, then fail the newest chunk"""
@@ -2071,14 +2118,13 @@ def test_split_range_keeps_progress_of_later_chunks(
             raise RemoteError('rate limited', cause=FailureCause.NETWORK)
         return Timestamp(from_value + 1000)
 
-    def get_token_transaction_hashes(
+    def get_token_transaction_data(
             account: ChecksumEvmAddress,
             from_block: int,
             to_block: int,
             action: str,
-    ) -> Iterator[list[EVMTxHash]]:
-        token_tx_timestamps[tx_hash := make_evm_tx_hash()] = serve(from_block, to_block)
-        yield [tx_hash]
+    ) -> Iterator[list[tuple[EVMTxHash, Timestamp, int]]]:
+        yield [(make_evm_tx_hash(), serve(from_block, to_block), from_block)]
 
     with (
         patch.object(inquirer, '_resolve_timestamp_range', side_effect=lambda from_ts, to_ts, query_end: (from_ts, to_ts, frozenset())),  # noqa: E501
@@ -2087,8 +2133,8 @@ def test_split_range_keeps_progress_of_later_chunks(
         patch.object(inquirer, 'get_transactions_with_source', side_effect=lambda account, period_or_hash, action: (iter([[serve(period_or_hash.from_value, period_or_hash.to_value)]]), EvmIndexer.ETHERSCAN)),  # noqa: E501
         patch.object(transactions, '_process_internal_transactions_batch', side_effect=lambda new_internal_txs, **kwargs: [(SimpleNamespace(parent_tx_hash=make_evm_tx_hash()), new_internal_txs[0])]),  # noqa: E501
         patch.object(transactions.dbevmtx, 'add_evm_internal_transactions'),
-        patch.object(inquirer, 'get_token_transaction_hashes', side_effect=get_token_transaction_hashes),  # noqa: E501
-        patch.object(transactions, '_batch_ensure_evm_txns_in_db', side_effect=lambda tx_hashes, relevant_address: ({tx_hashes[0]: token_tx_timestamps[tx_hashes[0]]}, [])),  # noqa: E501
+        patch.object(inquirer, 'get_token_transaction_data', side_effect=get_token_transaction_data),  # noqa: E501
+        patch.object(transactions, '_batch_ensure_evm_txns_in_db', return_value=({}, [])),
     ):
         getattr(transactions, {
             'txs': '_get_transactions_for_range',
@@ -2301,7 +2347,7 @@ def test_nothing_queried_when_query_end_is_unknown(
         get_transactions = stack.enter_context(patch.object(inquirer, 'get_transactions'))
         get_token_hashes = stack.enter_context(patch.object(
             target=inquirer,
-            attribute='get_token_transaction_hashes',
+            attribute='get_token_transaction_data',
         ))
         transactions.single_address_query_transactions(
             address=(address := make_evm_address()),
@@ -2365,12 +2411,12 @@ def test_sync_resolves_its_end_once(
         assert DEGRADED_INDEXERS.get() == {failing_indexer[0]}
         yield []
 
-    def get_token_transaction_hashes(
+    def get_token_transaction_data(
             account: ChecksumEvmAddress,
             from_block: int,
             to_block: int,
             action: str,
-    ) -> Iterator[list[EVMTxHash]]:
+    ) -> Iterator[list[tuple[EVMTxHash, Timestamp, int]]]:
         end_blocks.append(to_block)
         assert DEGRADED_INDEXERS.get() == {failing_indexer[0]}
         yield []
@@ -2400,8 +2446,8 @@ def test_sync_resolves_its_end_once(
         ))
         stack.enter_context(patch.object(
             target=inquirer,
-            attribute='get_token_transaction_hashes',
-            side_effect=get_token_transaction_hashes,
+            attribute='get_token_transaction_data',
+            side_effect=get_token_transaction_data,
         ))
         transactions.query_chain(
             from_timestamp=(start_ts := Timestamp(now - DAY_IN_SECONDS)),

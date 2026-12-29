@@ -1354,7 +1354,7 @@ class EvmTransactions(ABC):  # noqa: B024
             parent_tx_timestamps: dict[EVMTxHash, Timestamp],
             queried_hashes: list[EVMTxHash] | None,
     ) -> list[tuple[EvmInternalTransaction, Timestamp]]:
-        """Normalize a fetched internal-tx batch and return txs with parent timestamps."""
+        """Use listing timestamps for progress even if the stored parent timestamp is stale."""
         if len(new_internal_txs) == 0:
             return []
 
@@ -1374,7 +1374,11 @@ class EvmTransactions(ABC):  # noqa: B024
                 queried_hashes.extend(new_hashes)
 
         return [
-            (tx, parent_tx_timestamps[tx.parent_tx_hash])
+            (
+                tx,
+                tx.listing_timestamp if tx.listing_timestamp is not None else
+                parent_tx_timestamps[tx.parent_tx_hash],
+            )
             for tx in new_internal_txs
             if tx.value != 0  # Only reason we need internals is for ether transfers
         ]
@@ -1879,18 +1883,18 @@ class EvmTransactions(ABC):  # noqa: B024
             queried_hashes: list[EVMTxHash] | None = [] if return_queried_hashes else None
             # Include a completed earlier split in the first saved batch of this one.
             queried_from_ts = progress_start_ts if progress_start_ts is not None else Timestamp(period.from_value)  # noqa: E501
-            for token_tx_hashes in self.evm_inquirer.get_token_transaction_hashes(
+            for batch in self.evm_inquirer.get_token_transaction_data(
                 account=address,
                 from_block=from_block,
                 to_block=to_block,
                 action=action,
             ):
                 checkpoint()  # cancellation checkpoint at each pagination boundary
-                if not token_tx_hashes:
+                if not batch:
                     continue
 
-                batch_timestamps, new_hashes = self._batch_ensure_evm_txns_in_db(
-                    tx_hashes=token_tx_hashes,
+                _, new_hashes = self._batch_ensure_evm_txns_in_db(
+                    tx_hashes=[tx_hash for tx_hash, _, _ in batch],
                     relevant_address=address,
                 )
                 if queried_hashes is not None:
@@ -1899,7 +1903,9 @@ class EvmTransactions(ABC):  # noqa: B024
                 if period.range_type != 'timestamps':
                     continue
 
-                queried_to_ts = Timestamp(max(queried_from_ts, *batch_timestamps.values()))
+                # Only the listing tells us how far this page progressed. A stored
+                # parent can have a later timestamp and skip the next page on retry.
+                queried_to_ts = Timestamp(max(queried_from_ts, *(ts for _, ts, _ in batch)))
                 log.debug('%s %s transfers for %s -> update range %s - %s', self.evm_inquirer.chain_name, action, address, queried_from_ts, queried_to_ts)  # noqa: E501
                 self.msg_aggregator.add_message(
                     message_type=WSMessageType.TRANSACTION_STATUS,

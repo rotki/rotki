@@ -2877,14 +2877,24 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
             to_block: int | None = None,
             action: TokenTransferAction = 'tokentx',
     ) -> Iterator[list[EVMTxHash]]:
-        """Return token transaction hash batches for an account.
+        """Return just the hashes for callers that don't track range progress."""
+        for batch in self.get_token_transaction_data(account, from_block, to_block, action):
+            yield [tx_hash for tx_hash, _, _ in batch]
+
+    def get_token_transaction_data(
+            self,
+            account: ChecksumEvmAddress,
+            from_block: int | None = None,
+            to_block: int | None = None,
+            action: TokenTransferAction = 'tokentx',
+    ) -> Iterator[list[tuple[EVMTxHash, Timestamp, int]]]:
+        """Return batches of transaction hashes, timestamps and block numbers from the listing.
 
         ``action`` picks ERC20 (``tokentx``), ERC721 (``tokennfttx``) or ERC1155 (``token1155tx``)
         transfers. Transfers of spam NFTs are left out, so that the transactions airdropping them
         are never fetched.
 
-        The underlying indexer response also contains timestamps and block numbers, those are
-        cached in `self.block_to_timestamp_cache` while only transaction hashes are yielded.
+        Cache block timestamps so fetching missing parents can reuse them.
         """
         is_spam_transfer = None
         if action == 'tokennfttx':
@@ -2906,7 +2916,7 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
             for _, timestamp, block_number in tx_data_batch:
                 self.block_to_timestamp_cache.add(key=block_number, value=timestamp)
 
-            yield [tx_hash for tx_hash, _, _ in tx_data_batch]
+            yield tx_data_batch
 
     def has_activity(
             self,

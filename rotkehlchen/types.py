@@ -420,6 +420,8 @@ class EvmInternalTransaction(NamedTuple):
     gas: int
     gas_used: int
     source: InternalTxSource = InternalTxSource.LEGACY
+    # Present on indexer results for range progress. DB rows use the parent timestamp.
+    listing_timestamp: Timestamp | None = None
 
     def __hash__(self) -> int:
         return hash(self.identifier)
