@@ -240,11 +240,18 @@ def test_history_events_deletion_schema_field_coverage() -> None:
     assert all_fields - known_filter_fields - schema._NON_FILTER_FIELDS == set()
 
 
-def test_deserialize_evm_transaction_empty_gas_price():
-    """Test that transactions with empty gasPrice fall back to effectiveGasPrice from receipt."""
+@pytest.mark.parametrize(('gas_price', 'gas_used', 'expected_price'), [
+    ('', 21000, 0x1234), (False, 21000, 0x1234), (1, True, 1),
+])
+def test_deserialize_evm_transaction_invalid_gas(
+        gas_price: str | int,
+        gas_used: int,
+        expected_price: int,
+) -> None:
+    """Replace missing or boolean listing fields with the corresponding receipt values."""
     mock_indexer = MagicMock()
     mock_indexer.get_transaction_receipt.return_value = {
-        'effectiveGasPrice': (expected_gas_price := '0x1234'),
+        'effectiveGasPrice': '0x1234',
         'gasUsed': '0x5208',
     }
 
@@ -257,8 +264,8 @@ def test_deserialize_evm_transaction_empty_gas_price():
             'to': '0xde0B295669a9FD93d5F28D9Ec85E40f4cb697BAe',
             'value': 0,
             'gas': 21000,
-            'gasPrice': '',
-            'gasUsed': 21000,
+            'gasPrice': gas_price,
+            'gasUsed': gas_used,
             'input': '0x',
             'nonce': 0,
         },
@@ -268,7 +275,7 @@ def test_deserialize_evm_transaction_empty_gas_price():
         indexer=mock_indexer,
     )
 
-    assert tx.gas_price == int(expected_gas_price, 16)
+    assert tx.gas_price == expected_price
     assert tx.gas_used == 21000
 
 

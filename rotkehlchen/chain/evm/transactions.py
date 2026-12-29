@@ -129,8 +129,8 @@ class _StoredParent(NamedTuple):
     block: int
     sender: str
     recipient: str | None
-    gas_used: int
-    gas_price: int
+    gas_used: str
+    gas_price: str
 
     def check_receipt(
             self,
@@ -161,18 +161,21 @@ class _StoredParent(NamedTuple):
             if chain_id in ARBITRUM_NITRO_CHAIN_IDS or 'effectiveGasPrice' in receipt:
                 price = read_integer(receipt, 'effectiveGasPrice')
             else:
-                price = self.gas_price
+                price = int(self.gas_price)
             if isinstance(used, bool) or isinstance(price, bool) or used < 0 or price < 0:
                 raise DeserializationError('Invalid gas usage or price')
-        except (KeyError, DeserializationError) as e:
+        except (KeyError, ValueError, DeserializationError) as e:
             raise RemoteError(
                 f'Invalid receipt for {tx_hash!s}: {e}', cause=FailureCause.BAD_DATA,
             ) from e
 
-        if used == self.gas_used and price == self.gas_price:
+        # Older listings could leave non-numeric text in either field. A valid
+        # receipt can repair it without first parsing the malformed value.
+        gas_used, gas_price = str(used), str(price)
+        if gas_used == self.gas_used and gas_price == self.gas_price:
             return None
 
-        return str(used), str(price), self.tx_id
+        return gas_used, gas_price, self.tx_id
 
 
 def _is_transfer_participant(
@@ -448,7 +451,7 @@ class EvmTransactions(ABC):  # noqa: B024
                     timestamps[deserialized_hash] = Timestamp(timestamp)
                     if receipt_id is None:
                         pending[deserialized_hash] = _StoredParent(
-                            tx_id, block, sender, recipient, int(gas_used), int(gas_price),
+                            tx_id, block, sender, recipient, gas_used, gas_price,
                         )
                     if relevant_address is not None and has_address_mapping == 0:
                         unmapped_tx_data[deserialized_hash] = tx_id, has_mapping == 1

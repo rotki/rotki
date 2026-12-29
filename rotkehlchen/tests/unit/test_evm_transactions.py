@@ -652,6 +652,37 @@ def test_sync_incomplete_receipts_leave_range_open(
         assert (stored.gas_used, stored.gas_price) == (second.gas_used, second.gas_price)
 
 
+@pytest.mark.parametrize(('gas_used', 'gas_price'), [('False', '1'), ('1', 'True')])
+def test_sync_repairs_malformed_stored_gas(
+        database: DBHandler,
+        ethereum_manager: EthereumManager,
+        gas_used: str,
+        gas_price: str,
+) -> None:
+    transactions = ethereum_manager.transactions
+    tx = make_ethereum_transaction()
+    with database.user_write() as cursor:
+        transactions.dbevmtx.add_transactions(cursor, [tx], relevant_address=None)
+        cursor.execute(
+            'UPDATE evm_transactions SET gas_used=?, gas_price=? WHERE tx_hash=?',
+            (gas_used, gas_price, tx.tx_hash),
+        )
+
+    receipt = _make_receipt_data(tx.tx_hash)
+    with patch.object(ethereum_manager.node_inquirer, 'get_transaction_receipts', return_value=[receipt]):  # noqa: E501
+        if gas_price == 'True':
+            with pytest.raises(RemoteError):
+                transactions._batch_ensure_evm_txns_in_db([tx.tx_hash], relevant_address=None)
+            receipt['effectiveGasPrice'] = '0x1'
+        transactions._batch_ensure_evm_txns_in_db([tx.tx_hash], relevant_address=None)
+
+    with database.conn.read_ctx() as cursor:
+        stored = transactions.dbevmtx.get_transactions_with_receipts(
+            cursor, tx.chain_id, [tx.tx_hash],
+        )[tx.tx_hash].transaction
+        assert (stored.gas_used, stored.gas_price) == (1, 1)
+
+
 def test_sync_parent_purged_during_receipt_lookup(
         database: DBHandler,
         ethereum_manager: EthereumManager,
