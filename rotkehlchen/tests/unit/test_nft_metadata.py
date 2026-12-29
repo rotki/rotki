@@ -639,8 +639,15 @@ def test_opensea_values_kept_apart(
         image_url='https://opensea.example/7.png',
     )
     of_opensea.name = 'Sea Ape'
+    with database.conn.read_ctx() as cursor:
+        last_write = database.get_setting(cursor, 'last_write_ts')
+
+    freezer.tick(60)
     with patch.object(nfts, '_get_all_nft_data', return_value=({TEST_ACC1: [of_opensea]}, 1)):
         nfts.query_balances([TEST_ACC1])
+    with database.conn.read_ctx() as cursor:
+        assert database.get_setting(cursor, 'last_write_ts') == last_write
+
     assert shown() == ('Sea Ape', 'https://opensea.example/7.png')  # no metadata yet
 
     with patch.object(nfts.ethereum, 'multicall_2', chain.multicall_2):

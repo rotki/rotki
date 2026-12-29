@@ -791,7 +791,7 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
             main_currency=(main_currency := CachedSettings().main_currency),
         )
         usd_rate = ONE if main_currency == A_USD else Inquirer.find_main_currency_price(A_USD)
-        with self.db.user_write() as write_ctx:
+        with self.db.conn.write_ctx() as write_ctx:
             write_ctx.executemany(
                 'UPDATE nfts SET usd_price=? WHERE identifier=?',
                 [(
@@ -879,7 +879,7 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
                     (nft.token_id, _owner_in_id(nft.token_id, owner)) not in fresh_nfts
                 )
             }
-        with self.db.user_write() as write_cursor:
+        with self.db.conn.write_ctx() as write_cursor:
             write_cursor.executemany(
                 'INSERT OR IGNORE INTO assets(identifier) VALUES(?)',
                 [(x,) for x in fresh_nfts_identifiers],

@@ -380,6 +380,8 @@ def test_floor_prices_are_not_edits_of_the_user(
 
     entries = nfts.get_db_nft_balances(NFTFilterQuery.make())['entries']
     assert [(x['price_in_asset'], x['price_source']) for x in entries] == [(FVal(2), 'floor')]
+    with database.conn.read_ctx() as cursor:
+        assert database.get_setting(cursor, 'last_write_ts') == last_write  # sorting price cache
 
 
 @pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1]])
