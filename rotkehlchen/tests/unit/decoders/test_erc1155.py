@@ -371,7 +371,6 @@ def test_decimals_and_position_contracts(
     ]
 
 
-@pytest.mark.usefixtures('contract_info')
 @pytest.mark.parametrize(('recipients', 'sent_by_user', 'expected_hidden'), [
     (MULTISEND_SPAM_THRESHOLD + 1, False, True),
     (MULTISEND_SPAM_THRESHOLD, False, False),
@@ -381,6 +380,7 @@ def test_mass_airdrop_is_hidden(
         database: DBHandler,
         gnosis_accounts: list[ChecksumEvmAddress],
         decoder: EVMTransactionDecoder,
+        contract_info: MagicMock,
         recipients: int,
         sent_by_user: bool,
         expected_hidden: bool,
@@ -394,6 +394,7 @@ def test_mass_airdrop_is_hidden(
     ), reload=False)
     assert user in {x.location_label for x in events}  # the event exists even if hidden
     assert _is_hidden(database, contract) is expected_hidden
+    assert contract_info.called is not expected_hidden
 
 
 @pytest.mark.usefixtures('contract_info')

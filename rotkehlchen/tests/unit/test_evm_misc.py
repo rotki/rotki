@@ -313,7 +313,7 @@ def test_spam_nft_transfers_are_not_returned(ethereum_inquirer: EthereumInquirer
         )
 
     spam_name = '10,000 USDT (Claim at https://t.ly/claiming)'
-    hashes = [make_evm_tx_hash() for _ in range(14)]
+    hashes = [make_evm_tx_hash() for _ in range(19)]
     entries = [{
         'hash': str(hashes[idx]),
         'timeStamp': str(1700000000 + idx),
@@ -338,6 +338,11 @@ def test_spam_nft_transfers_are_not_returned(ethereum_inquirer: EthereumInquirer
         (11, make_evm_address(), 'Claim reward\nscam.xyz', 'SCAM'),
         (12, make_evm_address(), 'You are invited!\nvisit scam.io\n', 'SCAM'),
         (13, make_evm_address(), 'Claiming now', 'scam.xyz'),
+        (14, make_evm_address(), 'Visit NFT website to claim USDT', ''),
+        (15, make_evm_address(), 'You are eligible for $20,000 USDC', ''),
+        (16, make_evm_address(), 'CLAIM 500M SHIB', ''),
+        (17, whitelisted, 'Visit website to claim USDT', ''),
+        (18, legit, 'Claim 500 points', 'GAME'),
     )]
     with patch.object(ethereum_inquirer.etherscan, '_query', return_value=entries):
         def query(action: TokenTransferAction) -> list[EVMTxHash]:
@@ -346,7 +351,7 @@ def test_spam_nft_transfers_are_not_returned(ethereum_inquirer: EthereumInquirer
                 action=action,
             ) for tx_hash in batch]
 
-        assert query('tokennfttx') == [hashes[0], *hashes[4:8], *hashes[9:11]]
+        assert query('tokennfttx') == [hashes[0], *hashes[4:8], *hashes[9:11], *hashes[17:]]
         assert query('tokentx') == hashes  # ERC20 transfers are not filtered
 
 
@@ -376,7 +381,7 @@ def test_spam_erc1155_transfers_are_not_returned(ethereum_inquirer: EthereumInqu
         )
 
     big, small = '2000000', '200000'
-    hashes = [make_evm_tx_hash() for _ in range(12)]
+    hashes = [make_evm_tx_hash() for _ in range(13)]
     own_hashes = {str(hashes[9])}
     entries = [{
         'hash': str(hashes[idx]),
@@ -401,6 +406,7 @@ def test_spam_erc1155_transfers_are_not_returned(ethereum_inquirer: EthereumInqu
         (9, make_evm_address(), 'airdrop.site', '1', big),  # the user made the transaction
         (10, make_evm_address(), 'My Savings', '1', '10700000'),  # no domain
         (11, make_evm_address(), 'Acclaimed Art by J.K. Reclaim', '1', big),  # initials
+        (12, make_evm_address(), 'Visit link to claim USDT', '1', small),
     )]
     with (
         patch.object(ethereum_inquirer.etherscan, '_query', return_value=entries),

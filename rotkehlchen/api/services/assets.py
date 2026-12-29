@@ -34,6 +34,7 @@ from rotkehlchen.assets.asset import (
 from rotkehlchen.assets.converters import asset_from_connector
 from rotkehlchen.assets.resolver import AssetResolver
 from rotkehlchen.assets.types import ASSET_TYPES_EXCLUDED_FOR_USERS, AssetFlag, AssetType
+from rotkehlchen.assets.utils import edit_token_and_clean_cache
 from rotkehlchen.chain.decoding.types import CounterpartyDetails
 from rotkehlchen.chain.ethereum.airdrops import fetch_airdrops_metadata
 from rotkehlchen.chain.ethereum.defi.protocols import DEFI_PROTOCOLS
@@ -104,10 +105,12 @@ from rotkehlchen.icons import check_if_image_is_cached, maybe_create_image_respo
 from rotkehlchen.inquirer import CurrentPriceOracle, Inquirer
 from rotkehlchen.tasks.assets import (
     update_aave_v3_underlying_assets,
+    update_nft_transfer_notes,
     update_spark_underlying_assets,
 )
 from rotkehlchen.types import (
     CHAINID_TO_SUPPORTED_BLOCKCHAIN,
+    EVM_CHAIN_IDS_WITH_TRANSACTIONS,
     SPAM_PROTOCOL,
     CacheType,
     Price,
@@ -1114,6 +1117,28 @@ class AssetsService:
                 key_parts=(f'{token.chain_id.to_name()}_{spam_cache}_',),
             )
 
+    def _restore_nft_metadata(self, token: EvmToken | SolanaToken) -> None:
+        """Resolve metadata skipped during spam decoding outside DB locks."""
+        if (
+            isinstance(token, EvmToken) and
+            token.token_kind in NFT_TRANSFER_RANGES and
+            token.name == token.identifier and
+            token.chain_id in EVM_CHAIN_IDS_WITH_TRANSACTIONS
+        ):
+            edit_token_and_clean_cache(
+                token=token,
+                name=None,
+                symbol=None,
+                decimals=token.decimals,
+                started=None,
+                chain_inquirer=self.rotkehlchen.chains_aggregator.get_evm_manager(
+                    token.chain_id,
+                ).node_inquirer,
+            )
+
+            if token.name != token.identifier:
+                update_nft_transfer_notes(self.rotkehlchen.data.db, token.identifier, token.name)
+
     def add_to_spam_assets_false_positive(self, token: EvmToken | SolanaToken) -> ApiResult:
         globaldb = GlobalDBHandler()
         with globaldb.conn.write_ctx() as write_cursor:
@@ -1132,6 +1157,7 @@ class AssetsService:
                 asset=token,
             )
             self._requery_nft_transfers(write_cursor=write_cursor, token=token)
+        self._restore_nft_metadata(token)
 
         return OkResult(True)
 
@@ -1204,6 +1230,7 @@ class AssetsService:
         self.rotkehlchen.data.remove_ignored_assets(assets=[token])
         with self.rotkehlchen.data.db.user_write() as write_cursor:
             self._requery_nft_transfers(write_cursor=write_cursor, token=token)
+        self._restore_nft_metadata(token)
         AssetResolver().clean_memory_cache(token.identifier)
         return OkResult(True)
 
