@@ -2949,6 +2949,7 @@ Query the historical price of assets
 
    :reqjson list assets_timestamp: A list of lists of asset and timestamp
    :reqjson string target_asset: The target asset against which to return the price of each asset in the list
+   :reqjson boolean same_day: With ``only_cache_period``, restrict direct and intermediate prices to the UTC day of each requested timestamp. This mode also resolves special prices such as ETH2 from ETH, uses positive inverse rates for missing fiat components in crypto valuations and omits unknown source assets. Defaults to false.
    :reqjson integer only_cache_period: (Optional) Time period in seconds around each timestamp to search for cached prices. If omitted, falls back to querying historical prices
 
    **Example Response**:
@@ -17920,6 +17921,8 @@ restored. Retry after processing finishes.
     Gets historical price data for a specific asset within a given time range at specified intervals.
     Returns both the available prices and timestamps where price data is missing.
 
+    With ``same_day: true`` and ``interval: 86400``, each key is UTC midnight. The final day ends at the earlier of ``to_timestamp`` and the current time. To include a complete day, pass its final second (23:59:59 UTC). Uniswap V2, Uniswap V3 and Slipstream positions use the last block at or before each day’s end. The daily cache stores the underlying amounts so changes to their prices also update the position value. Current-day amounts expire after five minutes and never substitute for a completed day.
+
     With ``only_cache_period``, the endpoint uses cached prices within the specified number of seconds of each timestamp. If a direct price is missing, it can combine a cached USD quote with a cached exchange rate. Both prices must be within the requested window, and the exchange rate must be from the requested UTC day.
 
     .. note::
@@ -17947,6 +17950,7 @@ restored. Retry after processing finishes.
     :reqjsonarr integer to_timestamp: The end timestamp of the query range
     :reqjsonarr integer exclude_timestamps: (Optional) List of timestamps to exclude from price queries.
     :reqjson integer only_cache_period: (Optional) Time period in seconds around each timestamp to search for cached prices. If omitted, falls back to querying historical prices
+    :reqjson boolean same_day: Restrict all cached prices, including intermediate prices, to the requested UTC day. Applies to both cache-only reads and queries that can fetch missing prices. Defaults to false.
     :reqjsonarr boolean async_query: (Optional) Whether to process the request asynchronously
 
     **Example Response:**

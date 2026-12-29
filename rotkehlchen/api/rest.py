@@ -114,7 +114,7 @@ from rotkehlchen.concurrency import (
     wait,
 )
 from rotkehlchen.connections.types import ConnectionIdentifier
-from rotkehlchen.constants import ZERO
+from rotkehlchen.constants import DAY_IN_SECONDS, ZERO
 from rotkehlchen.constants.misc import (
     AIRDROPS_TOLERANCE,
     DEFAULT_LOGLEVEL,
@@ -238,7 +238,8 @@ from rotkehlchen.history.events.structures.base import (
     HistoryBaseEntryType,
 )
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
-from rotkehlchen.history.price import PriceHistorian
+from rotkehlchen.history.positions import DAILY_POSITION_END
+from rotkehlchen.history.price import SAME_DAY_PRICES, PriceHistorian
 from rotkehlchen.history.skipped import (
     export_skipped_external_events,
     get_skipped_external_events_summary,
@@ -3064,11 +3065,13 @@ class RestAPI:
             assets_timestamp: list[tuple[Asset, Timestamp]],
             target_asset: Asset,
             only_cache_period: int | None = None,
+            same_day: bool = False,
     ) -> ApiResult:
         return self.assets_service.get_historical_assets_price(
             assets_timestamp=assets_timestamp,
             target_asset=target_asset,
             only_cache_period=only_cache_period,
+            same_day=same_day,
         )
 
     @async_api_call()
@@ -5169,6 +5172,7 @@ class RestAPI:
             from_timestamp: Timestamp,
             exclude_timestamps: set[Timestamp],
             only_cache_period: int | None = None,
+            same_day: bool = False,
     ) -> ApiResult:
         prices = {}
         no_prices_ts: list[Timestamp] = []
@@ -5179,34 +5183,46 @@ class RestAPI:
 
         # Generate timestamps at regular intervals up to current time or
         # to_timestamp (whichever comes first). Skip any timestamps found in exclude_timestamps
+        to_timestamp = min(ts_now(), to_timestamp)
+        daily_end = to_timestamp if same_day and interval == DAY_IN_SECONDS else None
         timestamps = [
-            ts for i in range((min(ts_now(), to_timestamp) - from_timestamp) // interval + 1)
+            ts for i in range((to_timestamp - from_timestamp) // interval + 1)
             if (ts := Timestamp(from_timestamp + (i * interval))) not in exclude_timestamps
         ]
         if only_cache_period is not None:
-            # try special assets first: they use custom logic not stored in global DB
-            for ts in timestamps:
-                special_asset_price = PriceHistorian().get_price_for_special_asset(
-                    from_asset=asset,
-                    to_asset=main_currency,
-                    timestamp=ts,
-                    max_seconds_distance=only_cache_period,
-                )
-                if special_asset_price is not None:
-                    prices[ts] = str(special_asset_price)
+            if same_day:
+                prices = {
+                    ts: str(price) for (_, ts), price in PriceHistorian.get_cached_daily_prices(
+                        assets_timestamp=[(asset, ts) for ts in timestamps],
+                        target_asset=main_currency,
+                        max_seconds_distance=only_cache_period,
+                        to_timestamp=daily_end,
+                    ).items()
+                }
+            else:
+                # try special assets first: they use custom logic not stored in global DB
+                for ts in timestamps:
+                    special_asset_price = PriceHistorian().get_price_for_special_asset(
+                        from_asset=asset,
+                        to_asset=main_currency,
+                        timestamp=ts,
+                        max_seconds_distance=only_cache_period,
+                    )
+                    if special_asset_price is not None:
+                        prices[ts] = str(special_asset_price)
 
-            if (missing_timestamps := [ts for ts in timestamps if ts not in prices]):
-                for price_result in PriceHistorian.get_cached_prices(
-                    assets_timestamp=[(asset, ts) for ts in missing_timestamps],
-                    target_asset=main_currency,
-                    max_seconds_distance=only_cache_period,
-                ):
-                    if price_result is not None:
-                        prices[price_result.timestamp] = str(price_result.price)
+                if (missing_timestamps := [ts for ts in timestamps if ts not in prices]):
+                    for price_result in PriceHistorian.get_cached_prices(
+                        assets_timestamp=[(asset, ts) for ts in missing_timestamps],
+                        target_asset=main_currency,
+                        max_seconds_distance=only_cache_period,
+                    ):
+                        if price_result is not None:
+                            prices[price_result.timestamp] = str(price_result.price)
 
             return OkResult({
                 'prices': prices,
-                'no_prices_timestamps': [ts for ts in missing_timestamps if ts not in prices],
+                'no_prices_timestamps': [ts for ts in timestamps if ts not in prices],
                 'rate_limited_prices_timestamps': rate_limited_prices_ts,
                 'failed_prices_timestamps': failed_prices_ts,
             })
@@ -5214,11 +5230,12 @@ class RestAPI:
         total = len(timestamps)
         for processed_count, current_ts in enumerate(timestamps, 1):
             try:
-                price = PriceHistorian.query_historical_price(
-                    from_asset=asset,
-                    to_asset=main_currency,
-                    timestamp=current_ts,
-                )
+                with SAME_DAY_PRICES.set(same_day), DAILY_POSITION_END.set(daily_end):
+                    price = PriceHistorian.query_historical_price(
+                        from_asset=asset,
+                        to_asset=main_currency,
+                        timestamp=current_ts,
+                    )
             except NoPriceForGivenTimestamp as e:
                 if e.rate_limited:
                     rate_limited_prices_ts.append(current_ts)

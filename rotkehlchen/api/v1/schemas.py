@@ -7,6 +7,7 @@ from contextvars import ContextVar
 from itertools import zip_longest
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, cast, get_args
+from urllib.parse import unquote
 
 import marshmallow
 import webargs
@@ -31,6 +32,7 @@ from rotkehlchen.assets.asset import (
     SolanaToken,
 )
 from rotkehlchen.assets.ignored_assets_handling import IgnoredAssetsHandling
+from rotkehlchen.assets.resolver import AssetResolver
 from rotkehlchen.balances.manual import ManuallyTrackedBalance
 from rotkehlchen.banks.manifest import BankConnectorType
 from rotkehlchen.chain.accounts import OptionalBlockchainAccount
@@ -66,6 +68,7 @@ from rotkehlchen.constants.assets import A_BCH, A_BTC, A_ETH, A_ETH2
 from rotkehlchen.constants.location_details import get_formatted_location_name
 from rotkehlchen.constants.misc import ONE, VALID_LOGLEVELS, ZERO
 from rotkehlchen.constants.resolver import EVM_CHAIN_DIRECTIVE
+from rotkehlchen.constants.timing import DAY_IN_SECONDS
 from rotkehlchen.data_import.manager import DataImportSource
 from rotkehlchen.db.cache import IGNORED_CUSTOMIZED_EVENT_DUPLICATE_PREFIX
 from rotkehlchen.db.calendar import CalendarEntry, CalendarFilterQuery, ReminderEntry
@@ -3599,7 +3602,7 @@ class HistoricalAssetsPriceSchema(AsyncQueryArgumentSchema):
     assets_timestamp = fields.List(
         fields.Tuple(
             tuple_fields=(
-                AssetField(expected_type=Asset, required=True),
+                fields.String(required=True),
                 TimestampUntilNowField(required=True),
             ),
             required=True,
@@ -3611,7 +3614,32 @@ class HistoricalAssetsPriceSchema(AsyncQueryArgumentSchema):
         load_default=None,
         validate=webargs.validate.Range(min=1, error='Cache period must be a positive integer'),
     )
+    same_day = fields.Boolean(load_default=False)
     target_asset = AssetField(expected_type=Asset, required=True)
+
+    @post_load
+    def resolve_assets(self, data: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
+        """Daily cache reads may include assets removed since the balances were recorded."""
+        pairs = data['assets_timestamp']
+        if data['only_cache_period'] is not None and data['same_day']:
+            identifiers = {identifier: unquote(identifier) for identifier, _ in pairs}
+            normalized, _ = AssetResolver.bulk_check_existence(set(identifiers.values()))
+            assets = {
+                identifier: Asset(asset_id)
+                for identifier, raw in identifiers.items()
+                if (asset_id := normalized.get(raw)) is not None
+            }
+        else:
+            field = AssetField(expected_type=Asset)
+            try:
+                assets = {identifier: field.deserialize(identifier) for identifier, _ in pairs}
+            except ValidationError as e:
+                raise ValidationError(e.messages, field_name='assets_timestamp') from e
+
+        data['assets_timestamp'] = [
+            (assets[identifier], ts) for identifier, ts in pairs if identifier in assets
+        ]
+        return data
 
 
 class AssetUpdatesRequestSchema(AsyncQueryArgumentSchema):
@@ -5502,6 +5530,7 @@ class HistoricalPricesPerAssetSchema(AsyncQueryArgumentSchema, TimestampRangeSch
         load_default=None,
         validate=webargs.validate.Range(min=1, error='Cache period must be a positive integer'),
     )
+    same_day = fields.Boolean(load_default=False)
     exclude_timestamps = fields.List(TimestampField(), load_default=list)
     asset = AssetField(expected_type=Asset, required=True)
 
@@ -5526,13 +5555,15 @@ class HistoricalPricesPerAssetSchema(AsyncQueryArgumentSchema, TimestampRangeSch
         """Align timestamps to interval boundaries.
 
         - Rounds down `from_timestamp` to nearest multiple of interval
-        - Rounds up `to_timestamp` to nearest multiple of interval but also makes
-        sure it's not in the future
+        - Daily backfills need the exact closing cutoff for the last day. Other queries
+          round up to the next interval. Both are capped at the current time.
         """
         interval = data['interval']
         data['exclude_timestamps'] = set(data['exclude_timestamps'])
         data['from_timestamp'] = (data['from_timestamp'] // interval) * interval
-        data['to_timestamp'] = min(((data['to_timestamp'] + interval - 1) // interval) * interval, ts_now())  # noqa: E501
+        if not (data['same_day'] and interval == DAY_IN_SECONDS):
+            data['to_timestamp'] = ((data['to_timestamp'] + interval - 1) // interval) * interval
+        data['to_timestamp'] = min(data['to_timestamp'], ts_now())
         return data
 
 

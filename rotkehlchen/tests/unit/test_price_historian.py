@@ -982,7 +982,10 @@ def test_matic_pol_hardforked_price(price_historian: PriceHistorian) -> None:
             ).is_close(expected_price, max_diff='0.003')
 
 
-def test_historical_price_underlying_tokens(globaldb: GlobalDBHandler) -> None:
+def test_historical_price_underlying_tokens(
+        globaldb: GlobalDBHandler,
+        inquirer: Inquirer,  # pylint: disable=unused-argument
+) -> None:
     """Test that querying a historical price for a token with underlying tokens
     resolves the price from the underlying tokens weighted by their proportions."""
     aave_weight, link_weight, crv_weight = FVal('0.6'), FVal('0.2'), FVal('0.2')
@@ -1025,6 +1028,19 @@ def test_historical_price_underlying_tokens(globaldb: GlobalDBHandler) -> None:
         max_seconds_distance=3600,
     )
     assert price == Price(FVal('67'))
+
+    # The next day is missing LINK. Its previous price is in range but must not be used.
+    day = timestamp_to_daystart_timestamp(query_timestamp)
+    next_day = Timestamp(day + DAY_IN_SECONDS)
+    globaldb.add_historical_prices([
+        HistoricalPrice(asset, A_USD, HistoricalPriceOracle.MANUAL, next_day, Price(ONE))
+        for asset in (A_AAVE, A_CRV)
+    ])
+    assert PriceHistorian.get_cached_daily_prices(
+        assets_timestamp=[(token, day), (token, next_day)],
+        target_asset=A_USD,
+        max_seconds_distance=DAY_IN_SECONDS,
+    ) == {(token, day): Price(FVal('67'))}
 
 
 @pytest.mark.parametrize('should_mock_current_price_queries', [False])

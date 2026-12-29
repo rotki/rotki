@@ -1,18 +1,21 @@
 import random
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
+from unittest.mock import patch
 
 import pytest
 import requests
 
-from rotkehlchen.constants import HOUR_IN_SECONDS, ONE, ZERO
-from rotkehlchen.constants.assets import A_BTC, A_CRV, A_ETH, A_USD
+from rotkehlchen.constants import DAY_IN_SECONDS, HOUR_IN_SECONDS, ONE, ZERO
+from rotkehlchen.constants.assets import A_BTC, A_CRV, A_ETH, A_ETH_EURE, A_EUR, A_USD, A_WETH_ARB
 from rotkehlchen.constants.prices import ZERO_PRICE
 from rotkehlchen.db.cache import DBCacheStatic
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.fval import FVal
+from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.events.structures.base import HistoryEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
+from rotkehlchen.history.price import PriceHistorian
 from rotkehlchen.history.types import HistoricalPrice, HistoricalPriceOracle
 from rotkehlchen.locations.constants import LOCATION_EXTERNAL
 from rotkehlchen.tests.utils.api import (
@@ -27,7 +30,6 @@ from rotkehlchen.types import Price, Timestamp, TimestampMS
 
 if TYPE_CHECKING:
     from rotkehlchen.api.server import APIServer
-    from rotkehlchen.globaldb.handler import GlobalDBHandler
     from rotkehlchen.tests.fixtures.websockets import WebsocketReader
 
 
@@ -598,6 +600,20 @@ def test_historical_price_cache_only(
     assert result['assets']['GBP'] == {'1579543935': '0'}  # exact match
     assert result['target_asset'] == 'USD'
 
+    # The next midnight is closer to the stored quote than a full day, but on a different day.
+    midnight = 1579564800
+    for same_day, expected in ((False, {'ETH': {str(midnight): '1400'}}), (True, {})):
+        response = requests.post(
+            api_url_for(rotkehlchen_api_server, 'historicalassetspriceresource'),
+            json={
+                'assets_timestamp': [['ETH', midnight]],
+                'target_asset': 'USD',
+                'only_cache_period': 86400,
+                'same_day': same_day,
+            },
+        )
+        assert assert_proper_sync_response_with_result(response)['assets'] == expected
+
     # Test 3: Test invalid cache period & zero cache
     for i in [-1, 0]:
         response = requests.post(
@@ -616,6 +632,173 @@ def test_historical_price_cache_only(
             contained_in_msg='Cache period must be a positive integer',
             status_code=HTTPStatus.BAD_REQUEST,
         )
+
+
+def test_daily_cache_unknown_assets(rotkehlchen_api_server: APIServer) -> None:
+    """Only daily cache reads tolerate a removed source asset, including an all-removed batch."""
+    url = api_url_for(rotkehlchen_api_server, 'historicalassetspriceresource')
+    ts = 1704153600
+    payload: dict[str, Any] = {
+        'assets_timestamp': [['removed', ts], ['removed', ts + 1]],
+        'target_asset': 'USD',
+    }
+    for options in ({}, {'same_day': True}, {'only_cache_period': DAY_IN_SECONDS}):
+        assert_error_response(
+            response=requests.post(url, json=payload | options),
+            contained_in_msg='Unknown asset removed',
+            status_code=HTTPStatus.BAD_REQUEST,
+        )
+
+    payload.update(same_day=True, only_cache_period=DAY_IN_SECONDS)
+    response = requests.post(url, json=payload)
+    assert assert_proper_sync_response_with_result(response)['assets'] == {}
+    for invalid, message in (
+        ({'target_asset': 'removed'}, 'Unknown asset removed'),
+        ({'assets_timestamp': [['removed', 10000000000]]}, 'Given date cannot be in the future'),
+        ({'assets_timestamp': []}, 'Shorter than minimum length'),
+    ):
+        assert_error_response(
+            response=requests.post(url, json=payload | invalid),
+            contained_in_msg=message,
+            status_code=HTTPStatus.BAD_REQUEST,
+        )
+
+
+def test_daily_cache_special_assets(
+        rotkehlchen_api_server: APIServer,
+        globaldb: GlobalDBHandler,
+) -> None:
+    """Use cached components, keep manual zeros and avoid per-timestamp special queries."""
+    ts = Timestamp(1704153600)
+    tomorrow = Timestamp(ts + DAY_IN_SECONDS)
+    globaldb.add_historical_prices([
+        HistoricalPrice(A_ETH, A_USD, HistoricalPriceOracle.DEFILLAMA, ts, Price(FVal(120))),
+        HistoricalPrice(A_WETH_ARB, A_USD, HistoricalPriceOracle.COINGECKO, ts, Price(FVal(5))),
+        HistoricalPrice(A_WETH_ARB, A_USD, HistoricalPriceOracle.MANUAL, tomorrow, ZERO_PRICE),
+        HistoricalPrice(A_ETH, A_USD, HistoricalPriceOracle.DEFILLAMA, tomorrow, Price(FVal(140))),
+    ])
+    url = api_url_for(rotkehlchen_api_server, 'historicalassetspriceresource')
+    with (
+        patch.object(PriceHistorian, 'query_historical_price', side_effect=AssertionError),
+        patch.object(GlobalDBHandler, 'get_historical_price', side_effect=AssertionError),
+        patch.object(GlobalDBHandler, 'get_historical_prices', wraps=globaldb.get_historical_prices) as bulk,  # noqa: E501
+    ):
+        result = assert_proper_sync_response_with_result(requests.post(url, json={
+            'assets_timestamp': [
+                [asset, day] for day in (ts, tomorrow, tomorrow + DAY_IN_SECONDS)
+                for asset in ('removed', 'eth2', 'KFEE', A_WETH_ARB.identifier)
+            ],
+            'target_asset': 'USD',
+            'only_cache_period': DAY_IN_SECONDS,
+            'same_day': True,
+        }))
+    assert bulk.call_count == 1
+    assert result['assets'] == {
+        'ETH2': {str(ts): '120', str(tomorrow): '140'},
+        'KFEE': {str(day): '0.01' for day in (ts, tomorrow, tomorrow + DAY_IN_SECONDS)},
+        A_WETH_ARB.identifier: {str(ts): '120', str(tomorrow): '0'},
+    }
+
+
+def test_daily_cache_inverse_fiat_components(
+        rotkehlchen_api_server: APIServer,
+        globaldb: GlobalDBHandler,
+) -> None:
+    """Fiat legs can be implicit. Invert only missing quotes and never divide by zero."""
+    ts = Timestamp(1704153600)
+    tomorrow = Timestamp(ts + DAY_IN_SECONDS)
+    later = Timestamp(tomorrow + DAY_IN_SECONDS)
+    globaldb.add_historical_prices([
+        HistoricalPrice(A_ETH, A_USD, HistoricalPriceOracle.DEFILLAMA, ts, Price(FVal(2000))),
+        HistoricalPrice(A_USD, A_EUR, HistoricalPriceOracle.MANUAL, ts, Price(FVal('0.8'))),
+        HistoricalPrice(A_ETH, A_USD, HistoricalPriceOracle.MANUAL, tomorrow, ZERO_PRICE),
+        HistoricalPrice(A_ETH, A_EUR, HistoricalPriceOracle.MANUAL, tomorrow, Price(FVal(1000))),
+        HistoricalPrice(A_EUR, A_ETH, HistoricalPriceOracle.MANUAL, tomorrow, ZERO_PRICE),
+        HistoricalPrice(A_ETH, A_USD, HistoricalPriceOracle.MANUAL, later, Price(FVal(2500))),
+    ])
+    with (
+        patch.object(PriceHistorian, 'query_historical_price', side_effect=AssertionError),
+        patch.object(GlobalDBHandler, 'get_historical_price', side_effect=AssertionError),
+    ):
+        result = assert_proper_sync_response_with_result(requests.post(
+            api_url_for(rotkehlchen_api_server, 'historicalassetspriceresource'),
+            json={
+                'assets_timestamp': [
+                    [asset, day] for day in (ts, tomorrow, later)
+                    for asset in ('KFEE', A_ETH_EURE.identifier)
+                ] + [['USD', later]],
+                'target_asset': 'ETH',
+                'only_cache_period': DAY_IN_SECONDS,
+                'same_day': True,
+            },
+        ))
+    assert result['assets'] == {
+        'KFEE': {str(ts): '0.000005', str(later): '0.000004'},
+        A_ETH_EURE.identifier: {str(ts): '0.000625', str(tomorrow): '0'},
+        'USD': {str(later): '0.0004'},
+    }
+
+
+@pytest.mark.parametrize('should_mock_price_queries', [False])
+@pytest.mark.parametrize('historical_price_oracles_order', [(HistoricalPriceOracle.DEFILLAMA,)])
+def test_daily_backfill_prices(
+        rotkehlchen_api_server: APIServer,
+        globaldb: GlobalDBHandler,
+) -> None:
+    """A midnight fetch must ignore yesterday's direct and USD quotes and fill the daily cache."""
+    ts = Timestamp(1704153600)
+    previous = Timestamp(ts - 1800)
+    globaldb.add_historical_prices([
+        HistoricalPrice(A_ETH, A_EUR, HistoricalPriceOracle.DEFILLAMA, previous, Price(FVal(95))),
+        HistoricalPrice(A_ETH, A_USD, HistoricalPriceOracle.DEFILLAMA, previous, Price(FVal(100))),
+        HistoricalPrice(A_USD, A_EUR, HistoricalPriceOracle.MANUAL, ts, Price(FVal('0.75'))),
+    ])
+    url = api_url_for(rotkehlchen_api_server, 'historicalpricesperassetresource')
+    payload = {
+        'asset': 'ETH2',
+        'interval': DAY_IN_SECONDS,
+        'from_timestamp': ts,
+        'to_timestamp': ts + DAY_IN_SECONDS,
+        'exclude_timestamps': [ts + DAY_IN_SECONDS],
+    }
+
+    def prices(**options: Any) -> dict[str, str]:
+        response = requests.post(url, json=payload | options)
+        return assert_proper_sync_response_with_result(response)['prices']
+
+    oracle = PriceHistorian()._defillama
+    with (
+        patch.object(oracle, 'can_query_history', return_value=True),
+        patch.object(oracle, 'query_historical_price', return_value=Price(FVal(120))) as query,
+    ):
+        assert prices() == {str(ts): '95'}
+        assert prices(same_day=True, only_cache_period=DAY_IN_SECONDS) == {}
+        query.assert_not_called()
+        assert prices(same_day=True) == {str(ts): '90'}
+        query.assert_called_once_with(from_asset=A_ETH, to_asset=A_USD, timestamp=ts)
+        assert prices(same_day=True, only_cache_period=DAY_IN_SECONDS) == {str(ts): '90'}
+
+        globaldb.add_historical_prices([
+            HistoricalPrice(A_WETH_ARB, A_EUR, HistoricalPriceOracle.MANUAL, ts, ZERO_PRICE),
+        ])
+        assert prices(asset=A_WETH_ARB.identifier) == {str(ts): '95'}
+        assert prices(asset=A_WETH_ARB.identifier, same_day=True) == {str(ts): '0'}
+        query.assert_called_once()
+
+    response = requests.post(
+        api_url_for(rotkehlchen_api_server, 'historicalassetspriceresource'),
+        json={
+            'assets_timestamp': [[asset, ts] for asset in ('ETH2', 'KFEE', A_ETH_EURE.identifier)],
+            'target_asset': 'EUR',
+            'only_cache_period': DAY_IN_SECONDS,
+            'same_day': True,
+        },
+    )
+    assert assert_proper_sync_response_with_result(response)['assets'] == {
+        'ETH2': {str(ts): '90'},
+        'KFEE': {str(ts): '0.0075'},
+        A_ETH_EURE.identifier: {str(ts): '1'},
+    }
 
 
 def test_manual_historical_price_mutations_mark_cost_basis_stale(

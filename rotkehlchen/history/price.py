@@ -1,6 +1,7 @@
 import logging
 from collections import defaultdict
 from contextlib import suppress
+from contextvars import ContextVar
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Final, NamedTuple
 
@@ -13,7 +14,10 @@ from rotkehlchen.chain.evm.decoding.uniswap.constants import CPT_UNISWAP_V2, CPT
 from rotkehlchen.chain.evm.decoding.uniswap.v3.utils import query_uniswap_v3_position_price
 from rotkehlchen.chain.evm.decoding.velodrome.constants import CPT_AERODROME, CPT_VELODROME
 from rotkehlchen.chain.evm.decoding.velodrome.utils import query_slipstream_position_price
-from rotkehlchen.chain.evm.utils import query_lp_price_from_uniswaplike_pool_contract
+from rotkehlchen.chain.evm.utils import (
+    DailyPositionPrices,
+    query_lp_price_from_uniswaplike_pool_contract,
+)
 from rotkehlchen.constants import DAY_IN_SECONDS, HOUR_IN_SECONDS, ONE, ZERO
 from rotkehlchen.constants.assets import (
     A_ETH,
@@ -26,10 +30,16 @@ from rotkehlchen.constants.prices import ZERO_PRICE
 from rotkehlchen.db.settings import CachedSettings
 from rotkehlchen.errors.asset import UnknownAsset, WrongAssetType
 from rotkehlchen.errors.cause import TRANSIENT_FAILURE_CAUSES, FailureCause
+from rotkehlchen.errors.defi import DefiPoolError
 from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.errors.price import NoPriceForGivenTimestamp, PriceQueryUnsupportedAsset
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import GlobalDBHandler
+from rotkehlchen.history.positions import (
+    DAILY_POSITION_END,
+    get_position_amounts,
+    save_position_amounts,
+)
 from rotkehlchen.inquirer import Inquirer
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.types import Price, Timestamp, TokenKind
@@ -71,6 +81,60 @@ USD_PRICE_ORACLES: Final = {
     HistoricalPriceOracle.MORALIS,
     HistoricalPriceOracle.BIRDEYE,
 }
+
+# Oracle conversions and LP valuation callbacks can re-enter the historian. They must
+# inherit the backfill's UTC boundary without changing other concurrent price requests.
+SAME_DAY_PRICES: Final[ContextVar[bool]] = ContextVar('same_day_prices', default=False)
+
+
+def _fixed_price_component(asset: Asset) -> tuple[Asset, FVal] | None:
+    if asset == A_ETH2:
+        return A_ETH, ONE
+    if asset == A_KFEE:
+        return A_USD, FVal('0.01')
+    if asset.identifier in Inquirer.eur_pegged_assets:
+        return A_EUR, ONE
+
+    return None
+
+
+def _is_slipstream_position(token: EvmToken) -> bool:
+    return (
+        token.protocol in (CPT_AERODROME, CPT_VELODROME) and
+        token.token_kind == TokenKind.ERC721
+    )
+
+
+def _requires_share_price(token: EvmToken) -> bool:
+    """Composition weights don't give the historical exchange rate of these shares."""
+    return is_compound_v2_share(token) or token.protocol in BALANCER_CACHE_TYPE_MAPPING
+
+
+def _daily_price_components(
+        asset: Asset,
+        main_asset: str | None,
+) -> list[tuple[Asset, FVal]] | None:
+    """Return fixed legs once per asset, or None for positions whose amounts vary by day."""
+    if (component := _fixed_price_component(asset)) is not None:
+        return [component]
+
+    if asset.is_evm_token():
+        token = asset.resolve_to_evm_token()
+        if token.protocol in (CPT_UNISWAP_V2, CPT_UNISWAP_V3) or _is_slipstream_position(token):
+            return None
+        if _requires_share_price(token):
+            return []  # these positions need a cached quote for the position itself
+
+        if token.underlying_tokens:
+            return [
+                (Asset(item.get_identifier(parent_chain=token.chain_id)), item.weight)
+                for item in token.underlying_tokens
+            ]
+
+    if main_asset is not None and main_asset != asset.identifier:
+        return [(Asset(main_asset), ONE)]
+
+    return []
 
 
 def _outage_flags(error: RemoteError) -> tuple[bool, bool]:
@@ -303,71 +367,22 @@ class PriceHistorian:
         - NoPriceForGivenTimestamp if we can't find a price for the asset in the given
         timestamp from the external service.
         """
-        if from_asset == A_ETH2:
-            return PriceHistorian._get_cached_price_or_query(
-                from_asset=A_ETH,
+        if (component := _fixed_price_component(from_asset)) is not None:
+            base_asset, factor = component
+            price = PriceHistorian._get_cached_price_or_query(
+                from_asset=base_asset,
                 to_asset=to_asset,
                 timestamp=timestamp,
                 max_seconds_distance=max_seconds_distance,
             )
-
-        if from_asset == A_KFEE:
-            # For KFEE the price is fixed at 0.01$
-            usd_price = Price(FVal(0.01))
-            if to_asset == A_USD:
-                return usd_price
-
-            usd_to_target_price = PriceHistorian._get_cached_price_or_query(
-                from_asset=A_USD,
-                to_asset=to_asset,
-                timestamp=timestamp,
-                max_seconds_distance=max_seconds_distance,
-            )
-            return Price(usd_price * usd_to_target_price) if usd_to_target_price is not None else None  # noqa: E501
-
-        if from_asset.identifier in Inquirer.eur_pegged_assets:  # part of the EURe collection  # todo: Super hacky. Figure out a way to generalize  # noqa: E501
-            return PriceHistorian._get_cached_price_or_query(
-                from_asset=A_EUR,
-                to_asset=to_asset,
-                timestamp=timestamp,
-                max_seconds_distance=max_seconds_distance,
-            )
+            return Price(price * factor) if price is not None else None
 
         if from_asset.is_evm_token():
             evm_token = from_asset.resolve_to_evm_token()
-            if evm_token.protocol in {CPT_UNISWAP_V2, CPT_UNISWAP_V3}:
-                if max_seconds_distance is not None:
-                    cached_price_entry = GlobalDBHandler.get_historical_price(
-                        from_asset=from_asset,
-                        to_asset=to_asset,
-                        timestamp=timestamp,
-                        max_seconds_distance=max_seconds_distance,
-                        include_current=False,
-                    )
-                    return cached_price_entry.price if cached_price_entry is not None else None
-                else:
-                    try:
-                        position_price = PriceHistorian.query_uniswap_position_price(
-                            pool_token=evm_token,
-                            pool_token_amount=ONE,
-                            to_asset=to_asset,
-                            timestamp=timestamp,
-                        )
-                    except (RemoteError, NoPriceForGivenTimestamp) as e:
-                        _raise_on_outage(e, from_asset=from_asset, to_asset=to_asset, timestamp=timestamp)  # noqa: E501
-                        log.error(
-                            'Could not query uniswap position price for %s and time %s.',
-                            from_asset.identifier,
-                            timestamp,
-                        )
-                        return None
-
-                    return _price_or_miss(position_price, from_asset, to_asset, timestamp)
-
             if (
-                evm_token.protocol in (CPT_AERODROME, CPT_VELODROME) and
-                evm_token.token_kind == TokenKind.ERC721
-            ):  # Slipstream concentrated liquidity position
+                evm_token.protocol in (CPT_UNISWAP_V2, CPT_UNISWAP_V3) or
+                _is_slipstream_position(evm_token)
+            ):
                 if max_seconds_distance is not None:
                     cached_price_entry = GlobalDBHandler.get_historical_price(
                         from_asset=from_asset,
@@ -379,30 +394,25 @@ class PriceHistorian:
                     return cached_price_entry.price if cached_price_entry is not None else None
 
                 try:
-                    evm_inquirer = Inquirer.get_evm_manager(chain_id=evm_token.chain_id).node_inquirer  # noqa: E501
-                    position_price = query_slipstream_position_price(
-                        token=evm_token,
-                        evm_inquirer=evm_inquirer,
-                        block_identifier=evm_inquirer.get_blocknumber_by_time(timestamp),
-                        price_func=lambda asset: PriceHistorian.query_historical_price(asset, to_asset, timestamp),  # noqa: E501
+                    position_price = PriceHistorian.query_uniswap_position_price(
+                        pool_token=evm_token,
+                        pool_token_amount=ONE,
+                        to_asset=to_asset,
+                        timestamp=timestamp,
                     )
                 except (RemoteError, NoPriceForGivenTimestamp) as e:
                     _raise_on_outage(e, from_asset=from_asset, to_asset=to_asset, timestamp=timestamp)  # noqa: E501
                     log.error(
-                        'Could not query Slipstream position price',
+                        'Could not query liquidity position price',
                         asset=from_asset.identifier,
                         timestamp=timestamp,
+                        error=str(e),
                     )
                     return None
 
                 return _price_or_miss(position_price, from_asset, to_asset, timestamp)
 
-            # Composition weights don't give the historical exchange rate of Compound v2
-            # cTokens or Balancer/Beets LP shares. Let the caller price the share itself.
-            if (
-                is_compound_v2_share(evm_token) or
-                evm_token.protocol in BALANCER_CACHE_TYPE_MAPPING
-            ):
+            if _requires_share_price(evm_token):
                 return None
 
             if len(evm_token.underlying_tokens) != 0:
@@ -478,6 +488,18 @@ class PriceHistorian:
         if from_asset == to_asset:
             return Price(ONE)
 
+        # A daily backfill and its recursive position legs must honor the same
+        # manual overrides as a cache-only read, before any collection redirects.
+        if (end := DAILY_POSITION_END.get()) is not None:
+            pair = (from_asset, timestamp)
+            if (cached := PriceHistorian.get_cached_daily_prices(
+                assets_timestamp=[pair],
+                target_asset=to_asset,
+                max_seconds_distance=DAY_IN_SECONDS,
+                to_timestamp=end,
+            ).get(pair)) is not None:
+                return cached
+
         special_asset_price = PriceHistorian().get_price_for_special_asset(
             from_asset=from_asset,
             to_asset=to_asset,
@@ -535,7 +557,7 @@ class PriceHistorian:
             timestamp=timestamp,
             max_seconds_distance=HOUR_IN_SECONDS,
             sources=sources,
-            same_day=from_is_fiat and to_is_fiat,
+            same_day=SAME_DAY_PRICES.get() or (from_is_fiat and to_is_fiat),
         )) is not None:
             return cached_price_entry.price
 
@@ -579,6 +601,7 @@ class PriceHistorian:
                 timestamp=timestamp,
                 max_seconds_distance=HOUR_IN_SECONDS,
                 sources=(oracle,),
+                same_day=SAME_DAY_PRICES.get(),
             ) if convert_usd else None
             if cached_usd is None and not oracle_instance.can_query_history(
                 from_asset=from_asset,
@@ -706,12 +729,15 @@ class PriceHistorian:
             assets_timestamp: list[tuple[Asset, Timestamp]],
             target_asset: Asset,
             max_seconds_distance: int,
+            *,
+            same_day: bool = False,
     ) -> list[HistoricalPrice | None]:
         """Read direct prices first, then reconstruct USD conversions entirely from cache."""
         prices = GlobalDBHandler.get_historical_prices(
             query_data=[(asset, target_asset, ts) for asset, ts in assets_timestamp],
             max_seconds_distance=max_seconds_distance,
             include_current=False,
+            same_day=same_day,
         )
         if target_asset == A_USD or not target_asset.is_fiat():
             return prices
@@ -723,6 +749,7 @@ class PriceHistorian:
         usd_prices = GlobalDBHandler.get_historical_prices(
             query_data=[(asset, A_USD, ts) for _, asset, ts in missing],
             max_seconds_distance=max_seconds_distance,
+            same_day=same_day,
             source=USD_PRICE_ORACLES | {HistoricalPriceOracle.COINBASE},
         )
         conversions = [
@@ -742,6 +769,92 @@ class PriceHistorian:
                     price=Price(native.price * rate.price),
                 )
         return prices
+
+    @staticmethod
+    def get_cached_daily_prices(
+            assets_timestamp: list[tuple[Asset, Timestamp]],
+            target_asset: Asset,
+            max_seconds_distance: int,
+            to_timestamp: Timestamp | None = None,
+    ) -> dict[tuple[Asset, Timestamp], Price]:
+        """Price the requested pairs and their components together, without network lookups."""
+        components: dict[Asset, list[tuple[Asset, FVal]] | None] = {}
+        positions: dict[tuple[Asset, Timestamp], list[tuple[Asset, FVal]]] = {}
+        pairs = set(assets_timestamp)
+        pending = pairs
+        while pending:
+            assets = {asset for asset, _ in pending if asset != target_asset} - components.keys()
+            mains = AssetResolver.get_collection_main_assets({x.identifier for x in assets})
+            for asset in assets:
+                components[asset] = _daily_price_components(asset, mains.get(asset.identifier))
+
+            positions.update(get_position_amounts(
+                pairs=(pair for pair in pending if components.get(pair[0], ()) is None),
+                to_timestamp=to_timestamp,
+            ))
+            pending = {
+                (base, ts) for asset, ts in pending
+                for base, _ in positions.get((asset, ts), components.get(asset)) or ()
+            } - pairs
+            pairs.update(pending)
+
+        cached = {
+            (row.from_asset, row.timestamp): row
+            for row in PriceHistorian.get_cached_prices(
+                assets_timestamp=[pair for pair in pairs if pair[0] != target_asset],
+                target_asset=target_asset,
+                max_seconds_distance=max_seconds_distance,
+                same_day=True,
+            ) if row is not None
+        }
+        resolved: dict[tuple[Asset, Timestamp], Price | None] = {}
+
+        # Crypto prices are usually quoted in fiat. Group the reverse lookups by
+        # currency so implicit legs (e.g. KFEE's USD) also get the USD conversion path.
+        if not target_asset.is_fiat():
+            inverse: dict[Asset, list[tuple[Asset, Timestamp]]] = defaultdict(list)
+            fiats = {asset for asset in components if asset.is_fiat()}
+            for asset, ts in pairs:
+                if asset in fiats and (asset, ts) not in cached:
+                    inverse[asset].append((target_asset, ts))
+
+            for fiat, requests in inverse.items():
+                for quote in PriceHistorian.get_cached_prices(
+                        assets_timestamp=requests,
+                        target_asset=fiat,
+                        max_seconds_distance=max_seconds_distance,
+                        same_day=True,
+                ):
+                    if quote is not None and quote.price > ZERO:
+                        resolved[fiat, quote.timestamp] = Price(ONE / quote.price)
+
+        def resolve(asset: Asset, ts: Timestamp) -> Price | None:
+            if asset == target_asset:
+                return Price(ONE)
+            if (key := (asset, ts)) in resolved:
+                return resolved[key]
+
+            # Keep a direct quote as fallback for incomplete or cyclic compositions.
+            direct = cached.get(key)
+            resolved[key] = direct.price if direct is not None else None
+            if direct is not None and direct.source == HistoricalPriceOracle.MANUAL:
+                return direct.price
+
+            if key in positions and not positions[key]:
+                resolved[key] = ZERO_PRICE
+            elif legs := positions.get(key, components[asset]):
+                total = ZERO
+                for base, weight in legs:
+                    if (value := resolve(base, ts)) is None:
+                        return resolved[key]  # never report a partial sum
+                    total += value * weight
+                resolved[key] = Price(total)
+            return resolved[key]
+
+        return {
+            (asset, ts): price for asset, ts in assets_timestamp
+            if (price := resolve(asset, ts)) is not None
+        }
 
     @staticmethod
     def query_multiple_prices(
@@ -806,34 +919,52 @@ class PriceHistorian:
             to_asset: Asset,
             timestamp: Timestamp,
     ) -> Price | None:
-        """Return the uniswap position value at the given timestamp. Works both with V2 and V3.
+        """Value Uniswap V2, V3 and Slipstream at the requested block.
 
-        Note: This function should only be called for a Uniswap liquidity token.
-
-        Returns None if the pool or position can't be read, and ZERO_PRICE for a V3
-        position that reverts, such as a burned one.
-
-        May raise:
-            RemoteError: If get_blocknumber_by_time or a contract call failed, with the
-            cause it failed for
-            NoPriceForGivenTimestamp if we can't find a price for the asset in the given timestamp
+        Daily balances are closing balances. Read the corresponding closing block but
+        price its underlying amounts at the same UTC day key as all other assets.
         """
+        def price(asset: Asset) -> Price:
+            return PriceHistorian.query_historical_price(asset, to_asset, timestamp)
+
+        block_ts = timestamp
+        closing_prices = None
+        if (end := DAILY_POSITION_END.get()) is not None:
+            timestamp = timestamp_to_daystart_timestamp(timestamp)
+            block_ts = min(Timestamp(timestamp + DAY_IN_SECONDS - 1), end)
+            closing_prices = DailyPositionPrices(price)
+
         evm_inquirer = Inquirer.get_evm_manager(chain_id=pool_token.chain_id).node_inquirer
-        block_number = evm_inquirer.get_blocknumber_by_time(timestamp)
+        block_number = evm_inquirer.get_blocknumber_by_time(block_ts)
         if pool_token.protocol == CPT_UNISWAP_V2:
-            if (pool_price := query_lp_price_from_uniswaplike_pool_contract(
+            result = query_lp_price_from_uniswaplike_pool_contract(
                 evm_inquirer=evm_inquirer,
                 token=pool_token,
-                price_func=lambda asset: PriceHistorian.query_historical_price(asset, to_asset, timestamp),  # noqa: E501
+                price_func=closing_prices or price,
                 block_identifier=block_number,
-            )) is not None:
-                return Price(pool_token_amount * pool_price)
+            )
+            if result is not None:
+                result = Price(pool_token_amount * result)
+        elif _is_slipstream_position(pool_token):
+            try:
+                result = query_slipstream_position_price(
+                    token=pool_token,
+                    evm_inquirer=evm_inquirer,
+                    block_identifier=block_number,
+                    price_func=closing_prices or price,
+                )
+            except DefiPoolError as e:
+                log.error('Failed to value Slipstream position', token=pool_token, error=str(e))
+                return None
+        else:
+            result = query_uniswap_v3_position_price(
+                token=pool_token,
+                evm_inquirer=evm_inquirer,
+                block_identifier=block_number,
+                price_func=closing_prices or price,
+            )
 
-            return None
+        if result is not None and closing_prices is not None:
+            save_position_amounts(pool_token, block_ts, closing_prices.amounts)
 
-        return query_uniswap_v3_position_price(
-            token=pool_token,
-            evm_inquirer=evm_inquirer,
-            block_identifier=block_number,
-            price_func=lambda asset: PriceHistorian.query_historical_price(asset, to_asset, timestamp),  # noqa: E501
-        )
+        return result

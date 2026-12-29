@@ -213,6 +213,9 @@ def test_cached_conversion_uses_eligible_usd_price(
     assert PriceHistorian.get_cached_prices(query, A_EUR, 60) == [
         HistoricalPrice(A_ETH, A_EUR, source, ts, Price(FVal(90))),
     ]
+    assert PriceHistorian.get_cached_prices(query, A_EUR, 60, same_day=True) == [
+        HistoricalPrice(A_ETH, A_EUR, source, ts, Price(FVal(90))) if offset >= 0 else None,
+    ]
     if offset != 0:
         assert PriceHistorian.get_cached_prices(query, A_EUR, 59) == [None]
 

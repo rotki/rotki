@@ -94,6 +94,21 @@ def _price(asset: Asset) -> Price:
     return Price(FVal({A_USDC: 2, A_WETH: 7}[asset]))
 
 
+def _liquidity_price(ethereum_inquirer: EthereumInquirer) -> Price:
+    return get_position_price_from_state(
+        ethereum_inquirer, _position(owed0=0, owed1=0), SLOT0, _price,
+    )
+
+
+@pytest.mark.parametrize('ethereum_manager_connect_at_start', [()])
+def test_slipstream_owed_tokens(ethereum_inquirer: EthereumInquirer) -> None:
+    """The manager still holds two USDC and three WETH until the owner collects them."""
+    assert get_position_price_from_state(ethereum_inquirer, _position(0), SLOT0, _price) == 25
+    assert get_position_price_from_state(
+        ethereum_inquirer, _position(), SLOT0, _price,
+    ) == _liquidity_price(ethereum_inquirer) + 25
+
+
 @pytest.mark.parametrize(('tick', 'lower_growth', 'upper_growth', 'expected'), [
     (-11, 8, 2, 5),  # below
     (-10, 3, 2, 14),  # lower inclusive
@@ -141,9 +156,7 @@ def test_position_price_and_rpc_count(
         else:
             result = get_uniswap_v3_position_price(ethereum_inquirer, _token(), price)
 
-    # The shared Slipstream path still values only liquidity, ignoring all V3-specific fields.
-    active = get_position_price_from_state(ethereum_inquirer, position, SLOT0, _price)
-    assert result == active + FVal('27.000000000014')
+    assert result == _liquidity_price(ethereum_inquirer) + FVal('27.000000000014')
     assert price.call_args_list == [call(A_USDC), call(A_WETH)]
     assert manager.call_count == pool.call_count == 1
     assert manager.call_args.kwargs['method_name'] == 'positions'
@@ -184,7 +197,7 @@ def test_position_before_multicall(arbitrum_one_inquirer: ArbitrumOneInquirer) -
 
     multicall.assert_not_called()
     assert result == get_position_price_from_state(
-        arbitrum_one_inquirer, position, SLOT0, price,
+        arbitrum_one_inquirer, (*position[:10], 0, 0), SLOT0, price,
     ) + FVal('27.000000000014')
     assert all(c.kwargs['block_identifier'] == block for c in read.call_args_list)
     assert [(c.kwargs['method_name'], c.kwargs['arguments']) for c in read.call_args_list] == [
@@ -234,7 +247,7 @@ def test_split_oversized_pool_reads(ethereum_inquirer: EthereumInquirer) -> None
     ):
         prices = get_uniswap_v3_position_prices(ethereum_inquirer, tokens, _price)
 
-    liquidity = get_position_price_from_state(ethereum_inquirer, _position(), SLOT0, _price)
+    liquidity = _liquidity_price(ethereum_inquirer)
     assert prices == {
         tokens[0]: liquidity + FVal('23.000000000014'),
         tokens[1]: liquidity + 25,
@@ -269,7 +282,7 @@ def test_partial_pool_read(ethereum_inquirer: EthereumInquirer, failure: str) ->
             _position(), *([SLOT0] if error is not None else []), _position(),
         ]) as manager,
     ):
-        active = get_position_price_from_state(ethereum_inquirer, _position(), SLOT0, _price)
+        active = _liquidity_price(ethereum_inquirer)
         assert get_uniswap_v3_position_price(
             ethereum_inquirer, _token(), _price,
         ) == active + 25

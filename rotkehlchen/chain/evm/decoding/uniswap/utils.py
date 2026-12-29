@@ -17,6 +17,7 @@ from rotkehlchen.chain.evm.decoding.structures import (
 )
 from rotkehlchen.chain.evm.decoding.uniswap.constants import CPT_UNISWAP_V2, CPT_UNISWAP_V3
 from rotkehlchen.chain.evm.decoding.uniswap.v4.constants import V4_SWAP_TOPIC
+from rotkehlchen.chain.evm.utils import DailyPositionPrices
 from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.constants.prices import ZERO_PRICE
 from rotkehlchen.constants.resolver import evm_address_to_identifier, tokenid_to_collectible_id
@@ -200,6 +201,7 @@ def get_position_price_from_underlying(
     for either current or historical prices. With require_complete, raise DefiPoolError
     if an underlying amount cannot be valued.
     """
+    require_complete = require_complete or isinstance(price_func, DailyPositionPrices)
     tick_sqrt = calculate_sqrt_price(max(min(tick, tick_upper), tick_lower))
     tick_lower_sqrt = calculate_sqrt_price(tick_lower)
     tick_upper_sqrt = calculate_sqrt_price(tick_upper)
@@ -241,11 +243,6 @@ def get_position_price_from_underlying(
                 continue
             return ZERO_PRICE
 
-        if (asset_price := price_func(underlying_asset)) == ZERO_PRICE:
-            if require_complete:
-                raise DefiPoolError(f'Missing price for {underlying_asset}')
-            continue
-
         amount = calculate_amount(
             tick_sqrt=tick_sqrt,
             tick_lower_sqrt=tick_lower_sqrt,
@@ -256,7 +253,13 @@ def get_position_price_from_underlying(
         )
         if claimable_raw is not None and claimable_raw[idx] != 0:
             amount += token_normalized_value_decimals(claimable_raw[idx], decimals)
-        position_price += amount * asset_price
+        if isinstance(price_func, DailyPositionPrices):
+            position_price += price_func.value(underlying_asset, amount)
+        elif (asset_price := price_func(underlying_asset)) == ZERO_PRICE:
+            if require_complete:
+                raise DefiPoolError(f'Missing price for {underlying_asset}')
+        else:
+            position_price += amount * asset_price
 
     return Price(position_price)
 
@@ -277,6 +280,7 @@ def get_position_price_from_state(
         tick_lower=position[5],
         tick_upper=position[6],
         liquidity=position[7],
+        claimable_raw=(position[10], position[11]),
         tick=slot_0[1],
         price_func=price_func,
     )

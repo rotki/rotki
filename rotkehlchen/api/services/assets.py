@@ -716,19 +716,28 @@ class AssetsService:
             assets_timestamp: list[tuple[Asset, Timestamp]],
             target_asset: Asset,
             only_cache_period: int | None = None,
+            same_day: bool = False,
     ) -> ApiResult:
         if only_cache_period is not None:
             result: dict[str, Any] = {
                 'assets': defaultdict(lambda: defaultdict(lambda: ZERO_PRICE)),
                 'target_asset': target_asset.identifier,
             }
-            for price_result in PriceHistorian.get_cached_prices(
-                assets_timestamp=assets_timestamp,
-                target_asset=target_asset,
-                max_seconds_distance=only_cache_period,
-            ):
-                if price_result is not None:
-                    result['assets'][price_result.from_asset.identifier][price_result.timestamp] = str(price_result.price)  # noqa: E501
+            if same_day:
+                for (asset, ts), price in PriceHistorian.get_cached_daily_prices(
+                    assets_timestamp=assets_timestamp,
+                    target_asset=target_asset,
+                    max_seconds_distance=only_cache_period,
+                ).items():
+                    result['assets'][asset.identifier][ts] = str(price)
+            else:
+                for price_result in PriceHistorian.get_cached_prices(
+                    assets_timestamp=assets_timestamp,
+                    target_asset=target_asset,
+                    max_seconds_distance=only_cache_period,
+                ):
+                    if price_result is not None:
+                        result['assets'][price_result.from_asset.identifier][price_result.timestamp] = str(price_result.price)  # noqa: E501
 
             return OkResult(result)
 
