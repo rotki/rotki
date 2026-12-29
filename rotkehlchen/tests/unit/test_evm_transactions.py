@@ -683,6 +683,55 @@ def test_sync_repairs_malformed_stored_gas(
         assert (stored.gas_used, stored.gas_price) == (1, 1)
 
 
+@pytest.mark.parametrize('replace_parent', [True, False])
+def test_sync_parent_replaced_during_receipt_lookup(
+        database: DBHandler,
+        ethereum_manager: EthereumManager,
+        replace_parent: bool,
+) -> None:
+    transactions = ethereum_manager.transactions
+    address = make_evm_address()
+    tx = replace(make_ethereum_transaction(), to_address=None)
+    other = replace(make_ethereum_transaction(), to_address=None)
+    with database.user_write() as cursor:
+        # Keep a later row so the replacement cannot reuse the original identifier.
+        transactions.dbevmtx.add_transactions(cursor, [tx, other], None)
+
+    rotki = MagicMock()
+    rotki.data.db = database
+    rotki.chains_aggregator.get_chain_manager.return_value = ethereum_manager
+    inquirer = ethereum_manager.node_inquirer
+    target = tx if replace_parent else other
+
+    def repull(tx_hashes: list[EVMTxHash]) -> list[dict[str, Any]]:
+        TransactionsService(rotki)._decode_given_evm_tx(
+            SupportedBlockchain.ETHEREUM, target.tx_hash, delete_custom=False,
+        )
+        return [_make_receipt_data(tx.tx_hash) | {'gasUsed': 2}]
+
+    with (
+        patch.object(inquirer, 'get_transaction_receipts', side_effect=repull) as fetch,
+        patch.object(
+            inquirer, 'get_transaction_by_hash',
+            return_value=(target, _make_receipt_data(target.tx_hash)),
+        ),
+        patch.object(TransactionsService, '_services_without_credentials', return_value=set()),
+        patch.object(ethereum_manager.transactions_decoder, 'decode_and_get_transaction_hashes', return_value=[]),  # noqa: E501
+    ):
+        if replace_parent:
+            with pytest.raises(RemoteError) as error:
+                transactions._batch_ensure_evm_txns_in_db([tx.tx_hash], address)
+            assert error.value.cause == FailureCause.CONFLICT
+        transactions._batch_ensure_evm_txns_in_db([tx.tx_hash], address)
+        fetch.assert_called_once_with(tx_hashes=[tx.tx_hash])
+
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT t.gas_used FROM evm_transactions t JOIN evmtx_address_mappings m '
+            'ON t.identifier=m.tx_id WHERE t.tx_hash=? AND m.address=?', (tx.tx_hash, address),
+        ).fetchone() == (('1',) if replace_parent else ('2',))
+
+
 def test_sync_parent_purged_during_receipt_lookup(
         database: DBHandler,
         ethereum_manager: EthereumManager,

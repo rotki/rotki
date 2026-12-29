@@ -426,7 +426,8 @@ class EvmTransactions(ABC):  # noqa: B024
         if len(unique_hashes) == 0:
             return timestamps, []
 
-        generation = self.database.evm_transaction_purge_generation
+        purge_generation = self.database.evm_transaction_purge_generation
+        generation = self.database.evm_transaction_generation
         chain_id_db = self.evm_inquirer.chain_id.serialize_for_db()
         unmapped_tx_data: dict[EVMTxHash, tuple[int, bool]] = {}
         pending: dict[EVMTxHash, _StoredParent] = {}
@@ -512,11 +513,28 @@ class EvmTransactions(ABC):  # noqa: B024
             return timestamps, newly_inserted
 
         with self.database.user_write() as write_cursor:
-            if generation != self.database.evm_transaction_purge_generation:
+            if purge_generation != self.database.evm_transaction_purge_generation:
                 raise RemoteError(
                     f'Transactions purged during {self.evm_inquirer.chain_name} sync',
                     cause=FailureCause.CONFLICT,
                 )
+
+            if generation != self.database.evm_transaction_generation:
+                # A manual re-pull deletes and reinserts a parent without purging the
+                # chain. Only retry if a row ID we are about to use actually changed.
+                expected = {h: parent.tx_id for h, parent in pending.items()}
+                expected.update((h, row[0]) for h, row in unmapped_tx_data.items())
+                for chunk, placeholders in get_query_chunks(list(expected)):
+                    current = dict(write_cursor.execute(
+                        f'SELECT tx_hash, identifier FROM evm_transactions '
+                        f'WHERE chain_id=? AND tx_hash IN ({placeholders})',
+                        (chain_id_db, *chunk),
+                    ))
+                    if any(current.get(h) != expected[h] for h in chunk):
+                        raise RemoteError(
+                            f'Transactions replaced during {self.evm_inquirer.chain_name} sync',
+                            cause=FailureCause.CONFLICT,
+                        )
 
             if new_txs:
                 newly_inserted = self.dbevmtx.add_transactions(
