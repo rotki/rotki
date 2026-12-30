@@ -1,10 +1,13 @@
 """Map history buckets to the same acquisition pools for materialization and report queries."""
 from typing import TYPE_CHECKING, Final
 
+from rotkehlchen.accounting.cost_basis.claims import CLAIM_PREFIX
 from rotkehlchen.chain.bitcoin.bch.utils import (
     force_address_to_legacy_address,
     legacy_to_cash_address,
 )
+from rotkehlchen.chain.ethereum.modules.eigenlayer.constants import CPT_EIGENLAYER
+from rotkehlchen.chain.evm.decoding.extrafi.constants import CPT_EXTRAFI
 from rotkehlchen.locations.constants import LOCATION_BITCOIN_CASH
 from rotkehlchen.tasks.historical_balances import HYPERCORE_BUCKET_PROTOCOL, Bucket
 
@@ -15,6 +18,36 @@ ASSET_MOVEMENT_TRANSIT_LOCATION: Final = 'asset_movement_match'
 BASIS_TRANSFER_TRANSIT_LOCATION: Final = 'basis_transfer'
 _GLOBAL_LOCATION: Final = ''
 _WALLET_PROTOCOLS: Final = (None, HYPERCORE_BUCKET_PROTOCOL)
+_CLAIM_PREFIXES: Final = (CLAIM_PREFIX, f'{CPT_EIGENLAYER}:delayed:', f'{CPT_EXTRAFI}:')
+
+
+def is_shared_property(bucket: Bucket) -> bool:
+    """Distinct reserve claims and delayed withdrawal requests carry their own basis."""
+    return (
+        bucket.location not in (
+            ASSET_MOVEMENT_TRANSIT_LOCATION, BASIS_TRANSFER_TRANSIT_LOCATION,
+        ) and
+        bucket.protocol not in (CPT_EIGENLAYER, CPT_EXTRAFI) and
+        (bucket.protocol is None or not bucket.protocol.startswith(_CLAIM_PREFIXES))
+    )
+
+
+def owner_pool(bucket: Bucket) -> Bucket:
+    """Group shared property under its asset for the report's upstream price lookup."""
+    if is_shared_property(bucket):
+        return Bucket(_GLOBAL_LOCATION, None, None, bucket.asset)
+    return bucket
+
+
+def owner_pool_filter(pool: Bucket) -> tuple[str, tuple[str | None, ...]]:
+    """Internal reserve/queue names are written on public rows under the protocol name."""
+    if not is_shared_property(pool):
+        return pool_filter(pool)
+
+    return (
+        'asset = ? AND (protocol IS NULL OR (protocol NOT IN (?, ?) AND protocol NOT GLOB ?))',
+        (pool.asset, CPT_EIGENLAYER, CPT_EXTRAFI, f'{CLAIM_PREFIX}*'),
+    )
 
 
 def wallet_pool(bucket: Bucket) -> Bucket:

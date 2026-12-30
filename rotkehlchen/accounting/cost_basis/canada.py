@@ -12,7 +12,6 @@ from operator import attrgetter
 from typing import TYPE_CHECKING, Any, Final, Literal
 from zoneinfo import ZoneInfo
 
-from rotkehlchen.accounting.cost_basis.claims import CLAIM_PREFIX, ReceiptClaims
 from rotkehlchen.accounting.cost_basis.eth2 import ValidatorPrincipal, validator_eth2_bucket
 from rotkehlchen.accounting.cost_basis.lots import (
     ACB_POOL_DEPLETED,
@@ -23,15 +22,9 @@ from rotkehlchen.accounting.cost_basis.lots import (
     SharedAverageCost,
     is_undated_transfer,
 )
-from rotkehlchen.accounting.cost_basis.pools import (
-    ASSET_MOVEMENT_TRANSIT_LOCATION,
-    BASIS_TRANSFER_TRANSIT_LOCATION,
-    pool_filter,
-)
-from rotkehlchen.chain.ethereum.modules.eigenlayer.constants import CPT_EIGENLAYER
+from rotkehlchen.accounting.cost_basis.pools import is_shared_property
 from rotkehlchen.chain.ethereum.modules.eth2.constants import UNKNOWN_VALIDATOR_INDEX
 from rotkehlchen.chain.ethereum.modules.eth2.structures import ValidatorType
-from rotkehlchen.chain.evm.decoding.extrafi.constants import CPT_EXTRAFI
 from rotkehlchen.constants import DAY_IN_SECONDS, ZERO
 from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.fval import FVal
@@ -58,6 +51,7 @@ from rotkehlchen.types import TimestampMS
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
+    from rotkehlchen.accounting.cost_basis.claims import ReceiptClaims
     from rotkehlchen.accounting.cost_basis.lots import BucketLots
     from rotkehlchen.accounting.cost_basis.matched_transfers import MatchedTransferState
     from rotkehlchen.accounting.cost_basis.price_impact import PnlPriceDependencies
@@ -76,34 +70,6 @@ _WINDOW: Final = 30
 _EPOCH_DAY: Final = date(1970, 1, 1).toordinal()
 _MS_PER_DAY: Final = DAY_IN_SECONDS * 1000
 _TIMEZONE: Final = 'America/Toronto'
-_CLAIM_PREFIXES: Final = (CLAIM_PREFIX, f'{CPT_EIGENLAYER}:delayed:', f'{CPT_EXTRAFI}:')
-
-
-def _shared_property(bucket: Bucket) -> bool:
-    """Distinct reserve claims and delayed withdrawal requests carry their own basis."""
-    return (
-        bucket.location not in (
-            ASSET_MOVEMENT_TRANSIT_LOCATION, BASIS_TRANSFER_TRANSIT_LOCATION,
-        ) and
-        bucket.protocol not in (CPT_EIGENLAYER, CPT_EXTRAFI) and
-        (bucket.protocol is None or not bucket.protocol.startswith(_CLAIM_PREFIXES))
-    )
-
-
-def canada_pool(bucket: Bucket) -> Bucket:
-    """Group shared property under its asset for the report's upstream price lookup."""
-    return Bucket('', None, None, bucket.asset) if _shared_property(bucket) else bucket
-
-
-def canada_pool_filter(pool: Bucket) -> tuple[str, tuple[str | None, ...]]:
-    """Internal reserve/queue names are written on public rows under the protocol name."""
-    if not _shared_property(pool):
-        return pool_filter(pool)
-
-    return (
-        'asset = ? AND (protocol IS NULL OR (protocol NOT IN (?, ?) AND protocol NOT GLOB ?))',
-        (pool.asset, CPT_EIGENLAYER, CPT_EXTRAFI, f'{CLAIM_PREFIX}*'),
-    )
 
 
 def _day(timestamp: int) -> int:
@@ -208,7 +174,7 @@ class CanadianPoolPrices:
             timestamp: int,
             lots_json: str | None,
     ) -> None:
-        if len(self._quotes) == 0 or not _shared_property(pool):
+        if len(self._quotes) == 0 or not is_shared_property(pool):
             return
 
         metadata = (
@@ -279,14 +245,14 @@ class CanadianACB:
 
     def _pool(self, bucket: Bucket) -> SharedAverageCost | None:
         """Keep protocol quantities and provenance separate while sharing the per-asset ACB."""
-        return self._pools[bucket.asset] if _shared_property(bucket) else None
+        return self._pools[bucket.asset] if is_shared_property(bucket) else None
 
     def quantity(self, asset: str) -> FVal:
         return self._pools[asset].amount
 
     def pool_quantity(self, bucket: Bucket) -> FVal:
         """A separate reserve can drain while the liquid asset still has a balance."""
-        if _shared_property(bucket):
+        if is_shared_property(bucket):
             return self.quantity(bucket.asset)
         return self.lots.amount_remaining(bucket)
 
@@ -406,7 +372,7 @@ class CanadianACB:
     ) -> None:
         """A newly identified receipt token becomes available without a second purchase."""
         day = _day(event.timestamp)
-        if _shared_property(source):
+        if is_shared_property(source):
             self._record(source.asset, day, -amount)
         self._record(destination.asset, day, amount)
 
@@ -561,7 +527,7 @@ class CanadianACB:
                 bucket, direction = directions[0]
                 if event_id in claims.repriced_returns:
                     move = projection.exchange(event, bucket)
-                    if _shared_property(move.source):
+                    if is_shared_property(move.source):
                         self._record(move.source.asset, day, -move.covered)
                 elif event_id in claims.exchanges:
                     destination = None
@@ -570,9 +536,9 @@ class CanadianACB:
                         if len(incoming) != 1 or (destination := incoming[0][0]) in blocked:
                             continue
                     move = projection.exchange(event, bucket, receipt, destination)
-                    if _shared_property(move.source):
+                    if is_shared_property(move.source):
                         self._record(move.source.asset, day, -move.covered)
-                    if receipt is None and _shared_property(move.destination):
+                    if receipt is None and is_shared_property(move.destination):
                         self._record(
                             move.destination.asset, day, event.amount,
                             event_id if move.interest > ZERO else None, move.interest,
@@ -596,7 +562,7 @@ class CanadianACB:
                 else:
                     outgoing, _ = projection.debit(event, bucket)
 
-            if len(directions) == 2 and all(_shared_property(bucket) for bucket, _ in directions):
+            if len(directions) == 2 and all(is_shared_property(b) for b, _ in directions):
                 (source, first), (destination, _) = directions
                 if first == EventDirection.IN:
                     source, destination = destination, source
@@ -616,7 +582,7 @@ class CanadianACB:
                     continue
 
             for bucket, direction in directions:
-                if not _shared_property(bucket):
+                if not is_shared_property(bucket):
                     continue
                 if direction == EventDirection.OUT:
                     self._record(bucket.asset, day, -outgoing)
@@ -638,7 +604,7 @@ class CanadianACB:
             trace_prices: bool,
     ) -> tuple[FVal, PoolPriceWindow | None]:
         """Return min(S, P, B) and which future receipts could increase it."""
-        if not (days := self._days.get(bucket.asset)) or not _shared_property(bucket):
+        if not (days := self._days.get(bucket.asset)) or not is_shared_property(bucket):
             return ZERO, None
 
         day = _day(timestamp)
@@ -713,7 +679,7 @@ class CanadianACB:
     ) -> _DeferredLoss | None:
         """A transfer can restore ownership even though it is not itself a purchase."""
         assert event.identifier is not None
-        if not _shared_property(bucket) or (held := self.quantity(bucket.asset)) == ZERO:
+        if not is_shared_property(bucket) or (held := self.quantity(bucket.asset)) == ZERO:
             return None
         if purchased > ZERO and not is_undated_transfer(event.event_type, event.event_subtype):
             if held == purchased:
