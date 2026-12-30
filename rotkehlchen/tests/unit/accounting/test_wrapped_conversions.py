@@ -5,7 +5,7 @@ from unittest.mock import patch
 import pytest
 
 from rotkehlchen.accounting.cost_basis.rules import CostBasisRules
-from rotkehlchen.assets.asset import UnderlyingToken
+from rotkehlchen.assets.asset import Asset, UnderlyingToken
 from rotkehlchen.assets.receipt_tokens import BALANCE_ACCRUING_PROTOCOLS
 from rotkehlchen.assets.utils import get_or_create_evm_token
 from rotkehlchen.chain.evm.accounting.structures import TxAccountingTreatment
@@ -14,7 +14,7 @@ from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V2
 from rotkehlchen.chain.evm.decoding.curve.constants import CPT_CURVE
 from rotkehlchen.chain.evm.decoding.weth.constants import CPT_WETH
 from rotkehlchen.constants import ONE
-from rotkehlchen.constants.assets import A_3CRV, A_DAI, A_ETH, A_EUR, A_USDC, A_WETH
+from rotkehlchen.constants.assets import A_3CRV, A_DAI, A_ETH, A_EUR, A_STETH, A_USDC, A_WETH
 from rotkehlchen.db.updates import RotkiDataUpdater
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.data_issues.constants import IssueKind
@@ -335,3 +335,39 @@ def test_independent_principal(
         database.wipe_cost_basis(cursor)
     run_cost_basis(database, price_map=prices)
     assert _rows(database) == expected
+
+
+@pytest.mark.usefixtures('published_rules')
+@pytest.mark.parametrize('method', list(CostBasisMethod))
+@pytest.mark.parametrize('contract_known', [True, False])
+def test_supply_without_underlying(
+        database: DBHandler,
+        method: CostBasisMethod,
+        contract_known: bool,
+) -> None:
+    """A plain aSTETH mint is evidence against an implicit claim, even without metadata."""
+    token = Asset('eip155:1/erc20:0x1982b2F5814301d4e9a8b0201555376e62F82428')
+    deposit, mint = reserve_events(FEBRUARY, supply=True, asset=A_STETH, token_asset=token)
+    deposit.address = token.resolve_to_evm_token().evm_address if contract_known else None
+    mint.event_subtype = HistoryEventSubType.NONE
+    mint.counterparty = None
+    mint.address = ZERO_ADDRESS
+    prices = {(A_STETH, FEBRUARY): 125, (token, FEBRUARY): 125}
+    _, purchase, payment, receipt = run_cost_basis(database, [
+        *make_swap_events(JANUARY, spend=(A_EUR, '100'), receive=(A_STETH, '1')),
+        deposit, mint,
+    ], prices, method=method, main_currency=A_EUR)
+    rows = _rows_by_id(database, 'lot_created_id, basis_source, basis_per_unit')
+    if not contract_known:
+        issues = DataIssuesManager(database).list_issues(
+            DataIssueFilters(kind=IssueKind.INCOMPLETE_SWAP),
+        )
+        assert len(issues) == 1 and issues[0].payload['event_identifiers'] == [payment, receipt]
+        assert payment not in rows and receipt not in rows
+        return
+
+    assert rows[receipt] == (str(purchase), 'transfer_in', '100')
+    sale, _ = run_cost_basis(database, make_swap_events(
+        AUGUST, spend=(token, '1'), receive=(A_EUR, '200'),
+    ), prices)
+    assert _spend_row(database, str(sale))[1] == 100

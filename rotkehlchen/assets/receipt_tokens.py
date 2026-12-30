@@ -19,7 +19,8 @@ BALANCE_ACCRUING_PROTOCOLS: Final[dict[str, dict[str, tuple[ChecksumEvmAddress, 
 
 class ReceiptToken(NamedTuple):
     protocol: str
-    underlying: str
+    address: ChecksumEvmAddress
+    underlying: str | None
 
     @classmethod
     def resolve(cls, identifier: str) -> ReceiptToken | None:
@@ -34,8 +35,12 @@ class ReceiptToken(NamedTuple):
         if (
             token.protocol is None or token.protocol not in BALANCE_ACCRUING_PROTOCOLS or
             is_liability_token(token.protocol, token.symbol) or
-            not token.underlying_tokens or len(token.underlying_tokens) != 1
+            len(token.underlying_tokens) > 1
         ):
             return None
 
-        return cls(token.protocol, token.underlying_tokens[0].get_identifier(token.chain_id))
+        return cls(
+            token.protocol, token.evm_address,
+            token.underlying_tokens[0].get_identifier(token.chain_id)
+            if token.underlying_tokens else None,
+        )

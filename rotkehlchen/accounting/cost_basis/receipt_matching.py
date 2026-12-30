@@ -20,9 +20,14 @@ if TYPE_CHECKING:
     from rotkehlchen.accounting.cost_basis.rules import CostBasisRules
     from rotkehlchen.fval import FVal
     from rotkehlchen.history.events.structures.base import HistoryBaseEntry
-    from rotkehlchen.types import EVMTxHash, TimestampMS
+    from rotkehlchen.types import ChecksumEvmAddress, EVMTxHash, TimestampMS
 
+    type _Mint = tuple[EVMTxHash, TimestampMS, str, str, FVal]
     type _Supply = tuple[EVMTxHash, TimestampMS, Bucket, FVal]
+
+
+def _mint_identity(event: EvmEvent, protocol: str) -> _Mint:
+    return event.tx_ref, event.timestamp, event.location, protocol, event.amount
 
 
 def claim_reserve(event: HistoryBaseEntry, bucket: Bucket | None = None) -> Bucket:
@@ -48,10 +53,13 @@ class ReceiptTokenMatcher:
         self.supply_mints: dict[int, int] = {}
         self._early_mints: dict[int, int] = {}
 
+    def _token(self, asset: str) -> ReceiptToken | None:
+        if asset not in self._tokens:
+            self._tokens[asset] = ReceiptToken.resolve(asset)
+        return self._tokens[asset]
+
     def token_reserve(self, bucket: Bucket) -> Bucket | None:
-        if bucket.asset not in self._tokens:
-            self._tokens[bucket.asset] = ReceiptToken.resolve(bucket.asset)
-        if (token := self._tokens[bucket.asset]) is None:
+        if (token := self._token(bucket.asset)) is None or token.underlying is None:
             return None
         return bucket._replace(protocol=token.protocol, asset=token.underlying)
 
@@ -105,11 +113,13 @@ class ReceiptTokenMatcher:
         a visible mint separately from legs with conflicting assignments.
         """
         supplies: dict[_Supply, dict[str, deque[int]]] = {}
+        contracts: dict[_Mint, dict[ChecksumEvmAddress | None, set[_Supply]]] = {}
         for event in group:
             if (
                 event.event_subtype != HistoryEventSubType.DEPOSIT_FOR_WRAPPED or
                 event.event_type != HistoryEventType.DEPOSIT or
                 not isinstance(event, EvmEvent) or
+                event.counterparty is None or
                 event.counterparty not in BALANCE_ACCRUING_PROTOCOLS or
                 not event.location_label or event.amount <= ZERO or event.identifier is None or
                 event.identifier in reserved
@@ -117,11 +127,15 @@ class ReceiptTokenMatcher:
                 continue
             reserve = claim_reserve(event)
             key = (event.tx_ref, event.timestamp, reserve, event.amount)
+            identity = _mint_identity(event, event.counterparty)
+            contracts.setdefault(identity, {}).setdefault(event.address, set()).add(key)
             deposits = supplies.setdefault(key, {})
             deposits.setdefault(event.location_label, deque()).append(event.identifier)
 
         if len(supplies) == 0:
             return set(), []
+        conflicts: set[_Supply] = set()
+        ambiguous: set[int] = set()
         mints: dict[_Supply, list[tuple[int, str, bool]]] = {}
         for event in group:
             if (
@@ -139,22 +153,35 @@ class ReceiptTokenMatcher:
                 event.address != ZERO_ADDRESS or event.counterparty is not None
             ):
                 continue
-            if (mint_reserve := self._token_leg(event)) is None or (
-                tagged and mint_reserve.protocol != event.counterparty
+            if (token := self._token(event.asset.identifier)) is None or (
+                tagged and token.protocol != event.counterparty
             ):
                 continue
-            key = (event.tx_ref, event.timestamp, mint_reserve, event.amount)
+            if token.underlying is None:
+                # The decoder can leave a zero-address mint untagged when the reserve is
+                # missing. Only a deposit to this token contract proves the local pairing.
+                identity = _mint_identity(event, token.protocol)
+                if (addresses := contracts.get(identity)) is None:
+                    continue
+                if len(proven := addresses.get(token.address, set())) != 1:
+                    ambiguous.add(event.identifier)
+                    for keys in addresses.values():
+                        conflicts.update(keys)
+                    continue
+                key = next(iter(proven))
+            else:
+                reserve = Bucket(event.location, None, token.protocol, token.underlying)
+                key = (event.tx_ref, event.timestamp, reserve, event.amount)
             mints.setdefault(key, []).append((event.identifier, event.location_label, tagged))
 
         previous_matches = len(self.supply_mints)
         implicit: defaultdict[str | None, set[int]] = defaultdict(set)
-        ambiguous: set[int] = set()
         for key, by_wallet in supplies.items():
             candidates = mints.pop(key, [])
             tagged_ids = [identifier for identifier, _, tagged in candidates if tagged]
-            if len(tagged_ids) > sum(map(len, by_wallet.values())):
-                # A duplicate decoded mint cannot be treated as an independent purchase.
-                ambiguous.update(tagged_ids)
+            if key in conflicts or len(tagged_ids) > sum(map(len, by_wallet.values())):
+                # A conflicting mint cannot be treated as an independent purchase.
+                ambiguous.update(identifier for identifier, _, _ in candidates)
                 for deposit_ids in by_wallet.values():
                     ambiguous.update(deposit_ids)
                 continue
@@ -222,8 +249,8 @@ class ReceiptTokenMatcher:
                 )
             ):
                 mint = group[mint_idx]
-                reserve = self._token_leg(mint)
-                assert mint.identifier is not None and reserve is not None
+                reserve = claim_reserve(event)
+                assert mint.identifier is not None
                 if (
                     event.asset.identifier not in ignored_asset_ids and
                     mint.asset.identifier not in ignored_asset_ids and
