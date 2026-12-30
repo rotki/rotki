@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Final, Self
 import requests
 
 from tools.bench.mockserver import ChainState, MockExternalServices
+from tools.scenarios.deterministic import SCENARIO_NOW
 
 if TYPE_CHECKING:
     from types import TracebackType
@@ -69,7 +70,10 @@ class BackendRunner:
                     '--logfile', str(self.log_dir / 'rotki.log'),
                 ],
                 cwd=self.repo_root,
-                env=os.environ | {'ROTKI_BENCH_MOCK_URL': self.mock.url},
+                env=os.environ | {
+                    'ROTKI_BENCH_MOCK_URL': self.mock.url,
+                    'ROTKI_BENCH_NOW': str(SCENARIO_NOW),
+                },
                 stdout=stdout,
                 stderr=subprocess.STDOUT,
             )

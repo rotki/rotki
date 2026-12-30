@@ -23,7 +23,8 @@ EVENTS_PAGE_SIZE: Final = 50
 class Operation:
     name: str
     profiles: tuple[str, ...]  # profiles this operation runs on
-    run: Callable[[BackendRunner, dict[str, Any]], None]  # (backend, expected.json)
+    run: Callable[[BackendRunner, dict[str, Any]], Any]  # (backend, expected.json)
+    verify: Callable[[Any, dict[str, Any]], None] | None = None  # warmup response check
 
 
 def _history_events_p1(backend: BackendRunner, _expected: dict[str, Any]) -> None:
@@ -62,9 +63,22 @@ def _manual_balances(backend: BackendRunner, _expected: dict[str, Any]) -> None:
     backend.request('GET', '/balances/manual')
 
 
-def _netvalue_stats(backend: BackendRunner, _expected: dict[str, Any]) -> None:
+def _netvalue_stats(backend: BackendRunner, _expected: dict[str, Any]) -> Any:
     # reads the seeded timed_location_data snapshots
-    backend.request('GET', '/statistics/netvalue')
+    return backend.request('GET', '/statistics/netvalue')
+
+
+def _verify_netvalue_stats(result: dict[str, Any], expected: dict[str, Any]) -> None:
+    from tools.bench.runner import BenchError
+
+    expected_stats = expected['netvalue_stats']
+    actual = {'times': result.get('times'), 'data': result.get('data')}
+    if not expected_stats['times'] or actual != expected_stats:
+        raise BenchError(
+            f'GET /statistics/netvalue warmup returned {len(actual["times"] or [])} '
+            f'points, expected {len(expected_stats["times"])} seeded points from the '
+            'last 14 days',
+        )
 
 
 def _blockchain_balances_eth(backend: BackendRunner, _expected: dict[str, Any]) -> None:
@@ -111,9 +125,10 @@ OPERATIONS: Final = (
         run=_manual_balances,
     ),
     Operation(
-        name='netvalue_stats',
+        name='netvalue_stats_populated',
         profiles=('small', 'whale'),
         run=_netvalue_stats,
+        verify=_verify_netvalue_stats,
     ),
     Operation(
         name='blockchain_balances_eth',

@@ -54,6 +54,28 @@ def _never_update_protocol_cache(*_args: Any, **_kwargs: Any) -> bool:
 
 _eth_utils.should_update_protocol_cache = _never_update_protocol_cache
 
+if (bench_now := os.environ.get('ROTKI_BENCH_NOW')) is not None:
+    # Pin the clock the REST API sees to the seeded snapshot date so date-windowed
+    # endpoints (e.g. GET /statistics/netvalue) return the seeded data no matter
+    # when the benchmark runs. Production keeps using the real clock.
+    import datetime
+    from types import SimpleNamespace
+
+    import rotkehlchen.api.rest as rest_api
+
+    _frozen_now = datetime.datetime.fromtimestamp(int(bench_now), tz=datetime.UTC)
+
+    class _FrozenDatetime(datetime.datetime):
+        @classmethod
+        def now(cls, tz: datetime.tzinfo | None = None) -> _FrozenDatetime:
+            return _frozen_now if tz is None else _frozen_now.astimezone(tz)
+
+    rest_api.datetime = SimpleNamespace(
+        datetime=_FrozenDatetime,
+        UTC=datetime.UTC,
+        timedelta=datetime.timedelta,
+    )
+
 from rotkehlchen.__main__ import main
 
 main()

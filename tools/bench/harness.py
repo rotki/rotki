@@ -91,7 +91,8 @@ def run_block(
 
         operations = [op for op in OPERATIONS if profile in op.profiles]
         for operation in operations:  # warmup pass
-            operation.run(backend, expected)
+            if (result := operation.run(backend, expected)) is not None and operation.verify:
+                operation.verify(result, expected)
         for operation in operations:  # timed passes; min is the sample (see module docstring)
             passes = []
             for _ in range(OP_INNER_PASSES):
