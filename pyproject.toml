@@ -25,6 +25,7 @@ dependencies = [
     "rotki-pysqlcipher3==2026.12.1",
     "rotki-sqlite==2026.07.2",
     "requests==2.34.2",
+    "rpds-py==2026.9.1",  # persistent maps for incremental bridge accounting
     "bech32==1.2.0",
     "gql[requests]==4.4.0",
     "base58==2.1.1",  # Solana addresses and signatures

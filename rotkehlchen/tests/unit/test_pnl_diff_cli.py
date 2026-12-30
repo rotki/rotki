@@ -18,7 +18,16 @@ from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings
 from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V2
 from rotkehlchen.chain.evm.decoding.thegraph.constants import CPT_THEGRAPH
 from rotkehlchen.constants import ONE
-from rotkehlchen.constants.assets import A_CDAI, A_DAI, A_ETH, A_GRT, A_GRT_ARB, A_SOL, A_USD
+from rotkehlchen.constants.assets import (
+    A_CDAI,
+    A_DAI,
+    A_ETH,
+    A_EUR,
+    A_GRT,
+    A_GRT_ARB,
+    A_SOL,
+    A_USD,
+)
 from rotkehlchen.constants.misc import GLOBALDB_NAME, USERDB_NAME
 from rotkehlchen.db.accounting_rules import DBAccountingRules
 from rotkehlchen.db.cache import DBCacheStatic, mark_stale_from_ts
@@ -1099,6 +1108,38 @@ def test_unpriced_withdrawal_reward(
                     (second, asset.identifier, receipt, str(reward)),
                 ]
                 assert 'ambiguous_provisional_disposals' not in result.gaps
+
+
+def test_pnl_french_portfolio(database: DBHandler, tmp_path: Path) -> None:
+    """Compare replay against the effective portfolio settings without tracing FIFO rates."""
+    add_nontaxable_receive_rule(database)
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    with database.user_write() as cursor:
+        database.set_settings(cursor, ModifiableDBSettings(
+            main_currency=A_EUR.resolve_to_asset_with_oracles(),
+            cost_basis_method=CostBasisMethod.FRANCE,
+            wallet_based_cost_tracking=True, include_crypto2crypto=True,
+            auto_create_profit_events=False,
+        ))
+        DBHistoryEvents(database).add_history_events(cursor, [
+            evm_event(at=10, amount='2', event_type=HistoryEventType.RECEIVE),
+            evm_event(at=20, amount='1', event_type=HistoryEventType.SPEND),
+        ])
+    record_inputs(database, ts(0), ts(30), inputs := Result())
+    assert inputs.inputs['settings']['wallet_based_cost_tracking'] is False
+    assert inputs.inputs['settings']['include_crypto2crypto'] is False
+    prices = FrozenPrices(tmp_path / 'prices.json')
+    prices.quotes = {('ETH', 'EUR', ts(10)): '10', ('ETH', 'EUR', ts(20)): '30'}
+    with (
+        patch('rotkehlchen.tasks.cost_basis.PriceHistorian', return_value=prices),
+        patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', 1),
+        patch.object(history, '_unpriced_receipts') as trace_lots,
+    ):
+        for replay in (False, True):
+            history.run_history(database, ts(0), ts(30), result := Result(), replay=replay)
+            assert not result.failures
+            assert result.total == Pnl(FVal(20))
+        trace_lots.assert_not_called()
 
 
 @pytest.mark.parametrize('method', [

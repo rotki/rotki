@@ -190,8 +190,11 @@ def _price_asset_override(
     Only follow a confirmed migration. Re-decoding can reuse the same event ID for a
     different asset in the same transaction before the next cost basis pass.
     """
+    if bucket_asset == A_ETH2.identifier:
+        # A portfolio sale can require an ETH2 valuation on another asset's event.
+        return A_ETH.identifier
     if event_asset == A_ETH2.identifier:
-        return A_ETH.identifier if bucket_asset == A_ETH2.identifier else None
+        return None
     if event_asset == bucket_asset:
         return A_BTC.identifier if is_prefork_bch(location, event_asset, timestamp) else None
 
@@ -267,6 +270,39 @@ def _check_expected_state(issue: DataIssue, expected_state: IssueState | None) -
         )
 
 
+def switch_cost_basis_decisions(cursor: DBCursor) -> None:
+    """Swap user decisions when entering or leaving French portfolio accounting.
+
+    Wallet pooling can change the shortfall for the same event. Store the inactive
+    decision on the issue so deleting the event also removes it. SQLite reads the old
+    row for every assignment. Without a saved decision the issue reopens on rediscovery.
+    Restored manual decisions undergo the usual payload check.
+    """
+    decided = (
+        "state='dismissed' OR "
+        "(state='resolved' AND json_extract(payload_json, '$.resolution.manual')=1)"
+    )
+    cursor.execute(
+        f"""
+        UPDATE data_issues SET
+            other_cost_basis_decision=CASE WHEN {decided} THEN json_object(
+                'state', state, 'start', ts_start, 'end', ts_end,
+                'payload', payload_json, 'resolved_at', resolved_at
+            ) END,
+            state=COALESCE(json_extract(other_cost_basis_decision, '$.state'), 'resolved'),
+            ts_start=COALESCE(json_extract(other_cost_basis_decision, '$.start'), ts_start),
+            ts_end=COALESCE(json_extract(other_cost_basis_decision, '$.end'), ts_end),
+            payload_json=COALESCE(json_extract(other_cost_basis_decision, '$.payload'),
+                                  json_remove(payload_json, '$.resolution')),
+            resolved_at=CASE WHEN other_cost_basis_decision IS NULL THEN unixepoch()
+                             ELSE json_extract(other_cost_basis_decision, '$.resolved_at') END
+        WHERE kind IN ({','.join('?' * len(COST_BASIS_ISSUE_KINDS))})
+            AND (other_cost_basis_decision IS NOT NULL OR {decided})
+        """,
+        tuple(COST_BASIS_ISSUE_KINDS),
+    )
+
+
 def _is_manual_resolution(payload: Mapping[str, Any]) -> bool:
     """Whether `payload` carries a user-authored manual resolution."""
     resolution = payload.get('resolution')
@@ -338,11 +374,31 @@ def make_auto_remediation_attempt(
     return attempt
 
 
+class CostBasisMethodChanged(StaleHistoryError):
+    """The pass no longer owns the active set of cost basis decisions."""
+
+
 class DataIssuesManager:
     """Read and write data quality issues for the issues inbox."""
 
-    def __init__(self, database: DBHandler) -> None:
+    def __init__(self, database: DBHandler, *, track_cost_basis: bool = False) -> None:
         self.db = database
+        self._decision_revision: int | None = None
+        if track_cost_basis:
+            # Capture before reading settings. A pooled reader cannot see an uncommitted
+            # switch, so wait for an in-flight writer if a switch has already started.
+            self._decision_revision = database.cost_basis_decision_revision
+            if self._decision_revision != 0 and database.conn.transaction_lock.locked():
+                with database.conn.write_ctx():
+                    self._decision_revision = database.cost_basis_decision_revision
+
+    def check_cost_basis_method(self) -> None:
+        """Check under the write lock that the pass still owns the active decisions."""
+        if (
+            self._decision_revision is not None and
+            self._decision_revision != self.db.cost_basis_decision_revision
+        ):
+            raise CostBasisMethodChanged
 
     def write_issue(
             self,
@@ -398,6 +454,7 @@ class DataIssuesManager:
         created_at = ts_now()
         event_identifier = cast('int | None', payload.get('event_identifier'))
         with self.db.user_write() as write_cursor:
+            self.check_cost_basis_method()
             try:
                 write_cursor.execute(
                     DATA_ISSUE_INSERT_QUERY,
@@ -621,6 +678,7 @@ class DataIssuesManager:
 
         resolved_at = _resolved_at_for(IssueState.RESOLVED)
         with self.db.user_write() as write_cursor:
+            self.check_cost_basis_method()
             ids_to_resolve = [
                 issue_id
                 for (

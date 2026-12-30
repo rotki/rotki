@@ -11,8 +11,10 @@ import BucketAccount from '@/modules/history/balances/BucketAccount.vue';
 import { OverlayMode } from '@/modules/history/balances/use-accounting-overlay';
 import { COST_BASIS_FIAT_FORMAT } from '@/modules/history/cost-basis/cost-basis-helpers';
 import CostBasisBucketLabel from '@/modules/history/cost-basis/CostBasisBucketLabel.vue';
+import CostBasisPortfolioFigures from '@/modules/history/cost-basis/CostBasisPortfolioFigures.vue';
 import { holdingTermLabels } from '@/modules/history/cost-basis/holding-term';
 import { AVERAGE_COST_BASIS_METHOD, type CostBasisLot, type CostBasisSpend } from '@/modules/history/cost-basis/types';
+import { CostBasisMethod } from '@/modules/settings/types/user-settings';
 import { useSetting } from '@/modules/settings/use-setting';
 import DateDisplay from '@/modules/shell/components/display/DateDisplay.vue';
 import LocationIcon from '@/modules/shell/components/display/LocationIcon.vue';
@@ -32,6 +34,7 @@ const { t } = useI18n({ useScope: 'global' });
 const { getChainName } = useSupportedChains();
 const shouldShowAmount = useSetting('shouldShowAmount');
 
+const france = computed<boolean>(() => entry.method === CostBasisMethod.FRANCE);
 const isAverage = computed<boolean>(() => entry.method === AVERAGE_COST_BASIS_METHOD);
 
 /**
@@ -42,7 +45,10 @@ const isAverage = computed<boolean>(() => entry.method === AVERAGE_COST_BASIS_ME
  * lots. When several lots with different bases are consumed, or part of the spend has no lot,
  * the unit basis is the total cost value divided by the amount spent.
  */
-const basisPerUnit = computed<BigNumber>(() => {
+const basisPerUnit = computed<BigNumber | undefined>(() => {
+  if (entry.basisRemoved === null)
+    return undefined;
+
   const lotsAmount = entry.lots.reduce((sum, lot) => sum.plus(lot.amount), Zero);
   const totalAmount = amount ?? lotsAmount;
   if (totalAmount.isZero())
@@ -101,7 +107,14 @@ const lots = computed<{ lot: CostBasisLot; route?: RouteLocationRaw }[]>(() => e
       :protocol="entry.protocol"
     />
 
-    <dl class="grid grid-cols-[1fr_auto] items-baseline gap-y-1 text-sm tabular-nums [&>dd]:pl-4">
+    <CostBasisPortfolioFigures
+      v-if="france"
+      :entry="entry"
+    />
+    <dl
+      v-else-if="entry.basisRemoved && basisPerUnit"
+      class="grid grid-cols-[1fr_auto] items-baseline gap-y-1 text-sm tabular-nums [&>dd]:pl-4"
+    >
       <template v-if="entry.proceeds !== null">
         <dt class="text-rui-text-secondary">
           {{ t('cost_basis_overlay.proceeds') }}
@@ -168,7 +181,7 @@ const lots = computed<{ lot: CostBasisLot; route?: RouteLocationRaw }[]>(() => e
     </dl>
 
     <div
-      v-if="!isAverage"
+      v-if="!isAverage && !france"
       class="flex flex-col gap-1.5"
       data-testid="cost-basis-lots"
     >

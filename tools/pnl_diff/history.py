@@ -260,8 +260,10 @@ def run_history(
             (readiness['evaluated_through_ts'],),
         ).fetchone()[0])
         # A transfer retains the original lot ID even if the acquisition predates the report.
-        # ACB spreads the missing cost over the pool, so it cannot be attributed by lot ID.
-        trace_lots = report['method'] != CostBasisMethod.ACB.serialize()
+        # A pooled basis cannot be attributed to individual inventory lots.
+        trace_lots = report['method'] not in (
+            CostBasisMethod.ACB.serialize(), CostBasisMethod.FRANCE.serialize(),
+        )
         missing_receipts, shared_ids = _unpriced_receipts(cursor) if trace_lots else ({}, set())
         ambiguous: dict[tuple[int, str, int], None] = {}
         provisional: defaultdict[tuple[int, str, int], FVal] = defaultdict(FVal)

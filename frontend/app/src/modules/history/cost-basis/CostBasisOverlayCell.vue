@@ -81,6 +81,8 @@ const basisLabel = computed<string>(() => {
   switch (get(summary)?.kind) {
     case CostBasisSummaryKind.ACQUISITION:
       return t('cost_basis_overlay.labels.acquisition');
+    case CostBasisSummaryKind.DEFERRED:
+      return t('cost_basis_overlay.labels.deferred');
     case CostBasisSummaryKind.TRANSFER:
       return t('cost_basis_overlay.labels.transfer');
     default:
@@ -218,7 +220,9 @@ watch([enabled, registeredKey], ([isEnabled, key]) => {
           data-testid="cost-basis-basis"
         >
           <span class="text-xs text-rui-text-secondary">{{ basisLabel }}</span>
+          <span v-if="summary.basis === null && summary.kind !== CostBasisSummaryKind.DEFERRED">{{ t('cost_basis_overlay.unpriced') }}</span>
           <FiatDisplay
+            v-else-if="summary.basis"
             :value="summary.basis"
             :format="COST_BASIS_FIAT_FORMAT"
           />

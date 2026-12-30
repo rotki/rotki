@@ -216,6 +216,7 @@ from rotkehlchen.types import (
     BTCAddress,
     ChainID,
     ChecksumEvmAddress,
+    CostBasisMethod,
     EventMetricKey,
     ExchangeAuthCredentials,
     ExchangePurgeType,
@@ -334,6 +335,7 @@ class DBHandler:
             'treat_eth2_as_eth': (str_to_bool, DEFAULT_TREAT_ETH2_AS_ETH),
             'negative_balance_dust_threshold': (FVal, DEFAULT_NEGATIVE_BALANCE_DUST_THRESHOLD),
         }
+        self.cost_basis_decision_revision = 0
         self.conn: DBConnection = None  # type: ignore
         # Lock to make sure that 2 callers of get_or_create_evm_token do not go in at the same time
         self.get_or_create_token_lock = Semaphore()
@@ -1102,9 +1104,19 @@ class DBHandler:
             new_settings.lp_profit_calculation_method
         ):
             mark_lp_profit_stale(write_cursor)
+        if (previous_settings.cost_basis_method == CostBasisMethod.FRANCE) != (
+            new_settings.cost_basis_method == CostBasisMethod.FRANCE
+        ):
+            from rotkehlchen.history.data_issues.manager import switch_cost_basis_decisions
+
+            self.cost_basis_decision_revision += 1
+            switch_cost_basis_decisions(write_cursor)
         if any(
             getattr(previous_settings, name) != getattr(new_settings, name)
             for name in COST_BASIS_SETTINGS
+        ) or (
+            new_settings.cost_basis_method == CostBasisMethod.FRANCE and
+            previous_settings.historical_price_oracles != new_settings.historical_price_oracles
         ):
             self.wipe_cost_basis(write_cursor)
         CachedSettings().update_entries(settings)

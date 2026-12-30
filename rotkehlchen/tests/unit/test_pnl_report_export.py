@@ -23,6 +23,7 @@ from rotkehlchen.accounting.cost_basis.export import (
 )
 from rotkehlchen.accounting.cost_basis.pnl import (
     query_events_cost_basis,
+    query_realized_pnl,
     with_pnl_timestamp_bounds,
 )
 from rotkehlchen.accounting.cost_basis.report import (
@@ -30,6 +31,7 @@ from rotkehlchen.accounting.cost_basis.report import (
     _SUMMARY_COST_BASIS_COLUMNS,
     PnlExportFile,
     _build_cost_basis_rows_query,
+    query_pnl_report_open_issue_ids,
     query_pnl_report_summary,
 )
 from rotkehlchen.accounting.export.csv import CSVWriteError
@@ -185,6 +187,147 @@ def _export_and_parse(
         )
         for file_kind in files
     }
+
+
+def test_french_portfolio_export(database: DBHandler, tmp_path: Path) -> None:
+    """A two-lot disposal reconciles with the event and the effective rules in EUR."""
+    add_accounting_rule(
+        database, HistoryEventType.TRADE, HistoryEventSubType.SPEND,
+        accounting_treatment=TxAccountingTreatment.SWAP,
+    )
+    *_, sale, _, _ = run_cost_basis(
+        database, [
+            *make_swap_events(JAN_01_2024, spend=(A_EUR, '100'), receive=(A_ETH, '1')),
+            *make_swap_events(JAN_10_2024, spend=(A_EUR, '900'), receive=(A_ETH, '7')),
+            *make_swap_events(
+                MAR_20_2024, spend=(A_ETH, '3'), receive=(A_EUR, '450'), fee=(A_EUR, '10'),
+            ),
+        ], method=CostBasisMethod.FRANCE, main_currency=A_EUR, wallet_based_cost_tracking=True,
+        include_fees_in_cost_basis=False, include_crypto2crypto=True,
+    )
+    parsed = _export_and_parse(database, tmp_path, set(PnlExportFile))
+    _, (disposal,) = parsed[PnlExportFile.PNL_EVENTS]
+    assert disposal['event_id'] == str(sale)
+    assert disposal['proceeds_eur'] == '440'
+    assert disposal['cost_basis_eur'] == '375'
+    assert disposal['taxable_pnl_eur'] == '65'
+    _, lots = parsed[PnlExportFile.LOT_DISPOSALS]
+    assert [row['cost_basis_eur'] for row in lots] == ['125', '250']
+    assert all(row['method'] == 'france' and row['holding_days'] == '' for row in lots)
+    assert sum(FVal(row['taxable_pnl_eur']) for row in lots) == FVal(65)
+    _, rows = parsed[PnlExportFile.RULES_AND_SETTINGS]
+    settings = {row['key']: row['value'] for row in rows if row['section'] == 'setting'}
+    assert settings['cost_basis_method'] == 'france'
+    assert settings['wallet_based_cost_tracking'] == settings['include_crypto2crypto'] == 'false'
+    assert settings['include_fees_in_cost_basis'] == 'true'
+
+
+def test_french_filtered_report_includes_portfolio_issues(
+        database: DBHandler,
+        tmp_path: Path,
+) -> None:
+    """Uncovered BTC from another wallet affects the capital available for a later ETH sale."""
+    add_accounting_rule(
+        database, HistoryEventType.TRADE, HistoryEventSubType.SPEND,
+        accounting_treatment=TxAccountingTreatment.SWAP,
+    )
+    ids = run_cost_basis(database, [
+        *make_swap_events(JAN_01_2024, spend=(A_EUR, '1000'), receive=(A_ETH, '2')),
+        *make_swap_events(
+            FEB_15_2024, spend=(A_BTC, '1'), receive=(A_EUR, '500'), location_label=TEST_ADDR2,
+        ),
+        *make_swap_events(MAR_20_2024, spend=(A_ETH, '2'), receive=(A_EUR, '800')),
+        *make_swap_events(JUN_01_2024, spend=(A_BTC, '2'), receive=(A_EUR, '600')),
+    ], price_map={(A_ETH, FEB_15_2024): '250'}, method=CostBasisMethod.FRANCE, main_currency=A_EUR)
+    with database.conn.read_ctx() as cursor:
+        issue_id, = cursor.execute(
+            'SELECT id FROM data_issues WHERE kind=? AND event_identifier=?',
+            (IssueKind.MISSING_COST_BASIS.value, ids[2]),
+        ).fetchone()
+    filters = HistoryEventFilterQuery.make(
+        from_ts=MAR_20_2024, to_ts=MAR_20_2024, assets=(A_ETH,),
+    )
+    readiness = query_realized_pnl(database, filters, None)['report_readiness']
+    assert readiness['ready'] is False
+    assert readiness['open_issues_by_kind'] == {'missing_cost_basis': 1}
+    summary = query_pnl_report_summary(database, filters)
+    assert summary['totals']['taxable_pnl'] == '300'
+    assert summary['health']['open_data_issues'] == {
+        'total': 1, 'by_kind': {'missing_cost_basis': 1},
+    }
+    assert query_pnl_report_open_issue_ids(database, filters) == {issue_id}
+    parsed = _export_and_parse(database, tmp_path, set(PnlExportFile), filter_query=filters)
+    _, rows = parsed[PnlExportFile.RULES_AND_SETTINGS]
+    health = next(row for row in rows if row['key'] == 'open_data_issues')
+    assert health['value'] == '1'
+    assert health['notes'] == 'missing_cost_basis=1'
+    _, (sale,) = parsed[PnlExportFile.PNL_EVENTS]
+    assert sale['data_issues'] == 'missing_cost_basis'
+
+
+@pytest.mark.parametrize('partial', [True, False])
+def test_french_export_missing_inventory(
+        database: DBHandler,
+        tmp_path: Path,
+        partial: bool,
+) -> None:
+    """Untracked units add no capital, but the sale still draws from the whole portfolio."""
+    add_accounting_rule(
+        database, HistoryEventType.TRADE, HistoryEventSubType.SPEND,
+        accounting_treatment=TxAccountingTreatment.SWAP,
+    )
+    events = make_swap_events(
+        JAN_01_2024, spend=(A_EUR, '300' if partial else '600'), receive=(A_BTC, '1'),
+    )
+    if partial:
+        events.extend(make_swap_events(JAN_10_2024, spend=(A_EUR, '300'), receive=(A_ETH, '1')))
+    events.extend(make_swap_events(MAR_20_2024, spend=(A_ETH, '2'), receive=(A_EUR, '400')))
+    run_cost_basis(
+        database, events, method=CostBasisMethod.FRANCE, main_currency=A_EUR,
+        price_map={(A_BTC, MAR_20_2024): '800'},
+    )
+    parsed = _export_and_parse(database, tmp_path, set(PnlExportFile))
+    _, (sale,) = parsed[PnlExportFile.PNL_EVENTS]
+    assert sale['cost_basis_eur'] == sale['taxable_pnl_eur'] == '200'
+    _, lots = parsed[PnlExportFile.LOT_DISPOSALS]
+    assert lots[-1]['tax_status'] == 'missing_basis'
+    assert all(lot['basis_per_unit_eur'] == '100' for lot in lots)
+    assert sum(FVal(lot['cost_basis_eur']) for lot in lots) == FVal(200)
+    assert sum(FVal(lot['taxable_pnl_eur']) for lot in lots) == FVal(200)
+
+
+def test_france_preserves_holding_period(database: DBHandler, tmp_path: Path) -> None:
+    """The saved split resumes in FIFO, including the individual lots and the CSV columns."""
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    add_nontaxable_receive_rule(database)
+    prices = {(A_ETH, JAN_01_2024): 10, (A_ETH, MAR_20_2024): 15}
+    _, sale = run_cost_basis(
+        database,
+        [
+            make_evm_event(JAN_01_2024, HistoryEventType.RECEIVE),
+            make_evm_event(MAR_20_2024, HistoryEventType.SPEND),
+        ],
+        prices, method=CostBasisMethod.FRANCE, main_currency=A_EUR,
+        taxfree_after_period=-1, holding_period_enabled=True,
+        holding_period_length=2, holding_period_unit='months',
+    )
+    query = HistoryEventFilterQuery.make(identifiers=[sale])
+    for enabled in (False, True):
+        if enabled:
+            run_cost_basis(database, price_map=prices, method=CostBasisMethod.FIFO)
+        with database.conn.read_ctx() as cursor:
+            settings = database.get_settings(cursor)
+        assert settings.holding_period_enabled is True
+        assert settings.holding_period_length == 2
+        assert settings.holding_period_unit == 'months'
+        summary = query_pnl_report_summary(database, query)
+        assert ('by_holding_period' in summary['breakdowns']) is enabled
+        assert summary['totals']['taxable_pnl'] == '5'
+        lot = query_events_cost_basis(database, [sale])['entries'][str(sale)][0]['lots'][0]
+        assert lot.get('holding_period') == ('long_term' if enabled else None)
+        files = _export_and_parse(database, tmp_path, list(PnlExportFile), filter_query=query)
+        assert ('holding_period' in files[PnlExportFile.LOT_DISPOSALS][0]) is enabled
+        assert ('long_term_gain_eur' in files[PnlExportFile.PNL_EVENTS][0]) is enabled
 
 
 def test_holding_period_boundaries() -> None:
@@ -2191,6 +2334,12 @@ def test_provisional_swap_basis(
         filter_query=HistoryEventFilterQuery.make(from_ts=DEC_31_2024),
     )
     _, (disposal,) = parsed[PnlExportFile.PNL_EVENTS]
+    if method == CostBasisMethod.FRANCE:
+        # The unpriced BTC acquisition affects the whole portfolio even after the swap.
+        assert disposal['tax_status'] == 'unpriced'
+        assert disposal['total_pnl_eur'] == disposal['cost_basis_eur'] == ''
+        assert parsed[PnlExportFile.LOT_DISPOSALS][1] == []
+        return
     _, (lot,) = parsed[PnlExportFile.LOT_DISPOSALS]
     assert disposal['event_id'] == lot['disposal_event_id'] == str(sale)
     assert disposal['total_pnl_usd'] == lot['total_pnl_usd'] == gain
@@ -4386,3 +4535,40 @@ def test_thegraph_withdrawal_reward_rule(
     acquisitions = PnlExportFile.ACQUISITIONS_AND_TRANSFERS
     standalone = _export_and_parse(database, tmp_path, {acquisitions})[acquisitions]
     assert standalone == _export_and_parse(database, tmp_path, list(PnlExportFile))[acquisitions]
+
+
+@pytest.mark.parametrize('draw_price', [100, None])
+def test_french_loan_principal_export(
+        database: DBHandler,
+        tmp_path: Path,
+        draw_price: int | None,
+) -> None:
+    """Borrowed ETH has no new EUR acquisition cost, but it counts at the next BTC sale."""
+    add_accounting_rule(
+        database, HistoryEventType.TRADE, HistoryEventSubType.SPEND,
+        accounting_treatment=TxAccountingTreatment.SWAP,
+    )
+    add_accounting_rule(
+        database, HistoryEventType.RECEIVE, HistoryEventSubType.GENERATE_DEBT, CPT_AAVE_V2,
+        taxable=False, count_cost_basis_pnl=False,
+    )
+    _, _, draw, sale, _ = run_cost_basis(database, [
+        *make_swap_events(JAN_01_2024, spend=(A_EUR, '1000'), receive=(A_BTC, '1')),
+        make_evm_event(
+            JAN_10_2024, HistoryEventType.RECEIVE, '10', HistoryEventSubType.GENERATE_DEBT,
+            counterparty=CPT_AAVE_V2,
+        ),
+        *make_swap_events(MAR_20_2024, spend=(A_BTC, '1'), receive=(A_EUR, '1500')),
+    ], {(A_ETH, JAN_10_2024): draw_price, (A_ETH, MAR_20_2024): 100},
+        method=CostBasisMethod.FRANCE, main_currency=A_EUR,
+    )
+    entries = query_events_cost_basis(database, [draw, sale])['entries']
+    assert entries[str(sale)][0]['basis_removed'] == '600'
+    assert entries[str(sale)][0]['realized_pnl'] == '900'
+    report = query_realized_pnl(database, HistoryEventFilterQuery.make(), None)
+    assert report['report_readiness']['ready'] is True
+    file = PnlExportFile.ACQUISITIONS_AND_TRANSFERS
+    _, rows = _export_and_parse(database, tmp_path, (file,))[file]
+    receipt, = (r for r in rows if r['event_id'] == str(draw))
+    assert receipt['total_basis_eur'] == receipt['basis_per_unit_eur'] == '0'
+    assert entries[str(draw)][0]['portfolio_cost_added'] == '0'

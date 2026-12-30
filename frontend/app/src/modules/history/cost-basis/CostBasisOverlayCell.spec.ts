@@ -71,6 +71,18 @@ function mountCell(opts: {
 }
 
 describe('costBasisOverlayCell.vue', () => {
+  it('should show an unchanged French portfolio instead of a physical lot cost for a swap', () => {
+    const wrapper = mountCell({ entries: [{ ...spend, method: 'france', proceeds: null, realizedPnl: bigNumberify('0') }] });
+    expect(wrapper.get('[data-testid=cost-basis-basis]').text()).toBe('cost_basis_overlay.labels.deferred');
+    expect(wrapper.find('[data-testid=cost-basis-pnl]').exists()).toBe(false);
+  });
+
+  it('should show an unpriced French sale without treating its allocation as zero', () => {
+    const wrapper = mountCell({ entries: [{ ...spend, basisRemaining: null, basisRemoved: null, method: 'france', realizedPnl: null }] });
+    expect(wrapper.get('[data-testid=cost-basis-basis]').text()).toContain('cost_basis_overlay.unpriced');
+    expect(wrapper.find('[data-testid=cost-basis-pnl]').exists()).toBe(false);
+  });
+
   it('should render nothing while the overlay is off', () => {
     expect(mountCell({ enabled: false, entries: [spend] }).find('[data-testid=cost-basis-overlay-cell]').exists()).toBe(false);
   });

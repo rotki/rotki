@@ -55,6 +55,11 @@ describe('pnl period bar', () => {
     });
   }
 
+  it('should use the country name in the French report summary', () => {
+    const wrapper = mountBar({ method: CostBasisMethod.FRANCE, profitCurrency: 'EUR' });
+    expect(wrapper.get('[data-testid=pnl-period-summary]').text()).toContain('account_settings.cost_basis_method_settings.france · EUR');
+  });
+
   it('should render recent and older years and the period summary', () => {
     const wrapper = mountBar();
     for (const y of ['2025', '2024', '2023', '2022'])

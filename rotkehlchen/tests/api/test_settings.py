@@ -1,6 +1,7 @@
 import dataclasses
 import json
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import fields
 from http import HTTPStatus
 from threading import Event
@@ -13,7 +14,7 @@ import requests
 from rotkehlchen.accounting.structures.balance import BalanceType
 from rotkehlchen.chain.evm.types import EvmIndexer
 from rotkehlchen.constants import HOUR_IN_SECONDS
-from rotkehlchen.constants.assets import A_ETH2
+from rotkehlchen.constants.assets import A_ETH2, A_USD
 from rotkehlchen.db.cache import DBCacheDynamic
 from rotkehlchen.db.settings import (
     DEFAULT_CONNECT_TIMEOUT,
@@ -52,7 +53,10 @@ from rotkehlchen.types import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Generator
+
     from rotkehlchen.api.server import APIServer
+    from rotkehlchen.db.drivers.sqlite import DBCursor
 
 
 @pytest.mark.parametrize('should_mock_settings', [False])
@@ -177,6 +181,70 @@ def test_querying_settings(rotkehlchen_api_server: APIServer, username: str) -> 
         contained_in_msg='No user is currently logged in',
         status_code=HTTPStatus.UNAUTHORIZED,
     )
+
+
+def test_france_cost_basis_settings(rotkehlchen_api_server: APIServer) -> None:
+    """Validate partial updates against the other saved setting in both directions."""
+    url = api_url_for(rotkehlchen_api_server, 'settingsresource')
+    assert_proper_sync_response_with_result(requests.put(url, json={
+        'settings': {'main_currency': 'USD', 'cost_basis_method': 'fifo'},
+    }))
+    assert_error_response(
+        requests.put(url, json={'settings': {'cost_basis_method': 'france'}}),
+        contained_in_msg='France cost basis method requires EUR',
+        status_code=HTTPStatus.CONFLICT,
+    )
+    result = assert_proper_sync_response_with_result(requests.put(url, json={
+        'settings': {'main_currency': 'EUR', 'cost_basis_method': 'france'},
+    }))
+    assert result['cost_basis_method'] == 'france'
+    assert result['main_currency'] == 'EUR'
+    assert_error_response(
+        requests.put(url, json={'settings': {'main_currency': 'USD'}}),
+        contained_in_msg='Select another cost basis method before switching',
+        status_code=HTTPStatus.CONFLICT,
+    )
+    saved = assert_proper_sync_response_with_result(requests.get(url))
+    assert saved['cost_basis_method'] == 'france'
+    assert saved['main_currency'] == 'EUR'
+    result = assert_proper_sync_response_with_result(requests.put(url, json={
+        'settings': {'main_currency': 'USD', 'cost_basis_method': 'fifo'},
+    }))
+    assert result['cost_basis_method'] == 'fifo'
+
+
+@pytest.mark.parametrize('currency_first', [False, True])
+def test_france_parallel_settings(
+        rotkehlchen_api_server: APIServer,
+        currency_first: bool,
+) -> None:
+    """A concurrent save can change the other half of the EUR requirement before commit."""
+    db = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
+    url = api_url_for(rotkehlchen_api_server, 'settingsresource')
+    assert_proper_sync_response_with_result(requests.put(url, json={
+        'settings': {'main_currency': 'EUR', 'cost_basis_method': 'fifo'},
+    }))
+    write = db.user_write
+
+    @contextmanager
+    def interleaved_write() -> Generator[DBCursor]:
+        with write() as cursor:
+            db.set_settings(cursor, (
+                ModifiableDBSettings(main_currency=A_USD.resolve_to_asset_with_oracles())
+                if currency_first else
+                ModifiableDBSettings(cost_basis_method=CostBasisMethod.FRANCE)
+            ))
+        with write() as cursor:
+            yield cursor
+
+    with patch.object(db, 'user_write', interleaved_write):
+        response = requests.put(url, json={'settings': (
+            {'cost_basis_method': 'france'} if currency_first else {'main_currency': 'USD'}
+        )})
+    assert_error_response(response, contained_in_msg='EUR', status_code=HTTPStatus.CONFLICT)
+    saved = assert_proper_sync_response_with_result(requests.get(url))
+    assert saved['cost_basis_method'] == ('fifo' if currency_first else 'france')
+    assert saved['main_currency'] == ('USD' if currency_first else 'EUR')
 
 
 def test_obsolete_report_settings_in_existing_profile(rotkehlchen_api_server: APIServer) -> None:

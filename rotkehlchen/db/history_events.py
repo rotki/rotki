@@ -27,7 +27,7 @@ from rotkehlchen.chain.evm.decoding.superfluid.constants import CPT_SUPERFLUID
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.constants import HOUR_IN_SECONDS, ZERO
 from rotkehlchen.constants.assets import A_BCH, A_BTC, A_ETH, A_ETH2
-from rotkehlchen.constants.timing import BTC_BCH_FORK_TS
+from rotkehlchen.constants.timing import BTC_BCH_FORK_TS, DAY_IN_SECONDS
 from rotkehlchen.db.cache import (
     IGNORED_CUSTOMIZED_EVENT_DUPLICATE_PREFIX,
     DBCacheDynamic,
@@ -93,7 +93,7 @@ from rotkehlchen.history.events.structures.eth2 import (
     EthDepositEvent,
     EthWithdrawalEvent,
 )
-from rotkehlchen.history.events.structures.evm_event import EvmEvent
+from rotkehlchen.history.events.structures.evm_event import BRIDGE_EXTRA_DATA_KEY, EvmEvent
 from rotkehlchen.history.events.structures.evm_swap import EvmSwapEvent
 from rotkehlchen.history.events.structures.onchain_event import OnchainEvent
 from rotkehlchen.history.events.structures.solana_event import SolanaEvent
@@ -127,6 +127,7 @@ from rotkehlchen.types import (
     BTCTxId,
     ChainID,
     ChecksumEvmAddress,
+    CostBasisMethod,
     EVMTxHash,
     SupportedBlockchain,
     Timestamp,
@@ -617,6 +618,16 @@ class DBHistoryEvents:
                     )
             elif len(changes) == 0:
                 return
+            elif self.db.get_settings(write_cursor).cost_basis_method == CostBasisMethod.FRANCE:
+                # Any holding can price a sale of another asset. Invalidate the portfolio
+                # once for the entire batch, including any earlier same-day FX conversions.
+                earliest = min(change[3] for change in changes)
+                self._mark_cost_basis_stale_for_price_change(
+                    write_cursor=write_cursor,
+                    from_asset=None,
+                    to_asset=None,
+                    timestamp=earliest,
+                )
             else:
                 for _, from_identifier, to_identifier, timestamp in changes:
                     try:
@@ -640,17 +651,19 @@ class DBHistoryEvents:
     @staticmethod
     def _mark_cost_basis_stale_for_price_change(
             write_cursor: DBCursor,
-            from_asset: Asset,
-            to_asset: Asset,
+            from_asset: Asset | None,
+            to_asset: Asset | None,
             timestamp: Timestamp,
     ) -> None:
-        """Mark materialized cost basis stale from the earliest event at or after
-        `timestamp - HOUR_IN_SECONDS` that could match the changed historical price.
+        """Invalidate from the first event that could use the changed historical price.
 
         May raise UnknownAsset if either asset is no longer in the global DB.
         """
-        window_start_ms = ts_sec_to_ms(Timestamp(max(0, timestamp - HOUR_IN_SECONDS)))
-        if from_asset.is_fiat() and to_asset.is_fiat():
+        window_start = timestamp - HOUR_IN_SECONDS
+        if from_asset is None:  # Portfolio-wide batch. FX rates can apply to the entire UTC day.
+            window_start = min(window_start, timestamp - timestamp % DAY_IN_SECONDS)
+        window_start_ms = ts_sec_to_ms(Timestamp(max(0, window_start)))
+        if from_asset is None or to_asset is None or (from_asset.is_fiat() and to_asset.is_fiat()):
             row = write_cursor.execute(
                 'SELECT MIN(timestamp) FROM history_events WHERE timestamp >= ?',
                 (window_start_ms,),
@@ -1730,10 +1743,34 @@ class DBHistoryEvents:
 
         return min_ts
 
+    def mark_french_bridge_matching_stale(
+            self,
+            write_cursor: DBCursor,
+            event_ids: Sequence[int],
+    ) -> None:
+        """A changed transaction ID or no-match decision can remove an inferred transfer.
+
+        The transfer snapshot pulls replay back to the other leg if it is earlier.
+        """
+        if self.db.get_settings(write_cursor).cost_basis_method != CostBasisMethod.FRANCE:
+            return
+
+        if (timestamp := write_cursor.execute(
+            'SELECT MIN(timestamp) FROM history_events '
+            'WHERE identifier IN (SELECT value FROM json_each(?))',
+            (json.dumps(event_ids),),
+        ).fetchone()[0]) is not None:
+            bump_cost_basis_match_cache_version(write_cursor)
+            mark_stale_from_ts(
+                write_cursor=write_cursor, from_ts=timestamp, include_balances=False,
+            )
+
     @staticmethod
     def mark_cost_basis_stale_for_matched_components(
             write_cursor: DBCursor,
             event_ids: Collection[int],
+            *,
+            bridge_link_only: bool = False,
     ) -> None:
         """Mark materialized cost basis stale from the earliest timestamp across the full
         connected transfer component(s) of ``event_ids``.
@@ -1742,7 +1779,13 @@ class DBHistoryEvents:
         ``history_event_links`` so the traversal still reaches every event in the affected
         component(s).
         """
-        bump_cost_basis_match_cache_version(write_cursor)
+        # French matching detects appended links by their endpoints. Keep the revision
+        # unchanged only for these inserts so edits always force revalidation.
+        if not bridge_link_only or write_cursor.execute(
+            "SELECT 1 FROM settings WHERE name='cost_basis_method' AND value=?",
+            (CostBasisMethod.FRANCE.serialize(),),
+        ).fetchone() is None:
+            bump_cost_basis_match_cache_version(write_cursor)
 
         if (min_ts := DBHistoryEvents.get_earliest_matched_component_ts(
             cursor=write_cursor,
@@ -2099,6 +2142,11 @@ class DBHistoryEvents:
             old_extra.get('target_validator_index') == new_extra.get('target_validator_index') and
             old_matched_movement == new_matched_movement
         ):
+            if old_extra.get(BRIDGE_EXTRA_DATA_KEY) != new_extra.get(BRIDGE_EXTRA_DATA_KEY) or (
+                event.event_type == HistoryEventType.EXCHANGE_TRANSFER and
+                old_extra.get('transaction_id') != new_extra.get('transaction_id')
+            ):
+                self.mark_french_bridge_matching_stale(write_cursor, [event.identifier])
             return
 
         bump_cost_basis_match_cache_version(write_cursor)

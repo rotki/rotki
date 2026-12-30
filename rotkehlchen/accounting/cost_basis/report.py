@@ -15,6 +15,7 @@ from rotkehlchen.accounting.cost_basis.disposals import (
     HoldingTerm,
     holding_period_amounts,
 )
+from rotkehlchen.accounting.cost_basis.france import trace_portfolio_prices
 from rotkehlchen.accounting.cost_basis.lots import (
     ACB_FORK_RECEIPTS,
     ACB_POOL_DEPLETED_SQL,
@@ -49,6 +50,7 @@ from rotkehlchen.accounting.cost_basis.pnl import (
     get_unprocessed_from_ts,
     is_builtin_cost_basis_event,
     is_internal_transfer_spend,
+    parse_receive_metadata,
     resolve_cost_basis_row_rule,
     with_pnl_timestamp_bounds,
 )
@@ -386,14 +388,8 @@ class _ReceiveMetadata(NamedTuple):
     eth2_principal: Eth2TransferSlice | None = None
 
 
-def _parse_receive_metadata(raw_json: str | None) -> dict[str, Any]:
-    if raw_json and isinstance(metadata := json.loads(raw_json), dict):
-        return metadata
-    return {}
-
-
 def _parse_receive_fields(raw_json: str | None) -> _ReceiveMetadata:
-    metadata = _parse_receive_metadata(raw_json)
+    metadata = parse_receive_metadata(raw_json)
     if not metadata:
         return _ReceiveMetadata()
     raw_acb_sources = metadata.get(ACB_SOURCE_EVENT_IDS)
@@ -1131,7 +1127,7 @@ class _IssueScope:
             basis_source: str | None,
             is_acb: bool,
     ) -> None:
-        metadata = _parse_receive_metadata(lots_json)
+        metadata = parse_receive_metadata(lots_json)
         self.record_receive_dependencies(
             event_id=event_id,
             basis_source=basis_source,
@@ -1157,10 +1153,15 @@ class _IssueScope:
             consumed_lots: Sequence[dict[str, Any]],
             basis_dependency_event_ids: tuple[int, ...],
             acb_source_event_ids: tuple[int, ...] | None,
+            french_portfolio: bool = False,
     ) -> None:
         """Record one materialized cost-basis row into active buckets, events, and lot lineage."""
         self.active_buckets.add(location, location_label, protocol, asset)
         self.active_event_ids.add(event_id)
+        if french_portfolio and basis_source == BasisSource.TRANSFER_IN.value:
+            # A reverse-dated transfer can reference a future purchase. Only follow that
+            # purchase across the cutoff if an in-period disposal actually used its lot.
+            return
 
         if direction == CostBasisDirection.SPEND.value:
             if basis_dependency_event_ids:
@@ -1506,7 +1507,7 @@ def _iter_acb_pool_receipts(
                     yield receipt, None, None
         elif next_spend is not None:
             if basis_source == BasisSource.TRANSFER_IN.value and lots_json:
-                metadata = _parse_receive_metadata(lots_json)
+                metadata = parse_receive_metadata(lots_json)
                 if (
                     ACB_SOURCE_EVENT_IDS in metadata and
                     not metadata[ACB_SOURCE_EVENT_IDS]
@@ -1582,7 +1583,7 @@ def _load_lot_lineage(
                 # A reservation takes its average at the IN row, even in an OUT-only report.
                 if direction == CostBasisDirection.SPEND.value or (
                     basis_source == BasisSource.TRANSFER_IN.value and
-                    event_id in _parse_receive_metadata(lots_json).get(TRANSFER_ACB_SOURCE_EVENT_IDS, ())  # noqa: E501
+                    event_id in parse_receive_metadata(lots_json).get(TRANSFER_ACB_SOURCE_EVENT_IDS, ())  # noqa: E501
                 ):
                     pending.acb_spends[Bucket(location, label, protocol, asset)].add(row_id)
 
@@ -1606,7 +1607,9 @@ def query_unpriced_basis(
 ) -> UnpricedBasis:
     """Trace provisional costs across period boundaries without repricing a disposal."""
     result = UnpricedBasis()
-    if len(rows) == 0:
+    # French sales have a portfolio allocation or are explicitly unpriced. An inventory
+    # lot's individual rate cannot make a French sale provisional.
+    if len(rows) == 0 or settings.cost_basis_method == CostBasisMethod.FRANCE:
         return result
 
     # A matched withdrawal can carry a later-dated purchase into an earlier sale.
@@ -1628,7 +1631,7 @@ def query_unpriced_basis(
             unpriced_inputs.add(event_id)
             continue
 
-        if ETH2_REWARD_AMOUNT in (metadata := _parse_receive_metadata(raw_metadata)):
+        if ETH2_REWARD_AMOUNT in (metadata := parse_receive_metadata(raw_metadata)):
             # An exit may also move priced principal or create uncovered principal under
             # the same ID as the unpriced reward. Never claim an exact split for that ID.
             lot_id = str(event_id)
@@ -1651,7 +1654,7 @@ def query_unpriced_basis(
             (*chunk, CostBasisDirection.RECEIVE.value, BasisSource.TRANSFER_IN.value),
         ):
             if not unpriced_inputs.isdisjoint(
-                _parse_receive_metadata(raw_metadata).get(BASIS_DEPENDENCY_EVENT_IDS, ()),
+                parse_receive_metadata(raw_metadata).get(BASIS_DEPENDENCY_EVENT_IDS, ()),
             ):
                 result.lots.add(created)
 
@@ -1749,6 +1752,9 @@ def _collect_open_data_issues(
         remaining: list[_OpenIssueRow] = []
         for issue in issues:
             if (
+                # All earlier holdings and disposals can change a French allocation,
+                # including events outside the report's asset, wallet or start date.
+                settings.cost_basis_method == CostBasisMethod.FRANCE or
                 (event_ids is not None and _issue_matches_event_ids(issue, event_ids)) or
                 (
                     pricing_event_ids is not None and
@@ -2010,7 +2016,7 @@ class _UnruledGroupAccumulator:
 class _SummaryAggregator:
     """Streaming accumulator for `query_pnl_report_summary`."""
     unprocessed_from_ts: TimestampMS | None
-    is_acb: bool
+    method: CostBasisMethod
     holding_period: HoldingPeriod | None = None
     by_holding_period: defaultdict[HoldingTerm, _BreakdownAccumulator] = field(
         default_factory=lambda: defaultdict(_BreakdownAccumulator),
@@ -2119,7 +2125,8 @@ class _SummaryAggregator:
             lot_created_id=row.lot_created_id,
             basis_source=row.basis_source,
             entry_type=row.entry_type,
-            is_acb=self.is_acb,
+            is_acb=self.method == CostBasisMethod.ACB,
+            french_portfolio=self.method == CostBasisMethod.FRANCE,
             consumed_lots=consumed_lots,
             basis_dependency_event_ids=basis_dependency_event_ids,
             acb_source_event_ids=acb_source_event_ids,
@@ -2300,7 +2307,10 @@ class _SummaryAggregator:
             lots_consumed=consumed_lots,
             position_disposal_amount=position_disposal_amount,
         )
-        if row.entry_type == HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT:
+        if (
+            row.entry_type == HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT and
+            self.method != CostBasisMethod.FRANCE
+        ):
             row_basis_removed = sum(
                 (
                     FVal(lot['amount_consumed']) * FVal(lot['basis_per_unit'])
@@ -2784,7 +2794,7 @@ def query_pnl_report_summary(
         )
         resolved_settings = (
             database.get_settings(read_cursor) if settings is None else settings
-        )
+        ).for_cost_basis()
         profit_currency = resolved_settings.main_currency.serialize()
         method = resolved_settings.cost_basis_method.serialize()
         serialized_settings = {
@@ -2795,7 +2805,6 @@ def query_pnl_report_summary(
             CostBasisRules(database=database, cursor=read_cursor)
             if rule_resolver is None else rule_resolver
         )
-        is_acb = resolved_settings.cost_basis_method == CostBasisMethod.ACB
         if (period := HoldingPeriod.from_settings(resolved_settings)) is not None:
             serialized_settings.update(
                 holding_period_enabled=True,
@@ -2805,7 +2814,7 @@ def query_pnl_report_summary(
         agg = _SummaryAggregator(
             holding_period=period,
             unprocessed_from_ts=resolved_unprocessed_from_ts,
-            is_acb=is_acb,
+            method=resolved_settings.cost_basis_method,
         )
         for row in _iter_summary_rows(read_cursor, filters, bindings, rows):
             agg.process_row(row, rules)
@@ -2875,8 +2884,9 @@ def query_pnl_report_open_issue_ids(
 
     cursor_ctx = database.conn.read_snapshot_ctx() if cursor is None else nullcontext(cursor)
     with cursor_ctx as read_cursor:
-        resolved_settings = database.get_settings(read_cursor)
+        resolved_settings = database.get_settings(read_cursor).for_cost_basis()
         is_acb = resolved_settings.cost_basis_method == CostBasisMethod.ACB
+        last_unpriced_row_id = 0
         scope = _IssueScope(price_dependencies=price_dependencies if trace_price_impact else None)
         for (
             row_id, event_id, location, location_label, protocol, asset, direction,
@@ -2897,6 +2907,8 @@ def query_pnl_report_open_issue_ids(
                         spend_meta.counts_cost_basis is not False
                     ):
                         scope.price_dependencies.basis_spend_ids.add(event_id)
+                        if unpriced:
+                            last_unpriced_row_id = max(last_unpriced_row_id, row_id)
             elif isinstance(lots_consumed_json, str):
                 recv_meta = _parse_receive_fields(lots_consumed_json)
                 basis_dependency_event_ids = recv_meta.basis_dependency_event_ids
@@ -2914,6 +2926,7 @@ def query_pnl_report_open_issue_ids(
                 basis_source=basis_source,
                 entry_type=HistoryBaseEntryType.deserialize_from_db(entry_type_raw),
                 is_acb=is_acb,
+                french_portfolio=resolved_settings.cost_basis_method == CostBasisMethod.FRANCE,
                 consumed_lots=consumed_lots,
                 basis_dependency_event_ids=basis_dependency_event_ids,
                 acb_source_event_ids=acb_source_event_ids,
@@ -2928,4 +2941,9 @@ def query_pnl_report_open_issue_ids(
             settings=resolved_settings,
             fiat_cache={},
         )
+        if (
+            matched_issue_ids and scope.price_dependencies is not None and
+            resolved_settings.cost_basis_method == CostBasisMethod.FRANCE
+        ):
+            trace_portfolio_prices(read_cursor, scope.price_dependencies, last_unpriced_row_id)
         return matched_issue_ids

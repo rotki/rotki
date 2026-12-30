@@ -47,15 +47,20 @@ const CostBasisReceive = CostBasisBucket.extend({
   basisSource: z.string(),
   direction: z.literal(CostBasisDirection.RECEIVE),
   lotIds: z.array(z.string()),
+  /** A mixed French receipt adds only the reward to portfolio cost. */
+  portfolioCostAdded: NumericString.nullish(),
 });
 
 export type CostBasisReceive = z.infer<typeof CostBasisReceive>;
 
 const CostBasisSpend = CostBasisBucket.extend({
-  basisRemaining: NumericString,
-  basisRemoved: NumericString,
+  /** A missing quote can leave the entire French portfolio cost basis unknown. */
+  basisRemaining: NumericString.nullable(),
+  basisRemoved: NumericString.nullable(),
   direction: z.literal(CostBasisDirection.SPEND),
+  grossProceeds: NumericString.optional(),
   lots: z.array(CostBasisLot),
+  portfolioValue: NumericString.nullish(),
   /** Null when what was spent has no known worth, as for a move between two own accounts or an unpriced spend. */
   proceeds: NumericString.nullable(),
   /** Null when the spend could not be priced. */

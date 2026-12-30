@@ -528,7 +528,7 @@ class DBAccountingRules:
             total_found_result = read_cursor.execute(query, bindings).fetchone()[0]
 
             # check the settings linked to the rule using the defined filter
-            settings = self.db.get_settings(read_cursor)
+            settings = self.db.get_settings(read_cursor).for_cost_basis()
             read_cursor.execute(
                 'SELECT accounting_rule, property_name, setting_name FROM '
                 'linked_rules_properties WHERE accounting_rule IN (SELECT accounting_rules.identifier FROM '  # noqa: E501

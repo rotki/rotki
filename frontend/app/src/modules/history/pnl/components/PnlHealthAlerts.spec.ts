@@ -9,6 +9,7 @@ import { defineComponent, nextTick } from 'vue';
 import { IssueKind } from '@/modules/history/data-issues/constants';
 import PnlHealthAlerts from '@/modules/history/pnl/components/PnlHealthAlerts.vue';
 import { formatUtcDate } from '@/modules/history/pnl/pnl-period';
+import { CostBasisMethod } from '@/modules/settings/types/user-settings';
 import { ProcessingState } from '@/modules/statistics/historical-balances/use-historical-balances-processing';
 
 const { mockLocale } = await vi.hoisted(async () => {
@@ -50,6 +51,7 @@ function mountAlerts(props: {
   fromTimestamp?: number;
   hasRealizedEvents?: boolean;
   health?: PnlHealth;
+  method?: CostBasisMethod;
   numUnpricedEvents?: number;
   processingDetails?: { failure?: string; progress?: { current: number; total: number } };
   processingState?: ProcessingState;
@@ -63,6 +65,7 @@ function mountAlerts(props: {
     fromTimestamp,
     hasRealizedEvents = true,
     health = makeHealth(),
+    method = CostBasisMethod.FIFO,
     numUnpricedEvents = 0,
     toTimestamp,
     unruledEventGroups = [],
@@ -91,6 +94,7 @@ function mountAlerts(props: {
       filter: filter ?? { fromTimestamp, toTimestamp },
       summary: makePnlSummary({
         health,
+        method,
         totals: makePnlTotals({ numEvents: hasRealizedEvents ? 10 : 0, numUnpricedEvents }),
         unruledEventGroups,
         unruledEventsCount,
@@ -469,6 +473,14 @@ describe('pnl health alerts', () => {
         pnlReportScope: 'true',
       },
     });
+  });
+
+  it('should warn that incomplete French holdings can affect the whole portfolio', () => {
+    const health = makeHealth({ openDataIssues: { byKind: { [IssueKind.MISSING_COST_BASIS]: 1, [IssueKind.MISSING_PRICE]: 1 }, total: 2 } });
+    const wrapper = mountAlerts({ health, method: CostBasisMethod.FRANCE });
+    expect(wrapper.get('[data-testid="pnl-cost-basis-row"]').text()).toContain('history.pnl.health.missing_cost_basis_france');
+    expect(wrapper.get('[data-testid="pnl-missing-prices-row"]').text()).toContain('history.pnl.health.missing_prices_france');
+    expect(getLink(wrapper, 'pnl-cost-basis-link').props('to')).toMatchObject({ query: { kind: IssueKind.MISSING_COST_BASIS } });
   });
 
   it('should count each problem once, with the missing cost basis on its own row', () => {

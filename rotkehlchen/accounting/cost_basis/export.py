@@ -171,6 +171,7 @@ _FORMULA_PREFIXES: Final = ('=', '+', '-', '@', '\t', '\r', '\n')
 _FORMULA_TRIGGER_CHARS: Final = ('=', '+', '-', '@')
 _SAFE_FILENAME_RE: Final = re.compile(r'[^a-z0-9_-]+')
 _ACB_METHOD: Final = CostBasisMethod.ACB.serialize()
+_FRANCE_METHOD: Final = CostBasisMethod.FRANCE.serialize()
 _NARROW_ISSUE_EVENT_ID_LIMIT: Final = 500
 _CATEGORY_LABELS: Final[dict[str, str]] = {
     PnlEventCategory.DISPOSAL.value: 'Disposal',
@@ -797,7 +798,9 @@ def _iter_pnl_events_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
             lots_count_str, basis_source_str = '0', row.basis_source or ''
             tax_status = 'unpriced' if realized_val is None else 'taxable'
         else:
-            if row.entry_type == HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT:
+            if row.method == _FRANCE_METHOD:
+                basis_consumed_str = row.basis_removed or ''
+            elif row.entry_type == HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT:
                 basis_consumed_str = str(sum(
                     (
                         FVal(lot['amount_consumed']) * FVal(lot['basis_per_unit'])
@@ -927,12 +930,21 @@ def _iter_lot_disposals_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
         event_proceeds = FVal(row.proceeds)
         event_realized_pnl = FVal(row.realized_pnl)
         event_taxfree_pnl = ZERO if row.taxfree_pnl is None else FVal(row.taxfree_pnl)
-        is_acb = row.method == _ACB_METHOD
+        pooled = row.method in (_ACB_METHOD, _FRANCE_METHOD)
+        event_basis = ZERO if row.basis_removed is None else FVal(row.basis_removed)
+
         entries = disposal_entries(
             disposal_lots, missing_amount, row.uncovered_taxable is not False,
+            missing_basis_per_unit=(
+                event_basis / disposal_amount
+                if row.method == _FRANCE_METHOD and missing_amount > ZERO else ZERO
+            ),
         )
 
-        if row.entry_type == HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT:
+        if (
+            row.entry_type == HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT and
+            row.method != _FRANCE_METHOD
+        ):
             event_basis = sum(
                 (
                     entry.amount * entry.basis_per_unit
@@ -940,8 +952,6 @@ def _iter_lot_disposals_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
                 ),
                 start=ZERO,
             )
-        else:
-            event_basis = ZERO if row.basis_removed is None else FVal(row.basis_removed)
 
         allocated = allocate_lot_amounts(
             entries,
@@ -950,6 +960,7 @@ def _iter_lot_disposals_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
             event_taxfree_pnl=event_taxfree_pnl,
             disposal_amount=disposal_amount,
             exact_coverage=exact_coverage,
+            portfolio=row.method == _FRANCE_METHOD,
         )
         last_idx = len(entries) - 1
         allocated_taxable_pnl = allocated_taxfree_pnl = ZERO
@@ -990,7 +1001,9 @@ def _iter_lot_disposals_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
                     acq_basis_source = (
                         lot_basis_source if isinstance(lot_basis_source, str) else acq.basis_source
                     )
-                holding_days = '' if is_acb else str((disposal_ts_sec - acquired_ts_sec) // DAY_IN_SECONDS)  # noqa: E501
+                holding_days = (
+                    '' if pooled else str((disposal_ts_sec - acquired_ts_sec) // DAY_IN_SECONDS)
+                )
                 is_mixed_expense = (
                     not lot_taxable and count_entire_amount_spend and lot_proceeds != ZERO
                 )
@@ -1375,7 +1388,10 @@ def _iter_acquisitions_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
         )
         leading, middle, trailing = ctx.common_event_parts(row, amount=effective_amount)
         if row.direction == CostBasisDirection.RECEIVE.value:
-            if row.basis_per_unit is None:
+            if row.basis_per_unit is None or (
+                row.method == _FRANCE_METHOD and
+                row.basis_source == BasisSource.ZERO_COST.value and row.pool_basis is None
+            ):
                 basis_unit_str = total_basis_str = ''
             else:
                 basis_unit = FVal(row.basis_per_unit)
@@ -1527,6 +1543,33 @@ def _load_lot_acquisition_info(
                 validator_index=validator_index,
             )
     return info
+
+
+def _include_portfolio_issues(
+        cursor: DBCursor,
+        rows: Sequence[CostBasisEventRow],
+        issues: dict[int, str],
+) -> None:
+    """Flag each French disposal with the open portfolio issues through its valuation time."""
+    starts = list(cursor.execute(
+        'SELECT kind, MIN(ts_start) FROM data_issues '
+        f'WHERE state IN ({", ".join("?" * len(OPEN_ISSUE_STATES))}) GROUP BY kind',
+        list(OPEN_ISSUE_STATES),
+    ))
+    if len(starts) == 0:
+        return
+
+    for row in rows:
+        if (
+            row.direction != CostBasisDirection.SPEND.value or
+            row.is_taxable != 1 or row.counts_cost_basis is False
+        ):
+            continue
+        kinds = {kind for kind, start in starts if start <= row.timestamp_ms}
+        if current := issues.get(row.event_identifier):
+            kinds.update(current.split(','))
+        if len(kinds) != 0:
+            issues[row.event_identifier] = ','.join(sorted(kinds))
 
 
 def _load_open_event_data_issues(
@@ -1711,7 +1754,7 @@ def export_pnl_report(
                 'Cost basis is stale and must be recalculated before exporting',
             )
 
-        settings = database.get_settings(cursor)
+        settings = database.get_settings(cursor).for_cost_basis()
         delimiter = _validate_csv_delimiter(settings.csv_export_delimiter)
         ccy = settings.main_currency.serialize().lower()
         method = settings.cost_basis_method.serialize().lower()
@@ -1776,6 +1819,8 @@ def export_pnl_report(
                 cursor=cursor,
                 event_ids={row.event_identifier for row in rows},
             )
+            if settings.cost_basis_method == CostBasisMethod.FRANCE:
+                _include_portfolio_issues(cursor, rows, open_event_issues)
         else:
             open_event_issues = {}
 

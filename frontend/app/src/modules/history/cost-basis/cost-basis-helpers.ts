@@ -1,6 +1,7 @@
 import type { FormatOptions } from '@/modules/assets/amount-display/types';
 import { type BigNumber, Zero } from '@rotki/common';
 import { CostBasisDirection, type CostBasisEntry, type CostBasisReceive, type CostBasisSpend } from '@/modules/history/cost-basis/types';
+import { CostBasisMethod } from '@/modules/settings/types/user-settings';
 
 /** Fiat values in the cost basis overlay are shown to two decimal places without a `<` or `>` mark. */
 export const COST_BASIS_FIAT_FORMAT: FormatOptions = {
@@ -10,6 +11,7 @@ export const COST_BASIS_FIAT_FORMAT: FormatOptions = {
 
 export const CostBasisSummaryKind = {
   ACQUISITION: 'acquisition',
+  DEFERRED: 'deferred',
   DISPOSAL: 'disposal',
   TRANSFER: 'transfer',
 } as const;
@@ -20,7 +22,7 @@ export type CostBasisSummaryKind = typeof CostBasisSummaryKind[keyof typeof Cost
 export interface CostBasisSummary {
   kind: CostBasisSummaryKind;
   /** The cost of what was acquired, or the basis of what was disposed of or moved. */
-  basis: BigNumber;
+  basis: BigNumber | null;
   /** The taxable gain or loss. Set for a priced disposal with proceeds. */
   pnl?: BigNumber;
   /** The gain or loss on lots held past the tax free period. Set only when it is not zero. */
@@ -35,13 +37,48 @@ function isReceive(entry: CostBasisEntry): entry is CostBasisReceive {
   return entry.direction === CostBasisDirection.RECEIVE;
 }
 
+export function isUnpricedPortfolioReceipt(entry: CostBasisReceive): boolean {
+  return entry.method === CostBasisMethod.FRANCE && entry.basisSource === 'zero_cost';
+}
+
+/** A French exchange or transfer can move physical lots without allocating portfolio cost. */
+export function isDeferredPortfolioTransfer(entry: CostBasisEntry): boolean {
+  if (entry.method !== CostBasisMethod.FRANCE)
+    return false;
+  if (isReceive(entry))
+    return entry.basisSource === 'transfer_in';
+  return entry.grossProceeds === undefined && entry.basisRemoved !== null && entry.realizedPnl?.isZero() === true;
+}
+
+function summarizeDisposal(spend: CostBasisSpend): CostBasisSummary {
+  const { basisRemoved: basis, proceeds, realizedPnl, taxfreePnl } = spend;
+  if (proceeds === null || realizedPnl === null)
+    return { basis, kind: CostBasisSummaryKind.DISPOSAL };
+  return {
+    basis,
+    kind: CostBasisSummaryKind.DISPOSAL,
+    pnl: realizedPnl,
+    ...(taxfreePnl !== null && !taxfreePnl.isZero() ? { taxfreePnl } : {}),
+  };
+}
+
+function summarizeReceipt(receive: CostBasisReceive, amount: BigNumber): CostBasisSummary {
+  if (receive.portfolioCostAdded !== undefined)
+    return { basis: receive.portfolioCostAdded, kind: CostBasisSummaryKind.ACQUISITION };
+  if (isDeferredPortfolioTransfer(receive))
+    return { basis: null, kind: CostBasisSummaryKind.DEFERRED };
+  return {
+    basis: isUnpricedPortfolioReceipt(receive) ? null : receive.basisPerUnit.multipliedBy(amount),
+    kind: CostBasisSummaryKind.ACQUISITION,
+  };
+}
+
 /**
  * Reduces the entries of an event to what its row shows.
  *
  * @remarks
- * A spend that has a receive next to it moved the asset between two of the user's own buckets,
- * which realizes nothing, so it is told apart from a disposal by that receive rather than by a
- * gain of zero, which a disposal at cost has too.
+ * An accompanying receipt identifies a transfer even when a sale at cost would also have
+ * zero gain. A French withdrawal may also earn a reward that increases portfolio cost.
  *
  * @param entries - the cost basis entries of one event
  * @param amount - the amount of the event, which is what an acquisition's basis per unit is for
@@ -50,22 +87,16 @@ function isReceive(entry: CostBasisEntry): entry is CostBasisReceive {
 export function summarizeCostBasis(entries: CostBasisEntry[], amount: BigNumber): CostBasisSummary | undefined {
   const spend = entries.find(isSpend);
   const receive = entries.find(isReceive);
-  if (spend) {
-    if (receive)
-      return { basis: spend.basisRemoved, kind: CostBasisSummaryKind.TRANSFER };
-    if (spend.proceeds === null || spend.realizedPnl === null)
-      return { basis: spend.basisRemoved, kind: CostBasisSummaryKind.DISPOSAL };
-    return {
-      basis: spend.basisRemoved,
-      kind: CostBasisSummaryKind.DISPOSAL,
-      pnl: spend.realizedPnl,
-      ...(spend.taxfreePnl !== null && !spend.taxfreePnl.isZero() ? { taxfreePnl: spend.taxfreePnl } : {}),
-    };
+  if (!spend)
+    return receive ? summarizeReceipt(receive, amount) : undefined;
+  if (isDeferredPortfolioTransfer(spend)) {
+    if (receive?.portfolioCostAdded !== undefined)
+      return summarizeReceipt(receive, amount);
+    return { basis: null, kind: CostBasisSummaryKind.DEFERRED };
   }
   if (receive)
-    return { basis: receive.basisPerUnit.multipliedBy(amount), kind: CostBasisSummaryKind.ACQUISITION };
-
-  return undefined;
+    return { basis: spend.basisRemoved, kind: CostBasisSummaryKind.TRANSFER };
+  return summarizeDisposal(spend);
 }
 
 /**
@@ -75,18 +106,22 @@ export function summarizeCostBasis(entries: CostBasisEntry[], amount: BigNumber)
  * The gain is only added up when every event has one: a total that leaves out an unpriced spend
  * would look complete while it is not.
  *
- * @param summaries - the summaries of the events that have entries
+ * @param entries - the summaries of the events that have entries
  * @returns undefined when there are none
  */
-export function mergeCostBasisSummaries(summaries: CostBasisSummary[]): CostBasisSummary | undefined {
-  if (summaries.length <= 1)
-    return summaries[0];
+export function mergeCostBasisSummaries(entries: CostBasisSummary[]): CostBasisSummary | undefined {
+  if (entries.length <= 1)
+    return entries[0];
+
+  const summaries = entries.filter(summary => summary.kind !== CostBasisSummaryKind.DEFERRED);
+  if (summaries.length === 0)
+    return entries[0];
 
   const [first] = summaries;
   const pnls = summaries.map(({ pnl }) => pnl).filter(pnl => pnl !== undefined);
   const taxfreePnl = summaries.reduce((sum, summary) => summary.taxfreePnl ? sum.plus(summary.taxfreePnl) : sum, Zero);
   return {
-    basis: summaries.reduce((sum, summary) => sum.plus(summary.basis), Zero),
+    basis: summaries.reduce<BigNumber | null>((sum, { basis }) => sum && basis ? sum.plus(basis) : null, Zero),
     kind: summaries.every(summary => summary.kind === first.kind) ? first.kind : CostBasisSummaryKind.DISPOSAL,
     ...(pnls.length === summaries.length ? { pnl: pnls.reduce((sum, pnl) => sum.plus(pnl), Zero) } : {}),
     ...(taxfreePnl.isZero() ? {} : { taxfreePnl }),

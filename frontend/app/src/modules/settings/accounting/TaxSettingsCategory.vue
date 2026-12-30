@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import type { HTMLAttributes } from 'vue';
+import { get } from '@vueuse/shared';
+import { computed, type HTMLAttributes } from 'vue';
 import { useI18n } from 'vue-i18n';
 import CryptoToCryptoTradeSetting from '@/modules/settings/accounting/CryptoToCryptoTradeSetting.vue';
 import EthStakingTaxableAfterWithdrawalSetting from '@/modules/settings/accounting/EthStakingTaxableAfterWithdrawalSetting.vue';
@@ -8,6 +9,7 @@ import HoldingPeriodSetting from '@/modules/settings/accounting/HoldingPeriodSet
 import TaxFreeSetting from '@/modules/settings/accounting/TaxFreeSetting.vue';
 import SettingsItem from '@/modules/settings/controls/SettingsItem.vue';
 import SettingCategory from '@/modules/settings/SettingCategory.vue';
+import { CostBasisMethod } from '@/modules/settings/types/user-settings';
 import { useSetting } from '@/modules/settings/use-setting';
 
 defineProps<
@@ -16,6 +18,8 @@ defineProps<
 
 const { t } = useI18n({ useScope: 'global' });
 const holdingPeriodEnabled = useSetting('holdingPeriodEnabled');
+const method = useSetting('costBasisMethod');
+const france = computed<boolean>(() => get(method) === CostBasisMethod.FRANCE);
 </script>
 
 <template>
@@ -24,10 +28,19 @@ const holdingPeriodEnabled = useSetting('holdingPeriodEnabled');
       {{ t('accounting_settings.taxes.title') }}
     </template>
     <SettingsItem setting-key="includeCrypto2crypto">
-      <template #subtitle>
+      <template
+        v-if="!france"
+        #subtitle
+      >
         {{ t('accounting_settings.trade.descriptions.include_crypto2crypto') }}
       </template>
-      <CryptoToCryptoTradeSetting />
+      <p
+        v-if="france"
+        class="text-sm py-1.5"
+      >
+        {{ t('account_settings.cost_basis_method_settings.fixed.swaps') }}
+      </p>
+      <CryptoToCryptoTradeSetting v-else />
     </SettingsItem>
     <SettingsItem setting-key="includeGasCosts">
       <template #subtitle>
@@ -36,11 +49,20 @@ const holdingPeriodEnabled = useSetting('holdingPeriodEnabled');
       <GasCostSetting />
     </SettingsItem>
     <SettingsItem setting-key="taxfreeAfterPeriod">
-      <template #subtitle>
+      <template
+        v-if="!france"
+        #subtitle
+      >
         {{ t('accounting_settings.trade.descriptions.tax_free') }}
       </template>
       <p
-        v-if="holdingPeriodEnabled"
+        v-if="france"
+        class="text-sm py-1.5"
+      >
+        {{ t('account_settings.cost_basis_method_settings.fixed.holding_period') }}
+      </p>
+      <p
+        v-else-if="holdingPeriodEnabled"
         class="text-sm text-rui-text-secondary"
       >
         {{ t('accounting_settings.trade.holding_period.disable_split') }}
@@ -48,10 +70,19 @@ const holdingPeriodEnabled = useSetting('holdingPeriodEnabled');
       <TaxFreeSetting v-else />
     </SettingsItem>
     <SettingsItem setting-key="holdingPeriodEnabled">
-      <template #subtitle>
+      <template
+        v-if="!france"
+        #subtitle
+      >
         {{ t('accounting_settings.trade.holding_period.description') }}
       </template>
-      <HoldingPeriodSetting />
+      <p
+        v-if="france"
+        class="text-sm text-rui-text-secondary"
+      >
+        {{ t('accounting_settings.trade.holding_period.inactive') }}
+      </p>
+      <HoldingPeriodSetting v-else />
     </SettingsItem>
     <SettingsItem setting-key="ethStakingTaxableAfterWithdrawalEnabled">
       <template #subtitle>

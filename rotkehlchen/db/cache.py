@@ -99,9 +99,8 @@ class DBCacheStatic(Enum):
     # one the pass started with, which is stored along with it.
     COST_BASIS_PASS_PROCESSED_TS: Final = 'cost_basis_pass_processed_ts'
     COST_BASIS_PASS_MODIFICATION_TS: Final = 'cost_basis_pass_modification_ts'
-    # JSON of the signature of each transfer match the materialized cost basis was computed
-    # with, mapped to the timestamp of its earliest leg. A pass compares it with the current
-    # matches to replay from the first one that was added, removed, or changed in any way.
+    # Map validated transfer signatures to their earliest leg. French portfolio accounting
+    # stores one aggregate fingerprint and uses its in-memory batches for append boundaries.
     COST_BASIS_MATCH_SNAPSHOT: Final = 'cost_basis_match_snapshot'
     # Monotonic invalidation marker for cached validated transfer components.
     # Bumped when match links or existing history events change so incremental passes that only

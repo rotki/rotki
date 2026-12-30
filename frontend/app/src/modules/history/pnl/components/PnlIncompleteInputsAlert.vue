@@ -14,6 +14,7 @@ import { pnlIssueQuery } from '@/modules/history/data-issues/use-data-issues-pnl
 import { buildCostBasisEventsRoute } from '@/modules/history/pnl/components/pnl-breakdown-helpers';
 import PnlActionLink from '@/modules/history/pnl/components/PnlActionLink.vue';
 import PnlUnruledEvents from '@/modules/history/pnl/components/PnlUnruledEvents.vue';
+import { CostBasisMethod } from '@/modules/settings/types/user-settings';
 
 /**
  * Lists what is missing from the report, one row per problem with its effect on the totals and
@@ -26,6 +27,7 @@ import PnlUnruledEvents from '@/modules/history/pnl/components/PnlUnruledEvents.
  */
 const {
   filter,
+  method,
   openDataIssues = { byKind: {}, total: 0 },
   processing = false,
   unpricedEventsCount = 0,
@@ -34,6 +36,7 @@ const {
   updating = false,
 } = defineProps<{
   filter?: PnlSummaryFilter;
+  method?: CostBasisMethod;
   openDataIssues?: PnlHealth['openDataIssues'];
   processing?: boolean;
   unpricedEventsCount?: number;
@@ -69,7 +72,13 @@ const unruledDialogOpen = ref<boolean>(false);
 const pnlScopeQuery = computed<Record<string, string>>(() => pnlIssueQuery(filter));
 
 const missingPriceCount = computed<number>(() => openDataIssues.byKind[IssueKind.MISSING_PRICE] ?? 0);
+const missingPriceText = computed<string>(() => method === CostBasisMethod.FRANCE
+  ? t('history.pnl.health.missing_prices_france', get(missingPriceCount))
+  : t('history.pnl.health.missing_prices', get(missingPriceCount)));
 const missingCostBasisCount = computed<number>(() => openDataIssues.byKind[IssueKind.MISSING_COST_BASIS] ?? 0);
+const missingCostBasisText = computed<string>(() => method === CostBasisMethod.FRANCE
+  ? t('history.pnl.health.missing_cost_basis_france', get(missingCostBasisCount))
+  : t('history.pnl.health.missing_cost_basis', get(missingCostBasisCount)));
 
 const otherIssuesCount = computed<number>(() =>
   openDataIssues.total - get(missingCostBasisCount) - get(missingPriceCount));
@@ -120,7 +129,7 @@ const rows = computed<InputRow[]>(() => {
       id: 'missing-prices',
       linkLabel: t('history.pnl.health.add_prices'),
       reviewIssues: true,
-      text: t('history.pnl.health.missing_prices', get(missingPriceCount)),
+      text: get(missingPriceText),
       to: get(missingPriceRoute),
     });
   }
@@ -131,7 +140,7 @@ const rows = computed<InputRow[]>(() => {
       id: 'cost-basis',
       linkLabel: t('history.pnl.health.review_cost_basis'),
       reviewIssues: true,
-      text: t('history.pnl.health.missing_cost_basis', get(missingCostBasisCount)),
+      text: get(missingCostBasisText),
       to: dataIssuesRoute({ [DataIssuesFilterKeys.KIND]: IssueKind.MISSING_COST_BASIS, ...get(pnlScopeQuery) }),
     });
   }

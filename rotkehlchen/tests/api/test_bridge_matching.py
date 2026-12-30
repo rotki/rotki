@@ -8,7 +8,8 @@ from rotkehlchen.chain.evm.decoding.across.constants import CPT_ACROSS
 from rotkehlchen.chain.evm.decoding.cctp.constants import CPT_CCTP
 from rotkehlchen.chain.evm.decoding.hop.constants import CPT_HOP
 from rotkehlchen.chain.evm.decoding.socket_bridge.constants import CPT_SOCKET
-from rotkehlchen.constants.assets import A_DAI, A_ETH, A_USDC
+from rotkehlchen.constants.assets import A_DAI, A_ETH, A_EUR, A_USDC
+from rotkehlchen.db.cache import DBCacheStatic
 from rotkehlchen.db.constants import (
     HISTORY_MAPPING_KEY_STATE,
     HistoryEventLinkType,
@@ -32,8 +33,9 @@ from rotkehlchen.tests.utils.api import (
     assert_proper_response_with_result,
     assert_simple_ok_response,
 )
+from rotkehlchen.tests.utils.cost_basis_report import run_cost_basis
 from rotkehlchen.tests.utils.factories import make_evm_address, make_evm_tx_hash
-from rotkehlchen.types import TimestampMS
+from rotkehlchen.types import CostBasisMethod, TimestampMS
 
 if TYPE_CHECKING:
     from rotkehlchen.api.server import APIServer
@@ -488,6 +490,35 @@ def test_socket_bridge_match_suggestion_keeps_normal_filters(
         rotkehlchen_api_server=rotkehlchen_api_server,
     )
     assert result == {'close_matches': [], 'other_events': []}
+
+
+@pytest.mark.parametrize('start_with_valid_premium', [True])
+@pytest.mark.parametrize('identifier', [1, 2])
+def test_french_bridge_no_match(rotkehlchen_api_server: APIServer, identifier: int) -> None:
+    """Setting and clearing a no-match marker invalidates a previously inferred transfer."""
+    database = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
+    deposit, receipt = _add_bridge_pair(rotkehlchen_api_server)
+    receipt.extra_data = deposit.extra_data
+    with database.user_write() as cursor:
+        DBHistoryEvents(database).edit_history_event(cursor, receipt, mapping_state=None)
+
+    def snapshot() -> str | None:
+        with database.conn.read_ctx() as cursor:
+            return database.get_static_cache(cursor, DBCacheStatic.COST_BASIS_MATCH_SNAPSHOT)
+
+    run_cost_basis(database, method=CostBasisMethod.FRANCE, main_currency=A_EUR)
+    original = snapshot()
+    assert original not in (None, '{}')
+    url = api_url_for(rotkehlchen_api_server, 'matchbridgetransactionsresource')
+    assert_simple_ok_response(requests.put(url, json={
+        'bridge_event': identifier, 'matched_events': [],
+    }))
+    run_cost_basis(database)
+    assert snapshot() == '{}'
+    assert_simple_ok_response(requests.delete(url, json={'identifier': identifier}))
+    run_cost_basis(database)
+    assert snapshot() == original
+    assert _get_bridge_link_rows(rotkehlchen_api_server) == []
 
 
 @pytest.mark.parametrize('start_with_valid_premium', [True])

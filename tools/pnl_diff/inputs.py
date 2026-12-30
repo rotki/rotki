@@ -65,7 +65,7 @@ def _check_margin_positions(
 
 def record_inputs(db: DBHandler, start: Timestamp, end: Timestamp, result: Result) -> None:
     with db.conn.read_ctx() as cursor:
-        settings = db.get_settings(cursor).serialize()
+        settings = db.get_settings(cursor).for_cost_basis().serialize()
         events, in_period, last_fraction = cursor.execute(
             'SELECT COUNT(*), COUNT(*) FILTER (WHERE timestamp >= ?), '
             'COUNT(*) FILTER (WHERE timestamp > ?) FROM history_events WHERE timestamp < ?',

@@ -35,6 +35,11 @@ function mountDisplay(
 }
 
 describe('accountingSettingsDisplay', () => {
+  it('should use the country name and describe the French portfolio method', () => {
+    const wrapper = mountDisplay({ accountingSettings: makeDisplaySettings({ costBasisMethod: CostBasisMethod.FRANCE }) });
+    expect(wrapper.text()).toContain('account_settings.cost_basis_method_settings.france (account_settings.cost_basis_method_settings.labels.france)');
+  });
+
   it('should render report settings with taxfree days and boolean No when disabled', () => {
     const wrapper = mountDisplay({
       accountingSettings: makeDisplaySettings({

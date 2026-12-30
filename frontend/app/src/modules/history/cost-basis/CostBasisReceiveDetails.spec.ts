@@ -10,7 +10,7 @@ const stubs = {
   RuiIcon: true,
 };
 
-function mountDetails(basisSource: string, amount = bigNumberify('2')): VueWrapper {
+function mountDetails(basisSource: string, amount = bigNumberify('2'), method = 'fifo', portfolioCostAdded?: CostBasisReceive['portfolioCostAdded']): VueWrapper {
   const entry: CostBasisReceive = {
     asset: 'ETH',
     basisPerUnit: bigNumberify('1234.5'),
@@ -19,7 +19,8 @@ function mountDetails(basisSource: string, amount = bigNumberify('2')): VueWrapp
     location: 'ethereum',
     locationLabel: '0xA',
     lotIds: ['1'],
-    method: 'fifo',
+    method,
+    portfolioCostAdded,
     protocol: null,
   };
   return mount(CostBasisReceiveDetails, { global: { stubs }, props: { amount, entry } });
@@ -34,6 +35,23 @@ describe('costBasisReceiveDetails.vue', () => {
       expect(fiat.attributes('data-decimals')).toBe('2');
       expect(fiat.attributes('data-no-mark')).toBe('true');
     });
+  });
+
+  it('should show only the addition to the French portfolio for a withdrawal with a reward', () => {
+    const wrapper = mountDetails('price_oracle', bigNumberify('5'), 'france', bigNumberify('10'));
+    expect(wrapper.text()).toContain('cost_basis_overlay.portfolio_cost_added');
+    expect(wrapper.get('[data-testid=cost-basis-cost-value]').text()).toBe('10');
+    expect(wrapper.find('[data-testid=cost-basis-per-unit]').exists()).toBe(false);
+  });
+
+  it('should explain French deferrals and missing acquisition costs', () => {
+    const unpriced = mountDetails('zero_cost', bigNumberify('2'), 'france');
+    expect(unpriced.text()).toBe('cost_basis_overlay.unpriced_portfolio');
+    expect(unpriced.find('[data-testid=cost-basis-cost-value]').exists()).toBe(false);
+    const transfer = mountDetails('transfer_in', bigNumberify('2'), 'france');
+    expect(transfer.get('[data-testid=cost-basis-source]').text()).toBe('cost_basis_overlay.source.deferred');
+    expect(transfer.find('[data-testid=cost-basis-cost-value]').exists()).toBe(false);
+    expect(transfer.find('[data-testid=cost-basis-per-unit]').exists()).toBe(false);
   });
 
   it.each([

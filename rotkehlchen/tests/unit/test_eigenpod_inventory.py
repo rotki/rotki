@@ -460,10 +460,12 @@ def test_eigenpod_pending_requests(
                 "SELECT basis_removed, post_spend_basis_remaining, realized_pnl FROM "
                 "event_cost_basis WHERE event_identifier=? AND direction='spend'", (claim,),
             ).fetchone() == (('575', '0', '0') if batched else ('250', '325', '0'))
+            # The French portfolio includes the other half still awaiting its claim.
+            partial = ('287.5', '87.5') if method == CostBasisMethod.FRANCE else ('250', '125')
             assert cursor.execute(
                 "SELECT basis_removed, realized_pnl FROM event_cost_basis "
                 "WHERE event_identifier=? AND direction='spend'", (sale,),
-            ).fetchone() == (('575', '175') if batched else ('250', '125'))
+            ).fetchone() == (('575', '175') if batched else partial)
             if batched is False:
                 assert cursor.execute(
                     "SELECT lot_created_id, basis_per_unit FROM event_cost_basis "

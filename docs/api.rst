@@ -1763,7 +1763,7 @@ Getting or modifying settings
    :resjson object evm_indexers_order: Mapping of EVM chain names to the ordered list of indexers to query per chain. Example: ``{"ethereum": ["etherscan", "blockscout", "routescan"]}``.
    :resjson list default_evm_indexer_order: Default order to use for chains where no specific indexer order has been given.
    :resjson int ssf_graph_multiplier: A multiplier to the snapshot saving frequency for zero amount graphs. Originally 0 by default. If set it denotes the multiplier of the snapshot saving frequency at which to insert 0 save balances for a graph between two saved values.
-   :resjson string cost_basis_method: Selects the order or averaging method for acquisition lots (fifo, lifo, hifo or acb).
+   :resjson string cost_basis_method: Selects ``fifo`` (default), ``lifo``, ``hifo``, ``acb`` or ``france``. See `French portfolio cost basis`_.
    :resjson boolean wallet_based_cost_tracking: Set through the settings endpoint. History-based accounting pools wallet and exchange holdings by asset by default (false). When true, disposals use the lots of the originating account. Matched transfers carry acquisition dates and costs. Changing the setting invalidates the full cost basis history.
    :resjson string lp_profit_calculation_method: Set through the settings endpoint. The default ``value`` compares withdrawals in the main currency with the entry value attributable to the burned shares. ``token`` compares quantities of matching, non-rebasing assets. ``hybrid`` chooses one method per exit using the comparability rule under Liquidity pools.
    :resjson bool have_premium: Whether the user has an active premium subscription. Read only.
@@ -1837,7 +1837,8 @@ Getting or modifying settings
    :reqjson string[optional] ksm_rpc_endpoint: A URL denoting the rpc endpoint for the Kusama node to use when contacting the Kusama blockchain. If it can not be reached or if it is invalid any default public node (e.g. Parity) is used instead.
    :reqjson string[optional] dot_rpc_endpoint: A URL denoting the rpc endpoint for the Polkadot node to use when contacting the Polkadot blockchain. If it can not be reached or if it is invalid any default public node (e.g. Parity) is used instead.
    :reqjson string[optional] beacon_rpc_endpoint: A URL denoting the rpc endpoint for the ethereum consensus layer beacon node to use when contacting the consensus layer. If it can not be reached or if it is invalid beaconcha.in is used.
-   :reqjson string[optional] main_currency: The FIAT currency to use for all profit/loss calculation. USD by default.
+   :reqjson string[optional] main_currency: The FIAT currency to use for all profit/loss calculation. USD by default. The French method requires EUR.
+   :reqjson string[optional] cost_basis_method: ``fifo``, ``lifo``, ``hifo``, ``acb`` or ``france``. Send ``{"settings": {"main_currency": "EUR", "cost_basis_method": "france"}}`` to change both at once. Changing the method rebuilds cost basis from the start of history.
    :reqjson string[optional] date_display_format: The format in which to display dates in the UI. Default is ``"%d/%m/%Y %H:%M:%S %Z"``.
    :reqjson bool[optional] submit_usage_analytics: A boolean denoting whether or not to submit anonymous usage analytics to the rotki server.
    :reqjson list active_module: A list of strings denoting the active modules with which rotki should run.
@@ -1932,7 +1933,7 @@ Getting or modifying settings
    :statuscode 200: Modifying settings was successful
    :statuscode 400: Provided JSON is in some way malformed, of invalid value for a setting.
    :statuscode 401: No user is logged in.
-   :statuscode 409: Tried to set eth rpc endpoint that could not be reached.
+   :statuscode 409: The Ethereum RPC endpoint could not be reached or the requested settings would combine ``france`` with a main currency other than EUR.
    :statuscode 500: Internal rotki error
 
 Getting the frontend settings
@@ -14191,6 +14192,92 @@ Event Group Position
    :statuscode 500: Internal rotki error.
 
 
+French portfolio cost basis
+===========================
+
+Select ``france`` for the private investor calculation in
+`CGI article 150 VH bis <https://www.legifrance.gouv.fr/codes/article_lc/LEGIARTI000050366751/2026-09-28>`_.
+One rotki profile represents one tax household. Include its complete history and all digital assets
+across wallets, exchanges and protocols. Filters select which realized events to report, without
+limiting the assets used to value a sale. The portfolio includes assets rotki classifies as crypto.
+Fiat and custom assets such as stocks are outside it. Exchanging crypto for either is a disposal.
+
+Each fiat purchase adds the amount paid in EUR, including fiat fees, to the remaining acquisition
+cost. Crypto withheld as a purchase fee reduces the units received. For goods exchanged for
+crypto, rotki uses the EUR value of the goods. For other acquisitions, it uses the historical
+EUR value at receipt. Transfers between tracked accounts and paired crypto-to-crypto exchanges
+without cash leave the remaining cost unchanged. This includes complete crypto-only liquidity
+pool joins and exits. A non-taxable Curve payout with no treatment still returns invested capital.
+
+A matched bridge counts the funds once, including when the receiving chain dates the credit
+before the debit. An exact link can carry the investment across different crypto assets.
+A later purchase that funds the debit does not change the valuation of an earlier sale.
+Review conflicting transfer IDs and incomplete histories before relying on a disposal.
+
+For an unlinked exchange transfer, a receipt can precede the debit by up to one hour.
+French accounting can pair the two across different accounts when the asset and amount
+match exactly, the counterparty and transaction ID agree (or are absent on both legs),
+and there is no competing leg. This affects the calculation only. Check the history
+links when several transfers have the same amount or the timestamps are further apart.
+
+Cost basis issue resolutions and dismissals are separate for French portfolio accounting.
+Switching back restores the previous decisions. Recalculation reopens a manually
+resolved issue if the underlying shortfall changed. Dismissed issues stay dismissed
+until you reopen them.
+
+Paired non-taxable supplies and withdrawals on Aave V2, Aave V3, Spark, Compound V2,
+Compound V3 and Morpho preserve invested capital even when a custom rule omits the
+basis transfer treatment. Multiple redemptions in a transaction can carry principal
+through separate burn and payout pairs. Ambiguous groups require review.
+A separate reward adds its value when recognized.
+
+Aave V2 withdrawals return principal and value any additional reward separately.
+A matched aToken mint assigns the supply to its beneficiary, including repeated deposits
+from one payer to one recipient. An owned transfer includes any observed accrued units in
+the portfolio until redemption. A native gateway can pay a different tracked wallet.
+When the order or ownership of matching legs is ambiguous, rotki reports an incomplete
+swap and leaves the affected legs out of the calculation pending review.
+If a custom accounting rule recognizes a disposal of the principal on the burn, only principal
+counts toward that disposal and its reacquisition adds to the new portfolio cost.
+A non-taxable outgoing donation removes the fraction of acquisition cost
+attributable to the gift's market value without recognizing a gain.
+
+For each taxable disposal, rotki values the portfolio just before the sale. The execution price
+values the sold asset, including any units retained. Other holdings use their historical EUR
+prices at that time. The calculation follows
+`BOI-RPPM-PVBMC-30-20 §§ 50, 70, 100, 110 and 140 <https://bofip.impots.gouv.fr/bofip/11968-PGP.html/identifiant=BOI-RPPM-PVBMC-30-20-20190902>`_
+and `form 2086 <https://www.impots.gouv.fr/sites/default/files/formulaires/2086/2026/2086_5515.pdf>`_.
+
+* Allocated cost = remaining acquisition cost × gross sale proceeds / portfolio value.
+* Gain or loss = gross sale proceeds − disposal fees − allocated cost.
+* Subtract only the allocated cost from the remaining acquisition cost for the next sale.
+
+For example, the EUR 500 investment, EUR 200 of goods and EUR 100 payment in §70
+give a total acquisition cost of EUR 800. In §110, after a EUR 1,000 investment,
+selling EUR 450 of a EUR 1,200 portfolio
+allocates EUR 375 and realizes EUR 75. A EUR 10 disposal fee would reduce this gain to
+EUR 65. In either case EUR 625 remains, so selling the rest for EUR 1,300 realizes EUR 675.
+
+Missing prices produce data issues and leave affected results unpriced. When the remaining
+acquisition cost is unknown, later sales also remain unpriced until the price is supplied or the
+portfolio is emptied. Physical lots still track quantities and transfers. In the lot disposal CSV,
+the allocated cost is spread over those quantities and holding days are blank. Missing purchases
+add no cost and can affect the entire portfolio. Report health includes open issues across
+assets and accounts through the report end, even if they predate the selected period.
+Disposal rows in the CSV include the kinds of issues open through the valuation time.
+Review these issues before using the results.
+
+The settings endpoint keeps the user's preferences. Reports and exports show the effective
+values for France. These are ``wallet_based_cost_tracking=false``, ``include_crypto2crypto=false``,
+``include_fees_in_cost_basis=true`` and ``taxfree_after_period=null``. The generic short-term and long-term
+split is inactive. Changing methods restores the saved preferences. To use a non-EUR currency, change methods before or with the currency.
+
+This method calculates gains per disposal. It does not apply the annual exemption, compute tax
+due or reconstruct pre-2019 transitions. For an exchange with cash consideration, record the
+full sale and the reinvestment as separate fiat trades. For example, the EUR 600 of digital assets
+and EUR 150 cash in §120 correspond to a EUR 750 sale followed by a EUR 600 purchase.
+
+
 Realized PnL of history events
 ================================
 
@@ -14208,7 +14295,7 @@ Realized PnL of history events
 
       {"from_timestamp": 1672531200, "to_timestamp": 1704067199, "group_by": "asset"}
 
-   The request takes the same filters as the history events endpoint, documented `here <filter-request-args-label_>`_, other than the ordering and pagination ones. All filters apply to the history event that realized the PnL. The events of the swaps, transfers and basis transfers that realized nothing, as well as unpriced spends and taxable acquisitions whose realized PnL is unknown, still count in ``basis_removed`` and ``num_events`` while adding nothing to ``realized_pnl``. Unpriced taxable events (spends and taxable acquisitions) are counted in ``num_unpriced_events`` so callers can tell that the realized PnL total is incomplete.
+   The request takes the same filters as the history events endpoint, documented `here <filter-request-args-label_>`_, other than the ordering and pagination ones. All filters apply to the history event that realized the PnL. The events of the swaps, transfers and basis transfers that realized nothing, as well as unpriced spends and taxable acquisitions whose realized PnL is unknown, still count in ``basis_removed`` and ``num_events`` while adding nothing to ``realized_pnl``. Unpriced taxable events (spends and taxable acquisitions) are counted in ``num_unpriced_events`` so callers can tell that the realized PnL total is incomplete. With ``france``, transfers and deferred exchanges do not contribute to ``basis_removed``.
 
    :reqjson string[optional] group_by: What to break the result down by. One of ``"asset"``, ``"location"``, ``"location_label"``, ``"protocol"``, which are parts of the bucket the event occurred in, or ``"day"``, ``"week"``, ``"month"``, ``"year"``, which are the period of the event in UTC using ISO 8601 weeks (``YYYY-Www``). If missing the breakdown has a single entry.
 
@@ -14251,7 +14338,7 @@ Realized PnL of history events
    :resjson list breakdown: One entry per group, ordered by ``group_key``. Empty if no event matches. ``group_key`` is the value of the grouping, e.g. the asset identifier or ``"2023-05"`` for a month, and is null when no grouping was requested or when the bucket has no value for it, e.g. no protocol. ``realized_pnl`` is the taxable PnL, ``taxfree_pnl`` the tax-free PnL, ``basis_removed`` the cost basis of what was spent, ``num_events`` the number of events in the group, and ``num_unpriced_events`` how many of those had no price for their realized PnL.
    :resjson bool stale: True if the cost basis has not been processed yet or is waiting to be processed again, in which case the amounts may be incomplete.
    :resjson string method: The cost basis method of the amounts.
-   :resjson dict report_readiness: Readiness summary for generating a PnL report over the requested filter. ``ready`` is ``true`` when ``stale`` is ``false`` and ``open_issues_count`` is ``0``. ``stale`` mirrors the top-level ``stale`` flag. ``open_issues_count`` is the total count of non-terminal (``open``, ``auto_remediating``, ``unresolved``) data issues within the evaluated scope (``ts_start <= evaluated_through_ts`` when ``to_timestamp`` is set, ignoring ``from_timestamp``, and scoped by any ``asset``, ``location`` / ``location_scope`` / ``excluded_locations``, and ``location_labels`` filters on the request), and ``open_issues_by_kind`` maps each issue kind with a non-zero count to its count. ``num_unpriced_events`` and ``num_unruled_events`` mirror the top-level counts. ``evaluated_through_ts`` is the upper timestamp bound of the request in milliseconds, or ``null`` when unbounded.
+   :resjson dict report_readiness: Readiness summary for generating a PnL report over the requested filter. ``ready`` is ``true`` when ``stale`` is ``false`` and ``open_issues_count`` is ``0``. ``stale`` mirrors the top-level ``stale`` flag. ``open_issues_count`` is the total count of non-terminal (``open``, ``auto_remediating``, ``unresolved``) data issues within the evaluated scope (``ts_start <= evaluated_through_ts`` when ``to_timestamp`` is set, ignoring ``from_timestamp``, and scoped by any ``asset``, ``location`` / ``location_scope`` / ``excluded_locations``, and ``location_labels`` filters on the request), and ``open_issues_by_kind`` maps each issue kind with a non-zero count to its count. The French method checks readiness across all assets and accounts through the same end date, since any holding can affect a sale. ``num_unpriced_events`` and ``num_unruled_events`` mirror the top-level counts. ``evaluated_through_ts`` is the upper timestamp bound of the request in milliseconds, or ``null`` when unbounded.
 
    :statuscode 200: The realized PnL was returned successfully.
    :statuscode 400: Provided JSON is in some way malformed.
@@ -14582,13 +14669,16 @@ Cost basis of history events
    :resjson string method: The cost basis method the entry was computed with.
    :resjson list[string] lot_ids: Receive only. The lots that the event added to the bucket. A lot is named after the identifier of the history event that acquired it and keeps that name when it moves to another bucket, so for a transfer these are the lots carried over.
    :resjson string basis_per_unit: Receive only. The basis of each unit received, in the profit currency.
-   :resjson string basis_source: Receive only. Where the basis comes from: ``"event_amount"`` for what was paid according to the events themselves, ``"price_oracle"`` for the market price, ``"transfer_in"`` for lots carried over from another bucket, ``"zero_cost"`` if acquired at no cost or no price was found, and ``"free_acquisition"``.
+   :resjson string basis_source: Receive only. Where the basis comes from: ``"event_amount"`` for what was paid according to the events themselves, ``"price_oracle"`` for the market price, ``"transfer_in"`` for lots carried over from another bucket, ``"zero_cost"`` if acquired at no cost or no price was found, and ``"free_acquisition"`` when the receipt is known to add no acquisition cost.
    :resjson list lots: Spend only. The lots consumed, in the order of the cost basis method. ``amount`` is what was taken from the lot, ``basis_per_unit`` its basis, which for the average cost basis method is the average of the bucket, and ``taxable`` is false if the lot was held for longer than the tax free period. ``acquired_at`` is when the lot was acquired in seconds, and ``acquisition`` the history event that acquired it, or null if that event does not exist anymore.
    :resjson string proceeds: Spend only. What the amount spent was worth, in the profit currency. Null if it is not known, as for a move between two buckets of the user or an unpriced spend.
    :resjson string realized_pnl: Spend only. The taxable profit or loss realized. Null if the spend could not be priced.
    :resjson string taxfree_pnl: Spend only. The profit or loss on the lots held for longer than the tax free period. Null for a move between two buckets of the user or an unpriced spend.
-   :resjson string basis_removed: Spend only. The total basis of the lots consumed.
-   :resjson string basis_remaining: Spend only. The total basis of what the bucket holds after the event.
+   :resjson string portfolio_cost_added: New cost in EUR for a French receipt. Zero for non-taxable loan principal and standalone transfers. When a receipt combines transferred principal and a reward, only the reward adds cost. A taxable burn with cost basis PnL also adds the reacquired principal. The value is null if unpriced, including when a purchase fee cannot be valued. The blended ``basis_per_unit`` includes the principal.
+   :resjson string gross_proceeds: On a priced French disposal, the consideration before fees. The ``proceeds`` field is net of fees. For a non-taxable gift, ``gross_proceeds`` gives its market value and ``proceeds`` is null.
+   :resjson string portfolio_value: On a French disposal with known gross proceeds, the EUR value of all holdings before the sale, or null if a price is missing.
+   :resjson string basis_removed: Spend only. The total basis of the lots consumed. On a French disposal this is the allocated share of portfolio cost, or null when unknown.
+   :resjson string basis_remaining: Spend only. The total basis of what the bucket holds after the event. On a French disposal this is the remaining portfolio cost, or null when unknown.
    :resjson list[int] stale: The requested event identifiers whose cost basis has not been processed yet or is waiting to be processed again.
    :resjson string method: The cost basis method that is currently set.
 

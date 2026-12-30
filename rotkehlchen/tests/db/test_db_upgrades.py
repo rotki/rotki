@@ -5292,6 +5292,9 @@ def test_upgrade_db_53_to_54(
         assert table_exists(cursor=cursor, name='user_liquidity_pools')
         assert table_exists(cursor=cursor, name='event_cost_basis')
         assert column_exists(cursor, 'event_cost_basis', 'is_taxable')
+        assert "'france'" in cursor.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='event_cost_basis'",
+        ).fetchone()[0]
         assert table_exists(cursor=cursor, name='cost_basis_checkpoints')
         for index_name in (
             'idx_event_cost_basis_bucket',
@@ -5318,6 +5321,7 @@ def test_upgrade_db_53_to_54(
         ).fetchone()[0] == '0'
         # unreleased v53 data_issues rows are dropped and recreated with v54 FKs/indexes
         assert cursor.execute('SELECT COUNT(*) FROM data_issues').fetchone()[0] == 0
+        assert column_exists(cursor, 'data_issues', 'other_cost_basis_decision')
         for index_name in (
             'idx_data_issues_state',
             'idx_data_issues_kind_state',

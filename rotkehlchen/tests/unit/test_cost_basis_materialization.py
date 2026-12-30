@@ -464,7 +464,7 @@ def test_transfer_between_owned_accounts_keeps_the_lot(
         [(received, FVal(2))],
         FVal(0),  # moving the asset realizes nothing
         FVal(2000),
-        FVal(0),
+        FVal(2000 if method == CostBasisMethod.FRANCE else 0),  # wallets share one pool
     )
     assert _rows(
         database=database,
@@ -673,6 +673,77 @@ def test_reverse_cross_asset_sale_before_future_purchase(
     assert _spend_row(database, str(sale.identifier)) == (
         [(str(buy), FVal(1))], FVal(1), FVal(1), ZERO,
     )
+
+
+@pytest.mark.parametrize('future_buy', [True, False])
+def test_french_reverse_match_preserves_portfolio_order(
+        database: DBHandler,
+        future_buy: bool,
+) -> None:
+    """Replaying the sale after a delayed withdrawal must not include a later purchase."""
+    events = _init_cost_basis_db(database, method=CostBasisMethod.FRANCE, main_currency=A_EUR)
+    with database.user_write() as cursor:
+        _add_exchange_event(cursor, events, at=1, event_type=HistoryEventType.RECEIVE, asset=A_SAI)
+        receipt = _add_evm_event(cursor, events, at=2, event_type=HistoryEventType.RECEIVE, asset=A_DAI)  # noqa: E501
+        sale = _add_evm_event(cursor, events, at=3, event_type=HistoryEventType.SPEND, asset=A_DAI)
+        if future_buy:
+            _add_exchange_event(cursor, events, at=4, event_type=HistoryEventType.RECEIVE)
+        withdrawal = _add_asset_movement(
+            cursor, events, at=5, event_subtype=HistoryEventSubType.SPEND, asset=A_SAI,
+        )
+    update_asset_movement_matched_event(
+        events_db=events, asset_movement=withdrawal, fee_event=None, matched_event=receipt,
+        is_deposit=False,
+    )
+    run_cost_basis(database, price_map={
+        (A_SAI, _ts(1)): 1, (A_DAI, _ts(3)): 2, (A_ETH, _ts(3)): 2, (A_ETH, _ts(4)): 3,
+    })
+    assert sale.identifier is not None
+    entry, = query_events_cost_basis(database, [sale.identifier])['entries'][str(sale.identifier)]
+    assert entry['portfolio_value'] == '2'
+    assert entry['basis_removed'] == entry['realized_pnl'] == '1'
+
+
+@pytest.mark.parametrize('mkr_first', [True, False])
+def test_french_mixed_unit_transfer_in_transit(database: DBHandler, mkr_first: bool) -> None:
+    """The match normalizes both outgoing legs to SKY before the exchange receives them."""
+    events = _init_cost_basis_db(database, method=CostBasisMethod.FRANCE, main_currency=A_EUR)
+    outgoing = [(A_MKR, '0.5'), (SKY_ASSET, '12000')]
+    if not mkr_first:
+        outgoing.reverse()
+    with database.user_write() as cursor:
+        for i, (asset, amount) in enumerate(outgoing, start=1):
+            _add_evm_event(
+                cursor, events, at=i, event_type=HistoryEventType.RECEIVE,
+                asset=asset, amount=amount,
+            )
+        _add_evm_event(cursor, events, at=3, event_type=HistoryEventType.RECEIVE)
+        spends = [
+            _add_evm_event(
+                cursor, events, at=i, event_type=HistoryEventType.SPEND,
+                asset=asset, amount=amount,
+            ) for i, (asset, amount) in enumerate(outgoing, start=4)
+        ]
+        sale = _add_evm_event(cursor, events, at=6, event_type=HistoryEventType.SPEND)
+        arrival = _add_asset_movement(
+            cursor, events, at=7, event_subtype=HistoryEventSubType.RECEIVE, asset=SKY_ASSET,
+            amount='24000', location=LOCATION_COINBASE, location_label='coinbase',
+        )
+        assert arrival.identifier is not None
+        for spend in spends:
+            assert spend.identifier is not None
+            _link_match(cursor, arrival.identifier, spend.identifier)
+
+    run_cost_basis(database, price_map={
+        (asset, _ts(i)): price for asset, price in (
+            (A_MKR, '2400'), (SKY_ASSET, '0.1'), (A_ETH, '2400'),
+        ) for i in (1, 2, 3, 6)
+    })
+    assert sale.identifier is not None
+    entry, = query_events_cost_basis(database, [sale.identifier])['entries'][str(sale.identifier)]
+    assert entry['portfolio_value'] == '4800'
+    assert entry['basis_removed'] == '2400'
+    assert entry['realized_pnl'] == '0'
 
 
 @pytest.mark.parametrize('method', list(CostBasisMethod))
@@ -1320,7 +1391,8 @@ def test_forwarded_liquity_withdrawal_keeps_basis(
         [(received, FVal(3))], ZERO, FVal(3000), FVal(5000),
     )
     assert _spend_row(database, spent) == (
-        [(received, FVal(1))], FVal(500), FVal(1000), FVal(2000),
+        [(received, FVal(1))], FVal(500), FVal(1000),
+        FVal(7000 if method == CostBasisMethod.FRANCE else 2000),  # includes locked collateral
     )
 
     result = _rows(database)
@@ -1411,10 +1483,14 @@ def test_swap_writes_both_directions(
             ),
         ],
     )
-    assert _spend_row(database, spent) == ([(acquired, FVal(1))], FVal(pnl), FVal(1000), FVal(0))
+    deferred = method == CostBasisMethod.FRANCE
+    assert _spend_row(database, spent) == (
+        [(acquired, FVal(1))], ZERO if deferred else FVal(pnl), FVal(1000), FVal(0),
+    )
     receives = _rows(database, 'event_identifier, direction, basis_per_unit, basis_source')[2:]
     assert set(receives) == {
-        (int(received), 'receive', '0.75', 'price_oracle'),
+        (int(received), 'receive', '0.5' if deferred else '0.75',
+         'transfer_in' if deferred else 'price_oracle'),
         (int(bought), 'receive', '1600', 'event_amount'),
     }
 
@@ -2098,7 +2174,12 @@ def test_crashed_pass_resumes_from_committed_progress(
 
     queried_prices.clear()
     assert process_cost_basis(database, database.msg_aggregator) is True
-    assert queried_prices == [('ETH', _ts(4)), ('ETH', _ts(5)), ('ETH', _ts(6))]
+    assert queried_prices == (
+        [('ETH', _ts(4)), ('ETH', _ts(5)), (A_DAI.identifier, _ts(5)),
+         ('ETH', _ts(6)), (A_DAI.identifier, _ts(6))]
+        if method == CostBasisMethod.FRANCE
+        else [('ETH', _ts(4)), ('ETH', _ts(5)), ('ETH', _ts(6))]
+    )
     resumed_rows_with_ids = _rows(database, f'id, {ROW_COLUMNS}')
     assert resumed_rows_with_ids[:len(committed_rows)] == committed_rows
     resumed_rows = _rows(database)

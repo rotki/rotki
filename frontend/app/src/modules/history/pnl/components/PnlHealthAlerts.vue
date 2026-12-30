@@ -204,6 +204,7 @@ defineExpose({ reviewUnruled });
     :key="pnlFilterKey(filter)"
     ref="incompleteAlert"
     :filter="filter"
+    :method="summary?.method"
     :open-data-issues="summary?.health.openDataIssues"
     :processing="isProcessing"
     :unpriced-events-count="summary?.totals.numUnpricedEvents ?? 0"

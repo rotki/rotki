@@ -48,6 +48,12 @@ describe('costBasisBucketLabel.vue', () => {
     expect(holder(mountLabel({ location: 'kraken', locationLabel: 'main' }))).toBe('main');
   });
 
+  it('should identify France and describe the portfolio method in its tooltip', () => {
+    const wrapper = mountLabel({ location: 'ethereum', method: 'france' });
+    expect(wrapper.get('[data-testid=cost-basis-method]').text()).toBe('account_settings.cost_basis_method_settings.france');
+    expect(wrapper.get('.tooltip').text()).toBe('account_settings.cost_basis_method_settings.labels.france');
+  });
+
   it('should show the method and its full name', () => {
     const wrapper = mountLabel({ location: 'ethereum', method: 'hifo' });
     expect(wrapper.get('[data-testid=cost-basis-method]').text()).toBe('hifo');

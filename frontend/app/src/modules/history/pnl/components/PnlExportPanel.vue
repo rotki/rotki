@@ -11,6 +11,7 @@ import { getErrorMessage } from '@/modules/core/common/logging/error-handling';
 import { useNotifications } from '@/modules/core/notifications/use-notifications';
 import { ALL_PNL_EXPORT_FILES, DEFAULT_PNL_EXPORT_FILES, type PnlExportCounts, PnlExportFile, type PnlSummaryFilter } from '@/modules/history/pnl/types';
 import { buildPnlExportFilename, usePnlReportApi } from '@/modules/history/pnl/use-pnl-report-api';
+import { useCostBasisMethod } from '@/modules/settings/accounting/use-cost-basis-method';
 import { useInterop } from '@/modules/shell/app/use-electron-interop';
 import FailureStrip from '@/modules/shell/components/FailureStrip.vue';
 
@@ -59,6 +60,7 @@ const EXPORT_FILE_META: Record<PnlExportFile, ExportFileMeta> = {
 };
 
 const { t } = useI18n({ useScope: 'global' });
+const { formatMethod } = useCostBasisMethod();
 const { formatCount } = useCountFormatter();
 const { notifyInfo } = useNotifications();
 const { appSession, openDirectory } = useInterop();
@@ -81,7 +83,7 @@ const failure = shallowRef<string>();
 const selectedFiles = computed<PnlExportFile[]>(() =>
   ALL_PNL_EXPORT_FILES.filter(candidate => get(selectedSet).has(candidate)));
 
-const periodSummary = computed<string>(() => `${periodLabel} · ${method.toUpperCase()} · ${profitCurrency}`);
+const periodSummary = computed<string>(() => `${periodLabel} · ${formatMethod(method)} · ${profitCurrency}`);
 
 const outputFilename = computed<string>(() => {
   const files = get(selectedFiles);

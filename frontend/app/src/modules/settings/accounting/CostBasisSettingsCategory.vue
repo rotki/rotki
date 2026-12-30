@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import type { HTMLAttributes } from 'vue';
+import { get } from '@vueuse/shared';
+import { computed, type HTMLAttributes } from 'vue';
 import { useI18n } from 'vue-i18n';
 import CostBasisFeesSetting from '@/modules/settings/accounting/CostBasisFeesSetting.vue';
 import CostBasisMethodSetting from '@/modules/settings/accounting/CostBasisMethodSetting.vue';
@@ -8,11 +9,16 @@ import NegativeBalanceDustThresholdSetting from '@/modules/settings/accounting/N
 import SettingsItem from '@/modules/settings/controls/SettingsItem.vue';
 import SettingSwitch from '@/modules/settings/controls/SettingSwitch.vue';
 import SettingCategory from '@/modules/settings/SettingCategory.vue';
+import { CostBasisMethod } from '@/modules/settings/types/user-settings';
+import { useSetting } from '@/modules/settings/use-setting';
+
 defineProps<
   /* @vue-ignore */ HTMLAttributes
 >();
 
 const { t } = useI18n({ useScope: 'global' });
+const method = useSetting('costBasisMethod');
+const france = computed<boolean>(() => get(method) === CostBasisMethod.FRANCE);
 </script>
 
 <template>
@@ -22,25 +28,44 @@ const { t } = useI18n({ useScope: 'global' });
     </template>
     <SettingsItem setting-key="costBasisMethod">
       <template #subtitle>
-        {{ t('accounting_settings.trade.descriptions.cost_basis_method') }}
+        {{ france ? t('account_settings.cost_basis_method_settings.description') : t('accounting_settings.trade.descriptions.cost_basis_method') }}
       </template>
       <CostBasisMethodSetting />
     </SettingsItem>
     <SettingsItem setting-key="walletBasedCostTracking">
-      <template #subtitle>
+      <template
+        v-if="!france"
+        #subtitle
+      >
         {{ t('accounting_settings.trade.descriptions.wallet_based_cost_tracking') }}
       </template>
+      <p
+        v-if="france"
+        class="text-sm py-1.5"
+      >
+        {{ t('account_settings.cost_basis_method_settings.fixed.wallet') }}
+      </p>
       <SettingSwitch
+        v-else
         setting="walletBasedCostTracking"
         data-testid="wallet-based-cost-tracking-switch"
         :label="t('accounting_settings.trade.labels.wallet_based_cost_tracking')"
       />
     </SettingsItem>
     <SettingsItem setting-key="includeFeesInCostBasis">
-      <template #subtitle>
+      <template
+        v-if="!france"
+        #subtitle
+      >
         {{ t('accounting_settings.trade.descriptions.include_fees_in_cost_basis') }}
       </template>
-      <CostBasisFeesSetting />
+      <p
+        v-if="france"
+        class="text-sm py-1.5"
+      >
+        {{ t('account_settings.cost_basis_method_settings.fixed.fees') }}
+      </p>
+      <CostBasisFeesSetting v-else />
     </SettingsItem>
     <SettingsItem setting-key="lpProfitCalculationMethod">
       <template #subtitle>

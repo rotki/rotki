@@ -978,7 +978,8 @@ CREATE TABLE IF NOT EXISTS data_issues (
     auto_remediation_attempts_json TEXT NOT NULL DEFAULT '[]',
     payload_json TEXT NOT NULL,
     created_at INTEGER NOT NULL,
-    resolved_at INTEGER
+    resolved_at INTEGER,
+    other_cost_basis_decision TEXT
 );
 """
 
@@ -1136,7 +1137,7 @@ CREATE TABLE IF NOT EXISTS event_cost_basis (
     basis_removed TEXT,
     post_spend_basis_remaining TEXT,
     is_taxable INTEGER NOT NULL DEFAULT 0 CHECK(is_taxable IN (0, 1)),
-    method TEXT NOT NULL CHECK(method IN ('fifo', 'lifo', 'hifo', 'acb')),
+    method TEXT NOT NULL CHECK(method IN ('fifo', 'lifo', 'hifo', 'acb', 'france')),
     UNIQUE(event_identifier, location, location_label, protocol, asset, direction)
 );
 """
