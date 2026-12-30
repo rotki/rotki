@@ -3419,11 +3419,13 @@ class RestAPI:
             blockchain: CHAINS_WITH_TRANSACTIONS_TYPE,
             tx_ref: EVMTxHash | Signature,
             associated_address: ChecksumEvmAddress | SolanaAddress,
+            return_status: bool = False,
     ) -> dict[str, Any]:
         return self.transactions_service.add_transaction_by_reference(
             blockchain=blockchain,
             tx_ref=tx_ref,
             associated_address=associated_address,
+            return_status=return_status,
         )
 
     @async_api_call()

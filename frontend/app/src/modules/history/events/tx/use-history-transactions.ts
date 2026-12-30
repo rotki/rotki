@@ -1,4 +1,3 @@
-import type { ActionStatus } from '@/modules/core/common/action';
 import type {
   AddTransactionHashPayload,
   RepullingEthStakingPayload,
@@ -10,16 +9,18 @@ import type {
 } from '@/modules/history/events/event-payloads';
 import { toHumanReadable } from '@rotki/common';
 import { isErr, map as mapResult, type Result } from 'plainfp/result';
-import { ApiValidationError, type ValidationErrors } from '@/modules/core/api/types/errors';
 import { displayDateFormatter } from '@/modules/core/common/date-formatter';
 import { logger } from '@/modules/core/common/logging/logging';
-import { getErrorMessage, useNotifications } from '@/modules/core/notifications/use-notifications';
+import { useNotifications } from '@/modules/core/notifications/use-notifications';
 import { isActionable, type TaskError } from '@/modules/core/tasks/task-result';
 import { useHistoryEventsApi } from '@/modules/history/api/events/use-history-events-api';
 import { useRefreshTransactions } from '@/modules/history/events/tx/use-refresh-transactions';
 import { useSetting } from '@/modules/settings/use-setting';
+import { DECODE_LANE } from '@/modules/task-center/core/orchestrator/spec';
 import { type ActivityId, ActivityKind, ActivityPart, makeActivityId } from '@/modules/task-center/core/types';
 import { useNativeTask } from '@/modules/task-center/use-native-task';
+
+type TransactionImportResult = 'already_decoded' | 'decoded' | 'pending' | true;
 
 export interface RepullingTransactionResult {
   newHistoryEventsCount: number;
@@ -66,22 +67,14 @@ export const useHistoryTransactions = createSharedComposable(() => {
     return displayDateFormatter.format(new Date(seconds * 1000), get(dateDisplayFormat));
   };
 
-  const addTransactionHash = async (payload: AddTransactionHashPayload): Promise<ActionStatus<ValidationErrors | string>> => {
-    let success = false;
-    let message: ValidationErrors | string = '';
-    try {
-      await addTransactionHashCaller(payload);
-      success = true;
-    }
-    catch (error: unknown) {
-      message = getErrorMessage(error);
-      if (error instanceof ApiValidationError) {
-        message = error.getValidationErrors(payload);
-      }
-    }
-
-    return { message, success };
-  };
+  const addTransactionHash = async (payload: AddTransactionHashPayload): Promise<Result<TransactionImportResult, TaskError>> => submitTask<TransactionImportResult>({
+    id: makeActivityId(ActivityKind.TX_DECODING, payload.blockchain, ActivityPart.IMPORT, payload.txRef, payload.associatedAddress),
+    kind: ActivityKind.TX_DECODING,
+    lane: DECODE_LANE,
+    rerunnable: false,
+    run: async ({ runTask }) => runTask<TransactionImportResult>(async () => addTransactionHashCaller(payload)),
+    title: t('transactions.dialog.add_tx'),
+  });
 
   const buildDateRange = (fromTimestamp?: number, toTimestamp?: number): string => {
     const from = formatTimestamp(fromTimestamp);

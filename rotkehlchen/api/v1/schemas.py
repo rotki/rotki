@@ -4227,6 +4227,7 @@ class TransactionReferenceAdditionSchema(AsyncQueryArgumentSchema):
     )
     tx_ref = NonEmptyStringField(required=True)
     associated_address = NonEmptyStringField(required=True)
+    return_status = fields.Boolean(load_default=False)
 
     def __init__(self, db: DBHandler) -> None:
         super().__init__()
@@ -4239,7 +4240,7 @@ class TransactionReferenceAdditionSchema(AsyncQueryArgumentSchema):
             **_kwargs: Any,
     ) -> None:
         """This validation does the following:
-        - Checks that the `tx_ref` is not present in the db for the specified `blockchain`.
+        - Rejects duplicates unless the caller can handle the EVM decoding status.
         - Checks that the `associated_address` is tracked by rotki.
         """
         blockchain = data['blockchain']
@@ -4247,19 +4248,19 @@ class TransactionReferenceAdditionSchema(AsyncQueryArgumentSchema):
             if blockchain in EVM_CHAINS_WITH_TRANSACTIONS:
                 data['tx_ref'] = EVMTransactionHashField.deserialize_string_value(data['tx_ref'])
                 data['associated_address'] = deserialize_evm_address(data['associated_address'])
-                tx_count = cursor.execute(
-                    'SELECT COUNT(*) FROM evm_transactions WHERE tx_hash=? AND chain_id=?',
+                duplicate = not data['return_status'] and cursor.execute(
+                    'SELECT 1 FROM evm_transactions WHERE tx_hash=? AND chain_id=?',
                     (data['tx_ref'], blockchain.to_chain_id().serialize_for_db()),
-                ).fetchone()[0]
+                ).fetchone() is not None
             else:  # can only be solana due to schema validation
                 data['tx_ref'] = SolanaSignatureField.deserialize_string_value(data['tx_ref'])
                 data['associated_address'] = deserialize_solana_address(data['associated_address'])
-                tx_count = cursor.execute(
-                    'SELECT COUNT(*) FROM solana_transactions WHERE signature=?',
+                duplicate = cursor.execute(
+                    'SELECT 1 FROM solana_transactions WHERE signature=?',
                     (data['tx_ref'].to_bytes(),),
-                ).fetchone()[0]
+                ).fetchone() is not None
 
-            if tx_count > 0:
+            if duplicate:
                 raise ValidationError(
                     message=f'tx_ref {data["tx_ref"]} for {blockchain.serialize()} already present in the database',  # noqa: E501
                     field_name='tx_ref',

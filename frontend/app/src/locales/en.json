@@ -6412,6 +6412,7 @@
     },
     "dialog": {
       "add_tx": "Add transaction by tx hash",
+      "already_decoded": "This transaction has already been decoded. You can view its history events.",
       "delete": {
         "error": {
           "message": "Failed: {message}",
@@ -6419,7 +6420,10 @@
         },
         "message": "Are you sure you want to delete this transaction and its events? You will have to purge all transactions or add by the transaction hash to restore them.",
         "title": "Delete transaction and events"
-      }
+      },
+      "pending": "The transaction was saved, but rotki could not finish decoding it. You can retry now or let rotki try again later.",
+      "retry": "Retry decoding",
+      "view": "View events"
     },
     "empty_state": {
       "clear_filters": "Clear filters",
