@@ -853,7 +853,9 @@ class _CostBasisPass:
         if (
             operation.protocol == CPT_CURVE and operation.operation_type == 'exit' and
             len(operation.out_events) == len(operation.in_events) == 1 and
-            _can_transfer_redemption(self.rules, operation.out_events[0], operation.in_events[0])
+            _can_transfer_redemption(
+                self.rules, operation.out_events[0], operation.in_events[0], operation.legs,
+            )
         ):
             return self.rules.get(operation.in_events[0])
 
@@ -3570,15 +3572,38 @@ def _debt_repayment_burn_ids(group_events: Sequence[HistoryBaseEntry]) -> set[in
     return matched
 
 
+def _is_single_pendle_pt_return(
+        burn: EvmEvent,
+        receipt: EvmEvent,
+        group_events: Sequence[HistoryBaseEntry],
+) -> bool:
+    """PT, YT, SY and LP exits share event types. Only a lone PT payout carries principal."""
+    try:
+        token = burn.asset.resolve_to_evm_token()
+    except (UnknownAsset, WrongAssetType):
+        return False
+
+    return token.protocol == CPT_PENDLE and token.symbol.startswith('PT-') and all(
+        event is burn or event is receipt or
+        event.event_type == HistoryEventType.INFORMATIONAL or (
+            event.event_type == HistoryEventType.SPEND and
+            event.event_subtype == HistoryEventSubType.FEE and
+            getattr(event, 'counterparty', None) == CPT_GAS
+        )
+        for event in group_events
+    )
+
+
 def _can_transfer_redemption(
         rules: _Rules,
         burn: HistoryBaseEntry,
         receipt: HistoryBaseEntry,
+        group_events: Sequence[HistoryBaseEntry],
 ) -> bool:
     """Apply the incoming basis-transfer default to its unique non-taxable share return.
 
     Enabling it for all burns would also transfer cost to unrelated credits. Both rules must
-    still match the published defaults. Pendle principal and yield tokens need separate rules.
+    still match the published defaults.
     """
     if (
         not isinstance(burn, EvmEvent) or not isinstance(receipt, EvmEvent) or
@@ -3586,13 +3611,17 @@ def _can_transfer_redemption(
         burn.event_subtype != HistoryEventSubType.RETURN_WRAPPED or
         receipt.event_type != HistoryEventType.WITHDRAWAL or
         receipt.event_subtype != HistoryEventSubType.REDEEM_WRAPPED or
-        not burn.counterparty or burn.counterparty == CPT_PENDLE or
-        burn.counterparty != receipt.counterparty or
+        not burn.counterparty or burn.counterparty != receipt.counterparty or
         not burn.location_label or burn.location_label != receipt.location_label or
         burn.location != receipt.location or burn.tx_ref != receipt.tx_ref or
         burn.group_identifier != receipt.group_identifier or
         burn.timestamp != receipt.timestamp or burn.asset == receipt.asset or
         burn.amount <= ZERO or receipt.amount <= ZERO
+    ):
+        return False
+
+    if burn.counterparty == CPT_PENDLE and not _is_single_pendle_pt_return(
+        burn, receipt, group_events,
     ):
         return False
 
@@ -3975,7 +4004,7 @@ def _detect_incomplete_swaps(
 
     # Different vaults can redeem in one transaction. An unidentified or extra leg could
     # belong to a multi-output withdrawal, so never split such a group by adjacency.
-    for by_protocol in redemptions.values():
+    for group_id, by_protocol in redemptions.items():
         if '' in by_protocol or any(len(pair) != 2 for pair in by_protocol.values()):
             continue
 
@@ -3990,7 +4019,7 @@ def _detect_incomplete_swaps(
             # Locked GNO pays out first. Never move a leg past another event.
             if first + 1 == last and burn.event_subtype == HistoryEventSubType.REDEEM_WRAPPED:
                 burn, receipt = receipt, burn
-            if _can_transfer_redemption(rules, burn, receipt):
+            if _can_transfer_redemption(rules, burn, receipt, groups[group_id]):
                 events[first], events[last] = burn, receipt
                 cost_basis_pass.redemptions[_leg_id(burn)] = receipt
                 cost_basis_pass.reserved_leg_ids.update((_leg_id(burn), _leg_id(receipt)))

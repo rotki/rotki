@@ -3,17 +3,21 @@ from unittest.mock import patch
 
 import pytest
 
+from rotkehlchen.assets.utils import get_or_create_evm_token
+from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.chain.ethereum.modules.lockedgno.constants import CPT_LOCKEDGNO
 from rotkehlchen.chain.ethereum.modules.yearn.constants import CPT_YEARN_V1, CPT_YEARN_V2
 from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAccountingTreatment
 from rotkehlchen.chain.evm.decoding.curve.constants import CPT_CURVE
 from rotkehlchen.chain.evm.decoding.pendle.constants import CPT_PENDLE
+from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.constants.assets import A_DAI, A_ETH, A_EUR, A_USDC
 from rotkehlchen.db.accounting_rules import DBAccountingRules
 from rotkehlchen.db.cache import mark_stale_from_ts
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.tests.unit.test_cost_basis_materialization import (
+    BASE_TS,
     _add_rule,
     _checkpoint_timestamps,
     _event,
@@ -26,6 +30,7 @@ from rotkehlchen.tests.unit.test_cost_basis_materialization import (
 from rotkehlchen.tests.utils.cost_basis_report import run_cost_basis
 from rotkehlchen.tests.utils.ethereum import TEST_ADDR2
 from rotkehlchen.tests.utils.factories import make_evm_tx_hash
+from rotkehlchen.types import ChainID, deserialize_evm_tx_hash
 
 if TYPE_CHECKING:
     from rotkehlchen.db.dbhandler import DBHandler
@@ -74,6 +79,80 @@ def _round_trip(protocol: str) -> list[EvmEvent]:
             sequence_index=115 if protocol == CPT_LOCKEDGNO else 2,
         ), _event(21, '10', HistoryEventType.SPEND),
     ]
+
+
+@pytest.mark.parametrize('case', [
+    'quoted', 'unquoted', 'override', 'reward', 'second payout', 'YT', 'LP', 'SY', 'unverified',
+])
+def test_pendle_principal_return(database: DBHandler, case: str) -> None:
+    """Replay test_return_pt's Ethereum exit between a simulated acquisition and disposal."""
+    _default_rules(database, CPT_PENDLE)  # Generic return (v2) and redemption (v10).
+    symbol = {
+        'YT': 'YT-pufETH-26SEP2024', 'LP': 'PENDLE-LPT', 'SY': 'SY-pufETH',
+    }.get(case, 'PT-pufETH-26SEP2024')
+    token = get_or_create_evm_token(
+        userdb=database, chain_id=ChainID.ETHEREUM,
+        evm_address=string_to_evm_address('0xd4e75971eAF78a8d93D96df530f1FFf5f9F53288'),
+        symbol=symbol, name=symbol, decimals=18,
+        protocol=None if case == 'unverified' else CPT_PENDLE,
+    )
+    wallet = string_to_evm_address('0xFd83CCCecef02a334e6A86e7eA8D0aa0F61f1Faf')
+    tx = deserialize_evm_tx_hash('0xcdd9f5254bf8d451a924f350e325eae55d4fadba52d277e47d1218ce08108c5b')  # noqa: E501
+    at = 1722695627 - BASE_TS
+    payout = '1.454109932546059185'
+    events = [
+        _event(at - 20, '1.5', HistoryEventType.RECEIVE, location_label=wallet, asset=token),
+        _event(
+            at, '0.001992209924447032', HistoryEventType.SPEND, HistoryEventSubType.FEE,
+            location_label=wallet, tx_ref=tx, counterparty=CPT_GAS,
+        ), _event(
+            at, '0.015', HistoryEventType.INFORMATIONAL, HistoryEventSubType.APPROVE,
+            location_label=wallet, asset=token, tx_ref=tx, sequence_index=215,
+        ), _event(
+            at, '1.5', HistoryEventType.SPEND, HistoryEventSubType.RETURN_WRAPPED,
+            location_label=wallet, asset=token, tx_ref=tx, sequence_index=216,
+            counterparty=CPT_PENDLE,
+        ), _event(
+            at, payout, HistoryEventType.WITHDRAWAL, HistoryEventSubType.REDEEM_WRAPPED,
+            location_label=wallet, tx_ref=tx, sequence_index=217, counterparty=CPT_PENDLE,
+        ),
+    ]
+    if case in ('reward', 'second payout'):
+        events.append(_event(
+            at, '1', HistoryEventType.RECEIVE,
+            HistoryEventSubType.REWARD if case == 'reward' else HistoryEventSubType.NONE,
+            location_label=wallet, asset=A_USDC, tx_ref=tx, sequence_index=218,
+            counterparty=CPT_PENDLE,
+        ))
+    events.append(_event(at + 1, payout, HistoryEventType.SPEND, location_label=wallet))
+    prices = {
+        (token, _ts(at - 20)): 2000, (A_ETH, _ts(at + 1)): 3000,
+        (A_ETH, _ts(at)): None if case == 'unquoted' else 2500,
+    }
+    ids = run_cost_basis(
+        database, events, price_map=prices, main_currency=A_EUR, taxfree_after_period=10,
+        auto_create_profit_events=False,
+    )
+    if case == 'override':
+        _add_rule(
+            database, HistoryEventType.SPEND, HistoryEventSubType.RETURN_WRAPPED,
+            counterparty=CPT_PENDLE, taxable=False, count_cost_basis_pnl=False,
+            event_ids=[ids[3]],
+        )
+        run_cost_basis(database, price_map=prices)
+
+    rows = _rows_by_id(database, 'basis_source, basis_per_unit, taxfree_pnl')
+    if case not in ('quoted', 'unquoted'):
+        assert rows[ids[4]][:2] == ('price_oracle', '2500')
+        return
+
+    assert rows[ids[4]][0] == 'transfer_in'
+    assert _spend_row(database, str(ids[3]))[1:] == (0, 3000, 0)
+    lots, pnl, removed, remaining = _spend_row(database, str(ids[-1]))
+    assert lots == [(str(ids[0]), FVal(payout))]
+    assert pnl == remaining == 0
+    assert removed.is_close(3000)
+    assert FVal(rows[ids[-1]][2]).is_close(FVal(payout) * 3000 - 3000)
 
 
 @pytest.mark.parametrize('protocol', [
