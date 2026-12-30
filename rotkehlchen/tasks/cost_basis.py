@@ -22,6 +22,7 @@ from decimal import getcontext, localcontext
 from itertools import batched, starmap
 from typing import TYPE_CHECKING, Any, Final, NamedTuple
 
+from rotkehlchen.accounting.cost_basis.aave import aave_reserve
 from rotkehlchen.accounting.cost_basis.bitcoin_fork import (
     SharedBitcoinTransfer,
     exclude_shared_bitcoin_history,
@@ -97,6 +98,7 @@ from rotkehlchen.accounting.cost_basis.uniswap import (
     PositionChange,
     position_changes,
 )
+from rotkehlchen.accounting.cost_basis.wrapped import can_transfer_redemption
 from rotkehlchen.accounting.eigenlayer import (
     EigenpodInventory,
     EigenpodMove,
@@ -110,7 +112,6 @@ from rotkehlchen.api.websockets.typedefs import (
     WSMessageType,
 )
 from rotkehlchen.assets.asset import Asset
-from rotkehlchen.assets.utils import CHAIN_TO_WRAPPED_TOKEN
 from rotkehlchen.balances.dust import is_dust_shortfall
 from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.chain.ethereum.constants import SHAPPELA_TIMESTAMP
@@ -118,15 +119,12 @@ from rotkehlchen.chain.ethereum.modules.ens.constants import CPT_ENS
 from rotkehlchen.chain.ethereum.modules.eth2.constants import UNKNOWN_VALIDATOR_INDEX
 from rotkehlchen.chain.ethereum.modules.eth2.structures import ValidatorType
 from rotkehlchen.chain.ethereum.modules.harvest_finance.staking import harvest_exit_principals
-from rotkehlchen.chain.ethereum.modules.lockedgno.constants import CPT_LOCKEDGNO
-from rotkehlchen.chain.ethereum.modules.yearn.constants import CPT_YEARN_V1, CPT_YEARN_V2
 from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAccountingTreatment
 from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V2, CPT_AAVE_V3
 from rotkehlchen.chain.evm.decoding.aave.v3.constants import DEBT_TOKEN_SYMBOL_REGEX
 from rotkehlchen.chain.evm.decoding.curve.constants import CPT_CURVE
 from rotkehlchen.chain.evm.decoding.extrafi.constants import CPT_EXTRAFI
 from rotkehlchen.chain.evm.decoding.extrafi.lending import ExtrafiReserve
-from rotkehlchen.chain.evm.decoding.pendle.constants import CPT_PENDLE
 from rotkehlchen.chain.evm.decoding.spark.constants import CPT_SPARK
 from rotkehlchen.chain.evm.decoding.thegraph.constants import CPT_THEGRAPH
 from rotkehlchen.concurrency import TaskCancelledError, checkpoint
@@ -182,7 +180,6 @@ from rotkehlchen.history.events.structures.types import (
 from rotkehlchen.history.forks import ASSET_FORKS, fork_replay_start, is_prefork_bch, pending_forks
 from rotkehlchen.history.price import PriceHistorian
 from rotkehlchen.history.streams import is_stream
-from rotkehlchen.locations.chains import location_to_chain
 from rotkehlchen.locations.constants import (
     LOCATION_BITCOIN,
     LOCATION_BITCOIN_CASH,
@@ -506,17 +503,6 @@ def _build_incomplete_swap_candidate(
         excluded_assets=sorted(set(excluded_assets)),
     )
     return anchor_bucket, ts_start, ts_end, payload
-
-
-def _aave_reserve(bucket: Bucket) -> Bucket:
-    """The native gateway supplies and redeems the chain's wrapped reserve."""
-    chain = location_to_chain(bucket.location)
-    if (
-        bucket.asset == chain.get_native_token_id() and
-        (wrapped := CHAIN_TO_WRAPPED_TOKEN.get(chain)) is not None
-    ):
-        return bucket._replace(asset=wrapped.identifier)
-    return bucket
 
 
 class _CostBasisPass:
@@ -853,7 +839,7 @@ class _CostBasisPass:
         if (
             operation.protocol == CPT_CURVE and operation.operation_type == 'exit' and
             len(operation.out_events) == len(operation.in_events) == 1 and
-            _can_transfer_redemption(
+            can_transfer_redemption(
                 self.rules, operation.out_events[0], operation.in_events[0], operation.legs,
             )
         ):
@@ -2375,7 +2361,7 @@ class _CostBasisPass:
         ):
             return ZERO
 
-        reserve = _aave_reserve(bucket)
+        reserve = aave_reserve(bucket)
         if (principal := self.aave_supply.get(reserve)) is None:
             return ZERO
 
@@ -2492,7 +2478,7 @@ class _CostBasisPass:
             isinstance(event, EvmEvent) and event.counterparty == CPT_AAVE_V2 and
             event.location_label
         ):
-            reserve = _aave_reserve(bucket)
+            reserve = aave_reserve(bucket)
             self.aave_supply[reserve] = self.aave_supply.get(reserve, ZERO) + event.amount
         interest = self.borrowing.apply(event)
         swap_proceeds = self._swap_proceeds.pop(event.identifier, None)
@@ -3572,80 +3558,6 @@ def _debt_repayment_burn_ids(group_events: Sequence[HistoryBaseEntry]) -> set[in
     return matched
 
 
-def _is_single_pendle_pt_return(
-        burn: EvmEvent,
-        receipt: EvmEvent,
-        group_events: Sequence[HistoryBaseEntry],
-) -> bool:
-    """PT, YT, SY and LP exits share event types. Only a lone PT payout carries principal."""
-    try:
-        token = burn.asset.resolve_to_evm_token()
-    except (UnknownAsset, WrongAssetType):
-        return False
-
-    return token.protocol == CPT_PENDLE and token.symbol.startswith('PT-') and all(
-        event is burn or event is receipt or
-        event.event_type == HistoryEventType.INFORMATIONAL or (
-            event.event_type == HistoryEventType.SPEND and
-            event.event_subtype == HistoryEventSubType.FEE and
-            getattr(event, 'counterparty', None) == CPT_GAS
-        )
-        for event in group_events
-    )
-
-
-def _can_transfer_redemption(
-        rules: _Rules,
-        burn: HistoryBaseEntry,
-        receipt: HistoryBaseEntry,
-        group_events: Sequence[HistoryBaseEntry],
-) -> bool:
-    """Apply the incoming basis-transfer default to its unique non-taxable share return.
-
-    Enabling it for all burns would also transfer cost to unrelated credits. Both rules must
-    still match the published defaults.
-    """
-    if (
-        not isinstance(burn, EvmEvent) or not isinstance(receipt, EvmEvent) or
-        burn.event_type != HistoryEventType.SPEND or
-        burn.event_subtype != HistoryEventSubType.RETURN_WRAPPED or
-        receipt.event_type != HistoryEventType.WITHDRAWAL or
-        receipt.event_subtype != HistoryEventSubType.REDEEM_WRAPPED or
-        not burn.counterparty or burn.counterparty != receipt.counterparty or
-        not burn.location_label or burn.location_label != receipt.location_label or
-        burn.location != receipt.location or burn.tx_ref != receipt.tx_ref or
-        burn.group_identifier != receipt.group_identifier or
-        burn.timestamp != receipt.timestamp or burn.asset == receipt.asset or
-        burn.amount <= ZERO or receipt.amount <= ZERO
-    ):
-        return False
-
-    if burn.counterparty == CPT_PENDLE and not _is_single_pendle_pt_return(
-        burn, receipt, group_events,
-    ):
-        return False
-
-    for event, counterparties, treatment in (
-        (burn, (CPT_CURVE,) if burn.counterparty == CPT_CURVE else (None,), None),
-        (
-            receipt, (None, CPT_YEARN_V1, CPT_YEARN_V2, CPT_LOCKEDGNO),
-            TxAccountingTreatment.BASIS_TRANSFER,
-        ),
-    ):
-        if (
-            (info := rules.resolve_info(
-                event_identifier=event.identifier, event_type=event.event_type,
-                event_subtype=event.event_subtype, counterparty=event.counterparty,
-            )) is None or info.is_event_specific or info.links or
-            info.event_key[2] not in counterparties or info.rule.taxable or
-            info.rule.count_entire_amount_spend or info.rule.count_cost_basis_pnl or
-            info.rule.accounting_treatment != treatment
-        ):
-            return False
-
-    return True
-
-
 def _is_swap_leg_event(event: HistoryBaseEntry, rules: _Rules) -> bool:
     """Whether an event is a swap leg (either ruled `SWAP` or a `TRADE`/`MULTI_TRADE` leg)."""
     if (
@@ -4019,7 +3931,7 @@ def _detect_incomplete_swaps(
             # Locked GNO pays out first. Never move a leg past another event.
             if first + 1 == last and burn.event_subtype == HistoryEventSubType.REDEEM_WRAPPED:
                 burn, receipt = receipt, burn
-            if _can_transfer_redemption(rules, burn, receipt, groups[group_id]):
+            if can_transfer_redemption(rules, burn, receipt, groups[group_id]):
                 events[first], events[last] = burn, receipt
                 cost_basis_pass.redemptions[_leg_id(burn)] = receipt
                 cost_basis_pass.reserved_leg_ids.update((_leg_id(burn), _leg_id(receipt)))
