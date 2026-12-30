@@ -675,30 +675,30 @@ def test_user_retry_forgets_the_cooldown_once_it_has_the_lock(
     assert _deferred(database) == []
 
 
-@pytest.mark.parametrize('ethereum_accounts', [[make_evm_address()]])
+@pytest.mark.parametrize('ethereum_accounts', [[make_evm_address(), make_evm_address()]])
 @pytest.mark.parametrize('have_decoders', [True])
-@pytest.mark.parametrize('missing_receipt', [True, False])
+@pytest.mark.parametrize('cached', ['nothing', 'transaction', 'transaction_and_receipt'])
 @pytest.mark.parametrize('indexer_down', [True, False])
 def test_manual_import_retry(
         rotkehlchen_api_server: APIServer,
         ethereum_accounts: list[ChecksumEvmAddress],
-        missing_receipt: bool,
+        cached: str,
         indexer_down: bool,
 ) -> None:
     """An incomplete import can be retried immediately, without refetching a saved receipt."""
     rotki = rotkehlchen_api_server.rest_api.rotkehlchen
     database = rotki.data.db
     manager = rotki.chains_aggregator.get_evm_manager(ChainID.ETHEREUM)
-    user = ethereum_accounts[0]
+    user, other_user = ethereum_accounts
     tx_hash = _add_transaction(database, user, [log := _transfer_log(user)])
     with database.user_write() as cursor:
         transaction = DBEvmTx(database).get_transactions(
             cursor=cursor,
             filter_=EvmTransactionsFilterQuery.make(tx_hash=tx_hash, chain_id=ChainID.ETHEREUM),
         )[0]
-        if missing_receipt:
+        if cached == 'transaction':
             cursor.execute('DELETE FROM evmtx_receipts WHERE tx_id=?', (transaction.db_id,))
-        else:
+        elif cached == 'nothing':
             cursor.execute('DELETE FROM evm_transactions WHERE identifier=?', (transaction.db_id,))
 
     url = api_url_for(rotkehlchen_api_server, 'blockchaintransactionsresource')
@@ -750,6 +750,7 @@ def test_manual_import_retry(
         assert 'not tracked' in requests.put(url, json=dict(
             payload, associated_address=make_evm_address(), return_status=True,
         )).text
+        payload['associated_address'] = other_user
         with patch.object(manager.node_inquirer, 'multicall_2', return_value=_erc20_output()):
             assert submit() == 'decoded'
         assert _deferred(database) == []
@@ -760,5 +761,11 @@ def test_manual_import_retry(
         with patch.object(manager.transactions_decoder, 'decode_and_get_transaction_hashes') as decode:  # noqa: E501
             assert submit() == 'already_decoded'
             decode.assert_not_called()
-        fetch.assert_called_once()
-        internals.assert_called_once()
+        assert fetch.call_count == (0 if cached == 'transaction_and_receipt' else 1)
+        assert internals.call_count == (2 if indexer_down else 1)
+        with database.conn.read_ctx() as cursor:
+            assert {row[0] for row in cursor.execute(
+                'SELECT address FROM evmtx_address_mappings AS m JOIN evm_transactions AS tx '
+                'ON tx.identifier=m.tx_id WHERE tx.tx_hash=? AND tx.chain_id=?',
+                (tx_hash, ChainID.ETHEREUM.serialize_for_db()),
+            )} == set(ethereum_accounts)

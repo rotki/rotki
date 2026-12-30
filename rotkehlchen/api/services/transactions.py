@@ -17,7 +17,6 @@ from rotkehlchen.chain.zksync_lite.constants import ZKL_IDENTIFIER
 from rotkehlchen.concurrency import exception_of, spawn, wait
 from rotkehlchen.db.bitcointx import DBBitcoinTx
 from rotkehlchen.db.cache import DBCacheDynamic, DBCacheStatic
-from rotkehlchen.db.constants import TX_DECODED
 from rotkehlchen.db.eth2 import DBEth2
 from rotkehlchen.db.evmtx import DBEvmTx
 from rotkehlchen.db.filtering import (
@@ -114,36 +113,28 @@ class TransactionsService:
         """Resume an incomplete import without replacing a decoded transaction or its edits."""
         manager = self.rotkehlchen.chains_aggregator.get_chain_manager(blockchain=chain)
 
-        def is_decoded() -> bool:
-            with self.rotkehlchen.data.db.conn.read_ctx() as cursor:
-                return cursor.execute(
-                    'SELECT 1 FROM evm_transactions AS tx JOIN evm_tx_mappings AS m '
-                    'ON tx.identifier=m.tx_id WHERE tx.tx_hash=? AND tx.chain_id=? AND m.value=?',
-                    (tx_hash, chain.to_chain_id().serialize_for_db(), TX_DECODED),
-                ).fetchone() is not None
-
         try:
             transaction, _ = manager.transactions.add_transaction_by_hash(
                 tx_hash=tx_hash,
                 associated_address=address,
+                resume_undecoded=True,
             )
-        except AlreadyExists:  # Both transaction and receipt are cached.
-            if is_decoded():
-                return 'already_decoded'
-        else:
-            if transaction.to_address is not None:
-                try:
-                    manager.transactions.get_and_ensure_internal_txns_of_parent_in_db(
-                        tx_hash=tx_hash,
-                        chain_id=transaction.chain_id,
-                        user_address=address,
-                        tx_timestamp=transaction.timestamp,
-                    )
-                except (RemoteError, DataIntegrityError) as e:
-                    self.rotkehlchen.msg_aggregator.add_warning(
-                        f'Could not refresh internal transfers for {tx_hash!s} on {chain!s}. '
-                        f'History may be incomplete. Re-decode the transaction later. {e!s}',
-                    )
+        except AlreadyExists:
+            return 'already_decoded'
+
+        if transaction.to_address is not None:
+            try:
+                manager.transactions.get_and_ensure_internal_txns_of_parent_in_db(
+                    tx_hash=tx_hash,
+                    chain_id=transaction.chain_id,
+                    user_address=address,
+                    tx_timestamp=transaction.timestamp,
+                )
+            except (RemoteError, DataIntegrityError) as e:
+                self.rotkehlchen.msg_aggregator.add_warning(
+                    f'Could not refresh internal transfers for {tx_hash!s} on {chain!s}. '
+                    f'History may be incomplete. Re-decode the transaction later. {e!s}',
+                )
 
         services_without_credentials = self._services_without_credentials(chain)
         events = manager.transactions_decoder.decode_and_get_transaction_hashes(
@@ -152,7 +143,7 @@ class TransactionsService:
             retry_deferred=True,
         )
         self._maybe_notify_missing_credentials_after_decode(events, services_without_credentials)
-        return 'decoded' if is_decoded() else 'pending'
+        return 'decoded' if manager.transactions.is_transaction_decoded(tx_hash) else 'pending'
 
     def add_transaction_by_reference(
             self,
