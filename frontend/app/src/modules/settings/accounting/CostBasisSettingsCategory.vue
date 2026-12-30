@@ -28,22 +28,41 @@ const france = computed<boolean>(() => get(method) === CostBasisMethod.FRANCE);
     </template>
     <SettingsItem setting-key="costBasisMethod">
       <template #subtitle>
-        {{ france ? t('account_settings.cost_basis_method_settings.description') : t('accounting_settings.trade.descriptions.cost_basis_method') }}
+        <span v-if="france">{{ t('account_settings.cost_basis_method_settings.description') }}</span>
+        <span v-else>
+          {{ method === CostBasisMethod.CANADA
+            ? t('account_settings.cost_basis_method_settings.canada.description')
+            : t('accounting_settings.trade.descriptions.cost_basis_method') }}
+        </span>
       </template>
       <CostBasisMethodSetting />
+      <p
+        v-if="method === CostBasisMethod.CANADA"
+        class="mb-3 text-sm text-rui-text-secondary"
+      >
+        {{ t('account_settings.cost_basis_method_settings.canada.scope') }}
+      </p>
     </SettingsItem>
     <SettingsItem setting-key="walletBasedCostTracking">
       <template
         v-if="!france"
         #subtitle
       >
-        {{ t('accounting_settings.trade.descriptions.wallet_based_cost_tracking') }}
+        {{ method === CostBasisMethod.CANADA
+          ? t('account_settings.cost_basis_method_settings.canada.wallets')
+          : t('accounting_settings.trade.descriptions.wallet_based_cost_tracking') }}
       </template>
       <p
         v-if="france"
         class="text-sm py-1.5"
       >
         {{ t('account_settings.cost_basis_method_settings.fixed.wallet') }}
+      </p>
+      <p
+        v-else-if="method === CostBasisMethod.CANADA"
+        class="py-2 text-sm text-rui-text-secondary"
+      >
+        {{ t('account_settings.cost_basis_method_settings.canada.inactive') }}
       </p>
       <SettingSwitch
         v-else

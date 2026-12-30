@@ -339,6 +339,11 @@ class DBSettings:
 
     def for_cost_basis(self) -> DBSettings:
         """Return the effective accounting settings without changing saved preferences."""
+        if self.cost_basis_method == CostBasisMethod.CANADA:
+            return replace(
+                self, wallet_based_cost_tracking=False, taxfree_after_period=None,
+                holding_period_enabled=False,
+            )
         if self.cost_basis_method != CostBasisMethod.FRANCE:
             return self
 

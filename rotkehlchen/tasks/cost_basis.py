@@ -32,6 +32,14 @@ from rotkehlchen.accounting.cost_basis.bitcoin_fork import (
     sync_bitcoin_lots,
 )
 from rotkehlchen.accounting.cost_basis.borrowing import Borrowing, Loan, is_debt_underlying
+from rotkehlchen.accounting.cost_basis.canada import (
+    LOSS_PRICE_LINK,
+    POOL_PRICE_ORDER,
+    POOL_PRICE_WINDOW,
+    SUPERFICIAL_LOSS,
+    CanadianACB,
+    earliest_affected_sale,
+)
 from rotkehlchen.accounting.cost_basis.eth2 import Eth2StakingCostBasis, validator_eth2_bucket
 from rotkehlchen.accounting.cost_basis.france import FrancePortfolio
 from rotkehlchen.accounting.cost_basis.liquidity_pools import (
@@ -43,7 +51,7 @@ from rotkehlchen.accounting.cost_basis.liquidity_pools import (
     order_pool_cost_basis_events,
 )
 from rotkehlchen.accounting.cost_basis.lots import (
-    ACB_FORK_RECEIPTS,
+    ACB_INHERITED_RECEIPTS,
     ACB_POOL_DEPLETED,
     ACB_POOL_DEPLETED_SQL,
     ACB_POOL_RESET,
@@ -71,6 +79,7 @@ from rotkehlchen.accounting.cost_basis.lots import (
     CostBasisDirection,
     Eth2ReceiveBreakdown,
     Eth2TransferSlice,
+    is_undated_transfer,
     scale_transferred_lots,
     sum_lot_amounts,
     transfer_basis,
@@ -130,14 +139,18 @@ from rotkehlchen.chain.ethereum.modules.ens.constants import CPT_ENS
 from rotkehlchen.chain.ethereum.modules.eth2.constants import UNKNOWN_VALIDATOR_INDEX
 from rotkehlchen.chain.ethereum.modules.eth2.structures import ValidatorType
 from rotkehlchen.chain.ethereum.modules.harvest_finance.staking import harvest_exit_principals
+from rotkehlchen.chain.ethereum.modules.lockedgno.constants import CPT_LOCKEDGNO
+from rotkehlchen.chain.ethereum.modules.yearn.constants import CPT_YEARN_V1, CPT_YEARN_V2
 from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAccountingTreatment
 from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V2, CPT_AAVE_V3
 from rotkehlchen.chain.evm.decoding.aave.v3.constants import DEBT_TOKEN_SYMBOL_REGEX
 from rotkehlchen.chain.evm.decoding.curve.constants import CPT_CURVE
 from rotkehlchen.chain.evm.decoding.extrafi.constants import CPT_EXTRAFI
 from rotkehlchen.chain.evm.decoding.extrafi.lending import ExtrafiReserve
+from rotkehlchen.chain.evm.decoding.pendle.constants import CPT_PENDLE
 from rotkehlchen.chain.evm.decoding.spark.constants import CPT_SPARK
 from rotkehlchen.chain.evm.decoding.thegraph.constants import CPT_THEGRAPH
+from rotkehlchen.chain.evm.decoding.weth.constants import CPT_WETH
 from rotkehlchen.concurrency import TaskCancelledError, checkpoint
 from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.constants.assets import A_BCH, A_BTC, A_ETH2, A_KFEE
@@ -235,6 +248,7 @@ from rotkehlchen.utils.mixins.lockable import skip_if_running
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Mapping, Sequence
 
+    from rotkehlchen.accounting.cost_basis.canada import PoolPriceWindow
     from rotkehlchen.accounting.cost_basis.lots import SpendResult
     from rotkehlchen.assets.asset import EvmToken
     from rotkehlchen.chain.aggregator import ChainsAggregator
@@ -404,6 +418,13 @@ class _CostBasisInterruption(NamedTuple):
     reason: FailureCause
 
 
+class _UnpricedJoins(NamedTuple):
+    """Reuse the actual missing mint inputs and the price cache under the same lock."""
+    missing: dict[int, list[int]]
+    prices: dict[tuple[str, Timestamp], Price | None]
+    modification_ts: str | None
+
+
 class _PendingIssue(NamedTuple):
     """A data issue collected during a cost-basis pass, awaiting DB write."""
     kind: IssueKind
@@ -565,6 +586,10 @@ class _CostBasisPass:
             FrancePortfolio(self, asset_movement_matches)
             if settings.cost_basis_method == CostBasisMethod.FRANCE else None
         )
+        self.canada = (
+            CanadianACB(self.lots)
+            if settings.cost_basis_method == CostBasisMethod.CANADA else None
+        )
         self.harvest_principals: dict[int, FVal] = {}
         self._extrafi_reserves: defaultdict[Bucket, set[Bucket]] = defaultdict(set)
         self.aave_supply: dict[Bucket, FVal] = {}
@@ -574,7 +599,7 @@ class _CostBasisPass:
         # A partial spend leaves every price in the average, even for fully consumed lots.
         self.acb_forks = {
             fork.parent: fork.timestamp for fork in ASSET_FORKS
-        } if settings.cost_basis_method == CostBasisMethod.ACB else {}
+        } if settings.cost_basis_method.uses_average_cost else {}
         self.acb_receipts: dict[Bucket, list[int]] = {}
         self.inherited_receipts: dict[Bucket, list[int]] = {}
         self.acb_resets: set[Bucket] = set()
@@ -711,18 +736,24 @@ class _CostBasisPass:
     ) -> None:
         """Record a `MISSING_PRICE` data issue candidate for an unpriced cost-basis event."""
         assert event.identifier is not None
+        payload = MissingPriceIssuePayload(
+            event_identifier=event.identifier,
+            group_identifier=event.group_identifier,
+            to_asset=self.profit_currency.identifier,
+            amount=str(event.amount if amount is None else amount),
+            direction=direction,
+        )
+        if self.canada is not None and (
+            receipts := self.canada.pending_pool_receipts.get(event.identifier)
+        ):
+            payload['pool_receipts'] = receipts
+            payload['pool_receipt_order'] = self.canada.pool_receipt_order[event.identifier]
         self.record_issue(
             kind=IssueKind.MISSING_PRICE,
             bucket=bucket,
             event_identifier=event.identifier,
             ts_start=event.timestamp,
-            payload=MissingPriceIssuePayload(
-                event_identifier=event.identifier,
-                group_identifier=event.group_identifier,
-                to_asset=self.profit_currency.identifier,
-                amount=str(event.amount if amount is None else amount),
-                direction=direction,
-            ),
+            payload=payload,
         )
 
     def record_missing_cost_basis(
@@ -864,8 +895,8 @@ class _CostBasisPass:
 
     def _pool_rule(self, operation: LiquidityPoolOperation) -> BaseEventSettings | None:
         """An override on any deposit outranks the common protocol or generic rule."""
-        legs = operation.out_events or operation.in_events
         if (
+            self.canada is None and
             operation.protocol == CPT_CURVE and operation.operation_type == 'exit' and
             len(operation.out_events) == 1 and
             ((self.france is None and len(operation.in_events) == 1) or (
@@ -891,6 +922,18 @@ class _CostBasisPass:
                 )
             return self.rules.get(operation.in_events[0])
 
+        if (
+            operation.protocol == CPT_CURVE and operation.operation_type == 'exit' and
+            len(operation.out_events) == 1 and len(operation.in_events) > 0 and
+            self.canada is not None and
+            all(_can_transfer_redemption(
+                self.rules, operation.out_events[0], receipt,
+                canada=self.canada,
+            ) for receipt in operation.in_events)
+        ):
+            return self.rules.get(operation.in_events[0])
+
+        legs = operation.out_events or operation.in_events
         for event in sorted(legs, key=_canonical_leg):
             if (info := self.rules.resolve_info(
                 event_identifier=event.identifier, event_type=event.event_type,
@@ -929,21 +972,112 @@ class _CostBasisPass:
             self._swap_proceeds[_leg_id(fee)] = _SwapSpend(rate, taxable, taxable, anchor)
         return total
 
-    def _pool_weights(self, legs: Sequence[HistoryBaseEntry], carry: bool) -> _Weights:
-        """Allocate carried lots or value a distribution requiring all legs to be priced."""
-        if self.france is not None and carry:
-            # Only the quantities matter for French portfolio valuation. Split physical
-            # lot attribution evenly, without requiring prices for a deferred exchange.
-            return [((leg.asset.identifier, rank), ONE) for rank, leg in enumerate(legs)]
-
+    def _pool_market_values(
+            self,
+            legs: Sequence[HistoryBaseEntry],
+            missing: list[int] | None = None,
+    ) -> _Weights:
+        """A missing quote invalidates the entire distribution, even for a priced LP."""
         weights: _Weights = []
         for rank, leg in enumerate(legs):
             rate = self.get_price(leg.asset, ts_ms_to_sec(leg.timestamp))
             if rate is None or rate <= ZERO:
-                self.record_missing_price(leg, self._pool_bucket(leg), 'swap')
+                if missing is None:
+                    self.record_missing_price(leg, self._pool_bucket(leg), 'swap')
+                else:
+                    missing.append(_leg_id(leg))
             else:
                 weights.append(((leg.asset.identifier, rank), leg.amount * rate))
         return weights if len(weights) == len(legs) else []
+
+    def _pool_distribution(
+            self,
+            operation: LiquidityPoolOperation,
+            legs: Sequence[HistoryBaseEntry],
+            carry: bool,
+            missing: list[int] | None = None,
+    ) -> tuple[FVal | None, _Weights]:
+        """A single payout can use carried basis or the burn value without a payout quote."""
+        if self.france is not None and carry and (
+            operation.position is None or operation.position.fraction != ZERO
+        ):
+            return None, [((leg.asset.identifier, rank), ONE) for rank, leg in enumerate(legs)]
+
+        lp_value = None
+        if operation.operation_type == 'exit' and not carry and operation.position is None:
+            burn = operation.out_events[0]
+            rate = self.get_price(burn.asset, ts_ms_to_sec(burn.timestamp))
+            if rate is not None and rate > ZERO:
+                lp_value = burn.amount * rate
+
+        if len(legs) == 1 and (lp_value is not None or (
+            carry and (operation.position is None or operation.position.fraction != ZERO)
+        )):
+            return lp_value, [((legs[0].asset.identifier, 0), ONE)]
+        return lp_value, self._pool_market_values(legs, missing=missing)
+
+    def index_canadian_pools(self, replay: _UnpricedJoins | None) -> None:
+        """Count only distributable receipts in the forward-looking closing balances.
+
+        Retained rows and a replay's missing mints already have a decision. A fresh
+        multi-asset carried join can use debited costs, so defer its pricing decision
+        to the actual receipt. Other distributions can check their weights up front.
+        """
+        assert self.canada is not None
+        if replay is not None:
+            self._prices = replay.prices
+        for operation in self.pool_operations.values():
+            if (
+                not operation.in_events or operation.ignored_legs or
+                (treatment := self._pool_treatment(operation)) is None
+            ):
+                continue
+            carry, _ = treatment
+            receipts = {_leg_id(leg) for leg in operation.in_events}
+            if carry and (operation.position is None or operation.position.fraction != ZERO):
+                self.canada.transfers.update(receipts)
+
+            if self.from_ts is not None and operation.in_events[0].timestamp < self.from_ts:
+                self.canada.exclude_unrecorded_receipts(receipts)
+                continue
+
+            joining = operation.operation_type == 'join'
+            if joining and carry:
+                if operation.position is None and len(operation.out_events) > 1:
+                    receipt = operation.in_events[0]
+                    if replay is not None and (missing := replay.missing.get(_leg_id(receipt))):
+                        self.canada.exclude_unpriced_receipt(
+                            receipt, self._pool_bucket(receipt), missing,
+                        )
+                    else:
+                        self.canada.conditional_joins.append(receipt.timestamp)
+                continue
+            legs = operation.out_events if joining else operation.in_events
+            price_ids: list[int] = []
+            _, weights = self._pool_distribution(operation, legs, carry, missing=price_ids)
+            if not weights:
+                for receipt in operation.in_events:
+                    self.canada.exclude_unpriced_receipt(
+                        receipt, self._pool_bucket(receipt), price_ids,
+                    )
+
+        self.canada.conditional_joins.sort(reverse=True)
+
+    def _pool_treatment(self, operation: LiquidityPoolOperation) -> tuple[bool, bool] | None:
+        """Return whether the operation carries old basis and whether it is taxable."""
+        if not operation.is_complete or (rule := self._pool_rule(operation)) is None or (
+            treatment := rule.accounting_treatment
+        ) is None:
+            return None
+
+        taxable = rule.taxable and self.settings.include_crypto2crypto
+        carry = treatment == TxAccountingTreatment.BASIS_TRANSFER or (
+            treatment == TxAccountingTreatment.LIQUIDITY_POOL and not taxable
+        ) or (
+            self.france is not None and
+            all(not self._is_fiat(leg.asset) for leg in operation.out_events + operation.in_events)
+        )
+        return carry, taxable
 
     def _start_pool_operation(self, operation: LiquidityPoolOperation, is_stale: bool) -> None:
         """Reserve all legs before the ordinary pair lookup can value a subset of them."""
@@ -954,18 +1088,9 @@ class _CostBasisPass:
         if operation.ignored_legs:
             self._skipped_event_ids.update(ids)
             return
-        if not operation.is_complete or (rule := self._pool_rule(operation)) is None or (
-            treatment := rule.accounting_treatment
-        ) is None:
+        if (treatment := self._pool_treatment(operation)) is None:
             return
-
-        taxable = rule.taxable and self.settings.include_crypto2crypto
-        carry = treatment == TxAccountingTreatment.BASIS_TRANSFER or (
-            treatment == TxAccountingTreatment.LIQUIDITY_POOL and not taxable
-        ) or (
-            self.france is not None and
-            all(not self._is_fiat(leg.asset) for leg in operation.out_events + operation.in_events)
-        )
+        carry, taxable = treatment
         if operation.position is not None:
             self._start_position_change(operation, carry, taxable, is_stale)
             return
@@ -982,11 +1107,6 @@ class _CostBasisPass:
         fees = self._pool_fees(operation, anchor) if is_stale else ZERO
         legs = outputs if exit_pool else inputs
         lp_value = None
-        if exit_pool and not carry and (lp_rate := self.get_price(
-            inputs[0].asset, ts_ms_to_sec(inputs[0].timestamp),
-        )) is not None and lp_rate > ZERO:
-            lp_value = inputs[0].amount * lp_rate
-
         if not is_stale:
             if (stored := self._stored_pool_weights.get(_leg_id(outputs[0]))) is None:
                 self._skipped_event_ids.update(map(_leg_id, outputs))
@@ -996,16 +1116,18 @@ class _CostBasisPass:
                 ((leg.asset.identifier, rank), FVal(stored_weights[rank]))
                 for rank, leg in enumerate(legs)
             ]
-        elif len(legs) == 1 and (carry or lp_value is not None):
-            weights = [((legs[0].asset.identifier, 0), ONE)]
-        elif carry and not exit_pool:
+        elif carry and not exit_pool and len(legs) > 1:
             weights = []  # Determine shares from actual debits once all deposits have run.
-        elif not (weights := self._pool_weights(legs, carry)):
-            # Debit the disposed inventory, leaving the unresolved acquisitions unmaterialized.
-            self._skipped_event_ids.update(map(_leg_id, outputs))
-            for ev in inputs:
-                self._swap_proceeds[_leg_id(ev)] = _SwapSpend(None, taxable and not carry, False)
-            return
+        else:
+            lp_value, weights = self._pool_distribution(operation, legs, carry)
+            if not weights:
+                # Debit the disposed inventory, leaving unresolved receipts unmaterialized.
+                self._skipped_event_ids.update(map(_leg_id, outputs))
+                for ev in inputs:
+                    self._swap_proceeds[_leg_id(ev)] = _SwapSpend(
+                        None, taxable and not carry, False,
+                    )
+                return
 
         fee_ids = (
             tuple(map(_leg_id, operation.fee_events))
@@ -1244,9 +1366,9 @@ class _CostBasisPass:
             else:
                 self._skipped_event_ids.update(map(_leg_id, operation.in_events))
                 return
-        elif len(legs) == 1 and carry and position.fraction != ZERO:
-            weights = [((anchor.asset.identifier, 0), ONE)]
-        elif not (weights := self._pool_weights(legs, carry and position.fraction != ZERO)):
+        else:
+            _, weights = self._pool_distribution(operation, legs, carry)
+        if not weights:
             if joining:
                 for leg in legs:
                     self._swap_proceeds[_leg_id(leg)] = _SwapSpend(None, taxable, False)
@@ -1364,7 +1486,7 @@ class _CostBasisPass:
     ) -> None:
         bucket = self._pool_bucket(event)
         if event.maybe_get_direction(for_balance_tracking=True) == EventDirection.OUT:
-            debit = event.amount
+            debit = event.amount if self.canada is None else self.canada.aave.debit(event, bucket)
             if self.aave_positions is not None:
                 debit, _ = self.aave_positions.debit(event, bucket)
             moved = self.lots.extract(bucket, event.asset, debit, event)
@@ -1419,8 +1541,21 @@ class _CostBasisPass:
                 moved = transfer.debits[_leg_id(leg)]
                 basis = sum((lot.amount * lot.basis_per_unit for lot in moved), start=ZERO)
                 if basis <= ZERO or sum_lot_amounts(moved) < leg.amount:
-                    transfer.weights = self._pool_weights(transfer.inputs, carry=True)
+                    missing_ids: list[int] | None = None
+                    if self.canada is not None and _leg_id(receipt) not in self.canada.excluded:
+                        missing_ids = []
+                    if self.france is not None:
+                        transfer.weights = [
+                            ((leg.asset.identifier, i), ONE)
+                            for i, leg in enumerate(transfer.inputs)
+                        ]
+                    else:
+                        transfer.weights = self._pool_market_values(
+                            transfer.inputs, missing=missing_ids,
+                        )
                     if not transfer.weights:
+                        if self.canada is not None and missing_ids:
+                            self.canada.unpriced_joins[_leg_id(receipt)] = missing_ids
                         return
                     break
                 transfer.weights.append(((leg.asset.identifier, rank), basis))
@@ -1489,6 +1624,8 @@ class _CostBasisPass:
 
         if self.aave_positions is not None:
             self.aave_positions.receive(receipt, destination)
+        if self.canada is not None:
+            self.canada.aave.receive(receipt, destination)
         if is_stale:
             self.add_row(
                 receipt, destination, CostBasisDirection.RECEIVE, lot_created_id=','.join(lot_ids),
@@ -1895,6 +2032,9 @@ class _CostBasisPass:
             acb_source_event_ids: Sequence[int] | None = None,
             transfer_acb_source_event_ids: Sequence[int] = (),
             acb_pool_depleted: bool = False,
+            superficial_loss: FVal | None = None,
+            loss_price_link: bool = False,
+            pool_price_window: PoolPriceWindow | None = None,
             swap_out_event_id: int | None = None,
             counts_cost_basis: bool | None = None,
             counts_entire_amount_spend: bool | None = None,
@@ -1912,6 +2052,10 @@ class _CostBasisPass:
         assert event.identifier is not None
         lots_json: str | None
         payment_amount = self.prefork_payment_amounts.get(event.identifier)
+        inherited_sources = (
+            self.canada.aave.inherited_receipts.pop(event.identifier, None)
+            if self.canada is not None else None
+        )
         if direction == CostBasisDirection.RECEIVE:
             assert lots_consumed is None
             metadata: dict[str, int | str | Sequence[int] | list[str]] = {}
@@ -1927,6 +2071,20 @@ class _CostBasisPass:
                 metadata.update(self.france.serialize())
             if payment_amount is not None:
                 metadata[PREFORK_PAYMENT_AMOUNT] = str(payment_amount)
+            if self.canada is not None and lot_created_id:
+                # The price and taxable income exclude any prior loss carried into this pool.
+                if basis_source == BasisSource.TRANSFER_IN or isinstance(event, AssetMovement):
+                    purchased = ZERO
+                elif (
+                    eth2_receive_breakdown is not None and eth2_receive_breakdown.principal_lot_ids
+                ):
+                    purchased = eth2_receive_breakdown.reward_amount
+                else:
+                    purchased = event.amount
+                if (adjustment := self.canada.on_receipt(bucket, event, purchased)) is not None:
+                    if adjustment.amount > ZERO:
+                        metadata[SUPERFICIAL_LOSS] = str(adjustment.amount)
+                    inherited_sources = [*(inherited_sources or ()), adjustment.sale_id]
             if self._consume_acb_reset(bucket):
                 metadata[ACB_POOL_RESET] = True
             if acb_pool_depleted:
@@ -1946,9 +2104,14 @@ class _CostBasisPass:
                 metadata[SWAP_OUT_EVENT_ID] = swap_out_event_id
             if basis_dependency_event_ids:
                 metadata[BASIS_DEPENDENCY_EVENT_IDS] = list(basis_dependency_event_ids)
-            if acb_source_event_ids is not None and self.settings.cost_basis_method == CostBasisMethod.ACB:  # noqa: E501
+            if inherited_sources:
+                # Preserve the report's implicit transfer inputs when adding a price link.
+                if acb_source_event_ids is None and basis_source == BasisSource.TRANSFER_IN:
+                    acb_source_event_ids = basis_dependency_event_ids or (event.identifier,)
+                acb_source_event_ids = (*(acb_source_event_ids or ()), *inherited_sources)
+            if acb_source_event_ids is not None and self.settings.cost_basis_method.uses_average_cost:  # noqa: E501
                 metadata[ACB_SOURCE_EVENT_IDS] = acb_source_event_ids
-            if transfer_acb_source_event_ids and self.settings.cost_basis_method == CostBasisMethod.ACB:  # noqa: E501
+            if transfer_acb_source_event_ids and self.settings.cost_basis_method.uses_average_cost:
                 metadata[TRANSFER_ACB_SOURCE_EVENT_IDS] = list(transfer_acb_source_event_ids)
             if eth2_principal is not None:
                 metadata[ETH2_PRINCIPAL_AMOUNT] = str(eth2_principal.amount)
@@ -2000,6 +2163,16 @@ class _CostBasisPass:
                     post_spend_basis_remaining = self.france.remaining
             if payment_amount is not None:
                 spend_metadata[PREFORK_PAYMENT_AMOUNT] = str(payment_amount)
+            if superficial_loss is not None:
+                spend_metadata[SUPERFICIAL_LOSS] = str(superficial_loss)
+            if loss_price_link:
+                spend_metadata[LOSS_PRICE_LINK] = True
+            if pool_price_window is not None:
+                spend_metadata[POOL_PRICE_WINDOW] = pool_price_window
+            if self.canada is not None and (
+                order := self.canada.pool_spend_order.get(event.identifier)
+            ) is not None:
+                spend_metadata[POOL_PRICE_ORDER] = order
             if position_disposal_amount is not None:
                 spend_metadata[POSITION_DISPOSAL_AMOUNT] = str(position_disposal_amount)
             if pool_fees != ZERO:
@@ -2024,19 +2197,20 @@ class _CostBasisPass:
                 spend_metadata[ETH2_CLEANUP_LOT_IDS] = list(eth2_cleanup.lot_ids)
             if basis_dependency_event_ids:
                 spend_metadata[BASIS_DEPENDENCY_EVENT_IDS] = list(basis_dependency_event_ids)
-            if lots_consumed and self.settings.cost_basis_method == CostBasisMethod.ACB:
+            if lots_consumed and self.settings.cost_basis_method.uses_average_cost:
                 if self._consume_acb_reset(bucket):
                     spend_metadata[ACB_POOL_RESET] = True
                 if acb_source_event_ids is not None and len(acb_source_event_ids) > 0:
                     spend_metadata[ACB_SOURCE_EVENT_IDS] = acb_source_event_ids
                 depleted = (
                     acb_source_event_ids is None and not isinstance(event, EthWithdrawalEvent) and
-                    self.lots.amount_remaining(bucket) == ZERO
+                    (self.lots.amount_remaining(bucket) if self.canada is None else
+                     self.canada.pool_quantity(bucket)) == ZERO
                 )
                 if depleted:
                     spend_metadata[ACB_POOL_DEPLETED] = True
-                if inherited := self.track_acb_spend(bucket, depleted):
-                    spend_metadata[ACB_FORK_RECEIPTS] = inherited
+                if inherited := self.track_acb_spend(bucket, depleted) or inherited_sources:
+                    spend_metadata[ACB_INHERITED_RECEIPTS] = inherited
             if len(spend_metadata) == 0:
                 lots_json = json.dumps(lots_consumed)
             elif lots_consumed:
@@ -2136,6 +2310,7 @@ class _CostBasisPass:
             is_stale: bool = False,
             issue_bucket: Bucket | None = None,
             wallet_limit: FVal | None = None,
+            untracked_amount: FVal = ZERO,
     ) -> tuple[list[ConsumedLot], list[str], FVal]:
         """Move lots between buckets, creating a zero-basis lot for any uncovered remainder."""
         if (
@@ -2143,7 +2318,7 @@ class _CostBasisPass:
             self.lots.pool_key(source) == self.lots.pool_key(destination)
         ):
             moved = self.lots.preview(
-                source, move_amount if wallet_limit is None else wallet_limit,
+                source, move_amount - untracked_amount if wallet_limit is None else wallet_limit,
             )
             lot_ids, basis = transfer_basis(moved)
             covered = sum_lot_amounts(moved)
@@ -2168,7 +2343,7 @@ class _CostBasisPass:
                 )
             return moved, lot_ids, basis
 
-        moved = self.lots.extract(source, event.asset, move_amount, event)
+        moved = self.lots.extract(source, event.asset, move_amount - untracked_amount, event)
         incoming = moved
         if (
             self.prefork_btc_lots and event.timestamp < BTC_BCH_FORK_TS * 1000 and
@@ -2199,13 +2374,15 @@ class _CostBasisPass:
             is_stale: bool,
             *,
             paired_protocol: str | None = None,
+            aave: bool = False,
+            out_event_id: int | None = None,
     ) -> None:
         """Keep principal lots and price only the reward when history has no separate reward.
 
         Reuse the mixed withdrawal metadata used by ETH2 so checkpoint replay and exports
         can distinguish the reward price from the blended basis of the incoming transfer.
         """
-        protocol = paired_protocol or source.protocol
+        protocol = CPT_AAVE_V2 if aave else paired_protocol or source.protocol
         if (
             self.france is not None and isinstance(event, EvmEvent) and
             event.counterparty == CPT_AAVE_V2
@@ -2218,7 +2395,7 @@ class _CostBasisPass:
             counterparty=protocol,
         )
         timestamp = ts_ms_to_sec(event.timestamp)
-        taxable = self._is_taxable_receive(event, rule) or (
+        taxable = aave or self._is_taxable_receive(event, rule) or (
             protocol == CPT_AAVE_V2 and (
                 (self.france is not None and
                  event.event_subtype == HistoryEventSubType.REDEEM_WRAPPED) or
@@ -2279,6 +2456,7 @@ class _CostBasisPass:
             realized_pnl=realized,
             taxfree_pnl=taxfree,
             is_taxable=taxable,
+            acb_source_event_ids=(out_event_id or _leg_id(event),) if aave else None,
             eth2_receive_breakdown=Eth2ReceiveBreakdown(
                 principal, basis, tuple(lot_ids), reward, price,
             ),
@@ -2302,7 +2480,15 @@ class _CostBasisPass:
         the rest is not known, and it arrives at the destination as a lot of the receiving
         event with no basis.
         """
+        untracked_amount = ZERO
         move_amount = event.amount if transfer_amount is None else transfer_amount
+        if (
+            self.canada is not None and event.event_type == HistoryEventType.TRANSFER and
+            source.asset == destination.asset
+        ):
+            move_amount, untracked_amount = self.canada.aave.transfer(event, source, destination)
+            if move_amount == ZERO:
+                return
         wallet_limit = None
         if (
             self.aave_positions is not None and event.event_type == HistoryEventType.TRANSFER and
@@ -2335,17 +2521,23 @@ class _CostBasisPass:
             is_stale=is_stale,
             issue_bucket=row_source,
             wallet_limit=wallet_limit,
+            untracked_amount=untracked_amount,
         )
 
         in_is_stale = self.from_ts is None or received.timestamp >= self.from_ts
         if not is_stale and not in_is_stale:
             return
 
+        principal = (
+            Eth2TransferSlice(move_amount, basis, tuple(lot_ids))
+            if move_amount != event.amount and transfer_amount is None else None
+        )
         if is_stale:
             self.add_row(
                 event=event,
                 bucket=source if row_source is None else row_source,
                 direction=CostBasisDirection.SPEND,
+                eth2_principal=principal,
                 acb_source_event_ids=reserve_sources,
                 lots_consumed=[entry.serialize() for entry in moved],
                 realized_pnl=ZERO,
@@ -2366,6 +2558,7 @@ class _CostBasisPass:
                 event=received,
                 bucket=destination if row_destination is None else row_destination,
                 direction=CostBasisDirection.RECEIVE,
+                eth2_principal=principal,
                 lot_created_id=','.join(lot_ids),
                 basis_per_unit=basis / received_amount,
                 basis_source=BasisSource.TRANSFER_IN,
@@ -2703,6 +2896,8 @@ class _CostBasisPass:
                 ):
                     events[first], events[last] = burn, receipt
                     self.wrapped_pairs[_leg_id(burn)] = receipt
+                    if self.canada is not None:
+                        self.canada.register_transfer((burn, receipt), self.ignored_asset_ids)
                     self.reserved_leg_ids.update((_leg_id(burn), _leg_id(receipt)))
                 elif (
                     self.aave_positions is not None and
@@ -2765,21 +2960,27 @@ class _CostBasisPass:
 
         return True
 
-    def _aave_withdrawal_interest(self, event: HistoryBaseEntry, bucket: Bucket) -> FVal:
+    def _aave_withdrawal_interest(
+            self,
+            event: HistoryBaseEntry,
+            bucket: Bucket,
+    ) -> FVal | None:
         """Only infer income when the wallet has a known supply history for this reserve."""
         if (
             event.event_subtype != HistoryEventSubType.REDEEM_WRAPPED or
             event.event_type != HistoryEventType.WITHDRAWAL or
             not isinstance(event, EvmEvent) or event.counterparty != CPT_AAVE_V2
         ):
-            return ZERO
+            return None
 
         if self.aave_positions is not None:
             return self.aave_positions.interest.get(_leg_id(event), ZERO)
+        if self.canada is not None:
+            return self.canada.aave_interest.get(_leg_id(event))
 
         reserve = aave_reserve(bucket)
         if (principal := self.aave_supply.get(reserve)) is None:
-            return ZERO
+            return None
 
         self.aave_supply[reserve] = max(ZERO, principal - event.amount)
         return max(ZERO, event.amount - principal)
@@ -2812,10 +3013,7 @@ class _CostBasisPass:
             ))
         )
         # Resolving a standalone bridge withdrawal as external income changes it to RECEIVE.
-        undated_transfer = event.event_type == HistoryEventType.EXCHANGE_TRANSFER or (
-            event.event_type == HistoryEventType.WITHDRAWAL and
-            event.event_subtype == HistoryEventSubType.BRIDGE
-        )
+        undated_transfer = is_undated_transfer(event.event_type, event.event_subtype)
         if principal_only and taxable:
             # A taxable withdrawal rule applies only to rewards. The principal is already
             # in the portfolio and this burn did not trigger a taxable reacquisition.
@@ -2853,16 +3051,24 @@ class _CostBasisPass:
         )
         if self.aave_positions is not None:
             self.aave_positions.receive(event, bucket)
+        if self.canada is not None:
+            self.canada.aave.receive(event, bucket)
         if is_stale:
             if swap_basis is None and basis_source == BasisSource.ZERO_COST:
                 self.record_missing_price(event=event, bucket=bucket, direction='receive')
-            income = interest if split else event.amount
+            income = interest if split and interest is not None else event.amount
             if split and interest == ZERO:
                 taxable = False  # Pure principal belongs only in the acquisitions export.
-            if interest > ZERO and not taxable and swap_basis is None and not (
-                self.rules.has_event_override(event.identifier) or
-                (split and rule is not None and
-                 rule.accounting_treatment != TxAccountingTreatment.BASIS_TRANSFER)
+            if self.canada is not None and taxable and interest is not None:
+                taxable = interest > ZERO
+                if taxable:
+                    income = interest
+            elif (
+                interest is not None and interest > ZERO and not taxable and
+                swap_basis is None and not self.rules.has_event_override(event.identifier) and (
+                    (not split and self.canada is None) or rule is None or
+                    rule.accounting_treatment == TxAccountingTreatment.BASIS_TRANSFER
+                )
             ):
                 taxable = True
                 income = interest
@@ -2921,7 +3127,27 @@ class _CostBasisPass:
             if source not in self.blocked_buckets and self.lots.has_bucket(source):
                 self.sync_prefork_bitcoin(source, child)
 
-        if (
+        requested = debit = event.amount
+        if self.canada is not None:
+            if (
+                event.event_subtype == HistoryEventSubType.RETURN_WRAPPED and
+                (receipt := self.canada.aave_exchanges.get(event.identifier)) is not None
+            ):
+                # An override can price the two legs separately, but only the wallet's
+                # principal leaves the shared aToken pool.
+                move = self.canada.aave.exchange(
+                    event, bucket, receipt, self._pool_bucket(receipt),
+                )
+                bucket, debit = move.source, move.covered
+                requested -= move.interest
+                if debit == requested:
+                    self.canada.aave_interest[_leg_id(receipt)] = move.interest
+                self._claimed_pair_ids.add(_leg_id(receipt))
+                if requested == ZERO:
+                    return  # The entire withdrawal is income, no principal was disposed of.
+            else:
+                debit = self.canada.aave.debit(event, bucket)
+        elif (
             self.france is None and
             event.event_subtype == HistoryEventSubType.DEPOSIT_FOR_WRAPPED and
             event.event_type == HistoryEventType.DEPOSIT and event.amount > ZERO and
@@ -2930,7 +3156,6 @@ class _CostBasisPass:
         ):
             reserve = aave_reserve(bucket)
             self.aave_supply[reserve] = self.aave_supply.get(reserve, ZERO) + event.amount
-        requested = debit = event.amount
         if self.aave_positions is not None:
             if (receipt := self.aave_positions.custom_returns.pop(event.identifier, None)) is None:
                 debit, requested = self.aave_positions.debit(event, bucket)
@@ -2970,14 +3195,24 @@ class _CostBasisPass:
         if self.prefork_btc_lots and timestamp < BTC_BCH_FORK_TS and event.asset == A_BTC:
             self._sync_active_bitcoin_pool(bucket)
         if not is_stale:
+            if self.canada is not None and (
+                denied := self.canada.retained_losses.pop(event.identifier, None)
+            ) is not None:
+                self.canada.defer(bucket, event, denied)
             return
 
-        if debit < requested or result.uncovered_amount > ZERO:
+        if debit < requested:
+            shortfall = requested - debit
+            result = result._replace(
+                taxable_amount=result.taxable_amount + shortfall,
+                uncovered_amount=result.uncovered_amount + shortfall,
+            )
+        if result.uncovered_amount > ZERO:
             self.record_missing_cost_basis(
                 event=event,
                 bucket=bucket,
                 requested_amount=requested,
-                covered_amount=debit - result.uncovered_amount,
+                covered_amount=requested - result.uncovered_amount,
             )
 
         rate, counts_cost_basis, count_entire_amount_spend = self._resolve_spend_treatment(
@@ -3005,6 +3240,7 @@ class _CostBasisPass:
                 event=event,
                 bucket=bucket,
                 direction='fee' if event.event_subtype == HistoryEventSubType.FEE else 'spend',
+                amount=requested,
             )
         proceeds, realized_pnl, taxfree_pnl = self.compute_spend_pnl(
             amount=expense_amount,
@@ -3014,16 +3250,39 @@ class _CostBasisPass:
             result=result,
             pool_proceeds=None if swap_proceeds is None else swap_proceeds.pool_proceeds,
         )
+        is_taxable = counts_cost_basis or count_entire_amount_spend
+        superficial_loss = None
+        loss_price_link = False
+        pool_price_window = None
         if counts_cost_basis and self.lots.has_unpriced_lots and any(
             entry.lot.basis_source == BasisSource.UNPRICED for entry in result.consumed
         ):
+            # The partial basis of an unpriced stream cannot establish a loss to defer.
             realized_pnl = taxfree_pnl = None
-        is_taxable = counts_cost_basis or count_entire_amount_spend
+        elif self.canada is not None and counts_cost_basis:
+            superficial_loss, loss_price_link, pool_price_window = self.canada.loss_adjustment(
+                bucket=bucket,
+                event=event,
+                sold=requested,
+                basis=result.taxable_basis,
+                proceeds=proceeds,
+                check_price_inputs=(
+                    (swap_proceeds is not None and bool(swap_proceeds.dependency_event_ids)) or
+                    (bool(result.consumed) and self.canada.pool_quantity(bucket) == ZERO)
+                ),
+            )
+            if superficial_loss is not None:
+                assert realized_pnl is not None
+                realized_pnl += superficial_loss
+
         self.add_row(
             event=event,
             bucket=bucket,
             direction=CostBasisDirection.SPEND,
             lots_consumed=[entry.serialize() for entry in result.consumed],
+            superficial_loss=superficial_loss,
+            loss_price_link=loss_price_link,
+            pool_price_window=pool_price_window,
             position_disposal_amount=expense_amount if expense_amount != event.amount else None,
             proceeds=proceeds,
             realized_pnl=realized_pnl,
@@ -3170,8 +3429,16 @@ class _CostBasisPass:
 
         source = out_buckets[0][0]
         destination = in_buckets[0][0]
-        move_amount = covered = event.amount
+        principal = covered = event.amount
         reward = ZERO
+        if self.canada is not None and event.identifier in self.canada.aave_exchanges:
+            source, destination, covered, reward = self.canada.aave.exchange(
+                event, source, in_event, destination,
+            )
+            if reward > ZERO or event.identifier in self.wrapped_pairs:
+                principal = in_event.amount - reward
+        elif self.canada is not None:
+            covered = self.canada.aave.debit(event, source)
         if (
             self.aave_positions is not None and isinstance(event, EvmEvent) and
             event.counterparty == CPT_AAVE_V2 and event.location_label
@@ -3187,7 +3454,7 @@ class _CostBasisPass:
                 source, covered, reward = self.aave_positions.redeem(
                     aave_reserve(destination, source), in_event.amount, source,
                 )
-                move_amount = in_event.amount - reward
+                principal = in_event.amount - reward
             else:
                 covered, _ = self.aave_positions.debit(event, source)
         elif self.aave_positions is not None:
@@ -3209,17 +3476,17 @@ class _CostBasisPass:
         self._pending_basis_transfers[in_event.identifier] = _PendingBasisTransfer(
             transit_bucket=transit,
             destination=destination,
-            move_amount=move_amount,
+            move_amount=principal,
             out_event_id=event.identifier,
             reward=reward,
         )
         self._claimed_pair_ids.add(in_event.identifier)
-        if is_stale:
-            if (covered := sum_lot_amounts(moved)) < move_amount:
+        if is_stale and principal > ZERO:
+            if (covered := sum_lot_amounts(moved)) < principal:
                 self.record_missing_cost_basis(
                     event=event,
                     bucket=source,
-                    requested_amount=move_amount,
+                    requested_amount=principal,
                     covered_amount=covered,
                 )
             basis = sum((entry.amount * entry.basis_per_unit for entry in moved), start=ZERO)
@@ -3232,6 +3499,7 @@ class _CostBasisPass:
                 basis_removed=basis,
                 post_spend_basis_remaining=self.lots.basis_remaining(source),
                 basis_transfer_in_event_id=in_event.identifier,
+                position_disposal_amount=principal if reward > ZERO else None,
             )
         return True
 
@@ -3251,6 +3519,7 @@ class _CostBasisPass:
             self._withdraw_stake(
                 event, transit, pending.destination, pending.reward, is_stale,
                 paired_protocol=CPT_AAVE_V2,
+                aave=self.canada is not None, out_event_id=pending.out_event_id,
             )
             self.lots.drop_bucket(transit)
             return
@@ -3266,6 +3535,8 @@ class _CostBasisPass:
         self.lots.drop_bucket(transit)
         if self.aave_positions is not None:
             self.aave_positions.receive(event, pending.destination)
+        if self.canada is not None and pending.out_event_id not in self.canada.aave_exchanges:
+            self.canada.aave.receive(event, pending.destination)
         if is_stale:
             self.add_row(
                 event=event,
@@ -3295,10 +3566,13 @@ class _CostBasisPass:
             self.matched_transfers.has_pending
         )
 
-    @property
-    def earliest_deferred_ts(self) -> TimestampMS | None:
-        """Earliest timestamp of any deferred reverse-timestamp receipt or waiting event."""
-        return self.matched_transfers.earliest_deferred_ts
+    def progress_limit(self, through: TimestampMS) -> TimestampMS:
+        """Keep unresolved transfer legs and conditional Canadian loss windows stale."""
+        if self.canada is not None:
+            through = self.canada.limit_progress(through, self.from_ts or TimestampMS(0))
+        if (deferred := self.matched_transfers.earliest_deferred_ts) is not None:
+            return min(through, deferred)
+        return through
 
     def _should_skip_ignored_group(
             self,
@@ -3373,6 +3647,7 @@ class _CostBasisPass:
             'invalid_amount_event_ids': list(self.invalid_amount_event_ids),
             'events_since_interval': events_since_interval,
             **(self.france.checkpoint() if self.france is not None else {}),
+            **({'canada': self.canada.serialize_state()} if self.canada is not None else {}),
             **self.eth2.serialize_state(),
         }, separators=(',', ':'))
 
@@ -3421,6 +3696,8 @@ class _CostBasisPass:
         self.borrowing.principal = {
             Loan(*key): FVal(value) for key, value in state.get('principal', ())
         }
+        if self.canada is not None:
+            self.canada.restore_state(state['canada'])
         self.eth2.restore_state(state)
         return int(state.get('events_since_interval', 0))
 
@@ -3510,6 +3787,9 @@ class _CostBasisPass:
                 self.france.taxed_returns.discard(event.identifier)
                 if self.france.retained:
                     self.france.replay(event.identifier)
+            if self.canada is not None:
+                self.canada.replay_receipt(event)
+                self.canada.aave_interest.pop(event.identifier, None)
             self._swap_basis.pop(event.identifier, None)  # left by a side that was not applied
             self._swap_proceeds.pop(event.identifier, None)
             if (leftover := self._pending_basis_transfers.pop(event.identifier, None)) is not None:
@@ -3525,6 +3805,22 @@ class _CostBasisPass:
                 event=event,
                 treat_eth2_as_eth=treat_eth2_as_eth,
             )
+
+    def _ignore_staking_receipt(self, event: HistoryBaseEntry) -> bool:
+        """Keep untracked and deferred staking receipts out of both lots and future holdings."""
+        return (
+            isinstance(event, EthBlockEvent | EthWithdrawalEvent) and
+            self.tracked_eth_accounts is not None and
+            event.location_label not in self.tracked_eth_accounts and
+            event.identifier not in self.eigenpods.withdrawals
+        ) or (
+            self.settings.eth_staking_taxable_after_withdrawal_enabled and
+            event.location == LOCATION_KRAKEN and
+            event.asset == A_ETH2 and
+            event.event_type == HistoryEventType.STAKING and
+            event.event_subtype == HistoryEventSubType.REWARD and
+            ts_ms_to_sec(event.timestamp) < SHAPPELA_TIMESTAMP
+        )
 
     def _apply(
             self,
@@ -3553,7 +3849,9 @@ class _CostBasisPass:
             self._apply_pool_transfer(transfer, event, is_stale)
             return
 
-        if event.identifier in self.unresolved_wrapped:
+        if event.identifier in self.unresolved_wrapped or (
+            self.canada is not None and event.identifier in self.canada.suppressed
+        ):
             return
 
         if event.identifier in self._skipped_event_ids:
@@ -3759,24 +4057,22 @@ class _CostBasisPass:
                 self._transfer_aave_claim(event, bucket, is_stale, rule)
             ):
                 return
+            if self.canada is not None and (
+                event.identifier in self.canada.aave_exchanges and
+                self.canada.aave_exchanges[event.identifier] is None
+            ):
+                claim = self.canada.aave.exchange(event, bucket)
+                if claim.interest > ZERO:
+                    self._withdraw_stake(
+                        event, claim.source, claim.destination, claim.interest,
+                        is_stale, aave=True,
+                    )
+                else:
+                    self.transfer(event, claim.source, claim.destination, is_stale)
+                return
 
             if direction == EventDirection.IN:
-                if (
-                    isinstance(event, EthBlockEvent | EthWithdrawalEvent) and
-                    self.tracked_eth_accounts is not None and
-                    event.location_label not in self.tracked_eth_accounts and
-                    event.identifier not in self.eigenpods.withdrawals
-                ):
-                    return
-
-                if (
-                    self.settings.eth_staking_taxable_after_withdrawal_enabled and
-                    event.location == LOCATION_KRAKEN and
-                    event.asset == A_ETH2 and
-                    event.event_type == HistoryEventType.STAKING and
-                    event.event_subtype == HistoryEventSubType.REWARD and
-                    timestamp < SHAPPELA_TIMESTAMP
-                ):
+                if self._ignore_staking_receipt(event):
                     return
 
                 if isinstance(event, EthWithdrawalEvent):
@@ -4149,6 +4445,82 @@ def _debt_repayment_burn_ids(group_events: Sequence[HistoryBaseEntry]) -> set[in
     return matched
 
 
+def _is_redemption_pair(
+        burn: EvmEvent,
+        receipt: EvmEvent,
+        canada: CanadianACB | None,
+) -> bool:
+    """Identify both legs independently of how the user taxes the return."""
+    return (
+        burn.event_type == HistoryEventType.SPEND and
+        burn.event_subtype == HistoryEventSubType.RETURN_WRAPPED and
+        receipt.event_type == HistoryEventType.WITHDRAWAL and
+        receipt.event_subtype == HistoryEventSubType.REDEEM_WRAPPED and
+        bool(burn.counterparty) and burn.counterparty == receipt.counterparty and
+        bool(burn.location_label) and bool(receipt.location_label) and
+        burn.location == receipt.location and burn.tx_ref == receipt.tx_ref and
+        burn.group_identifier == receipt.group_identifier and
+        burn.timestamp == receipt.timestamp and burn.asset != receipt.asset and
+        burn.amount > ZERO and receipt.amount > ZERO and
+        (burn.counterparty != CPT_WETH or is_share_pair(receipt, burn)) and (
+            canada.aave.matches_redemption(burn, receipt)
+            if canada is not None and burn.counterparty == CPT_AAVE_V2 else
+            burn.location_label == receipt.location_label
+        )
+    )
+
+
+def _can_transfer_redemption(
+        rules: _Rules,
+        burn: HistoryBaseEntry,
+        receipt: HistoryBaseEntry,
+        *,
+        canada: CanadianACB | None,
+) -> bool:
+    """Apply the incoming basis-transfer default to its unique non-taxable share return.
+
+    Enabling it for all burns would also transfer cost to unrelated credits. Both rules must
+    still match the published defaults. Pendle principal and yield tokens need separate rules.
+    """
+    if (
+        not isinstance(burn, EvmEvent) or not isinstance(receipt, EvmEvent) or
+        burn.counterparty == CPT_PENDLE or not _is_redemption_pair(burn, receipt, canada)
+    ):
+        return False
+
+    burn_counterparties: tuple[str | None, ...] = (None,)
+    if burn.counterparty == CPT_CURVE:
+        burn_counterparties = (CPT_CURVE,)
+    elif canada is not None and burn.counterparty in (CPT_WETH, CPT_AAVE_V2):
+        burn_counterparties = (None, burn.counterparty)
+
+    for event, counterparties, treatment in (
+        (burn, burn_counterparties, None),
+        (
+            receipt, (None, CPT_YEARN_V1, CPT_YEARN_V2, CPT_LOCKEDGNO),
+            TxAccountingTreatment.BASIS_TRANSFER,
+        ),
+    ):
+        if (
+            (info := rules.resolve_info(
+                event_identifier=event.identifier, event_type=event.event_type,
+                event_subtype=event.event_subtype, counterparty=event.counterparty,
+            )) is None or info.links or info.rule.taxable or
+            info.rule.count_entire_amount_spend or info.rule.count_cost_basis_pnl or
+            info.rule.accounting_treatment != treatment
+        ):
+            return False
+        if canada is not None and (
+            burn.counterparty == CPT_CURVE or
+            (burn.counterparty == CPT_AAVE_V2 and event is receipt)
+        ):
+            continue  # An equivalent treatment preserves the allocation at any rule scope.
+        if info.is_event_specific or info.event_key[2] not in counterparties:
+            return False
+
+    return True
+
+
 def _is_swap_leg_event(event: HistoryBaseEntry, rules: _Rules) -> bool:
     """Whether an event is a swap leg (either ruled `SWAP` or a `TRADE`/`MULTI_TRADE` leg)."""
     if (
@@ -4175,6 +4547,7 @@ def _partition_group_slices(
         treat_eth2_as_eth: bool,
         *,
         standalone_ids: set[int],
+        paired_receipts: Mapping[int, int] | None = None,
         swapped_asset_ids: Mapping[str, str] | None = None,
         fiat_asset_ids: Mapping[str, bool] | None = None,
         bucket_cache: EventBucketsCache | None = None,
@@ -4195,6 +4568,7 @@ def _partition_group_slices(
     pair_lookup = (
         IgnoredAwarePairLookup(
             events=group_events,
+            paired_receipts=paired_receipts,
             ignored_asset_ids=ignored_asset_ids,
             treat_eth2_as_eth=treat_eth2_as_eth,
             swapped_asset_ids=swapped_asset_ids,
@@ -4424,6 +4798,71 @@ def _is_standalone_non_swap_slice(
     )
 
 
+def _split_redemptions(
+        events: list[HistoryBaseEntry],
+        indices: list[int],
+        canada: CanadianACB,
+) -> tuple[list[tuple[int, int]], list[HistoryBaseEntry]]:
+    """Match Canadian one-to-one returns by wallet and quantity.
+
+    Repeated amounts need adjacent pairs. If the assets differ, every burn must identify
+    its own reserve. A batch of burns followed by a batch of payouts remains ambiguous.
+    """
+    unmatched: list[HistoryBaseEntry] = []
+    if len(indices) == 2:
+        groups = [indices]
+    else:
+        by_wallet: defaultdict[tuple[str | None, FVal], list[int]] = defaultdict(list)
+        by_gateway: defaultdict[tuple[str, FVal], list[int]] = defaultdict(list)
+        for idx in indices:
+            leg = events[idx]
+            if (gateway := canada.aave.native_gateway(leg)) is not None:
+                by_gateway[gateway, leg.amount].append(idx)
+            else:
+                by_wallet[leg.location_label, leg.amount].append(idx)
+        groups = list(by_wallet.values())
+        for batch in by_gateway.values():
+            if len(batch) == 2:
+                groups.append(batch)
+                continue
+
+            # Equal gateway amounts are only separable when every wallet has one
+            # adjacent burn/payout pair. A competing payout invalidates the batch.
+            wallets: defaultdict[str | None, list[int]] = defaultdict(list)
+            for idx in batch:
+                wallets[events[idx].location_label].append(idx)
+            if None not in wallets and all(
+                len(pair) == 2 and pair[0] + 1 == pair[1] for pair in wallets.values()
+            ):
+                groups.extend(wallets.values())
+            else:
+                unmatched.extend(events[i] for i in batch)
+
+    pairs: list[tuple[int, int]] = []
+    for group in groups:
+        candidates: list[tuple[int, int]] = []
+        mixed = len(group) > 2 and any(
+            events[idx].asset != events[group[pos % 2]].asset for pos, idx in enumerate(group)
+        )
+        for i, j in zip(group[::2], group[1::2], strict=False):
+            burn, receipt = events[i], events[j]
+            if i + 1 == j and burn.event_subtype == HistoryEventSubType.REDEEM_WRAPPED:
+                burn, receipt = receipt, burn
+            if (
+                (len(group) > 2 and i + 1 != j) or
+                not isinstance(burn, EvmEvent) or not isinstance(receipt, EvmEvent) or
+                (mixed and not canada.aave.has_known_reserve(burn)) or
+                not _is_redemption_pair(burn, receipt, canada)
+            ):
+                break
+            candidates.append((i, j))
+        if len(candidates) * 2 == len(group):
+            pairs.extend(candidates)
+        else:
+            unmatched.extend(events[i] for i in group)
+    return pairs, unmatched
+
+
 def _detect_incomplete_swaps(
         events: list[HistoryBaseEntry],
         rules: _Rules,
@@ -4441,19 +4880,35 @@ def _detect_incomplete_swaps(
 ) -> set[int]:
     """Reserve pool and redemption legs, record incomplete swaps and return standalone IDs.
 
-    Order adjacent matched supplies and redemptions outflow first in the replay list only.
+    Order adjacent matched redemptions and delay early Aave mints for replay.
     """
+    canada = cost_basis_pass.canada
     groups: dict[str, list[HistoryBaseEntry]] = {}
     wrapped_indices: list[int] = []
+    redemptions: dict[str, dict[str, list[int]]] = {}
     for idx, ev in enumerate(events):
         groups.setdefault(ev.group_identifier, []).append(ev)
-        if ev.event_subtype in (
+        if (
+            canada is not None and
+            ev.event_subtype in (
+                HistoryEventSubType.RETURN_WRAPPED, HistoryEventSubType.RECEIVE_WRAPPED,
+            ) and isinstance(ev, EvmEvent) and _aave_debt_token(ev) is not None
+        ):
+            # A liability marker is neither a redemption leg nor a holding.
+            canada.suppressed.add(_leg_id(ev))
+        elif ev.event_subtype in (
             HistoryEventSubType.RETURN_WRAPPED, HistoryEventSubType.REDEEM_WRAPPED,
         ) or (
             cost_basis_pass.france is not None and
             ev.event_subtype == HistoryEventSubType.DEPOSIT_FOR_WRAPPED
         ):
-            wrapped_indices.append(idx)
+            protocol = getattr(ev, 'counterparty', None) or ''
+            # Pendle PT eligibility depends on every leg of the transaction.
+            if canada is None or protocol == CPT_PENDLE:
+                wrapped_indices.append(idx)
+            else:
+                by_protocol = redemptions.setdefault(ev.group_identifier, {})
+                by_protocol.setdefault(protocol, []).append(idx)
 
     confirmed_standalone_ids: set[int] = set()
     pool_legs = group_liquidity_pool_operations(
@@ -4466,12 +4921,16 @@ def _detect_incomplete_swaps(
 
     for idx, operation in pool_legs.items():
         if (
-            cost_basis_pass.aave_positions is not None and
-            operation.source == 'wrapped' and operation.protocol == CPT_AAVE_V2 and
-            not operation.ignored_legs
+            operation.source == 'wrapped' and not operation.ignored_legs and (
+                (operation.protocol == CPT_AAVE_V2 and (
+                    cost_basis_pass.aave_positions is not None or canada is not None
+                )) or (
+                    canada is not None and operation.protocol == CPT_WETH and
+                    operation.operation_type == 'exit'
+                )
+            )
         ):
-            # One burn and multiple receipts in one wallet can belong to distinct
-            # gateway redemptions. Use the whole transaction to match the reserves.
+            # Match Aave reserves and validate WETH payouts before assuming an LP exit.
             continue
         anchor = _leg_id(events[idx])
         if anchor in cost_basis_pass.reserved_leg_ids or anchor in confirmed_standalone_ids:
@@ -4486,6 +4945,8 @@ def _detect_incomplete_swaps(
             continue
 
         if operation.ignored_legs:
+            if canada is not None:
+                canada.excluded.update(leg_ids)
             if (
                 operation.protocol or len(legs) > 2 or
                 any(_is_swap_leg_event(leg, rules) for leg in legs)
@@ -4516,9 +4977,18 @@ def _detect_incomplete_swaps(
             )
 
     def mark_unresolved(legs: Sequence[HistoryBaseEntry]) -> None:
-        if len(legs) == 0 or (candidate := _build_incomplete_swap_candidate(
-            group_events=legs, present_legs=legs, reason='missing_counterpart_leg',
-            excluded_assets=[], treat_eth2_as_eth=treat_eth2_as_eth,
+        """Leave conflicting wrapped legs unpriced until the user resolves the issue."""
+        if not legs:
+            return
+
+        active = [leg for leg in legs if leg.asset.identifier not in ignored_asset_ids]
+        excluded = [
+            leg.asset.identifier for leg in legs if leg.asset.identifier in ignored_asset_ids
+        ]
+        if not active or (candidate := _build_incomplete_swap_candidate(
+            group_events=legs, present_legs=active,
+            reason='ignored_asset' if excluded else 'missing_counterpart_leg',
+            excluded_assets=excluded, treat_eth2_as_eth=treat_eth2_as_eth,
             swapped_asset_ids=swapped_asset_ids, fiat_asset_ids=fiat_asset_ids,
             bucket_cache=bucket_cache, single_exchange_labels=single_exchange_labels,
         )) is None:
@@ -4535,7 +5005,67 @@ def _detect_incomplete_swaps(
             confirmed_standalone_ids.update(ids)
         else:
             cost_basis_pass.reserved_leg_ids.update(ids)
-            cost_basis_pass.unresolved_wrapped.update(ids)
+            if canada is None:
+                cost_basis_pass.unresolved_wrapped.update(ids)
+            else:
+                canada.suppressed.update(ids)
+
+    for by_protocol in redemptions.values():
+        assert canada is not None
+        pairs: list[tuple[int, int]] = []
+        for protocol, indices in by_protocol.items():
+            if protocol == CPT_AAVE_V2 and all(
+                events[i].event_type == HistoryEventType.WITHDRAWAL and
+                events[i].event_subtype == HistoryEventSubType.REDEEM_WRAPPED for i in indices
+            ):
+                # A burn handled by a custom rule has already debited the aTokens.
+                for i in indices:
+                    if events[i].identifier not in cost_basis_pass.reserved_leg_ids:
+                        canada.register_aave_exchange(events[i], rules)
+                continue
+
+            if len(indices) == 2 and protocol not in (CPT_WETH, CPT_AAVE_V2):
+                pairs.append((indices[0], indices[1]))
+            elif protocol in (CPT_WETH, CPT_AAVE_V2):
+                eligible = [
+                    i for i in indices if (
+                        events[i].identifier not in cost_basis_pass.reserved_leg_ids and
+                        events[i].identifier not in confirmed_standalone_ids and
+                        events[i].amount > ZERO and
+                        (len(indices) > 1 or not rules.has_event_override(_leg_id(events[i])))
+                    )
+                ]
+                if all(events[i].asset.identifier in ignored_asset_ids for i in eligible):
+                    continue
+                matched, unresolved = _split_redemptions(events, eligible, canada)
+                pairs.extend(matched)
+                mark_unresolved(unresolved)
+
+        for first, last in pairs:
+            burn, receipt = events[first], events[last]
+            if any(
+                ev.identifier in cost_basis_pass.reserved_leg_ids or
+                ev.identifier in confirmed_standalone_ids for ev in (burn, receipt)
+            ):
+                continue  # Pool grouping and debt repayment take precedence.
+
+            # Locked GNO pays out first. Never move a leg past another event.
+            if first + 1 == last and burn.event_subtype == HistoryEventSubType.REDEEM_WRAPPED:
+                burn, receipt = receipt, burn
+            if _can_transfer_redemption(
+                rules, burn, receipt, canada=canada,
+            ):
+                events[first], events[last] = burn, receipt
+                cost_basis_pass.wrapped_pairs[_leg_id(burn)] = receipt
+                cost_basis_pass.reserved_leg_ids.update((_leg_id(burn), _leg_id(receipt)))
+                canada.register_transfer((burn, receipt), ignored_asset_ids)
+            elif (
+                isinstance(burn, EvmEvent) and isinstance(receipt, EvmEvent) and
+                burn.counterparty == CPT_AAVE_V2 and
+                _is_redemption_pair(burn, receipt, canada)
+            ):
+                events[first], events[last] = burn, receipt
+                canada.aave_exchanges[_leg_id(burn)] = receipt
 
     if wrapped_indices:
         cost_basis_pass.index_wrapped_pairs(
@@ -4544,10 +5074,25 @@ def _detect_incomplete_swaps(
 
     reserved_ids = confirmed_standalone_ids | cost_basis_pass.reserved_leg_ids
     for group_events in groups.values():
-        swap_slices, _basis_transfer_slices, unpaired_swap_slice, other_events = (
+        if canada is not None:
+            implicit, unresolved = canada.aave.index_supply_mints(
+                group_events, reserved_ids, rules, ignored_asset_ids,
+            )
+            if unresolved:
+                mark_unresolved(unresolved)
+                reserved_ids.update(_leg_id(leg) for leg in unresolved)
+            if implicit:
+                # A missing mint must not consume an unrelated same-transaction receive.
+                reserved_ids.update(implicit)
+                cost_basis_pass.reserved_leg_ids.update(implicit)
+                for deposit in group_events:
+                    if deposit.identifier in implicit:
+                        canada.register_aave_exchange(deposit, rules)
+        swap_slices, basis_transfer_slices, unpaired_swap_slice, other_events = (
             _partition_group_slices(
                 group_events=group_events,
                 standalone_ids=reserved_ids,
+                paired_receipts=canada.aave.supply_mints if canada is not None else None,
                 rules=rules,
                 ignored_asset_ids=ignored_asset_ids,
                 treat_eth2_as_eth=treat_eth2_as_eth,
@@ -4557,6 +5102,9 @@ def _detect_incomplete_swaps(
                 single_exchange_labels=single_exchange_labels,
             )
         )
+        if canada is not None:
+            for transfer_legs in basis_transfer_slices:
+                canada.register_transfer(transfer_legs, ignored_asset_ids)
         for slice_events in swap_slices:
             if _handle_ignored_swap_slice(
                 slice_events=slice_events,
@@ -4573,6 +5121,8 @@ def _detect_incomplete_swaps(
                 for leg in slice_events:
                     if (leg_id := _leg_id(leg)) not in confirmed_standalone_ids:
                         cost_basis_pass.matched_transfers.skip_endpoint(leg_id)
+                        if cost_basis_pass.canada is not None:
+                            cost_basis_pass.canada.excluded.add(leg_id)
 
         if (
             len(unpaired_swap_slice) > 0 and
@@ -4616,6 +5166,8 @@ def _detect_incomplete_swaps(
                     payload=payload,
                 )
 
+    if canada is not None:
+        canada.aave.order_supply_mints(events)
     return confirmed_standalone_ids
 
 
@@ -5011,20 +5563,26 @@ def process_cost_basis(
     DBHistoryEvents(database).apply_manual_price_changes()
     standalone: dict[str, TimestampMS] = {}
     retried_method = False
+    replay: _UnpricedJoins | None = None
     while True:
         try:
             result = _process_cost_basis(
-                database, msg_aggregator, standalone, on_checkpoint_restored,
+                database, msg_aggregator, standalone, on_checkpoint_restored, replay,
             )
         except CostBasisMethodChanged:
             if retried_method:
                 return False
             retried_method = True
+            replay = None
             standalone.clear()
             continue
         if isinstance(result, bool):
             return result and _check_due_transfers(database)
-        standalone.update(result)
+        if isinstance(result, _UnpricedJoins):
+            replay = result
+        else:
+            standalone.update(result)
+            replay = None
 
 
 def _process_cost_basis(
@@ -5032,8 +5590,9 @@ def _process_cost_basis(
         msg_aggregator: MessagesAggregator,
         standalone: dict[str, TimestampMS],
         on_checkpoint_restored: Callable[[TimestampMS], None] | None,
-) -> bool | dict[str, TimestampMS]:
-    """Return late-invalidated matches for replay under the same processing lock."""
+        replay: _UnpricedJoins | None,
+) -> bool | dict[str, TimestampMS] | _UnpricedJoins:
+    """Replay late-invalidated matches or unmaterialized joins under the same lock."""
     collections_revision = get_global_collections_revision()
     with database.conn.read_ctx() as cursor:
         unprocessed_from_ts = get_unprocessed_from_ts(
@@ -5170,6 +5729,12 @@ def _process_cost_basis(
                 # ignore, a deleted or edited leg, or a global collection update) changes the rows
                 # of all its legs, also those before the stale marker that the change set.
                 from_ts = changed_min_ts
+
+            if (
+                settings.cost_basis_method == CostBasisMethod.CANADA and
+                from_ts < unprocessed_from_ts
+            ):
+                from_ts = earliest_affected_sale(cursor, from_ts)
 
             # Roll back `from_ts` when a multi-timestamp group or open INCOMPLETE_SWAP straddles
             # `from_ts`, so checkpointing, row replacement, and windowed auto-resolution (which
@@ -5311,12 +5876,14 @@ def _process_cost_basis(
                     'SELECT event_identifier, proceeds, lots_consumed_json '
                     'FROM event_cost_basis '
                     'WHERE direction = ? AND timestamp >= ? AND timestamp < ? '
-                    'AND (proceeds IS NOT NULL OR lots_consumed_json LIKE ?)',
+                    'AND (proceeds IS NOT NULL OR lots_consumed_json LIKE ? OR '
+                    '(? AND lots_consumed_json LIKE ?))',
                     (
                         CostBasisDirection.SPEND.value,
                         start_ts,
                         from_ts,
-                        f'%"{POOL_FEES}"%',
+                        f'%"{POOL_FEES}"%', cost_basis_pass.canada is not None,
+                        f'%"{LOSS_PRICE_LINK}"%',
                     ),
                 ):
                     if raw_proceeds is not None:
@@ -5324,12 +5891,24 @@ def _process_cost_basis(
                             raw_proceeds,
                         )
                     if (
-                        raw_lots_json and POOL_FEES in raw_lots_json and
-                        isinstance(spend_lots := json.loads(raw_lots_json), list) and
-                        spend_lots and isinstance(spend_lots[0], dict) and
-                        isinstance(raw_fee := spend_lots[0].get(POOL_FEES), str)
+                        raw_lots_json and (POOL_FEES in raw_lots_json or (
+                            cost_basis_pass.canada is not None and
+                            LOSS_PRICE_LINK in raw_lots_json
+                        )) and isinstance(spend_lots := json.loads(raw_lots_json), list) and
+                        spend_lots and isinstance(spend_lots[0], dict)
                     ):
-                        cost_basis_pass._stored_pool_fees[event_identifier] = FVal(raw_fee)
+                        if isinstance(raw_fee := spend_lots[0].get(POOL_FEES), str):
+                            cost_basis_pass._stored_pool_fees[event_identifier] = FVal(raw_fee)
+                        if (
+                            (canada := cost_basis_pass.canada) is not None and
+                            spend_lots[0].get(LOSS_PRICE_LINK)
+                        ):
+                            canada.retained_losses[event_identifier] = FVal(
+                                spend_lots[0].get(SUPERFICIAL_LOSS, 0),
+                            )
+
+        if from_ts is not None and cost_basis_pass.canada is not None:
+            cost_basis_pass.canada.load_prior_receipts(cursor, start_ts, from_ts)
 
         retained_acb = {} if from_ts is None else cost_basis_pass.replay_fork_receipts(
             cursor, start_ts, from_ts,
@@ -5584,6 +6163,29 @@ def _process_cost_basis(
         events, frozenset(standalone), start_ts=start_ts, rules=rules,
         transit_assets=cost_basis_pass.france.transit_assets if cost_basis_pass.france else None,
     )
+    forks = pending_forks(start_ts, ignored_asset_ids)
+    if cost_basis_pass.canada is not None:
+        try:
+            if replay is not None and replay.modification_ts != modification_ts_at_start:
+                replay = None
+            cost_basis_pass.index_canadian_pools(replay)
+        except (NoPriceForGivenTimestamp, RemoteError) as e:
+            _finalize_processing(database, None, _CostBasisInterruption(
+                at=unprocessed_from_ts, reason=_interruption_reason(e),
+            ))
+            return False
+        cost_basis_pass.canada.index_events(
+            forks=forks.copy(),
+            blocked=cost_basis_pass.blocked_buckets.copy(),
+            events=events,
+            validators=cost_basis_pass.eth2,
+            harvest_principals=cost_basis_pass.harvest_principals,
+            ignore_staking_receipt=cost_basis_pass._ignore_staking_receipt,
+            event_buckets=cost_basis_pass._event_buckets,
+            treat_eth2_as_eth=treat_eth2_as_eth,
+            ignored_asset_ids=ignored_asset_ids,
+            matched_transfers=cost_basis_pass.matched_transfers,
+        )
 
     log.debug(
         'Starting cost basis processing of %s events from_ts=%s start_ts=%s',
@@ -5597,6 +6199,10 @@ def _process_cost_basis(
     pair_lookup = (
         IgnoredAwarePairLookup(
             events=events,
+            paired_receipts=(
+                cost_basis_pass.canada.aave.supply_mints if cost_basis_pass.canada is not None
+                else None
+            ),
             ignored_asset_ids=ignored_asset_ids,
             treat_eth2_as_eth=treat_eth2_as_eth,
             swapped_asset_ids=swapped_asset_ids,
@@ -5606,7 +6212,6 @@ def _process_cost_basis(
         )
         if total_events != 0 else None
     )
-    forks = pending_forks(start_ts, ignored_asset_ids)
 
     def apply_forks(through: int) -> TimestampMS:
         """Snapshot surviving lots before processing events at the fork timestamp."""
@@ -5654,13 +6259,7 @@ def _process_cost_basis(
                 apply_forks(event.timestamp)
             max_seen_ts = max(max_seen_ts, event.timestamp)
             if isinstance(event, EthWithdrawalEvent) and event.is_exit_or_blocknumber == 0:
-                lookahead = idx + 1
-                while lookahead < total_events and events[lookahead].timestamp == event.timestamp:
-                    cost_basis_pass.eth2.buffer_withdrawal_request(
-                        events[lookahead],
-                        prebuffered=True,
-                    )
-                    lookahead += 1
+                cost_basis_pass.eth2.prebuffer_requests(events, idx)
 
             lookahead_pair = resolve_pair_lookahead(
                 reserved_ids=cost_basis_pass.reserved_leg_ids,
@@ -5683,11 +6282,8 @@ def _process_cost_basis(
                 )
             except (NoPriceForGivenTimestamp, RemoteError) as e:
                 log.warning('Stopping cost basis processing at event %s: %s', event.identifier, e)
-                interrupted_at = event.timestamp
-                if (earliest_deferred_ts := cost_basis_pass.earliest_deferred_ts) is not None:
-                    interrupted_at = min(interrupted_at, earliest_deferred_ts)
                 interrupted = _CostBasisInterruption(
-                    at=interrupted_at,
+                    at=cost_basis_pass.progress_limit(event.timestamp),
                     reason=_interruption_reason(e),
                 )
                 break
@@ -5725,6 +6321,18 @@ def _process_cost_basis(
                 )
 
             next_min_ts = events[idx + 1].timestamp if idx + 1 < total_events else None
+            if (canada := cost_basis_pass.canada) is not None and canada.unpriced_joins:
+                # Finish discovering skipped mints together, without publishing estimates.
+                # All earlier batches kept the affected loss window stale.
+                if (
+                    next_min_ts is None or len(canada.conditional_joins) == 0 or
+                    next_min_ts > canada.conditional_joins[0]
+                ):
+                    break
+                cost_basis_pass.rows.clear()
+                cost_basis_pass.pending_issues.clear()
+                checkpoint()
+                continue
             if (
                 (checkpoint_ts := _checkpoint_ts(
                     cost_basis_pass=cost_basis_pass,
@@ -5758,9 +6366,7 @@ def _process_cost_basis(
                         events_since_interval = 0
                     next_idx = idx + 1
                     if next_idx < total_events:
-                        processed_ts = events[next_idx].timestamp
-                        if (earliest_deferred_ts := cost_basis_pass.earliest_deferred_ts) is not None:  # noqa: E501
-                            processed_ts = min(processed_ts, earliest_deferred_ts)
+                        processed_ts = cost_basis_pass.progress_limit(events[next_idx].timestamp)
                         _record_progress(
                             write_cursor=write_cursor,
                             processed_ts=processed_ts,
@@ -5780,6 +6386,14 @@ def _process_cost_basis(
                     resolved_from_ts = processed_ts
                 checkpoint()  # cancellation checkpoint of the cost basis processing loop
                 time.sleep(0)
+
+        if (canada := cost_basis_pass.canada) is not None and canada.unpriced_joins:
+            if replay is not None:
+                canada.unpriced_joins.update(replay.missing)
+            record_failure = False
+            return _UnpricedJoins(
+                canada.unpriced_joins, cost_basis_pass._prices, modification_ts_at_start,
+            )
 
         # A terminal checkpoint may follow the last real event. Date it after the last
         # inherited lot so a backfill before that fork cannot reuse the snapshot.

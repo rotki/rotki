@@ -275,8 +275,10 @@ class IgnoredAwarePairLookup:
             fiat_asset_ids: Mapping[str, bool] | None = None,
             bucket_cache: EventBucketsCache | None = None,
             single_exchange_labels: Mapping[str, str] | None = None,
+            paired_receipts: Mapping[int, int] | None = None,
     ) -> None:
         self._events = events
+        self._paired_indices: dict[int, int] = {}
         self._treat_eth2_as_eth = treat_eth2_as_eth
         self._swapped_asset_ids = swapped_asset_ids
         self._fiat_asset_ids = fiat_asset_ids
@@ -287,6 +289,13 @@ class IgnoredAwarePairLookup:
         ignored_fee_by_group: defaultdict[str, list[int]] = defaultdict(list)
 
         for idx, ev in enumerate(events):
+            if (
+                paired_receipts and ev.identifier is not None and
+                (payment := paired_receipts.get(ev.identifier)) is not None
+            ):
+                # A verified receipt belongs only to its payment, even across other legs.
+                self._paired_indices[payment] = idx
+                continue
             if _is_informational_approval(ev):
                 continue
             if ev.asset.identifier in ignored_asset_ids:
@@ -345,6 +354,10 @@ class IgnoredAwarePairLookup:
     def pair_candidate_idx(self, idx: int, treatment: TxAccountingTreatment) -> int:
         """Index of the event that `events[idx]` may pair with under `treatment`."""
         out_event = self._events[idx]
+        if out_event.identifier is not None and (
+            receipt := self._paired_indices.get(out_event.identifier)
+        ) is not None:
+            return receipt
         group_identifier = out_event.group_identifier
         total = len(self._events)
         if (non_ignored := self._non_ignored_by_group.get(group_identifier)) is None:

@@ -223,6 +223,20 @@ describe('costBasisSpendDetails.vue', () => {
     expect(wrapper.findAll('[data-testid=cost-basis-lot]').map(row => row.find('[data-testid=cost-basis-lot-taxfree]').exists())).toEqual([false, true]);
   });
 
+  it('should separate a deferred Canadian loss from taxable PnL and hide individual lots', () => {
+    const wrapper = mountDetails({
+      method: 'canada',
+      proceeds: bigNumberify('400'),
+      realizedPnl: bigNumberify('-60'),
+      superficialLoss: bigNumberify('40'),
+    });
+    expect(figure(wrapper, 'cost-value')).toBe('500');
+    expect(figure(wrapper, 'gain')).toBe('-60');
+    expect(figure(wrapper, 'superficial-loss')).toBe('40');
+    expect(wrapper.find('[data-testid=cost-basis-lots]').exists()).toBe(false);
+    expect(figure(mountDetails({ method: 'canada', superficialLoss: bigNumberify('0') }), 'superficial-loss')).toBeUndefined();
+  });
+
   it('should hide the lots section for the average cost basis method', () => {
     expect(mountDetails().find('[data-testid=cost-basis-lots]').exists()).toBe(true);
     expect(mountDetails({ method: 'acb' }).find('[data-testid=cost-basis-lots]').exists()).toBe(false);

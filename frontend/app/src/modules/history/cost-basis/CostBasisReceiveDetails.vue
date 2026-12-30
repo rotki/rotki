@@ -2,10 +2,11 @@
 import type { BigNumber } from '@rotki/common';
 import type { CostBasisReceive } from '@/modules/history/cost-basis/types';
 import { RuiIcon } from '@rotki/ui-library';
+import { get } from '@vueuse/shared';
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { FiatDisplay } from '@/modules/assets/amount-display/components';
-import { COST_BASIS_FIAT_FORMAT, isDeferredPortfolioTransfer, isUnpricedPortfolioReceipt } from '@/modules/history/cost-basis/cost-basis-helpers';
+import { acquisitionBasis, COST_BASIS_FIAT_FORMAT, isDeferredPortfolioTransfer, isUnpricedPortfolioReceipt } from '@/modules/history/cost-basis/cost-basis-helpers';
 import CostBasisBucketLabel from '@/modules/history/cost-basis/CostBasisBucketLabel.vue';
 
 const { entry, amount } = defineProps<{
@@ -18,11 +19,18 @@ const { t } = useI18n({ useScope: 'global' });
 const costValue = computed<BigNumber | undefined>(() => {
   if (entry.portfolioCostAdded !== undefined)
     return entry.portfolioCostAdded ?? undefined;
-  return amount ? entry.basisPerUnit.multipliedBy(amount) : undefined;
+  return amount ? acquisitionBasis(entry, amount) : undefined;
+});
+const basisPerUnit = computed<BigNumber>(() => {
+  const total = get(costValue);
+  return total && amount?.gt(0) && entry.superficialLoss?.gt(0) ? total.dividedBy(amount) : entry.basisPerUnit;
 });
 
 /** Where the basis comes from, in words. An unknown source is shown as the backend names it. */
 const source = computed<string>(() => {
+  if (entry.superficialLoss?.gt(0))
+    return t('cost_basis_overlay.source.superficial_loss');
+
   switch (entry.basisSource) {
     case 'event_amount':
       return t('cost_basis_overlay.source.event_amount');
@@ -80,9 +88,21 @@ const source = computed<string>(() => {
           :class="{ 'text-xs text-rui-text-secondary': costValue }"
         >
           <FiatDisplay
-            :value="entry.basisPerUnit"
+            :value="basisPerUnit"
             :format="COST_BASIS_FIAT_FORMAT"
             data-testid="cost-basis-per-unit"
+          />
+        </dd>
+      </template>
+      <template v-if="entry.superficialLoss?.gt(0)">
+        <dt class="text-rui-text-secondary">
+          {{ t('cost_basis_overlay.superficial_loss_added') }}
+        </dt>
+        <dd class="text-right">
+          <FiatDisplay
+            :value="entry.superficialLoss"
+            :format="COST_BASIS_FIAT_FORMAT"
+            data-testid="cost-basis-superficial-loss-added"
           />
         </dd>
       </template>

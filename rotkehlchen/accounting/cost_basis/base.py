@@ -668,7 +668,7 @@ class AverageCostBasisMethod(BaseCostBasisMethod):
             spending_asset: Asset,
             timestamp: Timestamp,
             settings: DBSettings,
-            average_cost_basis: FVal | None = None,  # pylint: disable=unused-argument
+            average_cost_basis: FVal | None = None,
             event: HistoryBaseEntry | None = None,
     ) -> CostBasisInfo:
         """Calculates the cost basis of the spend using the average cost basis method."""
@@ -704,11 +704,11 @@ class AverageCostBasisMethod(BaseCostBasisMethod):
             spending_asset=spending_asset,
             timestamp=timestamp,
             settings=settings,
-            # Important note: calculation of the average cost basis of the current event has to
-            # happen before calling `consume_result`. For correct results `current_total_acb` and
-            # `current_amount` have to be used before applying the effect of the event that is
-            # being processed.
-            average_cost_basis=self.current_total_acb / self.current_amount,
+            # A shared pool supplies its pre-spend average across custodians.
+            average_cost_basis=(
+                self.current_total_acb / self.current_amount
+                if average_cost_basis is None else average_cost_basis
+            ),
             event=event,
         )
 
@@ -722,7 +722,7 @@ def create_cost_basis_method(method: CostBasisMethod) -> BaseCostBasisMethod:
             return LIFOCostBasisMethod()
         case CostBasisMethod.HIFO:
             return HIFOCostBasisMethod()
-        case CostBasisMethod.ACB:
+        case CostBasisMethod.ACB | CostBasisMethod.CANADA:
             return AverageCostBasisMethod()
 
 

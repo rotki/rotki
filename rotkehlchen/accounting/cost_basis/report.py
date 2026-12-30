@@ -10,6 +10,14 @@ from operator import itemgetter
 from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple
 
 from rotkehlchen.accounting.cost_basis.base import remaining_after_consumption
+from rotkehlchen.accounting.cost_basis.canada import (
+    LOSS_PRICE_LINK,
+    PENDING_POOL_PRICES,
+    SUPERFICIAL_LOSS,
+    CanadianPoolPrices,
+    canada_pool,
+    canada_pool_filter,
+)
 from rotkehlchen.accounting.cost_basis.disposals import (
     HoldingPeriod,
     HoldingTerm,
@@ -17,7 +25,7 @@ from rotkehlchen.accounting.cost_basis.disposals import (
 )
 from rotkehlchen.accounting.cost_basis.france import trace_portfolio_prices
 from rotkehlchen.accounting.cost_basis.lots import (
-    ACB_FORK_RECEIPTS,
+    ACB_INHERITED_RECEIPTS,
     ACB_POOL_DEPLETED_SQL,
     ACB_POOL_RESET,
     ACB_SOURCE_EVENT_IDS,
@@ -272,6 +280,7 @@ class CostBasisEventRow(NamedTuple):
     event_asset_id: str | None = None
     pool_basis: FVal | None = None
     position_disposal_amount: FVal | None = None
+    superficial_loss: FVal = ZERO
 
 
 def _extract_int_field(entry: Mapping[str, Any], key: str) -> int | None:
@@ -344,6 +353,12 @@ class _SpendMetadata(NamedTuple):
     eth2_principal: Eth2TransferSlice | None = None
     eth2_cleanup: Eth2TransferSlice | None = None
     position_disposal_amount: FVal | None = None
+    superficial_loss: FVal = ZERO
+
+
+def _spend_price_sources(first: Mapping[str, Any]) -> tuple[int, ...]:
+    """Include future pool weights even when the unresolved receipt has no lot to follow."""
+    return (*first.get(BASIS_DEPENDENCY_EVENT_IDS, ()), *first.get(PENDING_POOL_PRICES, ()))
 
 
 def _parse_spend_lots(raw_json: str | None) -> _SpendMetadata:
@@ -367,7 +382,7 @@ def _parse_spend_lots(raw_json: str | None) -> _SpendMetadata:
         lots=lots,
         payment_amount=_extract_fval_field(first, PREFORK_PAYMENT_AMOUNT),
         swap_out_event_id=_extract_int_field(first, SWAP_OUT_EVENT_ID),
-        basis_dependency_event_ids=tuple(first.get(BASIS_DEPENDENCY_EVENT_IDS, ())),
+        basis_dependency_event_ids=_spend_price_sources(first),
         counts_cost_basis=_extract_bool_field(first, COUNTS_COST_BASIS),
         counts_entire_amount_spend=_extract_bool_field(first, COUNTS_ENTIRE_AMOUNT_SPEND),
         basis_transfer_in_event_id=_extract_int_field(first, BASIS_TRANSFER_IN_EVENT_ID),
@@ -375,6 +390,7 @@ def _parse_spend_lots(raw_json: str | None) -> _SpendMetadata:
         eth2_principal=eth2_principal,
         eth2_cleanup=eth2_cleanup,
         position_disposal_amount=_extract_fval_field(first, POSITION_DISPOSAL_AMOUNT),
+        superficial_loss=_extract_fval_field(first, SUPERFICIAL_LOSS) or ZERO,
     )
 
 
@@ -386,6 +402,7 @@ class _ReceiveMetadata(NamedTuple):
     acb_source_event_ids: tuple[int, ...] | None = None
     eth2_receive_breakdown: Eth2ReceiveBreakdown | None = None
     eth2_principal: Eth2TransferSlice | None = None
+    superficial_loss: FVal = ZERO
 
 
 def _parse_receive_fields(raw_json: str | None) -> _ReceiveMetadata:
@@ -402,6 +419,7 @@ def _parse_receive_fields(raw_json: str | None) -> _ReceiveMetadata:
     return _ReceiveMetadata(
         payment_amount=_extract_fval_field(metadata, PREFORK_PAYMENT_AMOUNT),
         pool_basis=_extract_fval_field(metadata, 'pool_basis'),
+        superficial_loss=_extract_fval_field(metadata, SUPERFICIAL_LOSS) or ZERO,
         basis_dependency_event_ids=tuple(metadata.get(BASIS_DEPENDENCY_EVENT_IDS, ())),
         swap_out_event_id=_extract_int_field(metadata, SWAP_OUT_EVENT_ID),
         acb_source_event_ids=acb_source_event_ids,
@@ -491,6 +509,7 @@ def iter_cost_basis_event_rows(
             pool_basis = None
             spend_meta = _parse_spend_lots(raw[16])
             payment_amount = spend_meta.payment_amount
+            superficial_loss = spend_meta.superficial_loss
             lots_consumed = spend_meta.lots
             swap_out_event_id = spend_meta.swap_out_event_id
             basis_dependency_event_ids = spend_meta.basis_dependency_event_ids
@@ -506,6 +525,7 @@ def iter_cost_basis_event_rows(
         else:
             recv_meta = _parse_receive_fields(raw[16])
             payment_amount = recv_meta.payment_amount
+            superficial_loss = recv_meta.superficial_loss
             pool_basis = recv_meta.pool_basis
             lots_consumed = []
             counts_cost_basis = counts_entire_amount_spend = None
@@ -563,6 +583,7 @@ def iter_cost_basis_event_rows(
             event_asset_id=raw[31],
             pool_basis=pool_basis,
             position_disposal_amount=position_disposal_amount,
+            superficial_loss=superficial_loss,
         )
 
 
@@ -833,6 +854,7 @@ class _BreakdownAccumulator:
     taxfree_pnl: FVal = ZERO
     proceeds: FVal = ZERO
     basis_removed: FVal = ZERO
+    superficial_loss: FVal = ZERO
     events: set[int] = field(default_factory=set)
     unpriced_events: set[int] = field(default_factory=set)
 
@@ -849,6 +871,7 @@ class _BreakdownAccumulator:
             basis_removed: FVal,
             *,
             is_unpriced: bool,
+            superficial_loss: FVal,
     ) -> None:
         self.events.add(event_id)
         if is_unpriced:
@@ -858,6 +881,13 @@ class _BreakdownAccumulator:
             self.taxfree_pnl += taxfree_pnl
             self.proceeds += proceeds
         self.basis_removed += basis_removed
+        if superficial_loss > ZERO:
+            self.superficial_loss += superficial_loss
+
+    def serialize_superficial_loss(self) -> dict[str, str]:
+        if self.superficial_loss == ZERO:
+            return {}
+        return {SUPERFICIAL_LOSS: str(self.superficial_loss)}
 
     def serialize(self, key: str) -> dict[str, Any]:
         return {
@@ -867,6 +897,7 @@ class _BreakdownAccumulator:
             'total_pnl': str(self.total_pnl),
             'proceeds': str(self.proceeds),
             'basis_removed': str(self.basis_removed),
+            **self.serialize_superficial_loss(),
             'num_events': len(self.events),
             'num_unpriced_events': len(self.unpriced_events),
         }
@@ -977,6 +1008,7 @@ class _SummaryRow(NamedTuple):
     position_disposal_amount: FVal | None = None
     group_identifier: str = ''
     event_location_label: str | None = None
+    superficial_loss: FVal = ZERO
 
 
 class _OpenIssueRow(NamedTuple):
@@ -1078,6 +1110,7 @@ class _IssueScope:
     acb_source_event_ids: set[int] = field(default_factory=set)
     pricing_dependency_event_ids: set[int] = field(default_factory=set)
     price_dependencies: PnlPriceDependencies | None = None
+    pool_prices: CanadianPoolPrices | None = None
 
     @property
     def has_lineage(self) -> bool:
@@ -1093,6 +1126,24 @@ class _IssueScope:
         if self.price_dependencies is not None:
             for source_id in sources:
                 self.price_dependencies.price_consumers[source_id].add(event_id)
+
+    def record_deferred_loss(
+            self,
+            event_id: int,
+            lots_json: str | None,
+            consumer: int | None = None,
+    ) -> None:
+        """A missing sale or fee price can change a later disposal through the denied loss."""
+        if lots_json is None or LOSS_PRICE_LINK not in lots_json:
+            return
+
+        sources = _spend_price_sources(json.loads(lots_json)[0])
+        self.pricing_dependency_event_ids.add(event_id)
+        self.record_price_sources(event_id, sources)
+        if self.price_dependencies is not None:
+            self.price_dependencies.deferred_sales.add(event_id)
+            if consumer is not None:
+                self.price_dependencies.lot_consumers[event_id].add(consumer)
 
     def record_acb_sources(self, event_id: int, sources: Sequence[int]) -> None:
         self.acb_source_event_ids.update(sources)
@@ -1239,6 +1290,7 @@ def _iter_summary_rows(
                 r.eth2_principal is not None,
                 r.eth2_cleanup is not None and r.eth2_cleanup.amount > ZERO,
                 r.position_disposal_amount, r.group_identifier, r.event_location_label,
+                r.superficial_loss,
             )
         return
 
@@ -1452,43 +1504,71 @@ def _prepare_constrained_filter(
     return ' '.join(query_parts), bindings
 
 
-def _acb_pool_query(pool: Bucket, last_row_id: int) -> tuple[str, tuple[Any, ...]]:
-    condition, bindings = pool_filter(pool)
+def _acb_pool_query(
+        pool: Bucket,
+        last_row_id: int,
+        method: CostBasisMethod,
+) -> tuple[str, tuple[Any, ...]]:
+    condition, bindings = (
+        canada_pool_filter(pool) if method == CostBasisMethod.CANADA else pool_filter(pool)
+    )
     query = (
-        'SELECT id, direction, event_identifier, lots_consumed_json, basis_source, '
+        'SELECT id, direction, event_identifier, lots_consumed_json, basis_source, timestamp, '
         f'{ACB_POOL_DEPLETED_SQL}, '
-        f"json_extract(lots_consumed_json, '$[0].{ACB_FORK_RECEIPTS}'), "
+        f"json_extract(lots_consumed_json, '$[0].{ACB_INHERITED_RECEIPTS}'), "
         f"CASE WHEN asset='BCH' THEN coalesce(json_extract(lots_consumed_json, "
         f"'$[0].{ACB_POOL_RESET}'), json_extract(lots_consumed_json, '$.{ACB_POOL_RESET}')) END "
         'FROM event_cost_basis '
         f'WHERE {condition} '
         'AND method = ? AND id <= ? ORDER BY id DESC'
     )
-    return query, (*bindings, CostBasisMethod.ACB.serialize(), last_row_id)
+    return query, (*bindings, method.serialize(), last_row_id)
 
 
 def _iter_acb_pool_receipts(
         read_cursor: DBCursor,
         pool: Bucket,
         spend_row_ids: set[int],
-        price_dependencies: PnlPriceDependencies | None,
+        method: CostBasisMethod,
+        scope: _IssueScope,
 ) -> Iterator[tuple[int, str | None, str | None]]:
     """Walk materialized rows backwards in pass order, including deferred transfers.
 
     A spend depends on every receipt since the preceding drain, not just its consumed lots.
     A drain takes effect after its own spend, so that spend can still use the old pool.
+    Extend spend_row_ids with Canadian sell-outs reached through a replacement receipt.
     """
+    price_dependencies = scope.price_dependencies
     remaining_spends = len(spend_row_ids)
     next_spend: int | None = None
     reset_before_row = False
     for (
-        row_id, direction, event_id, lots_json, basis_source, depleted, inherited, reset,
-    ) in read_cursor.execute(*_acb_pool_query(pool, max(spend_row_ids))):
+        row_id, direction, event_id, lots_json, basis_source, timestamp,
+        depleted, inherited, reset,
+    ) in read_cursor.execute(*_acb_pool_query(pool, max(spend_row_ids), method)):
         if depleted or reset_before_row:
             next_spend = None
         reset_before_row = reset
         if direction == CostBasisDirection.SPEND.value or row_id in spend_row_ids:
-            if row_id in spend_row_ids:
+            if method == CostBasisMethod.CANADA and next_spend is not None:
+                scope.record_deferred_loss(event_id, lots_json, next_spend)
+            requested = row_id in spend_row_ids
+            linked = (
+                method == CostBasisMethod.CANADA and
+                lots_json is not None and LOSS_PRICE_LINK in lots_json
+            )
+            included = requested or (
+                linked and depleted and event_id in scope.acb_source_event_ids
+            )
+            if scope.pool_prices is not None and (included or (linked and next_spend is not None)):
+                scope.pool_prices.add_spend(pool, event_id, timestamp, lots_json)
+            if included:
+                if requested:
+                    remaining_spends -= 1
+                else:
+                    # The replacement was just yielded. Follow its earlier sale in this same
+                    # scan, so the caller can load all the sale rows in a single batch.
+                    spend_row_ids.add(row_id)
                 # Chain pool snapshots instead of linking every receipt to every later spend.
                 # Negative row IDs keep snapshots distinct from positive history event IDs.
                 if price_dependencies is not None:
@@ -1497,7 +1577,6 @@ def _iter_acb_pool_receipts(
                     if next_spend is not None:
                         consumers.add(next_spend)
                 next_spend = -row_id
-                remaining_spends -= 1
             elif next_spend is None and remaining_spends == 0:
                 break
             if next_spend is not None and inherited is not None:
@@ -1527,20 +1606,27 @@ def _load_lot_lineage(
         settings: DBSettings,
 ) -> tuple[_BucketSet, set[int], set[int]]:
     """Load the events and buckets that contributed to consumed lots and ACB pools."""
-    is_acb = settings.cost_basis_method == CostBasisMethod.ACB
+    is_acb = settings.cost_basis_method.uses_average_cost
     pending = _IssueScope(
         consumed_lot_event_ids=set(scope.consumed_lot_event_ids),
         acb_source_event_ids=set(scope.acb_source_event_ids),
         pricing_dependency_event_ids=set(scope.pricing_dependency_event_ids),
         acb_spends=defaultdict(set, scope.acb_spends),
         price_dependencies=scope.price_dependencies,
+        pool_prices=(
+            CanadianPoolPrices(read_cursor)
+            if settings.cost_basis_method == CostBasisMethod.CANADA else None
+        ),
     )
     visited_event_ids: set[int] = set()
     visited_acb_source_ids: set[int] = set()
     visited_acb_spends: set[int] = set()
     buckets = _BucketSet()
 
-    pool_key = pool_key_for(settings.wallet_based_cost_tracking)
+    pool_key = (
+        canada_pool if settings.cost_basis_method == CostBasisMethod.CANADA
+        else pool_key_for(settings.wallet_based_cost_tracking)
+    )
     while pending.acb_spends or pending.consumed_lot_event_ids or pending.acb_source_event_ids:
         # Walk a shared asset's receipt history only once across all spending wallets.
         acb_batch: defaultdict[Bucket, set[int]] = defaultdict(set)
@@ -1548,15 +1634,16 @@ def _load_lot_lineage(
             acb_batch[pool_key(bucket)].update(spend_ids)
         pending.acb_spends.clear()
         for pool, spend_ids in acb_batch.items():
-            visited_acb_spends.update(spend_ids)
             for event_id, lots_json, basis_source in _iter_acb_pool_receipts(
                 read_cursor=read_cursor,
                 pool=pool,
                 spend_row_ids=spend_ids,
-                price_dependencies=scope.price_dependencies,
+                method=settings.cost_basis_method,
+                scope=pending,
             ):
                 pending.consumed_lot_event_ids.add(event_id)
                 pending.record_upstream_receipt(event_id, lots_json, basis_source, is_acb)
+            visited_acb_spends.update(spend_ids)
 
         event_batch = pending.consumed_lot_event_ids - visited_event_ids
         acb_source_batch = pending.acb_source_event_ids - visited_acb_source_ids
@@ -1577,7 +1664,14 @@ def _load_lot_lineage(
                 buckets.add(location, label, protocol, asset)
                 if event_id in event_batch and direction == CostBasisDirection.RECEIVE.value:
                     pending.record_upstream_receipt(event_id, lots_json, basis_source, is_acb)
-                if event_id not in acb_source_batch or row_id in visited_acb_spends:
+                if event_id not in acb_source_batch:
+                    continue
+                if (
+                    settings.cost_basis_method == CostBasisMethod.CANADA and
+                    direction == CostBasisDirection.SPEND.value
+                ):
+                    pending.record_deferred_loss(event_id, lots_json)
+                if row_id in visited_acb_spends:
                     continue
 
                 # A reservation takes its average at the IN row, even in an OUT-only report.
@@ -1587,6 +1681,8 @@ def _load_lot_lineage(
                 ):
                     pending.acb_spends[Bucket(location, label, protocol, asset)].add(row_id)
 
+    if pending.pool_prices is not None:
+        pending.pool_prices.link(pending.pricing_dependency_event_ids, pending.price_dependencies)
     return (
         buckets, visited_event_ids | visited_acb_source_ids, pending.pricing_dependency_event_ids,
     )
@@ -1658,7 +1754,11 @@ def query_unpriced_basis(
             ):
                 result.lots.add(created)
 
-    if len(result.lots) == 0 or settings.cost_basis_method != CostBasisMethod.ACB:
+    if not settings.cost_basis_method.uses_average_cost or (
+        len(result.lots) == 0 and not (
+            settings.cost_basis_method == CostBasisMethod.CANADA and unpriced_inputs
+        )
+    ):
         return result
 
     # ACB consumes the pool average even when the displayed lot has a known price.
@@ -1675,6 +1775,10 @@ def query_unpriced_basis(
             continue
 
         dependencies.basis_spend_ids.add(row.event_identifier)
+        if settings.cost_basis_method == CostBasisMethod.CANADA and not unpriced_inputs.isdisjoint(
+            row.lots_consumed[0].get(PENDING_POOL_PRICES, ()),
+        ):
+            result.pooled_spends.add(row.event_identifier)
         scope.record_cost_basis_row(
             row_id=row.row_id, event_id=row.event_identifier,
             location=row.location, location_label=row.location_label, protocol=row.protocol,
@@ -1686,6 +1790,15 @@ def query_unpriced_basis(
         )
     _load_lot_lineage(cursor, scope, settings=settings)
     pending = {int(lot_id) for lot_id in result.lots if lot_id.isascii() and lot_id.isdigit()}
+    if settings.cost_basis_method == CostBasisMethod.CANADA:
+        # A missing fee affects the sale price, not the basis *of* that sale.
+        # Only follow its downstream consumers (the surviving or replacement pool).
+        affected = {
+            consumer for missing in unpriced_inputs
+            for consumer in dependencies.price_consumers.get(missing, ())
+        }
+        for source in unpriced_inputs | affected:
+            pending.update(dependencies.lot_consumers.get(source, ()))
     seen = set()
     while pending:
         source = pending.pop()
@@ -1693,7 +1806,7 @@ def query_unpriced_basis(
         pending.update(
             target for target in dependencies.lot_consumers.get(source, ()) if target not in seen
         )
-    result.pooled_spends = seen & dependencies.basis_spend_ids
+    result.pooled_spends.update(seen & dependencies.basis_spend_ids)
     return result
 
 
@@ -2091,6 +2204,8 @@ class _SummaryAggregator:
                 spend_meta = _parse_spend_lots(row.lots_consumed_or_json)
                 if spend_meta.payment_amount is not None:
                     row = row._replace(amount_or_raw=spend_meta.payment_amount)
+                if spend_meta.superficial_loss > ZERO:
+                    row = row._replace(superficial_loss=spend_meta.superficial_loss)
                 consumed_lots = spend_meta.lots
                 swap_out_event_id = spend_meta.swap_out_event_id
                 basis_dependency_event_ids = spend_meta.basis_dependency_event_ids
@@ -2125,7 +2240,7 @@ class _SummaryAggregator:
             lot_created_id=row.lot_created_id,
             basis_source=row.basis_source,
             entry_type=row.entry_type,
-            is_acb=self.method == CostBasisMethod.ACB,
+            is_acb=self.method.uses_average_cost,
             french_portfolio=self.method == CostBasisMethod.FRANCE,
             consumed_lots=consumed_lots,
             basis_dependency_event_ids=basis_dependency_event_ids,
@@ -2362,7 +2477,8 @@ class _SummaryAggregator:
                     exact_coverage=exact_coverage,
                 ).items():
                     self.by_holding_period[term].add(
-                        row.event_id, value - cost, ZERO, value, cost, is_unpriced=False,
+                        row.event_id, value - cost, ZERO, value, cost,
+                        is_unpriced=False, superficial_loss=ZERO,
                     )
             if is_entire_amount_spend:
                 row_proceeds = ZERO
@@ -2399,7 +2515,10 @@ class _SummaryAggregator:
         if row.direction == CostBasisDirection.RECEIVE.value:
             row_proceeds = ZERO if is_unpriced else row_realized_pnl
             row_basis_removed = ZERO
+            # A replacement receipt carries the same adjustment as the original disposal.
+            superficial_loss = ZERO
         else:
+            superficial_loss = row.superficial_loss
             row_proceeds = ZERO if row.proceeds_raw is None else FVal(row.proceeds_raw)
             row_basis_removed = (
                 ZERO if row.basis_removed_raw is None else FVal(row.basis_removed_raw)
@@ -2464,6 +2583,7 @@ class _SummaryAggregator:
                 proceeds=row_proceeds,
                 basis_removed=row_basis_removed,
                 is_unpriced=is_unpriced,
+                superficial_loss=superficial_loss,
             )
 
         if self._can_attribute_rule(row):
@@ -2708,6 +2828,7 @@ def _build_summary_response(
             'total_pnl': str(agg.totals_acc.total_pnl),
             'proceeds': str(agg.totals_acc.proceeds),
             'basis_removed': str(agg.totals_acc.basis_removed),
+            **agg.totals_acc.serialize_superficial_loss(),
             'disposals_taxable_pnl': str(_category_realized(PnlEventCategory.DISPOSAL)),
             'income_taxable_pnl': str(
                 _category_realized(PnlEventCategory.STAKING_REWARD) +
@@ -2885,7 +3006,7 @@ def query_pnl_report_open_issue_ids(
     cursor_ctx = database.conn.read_snapshot_ctx() if cursor is None else nullcontext(cursor)
     with cursor_ctx as read_cursor:
         resolved_settings = database.get_settings(read_cursor).for_cost_basis()
-        is_acb = resolved_settings.cost_basis_method == CostBasisMethod.ACB
+        is_acb = resolved_settings.cost_basis_method.uses_average_cost
         last_unpriced_row_id = 0
         scope = _IssueScope(price_dependencies=price_dependencies if trace_price_impact else None)
         for (

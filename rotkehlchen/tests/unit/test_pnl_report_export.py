@@ -3,6 +3,7 @@ import io
 import json
 import shutil
 import zipfile
+from collections import defaultdict
 from typing import TYPE_CHECKING, Any, Final
 from unittest.mock import patch
 
@@ -26,6 +27,7 @@ from rotkehlchen.accounting.cost_basis.pnl import (
     query_realized_pnl,
     with_pnl_timestamp_bounds,
 )
+from rotkehlchen.accounting.cost_basis.price_impact import PnlPriceDependencies
 from rotkehlchen.accounting.cost_basis.report import (
     _FULL_COST_BASIS_COLUMNS,
     _SUMMARY_COST_BASIS_COLUMNS,
@@ -57,16 +59,28 @@ from rotkehlchen.chain.ethereum.modules.harvest_finance.constants import (
 from rotkehlchen.chain.evm.accounting.structures import TxAccountingTreatment
 from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V2
 from rotkehlchen.chain.evm.decoding.across.constants import CPT_ACROSS
+from rotkehlchen.chain.evm.decoding.curve.constants import CPT_CURVE
 from rotkehlchen.chain.evm.decoding.thegraph.constants import CPT_THEGRAPH
 from rotkehlchen.chain.solana.rpc import Signature
 from rotkehlchen.constants import ZERO
-from rotkehlchen.constants.assets import A_BTC, A_ETH, A_EUR, A_GRT, A_KFEE, A_USD, A_USDC
+from rotkehlchen.constants.assets import (
+    A_BTC,
+    A_CRV_3CRV,
+    A_DAI,
+    A_ETH,
+    A_EUR,
+    A_GRT,
+    A_KFEE,
+    A_USD,
+    A_USDC,
+)
 from rotkehlchen.constants.timing import DAY_IN_SECONDS as DAY
 from rotkehlchen.db.addressbook import DBAddressbook
 from rotkehlchen.db.cache import DBCacheStatic, mark_stale_from_ts
 from rotkehlchen.db.constants import COST_BASIS_CALCULATION_VERSION, COST_BASIS_SETTINGS
 from rotkehlchen.db.eth2 import DBEth2
 from rotkehlchen.db.filtering import (
+    DataIssuesFilterQuery,
     DBTimestampFilter,
     HistoricalBalancesFilterQuery,
     HistoryEventFilterQuery,
@@ -76,8 +90,10 @@ from rotkehlchen.db.filtering import (
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.settings import ModifiableDBSettings
 from rotkehlchen.errors.misc import InputError
+from rotkehlchen.errors.price import NoPriceForGivenTimestamp
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.data_issues.constants import IssueKind, IssueSeverity, IssueState
+from rotkehlchen.history.data_issues.manager import DataIssuesManager
 from rotkehlchen.history.events.structures.asset_movement import AssetMovement
 from rotkehlchen.history.events.structures.base import HistoryBaseEntryType, HistoryEvent
 from rotkehlchen.history.events.structures.eth2 import EthDepositEvent, EthWithdrawalEvent
@@ -119,6 +135,7 @@ from rotkehlchen.types import (
     AddressbookEntry,
     CostBasisMethod,
     Eth2PubKey,
+    Price,
     SupportedBlockchain,
     Timestamp,
     TimestampMS,
@@ -296,7 +313,12 @@ def test_french_export_missing_inventory(
     assert sum(FVal(lot['taxable_pnl_eur']) for lot in lots) == FVal(200)
 
 
-def test_france_preserves_holding_period(database: DBHandler, tmp_path: Path) -> None:
+@pytest.mark.parametrize('method', [CostBasisMethod.FRANCE, CostBasisMethod.CANADA])
+def test_method_preserves_holding_period(
+        database: DBHandler,
+        tmp_path: Path,
+        method: CostBasisMethod,
+) -> None:
     """The saved split resumes in FIFO, including the individual lots and the CSV columns."""
     add_accounting_rule(database, HistoryEventType.SPEND)
     add_nontaxable_receive_rule(database)
@@ -307,7 +329,7 @@ def test_france_preserves_holding_period(database: DBHandler, tmp_path: Path) ->
             make_evm_event(JAN_01_2024, HistoryEventType.RECEIVE),
             make_evm_event(MAR_20_2024, HistoryEventType.SPEND),
         ],
-        prices, method=CostBasisMethod.FRANCE, main_currency=A_EUR,
+        prices, method=method, main_currency=A_EUR,
         taxfree_after_period=-1, holding_period_enabled=True,
         holding_period_length=2, holding_period_unit='months',
     )
@@ -1371,6 +1393,1144 @@ def test_missing_lot_remainder_reconciles_with_pnl_events(
     assert sum(FVal(r['total_pnl_usd']) for r in lot_rows) == sum(FVal(r['total_pnl_usd']) for r in pnl_rows)  # noqa: E501
 
 
+def test_canada_superficial_loss_export(database: DBHandler, tmp_path: Path) -> None:
+    """Reconcile a loss on two lots, a replacement across the report boundary and its sale."""
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    add_nontaxable_receive_rule(database)
+    repurchase = Timestamp(JAN_10_2024 + DAY)
+    _run_usd_cost_basis(
+        database=database,
+        events=[
+            make_evm_event(Timestamp(JAN_10_2024 - 90 * DAY), HistoryEventType.RECEIVE, '4'),
+            make_evm_event(Timestamp(JAN_10_2024 - 80 * DAY), HistoryEventType.RECEIVE, '6'),
+            make_evm_event(JAN_10_2024, HistoryEventType.SPEND, '10'),
+            make_evm_event(repurchase, HistoryEventType.RECEIVE, '5'),
+            make_evm_event(MAR_20_2024, HistoryEventType.SPEND, '5'),
+        ],
+        price_map={
+            (A_ETH, Timestamp(JAN_10_2024 - 90 * DAY)): 7,
+            (A_ETH, Timestamp(JAN_10_2024 - 80 * DAY)): 12,
+            (A_ETH, JAN_10_2024): 6,
+            (A_ETH, repurchase): 8,
+            (A_ETH, MAR_20_2024): 15,
+        },
+        method=CostBasisMethod.CANADA,
+        wallet_based_cost_tracking=True,
+        taxfree_after_period=DAY,
+    )
+    sale = HistoryEventFilterQuery.make(from_ts=JAN_01_2024, to_ts=JAN_10_2024)
+    summary = query_pnl_report_summary(database, sale)
+    assert summary['method'] == 'canada'
+    assert summary['settings']['wallet_based_cost_tracking'] is False
+    assert summary['settings']['taxfree_after_period'] is None
+    assert summary['totals']['taxable_pnl'] == '-20'
+    assert summary['totals']['basis_removed'] == '100'
+    assert summary['totals']['superficial_loss'] == '20'
+    assert summary['breakdowns']['by_asset'][0]['superficial_loss'] == '20'
+    parsed = _export_and_parse(database, tmp_path, set(PnlExportFile))
+    _, pnl = parsed[PnlExportFile.PNL_EVENTS]
+    _, lots = parsed[PnlExportFile.LOT_DISPOSALS]
+    _, purchases = parsed[PnlExportFile.ACQUISITIONS_AND_TRANSFERS]
+    _, breakdowns = parsed[PnlExportFile.SUMMARY]
+    assert all(r['method'] == 'canada' for r in lots)
+    _assert_subset(pnl[0], {
+        'proceeds_usd': '60',
+        'cost_basis_usd': '100',
+        'superficial_loss_usd': '20',
+        'taxable_pnl_usd': '-20',
+    })
+    assert [
+        (r['superficial_loss_usd'], r['taxable_pnl_usd'], r['holding_days']) for r in lots
+    ] == [
+        ('8', '-8', ''), ('12', '-12', ''), ('0', '15', ''),
+    ]
+    _assert_subset(purchases[-1], {'basis_per_unit_usd': '12', 'total_basis_usd': '60'})
+    _assert_subset(pnl[1], {'cost_basis_usd': '60', 'taxable_pnl_usd': '15'})
+    assert [r['superficial_loss_usd'] for r in breakdowns if r['section'] == 'by_month'] == [
+        '20', '0',
+    ]
+    _assert_subset(breakdowns[-1], {'superficial_loss_usd': '20', 'total_pnl_usd': '-5'})
+    summary = query_pnl_report_summary(database, HistoryEventFilterQuery.make())
+    assert summary['totals']['taxable_pnl'] == '-5'
+    assert summary['totals']['superficial_loss'] == '20'  # Never count the replacement twice.
+
+
+def _canada_transfer_with_fee(
+        database: DBHandler,
+        staked: bool,
+        sold: str,
+        sale_at: int = 50,
+) -> int:
+    """Match a 1 ETH withdrawal to a 0.99 ETH receipt at time 60."""
+    add_nontaxable_receive_rule(database)
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    withdrawal, = asset_movement(
+        at=40, location=LOCATION_KRAKEN, location_label='kraken',
+        subtype=HistoryEventSubType.SPEND, asset=A_ETH, amount='1',
+    )
+    arrival = evm_event(at=60, amount='0.99', event_type=HistoryEventType.RECEIVE)
+    events = DBHistoryEvents(database)
+    with database.user_write() as cursor:
+        initial = events.add_history_event(cursor, evm_event(10, '32', HistoryEventType.RECEIVE))
+        assert initial is not None
+        events.add_history_event(cursor, (
+            evm_event(
+                20, '32', HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_TO_PROTOCOL,
+                counterparty=CPT_AAVE_V2,
+            ) if staked else evm_event(20, '32', HistoryEventType.SPEND)
+        ))
+        events.add_history_event(cursor, history_event(
+            at=30, location=LOCATION_KRAKEN, location_label='kraken',
+            event_type=HistoryEventType.RECEIVE, amount='1',
+        ))
+        withdrawal.identifier = events.add_history_event(cursor, withdrawal)
+        events.add_history_event(cursor, evm_event(sale_at, sold, HistoryEventType.SPEND))
+        arrival.identifier = events.add_history_event(cursor, arrival)
+    update_asset_movement_matched_event(
+        events_db=events, asset_movement=withdrawal, fee_event=None,
+        matched_event=arrival, is_deposit=False,
+    )
+    return initial
+
+
+@pytest.mark.parametrize(('sale_at', 'sold', 'remaining'), [
+    (50, '0.99', '32'), (50, '0.90', '32.09'), (65, '0.99', '32'),
+])
+def test_canada_transfer_fee_preserves_pool_cost(
+        database: DBHandler,
+        tmp_path: Path,
+        sale_at: int,
+        sold: str,
+        remaining: str,
+) -> None:
+    """Capitalizing a transfer fee changes quantity, not the cost of the surviving pool."""
+    _canada_transfer_with_fee(database, staked=True, sold=sold, sale_at=sale_at)
+    prices = {(A_ETH, ts(at)): 1000 for at in (10, 20, 30, 70)}
+    prices[A_ETH, ts(sale_at)] = prices[A_ETH, ts(80)] = 1200
+    with patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', 1):
+        run_cost_basis(
+            database, price_map=prices, method=CostBasisMethod.CANADA,
+            main_currency=Asset('CAD').resolve_to_fiat_asset(),
+        )
+        run_cost_basis(database, [
+            evm_event(
+                70, '32', HistoryEventType.WITHDRAWAL, HistoryEventSubType.WITHDRAW_FROM_PROTOCOL,
+                counterparty=CPT_AAVE_V2,
+            ),
+            evm_event(80, remaining, HistoryEventType.SPEND),
+        ], price_map=prices)
+    for rebuild in (False, True):
+        if rebuild:
+            with database.user_write() as cursor:
+                database.wipe_cost_basis(cursor)
+            run_cost_basis(database, price_map=prices)
+        _, (first, last) = _export_and_parse(
+            database, tmp_path, [PnlExportFile.PNL_EVENTS],
+        )[PnlExportFile.PNL_EVENTS]
+        assert (FVal(first['cost_basis_cad']) + FVal(last['cost_basis_cad'])).is_close(
+            33000, max_diff='1e-70',
+        )
+        if sale_at == 50 and sold == '0.99':
+            assert first['cost_basis_cad'] == '990'
+            assert last['cost_basis_cad'] == '32010'
+        assert query_realized_pnl(database, HistoryEventFilterQuery.make(), None)[
+            'report_readiness'
+        ]['ready']
+
+
+@pytest.mark.parametrize(('staked', 'sold'), [(True, '0.99'), (True, '0.90'), (False, '0.99')])
+def test_canada_transfer_fee_preserves_pool_prices(
+        database: DBHandler,
+        tmp_path: Path,
+        staked: bool,
+        sold: str,
+) -> None:
+    """A transfer fee can empty the wallet while other custodians still hold the asset."""
+    missing = _canada_transfer_with_fee(database, staked=staked, sold=sold)
+    prices = {(A_ETH, ts(at)): 10 for at in (20, 30, 50, 70, 80)}
+    _, sale = _run_usd_cost_basis(database, [
+        evm_event(70, '1', HistoryEventType.RECEIVE),
+        evm_event(80, '1', HistoryEventType.SPEND),
+    ], prices, CostBasisMethod.CANADA)
+    query = HistoryEventFilterQuery.make(from_ts=ts(80))
+    for corrected in (False, True):
+        if corrected:
+            prices[A_ETH, ts(10)] = 10
+            with database.user_write() as cursor:
+                mark_stale_from_ts(cursor, TimestampMS(ts(10) * 1000), include_balances=False)
+            run_cost_basis(database, price_map=prices)
+        provisional = staked and not corrected
+        dependencies = PnlPriceDependencies()
+        assert len(query_pnl_report_open_issue_ids(
+            database, query, price_dependencies=dependencies,
+        )) == int(provisional)
+        assert dependencies.impact(missing) == ({
+            'direct': False, 'affected_event_ids': [sale], 'affected_events_count': 1,
+        } if provisional else None)
+        files = _export_and_parse(
+            database, tmp_path, (PnlExportFile.PNL_EVENTS, PnlExportFile.LOT_DISPOSALS),
+            filter_query=query,
+        )
+        _, (disposal,) = files[PnlExportFile.PNL_EVENTS]
+        _, lots = files[PnlExportFile.LOT_DISPOSALS]
+        assert {row['basis_status'] for row in [disposal, *lots]} == {
+            'provisional_pool' if provisional else '',
+        }
+        if sold == '0.99':
+            # The sale consumes 0.99/33 of the initial cost. The fee keeps its share.
+            cost = FVal(10 if provisional else 330)
+            expected = (cost * FVal('32.01') / 33 + 10) / 33 if staked else FVal(10)
+            assert FVal(disposal['cost_basis_usd']).is_close(
+                expected, max_diff='1e-70',
+            )
+
+
+def _canada_unpriced_join(database: DBHandler) -> None:
+    add_nontaxable_receive_rule(database)
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    add_accounting_rule(
+        database, HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+        accounting_treatment=TxAccountingTreatment.SWAP,
+    )
+
+
+def _canada_curve_join(timestamp: Timestamp) -> list[EvmEvent]:
+    tx = make_evm_tx_hash()
+    return [
+        make_evm_event(
+            timestamp, kind, units, subtype, asset=asset, tx_ref=tx,
+            counterparty=CPT_CURVE, sequence_index=i,
+        ) for i, (kind, subtype, asset, units) in enumerate((
+            (HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED, A_DAI, '7'),
+            (HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED, A_USDC, '5'),
+            (HistoryEventType.RECEIVE, HistoryEventSubType.RECEIVE_WRAPPED, A_CRV_3CRV, '1'),
+        ))
+    ]
+
+
+@pytest.mark.parametrize('interval', [1, 10000])
+@pytest.mark.parametrize(('lag', 'rate'), [(14, 6), (35, 6), (35, 15)])
+def test_canada_prior_pool_price(
+        database: DBHandler,
+        tmp_path: Path,
+        interval: int,
+        lag: int,
+        rate: int,
+) -> None:
+    """A missing earlier receipt can affect both cost and the quantity reacquired."""
+    _canada_unpriced_join(database)
+    sale_ts = Timestamp(FEB_15_2024 + 17 * 3600)
+    joined = Timestamp(sale_ts - lag * DAY)
+    prices = {
+        (A_CRV_3CRV, JAN_01_2024): 10, (A_DAI, JAN_01_2024): 1, (A_USDC, JAN_01_2024): 1,
+        (A_DAI, joined): 1, (A_CRV_3CRV, sale_ts): rate,
+    }
+    with patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', interval):
+        *_, priced, missing, _ = run_cost_basis(
+            database, [
+                make_evm_event(JAN_01_2024, HistoryEventType.RECEIVE, asset=A_CRV_3CRV),
+                make_evm_event(JAN_01_2024, HistoryEventType.RECEIVE, '7', asset=A_DAI),
+                make_evm_event(JAN_01_2024, HistoryEventType.RECEIVE, '5', asset=A_USDC),
+                *_canada_curve_join(joined),
+            ], prices, method=CostBasisMethod.CANADA,
+            main_currency=Asset('CAD').resolve_to_fiat_asset(),
+        )
+        sale, = run_cost_basis(database, [
+            make_evm_event(sale_ts, HistoryEventType.SPEND, asset=A_CRV_3CRV),
+        ], prices)
+    query = HistoryEventFilterQuery.make(from_ts=sale_ts, to_ts=sale_ts, assets=(A_CRV_3CRV,))
+    for step in ('append', 'rebuild', 'correct'):
+        if step != 'append':
+            with database.user_write() as cursor:
+                if step == 'correct':
+                    prices[A_USDC, joined] = 1
+                    mark_stale_from_ts(cursor, TimestampMS(joined * 1000), include_balances=False)
+                else:
+                    database.wipe_cost_basis(cursor)
+            run_cost_basis(database, price_map=prices)
+        provisional = step != 'correct'
+        dependencies = PnlPriceDependencies()
+        assert len(query_pnl_report_open_issue_ids(
+            database, query, price_dependencies=dependencies,
+        )) == int(provisional)
+        assert dependencies.impact(missing) == ({
+            'direct': False, 'affected_events_count': 1, 'affected_event_ids': [sale],
+        } if provisional else None)
+        assert dependencies.impact(priced) is None
+        report = query_realized_pnl(database, query, None)
+        assert report['report_readiness']['ready'] is not provisional
+        deferred = 5 if not provisional and lag == 14 else 0
+        cost = 10 if provisional else 11
+        assert report['total_realized_pnl'] == str(rate - cost + deferred)
+        files = _export_and_parse(
+            database, tmp_path, (PnlExportFile.PNL_EVENTS, PnlExportFile.LOT_DISPOSALS),
+            filter_query=query,
+        )
+        _, (disposal,) = files[PnlExportFile.PNL_EVENTS]
+        _, lots = files[PnlExportFile.LOT_DISPOSALS]
+        assert disposal['superficial_loss_cad'] == str(deferred)
+        assert {row['basis_status'] for row in [disposal, *lots]} == {
+            'provisional_pool' if provisional else '',
+        }
+
+
+@pytest.mark.parametrize('count', [128, 256, 512])
+def test_canada_shared_pool_prices(database: DBHandler, count: int) -> None:
+    """Same-window losses share unresolved quotes in storage and the reverse price graph."""
+    _canada_unpriced_join(database)
+    at = Timestamp(FEB_15_2024 + 17 * 3600)
+    later = Timestamp(at + 3 * DAY)
+    prices = {
+        (A_CRV_3CRV, JAN_01_2024): 10, (A_DAI, JAN_01_2024): 1, (A_USDC, JAN_01_2024): 1,
+        (A_CRV_3CRV, at): 6, (A_DAI, later): 1,
+    }
+    ids = run_cost_basis(database, [
+        make_evm_event(JAN_01_2024, HistoryEventType.RECEIVE, str(count), asset=A_CRV_3CRV),
+        make_evm_event(JAN_01_2024, HistoryEventType.RECEIVE, str(7 * count), asset=A_DAI),
+        make_evm_event(JAN_01_2024, HistoryEventType.RECEIVE, str(5 * count), asset=A_USDC),
+        *(make_evm_event(at, HistoryEventType.SPEND, asset=A_CRV_3CRV) for _ in range(count)),
+        *(event for _ in range(count) for event in _canada_curve_join(later)),
+    ], prices, method=CostBasisMethod.CANADA, main_currency=Asset('CAD').resolve_to_fiat_asset())
+    sales, priced, missing = ids[3:3 + count], ids[3 + count::3], ids[4 + count::3]
+    query = HistoryEventFilterQuery.make(from_ts=at, to_ts=at, assets=(A_CRV_3CRV,))
+    dependencies = PnlPriceDependencies()
+    assert len(query_pnl_report_open_issue_ids(
+        database, query, price_dependencies=dependencies,
+    )) == count
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            "SELECT sum(coalesce(json_array_length(lots_consumed_json, "
+            "'$[0].pending_pool_prices'), 0)) FROM event_cost_basis",
+        ).fetchone()[0] == 0
+        assert {
+            eid: json.loads(payload)['pool_receipts'] for eid, payload in cursor.execute(
+                'SELECT event_identifier, payload_json FROM data_issues '
+                "WHERE kind='missing_price'",
+            )
+        } == {quote: {A_CRV_3CRV.identifier: 'purchase'} for quote in missing}
+    assert sum(map(len, dependencies.price_consumers.values())) <= count * 2
+    assert sum(map(len, dependencies.lot_consumers.values())) <= count * 6
+    preview = sorted(sales)[:100]
+    for quote in missing:
+        assert dependencies.impact(quote) == {
+            'direct': False, 'affected_events_count': count,
+            'affected_event_ids': preview,
+        }
+    for quote in priced:
+        assert dependencies.impact(quote) is None
+    limited = PnlPriceDependencies()
+    assert len(query_pnl_report_open_issue_ids(
+        database, HistoryEventFilterQuery.make(identifiers=[sales[-1]]),
+        price_dependencies=limited,
+    )) == count
+    assert limited.impact(missing[-1]) == {
+        'direct': False, 'affected_events_count': 1, 'affected_event_ids': [sales[-1]],
+    }
+    prices[A_USDC, later] = 1
+    with database.user_write() as cursor:
+        mark_stale_from_ts(cursor, TimestampMS(later * 1000), include_balances=False)
+    run_cost_basis(database, price_map=prices)
+    assert query_pnl_report_open_issue_ids(database, query) == set()
+    assert query_realized_pnl(database, query, None)['total_realized_pnl'] == '0'
+
+
+@pytest.mark.parametrize('interval', [1, 10000])
+@pytest.mark.parametrize(('join_first', 'rate'), [(True, 20), (False, 20), (False, 6)])
+def test_canada_same_timestamp_pool_price(
+        database: DBHandler,
+        tmp_path: Path,
+        interval: int,
+        join_first: bool,
+        rate: int,
+) -> None:
+    """A later join can change a replacement quantity but cannot reprice an earlier gain."""
+    _canada_unpriced_join(database)
+    at = Timestamp(FEB_15_2024 + 17 * 3600)
+    legs = _canada_curve_join(at)
+    for i, leg in enumerate(legs, start=int(not join_first)):
+        leg.sequence_index = i
+    spend = make_evm_event(
+        at, HistoryEventType.SPEND, asset=A_CRV_3CRV,
+        sequence_index=3 if join_first else 0, tx_ref=legs[0].tx_ref,
+    )
+    prices = {
+        (A_CRV_3CRV, JAN_01_2024): 10, (A_DAI, JAN_01_2024): 1, (A_USDC, JAN_01_2024): 1,
+        (A_CRV_3CRV, at): rate, (A_DAI, at): 1,
+    }
+    with patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', interval):
+        *_, sale, _, missing, _ = run_cost_basis(database, [
+            make_evm_event(JAN_01_2024, HistoryEventType.RECEIVE, asset=A_CRV_3CRV),
+            make_evm_event(JAN_01_2024, HistoryEventType.RECEIVE, '7', asset=A_DAI),
+            make_evm_event(JAN_01_2024, HistoryEventType.RECEIVE, '5', asset=A_USDC),
+            spend, *legs,
+        ], prices, method=CostBasisMethod.CANADA)
+    query = HistoryEventFilterQuery.make(from_ts=at, to_ts=at, assets=(A_CRV_3CRV,))
+    for corrected in (False, True):
+        if corrected:
+            with database.user_write() as cursor:
+                mark_stale_from_ts(cursor, TimestampMS(at * 1000), include_balances=False)
+            prices[A_USDC, at] = 1
+            run_cost_basis(database, price_map=prices)
+        provisional = not corrected and (join_first or rate < 10)
+        dependencies = PnlPriceDependencies()
+        assert len(query_pnl_report_open_issue_ids(
+            database, query, price_dependencies=dependencies,
+        )) == int(provisional)
+        assert dependencies.impact(missing) == ({
+            'direct': False, 'affected_events_count': 1, 'affected_event_ids': [sale],
+        } if provisional else None)
+        rows = query_events_cost_basis(database, [sale])['entries']
+        cost = 11 if join_first and corrected else 10
+        assert rows[str(sale)][0]['basis_removed'] == str(cost)
+        assert rows[str(sale)][0]['realized_pnl'] == str(
+            0 if corrected and rate < 10 else rate - cost,
+        )
+        files = _export_and_parse(
+            database, tmp_path, (PnlExportFile.LOT_DISPOSALS,), filter_query=query,
+        )
+        _, lots = files[PnlExportFile.LOT_DISPOSALS]
+        assert {row['basis_status'] for row in lots} == {'provisional_pool' if provisional else ''}
+
+
+@pytest.mark.parametrize('count', [128, 256, 512])
+def test_canada_alternating_pool_prices(database: DBHandler, count: int) -> None:
+    """Each unpriced join affects a different suffix of the profitable sales."""
+    class CountingEdges(defaultdict[int, set[int]]):
+        lookups = 0
+
+        def get(self, key: int, default: Any = None, /) -> Any:
+            self.lookups += 1
+            return super().get(key, default)
+
+    _canada_unpriced_join(database)
+    at = Timestamp(FEB_15_2024 + 17 * 3600)
+    prices = {
+        (A_CRV_3CRV, JAN_01_2024): 10, (A_DAI, JAN_01_2024): 1, (A_USDC, JAN_01_2024): 1,
+    }
+    events = [
+        make_evm_event(JAN_01_2024, HistoryEventType.RECEIVE, str(count), asset=A_CRV_3CRV),
+        make_evm_event(JAN_01_2024, HistoryEventType.RECEIVE, str(7 * count), asset=A_DAI),
+        make_evm_event(JAN_01_2024, HistoryEventType.RECEIVE, str(5 * count), asset=A_USDC),
+    ]
+    for i in range(count):
+        joined, sold = Timestamp(at + i * 2), Timestamp(at + i * 2 + 1)
+        prices[A_DAI, joined], prices[A_CRV_3CRV, sold] = 1, 20
+        events.extend(_canada_curve_join(joined))
+        events.append(make_evm_event(sold, HistoryEventType.SPEND, asset=A_CRV_3CRV))
+    ids = run_cost_basis(database, events, prices, method=CostBasisMethod.CANADA)
+    missing, sales = ids[4::4], ids[6::4]
+    edges = CountingEdges(set)
+    dependencies = PnlPriceDependencies(lot_consumers=edges)
+    with database.conn.read_snapshot_ctx() as cursor:
+        issue_ids = query_pnl_report_open_issue_ids(
+            database, HistoryEventFilterQuery.make(from_ts=at, assets=(A_CRV_3CRV,)),
+            cursor, price_dependencies=dependencies,
+        )
+        edges.lookups = 0
+        page, total, impacts = DataIssuesManager(database).list_report_issues(
+            dependencies, cursor, DataIssuesFilterQuery.make(
+                issue_ids=issue_ids, kinds=[IssueKind.MISSING_PRICE], limit=10, offset=0,
+            ),
+        )
+    assert total == len(impacts) == count
+    assert [issue.event_identifier for issue in page] == missing[:10]
+    for i, issue in enumerate(page):
+        assert impacts[issue.id] == {
+            'direct': False, 'affected_events_count': count - i,
+            'affected_event_ids': sales[i:i + 100],
+        }
+    assert edges.lookups <= 10 * count
+    assert dependencies.impact(missing[-1]) == {
+        'direct': False, 'affected_events_count': 1, 'affected_event_ids': [sales[-1]],
+    }
+
+
+def test_canada_pool_price_previews() -> None:
+    """Keep distinct counts and sorted previews when a group branches through a transfer."""
+    dependencies = PnlPriceDependencies(basis_spend_ids=set(range(1, 202)))
+    last = dependencies.share_price_consumers(set(range(1, 152)), None)
+    earlier = dependencies.share_price_consumers({150, 152, 153}, last)
+    first = dependencies.share_price_consumers({300, 301}, earlier)
+    dependencies.lot_consumers[300].update((153, 200))
+    dependencies.lot_consumers[301].update((200, 201))
+    for event_id, group in ((501, last), (502, earlier), (503, first)):
+        dependencies.price_consumers[event_id].add(group)
+    for event_id, count in ((503, 155), (502, 153), (501, 151)):
+        assert dependencies.impact(event_id) == {
+            'direct': False, 'affected_events_count': count,
+            'affected_event_ids': list(range(1, 101)),
+        }
+
+
+@pytest.mark.parametrize('interval', [1, 10000])
+@pytest.mark.parametrize('skipped_join', [True, False])
+def test_canada_missing_pool_transfer(
+        database: DBHandler,
+        tmp_path: Path,
+        interval: int,
+        skipped_join: bool,
+) -> None:
+    """Follow a missing allocation through both payouts, even with no LP lot to extract."""
+    _canada_unpriced_join(database)
+    add_accounting_rule(
+        database, HistoryEventType.SPEND, HistoryEventSubType.RETURN_WRAPPED,
+        taxable=False, count_cost_basis_pnl=False,
+        accounting_treatment=TxAccountingTreatment.BASIS_TRANSFER,
+    )
+    joined = Timestamp(JAN_01_2024 + DAY)
+    exited = Timestamp(FEB_15_2024 + 17 * 3600)
+    sold = Timestamp(exited + 35 * DAY)
+    missing_at = joined if skipped_join else exited
+    prices = {
+        (A_CRV_3CRV, JAN_01_2024): 24, (A_DAI, JAN_01_2024): 1, (A_USDC, JAN_01_2024): 1,
+        (A_DAI, joined): 1, (A_DAI, exited): 1, (A_DAI, sold): 3, (A_USDC, sold): 3,
+    }
+    initial = [
+        make_evm_event(
+            JAN_01_2024, HistoryEventType.RECEIVE, '14' if skipped_join else '7', asset=A_DAI,
+        ),
+        make_evm_event(
+            JAN_01_2024, HistoryEventType.RECEIVE, '10' if skipped_join else '5', asset=A_USDC,
+        ),
+    ]
+    if skipped_join:
+        prices[A_USDC, exited] = 1
+        initial.extend(_canada_curve_join(joined))
+    else:
+        initial.append(make_evm_event(JAN_01_2024, HistoryEventType.RECEIVE, asset=A_CRV_3CRV))
+    tx = make_evm_tx_hash()
+    with patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', interval):
+        ids = run_cost_basis(database, initial, prices, method=CostBasisMethod.CANADA)
+        *_, usdc = run_cost_basis(database, [
+            make_evm_event(
+                exited, HistoryEventType.SPEND, '1', HistoryEventSubType.RETURN_WRAPPED,
+                asset=A_CRV_3CRV, counterparty=CPT_CURVE, tx_ref=tx,
+            ),
+            *(make_evm_event(
+                exited, HistoryEventType.WITHDRAWAL, amount, HistoryEventSubType.REDEEM_WRAPPED,
+                asset=asset, counterparty=CPT_CURVE, tx_ref=tx, sequence_index=i,
+            ) for i, (asset, amount) in enumerate(((A_DAI, '7'), (A_USDC, '5')), start=1)),
+        ], prices)
+        sales = run_cost_basis(database, [
+            make_evm_event(sold, HistoryEventType.SPEND, '7', asset=A_DAI),
+            make_evm_event(sold, HistoryEventType.SPEND, '5', asset=A_USDC),
+        ], prices)
+
+    missing = ids[-2] if skipped_join else usdc
+    for corrected in (False, True):
+        if corrected:
+            with database.user_write() as cursor:
+                mark_stale_from_ts(cursor, TimestampMS(missing_at * 1000), include_balances=False)
+            prices[A_USDC, missing_at] = 1
+            run_cost_basis(database, price_map=prices)
+        for sale, quantity in zip(sales, (7, 5), strict=True):
+            query = HistoryEventFilterQuery.make(identifiers=[sale])
+            dependencies = PnlPriceDependencies()
+            issues = query_pnl_report_open_issue_ids(
+                database, query, price_dependencies=dependencies,
+            )
+            assert len(issues) == (0 if corrected else 1 + int(skipped_join))
+            assert dependencies.impact(missing) == (None if corrected else {
+                'direct': False, 'affected_events_count': 1, 'affected_event_ids': [sale],
+            })
+            rows = query_events_cost_basis(database, [sale])['entries']
+            assert FVal(rows[str(sale)][0]['basis_removed']) == (
+                FVal(quantity) * (2 + int(corrected) - int(skipped_join)) / 2
+            )
+            files = _export_and_parse(
+                database, tmp_path, (PnlExportFile.PNL_EVENTS, PnlExportFile.LOT_DISPOSALS),
+                filter_query=query,
+            )
+            _, (pnl,) = files[PnlExportFile.PNL_EVENTS]
+            _, lots = files[PnlExportFile.LOT_DISPOSALS]
+            assert {row['basis_status'] for row in [pnl, *lots]} == {
+                '' if corrected else 'provisional_pool',
+            }
+
+
+def _canada_carried_join_rules(database: DBHandler) -> None:
+    add_nontaxable_receive_rule(database)
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    add_accounting_rule(
+        database, HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+        taxable=False, count_cost_basis_pnl=False,
+        accounting_treatment=TxAccountingTreatment.BASIS_TRANSFER,
+    )
+
+
+@pytest.mark.parametrize('interval', [1, 10000])
+@pytest.mark.parametrize(('lag', 'recent', 'funded', 'unit_price'), [
+    (-5, True, 3, 1),
+    (-60, False, 3, 1),
+    (5, True, 3, 1),
+    (5, False, 3, 1),
+    (-60, False, 5, 0),
+    (-60, False, 5, 1),
+])
+def test_canada_carried_join(
+        database: DBHandler,
+        tmp_path: Path,
+        interval: int,
+        lag: int,
+        recent: bool,
+        funded: int,
+        unit_price: int,
+) -> None:
+    """Only materialized transfer shares count at closing, even after a full rebuild."""
+    _canada_carried_join_rules(database)
+    sold = Timestamp(FEB_15_2024 + 17 * 3600)
+    initial, earlier = Timestamp(sold - 125 * DAY), Timestamp(sold - 15 * DAY)
+    joined = Timestamp(sold + lag * DAY)
+    prices = {
+        (A_CRV_3CRV, initial): 24, (A_CRV_3CRV, earlier): 24, (A_CRV_3CRV, sold): 20,
+        (A_DAI, initial): 1, (A_USDC, initial): unit_price, (A_DAI, joined): 1,
+    }
+    opening = [
+        make_evm_event(initial, HistoryEventType.RECEIVE, asset=A_CRV_3CRV),
+        make_evm_event(initial, HistoryEventType.RECEIVE, '7', asset=A_DAI),
+        make_evm_event(initial, HistoryEventType.RECEIVE, str(funded), asset=A_USDC),
+    ]
+    if recent:
+        opening.append(make_evm_event(earlier, HistoryEventType.RECEIVE, asset=A_CRV_3CRV))
+    quantity = 1 + int(recent)
+    sale_event = make_evm_event(sold, HistoryEventType.SPEND, str(quantity), asset=A_CRV_3CRV)
+    join = _canada_curve_join(joined)
+    with patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', interval):
+        first, second = (join, [sale_event]) if lag < 0 else ([sale_event], join)
+        ids = run_cost_basis(
+            database, [*opening, *first], prices, method=CostBasisMethod.CANADA,
+            main_currency=Asset('CAD').resolve_to_fiat_asset(),
+        )
+        ids.extend(run_cost_basis(database, second, prices))
+        missing, mint, sale = ids[-3:] if lag < 0 else (ids[-2], ids[-1], ids[-4])
+        query = HistoryEventFilterQuery.make(from_ts=sold, to_ts=sold, assets=(A_CRV_3CRV,))
+        for step in ('append', 'rebuild', 'correct'):
+            if step != 'append':
+                with database.user_write() as cursor:
+                    if step == 'correct':
+                        prices[A_USDC, joined] = 1
+                        mark_stale_from_ts(
+                            cursor, TimestampMS(joined * 1000), include_balances=False,
+                        )
+                    else:
+                        database.wipe_cost_basis(cursor)
+                run_cost_basis(database, price_map=prices)
+            minted = step == 'correct' or (funded == 5 and unit_price > 0)
+            rows = query_events_cost_basis(database, [mint, sale])['entries']
+            assert (str(mint) in rows) is minted
+            cost = FVal(quantity * 24)
+            if minted and lag < 0:
+                cost = (cost + 7 + funded * unit_price) * quantity / (quantity + 1)
+            assert FVal(rows[str(sale)][0]['basis_removed']).is_close(cost)
+            report = query_realized_pnl(database, query, None)
+            denied = 4 if recent and minted and lag > 0 else 0
+            assert FVal(report['total_realized_pnl']).is_close(quantity * 20 - cost + denied)
+            provisional = not minted and (lag < 0 or recent)
+            issues = {}
+            if provisional:
+                issues['missing_price'] = 1
+            elif minted and funded < 5 and lag < 0:
+                issues['missing_cost_basis'] = 1  # Two USDC remain uncovered after repricing.
+            assert report['report_readiness']['open_issues_by_kind'] == issues
+            dependencies = PnlPriceDependencies()
+            assert len(query_pnl_report_open_issue_ids(
+                database, query, price_dependencies=dependencies,
+            )) == len(issues)
+            assert dependencies.impact(missing) == ({
+                'direct': False, 'affected_events_count': 1, 'affected_event_ids': [sale],
+            } if issues else None)
+            files = _export_and_parse(
+                database, tmp_path, (PnlExportFile.PNL_EVENTS, PnlExportFile.LOT_DISPOSALS),
+                filter_query=query,
+            )
+            _, (pnl,) = files[PnlExportFile.PNL_EVENTS]
+            _, lots = files[PnlExportFile.LOT_DISPOSALS]
+            assert pnl['superficial_loss_cad'] == str(denied)
+            assert {row['basis_status'] for row in [pnl, *lots]} == {
+                'provisional_pool' if provisional else '',
+            }
+
+
+@pytest.mark.parametrize('interval', [1, 10000])
+def test_canada_carried_join_retry(database: DBHandler, interval: int) -> None:
+    """An interrupted mint cannot publish a deferral or reprice every earlier join."""
+    _canada_carried_join_rules(database)
+    sold = Timestamp(FEB_15_2024 + 17 * 3600)
+    first, second, top_up, funded = (Timestamp(sold + lag * DAY) for lag in (5, 10, 44, 45))
+    rate_limited = True
+    queried: list[tuple[Asset, Timestamp]] = []
+
+    def price(from_asset: Asset, to_asset: Asset, timestamp: Timestamp) -> Price:
+        queried.append((from_asset, timestamp))
+        if from_asset == A_USDC and timestamp in (first, second):
+            if rate_limited:
+                assert query_events_cost_basis(database, [sale])['stale'] == [sale]
+            raise NoPriceForGivenTimestamp(
+                from_asset=from_asset, to_asset=to_asset, time=timestamp,
+                rate_limited=rate_limited,
+            )
+        return Price(FVal(20 if timestamp == sold else 24 if from_asset == A_CRV_3CRV else 1))
+
+    with patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', interval):
+        *_, sale = run_cost_basis(database, [
+            make_evm_event(JAN_01_2024, HistoryEventType.RECEIVE, asset=A_CRV_3CRV),
+            make_evm_event(JAN_01_2024, HistoryEventType.RECEIVE, '14', asset=A_DAI),
+            make_evm_event(JAN_01_2024, HistoryEventType.RECEIVE, '3', asset=A_USDC),
+            make_evm_event(Timestamp(sold - 15 * DAY), HistoryEventType.RECEIVE, asset=A_CRV_3CRV),
+            make_evm_event(sold, HistoryEventType.SPEND, '2', asset=A_CRV_3CRV),
+        ], price, method=CostBasisMethod.CANADA)
+        with database.user_write() as cursor:
+            DBHistoryEvents(database).add_history_events(cursor, [
+                *_canada_curve_join(first),
+                *_canada_curve_join(second),
+                make_evm_event(top_up, HistoryEventType.RECEIVE, '7', asset=A_DAI),
+                make_evm_event(top_up, HistoryEventType.RECEIVE, '5', asset=A_USDC),
+                *_canada_curve_join(funded),
+            ])
+        with patch('rotkehlchen.tasks.cost_basis.PriceHistorian') as historian:
+            historian.return_value.query_historical_price = price
+            assert process_cost_basis(database, database.msg_aggregator) is False
+        assert query_events_cost_basis(database, [sale])['stale'] == [sale]
+        with database.conn.read_ctx() as cursor:
+            stale = database.get_static_cache(cursor, DBCacheStatic.STALE_COST_BASIS_FROM_TS)
+            assert stale is not None and int(stale) <= sold * 1000
+
+        rate_limited = False
+        queried.clear()
+        run_cost_basis(database, price_map=price)
+    assert len(queried) == len(set(queried))
+    assert {timestamp for asset, timestamp in queried if asset == A_USDC} >= {first, second}
+    assert all(timestamp != funded for _, timestamp in queried)
+    report = query_realized_pnl(database, HistoryEventFilterQuery.make(
+        from_ts=sold, to_ts=sold, assets=(A_CRV_3CRV,),
+    ), None)
+    assert report['total_realized_pnl'] == '-8'
+    assert report['report_readiness']['open_issues_by_kind'] == {'missing_price': 2}
+
+
+def test_canada_overlapping_pool_prices(database: DBHandler) -> None:
+    """Only the second sale can depend on the quote 40 days after the first."""
+    _canada_unpriced_join(database)
+    first = Timestamp(FEB_15_2024 + 17 * 3600)
+    second = Timestamp(first + 20 * DAY)
+    early, late = Timestamp(first + 3 * DAY), Timestamp(first + 40 * DAY)
+    prices = {
+        (A_CRV_3CRV, JAN_01_2024): 10, (A_DAI, JAN_01_2024): 1, (A_USDC, JAN_01_2024): 1,
+        (A_CRV_3CRV, first): 6, (A_CRV_3CRV, second): 6, (A_DAI, early): 1, (A_DAI, late): 1,
+    }
+    *_, sale, _, left, _, last, _, right, _ = run_cost_basis(database, [
+        make_evm_event(JAN_01_2024, HistoryEventType.RECEIVE, '2', asset=A_CRV_3CRV),
+        make_evm_event(JAN_01_2024, HistoryEventType.RECEIVE, '14', asset=A_DAI),
+        make_evm_event(JAN_01_2024, HistoryEventType.RECEIVE, '10', asset=A_USDC),
+        make_evm_event(first, HistoryEventType.SPEND, asset=A_CRV_3CRV),
+        *_canada_curve_join(early),
+        make_evm_event(second, HistoryEventType.SPEND, asset=A_CRV_3CRV),
+        *_canada_curve_join(late),
+    ], prices, method=CostBasisMethod.CANADA, main_currency=Asset('CAD').resolve_to_fiat_asset())
+    for requested in ([sale, last], [sale], [last]):
+        dependencies = PnlPriceDependencies()
+        assert len(query_pnl_report_open_issue_ids(
+            database, HistoryEventFilterQuery.make(identifiers=requested),
+            price_dependencies=dependencies,
+        )) == 1 + int(last in requested)
+        assert dependencies.impact(left) == {
+            'direct': False, 'affected_events_count': len(requested),
+            'affected_event_ids': requested,
+        }
+        assert dependencies.impact(right) == ({
+            'direct': False, 'affected_events_count': 1, 'affected_event_ids': [last],
+        } if last in requested else None)
+
+
+@pytest.mark.parametrize(('join', 'lag', 'recent', 'sale_price', 'affected'), [
+    (True, 0, False, 6, True),
+    (True, 14, False, 6, True),
+    (True, 30, False, 6, True),
+    (True, 31, False, 6, False),
+    (True, 14, False, 12, False),  # A gain.
+    (True, 14, True, 6, False),  # Already fully replaced.
+    (False, 14, True, 6, True),
+    (False, 30, True, 6, True),
+    (False, 31, True, 6, False),
+    (False, 14, False, 6, False),  # A principal return alone cannot replace the sale.
+])
+def test_canada_future_pool_price(
+        database: DBHandler,
+        tmp_path: Path,
+        join: bool,
+        lag: int,
+        recent: bool,
+        sale_price: int,
+        affected: bool,
+) -> None:
+    """A missing pool weight can change purchases or closing units outside the report."""
+    add_nontaxable_receive_rule(database)
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    add_accounting_rule(
+        database, HistoryEventType.DEPOSIT if join else HistoryEventType.SPEND,
+        HistoryEventSubType.DEPOSIT_FOR_WRAPPED if join else HistoryEventSubType.RETURN_WRAPPED,
+        accounting_treatment=(
+            TxAccountingTreatment.SWAP if join else TxAccountingTreatment.BASIS_TRANSFER
+        ),
+    )
+    at = Timestamp(FEB_15_2024 + 17 * 3600)
+    earlier, later = Timestamp(at - 15 * DAY), Timestamp(at + lag * DAY + 1)
+    asset = A_CRV_3CRV if join else A_DAI
+    amount = 2 if not join and recent else 1
+    prices = {
+        (A_CRV_3CRV, JAN_01_2024): 10, (A_DAI, JAN_01_2024): 1 if join else 10,
+        (A_USDC, JAN_01_2024): 1, (asset, earlier): 10, (asset, at): sale_price,
+        (A_DAI, later): 1,
+    }
+    initial = [
+        make_evm_event(JAN_01_2024, HistoryEventType.RECEIVE, asset=A_CRV_3CRV),
+        make_evm_event(JAN_01_2024, HistoryEventType.RECEIVE, '7' if join else '1', asset=A_DAI),
+    ]
+    if join:
+        initial.append(make_evm_event(JAN_01_2024, HistoryEventType.RECEIVE, '5', asset=A_USDC))
+    if recent:
+        initial.append(make_evm_event(earlier, HistoryEventType.RECEIVE, asset=asset))
+    initial.append(make_evm_event(at, HistoryEventType.SPEND, str(amount), asset=asset))
+    tx = make_evm_tx_hash()
+    legs = (
+        (HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED, A_DAI, '7'),
+        (HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED, A_USDC, '5'),
+        (HistoryEventType.RECEIVE, HistoryEventSubType.RECEIVE_WRAPPED, A_CRV_3CRV, '1'),
+    ) if join else (
+        (HistoryEventType.SPEND, HistoryEventSubType.RETURN_WRAPPED, A_CRV_3CRV, '1'),
+        (HistoryEventType.WITHDRAWAL, HistoryEventSubType.REDEEM_WRAPPED, A_DAI, '1'),
+        (HistoryEventType.WITHDRAWAL, HistoryEventSubType.REDEEM_WRAPPED, A_USDC, '1'),
+    )
+    with patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', 1):
+        *_, sale = run_cost_basis(
+            database, initial, prices, method=CostBasisMethod.CANADA,
+            main_currency=Asset('CAD').resolve_to_fiat_asset(),
+        )
+        ids = run_cost_basis(database, [
+            make_evm_event(
+                later, kind, units, subtype, asset=token, tx_ref=tx,
+                counterparty=CPT_CURVE, sequence_index=i,
+            ) for i, (kind, subtype, token, units) in enumerate(legs)
+        ], price_map=prices)
+    missing = ids[1 if join else 2]
+    query = HistoryEventFilterQuery.make(from_ts=at, to_ts=at, assets=(asset,))
+    for step in ('append', 'rebuild', 'correct'):
+        if step != 'append':
+            with database.user_write() as cursor:
+                if step == 'correct':
+                    prices[A_USDC, later] = 1
+                    mark_stale_from_ts(cursor, TimestampMS(later * 1000), include_balances=False)
+                else:
+                    database.wipe_cost_basis(cursor)
+            run_cost_basis(database, price_map=prices)
+        provisional = affected and step != 'correct'
+        dependencies = PnlPriceDependencies()
+        assert len(query_pnl_report_open_issue_ids(
+            database, query, price_dependencies=dependencies,
+        )) == int(provisional)
+        assert dependencies.impact(missing) == ({
+            'direct': False, 'affected_events_count': 1, 'affected_event_ids': [sale],
+        } if provisional else None)
+        report = query_realized_pnl(database, query, None)
+        assert report['report_readiness']['ready'] is not provisional
+        deferred = 4 if (join and recent) or (affected and step == 'correct') else 0
+        assert report['total_realized_pnl'] == str((sale_price - 10) * amount + deferred)
+        files = _export_and_parse(
+            database, tmp_path, (PnlExportFile.PNL_EVENTS, PnlExportFile.LOT_DISPOSALS),
+            filter_query=query,
+        )
+        _, (disposal,) = files[PnlExportFile.PNL_EVENTS]
+        _, lots = files[PnlExportFile.LOT_DISPOSALS]
+        assert disposal['superficial_loss_cad'] == str(deferred)
+        assert {row['basis_status'] for row in [disposal, *lots]} == {
+            'provisional_pool' if provisional else '',
+        }
+
+
+@pytest.mark.parametrize(('initial_price', 'lag', 'cost', 'status'), [
+    (100, 1, '100', 'provisional_pool'),
+    (10, 1, '20', 'provisional_pool'),
+    (10, 31, '20', ''),
+])
+def test_canada_deferred_loss_carries_unpriced_basis(
+        database: DBHandler,
+        tmp_path: Path,
+        initial_price: int,
+        lag: int,
+        cost: str,
+        status: str,
+) -> None:
+    """A missing cost can turn a sell-out gain into a loss and affect its replacement."""
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    add_nontaxable_receive_rule(database)
+    replacement = Timestamp(FEB_15_2024 + lag * DAY)
+    prices = {
+        (A_ETH, JAN_01_2024): initial_price, (A_ETH, FEB_15_2024): 10,
+        (A_ETH, replacement): 10, (A_ETH, JUN_01_2024): 50,
+    }
+    _run_usd_cost_basis(
+        database=database,
+        events=[
+            make_evm_event(JAN_01_2024, HistoryEventType.RECEIVE),
+            make_evm_event(JAN_10_2024, HistoryEventType.RECEIVE),
+            make_evm_event(FEB_15_2024, HistoryEventType.SPEND, '2'),
+        ],
+        price_map=prices,
+        method=CostBasisMethod.CANADA,
+    )
+    run_cost_basis(database, [
+        make_evm_event(replacement, HistoryEventType.RECEIVE, '2'),
+        make_evm_event(JUN_01_2024, HistoryEventType.SPEND, '2'),
+    ], price_map=prices)
+    for corrected in (False, True):
+        if corrected:
+            prices[A_ETH, JAN_10_2024] = 50
+            with database.user_write() as cursor:
+                mark_stale_from_ts(cursor, TimestampMS(JAN_10_2024 * 1000), include_balances=False)
+            run_cost_basis(database, price_map=prices)
+        _, (sale,) = _export_and_parse(
+            database, tmp_path, [PnlExportFile.PNL_EVENTS],
+            filter_query=HistoryEventFilterQuery.make(from_ts=JUN_01_2024),
+        )[PnlExportFile.PNL_EVENTS]
+        assert sale['cost_basis_usd'] == (
+            str(initial_price + 50) if corrected and lag <= 30 else cost
+        )
+        assert sale['basis_status'] == ('' if corrected else status)
+
+
+@pytest.mark.parametrize('sale_price', [6, 12])
+def test_canada_replacement_retains_transfer_price_sources(
+        database: DBHandler,
+        tmp_path: Path,
+        sale_price: int,
+) -> None:
+    """A pending loss link, even a zero one, must keep the original transfer's ACB inputs."""
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    add_nontaxable_receive_rule(database)
+    add_accounting_rule(
+        database, HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+        accounting_treatment=TxAccountingTreatment.BASIS_TRANSFER,
+    )
+    recent, transfer = Timestamp(FEB_15_2024 - DAY), Timestamp(FEB_15_2024 + 5 * DAY)
+    prices = {
+        (A_ETH, JAN_01_2024): 10, (A_DAI, JAN_01_2024): 10, (A_ETH, recent): 10,
+        (A_ETH, FEB_15_2024): sale_price, (A_ETH, JUN_01_2024): 15,
+    }
+    tx = make_evm_tx_hash()
+    ids = _run_usd_cost_basis(database, [
+        make_evm_event(JAN_01_2024, HistoryEventType.RECEIVE, '5'),
+        make_evm_event(JAN_01_2024, HistoryEventType.RECEIVE, '5', asset=A_DAI),
+        make_evm_event(JAN_10_2024, HistoryEventType.RECEIVE, '5', asset=A_DAI),
+        make_evm_event(recent, HistoryEventType.RECEIVE, '5'),
+        make_evm_event(FEB_15_2024, HistoryEventType.SPEND, '10'),
+        make_evm_event(
+            transfer, HistoryEventType.DEPOSIT, '5', HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+            asset=A_DAI, tx_ref=tx,
+        ),
+        make_evm_event(
+            transfer, HistoryEventType.RECEIVE, '5', HistoryEventSubType.RECEIVE_WRAPPED,
+            tx_ref=tx, sequence_index=1,
+        ),
+        make_evm_event(JUN_01_2024, HistoryEventType.SPEND, '5'),
+    ], prices, CostBasisMethod.CANADA)
+    query = HistoryEventFilterQuery.make(from_ts=JUN_01_2024, assets=(A_ETH,))
+    for corrected in (False, True):
+        if corrected:
+            prices[A_DAI, JAN_10_2024] = 30
+            with database.user_write() as cursor:
+                mark_stale_from_ts(cursor, TimestampMS(JAN_10_2024 * 1000), include_balances=False)
+            run_cost_basis(database, price_map=prices)
+        dependencies = PnlPriceDependencies()
+        assert len(query_pnl_report_open_issue_ids(
+            database, query, price_dependencies=dependencies,
+        )) == (0 if corrected else 1)
+        assert dependencies.impact(ids[2]) == (None if corrected else {
+            'direct': False, 'affected_event_ids': [ids[-1]], 'affected_events_count': 1,
+        })
+        readiness = query_realized_pnl(database, query, None)['report_readiness']
+        assert readiness['open_issues_count'] == (0 if corrected else 1)
+        assert readiness['ready'] is corrected
+        _, (sale,) = _export_and_parse(
+            database, tmp_path, [PnlExportFile.PNL_EVENTS], filter_query=query,
+        )[PnlExportFile.PNL_EVENTS]
+        assert sale['basis_status'] == ('' if corrected else 'provisional_pool')
+        basis = (100 if corrected else 25) + max(0, 10 - sale_price) * 5
+        assert sale['cost_basis_usd'] == str(basis)
+
+
+@pytest.mark.parametrize('sell_out', [True, False])
+@pytest.mark.parametrize(('gross', 'missing_fee'), [('60', False), ('60', True), ('102', True)])
+def test_canada_filtered_loss_price_dependencies(
+        database: DBHandler,
+        tmp_path: Path,
+        gross: str,
+        missing_fee: bool,
+        sell_out: bool,
+) -> None:
+    """A missing sale or fee price can change the ACB of a later report's disposal."""
+    add_accounting_rule(
+        database, HistoryEventType.TRADE, HistoryEventSubType.SPEND,
+        accounting_treatment=TxAccountingTreatment.SWAP,
+    )
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    add_nontaxable_receive_rule(database)
+    quantity = '10' if sell_out else '20'
+    prices = {
+        (A_ETH, JAN_01_2024): '10', (A_DAI, JAN_10_2024): '1',
+        (A_ETH, repurchase := Timestamp(FEB_15_2024 + DAY)): '8', (A_ETH, JUN_01_2024): '15',
+    }
+    ids = _run_usd_cost_basis(database, [
+        make_evm_event(JAN_01_2024, HistoryEventType.RECEIVE, quantity),
+        make_evm_event(JAN_10_2024, HistoryEventType.RECEIVE, asset=A_DAI),
+        *(make_swap_events(
+            FEB_15_2024, spend=(A_ETH, '10'), receive=(A_USD, gross), fee=(A_DAI, '1'),
+        ) if missing_fee else [make_evm_event(FEB_15_2024, HistoryEventType.SPEND, '10')]),
+    ], prices, CostBasisMethod.CANADA, include_fees_in_cost_basis=True)
+    # A late purchase can link a report to the fee even if the sale currently shows a gain.
+    ids.extend(run_cost_basis(database, [
+        make_evm_event(repurchase, HistoryEventType.RECEIVE, '10'),
+        make_evm_event(JUN_01_2024, HistoryEventType.SPEND, quantity),
+    ], prices))
+
+    query = HistoryEventFilterQuery.make(from_ts=JUN_01_2024)
+    for corrected in (False, True):
+        if corrected:
+            prices[A_DAI if missing_fee else A_ETH, FEB_15_2024] = '5' if missing_fee else '6'
+            with database.user_write() as cursor:
+                mark_stale_from_ts(cursor, TimestampMS(FEB_15_2024 * 1000), include_balances=False)
+            run_cost_basis(database, price_map=prices)
+        summary = query_pnl_report_summary(database, query)
+        assert summary['health']['open_data_issues'] == (
+            {'total': 0, 'by_kind': {}} if corrected else
+            {'total': 1, 'by_kind': {IssueKind.MISSING_PRICE.value: 1}}
+        )
+        if not corrected:
+            dependencies = PnlPriceDependencies()
+            assert len(query_pnl_report_open_issue_ids(
+                database, query, price_dependencies=dependencies,
+            )) == 1
+            assert dependencies.impact(ids[4] if missing_fee else ids[2]) == {
+                'direct': False,
+                'affected_event_ids': [ids[-1]],
+                'affected_events_count': 1,
+            }
+        files = _export_and_parse(
+            database, tmp_path, (PnlExportFile.PNL_EVENTS, PnlExportFile.LOT_DISPOSALS),
+            filter_query=query,
+        )
+        _, (disposal,) = files[PnlExportFile.PNL_EVENTS]
+        _, lots = files[PnlExportFile.LOT_DISPOSALS]
+        basis = (0 if sell_out else 100) + 80
+        if missing_fee:
+            basis += max(0, (105 if corrected else 100) - int(gross))
+        elif corrected:
+            basis += 40
+        assert disposal['cost_basis_usd'] == str(basis)
+        assert {row['basis_status'] for row in [disposal, *lots]} == {
+            '' if corrected else 'provisional_pool',
+        }
+
+
+@pytest.mark.parametrize('recent_purchase', [False, True])
+def test_canada_mixed_exit_without_deposit(
+        database: DBHandler,
+        tmp_path: Path,
+        recent_purchase: bool,
+) -> None:
+    """Untracked principal increases closing holdings, but only the reward is a purchase."""
+    _setup_eth2_validator(database)
+    add_nontaxable_receive_rule(database)
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    second = Timestamp(FEB_15_2024 - (1 if recent_purchase else 35) * DAY)
+    withdrawal = Timestamp(FEB_15_2024 + DAY)
+    _, _, sale, receipt, final = _run_usd_cost_basis(
+        database=database,
+        events=[
+            make_evm_event(JAN_01_2024, HistoryEventType.RECEIVE, '5'),
+            make_evm_event(second, HistoryEventType.RECEIVE, '5'),
+            make_evm_event(FEB_15_2024, HistoryEventType.SPEND, '10'),
+            EthWithdrawalEvent(
+                validator_index=42, timestamp=TimestampMS(withdrawal * 1000),
+                amount=FVal('32.5'), withdrawal_address=TEST_ADDR1, is_exit=True,
+            ),
+            make_evm_event(JUN_01_2024, HistoryEventType.SPEND, '32.5'),
+        ],
+        price_map={
+            (A_ETH, JAN_01_2024): 10, (A_ETH, second): 10, (A_ETH, FEB_15_2024): 6,
+            (A_ETH, withdrawal): 8, (A_ETH, JUN_01_2024): 14,
+        },
+        method=CostBasisMethod.CANADA,
+        eth_staking_taxable_after_withdrawal_enabled=False,
+    )
+    acquisitions = PnlExportFile.ACQUISITIONS_AND_TRANSFERS
+    files = _export_and_parse(database, tmp_path, [PnlExportFile.PNL_EVENTS, acquisitions])
+    first, last = files[PnlExportFile.PNL_EVENTS][1]
+    denied = 22 if recent_purchase else 2
+    _assert_subset(first, {
+        'event_id': str(sale), 'superficial_loss_usd': str(denied),
+        'total_pnl_usd': str(denied - 40),
+    })
+    assert last['event_id'] == str(final)
+    assert FVal(last['cost_basis_usd']).is_close(4 + denied, max_diff='1e-70')
+    principal, reward = [
+        row for row in files[acquisitions][1]
+        if row['event_id'] == str(receipt) and row['direction'] == 'receive'
+    ]
+    _assert_subset(principal, {'amount': '32', 'total_basis_usd': '0'})
+    _assert_subset(reward, {
+        'amount': '0.5', 'basis_per_unit_usd': str(8 + 2 * denied),
+        'total_basis_usd': str(4 + denied),
+    })
+
+
+@pytest.mark.parametrize('before_sale', [True, False])
+def test_canada_priced_redemption_with_interest(
+        database: DBHandler,
+        tmp_path: Path,
+        before_sale: bool,
+) -> None:
+    """Aave returns the original 10 units and adds just one unit of income and replacement."""
+    add_nontaxable_receive_rule(database)
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    sale = Timestamp(FEB_15_2024 + (DAY if before_sale else -DAY))
+    prices = {
+        (A_ETH, JAN_01_2024): 10, (A_ETH, JAN_10_2024): 10,
+        (A_ETH, FEB_15_2024): 8, (A_ETH, sale): 6, (A_ETH, JUN_01_2024): 14,
+    }
+    with patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', 1):
+        _, _, receipt = _run_usd_cost_basis(database, [
+            make_evm_event(JAN_01_2024, HistoryEventType.RECEIVE, '20'),
+            make_evm_event(
+                JAN_10_2024, HistoryEventType.DEPOSIT, '10',
+                HistoryEventSubType.DEPOSIT_FOR_WRAPPED, counterparty=CPT_AAVE_V2,
+            ),
+            make_evm_event(
+                FEB_15_2024, HistoryEventType.WITHDRAWAL, '11',
+                HistoryEventSubType.REDEEM_WRAPPED, counterparty=CPT_AAVE_V2,
+            ),
+        ], prices, method=CostBasisMethod.CANADA)
+        first, final = run_cost_basis(database, [
+            make_evm_event(sale, HistoryEventType.SPEND, '10'),
+            make_evm_event(JUN_01_2024, HistoryEventType.SPEND, '11'),
+        ], prices)
+    acquisitions = PnlExportFile.ACQUISITIONS_AND_TRANSFERS
+    files = _export_and_parse(database, tmp_path, [PnlExportFile.PNL_EVENTS, acquisitions])
+    pnl = {row['event_id']: row for row in files[PnlExportFile.PNL_EVENTS][1]}
+    assert pnl[str(receipt)]['total_pnl_usd'] == '8'
+    unit_cost = FVal(208) / 21 if before_sale else FVal(10)
+    denied = unit_cost - 6  # One of the ten sold units is replaced.
+    assert FVal(pnl[str(first)]['total_pnl_usd']).is_close(-9 * denied, max_diff='1e-70')
+    assert FVal(pnl[str(final)]['cost_basis_usd']).is_close(
+        208 - 10 * unit_cost + denied, max_diff='1e-70',
+    )
+    principal = [r for r in files[acquisitions][1] if r['event_id'] == str(receipt)]
+    assert {row['amount'] for row in principal} == {'10'}
+    # A pending loss is added when the wallet receives the principal.
+    assert {row['direction']: row['total_basis_usd'] for row in principal} == {
+        'spend': '100', 'receive': '100' if before_sale else '104',
+    }
+
+
 def test_acb_method_and_taxfree_split(
         database: DBHandler,
         tmp_path: Path,
@@ -2343,7 +3503,7 @@ def test_provisional_swap_basis(
     _, (lot,) = parsed[PnlExportFile.LOT_DISPOSALS]
     assert disposal['event_id'] == lot['disposal_event_id'] == str(sale)
     assert disposal['total_pnl_usd'] == lot['total_pnl_usd'] == gain
-    pooled = method == CostBasisMethod.ACB
+    pooled = method.uses_average_cost
     status = 'provisional_pool' if pooled else 'provisional'
     assert disposal['basis_status'] == lot['basis_status'] == (status if provisional else '')
     assert disposal['unpriced_basis_amount'] == ('1' if provisional and not pooled else '')

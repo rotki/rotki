@@ -53,13 +53,21 @@ const france = computed<boolean>(() => get(method) === CostBasisMethod.FRANCE);
         v-if="!france"
         #subtitle
       >
-        {{ t('accounting_settings.trade.descriptions.tax_free') }}
+        {{ method === CostBasisMethod.CANADA
+          ? t('account_settings.cost_basis_method_settings.canada.holding_period')
+          : t('accounting_settings.trade.descriptions.tax_free') }}
       </template>
       <p
         v-if="france"
         class="text-sm py-1.5"
       >
         {{ t('account_settings.cost_basis_method_settings.fixed.holding_period') }}
+      </p>
+      <p
+        v-else-if="method === CostBasisMethod.CANADA"
+        class="py-2 text-sm text-rui-text-secondary"
+      >
+        {{ t('account_settings.cost_basis_method_settings.canada.inactive') }}
       </p>
       <p
         v-else-if="holdingPeriodEnabled"
@@ -71,13 +79,13 @@ const france = computed<boolean>(() => get(method) === CostBasisMethod.FRANCE);
     </SettingsItem>
     <SettingsItem setting-key="holdingPeriodEnabled">
       <template
-        v-if="!france"
+        v-if="!france && method !== CostBasisMethod.CANADA"
         #subtitle
       >
         {{ t('accounting_settings.trade.holding_period.description') }}
       </template>
       <p
-        v-if="france"
+        v-if="france || method === CostBasisMethod.CANADA"
         class="text-sm text-rui-text-secondary"
       >
         {{ t('accounting_settings.trade.holding_period.inactive') }}

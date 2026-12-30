@@ -1763,7 +1763,7 @@ Getting or modifying settings
    :resjson object evm_indexers_order: Mapping of EVM chain names to the ordered list of indexers to query per chain. Example: ``{"ethereum": ["etherscan", "blockscout", "routescan"]}``.
    :resjson list default_evm_indexer_order: Default order to use for chains where no specific indexer order has been given.
    :resjson int ssf_graph_multiplier: A multiplier to the snapshot saving frequency for zero amount graphs. Originally 0 by default. If set it denotes the multiplier of the snapshot saving frequency at which to insert 0 save balances for a graph between two saved values.
-   :resjson string cost_basis_method: Selects ``fifo`` (default), ``lifo``, ``hifo``, ``acb`` or ``france``. See `French portfolio cost basis`_.
+   :resjson string cost_basis_method: Selects ``fifo`` (default), ``lifo``, ``hifo``, ``acb`` ``canada`` or ``france``. See `Canadian adjusted cost base`_ and `French portfolio cost basis`_.
    :resjson boolean wallet_based_cost_tracking: Set through the settings endpoint. History-based accounting pools wallet and exchange holdings by asset by default (false). When true, disposals use the lots of the originating account. Matched transfers carry acquisition dates and costs. Changing the setting invalidates the full cost basis history.
    :resjson string lp_profit_calculation_method: Set through the settings endpoint. The default ``value`` compares withdrawals in the main currency with the entry value attributable to the burned shares. ``token`` compares quantities of matching, non-rebasing assets. ``hybrid`` chooses one method per exit using the comparability rule under Liquidity pools.
    :resjson bool have_premium: Whether the user has an active premium subscription. Read only.
@@ -1828,6 +1828,7 @@ Getting or modifying settings
    :reqjson bool[optional] premium_should_sync: A boolean denoting whether premium users database should be synced from/to the server
    :reqjson bool[optional] include_crypto2crypto: A boolean denoting whether crypto to crypto trades should be counted.
    :reqjson int[optional] ui_floating_precision: The number of decimals points to be shown for floating point numbers in the UI. Can be between 0 and 8.
+   :reqjson string[optional] cost_basis_method: One of ``fifo``, ``lifo``, ``hifo``, ``acb`` and ``canada``. Changing the method rebuilds the materialized cost basis and checkpoints.
    :reqjson bool[optional] holding_period_enabled: Enable the short-term and long-term breakdown. The tax-free period must be off. Send ``taxfree_after_period`` set to ``-1`` in the same request to turn it off.
    :reqjson int[optional] holding_period_length: Whole number from 1 through 36500. Changing this value affects reports without recalculating cost basis.
    :reqjson string[optional] holding_period_unit: Choose ``days``, ``months`` or ``years``.
@@ -14472,6 +14473,7 @@ PnL report summary of history events
    :resjson string profit_currency: The identifier of the asset that the amounts are in.
    :resjson string method: The cost basis method that is currently set.
    :resjson object totals: The totals of all matching events. ``taxable_pnl`` is the sum of ``disposals_taxable_pnl``, ``income_taxable_pnl`` (which includes staking rewards) and ``fees_taxable_pnl``. ``num_unpriced_events`` counts the events whose PnL is unknown because they have no price. ``lots_consumed_count`` is how many lots the disposals consumed and ``taxfree_lots_count`` how many of those were held for longer than the tax free period.
+   :resjson string totals.superficial_loss: Present when Canadian disposals deferred a positive loss. This amount is already included in taxable PnL. The same field appears on affected breakdown rows. Replacement acquisitions do not count a second time.
    :resjson object insights: ``top_gainer`` and ``largest_loss`` are the assets with the highest profit and the biggest loss, or null if no asset made a profit or a loss. ``net_fee_pnl`` is the total PnL of the fee category.
    :resjson object breakdowns: The totals split ``by_category``, ``by_asset``, ``by_location``, ``by_account`` and ``by_month``. ``key`` is one of ``"disposal"``, ``"staking_reward"``, ``"income"`` and ``"fee"``, an asset identifier, a location, or a UTC month such as ``"2023-05"``. ``realized_pnl`` is the taxable PnL. Assets and locations are ordered by the size of their total PnL, whether profit or loss, and months by date.
 
@@ -14490,7 +14492,7 @@ PnL report summary of history events
       includes all three holding period settings when enabled.
 
       The ``by_account`` section in both the response and summary CSV groups realized events by location and account. Its key is the JSON pair ``[location, location_label]``. Each account in the response includes ``assets`` ordered by descending cost basis. Each asset has an identifier, the quantity disposed of in asset units (excluding income and expense-only entries), proceeds, cost basis removed and total PnL in the report currency. The ``unpriced`` flag marks incomplete pricing. Use ``event_asset`` and ``event_location_label`` to filter history events. They contain the original values shared by the contributing events or null if no single value applies. The account is where the event occurred, including when a global lot originated elsewhere.
-   :resjson object settings: The current value of each setting that the cost basis depends on. ``taxfree_after_period`` is in seconds, or null if disabled.
+   :resjson object settings: The effective settings used to calculate the report. ``taxfree_after_period`` is in seconds, or null if disabled. With ``canada``, ``wallet_based_cost_tracking`` is false and ``taxfree_after_period`` is null regardless of stored preferences.
    :resjson list applied_rules: The accounting rules that the matching events resolved to, those with the most events first. ``scope`` is ``"default"``, ``"protocol"`` for a rule of a specific counterparty, or ``"event_override"`` for a rule set on specific events, in which case ``event_ids`` lists those that matched. ``matched_events`` is how many events the rule applied to and ``pnl_impact`` their total PnL.
    :resjson bool rules_attribution_complete: False if part of the requested period is waiting to be processed, in which case ``applied_rules``, ``unruled_event_groups`` and ``unruled_events_count`` only cover the events before it.
    :resjson int unruled_events_count: The number of matching events that affect lots and have no accounting rule.
@@ -14536,6 +14538,13 @@ Export the PnL report of history events
 
    :reqjson string[optional] directory_path: An existing directory to write the files to. If missing the response is the file to download.
 
+   With ``canada``, the PnL events, lot disposals and summary CSVs also include a
+   ``superficial_loss_<currency>`` column showing the loss deferred on the matching disposals.
+   Lot rows split this amount proportionally. Taxable PnL already reflects the deferral.
+   Acquisitions and transfers CSV values include any loss added to replacement units.
+   When a single receipt includes taxable income and an acquisition, the income retains
+   its market value and the acquisition row includes the carried loss.
+
    When the holding period split is enabled, ``lot_disposals.csv`` adds ``holding_period``.
    ``pnl_events.csv`` adds ``short_term_gain_{ccy}``, ``long_term_gain_{ccy}`` and
    ``unclassified_gain_{ccy}`` with signed gains before expense deductions. An empty
@@ -14544,8 +14553,9 @@ Export the PnL report of history events
 
    The CSV files for PnL events and lot disposals include a ``basis_status`` column. A numeric
    gain can depend on an acquisition whose price is still missing, even before the selected period.
-   This includes missing prices for a swap or a fee included in the acquisition cost. If the fee
-   is expensed separately, its missing price does not mark the acquired asset's cost as provisional.
+   This includes missing prices for a swap or a fee included in the acquisition cost.
+   Under ``canada``, a missing sale price or selling fee can also change the loss carried
+   into a later disposal. A separately expensed fee does not affect the acquired asset's cost.
    An empty cell means no such dependency was identified. Check ``tax_status`` and the report's
    data issues separately for unpriced disposals and missing acquisitions.
 
@@ -14587,6 +14597,91 @@ Export the PnL report of history events
    :statuscode 401: No user is currently logged in.
    :statuscode 409: The cost basis is waiting to be processed. The files could not be written.
    :statuscode 500: Internal rotki error.
+
+
+Canadian adjusted cost base
+============================
+
+Set ``cost_basis_method`` to ``canada`` for a single taxpayer's taxable capital property.
+It averages the cost of each identical asset across tracked wallets, exchanges,
+directly owned validators and interchangeable principal held at protocols. Each
+custodian's quantities and original lots remain traceable. ExtraFi reserve claims
+and pending EigenLayer withdrawal requests retain separate bases until returned.
+Moving units between accounts can restore holdings without counting as a purchase.
+For a withdrawal of staked principal plus a reward, only the reward is a new acquisition.
+
+Under the default rules, matched WETH and Aave V2 redemptions carry the principal's
+cost. Aave V2 tracks principal by wallet and reserve. When one wallet supplies
+for another, a matching aToken mint from the zero address identifies the
+beneficiary. Repeated equal quantities match in order when the payer,
+beneficiary and reserve are the same. Intervening receipts keep their own
+cost. If a mint needs the basis of a later payment, only the mint moves
+in the replay. Conflicting assignments or a debit of the same aToken in
+between, even from another wallet, raise an incomplete swap issue for the
+affected legs. Separately priced mints keep their original order.
+If the mint is missing,
+``aave-v2:claim`` holds the supplied asset's cost until the aToken is identified or
+the principal is withdrawn. Only interest on a known supply counts as a new
+acquisition. An owned transfer carries the recorded principal. The receiving wallet
+recognizes any unrecorded interest on redemption. Selling more aTokens than a wallet
+holds raises a missing cost basis issue on the sale, even if another wallet holds
+enough units. A unique Ethereum gateway withdrawal can pay another tracked wallet,
+even alongside other returns. Equal withdrawals through one gateway require
+a unique adjacent burn and payout for each wallet. The burn wallet supplies
+the principal. Conflicting reserves and ambiguous redemptions raise an
+incomplete swap issue. An equivalent
+basis transfer rule on a withdrawal still carries principal. Other protocol and
+event rules can price a pair separately without changing the quantities held.
+
+An unpriced liquidity pool distribution can affect the average cost of a later
+disposal even after the 30-day replacement window. At the same timestamp, the
+order in which the events are processed determines which receipts precede a sale.
+The report remains provisional until the missing quote is resolved. A later
+receipt can also affect an earlier loss if it could increase the replacement
+quantity within the window.
+
+When several assets are exchanged for pool shares under a basis transfer,
+fully covered deposits with positive costs use those costs as allocation weights.
+An uncovered or zero-cost deposit requires market values for the allocation.
+If a quote is missing, the omitted shares do not increase closing holdings.
+Filling that quote can change average cost but cannot supply missing acquisition
+history. The transferred shares do not count as a new purchase.
+
+Asset mappings, accounting rules, fee settings and the profit currency still apply.
+Select CAD for amounts in Canadian dollars. Wallet separation, the tax-free period
+and the short-term and long-term gain split remain saved for other methods and are
+inactive in Canadian reports. Ordinary ``acb`` does not apply the superficial loss rule.
+
+A partial sale of the initial purchase alone has no replacement. For each eligible
+priced capital loss ``L``, rotki defers ``L * min(S, P, B) / S``, where
+
+- ``S`` is the quantity sold,
+- ``P`` is the quantity acquired from 30 calendar days before through 30 days after
+  the sale, including both endpoints and the sale date, and
+- ``B`` is the quantity held at the end of day 30, including older units.
+
+Dates use ``America/Toronto``, including daylight saving time. Timestamps outside
+the supported calendar range use UTC days. The deferred amount increases the cost of
+the remaining pool or, if the sale emptied it, the cost of the first replacement.
+Subsequent sales use that adjusted cost. For example, selling 20 of 50
+units at a loss of CAD 80 and reacquiring 15 leaves 45 units. CAD 60 of the loss
+is deferred and CAD 20 is recognized.
+
+The calculation uses the history currently in the profile, including events outside
+the report period. Sync through the last day of the window before relying on a sale.
+Later additions, edits and deletions can invalidate earlier sales. Affiliated persons,
+rights to acquire, registered accounts and business inventory require separate review.
+An unpriced stream can leave a disposal unpriced. A missing pool quote can also
+affect an earlier loss, even when the pool transaction is outside the report period.
+
+References include the `Income Tax Act <https://laws.justice.gc.ca/eng/acts/i-3.3/FullText.html>`_
+(sections 40, 47, 53 and 54), the CRA's `Capital Gains guide <https://www.canada.ca/en/revenue-agency/services/forms-publications/publications/t4037/capital-gains.html>`_,
+`IT-456R, paragraph 12 <https://www.canada.ca/en/revenue-agency/services/forms-publications/publications/it456r/archived-capital-property-some-adjustments-cost-base.html>`_
+and technical interpretations `9203795 <https://taxinterpretations.com/cra/severed-letters/9203795>`_,
+`2002-0133535 <https://taxinterpretations.com/cra/severed-letters/2002-0133535>`_,
+`2004-0073011E5 <https://taxinterpretations.com/cra/severed-letters/2004-0073011e5>`_,
+`2005-0150811E5 <https://taxinterpretations.com/cra/severed-letters/2005-0150811e5>`_
+and `2023-0972451E5 <https://taxinterpretations.com/cra/severed-letters/2023-0972451e5>`_.
 
 
 Cost basis of history events
@@ -14668,7 +14763,8 @@ Cost basis of history events
    :resjson string location: The location of the bucket. ``location_label``, ``protocol`` and ``asset`` are the rest of it. ``location_label`` and ``protocol`` can be null.
    :resjson string method: The cost basis method the entry was computed with.
    :resjson list[string] lot_ids: Receive only. The lots that the event added to the bucket. A lot is named after the identifier of the history event that acquired it and keeps that name when it moves to another bucket, so for a transfer these are the lots carried over.
-   :resjson string basis_per_unit: Receive only. The basis of each unit received, in the profit currency.
+   :resjson string basis_per_unit: Receive only. The original basis of each unit received, in the profit currency, before any Canadian superficial loss adjustment.
+   :resjson string superficial_loss: Optional for ``canada``. On a loss sale this is the nonnegative amount deferred, already included in ``realized_pnl``. On a replacement receipt after a sell-out this is the total added to the receipt's cost. Its adjusted total is ``amount * basis_per_unit + superficial_loss``.
    :resjson string basis_source: Receive only. Where the basis comes from: ``"event_amount"`` for what was paid according to the events themselves, ``"price_oracle"`` for the market price, ``"transfer_in"`` for lots carried over from another bucket, ``"zero_cost"`` if acquired at no cost or no price was found, and ``"free_acquisition"`` when the receipt is known to add no acquisition cost.
    :resjson list lots: Spend only. The lots consumed, in the order of the cost basis method. ``amount`` is what was taken from the lot, ``basis_per_unit`` its basis, which for the average cost basis method is the average of the bucket, and ``taxable`` is false if the lot was held for longer than the tax free period. ``acquired_at`` is when the lot was acquired in seconds, and ``acquisition`` the history event that acquired it, or null if that event does not exist anymore.
    :resjson string proceeds: Spend only. What the amount spent was worth, in the profit currency. Null if it is not known, as for a move between two buckets of the user or an unpriced spend.
@@ -16477,7 +16573,11 @@ Data Issues
     and ``fallback_basis`` (``"0"``).
   * ``missing_price``: Priced cost-basis event whose asset lacked a historical price. Payload
     includes ``group_identifier``, ``to_asset``, ``amount``, and ``direction`` (``receive``,
-    ``spend``, ``fee``, or ``swap``).
+    ``spend``, ``fee``, or ``swap``). Under ``canada``, an unresolved pool distribution
+    can also include ``pool_receipts``, a mapping from affected asset identifiers to
+    ``purchase`` or ``transfer``. Only a purchase can increase the quantity acquired.
+    ``pool_receipt_order`` maps those identifiers to the position of the first affected
+    receipt among skipped receipts at that timestamp, starting at 1.
   * ``negative_balance``: Derived bucket balance went negative at a history event.
   * ``rebasing_token``: Rebasing token bucket requiring historical balance reprocessing.
   * ``unmatched_bridge``: Bridge transaction leg with no matched counterpart.

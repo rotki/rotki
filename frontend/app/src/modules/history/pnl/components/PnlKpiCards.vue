@@ -170,6 +170,17 @@ const showOpenIssuesTotal = computed<boolean>(() => get(openDataIssuesTotal) > g
             :currency="profitCurrency"
           />
         </span>
+        <span
+          v-if="totals.superficialLoss?.gt(0)"
+          class="inline-flex max-w-full flex-wrap items-center gap-x-1"
+          data-testid="pnl-kpi-superficial-loss"
+        >
+          {{ t('cost_basis_overlay.superficial_loss') }}
+          <FiatDisplay
+            :value="totals.superficialLoss"
+            :currency="profitCurrency"
+          />
+        </span>
       </div>
     </div>
 

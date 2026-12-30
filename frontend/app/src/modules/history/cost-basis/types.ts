@@ -7,7 +7,7 @@ export const CostBasisDirection = {
   SPEND: 'spend',
 } as const;
 
-/** The cost basis method whose spends share one average basis rather than matching single lots. */
+/** The standard average cost basis method. */
 export const AVERAGE_COST_BASIS_METHOD = 'acb';
 
 const CostBasisBucket = z.object({
@@ -16,6 +16,8 @@ const CostBasisBucket = z.object({
   locationLabel: z.string().nullable(),
   method: z.string(),
   protocol: z.string().nullable(),
+  /** Canadian loss deferred on a sale or added to a replacement acquisition. */
+  superficialLoss: NumericString.optional(),
 });
 
 /** The history event that acquired a lot. Its timestamp is in milliseconds. */

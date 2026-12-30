@@ -263,6 +263,7 @@ def run_history(
         # A pooled basis cannot be attributed to individual inventory lots.
         trace_lots = report['method'] not in (
             CostBasisMethod.ACB.serialize(), CostBasisMethod.FRANCE.serialize(),
+            CostBasisMethod.CANADA.serialize(),
         )
         missing_receipts, shared_ids = _unpriced_receipts(cursor) if trace_lots else ({}, set())
         ambiguous: dict[tuple[int, str, int], None] = {}

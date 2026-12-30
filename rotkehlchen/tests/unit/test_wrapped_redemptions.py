@@ -30,7 +30,7 @@ from rotkehlchen.tests.unit.test_cost_basis_materialization import (
 from rotkehlchen.tests.utils.cost_basis_report import run_cost_basis
 from rotkehlchen.tests.utils.ethereum import TEST_ADDR2
 from rotkehlchen.tests.utils.factories import make_evm_tx_hash
-from rotkehlchen.types import ChainID, deserialize_evm_tx_hash
+from rotkehlchen.types import ChainID, CostBasisMethod, deserialize_evm_tx_hash
 
 if TYPE_CHECKING:
     from rotkehlchen.db.dbhandler import DBHandler
@@ -81,10 +81,11 @@ def _round_trip(protocol: str) -> list[EvmEvent]:
     ]
 
 
+@pytest.mark.parametrize('method', [CostBasisMethod.FIFO, CostBasisMethod.CANADA])
 @pytest.mark.parametrize('case', [
     'quoted', 'unquoted', 'override', 'reward', 'second payout', 'YT', 'LP', 'SY', 'unverified',
 ])
-def test_pendle_principal_return(database: DBHandler, case: str) -> None:
+def test_pendle_principal_return(database: DBHandler, case: str, method: CostBasisMethod) -> None:
     """Replay test_return_pt's Ethereum exit between a simulated acquisition and disposal."""
     _default_rules(database, CPT_PENDLE)  # Generic return (v2) and redemption (v10).
     symbol = {
@@ -131,7 +132,7 @@ def test_pendle_principal_return(database: DBHandler, case: str) -> None:
     }
     ids = run_cost_basis(
         database, events, price_map=prices, main_currency=A_EUR, taxfree_after_period=10,
-        auto_create_profit_events=False,
+        auto_create_profit_events=False, method=method,
     )
     if case == 'override':
         _add_rule(
@@ -149,10 +150,16 @@ def test_pendle_principal_return(database: DBHandler, case: str) -> None:
     assert rows[ids[4]][0] == 'transfer_in'
     assert _spend_row(database, str(ids[3]))[1:] == (0, 3000, 0)
     lots, pnl, removed, remaining = _spend_row(database, str(ids[-1]))
-    assert lots == [(str(ids[0]), FVal(payout))]
-    assert pnl == remaining == 0
+    assert remaining == 0
     assert removed.is_close(3000)
-    assert FVal(rows[ids[-1]][2]).is_close(FVal(payout) * 3000 - 3000)
+    gain = FVal(payout) * 3000 - 3000
+    if method == CostBasisMethod.CANADA:
+        assert pnl.is_close(gain)
+        assert FVal(rows[ids[-1]][2]) == 0
+    else:
+        assert lots == [(str(ids[0]), FVal(payout))]
+        assert pnl == 0
+        assert FVal(rows[ids[-1]][2]).is_close(gain)
 
 
 @pytest.mark.parametrize('protocol', [

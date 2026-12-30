@@ -170,7 +170,9 @@ _SOLANA_ENTRY_TYPES: Final = frozenset({
 _FORMULA_PREFIXES: Final = ('=', '+', '-', '@', '\t', '\r', '\n')
 _FORMULA_TRIGGER_CHARS: Final = ('=', '+', '-', '@')
 _SAFE_FILENAME_RE: Final = re.compile(r'[^a-z0-9_-]+')
-_ACB_METHOD: Final = CostBasisMethod.ACB.serialize()
+_AVERAGE_COST_METHODS: Final = frozenset(
+    method.serialize() for method in CostBasisMethod if method.uses_average_cost
+)
 _FRANCE_METHOD: Final = CostBasisMethod.FRANCE.serialize()
 _NARROW_ISSUE_EVENT_ID_LIMIT: Final = 500
 _CATEGORY_LABELS: Final[dict[str, str]] = {
@@ -443,6 +445,7 @@ class _ExportContext:
     lot_acquisitions: Mapping[str, _LotAcquisitionInfo]
     open_event_issues: Mapping[int, str]
     unpriced_basis: UnpricedBasis
+    canada: bool = False
     holding_period: HoldingPeriod | None = None
     raw_symbol_cache: dict[str, str] = field(default_factory=dict)
     symbol_cache: dict[str, str] = field(default_factory=dict)
@@ -454,6 +457,10 @@ class _ExportContext:
     sanitized_cache: dict[str, str] = field(default_factory=dict)
     rule_cache: dict[int, tuple[RuleInformation | None, bool]] = field(default_factory=dict)
 
+    def superficial_loss_column(self, amount: FVal | str) -> tuple[str, ...]:
+        """Only Canadian reports extend the existing CSV layouts."""
+        return (str(amount),) if self.canada else ()
+
     def disposal_basis(
             self,
             row: CostBasisEventRow,
@@ -462,7 +469,7 @@ class _ExportContext:
         """Return status, attributable units and original acquisition IDs for numeric PnL."""
         if row.event_identifier in self.unpriced_basis.pooled_spends:
             return 'provisional_pool', '', ''
-        if row.method == _ACB_METHOD or len(self.unpriced_basis.lots) == 0:
+        if row.method in _AVERAGE_COST_METHODS or len(self.unpriced_basis.lots) == 0:
             return '', '', ''
 
         amount = ZERO
@@ -483,7 +490,7 @@ class _ExportContext:
         return 'provisional', str(amount), ids
 
     def lot_basis_status(self, row: CostBasisEventRow, lot_id: str) -> str:
-        if row.method == _ACB_METHOD:
+        if row.method in _AVERAGE_COST_METHODS:
             return (
                 'provisional_pool' if row.event_identifier in self.unpriced_basis.pooled_spends
                 else ''
@@ -870,6 +877,7 @@ def _iter_pnl_events_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
                 if counts_basis and not is_receive and realized_val is not None
                 else ('', '', '')
             ),
+            *ctx.superficial_loss_column(ZERO if is_receive else row.superficial_loss),
             *term_gains,
         )
 
@@ -930,7 +938,7 @@ def _iter_lot_disposals_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
         event_proceeds = FVal(row.proceeds)
         event_realized_pnl = FVal(row.realized_pnl)
         event_taxfree_pnl = ZERO if row.taxfree_pnl is None else FVal(row.taxfree_pnl)
-        pooled = row.method in (_ACB_METHOD, _FRANCE_METHOD)
+        pooled = row.method in _AVERAGE_COST_METHODS or row.method == _FRANCE_METHOD
         event_basis = ZERO if row.basis_removed is None else FVal(row.basis_removed)
 
         entries = disposal_entries(
@@ -963,7 +971,7 @@ def _iter_lot_disposals_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
             portfolio=row.method == _FRANCE_METHOD,
         )
         last_idx = len(entries) - 1
-        allocated_taxable_pnl = allocated_taxfree_pnl = ZERO
+        allocated_taxable_pnl = allocated_taxfree_pnl = allocated_loss = ZERO
         for idx, (entry, (lot_proceeds, lot_cost_basis)) in enumerate(
             zip(entries, allocated, strict=True),
         ):
@@ -1021,6 +1029,14 @@ def _iter_lot_disposals_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
                 )
 
             lot_expense = lot_proceeds if count_entire_amount_spend else ZERO
+            lot_loss = ZERO
+            if row.superficial_loss > ZERO:
+                lot_loss = (
+                    row.superficial_loss - allocated_loss if idx == last_idx and exact_coverage
+                    else row.superficial_loss * lot_amount / disposal_amount
+                )
+                allocated_loss += lot_loss
+
             if idx == last_idx and exact_coverage:
                 lot_taxable_pnl = event_realized_pnl - allocated_taxable_pnl
                 lot_taxfree_pnl = event_taxfree_pnl - allocated_taxfree_pnl
@@ -1040,6 +1056,9 @@ def _iter_lot_disposals_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
                     lot_taxable_pnl, lot_taxfree_pnl = lot_total_pnl, ZERO
                 else:
                     lot_taxable_pnl, lot_taxfree_pnl = ZERO, lot_total_pnl
+            if lot_loss > ZERO and not (idx == last_idx and exact_coverage):
+                lot_taxable_pnl += lot_loss
+                lot_total_pnl += lot_loss
             allocated_taxable_pnl += lot_taxable_pnl
             allocated_taxfree_pnl += lot_taxfree_pnl
 
@@ -1057,6 +1076,7 @@ def _iter_lot_disposals_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
                 lot_tax_status,
                 row.method,
                 '' if lot is None else ctx.lot_basis_status(row, str(lot['lot_id'])),
+                *ctx.superficial_loss_column(lot_loss),
                 *((ctx.holding_period.classify(lot, row.timestamp_ms).value,)
                   if ctx.holding_period else ()),
             )
@@ -1098,6 +1118,7 @@ def _iter_summary_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
                 str(item['realized_pnl']),
                 str(item['taxfree_pnl']),
                 str(item['total_pnl']),
+                *ctx.superficial_loss_column(item.get('superficial_loss', '0')),
             )
 
     totals = ctx.summary['totals']
@@ -1113,6 +1134,7 @@ def _iter_summary_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
             str(totals['taxable_pnl']),
             str(totals['taxfree_pnl']),
             str(totals['total_pnl']),
+            *ctx.superficial_loss_column(totals.get('superficial_loss', '0')),
         )
 
 
@@ -1255,7 +1277,9 @@ def _iter_acquisitions_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
                         else AcquisitionMovementType.ACQUISITION
                     ),
                     amount=bd.principal_amount,
-                    total_basis=bd.principal_basis,
+                    # The income row keeps its market value. Attribute the pool's
+                    # carried cost once to the acquisition portion of this receipt.
+                    total_basis=bd.principal_basis + row.superficial_loss,
                     lot_ids=bd.principal_lot_ids or (str(row.event_identifier),),
                     basis_source=(
                         BasisSource.TRANSFER_IN.value if bd.principal_lot_ids
@@ -1305,12 +1329,17 @@ def _iter_acquisitions_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
             )
             rule_info, rule_ignored = ctx.resolve_rule(row)
             leading, middle, trailing = ctx.common_event_parts(row, amount=bd.reward_amount)
+            unit_basis = bd.reward_basis_per_unit
+            reward_total = bd.reward_amount * unit_basis
+            if row.superficial_loss > ZERO:
+                reward_total += row.superficial_loss
+                unit_basis = reward_total / bd.reward_amount
             yield (
                 *leading,
                 AcquisitionMovementType.ACQUISITION.value,
                 *middle,
-                str(bd.reward_basis_per_unit),
-                str(bd.reward_amount * bd.reward_basis_per_unit),
+                str(unit_basis),
+                str(reward_total),
                 row.basis_source or '',
                 str(row.event_identifier),
                 resolve_effective_rule_label(row, rule_info, rule_ignored=rule_ignored),
@@ -1402,6 +1431,10 @@ def _iter_acquisitions_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
                     else str(row.pool_basis) if row.pool_basis is not None
                     else str(effective_amount * basis_unit)
                 )
+                if row.superficial_loss > ZERO:
+                    adjusted = FVal(total_basis_str) + row.superficial_loss
+                    total_basis_str = str(adjusted)
+                    basis_unit_str = str(adjusted / effective_amount)
             basis_source = row.basis_source or ''
             lot_ids = row.lot_created_id or ''
             movement_type = (
@@ -1665,6 +1698,10 @@ def _load_export_rows(
 
 def _write_csv_file(file_kind: PnlExportFile, ctx: _ExportContext, stream: TextIO) -> None:
     header_templates, rows_fn = _CSV_SPEC[file_kind]
+    if ctx.canada and file_kind in (
+        PnlExportFile.PNL_EVENTS, PnlExportFile.LOT_DISPOSALS, PnlExportFile.SUMMARY,
+    ):
+        header_templates = (*header_templates, 'superficial_loss_{ccy}')
     if ctx.holding_period:
         if file_kind == PnlExportFile.LOT_DISPOSALS:
             header_templates = (*header_templates, 'holding_period')
@@ -1837,6 +1874,7 @@ def export_pnl_report(
         lot_acquisitions=lot_acquisitions,
         open_event_issues=open_event_issues,
         unpriced_basis=unpriced_basis,
+        canada=settings.cost_basis_method == CostBasisMethod.CANADA,
         holding_period=HoldingPeriod.from_settings(settings),
     )
     bundle_name = _make_export_bundle_name(filter_query=filter_query, ccy=ccy, method=method)

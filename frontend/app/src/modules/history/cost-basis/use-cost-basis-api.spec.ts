@@ -62,6 +62,21 @@ describe('useCostBasisApi', () => {
     expect(sale.realizedPnl).toBeNull();
   });
 
+  it('should parse a Canadian basis adjustment without rounding it', async () => {
+    server.use(http.post(`${backendUrl}/api/1/history/events/cost_basis`, () => HttpResponse.json({
+      message: '',
+      result: {
+        entries: {
+          12: [{ ...bucket, basis_per_unit: '10', basis_source: 'event_amount', direction: 'receive', lot_ids: ['12'], method: 'canada', superficial_loss: '0.1234567890123456789' }],
+        },
+        method: 'canada',
+        stale: [],
+      },
+    })));
+    const result = await useCostBasisApi().fetchEventsCostBasis([12]);
+    expect(result.entries['12'][0].superficialLoss?.toString()).toBe('0.1234567890123456789');
+  });
+
   it('should send the event identifiers and parse both directions with decimal amounts', async () => {
     let capturedBody: DefaultBodyType = null;
     server.use(http.post(`${backendUrl}/api/1/history/events/cost_basis`, async ({ request }) => {

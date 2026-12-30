@@ -4,6 +4,8 @@ from dataclasses import dataclass, field
 from typing import Final, TypedDict
 
 _MAX_AFFECTED_EVENT_IDS: Final = 100
+# ACB snapshots use negated SQLite row IDs. Shared price groups live below that range.
+_FIRST_PRICE_GROUP: Final = -(1 << 63)
 
 
 class MissingPriceImpact(TypedDict):
@@ -23,10 +25,50 @@ class PnlPriceDependencies:
     unpriced_event_ids: set[int] = field(default_factory=set)
     basis_spend_ids: set[int] = field(default_factory=set)
     transferred_principal_ids: set[int] = field(default_factory=set)
+    deferred_sales: set[int] = field(default_factory=set)
     lot_consumers: defaultdict[int, set[int]] = field(default_factory=lambda: defaultdict(set))
     price_consumers: defaultdict[int, set[int]] = field(default_factory=lambda: defaultdict(set))
     _pool_impacts: dict[int, tuple[int, list[int]]] = field(default_factory=dict)
     _pool_spends: dict[int, tuple[int, list[int]]] | None = None
+    _deferred_impacts: dict[int, tuple[int, list[int]]] = field(default_factory=dict)
+    _next_price_group: int = _FIRST_PRICE_GROUP
+
+    def share_price_consumers(self, consumers: set[int], following: int | None) -> int:
+        """Store a group of consumers once, including any later groups it can reach."""
+        node = self._next_price_group
+        self._next_price_group -= 1
+        self.lot_consumers[node].update(consumers)
+        if following is not None:
+            self.lot_consumers[node].add(following)
+        return node
+
+    def _index_price_groups(self) -> None:
+        """Reuse the count and preview of later sales for each earlier pool quote.
+
+        Groups are created newest first. A transfer or deferred sale can branch into
+        another pool, so it and all preceding groups need the general dependency walk.
+        """
+        tails: dict[int, set[int]] = {}
+        for node in range(_FIRST_PRICE_GROUP, self._next_price_group, -1):
+            targets = self.lot_consumers[node]
+            if (following := min(targets)) <= _FIRST_PRICE_GROUP:
+                if (seen := tails.pop(following, None)) is None:
+                    continue
+                preview = self._pool_impacts[following][1].copy()
+            else:
+                seen = set()
+                preview = []
+            for spend in targets:
+                if spend <= _FIRST_PRICE_GROUP:
+                    continue
+                if self.lot_consumers.get(spend):
+                    break
+                if spend in self.basis_spend_ids and spend not in seen:
+                    seen.add(spend)
+                    preview.append(spend)
+            else:
+                tails[node] = seen
+                self._pool_impacts[node] = len(seen), sorted(preview)[:_MAX_AFFECTED_EVENT_IDS]
 
     def _index_pool_spends(self) -> dict[int, tuple[int, list[int]]]:
         """Index ACB pools without transfers in one pass, newest spend first.
@@ -37,7 +79,7 @@ class PnlPriceDependencies:
         """
         snapshots: dict[int, tuple[int, list[int]]] = {}
         tails: dict[int, tuple[list[int], set[int]]] = {}
-        for node in sorted(key for key in self.lot_consumers if key < 0):
+        for node in sorted(key for key in self.lot_consumers if _FIRST_PRICE_GROUP < key < 0):
             targets = self.lot_consumers[node]
             spend = max(targets)
             if self.lot_consumers.get(spend):
@@ -57,36 +99,90 @@ class PnlPriceDependencies:
 
         return snapshots
 
+    def _walk_lots(self, event_id: int, pending: set[int]) -> set[int]:
+        """Find all downstream consumers, including links outside the report period."""
+        visited = {event_id}
+        while pending:
+            current = pending.pop()
+            if current in visited:
+                continue
+            visited.add(current)
+            pending.update(self.lot_consumers.get(current, ()))
+        visited.remove(event_id)
+        return visited
+
+    def _report_spends(self, consumers: set[int]) -> tuple[int, list[int]]:
+        affected = consumers & self.basis_spend_ids
+        return len(affected), sorted(affected)[:_MAX_AFFECTED_EVENT_IDS]
+
+    def _deferred_impact(self, event_id: int) -> tuple[int, list[int]] | None:
+        """Share the downstream count and preview along Canadian sale/repurchase chains.
+
+        Walk a branching tail once, then extend the result for each preceding sale. A
+        cycle back to a sale in the chain needs the general walk to avoid double counting.
+        """
+        path: dict[int, None] = {}
+        node = event_id
+        while (result := self._deferred_impacts.get(node)) is None:
+            if not (consumers := self.lot_consumers.get(node)):
+                result = 0, []
+                break
+            if node in path:
+                return None
+            if len(consumers) > 1:
+                reachable = self._walk_lots(node, consumers.copy())
+                if not reachable.isdisjoint(path):
+                    return None
+                result = self._report_spends(reachable)
+                break
+            path[node] = None
+            node = next(iter(consumers))
+
+        count, ids = result
+        for parent in reversed(path):
+            if node in self.basis_spend_ids:
+                count += 1
+                ids = sorted([*ids, node])[:_MAX_AFFECTED_EVENT_IDS]
+            if parent in self.deferred_sales:
+                self._deferred_impacts[parent] = count, ids
+            node = parent
+        return count, ids
+
     def _affected_spends(self, event_id: int) -> tuple[int, list[int]]:
         """Return a count and bounded preview. Receipts in one ACB pool can share both."""
         pending = set(self.price_consumers.get(event_id, ()))
         # A validator exit may realize a loss and move principal under the same ID.
         # The price of the loss does not change the principal's carried basis.
         if event_id not in self.transferred_principal_ids:
+            if len(pending) == 0 and event_id in self.deferred_sales and (
+                deferred := self._deferred_impact(event_id)
+            ) is not None:
+                return deferred
             pending.update(self.lot_consumers.get(event_id, ()))
+            # A capitalized fee feeds its sale through a price edge. Include that sale
+            # in the preview, but keep the general walk if a cycle can count the fee itself.
+            if (
+                len(pending) == 1 and (sale := next(iter(pending))) in self.deferred_sales and
+                event_id not in self.basis_spend_ids and
+                (deferred := self._deferred_impact(sale)) is not None
+            ):
+                if sale not in self.basis_spend_ids:
+                    return deferred
+                count, ids = deferred
+                return count + 1, sorted([*ids, sale])[:_MAX_AFFECTED_EVENT_IDS]
         if len(pending) == 1 and (node := next(iter(pending))) < 0:
             pool = node
-            if (cached := self._pool_impacts.get(pool)) is not None:
-                return cached
             if self._pool_spends is None:
                 self._pool_spends = self._index_pool_spends()
+                self._index_price_groups()
+            if (cached := self._pool_impacts.get(pool)) is not None:
+                return cached
             if (snapshot := self._pool_spends.get(pool)) is not None:
                 count, ids = snapshot
                 return count, sorted(ids[max(0, count - _MAX_AFFECTED_EVENT_IDS):count])
         else:
             pool = None
-        visited = {event_id}
-        affected = set()
-        while pending:
-            current = pending.pop()
-            if current in visited:
-                continue
-            visited.add(current)
-            if current in self.basis_spend_ids:
-                affected.add(current)
-            pending.update(self.lot_consumers.get(current, ()))
-
-        result = len(affected), sorted(affected)[:_MAX_AFFECTED_EVENT_IDS]
+        result = self._report_spends(self._walk_lots(event_id, pending))
         if pool is not None:
             self._pool_impacts[pool] = result
         return result

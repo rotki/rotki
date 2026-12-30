@@ -1167,6 +1167,10 @@ class MatchedTransferState:
                     if out_id not in self._event_positions
                 ), start=ZERO)
 
+    def is_pooled(self, match: AssetMovementMatch) -> bool:
+        """Whether the movement keeps the asset in its original pool while in transit."""
+        return match.match_key in self._pooled_matches
+
     def get_match(self, event_id: int) -> AssetMovementMatch | None:
         return None if event_id in self._overridden_exchanges else self._matches.get(event_id)
 
@@ -1782,7 +1786,7 @@ class MatchedTransferState:
             else move_amount
         )
         acb_sources = self._host.lots.acb_sources(transit)
-        pooled = match.match_key in self._pooled_matches
+        pooled = self.is_pooled(match)
         fee_drained_pool = False
         if pooled:
             lots = self._host.lots
