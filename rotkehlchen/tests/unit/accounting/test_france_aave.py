@@ -150,20 +150,20 @@ def test_french_taxable_return(
         )
         run_cost_basis(database, price_map=prices)
     rows = query_events_cost_basis(database, [receipt, sale])['entries']
+    report = query_realized_pnl(database, HistoryEventFilterQuery.make(), None)
     if burned != amount:
         assert str(receipt) not in rows
-        assert 'incomplete_swap' in query_realized_pnl(
-            database, HistoryEventFilterQuery.make(), None,
-        )['report_readiness']['open_issues_by_kind']
-        return
-    assert query_realized_pnl(database, HistoryEventFilterQuery.make(
-        identifiers=[receipt],
-    ), None)['total_realized_pnl'] == income
-    assert FVal(rows[str(sale)][0]['basis_removed']) == 100 + FVal(income)
-    assert FVal(rows[str(sale)][0]['realized_pnl']) == 100 - FVal(income)
-    report = query_realized_pnl(database, HistoryEventFilterQuery.make(), None)
-    assert report['total_realized_pnl'] == '100'
-    assert report['report_readiness']['ready'] is True
+        assert 'incomplete_swap' in report['report_readiness']['open_issues_by_kind']
+        assert rows[str(sale)][0]['portfolio_value'] == '400'
+        assert rows[str(sale)][0]['basis_removed'] == '50'
+    else:
+        assert query_realized_pnl(database, HistoryEventFilterQuery.make(
+            identifiers=[receipt],
+        ), None)['total_realized_pnl'] == income
+        assert FVal(rows[str(sale)][0]['basis_removed']) == 100 + FVal(income)
+        assert FVal(rows[str(sale)][0]['realized_pnl']) == 100 - FVal(income)
+        assert report['total_realized_pnl'] == '100'
+        assert report['report_readiness']['ready'] is True
     export = export_pnl_report(
         database=database,
         filter_query=HistoryEventFilterQuery.make(),
@@ -176,7 +176,9 @@ def test_french_taxable_return(
             amounts = [
                 row['amount'] for row in csv.DictReader(file) if row['event_id'] == str(receipt)
             ]
-        if path.name.startswith('pnl_events'):
+        if burned != amount:
+            assert amounts == []
+        elif path.name.startswith('pnl_events'):
             assert amounts == ([] if amount == '1' else ['0.0001'])
         else:
             assert amounts == ['1']

@@ -112,6 +112,7 @@ from rotkehlchen.accounting.cost_basis.uniswap import (
 from rotkehlchen.accounting.cost_basis.wrapped import (
     SHARE_PROTOCOLS,
     allows_share_transfer,
+    allows_wrapped_receipt,
     carries_basis,
     is_legacy_withdrawal,
     is_one_to_one_wrapper,
@@ -311,6 +312,7 @@ class _SwapBasis(NamedTuple):
     out_event_id: int | None
     dependency_event_ids: tuple[int, ...] = ()
     pool_basis: FVal | None = None
+    reward_rate: FVal | None = None
 
 
 class _SwapSpend(NamedTuple):
@@ -892,17 +894,28 @@ class _CostBasisPass:
         if (
             operation.protocol == CPT_CURVE and operation.operation_type == 'exit' and
             len(operation.out_events) == 1 and operation.in_events and
-            isinstance(burn := operation.out_events[0], EvmEvent) and all(
+            isinstance(burn := operation.out_events[0], EvmEvent)
+        ):
+            if all(
                 isinstance(receipt, EvmEvent) and
                 is_redemption_pair(burn, receipt, self.receipt_tokens) and
                 self._carry_conversion(burn, receipt)
                 for receipt in operation.in_events
-            )
-        ):
-            return BaseEventSettings(
-                taxable=False, count_entire_amount_spend=False, count_cost_basis_pnl=False,
-                accounting_treatment=TxAccountingTreatment.BASIS_TRANSFER,
-            )
+            ):
+                return BaseEventSettings(
+                    taxable=False, count_entire_amount_spend=False, count_cost_basis_pnl=False,
+                    accounting_treatment=TxAccountingTreatment.BASIS_TRANSFER,
+                )
+            # Falling back to a transfer on the burn alone would override a taxable payout.
+            if (
+                (rule := self.rules.get(burn)) is not None and
+                rule.accounting_treatment == TxAccountingTreatment.BASIS_TRANSFER and any(
+                    isinstance(receipt, EvmEvent) and
+                    not allows_wrapped_receipt(self.rules, receipt)
+                    for receipt in operation.in_events
+                )
+            ):
+                return None
 
         legs = operation.out_events or operation.in_events
         for event in sorted(legs, key=_canonical_leg):
@@ -1795,16 +1808,23 @@ class _CostBasisPass:
                 *missing_fee_ids,
             )
 
+        taxable = is_taxable and (in_is_fiat or self.settings.include_crypto2crypto)
         self._swap_basis[in_event.identifier] = _SwapBasis(
             rate=in_rate,
             source=source,
             out_event_id=out_event.identifier,
             dependency_event_ids=in_dependencies,
             pool_basis=base_total + total_fees if french_buy else None,
+            # The receipt includes any capitalized fees. Only the gross one-to-one
+            # exchange rate measures the value of the newly earned units.
+            reward_rate=(
+                out_rate if taxable and priced and out_event.identifier in self.claims.exchanges
+                else None
+            ),
         )
         self._swap_proceeds[out_event.identifier] = _SwapSpend(
             rate=out_rate if priced and (not french_sale or len(missing_fee_ids) == 0) else None,
-            counts_cost_basis=is_taxable and (in_is_fiat or self.settings.include_crypto2crypto),
+            counts_cost_basis=taxable,
             count_entire_amount_spend=False,
             dependency_event_ids=tuple(fee_dependencies) if in_is_fiat else (),
             pool_proceeds=base_total - total_fees if french_sale else None,
@@ -2910,22 +2930,25 @@ class _CostBasisPass:
         if is_stale:
             if swap_basis is None and basis_source == BasisSource.ZERO_COST:
                 self.record_missing_price(event=event, bucket=bucket, direction='receive')
+            income_rate = basis
             if interest is not None:
+                reward_rate = basis if swap_basis is None else swap_basis.reward_rate
                 if interest == ZERO:
                     taxable = False  # Known principal alone is never withdrawal income.
-                elif swap_basis is None and (
-                    rule is None or
+                elif reward_rate is not None and (
+                    rule is None or rule.taxable or
                     rule.accounting_treatment == TxAccountingTreatment.BASIS_TRANSFER or
                     is_legacy_withdrawal(self.rules, event)
                 ):
                     taxable = True
+                    income_rate = reward_rate
             income = (
                 interest if interest is not None and (taxable or self.france is not None)
                 else event.amount
             )
             realized_pnl, taxfree_pnl = self.compute_receive_pnl(
                 amount=income,
-                basis=basis,
+                basis=income_rate,
                 basis_source=basis_source,
                 is_taxable=taxable,
             )
@@ -2940,11 +2963,11 @@ class _CostBasisPass:
                 taxfree_pnl=taxfree_pnl,
                 is_taxable=taxable,
                 eth2_receive_breakdown=Eth2ReceiveBreakdown(
-                    principal_amount=(principal := event.amount - income),
-                    principal_basis=principal * basis,
+                    principal_amount=event.amount - income,
+                    principal_basis=event.amount * basis - income * income_rate,
                     principal_lot_ids=(),
                     reward_amount=income,
-                    reward_basis_per_unit=basis,
+                    reward_basis_per_unit=income_rate,
                 ) if ZERO < income < event.amount else None,
                 basis_dependency_event_ids=() if swap_basis is None else swap_basis.dependency_event_ids,  # noqa: E501
                 swap_out_event_id=None if swap_basis is None else swap_basis.out_event_id,
@@ -4637,17 +4660,31 @@ def _detect_incomplete_swaps(
             # A missing mint must not consume an unrelated same-transaction receive.
             reserved_ids.update(implicit)
             cost_basis_pass.reserved_leg_ids.update(implicit)
-            for deposit in group_events:
-                if deposit.identifier in implicit:
-                    cost_basis_pass.index_standalone_claim(deposit)
+        blocked_deposits: set[int] = set()
+        for deposit in group_events:
+            if (
+                deposit.event_subtype != HistoryEventSubType.DEPOSIT_FOR_WRAPPED or
+                deposit.identifier is None or not isinstance(deposit, EvmEvent)
+            ):
+                continue
+            if deposit.identifier in implicit:
+                cost_basis_pass.index_standalone_claim(deposit)
+            elif (
+                (rule := rules.get(deposit)) is not None and
+                rule.accounting_treatment == TxAccountingTreatment.BASIS_TRANSFER and
+                not allows_share_transfer(rules, deposit)
+            ):
+                blocked_deposits.add(deposit.identifier)
+
         for mint in group_events:
             if (
                 mint.identifier is not None and
                 (deposit_id := tokens.supply_mints.get(mint.identifier)) is not None and
-                isinstance(mint, EvmEvent) and
-                (mint.event_subtype == HistoryEventSubType.RECEIVE_WRAPPED or
-                 rules.has_event_override(mint.identifier)) and
-                not allows_share_transfer(rules, mint)
+                isinstance(mint, EvmEvent) and (deposit_id in blocked_deposits or (
+                    (mint.event_subtype == HistoryEventSubType.RECEIVE_WRAPPED or
+                     rules.has_event_override(mint.identifier)) and
+                    not allows_share_transfer(rules, mint)
+                ))
             ):
                 reserved_ids.update((deposit_id, mint.identifier))
                 cost_basis_pass.reserved_leg_ids.update((deposit_id, mint.identifier))

@@ -158,6 +158,13 @@ def is_legacy_withdrawal(rules: CostBasisRules, event: HistoryBaseEntry) -> bool
     )
 
 
+def allows_wrapped_receipt(rules: CostBasisRules, event: EvmEvent) -> bool:
+    """A transfer on the burn can also cover a withdrawal under the old generic rule."""
+    return allows_share_transfer(rules, event) or (
+        event.event_type == HistoryEventType.WITHDRAWAL and is_legacy_withdrawal(rules, event)
+    )
+
+
 def carries_basis(
         rules: CostBasisRules,
         outgoing: EvmEvent,
@@ -172,9 +179,7 @@ def carries_basis(
         outgoing_rule is not None and
         outgoing_rule.accounting_treatment == TxAccountingTreatment.BASIS_TRANSFER
     ):
-        return allows_share_transfer(rules, incoming) or (
-            outgoing.event_type == HistoryEventType.SPEND and is_legacy_withdrawal(rules, incoming)
-        )
+        return allows_wrapped_receipt(rules, incoming)
 
     return (
         outgoing_rule is not None and incoming.event_type == HistoryEventType.WITHDRAWAL and

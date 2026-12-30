@@ -4,17 +4,20 @@ from unittest.mock import patch
 
 import pytest
 
+from rotkehlchen.accounting.cost_basis.pnl import query_realized_pnl
 from rotkehlchen.accounting.cost_basis.rules import CostBasisRules
 from rotkehlchen.assets.asset import Asset, UnderlyingToken
 from rotkehlchen.assets.receipt_tokens import BALANCE_ACCRUING_PROTOCOLS
 from rotkehlchen.assets.utils import get_or_create_evm_token
-from rotkehlchen.chain.evm.accounting.structures import TxAccountingTreatment
+from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAccountingTreatment
 from rotkehlchen.chain.evm.constants import ZERO_ADDRESS
 from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V2
 from rotkehlchen.chain.evm.decoding.curve.constants import CPT_CURVE
 from rotkehlchen.chain.evm.decoding.weth.constants import CPT_WETH
 from rotkehlchen.constants import ONE
 from rotkehlchen.constants.assets import A_3CRV, A_DAI, A_ETH, A_EUR, A_STETH, A_USDC, A_WETH
+from rotkehlchen.db.accounting_rules import DBAccountingRules
+from rotkehlchen.db.filtering import HistoryEventFilterQuery
 from rotkehlchen.db.updates import RotkiDataUpdater
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.data_issues.constants import IssueKind
@@ -217,8 +220,19 @@ def test_conflicting_conversion(
 
 @pytest.mark.usefixtures('published_rules')
 @pytest.mark.parametrize('method', list(CostBasisMethod))
-def test_curve_conversion(database: DBHandler, method: CostBasisMethod) -> None:
-    """An equivalent rule on one payout preserves the original lot across both outputs."""
+@pytest.mark.parametrize('transfer_burn', [False, True])
+def test_curve_conversion(
+        database: DBHandler,
+        method: CostBasisMethod,
+        transfer_burn: bool,
+) -> None:
+    """Carry both payouts only while every effective rule allows the transfer."""
+    if transfer_burn:
+        DBAccountingRules(database).add_accounting_rule(
+            event_type=HistoryEventType.SPEND, event_subtype=HistoryEventSubType.RETURN_WRAPPED,
+            counterparty=CPT_CURVE, links={}, force_update=True,
+            rule=BaseEventSettings(False, False, False, TxAccountingTreatment.BASIS_TRANSFER),
+        )
     tx = make_evm_tx_hash()
     prices = {(A_DAI, MARCH): 2, (A_USDC, MARCH): 2}
     _, purchase, _, dai, usdc = run_cost_basis(database, [
@@ -242,6 +256,13 @@ def test_curve_conversion(database: DBHandler, method: CostBasisMethod) -> None:
     assert _rows(database) == expected
     rows = _rows_by_id(database, 'lot_created_id, basis_source, basis_per_unit')
     assert rows[dai] == rows[usdc] == (str(purchase), 'transfer_in', '1')
+
+    add_accounting_rule(
+        database, HistoryEventType.WITHDRAWAL, HistoryEventSubType.REDEEM_WRAPPED, CPT_CURVE,
+        taxable=True, count_cost_basis_pnl=False, event_ids=[dai],
+    )
+    run_cost_basis(database, price_map=prices)
+    assert _rows_by_id(database, 'realized_pnl')[dai] == ('200',)
 
 
 @pytest.mark.usefixtures('published_rules')
@@ -371,3 +392,65 @@ def test_supply_without_underlying(
         AUGUST, spend=(token, '1'), receive=(A_EUR, '200'),
     ), prices)
     assert _spend_row(database, str(sale))[1] == 100
+
+
+@pytest.mark.usefixtures('published_rules')
+@pytest.mark.parametrize('method', list(CostBasisMethod))
+@pytest.mark.parametrize('protocol', [CPT_WETH, CPT_AAVE_V2])
+def test_taxable_supply_override(
+        database: DBHandler,
+        method: CostBasisMethod,
+        protocol: str,
+) -> None:
+    """A taxable payment takes precedence over its retained transfer treatment."""
+    cash, token = (A_ETH, A_WETH) if protocol == CPT_WETH else (A_WETH, AWETH)
+    prices = {(cash, MARCH): 125, (token, MARCH): 125}
+    _, _, deposit, mint = run_cost_basis(database, [
+        *make_swap_events(JANUARY, spend=(A_EUR, '100'), receive=(cash, '1')),
+        *reserve_events(MARCH, supply=True, asset=cash, token_asset=token, protocol=protocol),
+    ], prices, method=method, main_currency=A_EUR)
+    add_accounting_rule(
+        database, HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED, protocol,
+        taxable=True, count_cost_basis_pnl=True, event_ids=[deposit],
+        accounting_treatment=TxAccountingTreatment.BASIS_TRANSFER,
+    )
+    run_cost_basis(database, price_map=prices)
+    assert _spend_row(database, str(deposit))[1] == 25
+    assert _rows_by_id(database, 'basis_per_unit')[mint] == ('125',)
+
+
+@pytest.mark.usefixtures('published_rules')
+@pytest.mark.parametrize('method', list(CostBasisMethod))
+@pytest.mark.parametrize('fee', [False, True])
+def test_taxable_redemption_swap(database: DBHandler, method: CostBasisMethod, fee: bool) -> None:
+    """A taxable principal swap must still realize the interest exactly once."""
+    prices = {(A_WETH, MARCH): 125, (AWETH, MARCH): 125}
+    redemption = reserve_events(MARCH, supply=False, amount='1.2')
+    if fee:
+        redemption.append(make_evm_event(
+            MARCH, HistoryEventType.SPEND, '6', HistoryEventSubType.FEE, asset=A_EUR,
+            tx_ref=redemption[0].tx_ref, sequence_index=2,
+        ))
+    run_cost_basis(
+        database, [
+            *make_swap_events(JANUARY, spend=(A_EUR, '100'), receive=(A_WETH, '1')),
+            *reserve_events(FEBRUARY, supply=True),
+        ], method=method, main_currency=A_EUR,
+        include_crypto2crypto=True, include_fees_in_cost_basis=True,
+    )
+    burn, receipt, *_ = run_cost_basis(database, redemption, prices)
+    add_accounting_rule(
+        database, HistoryEventType.SPEND, HistoryEventSubType.RETURN_WRAPPED, CPT_AAVE_V2,
+        taxable=True, count_cost_basis_pnl=True, event_ids=[burn],
+        accounting_treatment=TxAccountingTreatment.SWAP,
+    )
+    sale, _ = run_cost_basis(database, make_swap_events(
+        AUGUST, spend=(A_WETH, '1.2'), receive=(A_EUR, '200'),
+    ), prices)
+    rows = _rows_by_id(database, 'realized_pnl')
+    assert FVal(rows[receipt][0]) == 25
+    deferred = method == CostBasisMethod.FRANCE
+    assert FVal(rows[burn][0]) == (0 if deferred else 25)
+    assert FVal(rows[sale][0]) == (75 if deferred else 44 if fee else 50)
+    report = query_realized_pnl(database, HistoryEventFilterQuery.make(), None)
+    assert FVal(report['total_realized_pnl']) == (94 if fee and not deferred else 100)

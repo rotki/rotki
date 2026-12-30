@@ -98,6 +98,7 @@ def test_french_paired_redemption(
     rows = query_events_cost_basis(database, [receipt, sale])['entries']
     if burned != returned:
         assert str(receipt) not in rows
+        assert rows[str(sale)][0]['basis_removed'] is None
         assert 'incomplete_swap' in query_realized_pnl(
             database, HistoryEventFilterQuery.make(), None,
         )['report_readiness']['open_issues_by_kind']
