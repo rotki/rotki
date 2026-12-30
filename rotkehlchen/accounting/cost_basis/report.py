@@ -24,6 +24,7 @@ from rotkehlchen.accounting.cost_basis.disposals import (
 from rotkehlchen.accounting.cost_basis.france import trace_portfolio_prices
 from rotkehlchen.accounting.cost_basis.lots import (
     ACB_INHERITED_RECEIPTS,
+    ACB_POOL_DEPLETED,
     ACB_POOL_DEPLETED_SQL,
     ACB_POOL_RESET,
     ACB_SOURCE_EVENT_IDS,
@@ -66,9 +67,20 @@ from rotkehlchen.accounting.cost_basis.pools import (
     pool_filter,
     pool_key_for,
 )
-from rotkehlchen.accounting.cost_basis.price_impact import PnlPriceDependencies
+from rotkehlchen.accounting.cost_basis.price_impact import PnlPriceDependencies, SharedPrice
 from rotkehlchen.accounting.cost_basis.rules import CostBasisRules
 from rotkehlchen.accounting.cost_basis.swap_lookahead import event_buckets
+from rotkehlchen.accounting.cost_basis.uk import (
+    UK_DAY_SOURCES,
+    UK_MATCH,
+    UK_POOLED_AMOUNT,
+    UK_TRANSFER_FEES,
+)
+from rotkehlchen.accounting.cost_basis.uk_prices import (
+    UK_PENDING_INPUTS,
+    UK_PENDING_PRICES,
+    pending_price_inputs,
+)
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.chain.ethereum.modules.eth2.constants import CPT_ETH2
 from rotkehlchen.chain.evm.accounting.structures import TxAccountingTreatment
@@ -284,6 +296,7 @@ class CostBasisEventRow(NamedTuple):
     pool_basis: FVal | None = None
     position_disposal_amount: FVal | None = None
     superficial_loss: FVal = ZERO
+    uk_pending_prices: tuple[int, ...] = ()
 
 
 def _extract_int_field(entry: Mapping[str, Any], key: str) -> int | None:
@@ -356,6 +369,7 @@ class _SpendMetadata(NamedTuple):
     eth2_principal: Eth2TransferSlice | None = None
     eth2_cleanup: Eth2TransferSlice | None = None
     position_disposal_amount: FVal | None = None
+    uk_pending_prices: tuple[int, ...] = ()
     superficial_loss: FVal = ZERO
 
 
@@ -378,14 +392,18 @@ def _parse_spend_lots(raw_json: str | None) -> _SpendMetadata:
     if (
         'lot_id' not in first and
         'uncovered_amount' not in first and
-        any(key in first for key in SPEND_METADATA_KEYS)
+        (UK_PENDING_INPUTS in first or any(key in first for key in SPEND_METADATA_KEYS))
     ):
         lots = lots[1:]
+    # A pending UK purchase has no receipt. The sale itself can also be entirely
+    # uncovered, in which case only this metadata survives and there is no lot.
+    pending_prices = tuple(first.get(UK_PENDING_PRICES, ()))
     return _SpendMetadata(
         lots=lots,
         payment_amount=_extract_fval_field(first, PREFORK_PAYMENT_AMOUNT),
         swap_out_event_id=_extract_int_field(first, SWAP_OUT_EVENT_ID),
         basis_dependency_event_ids=_spend_price_sources(first),
+        uk_pending_prices=pending_prices,
         counts_cost_basis=_extract_bool_field(first, COUNTS_COST_BASIS),
         counts_entire_amount_spend=_extract_bool_field(first, COUNTS_ENTIRE_AMOUNT_SPEND),
         basis_transfer_in_event_id=_extract_int_field(first, BASIS_TRANSFER_IN_EVENT_ID),
@@ -516,6 +534,7 @@ def iter_cost_basis_event_rows(
             lots_consumed = spend_meta.lots
             swap_out_event_id = spend_meta.swap_out_event_id
             basis_dependency_event_ids = spend_meta.basis_dependency_event_ids
+            uk_pending_prices = spend_meta.uk_pending_prices
             counts_cost_basis = spend_meta.counts_cost_basis
             counts_entire_amount_spend = spend_meta.counts_entire_amount_spend
             basis_transfer_in_event_id = spend_meta.basis_transfer_in_event_id
@@ -537,6 +556,7 @@ def iter_cost_basis_event_rows(
             eth2_cleanup = None
             position_disposal_amount = None
             basis_dependency_event_ids = recv_meta.basis_dependency_event_ids
+            uk_pending_prices = ()
             swap_out_event_id = recv_meta.swap_out_event_id
             acb_source_event_ids = recv_meta.acb_source_event_ids
             eth2_receive_breakdown = recv_meta.eth2_receive_breakdown
@@ -569,6 +589,7 @@ def iter_cost_basis_event_rows(
             extra_data=raw[24],
             notes=raw[25],
             basis_dependency_event_ids=basis_dependency_event_ids,
+            uk_pending_prices=uk_pending_prices,
             row_id=raw[26],
             swap_out_event_id=swap_out_event_id,
             counts_cost_basis=counts_cost_basis,
@@ -1012,6 +1033,7 @@ class _SummaryRow(NamedTuple):
     group_identifier: str = ''
     event_location_label: str | None = None
     superficial_loss: FVal = ZERO
+    uk_pending_prices: tuple[int, ...] = ()
 
 
 class _OpenIssueRow(NamedTuple):
@@ -1112,6 +1134,10 @@ class _IssueScope:
     acb_spends: defaultdict[Bucket, set[int]] = field(default_factory=lambda: defaultdict(set))
     acb_source_event_ids: set[int] = field(default_factory=set)
     pricing_dependency_event_ids: set[int] = field(default_factory=set)
+    uk_prices: defaultdict[int, set[int]] = field(default_factory=lambda: defaultdict(set))
+    uk_pending: defaultdict[tuple[int, str], set[int]] = field(
+        default_factory=lambda: defaultdict(set),
+    )
     price_dependencies: PnlPriceDependencies | None = None
     pool_prices: CanadianPoolPrices | None = None
 
@@ -1121,7 +1147,8 @@ class _IssueScope:
             self.consumed_lot_event_ids or
             self.acb_spends or
             self.acb_source_event_ids or
-            self.pricing_dependency_event_ids,
+            self.pricing_dependency_event_ids or
+            self.uk_prices or self.uk_pending,
         )
 
     def record_price_sources(self, event_id: int, sources: Sequence[int]) -> None:
@@ -1182,6 +1209,9 @@ class _IssueScope:
             is_acb: bool,
     ) -> None:
         metadata = parse_receive_metadata(lots_json)
+        if UK_DAY_SOURCES in metadata:
+            # Even a residual unit in Section 104 uses the common acquisition rate.
+            self.uk_prices.setdefault(event_id, set())
         self.record_receive_dependencies(
             event_id=event_id,
             basis_source=basis_source,
@@ -1208,6 +1238,7 @@ class _IssueScope:
             basis_dependency_event_ids: tuple[int, ...],
             acb_source_event_ids: tuple[int, ...] | None,
             french_portfolio: bool = False,
+            uk_pending_prices: tuple[int, ...] = (),
     ) -> None:
         """Record one materialized cost-basis row into active buckets, events, and lot lineage."""
         self.active_buckets.add(location, location_label, protocol, asset)
@@ -1218,9 +1249,13 @@ class _IssueScope:
             return
 
         if direction == CostBasisDirection.SPEND.value:
+            for anchor in uk_pending_prices:
+                self.uk_pending[anchor, asset].add(event_id)
             if basis_dependency_event_ids:
                 self.record_price_sources(event_id, basis_dependency_event_ids)
-            if is_acb and row_id > 0 and any('lot_id' in lot for lot in consumed_lots):
+            if is_acb and row_id > 0 and any(
+                'lot_id' in lot and not lot.get(UK_MATCH) for lot in consumed_lots
+            ):
                 sources = consumed_lots[0].get(ACB_SOURCE_EVENT_IDS, ())
                 if sources:
                     # An early receipt fixed part or all of this withdrawal's average.
@@ -1246,11 +1281,20 @@ class _IssueScope:
         for lot in consumed_lots:
             lot_id = lot.get('lot_id')
             if isinstance(lot_id, str) and lot_id.isascii() and lot_id.isdigit():
-                self.consumed_lot_event_ids.add(origin_id := int(lot_id))
+                origin_id = int(lot_id)
+                if lot.get(UK_MATCH):
+                    if fees := lot.get(UK_TRANSFER_FEES):
+                        self.record_acb_sources(event_id, fees)
+                    # An exit may also return principal. Only its reward price is matched.
+                    self.uk_prices[origin_id].add(event_id)
+                    continue
+                self.consumed_lot_event_ids.add(origin_id)
                 if (
                     self.price_dependencies is not None and
                     event_id in self.price_dependencies.basis_spend_ids and
-                    (not is_acb or entry_type == HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT) and
+                    (
+                        not is_acb or entry_type == HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT
+                    ) and
                     not lot.get('moved', False)
                 ):
                     self.price_dependencies.lot_consumers[origin_id].add(event_id)
@@ -1294,6 +1338,7 @@ def _iter_summary_rows(
                 r.eth2_cleanup is not None and r.eth2_cleanup.amount > ZERO,
                 r.position_disposal_amount, r.group_identifier, r.event_location_label,
                 r.superficial_loss,
+                r.uk_pending_prices,
             )
         return
 
@@ -1513,7 +1558,8 @@ def _acb_pool_query(
         method: CostBasisMethod,
 ) -> tuple[str, tuple[Any, ...]]:
     condition, bindings = (
-        owner_pool_filter(pool) if method == CostBasisMethod.CANADA else pool_filter(pool)
+        owner_pool_filter(pool) if method in (CostBasisMethod.CANADA, CostBasisMethod.UK)
+        else pool_filter(pool)
     )
     query = (
         'SELECT id, direction, event_identifier, lots_consumed_json, basis_source, timestamp, '
@@ -1588,6 +1634,11 @@ def _iter_acb_pool_receipts(
                         price_dependencies.lot_consumers[receipt].add(next_spend)
                     yield receipt, None, None
         elif next_spend is not None:
+            if (
+                method == CostBasisMethod.UK and lots_json and
+                parse_receive_metadata(lots_json).get(UK_POOLED_AMOUNT) == '0'
+            ):
+                continue
             if basis_source == BasisSource.TRANSFER_IN.value and lots_json:
                 metadata = parse_receive_metadata(lots_json)
                 if (
@@ -1600,6 +1651,42 @@ def _iter_acb_pool_receipts(
             if price_dependencies is not None:
                 price_dependencies.lot_consumers[event_id].add(next_spend)
             yield event_id, lots_json, basis_source
+
+
+def _load_uk_prices(cursor: DBCursor, scope: _IssueScope) -> None:
+    """Trace daily unit prices separately from carried lots on mixed receipts.
+
+    Each purchase points to the day's first receipt, which lists all the contributors.
+    Follow these links in batches and group their price impacts once, without walking
+    the principal's Section 104 history for a directly matched reward.
+    """
+    pending = set(scope.uk_prices)
+    seen: set[int] = set()
+    prices: defaultdict[int, SharedPrice] = defaultdict(SharedPrice)
+    while pending:
+        batch = pending
+        seen.update(batch)
+        pending = set()
+        for chunk, placeholders in get_query_chunks(data=sorted(batch)):
+            for event_id, lots_json in cursor.execute(
+                'SELECT event_identifier, lots_consumed_json FROM event_cost_basis '
+                f"WHERE direction='receive' AND event_identifier IN ({placeholders})",
+                chunk,
+            ):
+                metadata = parse_receive_metadata(lots_json)
+                sources = metadata.get(UK_DAY_SOURCES) or (event_id,)
+                pending.update(source for source in sources if source not in seen)
+                inputs = metadata.get(BASIS_DEPENDENCY_EVENT_IDS, ())
+                scope.pricing_dependency_event_ids.update(inputs)
+                if (dependencies := scope.price_dependencies) is not None:
+                    price = prices[sources[0]]
+                    price.consumers.update(scope.uk_prices.get(event_id, ()))
+                    if metadata.get(UK_POOLED_AMOUNT) != '0':
+                        price.consumers.update(dependencies.lot_consumers.get(event_id, ()))
+                    dependencies.shared_prices[event_id].add(price)
+                    for source in inputs:
+                        dependencies.shared_prices[source].add(price)
+    scope.pricing_dependency_event_ids.update(seen)
 
 
 def _load_lot_lineage(
@@ -1615,6 +1702,7 @@ def _load_lot_lineage(
         acb_source_event_ids=set(scope.acb_source_event_ids),
         pricing_dependency_event_ids=set(scope.pricing_dependency_event_ids),
         acb_spends=defaultdict(set, scope.acb_spends),
+        uk_prices=scope.uk_prices,
         price_dependencies=scope.price_dependencies,
         pool_prices=(
             CanadianPoolPrices(read_cursor)
@@ -1627,7 +1715,7 @@ def _load_lot_lineage(
     buckets = _BucketSet()
 
     pool_key = (
-        owner_pool if settings.cost_basis_method == CostBasisMethod.CANADA
+        owner_pool if settings.cost_basis_method in (CostBasisMethod.CANADA, CostBasisMethod.UK)
         else pool_key_for(settings.wallet_based_cost_tracking)
     )
     while pending.acb_spends or pending.consumed_lot_event_ids or pending.acb_source_event_ids:
@@ -1677,12 +1765,27 @@ def _load_lot_lineage(
                 if row_id in visited_acb_spends:
                     continue
 
-                # A reservation takes its average at the IN row, even in an OUT-only report.
-                if direction == CostBasisDirection.SPEND.value or (
-                    basis_source == BasisSource.TRANSFER_IN.value and
-                    event_id in parse_receive_metadata(lots_json).get(TRANSFER_ACB_SOURCE_EVENT_IDS, ())  # noqa: E501
-                ):
-                    pending.acb_spends[Bucket(location, label, protocol, asset)].add(row_id)
+                # Early reservations and fees that use the last Section 104 units
+                # take their average at the transfer receipt, even outside the report.
+                if direction != CostBasisDirection.SPEND.value:
+                    if basis_source != BasisSource.TRANSFER_IN.value:
+                        continue
+
+                    metadata = parse_receive_metadata(lots_json)
+                    if event_id not in metadata.get(TRANSFER_ACB_SOURCE_EVENT_IDS, ()) and not (
+                        settings.cost_basis_method == CostBasisMethod.UK and
+                        metadata.get(ACB_POOL_DEPLETED)
+                    ):
+                        continue
+                pending.acb_spends[Bucket(location, label, protocol, asset)].add(row_id)
+
+    if pending.uk_prices:
+        _load_uk_prices(read_cursor, pending)
+    for inputs, price in pending_price_inputs(read_cursor, scope.uk_pending):
+        pending.pricing_dependency_event_ids.update(inputs)
+        if scope.price_dependencies is not None:
+            for source in inputs:
+                scope.price_dependencies.shared_prices[source].add(price)
 
     if pending.pool_prices is not None:
         pending.pool_prices.link(pending.pricing_dependency_event_ids, pending.price_dependencies)
@@ -1757,6 +1860,16 @@ def query_unpriced_basis(
             ):
                 result.lots.add(created)
 
+    if unpriced_inputs and settings.cost_basis_method == CostBasisMethod.UK:
+        # A skipped pool purchase has no receipt or lot to trace from the sale.
+        groups: defaultdict[tuple[int, str], set[int]] = defaultdict(set)
+        for row in rows:
+            for anchor in row.uk_pending_prices:
+                groups[anchor, row.asset_id].add(row.event_identifier)
+        result.pooled_spends.update(SharedPrice.all_consumers(
+            price for inputs, price in pending_price_inputs(cursor, groups)
+            if not unpriced_inputs.isdisjoint(inputs)
+        ))
     if not settings.cost_basis_method.uses_average_cost or (
         len(result.lots) == 0 and not (
             settings.cost_basis_method == CostBasisMethod.CANADA and unpriced_inputs
@@ -1802,6 +1915,10 @@ def query_unpriced_basis(
         }
         for source in unpriced_inputs | affected:
             pending.update(dependencies.lot_consumers.get(source, ()))
+    if dependencies.shared_prices:
+        pending.update(SharedPrice.all_consumers(
+            price for source in pending for price in dependencies.shared_prices.get(source, ())
+        ))
     seen = set()
     while pending:
         source = pending.pop()
@@ -2199,6 +2316,7 @@ class _SummaryAggregator:
         has_eth2_principal_spend = row.has_eth2_principal_spend
         has_eth2_cleanup_spend = row.has_eth2_cleanup_spend
         position_disposal_amount = row.position_disposal_amount
+        uk_pending_prices = row.uk_pending_prices
         if row.direction == CostBasisDirection.SPEND.value:
             if isinstance(row.lots_consumed_or_json, list):
                 consumed_lots = row.lots_consumed_or_json
@@ -2212,6 +2330,7 @@ class _SummaryAggregator:
                 consumed_lots = spend_meta.lots
                 swap_out_event_id = spend_meta.swap_out_event_id
                 basis_dependency_event_ids = spend_meta.basis_dependency_event_ids
+                uk_pending_prices = spend_meta.uk_pending_prices
                 counts_cost_basis = spend_meta.counts_cost_basis
                 counts_entire_amount_spend = spend_meta.counts_entire_amount_spend
                 basis_transfer_in_event_id = spend_meta.basis_transfer_in_event_id
@@ -2248,6 +2367,7 @@ class _SummaryAggregator:
             consumed_lots=consumed_lots,
             basis_dependency_event_ids=basis_dependency_event_ids,
             acb_source_event_ids=acb_source_event_ids,
+            uk_pending_prices=uk_pending_prices,
         )
 
         is_paired_swap_fee = (
@@ -3020,12 +3140,14 @@ def query_pnl_report_open_issue_ids(
                 price_dependencies.unpriced_event_ids.add(event_id)
             consumed_lots: list[dict[str, Any]] = []
             basis_dependency_event_ids: tuple[int, ...] = ()
+            uk_pending_prices: tuple[int, ...] = ()
             acb_source_event_ids: tuple[int, ...] | None = None
             if direction == CostBasisDirection.SPEND.value:
                 if lots_consumed_json:
                     spend_meta = _parse_spend_lots(lots_consumed_json)
                     consumed_lots = spend_meta.lots
                     basis_dependency_event_ids = spend_meta.basis_dependency_event_ids
+                    uk_pending_prices = spend_meta.uk_pending_prices
                     if (
                         scope.price_dependencies is not None and is_pnl_event_row(is_taxable) and
                         spend_meta.counts_cost_basis is not False
@@ -3054,6 +3176,7 @@ def query_pnl_report_open_issue_ids(
                 consumed_lots=consumed_lots,
                 basis_dependency_event_ids=basis_dependency_event_ids,
                 acb_source_event_ids=acb_source_event_ids,
+                uk_pending_prices=uk_pending_prices,
             )
 
         matched_issue_ids, _ = _collect_open_data_issues(

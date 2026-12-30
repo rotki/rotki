@@ -434,7 +434,9 @@ def test_eigenpod_pending_requests(
             assert process_cost_basis(
                 database, database.msg_aggregator, on_checkpoint_restored=restored.append,
             )
-        assert restored == ([1720100200001] if start is not None else [])
+        assert restored == (
+            [1720100200001] if start is not None and method != CostBasisMethod.UK else []
+        )
         with database.conn.read_ctx() as cursor:
             # All requests have been paid, including the final one after a partial claim.
             checkpoint = cursor.execute(

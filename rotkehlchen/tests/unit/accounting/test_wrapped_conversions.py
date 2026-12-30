@@ -456,8 +456,9 @@ def test_taxable_redemption_swap(database: DBHandler, method: CostBasisMethod, f
     rows = _rows_by_id(database, 'realized_pnl')
     assert FVal(rows[receipt][0]) == 25
     deferred = method == CostBasisMethod.FRANCE
-    assert FVal(rows[burn][0]) == (0 if deferred else 25)
-    assert FVal(rows[sale][0]) == (75 if deferred else 44 if fee else 50)
+    disposal_fee = 3 if fee and method == CostBasisMethod.UK else 0
+    assert FVal(rows[burn][0]) == (0 if deferred else 25 - disposal_fee)
+    assert FVal(rows[sale][0]) == (75 if deferred else 44 + disposal_fee if fee else 50)
     report = query_realized_pnl(database, HistoryEventFilterQuery.make(), None)
     assert FVal(report['total_realized_pnl']) == (94 if fee and not deferred else 100)
 

@@ -686,13 +686,19 @@ def test_chained_streams(database: DBHandler) -> None:
 
 
 @pytest.mark.parametrize('arbitrum_one_accounts', [[TEST_ADDR2]])
-@pytest.mark.parametrize(('method', 'sold'), [
-    (CostBasisMethod.ACB, 5), (CostBasisMethod.CANADA, 5), (CostBasisMethod.CANADA, 15),
+@pytest.mark.parametrize(('method', 'sold', 'sale'), [
+    (CostBasisMethod.ACB, 5, 1700000011),
+    (CostBasisMethod.CANADA, 5, 1700000011),
+    (CostBasisMethod.CANADA, 15, 1700000011),
+    (CostBasisMethod.UK, 5, 1699999999),  # Sold before the stream enters the daily average.
+    (CostBasisMethod.UK, 5, 1700000011),
+    (CostBasisMethod.UK, 15, 1700000011),
 ])
 def test_unpriced_stream_average(
         database: DBHandler,
         method: CostBasisMethod,
         sold: int,
+        sale: int,
 ) -> None:
     """A missing quote affects even the oldest priced units sharing the same average."""
     token = _setup(database, synthetic=True)
@@ -702,32 +708,33 @@ def test_unpriced_stream_average(
         database.set_settings(cursor, ModifiableDBSettings(cost_basis_method=method))
         DBHistoryEvents(database).add_history_events(cursor, [start, stop])
         for at, kind, amount in (
-            (1699999999, HistoryEventType.RECEIVE, 5), (1700000011, HistoryEventType.SPEND, sold),
+            (1699999998, HistoryEventType.RECEIVE, 5), (sale, HistoryEventType.SPEND, sold),
         ):
             DBHistoryEvents(database).add_history_event(cursor, make_evm_event(
                 timestamp=Timestamp(at), event_type=kind, amount=str(amount),
                 location=LOCATION_ARBITRUM_ONE, location_label=TEST_ADDR2, asset=token,
             ))
     _index(database, TEST_ADDR2, [opening, closing])
-    prices = {1699999999: 15, 1700000011: 1}
+    prices = {1699999998: 15, sale: 1}
     _replay(database, prices=prices)
     remaining = list(_lots(database).values())
     assert remaining == ([(10, 50)] if sold == 5 else [])
-    pnl = _pnl(database, 1700000011, 1700000011)
+    pnl = _pnl(database, sale, sale)
     assert pnl['num_unpriced_events'] == 1
     assert pnl['total_realized_pnl'] == '0'
     assert not pnl['report_readiness']['ready']
     with database.conn.read_ctx() as cursor:
         realized, lots = cursor.execute(
             'SELECT realized_pnl, lots_consumed_json FROM event_cost_basis WHERE timestamp=?',
-            (1700000011000,),
+            (sale * 1000,),
         ).fetchone()
     assert realized is None
     assert 'superficial_loss' not in lots and 'loss_price_link' not in lots
     with database.user_write() as cursor:
-        mark_stale_from_ts(cursor, 1700000011000)
-    assert _replay(database, prices=prices)
-    assert _pnl(database, 1700000011, 1700000011) == pnl
+        mark_stale_from_ts(cursor, TimestampMS(sale * 1000))
+    # UK matching rewinds the whole day, including the opening acquisition.
+    assert bool(_replay(database, prices=prices)) is (method != CostBasisMethod.UK)
+    assert _pnl(database, sale, sale) == pnl
 
 
 @pytest.mark.parametrize('arbitrum_one_accounts', [[TEST_ADDR2]])

@@ -846,10 +846,12 @@ class CostBasisMethod(SerializableEnumNameMixin):
     ACB = auto()
     FRANCE = auto()
     CANADA = auto()
+    UK = auto()
 
     @property
     def uses_average_cost(self) -> bool:
-        return self in (CostBasisMethod.ACB, CostBasisMethod.CANADA)
+        """Whether the basis of remaining lots is averaged across the pool."""
+        return self in (CostBasisMethod.ACB, CostBasisMethod.CANADA, CostBasisMethod.UK)
 
 
 ADDRESSBOOK_BLOCKCHAIN_GROUP_PREFIX: Final = 'TYPE_'  # prefix used along the address chain type to mark in the DB that the address entry is valid for any blockchain  # noqa: E501

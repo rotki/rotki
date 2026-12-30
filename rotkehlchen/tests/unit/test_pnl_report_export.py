@@ -313,7 +313,9 @@ def test_french_export_missing_inventory(
     assert sum(FVal(lot['taxable_pnl_eur']) for lot in lots) == FVal(200)
 
 
-@pytest.mark.parametrize('method', [CostBasisMethod.FRANCE, CostBasisMethod.CANADA])
+@pytest.mark.parametrize('method', [
+    CostBasisMethod.FRANCE, CostBasisMethod.CANADA, CostBasisMethod.UK,
+])
 def test_method_preserves_holding_period(
         database: DBHandler,
         tmp_path: Path,
@@ -3502,6 +3504,8 @@ def test_provisional_swap_basis(
         return
     _, (lot,) = parsed[PnlExportFile.LOT_DISPOSALS]
     assert disposal['event_id'] == lot['disposal_event_id'] == str(sale)
+    if method == CostBasisMethod.UK and include_fees and fee_price:
+        gain = str(FVal(gain) + FVal(fee_price) / 2)  # Only half the fee goes to the acquisition.
     assert disposal['total_pnl_usd'] == lot['total_pnl_usd'] == gain
     pooled = method.uses_average_cost
     status = 'provisional_pool' if pooled else 'provisional'
@@ -5732,3 +5736,130 @@ def test_french_loan_principal_export(
     receipt, = (r for r in rows if r['event_id'] == str(draw))
     assert receipt['total_basis_eur'] == receipt['basis_per_unit_eur'] == '0'
     assert entries[str(draw)][0]['portfolio_cost_added'] == '0'
+
+
+@pytest.mark.parametrize('missing_price', [True, False])
+def test_uk_future_acquisition_export(
+        database: DBHandler,
+        tmp_path: Path,
+        missing_price: bool,
+) -> None:
+    """The report ends on the disposal date. Only one of the later receipts is in the
+    disposal's lots, but both contribute to its daily rate and price coverage.
+    """
+    add_nontaxable_receive_rule(database)
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    second = Timestamp(JAN_10_2024 + 3600)
+    sale, first, _ = _run_usd_cost_basis(
+        database, [
+            make_evm_event(JAN_01_2024, HistoryEventType.SPEND),
+            make_evm_event(JAN_10_2024, HistoryEventType.RECEIVE),
+            make_evm_event(second, HistoryEventType.RECEIVE),
+        ], {
+            (A_ETH, JAN_01_2024): 30, (A_ETH, JAN_10_2024): 10,
+            (A_ETH, second): None if missing_price else 20,
+        }, CostBasisMethod.UK, wallet_based_cost_tracking=True, taxfree_after_period=86400,
+    )
+    query = HistoryEventFilterQuery.make(to_ts=JAN_01_2024)
+    summary = query_pnl_report_summary(database, query)
+    assert summary['health']['open_data_issues']['total'] == int(missing_price)
+    readiness = query_realized_pnl(database, query, None)['report_readiness']
+    assert readiness['ready'] is not missing_price
+    assert readiness['open_issues_count'] == int(missing_price)
+    parsed = _export_and_parse(database, tmp_path, (
+        PnlExportFile.PNL_EVENTS, PnlExportFile.LOT_DISPOSALS, PnlExportFile.RULES_AND_SETTINGS,
+    ), filter_query=query)
+    _, (disposal,) = parsed[PnlExportFile.PNL_EVENTS]
+    _, (lot,) = parsed[PnlExportFile.LOT_DISPOSALS]
+    _assert_subset(lot, {
+        'method': 'uk',
+        'disposal_event_id': str(sale),
+        'acquired_event_id': str(first),
+        'acquired_date': '2024-01-10',
+        'holding_days': '',
+        'cost_basis_usd': '5' if missing_price else '15',
+        'total_pnl_usd': '25' if missing_price else '15',
+        'basis_status': 'provisional_pool' if missing_price else '',
+    })
+    assert lot['total_pnl_usd'] == disposal['total_pnl_usd'] == summary['totals']['total_pnl']
+    assert lot['basis_status'] == disposal['basis_status']
+    _, rows = parsed[PnlExportFile.RULES_AND_SETTINGS]
+    settings = {row['key']: row['value'] for row in rows if row['section'] == 'setting'}
+    assert settings['wallet_based_cost_tracking'] == 'false'
+    assert settings['taxfree_after_period'] == ''
+
+
+@pytest.mark.parametrize('missing_in_pool', [True, False])
+def test_uk_separate_price_dependencies(
+        database: DBHandler,
+        tmp_path: Path,
+        missing_in_pool: bool,
+) -> None:
+    """A fully matched buy never contributes to the Section 104 average, or vice versa."""
+    add_nontaxable_receive_rule(database)
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    later = Timestamp(JAN_10_2024 + DAY)
+    _, direct, _, pooled = _run_usd_cost_basis(
+        database, [
+            make_evm_event(JAN_01_2024, HistoryEventType.RECEIVE),
+            make_evm_event(JAN_10_2024, HistoryEventType.SPEND),
+            make_evm_event(later, HistoryEventType.RECEIVE),
+            make_evm_event(FEB_15_2024, HistoryEventType.SPEND),
+        ], {
+            (A_ETH, JAN_01_2024): None if missing_in_pool else 10,
+            (A_ETH, JAN_10_2024): 20, (A_ETH, later): 15 if missing_in_pool else None,
+            (A_ETH, FEB_15_2024): 30,
+        }, CostBasisMethod.UK,
+    )
+    kind = PnlExportFile.LOT_DISPOSALS
+    _, rows = _export_and_parse(database, tmp_path, (kind,))[kind]
+    assert {row['disposal_event_id']: row['basis_status'] for row in rows} == {
+        str(direct): '' if missing_in_pool else 'provisional_pool',
+        str(pooled): 'provisional_pool' if missing_in_pool else '',
+    }
+
+
+@pytest.mark.parametrize('missing_reward', [False, True])
+def test_uk_validator_reward_pricing(
+        database: DBHandler,
+        tmp_path: Path,
+        missing_reward: bool,
+) -> None:
+    """An exit's direct match uses only the reward price. Principal remains in Section 104."""
+    _setup_eth2_validator(database, validator_index=42)
+    add_nontaxable_receive_rule(database)
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    bought, sold = Timestamp(FEB_15_2024 - 7 * DAY), Timestamp(FEB_15_2024 - 3 * DAY)
+    principal, _, _, sale, reward = _run_usd_cost_basis(database, [
+        make_evm_event(JAN_01_2024, HistoryEventType.RECEIVE, '32'),
+        EthDepositEvent(
+            tx_ref=make_evm_tx_hash(), validator_index=42, sequence_index=0,
+            timestamp=TimestampMS(JAN_10_2024 * 1000), amount=FVal(32), depositor=TEST_ADDR1,
+        ),
+        make_evm_event(bought, HistoryEventType.RECEIVE),
+        make_evm_event(sold, HistoryEventType.SPEND),
+        EthWithdrawalEvent(
+            validator_index=42, timestamp=TimestampMS(FEB_15_2024 * 1000),
+            amount=FVal(33), withdrawal_address=TEST_ADDR1, is_exit=True,
+        ),
+    ], {
+        (A_ETH, JAN_01_2024): 5 if missing_reward else None, (A_ETH, JAN_10_2024): 5,
+        (A_ETH, bought): 5, (A_ETH, sold): 20,
+        (A_ETH, FEB_15_2024): None if missing_reward else 12,
+    }, CostBasisMethod.UK, eth_staking_taxable_after_withdrawal_enabled=True)
+    for query, issues in (
+        (HistoryEventFilterQuery.make(from_ts=sold, to_ts=sold), int(missing_reward)),
+        (HistoryEventFilterQuery.make(), 1),
+    ):
+        dependencies = PnlPriceDependencies()
+        assert len(query_pnl_report_open_issue_ids(
+            database, query, price_dependencies=dependencies,
+        )) == issues
+        assert dependencies.impact(principal) is None
+        impact = dependencies.impact(reward)
+        assert impact is not None and sale in impact['affected_event_ids']
+        kind = PnlExportFile.LOT_DISPOSALS
+        _, rows = _export_and_parse(database, tmp_path, (kind,), filter_query=query)[kind]
+        lot, = (row for row in rows if row['disposal_event_id'] == str(sale))
+        assert lot['basis_status'] == ('provisional_pool' if missing_reward else '')
+        assert lot['cost_basis_usd'] == ('0' if missing_reward else '12')

@@ -151,6 +151,20 @@ def test_cached_settings(
     assert json_data['result']['submit_usage_analytics'] is True
 
 
+def test_uk_cost_basis_setting(rotkehlchen_api_server: APIServer) -> None:
+    """UK is opt-in. Accounting overrides must leave the saved preferences untouched."""
+    url = api_url_for(rotkehlchen_api_server, 'settingsresource')
+    original = requests.get(url).json()['result']
+    assert original['cost_basis_method'] == 'fifo'
+    for method in ('uk', 'fifo'):
+        response = requests.put(url, json={'settings': {'cost_basis_method': method}})
+        assert_proper_response(response)
+        settings = requests.get(url).json()['result']
+        assert settings['cost_basis_method'] == method
+        assert settings['wallet_based_cost_tracking'] == original['wallet_based_cost_tracking']
+        assert settings['taxfree_after_period'] == original['taxfree_after_period']
+
+
 def test_querying_settings(rotkehlchen_api_server: APIServer, username: str) -> None:
     """Make sure that querying settings works for logged in user"""
     response = requests.get(api_url_for(rotkehlchen_api_server, 'settingsresource'))

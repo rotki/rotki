@@ -489,7 +489,9 @@ class _ExportContext:
             return 'provisional_shared', '', ids
         return 'provisional', str(amount), ids
 
-    def lot_basis_status(self, row: CostBasisEventRow, lot_id: str) -> str:
+    def lot_basis_status(self, row: CostBasisEventRow, lot_id: str | None) -> str:
+        if lot_id is None and not row.uk_pending_prices:
+            return ''
         if row.method in _AVERAGE_COST_METHODS:
             return (
                 'provisional_pool' if row.event_identifier in self.unpriced_basis.pooled_spends
@@ -1075,7 +1077,7 @@ def _iter_lot_disposals_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
                 str(lot_total_pnl),
                 lot_tax_status,
                 row.method,
-                '' if lot is None else ctx.lot_basis_status(row, str(lot['lot_id'])),
+                ctx.lot_basis_status(row, None if lot is None else str(lot['lot_id'])),
                 *ctx.superficial_loss_column(lot_loss),
                 *((ctx.holding_period.classify(lot, row.timestamp_ms).value,)
                   if ctx.holding_period else ()),

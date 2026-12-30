@@ -11,7 +11,11 @@ import pytest
 from rotkehlchen.accounting.cost_basis.export import export_pnl_report
 from rotkehlchen.accounting.cost_basis.liquidity_pools import group_liquidity_pool_operations
 from rotkehlchen.accounting.cost_basis.pnl import query_events_cost_basis
-from rotkehlchen.accounting.cost_basis.report import query_pnl_report_summary
+from rotkehlchen.accounting.cost_basis.price_impact import PnlPriceDependencies
+from rotkehlchen.accounting.cost_basis.report import (
+    query_pnl_report_open_issue_ids,
+    query_pnl_report_summary,
+)
 from rotkehlchen.accounting.cost_basis.uniswap import _nft_transfers
 from rotkehlchen.assets.utils import get_or_create_evm_token
 from rotkehlchen.chain.evm.accounting.structures import TxAccountingTreatment
@@ -28,6 +32,7 @@ from rotkehlchen.chain.evm.decoding.uniswap.v3.constants import (
 from rotkehlchen.chain.evm.decoding.uniswap.v4.constants import MODIFY_LIQUIDITY
 from rotkehlchen.constants.assets import A_DAI, A_EUR, A_USDC
 from rotkehlchen.constants.misc import ONE
+from rotkehlchen.constants.timing import DAY_IN_MILLISECONDS
 from rotkehlchen.db.cache import DBCacheStatic, mark_stale_from_ts
 from rotkehlchen.db.evmtx import DBEvmTx
 from rotkehlchen.db.filtering import HistoryEventFilterQuery
@@ -1093,3 +1098,56 @@ def test_canada_fee_collection_replaces_loss(database, protocol, treatment):
         database.wipe_cost_basis(cursor)
     run_cost_basis(database, price_map=prices)
     assert query_events_cost_basis(database, [sale_id])['entries'][str(sale_id)][0] == row
+
+
+@pytest.mark.parametrize('protocol', [CPT_UNISWAP_V3, CPT_UNISWAP_V4])
+@pytest.mark.parametrize('change', [-50, 0], ids=['partial', 'fees'])
+def test_uk_unpriced_position_payout(database, protocol, change):
+    """A missing sibling quote delays the purchase that would match an earlier DAI sale."""
+    join, _ = _legs(database, protocol)
+    collect = _update(protocol, APRIL, '10')
+    _record_change(database, protocol, join[0], 1, 100)
+    _record_change(database, protocol, collect[0], 2, change)
+    for kind, subtype in (
+        (HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED),
+        (HistoryEventType.SPEND, HistoryEventSubType.RETURN_WRAPPED),
+    ):
+        add_accounting_rule(
+            database, kind, subtype, protocol,
+            taxable=True, accounting_treatment=TxAccountingTreatment.SWAP,
+        )
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    seeds = []
+    for index, asset in enumerate((A_DAI, A_USDC)):
+        seed = _share_transfer(HistoryEventType.RECEIVE, '60')
+        seed.timestamp, seed.asset = TimestampMS(DECEMBER - 1000 - index), asset
+        seeds.append(seed)
+    sale = _share_transfer(HistoryEventType.SPEND, '10')
+    sale.timestamp, sale.asset = TimestampMS(APRIL - 10 * DAY_IN_MILLISECONDS), A_DAI
+    prices = {
+        (asset, Timestamp(t // 1000)): 1 for asset in (A_DAI, A_USDC)
+        for t in (DECEMBER - 1001, DECEMBER - 1000, DECEMBER)
+    }
+    prices[A_DAI, Timestamp(sale.timestamp // 1000)] = 3
+    prices[A_DAI, Timestamp(APRIL // 1000)] = 2
+    *_, sold, _, usdc = run_cost_basis(
+        database, [*seeds, *join, sale, *collect], prices, method=CostBasisMethod.UK,
+        main_currency=A_EUR, include_crypto2crypto=True,
+    )
+    query = HistoryEventFilterQuery.make(identifiers=[sold])
+    dependencies = PnlPriceDependencies()
+    assert len(query_pnl_report_open_issue_ids(
+        database, query, price_dependencies=dependencies,
+    )) == 1
+    assert dependencies.impact(usdc) == {
+        'direct': False, 'affected_events_count': 1, 'affected_event_ids': [sold],
+    }
+    rows = query_events_cost_basis(database, [sold])['entries']
+    assert rows[str(sold)][0]['basis_removed'] == '10'
+    prices[A_USDC, Timestamp(APRIL // 1000)] = 1
+    with database.user_write() as cursor:
+        mark_stale_from_ts(cursor, TimestampMS(APRIL))
+    run_cost_basis(database, price_map=prices)
+    assert not query_pnl_report_open_issue_ids(database, query)
+    rows = query_events_cost_basis(database, [sold])['entries']
+    assert rows[str(sold)][0]['basis_removed'] == '20'
